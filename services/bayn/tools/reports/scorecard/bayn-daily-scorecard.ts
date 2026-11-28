@@ -8,10 +8,11 @@ import { Cause, Clock, Config, Console, Effect, FileSystem, Layer, Logger, Resul
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
 import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
-import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { AuditInput } from '@/tools/reports/live-profitability/evidence'
-import { readProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
 import { AccountId } from '@/tools/macro-canary-runner/alpaca'
+import { AuditInput } from '@/tools/reports/live-profitability/evidence'
+import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import { readProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
+import { readExecutionQuality } from '@/tools/reports/scorecard/execution-quality-postgres'
 import {
   buildScorecard,
   renderScorecardJson,
@@ -31,6 +32,7 @@ const Options = Schema.Struct({
   postgres: Schema.optionalKey(Schema.Boolean),
   'macro-core-dir': path,
   'macro-canary-dir': path,
+  'macro-v3-dir': Schema.optionalKey(path),
   'sip-dir': Schema.optionalKey(path),
   'qualification-file': Schema.optionalKey(path),
   format: Schema.optionalKey(format),
@@ -40,7 +42,7 @@ const Options = Schema.Struct({
 const usage = [
   'Usage: bun services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts',
   '  (--intraday-dir <dir> | --postgres) --macro-core-dir <dir> --macro-canary-dir <dir>',
-  '  [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
+  '  [--macro-v3-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
   '  --postgres reads today’s New York PAPER audit from the TLS-verified standby and only fresh shadow receipts.',
 ].join('\n')
 
@@ -55,6 +57,7 @@ const parseOptions = (args: readonly string[]) =>
             postgres: { type: 'boolean' },
             'macro-core-dir': { type: 'string' },
             'macro-canary-dir': { type: 'string' },
+            'macro-v3-dir': { type: 'string' },
             'sip-dir': { type: 'string' },
             'qualification-file': { type: 'string' },
             format: { type: 'string' },
@@ -102,6 +105,25 @@ const readDirectory = Effect.fn('bayn.scorecard.readDirectory')(function* (
   return documents.flatMap((document) => (Array.isArray(document) ? document : [document]))
 })
 
+const readOptionalDirectory = Effect.fn('bayn.scorecard.readOptionalDirectory')(function* (
+  fs: FileSystem.FileSystem,
+  directory: string,
+  label: string,
+) {
+  const names = yield* fs.readDirectory(directory).pipe(
+    Effect.catchIf(
+      ({ reason }) => reason._tag === 'NotFound',
+      () => Effect.succeed(null),
+    ),
+    Effect.mapError((cause) => scorecardError(`Cannot read receipt directory: ${label}`, cause)),
+  )
+  if (names === null) return []
+  const documents = yield* Effect.forEach(names.filter((name) => name.endsWith('.json')).sort(), (file, i) =>
+    readJson(fs, join(directory, file), `${label} JSON file #${i + 1}`),
+  )
+  return documents.flatMap((document) => (Array.isArray(document) ? document : [document]))
+})
+
 const readLatest = (fs: FileSystem.FileSystem, directory: string) =>
   fs.readFileString(join(directory, 'latest.json')).pipe(
     Effect.catchIf(
@@ -122,7 +144,9 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
       const [role] = yield* sql`SELECT pg_is_in_recovery() AS standby`
       if (role?.['standby'] !== true) return yield* scorecardError('Scorecard requires a PostgreSQL standby', null)
       const input = yield* readProfitability(sql, account, [date], BrokerEnvironment.Sandbox)
-      return analyzeProfitability(yield* Schema.decodeUnknownEffect(AuditInput, strictParseOptions)(input))
+      const audit = analyzeProfitability(yield* Schema.decodeUnknownEffect(AuditInput, strictParseOptions)(input))
+      const executionQuality = yield* readExecutionQuality(sql, date, account)
+      return { audit, executionQuality }
     })
     return yield* read.pipe(
       // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI owns its bounded, read-only database pool
@@ -150,21 +174,29 @@ const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<
   Effect.gen(function* () {
     const coreDir = options['macro-core-dir']
     const canaryDir = options['macro-canary-dir']
-    if (options.source.kind === 'directory')
+    const v3Dir = options['macro-v3-dir']
+    if (options.source.kind === 'directory') {
+      const macroV3 = v3Dir === undefined ? undefined : yield* readOptionalDirectory(fs, v3Dir, 'macro V3')
       return {
         intraday: yield* readDirectory(fs, options.source.directory, 'intraday audit'),
         macroCore: yield* readDirectory(fs, coreDir, 'macro ETF core'),
         macroCanary: yield* readDirectory(fs, canaryDir, 'macro canary'),
+        ...(macroV3 === undefined ? {} : { macroV3 }),
         daily: undefined,
       }
+    }
     const intradayAccountId = yield* Config.schema(AccountId, 'BAYN_AUDIT_ACCOUNT_ID').pipe(
       Effect.mapError((cause) => scorecardError('Invalid PAPER audit account binding', cause)),
     )
     const date = accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
+    const { audit, executionQuality } = yield* readStandbyAudit(fs, intradayAccountId, date)
+    const macroV3 = v3Dir === undefined ? undefined : yield* readLatest(fs, v3Dir)
     return {
-      intraday: [yield* readStandbyAudit(fs, intradayAccountId, date)],
+      intraday: [audit],
       macroCore: yield* readLatest(fs, coreDir),
       macroCanary: yield* readLatest(fs, canaryDir),
+      ...(macroV3 === undefined ? {} : { macroV3 }),
+      executionQuality,
       daily: { intradayAccountId, date },
     }
   })
