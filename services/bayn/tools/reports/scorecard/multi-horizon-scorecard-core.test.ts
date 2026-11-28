@@ -12,7 +12,7 @@ import { canonicalHashV1Result } from '@/src/hash'
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
-import { runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
+import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
 import type { Position } from '@/tools/macro-canary-runner/alpaca'
@@ -1330,4 +1330,17 @@ test('CLI --macro-v3-dir handles a missing directory gracefully and loads valid 
   } finally {
     await rm(root, { force: true, recursive: true })
   }
+})
+
+test('classifies transient standby startup connection errors separately from SQL and permission errors', () => {
+  expect(isTransientConnectionCause({ cause: { code: 'ECONNREFUSED' } })).toBe(true)
+  expect(isTransientConnectionCause({ reason: { error: { message: 'connect ETIMEDOUT 10.244.5.220:5432' } } })).toBe(
+    true,
+  )
+  expect(isTransientConnectionCause({ code: 'EHOSTUNREACH' })).toBe(true)
+  expect(isTransientConnectionCause({ code: '57014', message: 'canceling statement due to statement timeout' })).toBe(
+    false,
+  )
+  expect(isTransientConnectionCause({ code: '42501', message: 'permission denied for view' })).toBe(false)
+  expect(isTransientConnectionCause(null)).toBe(false)
 })

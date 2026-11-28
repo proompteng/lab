@@ -1,4 +1,4 @@
-import { Config, Effect, Option, Redacted, Result, Schema } from 'effect'
+import { Config, Effect, Option, Redacted, Result, Schedule, Schema } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
 
 import {
@@ -112,6 +112,8 @@ export type Calendar = typeof Calendar.Type
 export type MarketClock = typeof Clock.Type
 
 const requestTimeout = '12 seconds'
+const readTransportRetryTimes = 3
+const readTransportRetrySchedule = Schedule.spaced('2 seconds')
 const orderLimit = 500
 export const makeAlpaca = Effect.fn('macro-canary.alpaca')(function* (
   configuredOrigin: string,
@@ -139,9 +141,19 @@ export const makeAlpaca = Effect.fn('macro-canary.alpaca')(function* (
         HttpClientRequest.setHeader('APCA-API-KEY-ID', Redacted.value(key)),
         HttpClientRequest.setHeader('APCA-API-SECRET-KEY', Redacted.value(secret)),
       )
-      const response = yield* http
-        .execute(req)
-        .pipe(Effect.mapError((cause) => failure(operation, 'Alpaca HTTP transport failed', cause.reason._tag)))
+      const execute = http.execute(req).pipe(
+        // Short-lived CronJob pods can hit kube-router NetworkPolicy ipset sync for 1-3s at startup.
+        // Retry only idempotent GET transport errors; never retry POST dispatches or non-200 HTTP.
+        order === undefined
+          ? Effect.retry({
+              times: readTransportRetryTimes,
+              schedule: readTransportRetrySchedule,
+              while: (cause) => cause.reason._tag === 'TransportError',
+            })
+          : (effect) => effect,
+        Effect.mapError((cause) => failure(operation, 'Alpaca HTTP transport failed', cause.reason._tag)),
+      )
+      const response = yield* execute
       if (response.status !== 200)
         return yield* failure(operation, `Alpaca returned HTTP ${response.status}; no automatic retry`, {
           status: response.status,
