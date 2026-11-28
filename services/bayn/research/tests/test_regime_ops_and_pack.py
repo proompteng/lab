@@ -116,6 +116,20 @@ def test_stock_dispersion_regime_recovers_unit_correlation_for_identical_stocks(
     assert np.allclose(reg.index_vol[9:], reg.mean_stock_vol[9:], atol=1e-12)
 
 
+def test_stock_dispersion_regime_ignores_infinite_returns() -> None:
+    """Infinite return values must be excluded identically to NaN in dispersion reduction."""
+    rets = np.array(
+        [
+            [0.01, 0.02, 0.03, 0.04, np.inf, -np.inf],
+            [0.01, 0.02, 0.03, 0.04, np.nan, np.nan],
+        ],
+        dtype=np.float64,
+    )
+    reg = stock_dispersion_regime(rets, disp_window=2, corr_window=2)
+    expected_std = float(np.std([0.01, 0.02, 0.03, 0.04], ddof=1))
+    assert np.allclose(reg.daily_dispersion, [expected_std, expected_std], atol=1e-14)
+
+
 def test_batched_cpcv_portfolio_eval_matches_reference_cost_surface_and_is_strictly_causal() -> None:
     """batched_cpcv_portfolio_eval must match simulate_cost_surface + evaluate_cpcv exactly."""
     rng = np.random.default_rng(99)

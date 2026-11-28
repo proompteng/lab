@@ -69,7 +69,7 @@ if triton is not None and tl is not None:  # pragma: no cover - CUDA/Triton GPU 
             cols = col_start + tl.arange(0, BLOCK_SIZE)
             mask = cols < n_assets
             x = tl.load(returns_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float64)
-            is_valid = mask & (x == x)
+            is_valid = mask & (x == x) & (tl.abs(x) < float("inf"))
             sum_x += tl.sum(tl.where(is_valid, x, 0.0), axis=0)
             valid_cnt += tl.sum(tl.where(is_valid, 1.0, 0.0), axis=0)
 
@@ -83,7 +83,7 @@ if triton is not None and tl is not None:  # pragma: no cover - CUDA/Triton GPU 
             cols = col_start + tl.arange(0, BLOCK_SIZE)
             mask = cols < n_assets
             x = tl.load(returns_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float64)
-            is_valid = mask & (x == x)
+            is_valid = mask & (x == x) & (tl.abs(x) < float("inf"))
             diff = tl.where(is_valid, x - mean_val, 0.0)
             sum_sq += tl.sum(diff * diff, axis=0)
 
