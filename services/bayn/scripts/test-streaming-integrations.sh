@@ -86,7 +86,7 @@ unset BAYN_TEST_POSTGRES_URL
 start_restate "$retirement_name"
 export BAYN_TEST_BROKER_POLL_RESTATE_ADMIN_URL="$BAYN_TEST_RESTATE_ADMIN_URL"
 export BAYN_TEST_BROKER_POLL_RESTATE_INGRESS_URL="$BAYN_TEST_RESTATE_INGRESS_URL"
-run_required 60s services/bayn/tools/retire-broker-polls.integration.test.ts
+run_required 60s services/bayn/tools/operations/retire-broker-polls.integration.test.ts
 remove_owned "$retirement_name"
 unset BAYN_TEST_RESTATE_ADMIN_URL BAYN_TEST_RESTATE_INGRESS_URL
 unset BAYN_TEST_BROKER_POLL_RESTATE_ADMIN_URL BAYN_TEST_BROKER_POLL_RESTATE_INGRESS_URL

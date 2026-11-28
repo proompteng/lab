@@ -67,7 +67,7 @@ The price model assumes synthetic quotes, universal short eligibility, full leg 
 Reproduce with the source-verified eight-column TSV exports:
 
 ```sh
-bun services/bayn/tools/verify-intraday-alpha-replay.ts \
+bun services/bayn/tools/research/intraday/verify-intraday-alpha-replay.ts \
   --calendar docs/bayn/evidence/2026-11-26-alpha-v2-replay/calendar.json \
   --evaluation-start 2026-08-25 \
   /path/to/warmup.tsv /path/to/bars.tsv > /path/to/v2-scenario.json
@@ -109,7 +109,7 @@ For the November 27 early close (13:00 ET / 10:00 PT), use:
 
 ```sh
 # Use the existing BAYN_POSTGRES_URL credential for the approved read-only Bayn target.
-bun services/bayn/tools/audit-intraday-alpha-session.ts \
+bun services/bayn/tools/reports/audit-intraday-alpha-session.ts \
   --session 2026-11-27 --account <account-id> --regular-close 13:00
 ```
 

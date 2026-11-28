@@ -5,9 +5,9 @@ import { ClickhouseClient } from '@effect/sql-clickhouse'
 import { NodeServices } from '@effect/platform-node'
 import { Config, ConfigProvider, Effect, FileSystem, Layer, Option, Result, Schema } from 'effect'
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
-import { backfillAlpacaHistory } from '../../../tools/backfill'
-import { publishHistoricalDataset, restoreHistoricalDataset } from '../../../tools/history-store'
-import { exportHistoricalDataset } from '../../../tools/history-export'
+import { backfillAlpacaHistory } from '../../../tools/market-data/backfill'
+import { publishHistoricalDataset, restoreHistoricalDataset } from '../../../tools/market-data/history-store'
+import { exportHistoricalDataset } from '../../../tools/market-data/history-export'
 import {
   openBacktestSource,
   validateBacktestSourceManifest,

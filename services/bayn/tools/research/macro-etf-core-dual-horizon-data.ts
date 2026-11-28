@@ -5,8 +5,8 @@ import { Effect, Redacted, Result } from 'effect'
 import { canonicalHashV1Result } from '../../src/hash'
 import { type Etf, universe } from '../../src/strategy/macro-etf-core/policy'
 import { closeSnapshotSchema } from '../../src/strategy/macro-etf-core/signals'
-import { receipts, tapeReceipt } from '../pure-etf-dual-horizon-data'
-import { noiseRosters } from '../pure-etf-dual-horizon-noise'
+import { receipts, tapeReceipt } from './etf/pure-etf-dual-horizon-data'
+import { noiseRosters } from './etf/pure-etf-dual-horizon-noise'
 import { normalizeResearchCalendar, requireCalendarCoverage } from '../research-lib/calendar'
 import {
   type ArchiveReader,

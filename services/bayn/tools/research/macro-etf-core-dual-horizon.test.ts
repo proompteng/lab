@@ -5,7 +5,7 @@ import { stationaryBootstrap, stationaryMeanP } from '../research-lib/statistics
 import { mixes, replayAccount, toMarks, tradeNoise } from './macro-etf-core-dual-horizon-account'
 import type { DailyFrame } from './macro-etf-core-dual-horizon-data'
 import { bootstrap, drawdownDays, pairedCorrelation } from './macro-etf-core-dual-horizon-statistics'
-import { type NoiseOrder, noiseOrders } from '../pure-etf-dual-horizon-noise'
+import { type NoiseOrder, noiseOrders } from './etf/pure-etf-dual-horizon-noise'
 
 const micros = (n: number) => BigInt(n * 1_000_000)
 const order = (overrides: Partial<NoiseOrder> = {}): NoiseOrder => ({

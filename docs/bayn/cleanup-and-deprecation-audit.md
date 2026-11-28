@@ -20,20 +20,20 @@ remain the reproduction boundary for the performance comparisons.
 A TypeScript export inventory and repository-wide symbol searches found no caller for the following declarations,
 including in tests, fixtures, and tools. Only the listed declarations and imports used solely by them were removed.
 
-| File                                         | Removed declarations                                           |
-| -------------------------------------------- | -------------------------------------------------------------- |
-| `src/intraday-replay/alpha-baseline.ts`      | `makeReplayAlphaTrailingBaseline`                              |
-| `src/observe-composition/execution-cycle.ts` | `readUnfinishedMutationCycle`                                  |
-| `src/execution/runtime-program.ts`           | `ProtectionCancelOutcome`                                      |
-| `src/jev/account-protection.ts`              | `AccountProtectionInputs`                                      |
-| `src/jev/chart-checkpoint.ts`                | `ChartDispatchClaim`, `ChartTerminalReceipt`                   |
-| `src/jev/decisions.ts`                       | `DecisionsInference`                                           |
-| `src/jev/experiment-economics.ts`            | `JevEconomicRegistration`                                      |
-| `src/jev/staged-checkpoint.ts`               | `StagedSkipReceipt`                                            |
-| `src/market-data/sip/provenance.ts`          | `SipBar`, `SipTrade`                                           |
-| `src/system-assessment/source-cut.ts`        | `StrategyBoundSystemSourceCut`, `PreparedAlphaSystemSourceCut` |
-| `tools/pure-etf-dual-horizon-data.ts`        | `CanarySession`                                                |
-| `tools/weekly-attribution-receipts.ts`       | `PortfolioOutcome`                                             |
+| File                                               | Removed declarations                                           |
+| -------------------------------------------------- | -------------------------------------------------------------- |
+| `src/intraday-replay/alpha-baseline.ts`            | `makeReplayAlphaTrailingBaseline`                              |
+| `src/observe-composition/execution-cycle.ts`       | `readUnfinishedMutationCycle`                                  |
+| `src/execution/runtime-program.ts`                 | `ProtectionCancelOutcome`                                      |
+| `src/jev/account-protection.ts`                    | `AccountProtectionInputs`                                      |
+| `src/jev/chart-checkpoint.ts`                      | `ChartDispatchClaim`, `ChartTerminalReceipt`                   |
+| `src/jev/decisions.ts`                             | `DecisionsInference`                                           |
+| `src/jev/experiment-economics.ts`                  | `JevEconomicRegistration`                                      |
+| `src/jev/staged-checkpoint.ts`                     | `StagedSkipReceipt`                                            |
+| `src/market-data/sip/provenance.ts`                | `SipBar`, `SipTrade`                                           |
+| `src/system-assessment/source-cut.ts`              | `StrategyBoundSystemSourceCut`, `PreparedAlphaSystemSourceCut` |
+| `tools/research/etf/pure-etf-dual-horizon-data.ts` | `CanarySession`                                                |
+| `tools/reports/weekly-attribution-receipts.ts`     | `PortfolioOutcome`                                             |
 
 ### Remaining deprecation items
 
@@ -98,7 +98,7 @@ Wave 13F deleted only `benchmark-report-transport.ts` (single-fixture worker tra
 `benchmark-report-volume.ts` (synthetic comparison requiring a separately bundled baseline). Neither had an
 import, invocation, document reference, or evidence reference by name or content digest in the audited tree.
 Tests discovered by Bun are callers in their own right. The frozen-control scenario and its test-support module
-are both used by `tools/test-frozen-control.ts`; neither is orphaned. The documented financial/streaming benchmarks
+are both used by `tools/control/test-frozen-control.ts`; neither is orphaned. The documented financial/streaming benchmarks
 and research inputs also remain.
 
 ### Strategy callers and cutover disposition
@@ -127,7 +127,7 @@ to either standalone ETF directory. No strategy directory is unconditionally saf
 - **Tests and fixtures:** local `decision-core.test.ts`, `decision.test.ts`, `test-support.ts`;
   `src/strategy/{intraday-market.test.ts,intraday-alpha/test-support.ts}`;
   `src/testing/{candidate-observation-fixture,historical-streaming-fixture,jev-market-fixture,registered-replay-fixture,streaming-market-fixture}.ts`;
-  `tools/fixtures/frozen-control-scenario.ts.txt`.
+  `tools/control/fixtures/frozen-control-scenario.ts.txt`.
   Other direct test imports:
   - `src/`: `execution-model.test.ts`, `execution-session.test.ts`, `observe-composition.test.ts`,
     `shadow-decision.test.ts`.
@@ -218,7 +218,7 @@ to either standalone ETF directory. No strategy directory is unconditionally saf
 #### `macro-canary-etf/`
 
 - **External code callers:** none. Internally, `signals.ts` imports `policy.ts`; `rebalance-planner.ts` imports both.
-  `tools/run-macro-canary-etf-rebalance.ts` and `tools/multi-horizon-scorecard-{core,receipts}.ts` instead call
+  `tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts` and `tools/multi-horizon-scorecard-{core,receipts}.ts` instead call
   modules under `tools/macro-canary-runner/`; those are not dead with this directory.
 - **Tests:** local `policy.test.ts`, `signals.test.ts`, `rebalance-planner.test.ts`, and `fixtures.test-support.ts`
   assert independent policy identity and golden reference parity. #16395 changes the first to check historical v2
@@ -240,6 +240,6 @@ to either standalone ETF directory. No strategy directory is unconditionally saf
   `src/execution-model.test.ts`, `src/execution/mandate.test.ts`, `src/intraday-replay/{crypto-economics,equity-edge-screen}.test.ts`,
   `src/jev/{entry-economics,liquidation-economics,signal-price-precision}.test.ts`;
   `src/strategy/intraday-alpha/{intraday-alpha.test.ts,test-support.ts}`, `src/testing/streaming-market-fixture.ts`,
-  `tools/jev-fee-sensitivity.test.ts`.
+  `tools/jev/jev-fee-sensitivity.test.ts`.
 - **After #16395:** retain. Fixed-point amounts, fees, margin and protection math serve both current execution and
   reproducibility.

@@ -5,7 +5,7 @@ import { requireAlignedSessions } from '../research-lib/calendar'
 import { sum } from '../research-lib/statistics'
 import { pearson } from '../research-orb-zab-statistics'
 import type { DailyFrame } from '../research/macro-etf-core-dual-horizon-data'
-import type { DailySession } from '../three-account-capital-core'
+import type { DailySession } from '../research/sizing/three-account-capital-core'
 import { type Cost, start } from './walk-forward'
 
 export const cashV3Rules = {

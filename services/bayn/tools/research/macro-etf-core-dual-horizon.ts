@@ -9,8 +9,8 @@ import { replayMacroEtfCoreSignals } from '../../src/strategy/macro-etf-core/sig
 import { foldBounds, requireAlignedSessions } from '../research-lib/calendar'
 import { stationaryBootstrap, type StationaryPlan, sum } from '../research-lib/statistics'
 import { costs, initialUsd, mixes, noiseIdentity, replayAccount, toMarks } from './macro-etf-core-dual-horizon-account'
-import { receipts } from '../pure-etf-dual-horizon-data'
-import { noiseOrders } from '../pure-etf-dual-horizon-noise'
+import { receipts } from './etf/pure-etf-dual-horizon-data'
+import { noiseOrders } from './etf/pure-etf-dual-horizon-noise'
 import { closeEvidence, type DailyFrame, loadFrozenFrames } from './macro-etf-core-dual-horizon-data'
 import {
   bootstrap,

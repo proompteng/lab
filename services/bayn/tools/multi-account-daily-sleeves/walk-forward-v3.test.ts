@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test'
 
 import { asset, emptyWeights, type Etf, universe } from '../../src/strategy/macro-etf-core/policy'
-import { promotionChecks } from '../research-macro-portfolio-v3'
+import { promotionChecks } from '../research/etf/research-macro-portfolio-v3'
 import type { DailyFrame } from '../research/macro-etf-core-dual-horizon-data'
-import type { DailySession } from '../three-account-capital-core'
+import type { DailySession } from '../research/sizing/three-account-capital-core'
 import { cashV3Rules, replayCashV3 } from './walk-forward-v3'
 
 const flat = (symbol: Etf) => (symbol === 'SHY' ? 50 : 100)

@@ -16,7 +16,7 @@ import { utcInstantFromEpochMillis } from '../../src/time'
 import type { OrderRequest, Position } from '../macro-canary-runner/alpaca'
 import { nyTime } from '../macro-canary-runner/market'
 import type { Snapshot } from '../macro-canary-runner/planner'
-import { runDailySleeves } from '../run-multi-account-daily-sleeves'
+import { runDailySleeves } from './run-multi-account-daily-sleeves'
 import { CanaryProfile, SleeveMode, Strategy } from './contract'
 
 const accountId = '11111111-1234-4234-8123-000000000007'

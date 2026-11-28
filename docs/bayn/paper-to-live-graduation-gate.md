@@ -15,7 +15,7 @@ selected after observing returns.
 : "${EVIDENCE:?set the private evidence directory}"
 umask 077
 set -o noclobber
-bun services/bayn/tools/evaluate-live-graduation.ts \
+bun services/bayn/tools/reports/evaluate-live-graduation.ts \
   --audit "$EVIDENCE/b0-audit.json" \
   --sleeve-receipts "$EVIDENCE/portfolio-2026-11-27.json" \
   --sleeve-receipts "$EVIDENCE/settlement.json" \

@@ -23,7 +23,7 @@ current configuration; use the existing [read-only post-close audit](intraday-v2
 with its approved database identity and the provider's actual regular close:
 
 ```sh
-bun services/bayn/tools/audit-intraday-alpha-session.ts \
+bun services/bayn/tools/reports/audit-intraday-alpha-session.ts \
   --session "${SESSION:?set the New York session date}" \
   --account "${PAPER_ACCOUNT:?set the verified Account 1 ID}" \
   --regular-close "${CLOSE_ET:?set the provider close in HH:MM ET}"
@@ -43,7 +43,7 @@ umask 077
 export BAYN_ALPACA_BASE_URL=https://paper-api.alpaca.markets
 dir="${BAYN_PAPER_STATE:?set a private durable root}/account-2"
 install -d -m 700 "$dir"
-bun services/bayn/tools/run-macro-etf-core-rebalance.ts --profile F4 --tif opg \
+bun services/bayn/tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts --profile F4 --tif opg \
   --output "$dir/${SESSION:?set the next execution session}-shadow.json"
 ```
 
@@ -53,7 +53,7 @@ umask 077
 export BAYN_ALPACA_BASE_URL=https://paper-api.alpaca.markets
 dir="${BAYN_PAPER_STATE:?set a private durable root}/account-3"
 install -d -m 700 "$dir"
-bun services/bayn/tools/run-macro-canary-etf-rebalance.ts --tif opg \
+bun services/bayn/tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts --tif opg \
   --output "$dir/${SESSION:?set the next execution session}-shadow.json"
 ```
 
@@ -73,7 +73,7 @@ change `--profile F4` to `--profile F2_F4_EQUAL` in both core commands before ma
 **Account #2 only:**
 
 ```sh
-bun services/bayn/tools/run-macro-etf-core-rebalance.ts --profile F4 --tif opg \
+bun services/bayn/tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts --profile F4 --tif opg \
   --mode paper-submit --confirm-paper-account "${PAPER_ACCOUNT_UUID:?set Account 2 UUID}" \
   --output "$dir/$SESSION-paper.json"
 ```
@@ -81,7 +81,7 @@ bun services/bayn/tools/run-macro-etf-core-rebalance.ts --profile F4 --tif opg \
 **Account #3 only, in the separate canary shell:**
 
 ```sh
-bun services/bayn/tools/run-macro-canary-etf-rebalance.ts --tif opg \
+bun services/bayn/tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts --tif opg \
   --mode paper-submit --confirm-paper-account "${PAPER_ACCOUNT_UUID:?set Account 3 UUID}" \
   --output "$dir/$SESSION-paper.json"
 ```
@@ -91,7 +91,7 @@ proceeds. If dispatch was journaled but unacknowledged, stop and look up the rec
 do not resubmit. Verify actual fills and remaining cash/positions after the open. An isolated canary below $25,000
 can now take one affordable lot if proportional clipping would otherwise erase every one-lot buy and there are no
 sell candidates. It stays inside existing cash, buying-power, and gross limits; sizing at $25k and up is unchanged.
-In the [raw-price regression](../../services/bayn/tools/small-account-10k.test.ts), a $747 cash budget can buy one
+In the [raw-price regression](../../services/bayn/tools/research/sizing/small-account-10k.test.ts), a $747 cash budget can buy one
 SPY at its $729.09 limit; with buying power capped at $700 it can buy one QQQ at $520.78 instead.
 
 ## Frozen 10.9-year sizing evidence
@@ -150,7 +150,7 @@ To reproduce, use the existing **read-only** S3 credentials with the registered 
 
 ```sh
 report_dir=$(mktemp -d /dev/shm/bayn-sizing.XXXXXX)
-bun services/bayn/tools/research-10k-small-account-sizing.ts --output "$report_dir/sizing.json"
+bun services/bayn/tools/research/sizing/research-10k-small-account-sizing.ts --output "$report_dir/sizing.json"
 jq -r '.results[] | [.profile, .initialEquityUsd, .oneWayBps, .trackingErrorAnnualizedPct,
   .wholeMinusFractional.cagrPp, .wholeMinusFractional.sharpe, .wholeMinusFractional.maxDrawdownPp,
   .fractional.avgUninvestedCashAfterFirstReviewPct, .whole.avgUninvestedCashAfterFirstReviewPct] | @tsv' \

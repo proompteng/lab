@@ -12,13 +12,13 @@ not allowed. Market data is fetched only from `https://data.alpaca.markets`. Fro
 
 ```sh
 # Shadow is the default. Use a new receipt path on each run.
-bun services/bayn/tools/run-macro-etf-core-rebalance.ts \
+bun services/bayn/tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts \
   --profile F4 --exclude-symbols QQQ,SMH --capital-budget-usd 50000 \
   --output /private/bayn-paper/next-open-shadow.json
 
 # After confirming the paper account, use a different receipt path.
 # Set PAPER_ACCOUNT_UUID to the intended Alpaca Paper account's UUID.
-bun services/bayn/tools/run-macro-etf-core-rebalance.ts \
+bun services/bayn/tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts \
   --profile F4 --exclude-symbols QQQ,SMH --capital-budget-usd 50000 \
   --output /private/bayn-paper/next-open-paper.json \
   --tif opg --mode paper-submit --confirm-paper-account "${PAPER_ACCOUNT_UUID}"

@@ -3,7 +3,7 @@ import { NodeServices } from '@effect/platform-node'
 import { Buffer } from 'node:buffer'
 import { Effect, Exit, FileSystem, Result, Schema } from 'effect'
 
-import { parseEntryTimingExportArgs } from '../../tools/entry-timing-export'
+import { parseEntryTimingExportArgs } from '../../tools/research/execution/entry-timing-export'
 import { sha256, canonicalHashV1Result } from '../hash'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import { intradayInstantNanos } from '../market-data/intraday/time'

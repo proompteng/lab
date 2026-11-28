@@ -51,20 +51,16 @@ jobs:
             - 'services/bayn/tools/**'
             - 'docs/bayn/**'
             # CI drivers, image inputs, and tools that can mutate broker/Restate state are not offline inputs.
-            - '!services/bayn/tools/test-*.ts'
-            - '!services/bayn/tools/ci-*-timings.json'
-            - '!services/bayn/tools/postgres-*.ts'
+            - '!services/bayn/tools/ci/**'
+            - '!services/bayn/tools/control/test-frozen-control.ts'
             - '!services/bayn/tools/**/*.integration.test.ts'
-            - '!services/bayn/tools/retire-broker-polls*.ts'
-            - '!services/bayn/tools/compile-frozen-control.ts'
-            - '!services/bayn/tools/frozen-control-*.ts'
-            - '!services/bayn/tools/*jev-compiler-dependencies*.ts'
-            - '!services/bayn/tools/*jev-instruction*.ts'
-            - '!services/bayn/tools/verify-image-metadata.ts'
+            - '!services/bayn/tools/operations/retire-broker-polls*.ts'
+            - '!services/bayn/tools/control/compile-frozen-control.ts'
+            - '!services/bayn/tools/control/frozen-control-*.ts'
+            - '!services/bayn/tools/jev/*jev-compiler-dependencies*.ts'
+            - '!services/bayn/tools/jev/*jev-instruction*.ts'
             - '!services/bayn/tools/macro-*-runner/**'
-            - '!services/bayn/tools/run-macro-*.ts'
             - '!services/bayn/tools/multi-account-daily-sleeves/**'
-            - '!services/bayn/tools/run-multi-account-daily-sleeves.ts'
             # Bayn imports this retained acceptance protocol as source.
             - '!docs/bayn/jev-migration-acceptance-v2.json'
           workspaces: |
@@ -156,8 +152,8 @@ jobs:
               - 'services/bayn/src/strategy.ts'
               - 'services/bayn/src/strategy/**'
               - 'services/bayn/src/jev/**'
-              - 'services/bayn/tools/*jev-instruction*.ts'
-              - 'services/bayn/tools/*jev-compiler-dependencies*.ts'
+              - 'services/bayn/tools/jev/*jev-instruction*.ts'
+              - 'services/bayn/tools/jev/*jev-compiler-dependencies*.ts'
               - '!services/bayn/**/*.md'
               - '!services/bayn/**/*.mdx'
               - '.github/workflows/bayn-ci.yml'
@@ -204,7 +200,7 @@ jobs:
       test-command: bun run --cwd services/bayn tsc && bun test packages/scripts/src/bayn packages/scripts/src/shared/__tests__/bayn-cnpg-contract.test.ts && bash packages/scripts/src/bayn/verify-egress-proxy-restart.sh
       build-command: >-
         bun run --cwd services/bayn build &&
-        bun services/bayn/tools/verify-image-metadata.ts &&
+        bun services/bayn/tools/ci/verify-image-metadata.ts &&
         bun run --cwd services/bayn build:research &&
         bash packages/scripts/src/bayn/verify-research-commands.sh
 
@@ -251,7 +247,7 @@ jobs:
           -u BAYN_ALPACA_KEY_ID
           -u BAYN_ALPACA_SECRET_KEY
           bun test src tools --parallel=2 --shard=${{ matrix.shard }}/4 --timeout=15000
-          --timings=tools/ci-unit-timings.json --update-timings
+          --timings=tools/ci/ci-unit-timings.json --update-timings
           --reporter=junit --reporter-outfile=unit-results.xml
       - name: Retain test durations and results
         if: always()
@@ -260,7 +256,7 @@ jobs:
           name: bayn-unit-${{ matrix.shard }}
           path: |
             services/bayn/unit-results.xml
-            services/bayn/tools/ci-unit-timings.json
+            services/bayn/tools/ci/ci-unit-timings.json
 
   market-data-replay:
     needs: changes

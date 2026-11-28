@@ -1,6 +1,6 @@
 # Matched Jev entry experiment
 
-`services/bayn/tools/matched-entry-study.ts` tests one frozen question: does retained Jev entry selection add value
+`services/bayn/tools/research/execution/matched-entry-study.ts` tests one frozen question: does retained Jev entry selection add value
 over immediately executable positive benchmark-relative momentum on the same observed opportunities? It runs entirely offline and
 never calls a provider, places orders, changes safeguards or promotes a strategy.
 
@@ -162,7 +162,7 @@ The [incremental-value audit](jev-incremental-audit.md) explains why selection a
 
 ### Export a retained native timing witness
 
-`services/bayn/tools/entry-timing-export.ts` derives the v2 timing receipt from one independently retained
+`services/bayn/tools/research/execution/entry-timing-export.ts` derives the v2 timing receipt from one independently retained
 Tempo trace query response and the exact committed native execution-decision document. It runs offline, reproduces
 the current native decision and momentum selection, and has no database, broker or model client.
 
