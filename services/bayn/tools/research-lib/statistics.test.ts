@@ -12,7 +12,7 @@ import {
   stationaryBootstrap,
   stationaryMeanP,
   StationarySampling,
-} from './statistics'
+} from '@/tools/research-lib/statistics'
 
 test('annualizes sample Sharpe and downside RMS while retaining fixed and compound drawdowns', () => {
   const returns = [0.2, -0.1, 0.05]

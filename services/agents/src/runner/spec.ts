@@ -55,10 +55,37 @@ export type CodexAppServerAdapterConfig = {
   systemPromptExpectedHash?: string
 }
 
+export type AgyCliEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export type AgyCliAdapterConfig = {
+  binaryPath?: string
+  cwd?: string
+  model?: string
+  effort?: AgyCliEffort
+  agent?: string
+  mode?: 'accept-edits' | 'auto' | 'plan'
+  printTimeout?: string
+  dangerouslySkipPermissions?: boolean
+  disableSlashCommands?: boolean
+  settings?: Record<string, unknown> | string
+  prompt?: string
+  baseInstructions?: string
+  systemPromptPath?: string
+  systemPromptExpectedHash?: string
+  adcAuth?: boolean
+  quotaProject?: string
+  location?: string
+  credentialsEnvVar?: string
+}
+
 export type AgentRunnerAdapter =
   | {
       type: 'codex-app-server'
       codex?: CodexAppServerAdapterConfig
+    }
+  | {
+      type: 'agy-cli'
+      agy?: AgyCliAdapterConfig
     }
   | {
       type: 'exec'
@@ -96,7 +123,12 @@ export type ResolvedCodexAppServerAdapter = {
   codex: CodexAppServerAdapterConfig
 }
 
-export type ResolvedAgentRunnerAdapter = ResolvedExecAdapter | ResolvedCodexAppServerAdapter
+export type ResolvedAgyCliAdapter = {
+  type: 'agy-cli'
+  agy: AgyCliAdapterConfig
+}
+
+export type ResolvedAgentRunnerAdapter = ResolvedExecAdapter | ResolvedCodexAppServerAdapter | ResolvedAgyCliAdapter
 
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -204,17 +236,32 @@ const resolveExecProvider = (provider: AgentProviderSpec | undefined): AgentProv
   }
 }
 
-export const normalizeRunnerSpec = (spec: AgentRunnerSpec): AgentRunnerSpec => {
-  if (spec.schemaVersion && spec.schemaVersion !== AGENT_RUNNER_SCHEMA_VERSION) {
-    throw new Error(`Unsupported agent-runner schemaVersion "${spec.schemaVersion}"`)
+export const normalizeRunnerSpec = (spec: unknown): AgentRunnerSpec => {
+  if (!isRecord(spec)) throw new Error('agent-runner spec must be a JSON object')
+  if (spec.schemaVersion !== undefined && spec.schemaVersion !== AGENT_RUNNER_SCHEMA_VERSION) {
+    throw new Error(`Unsupported agent-runner schemaVersion; expected ${AGENT_RUNNER_SCHEMA_VERSION}`)
   }
-  if (!spec.provider) {
-    throw new Error('agent-runner spec requires provider')
+  if (typeof spec.provider !== 'string' || !spec.provider.trim()) {
+    throw new Error('agent-runner spec requires provider to be a non-empty string')
+  }
+  for (const field of ['payloads', 'artifacts', 'providerSpec'] as const) {
+    if (spec[field] !== undefined && !isRecord(spec[field]))
+      throw new Error(`agent-runner spec ${field} must be an object`)
+  }
+  const adapter = spec.adapter
+  if (adapter !== undefined) {
+    if (!isRecord(adapter)) throw new Error('agent-runner spec adapter must be an object')
+    const { type } = adapter
+    if (type !== 'codex-app-server' && type !== 'agy-cli' && type !== 'exec') {
+      throw new Error('agent-runner spec adapter.type must be codex-app-server, agy-cli, or exec')
+    }
+    const config = adapter[type === 'codex-app-server' ? 'codex' : type === 'agy-cli' ? 'agy' : 'exec']
+    if (config !== undefined && !isRecord(config)) throw new Error('agent-runner spec adapter config must be an object')
   }
   return {
     ...spec,
-    schemaVersion: spec.schemaVersion ?? AGENT_RUNNER_SCHEMA_VERSION,
-  }
+    schemaVersion: AGENT_RUNNER_SCHEMA_VERSION,
+  } as AgentRunnerSpec
 }
 
 export const resolveAdapter = (rawSpec: AgentRunnerSpec): ResolvedAgentRunnerAdapter => {
@@ -224,6 +271,13 @@ export const resolveAdapter = (rawSpec: AgentRunnerSpec): ResolvedAgentRunnerAda
     return {
       type: 'codex-app-server',
       codex: spec.adapter.codex ?? {},
+    }
+  }
+
+  if (spec.adapter?.type === 'agy-cli') {
+    return {
+      type: 'agy-cli',
+      agy: spec.adapter.agy ?? {},
     }
   }
 

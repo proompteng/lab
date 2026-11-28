@@ -1,6 +1,6 @@
 # Retrospective equity edge screen
 
-`services/bayn/tools/equity-edge-screen.ts` is an offline development command. It compares thirteen fixed long and three short
+`services/bayn/tools/research/equities/equity-edge-screen.ts` is an offline development command. It compares thirteen fixed long and three short
 bar-based policies without constructing a broker client, using a model, changing a mandate, or touching the live
 controller. It does not replace the original-arrival and execution witnesses required by the
 [matched-entry experiment](matched-entry-study.md) or [portfolio controls](control-portfolios.md).
@@ -83,7 +83,7 @@ feed, or prospective executability. No missing IEX minute is filled from SIP; a 
 corpus is a distinct retrospective sensitivity study, not a repair to an original IEX observation.
 
 ```sh
-bun services/bayn/tools/equity-edge-screen.ts \
+bun services/bayn/tools/research/equities/equity-edge-screen.ts \
   --input /private/input.json --input-sha256 <independently-pinned-input-sha256> \
   --source /private/iex-bars-pages.ndjson --output /private/new-report.json
 ```

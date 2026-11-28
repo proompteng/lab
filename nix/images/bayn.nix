@@ -23,10 +23,10 @@ let
     "src/native-arrival-export-command.ts"
     "src/jev-study-export-command.ts"
     "src/webull-research-command.ts"
-    "tools/equity-edge-screen.ts"
-    "tools/run-macro-etf-core-rebalance.ts"
-    "tools/run-macro-canary-etf-rebalance.ts"
-    "tools/bayn-daily-scorecard.ts"
+    "tools/research/equities/equity-edge-screen.ts"
+    "tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts"
+    "tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts"
+    "tools/reports/scorecard/bayn-daily-scorecard.ts"
   ] else [
     "src/decision-construction-worker.ts"
     "src/index.ts"
@@ -186,9 +186,9 @@ let
     # Retained request hashes include PNG deflate bytes. Verify them with the exact production Node/zlib build.
     "PATH=${nodejs}/bin:$PATH bun --cwd=services/bayn run test:production-runtime"
     "bun --cwd=services/bayn build ${lib.concatStringsSep " " bundledEntrypoints} --target=node --external tigerbeetle-node --external @platformatic/kafka --entry-naming '[name].js' --outdir=dist ${buildDefines}"
-    "bun services/bayn/tools/record-jev-compiler-dependencies.ts --output services/bayn/dist/backtest-command.js --source ${lib.escapeShellArg repoRevision} ${buildDefines}"
+    "bun services/bayn/tools/jev/record-jev-compiler-dependencies.ts --output services/bayn/dist/backtest-command.js --source ${lib.escapeShellArg repoRevision} ${buildDefines}"
   ] ++ lib.optionals research [
-    "bun services/bayn/tools/compile-frozen-control.ts --frozen-source ${frozenControl.source}/services/bayn --dependencies ${frozenControl.dependencies}/services/bayn --revision ${lib.escapeShellArg repoRevision} --output services/bayn/dist/frozen-control-command.js"
+    "bun services/bayn/tools/control/compile-frozen-control.ts --frozen-source ${frozenControl.source}/services/bayn --dependencies ${frozenControl.dependencies}/services/bayn --revision ${lib.escapeShellArg repoRevision} --output services/bayn/dist/frozen-control-command.js"
   ] ++ [
     "node services/bayn/dist/verify-build-contract.js"
     "node --check services/bayn/dist/forward-performance-verification-worker.js"

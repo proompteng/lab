@@ -8,9 +8,9 @@ import {
   StrictNonEmptyStringSchema,
   SymbolSchema,
   UtcSourceTimestampSchema,
-} from '../../src/schemas'
-import { redactedHeaders } from '../../src/broker/alpaca/model'
-import { failure, Mode, TimeInForce } from './contract'
+} from '@/src/schemas'
+import { redactedHeaders } from '@/src/broker/alpaca/model'
+import { failure, Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
 
 export const paperOrigin = 'https://paper-api.alpaca.markets'
 const dataOrigin = 'https://data.alpaca.markets'

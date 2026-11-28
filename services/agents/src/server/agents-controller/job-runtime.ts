@@ -3,17 +3,25 @@ import { createHash } from 'node:crypto'
 import { quantityToScalar } from '@kubernetes/client-node/dist/util.js'
 
 import { asRecord, asString, readNested } from '../primitives'
-import { resolveEffectiveServiceAccount } from '../primitives-policy'
+import { extractProviderServiceAccount, resolveEffectiveServiceAccount } from '../primitives-policy'
 import type { createKubernetesClient } from '../kube-types'
 import { isGitHubCloneBaseUrl, LAB_REPOSITORY, SHARED_WORKSPACE_CACHE_MOUNT_PATH } from '../../workspace-cache'
+import { providerUsesControllerAuthSecret, resolveProviderSecretEnv } from './policy'
 
 import { parseEnvArray, parseEnvRecord, parseOptionalNumber, parseStringList } from './env-config'
+import { hashAgentRunImmutableSpec } from './immutable-spec'
 import { createImplementationContractTools } from './implementation-contract'
 import { resolveParam, resolveParameters, resolveRunGoal } from './run-utils'
 import { buildRuntimeRef } from './runtime-resources'
 import type { SystemPromptRef } from './system-prompt'
 import { renderTemplate } from './template-hash'
-import { buildAuthSecretPath, type EnvVar, resolveAuthSecretConfig, type VcsResolution } from './vcs-context'
+import {
+  buildAuthSecretPath,
+  collectBlockedSecrets,
+  type EnvVar,
+  resolveAuthSecretConfig,
+  type VcsResolution,
+} from './vcs-context'
 import { resolveAgentRunnerDefaultsConfig } from './runtime-config'
 
 const MIN_RUNNER_JOB_TTL_SECONDS = 30
@@ -113,24 +121,33 @@ export const resolveRunnerServiceAccount = (
     resolveAgentRunnerDefaultsConfig(process.env).serviceAccount,
   )
 
-const resolveProviderServiceAccountToken = (provider: Record<string, unknown>) => {
-  const raw = asRecord(readNested(provider, ['spec', 'workload', 'serviceAccountToken']))
-  if (!raw) return null
+const parseProviderServiceAccountToken = (value: unknown) => {
+  const raw = asRecord(value)
+  if (!raw) throw new Error('AgentProvider workload service account token must be an object')
   const audience = asString(raw.audience)?.trim()
   const expirationSeconds = parseOptionalNumber(raw.expirationSeconds)
-  const mountPath = asString(raw.mountPath)?.trim()
+  const mountPath = asString(raw.mountPath)?.trim().replace(/\/+$/, '')
   if (!audience || audience.length > 253)
     throw new Error('AgentProvider workload serviceAccountToken.audience is invalid')
-  if (!expirationSeconds || expirationSeconds < 600 || expirationSeconds > 3600) {
+  if (
+    !expirationSeconds ||
+    !Number.isInteger(expirationSeconds) ||
+    expirationSeconds < 600 ||
+    expirationSeconds > 3600
+  ) {
     throw new Error('AgentProvider workload serviceAccountToken.expirationSeconds must be between 600 and 3600')
   }
-  if (!mountPath || !mountPath.startsWith('/') || mountPath === '/' || mountPath.split('/').includes('..')) {
+  if (
+    !mountPath ||
+    !/^\/(?:[^/]+\/)*[^/]+$/.test(mountPath) ||
+    mountPath.split('/').some((part) => part === '.' || part === '..')
+  ) {
     throw new Error('AgentProvider workload serviceAccountToken.mountPath must be an absolute non-root path')
   }
   return {
     audience,
-    expirationSeconds: Math.trunc(expirationSeconds),
-    mountPath: mountPath.replace(/\/+$/, ''),
+    expirationSeconds,
+    mountPath,
   }
 }
 
@@ -181,15 +198,6 @@ const buildJobResources = (
     ...(Object.keys(requests).length > 0 ? { requests } : {}),
     ...(Object.keys(limits).length > 0 ? { limits } : {}),
   }
-}
-
-const resolveProviderSecretEnv = (providerSpec: Record<string, unknown>) => {
-  if (Array.isArray(providerSpec.secretEnv)) return providerSpec.secretEnv
-  const adapter = asRecord(providerSpec.adapter) ?? {}
-  const adapterSecretEnv = adapter.secretEnv
-  if (Array.isArray(adapterSecretEnv)) return adapterSecretEnv
-  const codexAdapter = asRecord(adapter.codex) ?? {}
-  return Array.isArray(codexAdapter.secretEnv) ? codexAdapter.secretEnv : []
 }
 
 const buildProviderSecretEnv = (providerSpec: Record<string, unknown>): EnvVar[] => {
@@ -411,21 +419,22 @@ const createRunSpecConfigMap = async (
 const isAgentRunnerBinary = (binary: string | null) =>
   !binary || binary === '/usr/local/bin/agent-runner' || binary.endsWith('/agent-runner')
 
-const resolveProviderAdapterType = (providerSpec: Record<string, unknown>): 'codex-app-server' | 'exec' => {
+const resolveProviderAdapterType = (providerSpec: Record<string, unknown>): 'codex-app-server' | 'agy-cli' | 'exec' => {
   const explicitType = asString(readNested(providerSpec, ['adapter', 'type']))
   if (explicitType === 'exec') return 'exec'
+  if (explicitType === 'agy-cli') return 'agy-cli'
   if (explicitType === 'codex-app-server') return 'codex-app-server'
   return isAgentRunnerBinary(asString(providerSpec.binary)) ? 'codex-app-server' : 'exec'
 }
 
 const sanitizeProviderAdapterForRunner = (adapter: Record<string, unknown>) => {
-  const { secretEnv: _secretEnv, codex, ...rest } = adapter
+  const { secretEnv: _secretEnv, codex, agy, ...rest } = adapter
   const codexRecord = asRecord(codex)
-  if (!codexRecord) return rest
-  const { secretEnv: _codexSecretEnv, ...codexRest } = codexRecord
+  const agyRecord = asRecord(agy)
   return {
     ...rest,
-    codex: codexRest,
+    ...(codexRecord ? { codex: (({ secretEnv: _codexSecretEnv, ...codexRest }) => codexRest)(codexRecord) } : {}),
+    ...(agyRecord ? { agy: (({ secretEnv: _agySecretEnv, ...agyRest }) => agyRest)(agyRecord) } : {}),
   }
 }
 
@@ -434,6 +443,10 @@ const DEFAULT_CODEX_APP_SERVER_EFFORT = 'high'
 const DEFAULT_CODEX_APP_SERVER_SANDBOX = 'danger-full-access'
 const DEFAULT_CODEX_APP_SERVER_APPROVAL = 'never'
 const DEFAULT_CODEX_APP_SERVER_THREAD_CONFIG = { mcp_servers: {}, web_search: 'live' }
+const DEFAULT_AGY_CLI_MODEL = 'gemini-4-neon'
+const DEFAULT_AGY_CLI_EFFORT = 'high'
+const DEFAULT_AGY_CLI_LOCATION = 'global'
+const DEFAULT_GEMINI_HOME = '/root/.gemini'
 
 const compactRecord = (record: Record<string, unknown>) =>
   Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined))
@@ -525,6 +538,48 @@ const buildCodexAppServerAdapterForRunner = (
   }
 }
 
+const buildAgyCliAdapterForRunner = (
+  runSpec: Record<string, unknown>,
+  parameters: Record<string, string>,
+  providerSpec: Record<string, unknown>,
+  options: {
+    systemPromptPath?: string
+    systemPromptExpectedHash?: string | null
+  } = {},
+) => {
+  const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
+  const agy = asRecord(explicitAdapter.agy) ?? {}
+  const context = buildRunnerTemplateContext(runSpec, parameters)
+  const settings =
+    typeof agy.settings === 'string'
+      ? renderOptionalString(agy.settings, context)
+      : (asRecord(agy.settings) ?? undefined)
+
+  return {
+    type: 'agy-cli',
+    agy: compactRecord({
+      binaryPath: renderOptionalString(agy.binaryPath, context),
+      cwd: renderOptionalString(agy.cwd, context),
+      model: renderOptionalString(agy.model, context) ?? DEFAULT_AGY_CLI_MODEL,
+      effort: renderOptionalString(agy.effort, context) ?? DEFAULT_AGY_CLI_EFFORT,
+      agent: renderOptionalString(agy.agent, context),
+      mode: renderOptionalString(agy.mode, context),
+      printTimeout: renderOptionalString(agy.printTimeout, context),
+      dangerouslySkipPermissions: copyBoolean(agy.dangerouslySkipPermissions) ?? true,
+      disableSlashCommands: copyBoolean(agy.disableSlashCommands),
+      settings,
+      baseInstructions: renderOptionalString(agy.baseInstructions, context),
+      prompt: resolveCodexPrompt(agy, runSpec, context),
+      systemPromptPath: options.systemPromptPath,
+      systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
+      adcAuth: copyBoolean(agy.adcAuth) ?? true,
+      quotaProject: renderOptionalString(agy.quotaProject, context),
+      location: renderOptionalString(agy.location, context) ?? DEFAULT_AGY_CLI_LOCATION,
+      credentialsEnvVar: renderOptionalString(agy.credentialsEnvVar, context),
+    }),
+  }
+}
+
 const buildAgentRunnerSpec = (
   runSpec: Record<string, unknown>,
   parameters: Record<string, string>,
@@ -539,8 +594,9 @@ const buildAgentRunnerSpec = (
   const explicitAdapter = asRecord(providerSpec.adapter)
   const binary = asString(providerSpec.binary)
   const outputArtifacts = Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : []
+  const adapterType = resolveProviderAdapterType(providerSpec)
   const defaultAdapter =
-    resolveProviderAdapterType(providerSpec) === 'exec'
+    adapterType === 'exec'
       ? {
           type: 'exec',
           exec: {
@@ -551,13 +607,17 @@ const buildAgentRunnerSpec = (
             ...(Array.isArray(providerSpec.outputArtifacts) ? { outputArtifacts: providerSpec.outputArtifacts } : {}),
           },
         }
-      : buildCodexAppServerAdapterForRunner(runSpec, parameters, providerSpec, options)
+      : adapterType === 'agy-cli'
+        ? buildAgyCliAdapterForRunner(runSpec, parameters, providerSpec, options)
+        : buildCodexAppServerAdapterForRunner(runSpec, parameters, providerSpec, options)
   const adapter =
-    resolveProviderAdapterType(providerSpec) === 'codex-app-server'
+    adapterType === 'codex-app-server'
       ? buildCodexAppServerAdapterForRunner(runSpec, parameters, providerSpec, options)
-      : explicitAdapter
-        ? sanitizeProviderAdapterForRunner(explicitAdapter)
-        : defaultAdapter
+      : adapterType === 'agy-cli'
+        ? buildAgyCliAdapterForRunner(runSpec, parameters, providerSpec, options)
+        : explicitAdapter
+          ? sanitizeProviderAdapterForRunner(explicitAdapter)
+          : defaultAdapter
 
   return {
     schemaVersion: 'agents.proompteng.ai/runner/v1',
@@ -593,6 +653,11 @@ export const applyJobTtlAfterStatus = async (
   await kube.patch('job', name, namespace, { spec: { ttlSecondsAfterFinished: ttlSeconds } })
 }
 
+export const AGENT_RUN_SPEC_HASH_ANNOTATION = 'agents.proompteng.ai/spec-hash'
+
+export const getJobAcceptanceSpecHash = (job: Record<string, unknown>) =>
+  asString(readNested(job, ['metadata', 'annotations', AGENT_RUN_SPEC_HASH_ANNOTATION]))
+
 export type SubmitJobRunOptions = {
   nameSuffix?: string
   labels?: Record<string, string>
@@ -603,33 +668,38 @@ export type SubmitJobRunOptions = {
   systemPrompt?: string | null
   systemPromptHash?: string | null
   systemPromptRef?: SystemPromptRef | null
+  specHash?: string | null
+}
+
+export const isJobOwnedByAgentRun = (job: Record<string, unknown>, agentRun: Record<string, unknown>) => {
+  const name = asString(readNested(agentRun, ['metadata', 'name']))
+  const labels = asRecord(readNested(job, ['metadata', 'labels'])) ?? {}
+  if (!name || asString(labels['agents.proompteng.ai/agent-run']) !== name) return false
+
+  const uid = asString(readNested(agentRun, ['metadata', 'uid']))
+  if (!uid) return true
+  const labeledUid = asString(labels['agents.proompteng.ai/run-uid'])
+  const owners = readNested(job, ['metadata', 'ownerReferences'])
+  const owner = Array.isArray(owners) ? owners.map(asRecord).find((entry) => entry?.kind === 'AgentRun') : null
+  if ((labeledUid && labeledUid !== uid) || (owner && (owner.name !== name || owner.uid !== uid))) return false
+  return labeledUid === uid || owner?.uid === uid
 }
 
 const getExistingAgentRunJobRef = async (
   kube: ReturnType<typeof createKubernetesClient>,
   jobName: string,
   namespace: string,
-  runName: string,
+  agentRun: Record<string, unknown>,
   runtimeType: 'job' | 'workflow',
 ) => {
   const existing = await kube.get('job', jobName, namespace)
   if (!existing) return null
 
-  const labels = asRecord(readNested(existing, ['metadata', 'labels'])) ?? {}
-  const existingRunName = asString(labels['agents.proompteng.ai/agent-run'])
-  if (existingRunName !== runName) {
-    throw new Error(
-      `job ${jobName} already exists in ${namespace} but belongs to AgentRun ${existingRunName ?? 'unknown'}`,
-    )
+  if (!isJobOwnedByAgentRun(existing, agentRun)) {
+    throw new Error(`job ${namespace}/${jobName} already exists but is not owned by this AgentRun`)
   }
 
   return buildRuntimeRef(runtimeType, jobName, namespace, { uid: asString(readNested(existing, ['metadata', 'uid'])) })
-}
-
-const isImmutableJobApplyError = (error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error)
-  const normalized = message.toLowerCase()
-  return normalized.includes('job.batch') && normalized.includes('field is immutable')
 }
 
 const isKubeNotFoundMessage = (error: unknown) => {
@@ -737,7 +807,23 @@ export const submitJobRun = async (
   )
   const runSecrets = parseStringList(readNested(agentRun, ['spec', 'secrets']))
   const envFrom = runSecrets.map((name) => ({ secretRef: { name } }))
-  const authSecret = resolveAuthSecretConfig()
+  const usesControllerAuthSecret = providerUsesControllerAuthSecret(provider)
+  const authSecret = usesControllerAuthSecret ? resolveAuthSecretConfig() : null
+  const { volumeSpecs, volumeMounts } = buildVolumeSpecs(workload)
+  const blockedSecrets = collectBlockedSecrets(
+    [
+      ...runSecrets,
+      ...env.map((entry) => asString(readNested(entry, ['valueFrom', 'secretKeyRef', 'name']))),
+      ...[...volumeSpecs, ...(vcsRuntime?.volumes ?? [])].map((volume) =>
+        asString(readNested(volume.spec, ['secret', 'secretName'])),
+      ),
+      authSecret?.name,
+      options.systemPromptRef?.kind === 'Secret' ? options.systemPromptRef.name : null,
+    ].filter((name): name is string => Boolean(name)),
+  )
+  if (blockedSecrets.length > 0) {
+    throw new Error(`secrets blocked by controller policy: ${blockedSecrets.join(', ')}`)
+  }
 
   const inputEntries = inputFiles
     .map((file: Record<string, unknown>) => ({
@@ -779,12 +865,28 @@ export const submitJobRun = async (
       })
     : null
   const serviceAccount = resolveRunnerServiceAccount(runtimeConfig, provider)
-  const serviceAccountToken = resolveProviderServiceAccountToken(provider)
+  const primaryToken = readNested(provider, ['spec', 'workload', 'serviceAccountToken'])
+  const additionalTokens = readNested(provider, ['spec', 'workload', 'additionalServiceAccountTokens']) ?? []
+  if (!Array.isArray(additionalTokens) || additionalTokens.length > 8) {
+    throw new Error('AgentProvider workload additionalServiceAccountTokens must be an array of up to 8 projections')
+  }
+  const serviceAccountTokens = [...(primaryToken == null ? [] : [primaryToken]), ...additionalTokens].map(
+    parseProviderServiceAccountToken,
+  )
+  const providerAutomount = readNested(provider, ['spec', 'workload', 'automountServiceAccountToken'])
+  const automountServiceAccountToken =
+    typeof providerAutomount === 'boolean' && serviceAccount === extractProviderServiceAccount(provider)
+      ? providerAutomount
+      : serviceAccountTokens.length > 0
+        ? false
+        : undefined
   const runnerDefaultsConfig = resolveAgentRunnerDefaultsConfig(process.env)
   const usesStandardRunner = workloadImage === runnerDefaultsConfig.defaultRunnerImage
+  const runnerAdapterType = asString(readNested(agentRunnerSpec, ['adapter', 'type']))
+  const usesManagedRunnerAdapter = runnerAdapterType === 'codex-app-server' || runnerAdapterType === 'agy-cli'
   const usesStandardLabRunner =
     usesStandardRunner &&
-    agentRunnerSpec?.adapter?.type === 'codex-app-server' &&
+    usesManagedRunnerAdapter &&
     vcsContext?.repository === LAB_REPOSITORY &&
     isGitHubCloneBaseUrl(asString(vcsContext.cloneBaseUrl))
   const nodeSelector =
@@ -829,7 +931,7 @@ export const submitJobRun = async (
   const runName = asString(metadata.name) ?? 'agentrun'
   const runUid = asString(metadata.uid)
   const jobName = makeName(runName, options.nameSuffix ?? 'job')
-  const existingJobRef = await getExistingAgentRunJobRef(kube, jobName, namespace, runName, runtimeType)
+  const existingJobRef = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType)
 
   const agentName = asString(readNested(agent, ['metadata', 'name']))
   const implName = asString(readNested(agentRun, ['spec', 'implementationSpecRef', 'name']))
@@ -881,8 +983,6 @@ export const submitJobRun = async (
     usesStandardLabRunner &&
     resourceQuantityBytes(resources.requests?.['ephemeral-storage']) >= 8 * GIB_BYTES &&
     resourceQuantityBytes(resources.limits?.['ephemeral-storage']) >= 16 * GIB_BYTES
-
-  const { volumeSpecs, volumeMounts } = buildVolumeSpecs(workload)
 
   const configVolumeMounts = [] as Record<string, unknown>[]
   const volumes = [...volumeSpecs]
@@ -1007,6 +1107,27 @@ export const submitJobRun = async (
     })
   }
 
+  if (runnerAdapterType === 'agy-cli') {
+    const geminiHomeAlreadyMounted =
+      hasVolumeMountAtPath(volumeMounts, DEFAULT_GEMINI_HOME) ||
+      hasVolumeMountAtPath(configVolumeMounts, DEFAULT_GEMINI_HOME) ||
+      hasVolumeMountAtPath(vcsRuntime?.volumeMounts, DEFAULT_GEMINI_HOME)
+    if (!geminiHomeAlreadyMounted) {
+      const geminiHomeVolumeName = makeName(
+        runName,
+        options.nameSuffix ? `gemini-home-${options.nameSuffix}` : 'gemini-home',
+      )
+      volumes.push({
+        name: geminiHomeVolumeName,
+        spec: { emptyDir: usesStandardRunner ? tmpfs(1) : {} },
+      })
+      configVolumeMounts.unshift({
+        name: geminiHomeVolumeName,
+        mountPath: DEFAULT_GEMINI_HOME,
+      })
+    }
+  }
+
   if (vcsRuntime?.volumes?.length) {
     for (const volume of vcsRuntime.volumes) {
       volumes.push(volume)
@@ -1016,14 +1137,17 @@ export const submitJobRun = async (
     configVolumeMounts.push(...vcsRuntime.volumeMounts)
   }
 
-  if (serviceAccountToken) {
+  for (const [index, serviceAccountToken] of serviceAccountTokens.entries()) {
     if (
       hasVolumeMountAtPath(volumeMounts, serviceAccountToken.mountPath) ||
       hasVolumeMountAtPath(configVolumeMounts, serviceAccountToken.mountPath)
     ) {
       throw new Error(`projected service account token mountPath ${serviceAccountToken.mountPath} is already in use`)
     }
-    const identityVolumeName = makeName(providerName || runName, 'mcp-identity')
+    const identityVolumeName = makeName(providerName || runName, index === 0 ? 'mcp-identity' : `mcp-identity-${index}`)
+    if (volumes.some((volume) => volume.name === identityVolumeName)) {
+      throw new Error(`projected service account token volume ${identityVolumeName} is already in use`)
+    }
     volumes.push({
       name: identityVolumeName,
       spec: {
@@ -1046,10 +1170,12 @@ export const submitJobRun = async (
       mountPath: serviceAccountToken.mountPath,
       readOnly: true,
     })
-    env.push({
-      name: 'AGENTS_MCP_IDENTITY_TOKEN_PATH',
-      value: `${serviceAccountToken.mountPath}/token`,
-    })
+    if (index === 0 && primaryToken != null) {
+      env.push({
+        name: 'AGENTS_MCP_IDENTITY_TOKEN_PATH',
+        value: `${serviceAccountToken.mountPath}/token`,
+      })
+    }
   }
 
   const sharedCacheHostPath = runnerDefaultsConfig.sharedCacheHostPath
@@ -1068,7 +1194,7 @@ export const submitJobRun = async (
 
   const jobPodSpec: Record<string, unknown> = {
     serviceAccountName: serviceAccount,
-    ...(serviceAccountToken ? { automountServiceAccountToken: false } : {}),
+    ...(automountServiceAccountToken === undefined ? {} : { automountServiceAccountToken }),
     restartPolicy: 'Never',
     containers: [
       {
@@ -1079,8 +1205,8 @@ export const submitJobRun = async (
         env: [
           { name: 'AGENT_RUN_SPEC', value: '/workspace/run.json' },
           { name: 'AGENT_RUNNER_SPEC_PATH', value: '/workspace/agent-runner.json' },
-          { name: 'CODEX_HOME', value: codexHomePath },
-          ...(agentRunnerSpec?.adapter?.type === 'codex-app-server' && runUid
+          ...(usesControllerAuthSecret ? [{ name: 'CODEX_HOME', value: codexHomePath }] : []),
+          ...(usesManagedRunnerAdapter && runUid
             ? [
                 { name: 'AGENT_RUN_NAMESPACE', value: namespace },
                 { name: 'AGENT_RUN_UID', value: runUid },
@@ -1134,6 +1260,7 @@ export const submitJobRun = async (
     jobPodSpec.schedulerName = schedulerName
   }
 
+  const acceptanceSpecHash = asString(options.specHash) ?? hashAgentRunImmutableSpec(agentRun)
   const jobResource = {
     apiVersion: 'batch/v1',
     kind: 'Job',
@@ -1141,6 +1268,9 @@ export const submitJobRun = async (
       name: jobName,
       namespace,
       labels: mergedLabels,
+      annotations: {
+        [AGENT_RUN_SPEC_HASH_ANNOTATION]: acceptanceSpecHash,
+      },
       ...(runUid
         ? {
             ownerReferences: [
@@ -1170,9 +1300,9 @@ export const submitJobRun = async (
   try {
     applied = await kube.apply(jobResource)
   } catch (error) {
-    if (!isImmutableJobApplyError(error)) throw error
-    const existingAfterConflict = await getExistingAgentRunJobRef(kube, jobName, namespace, runName, runtimeType)
-    if (existingAfterConflict) return existingAfterConflict
+    // The API server may have created the Job even if the request failed locally.
+    const recovered = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType)
+    if (recovered) return recovered
     throw error
   }
   return buildRuntimeRef(runtimeType, jobName, namespace, { uid: asString(readNested(applied, ['metadata', 'uid'])) })
