@@ -91,3 +91,129 @@ it('shows a bounded, UID-scoped view of live stalls, quota, tool errors, reasoni
   })
   expect(list).toHaveBeenCalledTimes(1)
 })
+
+it('inspects anypi mixed plain-text + JSONL telemetry, paused state, diff, and plain-text-only fallback', async () => {
+  const raw = {
+    metadata: { name: 'anypi-run', namespace: 'agents', uid: 'anypi-uid' },
+    status: {
+      phase: 'Running',
+      startedAt: '2026-11-28T00:00:00Z',
+      runtimeRef: { type: 'job', uid: 'anypi-job-uid' },
+    },
+  }
+  const run = await loadSteeringRun({ name: 'anypi-run', namespace: 'agents' }, async () => raw)
+  const list = vi.fn(async () => [
+    {
+      metadata: { name: 'anypi-pod', ownerReferences: [{ kind: 'Job', uid: 'anypi-job-uid' }] },
+      status: { phase: 'Running' },
+    },
+  ])
+
+  const anypiLogs = [
+    '2026-11-28T00:00:01.000Z INFO starting Anypi for anypi-run',
+    JSON.stringify({
+      ts: '2026-11-28T00:00:10.000Z',
+      event: {
+        type: 'heartbeat',
+        telemetry: {
+          version: 1,
+          state: 'running',
+          startedAt: '2026-11-28T00:00:00.000Z',
+          heartbeatAt: '2026-11-28T00:00:10.000Z',
+          lastActivityAt: '2026-11-28T00:00:09.000Z',
+          podName: 'anypi-pod',
+          model: 'qwen38-flamingo',
+          effort: 'medium',
+          threadId: 'session-1',
+          turnId: 'turn-1',
+          activeTools: [],
+          activeToolCount: 0,
+          usage: {
+            inputTokens: 1200,
+            cachedInputTokens: 200,
+            cacheWriteInputTokens: 0,
+            outputTokens: 350,
+            reasoningOutputTokens: 0,
+            totalTokens: 1750,
+          },
+          quota: null,
+          publishErrors: 0,
+          paused: false,
+          recentEvents: [{ at: '2026-11-28T00:00:09.000Z', type: 'tool', text: 'Completed edit' }],
+          mcpTools: [],
+          errors: 0,
+          diff: {
+            at: '2026-11-28T00:00:10.000Z',
+            files: [{ path: 'services/anypi/src/steering.ts', change: '?' }],
+            truncated: false,
+          },
+        },
+      },
+    }),
+    '2026-11-28T00:00:11.000Z INFO tool start: bash command="bun test"',
+    JSON.stringify({
+      ts: '2026-11-28T00:00:12.000Z',
+      event: {
+        type: 'tool',
+        id: 'call-1',
+        kind: 'commandExecution',
+        title: 'bash command="echo secret"',
+        status: 'started',
+      },
+    }),
+    JSON.stringify({
+      ts: '2026-11-28T00:00:13.000Z',
+      event: {
+        type: 'workspace_diff',
+        diff: {
+          at: '2026-11-28T00:00:13.000Z',
+          files: [
+            { path: 'services/anypi/src/steering.ts', change: '?' },
+            { path: 'services/anypi/src/run.ts', change: 'M' },
+          ],
+          truncated: false,
+        },
+      },
+    }),
+    JSON.stringify({
+      ts: '2026-11-28T00:00:14.000Z',
+      event: {
+        type: 'steering_directive',
+        id: '00000000-0000-4000-8000-000000000001',
+        seq: 1,
+        mode: 'pause',
+        status: 'applied',
+        paused: true,
+      },
+    }),
+  ].join('\n')
+
+  const inspected = await inspectRun(run, { list, logs: async () => anypiLogs }, Date.parse('2026-11-28T00:01:00.000Z'))
+  expect(inspected).toMatchObject({
+    telemetrySource: 'pod',
+    model: 'qwen38-flamingo',
+    effort: 'medium',
+    paused: true,
+    usage: { inputTokens: 1200, outputTokens: 350, totalTokens: 1750 },
+    activeTools: [{ kind: 'commandExecution', title: 'commandExecution', stalled: false }],
+    diff: {
+      files: [
+        { path: 'services/anypi/src/steering.ts', change: '?' },
+        { path: 'services/anypi/src/run.ts', change: 'M' },
+      ],
+    },
+  })
+  expect(JSON.stringify(inspected)).not.toContain('echo secret')
+
+  const plainOnly = await inspectRun(
+    run,
+    { list, logs: async () => 'plain text line 1\n{not-valid-json\nplain text line 2\n' },
+    Date.parse('2026-11-28T00:01:00.000Z'),
+  )
+  expect(plainOnly).toMatchObject({
+    telemetrySource: 'unavailable',
+    telemetryError: null,
+    activeTools: [],
+    diff: null,
+  })
+})

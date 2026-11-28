@@ -1,7 +1,8 @@
 # Live AgentRun supervision
 
 Use inspection to see what a runner is doing and steering to change its next action without replacing its Pod
-or workspace. Codex and Google runners support steering in Jobs, including active Jobs in a workflow run.
+or workspace. Codex, Google, and Anypi runners support steering in Jobs, including active Jobs in a workflow run,
+and the controller projects the same steering identity and environment contract into every `AgentProvider`.
 AgentRuns created before the steering endpoint and runner were enabled do not poll for directives.
 
 ```sh
@@ -39,12 +40,13 @@ agentctl --server https://agents.k8s.proompteng.ai -n agents inspect my-run
 
 ## What an acknowledgement means
 
-- **Steer.** Codex sends the directive to the active turn when supported. Otherwise it starts a follow-up turn
-  on the same thread. Google sends the directive in a follow-up session, resuming the previous conversation
-  when its ID is available.
-- **Interrupt.** Codex requests turn interruption and waits for the turn to stop. Google sends `SIGINT`
-  to its current CLI process group and waits for it to exit. The corrective turn starts in the existing
-  workspace. Google includes a bounded prior-step summary.
+- **Steer.** Codex sends the directive to the active turn when supported; otherwise it starts a follow-up turn
+  on the same thread. Anypi calls Pi's native `session.steer()` mid-turn while streaming, or runs a follow-up
+  turn in the same worktree at an idle boundary. Google sends the directive in a follow-up session, resuming
+  the previous conversation when its ID is available.
+- **Interrupt.** Codex requests turn interruption and waits for the turn to stop. Anypi aborts the active Pi
+  session with `session.abort()`. Google sends `SIGINT` to its current CLI process group and waits for it to
+  exit. The corrective turn starts in the existing workspace. Google includes a bounded prior-step summary.
 - **Pause and resume.** Pause sets a gate at the next turn boundary. It does not suspend a running command or
   stop the heartbeat. Resume releases the gate. Any existing Job or workflow deadline still applies.
 

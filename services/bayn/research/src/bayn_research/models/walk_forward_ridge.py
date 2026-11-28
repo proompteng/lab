@@ -221,11 +221,14 @@ class WalkForwardResult:
     last_refit: int | None
 
 
+DEFAULT_MODEL_SPEC = ModelSpec()
+
+
 @torch.no_grad()
 def walk_forward_predict(
     features: Tensor,
     labels: Tensor,
-    spec: ModelSpec = ModelSpec(),
+    spec: ModelSpec = DEFAULT_MODEL_SPEC,
     *,
     horizons: tuple[int, ...] = HORIZONS,
     train_mask: np.ndarray | None = None,

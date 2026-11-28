@@ -116,6 +116,27 @@ def test_missing_trade_holds_mark_and_borrow_charges_elapsed_calendar_days():
     assert result.returns[0, 3] == pytest.approx(0.05, abs=5e-6)
 
 
+def test_deferred_equity_liquidation_retries_once_missing_quote_returns():
+    dates = np.array(["2023-12-07", "2023-12-08", "2023-12-11", "2023-12-12", "2023-12-13"])
+    bars = np.full((5, 2, 6), 100.0)
+    bars[2, 0] = np.nan  # Held asset 0 unquoted on day 2 when aim switches to flat.
+    bars[4, 0, 0] = bars[4, 0, 3] = 150.0  # Price jump on day 4 must NOT affect already-liquidated book.
+    aims = np.array(
+        [
+            [0.25, -0.25],  # trades at t=1
+            [0.0, 0.0],  # suppressed at t=2 (held_stale)
+            [0.0, 0.0],  # MUST execute deferred liquidation at t=3 when quotes return
+            [0.0, 0.0],  # stays flat at t=4
+            [0.0, 0.0],
+        ]
+    )
+    result = OpeningReplay(dates, bars).run(aims, (0,), annual_borrow=0.0, long_only=False)
+    assert result.stale_holding_days[0, 2]
+    assert result.turnover[0, 2] == 0.0
+    assert result.turnover[0, 3] == pytest.approx(0.5)
+    assert result.returns[0, 4] == pytest.approx(0.0)
+
+
 def test_weekend_pnl_compounds_into_the_next_equity_session():
     dates = np.array(["2023-12-08", "2023-12-09", "2023-12-10", "2023-12-11"])
     result = compound_to_sessions(dates, np.array([0.1, -0.1, 0.3, 0.2]), dates[[0, 3]])

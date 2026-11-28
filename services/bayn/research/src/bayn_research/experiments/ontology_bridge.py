@@ -114,7 +114,10 @@ def build_research_context_digest(
             _validate({"kind": kind, **entry}, changes, f"catalog {collection}")
             context[collection].append({key: value for key, value in entry.items() if key != "sql"})
 
-    for record in reversed(_ledger(ledger_path)[-limit:]):
+    all_records = _ledger(ledger_path)
+    promoted = [record for record in reversed(all_records) if record.verdict == "PROMOTED"]
+    others = [record for record in reversed(all_records) if record.verdict != "PROMOTED"]
+    for record in (promoted + others)[:limit]:
         row = {
             f.name: getattr(record, f.name)
             for f in fields(record)
