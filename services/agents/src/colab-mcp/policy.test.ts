@@ -578,4 +578,48 @@ describe('createColabRuntimePolicy security isolation', () => {
     const next = await call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runB)
     expect(next.structuredContent).toEqual({ name: `runtimes/${prefixB}rt2` })
   })
+
+  it('does not delete a newer unobserved reservation when an overlapping stale get_runtime returns NOT_FOUND', async () => {
+    let releaseGet!: () => void
+    let notifyGetStarted!: () => void
+    const getInFlight = new Promise<void>((resolve) => {
+      notifyGetStarted = resolve
+    })
+    const getGate = new Promise<void>((resolve) => {
+      releaseGet = resolve
+    })
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes') {
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      }
+      if (name === 'get_runtime') {
+        notifyGetStarted()
+        await getGate
+        return { isError: true, content: [{ type: 'text', text: 'NOT_FOUND: runtime does not exist' }] }
+      }
+      if (name === 'create_runtime') {
+        const payload = { name: `runtimes/${String(args.runtimeId)}` }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 1)
+
+    const staleGet = call('get_runtime', { name: `runtimes/${prefixA}rt1` }, context(), runA)
+    await getInFlight
+
+    // While get_runtime is in flight, create_runtime creates rt1 and establishes a fresh unobserved reservation.
+    const created = await call('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    expect(created.structuredContent).toEqual({ name: `runtimes/${prefixA}rt1` })
+
+    // Now the stale get_runtime returns NOT_FOUND; it must NOT clear the newer reservation.
+    releaseGet()
+    const missing = await staleGet
+    expect(missing.isError).toBe(true)
+
+    await expectColabError(
+      call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runB),
+      'colab_runtime_limit_reached',
+    )
+  })
 })

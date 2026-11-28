@@ -406,6 +406,10 @@ export const createColabRuntimePolicy = (
     }
 
     if (name === 'list_runtimes') {
+      const priorUnobserved = new Map<string, Reservation>()
+      for (const [reserved, entry] of reservations) {
+        if (entry.phase === 'unobserved') priorUnobserved.set(reserved, entry)
+      }
       const token = await upstream.getToken()
       const result = await upstream.callTool(name, args, token, context)
       if (!result.isError) {
@@ -435,7 +439,10 @@ export const createColabRuntimePolicy = (
                 if (entry.phase === 'unobserved') {
                   reservations.set(reserved, { ...entry, phase: 'observed', updatedAt: now() })
                 }
-              } else if (!paginated && (entry.phase === 'observed' || isExpiredUnobserved(entry))) {
+              } else if (
+                !paginated &&
+                (entry.phase === 'observed' || (priorUnobserved.get(reserved) === entry && isExpiredUnobserved(entry)))
+              ) {
                 reservations.delete(reserved)
               }
             }
@@ -447,13 +454,19 @@ export const createColabRuntimePolicy = (
 
     if (name === 'get_runtime') {
       const targetRuntime = requireOwnedRuntimeTarget(args, normalizedCaller)
+      const priorReservation = reservations.get(targetRuntime)
       const token = await upstream.getToken()
       const result = await upstream.callTool(name, args, token, context)
-      const reservation = reservations.get(targetRuntime)
-      if (reservation && reservation.caller === normalizedCaller) {
-        if (!result.isError && reservation.phase === 'unobserved') {
-          reservations.set(targetRuntime, { ...reservation, phase: 'observed', updatedAt: now() })
-        } else if (reservation.phase === 'unobserved' && isNotFoundResult(result)) {
+      const currentReservation = reservations.get(targetRuntime)
+      if (currentReservation && currentReservation.caller === normalizedCaller) {
+        if (!result.isError && currentReservation.phase === 'unobserved') {
+          reservations.set(targetRuntime, { ...currentReservation, phase: 'observed', updatedAt: now() })
+        } else if (
+          priorReservation !== undefined &&
+          currentReservation === priorReservation &&
+          currentReservation.phase === 'unobserved' &&
+          isNotFoundResult(result)
+        ) {
           reservations.delete(targetRuntime)
         }
       }
