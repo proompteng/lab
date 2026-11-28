@@ -112,7 +112,8 @@ python -m bayn_research.experiments.run_alpha14 develop dev.npz dev-receipt.json
 pytest tests/test_walk_forward_ridge.py -v
 ```
 
-Return only aggregate diagnostics and fitted parameter files. Delete the session and runtime and verify
+Return only aggregate diagnostics and fitted parameter files. Keep their original bytes: the development
+receipt hashes the parameters and the ledger hashes the receipt. Delete the session and runtime and verify
 `list_runtimes` is empty. Use `--device cpu` for a separately labeled local diagnostic, not as GPU evidence.
 
 `score` is local-only and refuses to open the sealed tapes without a CUDA dev receipt and a dev-gated finalist.
