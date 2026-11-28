@@ -42,7 +42,7 @@ relations or columns, unqualified relations, writes, and mismatched dependency l
 The scratch cluster and files are removed on exit; it never reads a configured Bayn database URL.
 
 ```sh
-bun services/bayn/tools/sync-auto-ontology.ts --mode dry-run
+bun services/bayn/tools/ontology/sync-auto-ontology.ts --mode dry-run
 ```
 
 Dry-run is the default. It prints checked entry counts; it does not read the remote catalog or require credentials.
@@ -50,7 +50,7 @@ For an approved apply, inject `AUTO_ONTOLOGY_API_TOKEN` from the secret manager 
 
 ```sh
 export AUTO_ONTOLOGY_API_URL=https://auto-ontology.ide-newton.ts.net
-bun services/bayn/tools/sync-auto-ontology.ts --mode apply
+bun services/bayn/tools/ontology/sync-auto-ontology.ts --mode apply
 ```
 
 Use the authenticated HTTPS gateway, not the internal backend or MCP port. The sync lists the existing catalog,
@@ -106,7 +106,7 @@ intraday range.
 ## AgentRun knowledge deltas
 
 Emit a proposal for review, not a catalog write. Use [knowledge-delta.schema.json](knowledge-delta.schema.json) and
-the matching [TypeScript Effect Schema](../../../services/bayn/tools/auto-ontology-knowledge.ts) (`KnowledgeDelta`
+the matching [TypeScript Effect Schema](../../../services/bayn/tools/ontology/auto-ontology-knowledge.ts) (`KnowledgeDelta`
 with `strictKnowledge`). Each proposal contains the actual 40-character `sourceCommit`, `referencedTables` (all
 analysis relations plus any other relations used to verify the claim; `[]` when none), a short `verificationNote`,
 and one or more changes with `kind: acronym`, `rule` or `analysis`. Include pinned `proompteng/lab` evidence for
@@ -123,6 +123,6 @@ every change. The Effect decoder also checks that analysis references are covere
 To regenerate the JSON Schema after changing the TypeScript contract:
 
 ```sh
-(cd services/bayn && bun -e 'import { knowledgeDeltaJsonSchema } from "./tools/auto-ontology-knowledge"; console.log(JSON.stringify(knowledgeDeltaJsonSchema(), null, 2))') > docs/bayn/ontology/knowledge-delta.schema.json
+(cd services/bayn && bun -e 'import { knowledgeDeltaJsonSchema } from "./tools/ontology/auto-ontology-knowledge"; console.log(JSON.stringify(knowledgeDeltaJsonSchema(), null, 2))') > docs/bayn/ontology/knowledge-delta.schema.json
 bunx oxfmt --write docs/bayn/ontology/knowledge-delta.schema.json
 ```

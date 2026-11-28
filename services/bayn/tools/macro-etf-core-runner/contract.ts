@@ -2,10 +2,10 @@ import { parseArgs } from 'node:util'
 
 import { Data, Result, Schema } from 'effect'
 
-import { Profile } from '../../src/strategy/macro-etf-core/policy'
-import { AccountId } from '../macro-canary-runner/alpaca'
-import { Mode, TimeInForce } from '../macro-canary-runner/contract'
-import { cents, overnightCapCents } from '../macro-canary-runner/planner'
+import { Profile } from '@/src/strategy/macro-etf-core/policy'
+import { AccountId } from '@/tools/macro-canary-runner/alpaca'
+import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
+import { cents, overnightCapCents } from '@/tools/macro-canary-runner/planner'
 
 export enum RunnerProfile {
   F2 = Profile.F2,
@@ -30,7 +30,7 @@ export const failure = (stage: string, message: string, cause?: unknown) =>
   new RebalanceFailure({ stage, message, ...(cause === undefined ? {} : { cause }) })
 
 export const usage = [
-  'Usage: bun services/bayn/tools/run-macro-etf-core-rebalance.ts --output <new-receipt.json>',
+  'Usage: bun services/bayn/tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts --output <new-receipt.json>',
   '  [--profile F2|F4|F2_F4_EQUAL] [--exclude-symbols QQQ,SMH] [--capital-budget-usd 50000]',
   '  [--tif opg|day] [--mode shadow|paper-submit] [--confirm-paper-account <uuid>]',
   '  Use --exclude-symbols "" only with verified isolated shadow credentials.',

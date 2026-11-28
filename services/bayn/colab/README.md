@@ -14,19 +14,19 @@ Export strictly `2016-01-04` through `2023-12-29` from Bayn's content-addressed 
 
 ```sh
 # From Rook-Ceph agents-artifacts (requires AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY in env)
-bun services/bayn/tools/export-dev-cube.ts \
+bun services/bayn/tools/research/dev-cube/export-dev-cube.ts \
   --out-dir /tmp/bayn-dev-cube \
   --dev-cutoff 2023-12-29 \
   --format jsonl.gz
 
 # Optional: include 5-minute RTH dev-split bars (blind 2016-2023 archive only)
-bun services/bayn/tools/export-dev-cube.ts \
+bun services/bayn/tools/research/dev-cube/export-dev-cube.ts \
   --out-dir /tmp/bayn-dev-cube \
   --format jsonl.gz \
   --include-intraday
 
 # Offline / local content-addressed mirror mode
-bun services/bayn/tools/export-dev-cube.ts \
+bun services/bayn/tools/research/dev-cube/export-dev-cube.ts \
   --out-dir /tmp/bayn-dev-cube \
   --mirror-dir /var/cache/bayn-research-mirror
 ```
@@ -87,20 +87,20 @@ Encode the selected `topCandidates[0].parameters` (`lookbackDays`, `volWindowDay
 
 ## 4. Single-Shot Sealed-Holdout Verification on Galactic
 
-Bayn's walk-forward evaluators do **not** read or automatically ingest `experiment_receipt.json` (for example, `services/bayn/tools/research-noise-area-v4.ts` only evaluates its own compiled noise-area v4 arms).
+Bayn's walk-forward evaluators do **not** read or automatically ingest `experiment_receipt.json` (for example, `services/bayn/tools/research/etf/research-noise-area-v4.ts` only evaluates its own compiled noise-area v4 arms).
 
 Before opening the sealed holdout (`2024-01-02` to `2026-11-25`):
 
-1. Register the compiled strategy from `services/bayn/src/strategy/<sleeve>/policy.ts` as a named candidate arm in the owning study, or add a dedicated walk-forward evaluator `services/bayn/tools/research-<sleeve>.ts` following the same two-step `--develop` -> `--score <receipt>` protocol and clean-git-tree checks as `services/bayn/tools/research-noise-area-v4.ts`.
+1. Register the compiled strategy from `services/bayn/src/strategy/<sleeve>/policy.ts` as a named candidate arm in the owning study, or add a dedicated walk-forward evaluator `services/bayn/tools/research/<subject>/research-<sleeve>.ts` following the same two-step `--develop` -> `--score <receipt>` protocol and clean-git-tree checks as `services/bayn/tools/research/etf/research-noise-area-v4.ts`.
 2. Commit all Bayn source changes so the development receipt binds the exact git commit SHA.
 3. Run `--develop` on Galactic to generate a **fresh** 64-hex development receipt for that registered arm/evaluator on the dev split only, then run `--score <64-hex-development-receipt>` **once** against the sealed holdout:
 
 ```sh
 # Step 1: Lock the committed sleeve/arm on dev split only and emit its fresh 64-hex development receipt
-bun services/bayn/tools/research-<sleeve>.ts --develop
+bun services/bayn/tools/research/<subject>/research-<sleeve>.ts --develop
 
 # Step 2: Single-shot sealed-holdout scoring against that exact development receipt
-bun services/bayn/tools/research-<sleeve>.ts --score <64-hex-development-receipt>
+bun services/bayn/tools/research/<subject>/research-<sleeve>.ts --score <64-hex-development-receipt>
 ```
 
 Remove `/tmp/bayn-dev-cube` and `/tmp/experiment_receipt.json` once the research run is archived.

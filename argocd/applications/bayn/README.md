@@ -141,7 +141,7 @@ source and account key, then proves each old call's source from its retained jou
 Run from `services/bayn`, using the exact deployed source and prior source revisions recorded before rollout:
 
 ```sh
-bun tools/retire-broker-polls.ts \
+bun tools/operations/retire-broker-polls.ts \
   --admin-url <approved-restate-admin-url> \
   --controller-key <configured-broker-identity-sha256> \
   --source-revision <current-deployed-git-sha> \
@@ -677,7 +677,7 @@ trace at Tempo and inspect accepted, failed and sent span counters. Do not resta
 The standalone regression uses the same configuration with only local endpoints and a deliberately rejecting sink:
 
 ```sh
-python3 services/bayn/tools/verify-telemetry-relay.py --binary /path/to/pinned/alloy \
+python3 services/bayn/tools/operations/verify-telemetry-relay.py --binary /path/to/pinned/alloy \
   --config argocd/applications/bayn/telemetry.alloy
 ```
 

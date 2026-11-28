@@ -1,12 +1,12 @@
 import { Data, Result, Schema, SchemaIssue } from 'effect'
 
-import { canonicalHashV1Result } from '../../src/hash'
-import { IsoDateSchema, Sha256Schema, strictParseOptions } from '../../src/schemas'
-import { macroCanaryEtfs } from '../../src/strategy/macro-canary-etf/policy'
-import { universe } from '../../src/strategy/macro-etf-core/policy'
-import { AccountId } from '../macro-canary-runner/alpaca'
-import { overnightCapCents } from '../macro-canary-runner/planner'
-import { intradaySymbols, RunnerProfile } from '../macro-etf-core-runner/contract'
+import { canonicalHashV1Result } from '@/src/hash'
+import { IsoDateSchema, Sha256Schema, strictParseOptions } from '@/src/schemas'
+import { macroCanaryEtfs } from '@/src/strategy/macro-canary-etf/policy'
+import { universe } from '@/src/strategy/macro-etf-core/policy'
+import { AccountId } from '@/tools/macro-canary-runner/alpaca'
+import { overnightCapCents } from '@/tools/macro-canary-runner/planner'
+import { intradaySymbols, RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
 
 export enum Strategy {
   MacroEtfCore = 'MacroEtfCore',

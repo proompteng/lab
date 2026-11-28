@@ -51,12 +51,12 @@ increases before fresh reconciliation. The existing v1 Paper order and recovery 
 Run the compact report from the repository root with the existing read-only archive binding:
 
 ```sh
-bun services/bayn/tools/research-macro-portfolio-v2.ts
+bun services/bayn/tools/research/etf/research-macro-portfolio-v2.ts
 ```
 
 The same command accepts `--archive-directory <mirror>` with no credentials. Mirror the original object keys
 under that directory: the two daily manifests and gzip tapes identified in the
-[frozen archive receipts](../../services/bayn/tools/pure-etf-dual-horizon-data.ts), plus
+[frozen archive receipts](../../services/bayn/tools/research/etf/pure-etf-dual-horizon-data.ts), plus
 `bayn-research-datasets/2026-11-27-sip-8yr-5m-unseen-v2/calendar_2016_2023.json` and
 `bayn-research-datasets/2026-11-27/calendar_2024_2026.json`. The reader verifies the original digests and calendars.
 No intraday tape, broker access, or results file is needed.
