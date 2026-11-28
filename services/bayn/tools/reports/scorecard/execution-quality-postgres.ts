@@ -51,8 +51,12 @@ export const readExecutionQuality = (
           coalesce(s.total_fill_fee_micros, 0)::numeric(39, 0)::text AS "totalFillFeeMicros",
           s.limit_benchmark_fill_count::integer AS "limitBenchmarkFillCount",
           s.limit_price_improvement_bps::double precision AS "limitPriceImprovementBps",
+          coalesce(s.limit_price_improvement_micros, 0)::double precision AS "limitPriceImprovementMicros",
+          coalesce(s.limit_benchmark_notional_micros, 0)::double precision AS "limitBenchmarkNotionalMicros",
           s.reference_benchmark_fill_count::integer AS "referenceBenchmarkFillCount",
           s.reference_slippage_bps::double precision AS "referenceSlippageBps",
+          coalesce(s.reference_slippage_micros, 0)::double precision AS "referenceSlippageMicros",
+          coalesce(s.reference_benchmark_notional_micros, 0)::double precision AS "referenceBenchmarkNotionalMicros",
           s.fill_fee_bps::double precision AS "fillFeeBps"
         FROM public.execution_fill_slippage_daily AS s
         JOIN recent_sessions AS r ON r.session_date = s.session_date

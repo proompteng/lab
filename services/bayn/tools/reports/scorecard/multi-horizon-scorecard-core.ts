@@ -453,17 +453,6 @@ const summarizeMacroV3 = (
   }
 }
 
-const weightedMean = (pairs: readonly { readonly value: number | null; readonly weight: number }[]) => {
-  let numerator = 0
-  let denominator = 0
-  for (const { value, weight } of pairs) {
-    if (value === null || weight <= 0) continue
-    numerator += value * weight
-    denominator += weight
-  }
-  return denominator > 0 ? numerator / denominator : null
-}
-
 const aggregateExecutionQualityGroup = (
   fills: readonly ExecutionQualityFillSlippageRow[],
   churns: readonly ExecutionQualityOrderChurnRow[],
@@ -472,13 +461,21 @@ const aggregateExecutionQualityGroup = (
   let totalNotional = 0n
   let totalFee = 0n
   let limitBenchmarkFillCount = 0
+  let limitPriceImprovementMicros = 0
+  let limitBenchmarkNotionalMicros = 0
   let referenceBenchmarkFillCount = 0
+  let referenceSlippageMicros = 0
+  let referenceBenchmarkNotionalMicros = 0
   for (const row of fills) {
     fillCount += row.fillCount
     totalNotional += BigInt(row.totalNotionalMicros)
     totalFee += BigInt(row.totalFillFeeMicros)
     limitBenchmarkFillCount += row.limitBenchmarkFillCount
+    limitPriceImprovementMicros += row.limitPriceImprovementMicros
+    limitBenchmarkNotionalMicros += row.limitBenchmarkNotionalMicros
     referenceBenchmarkFillCount += row.referenceBenchmarkFillCount
+    referenceSlippageMicros += row.referenceSlippageMicros
+    referenceBenchmarkNotionalMicros += row.referenceBenchmarkNotionalMicros
   }
   let orderCount = 0
   let filledOrders = 0
@@ -504,13 +501,13 @@ const aggregateExecutionQualityGroup = (
     totalNotionalMicros: totalNotional.toString(),
     totalFillFeeMicros: totalFee.toString(),
     limitBenchmarkFillCount,
-    avgLimitPriceImprovementBps: weightedMean(
-      fills.map((row) => ({ value: row.limitPriceImprovementBps, weight: row.limitBenchmarkFillCount })),
-    ),
+    avgLimitPriceImprovementBps:
+      limitBenchmarkNotionalMicros > 0 ? (10_000 * limitPriceImprovementMicros) / limitBenchmarkNotionalMicros : null,
     referenceBenchmarkFillCount,
-    avgReferenceSlippageBps: weightedMean(
-      fills.map((row) => ({ value: row.referenceSlippageBps, weight: row.referenceBenchmarkFillCount })),
-    ),
+    avgReferenceSlippageBps:
+      referenceBenchmarkNotionalMicros > 0
+        ? (10_000 * referenceSlippageMicros) / referenceBenchmarkNotionalMicros
+        : null,
     avgFillFeeBps: totalNotional > 0n ? (10_000 * Number(totalFee)) / Number(totalNotional) : null,
     orderCount,
     filledOrders,

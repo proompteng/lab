@@ -893,8 +893,12 @@ test('aggregates 0230 execution quality slippage and order churn overall, by str
       totalFillFeeMicros: '200000',
       limitBenchmarkFillCount: 2,
       limitPriceImprovementBps: 1.5,
+      limitPriceImprovementMicros: 3_000_000,
+      limitBenchmarkNotionalMicros: 20_000_000_000,
       referenceBenchmarkFillCount: 2,
       referenceSlippageBps: -0.5,
+      referenceSlippageMicros: -1_000_000,
+      referenceBenchmarkNotionalMicros: 20_000_000_000,
       fillFeeBps: 0.1,
     },
     {
@@ -908,8 +912,12 @@ test('aggregates 0230 execution quality slippage and order churn overall, by str
       totalFillFeeMicros: '400000',
       limitBenchmarkFillCount: 1,
       limitPriceImprovementBps: 4.5,
+      limitPriceImprovementMicros: 4_500_000,
+      limitBenchmarkNotionalMicros: 10_000_000_000,
       referenceBenchmarkFillCount: 1,
       referenceSlippageBps: 1.0,
+      referenceSlippageMicros: 1_000_000,
+      referenceBenchmarkNotionalMicros: 10_000_000_000,
       fillFeeBps: 0.4,
     },
     {
@@ -923,8 +931,12 @@ test('aggregates 0230 execution quality slippage and order churn overall, by str
       totalFillFeeMicros: '200000',
       limitBenchmarkFillCount: 1,
       limitPriceImprovementBps: 2.0,
+      limitPriceImprovementMicros: 2_000_000,
+      limitBenchmarkNotionalMicros: 10_000_000_000,
       referenceBenchmarkFillCount: 0,
       referenceSlippageBps: null,
+      referenceSlippageMicros: 0,
+      referenceBenchmarkNotionalMicros: 0,
       fillFeeBps: 0.2,
     },
   ]
@@ -1030,6 +1042,61 @@ test('aggregates 0230 execution quality slippage and order churn overall, by str
     cancelRatio: 0,
   })
   expect(renderScorecardMarkdown(result)).toContain('Execution quality (2/30 sessions): 4 fills')
+
+  // Verify benchmark-notional weighting when fill sizes differ dramatically ($100 @ 100bp vs $10,000 @ 0bp).
+  const unequal = score({
+    intraday: [],
+    macroCore: [],
+    macroCanary: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [
+        {
+          sessionDate: '2026-01-05',
+          symbol: 'QQQ',
+          side: OrderSide.Buy,
+          strategyName: 'jev',
+          strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+          fillCount: 1,
+          totalNotionalMicros: '100000000',
+          totalFillFeeMicros: '0',
+          limitBenchmarkFillCount: 1,
+          limitPriceImprovementBps: 100,
+          limitPriceImprovementMicros: 1_000_000,
+          limitBenchmarkNotionalMicros: 100_000_000,
+          referenceBenchmarkFillCount: 1,
+          referenceSlippageBps: 100,
+          referenceSlippageMicros: 1_000_000,
+          referenceBenchmarkNotionalMicros: 100_000_000,
+          fillFeeBps: 0,
+        },
+        {
+          sessionDate: '2026-01-06',
+          symbol: 'QQQ',
+          side: OrderSide.Buy,
+          strategyName: 'jev',
+          strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+          fillCount: 1,
+          totalNotionalMicros: '10000000000',
+          totalFillFeeMicros: '0',
+          limitBenchmarkFillCount: 1,
+          limitPriceImprovementBps: 0,
+          limitPriceImprovementMicros: 0,
+          limitBenchmarkNotionalMicros: 10_000_000_000,
+          referenceBenchmarkFillCount: 1,
+          referenceSlippageBps: 0,
+          referenceSlippageMicros: 0,
+          referenceBenchmarkNotionalMicros: 10_000_000_000,
+          fillFeeBps: 0,
+        },
+      ],
+      orderChurn: [],
+    },
+  })
+  expect(unequal.executionQuality?.summary.avgLimitPriceImprovementBps).toBeCloseTo(100 / 101, 10)
+  expect(unequal.executionQuality?.summary.avgReferenceSlippageBps).toBeCloseTo(100 / 101, 10)
+  expect(unequal.executionQuality?.byStrategySymbol[0]?.avgLimitPriceImprovementBps).toBeCloseTo(100 / 101, 10)
+  expect(unequal.executionQuality?.byStrategySymbol[0]?.avgReferenceSlippageBps).toBeCloseTo(100 / 101, 10)
 })
 
 test('CLI --macro-v3-dir handles a missing directory gracefully and loads valid Macro V3 receipts when present', async () => {

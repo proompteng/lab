@@ -458,8 +458,12 @@ export const ExecutionQualityFillSlippageRow = Schema.Struct({
   totalFillFeeMicros: Micros,
   limitBenchmarkFillCount: Count,
   limitPriceImprovementBps: bps,
+  limitPriceImprovementMicros: Finite,
+  limitBenchmarkNotionalMicros: Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   referenceBenchmarkFillCount: Count,
   referenceSlippageBps: bps,
+  referenceSlippageMicros: Finite,
+  referenceBenchmarkNotionalMicros: Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   fillFeeBps: bps,
 })
 export type ExecutionQualityFillSlippageRow = typeof ExecutionQualityFillSlippageRow.Type

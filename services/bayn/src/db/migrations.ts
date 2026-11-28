@@ -1,3 +1,4 @@
+import executionQualityBenchmarkNotional from '../../migrations/0231_execution_quality_benchmark_notional'
 import executionQualityAuditViews from '../../migrations/0230_execution_quality_audit_views'
 import intradayAlphaV2PaperSettlement from '../../migrations/0229_intraday_alpha_v2_paper_settlement'
 import intradayAlphaV3Admission from '../../migrations/0228_intraday_alpha_v3_admission'
@@ -231,6 +232,7 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
+  '231_execution_quality_benchmark_notional': executionQualityBenchmarkNotional,
   '230_execution_quality_audit_views': executionQualityAuditViews,
   '229_intraday_alpha_v2_paper_settlement': intradayAlphaV2PaperSettlement,
   '228_intraday_alpha_v3_admission': intradayAlphaV3Admission,
