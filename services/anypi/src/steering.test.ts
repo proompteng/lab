@@ -16,6 +16,7 @@ import { describe, expect, test, vi } from 'vitest'
 import { runCommand } from './command'
 import { resolveConfig, writeModelsFile } from './config'
 import { runValidationCommands } from './git'
+import { loadSwarmTools } from './pi-session'
 import {
   AnypiSteeringRequestError,
   buildSteeringFollowUpPrompt,
@@ -41,6 +42,41 @@ const eventually = async (condition: () => boolean, label: string, timeoutMs = 3
     await delay(10)
   }
 }
+
+test('registers the mounted Swarm MCP tools and uses the assigned model and workspace', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'anypi-swarm-'))
+  try {
+    const bridge = join(dir, 'bridge.mjs')
+    await writeFile(
+      bridge,
+      `export const tools = [{ name: 'swarm_wait', description: 'Park', inputSchema: {type:'object'} }];
+       export const callSwarm = async (name, args, signal) => {
+         signal.throwIfAborted();
+         return { content: [{type: 'text', text: name}], details: args };
+       };`,
+    )
+    const config = resolveConfig({
+      AGENTS_SWARM_MCP_BRIDGE: bridge,
+      AGENTS_SWARM_MODEL: 'assigned-model',
+      AGENTS_SWARM_WORKSPACE: join(dir, 'checkout'),
+      AGENTS_SWARM_SESSION_PATH: join(dir, 'sessions'),
+      ANYPI_MODEL: 'provider-default',
+    })
+    expect(config).toMatchObject({
+      model: 'assigned-model',
+      worktree: join(dir, 'checkout'),
+      sessionDir: join(dir, 'sessions'),
+      allowNoVcs: true,
+    })
+    const [tool] = await loadSwarmTools(bridge)
+    expect(tool?.name).toBe('swarm_wait')
+    await expect(
+      tool!.execute('call', { since: '14' }, AbortSignal.timeout(1000), undefined, {} as never),
+    ).resolves.toMatchObject({ content: [{ text: 'swarm_wait' }], details: { since: '14' } })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 const createInMemoryQueue = () => {
   const directives: SteeringDirective[] = []

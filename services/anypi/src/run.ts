@@ -328,6 +328,17 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
       })
     : undefined
 
+  const finish = async () => {
+    abortController.signal.throwIfAborted()
+    await steering?.close()
+    if (telemetry) status.telemetry = await telemetry.finish()
+    status.status = 'succeeded'
+    status.finishedAt = timestampUtc()
+    await writeStatus(config.statusPath, status)
+    await logger.info(`Anypi finished with status ${status.status}`)
+    return status
+  }
+
   if (telemetryEnabled) {
     process.once('SIGTERM', onSignal)
     process.once('SIGINT', onSignal)
@@ -433,6 +444,11 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
         throw error
       }
       await drainFollowUpDirectives(sessionLabel)
+    }
+
+    if (config.swarmBridge) {
+      await runSteeredPiTurn(prompt, 'swarm')
+      return await finish()
     }
 
     for (let attempt = 0; attempt <= config.noChangeRepairAttempts; attempt += 1) {
@@ -611,16 +627,7 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
       }
     }
 
-    abortController.signal.throwIfAborted()
-    await steering?.close()
-    if (telemetry) {
-      status.telemetry = await telemetry.finish()
-    }
-    status.status = 'succeeded'
-    status.finishedAt = timestampUtc()
-    await writeStatus(config.statusPath, status)
-    await logger.info(`Anypi finished with status ${status.status}`)
-    return status
+    return await finish()
   } catch (error) {
     status.status = 'failed'
     status.finishedAt = timestampUtc()
