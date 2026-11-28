@@ -4,10 +4,9 @@ import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 import {
-  AuthStorage,
   createAgentSession,
   createExtensionRuntime,
-  ModelRegistry,
+  ModelRuntime,
   type ResourceLoader,
   SessionManager,
   SettingsManager,
@@ -16,16 +15,23 @@ import {
 import type { AnypiConfig } from './config'
 import { writeModelsFile } from './config'
 import { buildSystemPrompt } from './prompt'
+import type { AnypiSteeringController, AnypiTelemetry } from './steering'
 
 export type PiRunResult = {
   text: string
   tools: string[]
   sessionFile?: string
+  interrupted?: boolean
 }
 
 export type PiRunOptions = {
   sessionLabel?: string
   systemPrompt?: string
+  steering?: AnypiSteeringController
+  telemetry?: AnypiTelemetry
+  turnId?: string
+  onTurnStart?: () => void
+  abortSignal?: AbortSignal
 }
 
 export const isBenignAssistantContinuationError = (error: unknown) =>
@@ -137,7 +143,9 @@ const createResourceLoader = async (worktree: string, systemPrompt: string): Pro
     getThemes: () => ({ themes: [], diagnostics: [] }),
     getAgentsFiles: () => ({ agentsFiles }),
     getSystemPrompt: () => systemPrompt,
+    getSystemPromptSource: () => undefined,
     getAppendSystemPrompt: () => [],
+    getAppendSystemPromptSources: () => [],
     extendResources: () => {},
     reload: async () => {},
   }
@@ -183,9 +191,13 @@ export const runPiAgent = async (
   const attemptSessionDir = resolveAttemptSessionDir(config.sessionDir, options.sessionLabel)
   await mkdir(attemptSessionDir, { recursive: true })
 
-  const authStorage = AuthStorage.create(config.authPath)
-  const modelRegistry = ModelRegistry.create(authStorage, config.modelsPath)
-  const model = modelRegistry.find(config.provider, config.model)
+  const modelRuntime = await ModelRuntime.create({
+    authPath: config.authPath,
+    modelsPath: config.modelsPath,
+    allowModelNetwork: false,
+    refreshOnCreate: false,
+  })
+  const model = modelRuntime.getModel(config.provider, config.model)
   if (!model) throw new Error(`Pi model not found: ${config.provider}/${config.model}`)
 
   const systemPrompt = resolveEffectiveSystemPrompt(config, options.systemPrompt)
@@ -200,8 +212,7 @@ export const runPiAgent = async (
   const { session, modelFallbackMessage } = await createAgentSession({
     cwd: config.worktree,
     agentDir: config.agentDir,
-    authStorage,
-    modelRegistry,
+    modelRuntime,
     model,
     thinkingLevel: config.thinkingLevel,
     resourceLoader,
@@ -216,34 +227,72 @@ export const runPiAgent = async (
   await log(`pi active tools: ${session.getActiveToolNames().join(', ')}`)
 
   let text = ''
+  const recordUsage = () => {
+    try {
+      options.telemetry?.recordUsage(session.getSessionStats().tokens)
+    } catch {
+      // Usage reporting is best-effort and must not disrupt the turn.
+    }
+  }
   const unsubscribe = session.subscribe((event) => {
-    if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
-      const delta = event.assistantMessageEvent.delta
-      text += delta
-      void log(delta)
+    if (event.type === 'message_update') {
+      if (event.assistantMessageEvent.type === 'text_delta') {
+        const delta = event.assistantMessageEvent.delta
+        text += delta
+        options.telemetry?.recordActivity()
+        void log(delta)
+      } else if (event.assistantMessageEvent.type === 'thinking_delta') {
+        options.telemetry?.recordReasoning(event.assistantMessageEvent.delta)
+      }
     }
     if (event.type === 'tool_execution_start') {
       const summary = formatToolExecutionSummary(event.toolName, event.args)
+      options.telemetry?.toolStarted({ id: event.toolCallId, toolName: event.toolName, summary })
       void log(`tool start: ${event.toolName}${summary ? ` ${summary}` : ''}`)
     }
     if (event.type === 'tool_execution_end') {
+      options.telemetry?.toolCompleted({ id: event.toolCallId, toolName: event.toolName, isError: event.isError })
       void log(`tool end: ${event.toolName} ${event.isError ? 'error' : 'ok'}`)
     }
+    if (event.type === 'turn_end' || event.type === 'message_end') {
+      recordUsage()
+    }
   })
+
+  options.telemetry?.turnStarted(session.sessionId, options.turnId ?? options.sessionLabel ?? 'turn')
+  options.onTurnStart?.()
+  const binding = options.steering?.bindSession(session)
+  const onAbort = () => {
+    void session.abort().catch(() => undefined)
+  }
+  options.abortSignal?.addEventListener('abort', onAbort, { once: true })
+  if (options.abortSignal?.aborted) onAbort()
 
   try {
     try {
       await runPromptWithTimeout(session, prompt, config.piPromptTimeoutSeconds)
     } catch (error) {
-      if (!text.trim() || !isBenignAssistantContinuationError(error)) throw error
-      await log(`pi stopped after assistant final response: ${(error as Error).message}`)
+      if (binding?.wasInterrupted() && !options.abortSignal?.aborted) {
+        await log('pi turn interrupted by supervisor steering')
+      } else if (!text.trim() || !isBenignAssistantContinuationError(error)) {
+        throw error
+      } else {
+        await log(`pi stopped after assistant final response: ${(error as Error).message}`)
+      }
     }
+    options.abortSignal?.throwIfAborted()
+    recordUsage()
     return {
       text,
       tools: session.getActiveToolNames(),
       sessionFile: session.sessionFile,
+      interrupted: binding?.wasInterrupted() ?? false,
     }
   } finally {
+    options.abortSignal?.removeEventListener('abort', onAbort)
+    binding?.unbind()
+    recordUsage()
+    options.telemetry?.turnCompleted()
     unsubscribe()
     session.dispose()
   }
