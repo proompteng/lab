@@ -74,6 +74,50 @@ providerModel, thinkingLevel, contextWindow, maxTokens, promptVariant,
 promptHash, requiredTools, validations, CI result, session files, commit, and
 pull request.
 
+## Live Steering and Supervision Contract
+
+Anypi supports live `AgentRun` supervision (`agentctl inspect`, `agentctl steer`,
+and Agents HTTP/MCP supervision endpoints) using the provider-agnostic HTTP
+steering protocol documented in
+[Live AgentRun supervision](agentrun-supervision.md).
+
+When the controller launches any `AgentProvider` Job or workflow step with
+`AGENTS_STEERING_RUNNER_URL` configured, it projects a Pod-bound read-only
+service account token (audience `agents-steering`, 600s TTL) at
+`/var/run/secrets/agents-steering/token` and injects:
+
+- `AGENT_RUN_NAME`
+- `AGENT_RUN_NAMESPACE`
+- `AGENT_RUN_UID`
+- `AGENT_RUN_POD_NAME`
+- `AGENTS_STEERING_RUNNER_URL`
+- `AGENTS_STEERING_TOKEN_PATH`
+
+Any custom runner or provider can integrate by polling and acknowledging against
+the internal runner listener with `Authorization: Bearer <token>` (read fresh
+from `AGENTS_STEERING_TOKEN_PATH` on each request, redirects disabled) and
+`x-agent-run-uid: <AGENT_RUN_UID>`:
+
+- `GET /v1/agent-runs/<name>/steering?namespace=<ns>&runner=true&after=<seq>`
+- `POST /v1/agent-runs/<name>/steering/<directive-id>/ack?namespace=<ns>` with
+  `{ "status": "delivered" | "applied" | "rejected", "note"?: "..." }`
+
+In Anypi:
+
+- **`steer`**: Calls Pi SDK's native `session.steer()` mid-turn while streaming;
+  if received between turns, runs a follow-up Pi turn in the same worktree before
+  validation/commit.
+- **`interrupt`**: Calls `session.abort()` on the active Pi turn and immediately
+  runs the directive as the next prompt turn in the same worktree.
+- **`pause` / `resume`**: Holds at the next turn boundary (between Pi turns,
+  validation, commit/push, and repair loops) while continuing to poll and emit
+  paused heartbeat telemetry.
+- **Supervision telemetry**: Emits structured JSONL `heartbeat`, `tool`,
+  `steering_directive`, and path-only `workspace_diff` events to stdout so
+  `agentctl inspect` surfaces model, effort, token usage, active tools, pause
+  state, and workspace diff. Steering is strictly opt-in via env vars; local CLI
+  runs without steering env vars behave identically with zero overhead.
+
 ## AgentRun Example
 
 ```yaml

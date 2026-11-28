@@ -1,4 +1,4 @@
-import { parseRunnerTelemetry, type RunnerTelemetry } from '../runner-telemetry'
+import { parseRunnerTelemetry, runnerDiffSchema, type RunnerTelemetry } from '../runner-telemetry'
 import { redactInspectionText } from '../runner-redact'
 import { asRecord, asString, readNested } from '../server/primitives'
 import type { loadSteeringRun } from './store'
@@ -6,6 +6,13 @@ import type { loadSteeringRun } from './store'
 const LOG_BYTES = 256 * 1024
 const LOG_LINES = 200
 const STALL_MS = 5 * 60 * 1000
+const TOOL_KINDS = new Set<RunnerTelemetry['activeTools'][number]['kind']>([
+  'commandExecution',
+  'mcpToolCall',
+  'fileChange',
+  'webSearch',
+  'dynamicToolCall',
+])
 
 type Run = Awaited<ReturnType<typeof loadSteeringRun>>
 type ReadTelemetry = {
@@ -13,19 +20,111 @@ type ReadTelemetry = {
   logs: (namespace: string, pod: string, tailLines: number, limitBytes: number) => Promise<string>
 }
 
-const readHeartbeat = (logs: string) => {
-  for (const line of logs.slice(-LOG_BYTES).split('\n').reverse()) {
+const isoOrNow = (value: unknown, fallback: string) => {
+  const text = asString(value)
+  return text && Number.isFinite(Date.parse(text)) ? text : fallback
+}
+
+const createFallbackSnapshot = (at: string): RunnerTelemetry => ({
+  version: 1,
+  state: 'running',
+  startedAt: at,
+  heartbeatAt: at,
+  lastActivityAt: at,
+  podName: null,
+  model: null,
+  effort: null,
+  threadId: null,
+  turnId: null,
+  activeTools: [],
+  activeToolCount: 0,
+  usage: null,
+  quota: null,
+  publishErrors: 0,
+  paused: false,
+  recentEvents: [],
+  errors: 0,
+  diff: null,
+})
+
+const readHeartbeat = (logs: string, fallbackAt: string) => {
+  let snapshot: RunnerTelemetry | null = null
+  for (const rawLine of logs.slice(-LOG_BYTES).split('\n')) {
+    const line = rawLine.trim()
     if (!line.startsWith('{')) continue
+    let parsed: Record<string, unknown> | null = null
     try {
-      const event = asRecord(JSON.parse(line).event)
-      if (event?.type !== 'heartbeat') continue
-      const snapshot = parseRunnerTelemetry(event.telemetry)
-      if (snapshot) return snapshot
+      parsed = asRecord(JSON.parse(line))
     } catch {
-      // A bounded pod log can begin partway through a JSON line.
+      // A bounded pod log can begin partway through a JSON line or include plain-text runner logs.
+      continue
+    }
+    const event = asRecord(parsed?.event)
+    if (!event) continue
+    const at = isoOrNow(parsed?.ts, fallbackAt)
+
+    if (event.type === 'heartbeat') {
+      const beat = parseRunnerTelemetry(event.telemetry)
+      if (beat) {
+        snapshot = {
+          ...beat,
+          activeTools: [...beat.activeTools],
+          ...(beat.recentEvents ? { recentEvents: [...beat.recentEvents] } : {}),
+        }
+      }
+      continue
+    }
+
+    if (event.type === 'workspace_diff') {
+      const diff = runnerDiffSchema.safeParse(event.diff)
+      if (diff.success) {
+        snapshot ??= createFallbackSnapshot(at)
+        snapshot.diff = diff.data
+        snapshot.lastActivityAt = at
+      }
+      continue
+    }
+
+    if (event.type === 'tool') {
+      const id = asString(event.id)?.slice(0, 256)
+      const status = asString(event.status)
+      if (!id || (status !== 'started' && status !== 'completed')) continue
+      snapshot ??= createFallbackSnapshot(at)
+      const rawKind = asString(event.kind) as RunnerTelemetry['activeTools'][number]['kind'] | null
+      const kind = rawKind && TOOL_KINDS.has(rawKind) ? rawKind : 'dynamicToolCall'
+      const title = (asString(event.title) ?? kind).slice(0, 256)
+      const failed = event.failed === true
+      const activeTools = snapshot.activeTools.filter((tool) => tool.id !== id)
+      if (status === 'started') {
+        activeTools.push({ id, kind, title, startedAt: isoOrNow(event.startedAt, at) })
+      } else if (failed) {
+        snapshot.errors = (snapshot.errors ?? 0) + 1
+      }
+      snapshot.activeTools = activeTools.slice(-8)
+      snapshot.activeToolCount = snapshot.activeTools.length
+      const recent = [...(snapshot.recentEvents ?? [])]
+      const label = kind === 'commandExecution' ? kind : title
+      recent.push({
+        at,
+        type: 'tool',
+        text: `${status === 'started' ? 'Started' : failed ? 'Failed' : 'Completed'} ${label}`.slice(0, 400),
+      })
+      snapshot.recentEvents = recent.slice(-5)
+      snapshot.lastActivityAt = at
+      continue
+    }
+
+    if (event.type === 'steering' || event.type === 'steering_directive') {
+      if (typeof event.paused === 'boolean') {
+        snapshot ??= createFallbackSnapshot(at)
+        snapshot.paused = event.paused
+        snapshot.lastActivityAt = at
+      } else if (snapshot) {
+        snapshot.lastActivityAt = at
+      }
     }
   }
-  return null
+  return snapshot
 }
 
 const elapsed = (start: unknown, end: number) => {
@@ -67,7 +166,7 @@ export const inspectRun = async (run: Run, read: ReadTelemetry, now = Date.now()
         .at(0)
       const pod = asString(readNested(candidate, ['metadata', 'name']))
       if (pod) {
-        snapshot = readHeartbeat(await read.logs(namespace, pod, LOG_LINES, LOG_BYTES))
+        snapshot = readHeartbeat(await read.logs(namespace, pod, LOG_LINES, LOG_BYTES), new Date(now).toISOString())
         if (snapshot) source = 'pod'
       }
     } catch {

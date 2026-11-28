@@ -90,6 +90,7 @@ type MockOptions = {
   secondAccountCash?: string
   secondAccountId?: string
   postFault?: 'transport' | 'bad-ack' | 'redirect'
+  transientGetFailures?: number
   advanceBeforePreflight?: string
   hold?: 'calendar' | 'submit'
 }
@@ -114,6 +115,7 @@ const mock = (options: MockOptions = {}) => {
   const posts: OrderRequest[] = []
   let accountReads = 0
   let clockReads = 0
+  let transientGetFailuresRemaining = options.transientGetFailures ?? 0
   let aborted = 0
   const pending = Promise.withResolvers<void>()
   const holdResponse = (signal?: AbortSignal | null) =>
@@ -144,6 +146,10 @@ const mock = (options: MockOptions = {}) => {
       expect(headers.get('apca-api-secret-key')).toBe(testSecret)
       expect(init?.redirect).toBe('error')
       calls.push({ url, method })
+      if (method === 'GET' && transientGetFailuresRemaining > 0) {
+        transientGetFailuresRemaining -= 1
+        throw new Error('connect ECONNREFUSED 10.100.0.1:3128')
+      }
       if (url.hostname === 'data.alpaca.markets' && url.pathname === '/v2/stocks/bars') {
         const params = url.searchParams
         expect(method).toBe('GET')
@@ -258,12 +264,18 @@ const mock = (options: MockOptions = {}) => {
       }),
     ),
   )
-  const run = (out: string, flags: readonly string[] = [], cancel?: 'interrupt' | 'deadline') =>
+  const run = (out: string, flags: readonly string[] = [], cancel?: 'interrupt' | 'deadline' | 'retry-clock') =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(now))
       const program = runRebalance(['--output', out, ...flags])
       if (cancel === undefined) return yield* program
       const fiber = yield* Effect.forkChild(program)
+      if (cancel === 'retry-clock') {
+        for (let step = 0; step < 3; step += 1) {
+          yield* TestClock.adjust('2 seconds')
+        }
+        return yield* Fiber.join(fiber)
+      }
       yield* Effect.promise(() => pending.promise)
       if (cancel === 'interrupt') yield* Fiber.interrupt(fiber)
       else yield* TestClock.adjust('12 seconds')
@@ -731,4 +743,12 @@ test('interruption cancels one in-flight paper request and preserves its durable
     const lines = (await readFile(join(dir, journal), 'utf8')).trim().split('\n')
     expect(lines).toHaveLength(1)
     expect(JSON.parse(lines[0])).toMatchObject({ outcome: 'dispatching' })
+  }))
+
+test('retries transient startup transport errors on idempotent GET reads and completes cleanly', () =>
+  fixture(async (dir) => {
+    const broker = mock({ transientGetFailures: 2 })
+    const receipt = verify(await broker.run(join(dir, 'retry-get.json'), [], 'retry-clock'))
+    expect(receipt.mode).toBe(Mode.Shadow)
+    expect(broker.calls.filter((call) => call.url.pathname === '/v2/calendar').length).toBeGreaterThanOrEqual(3)
   }))

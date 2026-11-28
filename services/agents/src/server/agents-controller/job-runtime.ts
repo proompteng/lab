@@ -1180,9 +1180,15 @@ export const submitJobRun = async (
     }
   }
 
-  const steeringUrl = usesManagedRunnerAdapter && runUid ? process.env.AGENTS_STEERING_RUNNER_URL?.trim() : undefined
+  const steeringUrl = runUid ? process.env.AGENTS_STEERING_RUNNER_URL?.trim() : undefined
   const steeringVolume = 'agents-steering-identity'
-  if (steeringUrl) {
+  const steeringMountPath = STEERING_TOKEN_PATH.slice(0, -'/token'.length)
+  if (
+    steeringUrl &&
+    !volumes.some((volume) => volume.name === steeringVolume) &&
+    !hasVolumeMountAtPath(volumeMounts, steeringMountPath) &&
+    !hasVolumeMountAtPath(configVolumeMounts, steeringMountPath)
+  ) {
     volumes.push({
       name: steeringVolume,
       spec: {
@@ -1193,7 +1199,7 @@ export const submitJobRun = async (
     })
     configVolumeMounts.push({
       name: steeringVolume,
-      mountPath: STEERING_TOKEN_PATH.slice(0, -'/token'.length),
+      mountPath: steeringMountPath,
       readOnly: true,
     })
   }
@@ -1212,6 +1218,26 @@ export const submitJobRun = async (
     }
   }
 
+  const providerEnvNames = new Set(env.map((entry) => entry.name))
+  const runIdentityEnv: EnvVar[] = runUid
+    ? (
+        [
+          { name: 'AGENT_RUN_NAMESPACE', value: namespace },
+          { name: 'AGENT_RUN_UID', value: runUid },
+          { name: 'AGENT_RUN_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+        ] satisfies EnvVar[]
+      ).filter((entry) => !providerEnvNames.has(entry.name))
+    : []
+  const steeringEnv: EnvVar[] = steeringUrl
+    ? (
+        [
+          { name: 'AGENT_RUN_NAME', value: runName },
+          { name: 'AGENTS_STEERING_RUNNER_URL', value: steeringUrl },
+          { name: 'AGENTS_STEERING_TOKEN_PATH', value: STEERING_TOKEN_PATH },
+        ] satisfies EnvVar[]
+      ).filter((entry) => !providerEnvNames.has(entry.name))
+    : []
+
   const jobPodSpec: Record<string, unknown> = {
     serviceAccountName: serviceAccount,
     ...(automountServiceAccountToken === undefined ? {} : { automountServiceAccountToken }),
@@ -1226,22 +1252,10 @@ export const submitJobRun = async (
           { name: 'AGENT_RUN_SPEC', value: '/workspace/run.json' },
           { name: 'AGENT_RUNNER_SPEC_PATH', value: '/workspace/agent-runner.json' },
           ...(usesControllerAuthSecret ? [{ name: 'CODEX_HOME', value: codexHomePath }] : []),
-          ...(usesManagedRunnerAdapter && runUid
-            ? [
-                { name: 'AGENT_RUN_NAMESPACE', value: namespace },
-                { name: 'AGENT_RUN_UID', value: runUid },
-                { name: 'AGENT_RUN_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
-              ]
-            : []),
+          ...runIdentityEnv,
           ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
           ...env,
-          ...(steeringUrl
-            ? [
-                { name: 'AGENT_RUN_NAME', value: runName },
-                { name: 'AGENTS_STEERING_RUNNER_URL', value: steeringUrl },
-                { name: 'AGENTS_STEERING_TOKEN_PATH', value: STEERING_TOKEN_PATH },
-              ]
-            : []),
+          ...steeringEnv,
           ...(systemPromptRef
             ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }]
             : []),
