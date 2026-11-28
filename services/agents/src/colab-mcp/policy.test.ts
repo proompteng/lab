@@ -485,4 +485,189 @@ describe('createColabRuntimePolicy security isolation', () => {
     const sixth = await call('create_runtime', { runtime: {}, runtimeId: 'rt6' }, context(), sixthCaller)
     expect(sixth.structuredContent).toEqual({ name: `runtimes/${ownerPrefix(sixthCaller)}rt6` })
   })
+
+  it('releases the slot immediately when create_runtime returns a plain-text RESOURCE_EXHAUSTED tool error', async () => {
+    let attempt = 0
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes')
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      if (name === 'create_runtime') {
+        attempt += 1
+        if (attempt === 1) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'RPC failed: RESOURCE_EXHAUSTED: no available GPU capacity for A100' }],
+          }
+        }
+        const payload = { name: `runtimes/${String(args.runtimeId)}` }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 1)
+
+    const failed = await call('create_runtime', { runtime: { accelerator: 'A100' }, runtimeId: 'rt1' }, context(), runA)
+    expect(failed.isError).toBe(true)
+
+    const fallback = await call('create_runtime', { runtime: { accelerator: 'L4' }, runtimeId: 'rt2' }, context(), runA)
+    expect(fallback.isError).toBeUndefined()
+    expect(fallback.structuredContent).toEqual({ name: `runtimes/${prefixA}rt2` })
+  })
+
+  it('expires unobserved reservations absent from list_runtimes after the grace TTL', async () => {
+    let clock = 1_000
+    let attempt = 0
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes')
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      if (name === 'create_runtime') {
+        attempt += 1
+        if (attempt === 1) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'DEADLINE_EXCEEDED: upstream runtime provisioning timed out' }],
+          }
+        }
+        const payload = { name: `runtimes/${String(args.runtimeId)}` }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 1, { unobservedTtlMs: 120_000, now: () => clock })
+
+    const timedOut = await call('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    expect(timedOut.isError).toBe(true)
+
+    // Still held within the grace window so concurrent creates cannot exceed the cap.
+    clock += 60_000
+    await expectColabError(
+      call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runB),
+      'colab_runtime_limit_reached',
+    )
+
+    // After the grace TTL passes and list_runtimes still shows nothing upstream, the phantom slot expires.
+    clock += 60_000
+    const recovered = await call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runB)
+    expect(recovered.structuredContent).toEqual({ name: `runtimes/${prefixB}rt2` })
+  })
+
+  it('clears an unobserved reservation immediately when get_runtime confirms NOT_FOUND', async () => {
+    let attempt = 0
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes')
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      if (name === 'create_runtime') {
+        attempt += 1
+        if (attempt === 1) {
+          return { isError: true, content: [{ type: 'text', text: 'DEADLINE_EXCEEDED: timed out' }] }
+        }
+        const payload = { name: `runtimes/${String(args.runtimeId)}` }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      if (name === 'get_runtime') {
+        return { isError: true, content: [{ type: 'text', text: 'NOT_FOUND: runtime does not exist' }] }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 1)
+
+    await call('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    const missing = await call('get_runtime', { name: `runtimes/${prefixA}rt1` }, context(), runA)
+    expect(missing.isError).toBe(true)
+
+    const next = await call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runB)
+    expect(next.structuredContent).toEqual({ name: `runtimes/${prefixB}rt2` })
+  })
+
+  it('does not delete a newer unobserved reservation when an overlapping stale get_runtime returns NOT_FOUND', async () => {
+    let releaseGet!: () => void
+    let notifyGetStarted!: () => void
+    const getInFlight = new Promise<void>((resolve) => {
+      notifyGetStarted = resolve
+    })
+    const getGate = new Promise<void>((resolve) => {
+      releaseGet = resolve
+    })
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes') {
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      }
+      if (name === 'get_runtime') {
+        notifyGetStarted()
+        await getGate
+        return { isError: true, content: [{ type: 'text', text: 'NOT_FOUND: runtime does not exist' }] }
+      }
+      if (name === 'create_runtime') {
+        const payload = { name: `runtimes/${String(args.runtimeId)}` }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 1)
+
+    const staleGet = call('get_runtime', { name: `runtimes/${prefixA}rt1` }, context(), runA)
+    await getInFlight
+
+    // While get_runtime is in flight, create_runtime creates rt1 and establishes a fresh unobserved reservation.
+    const created = await call('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    expect(created.structuredContent).toEqual({ name: `runtimes/${prefixA}rt1` })
+
+    // Now the stale get_runtime returns NOT_FOUND; it must NOT clear the newer reservation.
+    releaseGet()
+    const missing = await staleGet
+    expect(missing.isError).toBe(true)
+
+    await expectColabError(
+      call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runB),
+      'colab_runtime_limit_reached',
+    )
+  })
+
+  it('keeps an unobserved reservation protected from a stale empty list_runtimes even after a successful get_runtime', async () => {
+    let releaseList!: () => void
+    let notifyListStarted!: () => void
+    let listCallCount = 0
+    const listInFlight = new Promise<void>((resolve) => {
+      notifyListStarted = resolve
+    })
+    const listGate = new Promise<void>((resolve) => {
+      releaseList = resolve
+    })
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes') {
+        listCallCount += 1
+        if (listCallCount === 2) {
+          notifyListStarted()
+          await listGate
+        }
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      }
+      if (name === 'create_runtime') {
+        const payload = { name: `runtimes/${String(args.runtimeId)}` }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      if (name === 'get_runtime') {
+        const payload = { name: String(args.name) }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 1)
+
+    // Create A (phase='unobserved' because list_runtimes hasn't listed it yet).
+    const createdA = await call('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    expect(createdA.structuredContent).toEqual({ name: `runtimes/${prefixA}rt1` })
+
+    // Start B's admission list_runtimes (2nd call), paused while A is still absent from list_runtimes.
+    const createB = call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runB)
+    await listInFlight
+
+    // A becomes readable via get_runtime; must NOT promote to list-observed and allow B's stale list to delete A.
+    const gotA = await call('get_runtime', { name: `runtimes/${prefixA}rt1` }, context(), runA)
+    expect(gotA.structuredContent).toEqual({ name: `runtimes/${prefixA}rt1` })
+
+    // Release B's stale empty admission list; B MUST still be blocked by A's unobserved reservation.
+    releaseList()
+    await expectColabError(createB, 'colab_runtime_limit_reached')
+  })
 })
