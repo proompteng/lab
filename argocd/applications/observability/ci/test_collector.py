@@ -1697,7 +1697,7 @@ class CollectorTests(unittest.TestCase):
         calls = []
         mono = [100.0]
 
-        def fake_runs(start, end):
+        def fake_runs(start, end, **_kwargs):
             calls.append((start, end))
             if start == "2026-10-25T20:00:00Z":
                 yield run() | {"id": 910001}
@@ -1752,7 +1752,7 @@ class CollectorTests(unittest.TestCase):
         now = timestamp("2026-10-25T21:00:00Z")
         calls = []
 
-        def fake_runs(start, end):
+        def fake_runs(start, end, **_kwargs):
             calls.append((start, end))
             if start == "2026-10-25T00:00:00Z":
                 yield run() | {"id": 920001}
@@ -1779,6 +1779,69 @@ class CollectorTests(unittest.TestCase):
         )
         self.assertEqual(
             self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 1
+        )
+
+    def test_periodic_same_day_rescan_discovers_short_rerun_and_bounds_cache(self):
+        api = GitHub("unused")
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        now = timestamp("2026-10-25T21:00:00Z")
+        calls = []
+        attempt = [1]
+
+        def fake_runs(start, end, conditional=True):
+            calls.append((start, end, conditional))
+            if start == "2026-10-25T00:00:00Z":
+                yield run() | {"id": 930001, "run_attempt": attempt[0]}
+
+        with (
+            patch.object(api, "pages", return_value=iter([])),
+            patch.object(api, "runs", side_effect=fake_runs),
+        ):
+            with patch("time.time", return_value=now):
+                observer.poll(now)
+            attempt[0] = 2
+            now2 = now + 301
+            with patch("time.time", return_value=now2):
+                observer.poll(now2)
+        self.assertEqual(
+            calls,
+            [
+                ("2026-10-25T20:00:00Z", "2026-10-25T21:00:00Z", False),
+                ("2026-10-25T00:00:00Z", "2026-10-25T20:00:00Z", False),
+                ("2026-10-25T20:50:00Z", "2026-10-25T21:05:01Z", False),
+                ("2026-10-25T00:00:00Z", "2026-10-25T20:50:00Z", False),
+            ],
+        )
+        attempts = [
+            row["attempt"]
+            for row in self.store.db.execute(
+                "SELECT attempt FROM attempts WHERE run_id=930001 ORDER BY attempt"
+            ).fetchall()
+        ]
+        self.assertEqual(attempts, [1, 2])
+
+        def cached_response(*_args, **_kwargs):
+            value = io.BytesIO(
+                json.dumps({"total_count": 0, "workflow_runs": []}).encode()
+            )
+            value.headers = {
+                "ETag": '"tag"',
+                "X-RateLimit-Remaining": "4999",
+                "X-RateLimit-Reset": str(int(now + 3600)),
+            }
+            return value
+
+        with (
+            patch("collector.GITHUB_CACHE_MAX_ENTRIES", 2),
+            patch.object(api.opener, "open", side_effect=cached_response),
+        ):
+            api.get("actions/runs?a=1", conditional=True)
+            api.get("actions/runs?a=2", conditional=True)
+            api.get("actions/runs?a=3", conditional=True)
+        self.assertEqual(
+            list(api.cache.keys()), ["actions/runs?a=2", "actions/runs?a=3"]
         )
 
 
