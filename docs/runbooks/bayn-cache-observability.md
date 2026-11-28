@@ -199,7 +199,7 @@ kubectl --context galactic-tailscale -n observability port-forward svc/observabi
 From another terminal run the read-only verifier, using the full deployed source SHA:
 
 ```sh
-python3 services/bayn/tools/verify-cache-observability.py --source <40-character-source-sha>
+python3 services/bayn/tools/operations/verify-cache-observability.py --source <40-character-source-sha>
 ```
 
 It checks both exporter/server pairs, required replication, at least two fresh source-bound native heartbeats per

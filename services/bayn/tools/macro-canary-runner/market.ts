@@ -1,9 +1,23 @@
 import { DateTime, Effect, Result } from 'effect'
 
-import { accountTradingDate, utcInstantFromEpochMillis } from '../../src/time'
-import { BarAdjustment, type Alpaca, type Bar, type BarsPage, type Calendar, type MarketClock } from './alpaca'
-import { failure } from './contract'
-import { anchorDate, etfs, historyLength, macroInputs, type Etf, type Session } from './signals'
+import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
+import {
+  BarAdjustment,
+  type Alpaca,
+  type Bar,
+  type BarsPage,
+  type Calendar,
+  type MarketClock,
+} from '@/tools/macro-canary-runner/alpaca'
+import { failure } from '@/tools/macro-canary-runner/contract'
+import {
+  anchorDate,
+  etfs,
+  historyLength,
+  macroInputs,
+  type Etf,
+  type Session,
+} from '@/tools/macro-canary-runner/signals'
 
 const timeZone = 'America/New_York'
 const dayMs = 86_400_000

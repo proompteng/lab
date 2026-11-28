@@ -1,7 +1,7 @@
 import { S3Client } from 'bun'
 import { Config, Data, Effect, Redacted } from 'effect'
 
-import { sha256 } from '../../src/hash'
+import { sha256 } from '@/src/hash'
 
 const rgwEndpoint = 'http://rook-ceph-rgw-objectstore.rook-ceph.svc:80'
 export const archiveBucket = 'agents-artifacts'
