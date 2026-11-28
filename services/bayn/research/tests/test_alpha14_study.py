@@ -6,7 +6,14 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from bayn_research.data.dev_cube import HoldoutLeakageError  # noqa: E402
-from bayn_research.experiments.alpha14 import _fit_mask, _folds, dev_gates, holdout_gates, select_finalist  # noqa: E402
+from bayn_research.experiments.alpha14 import (  # noqa: E402
+    _crypto_paired_drawdown,
+    _fit_mask,
+    _folds,
+    dev_gates,
+    holdout_gates,
+    select_finalist,
+)
 from bayn_research.experiments.run_alpha14 import ARRAYS, SCHEMA, load_dev, run_sealed  # noqa: E402
 from bayn_research.validation.portfolio import OpeningReplay, compound_to_sessions  # noqa: E402
 
@@ -115,3 +122,9 @@ def test_weekend_pnl_compounds_into_the_next_equity_session():
     np.testing.assert_allclose(result, [0.1, 0.9 * 1.3 * 1.2 - 1])
     with pytest.raises(ValueError, match="complete"):
         compound_to_sessions(dates[[0, 2, 3]], np.zeros(3), dates[[0, 3]])
+
+
+def test_crypto_paired_drawdown_includes_weekend_risk_not_seen_by_session_sharpe():
+    # The crypto sleeve fully recovers on Monday; Friday and Monday NAV both equal 1.
+    drawdown = _crypto_paired_drawdown(np.array([0, -0.5, 0, 1]), np.array([0, 3]), np.zeros(2))
+    assert drawdown == pytest.approx(0.05)

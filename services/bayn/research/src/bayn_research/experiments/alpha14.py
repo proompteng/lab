@@ -268,6 +268,20 @@ def holdout_gates(series: dict, b0: float | None, macro: float | None, lift: flo
     return {"standalone": standalone, "paired": paired}
 
 
+def _crypto_paired_drawdown(daily: np.ndarray, equity_indices: np.ndarray, baseline: np.ndarray) -> float:
+    """Mark crypto on every UTC day while resetting 90/10 weights only on equity dates."""
+    marks = np.ones(len(daily) + 1)
+    anchor = 0
+    for idx, base in zip(equity_indices + 1, baseline, strict=True):
+        relative = np.cumprod(1 + daily[anchor:idx])
+        marks[anchor + 1 : idx + 1] = marks[anchor] * (0.90 + 0.10 * relative)
+        marks[idx] += marks[anchor] * 0.90 * base
+        anchor = idx
+    if anchor != len(daily):
+        raise ValueError("paired holdout must end on an equity session")
+    return float(np.max(1 - marks / np.maximum.accumulate(marks)))
+
+
 def score_frozen(
     inputs: StudyInputs, finalists: dict[str, str | None], models: dict, first: str, dev_last: str
 ) -> dict:
@@ -301,10 +315,24 @@ def score_frozen(
             aims = neutral_aims(scores, features.returns, impact=spec.impact)
             path = _replay_equity(OpeningReplay(dates, bars), aims, fees)
 
-        returns, base = _paired_sample(inputs, path.returns[fees.index(primary)], first, crypto=crypto)
+        net = path.returns[fees.index(primary)]
+        sessions = inputs.equity_dates >= first
+        base = inputs.baseline[sessions]
+        baseline_returns = base.mean(axis=1)
+        if crypto:
+            daily_dates = dates[dates >= first]
+            daily = net[dates >= first]
+            returns = compound_to_sessions(daily_dates, daily, inputs.equity_dates[sessions])
+        else:
+            returns = net[sessions]
         b0, macro = pearson_corr(returns, base[:, 0]), pearson_corr(returns, base[:, 1])
-        baseline = performance(base.mean(axis=1), 252)
-        paired = performance(0.90 * base.mean(axis=1) + 0.10 * returns, 252)
+        baseline = performance(baseline_returns, 252)
+        paired = performance(0.90 * baseline_returns + 0.10 * returns, 252)
+        if crypto:
+            paired["maxDrawdown"] = _crypto_paired_drawdown(
+                daily, np.searchsorted(daily_dates, inputs.equity_dates[sessions]), baseline_returns
+            )
+            paired["calmar"] = paired["cagr"] / paired["maxDrawdown"] if paired["maxDrawdown"] else None
         lift = None if baseline["sharpe"] is None or paired["sharpe"] is None else paired["sharpe"] - baseline["sharpe"]
         costs = _cost_metrics(path, np.flatnonzero(dates >= first), fees, annual)
         gates = holdout_gates(costs[str(primary)], b0, macro, lift, paired["maxDrawdown"], baseline["maxDrawdown"])

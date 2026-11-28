@@ -202,9 +202,11 @@ def run_sealed(receipt: Path, weights: Path, dev_tensor: Path, run_dir: Path) ->
         or any(study["tracks"][name]["finalist"] != winner for name, winner in finalists.items())
     ):
         raise ValueError("development sources, weights or finalists do not match receipt")
+    export, score = run_dir / "sealed.json.gz", run_dir / "alpha14.sealed.json"
+    if export.exists() or score.exists():
+        raise ValueError("sealed evidence already exists")
     # A failed run stays consumed. Never replace a lock or retry against changed rules.
     _write_new(run_dir / "alpha14.sealed.lock", _json_bytes({"devReceiptSha256": _digest(raw), "frozen": finalists}))
-    export = run_dir / "sealed.json.gz"
     try:
         subprocess.run(
             ["bun", "research/scripts/alpha14-inputs.ts", "sealed", str(export.resolve())],
@@ -221,7 +223,7 @@ def run_sealed(receipt: Path, weights: Path, dev_tensor: Path, run_dir: Path) ->
         scores = score_frozen(
             inputs, finalists, json.loads(models_bytes), CANONICAL_HOLDOUT_START, CANONICAL_DEV_CUTOFF
         )
-        _write_new(run_dir / "alpha14.sealed.json", _json_bytes({"devReceiptSha256": _digest(raw), "scores": scores}))
+        _write_new(score, _json_bytes({"devReceiptSha256": _digest(raw), "scores": scores}))
     finally:
         export.unlink(missing_ok=True)
 
