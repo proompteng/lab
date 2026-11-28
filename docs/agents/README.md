@@ -46,6 +46,7 @@ design contract never outranks current source or runtime evidence.
 
 - Helm intent and scope: `agents-helm-chart-design.md`
 - Agent CLI: `agentctl.md` and `agentctl-*.md`
+- Live AgentRun inspection and steering: [agentrun-supervision.md](agentrun-supervision.md)
 - Controller behavior: `jangar-controller-design.md` and `leader-election-design.md`
 - CRD generation and compatibility: `crd-best-practices.md` and `crd-yaml-spec.md`
 - Security: `threat-model.md` and `rbac-matrix.md`

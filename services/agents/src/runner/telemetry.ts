@@ -1,8 +1,10 @@
+import type { AgentRunSteeringDirective } from '../steering/schema'
+
 import { putS3Object, resolveArtifactUploadConfig } from '../artifact-storage'
 
 import { runnerQuotaSchema, runnerUsageSchema, runnerTelemetryKey, type RunnerTelemetry } from '../runner-telemetry'
 
-import { redactCredentials, runnerErrorMessage, stringifyRunnerOutput } from './redact'
+import { redactCredentials, redactInspectionText, runnerErrorMessage, stringifyRunnerOutput } from '../runner-redact'
 import { waitWithSignal } from './shutdown'
 import { isRecord } from './spec'
 
@@ -18,6 +20,7 @@ type Options = {
   effort?: string
   now?: () => Date
   podName?: string
+  readDiff?: (signal?: AbortSignal) => Promise<RunnerTelemetry['diff']>
   heartbeatIntervalMs?: number
   publish?: (snapshot: RunnerTelemetry, signal?: AbortSignal) => Promise<void>
   signal?: AbortSignal
@@ -44,6 +47,8 @@ export const createRunnerTelemetry = (options: Options) => {
   const now = options.now ?? (() => new Date())
   const startedAt = now().toISOString()
   const active = new Map<string, Tool>()
+  const mcp = new Map<string, NonNullable<RunnerTelemetry['mcpTools']>[number]>()
+  const recent: NonNullable<RunnerTelemetry['recentEvents']> = []
   const streamedOutput = new Set<string>()
   const pending = new Map<string, { type: DeltaType; id: string; carry: string; skipLine: boolean }>()
   let inFlight: Promise<void> | undefined
@@ -65,16 +70,33 @@ export const createRunnerTelemetry = (options: Options) => {
     usage: null,
     quota: null,
     publishErrors: 0,
+    paused: false,
+    errors: 0,
+    diff: null,
   }
   const snapshot = (): RunnerTelemetry => ({
     ...current,
     activeTools: [...active.values()].slice(0, 8),
     activeToolCount: active.size,
+    recentEvents: [...recent],
+    mcpTools: [...mcp.values()].map((count) => ({ ...count })),
   })
   const emit = (event: Record<string, unknown>) =>
     options.write(`${stringifyRunnerOutput({ ts: now().toISOString(), event })}\n`)
+  const remember = (type: 'reasoning' | 'tool', value: string) => {
+    recent.push({ type, text: redactInspectionText(value).slice(0, 400), at: now().toISOString() })
+    if (recent.length > 5) recent.shift()
+  }
+  const countMcp = (server: string, error = false) => {
+    const key = mcp.has(server) || mcp.size < 31 ? server : 'other'
+    const count = mcp.get(key) ?? { server: key, calls: 0, errors: 0 }
+    if (error) count.errors++
+    else count.calls++
+    mcp.set(key, count)
+  }
   const emitDelta = (type: DeltaType, id: string, value: string, truncated = false) => {
     const safe = redactCredentials(value)
+    if (type === 'reasoning' && safe.trim()) remember('reasoning', safe.trim())
     emit({
       type,
       ...(type === 'output' ? { id } : {}),
@@ -115,6 +137,9 @@ export const createRunnerTelemetry = (options: Options) => {
     current.publishErrors += 1
     emit({ type: 'telemetry_error', message: runnerErrorMessage(error).slice(0, 640) })
   }
+  const refreshDiff = async (signal?: AbortSignal) => {
+    if (options.readDiff) current.diff = (await options.readDiff(signal)) ?? null
+  }
   const publish = async (value: RunnerTelemetry, signal?: AbortSignal) => {
     try {
       await options.publish?.(value, signal)
@@ -130,10 +155,17 @@ export const createRunnerTelemetry = (options: Options) => {
   }
   const flush = () => {
     if (completion || options.signal?.aborted) return
+    // The heartbeat is independent of the diff read and object-store write.
     const value = emitHeartbeat()
-    inFlight ??= publish(value, options.signal).finally(() => {
-      inFlight = undefined
-    })
+    const publishBeat = () =>
+      options.readDiff
+        ? refreshDiff(options.signal).then(() => publish({ ...value, diff: current.diff }, options.signal))
+        : publish(value, options.signal)
+    inFlight ??= publishBeat()
+      .catch(recordPublishError)
+      .finally(() => {
+        inFlight = undefined
+      })
     return inFlight
   }
   const observe = ({ method, params: raw }: Notification) => {
@@ -147,6 +179,7 @@ export const createRunnerTelemetry = (options: Options) => {
     const at = now().toISOString()
     switch (method) {
       case 'turn/started':
+        current.paused = false
         flushDeltas()
         active.clear()
         streamedOutput.clear()
@@ -173,17 +206,47 @@ export const createRunnerTelemetry = (options: Options) => {
         if (method === 'item/completed') flushDeltas(id)
         const kind = toolKind(item.type)
         if (!kind) return
+        const server = kind === 'mcpToolCall' ? text(item.server, 96) || 'unknown' : ''
         const title = text(item.command) || text(item.tool) || kind
+        const failed =
+          item.status === 'failed' ||
+          item.status === 'declined' ||
+          item.isError === true ||
+          record(item.result).isError === true ||
+          Boolean(item.error) ||
+          (typeof item.exitCode === 'number' && item.exitCode !== 0)
+        const started = method === 'item/started'
+        const previous = active.get(id)
+        // Keep only tool names, not command arguments or file contents, in recent activity.
+        const display = text(item.tool) || kind
+        const label = server ? `${server}/${display}` : display
         current.lastActivityAt = at
-        if (method === 'item/started') active.set(id, { id, kind, title, startedAt: at })
-        else active.delete(id)
+        if (started) {
+          if (!previous && server) countMcp(server)
+          active.set(id, {
+            id,
+            kind,
+            title: (server ? label : title).slice(0, 256),
+            startedAt: previous?.startedAt ?? at,
+          })
+        } else {
+          active.delete(id)
+          if (server && !previous) countMcp(server)
+          if (failed) {
+            if (server) countMcp(server, true)
+            current.errors = (current.errors ?? 0) + 1
+          }
+        }
+        remember('tool', `${started ? 'Started' : failed ? 'Failed' : 'Completed'} ${label}`)
         const output = typeof item.aggregatedOutput === 'string' ? redactCredentials(item.aggregatedOutput) : ''
         emit({
           type: 'tool',
           id,
           kind,
           title,
-          status: method === 'item/started' ? 'started' : 'completed',
+          status: started ? 'started' : 'completed',
+          ...(server ? { server } : {}),
+          ...(failed ? { failed: true } : {}),
           ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
           ...(typeof item.durationMs === 'number' ? { durationMs: item.durationMs } : {}),
           ...(output && !streamedOutput.has(id)
@@ -234,10 +297,14 @@ export const createRunnerTelemetry = (options: Options) => {
         emit({ type: 'quota', quota: current.quota })
         break
       }
-      case 'error':
+      case 'error': {
         current.lastActivityAt = at
-        emit({ type: 'error', message: text(record(params.error).message, 640) })
+        current.errors = (current.errors ?? 0) + 1
+        const message = text(record(params.error).message, 640)
+        current.lastError = redactInspectionText(message).slice(0, 400)
+        emit({ type: 'error', message })
         break
+      }
     }
   }
   const finish = async (signal?: AbortSignal) => {
@@ -245,6 +312,7 @@ export const createRunnerTelemetry = (options: Options) => {
     flushDeltas()
     active.clear()
     current.state = 'finished'
+    current.paused = false
     emitHeartbeat()
     try {
       // Drain the active PUT before publishing the terminal snapshot; the local heartbeat never waits for S3.
@@ -258,6 +326,13 @@ export const createRunnerTelemetry = (options: Options) => {
   }
   return {
     observe,
+    refreshDiff,
+    setPaused: (paused: boolean) => {
+      current.paused = paused
+      void flush()
+    },
+    steeringEvent: ({ id, seq, mode }: AgentRunSteeringDirective, status: AgentRunSteeringDirective['status']) =>
+      emit({ type: 'steering_directive', id, seq, mode, status }),
     snapshot,
     flush,
     start: () => {
