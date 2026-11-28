@@ -35,15 +35,15 @@ if triton is not None and tl is not None:  # pragma: no cover - CUDA/Triton GPU 
 
     @triton.jit
     def _triton_garman_klass_bar_var_kernel(
-        opens_ptr: Any,
-        highs_ptr: Any,
-        lows_ptr: Any,
-        closes_ptr: Any,
-        out_ptr: Any,
-        n_elements: Any,
-        gk_coeff: Any,
+        opens_ptr,
+        highs_ptr,
+        lows_ptr,
+        closes_ptr,
+        out_ptr,
+        n_elements,
+        gk_coeff,
         BLOCK_SIZE: tl.constexpr,
-    ) -> None:
+    ):
         pid = tl.program_id(axis=0)
         offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
