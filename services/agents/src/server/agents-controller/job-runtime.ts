@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 
 import { quantityToScalar } from '@kubernetes/client-node/dist/util.js'
 
+import { STEERING_AUDIENCE, STEERING_TOKEN_PATH } from '../../steering/schema'
+
 import { asRecord, asString, readNested } from '../primitives'
 import { extractProviderServiceAccount, resolveEffectiveServiceAccount } from '../primitives-policy'
 import type { createKubernetesClient } from '../kube-types'
@@ -1178,6 +1180,24 @@ export const submitJobRun = async (
     }
   }
 
+  const steeringUrl = usesManagedRunnerAdapter && runUid ? process.env.AGENTS_STEERING_RUNNER_URL?.trim() : undefined
+  const steeringVolume = 'agents-steering-identity'
+  if (steeringUrl) {
+    volumes.push({
+      name: steeringVolume,
+      spec: {
+        projected: {
+          sources: [{ serviceAccountToken: { audience: STEERING_AUDIENCE, expirationSeconds: 600, path: 'token' } }],
+        },
+      },
+    })
+    configVolumeMounts.push({
+      name: steeringVolume,
+      mountPath: STEERING_TOKEN_PATH.slice(0, -'/token'.length),
+      readOnly: true,
+    })
+  }
+
   const sharedCacheHostPath = runnerDefaultsConfig.sharedCacheHostPath
   if (sharedCacheHostPath && usesStandardLabRunner) {
     const name = makeName(runName, 'shared-workspace-cache')
@@ -1215,6 +1235,13 @@ export const submitJobRun = async (
             : []),
           ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
           ...env,
+          ...(steeringUrl
+            ? [
+                { name: 'AGENT_RUN_NAME', value: runName },
+                { name: 'AGENTS_STEERING_RUNNER_URL', value: steeringUrl },
+                { name: 'AGENTS_STEERING_TOKEN_PATH', value: STEERING_TOKEN_PATH },
+              ]
+            : []),
           ...(systemPromptRef
             ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }]
             : []),

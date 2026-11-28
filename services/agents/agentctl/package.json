@@ -54,6 +54,7 @@
     "yaml": "^2.8.4"
   },
   "devDependencies": {
+    "@proompteng/agents": "workspace:*",
     "@types/node": "^25.6.0",
     "bun-types": "1.4.2"
   },

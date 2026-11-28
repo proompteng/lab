@@ -1,8 +1,8 @@
 replicaCount: 1
 image:
   repository: registry.ide-newton.ts.net/lab/agents-controller
-  tag: kargo-sha-01496e369b0b805cf63aecca5dbbbbf000cd2411-run-46185955752
-  digest: sha256:cb0c20e886b0181299d7b75ec2b63c3d21a1a677ee668ff9c647560e0308d7a2
+  tag: kargo-sha-bb7c391b0b6adf462f6415ec6ac5090732969f7c-run-46188579460
+  digest: sha256:e1025ebd7c8293e887758517e76b6e09179f6d0d5f2edf3afd0595ea6b54abbe
   pullPolicy: IfNotPresent
 imagePolicy:
   requireDigest: true
@@ -14,8 +14,8 @@ tolerations:
 controlPlane:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-control-plane
-    tag: kargo-sha-01496e369b0b805cf63aecca5dbbbbf000cd2411-run-46185955752
-    digest: sha256:35158f1da4c334d85b1bfafa7c20730bbb3deab36213af984645eac0c8ee0d5b
+    tag: kargo-sha-bb7c391b0b6adf462f6415ec6ac5090732969f7c-run-46188579460
+    digest: sha256:6b02723d17d45ae66e94a7db5774e505e3699393eaac5f2228204e5fb09d9c26
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
@@ -24,18 +24,18 @@ controlPlane:
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
       AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
       AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
-      AGENTS_SOURCE_HEAD_SHA: 01496e369b0b805cf63aecca5dbbbbf000cd2411
-      AGENTS_GITOPS_REVISION: 01496e369b0b805cf63aecca5dbbbbf000cd2411
-      AGENTS_SOURCE_CI_RUN_ID: "46185955752"
+      AGENTS_SOURCE_HEAD_SHA: bb7c391b0b6adf462f6415ec6ac5090732969f7c
+      AGENTS_GITOPS_REVISION: bb7c391b0b6adf462f6415ec6ac5090732969f7c
+      AGENTS_SOURCE_CI_RUN_ID: "46188579460"
       AGENTS_SOURCE_CI_CONCLUSION: success
-      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:35158f1da4c334d85b1bfafa7c20730bbb3deab36213af984645eac0c8ee0d5b
-      AGENTS_SERVING_BUILD_COMMIT: 01496e369b0b805cf63aecca5dbbbbf000cd2411
-      AGENTS_SERVING_IMAGE_DIGEST: sha256:35158f1da4c334d85b1bfafa7c20730bbb3deab36213af984645eac0c8ee0d5b
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:6b02723d17d45ae66e94a7db5774e505e3699393eaac5f2228204e5fb09d9c26
+      AGENTS_SERVING_BUILD_COMMIT: bb7c391b0b6adf462f6415ec6ac5090732969f7c
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:6b02723d17d45ae66e94a7db5774e505e3699393eaac5f2228204e5fb09d9c26
 runner:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
-    tag: kargo-sha-01496e369b0b805cf63aecca5dbbbbf000cd2411-run-46185955752
-    digest: sha256:057cbbf78022cf00c94c0248baff6b1dbe54d66e6c6e69e87005cfe97594ef54
+    tag: kargo-sha-bb7c391b0b6adf462f6415ec6ac5090732969f7c-run-46188579460
+    digest: sha256:ec53d1a0d2e44f4dcdfcba519c8c30e0f4c064dd29f5190afa8836318ba18090
 autoOntologyMcpGateway:
   enabled: true
 colabMcpGateway:
@@ -64,8 +64,8 @@ agentsShell:
   enabled: true
   image:
     repository: registry.ide-newton.ts.net/lab/agents-shell
-    tag: kargo-sha-01496e369b0b805cf63aecca5dbbbbf000cd2411-run-46185955752
-    digest: sha256:1a08c21ca6ab4632d84690b3d75e910d52683246e647022b27843d7d44643c1b
+    tag: kargo-sha-bb7c391b0b6adf462f6415ec6ac5090732969f7c-run-46188579460
+    digest: sha256:bf051b75b8aeaa979ede3bf878f3535949073344a90e88bb18429989dcc04034
     pullPolicy: IfNotPresent
   env:
     vars:
@@ -216,8 +216,8 @@ controllers:
   replicaCount: 2
   image:
     repository: registry.ide-newton.ts.net/lab/agents-controller
-    tag: kargo-sha-01496e369b0b805cf63aecca5dbbbbf000cd2411-run-46185955752
-    digest: sha256:cb0c20e886b0181299d7b75ec2b63c3d21a1a677ee668ff9c647560e0308d7a2
+    tag: kargo-sha-bb7c391b0b6adf462f6415ec6ac5090732969f7c-run-46188579460
+    digest: sha256:e1025ebd7c8293e887758517e76b6e09179f6d0d5f2edf3afd0595ea6b54abbe
   autoscaling:
     enabled: false
   resources:
@@ -228,6 +228,8 @@ controllers:
       memory: "4Gi"
   env:
     vars:
+      AGENTS_STEERING_RUNNER_PORT: "8091"
+      AGENTS_STEERING_RUNNER_URL: http://agents-runner-steering.agents.svc.cluster.local:8091
       AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH: /var/lib/agents-workspace-cache
       AGENTS_DB_POOL_MAX: "24"
 swarm:
@@ -310,6 +312,13 @@ supportingController:
 rbac:
   clusterScoped: true
   extraRules:
+    # The steering endpoint authenticates projected Pod tokens and checks operator RBAC.
+    - apiGroups: [authentication.k8s.io]
+      resources: [tokenreviews]
+      verbs: [create]
+    - apiGroups: [authorization.k8s.io]
+      resources: [subjectaccessreviews]
+      verbs: [create]
     - apiGroups:
         - apiextensions.k8s.io
       resources:

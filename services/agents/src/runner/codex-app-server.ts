@@ -11,6 +11,8 @@ import {
   CodexAppServerBootstrapTimeoutError,
   CodexAppServerClient,
   type CodexAppServerOptions,
+  type CodexAppServerGoalOptions,
+  type ThreadGoal,
   type CodexAppServerTurnOptions,
   type StreamDelta,
   type Turn,
@@ -31,11 +33,14 @@ import {
 } from '../workspace-cache'
 
 import { uploadOutputArtifacts } from './artifact-upload'
+import { createCodexSteering } from './codex-steering'
 import { checkCodexAuth, checkCodexExecutable, checkWorkspaceDirectory, readRunnerInputFile } from './preflight'
 import { type CommandOptions, type CommandResult, type CommandRunner, runProcessCommand } from './process-command'
-import { redactCredentials, runnerErrorMessage, stringifyRunnerOutput } from './redact'
+import { redactCredentials, runnerErrorMessage, stringifyRunnerOutput } from '../runner-redact'
 import { createRemoteFlushDeadline, runnerSignalExitCode, waitWithSignal } from './shutdown'
 import { createRunnerTelemetry, createTelemetryPublisher } from './telemetry'
+import { createRunnerSteering, createSteeringTransport, steeringPrompt, type SteeringTransport } from './steering'
+import { createWorkspaceDiffReader } from './workspace-diff'
 import {
   asNumber,
   asString,
@@ -98,7 +103,10 @@ export type CodexAppServerRunnerClient = {
     threadId: string,
     options?: { quietMs?: number; timeoutMs?: number; signal?: AbortSignal },
   ) => Promise<{ lastTurn: Turn | null }>
-  interruptTurn?: (turnId: string, threadId: string) => Promise<void>
+  interruptTurn?: (turnId: string, threadId: string, options?: { keepStream: boolean }) => Promise<void>
+  steerTurn?: (threadId: string, turnId: string, prompt: string) => Promise<'applied' | 'unsupported' | 'inactive'>
+  getThreadGoal?: (threadId: string) => Promise<ThreadGoal | null>
+  setThreadGoal?: (threadId: string, options: CodexAppServerGoalOptions) => Promise<ThreadGoal>
   getTurnItems?: (threadId: string, turnId: string) => Promise<Turn['items']>
   stop?: () => void
   stopAndWait?: () => Promise<void>
@@ -111,6 +119,8 @@ export type RunCodexAppServerAdapterOptions = {
   uploadArtifacts?: typeof uploadOutputArtifacts
   now?: () => Date
   abortSignal?: AbortSignal
+  steeringTransport?: SteeringTransport
+  steeringPollIntervalMs?: number
   publishTelemetry?: (snapshot: RunnerTelemetry, signal?: AbortSignal) => Promise<void>
 }
 
@@ -138,7 +148,7 @@ export class CodexRunnerClientError extends Data.TaggedError('CodexRunnerClientE
 }> {}
 
 export class CodexRunnerTurnError extends Data.TaggedError('CodexRunnerTurnError')<{
-  readonly operation: 'start-turn' | 'stream-turn' | 'read-turn-items'
+  readonly operation: 'start-turn' | 'stream-turn' | 'read-turn-items' | 'wait-for-steering' | 'resume-goal'
   readonly threadId?: string
   readonly turnId?: string
   readonly cause: unknown
@@ -1207,6 +1217,8 @@ type CodexAppServerAdapterState = {
   client: CodexAppServerRunnerClient | null
   logStream: Awaited<ReturnType<typeof openLog>>
   telemetry: ReturnType<typeof createRunnerTelemetry> | null
+  steering?: ReturnType<typeof createRunnerSteering>
+  readDiff?: Awaited<ReturnType<typeof createWorkspaceDiffReader>>
 }
 
 export const runCodexAppServerAdapterEffect = ({
@@ -1241,6 +1253,8 @@ export const runCodexAppServerAdapterEffect = ({
     const goal = mergeGoals(normalizeGoal(runPayload.goal), spec.goal, adapter.goal)
     const binaryPath = resolveCodexBinaryPath(adapter)
 
+    const steering = state.steering
+    const codexSteering = steering ? createCodexSteering(steering) : undefined
     const clientOptions: CodexAppServerOptions = {
       binaryPath,
       cliConfigOverrides: adapter.cliConfigOverrides,
@@ -1253,7 +1267,10 @@ export const runCodexAppServerAdapterEffect = ({
       experimentalRawEvents: adapter.experimentalRawEvents,
       persistExtendedHistory: adapter.persistExtendedHistory,
       bootstrapTimeoutMs: adapter.bootstrapTimeoutMs,
-      onNotification: (notification) => state.telemetry?.observe(notification),
+      onNotification: (notification) => {
+        state.telemetry?.observe(notification)
+        codexSteering?.observe(notification)
+      },
       logger,
     }
 
@@ -1294,6 +1311,11 @@ export const runCodexAppServerAdapterEffect = ({
     const appServerStarted = performance.now()
     state.client = yield* createRunnerClientEffect(clientOptions, options)
     reportStartupPhase('app_server_ready', appServerStarted)
+    state.readDiff = yield* Effect.promise(() =>
+      createWorkspaceDiffReader(clientOptions.cwd ?? null, options.abortSignal),
+    )
+    const resumeGoal = codexSteering?.bind(state.client, Boolean(goal), () => state.threadId)
+    steering?.start()
 
     const turnOptions: CodexAppServerTurnOptions = {
       model: adapter.model,
@@ -1304,55 +1326,97 @@ export const runCodexAppServerAdapterEffect = ({
       developerInstructions,
       goal,
     }
-    yield* throwIfCancelledEffect(options.abortSignal)
-    const turnStarted = performance.now()
-    const response = yield* startTurnStreamEffect(state.client, prompt, turnOptions, options.abortSignal)
-    reportStartupPhase('first_turn_started', turnStarted)
-    state.threadId = response.threadId
-    state.turnId = response.turnId
-    const completion = yield* consumeTurnStreamEffect({
-      stream: response.stream,
-      signal: options.abortSignal,
-      threadId: response.threadId,
-      turnId: response.turnId,
-    })
-    state.finalTurn = completion.turn
-    state.responseText = completion.responseText
-    state.responseTruncated = completion.responseTruncated
-    const idleResult = yield* waitForThreadIdleEffect(state.client, response.threadId, options.abortSignal)
-    if (idleResult?.lastTurn) {
-      let finalTurn = idleResult.lastTurn
-      state.turnId = finalTurn.id
-      if (finalTurn.status === 'completed' && finalTurn.itemsView !== 'full') {
-        const readItems = state.client.getTurnItems?.bind(state.client)
-        const threadId = response.threadId
-        const turnId = finalTurn.id
-        if (!readItems) {
-          return yield* Effect.fail(
-            new CodexRunnerTurnError({
-              operation: 'read-turn-items',
-              threadId,
-              turnId,
-              cause: 'Completed turn items are not loaded',
-            }),
-          )
-        }
-        const items = yield* Effect.tryPromise({
-          try: () => waitWithSignal(readItems(threadId, turnId), options.abortSignal),
-          catch: (cause) => new CodexRunnerTurnError({ operation: 'read-turn-items', threadId, turnId, cause }),
+    const boundary = () =>
+      Effect.tryPromise({
+        try: () => steering?.boundary() ?? Promise.resolve([]),
+        catch: (cause) => new CodexRunnerTurnError({ operation: 'wait-for-steering', cause }),
+      })
+    const resumeSuspendedGoal = () =>
+      Effect.tryPromise({
+        try: () => resumeGoal?.(options.abortSignal) ?? Promise.resolve(false),
+        catch: (cause) => new CodexRunnerTurnError({ operation: 'resume-goal', cause }),
+      })
+    let directives = yield* boundary()
+    let nextPrompt: string | null = directives.length
+      ? `${prompt}
+
+${steeringPrompt(directives)}`
+      : prompt
+    let lastExplicitTurnId: string | undefined
+    while (true) {
+      yield* throwIfCancelledEffect(options.abortSignal, state.threadId, state.turnId)
+      if (nextPrompt !== null) {
+        const turnStarted = performance.now()
+        const response = yield* startTurnStreamEffect(
+          state.client,
+          nextPrompt,
+          state.threadId ? { ...turnOptions, threadId: state.threadId, goal: undefined } : turnOptions,
+          options.abortSignal,
+        ).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => steering?.settle(directives, 'rejected', 'Follow-up turn did not start')),
+          ),
+        )
+        if (lastExplicitTurnId === undefined) reportStartupPhase('first_turn_started', turnStarted)
+        state.threadId = response.threadId
+        state.turnId = lastExplicitTurnId = response.turnId
+        codexSteering?.turnStarted(response.threadId, response.turnId)
+        steering?.settle(directives, 'applied')
+        if (resumeGoal) yield* resumeSuspendedGoal()
+        const completion = yield* consumeTurnStreamEffect({
+          stream: response.stream,
+          signal: options.abortSignal,
+          threadId: response.threadId,
+          turnId: response.turnId,
         })
-        finalTurn = { ...finalTurn, items, itemsView: 'full' }
+        codexSteering?.turnCompleted(response.turnId)
+        state.finalTurn = completion.turn
+        state.responseText = completion.responseText
+        state.responseTruncated = completion.responseTruncated
       }
-      state.finalTurn = finalTurn
-      const messages = finalTurn.items.flatMap((item) =>
-        item.type === 'agentMessage' && item.phase !== 'commentary' ? [item.text] : [],
-      )
-      if (messages.length > 0 || idleResult.lastTurn.id !== response.turnId) {
-        const text = redactCredentials(messages.join('\n'))
-        state.responseText = text.slice(0, MAX_RESULT_RESPONSE_CHARS)
-        state.responseTruncated = text.length > MAX_RESULT_RESPONSE_CHARS
+      const threadId = state.threadId!
+      const idleResult = yield* waitForThreadIdleEffect(state.client, threadId, options.abortSignal)
+      if (idleResult?.lastTurn) {
+        let finalTurn = idleResult.lastTurn
+        state.turnId = finalTurn.id
+        if (finalTurn.status === 'completed' && finalTurn.itemsView !== 'full') {
+          const readItems = state.client.getTurnItems?.bind(state.client)
+          const turnId = finalTurn.id
+          if (!readItems) {
+            return yield* Effect.fail(
+              new CodexRunnerTurnError({
+                operation: 'read-turn-items',
+                threadId,
+                turnId,
+                cause: 'Completed turn items are not loaded',
+              }),
+            )
+          }
+          const items = yield* Effect.tryPromise({
+            try: () => waitWithSignal(readItems(threadId, turnId), options.abortSignal),
+            catch: (cause) => new CodexRunnerTurnError({ operation: 'read-turn-items', threadId, turnId, cause }),
+          })
+          finalTurn = { ...finalTurn, items, itemsView: 'full' }
+        }
+        state.finalTurn = finalTurn
+        const messages = finalTurn.items.flatMap((item) =>
+          item.type === 'agentMessage' && item.phase !== 'commentary' ? [item.text] : [],
+        )
+        if (messages.length > 0 || idleResult.lastTurn.id !== lastExplicitTurnId) {
+          const text = redactCredentials(messages.join('\n'))
+          state.responseText = text.slice(0, MAX_RESULT_RESPONSE_CHARS)
+          state.responseTruncated = text.length > MAX_RESULT_RESPONSE_CHARS
+        }
       }
+
+      if (!steering) break
+      directives = yield* boundary()
+      if (directives.length) nextPrompt = steeringPrompt(directives)
+      else if (yield* resumeSuspendedGoal()) nextPrompt = null
+      else break
     }
+    steering?.seal()
+    yield* Effect.promise(() => state.telemetry?.refreshDiff(options.abortSignal) ?? Promise.resolve())
 
     const terminalError = terminalErrorForTurn(state.finalTurn, state.threadId, state.turnId)
     if (terminalError) {
@@ -1472,6 +1536,7 @@ export const runCodexAppServerAdapter = async (
       now,
       podName: process.env.AGENT_RUN_POD_NAME,
       signal: options.abortSignal,
+      readDiff: (signal) => state.readDiff?.(signal) ?? Promise.resolve(null),
       publish: async (snapshot, signal) => {
         const workspaceTmpfsUsedBytes = await readRunnerWorkspaceTmpfsBytes()
         signal?.throwIfAborted()
@@ -1488,6 +1553,15 @@ export const runCodexAppServerAdapter = async (
       },
       write,
     })
+    const steeringTransport = options.steeringTransport ?? createSteeringTransport(process.env)
+    if (steeringTransport) {
+      state.steering = createRunnerSteering({
+        transport: steeringTransport,
+        telemetry: state.telemetry,
+        signal: options.abortSignal,
+        pollIntervalMs: options.steeringPollIntervalMs,
+      })
+    }
     void state.telemetry.start()
     exitCode = await runCodexEffectPromise(
       runCodexAppServerAdapterEffect({ spec, adapter, options, state, reportStartupPhase, logger }),
@@ -1507,6 +1581,7 @@ export const runCodexAppServerAdapter = async (
     state.telemetry?.observe({ method: 'error', params: { error: { message: errorMessage } } })
   } finally {
     const signal = remoteFlush.signal
+    await state.steering?.close(signal)
     const stopClient = async () => {
       try {
         if (state.client?.stopAndWait) await waitWithSignal(state.client.stopAndWait(), signal)

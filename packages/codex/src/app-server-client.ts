@@ -57,6 +57,8 @@ import type {
   TurnPlanUpdatedNotification,
   TurnStartParams,
   TurnStartResponse,
+  TurnSteerParams,
+  TurnSteerResponse,
 } from './app-server/v2'
 
 type PendingRequest = {
@@ -76,6 +78,7 @@ type JsonRpcRequestMethod =
   | 'thread/goal/clear'
   | 'turn/start'
   | 'turn/interrupt'
+  | 'turn/steer'
 type JsonRpcRequest = { id: RequestId; method: JsonRpcRequestMethod; params: unknown }
 type JsonRpcNotification = { method: string; params?: unknown }
 type JsonRpcErrorObject = { code?: unknown; message?: unknown; data?: unknown }
@@ -293,7 +296,7 @@ const jsonRpcErrorToError = (error: unknown): Error => {
         : 'codex app-server request failed'
     const code =
       typeof rpcError.code === 'number' || typeof rpcError.code === 'string' ? ` (code ${rpcError.code})` : ''
-    const err = new Error(`${message}${code}`)
+    const err = Object.assign(new Error(`${message}${code}`), { code: rpcError.code })
     if (rpcError.data !== undefined) {
       ;(err as Error & { data?: unknown }).data = rpcError.data
     }
@@ -920,7 +923,27 @@ export class CodexAppServerClient {
     })
   }
 
-  async interruptTurn(turnId: string, threadId: string): Promise<void> {
+  async steerTurn(threadId: string, turnId: string, prompt: string): Promise<'applied' | 'unsupported' | 'inactive'> {
+    await this.ensureReady()
+    const params: TurnSteerParams = {
+      threadId,
+      expectedTurnId: turnId,
+      input: [{ type: 'text', text: prompt, text_elements: [] }],
+    }
+    try {
+      await this.request<TurnSteerResponse>('turn/steer', params)
+      return 'applied'
+    } catch (error) {
+      const rpc = error as (Error & { code?: number }) | undefined
+      if (rpc?.code === -32601 || (rpc?.code === -32600 && rpc.message.includes('unknown variant `turn/steer`'))) {
+        return 'unsupported'
+      }
+      if (rpc?.code === -32600 && rpc.message.startsWith('no active turn to steer')) return 'inactive'
+      throw error
+    }
+  }
+
+  async interruptTurn(turnId: string, threadId: string, { keepStream = false } = {}): Promise<void> {
     await this.ensureReady()
     const params: TurnInterruptParams = { threadId, turnId }
     try {
@@ -930,7 +953,8 @@ export class CodexAppServerClient {
       this.log('warn', 'turn interrupt failed', { turnId, threadId, error })
       throw error
     } finally {
-      this.clearTurn(turnId)
+      // Steering keeps the stream open until turn/completed reports the interruption.
+      if (!keepStream) this.clearTurn(turnId)
     }
   }
 
