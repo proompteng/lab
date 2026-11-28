@@ -39,7 +39,9 @@ describe('agents controller job-runtime module', () => {
       AGENTS_AGENT_RUNNER_RESOURCES: process.env.AGENTS_AGENT_RUNNER_RESOURCES,
       AGENTS_CONTROLLER_AUTH_SECRET_NAME: process.env.AGENTS_CONTROLLER_AUTH_SECRET_NAME,
       AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH: process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH,
+      AGENTS_STEERING_RUNNER_URL: process.env.AGENTS_STEERING_RUNNER_URL,
     }
+    delete process.env.AGENTS_STEERING_RUNNER_URL
   })
 
   afterEach(() => {
@@ -85,8 +87,48 @@ describe('agents controller job-runtime module', () => {
     expect(resolveRunnerServiceAccount({})).toBe('runner-default')
   })
 
-  it.each(['codex-app-server', 'agy-cli'])('projects a steering-only identity into %s Jobs', async (adapter) => {
-    setEnv('AGENTS_STEERING_RUNNER_URL', 'http://agents-runner-steering.agents.svc.cluster.local:8091')
+  it.each([
+    {
+      label: 'codex-app-server',
+      runtimeType: 'job' as const,
+      providerSpec: {
+        adapter: { type: 'codex-app-server', codex: { prompt: 'prompt' } },
+        workload: { serviceAccountName: 'provider-runner', automountServiceAccountToken: false },
+      },
+    },
+    {
+      label: 'agy-cli',
+      runtimeType: 'job' as const,
+      providerSpec: {
+        adapter: { type: 'agy-cli', agy: { prompt: 'prompt' } },
+        workload: { serviceAccountName: 'provider-runner', automountServiceAccountToken: false },
+      },
+    },
+    {
+      label: 'anypi exec',
+      runtimeType: 'job' as const,
+      providerSpec: {
+        binary: '/usr/local/bin/anypi-runner',
+        adapter: { type: 'exec' },
+        envTemplate: {
+          AGENT_RUN_NAME: '{{agentRun.name}}',
+          AGENT_RUN_NAMESPACE: '{{agentRun.namespace}}',
+        },
+        workload: { serviceAccountName: 'provider-runner', automountServiceAccountToken: false },
+      },
+    },
+    {
+      label: 'custom adapter workflow step',
+      runtimeType: 'workflow' as const,
+      providerSpec: {
+        binary: '/usr/local/bin/custom-runner',
+        adapter: { type: 'custom-runtime', custom: { mode: 'autonomous' } },
+        workload: { serviceAccountName: 'provider-runner', automountServiceAccountToken: false },
+      },
+    },
+  ])('projects a steering-only identity into $label Jobs without duplicates', async ({ runtimeType, providerSpec }) => {
+    const steeringUrl = 'http://agents-runner-steering.agents.svc.cluster.local:8091'
+    setEnv('AGENTS_STEERING_RUNNER_URL', steeringUrl)
     const resources: Record<string, unknown>[] = []
     const kube = {
       get: vi.fn(async () => null),
@@ -101,16 +143,13 @@ describe('agents controller job-runtime module', () => {
       { metadata: { name: 'agent' }, spec: {} },
       {
         metadata: { name: 'provider' },
-        spec: {
-          adapter: { type: adapter, codex: { prompt: 'prompt' }, agy: { prompt: 'prompt' } },
-          workload: { serviceAccountName: 'provider-runner', automountServiceAccountToken: false },
-        },
+        spec: providerSpec,
       },
       { summary: 'Run summary' },
       null,
       'agents',
-      'registry.example/agents-codex-runner:tag',
-      'job',
+      'registry.example/agents-runner:tag',
+      runtimeType,
     )
     expect(ref.uid).toBe('job-uid')
     const podSpec = readJobPodSpec(resources.find((resource) => resource.kind === 'Job'))
@@ -129,13 +168,19 @@ describe('agents controller job-runtime module', () => {
       mountPath: '/var/run/secrets/agents-steering',
       readOnly: true,
     })
-    expect(runner?.env).toEqual(
+    const env = (runner?.env as Array<{ name: string; value?: string; valueFrom?: unknown }>) ?? []
+    expect(env).toEqual(
       expect.arrayContaining([
         { name: 'AGENT_RUN_NAME', value: 'steerable' },
+        { name: 'AGENT_RUN_NAMESPACE', value: 'agents' },
         { name: 'AGENT_RUN_UID', value: 'run-uid' },
+        { name: 'AGENT_RUN_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+        { name: 'AGENTS_STEERING_RUNNER_URL', value: steeringUrl },
         { name: 'AGENTS_STEERING_TOKEN_PATH', value: '/var/run/secrets/agents-steering/token' },
       ]),
     )
+    const envNames = env.map((entry) => entry.name)
+    expect(new Set(envNames).size).toBe(envNames.length)
     expect(resources.map(({ kind }) => kind)).not.toContain('RoleBinding')
   })
 
