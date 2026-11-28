@@ -458,17 +458,14 @@ export const createColabRuntimePolicy = (
       const token = await upstream.getToken()
       const result = await upstream.callTool(name, args, token, context)
       const currentReservation = reservations.get(targetRuntime)
-      if (currentReservation && currentReservation.caller === normalizedCaller) {
-        if (!result.isError && currentReservation.phase === 'unobserved') {
-          reservations.set(targetRuntime, { ...currentReservation, phase: 'observed', updatedAt: now() })
-        } else if (
-          priorReservation !== undefined &&
-          currentReservation === priorReservation &&
-          currentReservation.phase === 'unobserved' &&
-          isNotFoundResult(result)
-        ) {
-          reservations.delete(targetRuntime)
-        }
+      if (
+        priorReservation !== undefined &&
+        currentReservation === priorReservation &&
+        currentReservation.caller === normalizedCaller &&
+        currentReservation.phase === 'unobserved' &&
+        isNotFoundResult(result)
+      ) {
+        reservations.delete(targetRuntime)
       }
       return sanitizeRuntimeResult(result, normalizedCaller, { enforceOwnedName: true })
     }

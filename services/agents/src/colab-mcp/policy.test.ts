@@ -622,4 +622,52 @@ describe('createColabRuntimePolicy security isolation', () => {
       'colab_runtime_limit_reached',
     )
   })
+
+  it('keeps an unobserved reservation protected from a stale empty list_runtimes even after a successful get_runtime', async () => {
+    let releaseList!: () => void
+    let notifyListStarted!: () => void
+    let listCallCount = 0
+    const listInFlight = new Promise<void>((resolve) => {
+      notifyListStarted = resolve
+    })
+    const listGate = new Promise<void>((resolve) => {
+      releaseList = resolve
+    })
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes') {
+        listCallCount += 1
+        if (listCallCount === 2) {
+          notifyListStarted()
+          await listGate
+        }
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      }
+      if (name === 'create_runtime') {
+        const payload = { name: `runtimes/${String(args.runtimeId)}` }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      if (name === 'get_runtime') {
+        const payload = { name: String(args.name) }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 1)
+
+    // Create A (phase='unobserved' because list_runtimes hasn't listed it yet).
+    const createdA = await call('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    expect(createdA.structuredContent).toEqual({ name: `runtimes/${prefixA}rt1` })
+
+    // Start B's admission list_runtimes (2nd call), paused while A is still absent from list_runtimes.
+    const createB = call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runB)
+    await listInFlight
+
+    // A becomes readable via get_runtime; must NOT promote to list-observed and allow B's stale list to delete A.
+    const gotA = await call('get_runtime', { name: `runtimes/${prefixA}rt1` }, context(), runA)
+    expect(gotA.structuredContent).toEqual({ name: `runtimes/${prefixA}rt1` })
+
+    // Release B's stale empty admission list; B MUST still be blocked by A's unobserved reservation.
+    releaseList()
+    await expectColabError(createB, 'colab_runtime_limit_reached')
+  })
 })
