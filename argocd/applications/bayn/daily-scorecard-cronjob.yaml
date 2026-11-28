@@ -54,6 +54,8 @@ spec:
                 - /tmp/bayn-macro-sleeves/core
                 - --macro-canary-dir
                 - /tmp/bayn-macro-sleeves/canary
+                - --macro-v3-dir
+                - /tmp/bayn-macro-sleeves/macro-v3
                 - --format
                 - json
               env:

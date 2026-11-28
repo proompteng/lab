@@ -5,7 +5,7 @@ import { Effect, Layer, Redacted, Schema } from 'effect'
 
 import auditReaderGrants from '../../migrations/0226_audit_reader_grants'
 import auditReaderViewGrant from '../../migrations/0227_audit_reader_view_grant'
-import executionQualityAuditViews from '../../migrations/0230_execution_quality_audit_views'
+import executionQualityBenchmarkNotional from '../../migrations/0231_execution_quality_benchmark_notional'
 import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import { Broker, OrderSide, OrderStatus } from '../execution/contracts'
@@ -188,11 +188,12 @@ integration('Bayn audit reader grants', () => {
         const sql = yield* PgClient.PgClient
         yield* postgresMigrations
         expect(
-          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230) ORDER BY migration_id`,
+          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230, 231) ORDER BY migration_id`,
         ).toEqual([
           { migration_id: 226, name: 'audit_reader_grants' },
           { migration_id: 227, name: 'audit_reader_view_grant' },
           { migration_id: 230, name: 'execution_quality_audit_views' },
+          { migration_id: 231, name: 'execution_quality_benchmark_notional' },
         ])
         expect(yield* sql`SELECT rolname FROM pg_roles WHERE rolname = 'bayn_audit_ro'`).toEqual([])
 
@@ -206,8 +207,8 @@ integration('Bayn audit reader grants', () => {
               yield* auditReaderGrants
               yield* auditReaderViewGrant
               yield* auditReaderViewGrant
-              yield* executionQualityAuditViews
-              yield* executionQualityAuditViews
+              yield* executionQualityBenchmarkNotional
+              yield* executionQualityBenchmarkNotional
               yield* sql`SET LOCAL ROLE bayn_audit_ro`
               expect(
                 yield* sql`
@@ -282,7 +283,7 @@ integration('Bayn audit reader grants', () => {
             Effect.gen(function* () {
               yield* seedExecutionQuality
               yield* sql`CREATE ROLE bayn_audit_ro LOGIN NOINHERIT`
-              yield* executionQualityAuditViews
+              yield* executionQualityBenchmarkNotional
               yield* sql`SET LOCAL ROLE bayn_audit_ro`
               const analysis = (name: string) => {
                 const query = seed.analyses.find((item) => item.name === `Bayn: ${name}`)
