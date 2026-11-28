@@ -20,6 +20,7 @@ on:
       - 'services/agents/**'
       - '!services/agents/agentctl/**'
       - '!services/agents/Dockerfile*'
+      - 'services/anypi/**'
       - 'charts/agents/crds/**'
       - 'nix/images/agents.nix'
       - 'patches/effect@4.1.4.patch'
@@ -99,7 +100,7 @@ jobs:
     secrets: inherit
 
   smoke-runner-image:
-    # CI-only fixture, published independently of the four-image Kargo receipt.
+    # CI-only fixture, published independently of the five-image Kargo receipt.
     if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
@@ -110,6 +111,104 @@ jobs:
       publish_kargo_tag: false
     secrets: inherit
 
+  anypi-image:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: arc-amd64
+          - platform: linux/arm64
+            arch: arm64
+            runner: arc-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Resolve source commit metadata
+        id: source
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse HEAD)"
+          source_timestamp="$(git show -s --format=%cI HEAD)"
+          if [ "${source_sha}" != "${GITHUB_SHA}" ]; then
+            echo "Checked out commit ${source_sha} does not match GITHUB_SHA ${GITHUB_SHA}." >&2
+            exit 1
+          fi
+          printf 'source_sha=%s\n' "${source_sha}" >> "${GITHUB_OUTPUT}"
+          printf 'source_timestamp=%s\n' "${source_timestamp}" >> "${GITHUB_OUTPUT}"
+
+      - name: Prepare Turbo-pruned Anypi context
+        id: prune
+        run: |
+          set -euo pipefail
+          prune_dir="$(mktemp -d "${RUNNER_TEMP}/anypi-prune.XXXXXX")"
+          bunx turbo prune --scope=@proompteng/anypi --docker --out-dir="${prune_dir}"
+          cp tsconfig.base.json "${prune_dir}/tsconfig.base.json"
+          printf 'context=%s\n' "${prune_dir}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up direct BuildKit
+        uses: ./.github/actions/setup-buildkit
+
+      - name: Build and push Anypi platform image
+        env:
+          IMAGE: registry.ide-newton.ts.net/lab/anypi
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+          CONTEXT_DIR: ${{ steps.prune.outputs.context }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+          SOURCE_TIMESTAMP: ${{ steps.source.outputs.source_timestamp }}
+          SHOULD_PUSH: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          prepare_tag="prepare-sha-${SOURCE_SHA}-run-${GITHUB_RUN_ID}-${ARCH}"
+          args=(
+            buildctl build
+            --frontend dockerfile.v0
+            --local "context=${CONTEXT_DIR}"
+            --local "dockerfile=services/anypi"
+            --opt "platform=${PLATFORM}"
+            --opt "build-arg:LAB_GIT_SHA=${SOURCE_SHA}"
+            --opt "label:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}"
+            --opt "label:org.opencontainers.image.revision=${SOURCE_SHA}"
+            --opt "label:org.opencontainers.image.created=${SOURCE_TIMESTAMP}"
+            --import-cache "type=registry,ref=${IMAGE}:cache-${ARCH}"
+          )
+          if [ "${SHOULD_PUSH}" = "true" ]; then
+            args+=(
+              --export-cache "type=registry,ref=${IMAGE}:cache-${ARCH},mode=max"
+              --output "type=image,name=${IMAGE}:${prepare_tag},push=true,oci-mediatypes=true"
+            )
+          else
+            args+=(--output "type=oci,dest=${RUNNER_TEMP}/anypi-${ARCH}.tar")
+          fi
+          "${args[@]}"
+
+          if [ "${SHOULD_PUSH}" = "true" ]; then
+            reference="${IMAGE}:${prepare_tag}"
+            manifest="$(crane manifest "${reference}")"
+            jq -e '.config.digest != null and (.manifests | not)' <<<"${manifest}" >/dev/null
+            config="$(crane config "${reference}")"
+            jq -e \
+              --arg arch "${ARCH}" \
+              --arg source_sha "${SOURCE_SHA}" \
+              --arg source_timestamp "${SOURCE_TIMESTAMP}" \
+              --arg source_url "https://github.com/${GITHUB_REPOSITORY}" \
+              '.os == "linux" and
+               .architecture == $arch and
+               .config.Labels["org.opencontainers.image.revision"] == $source_sha and
+               .config.Labels["org.opencontainers.image.created"] == $source_timestamp and
+               .config.Labels["org.opencontainers.image.source"] == $source_url' \
+              <<<"${config}" >/dev/null
+            digest="$(crane digest "${reference}")"
+            [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "Pushed ${reference}@${digest}."
+          fi
+
   write-values:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs:
@@ -119,6 +218,11 @@ jobs:
       - runner-image
     runs-on: arc-amd64
     timeout-minutes: 15
+    outputs:
+      controller_reference: ${{ steps.controller-receipt.outputs.reference }}
+      control_plane_reference: ${{ steps.control-plane-receipt.outputs.reference }}
+      agents_shell_reference: ${{ steps.agents-shell-receipt.outputs.reference }}
+      runner_reference: ${{ steps.runner-receipt.outputs.reference }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -252,17 +356,61 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  publish-kargo-receipts:
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    needs:
+      - write-values
+      - anypi-image
+    runs-on: arc-amd64
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Nix toolchain
+        uses: ./.github/actions/setup-nix-toolchain
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          require-preinstalled: 'true'
+          install-ci-toolchain: 'true'
+          extra-nix-config: |
+            experimental-features = nix-command flakes
+            substituters = http://attic.attic.svc.cluster.local/lab https://cache.nixos.org/
+            extra-trusted-public-keys = ${{ vars.ATTIC_PUBLIC_KEY }}
+
+      - name: Prepare Anypi receipt index
+        id: anypi-receipt
+        env:
+          IMAGE: registry.ide-newton.ts.net/lab/anypi
+        run: |
+          set -euo pipefail
+          kargo_tag="kargo-sha-${GITHUB_SHA}-run-${GITHUB_RUN_ID}"
+          prepare_prefix="prepare-sha-${GITHUB_SHA}-run-${GITHUB_RUN_ID}"
+          bun run packages/scripts/src/shared/oci.ts create-index \
+            --image "${IMAGE}" \
+            --tag "receipt-${kargo_tag}" \
+            --arch-tag "linux/amd64=${prepare_prefix}-amd64" \
+            --arch-tag "linux/arm64=${prepare_prefix}-arm64" \
+            --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --annotation "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --annotation "ai.proompteng.github-actions-run-id=${GITHUB_RUN_ID}" \
+            --annotation "ai.proompteng.github-actions-build-conclusion=success" \
+            --kargo-tag "${kargo_tag}" \
+            --defer-kargo-tag
+
       - name: Publish complete Agents receipt set for Kargo
         env:
           KARGO_TAG: kargo-sha-${{ github.sha }}-run-${{ github.run_id }}
           CONTROLLER_IMAGE: registry.ide-newton.ts.net/lab/agents-controller
-          CONTROLLER_REFERENCE: ${{ steps.controller-receipt.outputs.reference }}
+          CONTROLLER_REFERENCE: ${{ needs.write-values.outputs.controller_reference }}
           CONTROL_PLANE_IMAGE: registry.ide-newton.ts.net/lab/agents-control-plane
-          CONTROL_PLANE_REFERENCE: ${{ steps.control-plane-receipt.outputs.reference }}
+          CONTROL_PLANE_REFERENCE: ${{ needs.write-values.outputs.control_plane_reference }}
           AGENTS_SHELL_IMAGE: registry.ide-newton.ts.net/lab/agents-shell
-          AGENTS_SHELL_REFERENCE: ${{ steps.agents-shell-receipt.outputs.reference }}
+          AGENTS_SHELL_REFERENCE: ${{ needs.write-values.outputs.agents_shell_reference }}
           RUNNER_IMAGE: registry.ide-newton.ts.net/lab/agents-codex-runner
-          RUNNER_REFERENCE: ${{ steps.runner-receipt.outputs.reference }}
+          RUNNER_REFERENCE: ${{ needs.write-values.outputs.runner_reference }}
+          ANYPI_IMAGE: registry.ide-newton.ts.net/lab/anypi
+          ANYPI_REFERENCE: ${{ steps.anypi-receipt.outputs.reference }}
         run: |
           set -euo pipefail
           publish_receipt() {
@@ -277,3 +425,4 @@ jobs:
           publish_receipt "${CONTROL_PLANE_IMAGE}" "${CONTROL_PLANE_REFERENCE}"
           publish_receipt "${AGENTS_SHELL_IMAGE}" "${AGENTS_SHELL_REFERENCE}"
           publish_receipt "${RUNNER_IMAGE}" "${RUNNER_REFERENCE}"
+          publish_receipt "${ANYPI_IMAGE}" "${ANYPI_REFERENCE}"
