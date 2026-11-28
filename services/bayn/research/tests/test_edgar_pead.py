@@ -7,6 +7,7 @@ import pytest
 
 from bayn_research.kernels import rolling_pca_residuals
 from bayn_research.models.edgar_pead import (
+    CausalEapWindows,
     PeadConfig,
     align_edgar_filings_to_sessions,
     blend_and_rebalance_weights,
@@ -440,6 +441,23 @@ def test_align_edgar_filings_honors_early_close_and_custom_session_cutoffs() -> 
     )
     assert bool(custom_panel.is_8k_202[2, 0]) is False
     assert bool(custom_panel.is_8k_202[3, 0]) is True
+
+
+def test_build_eap_weights_counts_eligible_announcers_after_factor_filter() -> None:
+    # 10 stocks: 3 announcers in window, but 2 lack finite loadings -> 1 eligible (< min_announcers=3)
+    bd = np.full((1, 10), np.nan, dtype=np.float64)
+    bd[0, :3] = 3.0
+    eap = CausalEapWindows(
+        busdays_to_expected=bd,
+        days_since_last_episode=np.full((1, 10), 85.0, dtype=np.float64),
+        method="hybrid",
+    )
+    fl = np.ones((1, 10, 1), dtype=np.float64)
+    fl[0, 1, 0] = np.nan
+    fl[0, 2, 0] = np.nan
+
+    w = build_eap_weights(eap, factor_loadings=fl, min_announcers=3)
+    np.testing.assert_array_equal(w, np.zeros((1, 10), dtype=np.float64))
 
 
 def test_build_pead_rejects_invalid_config() -> None:

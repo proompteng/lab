@@ -933,14 +933,15 @@ def build_eap_weights(
 
     weights = np.zeros((t_len, a_len), dtype=np.float64)
     for t in range(t_len):
-        n_ann = int(np.sum(in_window[t]))
-        if n_ann < min_announcers:
-            continue
         elig = valid_mask[t]
         fl_t = None
         if factor_loadings is not None:
             fl_t = factor_loadings[t]
             elig = elig & np.all(np.isfinite(fl_t), axis=1)
+        elig_ann = in_window[t] & elig & (raw_sig[t] > 0.0)
+        n_ann = int(np.sum(elig_ann))
+        if n_ann < min_announcers:
+            continue
         if int(np.sum(elig)) < n_ann + 5:
             continue
         row = np.where(elig, raw_sig[t], np.nan)
