@@ -158,6 +158,10 @@ updates the Kustomize input by digest. `bayn` keeps its trading runtime, Jev
 credentials, risk checks and capital authority. This deployment does not qualify
 Bayn's trading performance or complete prior failed financial experiments.
 
+The amd64 publisher uses the 24 GiB tmpfs runner. Skopeo's temporary layers
+exhausted the standard 16 GiB scratch mount after the image build. The arm64
+publisher uses the standard tmpfs runner.
+
 Validation: `python3 -m unittest discover -s services/opencode`, research receipt
 and native gateway tests, rendered manifests and the image's offline server/tool
 verification. Live acceptance additionally requires authenticated Tailscale use,
