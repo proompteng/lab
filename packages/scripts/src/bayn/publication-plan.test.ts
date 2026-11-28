@@ -168,7 +168,7 @@ test('a lockfile-only push publishes if a Bayn dependency resolution changed', (
 test('offline research and docs do not publish when there are no unreleased image inputs', () => {
   withRepository(({ initial, commit, history, publisher, plan }) => {
     commit({
-      'services/bayn/tools/research-10yr-pure-etf-dual-horizon.ts': 'offline study',
+      'services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts': 'offline study',
       'services/bayn/tools/macro-canary-runner/README.md': 'operating guide',
     })
     commit({ 'apps/froussard/package.json': '{"name":"froussard"}' })

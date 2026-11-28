@@ -1,12 +1,12 @@
-import { withShyCarry, wholeShareCost } from '../../src/strategy/macro-etf-core/planner'
-import { asset, emptyWeights, type Etf, parameters, universe } from '../../src/strategy/macro-etf-core/policy'
-import { macroRiskRules } from '../../src/strategy/macro-portfolio/risk'
-import { requireAlignedSessions } from '../research-lib/calendar'
-import { sum } from '../research-lib/statistics'
-import { pearson } from '../research-orb-zab-statistics'
-import type { DailyFrame } from '../research/macro-etf-core-dual-horizon-data'
-import type { DailySession } from '../three-account-capital-core'
-import { type Cost, start } from './walk-forward'
+import { withShyCarry, wholeShareCost } from '@/src/strategy/macro-etf-core/planner'
+import { asset, emptyWeights, type Etf, parameters, universe } from '@/src/strategy/macro-etf-core/policy'
+import { macroRiskRules } from '@/src/strategy/macro-portfolio/risk'
+import { requireAlignedSessions } from '@/tools/research-lib/calendar'
+import { sum } from '@/tools/research-lib/statistics'
+import { pearson } from '@/tools/research-orb-zab-statistics'
+import type { DailyFrame } from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-data'
+import type { DailySession } from '@/tools/research/sizing/three-account-capital-core'
+import { type Cost, start } from '@/tools/multi-account-daily-sleeves/walk-forward'
 
 export const cashV3Rules = {
   reviewSessions: 42,

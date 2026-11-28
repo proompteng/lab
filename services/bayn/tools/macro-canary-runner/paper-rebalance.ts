@@ -2,12 +2,12 @@ import { dirname, join } from 'node:path'
 
 import { Clock, Effect, FileSystem } from 'effect'
 
-import { canonicalHashV1Result, canonicalJsonV1Result } from '../../src/hash'
-import { utcInstantFromEpochMillis } from '../../src/time'
-import type { Alpaca, OrderRequest } from './alpaca'
-import { failure } from './contract'
-import { assertSubmissionWindow, type Window } from './market'
-import type { Snapshot } from './planner'
+import { canonicalHashV1Result, canonicalJsonV1Result } from '@/src/hash'
+import { utcInstantFromEpochMillis } from '@/src/time'
+import type { Alpaca, OrderRequest } from '@/tools/macro-canary-runner/alpaca'
+import { failure } from '@/tools/macro-canary-runner/contract'
+import { assertSubmissionWindow, type Window } from '@/tools/macro-canary-runner/market'
+import type { Snapshot } from '@/tools/macro-canary-runner/planner'
 
 export const hashEvidence = (material: unknown) =>
   Effect.fromResult(canonicalHashV1Result(material)).pipe(
