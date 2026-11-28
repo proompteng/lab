@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { Schema } from 'effect'
 
-import { sha256 } from '../../../src/hash'
-import { IsoDateSchema, PositiveIntegerSchema, SymbolSchema, strictParseOptions } from '../../../src/schemas'
+import { sha256 } from '@/src/hash'
+import { IsoDateSchema, PositiveIntegerSchema, SymbolSchema, strictParseOptions } from '@/src/schemas'
 
 export const readReplayFile = (path: string) => {
   const content = readFileSync(path, 'utf8')

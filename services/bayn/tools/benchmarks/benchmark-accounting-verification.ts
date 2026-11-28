@@ -5,11 +5,11 @@ import { pathToFileURL } from 'node:url'
 
 import { Result } from 'effect'
 
-import * as accounting from '../../src/accounting/domain'
-import type { PositionCost } from '../../src/accounting/model'
-import { OrderSide, type Fill } from '../../src/execution/contracts'
-import { sha256 } from '../../src/hash'
-import { makeAccountingHistoryVerifier, type AccountingHistoryVerifier } from '../../src/reconciliation/algebra'
+import * as accounting from '@/src/accounting/domain'
+import type { PositionCost } from '@/src/accounting/model'
+import { OrderSide, type Fill } from '@/src/execution/contracts'
+import { sha256 } from '@/src/hash'
+import { makeAccountingHistoryVerifier, type AccountingHistoryVerifier } from '@/src/reconciliation/algebra'
 
 // From the baseline checkout root, before changing the implementation:
 // bayn_baseline_directory="$(mktemp -d -t bayn-accounting-baseline.XXXXXX)"

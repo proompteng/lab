@@ -1,5 +1,5 @@
-import { blind, listingDates, parameters, universe } from '../../8yr-unseen-intraday-protocol'
-import type { Session } from '../../research-lib/calendar'
+import { blind, listingDates, parameters, universe } from '@/tools/8yr-unseen-intraday-protocol'
+import type { Session } from '@/tools/research-lib/calendar'
 
 const minutes = parameters.barMinutes
 const stride = 6

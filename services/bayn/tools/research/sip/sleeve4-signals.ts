@@ -1,9 +1,6 @@
-import {
-  intradayAlphaCandidateSymbols,
-  intradayAlphaEquitySymbols,
-} from '../../../src/strategy/intraday-alpha/constants'
-import { mean } from '../../midday-research-statistics'
-import type { Candle, Day, Tape } from './sleeve4-data'
+import { intradayAlphaCandidateSymbols, intradayAlphaEquitySymbols } from '@/src/strategy/intraday-alpha/constants'
+import { mean } from '@/tools/midday-research-statistics'
+import type { Candle, Day, Tape } from '@/tools/research/sip/sleeve4-data'
 
 const indexes = ['SPY', 'QQQ', 'SMH', 'IWM'] as const
 const macro = ['IEF', 'VNQ', 'DBC', 'EFA'] as const

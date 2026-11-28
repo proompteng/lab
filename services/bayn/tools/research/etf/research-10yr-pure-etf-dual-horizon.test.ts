@@ -1,9 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 
-import { etfs as premiaEtfs } from '../factors/multi-asset-risk-premia-protocol'
-import { buyingPower, mixes, replayAccount, tradeNoise } from './pure-etf-dual-horizon-account'
-import type { DailyFrame, IntradayDay } from './pure-etf-dual-horizon-data'
-import { bindExitSupplement, executionSupplement, noiseOrders, type NoiseOrder } from './pure-etf-dual-horizon-noise'
+import { etfs as premiaEtfs } from '@/tools/research/factors/multi-asset-risk-premia-protocol'
+import { buyingPower, mixes, replayAccount, tradeNoise } from '@/tools/research/etf/pure-etf-dual-horizon-account'
+import type { DailyFrame, IntradayDay } from '@/tools/research/etf/pure-etf-dual-horizon-data'
+import {
+  bindExitSupplement,
+  executionSupplement,
+  noiseOrders,
+  type NoiseOrder,
+} from '@/tools/research/etf/pure-etf-dual-horizon-noise'
 import {
   attribution,
   bootstrapRisk,
@@ -11,8 +16,8 @@ import {
   spyDrawdownIndices,
   bootstrapProtocol,
   summarize,
-} from './pure-etf-dual-horizon-statistics'
-import { stationaryBootstrap, StationarySampling } from '../../research-lib/statistics'
+} from '@/tools/research/etf/pure-etf-dual-horizon-statistics'
+import { stationaryBootstrap, StationarySampling } from '@/tools/research-lib/statistics'
 
 const quote = (open: number, close = open) => ({ open, high: Math.max(open, close), low: Math.min(open, close), close })
 const order = (overrides: Partial<NoiseOrder> = {}): NoiseOrder => ({

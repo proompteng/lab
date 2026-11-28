@@ -3,12 +3,20 @@ import { parseArgs } from 'node:util'
 import { NodeRuntime } from '@effect/platform-node'
 import { Console, Data, Effect, Redacted } from 'effect'
 
-import { grossLimitBps, MacroRiskMode } from '../../../src/strategy/macro-portfolio/risk'
-import { costSweep, type pairedMetrics, start, targetVolatility } from '../../multi-account-daily-sleeves/walk-forward'
-import { receipts } from './pure-etf-dual-horizon-data'
-import { prepareDaily } from '../sizing/research-3account-capital-allocation'
-import { foldBounds } from '../../research-lib/calendar'
-import { loadFrozenDailyFrames, loadFrozenDailyFramesFromDirectory } from '../macro-etf-core-dual-horizon-data'
+import { grossLimitBps, MacroRiskMode } from '@/src/strategy/macro-portfolio/risk'
+import {
+  costSweep,
+  type pairedMetrics,
+  start,
+  targetVolatility,
+} from '@/tools/multi-account-daily-sleeves/walk-forward'
+import { receipts } from '@/tools/research/etf/pure-etf-dual-horizon-data'
+import { prepareDaily } from '@/tools/research/sizing/research-3account-capital-allocation'
+import { foldBounds } from '@/tools/research-lib/calendar'
+import {
+  loadFrozenDailyFrames,
+  loadFrozenDailyFramesFromDirectory,
+} from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-data'
 
 const first = '2016-11-01'
 const last = '2026-11-25'

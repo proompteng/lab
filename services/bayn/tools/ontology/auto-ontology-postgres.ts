@@ -2,8 +2,8 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, FileSystem, Layer, Option, Path, Redacted, Schema, Stream } from 'effect'
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 
-import { postgresMigrations } from '../../src/db/postgres-migrations'
-import { OntologySyncError, type PreparedAnalysis, verifyReferences } from './sync-auto-ontology-core'
+import { postgresMigrations } from '@/src/db/postgres-migrations'
+import { OntologySyncError, type PreparedAnalysis, verifyReferences } from '@/tools/ontology/sync-auto-ontology-core'
 
 const postgresFailure = (operation: string, message: string, cause: unknown) =>
   new OntologySyncError({ operation, message, cause: Redacted.make(cause) })

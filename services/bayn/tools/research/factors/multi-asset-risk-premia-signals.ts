@@ -1,6 +1,6 @@
 // Frozen Wave 3C equations from 1731c7ede; no selection or retuning in Wave 6C.
-import { annualDays, etfs, grossCap, indexOf } from './multi-asset-risk-premia-protocol'
-import type { Etf, Trial } from './multi-asset-risk-premia-protocol'
+import { annualDays, etfs, grossCap, indexOf } from '@/tools/research/factors/multi-asset-risk-premia-protocol'
+import type { Etf, Trial } from '@/tools/research/factors/multi-asset-risk-premia-protocol'
 
 export interface Bar {
   readonly open: number

@@ -1,7 +1,12 @@
 import { expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
-import { BaynKnowledge, KnowledgeDelta, knowledgeDeltaJsonSchema, strictKnowledge } from './auto-ontology-knowledge'
+import {
+  BaynKnowledge,
+  KnowledgeDelta,
+  knowledgeDeltaJsonSchema,
+  strictKnowledge,
+} from '@/tools/ontology/auto-ontology-knowledge'
 import {
   AcronymRow,
   AnalysisRow,
@@ -13,7 +18,7 @@ import {
   RuleRow,
   SyncMode,
   verifyReferences,
-} from './sync-auto-ontology-core'
+} from '@/tools/ontology/sync-auto-ontology-core'
 
 const seedJson: unknown = await Bun.file(
   new URL('../../../../docs/bayn/ontology/bayn-knowledge.json', import.meta.url),

@@ -1,14 +1,11 @@
 import { createHash } from 'node:crypto'
 import { Result, Schema } from 'effect'
 
-import { MarketCalendarQueryBase } from '../../../src/broker/alpaca/model'
-import { normalizeMarketCalendarResult } from '../../../src/broker/alpaca/normalizers'
-import { IsoDateSchema, type IsoDate } from '../../../src/schemas'
-import {
-  intradayAlphaBenchmarkSymbol,
-  intradayAlphaCandidateSymbols,
-} from '../../../src/strategy/intraday-alpha/policy'
-import type { RawBar } from '../intraday/verify-intraday-alpha-replay'
+import { MarketCalendarQueryBase } from '@/src/broker/alpaca/model'
+import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
+import { IsoDateSchema, type IsoDate } from '@/src/schemas'
+import { intradayAlphaBenchmarkSymbol, intradayAlphaCandidateSymbols } from '@/src/strategy/intraday-alpha/policy'
+import type { RawBar } from '@/tools/research/intraday/verify-intraday-alpha-replay'
 
 export const symbols = [...intradayAlphaCandidateSymbols, intradayAlphaBenchmarkSymbol].sort()
 const symbolIndex = new Map(symbols.map((symbol, index) => [symbol, index]))

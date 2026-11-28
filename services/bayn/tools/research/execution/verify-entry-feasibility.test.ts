@@ -7,17 +7,17 @@ import {
   entryCompletionFixture,
   entryEvaluationRequestFixture,
   stagedCheckpointFixture,
-} from '../../../src/jev/entry-inference.test-support'
-import { JevOutcome, makeJevEvaluationReceipt, makeJevEvaluationRequest } from '../../../src/jev/evidence'
-import { JevFailure } from '../../../src/jev/contract'
-import { prepareEntryInferenceInput } from '../../../src/jev/entry-inference-input'
-import { JevResolutionStatus, makeJevResolution } from '../../../src/jev/resolution'
+} from '@/src/jev/entry-inference.test-support'
+import { JevOutcome, makeJevEvaluationReceipt, makeJevEvaluationRequest } from '@/src/jev/evidence'
+import { JevFailure } from '@/src/jev/contract'
+import { prepareEntryInferenceInput } from '@/src/jev/entry-inference-input'
+import { JevResolutionStatus, makeJevResolution } from '@/src/jev/resolution'
 import {
   entryCompletionFixture as retainedCompletionFixture,
   entryEvaluationRequestFixture as retainedRequestFixture,
   makeFundedEvaluationReceipt,
-} from '../../../src/jev/funded-entry.test-support'
-import { verifyEntryFeasibility } from './verify-entry-feasibility'
+} from '@/src/jev/funded-entry.test-support'
+import { verifyEntryFeasibility } from '@/tools/research/execution/verify-entry-feasibility'
 
 const stagedRow = (symbol: string) => {
   const request = entryEvaluationRequestFixture(undefined, symbol)

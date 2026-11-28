@@ -9,11 +9,11 @@ import { Cause, ConfigProvider, Effect, Exit, Fiber, Layer, Result, Schema } fro
 import { FetchHttpClient } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
-import { Side, type Bar, type OrderRequest, type Position } from './alpaca'
-import { Mode, TimeInForce } from './contract'
-import { etfs, macroInputs, type Etf } from './signals'
-import { buildScorecard } from '../reports/multi-horizon-scorecard-core'
-import { parseOptions, runRebalance } from './run-macro-canary-etf-rebalance'
+import { Side, type Bar, type OrderRequest, type Position } from '@/tools/macro-canary-runner/alpaca'
+import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
+import { etfs, macroInputs, type Etf } from '@/tools/macro-canary-runner/signals'
+import { buildScorecard } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
+import { parseOptions, runRebalance } from '@/tools/macro-canary-runner/run-macro-canary-etf-rebalance'
 
 const accountId = '11111111-1234-4234-8123-000000000001'
 const otherId = '11111111-1234-4234-8123-000000000002'

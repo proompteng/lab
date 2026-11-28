@@ -1,8 +1,15 @@
 import { Config, Effect, Redacted, Schema } from 'effect'
 import { HttpClient, HttpClientRequest, type HttpClientResponse, type HttpMethod } from 'effect/http'
 
-import type { BaynKnowledge } from './auto-ontology-knowledge'
-import { AcronymRow, AnalysisRow, NamedRow, OntologySyncError, planUpserts, RuleRow } from './sync-auto-ontology-core'
+import type { BaynKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
+import {
+  AcronymRow,
+  AnalysisRow,
+  NamedRow,
+  OntologySyncError,
+  planUpserts,
+  RuleRow,
+} from '@/tools/ontology/sync-auto-ontology-core'
 
 export const ruleTagName = 'Bayn canonical rule'
 const SqlValidation = Schema.Struct({ data: Schema.Struct({ valid: Schema.Boolean, sql: Schema.String }) })

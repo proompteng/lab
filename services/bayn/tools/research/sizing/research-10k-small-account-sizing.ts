@@ -3,18 +3,22 @@ import { parseArgs } from 'node:util'
 import { NodeRuntime } from '@effect/platform-node'
 import { Console, Data, Effect, Logger, Result } from 'effect'
 
-import { sha256 } from '../../../src/hash'
-import { rebalanceDue, withShyCarry } from '../../../src/strategy/macro-etf-core/planner'
-import { asset, type Etf, parameters, Profile, universe } from '../../../src/strategy/macro-etf-core/policy'
-import { replayMacroEtfCoreSignals } from '../../../src/strategy/macro-etf-core/signals'
-import { outsideDriftBand } from '../../macro-canary-runner/planner'
-import { coexistenceWeights } from '../../macro-etf-core-runner/allocation'
-import { intradaySymbols, RunnerProfile } from '../../macro-etf-core-runner/contract'
-import { receipts } from '../etf/pure-etf-dual-horizon-data'
-import { elapsedDays, requireAlignedSessions } from '../../research-lib/calendar'
-import { dailySharpe, mean, sum } from '../../research-lib/statistics'
-import { closeEvidence, type DailyFrame, loadFrozenDailyFrames } from '../macro-etf-core-dual-horizon-data'
-import { wave5dTargets } from '../macro-etf-core-wave5d'
+import { sha256 } from '@/src/hash'
+import { rebalanceDue, withShyCarry } from '@/src/strategy/macro-etf-core/planner'
+import { asset, type Etf, parameters, Profile, universe } from '@/src/strategy/macro-etf-core/policy'
+import { replayMacroEtfCoreSignals } from '@/src/strategy/macro-etf-core/signals'
+import { outsideDriftBand } from '@/tools/macro-canary-runner/planner'
+import { coexistenceWeights } from '@/tools/macro-etf-core-runner/allocation'
+import { intradaySymbols, RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
+import { receipts } from '@/tools/research/etf/pure-etf-dual-horizon-data'
+import { elapsedDays, requireAlignedSessions } from '@/tools/research-lib/calendar'
+import { dailySharpe, mean, sum } from '@/tools/research-lib/statistics'
+import {
+  closeEvidence,
+  type DailyFrame,
+  loadFrozenDailyFrames,
+} from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-data'
+import { wave5dTargets } from '@/tools/research/macro-etf-core/macro-etf-core-wave5d'
 
 const profiles = [RunnerProfile.F4, RunnerProfile.F2, RunnerProfile.Equal, 'O1'] as const
 type SizingProfile = (typeof profiles)[number]

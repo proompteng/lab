@@ -6,7 +6,7 @@ import { Clock, Deferred, Effect, Exit, FileSystem, Fiber, Layer, Schedule, Stre
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 import { ChildProcessSpawner } from 'effect/process'
 
-import { observeNativeStartupFailure } from '../../tools/ci/test-native-process-diagnostics'
+import { observeNativeStartupFailure } from '@/tools/ci/test-native-process-diagnostics'
 import { sha256 } from '../hash'
 import { inferResearch } from '../research-inference/client'
 import { verifyResearchReceipt } from '../research-inference/store'

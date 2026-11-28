@@ -5,11 +5,11 @@ import { join, resolve } from 'node:path'
 import { NodeServices } from '@effect/platform-node'
 import { Cause, Effect, Result, Schema } from 'effect'
 
-import { canonicalHashV1Result } from '../../src/hash'
-import { JevRequestSchema } from '../../src/jev/contract'
-import { jevInstructions } from '../../src/jev/instructions'
-import { JevInstructionsSchema } from '../../src/jev/instructions-contract'
-import { buildJevInstructionVariant, jevInstructionsBuildPlugin } from './jev-instruction-variant'
+import { canonicalHashV1Result } from '@/src/hash'
+import { JevRequestSchema } from '@/src/jev/contract'
+import { jevInstructions } from '@/src/jev/instructions'
+import { JevInstructionsSchema } from '@/src/jev/instructions-contract'
+import { buildJevInstructionVariant, jevInstructionsBuildPlugin } from '@/tools/jev/jev-instruction-variant'
 
 const root = resolve(import.meta.dir, '../../../..')
 const instructionModule = join(root, 'services/bayn/src/jev/instructions.ts')

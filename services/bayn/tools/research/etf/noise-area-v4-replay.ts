@@ -1,5 +1,5 @@
-import { advanceChandelier, openChandelier } from '../../../src/strategy/etf-noise-area/v4/exit-plan'
-import { Enhancement, EnhancementSchema, v4Rules } from '../../../src/strategy/etf-noise-area/v4/policy'
+import { advanceChandelier, openChandelier } from '@/src/strategy/etf-noise-area/v4/exit-plan'
+import { Enhancement, EnhancementSchema, v4Rules } from '@/src/strategy/etf-noise-area/v4/policy'
 import {
   Direction,
   breadthSymbols,
@@ -8,7 +8,7 @@ import {
   observeCheckpoint,
   type CandidateSymbol,
   type Checkpoint,
-} from '../../../src/strategy/etf-noise-area/v4/signals'
+} from '@/src/strategy/etf-noise-area/v4/signals'
 
 import {
   baskets,
@@ -19,9 +19,9 @@ import {
   createReplay,
   markedGrossBound,
   prepare,
-} from '../../noise-area-study-replay'
-import type { Day, Ledger, Prepared } from '../../noise-area-study-replay'
-import { base } from '../../research-10yr-qqq-smh-conditioning'
+} from '@/tools/noise-area-study-replay'
+import type { Day, Ledger, Prepared } from '@/tools/noise-area-study-replay'
+import { base } from '@/tools/research-10yr-qqq-smh-conditioning'
 
 export const armId = (enhancements: readonly Enhancement[]) => enhancements.join('+') || 'B0'
 export const arms = Object.values(EnhancementSchema.enums).reduce<readonly (readonly Enhancement[])[]>(

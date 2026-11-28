@@ -20,7 +20,8 @@ The [tools directory](tools/) groups commands with their tests. Use `reports/` f
 `operations/` for cutovers and maintenance, `market-data/` for history and feed checks, and `ontology/` for
 catalog publication. Strategy studies live under `research/` by subject. Each portfolio runner owns its CLI.
 Build and test drivers live in `ci/`, frozen-control tooling in `control/`, Jev tooling in `jev/`, and
-performance measurements in `benchmarks/`. Research files at the top level are inputs whose paths and contents
+performance measurements in `benchmarks/`. Import Bayn modules from the service root, for example
+`@/src/hash` or `@/tools/research-lib/calendar`. Research files at the top level are inputs whose paths and contents
 are recorded in published experiment freezes.
 
 See the [Bayn documentation index](../../docs/bayn/README.md) for production runbooks, architecture, and retained evidence.
@@ -80,7 +81,7 @@ week and one portfolio receipt per observed execution session. The tool checks h
 stable account bindings (v3 QQQ/SMH, $10,000 F4, $10,000 O1), and rejects malformed or cross-wired inputs before output.
 
 ```sh
-bun services/bayn/tools/reports/bayn-weekly-attribution-report.ts \
+bun services/bayn/tools/reports/weekly-attribution/bayn-weekly-attribution-report.ts \
   --audit /private/intraday-week.json \
   --sleeve-receipt /private/portfolio-monday.json \
   --sleeve-receipt /private/portfolio-tuesday.json \
@@ -1492,9 +1493,9 @@ rejected; `--allow-live-endpoint` permits GETs to the official live origin. Use 
 to intentionally omit both sleeve checks; incomplete credentials otherwise fail the isolation check.
 
 ```sh
-bun services/bayn/tools/operations/verify-monday-cutover.ts --phase pre-open --format markdown --require-standby
-bun services/bayn/tools/operations/verify-monday-cutover.ts --phase post-flatten --require-standby
-bun services/bayn/tools/operations/verify-monday-cutover.ts --phase post-cutover --require-standby \
+bun services/bayn/tools/operations/cutover/verify-monday-cutover.ts --phase pre-open --format markdown --require-standby
+bun services/bayn/tools/operations/cutover/verify-monday-cutover.ts --phase post-flatten --require-standby
+bun services/bayn/tools/operations/cutover/verify-monday-cutover.ts --phase post-cutover --require-standby \
   --expected-policy-hash "$reviewed_v3_behavior_hash" --output monday-post-cutover.json
 ```
 

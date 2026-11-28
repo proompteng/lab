@@ -1,5 +1,5 @@
-import { makeBars, type Bars, type Market } from './pairs-pead-data'
-import { listing, priorSessions, rvolMinimum, wdcReset } from './pairs-pead-protocol'
+import { makeBars, type Bars, type Market } from '@/tools/research/equities/pairs-pead-data'
+import { listing, priorSessions, rvolMinimum, wdcReset } from '@/tools/research/equities/pairs-pead-protocol'
 
 export const requireBars = (market: Market, symbol: string): Bars => {
   const series = market.series.get(symbol)

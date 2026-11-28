@@ -5,7 +5,7 @@ import { join } from 'node:path'
 
 import { Cause, Deferred, Effect, Exit, Fiber, FileSystem, Redacted, Result } from 'effect'
 
-import { shortEligibilityFixture } from '../../src/execution/equity-short.test-support'
+import { shortEligibilityFixture } from '@/src/execution/equity-short.test-support'
 import {
   Anomaly,
   decodeCorporateActionHygieneEvidence,
@@ -16,9 +16,9 @@ import {
   Sleeve,
   verifyCorporateActionHygiene,
   type CorporateActionHygieneEvidence,
-} from './corporate-action-hygiene-core'
-import { BarAdjustment } from '../macro-canary-runner/alpaca'
-import { runCorporateActionHygiene } from './verify-corporate-action-hygiene'
+} from '@/tools/market-data/corporate-action-hygiene-core'
+import { BarAdjustment } from '@/tools/macro-canary-runner/alpaca'
+import { runCorporateActionHygiene } from '@/tools/market-data/verify-corporate-action-hygiene'
 
 const previousSession = '2026-11-20'
 const session = '2026-11-23'

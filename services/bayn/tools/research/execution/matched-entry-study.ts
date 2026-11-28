@@ -1,15 +1,15 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Effect, FileSystem, Layer, Logger, Schema, Stdio, Stream } from 'effect'
-import { sha256 } from '../../../src/hash'
+import { sha256 } from '@/src/hash'
 import {
   MatchedStudyInputSchema,
   MatchedRegistrationSchema,
   runMatchedEntryStudy,
-} from '../../../src/intraday-replay/matched-entry-study'
-import { SignalStudyFailure } from '../../../src/intraday-replay/signal-study'
-import { validateBacktestSourceReceipt } from '../../../src/intraday-replay/source'
-import { verifyRegisteredCheckout } from '../../../src/intraday-replay/registered-checkout'
-import { strictParseOptions } from '../../../src/schemas'
+} from '@/src/intraday-replay/matched-entry-study'
+import { SignalStudyFailure } from '@/src/intraday-replay/signal-study'
+import { validateBacktestSourceReceipt } from '@/src/intraday-replay/source'
+import { verifyRegisteredCheckout } from '@/src/intraday-replay/registered-checkout'
+import { strictParseOptions } from '@/src/schemas'
 
 const matchedEntryUsage =
   'Usage: node dist/research/matched-entry-study.js --input <json> --input-sha256 <sha256> --registration <json> --registration-sha256 <sha256> --arrivals <ndjson.gz> --source-receipt <json> --source-receipt-sha256 <sha256> --output <new-json> | --help'

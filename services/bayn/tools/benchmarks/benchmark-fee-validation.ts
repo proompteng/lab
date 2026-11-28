@@ -2,11 +2,11 @@ import { createHash } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { Result } from 'effect'
 
-import { cryptoMaximumTakerFeeBps } from '../../src/broker/crypto-fees'
-import { jevEntryEconomics } from '../../src/jev/entry-economics'
-import { defaultJevProtocolDocument } from '../../src/jev/protocol'
-import { calculateSessionFees, equityTafRate } from '../../src/strategy/execution-model/fees'
-import { intradayExecutionModel } from '../../src/strategy/intraday-market'
+import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
+import { jevEntryEconomics } from '@/src/jev/entry-economics'
+import { defaultJevProtocolDocument } from '@/src/jev/protocol'
+import { calculateSessionFees, equityTafRate } from '@/src/strategy/execution-model/fees'
+import { intradayExecutionModel } from '@/src/strategy/intraday-market'
 
 const serialize = (value: unknown) =>
   JSON.stringify(value, (_, item) => (typeof item === 'bigint' ? String(item) : item))

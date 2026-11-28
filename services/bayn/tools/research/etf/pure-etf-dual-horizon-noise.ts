@@ -1,4 +1,4 @@
-import type { IntradayDay } from './pure-etf-dual-horizon-data'
+import type { IntradayDay } from '@/tools/research/etf/pure-etf-dual-horizon-data'
 
 export const noiseRosters = {
   I1: ['QQQ', 'SMH'],

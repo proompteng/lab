@@ -1,10 +1,10 @@
-import { cryptoMaximumTakerFeeBps } from '../../src/broker/crypto-fees'
+import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
 import { Result, Schema } from 'effect'
-import { canonicalHashV1Result } from '../../src/hash'
-import { PositiveMicrosSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '../../src/schemas'
-import { cryptoTakerFeeSchedule, receivedCryptoFee } from '../../src/strategy/execution-model/fees'
-import { jevBreakEvenExitBid } from '../../src/jev/liquidation-economics'
-import type { JevProtocol } from '../../src/jev/protocol'
+import { canonicalHashV1Result } from '@/src/hash'
+import { PositiveMicrosSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '@/src/schemas'
+import { cryptoTakerFeeSchedule, receivedCryptoFee } from '@/src/strategy/execution-model/fees'
+import { jevBreakEvenExitBid } from '@/src/jev/liquidation-economics'
+import type { JevProtocol } from '@/src/jev/protocol'
 
 const Coin = Schema.Struct({ kind: Schema.Literal('COIN'), quantityAtoms: PositiveMicrosSchema })
 const Cash = Schema.Struct({ kind: Schema.Literal('CASH'), cashMicros: PositiveMicrosSchema })

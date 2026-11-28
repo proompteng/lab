@@ -1,8 +1,14 @@
 import { S3Client } from 'bun'
 import { Config, Data, Effect, Redacted, Schema } from 'effect'
 
-import { normalizeResearchCalendar, sha256, type Session } from '../../research-orb-zab-data'
-import { firstDay, lastDay, listings, symbols, validationEnd } from './research-sip-momentum-protocol'
+import { normalizeResearchCalendar, sha256, type Session } from '@/tools/research-orb-zab-data'
+import {
+  firstDay,
+  lastDay,
+  listings,
+  symbols,
+  validationEnd,
+} from '@/tools/research/sip/research-sip-momentum-protocol'
 
 const prefix = 'bayn-research-datasets/2026-11-27'
 const manifestKey = `${prefix}-sip-multiyear/MANIFEST.json`

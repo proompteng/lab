@@ -1,6 +1,6 @@
 import { Data, Redacted, Result, Schema, SchemaIssue } from 'effect'
 
-import { EquityShortEligibilitySchema, equityShortIsEligible } from '../../src/execution/equity-short'
+import { EquityShortEligibilitySchema, equityShortIsEligible } from '@/src/execution/equity-short'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema,
@@ -8,8 +8,8 @@ import {
   SignalRowSymbolSchema,
   UtcInstantSchema,
   strictParseOptions,
-} from '../../src/schemas'
-import { AccountId, BarAdjustment } from '../macro-canary-runner/alpaca'
+} from '@/src/schemas'
+import { AccountId, BarAdjustment } from '@/tools/macro-canary-runner/alpaca'
 
 export enum Sleeve {
   B0 = 'B0',

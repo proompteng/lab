@@ -2,7 +2,7 @@ import { NodeHttpClient, NodeRuntime, NodeServices } from '@effect/platform-node
 import { Config, Data, Effect, Layer, Option, Redacted, Result, Schedule, Schema, Stdio, Stream } from 'effect'
 import { HttpClient, HttpClientRequest } from 'effect/http'
 
-import { GitSourceRevisionSchema, Sha256Schema, strictParseOptions } from '../../src/schemas'
+import { GitSourceRevisionSchema, Sha256Schema, strictParseOptions } from '@/src/schemas'
 
 const serviceName = 'BaynBrokerObservations'
 const requiredStreamingHandlers = [

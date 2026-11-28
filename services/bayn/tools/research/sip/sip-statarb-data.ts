@@ -6,8 +6,14 @@ import { createGunzip } from 'node:zlib'
 import { Config, Effect, Redacted, Schema } from 'effect'
 import { S3Client } from 'bun'
 
-import { normalizeResearchCalendar } from '../../research-orb-zab-data'
-import { firstDay, lastDay, listingStarts, sectorGroups, type Universe } from './sip-statarb-protocol'
+import { normalizeResearchCalendar } from '@/tools/research-orb-zab-data'
+import {
+  firstDay,
+  lastDay,
+  listingStarts,
+  sectorGroups,
+  type Universe,
+} from '@/tools/research/sip/sip-statarb-protocol'
 
 const prefix = 'bayn-research-datasets/2026-11-27-sip-multiyear'
 const barsName = 'alpaca_sip_5m_rth_62sym_20240102_20261125.tsv.gz'

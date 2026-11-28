@@ -1,9 +1,9 @@
-import { elapsedDays } from '../../research-lib/calendar'
-import { borrow, etfs as canaryEtfs, mix, sellFee } from '../../etf-canary-macro-protocol'
-import { executionRule } from '../../etf-canary-macro-signals'
-import { etfs as premiaEtfs } from '../factors/multi-asset-risk-premia-protocol'
-import { etfs, type DailyFrame } from './pure-etf-dual-horizon-data'
-import { noiseRosters, type NoiseId, type NoiseOrder } from './pure-etf-dual-horizon-noise'
+import { elapsedDays } from '@/tools/research-lib/calendar'
+import { borrow, etfs as canaryEtfs, mix, sellFee } from '@/tools/etf-canary-macro-protocol'
+import { executionRule } from '@/tools/etf-canary-macro-signals'
+import { etfs as premiaEtfs } from '@/tools/research/factors/multi-asset-risk-premia-protocol'
+import { etfs, type DailyFrame } from '@/tools/research/etf/pure-etf-dual-horizon-data'
+import { noiseRosters, type NoiseId, type NoiseOrder } from '@/tools/research/etf/pure-etf-dual-horizon-noise'
 
 export const initialEquity = 100_000
 export const costs = [1, 2, 5, 10] as const

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { collectBars, sha256, type Session } from '../../etf-canary-macro-data'
+import { collectBars, sha256, type Session } from '@/tools/etf-canary-macro-data'
 import {
   asset,
   etfs,
@@ -12,8 +12,8 @@ import {
   shy,
   trialId,
   type Canary,
-} from '../../etf-canary-macro-protocol'
-import { marks, needsTrade, replay, trades } from '../../etf-canary-macro-replay'
+} from '@/tools/etf-canary-macro-protocol'
+import { marks, needsTrade, replay, trades } from '@/tools/etf-canary-macro-replay'
 import {
   canaryProtection,
   features,
@@ -21,9 +21,9 @@ import {
   riskParity,
   targets,
   trendSignal,
-} from '../../etf-canary-macro-signals'
-import { bootstrapP, stationaryBlocks, summarize } from '../../etf-canary-macro-statistics'
-import { verifyPublished } from '../../research-etf-canary-macro-v2'
+} from '@/tools/etf-canary-macro-signals'
+import { bootstrapP, stationaryBlocks, summarize } from '@/tools/etf-canary-macro-statistics'
+import { verifyPublished } from '@/tools/research-etf-canary-macro-v2'
 
 const spy = asset('SPY')
 const uup = asset('UUP')

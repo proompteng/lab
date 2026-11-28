@@ -1,6 +1,6 @@
 import { Data, Redacted, Result, Schema } from 'effect'
 
-import type { Analysis, BaynKnowledge } from './auto-ontology-knowledge'
+import type { Analysis, BaynKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
 
 export enum SyncMode {
   DryRun = 'dry-run',

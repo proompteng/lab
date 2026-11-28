@@ -23,7 +23,7 @@ current configuration; use the existing [read-only post-close audit](intraday-v2
 with its approved database identity and the provider's actual regular close:
 
 ```sh
-bun services/bayn/tools/reports/audit-intraday-alpha-session.ts \
+bun services/bayn/tools/reports/intraday-alpha/audit-intraday-alpha-session.ts \
   --session "${SESSION:?set the New York session date}" \
   --account "${PAPER_ACCOUNT:?set the verified Account 1 ID}" \
   --regular-close "${CLOSE_ET:?set the provider close in HH:MM ET}"

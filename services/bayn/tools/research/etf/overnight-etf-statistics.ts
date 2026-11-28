@@ -1,7 +1,7 @@
-import { dailySharpe, deflatedSharpe, mean, sum } from '../../midday-research-statistics'
-import { capital, splits } from '../../noise-area-study-replay'
-import { stationaryBootstrap } from '../../noise-area-study-statistics'
-import { type Session, universe } from '../../vol-regime-carry-data'
+import { dailySharpe, deflatedSharpe, mean, sum } from '@/tools/midday-research-statistics'
+import { capital, splits } from '@/tools/noise-area-study-replay'
+import { stationaryBootstrap } from '@/tools/noise-area-study-statistics'
+import { type Session, universe } from '@/tools/vol-regime-carry-data'
 
 export const sellFee = 0.21 / 10_000
 const annualization = Math.sqrt(252)

@@ -1,6 +1,6 @@
 import { ClickhouseClient } from '@effect/sql-clickhouse'
 import { DateTime, Effect, FileSystem, Schema } from 'effect'
-import { canonicalJsonV1Result, sha256 } from '../../src/hash'
+import { canonicalJsonV1Result, sha256 } from '@/src/hash'
 import {
   HistoricalDatasetFailure,
   decodeHistoricalManifest,
@@ -8,10 +8,10 @@ import {
   readHistoricalDataset,
   type HistoricalDataset,
   type HistoricalChunk,
-} from '../../src/market-data/alpaca-history/dataset'
-import { StoredHistoricalCaptureSchema, type StoredHistoricalCapture } from '../../src/market-data/alpaca-history/model'
-import { Sha256Schema, UnsignedMicrosSchema, strictParseOptions } from '../../src/schemas'
-import { writeImmutableDatasetFile } from './backfill'
+} from '@/src/market-data/alpaca-history/dataset'
+import { StoredHistoricalCaptureSchema, type StoredHistoricalCapture } from '@/src/market-data/alpaca-history/model'
+import { Sha256Schema, UnsignedMicrosSchema, strictParseOptions } from '@/src/schemas'
+import { writeImmutableDatasetFile } from '@/tools/market-data/backfill'
 
 const MarketRecordSchema = Schema.Struct({
   record_id: Sha256Schema,

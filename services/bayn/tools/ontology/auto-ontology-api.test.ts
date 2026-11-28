@@ -3,9 +3,9 @@ import { Cause, ConfigProvider, Effect, Exit, Fiber, Layer, Schema } from 'effec
 import { FetchHttpClient } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
-import { provideTestLayer } from '../../src/effect-test-support'
-import { applyKnowledge, loadApplyConfig, ruleTagName } from './auto-ontology-api'
-import { BaynKnowledge, strictKnowledge } from './auto-ontology-knowledge'
+import { provideTestLayer } from '@/src/effect-test-support'
+import { applyKnowledge, loadApplyConfig, ruleTagName } from '@/tools/ontology/auto-ontology-api'
+import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
 
 const seed = Schema.decodeUnknownSync(
   BaynKnowledge,

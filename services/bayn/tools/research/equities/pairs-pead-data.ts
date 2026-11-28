@@ -6,7 +6,7 @@ import { createGunzip } from 'node:zlib'
 import { S3Client } from 'bun'
 import { Config, Redacted, Schema } from 'effect'
 
-import { end, listing, splits, type Frequency } from './pairs-pead-protocol'
+import { end, listing, splits, type Frequency } from '@/tools/research/equities/pairs-pead-protocol'
 
 const prefix = 'bayn-research-datasets/2026-11-27-sip-multiyear/'
 const calendarKey = 'bayn-research-datasets/2026-11-27/calendar_2024_2026.json'

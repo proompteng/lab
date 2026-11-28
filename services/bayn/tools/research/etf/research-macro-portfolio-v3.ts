@@ -7,17 +7,17 @@ import {
   prepareCashWalkForward,
   replayFrozenPair,
   start,
-} from '../../multi-account-daily-sleeves/walk-forward'
-import { cashV3Rules, replayCashV3 } from '../../multi-account-daily-sleeves/walk-forward-v3'
-import { loadDevelopment, loadHoldout, withArchive } from '../../noise-area-study-data'
-import { baskets, capital, createReplay, netAt, prepare } from '../../noise-area-study-replay'
-import { receipts } from './pure-etf-dual-horizon-data'
-import { base, verifyBaseline } from '../../research-10yr-qqq-smh-conditioning'
-import { prepareDaily } from '../sizing/research-3account-capital-allocation'
-import { foldBounds, requireAlignedSessions } from '../../research-lib/calendar'
-import { pearson } from '../../research-orb-zab-statistics'
-import { costs } from '../macro-etf-core-dual-horizon-account'
-import { loadFrozenDailyFrames } from '../macro-etf-core-dual-horizon-data'
+} from '@/tools/multi-account-daily-sleeves/walk-forward'
+import { cashV3Rules, replayCashV3 } from '@/tools/multi-account-daily-sleeves/walk-forward-v3'
+import { loadDevelopment, loadHoldout, withArchive } from '@/tools/noise-area-study-data'
+import { baskets, capital, createReplay, netAt, prepare } from '@/tools/noise-area-study-replay'
+import { receipts } from '@/tools/research/etf/pure-etf-dual-horizon-data'
+import { base, verifyBaseline } from '@/tools/research-10yr-qqq-smh-conditioning'
+import { prepareDaily } from '@/tools/research/sizing/research-3account-capital-allocation'
+import { foldBounds, requireAlignedSessions } from '@/tools/research-lib/calendar'
+import { pearson } from '@/tools/research-orb-zab-statistics'
+import { costs } from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-account'
+import { loadFrozenDailyFrames } from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-data'
 
 class MacroCashStudyError extends Data.TaggedError('MacroCashStudyError')<{
   readonly message: string

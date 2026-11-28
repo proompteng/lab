@@ -1,6 +1,6 @@
 import { SQL } from 'bun'
 import { afterAll } from 'bun:test'
-import { localPostgresTestUrl, postgresFilePrefix } from './postgres-test-databases'
+import { localPostgresTestUrl, postgresFilePrefix } from '@/tools/ci/postgres-test-databases'
 
 const url = localPostgresTestUrl(process.env['BAYN_TEST_POSTGRES_URL'])
 const prefix = postgresFilePrefix(process.env['BAYN_TEST_POSTGRES_FILE_PREFIX'])

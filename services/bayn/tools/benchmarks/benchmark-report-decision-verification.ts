@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { getHeapStatistics } from 'node:v8'
 import { Schema } from 'effect'
 
-import type { verifyPerformanceDecisions } from '../../src/forward-performance/postgres/projection'
+import type { verifyPerformanceDecisions } from '@/src/forward-performance/postgres/projection'
 
 const InputRow = Schema.Struct({
   cycle_id: Schema.String,

@@ -1,4 +1,4 @@
-import { barOffset, Field, type Day, type Panel } from './sip-statarb-data'
+import { barOffset, Field, type Day, type Panel } from '@/tools/research/sip/sip-statarb-data'
 import {
   grossCapUsd,
   costs,
@@ -9,7 +9,7 @@ import {
   type Signal,
   type Trial,
   type Universe,
-} from './sip-statarb-protocol'
+} from '@/tools/research/sip/sip-statarb-protocol'
 
 type Side = 1 | -1
 interface PriorDay {

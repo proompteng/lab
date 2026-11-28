@@ -7,7 +7,7 @@ import {
   JevAcceptanceError,
   JevAcceptanceVersion,
   JevNumericalVerdict,
-} from '../../src/jev/acceptance'
+} from '@/src/jev/acceptance'
 
 const main = Effect.gen(function* () {
   const args = process.argv.slice(2)

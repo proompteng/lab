@@ -4,10 +4,10 @@ import { parseArgs } from 'node:util'
 import { NodeRuntime } from '@effect/platform-node'
 import { Data, Effect, Result, Schema } from 'effect'
 
-import { canonicalHashV1Result, sha256 } from '../../../src/hash'
-import { type Etf, EtfSchema, Profile, universe } from '../../../src/strategy/macro-etf-core/policy'
-import { closeSnapshotSchema, replayMacroEtfCoreSignals } from '../../../src/strategy/macro-etf-core/signals'
-import { loadDevelopment, loadHoldout, withArchive } from '../../noise-area-study-data'
+import { canonicalHashV1Result, sha256 } from '@/src/hash'
+import { type Etf, EtfSchema, Profile, universe } from '@/src/strategy/macro-etf-core/policy'
+import { closeSnapshotSchema, replayMacroEtfCoreSignals } from '@/src/strategy/macro-etf-core/signals'
+import { loadDevelopment, loadHoldout, withArchive } from '@/tools/noise-area-study-data'
 import {
   baskets,
   budgetedShares,
@@ -16,19 +16,19 @@ import {
   createReplay,
   type Ledger,
   prepare,
-} from '../../noise-area-study-replay'
-import { receipts, tapeReceipt } from '../etf/pure-etf-dual-horizon-data'
-import { base, verifyBaseline } from '../../research-10yr-qqq-smh-conditioning'
-import { countArchiveLines, withS3Archive } from '../../research-lib/s3-archive'
-import type { Bar, DailyFrame } from '../macro-etf-core-dual-horizon-data'
-import { wave5dTargets } from '../macro-etf-core-wave5d'
+} from '@/tools/noise-area-study-replay'
+import { receipts, tapeReceipt } from '@/tools/research/etf/pure-etf-dual-horizon-data'
+import { base, verifyBaseline } from '@/tools/research-10yr-qqq-smh-conditioning'
+import { countArchiveLines, withS3Archive } from '@/tools/research-lib/s3-archive'
+import type { Bar, DailyFrame } from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-data'
+import { wave5dTargets } from '@/tools/research/macro-etf-core/macro-etf-core-wave5d'
 import {
   type DailySession,
   type IntradayLeg,
   type IntradaySession,
   IntradayVariant,
   studyCapitalAllocation,
-} from './three-account-capital-core'
+} from '@/tools/research/sizing/three-account-capital-core'
 
 const rosters = {
   [IntradayVariant.B0]: baskets.B0,

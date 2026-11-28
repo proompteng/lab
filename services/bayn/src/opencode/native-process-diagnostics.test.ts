@@ -19,7 +19,7 @@ import {
   parseNativeProcessStatus,
   parseNativeProcessSyscall,
   parseNativeProcessWaitChannel,
-} from '../../tools/ci/test-native-process-diagnostics'
+} from '@/tools/ci/test-native-process-diagnostics'
 
 const pid = ChildProcessSpawner.ProcessId(process.pid + 10000)
 const child = { pid, isRunning: Effect.succeed(true) }

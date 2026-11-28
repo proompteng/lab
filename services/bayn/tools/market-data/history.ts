@@ -1,12 +1,12 @@
 import { ClickhouseClient } from '@effect/sql-clickhouse'
 import { NodeHttpClient, NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Config, Effect, FileSystem, Layer, Logger, Redacted, Schema, Stdio, Stream } from 'effect'
-import { HistoricalDatasetFailure, HistoricalDatasetRequestSchema } from '../../src/market-data/alpaca-history/dataset'
-import { Sha256Schema, StrictNonEmptyStringSchema, strictParseOptions } from '../../src/schemas'
-import { canonicalJsonV1Result } from '../../src/hash'
-import { backfillAlpacaHistory, writeImmutableDatasetFile } from './backfill'
-import { HistoricalExportRequestSchema, exportHistoricalDataset } from './history-export'
-import { publishHistoricalDataset, restoreHistoricalDataset } from './history-store'
+import { HistoricalDatasetFailure, HistoricalDatasetRequestSchema } from '@/src/market-data/alpaca-history/dataset'
+import { Sha256Schema, StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
+import { canonicalJsonV1Result } from '@/src/hash'
+import { backfillAlpacaHistory, writeImmutableDatasetFile } from '@/tools/market-data/backfill'
+import { HistoricalExportRequestSchema, exportHistoricalDataset } from '@/tools/market-data/history-export'
+import { publishHistoricalDataset, restoreHistoricalDataset } from '@/tools/market-data/history-store'
 
 const HistoryJobSchema = Schema.Union([
   Schema.Struct({

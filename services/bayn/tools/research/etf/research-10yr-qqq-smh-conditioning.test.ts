@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 
-import { baskets, createReplay, prepare, type Bar, type Day } from '../../noise-area-study-replay'
-import { delta, stationaryBootstrap } from '../../noise-area-study-statistics'
+import { baskets, createReplay, prepare, type Bar, type Day } from '@/tools/noise-area-study-replay'
+import { delta, stationaryBootstrap } from '@/tools/noise-area-study-statistics'
 import {
   base,
   baseId,
@@ -11,7 +11,7 @@ import {
   scoreAfterFreeze,
   select,
   verifyBaseline,
-} from '../../research-10yr-qqq-smh-conditioning'
+} from '@/tools/research-10yr-qqq-smh-conditioning'
 
 const bar = (open = 100, close = open, volume = 100, vwap = (open + close) / 2): Bar => ({
   open,

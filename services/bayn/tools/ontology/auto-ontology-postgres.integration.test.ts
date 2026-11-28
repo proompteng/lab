@@ -3,13 +3,13 @@ import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Redacted, Result, Schema } from 'effect'
 
-import { postgresMigrations } from '../../src/db/postgres-migrations'
-import { provideTestLayer } from '../../src/effect-test-support'
-import { baynTestPostgresUrl } from '../../src/test-environment.test-support'
-import { BaynKnowledge, strictKnowledge } from './auto-ontology-knowledge'
-import { verifyMigratedAnalyses } from './auto-ontology-postgres'
-import { localPostgresTestUrl } from '../ci/postgres-test-databases'
-import { prepareAnalysis, prepareKnowledge } from './sync-auto-ontology-core'
+import { postgresMigrations } from '@/src/db/postgres-migrations'
+import { provideTestLayer } from '@/src/effect-test-support'
+import { baynTestPostgresUrl } from '@/src/test-environment.test-support'
+import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
+import { verifyMigratedAnalyses } from '@/tools/ontology/auto-ontology-postgres'
+import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
+import { prepareAnalysis, prepareKnowledge } from '@/tools/ontology/sync-auto-ontology-core'
 
 test.skipIf(baynTestPostgresUrl === undefined)(
   'PostgreSQL parses and binds the seed and fails closed on schema drift and writable CTEs',

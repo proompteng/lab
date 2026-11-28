@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { type Etf, universe } from '../../../src/strategy/macro-etf-core/policy'
+import { type Etf, universe } from '@/src/strategy/macro-etf-core/policy'
 import {
   assessPdtBuffer,
   type DailySession,
@@ -11,7 +11,7 @@ import {
   ShareSizing,
   studyCapitalAllocation,
   tradeIntraday,
-} from './three-account-capital-core'
+} from '@/tools/research/sizing/three-account-capital-core'
 
 const leg: IntradayLeg = { side: 1, weight: 0.5, entry: 100, reference: 110, exit: 120, missingHeld: 1 }
 

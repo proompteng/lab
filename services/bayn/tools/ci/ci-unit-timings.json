@@ -323,7 +323,7 @@
     "src/market-data/webull-research.test.ts": 174,
     "src/jev/unfunded-inference-cost-evidence.test.ts": 172,
     "src/restate/restate-telemetry.test.ts": 172,
-    "tools/reports/native-arrival-coverage.test.ts": 172,
+    "tools/reports/native-arrival/native-arrival-coverage.test.ts": 172,
     "src/execution/position-protection.test.ts": 170,
     "src/forward-performance/execution-diagnostics.test.ts": 169,
     "src/cycle/store/integration.test.ts": 168,

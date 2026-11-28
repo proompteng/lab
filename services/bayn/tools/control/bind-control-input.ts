@@ -1,10 +1,10 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Effect, FileSystem, Layer, Logger, Path, Schema, Stdio, Stream } from 'effect'
 
-import { sha256 } from '../../src/hash'
-import { bindControlStudyInput } from '../../src/intraday-replay/control-binding'
-import { ControlStudyFailure } from '../../src/intraday-replay/control-portfolio'
-import { validateBacktestSourceReceipt } from '../../src/intraday-replay/source'
+import { sha256 } from '@/src/hash'
+import { bindControlStudyInput } from '@/src/intraday-replay/control-binding'
+import { ControlStudyFailure } from '@/src/intraday-replay/control-portfolio'
+import { validateBacktestSourceReceipt } from '@/src/intraday-replay/source'
 
 const usage =
   'Usage: bun run control:bind --plan <json> --plan-sha256 <sha256> --opening <json> --opening-sha256 <sha256> --export <native-export-directory> --source-receipt-sha256 <sha256> --output <new-private-directory> | --help'

@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-import { IntradayAlphaPhase } from '../../../src/strategy/intraday-alpha/policy'
-import { runIntradayAlphaReplayVerification as runReplay } from './verify-intraday-alpha-replay'
+import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/policy'
+import { runIntradayAlphaReplayVerification as runReplay } from '@/tools/research/intraday/verify-intraday-alpha-replay'
 
 const historyDates = ['2026-11-18', '2026-11-19', '2026-11-20', '2026-11-23', '2026-11-24']
 

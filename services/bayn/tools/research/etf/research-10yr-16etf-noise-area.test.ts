@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { rejects } from 'node:assert/strict'
 import { gzipSync } from 'node:zlib'
 
-import { readTape, unpack } from '../../noise-area-study-data'
+import { readTape, unpack } from '@/tools/noise-area-study-data'
 import {
   baskets,
   checkpoints,
@@ -15,10 +15,10 @@ import {
   type Bar,
   type Day,
   type Trial,
-} from '../../noise-area-study-replay'
-import { correlation, stationaryBootstrap, summarize } from '../../noise-area-study-statistics'
-import { afterFreeze, choose, commonMask } from '../../research-10yr-16etf-noise-area'
-import { sha256 } from '../../research-orb-zab-data'
+} from '@/tools/noise-area-study-replay'
+import { correlation, stationaryBootstrap, summarize } from '@/tools/noise-area-study-statistics'
+import { afterFreeze, choose, commonMask } from '@/tools/research-10yr-16etf-noise-area'
+import { sha256 } from '@/tools/research-orb-zab-data'
 
 const first = grid.find(
   ({ basket, band, minutes, exit, sizing }) =>

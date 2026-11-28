@@ -1,16 +1,16 @@
 import { Result } from 'effect'
 
-import { canaryPolicyV2 } from '../../src/strategy/macro-canary-etf/policy'
-import { planMacroCanaryEtfRebalanceV2 } from '../../src/strategy/macro-canary-etf/rebalance-planner'
-import { planMacroEtfCoreRebalanceV2, wholeShareCost } from '../../src/strategy/macro-etf-core/planner'
-import { corePolicyV2, type Etf, Profile } from '../../src/strategy/macro-etf-core/policy'
-import { MacroRiskMode, MacroRiskState } from '../../src/strategy/macro-portfolio/risk'
-import { prepareMacroPortfolioV2, sizeMacroPortfolioV2 } from '../../src/strategy/macro-portfolio/targets'
-import { elapsedDays, requireAlignedSessions } from '../research-lib/calendar'
-import { maxDrawdown, mean, sharpe, sortino, sum } from '../research-lib/statistics'
-import { costs } from '../research/macro-etf-core-dual-horizon-account'
-import { closeEvidence, type DailyFrame } from '../research/macro-etf-core-dual-horizon-data'
-import { replayDaily, ShareSizing, type DailySession } from '../research/sizing/three-account-capital-core'
+import { canaryPolicyV2 } from '@/src/strategy/macro-canary-etf/policy'
+import { planMacroCanaryEtfRebalanceV2 } from '@/src/strategy/macro-canary-etf/rebalance-planner'
+import { planMacroEtfCoreRebalanceV2, wholeShareCost } from '@/src/strategy/macro-etf-core/planner'
+import { corePolicyV2, type Etf, Profile } from '@/src/strategy/macro-etf-core/policy'
+import { MacroRiskMode, MacroRiskState } from '@/src/strategy/macro-portfolio/risk'
+import { prepareMacroPortfolioV2, sizeMacroPortfolioV2 } from '@/src/strategy/macro-portfolio/targets'
+import { elapsedDays, requireAlignedSessions } from '@/tools/research-lib/calendar'
+import { maxDrawdown, mean, sharpe, sortino, sum } from '@/tools/research-lib/statistics'
+import { costs } from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-account'
+import { closeEvidence, type DailyFrame } from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-data'
+import { replayDaily, ShareSizing, type DailySession } from '@/tools/research/sizing/three-account-capital-core'
 
 export const start = { f4: 35_000, o1: 25_000 } as const
 export const targetVolatility = 0.1

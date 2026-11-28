@@ -1,9 +1,9 @@
-import { jump, requiredBar, rtxExit } from './clean-factors-data'
-import type { Sector, Tape } from './clean-factors-data'
-import { capital } from './clean-factors-grid'
-import type { Candidate, Equity } from './clean-factors-grid'
-import { bearish, equityWeights, overlayWeights, volatility } from './clean-factors-signals'
-import type { Signals, Weights } from './clean-factors-signals'
+import { jump, requiredBar, rtxExit } from '@/tools/research/factors/clean-factors-data'
+import type { Sector, Tape } from '@/tools/research/factors/clean-factors-data'
+import { capital } from '@/tools/research/factors/clean-factors-grid'
+import type { Candidate, Equity } from '@/tools/research/factors/clean-factors-grid'
+import { bearish, equityWeights, overlayWeights, volatility } from '@/tools/research/factors/clean-factors-signals'
+import type { Signals, Weights } from '@/tools/research/factors/clean-factors-signals'
 
 export type ReplayDay = {
   date: string

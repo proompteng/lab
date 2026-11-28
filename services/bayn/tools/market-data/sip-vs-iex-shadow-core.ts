@@ -1,9 +1,9 @@
 import { Data, DateTime, Option, Result, Schema } from 'effect'
 
-import { sha256 } from '../../src/hash'
-import { intradayInstantNanos } from '../../src/market-data/intraday/time'
-import { EquityCutFeed, SipDelayClass, sipTopics } from '../../src/market-data/sip/provenance'
-import { isSipCollectedSymbol, sipUniverse, type SipSymbol } from '../../src/market-data/sip/universe'
+import { sha256 } from '@/src/hash'
+import { intradayInstantNanos } from '@/src/market-data/intraday/time'
+import { EquityCutFeed, SipDelayClass, sipTopics } from '@/src/market-data/sip/provenance'
+import { isSipCollectedSymbol, sipUniverse, type SipSymbol } from '@/src/market-data/sip/universe'
 import {
   IsoDateSchema,
   NonNegativeFiniteSchema,
@@ -15,7 +15,7 @@ import {
   UnsignedMicrosSchema,
   UtcSourceTimestampSchema,
   strictParseOptions,
-} from '../../src/schemas'
+} from '@/src/schemas'
 
 const minuteNs = 60_000_000_000n
 const staleNs = 5_000_000_000n

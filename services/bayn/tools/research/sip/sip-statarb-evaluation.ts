@@ -1,6 +1,6 @@
-import { bootstrapPValue, dailySharpe, deflatedSharpe, sum } from '../../midday-research-statistics'
-import { deflationBenchmark } from '../../research-orb-zab-statistics'
-import type { Panel } from './sip-statarb-data'
+import { bootstrapPValue, dailySharpe, deflatedSharpe, sum } from '@/tools/midday-research-statistics'
+import { deflationBenchmark } from '@/tools/research-orb-zab-statistics'
+import type { Panel } from '@/tools/research/sip/sip-statarb-data'
 import {
   costs,
   gateCosts,
@@ -12,8 +12,14 @@ import {
   type Cost,
   type Trial,
   validationEnd,
-} from './sip-statarb-protocol'
-import { executionCost, netFor, type Outcome, type ReplayDays, type replay } from './sip-statarb-replay'
+} from '@/tools/research/sip/sip-statarb-protocol'
+import {
+  executionCost,
+  netFor,
+  type Outcome,
+  type ReplayDays,
+  type replay,
+} from '@/tools/research/sip/sip-statarb-replay'
 
 type Slice = (typeof slices)[number]['id']
 type Ledgers = ReturnType<typeof replay>

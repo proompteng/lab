@@ -7,8 +7,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { EquityCutFeed, sipTopics } from '../../src/market-data/sip/provenance'
-import { sipUniverse } from '../../src/market-data/sip/universe'
+import { EquityCutFeed, sipTopics } from '@/src/market-data/sip/provenance'
+import { sipUniverse } from '@/src/market-data/sip/universe'
 import {
   ReportFormat,
   ShadowParityError,
@@ -17,8 +17,8 @@ import {
   iexTopics,
   renderShadowReport,
   type ShadowParityReport,
-} from './sip-vs-iex-shadow-core'
-import { runShadowVerifier } from './verify-sip-vs-iex-shadow'
+} from '@/tools/market-data/sip-vs-iex-shadow-core'
+import { runShadowVerifier } from '@/tools/market-data/verify-sip-vs-iex-shadow'
 
 const { Iex, Sip } = EquityCutFeed
 const regular = { date: '2026-07-06', openAt: '2026-07-06T13:30:00Z', closeAt: '2026-07-06T20:00:00Z' }

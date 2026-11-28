@@ -7,12 +7,12 @@ import {
   loadTapes,
   readArchiveMetadata,
   replacementBlindSource,
-} from './8yr-unseen-intraday-data'
-import { baselineNames, blind, listingDates, noiseNames, stocks, universe } from '../../8yr-unseen-intraday-protocol'
-import { createPreparation, exitPath, netAt, replayDay } from './8yr-unseen-intraday-replay'
-import { stationaryP, stationaryPlan } from './8yr-unseen-intraday-statistics'
-import { Field, makeSeries, price, readTape } from './8yr-unseen-intraday-tape'
-import { verifyScorePublication } from './research-8yr-unseen-intraday-oos'
+} from '@/tools/research/intraday/8yr-unseen-intraday-data'
+import { baselineNames, blind, listingDates, noiseNames, stocks, universe } from '@/tools/8yr-unseen-intraday-protocol'
+import { createPreparation, exitPath, netAt, replayDay } from '@/tools/research/intraday/8yr-unseen-intraday-replay'
+import { stationaryP, stationaryPlan } from '@/tools/research/intraday/8yr-unseen-intraday-statistics'
+import { Field, makeSeries, price, readTape } from '@/tools/research/intraday/8yr-unseen-intraday-tape'
+import { verifyScorePublication } from '@/tools/research/intraday/research-8yr-unseen-intraday-oos'
 
 describe('Wave 5A score publication', () => {
   const freeze = '0ade8141ccba92cd20346579676ee2ca04e62a97'

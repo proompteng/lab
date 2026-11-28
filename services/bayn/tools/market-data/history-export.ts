@@ -3,33 +3,33 @@ import { createGzip, createGunzip, gzipSync } from 'node:zlib'
 import { NodeStream } from '@effect/platform-node'
 import { Cause, DateTime, Effect, FileSystem, Pull, Schema, Stream } from 'effect'
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
-import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../../src/hash'
+import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '@/src/hash'
 import {
   validateBacktestSourceManifest,
   validateBacktestSourceReceipt,
   type BacktestSourceManifest,
-} from '../../src/intraday-replay/source'
+} from '@/src/intraday-replay/source'
 import {
   GitSourceRevisionSchema,
   IsoDateSchema,
   NonNegativeIntegerSchema,
   Sha256Schema,
   strictParseOptions,
-} from '../../src/schemas'
+} from '@/src/schemas'
 import {
   HistoricalMarketArrivalSchema,
   arrivalPosition,
   compareArrivalPositions,
   type HistoricalMarketArrival,
-} from '../../src/market-data/streaming/historical'
+} from '@/src/market-data/streaming/historical'
 import {
   HistoricalDatasetFailure,
   readHistoricalChunk,
   readHistoricalDataset,
-} from '../../src/market-data/alpaca-history/dataset'
-import { MarketSourceSchema } from '../../src/market-data/streaming/raw-events'
-import { restCaptureArrivals } from '../../src/market-data/alpaca-history/arrivals'
-import { writeImmutableDatasetFile } from './backfill'
+} from '@/src/market-data/alpaca-history/dataset'
+import { MarketSourceSchema } from '@/src/market-data/streaming/raw-events'
+import { restCaptureArrivals } from '@/src/market-data/alpaca-history/arrivals'
+import { writeImmutableDatasetFile } from '@/tools/market-data/backfill'
 
 const DelaySchema = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(60_000))
 export const HistoricalExportRequestSchema = Schema.Struct({

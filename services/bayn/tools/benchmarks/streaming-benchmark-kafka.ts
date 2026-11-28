@@ -8,27 +8,24 @@ import { appendFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-import { sha256 } from '../../src/hash'
-import { KafkaBootstrapTimestampPolicy } from '../../src/market-data/streaming/bootstrap'
+import { sha256 } from '@/src/hash'
+import { KafkaBootstrapTimestampPolicy } from '@/src/market-data/streaming/bootstrap'
 import {
   makeKafkaMarketProjection,
   platformaticProjectionTransport,
   type KafkaProjectionTransportFactory,
-} from '../../src/market-data/streaming/kafka'
-import { constructStreamingSnapshot } from '../../src/market-data/streaming/snapshot'
-import { historicalRawArrivals } from '../../src/testing/historical-streaming-fixture'
-import { streamingFixture } from '../../src/testing/streaming-market-fixture'
-import { utcInstantFromEpochMillis } from '../../src/time'
-import { PostgresClientLive } from '../../src/db/postgres-client'
-import { postgresMigrations } from '../../src/db/postgres-migrations'
-import { makeNativeArrivalStore } from '../../src/db/native-arrival-postgres'
-import { nativeArrivalCaptureId } from '../../src/market-data/streaming/native-arrival'
-import {
-  makeNativeArrivalJournal,
-  type NativeArrivalCapture,
-} from '../../src/market-data/streaming/native-arrival-journal'
-import { config as baseConfig } from '../../src/testing/runtime-fixtures'
-import * as readiness from '../../src/market-data/streaming/readiness'
+} from '@/src/market-data/streaming/kafka'
+import { constructStreamingSnapshot } from '@/src/market-data/streaming/snapshot'
+import { historicalRawArrivals } from '@/src/testing/historical-streaming-fixture'
+import { streamingFixture } from '@/src/testing/streaming-market-fixture'
+import { utcInstantFromEpochMillis } from '@/src/time'
+import { PostgresClientLive } from '@/src/db/postgres-client'
+import { postgresMigrations } from '@/src/db/postgres-migrations'
+import { makeNativeArrivalStore } from '@/src/db/native-arrival-postgres'
+import { nativeArrivalCaptureId } from '@/src/market-data/streaming/native-arrival'
+import { makeNativeArrivalJournal, type NativeArrivalCapture } from '@/src/market-data/streaming/native-arrival-journal'
+import { config as baseConfig } from '@/src/testing/runtime-fixtures'
+import * as readiness from '@/src/market-data/streaming/readiness'
 
 class BenchmarkFailure extends Data.TaggedError('BenchmarkFailure')<{ message: string; cause?: unknown }> {}
 

@@ -1,6 +1,6 @@
-import { type stationaryPlan } from '../intraday/8yr-unseen-intraday-statistics'
-import { dailySharpe, quantile, sum } from '../../midday-research-statistics'
-import { type Day, beta } from './orthogonal-pillar3-replay'
+import { type stationaryPlan } from '@/tools/research/intraday/8yr-unseen-intraday-statistics'
+import { dailySharpe, quantile, sum } from '@/tools/midday-research-statistics'
+import { type Day, beta } from '@/tools/research/factors/orthogonal-pillar3-replay'
 
 const sessionsPerYear = 252
 const annualization = Math.sqrt(sessionsPerYear)

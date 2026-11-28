@@ -5,8 +5,8 @@ import * as restate from '@restatedev/restate-sdk'
 import { NodeHttpClient } from '@effect/platform-node'
 import { Config, Data, Effect, Exit, Option, Schedule, Schema, Scope } from 'effect'
 
-import { acquireRestateHttp2Server } from '../../src/restate/restate-http2-server'
-import { retireBrokerPolls } from './retire-broker-polls'
+import { acquireRestateHttp2Server } from '@/src/restate/restate-http2-server'
+import { retireBrokerPolls } from '@/tools/operations/retire-broker-polls'
 
 const admin = Effect.runSync(Config.option(Config.String('BAYN_TEST_BROKER_POLL_RESTATE_ADMIN_URL'))).pipe(
   Option.getOrUndefined,

@@ -8,9 +8,9 @@ import { Result } from 'effect'
 import {
   executionQualityFixture,
   partialExecutionQualityFixture,
-} from '../../src/forward-performance/execution-quality.test-support'
-import type { ForwardPerformanceEvidenceInput } from '../../src/forward-performance/model'
-import { makeForwardPerformanceReport } from '../../src/forward-performance/report'
+} from '@/src/forward-performance/execution-quality.test-support'
+import type { ForwardPerformanceEvidenceInput } from '@/src/forward-performance/model'
+import { makeForwardPerformanceReport } from '@/src/forward-performance/report'
 
 // Bundle the unchanged report.ts before applying the candidate, then pass that
 // module here. Fixture creation is outside the timed region; complete receipt,

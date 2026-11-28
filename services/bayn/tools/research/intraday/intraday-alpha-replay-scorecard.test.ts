@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 
-import { replayBootstrap, replayScorecard } from './intraday-alpha-replay-scorecard'
+import { replayBootstrap, replayScorecard } from '@/tools/research/intraday/intraday-alpha-replay-scorecard'
 
 test('scorecard computes chronologically ordered folds, leg profit factor, drawdown and ex-top-five', () => {
   const nets = [[9, -1], [6], [-10], [4], [-4], [2], [3], [-2]]

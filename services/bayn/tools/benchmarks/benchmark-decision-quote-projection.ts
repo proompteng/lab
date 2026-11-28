@@ -4,14 +4,14 @@ import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { Effect, Result } from 'effect'
 
-import { verifyPerformanceDecisions } from '../../src/forward-performance/postgres/projection'
-import { canonicalHashV1Result } from '../../src/hash'
-import { controlDocumentFixture } from '../../src/jev/control-document.test-support'
-import { isProtectedEntryTarget } from '../../src/strategy/runtime-decision'
+import { verifyPerformanceDecisions } from '@/src/forward-performance/postgres/projection'
+import { canonicalHashV1Result } from '@/src/hash'
+import { controlDocumentFixture } from '@/src/jev/control-document.test-support'
+import { isProtectedEntryTarget } from '@/src/strategy/runtime-decision'
 import {
   cryptoPersistenceDocumentFixture,
   persistenceDocumentFixture,
-} from '../../src/system-assessment/decision-persistence.test-support'
+} from '@/src/system-assessment/decision-persistence.test-support'
 
 const baselinePath = process.argv[2]
 assert(baselinePath !== undefined, 'Usage: benchmark-decision-quote-projection <baseline-projection.mjs>')

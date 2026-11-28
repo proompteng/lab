@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { verifyReceipt } from '../../research-10yr-vol-regime-carry'
-import { type Session, assets, parseBars } from '../../vol-regime-carry-data'
-import { stationaryP, summarize, windows, windowDays } from '../../vol-regime-carry-metrics'
-import { idleTarget, openingTrade, replay, shouldTrade } from '../../vol-regime-carry-replay'
+import { verifyReceipt } from '@/tools/research-10yr-vol-regime-carry'
+import { type Session, assets, parseBars } from '@/tools/vol-regime-carry-data'
+import { stationaryP, summarize, windows, windowDays } from '@/tools/vol-regime-carry-metrics'
+import { idleTarget, openingTrade, replay, shouldTrade } from '@/tools/vol-regime-carry-replay'
 import {
   compressionScale,
   creditAllocation,
@@ -14,7 +14,7 @@ import {
   trials,
   volatilityScale,
   weights,
-} from '../../vol-regime-carry-signals'
+} from '@/tools/vol-regime-carry-signals'
 
 const allocation = (spy: number, shy = 0) => {
   const target = weights()

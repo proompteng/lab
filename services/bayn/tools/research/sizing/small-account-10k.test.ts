@@ -1,12 +1,12 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { type Bar, BarAdjustment, type Position, Side } from '../../macro-canary-runner/alpaca'
-import { Mode, TimeInForce, type Options } from '../../macro-canary-runner/contract'
-import { planRebalance as planCanary, type Snapshot } from '../../macro-canary-runner/planner'
-import type { Allocation } from '../../macro-etf-core-runner/allocation'
-import type { Market } from '../../macro-etf-core-runner/market'
-import { planRebalance as planCore } from '../../macro-etf-core-runner/planner'
+import { type Bar, BarAdjustment, type Position, Side } from '@/tools/macro-canary-runner/alpaca'
+import { Mode, TimeInForce, type Options } from '@/tools/macro-canary-runner/contract'
+import { planRebalance as planCanary, type Snapshot } from '@/tools/macro-canary-runner/planner'
+import type { Allocation } from '@/tools/macro-etf-core-runner/allocation'
+import type { Market } from '@/tools/macro-etf-core-runner/market'
+import { planRebalance as planCore } from '@/tools/macro-etf-core-runner/planner'
 
 const prices = { SPY: 728, QQQ: 520, GLD: 334, TLT: 92, IEF: 92, HYG: 77, SHY: 82, UUP: 29 }
 type Symbol = keyof typeof prices

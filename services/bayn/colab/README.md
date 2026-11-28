@@ -14,19 +14,19 @@ Export strictly `2016-01-04` through `2023-12-29` from Bayn's content-addressed 
 
 ```sh
 # From Rook-Ceph agents-artifacts (requires AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY in env)
-bun services/bayn/tools/research/export-dev-cube.ts \
+bun services/bayn/tools/research/dev-cube/export-dev-cube.ts \
   --out-dir /tmp/bayn-dev-cube \
   --dev-cutoff 2023-12-29 \
   --format jsonl.gz
 
 # Optional: include 5-minute RTH dev-split bars (blind 2016-2023 archive only)
-bun services/bayn/tools/research/export-dev-cube.ts \
+bun services/bayn/tools/research/dev-cube/export-dev-cube.ts \
   --out-dir /tmp/bayn-dev-cube \
   --format jsonl.gz \
   --include-intraday
 
 # Offline / local content-addressed mirror mode
-bun services/bayn/tools/research/export-dev-cube.ts \
+bun services/bayn/tools/research/dev-cube/export-dev-cube.ts \
   --out-dir /tmp/bayn-dev-cube \
   --mirror-dir /var/cache/bayn-research-mirror
 ```

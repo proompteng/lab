@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Effect, Schema } from 'effect'
 
-import { BaynKnowledge, strictKnowledge } from '../../tools/ontology/auto-ontology-knowledge'
+import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
 import { auditReaderGrantedRelations } from './audit-reader-allowlist.test-support'
 import { migrationLoader } from './migrations'
 

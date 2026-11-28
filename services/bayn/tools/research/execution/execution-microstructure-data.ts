@@ -1,10 +1,7 @@
 import { Result } from 'effect'
-import { utcInstantFromEpochMillis } from '../../../src/time'
-import {
-  intradayAlphaBenchmarkSymbol,
-  intradayAlphaCandidateSymbols,
-} from '../../../src/strategy/intraday-alpha/constants'
-import { resolveAlphaRegularSession } from '../../../src/strategy/intraday-alpha/signals'
+import { utcInstantFromEpochMillis } from '@/src/time'
+import { intradayAlphaBenchmarkSymbol, intradayAlphaCandidateSymbols } from '@/src/strategy/intraday-alpha/constants'
+import { resolveAlphaRegularSession } from '@/src/strategy/intraday-alpha/signals'
 import {
   decodeRegularCalendar,
   linesOf,
@@ -12,8 +9,8 @@ import {
   openFrozenBaynDataset,
   parseBar,
   type Bar,
-} from '../intraday/midday-research-data'
-import type { RawBar } from '../intraday/verify-intraday-alpha-replay'
+} from '@/tools/research/intraday/midday-research-data'
+import type { RawBar } from '@/tools/research/intraday/verify-intraday-alpha-replay'
 
 const historicalFile = 'bars_1m_3yr_7sym_20240102_20260911.tsv.gz'
 const calendarFile = 'calendar_2024_2026.json'

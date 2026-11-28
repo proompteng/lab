@@ -1,31 +1,31 @@
-import { defaultJevProtocolDocument } from '../../src/jev/protocol'
-import { nativeEntryProposalExitPlan } from '../../src/jev/native-entry-proposal'
+import { defaultJevProtocolDocument } from '@/src/jev/protocol'
+import { nativeEntryProposalExitPlan } from '@/src/jev/native-entry-proposal'
 import { expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
-import { StrategySnapshotManifestSchema } from '../../src/market-data/streaming/manifest-schema'
+import { StrategySnapshotManifestSchema } from '@/src/market-data/streaming/manifest-schema'
 
-import { decideJevEntry } from '../../src/jev/decision'
-import { nativeJevDecisionEvidence } from '../../src/jev/native.test-support'
-import { jevObservationForSnapshot } from '../../src/jev/native.test-support'
-import { cryptoMarketFixture } from '../../src/testing/crypto-market-fixture'
-import { nativeJevFixture } from '../../src/jev/native.test-support'
-import { canonicalHashV1Result, sha256 } from '../../src/hash'
+import { decideJevEntry } from '@/src/jev/decision'
+import { nativeJevDecisionEvidence } from '@/src/jev/native.test-support'
+import { jevObservationForSnapshot } from '@/src/jev/native.test-support'
+import { cryptoMarketFixture } from '@/src/testing/crypto-market-fixture'
+import { nativeJevFixture } from '@/src/jev/native.test-support'
+import { canonicalHashV1Result, sha256 } from '@/src/hash'
 import {
   makeNativeArrivalChunk,
   nativeArrival,
   nativeArrivalCaptureId,
-} from '../../src/market-data/streaming/native-arrival'
+} from '@/src/market-data/streaming/native-arrival'
 import {
   nativeArrivalEpochFixture,
   nativeArrivalObservationFixture,
-} from '../../src/market-data/streaming/native-arrival.test-support'
-import { replayTestInstruments } from '../../src/testing/replay-instruments'
+} from '@/src/market-data/streaming/native-arrival.test-support'
+import { replayTestInstruments } from '@/src/testing/replay-instruments'
 import {
   reportAuditedJevPlanPath,
   reportJevAbstention,
   reportJevRealizedEvidence,
   reportJevPlanPath,
-} from './jev-abstention-report'
+} from '@/tools/jev/jev-abstention-report'
 
 const joinFixture = (crypto = false) => {
   const observation = crypto

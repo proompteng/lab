@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { compilerDependencyBytes } from './jev-compiler-dependencies'
+import { compilerDependencyBytes } from '@/tools/jev/jev-compiler-dependencies'
 
 const args = process.argv.slice(2)
 if (args.length !== 6 || args[0] !== '--spec' || args[2] !== '--dependencies' || args[4] !== '--output')

@@ -1,11 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { Result } from 'effect'
 
-import { BrokerEnvironment } from '../../src/broker/identity'
-import { makeStrategyProtocolHashResult } from '../../src/contracts'
-import { makeExecutionRiskPolicy } from '../../src/execution/risk-policy'
-import { canonicalHashV1Result } from '../../src/hash'
-import { activeStrategyBehaviorHash, activeStrategyName, loadActiveStrategyProtocol } from '../../src/strategy'
+import { BrokerEnvironment } from '@/src/broker/identity'
+import { makeStrategyProtocolHashResult } from '@/src/contracts'
+import { makeExecutionRiskPolicy } from '@/src/execution/risk-policy'
+import { canonicalHashV1Result } from '@/src/hash'
+import { activeStrategyBehaviorHash, activeStrategyName, loadActiveStrategyProtocol } from '@/src/strategy'
 
 const identity = Result.getOrThrow(
   Result.gen(function* () {

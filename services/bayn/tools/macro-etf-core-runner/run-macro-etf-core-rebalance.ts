@@ -4,18 +4,18 @@ import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import { Console, Effect, FileSystem, Layer, Logger } from 'effect'
 import { FetchHttpClient } from 'effect/http'
 
-import { makeRunnerAlpaca } from '../macro-canary-runner/alpaca'
-import { Mode } from '../macro-canary-runner/contract'
+import { makeRunnerAlpaca } from '@/tools/macro-canary-runner/alpaca'
+import { Mode } from '@/tools/macro-canary-runner/contract'
 import {
   hashEvidence,
   newPrivateFile,
   readSnapshot,
   submitPaperRebalance,
   writeRecord,
-} from '../macro-canary-runner/paper-rebalance'
-import { failure, parseOptions, usage } from './contract'
-import { orderPrefix } from './planner'
-import { prepareMacroEtfCoreRebalance } from './rebalance'
+} from '@/tools/macro-canary-runner/paper-rebalance'
+import { failure, parseOptions, usage } from '@/tools/macro-etf-core-runner/contract'
+import { orderPrefix } from '@/tools/macro-etf-core-runner/planner'
+import { prepareMacroEtfCoreRebalance } from '@/tools/macro-etf-core-runner/rebalance'
 
 export const runRebalance = Effect.fn('macro-etf-core.rebalance')(function* (args: readonly string[]) {
   const options = yield* Effect.fromResult(parseOptions(args))

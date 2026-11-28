@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test'
 
-import { Enhancement } from '../../../src/strategy/etf-noise-area/v4/policy'
-import { breadthSymbols } from '../../../src/strategy/etf-noise-area/v4/signals'
-import { budgetedShares, capital, closedLeg, netAt, type Bar, type Day } from '../../noise-area-study-replay'
-import { replaySessions } from './noise-area-v4-replay'
+import { Enhancement } from '@/src/strategy/etf-noise-area/v4/policy'
+import { breadthSymbols } from '@/src/strategy/etf-noise-area/v4/signals'
+import { budgetedShares, capital, closedLeg, netAt, type Bar, type Day } from '@/tools/noise-area-study-replay'
+import { replaySessions } from '@/tools/research/etf/noise-area-v4-replay'
 
 test('compares the real B0 control and applies each treatment before a separately observed fill', () => {
   const quiet = { open: 100, close: 100.1, high: 100.2, low: 99.9, volume: 1_000, vwap: 100 }

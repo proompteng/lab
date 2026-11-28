@@ -1,5 +1,5 @@
-import { initialEquity, type LedgerRow, type Mode } from './pure-etf-dual-horizon-account'
-import { elapsedDays } from '../../research-lib/calendar'
+import { initialEquity, type LedgerRow, type Mode } from '@/tools/research/etf/pure-etf-dual-horizon-account'
+import { elapsedDays } from '@/tools/research-lib/calendar'
 import {
   calmar,
   exTopExcess,
@@ -9,7 +9,7 @@ import {
   type StationaryPlan,
   sum,
   wealth,
-} from '../../research-lib/statistics'
+} from '@/tools/research-lib/statistics'
 
 const mean = (x: readonly number[]) => sum(x) / x.length
 const covarianceSum = (a: readonly number[], b: readonly number[]) => {

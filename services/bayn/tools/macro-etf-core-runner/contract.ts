@@ -2,10 +2,10 @@ import { parseArgs } from 'node:util'
 
 import { Data, Result, Schema } from 'effect'
 
-import { Profile } from '../../src/strategy/macro-etf-core/policy'
-import { AccountId } from '../macro-canary-runner/alpaca'
-import { Mode, TimeInForce } from '../macro-canary-runner/contract'
-import { cents, overnightCapCents } from '../macro-canary-runner/planner'
+import { Profile } from '@/src/strategy/macro-etf-core/policy'
+import { AccountId } from '@/tools/macro-canary-runner/alpaca'
+import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
+import { cents, overnightCapCents } from '@/tools/macro-canary-runner/planner'
 
 export enum RunnerProfile {
   F2 = Profile.F2,

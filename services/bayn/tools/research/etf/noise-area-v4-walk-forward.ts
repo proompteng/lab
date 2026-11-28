@@ -1,8 +1,8 @@
-import { sha256 } from '../../../src/hash'
-import type { Enhancement } from '../../../src/strategy/etf-noise-area/v4/policy'
-import { cap, capital, netAt } from '../../noise-area-study-replay'
-import { armId, arms, type ReplayRow, type SessionReplay } from './noise-area-v4-replay'
-import { elapsedDays, requireAlignedSessions } from '../../research-lib/calendar'
+import { sha256 } from '@/src/hash'
+import type { Enhancement } from '@/src/strategy/etf-noise-area/v4/policy'
+import { cap, capital, netAt } from '@/tools/noise-area-study-replay'
+import { armId, arms, type ReplayRow, type SessionReplay } from '@/tools/research/etf/noise-area-v4-replay'
+import { elapsedDays, requireAlignedSessions } from '@/tools/research-lib/calendar'
 import {
   dailySharpe,
   deflatedSharpe,
@@ -13,8 +13,8 @@ import {
   stationaryBootstrap,
   stationaryMeanP,
   wealth,
-} from '../../research-lib/statistics'
-import { pearson } from '../../research-orb-zab-statistics'
+} from '@/tools/research-lib/statistics'
+import { pearson } from '@/tools/research-orb-zab-statistics'
 
 type Arm = readonly Enhancement[]
 type Tape = readonly SessionReplay[]

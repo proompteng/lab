@@ -7,10 +7,18 @@ import {
   parameters as p,
   roster,
   stocks,
-} from '../../8yr-unseen-intraday-protocol'
-import { createPreparation, ids, netAt, replayDay, type Id, type Ledger, type Pnl } from './8yr-unseen-intraday-replay'
-import type { Day } from './8yr-unseen-intraday-tape'
-import { dailySharpe, mean, sum } from '../../midday-research-statistics'
+} from '@/tools/8yr-unseen-intraday-protocol'
+import {
+  createPreparation,
+  ids,
+  netAt,
+  replayDay,
+  type Id,
+  type Ledger,
+  type Pnl,
+} from '@/tools/research/intraday/8yr-unseen-intraday-replay'
+import type { Day } from '@/tools/research/intraday/8yr-unseen-intraday-tape'
+import { dailySharpe, mean, sum } from '@/tools/midday-research-statistics'
 
 export const stationaryPlan = (sessions: number, draws: number = p.bootstrap.draws) => {
   // Pack a circular start and geometric block length into one word. Reuse the

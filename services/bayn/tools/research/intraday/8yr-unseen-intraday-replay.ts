@@ -5,9 +5,9 @@ import {
   parameters as p,
   roster,
   stocks,
-} from '../../8yr-unseen-intraday-protocol'
-import { Field, isListed, price, type Day } from './8yr-unseen-intraday-tape'
-import { mean, quantile } from '../../midday-research-statistics'
+} from '@/tools/8yr-unseen-intraday-protocol'
+import { Field, isListed, price, type Day } from '@/tools/research/intraday/8yr-unseen-intraday-tape'
+import { mean, quantile } from '@/tools/midday-research-statistics'
 
 export type Id = keyof typeof roster
 export const ids = Object.keys(roster) as Id[]

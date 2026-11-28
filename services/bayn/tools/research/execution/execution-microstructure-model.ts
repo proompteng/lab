@@ -1,11 +1,11 @@
 import { Result } from 'effect'
 
-import { quantizeInstrumentPriceMicros } from '../../../src/broker/alpaca-price'
-import { OrderSide, OrderType, TimeInForce } from '../../../src/execution/contracts'
-import { deriveExecutionIntentPricing } from '../../../src/execution/intent-pricing'
-import { quantityScale } from '../../../src/quantity'
-import { priceNumberToMicros } from '../../../src/strategy/execution-model/fixed-point'
-import type { Bar } from '../intraday/midday-research-data'
+import { quantizeInstrumentPriceMicros } from '@/src/broker/alpaca-price'
+import { OrderSide, OrderType, TimeInForce } from '@/src/execution/contracts'
+import { deriveExecutionIntentPricing } from '@/src/execution/intent-pricing'
+import { quantityScale } from '@/src/quantity'
+import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
+import type { Bar } from '@/tools/research/intraday/midday-research-data'
 
 export type Direction = 1 | -1
 export const microsPerDollar = 1_000_000

@@ -1,10 +1,10 @@
 import { join } from 'node:path'
 
-import { etfs as canaryEtfs, splits } from '../../etf-canary-macro-protocol'
-import { etfs as premiaEtfs } from '../factors/multi-asset-risk-premia-protocol'
-import type { Bar } from '../factors/multi-asset-risk-premia-signals'
-import { normalizeResearchCalendar, requireCalendarCoverage } from '../../research-lib/calendar'
-import { archiveBucket, countArchiveLines, decodeArchiveJson, readGzipLines } from '../../research-lib/s3-archive'
+import { etfs as canaryEtfs, splits } from '@/tools/etf-canary-macro-protocol'
+import { etfs as premiaEtfs } from '@/tools/research/factors/multi-asset-risk-premia-protocol'
+import type { Bar } from '@/tools/research/factors/multi-asset-risk-premia-signals'
+import { normalizeResearchCalendar, requireCalendarCoverage } from '@/tools/research-lib/calendar'
+import { archiveBucket, countArchiveLines, decodeArchiveJson, readGzipLines } from '@/tools/research-lib/s3-archive'
 
 export const etfs = [...new Set<string>([...canaryEtfs, ...premiaEtfs])]
 export const intradayEtfs = ['IWM', 'QQQ', 'SMH', 'SPY'] as const

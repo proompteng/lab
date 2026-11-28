@@ -1,9 +1,13 @@
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { compileFrozenControl } from './compile-frozen-control'
-import { frozenControlSource, readFrozenControlGitSource, frozenControlSourceRevision } from './frozen-control-source'
-import { sha256 } from '../../src/hash'
+import { compileFrozenControl } from '@/tools/control/compile-frozen-control'
+import {
+  frozenControlSource,
+  readFrozenControlGitSource,
+  frozenControlSourceRevision,
+} from '@/tools/control/frozen-control-source'
+import { sha256 } from '@/src/hash'
 
 const repository = resolve(import.meta.dir, '../../../..')
 const postgres = process.env['BAYN_TEST_POSTGRES_URL']

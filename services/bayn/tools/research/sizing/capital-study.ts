@@ -1,10 +1,10 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Effect, FileSystem, Layer, Logger, Schema, Stdio, Stream } from 'effect'
 
-import { sha256 } from '../../../src/hash'
-import { SignalStudyFailure } from '../../../src/intraday-replay/signal-study'
-import { CapitalStudyInputSchema, runCapitalStudy } from '../../../src/intraday-replay/capital-study'
-import { verifyRegisteredCheckout } from '../../../src/intraday-replay/registered-checkout'
+import { sha256 } from '@/src/hash'
+import { SignalStudyFailure } from '@/src/intraday-replay/signal-study'
+import { CapitalStudyInputSchema, runCapitalStudy } from '@/src/intraday-replay/capital-study'
+import { verifyRegisteredCheckout } from '@/src/intraday-replay/registered-checkout'
 
 const capitalStudyUsage =
   'Usage: node dist/research/capital-study.js --input <json> --input-sha256 <sha256> --output <new-json> | --help'

@@ -4,17 +4,17 @@ import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Data, Effect, FileSystem, Path, Schema, Stdio, Stream } from 'effect'
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 
-import { canonicalHashV1Result, sha256 } from '../../src/hash'
-import { JevInstructionsSchema } from '../../src/jev/instructions-contract'
-import { jevInstructions } from '../../src/jev/instructions'
-import { defaultJevProtocolDocument, jevBehaviorHash } from '../../src/jev/protocol'
-import { strictParseOptions } from '../../src/schemas'
+import { canonicalHashV1Result, sha256 } from '@/src/hash'
+import { JevInstructionsSchema } from '@/src/jev/instructions-contract'
+import { jevInstructions } from '@/src/jev/instructions'
+import { defaultJevProtocolDocument, jevBehaviorHash } from '@/src/jev/protocol'
+import { strictParseOptions } from '@/src/schemas'
 import {
   JevCompilerDependencyReceiptSchema,
   JevInstructionVariantBuildSchema,
   JevInstructionVariantSpecSchema,
-} from '../../src/jev/instruction-variant'
-import { compilerDependencyBytes } from './jev-compiler-dependencies'
+} from '@/src/jev/instruction-variant'
+import { compilerDependencyBytes } from '@/tools/jev/jev-compiler-dependencies'
 
 class VariantBuildError extends Data.TaggedError('VariantBuildError')<{
   readonly message: string

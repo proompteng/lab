@@ -1,7 +1,14 @@
 // Frozen Wave 3C equations from 1731c7ede; no selection or retuning in Wave 6C.
-import { borrow, costs, etfs, grossCap, indexOf, sellFee } from './multi-asset-risk-premia-protocol'
-import { cap, flat, gross, sampleVol } from './multi-asset-risk-premia-signals'
-import type { Session, Weights } from './multi-asset-risk-premia-signals'
+import {
+  borrow,
+  costs,
+  etfs,
+  grossCap,
+  indexOf,
+  sellFee,
+} from '@/tools/research/factors/multi-asset-risk-premia-protocol'
+import { cap, flat, gross, sampleVol } from '@/tools/research/factors/multi-asset-risk-premia-signals'
+import type { Session, Weights } from '@/tools/research/factors/multi-asset-risk-premia-signals'
 
 const spy = indexOf('SPY')
 const shy = indexOf('SHY')

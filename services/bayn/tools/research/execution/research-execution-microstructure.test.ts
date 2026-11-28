@@ -6,21 +6,29 @@ import {
   intradayAlphaStrategyIdentity,
   IntradayAlphaPhase,
   IntradayAlphaSetup,
-} from '../../../src/strategy/intraday-alpha/policy'
-import type { SelectedAlphaLeg } from '../../../src/strategy/intraday-alpha/signals'
-import { TargetPlanReason, TargetPlanStatus } from '../../../src/target-planner'
+} from '@/src/strategy/intraday-alpha/policy'
+import type { SelectedAlphaLeg } from '@/src/strategy/intraday-alpha/signals'
+import { TargetPlanReason, TargetPlanStatus } from '@/src/target-planner'
 import {
   phaseDeadline,
   planCohortLegs,
   policy,
   scanExecutionCohort,
   type CohortLeg,
-} from './execution-microstructure-cohort'
-import { asReplayBar, splitAdjustedBar } from './execution-microstructure-data'
-import { entryLimit, followExit, probeTimedClose, stopLimit } from './execution-microstructure-model'
-import { decodeRegularCalendar, type Bar } from '../intraday/midday-research-data'
-import { probeEntry, runExecutionMicrostructureCommand } from './research-execution-microstructure'
-import { buildReplaySnapshot, makeShortEligibility } from '../intraday/verify-intraday-alpha-replay'
+} from '@/tools/research/execution/execution-microstructure-cohort'
+import { asReplayBar, splitAdjustedBar } from '@/tools/research/execution/execution-microstructure-data'
+import {
+  entryLimit,
+  followExit,
+  probeTimedClose,
+  stopLimit,
+} from '@/tools/research/execution/execution-microstructure-model'
+import { decodeRegularCalendar, type Bar } from '@/tools/research/intraday/midday-research-data'
+import {
+  probeEntry,
+  runExecutionMicrostructureCommand,
+} from '@/tools/research/execution/research-execution-microstructure'
+import { buildReplaySnapshot, makeShortEligibility } from '@/tools/research/intraday/verify-intraday-alpha-replay'
 
 const bar = (open: number, high = open, low = open, close = open): Bar => ({
   open,

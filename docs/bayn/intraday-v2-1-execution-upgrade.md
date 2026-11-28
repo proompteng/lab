@@ -61,7 +61,7 @@ ownership. Both outputs are `UNQUALIFIED`.
    fixture that stale marks, late fills, unresolved cancellations and bracket races cannot cause over-closing or a
    new order. This PR supplies the pure candidate and replay; `--policy v2_1` cannot activate it.
 2. **After the provider's actual regular close** (13:00 ET on a half-day), run the existing read-only v2 audit:
-   `bun services/bayn/tools/reports/audit-intraday-alpha-session.ts --session "$SESSION" --account "$PAPER_ACCOUNT" --regular-close "$CLOSE_ET"`.
+   `bun services/bayn/tools/reports/intraday-alpha/audit-intraday-alpha-session.ts --session "$SESSION" --account "$PAPER_ACCOUNT" --regular-close "$CLOSE_ET"`.
    Check the same Alpaca sandbox account in `GET /v1/status`: fresh EXACT reconciliation, zero positions, open
    orders, nonterminal intents and unresolved mutations, complete fill accounting, and no recovery in flight.
    Do not cut over with any open positions or outstanding ownership. Preserve the settled v2 report and exact

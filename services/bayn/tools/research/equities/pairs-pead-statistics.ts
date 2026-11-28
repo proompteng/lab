@@ -1,6 +1,6 @@
-import { capital, sellFee } from './pairs-pead-protocol'
-import { netAt, type Ledger } from './pairs-pead-replay'
-import { dailySharpe, deflatedSharpe } from '../../research-orb-zab-statistics'
+import { capital, sellFee } from '@/tools/research/equities/pairs-pead-protocol'
+import { netAt, type Ledger } from '@/tools/research/equities/pairs-pead-replay'
+import { dailySharpe, deflatedSharpe } from '@/tools/research-orb-zab-statistics'
 
 export const bootstrap = { replicates: 10_000, intradayBlock: 5, dailyBlock: 10, seed: 0x27f22fed } as const
 const sum = (a: readonly number[]) => a.reduce((s, x) => s + x, 0)

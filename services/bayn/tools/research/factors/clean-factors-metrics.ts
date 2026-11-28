@@ -1,7 +1,7 @@
-import { capital, costs } from './clean-factors-grid'
-import type { Cost } from './clean-factors-grid'
-import type { ReplayDay } from './clean-factors-replay'
-import { dailySharpe, deflatedSharpe, mean, sum } from '../../midday-research-statistics'
+import { capital, costs } from '@/tools/research/factors/clean-factors-grid'
+import type { Cost } from '@/tools/research/factors/clean-factors-grid'
+import type { ReplayDay } from '@/tools/research/factors/clean-factors-replay'
+import { dailySharpe, deflatedSharpe, mean, sum } from '@/tools/midday-research-statistics'
 
 export const views = ['zeroCash', 'shyCash', 'shyExcess'] as const
 export type View = (typeof views)[number]

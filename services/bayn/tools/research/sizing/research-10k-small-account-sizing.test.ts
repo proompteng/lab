@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test'
 
-import { type Etf, universe } from '../../../src/strategy/macro-etf-core/policy'
-import { RunnerProfile } from '../../macro-etf-core-runner/contract'
-import { compareSizing, type SizingSession } from './research-10k-small-account-sizing'
+import { type Etf, universe } from '@/src/strategy/macro-etf-core/policy'
+import { RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
+import { compareSizing, type SizingSession } from '@/tools/research/sizing/research-10k-small-account-sizing'
 
 const days = (prices: readonly (readonly (readonly [Etf, number, number])[])[]): SizingSession[] =>
   prices.map((values, i) => ({

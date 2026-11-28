@@ -6,8 +6,8 @@ import { Cause, Deferred, Effect, Exit, Fiber, Layer, Result } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
-import { provideTestLayer } from '../../src/effect-test-support'
-import { parseBrokerPollRetirementArgs, retireBrokerPolls } from './retire-broker-polls'
+import { provideTestLayer } from '@/src/effect-test-support'
+import { parseBrokerPollRetirementArgs, retireBrokerPolls } from '@/tools/operations/retire-broker-polls'
 
 const key = 'a'.repeat(64),
   sourceRevision = 'b'.repeat(40),

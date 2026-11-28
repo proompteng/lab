@@ -1,9 +1,9 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Effect, FileSystem, Layer, Logger, Schema, Stdio, Stream } from 'effect'
 
-import { sha256 } from '../../src/hash'
-import { SignalStudyFailure, runSignalStudy } from '../../src/intraday-replay/signal-study'
-import { validateBacktestSourceReceipt } from '../../src/intraday-replay/source'
+import { sha256 } from '@/src/hash'
+import { SignalStudyFailure, runSignalStudy } from '@/src/intraday-replay/signal-study'
+import { validateBacktestSourceReceipt } from '@/src/intraday-replay/source'
 
 const signalStudyUsage =
   'Usage: node dist/research/jev-signal-study.js --input <json> --input-sha256 <sha256> --arrivals <ndjson.gz> --source-receipt <json> --source-receipt-sha256 <sha256> --output <new-json> | --help'

@@ -1,14 +1,14 @@
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import { Cause, Console, Effect, FileSystem, Option, Result, Schema } from 'effect'
 
-import { StrictNonEmptyStringSchema } from '../../src/schemas'
+import { StrictNonEmptyStringSchema } from '@/src/schemas'
 import {
   decodeCorporateActionHygieneEvidence,
   HygieneErrorCode,
   hygieneError,
   HygieneStatus,
   verifyCorporateActionHygiene,
-} from './corporate-action-hygiene-core'
+} from '@/tools/market-data/corporate-action-hygiene-core'
 
 const usage = 'Usage: bun services/bayn/tools/market-data/verify-corporate-action-hygiene.ts --input <evidence.json>'
 const decodeArgs = Schema.decodeUnknownResult(Schema.Tuple([Schema.Literal('--input'), StrictNonEmptyStringSchema]))

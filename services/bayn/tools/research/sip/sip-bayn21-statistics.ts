@@ -1,6 +1,6 @@
-import type { ActiveAlphaPhase } from '../../../src/strategy/intraday-alpha/signals'
-import { lastDate, trainEnd, validationEnd } from './sip-bayn21-data'
-import { equityUsd, sampleDeviation, type Outcome } from './sip-bayn21-replay'
+import type { ActiveAlphaPhase } from '@/src/strategy/intraday-alpha/signals'
+import { lastDate, trainEnd, validationEnd } from '@/tools/research/sip/sip-bayn21-data'
+import { equityUsd, sampleDeviation, type Outcome } from '@/tools/research/sip/sip-bayn21-replay'
 
 export const halfYears = ['2024H1', '2024H2', '2025H1', '2025H2', '2026H1', '2026H2'] as const
 export type Period = 'all' | 'train' | 'validation' | 'holdout' | (typeof halfYears)[number]

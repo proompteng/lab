@@ -3,13 +3,13 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Result } from 'effect'
 
-import { IntradaySnapshotPurpose } from '../../src/market-data/intraday/model'
-import type { KafkaProjectionCut } from '../../src/market-data/streaming/kafka'
-import { compactStreamingProjection } from '../../src/market-data/streaming/query-cut'
-import { constructStreamingSnapshot } from '../../src/market-data/streaming/snapshot'
-import { defaultIntradayMomentumProtocolDocument } from '../../src/strategy/intraday-momentum/protocol'
-import { makeIntradayMomentumTestSnapshot } from '../../src/strategy/intraday-momentum/test-support'
-import { streamingFixtureFromRaw, streamingFixtureRequest } from '../../src/testing/streaming-market-fixture'
+import { IntradaySnapshotPurpose } from '@/src/market-data/intraday/model'
+import type { KafkaProjectionCut } from '@/src/market-data/streaming/kafka'
+import { compactStreamingProjection } from '@/src/market-data/streaming/query-cut'
+import { constructStreamingSnapshot } from '@/src/market-data/streaming/snapshot'
+import { defaultIntradayMomentumProtocolDocument } from '@/src/strategy/intraday-momentum/protocol'
+import { makeIntradayMomentumTestSnapshot } from '@/src/strategy/intraday-momentum/test-support'
+import { streamingFixtureFromRaw, streamingFixtureRequest } from '@/src/testing/streaming-market-fixture'
 
 const directory = process.argv[2]
 if (directory === undefined) throw new Error('Usage: benchmark-intraday-pricing <baseline-bundle-directory>')

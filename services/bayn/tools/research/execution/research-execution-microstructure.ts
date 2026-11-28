@@ -1,16 +1,13 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Data, Effect, FileSystem, Result } from 'effect'
-import { cryptoMaximumTakerFeeBps } from '../../../src/broker/crypto-fees'
-import { quantityScale } from '../../../src/quantity'
-import { adaptiveEntryCollarBps, adaptiveStopBufferBps } from '../../../src/strategy/execution-model/adaptive-collars'
-import { calculateSessionFees, type FeeInput } from '../../../src/strategy/execution-model/fees'
-import {
-  intradayAlphaBenchmarkSymbol,
-  intradayAlphaCandidateSymbols,
-} from '../../../src/strategy/intraday-alpha/constants'
-import { IntradayAlphaPhase, intradayAlphaStrategyIdentity } from '../../../src/strategy/intraday-alpha/policy'
-import { resolveAlphaRegularSession } from '../../../src/strategy/intraday-alpha/signals'
-import { TargetPlanStatus } from '../../../src/target-planner'
+import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
+import { quantityScale } from '@/src/quantity'
+import { adaptiveEntryCollarBps, adaptiveStopBufferBps } from '@/src/strategy/execution-model/adaptive-collars'
+import { calculateSessionFees, type FeeInput } from '@/src/strategy/execution-model/fees'
+import { intradayAlphaBenchmarkSymbol, intradayAlphaCandidateSymbols } from '@/src/strategy/intraday-alpha/constants'
+import { IntradayAlphaPhase, intradayAlphaStrategyIdentity } from '@/src/strategy/intraday-alpha/policy'
+import { resolveAlphaRegularSession } from '@/src/strategy/intraday-alpha/signals'
+import { TargetPlanStatus } from '@/src/target-planner'
 import {
   phaseDeadline,
   planCohortLegs,
@@ -19,8 +16,8 @@ import {
   scanExecutionCohort,
   sideOf,
   type CohortLeg,
-} from './execution-microstructure-cohort'
-import { asReplayBar, readHistoricalMicrostructureBars } from './execution-microstructure-data'
+} from '@/tools/research/execution/execution-microstructure-cohort'
+import { asReplayBar, readHistoricalMicrostructureBars } from '@/tools/research/execution/execution-microstructure-data'
 import {
   adversePrice,
   bps,
@@ -31,9 +28,9 @@ import {
   probeTimedClose,
   stopLimit,
   type ExitPath,
-} from './execution-microstructure-model'
-import { evaluationStart, readFrozenMiddayTape, type Session } from '../intraday/midday-research-data'
-import { mean, sessionEconomics, sum } from '../../midday-research-statistics'
+} from '@/tools/research/execution/execution-microstructure-model'
+import { evaluationStart, readFrozenMiddayTape, type Session } from '@/tools/research/intraday/midday-research-data'
+import { mean, sessionEconomics, sum } from '@/tools/midday-research-statistics'
 
 const phases = [
   IntradayAlphaPhase.MorningOrb,

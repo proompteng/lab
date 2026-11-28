@@ -2,14 +2,14 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { frozenControlOrigin, frozenDeployedControlIdentity } from '../../src/system-assessment/frozen-control-identity'
-import { compilerDependencyBytes } from '../jev/jev-compiler-dependencies'
-import { frozenControlSource, readFrozenControlDirectory } from './frozen-control-source'
+import { frozenControlOrigin, frozenDeployedControlIdentity } from '@/src/system-assessment/frozen-control-identity'
+import { compilerDependencyBytes } from '@/tools/jev/jev-compiler-dependencies'
+import { frozenControlSource, readFrozenControlDirectory } from '@/tools/control/frozen-control-source'
 import {
   frozenLatencyHooks,
   frozenLatencyHooksPath,
   instrumentFrozenControlModule,
-} from './frozen-control-instrumentation'
+} from '@/tools/control/frozen-control-instrumentation'
 
 const repository = resolve(import.meta.dir, '../../../..')
 

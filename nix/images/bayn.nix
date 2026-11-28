@@ -26,7 +26,7 @@ let
     "tools/research/equities/equity-edge-screen.ts"
     "tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts"
     "tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts"
-    "tools/reports/bayn-daily-scorecard.ts"
+    "tools/reports/scorecard/bayn-daily-scorecard.ts"
   ] else [
     "src/decision-construction-worker.ts"
     "src/index.ts"

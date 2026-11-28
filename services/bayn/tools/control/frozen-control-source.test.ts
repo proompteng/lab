@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 
-import { compilerDependencyBytes } from '../jev/jev-compiler-dependencies'
-import { frozenControlSource } from './frozen-control-source'
+import { compilerDependencyBytes } from '@/tools/jev/jev-compiler-dependencies'
+import { frozenControlSource } from '@/tools/control/frozen-control-source'
 
 test('offline control compilation consumes pinned source and dependency bytes, independent of live source names', async () => {
   const temporary = await mkdtemp(join(tmpdir(), 'bayn-frozen-source-'))

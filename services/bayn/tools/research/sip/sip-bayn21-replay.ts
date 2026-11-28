@@ -1,41 +1,41 @@
 import { Result } from 'effect'
 
-import { quantizeInstrumentPriceMicros } from '../../../src/broker/alpaca-price'
-import { OrderSide, OrderType } from '../../../src/execution/contracts'
-import { deriveExecutionIntentPricing } from '../../../src/execution/intent-pricing'
-import { cashSpotLimitTimeInForce } from '../../../src/execution/order-terms'
-import { decodeJevProtocol, defaultJevProtocolDocument } from '../../../src/jev/protocol'
-import { MarketKind } from '../../../src/instruments'
+import { quantizeInstrumentPriceMicros } from '@/src/broker/alpaca-price'
+import { OrderSide, OrderType } from '@/src/execution/contracts'
+import { deriveExecutionIntentPricing } from '@/src/execution/intent-pricing'
+import { cashSpotLimitTimeInForce } from '@/src/execution/order-terms'
+import { decodeJevProtocol, defaultJevProtocolDocument } from '@/src/jev/protocol'
+import { MarketKind } from '@/src/instruments'
 import {
   buildTrailingBaseline,
   type PriorSessionCheckpointSummary,
   type PriorSessionDailySummary,
-} from '../../../src/market-data/intraday/trailing-baseline'
-import { quantityScale } from '../../../src/quantity'
-import { priceNumberToMicros } from '../../../src/strategy/execution-model/fixed-point'
-import { isBalancedMiddayBasket } from '../../../src/strategy/intraday-alpha/decision'
-import { makeIntradayAlphaFundedExitPlan } from '../../../src/strategy/intraday-alpha/exit-plan'
+} from '@/src/market-data/intraday/trailing-baseline'
+import { quantityScale } from '@/src/quantity'
+import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
+import { isBalancedMiddayBasket } from '@/src/strategy/intraday-alpha/decision'
+import { makeIntradayAlphaFundedExitPlan } from '@/src/strategy/intraday-alpha/exit-plan'
 import {
   IntradayAlphaPhase,
   intradayAlphaStrategyIdentity,
   makeIntradayAlphaPolicy,
-} from '../../../src/strategy/intraday-alpha/policy'
+} from '@/src/strategy/intraday-alpha/policy'
 import {
   extractIntradayAlphaCandidates,
   selectIntradayAlphaLegs,
   type ActiveAlphaPhase,
   type SelectedAlphaLeg,
-} from '../../../src/strategy/intraday-alpha/signals'
-import { retainedIntradayExecutionModel } from '../../../src/strategy/intraday-market'
-import { TargetPlanStatus } from '../../../src/target-planner'
-import { minuteMs, readBar, sessionBars, type Session } from './sip-bayn21-data'
+} from '@/src/strategy/intraday-alpha/signals'
+import { retainedIntradayExecutionModel } from '@/src/strategy/intraday-market'
+import { TargetPlanStatus } from '@/src/target-planner'
+import { minuteMs, readBar, sessionBars, type Session } from '@/tools/research/sip/sip-bayn21-data'
 import {
   buildReplaySnapshot,
   makeEntryPortfolio,
   makeShortEligibility,
   planReplayTargets,
   type ReplayCalendar,
-} from '../intraday/verify-intraday-alpha-replay'
+} from '@/tools/research/intraday/verify-intraday-alpha-replay'
 
 const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
 const policy = makeIntradayAlphaPolicy(protocol)

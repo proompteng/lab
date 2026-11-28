@@ -1,19 +1,19 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { Result, Schema } from 'effect'
-import { normalizeMarketCalendarResult } from '../../src/broker/alpaca/normalizers'
-import { sha256 } from '../../src/hash'
-import { registeredReplayInferenceTariff } from '../../src/intraday-replay/inference-costs'
-import { JevResearchPolicy } from '../../src/jev/acceptance'
-import { IsoDateSchema } from '../../src/schemas'
-import { assessmentFixture } from '../../src/system-assessment/fixtures.test-support'
-import { frozenControlReplayFixture } from '../../src/system-assessment/frozen-control.test-support'
+import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
+import { sha256 } from '@/src/hash'
+import { registeredReplayInferenceTariff } from '@/src/intraday-replay/inference-costs'
+import { JevResearchPolicy } from '@/src/jev/acceptance'
+import { IsoDateSchema } from '@/src/schemas'
+import { assessmentFixture } from '@/src/system-assessment/fixtures.test-support'
+import { frozenControlReplayFixture } from '@/src/system-assessment/frozen-control.test-support'
 import {
   FrozenControlBacktestSchema,
   FrozenControlReplaySchema,
   frozenReplayReplica,
   prepareFrozenControlReplay,
-} from '../../src/system-assessment/frozen-control-replay'
-import { reproduceFrozenControlReport } from '../../src/system-assessment/frozen-control-report'
+} from '@/src/system-assessment/frozen-control-replay'
+import { reproduceFrozenControlReport } from '@/src/system-assessment/frozen-control-report'
 
 const [mode, directory] = process.argv.slice(2)
 if (process.versions.node !== '24.11.1' || directory === undefined || (mode !== 'prepare' && mode !== 'verify'))

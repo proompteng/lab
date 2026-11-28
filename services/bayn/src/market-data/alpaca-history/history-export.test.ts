@@ -3,7 +3,7 @@ import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { Cause, Deferred, Effect, Exit, Fiber, FileSystem, Stream } from 'effect'
 import { arrivalPosition, compareArrivalPositions, type HistoricalMarketArrival } from '../streaming/historical'
-import { mergeArrivalFiles } from '../../../tools/market-data/history-export'
+import { mergeArrivalFiles } from '@/tools/market-data/history-export'
 
 const arrival = (file: number, minute: number): HistoricalMarketArrival => ({
   availableAtMs: minute,

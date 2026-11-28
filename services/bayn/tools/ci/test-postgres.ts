@@ -2,8 +2,8 @@ import { fileURLToPath } from 'node:url'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { localPostgresTestUrl, removePostgresTestDatabases } from './postgres-test-databases'
-import timings from './ci-postgres-timings.json'
+import { localPostgresTestUrl, removePostgresTestDatabases } from '@/tools/ci/postgres-test-databases'
+import timings from '@/tools/ci/ci-postgres-timings.json'
 
 const files = [
   'tools/ontology/auto-ontology-postgres.integration.test.ts',

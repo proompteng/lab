@@ -3,10 +3,10 @@ import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Console, Effect, FileSystem, Layer, Logger, Redacted, Schema } from 'effect'
 import { FetchHttpClient } from 'effect/http'
 
-import { applyKnowledge } from './auto-ontology-api'
-import { BaynKnowledge, strictKnowledge } from './auto-ontology-knowledge'
-import { checkAnalysesOffline } from './auto-ontology-postgres'
-import { OntologySyncError, parseMode, prepareKnowledge, SyncMode } from './sync-auto-ontology-core'
+import { applyKnowledge } from '@/tools/ontology/auto-ontology-api'
+import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
+import { checkAnalysesOffline } from '@/tools/ontology/auto-ontology-postgres'
+import { OntologySyncError, parseMode, prepareKnowledge, SyncMode } from '@/tools/ontology/sync-auto-ontology-core'
 
 const seedPath = fileURLToPath(new URL('../../../../docs/bayn/ontology/bayn-knowledge.json', import.meta.url))
 const decodeSeed = Schema.decodeUnknownEffect(Schema.fromJsonString(BaynKnowledge), strictKnowledge)

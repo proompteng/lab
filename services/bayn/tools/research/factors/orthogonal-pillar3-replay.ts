@@ -1,6 +1,6 @@
-import { mean, sum } from '../../midday-research-statistics'
-import { type Session, assets as frozenAssets, universe as frozenUniverse } from '../../vol-regime-carry-data'
-import { shouldTrade } from '../../vol-regime-carry-replay'
+import { mean, sum } from '@/tools/midday-research-statistics'
+import { type Session, assets as frozenAssets, universe as frozenUniverse } from '@/tools/vol-regime-carry-data'
+import { shouldTrade } from '@/tools/vol-regime-carry-replay'
 
 export const universe = [...frozenUniverse, 'TIP'] as const
 export const assets = { ...frozenAssets, TIP: frozenUniverse.length }

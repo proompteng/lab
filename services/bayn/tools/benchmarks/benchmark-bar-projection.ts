@@ -3,8 +3,8 @@ import { performance } from 'node:perf_hooks'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { emptyStreamingProjection, incorporateMarketRecord } from '../../src/market-data/streaming/projection'
-import type { KafkaMarketRecord, StreamingUniverse } from '../../src/market-data/streaming/raw-events'
+import { emptyStreamingProjection, incorporateMarketRecord } from '@/src/market-data/streaming/projection'
+import type { KafkaMarketRecord, StreamingUniverse } from '@/src/market-data/streaming/raw-events'
 
 /**
  * Offline full-reducer comparison. Pass a bundled projection module from the base

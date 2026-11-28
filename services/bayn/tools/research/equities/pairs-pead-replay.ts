@@ -1,4 +1,4 @@
-import { dayMs, type Bars, type Market } from './pairs-pead-data'
+import { dayMs, type Bars, type Market } from '@/tools/research/equities/pairs-pead-data'
 import {
   annualBorrow,
   capital,
@@ -10,8 +10,15 @@ import {
   wdcFlatten,
   wdcReset,
   type Trial,
-} from './pairs-pead-protocol'
-import { buildGap, buildPair, gapDirection, priorEligible, requireBars, sessionBars } from './pairs-pead-signals'
+} from '@/tools/research/equities/pairs-pead-protocol'
+import {
+  buildGap,
+  buildPair,
+  gapDirection,
+  priorEligible,
+  requireBars,
+  sessionBars,
+} from '@/tools/research/equities/pairs-pead-signals'
 
 export const ledgerColumns = [
   'gross',

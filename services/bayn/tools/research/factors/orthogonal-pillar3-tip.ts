@@ -1,7 +1,7 @@
 import { gunzipSync } from 'node:zlib'
 import { Schema } from 'effect'
 
-import { hash, type Bar, type Session } from '../../vol-regime-carry-data'
+import { hash, type Bar, type Session } from '@/tools/vol-regime-carry-data'
 
 const sha256 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))
 const decodeManifest = Schema.decodeUnknownSync(

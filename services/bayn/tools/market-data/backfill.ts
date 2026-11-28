@@ -1,13 +1,13 @@
 import { Clock, Config, Effect, FileSystem, Path, Redacted, Result, Schema } from 'effect'
 import { HttpClient, HttpClientRequest } from 'effect/http'
-import { MarketCalendarResponseSchema } from '../../src/broker/alpaca/model'
-import { normalizeMarketCalendarResult } from '../../src/broker/alpaca/normalizers'
-import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../../src/hash'
-import { IsoDateSchema, strictParseOptions } from '../../src/schemas'
-import { makeAlpacaHistoricalClient } from '../../src/market-data/alpaca-history/client'
-import { AlpacaHistoricalKind, type VendorHistoricalCapture } from '../../src/market-data/alpaca-history/model'
+import { MarketCalendarResponseSchema } from '@/src/broker/alpaca/model'
+import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
+import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '@/src/hash'
+import { IsoDateSchema, strictParseOptions } from '@/src/schemas'
+import { makeAlpacaHistoricalClient } from '@/src/market-data/alpaca-history/client'
+import { AlpacaHistoricalKind, type VendorHistoricalCapture } from '@/src/market-data/alpaca-history/model'
 
-import { HistoricalDatasetRequestSchema, HistoricalDatasetFailure } from '../../src/market-data/alpaca-history/dataset'
+import { HistoricalDatasetRequestSchema, HistoricalDatasetFailure } from '@/src/market-data/alpaca-history/dataset'
 
 export const historicalCoverage = (capture: VendorHistoricalCapture) => {
   const openMs = Date.parse(capture.query.sessionOpenAt)

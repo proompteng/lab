@@ -1,8 +1,8 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Effect, FileSystem, Path, Schema, Stdio, Stream } from 'effect'
 
-import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../../../src/hash'
-import { decodeEquityEdgeInput, decodeEquityEdgeSource } from '../../../src/intraday-replay/equity-edge-source'
+import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '@/src/hash'
+import { decodeEquityEdgeInput, decodeEquityEdgeSource } from '@/src/intraday-replay/equity-edge-source'
 import {
   EquityScreenError,
   equityEarlyScreenPolicies,
@@ -11,7 +11,7 @@ import {
   equityShortScreenPolicies,
   runEquityEdgeScreen,
   type EquityScreenPolicy,
-} from '../../../src/intraday-replay/equity-edge-screen'
+} from '@/src/intraday-replay/equity-edge-screen'
 
 const maximumSourceBytes = 128 * 1024 * 1024
 export const equityEdgeScreenUsage =

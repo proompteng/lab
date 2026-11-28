@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { compilerDependencyBytes } from './jev-compiler-dependencies'
+import { compilerDependencyBytes } from '@/tools/jev/jev-compiler-dependencies'
 
 test('compiler consumes only dependency bytes and package metadata from the pinned image receipt', async () => {
   const root = await mkdtemp(join(tmpdir(), 'jev-dependency-bytes-'))

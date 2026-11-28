@@ -40,7 +40,7 @@ These are handoff steps, not actions performed or scheduled by this change. A bl
 2. **Verify flat on that same PAPER account.** Follow the [read-only auditor runbook](live-profitability-audit-runbook.md)
    ([#16392](https://github.com/proompteng/lab/pull/16392)) with its approved SELECT-only standby credentials and the
    verified PAPER account ID. Run
-   `bun services/bayn/tools/reports/audit-bayn-live-profitability.ts --session 2026-11-30 --format markdown`.
+   `bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts --session 2026-11-30 --format markdown`.
    Check latest broker and ledger quantities, exact reconciliation after the last mutation, terminal orders and
    intents, accounted fills and costs, and no unresolved claims. Retain the opening carry separately from the latest flat
    cut. An early audit is not a settlement certificate; independently verify the broker/accounting cut.
@@ -90,7 +90,7 @@ These are handoff steps, not actions performed or scheduled by this change. A bl
 ## Daily scorecard and the promotion boundary
 
 ```sh
-bun services/bayn/tools/reports/bayn-daily-scorecard.ts \
+bun services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts \
   --intraday-dir "$EVIDENCE/intraday" --macro-core-dir "$EVIDENCE/macro-core" \
   --macro-canary-dir "$EVIDENCE/macro-canary" --sip-dir "$EVIDENCE/sip" \
   --qualification-file "$EVIDENCE/qualification.json" --format markdown \

@@ -4,8 +4,8 @@ import { Cause, Context, Deferred, Effect, Exit, Fiber, FileSystem, Layer, Redac
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 import { TestClock } from 'effect/testing'
 
-import { provideTestLayer } from '../../src/effect-test-support'
-import { checkAnalysesOffline } from './auto-ontology-postgres'
+import { provideTestLayer } from '@/src/effect-test-support'
+import { checkAnalysesOffline } from '@/tools/ontology/auto-ontology-postgres'
 
 const notReady = String.raw`
 process.exitCode = 99

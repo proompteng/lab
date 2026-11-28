@@ -1,13 +1,26 @@
-import { sectors, splitBounds, splits } from './clean-factors-data'
-import type { Split, Tape } from './clean-factors-data'
-import { combinedGrid, costs, equityGrid, neighbors, overlayGrid, priorTrials } from './clean-factors-grid'
-import type { Candidate } from './clean-factors-grid'
-import { alignedCorrelations, gateCosts, gateViews, netSeries, summarize } from './clean-factors-metrics'
-import type { Benchmarks, Matrix } from './clean-factors-metrics'
-import { makeReplayer } from './clean-factors-replay'
-import type { Replay, ReplayDay } from './clean-factors-replay'
-import { buildSignals } from './clean-factors-signals'
-import { expectedMaximumSharpe } from '../../midday-research-statistics'
+import { sectors, splitBounds, splits } from '@/tools/research/factors/clean-factors-data'
+import type { Split, Tape } from '@/tools/research/factors/clean-factors-data'
+import {
+  combinedGrid,
+  costs,
+  equityGrid,
+  neighbors,
+  overlayGrid,
+  priorTrials,
+} from '@/tools/research/factors/clean-factors-grid'
+import type { Candidate } from '@/tools/research/factors/clean-factors-grid'
+import {
+  alignedCorrelations,
+  gateCosts,
+  gateViews,
+  netSeries,
+  summarize,
+} from '@/tools/research/factors/clean-factors-metrics'
+import type { Benchmarks, Matrix } from '@/tools/research/factors/clean-factors-metrics'
+import { makeReplayer } from '@/tools/research/factors/clean-factors-replay'
+import type { Replay, ReplayDay } from '@/tools/research/factors/clean-factors-replay'
+import { buildSignals } from '@/tools/research/factors/clean-factors-signals'
+import { expectedMaximumSharpe } from '@/tools/midday-research-statistics'
 
 const devSplits = ['train', 'validation'] as const
 const allSplits = [...devSplits, 'holdout'] as const

@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { decideJevEntry } from '../../src/jev/decision'
-import { nativeJevDecisionEvidence } from '../../src/jev/native.test-support'
-import { verifyJevPlan } from './verify-jev-plan'
+import { decideJevEntry } from '@/src/jev/decision'
+import { nativeJevDecisionEvidence } from '@/src/jev/native.test-support'
+import { verifyJevPlan } from '@/tools/jev/verify-jev-plan'
 
 const evidence = nativeJevDecisionEvidence()
 const target = Result.getOrThrow(decideJevEntry(evidence))

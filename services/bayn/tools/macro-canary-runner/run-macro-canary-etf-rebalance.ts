@@ -5,14 +5,14 @@ import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import { Clock, Console, Effect, FileSystem, Layer, Logger, Result, Schema } from 'effect'
 import { FetchHttpClient } from 'effect/http'
 
-import { canonicalHashV1Result, canonicalJsonV1Result } from '../../src/hash'
-import { utcInstantFromEpochMillis } from '../../src/time'
-import { AccountId, makeRunnerAlpaca } from './alpaca'
-import { failure, Mode, TimeInForce, type Options } from './contract'
-import { assertSubmissionWindow, readMarket, readWindow } from './market'
-import { readSnapshot } from './paper-rebalance'
-import { cents, orderPrefix, overnightCapCents, planRebalance } from './planner'
-import { computeSignals, historyLength, wave5dRevision } from './signals'
+import { canonicalHashV1Result, canonicalJsonV1Result } from '@/src/hash'
+import { utcInstantFromEpochMillis } from '@/src/time'
+import { AccountId, makeRunnerAlpaca } from '@/tools/macro-canary-runner/alpaca'
+import { failure, Mode, TimeInForce, type Options } from '@/tools/macro-canary-runner/contract'
+import { assertSubmissionWindow, readMarket, readWindow } from '@/tools/macro-canary-runner/market'
+import { readSnapshot } from '@/tools/macro-canary-runner/paper-rebalance'
+import { cents, orderPrefix, overnightCapCents, planRebalance } from '@/tools/macro-canary-runner/planner'
+import { computeSignals, historyLength, wave5dRevision } from '@/tools/macro-canary-runner/signals'
 
 const usage =
   'Usage: bun services/bayn/tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts --output <new-receipt.json>\n' +

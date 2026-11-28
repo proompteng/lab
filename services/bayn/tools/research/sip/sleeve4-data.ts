@@ -4,7 +4,7 @@ import { gunzipSync } from 'node:zlib'
 import { S3Client } from 'bun'
 import { Config, Data, Effect, FileSystem, Redacted, Schema } from 'effect'
 
-import { decodeRegularCalendar, minuteMs } from '../intraday/midday-research-data'
+import { decodeRegularCalendar, minuteMs } from '@/tools/research/intraday/midday-research-data'
 
 export const validationEnd = '2026-03-31'
 export const liveStart = '2026-08-25'

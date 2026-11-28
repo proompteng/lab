@@ -2,16 +2,21 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 
-import { sha256 } from '../../../src/hash'
+import { sha256 } from '@/src/hash'
 import { NodeRuntime } from '@effect/platform-node'
 import { Data, Effect } from 'effect'
 
-import { etfs as canaryEtfs, mix, splits } from '../../etf-canary-macro-protocol'
-import { marks, replay as canaryReplay } from '../../etf-canary-macro-replay'
-import { features, targets } from '../../etf-canary-macro-signals'
-import { etfs as premiaEtfs, frozenArms } from '../factors/multi-asset-risk-premia-protocol'
-import { blend, investedReturn, netReturn, replay as premiaReplay } from '../factors/multi-asset-risk-premia-replay'
-import { makeFeatures, signalBook } from '../factors/multi-asset-risk-premia-signals'
+import { etfs as canaryEtfs, mix, splits } from '@/tools/etf-canary-macro-protocol'
+import { marks, replay as canaryReplay } from '@/tools/etf-canary-macro-replay'
+import { features, targets } from '@/tools/etf-canary-macro-signals'
+import { etfs as premiaEtfs, frozenArms } from '@/tools/research/factors/multi-asset-risk-premia-protocol'
+import {
+  blend,
+  investedReturn,
+  netReturn,
+  replay as premiaReplay,
+} from '@/tools/research/factors/multi-asset-risk-premia-replay'
+import { makeFeatures, signalBook } from '@/tools/research/factors/multi-asset-risk-premia-signals'
 import {
   carries,
   costs,
@@ -21,9 +26,9 @@ import {
   replayAccount,
   type LedgerRow,
   type Mode,
-} from './pure-etf-dual-horizon-account'
-import { etfs, loadData, receipts, type DailyFrame } from './pure-etf-dual-horizon-data'
-import { bindExitSupplement, executionSupplement, noiseOrders } from './pure-etf-dual-horizon-noise'
+} from '@/tools/research/etf/pure-etf-dual-horizon-account'
+import { etfs, loadData, receipts, type DailyFrame } from '@/tools/research/etf/pure-etf-dual-horizon-data'
+import { bindExitSupplement, executionSupplement, noiseOrders } from '@/tools/research/etf/pure-etf-dual-horizon-noise'
 import {
   attribution,
   bootstrapProtocol,
@@ -31,9 +36,9 @@ import {
   correlations,
   spyDrawdownIndices,
   summarize,
-} from './pure-etf-dual-horizon-statistics'
-import { elapsedDays, foldBounds, requireAlignedSessions } from '../../research-lib/calendar'
-import { stationaryBootstrap, StationarySampling, sum } from '../../research-lib/statistics'
+} from '@/tools/research/etf/pure-etf-dual-horizon-statistics'
+import { elapsedDays, foldBounds, requireAlignedSessions } from '@/tools/research-lib/calendar'
+import { stationaryBootstrap, StationarySampling, sum } from '@/tools/research-lib/statistics'
 
 const sourceRevisions = {
   O1: '06e85b0e59f70c8b09181266a883179c8c90b498',

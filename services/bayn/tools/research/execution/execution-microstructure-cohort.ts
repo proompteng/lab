@@ -1,24 +1,24 @@
 import { Result, Schema } from 'effect'
 
-import { IsoDateSchema } from '../../../src/schemas'
-import { buildTrailingBaseline } from '../../../src/market-data/intraday/trailing-baseline'
-import { quantityScale } from '../../../src/quantity'
-import { retainedIntradayExecutionModel } from '../../../src/strategy/intraday-market'
-import { balancedFundedMiddaySymbols, isBalancedMiddayBasket } from '../../../src/strategy/intraday-alpha/decision'
-import { decodeJevProtocol, defaultJevProtocolDocument } from '../../../src/jev/protocol'
-import { makeIntradayAlphaFundedExitPlan } from '../../../src/strategy/intraday-alpha/exit-plan'
-import { IntradayAlphaPhase, makeIntradayAlphaPolicy } from '../../../src/strategy/intraday-alpha/policy'
+import { IsoDateSchema } from '@/src/schemas'
+import { buildTrailingBaseline } from '@/src/market-data/intraday/trailing-baseline'
+import { quantityScale } from '@/src/quantity'
+import { retainedIntradayExecutionModel } from '@/src/strategy/intraday-market'
+import { balancedFundedMiddaySymbols, isBalancedMiddayBasket } from '@/src/strategy/intraday-alpha/decision'
+import { decodeJevProtocol, defaultJevProtocolDocument } from '@/src/jev/protocol'
+import { makeIntradayAlphaFundedExitPlan } from '@/src/strategy/intraday-alpha/exit-plan'
+import { IntradayAlphaPhase, makeIntradayAlphaPolicy } from '@/src/strategy/intraday-alpha/policy'
 import {
   extractIntradayAlphaCandidates,
   resolveAlphaRegularSession,
   selectIntradayAlphaLegs,
   type ActiveAlphaPhase,
   type SelectedAlphaLeg,
-} from '../../../src/strategy/intraday-alpha/signals'
-import { TargetPlanStatus } from '../../../src/target-planner'
-import { utcInstantFromEpochMillis } from '../../../src/time'
-import { minuteMs } from '../intraday/midday-research-data'
-import { microsPerDollar, type Direction } from './execution-microstructure-model'
+} from '@/src/strategy/intraday-alpha/signals'
+import { TargetPlanStatus } from '@/src/target-planner'
+import { utcInstantFromEpochMillis } from '@/src/time'
+import { minuteMs } from '@/tools/research/intraday/midday-research-data'
+import { microsPerDollar, type Direction } from '@/tools/research/execution/execution-microstructure-model'
 import {
   buildReplaySnapshot,
   buildSessionSummaries,
@@ -27,7 +27,7 @@ import {
   planReplayTargets,
   type RawBar,
   type ReplayCalendar,
-} from '../intraday/verify-intraday-alpha-replay'
+} from '@/tools/research/intraday/verify-intraday-alpha-replay'
 
 export const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
 export const policy = makeIntradayAlphaPolicy(protocol)

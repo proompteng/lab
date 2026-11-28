@@ -1,8 +1,8 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Effect, Layer, Logger, Result, Schema, Stdio, Stream } from 'effect'
 
-import { EntryTimingExportFailure, exportEntryTiming } from '../../../src/intraday-replay/entry-timing-export'
-import { Sha256Schema, SourceRevisionSchema } from '../../../src/schemas'
+import { EntryTimingExportFailure, exportEntryTiming } from '@/src/intraday-replay/entry-timing-export'
+import { Sha256Schema, SourceRevisionSchema } from '@/src/schemas'
 
 export const entryTimingExportUsage =
   'Usage: node dist/research/entry-timing-export.js --trace <tempo-json> --trace-sha256 <sha256> --decision <native-json> --decision-sha256 <sha256> --source-revision <revision> --output <new-private-directory> | --help'

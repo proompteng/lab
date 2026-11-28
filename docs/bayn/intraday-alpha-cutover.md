@@ -109,7 +109,7 @@ For the November 27 early close (13:00 ET / 10:00 PT), use:
 
 ```sh
 # Use the existing BAYN_POSTGRES_URL credential for the approved read-only Bayn target.
-bun services/bayn/tools/reports/audit-intraday-alpha-session.ts \
+bun services/bayn/tools/reports/intraday-alpha/audit-intraday-alpha-session.ts \
   --session 2026-11-27 --account <account-id> --regular-close 13:00
 ```
 

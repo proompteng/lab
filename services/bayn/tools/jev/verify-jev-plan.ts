@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { Result, Schema } from 'effect'
 
-import { JevEntryTargetSchema } from '../../src/jev/decision'
-import { Sha256Schema } from '../../src/schemas'
+import { JevEntryTargetSchema } from '@/src/jev/decision'
+import { Sha256Schema } from '@/src/schemas'
 
 const EvidenceSchema = Schema.Struct({
   bindings: Schema.Struct({ cycleId: Sha256Schema }),

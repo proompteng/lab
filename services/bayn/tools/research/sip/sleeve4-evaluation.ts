@@ -5,9 +5,9 @@ import {
   expectedMaximumStandardNormal,
   mean,
   sum,
-} from '../../midday-research-statistics'
-import { split, type Tape } from './sleeve4-data'
-import { type Decision, type Leg, type Rule } from './sleeve4-signals'
+} from '@/tools/midday-research-statistics'
+import { split, type Tape } from '@/tools/research/sip/sleeve4-data'
+import { type Decision, type Leg, type Rule } from '@/tools/research/sip/sleeve4-signals'
 
 export const costs = [2, 5, 10] as const
 type Cost = (typeof costs)[number]

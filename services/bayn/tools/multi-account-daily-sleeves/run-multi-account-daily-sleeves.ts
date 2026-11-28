@@ -17,17 +17,17 @@ import {
 } from 'effect'
 import { FetchHttpClient } from 'effect/http'
 
-import { MacroEtfCoreEvidenceError } from '../../src/strategy/macro-etf-core/policy'
-import { makeAlpaca, paperOrigin, type Alpaca } from '../macro-canary-runner/alpaca'
-import { RebalanceFailure as BrokerFailure, TimeInForce } from '../macro-canary-runner/contract'
+import { MacroEtfCoreEvidenceError } from '@/src/strategy/macro-etf-core/policy'
+import { makeAlpaca, paperOrigin, type Alpaca } from '@/tools/macro-canary-runner/alpaca'
+import { RebalanceFailure as BrokerFailure, TimeInForce } from '@/tools/macro-canary-runner/contract'
 import {
   hashEvidence,
   newPrivateFile,
   readSnapshot,
   submitPaperRebalance,
   writeRecord,
-} from '../macro-canary-runner/paper-rebalance'
-import { RebalanceFailure as CoreFailure } from '../macro-etf-core-runner/contract'
+} from '@/tools/macro-canary-runner/paper-rebalance'
+import { RebalanceFailure as CoreFailure } from '@/tools/macro-etf-core-runner/contract'
 import {
   CanaryProfile,
   DailySleeveFailure,
@@ -39,10 +39,10 @@ import {
   type FailureDetail,
   type SleeveOutcome,
   type VerifiedCanaryEvidenceInput,
-} from './contract'
-import { prepareCanaryRebalance } from './macro-canary'
-import { orderPrefix } from '../macro-etf-core-runner/planner'
-import { prepareMacroEtfCoreRebalance } from '../macro-etf-core-runner/rebalance'
+} from '@/tools/multi-account-daily-sleeves/contract'
+import { prepareCanaryRebalance } from '@/tools/multi-account-daily-sleeves/macro-canary'
+import { orderPrefix } from '@/tools/macro-etf-core-runner/planner'
+import { prepareMacroEtfCoreRebalance } from '@/tools/macro-etf-core-runner/rebalance'
 
 const usage =
   'Usage: bun services/bayn/tools/multi-account-daily-sleeves/run-multi-account-daily-sleeves.ts --manifest <file.json> --output <new-receipt.json>\n' +

@@ -1,6 +1,6 @@
-import { historyStarts, rtxExit, sectors } from './clean-factors-data'
-import type { Sector, Tape } from './clean-factors-data'
-import type { Equity, Overlay } from './clean-factors-grid'
+import { historyStarts, rtxExit, sectors } from '@/tools/research/factors/clean-factors-data'
+import type { Sector, Tape } from '@/tools/research/factors/clean-factors-data'
+import type { Equity, Overlay } from '@/tools/research/factors/clean-factors-grid'
 
 const assetGroups = [
   ['SPY', 'QQQ', 'IWM', 'SMH'],

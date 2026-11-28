@@ -1,10 +1,17 @@
 import { expect, test } from 'bun:test'
 
-import { Enhancement } from '../../../src/strategy/etf-noise-area/v4/policy'
-import { capital, netAt } from '../../noise-area-study-replay'
-import { armId, arms, type ReplayRow, type SessionReplay } from './noise-area-v4-replay'
-import { annualFolds, costs, lockDevelopment, purgeSessions, scoreHoldout, select } from './noise-area-v4-walk-forward'
-import { withDevelopmentReceipt } from './research-noise-area-v4'
+import { Enhancement } from '@/src/strategy/etf-noise-area/v4/policy'
+import { capital, netAt } from '@/tools/noise-area-study-replay'
+import { armId, arms, type ReplayRow, type SessionReplay } from '@/tools/research/etf/noise-area-v4-replay'
+import {
+  annualFolds,
+  costs,
+  lockDevelopment,
+  purgeSessions,
+  scoreHoldout,
+  select,
+} from '@/tools/research/etf/noise-area-v4-walk-forward'
+import { withDevelopmentReceipt } from '@/tools/research/etf/research-noise-area-v4'
 
 const row = (base: number, slope: number): ReplayRow => ({
   base,

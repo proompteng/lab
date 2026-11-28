@@ -16,12 +16,12 @@ import {
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
 import { parseArgs } from 'node:util'
 
-import { MarketCalendarResponseSchema } from '../../src/broker/alpaca/model'
-import { normalizeMarketCalendarResult } from '../../src/broker/alpaca/normalizers'
-import { alpacaLiveBaseUrl, alpacaSandboxBaseUrl } from '../../src/broker/connection'
-import { intradayInstantNanos } from '../../src/market-data/intraday/time'
-import { sipTopics } from '../../src/market-data/sip/provenance'
-import { IsoDateSchema, type IsoDate, strictParseOptions } from '../../src/schemas'
+import { MarketCalendarResponseSchema } from '@/src/broker/alpaca/model'
+import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
+import { alpacaLiveBaseUrl, alpacaSandboxBaseUrl } from '@/src/broker/connection'
+import { intradayInstantNanos } from '@/src/market-data/intraday/time'
+import { sipTopics } from '@/src/market-data/sip/provenance'
+import { IsoDateSchema, type IsoDate, strictParseOptions } from '@/src/schemas'
 import {
   ReportFormat,
   ReportFormatSchema,
@@ -36,7 +36,7 @@ import {
   maxBars,
   maxQuotes,
   renderShadowReport,
-} from './sip-vs-iex-shadow-core'
+} from '@/tools/market-data/sip-vs-iex-shadow-core'
 
 const usage =
   'Usage: bun services/bayn/tools/market-data/verify-sip-vs-iex-shadow.ts --session YYYY-MM-DD [--format markdown|json] [--fixture PATH]'

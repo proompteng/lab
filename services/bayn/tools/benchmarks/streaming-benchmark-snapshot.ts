@@ -119,7 +119,9 @@ export const buildStreamingBenchmarkSnapshot = async (input: {
     .map(([name]) => name)
   const entry = present.map(([name, path]) => `export * as ${name} from "snapshot:services/bayn/${path}";`).join('\n')
   const resolveSource = (specifier: string, importer: string) => {
-    const base = posix.normalize(posix.join(posix.dirname(importer), specifier))
+    const base = specifier.startsWith('@/')
+      ? posix.join('services/bayn', specifier.slice(2))
+      : posix.join(posix.dirname(importer), specifier)
     const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.json`, `${base}/index.ts`].find((path) =>
       paths.has(path),
     )
@@ -170,11 +172,11 @@ export const buildStreamingBenchmarkSnapshot = async (input: {
             if (namespace !== 'git-object' && !paths.has(origin) && !harnesses.has(origin)) return undefined
             if (
               origin === 'services/bayn/tools/benchmarks/streaming-benchmark-kafka.ts' &&
-              path === '../../src/market-data/streaming/readiness' &&
+              path === '@/src/market-data/streaming/readiness' &&
               !paths.has('services/bayn/src/market-data/streaming/readiness.ts')
             )
               return { path: 'benchmark/no-market-hints.ts', namespace: 'git-object' }
-            return path.startsWith('.')
+            return path.startsWith('.') || path.startsWith('@/')
               ? { path: resolveSource(path, origin), namespace: 'git-object' }
               : { path, external: true }
           })

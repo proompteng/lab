@@ -1,10 +1,10 @@
 import { Data, Schema } from 'effect'
 
-import { IsoDateSchema } from '../../../src/schemas'
-import { blind, listingDates, prior, universe } from '../../8yr-unseen-intraday-protocol'
-import { isListed, readTape } from './8yr-unseen-intraday-tape'
-import { normalizeResearchCalendar, requireCalendarCoverage } from '../../research-lib/calendar'
-import type { ArchiveReader } from '../../research-lib/s3-archive'
+import { IsoDateSchema } from '@/src/schemas'
+import { blind, listingDates, prior, universe } from '@/tools/8yr-unseen-intraday-protocol'
+import { isListed, readTape } from '@/tools/research/intraday/8yr-unseen-intraday-tape'
+import { normalizeResearchCalendar, requireCalendarCoverage } from '@/tools/research-lib/calendar'
+import type { ArchiveReader } from '@/tools/research-lib/s3-archive'
 
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))
 const count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))

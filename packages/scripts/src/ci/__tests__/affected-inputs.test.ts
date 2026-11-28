@@ -1015,7 +1015,12 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   const complete = [...full, 'formal', 'gepa']
   const docs = 'docs/bayn/test-suite-audit-2026-11-27.md'
   const tool = 'services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts'
-  for (const paths of [[docs], [tool], [docs, tool], ['services/bayn/tools/reports/native-arrival-coverage.md']])
+  for (const paths of [
+    [docs],
+    [tool],
+    [docs, tool],
+    ['services/bayn/tools/reports/native-arrival/native-arrival-coverage.md'],
+  ])
     expect(selected(paths)).toEqual(['fast'])
   for (const event of ['merge_group', 'workflow_dispatch', 'push']) expect(selected([tool], event)).toEqual(complete)
 

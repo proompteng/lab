@@ -5,7 +5,12 @@ import { writeFile } from 'node:fs/promises'
 import { NodeRuntime } from '@effect/platform-node'
 import { Effect, Schema } from 'effect'
 
-import { ArchiveError, loadTapes, readArchiveMetadata, replacementBlindSource } from './8yr-unseen-intraday-data'
+import {
+  ArchiveError,
+  loadTapes,
+  readArchiveMetadata,
+  replacementBlindSource,
+} from '@/tools/research/intraday/8yr-unseen-intraday-data'
 import {
   baselineNames,
   benchmark,
@@ -20,10 +25,10 @@ import {
   roster,
   stocks,
   universe,
-} from '../../8yr-unseen-intraday-protocol'
-import { evaluate } from './8yr-unseen-intraday-statistics'
-import { sha256 } from '../../../src/hash'
-import { withS3Archive } from '../../research-lib/s3-archive'
+} from '@/tools/8yr-unseen-intraday-protocol'
+import { evaluate } from '@/tools/research/intraday/8yr-unseen-intraday-statistics'
+import { sha256 } from '@/src/hash'
+import { withS3Archive } from '@/tools/research-lib/s3-archive'
 
 export const freezeReceipt = () => ({
   schema: 'bayn.research.wave-4e.freeze.v1',

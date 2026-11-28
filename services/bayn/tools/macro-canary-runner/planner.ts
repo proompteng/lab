@@ -1,9 +1,16 @@
 import { Result } from 'effect'
 
-import { sha256 } from '../../src/hash'
-import { Side, type Account, type Bar, type OpenOrder, type OrderRequest, type Position } from './alpaca'
-import { failure, type Options } from './contract'
-import { etfs, type Etf } from './signals'
+import { sha256 } from '@/src/hash'
+import {
+  Side,
+  type Account,
+  type Bar,
+  type OpenOrder,
+  type OrderRequest,
+  type Position,
+} from '@/tools/macro-canary-runner/alpaca'
+import { failure, type Options } from '@/tools/macro-canary-runner/contract'
+import { etfs, type Etf } from '@/tools/macro-canary-runner/signals'
 
 export const overnightCapCents = 15_000_000
 export const intradayCapCents = 18_000_000

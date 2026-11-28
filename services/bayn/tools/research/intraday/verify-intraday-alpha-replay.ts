@@ -1,41 +1,35 @@
 import { readFileSync } from 'node:fs'
 import { Result, Schema } from 'effect'
 
-import { MarketCalendarQueryBase, MarketCalendarResponseSchema } from '../../../src/broker/alpaca/model'
-import { normalizeMarketCalendarResult } from '../../../src/broker/alpaca/normalizers'
-import { quantizeInstrumentPriceMicros } from '../../../src/broker/alpaca-price'
-import {
-  AccountStatus,
-  OrderSide,
-  OrderType,
-  ReconciliationStatus,
-  TimeInForce,
-} from '../../../src/execution/contracts'
-import type { EquityShortEligibility } from '../../../src/execution/equity-short'
-import { canonicalHashV1Result } from '../../../src/hash'
-import { decodeJevPortfolio, JevPurpose } from '../../../src/jev/portfolio'
-import { decodeJevProtocol, defaultJevProtocolDocument } from '../../../src/jev/protocol'
+import { MarketCalendarQueryBase, MarketCalendarResponseSchema } from '@/src/broker/alpaca/model'
+import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
+import { quantizeInstrumentPriceMicros } from '@/src/broker/alpaca-price'
+import { AccountStatus, OrderSide, OrderType, ReconciliationStatus, TimeInForce } from '@/src/execution/contracts'
+import type { EquityShortEligibility } from '@/src/execution/equity-short'
+import { canonicalHashV1Result } from '@/src/hash'
+import { decodeJevPortfolio, JevPurpose } from '@/src/jev/portfolio'
+import { decodeJevProtocol, defaultJevProtocolDocument } from '@/src/jev/protocol'
 import {
   IntradayBenchmarkEvidencePolicy,
   IntradayCandidateEvidencePolicy,
   type IntradayBar,
   type IntradayQuote,
-} from '../../../src/market-data/intraday/model'
+} from '@/src/market-data/intraday/model'
 import {
   buildTrailingBaseline,
   noiseAreaCheckpointMinutes,
   type IntradayAlphaTrailingBaseline,
   type PriorSessionCheckpointSummary,
   type PriorSessionDailySummary,
-} from '../../../src/market-data/intraday/trailing-baseline'
-import type { StrategyMarketSnapshot } from '../../../src/market-data/streaming/snapshot'
-import { quantityScale } from '../../../src/quantity'
-import { IsoDateSchema, strictParseOptions } from '../../../src/schemas'
-import { reconciledStateHash } from '../../../src/simulation-reconciliation/broker-model'
-import { numberToMicros, priceNumberToMicros } from '../../../src/strategy/execution-model/fixed-point'
-import { balancedFundedMiddaySymbols, isBalancedMiddayBasket } from '../../../src/strategy/intraday-alpha/decision'
-import { evaluateMiddayResidualProtection } from '../../../src/strategy/intraday-alpha/midday-residual-protection'
-import { makeIntradayAlphaFundedExitPlan } from '../../../src/strategy/intraday-alpha/exit-plan'
+} from '@/src/market-data/intraday/trailing-baseline'
+import type { StrategyMarketSnapshot } from '@/src/market-data/streaming/snapshot'
+import { quantityScale } from '@/src/quantity'
+import { IsoDateSchema, strictParseOptions } from '@/src/schemas'
+import { reconciledStateHash } from '@/src/simulation-reconciliation/broker-model'
+import { numberToMicros, priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
+import { balancedFundedMiddaySymbols, isBalancedMiddayBasket } from '@/src/strategy/intraday-alpha/decision'
+import { evaluateMiddayResidualProtection } from '@/src/strategy/intraday-alpha/midday-residual-protection'
+import { makeIntradayAlphaFundedExitPlan } from '@/src/strategy/intraday-alpha/exit-plan'
 import {
   IntradayAlphaPhase,
   intradayAlphaBenchmarkSymbol,
@@ -43,23 +37,16 @@ import {
   intradayAlphaEquityMarketProfile,
   makeIntradayAlphaPolicy,
   type IntradayAlphaV2PolicyMaterial,
-} from '../../../src/strategy/intraday-alpha/policy'
-import {
-  makeIntradayAlphaPolicyV21,
-  type IntradayAlphaPolicyV21,
-} from '../../../src/strategy/intraday-alpha/policy-v2-1'
+} from '@/src/strategy/intraday-alpha/policy'
+import { makeIntradayAlphaPolicyV21, type IntradayAlphaPolicyV21 } from '@/src/strategy/intraday-alpha/policy-v2-1'
 import {
   extractIntradayAlphaCandidates,
   resolveAlphaRegularSession,
   selectIntradayAlphaLegs,
   type ActiveAlphaPhase,
-} from '../../../src/strategy/intraday-alpha/signals'
-import {
-  TargetPlanStatus,
-  planTargets,
-  quoteBoundTargetPlannerInputSchemaVersion,
-} from '../../../src/target-planner/index'
-import { utcInstantFromEpochMillis } from '../../../src/time'
+} from '@/src/strategy/intraday-alpha/signals'
+import { TargetPlanStatus, planTargets, quoteBoundTargetPlannerInputSchemaVersion } from '@/src/target-planner/index'
+import { utcInstantFromEpochMillis } from '@/src/time'
 import {
   parseReplayQuotes,
   parseReplaySplits,
@@ -67,8 +54,8 @@ import {
   readReplayFile,
   replayLines,
   type MinuteQuote,
-} from './intraday-alpha-replay-inputs'
-import { replayDiagnosticClass, replayScorecard } from './intraday-alpha-replay-scorecard'
+} from '@/tools/research/intraday/intraday-alpha-replay-inputs'
+import { replayDiagnosticClass, replayScorecard } from '@/tools/research/intraday/intraday-alpha-replay-scorecard'
 
 export interface RawBar {
   readonly symbol: string

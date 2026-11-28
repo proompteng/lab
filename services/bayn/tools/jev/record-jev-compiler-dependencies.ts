@@ -1,10 +1,10 @@
 import { writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { compilerDependencyBytes } from './jev-compiler-dependencies'
+import { compilerDependencyBytes } from '@/tools/jev/jev-compiler-dependencies'
 import { Result } from 'effect'
-import { nativeReplayStrategyManifest } from '../../src/intraday-replay/native-policy'
-import { loadActiveStrategyProtocol, loadSharedJevProtocol } from '../../src/strategy'
-import { makeResearchStrategyBinding, ResearchStrategyEngine } from '../../src/system-assessment/strategy-binding'
+import { nativeReplayStrategyManifest } from '@/src/intraday-replay/native-policy'
+import { loadActiveStrategyProtocol, loadSharedJevProtocol } from '@/src/strategy'
+import { makeResearchStrategyBinding, ResearchStrategyEngine } from '@/src/system-assessment/strategy-binding'
 
 const [outputFlag, output, sourceFlag, sourceRevision, ...args] = process.argv.slice(2)
 if (

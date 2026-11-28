@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { isBuiltin } from 'node:module'
 import { lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join, posix } from 'node:path'
-import { frozenControlOrigin } from '../../src/system-assessment/frozen-control-identity'
+import { frozenControlOrigin } from '@/src/system-assessment/frozen-control-identity'
 
 export const frozenControlSourceRevision = frozenControlOrigin.sourceRevision
 export const frozenControlServiceTree = frozenControlOrigin.serviceTree

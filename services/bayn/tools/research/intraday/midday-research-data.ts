@@ -4,16 +4,13 @@ import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { Result, Schema } from 'effect'
 
-import { MarketCalendarQueryBase, MarketCalendarResponseSchema } from '../../../src/broker/alpaca/model'
-import { normalizeMarketCalendarResult } from '../../../src/broker/alpaca/normalizers'
-import { type PriorSessionDailySummary } from '../../../src/market-data/intraday/trailing-baseline'
-import { IsoDateSchema, strictParseOptions } from '../../../src/schemas'
-import {
-  intradayAlphaBenchmarkSymbol,
-  intradayAlphaEquitySymbols,
-} from '../../../src/strategy/intraday-alpha/constants'
-import { intradayAlphaDefinition } from '../../../src/strategy/intraday-alpha/policy'
-import { resolveAlphaRegularSession } from '../../../src/strategy/intraday-alpha/signals'
+import { MarketCalendarQueryBase, MarketCalendarResponseSchema } from '@/src/broker/alpaca/model'
+import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
+import { type PriorSessionDailySummary } from '@/src/market-data/intraday/trailing-baseline'
+import { IsoDateSchema, strictParseOptions } from '@/src/schemas'
+import { intradayAlphaBenchmarkSymbol, intradayAlphaEquitySymbols } from '@/src/strategy/intraday-alpha/constants'
+import { intradayAlphaDefinition } from '@/src/strategy/intraday-alpha/policy'
+import { resolveAlphaRegularSession } from '@/src/strategy/intraday-alpha/signals'
 
 export const minuteMs = 60_000
 export const warmupStart = '2026-07-16'

@@ -7,8 +7,8 @@ import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { Exit, ManagedRuntime, Result } from 'effect'
 
-import { sha256, canonicalHashV1Result } from '../../../src/hash'
-import { equityEdgeScreenProgram, equityEdgeScreenUsage } from './equity-edge-screen'
+import { sha256, canonicalHashV1Result } from '@/src/hash'
+import { equityEdgeScreenProgram, equityEdgeScreenUsage } from '@/tools/research/equities/equity-edge-screen'
 
 test('standalone research help needs no broker, model, database or input files', () => {
   const result = spawnSync(
