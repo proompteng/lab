@@ -30,6 +30,7 @@ on:
       - 'argocd/applicationsets/platform.yaml'
       - nix/images/opencode.nix
       - nix/images/opencode-cli.nix
+      - nix/images/antigravity-cli.nix
       - nix/images/opencode-validation-tools.nix
       - nix/packages/relay.nix
       - nix/images/bayn-runtime-root.nix
