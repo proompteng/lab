@@ -1,6 +1,6 @@
 # Bayn Offline ML Quant Research (`bayn-research`)
 
-First-class Python/PyTorch/CUDA/Triton quantitative alpha research package for Bayn. All autonomous `codex-agent` and `google-agent` alpha studies build reusable kernels, feature transforms, purged CPCV validators, and versioned experiment ledger entries here rather than scattering loose scripts in `/tmp` or `services/bayn/tools/`.
+First-class Python/PyTorch/CUDA/Triton quantitative alpha research package for Bayn. All autonomous `codex-agent`, `google-agent`, and `anypi-agent` alpha studies build reusable kernels, feature transforms, purged CPCV validators, and versioned experiment ledger entries here rather than scattering loose scripts in `/tmp` or `services/bayn/tools/`.
 
 ## Non-Negotiable Guardrails
 
@@ -73,6 +73,60 @@ Every substantive research run appends one canonical JSON line to `services/bayn
 
 Only candidates that clear dev CPCV PBO, DSR, plateau stability, cost resilience, and decorrelation vs `B0`/`Macro V3`/`F4`/`O1` earn a single sealed holdout check on Galactic (`2024-01-02` onward). Winning rules are compiled into pure, deterministic TypeScript under `services/bayn/src/strategy/<sleeve>/` with colocated unit tests—never loaded from Python or JSON at runtime.
 
+### Load institutional context before a sweep
+
+Use the reviewed ledger and catalog, not old prompts or raw live rows:
+
+```python
+from bayn_research.experiments.ontology_bridge import build_research_context_digest
+
+context = build_research_context_digest()
+```
+
+The JSON-ready digest has verified experiment outcomes, catalog definitions, and evidence links. It omits executable
+SQL. Before choosing the cost surface, use the Auto Ontology MCP readiness, analysis listing, glossary searches, and
+an account-scoped aggregate question. Record nulls or unavailability explicitly. After recording the experiment,
+`build_knowledge_delta(...)` produces a proposal validated against the checked-in
+[knowledge delta schema](../../../docs/bayn/ontology/knowledge-delta.schema.json). It never writes to the live
+catalog. Verify and review the proposal, then update the Git seed and run the ontology dry-run.
+
+### Reproduce ALPHA-14
+
+Start at the study revision cited in the [report](experiments/reports/alpha14-codex-ml-ontology.md).
+On Galactic, with the read-only archive identity and the `gpu` extra installed:
+
+```sh
+mkdir -p services/bayn/research/.work
+(cd services/bayn && bun research/scripts/alpha14-inputs.ts dev research/.work/dev.json.gz)
+uv run --directory services/bayn/research --extra gpu python -m bayn_research.experiments.run_alpha14 \
+  pack .work/dev.json.gz .work/dev.npz --source-commit "$(git rev-parse HEAD)"
+```
+
+The preparer authenticates both archived daily tapes and reconstructs exact-date B0 and Macro V3 returns with the
+registered replays. `pack` verifies both calendars before serializing the tensor archive. Upload only the verified
+`dev.npz` and the research source to an authorized Colab L4 or T4, never the original archives. Verify the input
+SHA-256 on receipt. With the project and CUDA PyTorch installed, run:
+
+```sh
+python -m bayn_research.experiments.run_alpha14 develop dev.npz dev-receipt.json models.json --device cuda
+pytest tests/test_walk_forward_ridge.py -v
+```
+
+Return only aggregate diagnostics and fitted parameter files. Keep their original bytes: the development
+receipt hashes the parameters and the ledger hashes the receipt. Delete the session and runtime and verify
+`list_runtimes` is empty. Use `--device cpu` for a separately labeled local diagnostic, not as GPU evidence.
+
+`score` is local-only and refuses to open the sealed tapes without a CUDA dev receipt and a dev-gated finalist.
+It binds the model and dev tensor hashes, claims an exclusive score lock in `.work`, removes the local sealed
+export, and writes aggregate results. Never remove the score lock to retry. Persist the freeze receipt, lock, and
+aggregate score in Git if a sealed evaluation ran. Leave `services/bayn/src/` untouched unless a candidate passes
+the frozen holdout gates. Do not commit the tensor archive or raw prices.
+
+```sh
+uv run --directory services/bayn/research --extra gpu python -m bayn_research.experiments.run_alpha14 \
+  score .work/dev.npz .work/dev-receipt.json .work/models.json
+```
+
 ## Local Validation
 
 ```sh
@@ -81,3 +135,6 @@ uv run --directory services/bayn/research --extra dev ruff format --check .
 uv run --directory services/bayn/research --extra dev pytest tests -v
 uv run --directory services/bayn/research --extra dev pytest ../colab/test_sweep_cpcv_gpu.py -v
 ```
+
+The CUDA parity tests are skipped without a CUDA device. Run with both `--extra gpu` and `--extra dev`
+to run the PyTorch CPU tests on a machine without CUDA.
