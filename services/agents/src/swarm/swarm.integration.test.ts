@@ -13,7 +13,20 @@ import { SWARM_API_VERSION, SWARM_AUDIENCE, SWARM_LABEL, SWARM_MEMBER, swarmMemb
 import { createSwarmSignals } from './signals'
 import { createSwarmStore } from './store'
 
-const url = process.env.AGENTS_SWARM_TEST_DATABASE_URL ?? process.env.AGENTS_STORE_TEST_DATABASE_URL
+const rawUrl = process.env.AGENTS_SWARM_TEST_DATABASE_URL ?? process.env.AGENTS_STORE_TEST_DATABASE_URL
+const url = (() => {
+  if (!rawUrl) return undefined
+  const parsed = new URL(rawUrl)
+  const isLoopback =
+    parsed.hostname === '127.0.0.1' ||
+    parsed.hostname === 'localhost' ||
+    parsed.hostname === '::1' ||
+    parsed.hostname === '[::1]'
+  if (isLoopback && !parsed.searchParams.has('sslmode') && !process.env.PGSSLMODE && !process.env.AGENTS_DB_SSLMODE) {
+    parsed.searchParams.set('sslmode', 'disable')
+  }
+  return parsed.href
+})()
 const human = { name: 'human' } as const
 const signal = () => AbortSignal.timeout(5_000)
 
