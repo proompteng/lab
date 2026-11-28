@@ -232,7 +232,7 @@ workspace dependencies:
 ```bash
 umask 077
 mkdir -p /private/bayn-paper-receipts
-bun services/bayn/tools/run-multi-account-daily-sleeves.ts \
+bun services/bayn/tools/multi-account-daily-sleeves/run-multi-account-daily-sleeves.ts \
   --manifest /private/sleeves.json \
   --canary-evidence /private/canary-evidence.json \
   --output /private/bayn-paper-receipts/shadow-YYYY-MM-DD.json
@@ -278,7 +278,7 @@ uncertain submissions. Do not share the private receipts.
 
 Stage this only after static review and authorized onboarding. Use an immutable reviewed tool image that
 contains a pinned Bun and the bundled command at `/app/run-multi-account-daily-sleeves.js` (bundle with
-`bun build services/bayn/tools/run-multi-account-daily-sleeves.ts --target=bun --outfile /app/run-multi-account-daily-sleeves.js`).
+`bun build services/bayn/tools/multi-account-daily-sleeves/run-multi-account-daily-sleeves.ts --target=bun --outfile /app/run-multi-account-daily-sleeves.js`).
 The existing Bayn runtime image is not the tool image. Provision a private PVC for the shared journal
 directory and the two separate mounted inputs. Schedule only completed trading sessions; this weekday
 illustration needs exchange-holiday exclusions or suspension, and the verifier must refresh the evidence

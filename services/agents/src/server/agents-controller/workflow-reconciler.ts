@@ -9,8 +9,16 @@ import { parseStringList } from './env-config'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
 import type { verifyJobConfigMaps } from './job-runtime'
 import { resolveMemory } from './namespace-state'
-import { type ImagePolicyCandidate, validateAuthSecretPolicy, validateImagePolicy } from './policy'
+import {
+  extractProviderSecretEnvNames,
+  type ImagePolicyCandidate,
+  providerUsesControllerAuthSecret,
+  validateAuthSecretPolicy,
+  validateImagePolicy,
+  validateProviderSecretEnvPolicy,
+} from './policy'
 import { extractProviderAwareJobFailure, isNonRetryableProviderFailure } from './provider-capacity'
+import type { RateLimitDecision } from './rate-limits'
 import { resolveImplementation, resolveParameters } from './run-utils'
 import { buildRuntimeRef, parseRuntimeRef, type RuntimeRef } from './runtime-resources'
 import { resolveSystemPrompt } from './system-prompt'
@@ -334,7 +342,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     const allowedServiceAccounts = parseStringList(security.allowedServiceAccounts)
     const allowedSourceProviders = extractAllowedImplementationSourceProviders(asRecord(agent.spec) ?? {})
     const runSecrets = parseStringList(spec.secrets)
-    const authSecret = resolveAuthSecretConfig()
+    const authSecret = providerUsesControllerAuthSecret(provider) ? resolveAuthSecretConfig() : null
     if (allowedSecrets.length > 0) {
       const forbidden = runSecrets.filter((secret) => !allowedSecrets.includes(secret))
       if (forbidden.length > 0) {
@@ -347,8 +355,10 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     }
 
     const memorySecretName = asString(readNested(memory, ['spec', 'connection', 'secretRef', 'name']))
+    const providerSecretNames = extractProviderSecretEnvNames(provider)
     const blockedSecrets = collectBlockedSecrets([
       ...runSecrets,
+      ...providerSecretNames,
       ...(memorySecretName ? [memorySecretName] : []),
       ...(authSecret ? [authSecret.name] : []),
     ])
@@ -363,6 +373,10 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     const authSecretPolicy = validateAuthSecretPolicy(allowedSecrets, authSecret)
     if (!authSecretPolicy.ok) {
       return authSecretPolicy
+    }
+    const providerSecretEnvPolicy = validateProviderSecretEnvPolicy(allowedSecrets, providerSecretNames)
+    if (!providerSecretEnvPolicy.ok) {
+      return providerSecretEnvPolicy
     }
     if (memorySecretName) {
       if (allowedSecrets.length > 0 && !allowedSecrets.includes(memorySecretName)) {
@@ -437,7 +451,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     agentRun: Record<string, unknown>,
     namespace: string,
     memories: Record<string, unknown>[],
-    options: { initialSubmit?: boolean } = {},
+    options: { initialSubmit?: boolean; reserveStart?: () => Promise<RateLimitDecision> } = {},
   ) => {
     const reconcileStartedAt = Date.now()
     const metadata = asRecord(agentRun.metadata) ?? {}
@@ -729,28 +743,36 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
           'agents.proompteng.ai/step-index': String(index + 1),
           ...(loopStatus ? { 'agents.proompteng.ai/step-iteration': String(iterationIndex) } : {}),
         }
-        const stepRuntimeRef = await deps.submitJobRun(
-          kube,
-          agentRun,
-          dependencies.agent,
-          dependencies.provider,
-          implementation,
-          dependencies.memory,
-          namespace,
-          workloadImage,
-          'workflow',
-          {
-            nameSuffix: jobSuffix,
-            labels: stepLabels,
-            workload: stepWorkload,
-            parameters: stepParameters,
-            runtimeConfig,
-            vcs: stepVcs,
-            systemPrompt: systemPromptResolution.systemPrompt,
-            systemPromptHash: systemPromptResolution.systemPromptHash,
-            systemPromptRef: systemPromptResolution.systemPromptRef,
-          },
-        )
+        const reservation = await options.reserveStart?.()
+        if (reservation && !reservation.ok) return reservation.retryAt
+        let stepRuntimeRef: RuntimeRef
+        try {
+          stepRuntimeRef = await deps.submitJobRun(
+            kube,
+            agentRun,
+            dependencies.agent,
+            dependencies.provider,
+            implementation,
+            dependencies.memory,
+            namespace,
+            workloadImage,
+            'workflow',
+            {
+              nameSuffix: jobSuffix,
+              labels: stepLabels,
+              workload: stepWorkload,
+              parameters: stepParameters,
+              runtimeConfig,
+              vcs: stepVcs,
+              systemPrompt: systemPromptResolution.systemPrompt,
+              systemPromptHash: systemPromptResolution.systemPromptHash,
+              systemPromptRef: systemPromptResolution.systemPromptRef,
+            },
+          )
+        } catch (error) {
+          reservation?.release()
+          throw error
+        }
 
         const startedAt = deps.nowIso()
         stepStatus.attempt = attempt

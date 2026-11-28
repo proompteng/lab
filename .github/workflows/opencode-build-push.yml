@@ -17,8 +17,8 @@ on:
       - 'services/bayn/**'
       # These files are used only by Bayn's PostgreSQL tests.
       - '!services/bayn/src/testing/postgres-template.test-support.ts'
-      - '!services/bayn/tools/postgres-file-preload.ts'
-      - '!services/bayn/tools/postgres-test-databases.ts'
+      - '!services/bayn/tools/ci/postgres-file-preload.ts'
+      - '!services/bayn/tools/ci/postgres-test-databases.ts'
       - 'flake.nix'
       - 'flake.lock'
       - 'bun.lock'
