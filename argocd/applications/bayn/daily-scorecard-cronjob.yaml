@@ -100,5 +100,5 @@ spec:
                     path: ca.crt
             - name: receipts
               persistentVolumeClaim:
-                claimName: bayn-macro-daily-sleeves-receipts
+                claimName: bayn-macro-daily-sleeves-receipts-rbd
                 readOnly: true
