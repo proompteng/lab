@@ -8,13 +8,18 @@ so autonomous agents inherit complete institutional memory across runs.
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import json
 import math
+import os
 import re
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+
+_IN_PROCESS_LEDGER_LOCK = threading.Lock()
 
 Verdict = Literal["PROMOTED", "NO_PROMOTION"]
 
@@ -224,14 +229,10 @@ def canonical_json_dumps(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=True)
 
 
-def load_ledger(ledger_path: Path = DEFAULT_LEDGER_PATH) -> list[ExperimentRecord]:
-    """Load and validate every record in an append-only JSONL experiment ledger."""
-    path = Path(ledger_path)
-    if not path.exists():
-        return []
+def _parse_ledger_text(text: str, path: Path) -> list[ExperimentRecord]:
     records: list[ExperimentRecord] = []
     seen_ids: set[str] = set()
-    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
         if not raw_line.strip():
             raise LedgerValidationError(f"Blank line in ledger {path} at line {line_no}")
         try:
@@ -244,6 +245,14 @@ def load_ledger(ledger_path: Path = DEFAULT_LEDGER_PATH) -> list[ExperimentRecor
         seen_ids.add(record.experiment_id)
         records.append(record)
     return records
+
+
+def load_ledger(ledger_path: Path = DEFAULT_LEDGER_PATH) -> list[ExperimentRecord]:
+    """Load and validate every record in an append-only JSONL experiment ledger."""
+    path = Path(ledger_path)
+    if not path.exists():
+        return []
+    return _parse_ledger_text(path.read_text(encoding="utf-8"), path)
 
 
 def verify_ledger(ledger_path: Path = DEFAULT_LEDGER_PATH) -> list[ExperimentRecord]:
@@ -267,19 +276,28 @@ def record_experiment(
     *,
     ledger_path: Path = DEFAULT_LEDGER_PATH,
 ) -> ExperimentRecord:
-    """Validate and append one canonical JSON record to the append-only experiment ledger."""
+    """Atomically validate and append one canonical JSON record under an exclusive file lock."""
     validated = record if isinstance(record, ExperimentRecord) else ExperimentRecord.from_dict(record)
     path = Path(ledger_path)
-    existing = load_ledger(path)
-    if any(item.experiment_id == validated.experiment_id for item in existing):
-        raise LedgerValidationError(f"Duplicate experiment_id {validated.experiment_id!r} already exists in {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    needs_leading_newline = False
-    if path.exists():
-        raw_bytes = path.read_bytes()
-        if raw_bytes and not raw_bytes.endswith(b"\n"):
-            needs_leading_newline = True
-    line = ("\n" if needs_leading_newline else "") + validated.to_canonical_json() + "\n"
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(line)
+    with _IN_PROCESS_LEDGER_LOCK, path.open("a+b") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            handle.seek(0)
+            raw_bytes = handle.read()
+            existing = _parse_ledger_text(raw_bytes.decode("utf-8"), path)
+            if any(item.experiment_id == validated.experiment_id for item in existing):
+                raise LedgerValidationError(
+                    f"Duplicate experiment_id {validated.experiment_id!r} already exists in {path}"
+                )
+            needs_leading_newline = bool(raw_bytes) and not raw_bytes.endswith(b"\n")
+            payload_bytes = (
+                (b"\n" if needs_leading_newline else b"") + validated.to_canonical_json().encode("utf-8") + b"\n"
+            )
+            handle.seek(0, os.SEEK_END)
+            handle.write(payload_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     return validated

@@ -345,3 +345,40 @@ def test_record_experiment_preserves_boundary_without_trailing_newline(tmp_path:
     raw_text = ledger_file.read_text(encoding="utf-8")
     assert raw_text.endswith("\n")
     assert raw_text.splitlines() == [first.to_canonical_json(), second.to_canonical_json()]
+
+
+def test_record_experiment_serializes_concurrent_duplicate_writes(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    ledger_file = tmp_path / "concurrent.jsonl"
+    payload = {
+        "experiment_id": "ALPHA-RACE-1",
+        "date": "2026-11-28",
+        "git_commit": "52c89aed93192d3d7a38c734be955bfd6eff23d2",
+        "compute_target": "galactic-cpu",
+        "hypothesis": "Concurrent duplicate writes must serialize under one lock.",
+        "universe": ["SPY", "QQQ"],
+        "dev_cpcv_pbo": 0.2,
+        "dev_dsr": 0.85,
+        "holdout_cost_surface": {"5bp": {"sharpe": 1.1}},
+        "corr_vs_b0": 0.05,
+        "corr_vs_macro_v3": 0.1,
+        "verdict": "NO_PROMOTION",
+        "artifact_sha256": "c" * 64,
+    }
+
+    def attempt(_: int) -> str:
+        try:
+            record_experiment(payload, ledger_path=ledger_file)
+            return "ok"
+        except LedgerValidationError:
+            return "dup"
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(attempt, range(8)))
+
+    assert outcomes.count("ok") == 1
+    assert outcomes.count("dup") == 7
+    records = verify_ledger(ledger_file)
+    assert len(records) == 1
+    assert records[0].experiment_id == "ALPHA-RACE-1"
