@@ -505,6 +505,7 @@ const expected = {
       imageRepo('agents-control-plane'),
       imageRepo('agents-shell'),
       imageRepo('agents-codex-runner'),
+      imageRepo('anypi'),
     ],
     apps: ['agents'],
     includePaths: [
@@ -518,6 +519,7 @@ const expected = {
       'packages/scripts/src/agents/sync-auto-ontology-bundle-core.ts',
       'packages/temporal-bun-sdk',
       'services/agents',
+      'services/anypi',
       'charts/agents/crds',
       'nix/images/agents.nix',
       'patches/effect@4.1.4.patch',
@@ -1049,6 +1051,7 @@ describe('Kargo direct-push GitOps contract', () => {
         expect(steps[0].if).toContain('imageFrom(vars.agentsControlPlaneImage).Tag')
         expect(steps[0].if).toContain('imageFrom(vars.agentsShellImage).Tag')
         expect(steps[0].if).toContain('imageFrom(vars.agentsCodexRunnerImage).Tag')
+        expect(steps[0].if).toContain('imageFrom(vars.anypiImage).Tag')
       } else if (stageName === 'tengri') {
         expect(steps[0].uses).toBe('fail')
         expect(steps[0].if).toContain('imageFrom(vars.tengriImage).Tag')
@@ -1226,6 +1229,18 @@ describe('Kargo direct-push GitOps contract', () => {
     ]) {
       expect(agentsProofValues[key]).toBe('${{ commitFrom(vars.gitRepo).ID }}')
     }
+    expectYamlUpdate('agents', './out/argocd/applications/agents/anypi-agentprovider.yaml', ['spec.workload.image'])
+    const anypiUpdate = agentsSteps.find(
+      (step) =>
+        step.uses === 'yaml-update' &&
+        step.config?.path === './out/argocd/applications/agents/anypi-agentprovider.yaml',
+    )
+    expect(anypiUpdate?.config?.updates).toEqual([
+      {
+        key: 'spec.workload.image',
+        value: '${{ vars.anypiImage }}:${{ imageFrom(vars.anypiImage).Tag }}@${{ imageFrom(vars.anypiImage).Digest }}',
+      },
+    ])
     expectYamlUpdate('torghut', './out/argocd/applications/torghut/knative-service.yaml', [
       'spec.template.spec.containers.0.env.179.value',
       'spec.template.spec.containers.0.env.180.value',
