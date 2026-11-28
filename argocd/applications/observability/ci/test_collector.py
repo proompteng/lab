@@ -1801,19 +1801,16 @@ class CollectorTests(unittest.TestCase):
         ):
             with patch("time.time", return_value=now):
                 observer.poll(now)
+            # Run normal 60-second idle polls across 5+ minutes; idle polls must not
+            # reset last_today_rescan and must trigger periodic rescan once 300s elapses.
             attempt[0] = 2
-            now2 = now + 301
-            with patch("time.time", return_value=now2):
-                observer.poll(now2)
-        self.assertEqual(
-            calls,
-            [
-                ("2026-10-25T20:00:00Z", "2026-10-25T21:00:00Z", False),
-                ("2026-10-25T00:00:00Z", "2026-10-25T20:00:00Z", False),
-                ("2026-10-25T20:50:00Z", "2026-10-25T21:05:01Z", False),
-                ("2026-10-25T00:00:00Z", "2026-10-25T20:50:00Z", False),
-            ],
-        )
+            for step in range(1, 7):
+                tick = now + step * 60
+                with patch("time.time", return_value=tick):
+                    observer.poll(tick)
+        earlier_rescans = [call for call in calls if call[0] == "2026-10-25T00:00:00Z"]
+        self.assertEqual(len(earlier_rescans), 2)
+        self.assertTrue(all(conditional is False for _, _, conditional in calls))
         attempts = [
             row["attempt"]
             for row in self.store.db.execute(
@@ -1842,6 +1839,36 @@ class CollectorTests(unittest.TestCase):
             api.get("actions/runs?a=3", conditional=True)
         self.assertEqual(
             list(api.cache.keys()), ["actions/runs?a=2", "actions/runs?a=3"]
+        )
+
+    def test_blocking_today_catchup_timeout_defers_without_failing_foreground_poll(
+        self,
+    ):
+        api = FakeGitHub({}, {})
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        now = timestamp("2026-10-25T21:00:00Z")
+
+        def slow_catchup_runs(start, end, **_kwargs):
+            if start == "2026-10-25T20:00:00Z":
+                yield run() | {"id": 940001}
+                return
+            time.sleep(0.5)
+            yield run() | {"id": 940002}
+
+        with (
+            patch("collector.TODAY_CATCHUP_BUDGET_SECONDS", 0.05),
+            patch.object(api, "pages", return_value=iter([])),
+            patch.object(api, "runs", side_effect=slow_catchup_runs, create=True),
+            patch("time.time", return_value=now),
+        ):
+            observer.poll(now)
+        self.assertEqual(observer.last_poll, now)
+        self.assertIsNone(observer.today_catchup_runs)
+        self.assertEqual(len(observer.today_catchup_windows), 1)
+        self.assertEqual(
+            self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 1
         )
 
 

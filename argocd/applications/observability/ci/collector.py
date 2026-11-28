@@ -75,7 +75,6 @@ POLL_BUDGET_SECONDS = 30
 POLL_RECENT_WINDOW_SECONDS = 3600
 POLL_RECENT_OVERLAP_SECONDS = 600
 TODAY_CATCHUP_BUDGET_SECONDS = 5
-TODAY_CATCHUP_MIN_HEADROOM_SECONDS = 6
 TODAY_RESCAN_INTERVAL_SECONDS = 300
 GITHUB_CACHE_MAX_ENTRIES = 256
 LOKI_FLUSH_BUDGET_SECONDS = 15
@@ -1379,13 +1378,13 @@ class Collector:
         return run.get("path", "").split("@", 1)[0].rsplit("/", 1)[-1] in self.workflows
 
     def poll(self, now):
-        deadline = time.monotonic() + POLL_BUDGET_SECONDS
-        with before_deadline(deadline, "GitHub poll"):
-            active, metrics = self._poll_current(now, deadline)
+        with before_deadline(time.monotonic() + POLL_BUDGET_SECONDS, "GitHub poll"):
+            active, metrics, today = self._poll_current(now)
         self.active_runs, self.active_metrics = active, metrics
         self.last_poll = time.time()
+        self._drain_today_catchup(now, today)
 
-    def _poll_current(self, now, deadline: float | None = None):
+    def _poll_current(self, now):
         active = {}
         for state in ACTIVE_STATES:
             for run in self.api.pages(
@@ -1514,6 +1513,9 @@ class Collector:
         if recent_start > gap_start:
             self.today_catchup_done = None
             self.today_catchup_windows.append((gap_start, recent_start))
+        elif recent_start <= today_start and self.today_catchup_done != today:
+            self.today_catchup_done = today
+            self.last_today_rescan = now
         elif (
             recent_start > today_start
             and self.today_catchup_done == today
@@ -1527,48 +1529,62 @@ class Collector:
             self.today_catchup_done = None
             self.today_catchup_windows.append((today_start, recent_start))
         self.today_covered_until = max(self.today_covered_until, recent_end)
+        return active, metrics, today
 
-        if self.api.remaining >= 2000:
-            catchup_deadline = time.monotonic() + TODAY_CATCHUP_BUDGET_SECONDS
-            if deadline is not None:
-                catchup_deadline = min(
-                    catchup_deadline,
-                    deadline - TODAY_CATCHUP_MIN_HEADROOM_SECONDS,
-                )
-            while time.monotonic() < catchup_deadline and self.api.remaining >= 2000:
-                if self.today_catchup_runs is None:
-                    if not self.today_catchup_windows:
-                        self.today_catchup_done = today
-                        self.last_today_rescan = now
-                        break
-                    self.today_catchup_window = self.today_catchup_windows.popleft()
-                    self.today_catchup_runs = iter(
-                        self.api.runs(
-                            iso_utc(self.today_catchup_window[0]),
-                            iso_utc(self.today_catchup_window[1]),
-                            conditional=False,
+    def _drain_today_catchup(self, now, today):
+        if self.api.remaining < 2000 or (
+            self.today_catchup_runs is None and not self.today_catchup_windows
+        ):
+            return
+
+        def iso_utc(ts: float) -> str:
+            return (
+                dt.datetime.fromtimestamp(int(ts), UTC)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+
+        catchup_deadline = time.monotonic() + TODAY_CATCHUP_BUDGET_SECONDS
+        try:
+            with before_deadline(catchup_deadline, "GitHub today catchup"):
+                while (
+                    time.monotonic() < catchup_deadline and self.api.remaining >= 2000
+                ):
+                    if self.today_catchup_runs is None:
+                        if not self.today_catchup_windows:
+                            break
+                        self.today_catchup_window = self.today_catchup_windows.popleft()
+                        self.today_catchup_runs = iter(
+                            self.api.runs(
+                                iso_utc(self.today_catchup_window[0]),
+                                iso_utc(self.today_catchup_window[1]),
+                                conditional=False,
+                            )
                         )
-                    )
-                try:
-                    run = next(self.today_catchup_runs)
-                except StopIteration:
-                    self.today_catchup_runs = None
-                    self.today_catchup_window = None
-                    if not self.today_catchup_windows:
-                        self.today_catchup_done = today
-                        self.last_today_rescan = now
-                        break
-                    continue
-                except Exception:
-                    if self.today_catchup_window is not None:
-                        self.today_catchup_windows.appendleft(self.today_catchup_window)
-                    self.today_catchup_runs = None
-                    self.today_catchup_window = None
-                    raise
-                if self.selected(run):
-                    self.store.discover(run, now)
-
-        return active, metrics
+                    try:
+                        run = next(self.today_catchup_runs)
+                    except StopIteration:
+                        self.today_catchup_runs = None
+                        self.today_catchup_window = None
+                        if not self.today_catchup_windows:
+                            self.today_catchup_done = today
+                            self.last_today_rescan = now
+                            break
+                        continue
+                    if self.selected(run):
+                        self.store.discover(run, now)
+        except CollectionBudgetExceeded:
+            # Defer slow catchup requests without failing foreground poll or active metrics.
+            if self.today_catchup_window is not None:
+                self.today_catchup_windows.appendleft(self.today_catchup_window)
+            self.today_catchup_runs = None
+            self.today_catchup_window = None
+        except Exception:
+            if self.today_catchup_window is not None:
+                self.today_catchup_windows.appendleft(self.today_catchup_window)
+            self.today_catchup_runs = None
+            self.today_catchup_window = None
+            raise
 
     def history(self, now, days=90, windows=30):
         today = dt.datetime.fromtimestamp(now, UTC).date()
