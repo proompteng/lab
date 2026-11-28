@@ -228,6 +228,8 @@ controllers:
       memory: "4Gi"
   env:
     vars:
+      AGENTS_STEERING_RUNNER_PORT: "8091"
+      AGENTS_STEERING_RUNNER_URL: http://agents-runner-steering.agents.svc.cluster.local:8091
       AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH: /var/lib/agents-workspace-cache
       AGENTS_DB_POOL_MAX: "24"
 swarm:
@@ -310,6 +312,13 @@ supportingController:
 rbac:
   clusterScoped: true
   extraRules:
+    # The steering endpoint authenticates projected Pod tokens and checks operator RBAC.
+    - apiGroups: [authentication.k8s.io]
+      resources: [tokenreviews]
+      verbs: [create]
+    - apiGroups: [authorization.k8s.io]
+      resources: [subjectaccessreviews]
+      verbs: [create]
     - apiGroups:
         - apiextensions.k8s.io
       resources:

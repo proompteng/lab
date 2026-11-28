@@ -30,6 +30,7 @@ resources:
   - google-agentprovider.yaml
   - google-agent.yaml
   - codex-agentprovider.yaml
+  - runner-steering-service.yaml
   - agentrun-triage-rbac.yaml
   - agentrun-triage-networkpolicy.yaml
   - observability-query.yaml

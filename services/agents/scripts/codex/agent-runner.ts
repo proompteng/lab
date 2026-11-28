@@ -13,7 +13,7 @@ import { describeRunnerError, runCodexAppServerAdapter } from '../../src/runner/
 import { readRunnerInputFile } from '../../src/runner/preflight'
 import { detachRunnerProcess, waitForRunnerProcess } from '../../src/runner/process-command'
 import { installPstackSkills } from '../../src/runner/pstack'
-import { stringifyRunnerOutput } from '../../src/runner/redact'
+import { stringifyRunnerOutput } from '../../src/runner-redact'
 import { runnerSignalExitCode, withRunnerSignalHandlers } from '../../src/runner/shutdown'
 import {
   buildTemplateContext,

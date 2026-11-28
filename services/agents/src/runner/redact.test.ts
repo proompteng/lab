@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 
-import { redactCredentials, stringifyRunnerOutput } from './redact'
+import { redactCredentials, stringifyRunnerOutput } from '../runner-redact'
 
 it.each([
   ['fetch https://secret-user@github.com/org/repo', 'fetch https://[REDACTED]@github.com/org/repo'],
