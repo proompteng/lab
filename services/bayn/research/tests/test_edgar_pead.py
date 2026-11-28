@@ -397,6 +397,51 @@ def test_delayed_edgar_confirmation_consumes_shock_once() -> None:
     assert int(np.count_nonzero(triggers)) == 1
 
 
+def test_align_edgar_filings_honors_early_close_and_custom_session_cutoffs() -> None:
+    dates = ["2024-07-02", "2024-07-03", "2024-07-05", "2024-07-08"]
+    filings = {
+        "AAA": [
+            # 14:00 ET on 2024-07-03 (NYSE 13:00 ET early close) -> must roll to 2024-07-05
+            {
+                "form": "8-K",
+                "items": ["2.02"],
+                "filingDate": "2024-07-03",
+                "acceptanceDateTime": "2024-07-03T18:00:00.000Z",
+            },
+            # 12:30 ET on 2024-07-03 -> still before 13:00 ET close -> stays on 2024-07-03
+            {
+                "form": "10-Q",
+                "items": [],
+                "filingDate": "2024-07-03",
+                "acceptanceDateTime": "2024-07-03T16:30:00.000Z",
+            },
+        ],
+    }
+    panel = align_edgar_filings_to_sessions(dates, ["AAA"], filings)
+    assert bool(panel.is_10qk[1, 0]) is True  # 2024-07-03 before 13:00 ET
+    assert bool(panel.is_8k_202[1, 0]) is False  # NOT leaked onto 2024-07-03
+    assert bool(panel.is_8k_202[2, 0]) is True  # rolled causally to 2024-07-05
+
+    # Explicit per-session override also shifts a regular day's close cutoff
+    custom_panel = align_edgar_filings_to_sessions(
+        dates,
+        ["AAA"],
+        {
+            "AAA": [
+                {
+                    "form": "8-K",
+                    "items": ["2.02"],
+                    "filingDate": "2024-07-05",
+                    "acceptanceDateTime": "2024-07-05T19:00:00.000Z",  # 15:00 ET
+                }
+            ]
+        },
+        session_close_cutoffs_et={"2024-07-05": (14, 30)},
+    )
+    assert bool(custom_panel.is_8k_202[2, 0]) is False
+    assert bool(custom_panel.is_8k_202[3, 0]) is True
+
+
 def test_build_pead_rejects_invalid_config() -> None:
     dummy = np.zeros((10, 4), dtype=np.float64)
     feat = compute_pca_shock_features(

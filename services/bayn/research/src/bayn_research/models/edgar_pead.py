@@ -40,7 +40,37 @@ _ET = ZoneInfo("America/New_York")
 _UTC = dt.UTC
 
 DEFAULT_CLOSE_CUTOFF_ET: tuple[int, int] = (16, 0)
+DEFAULT_EARLY_CLOSE_CUTOFF_ET: tuple[int, int] = (13, 0)
 DEFAULT_BORROW_RATE: float = 0.005  # 50 bp/yr short borrow
+
+
+def _is_standard_nyse_early_close(iso_date: str) -> bool:
+    """Return True for standard NYSE 13:00 ET half-days (Jul 3 Mon-Thu, Black Friday, Dec 24 Mon-Thu)."""
+    try:
+        d = dt.date.fromisoformat(iso_date)
+    except ValueError:
+        return False
+    wd = d.weekday()  # Mon=0 .. Sun=6
+    if d.month == 7 and d.day == 3 and wd < 4:
+        return True
+    if d.month == 12 and d.day == 24 and wd < 4:
+        return True
+    # Day after 4th Thursday of November (always a Friday in Nov 23..29)
+    return d.month == 11 and wd == 4 and 23 <= d.day <= 29
+
+
+def _resolve_session_close_cutoff(
+    iso_date: str,
+    close_cutoff_hm: tuple[int, int],
+    session_close_cutoffs_et: Mapping[str, tuple[int, int]] | None,
+    use_default_early_closes: bool,
+) -> tuple[int, int]:
+    if session_close_cutoffs_et is not None and iso_date in session_close_cutoffs_et:
+        return session_close_cutoffs_et[iso_date]
+    if use_default_early_closes and _is_standard_nyse_early_close(iso_date):
+        return min(close_cutoff_hm, DEFAULT_EARLY_CLOSE_CUTOFF_ET)
+    return close_cutoff_hm
+
 
 EventFilterMode = Literal["all", "edgar_all", "edgar_8k202", "non_earnings"]
 ScoringMode = Literal["equal_dollar", "z_magnitude", "z_vol_scaled", "sign_inv_vol"]
@@ -108,16 +138,20 @@ def parse_edgar_acceptance_et(
     filing_date: str,
     *,
     close_cutoff_hm: tuple[int, int] = DEFAULT_CLOSE_CUTOFF_ET,
+    session_close_cutoffs_et: Mapping[str, tuple[int, int]] | None = None,
+    use_default_early_closes: bool = True,
 ) -> tuple[str, bool]:
     """Convert an SEC EDGAR `acceptanceDateTime` to `(et_iso_date, is_after_close)`.
 
     - ISO-8601 UTC timestamps (e.g., `2023-11-02T20:30:45.000Z`) are converted to
       `America/New_York` handling EST/EDT transitions exactly.
     - Legacy 14-digit EDGAR timestamps (`YYYYMMDDHHMMSS`) are parsed as `America/New_York`.
+    - Per-session close overrides (`session_close_cutoffs_et`) and standard NYSE 13:00 ET
+      early-close sessions are honored so filings accepted after an early close roll to the
+      next trading session without lookahead.
     - Missing or unparseable timestamps conservatively return `(filing_date, True)`
       (after-close) so intraday availability is never assumed without proof.
     """
-    cutoff_h, cutoff_m = close_cutoff_hm
     raw = (acceptance_datetime or "").strip()
     if raw:
         parsed_et: dt.datetime | None = None
@@ -152,6 +186,9 @@ def parse_edgar_acceptance_et(
 
         if parsed_et is not None:
             et_date = parsed_et.date().isoformat()
+            cutoff_h, cutoff_m = _resolve_session_close_cutoff(
+                et_date, close_cutoff_hm, session_close_cutoffs_et, use_default_early_closes
+            )
             is_after_close = (parsed_et.hour, parsed_et.minute, parsed_et.second) >= (cutoff_h, cutoff_m, 0)
             return et_date, is_after_close
 
@@ -164,8 +201,6 @@ def _effective_session_date(
     is_after_close: bool,
     dates_sorted: Sequence[str],
     date_to_idx: Mapping[str, int],
-    *,
-    early_close_dates: Mapping[str, tuple[int, int]] | None = None,
 ) -> tuple[int | None, str]:
     """Map an ET filing `(date, is_after_close)` to `(session_idx_or_None, effective_iso_date)`.
 
@@ -174,7 +209,6 @@ def _effective_session_date(
     history can seed causal quarterly cadence without leaking post-sample data.
     For dates strictly after `dates_sorted[-1]`, returns `(None, "")`.
     """
-    _ = early_close_dates
     if not dates_sorted:
         return None, ""
     if et_date < dates_sorted[0]:
@@ -236,13 +270,17 @@ def align_edgar_filings_to_sessions(
     filings_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]],
     *,
     close_cutoff_hm: tuple[int, int] = DEFAULT_CLOSE_CUTOFF_ET,
+    session_close_cutoffs_et: Mapping[str, tuple[int, int]] | None = None,
+    use_default_early_closes: bool = True,
     cutoff_date: str | None = None,
     episode_min_gap_days: int = 45,
 ) -> EdgarAlignedPanel:
     """Align raw SEC EDGAR `8-K` (Item `2.02`) and `10-Q`/`10-K` filings to trading sessions.
 
     Strictly causal:
-      - Filings accepted at `>= close_cutoff_hm` (default `16:00 ET`) map to the next session.
+      - Filings accepted at or after the session's ET close cutoff (`session_close_cutoffs_et[date]`,
+        `13:00 ET` on standard NYSE early-close half-days, or `close_cutoff_hm` default `16:00 ET`)
+        map to the next trading session.
       - Any filing with raw `filingDate > cutoff_date` or effective session `> cutoff_date`
         is excluded before populating matrices or episode lists.
     """
@@ -287,6 +325,8 @@ def align_edgar_filings_to_sessions(
                 row.get("acceptanceDateTime"),
                 fdate,
                 close_cutoff_hm=close_cutoff_hm,
+                session_close_cutoffs_et=session_close_cutoffs_et,
+                use_default_early_closes=use_default_early_closes,
             )
             if et_date > effective_cutoff:
                 continue
