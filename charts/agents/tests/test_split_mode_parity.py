@@ -274,3 +274,70 @@ class SplitModeParityTest(unittest.TestCase):
                         "automountServiceAccountToken"
                     ]
                 )
+
+    def test_swarm_gateway_and_controller_environment_match_in_both_modes(self):
+        values = {
+            "swarm": {
+                "enabled": True,
+                "coordination": {
+                    "enabled": True,
+                    "runnerEgress": True,
+                    "monitor": {"enabled": True, "checkIntervalSeconds": 15},
+                },
+            },
+            "database": {"secretRef": {"name": "agents-db", "key": "uri"}},
+            "runnerServiceAccount": {"create": True, "rbac": {"create": True}},
+        }
+        combined = render(values)
+        split = render({**values, "controllers": {"enabled": True}})
+        self.assert_controller_parity(
+            self.env(combined, "agents"), self.env(split, "agents-controllers")
+        )
+        for manifests in (combined, split):
+            with self.subTest(split=manifests is split):
+                deploy = manifests["Deployment", "agents-swarm"]["spec"]
+                pod = deploy["template"]["spec"]
+                service = manifests["Service", "agents-swarm"]["spec"]
+                self.assertEqual(service["selector"], deploy["selector"]["matchLabels"])
+                self.assertEqual(service["type"], "ClusterIP")
+                self.assertEqual(service["ports"][0]["port"], 8092)
+                self.assertEqual(pod["serviceAccountName"], "agents-swarm")
+                self.assertEqual(
+                    self.env(manifests, "agents-swarm")["DATABASE_URL"],
+                    {"valueFrom": {"secretKeyRef": {"name": "agents-db", "key": "uri"}}},
+                )
+                self.assertEqual(
+                    self.env(manifests, "agents")["AGENTS_SWARM_RUNNER_URL"]["value"],
+                    "http://agents-swarm.agents.svc:8092",
+                )
+                auth = manifests["ClusterRole", "agents-swarm-auth"]["rules"]
+                self.assertEqual(
+                    {tuple(rule["resources"]): rule["verbs"] for rule in auth},
+                    {("tokenreviews",): ["create"], ("subjectaccessreviews",): ["create"]},
+                )
+                self.assertTrue(
+                    all(
+                        set(rule["verbs"]) <= {"get", "list"}
+                        for rule in manifests["Role", "agents-swarm"]["rules"]
+                    )
+                )
+                self.assertNotIn(
+                    "swarm.proompteng.ai",
+                    json.dumps(manifests["Role", "agents-runner"]["rules"]),
+                )
+                ingress = manifests["NetworkPolicy", "agents-swarm"]["spec"]
+                sender = ingress["ingress"][0]["from"][0]
+                self.assertEqual(
+                    {label["key"] for label in sender["podSelector"]["matchExpressions"]},
+                    {"agents.proompteng.ai/swarm-uid", "agents.proompteng.ai/run-uid"},
+                )
+                self.assertEqual(ingress["podSelector"]["matchLabels"], service["selector"])
+                egress = manifests["NetworkPolicy", "agents-swarm-egress"]["spec"]
+                self.assertEqual(egress["egress"][0]["ports"], [{"protocol": "TCP", "port": 8092}])
+
+    def test_coordination_is_opt_in_and_cannot_start_without_database(self):
+        legacy = render({"swarm": {"enabled": True}})
+        self.assertNotIn(("Service", "agents-swarm"), legacy)
+        self.assertNotIn("AGENTS_SWARM_RUNNER_URL", self.env(legacy, "agents"))
+        with self.assertRaisesRegex(AssertionError, "requires the Agents database"):
+            render({"swarm": {"enabled": True, "coordination": {"enabled": True}}})

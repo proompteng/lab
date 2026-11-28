@@ -68,6 +68,8 @@ test('the checked-in seed decodes strictly and every analysis uses the shared bi
     'Dorvud',
     'MacroV3',
     'PassiveNBBO',
+    'PEAD',
+    'EAP',
   ])
   expect(Result.isFailure(decodeSeed({ ...seed, observations: [] }))).toBe(true)
   expect(

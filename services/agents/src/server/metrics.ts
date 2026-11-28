@@ -53,6 +53,10 @@ const gauges = new Map<string, MetricRecord & { observedAt?: number; expiresAt?:
 const histograms = new Map<string, HistogramRecord>()
 
 const METRICS = {
+  swarmMonitorDiagnostics: {
+    name: 'agents_swarm_monitor_diagnostics_total',
+    help: 'Count of targeted stall diagnostics posted to swarm boards.',
+  },
   agentConcurrency: {
     name: 'agents_active_concurrency',
     help: 'Observed active AgentRun concurrency.',
@@ -423,6 +427,9 @@ export const recordSseError = (stream: string, phase: string, attributes?: Metri
   recordCounter(METRICS.sseErrors, 1, { stream, phase, ...attributes })
   externalMetricsSink.recordSseError?.(stream, phase, attributes)
 }
+
+export const recordSwarmMonitorDiagnostic = (reason: 'parked' | 'inactive') =>
+  recordCounter(METRICS.swarmMonitorDiagnostics, 1, { reason })
 
 export const recordLinearMcpPolicyDenial = (code: string, tool: string, attributes?: MetricsAttributes) => {
   recordCounter(METRICS.linearMcpPolicyDenials, 1, { code, tool, ...attributes })

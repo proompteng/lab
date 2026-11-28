@@ -57,9 +57,16 @@ export const createSteeringOperations = (kube: Dependencies['kube'] = createKube
   )
   const readRun = (target: SteeringTarget) =>
     loadSteeringRun(target, (name, namespace) => kube.get(STEERING_RUN_RESOURCE, name, namespace))
+  const inspectSnapshot = (run: Awaited<ReturnType<typeof readRun>>) =>
+    inspectRun(run, {
+      list: async (namespace, selector) => (await kube.list('pods', namespace, selector)).items,
+      logs: (namespace, pod, tailLines, limitBytes) =>
+        kube.logs({ namespace, pod, container: 'agent-runner', tailLines, limitBytes }),
+    })
   return {
     store,
     readRun,
+    inspectSnapshot,
     enqueue: async (target: SteeringTarget, value: unknown, sender: string) => {
       const input = steeringInputSchema.safeParse(value)
       if (!input.success) throw new SteeringError(400, input.error.issues[0]?.message ?? 'Invalid steering directive')
@@ -71,14 +78,7 @@ export const createSteeringOperations = (kube: Dependencies['kube'] = createKube
     },
     inspect: async (target: SteeringTarget) => {
       const run = await readRun(target)
-      const [directives, snapshot] = await Promise.all([
-        store.list(run.identity),
-        inspectRun(run, {
-          list: async (namespace, selector) => (await kube.list('pods', namespace, selector)).items,
-          logs: (namespace, pod, tailLines, limitBytes) =>
-            kube.logs({ namespace, pod, container: 'agent-runner', tailLines, limitBytes }),
-        }),
-      ])
+      const [directives, snapshot] = await Promise.all([store.list(run.identity), inspectSnapshot(run)])
       return { directives, snapshot }
     },
   }

@@ -100,7 +100,7 @@ const resolveExplicitAddress = (flags: GlobalFlags, config: Config) =>
   config.address ||
   ''
 
-export const usesSteeringHttp = (flags: GlobalFlags, address: string) =>
+export const usesAgentsHttp = (flags: GlobalFlags, address: string) =>
   !flags.kube &&
   !flags.context &&
   !flags.kubeconfig &&
@@ -119,8 +119,8 @@ export const resolveConfig = (flags: GlobalFlags, config: Config, command?: stri
   const output = normalizeOutput(flags.output) as OutputFormat
 
   const warnings: string[] = []
-  const steeringHttp = (command === 'inspect' || command === 'steer') && usesSteeringHttp(flags, address)
-  if (mode === 'kube' && explicitAddress && !steeringHttp) {
+  const agentsHttp = ['inspect', 'steer', 'swarm'].includes(command ?? '') && usesAgentsHttp(flags, address)
+  if (mode === 'kube' && explicitAddress && !agentsHttp) {
     warnings.push('gRPC address configured; use --grpc to enable gRPC mode.')
   }
 

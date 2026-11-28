@@ -686,6 +686,25 @@
         "enabled": {
           "type": "boolean",
           "description": "Enable Swarm domain primitive watches, status reconciliation, summary/stream exposure, and controller RBAC. The Swarm CRD remains installed when this is false."
+        },
+        "coordination": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "replicaCount": { "type": "integer", "minimum": 1 },
+            "runnerEgress": { "type": "boolean" },
+            "monitor": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "staleAfterSeconds": { "type": "integer", "minimum": 10, "maximum": 86400 },
+                "checkIntervalSeconds": { "type": "integer", "minimum": 5, "maximum": 3600 },
+                "steer": { "type": "boolean" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false

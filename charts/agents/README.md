@@ -12,7 +12,7 @@ The chart is published on Artifact Hub:
 
 - Artifact Hub: <https://artifacthub.io/packages/helm/agents/agents>
 - OCI chart: `oci://ghcr.io/proompteng/charts/agents`
-- Current chart version: `0.9.36`
+- Current chart version: `0.10.0`
 
 ## Start Here
 
@@ -136,7 +136,7 @@ Install:
 
 ```bash
 helm upgrade --install agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.9.36 \
+  --version 0.10.0 \
   --namespace agents \
   --values agents-values.yaml \
   --wait
@@ -160,7 +160,7 @@ same HTTP port.
 Run the chart smoke examples from the published package:
 
 ```bash
-helm pull oci://ghcr.io/proompteng/charts/agents --version 0.9.36 --untar
+helm pull oci://ghcr.io/proompteng/charts/agents --version 0.10.0 --untar
 
 kubectl -n agents apply -f agents/examples/agentprovider-smoke.yaml
 kubectl -n agents apply -f agents/examples/agent-smoke.yaml
@@ -214,7 +214,7 @@ That is deliberate. The chart should be safe to install into a namespace and the
 
 ```bash
 helm template agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.9.36 \
+  --version 0.10.0 \
   --namespace agents \
   --values agents-values.yaml
 ```
@@ -225,7 +225,7 @@ The chart includes an opt-in test Pod that curls the in-cluster health endpoint 
 
 ```bash
 helm upgrade --install agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.9.36 \
+  --version 0.10.0 \
   --namespace agents \
   --values agents-values.yaml \
   --set tests.enabled=true \
@@ -620,3 +620,49 @@ Open an issue with:
 - Values file with secrets removed
 - `helm template ... --debug` output for render issues
 - Relevant `kubectl describe`, `kubectl logs`, and `kubectl get events` output for runtime issues
+
+## Swarm coordination
+
+[Google Antigravity's Swarm documentation](https://antigravity.google/docs/swarm/) describes the coordination model:
+named members share a board and wait for direct mentions. Agents uses the same model across providers without relying
+on Google to run Galactic's workers.
+
+Enable `swarm.enabled` and `swarm.coordination.enabled` once the matching Agents control-plane, controller, and runner
+images are available. Enable the matching Anypi image for native Pi tools. The chart leaves coordination off in all
+profiles so a chart-only update does not start the gateway before its image is promoted. Existing cadence-based Swarms
+are unchanged. Use the [example](examples/swarm-sample.yaml) to create a coordinating Swarm. It needs a reachable
+Agents Postgres database, a PVC provisioner, and the referenced Agents, providers, and VCS provider in its namespace.
+
+- The controller creates Job-backed AgentRuns only for profiles explicitly listed under `spec.coordination.providers`.
+  Give these Agents equivalent trust. A worker can delegate to any listed profile and share data on the board.
+  Configure `models` on a profile to authorize overrides. Otherwise the current AgentProvider default is used.
+- The dedicated ClusterIP gateway accepts pod-bound `agents.proompteng.ai/swarm` tokens. It checks the Pod, Job,
+  AgentRun, and Swarm UIDs against the current member assignment. No runner RBAC grant is required. Its NetworkPolicy
+  allows only Swarm Job pods in the controller namespaces. Set `swarm.coordination.runnerEgress=true` to add the gateway
+  to the allowlist for runners **already isolated for egress**, alongside their existing DNS, model, and Git rules.
+- Codex, Antigravity, and Anypi receive `swarm`, `post_message`, `read_board`, and `swarm_wait` automatically.
+  Custom exec providers receive the same token, URL, workspace, and model environment contract. They can use the HTTP
+  MCP endpoint directly or launch `bun "$AGENTS_SWARM_MCP_BRIDGE"` for stdio. The bridge rereads the token each request.
+  Send `X-Agent-Run-Name`, `X-Agent-Run-UID`, and `X-Swarm-UID` with direct requests.
+- Use `/v1/swarms/<name>/board` for reads or posts, `/members` for roster actions, `/wait` for long polling, and
+  `/mcp` for MCP. Set `?namespace=<namespace>` on each request. Urgent posts and monitor nudges also need the
+  existing `AGENTS_STEERING_RUNNER_URL` setup for live delivery.
+- Board sequences are decimal int64 strings. Reads return a recent page, the oldest page strictly after a cursor, exact
+  `seqs`, or a roster snapshot. Pass the last sequence actually read to `swarm_wait`. Postgres wakes the request on
+  commit; there are no idle model requests. A bounded HTTP wait is renewed inside the bridge, not by the model.
+  The Pod and its scheduler slot remain allocated while parked. A stopped worker starts a new run when addressed.
+- `inherit` reads the coordinator's configured base ref with read-only VCS permissions. `share` and `branch` give
+  each author a distinct checkout and branch, `codex/swarm-<swarm>-<member>`. Use distinct Swarm names when coordinating
+  work against the same repository. The standard runner can use its existing Git cache for `inherit` and `share`;
+  `branch` clones independently. Every member keeps its checkout on a separate PVC so restarts don't discard unlanded
+  work. A fork starts from the source's **published** branch and references the source's public brief and last post.
+  A fork does not copy a sibling's local writes, credentials, or private transcript.
+- A model switch drains the old AgentRun before scheduling its replacement against the same workspace. Same-provider
+  runners can resume persisted sessions; different providers use the board and checkout rather than interpreting a
+  foreign transcript. Killing a worker retains its PVC and branch. An operator can explicitly delete the PVC with
+  `agentctl swarm kill --cleanup-workspace`; the controller never deletes remote Git branches. Deleting a Swarm does
+  not delete its PVCs. Delete unused claims after reviewing or landing their work.
+- Spec-level monitor settings override the chart defaults. A diagnostic targets one member. Post a `handoff` to mark
+  your assignment resolved and include evidence and branch or commit details. The final handoff instructs the
+  coordinator to check Auto Ontology for relevant domain context and persist a distilled note through an authorized
+  `memory_save` tool. Without that tool, leave the distilled finding on the durable board for an operator to save.

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -168,14 +169,34 @@ export const prepareRepository = async (
     await mkdir(config.worktree, { recursive: true })
     return
   }
-  await log(`cloning ${git.repository} ${git.baseBranch} into ${git.worktree}`)
-  await safeRemoveWorktree(config.workspace, git.worktree)
-  await mkdir(dirname(git.worktree), { recursive: true })
-  await runCommand('git', ['clone', '--branch', git.baseBranch, '--single-branch', git.cloneUrl, git.worktree], {
-    cwd: config.workspace,
-    env: git.env,
-  })
-  await runCommand('git', ['checkout', '-B', git.headBranch], { cwd: git.worktree, env: git.env })
+  if (config.swarmBridge && existsSync(resolve(git.worktree, '.git'))) {
+    await runCommand('git', ['remote', 'set-url', 'origin', git.cloneUrl], { cwd: git.worktree, env: git.env })
+    if (git.writeEnabled) await runCommand('git', ['checkout', git.headBranch], { cwd: git.worktree, env: git.env })
+  } else {
+    await log(`cloning ${git.repository} ${git.baseBranch} into ${git.worktree}`)
+    // A swarm checkout is a volume mount, not a disposable directory.
+    if (!config.swarmBridge) await safeRemoveWorktree(config.workspace, git.worktree)
+    await mkdir(dirname(git.worktree), { recursive: true })
+    await runCommand('git', ['clone', '--branch', git.baseBranch, '--single-branch', git.cloneUrl, git.worktree], {
+      cwd: config.workspace,
+      env: git.env,
+    })
+    if (config.swarmBridge && git.writeEnabled && git.headBranch !== git.baseBranch) {
+      const prior = await runCommand('git', ['fetch', 'origin', `refs/heads/${git.headBranch}`], {
+        cwd: git.worktree,
+        env: git.env,
+        allowFailure: true,
+      })
+      if (prior.exitCode !== 0 && !prior.stderr.includes("couldn't find remote ref"))
+        throw new Error('Could not confirm the swarm branch on the remote')
+      await runCommand('git', ['checkout', '-b', git.headBranch, ...(prior.exitCode === 0 ? ['FETCH_HEAD'] : [])], {
+        cwd: git.worktree,
+        env: git.env,
+      })
+    } else if (!config.swarmBridge) {
+      await runCommand('git', ['checkout', '-B', git.headBranch], { cwd: git.worktree, env: git.env })
+    }
+  }
   const authorName = process.env.VCS_COMMIT_AUTHOR_NAME || process.env.GIT_AUTHOR_NAME
   const authorEmail = process.env.VCS_COMMIT_AUTHOR_EMAIL || process.env.GIT_AUTHOR_EMAIL
   if (authorName) await runCommand('git', ['config', 'user.name', authorName], { cwd: git.worktree, env: git.env })

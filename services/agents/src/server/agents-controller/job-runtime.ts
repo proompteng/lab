@@ -3,6 +3,18 @@ import { createHash } from 'node:crypto'
 import { quantityToScalar } from '@kubernetes/client-node/dist/util.js'
 
 import { STEERING_AUDIENCE, STEERING_TOKEN_PATH } from '../../steering/schema'
+import { addSwarmRunnerFiles, projectSwarmAdapter, SWARM_BRIDGE_ENV } from '../../swarm/projection'
+import { validateSwarmLaunch } from '../../swarm/resources'
+import {
+  SWARM_AUDIENCE,
+  SWARM_BRIDGE_PATH,
+  SWARM_LABEL,
+  SWARM_MEMBER,
+  SWARM_SESSION_PATH,
+  SWARM_TOKEN_DIR,
+  SWARM_WORKSPACE_PATH,
+  swarmMemberLabel,
+} from '../../swarm/schema'
 
 import { asRecord, asString, readNested } from '../primitives'
 import { extractProviderServiceAccount, resolveEffectiveServiceAccount } from '../primitives-policy'
@@ -578,6 +590,7 @@ const buildAgyCliAdapterForRunner = (
       quotaProject: renderOptionalString(agy.quotaProject, context),
       location: renderOptionalString(agy.location, context) ?? DEFAULT_AGY_CLI_LOCATION,
       credentialsEnvVar: renderOptionalString(agy.credentialsEnvVar, context),
+      threadId: renderOptionalString(agy.threadId, context),
     }),
   }
 }
@@ -769,10 +782,19 @@ export const submitJobRun = async (
     )
   }
 
-  const providerSpec = asRecord(provider.spec) ?? {}
+  const rawProviderSpec = asRecord(provider.spec) ?? {}
+  const swarm = await validateSwarmLaunch(kube, agentRun)
+  const adapterType = resolveProviderAdapterType(rawProviderSpec)
+  const providerSpec = swarm ? projectSwarmAdapter(rawProviderSpec, adapterType, swarm.config) : rawProviderSpec
   const inputFiles = Array.isArray(providerSpec.inputFiles) ? providerSpec.inputFiles : []
   const binary = asString(providerSpec.binary) ?? '/usr/local/bin/agent-runner'
   const providerName = asString(readNested(provider, ['metadata', 'name'])) ?? ''
+  if (
+    swarm &&
+    (runtimeType !== 'job' || !process.env.AGENTS_SWARM_RUNNER_URL || swarm.config.provider !== providerName)
+  ) {
+    throw new Error('Swarm AgentRun requires its configured provider, the Job runtime and a swarm gateway')
+  }
 
   const parameters = options.parameters ?? resolveParameters(agentRun)
   const vcsContext = options.vcs?.context ?? null
@@ -833,6 +855,7 @@ export const submitJobRun = async (
       content: asString(file.content) ?? '',
     }))
     .filter((file) => file.path && file.content)
+  if (swarm) addSwarmRunnerFiles(inputEntries, adapterType)
 
   const runtimeConfig = options.runtimeConfig ?? asRecord(readNested(agentRun, ['spec', 'runtime', 'config'])) ?? {}
   const activeDeadlineSeconds =
@@ -881,7 +904,9 @@ export const submitJobRun = async (
       ? providerAutomount
       : serviceAccountTokens.length > 0
         ? false
-        : undefined
+        : swarm
+          ? false
+          : undefined
   const runnerDefaultsConfig = resolveAgentRunnerDefaultsConfig(process.env)
   const usesStandardRunner = workloadImage === runnerDefaultsConfig.defaultRunnerImage
   const runnerAdapterType = asString(readNested(agentRunnerSpec, ['adapter', 'type']))
@@ -889,6 +914,7 @@ export const submitJobRun = async (
   const usesStandardLabRunner =
     usesStandardRunner &&
     usesManagedRunnerAdapter &&
+    swarm?.workspaceMode !== 'branch' &&
     vcsContext?.repository === LAB_REPOSITORY &&
     isGitHubCloneBaseUrl(asString(vcsContext.cloneBaseUrl))
   const nodeSelector =
@@ -951,7 +977,11 @@ export const submitJobRun = async (
     labels['agents.proompteng.ai/implementation'] = normalizeLabelValue(implName)
   }
 
-  const mergedLabels = { ...labels, ...options.labels }
+  const mergedLabels = {
+    ...labels,
+    ...options.labels,
+    ...(swarm ? { [SWARM_LABEL]: swarm.key.uid, [SWARM_MEMBER]: swarmMemberLabel(swarm.config.member) } : {}),
+  }
   const inputsConfig = await createInputFilesConfigMap(
     kube,
     namespace,
@@ -1204,6 +1234,58 @@ export const submitJobRun = async (
     })
   }
 
+  const swarmEnv: EnvVar[] = []
+  if (swarm && runUid) {
+    const identityVolume = 'agents-swarm-identity'
+    const workspaceVolume = 'agents-swarm-workspace'
+    const sessionMount =
+      adapterType === 'codex-app-server'
+        ? { mountPath: `${codexHomePath}/sessions`, subPath: 'codex-sessions' }
+        : adapterType === 'agy-cli'
+          ? { mountPath: `${DEFAULT_GEMINI_HOME}/antigravity-cli/conversations`, subPath: 'agy-conversations' }
+          : { mountPath: SWARM_SESSION_PATH, subPath: 'exec-sessions' }
+    const mounts = [
+      { name: identityVolume, mountPath: SWARM_TOKEN_DIR, readOnly: true },
+      { name: workspaceVolume, mountPath: SWARM_WORKSPACE_PATH, subPath: 'checkout' },
+      { name: workspaceVolume, ...sessionMount },
+    ]
+    if (
+      volumes.some((volume) => [identityVolume, workspaceVolume].includes(volume.name)) ||
+      mounts.some(({ mountPath }) => hasVolumeMountAtPath([...volumeMounts, ...configVolumeMounts], mountPath))
+    )
+      throw new Error('Swarm identity and workspace mount paths are reserved')
+    volumes.push(
+      { name: workspaceVolume, spec: { persistentVolumeClaim: { claimName: swarm.config.claim } } },
+      {
+        name: identityVolume,
+        spec: {
+          projected: {
+            sources: [{ serviceAccountToken: { audience: SWARM_AUDIENCE, expirationSeconds: 600, path: 'token' } }],
+          },
+        },
+      },
+    )
+    configVolumeMounts.push(...mounts)
+    swarmEnv.push(
+      { name: 'AGENT_RUN_NAME', value: runName },
+      { name: 'AGENT_RUN_UID', value: runUid },
+      { name: 'AGENT_RUN_NAMESPACE', value: namespace },
+      { name: 'AGENTS_SWARM_NAME', value: swarm.key.name },
+      { name: 'AGENTS_SWARM_UID', value: swarm.key.uid },
+      { name: 'AGENTS_SWARM_MEMBER', value: swarm.config.member },
+      { name: 'AGENTS_SWARM_URL', value: process.env.AGENTS_SWARM_RUNNER_URL! },
+      { name: 'AGENTS_SWARM_TOKEN_PATH', value: SWARM_TOKEN_DIR + '/token' },
+      { name: 'AGENTS_SWARM_MCP_BRIDGE', value: SWARM_BRIDGE_PATH },
+      { name: 'AGENTS_SWARM_WORKSPACE', value: SWARM_WORKSPACE_PATH },
+      ...(adapterType === 'exec' ? [{ name: 'AGENTS_SWARM_SESSION_PATH', value: SWARM_SESSION_PATH }] : []),
+      ...(swarm.config.model ? [{ name: 'AGENTS_SWARM_MODEL', value: swarm.config.model }] : []),
+    )
+    const managedNames = new Set([...SWARM_BRIDGE_ENV, ...swarmEnv.map((entry) => entry.name)])
+    for (let i = env.length - 1; i >= 0; i--) {
+      if (managedNames.has(env[i]!.name) || env[i]!.name.startsWith('AGENTS_SWARM_')) env.splice(i, 1)
+    }
+  }
+
   const sharedCacheHostPath = runnerDefaultsConfig.sharedCacheHostPath
   if (sharedCacheHostPath && usesStandardLabRunner) {
     const name = makeName(runName, 'shared-workspace-cache')
@@ -1218,7 +1300,7 @@ export const submitJobRun = async (
     }
   }
 
-  const providerEnvNames = new Set(env.map((entry) => entry.name))
+  const providerEnvNames = new Set([...env, ...swarmEnv].map((entry) => entry.name))
   const runIdentityEnv: EnvVar[] = runUid
     ? (
         [
@@ -1256,6 +1338,7 @@ export const submitJobRun = async (
           ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
           ...env,
           ...steeringEnv,
+          ...swarmEnv,
           ...(systemPromptRef
             ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }]
             : []),

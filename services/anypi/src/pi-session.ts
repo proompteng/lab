@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { pathToFileURL } from 'node:url'
 
 import {
   createAgentSession,
@@ -10,6 +11,7 @@ import {
   type ResourceLoader,
   SessionManager,
   SettingsManager,
+  type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 
 import type { AnypiConfig } from './config'
@@ -177,6 +179,20 @@ const runPromptWithTimeout = async (
   }
 }
 
+export const loadSwarmTools = async (path: string): Promise<ToolDefinition[]> => {
+  const bridge = (await import(pathToFileURL(path).href)) as {
+    tools: { name: string; description: string; inputSchema: ToolDefinition['parameters'] }[]
+    callSwarm: (name: string, params: unknown, signal?: AbortSignal) => ReturnType<ToolDefinition['execute']>
+  }
+  return bridge.tools.map(({ name, description, inputSchema }) => ({
+    name,
+    label: name,
+    description,
+    parameters: inputSchema,
+    execute: (_id, params, signal) => bridge.callSwarm(name, params, signal),
+  }))
+}
+
 export const runPiAgent = async (
   config: AnypiConfig,
   prompt: string,
@@ -188,7 +204,9 @@ export const runPiAgent = async (
   await mkdir(dirname(config.authPath), { recursive: true })
   if (!existsSync(config.authPath)) await writeFile(config.authPath, '{}\n', 'utf8')
   await writeModelsFile(config)
-  const attemptSessionDir = resolveAttemptSessionDir(config.sessionDir, options.sessionLabel)
+  const attemptSessionDir = config.swarmBridge
+    ? config.sessionDir
+    : resolveAttemptSessionDir(config.sessionDir, options.sessionLabel)
   await mkdir(attemptSessionDir, { recursive: true })
 
   const modelRuntime = await ModelRuntime.create({
@@ -217,7 +235,10 @@ export const runPiAgent = async (
     thinkingLevel: config.thinkingLevel,
     resourceLoader,
     tools: config.tools,
-    sessionManager: SessionManager.create(config.worktree, attemptSessionDir),
+    sessionManager: config.swarmBridge
+      ? SessionManager.continueRecent(config.worktree, attemptSessionDir)
+      : SessionManager.create(config.worktree, attemptSessionDir),
+    ...(config.swarmBridge ? { customTools: await loadSwarmTools(config.swarmBridge) } : {}),
     settingsManager,
   })
 
@@ -270,7 +291,10 @@ export const runPiAgent = async (
 
   try {
     try {
-      await runPromptWithTimeout(session, prompt, config.piPromptTimeoutSeconds)
+      // The bridge manages its own long-poll deadlines and cancellation. An idle
+      // swarm member should not hit the execution-only prompt timeout.
+      if (config.swarmBridge) await session.prompt(prompt)
+      else await runPromptWithTimeout(session, prompt, config.piPromptTimeoutSeconds)
     } catch (error) {
       if (binding?.wasInterrupted() && !options.abortSignal?.aborted) {
         await log('pi turn interrupted by supervisor steering')
