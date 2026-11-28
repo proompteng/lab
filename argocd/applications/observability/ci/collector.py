@@ -72,6 +72,10 @@ MAX_LOG_BYTES = 16 * 1024 * 1024
 LOKI_MAX_SAMPLE_AGE_SECONDS = 168 * 3600
 COLLECTION_INTERVAL_SECONDS = 60
 POLL_BUDGET_SECONDS = 30
+POLL_RECENT_WINDOW_SECONDS = 3600
+POLL_RECENT_OVERLAP_SECONDS = 600
+TODAY_CATCHUP_BUDGET_SECONDS = 5
+TODAY_CATCHUP_MIN_HEADROOM_SECONDS = 6
 LOKI_FLUSH_BUDGET_SECONDS = 15
 JOB_RETENTION_SECONDS = 90 * 86400
 NONTERMINAL_JOB_GRACE_SECONDS = 10 * 60
@@ -1349,6 +1353,14 @@ class Collector:
         self.cache_errors = 0
         self.history_day = 0
         self.history_runs = None
+        self.today_date: dt.date | None = None
+        self.today_covered_until = 0.0
+        self.today_catchup_windows: collections.deque[tuple[float, float]] = (
+            collections.deque()
+        )
+        self.today_catchup_window: tuple[float, float] | None = None
+        self.today_catchup_runs = None
+        self.today_catchup_done: dt.date | None = None
         self.pending_after: tuple[float, int, int] | None = None
         self.metrics = b""
         self.phases = CollectionPhases()
@@ -1357,12 +1369,13 @@ class Collector:
         return run.get("path", "").split("@", 1)[0].rsplit("/", 1)[-1] in self.workflows
 
     def poll(self, now):
-        with before_deadline(time.monotonic() + POLL_BUDGET_SECONDS, "GitHub poll"):
-            active, metrics = self._poll_current(now)
+        deadline = time.monotonic() + POLL_BUDGET_SECONDS
+        with before_deadline(deadline, "GitHub poll"):
+            active, metrics = self._poll_current(now, deadline)
         self.active_runs, self.active_metrics = active, metrics
         self.last_poll = time.time()
 
-    def _poll_current(self, now):
+    def _poll_current(self, now, deadline: float | None = None):
         active = {}
         for state in ACTIVE_STATES:
             for run in self.api.pages(
@@ -1452,11 +1465,81 @@ class Collector:
             for encoded, value in current_phases.items()
         )
         today = dt.datetime.fromtimestamp(now, UTC).date()
-        for run in self.api.runs(
-            today.isoformat() + "T00:00:00Z", today.isoformat() + "T23:59:59Z"
-        ):
+        today_start = dt.datetime(
+            today.year, today.month, today.day, tzinfo=UTC
+        ).timestamp()
+        today_end = today_start + 86399
+        if self.today_date != today:
+            self.today_date = today
+            self.today_covered_until = 0.0
+            self.today_catchup_windows.clear()
+            self.today_catchup_window = None
+            self.today_catchup_runs = None
+            self.today_catchup_done = None
+        if self.last_poll > 0:
+            recent_start = max(
+                today_start,
+                now - POLL_RECENT_WINDOW_SECONDS,
+                self.last_poll - POLL_RECENT_OVERLAP_SECONDS,
+            )
+        else:
+            recent_start = max(today_start, now - POLL_RECENT_WINDOW_SECONDS)
+        recent_end = min(today_end, max(recent_start, math.ceil(now)))
+
+        def iso_utc(ts: float) -> str:
+            return (
+                dt.datetime.fromtimestamp(int(ts), UTC)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+
+        for run in self.api.runs(iso_utc(recent_start), iso_utc(recent_end)):
             if self.selected(run):
                 self.store.discover(run, now)
+
+        gap_start = max(today_start, self.today_covered_until)
+        if recent_start > gap_start:
+            self.today_catchup_done = None
+            self.today_catchup_windows.append((gap_start, recent_start))
+        self.today_covered_until = max(self.today_covered_until, recent_end)
+
+        if self.api.remaining >= 2000:
+            catchup_deadline = time.monotonic() + TODAY_CATCHUP_BUDGET_SECONDS
+            if deadline is not None:
+                catchup_deadline = min(
+                    catchup_deadline,
+                    deadline - TODAY_CATCHUP_MIN_HEADROOM_SECONDS,
+                )
+            while time.monotonic() < catchup_deadline and self.api.remaining >= 2000:
+                if self.today_catchup_runs is None:
+                    if not self.today_catchup_windows:
+                        self.today_catchup_done = today
+                        break
+                    self.today_catchup_window = self.today_catchup_windows.popleft()
+                    self.today_catchup_runs = iter(
+                        self.api.runs(
+                            iso_utc(self.today_catchup_window[0]),
+                            iso_utc(self.today_catchup_window[1]),
+                        )
+                    )
+                try:
+                    run = next(self.today_catchup_runs)
+                except StopIteration:
+                    self.today_catchup_runs = None
+                    self.today_catchup_window = None
+                    if not self.today_catchup_windows:
+                        self.today_catchup_done = today
+                        break
+                    continue
+                except Exception:
+                    if self.today_catchup_window is not None:
+                        self.today_catchup_windows.appendleft(self.today_catchup_window)
+                    self.today_catchup_runs = None
+                    self.today_catchup_window = None
+                    raise
+                if self.selected(run):
+                    self.store.discover(run, now)
+
         return active, metrics
 
     def history(self, now, days=90, windows=30):

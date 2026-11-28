@@ -1,4 +1,5 @@
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -1685,6 +1686,99 @@ class CollectorTests(unittest.TestCase):
         self.assertNotIn("nan", metrics.lower())
         self.assertRegex(
             metrics, r'ci_workflows_completed\{[^\n]*outcome="cancelled"[^\n]*\} 1'
+        )
+
+    def test_busy_day_poll_bounds_recent_window_and_resumes_today_catchup(self):
+        api = FakeGitHub({}, {})
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        now = timestamp("2026-10-25T21:00:00Z")
+        calls = []
+        mono = [100.0]
+
+        def fake_runs(start, end):
+            calls.append((start, end))
+            if start == "2026-10-25T20:00:00Z":
+                yield run() | {"id": 910001}
+                return
+            for index in range(3):
+                mono[0] += 3.0
+                yield run() | {"id": 910010 + index}
+
+        with (
+            patch.object(api, "pages", return_value=iter([])),
+            patch.object(api, "runs", side_effect=fake_runs, create=True),
+            patch("time.time", return_value=now),
+            patch("time.monotonic", side_effect=lambda: mono[0]),
+        ):
+            observer.poll(now)
+            self.assertEqual(observer.last_poll, now)
+            self.assertIsNotNone(observer.today_catchup_runs)
+            self.assertEqual(
+                self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0],
+                3,
+            )
+            now2 = now + 60
+            mono[0] = 200.0
+            with patch("time.time", return_value=now2):
+                observer.poll(now2)
+            self.assertIsNone(observer.today_catchup_runs)
+            self.assertEqual(observer.today_catchup_done, dt.date(2026, 10, 25))
+            self.assertEqual(
+                self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0],
+                4,
+            )
+            now3 = now2 + 60
+            mono[0] = 300.0
+            with patch("time.time", return_value=now3):
+                observer.poll(now3)
+        self.assertEqual(
+            calls,
+            [
+                ("2026-10-25T20:00:00Z", "2026-10-25T21:00:00Z"),
+                ("2026-10-25T00:00:00Z", "2026-10-25T20:00:00Z"),
+                ("2026-10-25T20:50:00Z", "2026-10-25T21:01:00Z"),
+                ("2026-10-25T20:51:00Z", "2026-10-25T21:02:00Z"),
+            ],
+        )
+
+    def test_today_catchup_defers_under_quota_reserve_and_drains_on_recovery(self):
+        api = FakeGitHub({}, {})
+        api.remaining = 1500
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        now = timestamp("2026-10-25T21:00:00Z")
+        calls = []
+
+        def fake_runs(start, end):
+            calls.append((start, end))
+            if start == "2026-10-25T00:00:00Z":
+                yield run() | {"id": 920001}
+
+        with (
+            patch.object(api, "pages", return_value=iter([])),
+            patch.object(api, "runs", side_effect=fake_runs, create=True),
+            patch("time.time", return_value=now),
+        ):
+            observer.poll(now)
+            self.assertEqual(calls, [("2026-10-25T20:00:00Z", "2026-10-25T21:00:00Z")])
+            self.assertEqual(len(observer.today_catchup_windows), 1)
+            api.remaining = 3000
+            now2 = now + 60
+            with patch("time.time", return_value=now2):
+                observer.poll(now2)
+        self.assertEqual(
+            calls,
+            [
+                ("2026-10-25T20:00:00Z", "2026-10-25T21:00:00Z"),
+                ("2026-10-25T20:50:00Z", "2026-10-25T21:01:00Z"),
+                ("2026-10-25T00:00:00Z", "2026-10-25T20:00:00Z"),
+            ],
+        )
+        self.assertEqual(
+            self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 1
         )
 
 
