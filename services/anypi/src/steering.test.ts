@@ -13,7 +13,9 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import { describe, expect, test, vi } from 'vitest'
 
+import { runCommand } from './command'
 import { resolveConfig, writeModelsFile } from './config'
+import { runValidationCommands } from './git'
 import {
   AnypiSteeringRequestError,
   buildSteeringFollowUpPrompt,
@@ -477,5 +479,79 @@ describe('Anypi live steering', () => {
     } finally {
       await rm(root, { recursive: true, force: true })
     }
+  })
+
+  test('accumulates token usage across fresh Pi sessions in the same AgentRun', async () => {
+    const telemetry = createAnypiTelemetry({
+      model: 'qwen38-flamingo',
+      effort: 'medium',
+      write: () => {},
+    })
+
+    telemetry.turnStarted('session-1', 'turn-1')
+    telemetry.recordUsage({ input: 1000, output: 100, cacheRead: 50, cacheWrite: 10, total: 1160 })
+    telemetry.turnCompleted()
+
+    // Simulate a follow-up or repair turn spawning a fresh Pi session whose counters reset.
+    telemetry.turnStarted('session-2', 'turn-2')
+    telemetry.recordUsage({ input: 20, output: 5, cacheRead: 0, cacheWrite: 0, total: 25 })
+    const midSnapshot = telemetry.snapshot()
+    expect(midSnapshot.usage).toEqual({
+      inputTokens: 1020,
+      cachedInputTokens: 50,
+      cacheWriteInputTokens: 10,
+      outputTokens: 105,
+      reasoningOutputTokens: 0,
+      totalTokens: 1185,
+    })
+
+    // Within the same session, Pi reports cumulative session totals (updates replace active session only).
+    telemetry.recordUsage({ input: 40, output: 15, cacheRead: 2, cacheWrite: 0, total: 57 })
+    telemetry.turnCompleted()
+    const finalSnapshot = await telemetry.finish()
+    expect(finalSnapshot.usage).toEqual({
+      inputTokens: 1040,
+      cachedInputTokens: 52,
+      cacheWriteInputTokens: 10,
+      outputTokens: 115,
+      reasoningOutputTokens: 0,
+      totalTokens: 1217,
+    })
+  })
+
+  test('preserves credential-prefix redaction across long single-line reasoning streams', async () => {
+    const lines: string[] = []
+    const telemetry = createAnypiTelemetry({
+      model: 'qwen38-flamingo',
+      effort: 'medium',
+      write: (line) => lines.push(line),
+    })
+
+    const secretPassword = 'super-secret-password-987654'
+    const longPath = 'segment/'.repeat(80)
+    telemetry.recordReasoning(`Checking https://user:${secretPassword}@host.invalid/`)
+    telemetry.recordReasoning(longPath)
+    telemetry.recordReasoning('\nnext line')
+    await telemetry.finish()
+
+    const combined = lines.join('')
+    expect(combined).not.toContain(secretPassword)
+    expect(combined).toContain('https://[REDACTED]@host.invalid/')
+  })
+
+  test('propagates AbortSignal to subprocesses and validation command loops', async () => {
+    const controller = new AbortController()
+    const running = runCommand(process.execPath, ['-e', 'setTimeout(() => {}, 10_000)'], {
+      cwd: tmpdir(),
+      signal: controller.signal,
+    })
+    setTimeout(() => controller.abort(new Error('SIGTERM received')), 40)
+    await expect(running).rejects.toThrow('SIGTERM received')
+
+    const alreadyAborted = new AbortController()
+    alreadyAborted.abort(new Error('aborted before validation'))
+    await expect(
+      runValidationCommands(['echo should-not-run'], null, tmpdir(), async () => {}, alreadyAborted.signal),
+    ).rejects.toThrow('aborted before validation')
   })
 })

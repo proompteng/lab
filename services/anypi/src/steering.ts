@@ -288,6 +288,31 @@ export const createAnypiTelemetry = (options: {
   let timer: ReturnType<typeof setInterval> | undefined
   let finished = false
   let reasoningCarry = ''
+  let reasoningOverflowed = false
+  const MAX_REASONING_CARRY = 4_096
+  type UsageTotals = NonNullable<AnypiTelemetrySnapshot['usage']>
+  let committedUsage: UsageTotals | null = null
+  let activeSessionUsage: UsageTotals | null = null
+
+  const sumUsage = (left: UsageTotals | null, right: UsageTotals | null): UsageTotals | null => {
+    if (!left) return right ? { ...right } : null
+    if (!right) return { ...left }
+    return {
+      inputTokens: left.inputTokens + right.inputTokens,
+      cachedInputTokens: left.cachedInputTokens + right.cachedInputTokens,
+      cacheWriteInputTokens: left.cacheWriteInputTokens + right.cacheWriteInputTokens,
+      outputTokens: left.outputTokens + right.outputTokens,
+      reasoningOutputTokens: left.reasoningOutputTokens + right.reasoningOutputTokens,
+      totalTokens: left.totalTokens + right.totalTokens,
+    }
+  }
+
+  const commitSessionUsage = () => {
+    if (!activeSessionUsage) return
+    committedUsage = sumUsage(committedUsage, activeSessionUsage)
+    activeSessionUsage = null
+    current.usage = committedUsage ? { ...committedUsage } : null
+  }
 
   const current: Omit<AnypiTelemetrySnapshot, 'activeTools' | 'activeToolCount' | 'recentEvents' | 'mcpTools'> = {
     version: 1,
@@ -322,6 +347,7 @@ export const createAnypiTelemetry = (options: {
   const flushReasoning = () => {
     const trimmed = reasoningCarry.trim()
     reasoningCarry = ''
+    reasoningOverflowed = false
     if (trimmed) remember('reasoning', trimmed)
   }
 
@@ -366,6 +392,7 @@ export const createAnypiTelemetry = (options: {
     turnStarted: (threadId: string | null, turnId: string) => {
       if (finished) return
       flushReasoning()
+      commitSessionUsage()
       active.clear()
       current.state = 'running'
       current.paused = false
@@ -376,6 +403,7 @@ export const createAnypiTelemetry = (options: {
     turnCompleted: () => {
       if (finished) return
       flushReasoning()
+      commitSessionUsage()
       active.clear()
       current.lastActivityAt = now().toISOString()
     },
@@ -414,16 +442,24 @@ export const createAnypiTelemetry = (options: {
     recordReasoning: (delta: string) => {
       if (finished || !delta) return
       current.lastActivityAt = now().toISOString()
-      const combined = reasoningCarry + delta
-      const lastNewline = combined.lastIndexOf('\n')
-      if (lastNewline !== -1) {
-        const lines = combined.slice(0, lastNewline).split('\n')
-        for (const line of lines) {
-          if (line.trim()) remember('reasoning', line)
+      const parts = delta.split('\n')
+      for (let i = 0; i < parts.length; i += 1) {
+        const segment = parts[i] ?? ''
+        const hasNewline = i < parts.length - 1
+        if (!reasoningOverflowed && segment.length > 0) {
+          const remaining = MAX_REASONING_CARRY - reasoningCarry.length
+          if (remaining > 0) {
+            reasoningCarry += segment.slice(0, remaining)
+          }
+          if (segment.length > remaining) {
+            // Preserve the leading context needed by redactSteeringText (e.g. URL scheme / KEY=)
+            // and discard only the excess tail of this line until the next newline.
+            reasoningOverflowed = true
+          }
         }
-        reasoningCarry = combined.slice(lastNewline + 1)
-      } else {
-        reasoningCarry = combined.slice(-400)
+        if (hasNewline) {
+          flushReasoning()
+        }
       }
     },
     recordActivity: () => {
@@ -444,7 +480,7 @@ export const createAnypiTelemetry = (options: {
       const cacheWriteInputTokens = nonNegInt(tokens.cacheWrite)
       const totalTokens =
         nonNegInt(tokens.total) || inputTokens + outputTokens + cachedInputTokens + cacheWriteInputTokens
-      current.usage = {
+      activeSessionUsage = {
         inputTokens,
         cachedInputTokens,
         cacheWriteInputTokens,
@@ -452,6 +488,7 @@ export const createAnypiTelemetry = (options: {
         reasoningOutputTokens: 0,
         totalTokens,
       }
+      current.usage = sumUsage(committedUsage, activeSessionUsage)
       current.lastActivityAt = now().toISOString()
     },
     recordError: (message: string) => {

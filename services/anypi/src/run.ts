@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { applyRunnerArtifacts, loadRunnerSpec, loadRunSpec, resolveConfig, type AnypiConfig } from './config'
 import { createLogger } from './logger'
@@ -49,8 +50,6 @@ import type {
 const timestampUtc = () => new Date().toISOString()
 
 const toErrorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error))
-
-const sleep = async (ms: number) => await new Promise((resolve) => setTimeout(resolve, ms))
 
 export const normalizeConventionalSummary = (raw: string | undefined, fallback: string) => {
   const summary = (raw?.trim() || fallback)
@@ -240,8 +239,11 @@ const runValidationPass = async (
   runSpec: AgentRunSpecPayload,
   worktree: string,
   log: (message: string) => Promise<void>,
+  signal?: AbortSignal,
 ) => {
-  const rawResults = await runValidationCommands(commands, git, worktree, log)
+  signal?.throwIfAborted()
+  const rawResults = await runValidationCommands(commands, git, worktree, log, signal)
+  signal?.throwIfAborted()
   const results = rawResults.map((result): ValidationResult => ({ ...result, ok: result.exitCode === 0 }))
   if (!failedValidation(results) && git) {
     const policyFailure = await validateChangedFilePolicy(git, runSpec)
@@ -253,17 +255,23 @@ const runValidationPass = async (
   return results
 }
 
-const waitForModelEndpoint = async (config: AnypiConfig, log: (message: string) => Promise<void>) => {
+const waitForModelEndpoint = async (
+  config: AnypiConfig,
+  log: (message: string) => Promise<void>,
+  signal?: AbortSignal,
+) => {
   const modelsUrl = `${config.baseUrl.replace(/\/+$/, '')}/models`
   const deadline = Date.now() + config.modelReadyTimeoutSeconds * 1000
   let lastError = 'not checked'
 
   while (Date.now() < deadline) {
+    signal?.throwIfAborted()
     try {
       const response = await fetch(modelsUrl, {
         headers: {
           Authorization: `Bearer ${config.apiKey}`,
         },
+        signal,
       })
       if (response.ok) {
         await log(`model endpoint ready: ${modelsUrl}`)
@@ -271,10 +279,11 @@ const waitForModelEndpoint = async (config: AnypiConfig, log: (message: string) 
       }
       lastError = `${response.status} ${response.statusText}`.trim()
     } catch (error) {
+      if (signal?.aborted) throw error
       lastError = toErrorMessage(error)
     }
     await log(`model endpoint not ready: ${modelsUrl} (${lastError})`)
-    await sleep(10_000)
+    await delay(10_000, undefined, { signal })
   }
 
   throw new Error(`model endpoint not ready after ${config.modelReadyTimeoutSeconds}s: ${modelsUrl} (${lastError})`)
@@ -332,7 +341,7 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
       telemetry.setDiffReader(await createAnypiWorkspaceDiffReader(config.worktree, abortController.signal))
       await telemetry.refreshDiff(abortController.signal)
     }
-    await waitForModelEndpoint(config, logger.info)
+    await waitForModelEndpoint(config, logger.info, abortController.signal)
     const prompt = buildAgentPrompt(runSpec, config.worktree)
     status.promptChars = prompt.length
     const systemPrompt = config.allowSystemPromptOverride ? runSpec.systemPrompt : undefined
@@ -450,7 +459,14 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
     const runValidationWithRepairs = async () => {
       for (let attempt = 0; attempt <= config.validationRepairAttempts; attempt += 1) {
         await drainFollowUpDirectives('pre-validation')
-        validationResults = await runValidationPass(validationCommands, git, runSpec, config.worktree, logger.info)
+        validationResults = await runValidationPass(
+          validationCommands,
+          git,
+          runSpec,
+          config.worktree,
+          logger.info,
+          abortController.signal,
+        )
         status.validationAttempts += 1
         status.validations = validationResults
         await writeStatus(config.statusPath, status)
@@ -486,10 +502,13 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
 
     let pullRequest: PullRequestResult | undefined
     if (git) {
+      abortController.signal.throwIfAborted()
       const commit = await commitIfNeeded(git, buildCommitMessage(runSpec))
       if (!commit) throw new Error('Anypi produced no commits relative to the base branch')
       status.commit = commit
+      abortController.signal.throwIfAborted()
       await pushBranch(git)
+      abortController.signal.throwIfAborted()
       pullRequest = await createOrUpdatePullRequest(git, {
         title: buildPullRequestTitle(runSpec),
         body: await buildPullRequestBody({ runSpec, status, git, piText }),
@@ -505,9 +524,11 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
               timeoutSeconds: config.ciCheckTimeoutSeconds,
               intervalSeconds: config.ciCheckIntervalSeconds,
               requiredOnly: config.ciRequiredOnly,
+              signal: abortController.signal,
             },
             logger.info,
           )
+          abortController.signal.throwIfAborted()
           status.ciAttempts = attempt + 1
           status.ci = ci
           await writeStatus(config.statusPath, status)
@@ -527,7 +548,14 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
             `CI repair ${attempt + 1}`,
           )
 
-          validationResults = await runValidationPass(validationCommands, git, runSpec, config.worktree, logger.info)
+          validationResults = await runValidationPass(
+            validationCommands,
+            git,
+            runSpec,
+            config.worktree,
+            logger.info,
+            abortController.signal,
+          )
           status.validationAttempts += 1
           status.validations = validationResults
           await writeStatus(config.statusPath, status)
@@ -535,7 +563,14 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
           if (failed) throw new Error(formatValidationError(failed))
 
           while (await drainFollowUpDirectives(`ci-pre-commit-${attempt + 1}`)) {
-            validationResults = await runValidationPass(validationCommands, git, runSpec, config.worktree, logger.info)
+            validationResults = await runValidationPass(
+              validationCommands,
+              git,
+              runSpec,
+              config.worktree,
+              logger.info,
+              abortController.signal,
+            )
             status.validationAttempts += 1
             status.validations = validationResults
             await writeStatus(config.statusPath, status)
@@ -543,11 +578,14 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
             if (steeredFailed) throw new Error(formatValidationError(steeredFailed))
           }
 
+          abortController.signal.throwIfAborted()
           const previousCommit: string | undefined = status.commit
           const repairedCommit = await commitIfNeeded(git, buildCommitMessage(runSpec))
           if (!repairedCommit || repairedCommit === previousCommit) throw new Error('CI repair produced no new commit')
           status.commit = repairedCommit
+          abortController.signal.throwIfAborted()
           await pushBranch(git)
+          abortController.signal.throwIfAborted()
           pullRequest = await createOrUpdatePullRequest(git, {
             title: buildPullRequestTitle(runSpec),
             body: await buildPullRequestBody({ runSpec, status, git, piText }),
@@ -556,6 +594,7 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
           await writeStatus(config.statusPath, status)
         }
 
+        abortController.signal.throwIfAborted()
         pullRequest = await createOrUpdatePullRequest(git, {
           title: buildPullRequestTitle(runSpec),
           body: await buildPullRequestBody({ runSpec, status, git, piText }),
@@ -563,10 +602,9 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
         status.pullRequest = pullRequest
         await writeStatus(config.statusPath, status)
       }
-    } else {
-      await drainFollowUpDirectives('final')
     }
 
+    abortController.signal.throwIfAborted()
     await steering?.close()
     if (telemetry) {
       status.telemetry = await telemetry.finish()
