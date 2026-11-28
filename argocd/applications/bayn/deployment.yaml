@@ -68,7 +68,7 @@ spec:
                 name: bayn-valkey-connection
           env:
             - name: BAYN_CODE_REVISION
-              value: 83fc250ec9b4bbe5ec24e7e7e5a98186e72df783
+              value: 4602ffc3fdafd6a627b92c0205c7bb17a031520c
             - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
               value: http://bayn-telemetry.bayn.svc.cluster.local:4318/v1/traces
             - name: RESTATE_INGRESS_ORIGIN
@@ -90,7 +90,7 @@ spec:
             - name: BAYN_IMAGE_REPOSITORY
               value: registry.ide-newton.ts.net/lab/bayn
             - name: BAYN_IMAGE_DIGEST
-              value: sha256:a1ecd57063c30a0c09c0750f32cae2df645432db9da6d302956b2b2e7e387958
+              value: sha256:e435cf4f6735c1911853c599e4b94dd87cd6322687f6ea3f4afd6e8b164c070b
             - name: BAYN_STRATEGY_BEHAVIOR_HASH
               value: "35534271edfc916e5a2801b31cfb3fc4b3d2640209666fc22c831401040fb58b"
             - name: BAYN_STRATEGY_PARAMETER_HASH
