@@ -977,11 +977,18 @@ test('aggregates 0230 execution quality slippage and order churn overall, by str
     },
   ]
 
+  const windowFilledIntents = {
+    overall: 3,
+    byStrategySymbol: [
+      { strategyName: 'jev', symbol: 'QQQ', filledIntents: 2 },
+      { strategyName: 'jev', symbol: 'SMH', filledIntents: 1 },
+    ],
+  }
   const result = score({
     intraday: [],
     macroCore: [],
     macroCanary: [],
-    executionQuality: { windowSessions: 30, fillSlippage, orderChurn },
+    executionQuality: { windowSessions: 30, fillSlippage, orderChurn, windowFilledIntents },
   })
   const reordered = score({
     intraday: [],
@@ -991,6 +998,10 @@ test('aggregates 0230 execution quality slippage and order churn overall, by str
       windowSessions: 30,
       fillSlippage: fillSlippage.toReversed(),
       orderChurn: orderChurn.toReversed(),
+      windowFilledIntents: {
+        overall: windowFilledIntents.overall,
+        byStrategySymbol: windowFilledIntents.byStrategySymbol.toReversed(),
+      },
     },
   })
   expect(Result.getOrThrow(renderScorecardJson(reordered))).toBe(Result.getOrThrow(renderScorecardJson(result)))
@@ -1097,6 +1108,152 @@ test('aggregates 0230 execution quality slippage and order churn overall, by str
   expect(unequal.executionQuality?.summary.avgReferenceSlippageBps).toBeCloseTo(100 / 101, 10)
   expect(unequal.executionQuality?.byStrategySymbol[0]?.avgLimitPriceImprovementBps).toBeCloseTo(100 / 101, 10)
   expect(unequal.executionQuality?.byStrategySymbol[0]?.avgReferenceSlippageBps).toBeCloseTo(100 / 101, 10)
+})
+
+test('deduplicates multi-session filled intents using windowFilledIntents and avoids summing daily counts across sessions', () => {
+  const multiSessionChurn = [
+    {
+      // Day 1: original order for intent_1 partially filled, then canceled/replaced.
+      sessionDate: '2026-01-05',
+      symbol: 'QQQ',
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+      orderCount: 1,
+      filledOrders: 0,
+      canceledOrders: 1,
+      expiredOrders: 0,
+      rejectedOrders: 0,
+      partiallyExecutedOrders: 1,
+      intentOrderCount: 1,
+      filledIntents: 1,
+      cancelRatio: 1,
+      partialFillRate: 1,
+      ordersPerFilledIntent: 1,
+    },
+    {
+      // Day 2: replacement order for the SAME intent_1 filled on the next session.
+      sessionDate: '2026-01-06',
+      symbol: 'QQQ',
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+      orderCount: 1,
+      filledOrders: 1,
+      canceledOrders: 0,
+      expiredOrders: 0,
+      rejectedOrders: 0,
+      partiallyExecutedOrders: 0,
+      intentOrderCount: 1,
+      filledIntents: 1,
+      cancelRatio: 0,
+      partialFillRate: 0,
+      ordersPerFilledIntent: 1,
+    },
+  ]
+
+  const deduplicated = score({
+    intraday: [],
+    macroCore: [],
+    macroCanary: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [],
+      orderChurn: multiSessionChurn,
+      windowFilledIntents: {
+        overall: 1,
+        byStrategySymbol: [{ strategyName: 'jev', symbol: 'QQQ', filledIntents: 1 }],
+      },
+    },
+  })
+  expect(deduplicated.executionQuality?.observedSessions).toBe(2)
+  expect(deduplicated.executionQuality?.summary).toMatchObject({
+    orderCount: 2,
+    intentOrderCount: 2,
+    filledIntents: 1,
+    ordersPerFilledIntent: 2,
+    replaceChurnRatio: 1,
+  })
+  expect(deduplicated.executionQuality?.byStrategySymbol).toHaveLength(1)
+  expect(deduplicated.executionQuality?.byStrategySymbol[0]).toMatchObject({
+    strategyName: 'jev',
+    symbol: 'QQQ',
+    sessions: 2,
+    intentOrderCount: 2,
+    filledIntents: 1,
+    ordersPerFilledIntent: 2,
+    replaceChurnRatio: 1,
+  })
+
+  // Without windowFilledIntents across >1 observed sessions, do NOT silently sum daily distinct counts.
+  const withoutWindowCounts = score({
+    intraday: [],
+    macroCore: [],
+    macroCanary: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [],
+      orderChurn: multiSessionChurn,
+    },
+  })
+  expect(withoutWindowCounts.executionQuality?.summary).toMatchObject({
+    intentOrderCount: 2,
+    filledIntents: null,
+    ordersPerFilledIntent: null,
+    replaceChurnRatio: null,
+  })
+  expect(withoutWindowCounts.executionQuality?.byStrategySymbol[0]).toMatchObject({
+    intentOrderCount: 2,
+    filledIntents: null,
+    ordersPerFilledIntent: null,
+    replaceChurnRatio: null,
+  })
+
+  // Single-session inputs cleanly fall back to the session's filledIntents when windowFilledIntents is absent.
+  const singleSession = score({
+    intraday: [],
+    macroCore: [],
+    macroCanary: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [],
+      orderChurn: [multiSessionChurn[0]],
+    },
+  })
+  expect(singleSession.executionQuality?.observedSessions).toBe(1)
+  expect(singleSession.executionQuality?.summary).toMatchObject({
+    intentOrderCount: 1,
+    filledIntents: 1,
+    ordersPerFilledIntent: 1,
+    replaceChurnRatio: 0,
+  })
+  expect(singleSession.executionQuality?.byStrategySymbol[0]).toMatchObject({
+    intentOrderCount: 1,
+    filledIntents: 1,
+    ordersPerFilledIntent: 1,
+    replaceChurnRatio: 0,
+  })
+
+  // Duplicate (strategyName, symbol) entries in windowFilledIntents are rejected by schema validation.
+  expect(
+    Result.isFailure(
+      buildScorecard({
+        intraday: [],
+        macroCore: [],
+        macroCanary: [],
+        executionQuality: {
+          windowSessions: 30,
+          fillSlippage: [],
+          orderChurn: multiSessionChurn,
+          windowFilledIntents: {
+            overall: 1,
+            byStrategySymbol: [
+              { strategyName: 'jev', symbol: 'QQQ', filledIntents: 1 },
+              { strategyName: 'jev', symbol: 'QQQ', filledIntents: 1 },
+            ],
+          },
+        },
+      }),
+    ),
+  ).toBe(true)
 })
 
 test('CLI --macro-v3-dir handles a missing directory gracefully and loads valid Macro V3 receipts when present', async () => {

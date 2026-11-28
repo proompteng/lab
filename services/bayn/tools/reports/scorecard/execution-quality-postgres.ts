@@ -2,13 +2,20 @@ import type { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
 
 import { forwardPerformanceSnapshot } from '@/src/forward-performance/postgres/snapshot'
-import { strictParseOptions } from '@/src/schemas'
+import { NonNegativeIntegerSchema, StrictNonEmptyStringSchema, SymbolSchema, strictParseOptions } from '@/src/schemas'
 import {
   ExecutionQualityFillSlippageRow,
   ExecutionQualityOrderChurnRow,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 export const executionQualityWindowSessions = 30
+
+const WindowFilledIntentRow = Schema.Struct({
+  isOverall: Schema.Boolean,
+  strategyName: Schema.NullOr(StrictNonEmptyStringSchema),
+  symbol: Schema.NullOr(SymbolSchema),
+  filledIntents: NonNegativeIntegerSchema,
+})
 
 const decodeRows = <S extends Schema.Constraint>(schema: S) =>
   Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(schema), strictParseOptions))
@@ -101,10 +108,72 @@ export const readExecutionQuality = (
         ORDER BY c.session_date ASC, c.strategy_name NULLS FIRST, c.symbol ASC
       `.pipe(decodeRows(ExecutionQualityOrderChurnRow))
 
+      const windowFilledIntentRows = yield* sql`
+        WITH recent_sessions AS (
+          SELECT DISTINCT session_date
+          FROM (
+            SELECT session_date FROM public.execution_fill_slippage_daily
+            WHERE session_date <= ${asOfDate}::date
+              AND (${account}::text IS NULL OR account_id = ${account})
+            UNION
+            SELECT session_date FROM public.execution_order_churn_daily
+            WHERE session_date <= ${asOfDate}::date
+              AND (${account}::text IS NULL OR account_id = ${account})
+          ) AS observed
+          ORDER BY session_date DESC
+          LIMIT ${windowSessions}
+        ), latest_orders AS (
+          SELECT DISTINCT ON (o.account_id, o.broker_order_id)
+            o.account_id,
+            o.broker_order_id,
+            o.parent_broker_order_id,
+            o.intent_id,
+            o.symbol,
+            o.filled_quantity_atoms,
+            (min(e.occurred_at) OVER (PARTITION BY o.account_id, o.broker_order_id)
+              AT TIME ZONE 'America/New_York')::date AS session_date
+          FROM public.orders AS o
+          JOIN public.broker_events AS e USING (event_id)
+          WHERE (${account}::text IS NULL OR o.account_id = ${account})
+          ORDER BY o.account_id, o.broker_order_id, o.broker_updated_at COLLATE "C" DESC, e.source_sequence DESC
+        ), window_orders AS (
+          SELECT
+            o.symbol,
+            i.strategy_name,
+            i.intent_id,
+            o.filled_quantity_atoms
+          FROM latest_orders AS o
+          JOIN recent_sessions AS r ON r.session_date = o.session_date
+          LEFT JOIN latest_orders AS parent ON parent.account_id = o.account_id
+            AND parent.broker_order_id = o.parent_broker_order_id AND parent.symbol = o.symbol
+          LEFT JOIN public.intents AS i ON i.account_id = o.account_id AND i.symbol = o.symbol
+            AND i.intent_id = coalesce(o.intent_id, parent.intent_id)
+        )
+        SELECT
+          (grouping(symbol) = 1) AS "isOverall",
+          strategy_name AS "strategyName",
+          symbol,
+          count(DISTINCT intent_id) FILTER (WHERE filled_quantity_atoms > 0)::integer AS "filledIntents"
+        FROM window_orders
+        GROUP BY GROUPING SETS ((), (strategy_name, symbol))
+        ORDER BY grouping(symbol) DESC, strategy_name NULLS FIRST, symbol ASC NULLS FIRST
+      `.pipe(decodeRows(WindowFilledIntentRow))
+
+      const overallFilledIntents = windowFilledIntentRows.find((row) => row.isOverall)?.filledIntents ?? 0
+      const byStrategySymbolFilledIntents = windowFilledIntentRows.flatMap((row) =>
+        row.isOverall || row.symbol === null
+          ? []
+          : [{ strategyName: row.strategyName, symbol: row.symbol, filledIntents: row.filledIntents }],
+      )
+
       return {
         windowSessions,
         fillSlippage,
         orderChurn,
+        windowFilledIntents: {
+          overall: overallFilledIntents,
+          byStrategySymbol: byStrategySymbolFilledIntents,
+        },
       }
     }),
   )

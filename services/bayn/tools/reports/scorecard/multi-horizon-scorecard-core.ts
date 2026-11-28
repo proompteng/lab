@@ -453,9 +453,14 @@ const summarizeMacroV3 = (
   }
 }
 
+const strategySymbolKey = (strategyName: string | null, symbol: string) =>
+  `${strategyName === null ? 'null' : `id:${strategyName}`}\0${symbol}`
+
 const aggregateExecutionQualityGroup = (
   fills: readonly ExecutionQualityFillSlippageRow[],
   churns: readonly ExecutionQualityOrderChurnRow[],
+  deduplicatedFilledIntents: number | null,
+  allowSingleSessionFallback: boolean,
 ) => {
   let fillCount = 0
   let totalNotional = 0n
@@ -484,7 +489,7 @@ const aggregateExecutionQualityGroup = (
   let rejectedOrders = 0
   let partiallyExecutedOrders = 0
   let intentOrderCount = 0
-  let filledIntents = 0
+  let dailyFilledIntents = 0
   for (const row of churns) {
     orderCount += row.orderCount
     filledOrders += row.filledOrders
@@ -493,8 +498,16 @@ const aggregateExecutionQualityGroup = (
     rejectedOrders += row.rejectedOrders
     partiallyExecutedOrders += row.partiallyExecutedOrders
     intentOrderCount += row.intentOrderCount
-    filledIntents += row.filledIntents
+    dailyFilledIntents += row.filledIntents
   }
+  const filledIntents =
+    deduplicatedFilledIntents !== null
+      ? deduplicatedFilledIntents
+      : churns.length === 0
+        ? 0
+        : allowSingleSessionFallback
+          ? dailyFilledIntents
+          : null
   const terminalFillOrCancel = filledOrders + canceledOrders
   return {
     fillCount,
@@ -519,8 +532,9 @@ const aggregateExecutionQualityGroup = (
     filledIntents,
     cancelRatio: terminalFillOrCancel > 0 ? canceledOrders / terminalFillOrCancel : null,
     partialFillRate: orderCount > 0 ? partiallyExecutedOrders / orderCount : null,
-    ordersPerFilledIntent: filledIntents > 0 ? intentOrderCount / filledIntents : null,
-    replaceChurnRatio: filledIntents > 0 ? (intentOrderCount - filledIntents) / filledIntents : null,
+    ordersPerFilledIntent: filledIntents !== null && filledIntents > 0 ? intentOrderCount / filledIntents : null,
+    replaceChurnRatio:
+      filledIntents !== null && filledIntents > 0 ? (intentOrderCount - filledIntents) / filledIntents : null,
   }
 }
 
@@ -532,6 +546,13 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
       ...input.orderChurn.map((row) => row.sessionDate),
     ]),
   ].sort()
+  const allowSingleSessionFallback = observedDates.length <= 1
+  const windowFilledIntentsByGroup = new Map<string, number>(
+    (input.windowFilledIntents?.byStrategySymbol ?? []).map((row) => [
+      strategySymbolKey(row.strategyName, row.symbol),
+      row.filledIntents,
+    ]),
+  )
   const groups = new Map<
     string,
     {
@@ -543,7 +564,7 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
     }
   >()
   const groupFor = (strategyName: string | null, symbol: string) => {
-    const key = `${strategyName ?? ''}\0${symbol}`
+    const key = strategySymbolKey(strategyName, symbol)
     const existing = groups.get(key)
     if (existing !== undefined) return existing
     const created = {
@@ -572,14 +593,24 @@ const summarizeExecutionQuality = (input: ExecutionQualityInput | undefined) => 
       strategyName: group.strategyName,
       symbol: group.symbol,
       sessions: group.sessions.size,
-      ...aggregateExecutionQualityGroup(group.fills, group.churns),
+      ...aggregateExecutionQualityGroup(
+        group.fills,
+        group.churns,
+        windowFilledIntentsByGroup.get(strategySymbolKey(group.strategyName, group.symbol)) ?? null,
+        allowSingleSessionFallback,
+      ),
     }))
   return {
     windowSessions: input.windowSessions,
     observedSessions: observedDates.length,
     firstSession: observedDates.at(0) ?? null,
     lastSession: observedDates.at(-1) ?? null,
-    summary: aggregateExecutionQualityGroup(input.fillSlippage, input.orderChurn),
+    summary: aggregateExecutionQualityGroup(
+      input.fillSlippage,
+      input.orderChurn,
+      input.windowFilledIntents?.overall ?? null,
+      allowSingleSessionFallback,
+    ),
     byStrategySymbol,
   }
 }

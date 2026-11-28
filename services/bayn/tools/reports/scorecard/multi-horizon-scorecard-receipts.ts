@@ -487,10 +487,32 @@ export const ExecutionQualityOrderChurnRow = Schema.Struct({
 })
 export type ExecutionQualityOrderChurnRow = typeof ExecutionQualityOrderChurnRow.Type
 
+export const ExecutionQualityWindowFilledIntentsByGroup = Schema.Struct({
+  strategyName: NullableId,
+  symbol: SymbolSchema,
+  filledIntents: Count,
+})
+export type ExecutionQualityWindowFilledIntentsByGroup = typeof ExecutionQualityWindowFilledIntentsByGroup.Type
+
+const uniqueStrategySymbols = (rows: readonly { readonly strategyName: string | null; readonly symbol: string }[]) =>
+  new Set(rows.map(({ strategyName, symbol }) => `${strategyName === null ? 'null' : `id:${strategyName}`}\0${symbol}`))
+    .size === rows.length
+
+export const ExecutionQualityWindowFilledIntents = Schema.Struct({
+  overall: Count,
+  byStrategySymbol: Schema.Array(ExecutionQualityWindowFilledIntentsByGroup).check(
+    Schema.makeFilter(uniqueStrategySymbols, {
+      expected: 'unique (strategyName, symbol) window filled-intent counts',
+    }),
+  ),
+})
+export type ExecutionQualityWindowFilledIntents = typeof ExecutionQualityWindowFilledIntents.Type
+
 export const ExecutionQualityInput = Schema.Struct({
   windowSessions: Count,
   fillSlippage: Schema.Array(ExecutionQualityFillSlippageRow),
   orderChurn: Schema.Array(ExecutionQualityOrderChurnRow),
+  windowFilledIntents: Schema.optionalKey(ExecutionQualityWindowFilledIntents),
 })
 export type ExecutionQualityInput = typeof ExecutionQualityInput.Type
 

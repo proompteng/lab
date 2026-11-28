@@ -11,9 +11,10 @@ import { TestClock } from 'effect/testing'
 import { canonicalHashV1Result } from '@/src/hash'
 import { fixture } from '@/src/strategy/macro-etf-core/fixtures.test-support'
 import { parameters, universe } from '@/src/strategy/macro-etf-core/policy'
-import { BarAdjustment, type Bar, type Position } from '@/tools/macro-canary-runner/alpaca'
+import { BarAdjustment, Side, type Bar, type Position } from '@/tools/macro-canary-runner/alpaca'
 import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
-import { cashV3Rules } from '@/tools/multi-account-daily-sleeves/cash-v3-targets'
+import { limitCents, microsPerCent } from '@/tools/macro-canary-runner/planner'
+import { cashV3Rules, cashV3Start } from '@/tools/multi-account-daily-sleeves/cash-v3-targets'
 import { parseOptions, runMacroV3Shadow } from '@/tools/multi-account-daily-sleeves/run-macro-v3-rebalance'
 import { buildScorecard } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 
@@ -47,8 +48,10 @@ type MockOptions = {
   accountId?: string
   count?: number
   scopedAccountId?: string
+  equity?: string
   cash?: string
   positions?: readonly Position[]
+  adjustBar?: (sessionIndex: number, symbol: string, bar: Bar) => Bar
 }
 
 const mock = (options: MockOptions = {}) => {
@@ -63,16 +66,17 @@ const mock = (options: MockOptions = {}) => {
 
   const adjusted = () => {
     const series = new Map(universe.map((symbol) => [symbol, Array<Bar>()]))
-    for (const bars of columns.bars.slice(0, count)) {
+    for (const [sessionIndex, bars] of columns.bars.slice(0, count).entries()) {
       for (const row of bars) {
-        series.get(row.symbol)?.push({
+        const base: Bar = {
           t: timestamp(row.date, '00:00'),
           o: row.open,
           h: row.high,
           l: row.low,
           c: row.close,
           v: 5000,
-        })
+        }
+        series.get(row.symbol)?.push(options.adjustBar?.(sessionIndex, row.symbol, base) ?? base)
       }
     }
     return Object.fromEntries([...series].sort(([a], [b]) => a.localeCompare(b)))
@@ -112,9 +116,9 @@ const mock = (options: MockOptions = {}) => {
             id: options.accountId ?? accountId,
             status: 'ACTIVE',
             currency: 'USD',
-            equity: '10000',
-            cash: options.cash ?? '10000',
-            buying_power: options.cash ?? '10000',
+            equity: options.equity ?? '10000',
+            cash: options.cash ?? options.equity ?? '10000',
+            buying_power: options.cash ?? options.equity ?? '10000',
             account_blocked: false,
             trading_blocked: false,
             trade_suspended_by_user: false,
@@ -302,4 +306,103 @@ test('Macro V3 off-cadence shadow run computes targets with zero planned orders 
       'Paper account ID does not match the expected account',
     )
     expect(await readdir(dir)).toEqual(['off-cadence.json'])
+  }))
+
+test('Macro V3 preserves independent F4 and O1 review gates at session 268 (F4 due, O1 off-cadence) and session 254 (O1 due, F4 off-cadence)', () =>
+  inDirectory(async (dir) => {
+    const flags = ['--mode', 'shadow', '--exclude-symbols', '', '--capital-budget-usd', '100000']
+    const totalBudgetMicros = 100_000n * 1_000_000n
+    const f4BudgetMicros = (totalBudgetMicros * BigInt(cashV3Start.f4)) / BigInt(cashV3Start.f4 + cashV3Start.o1)
+    const o1BudgetMicros = totalBudgetMicros - f4BudgetMicros
+    const priceMicros = Math.round(rawPrice * 1_000_000)
+    const buyUnitGross = Math.max(limitCents(priceMicros, Side.Buy), Math.ceil(priceMicros / microsPerCent))
+
+    // Session 268: F4 is due, O1 is NOT due (last O1 review was session 254).
+    const baseline = mock({ count: 268, scopedAccountId: accountId, equity: '100000', positions: [] })
+    const baselineReceipt = success(await baseline.run(join(dir, 's268-base.json'), flags))
+    expect(baselineReceipt.allocation.f4ReviewDue).toBe(true)
+    expect(baselineReceipt.allocation.o1ReviewDue).toBe(false)
+    expect(baselineReceipt.plan.reviewDue).toBe(true)
+    expect(baselineReceipt.plan.rebalanceDue).toBe(true)
+
+    // With an empty account at session 268, ONLY F4's sleeve budget (35/60) is traded; O1 does not trade.
+    const expectedF4Orders = baselineReceipt.allocation.f4Targets
+      .map(({ symbol, weight }) => ({
+        symbol,
+        qty: Math.floor(Math.floor(weight * Number(f4BudgetMicros)) / (buyUnitGross * microsPerCent)),
+      }))
+      .filter(({ qty }) => qty > 0)
+    expect(
+      baselineReceipt.plan.orders.map(({ request }) => ({
+        symbol: request.symbol,
+        side: request.side,
+        qty: Number(request.qty),
+      })),
+    ).toEqual(expectedF4Orders.map(({ symbol, qty }) => ({ symbol, side: Side.Buy, qty })))
+    expect(baselineReceipt.plan.referenceNotionalMicros).toBeLessThanOrEqual(Number(f4BudgetMicros))
+
+    // Perturb O1 trend assets (SPY, GLD, IEF, DBC, UUP) after session 254 (O1's last review).
+    // O1's carried target weights must remain anchored to session 254 and unaffected by post-254 O1 signals.
+    const o1Symbols = new Set<string>(Object.keys(cashV3Rules.o1Budgets))
+    const perturbed = mock({
+      count: 268,
+      scopedAccountId: accountId,
+      equity: '100000',
+      positions: [],
+      adjustBar: (sessionIndex, symbol, bar) => {
+        if (sessionIndex < 254 || !o1Symbols.has(symbol)) return bar
+        const factor = symbol === 'GLD' || symbol === 'UUP' ? 1.45 : 0.65
+        return { ...bar, o: bar.o * factor, h: bar.h * factor, l: bar.l * factor, c: bar.c * factor }
+      },
+    })
+    const perturbedReceipt = success(await perturbed.run(join(dir, 's268-perturbed.json'), flags))
+    expect(perturbedReceipt.allocation.f4ReviewDue).toBe(true)
+    expect(perturbedReceipt.allocation.o1ReviewDue).toBe(false)
+    expect(perturbedReceipt.allocation.o1Targets).toEqual(baselineReceipt.allocation.o1Targets)
+
+    // When F4 is already within its 12% drift band at session 268 (holding carried F4+O1 minus large O1 drift
+    // or matching F4+O1 carried allocation), O1's off-cadence changes must NOT trigger any rebalance or orders.
+    const carried267 = mock({ count: 267, scopedAccountId: accountId, equity: '100000', positions: [] })
+    const receipt267 = success(await carried267.run(join(dir, 's267.json'), flags))
+    const carriedPositions = universe.flatMap((symbol, i) => {
+      const f4Weight = baselineReceipt.allocation.f4Targets[i].weight
+      const o1Weight = receipt267.allocation.o1Targets[i].weight
+      const targetMicros = Math.floor(f4Weight * Number(f4BudgetMicros) + o1Weight * Number(o1BudgetMicros))
+      const qty = Math.round(targetMicros / priceMicros)
+      return qty > 0 ? [bookPosition(symbol, qty)] : []
+    })
+    const alreadyAlignedF4 = mock({
+      count: 268,
+      scopedAccountId: accountId,
+      equity: '100000',
+      positions: carriedPositions,
+    })
+    const alignedReceipt = success(await alreadyAlignedF4.run(join(dir, 's268-aligned.json'), flags))
+    expect(alignedReceipt.allocation.f4ReviewDue).toBe(true)
+    expect(alignedReceipt.allocation.o1ReviewDue).toBe(false)
+    expect(alignedReceipt.plan.reviewDue).toBe(true)
+    expect(alignedReceipt.plan.rebalanceDue).toBe(false)
+    expect(alignedReceipt.plan.orders).toEqual([])
+
+    // Session 254: O1 is due, F4 is NOT due (last F4 review was session 226).
+    const s254 = mock({ count: 254, scopedAccountId: accountId, equity: '100000', positions: [] })
+    const receipt254 = success(await s254.run(join(dir, 's254.json'), flags))
+    expect(receipt254.allocation.f4ReviewDue).toBe(false)
+    expect(receipt254.allocation.o1ReviewDue).toBe(true)
+    expect(receipt254.allocation.o1Targets).toEqual(baselineReceipt.allocation.o1Targets)
+    expect(receipt254.allocation.f4Targets).toEqual(receipt267.allocation.f4Targets)
+    const expectedO1Orders = receipt254.allocation.o1Targets
+      .map(({ symbol, weight }) => ({
+        symbol,
+        qty: Math.floor(Math.floor(weight * Number(o1BudgetMicros)) / (buyUnitGross * microsPerCent)),
+      }))
+      .filter(({ qty }) => qty > 0)
+    expect(
+      receipt254.plan.orders.map(({ request }) => ({
+        symbol: request.symbol,
+        side: request.side,
+        qty: Number(request.qty),
+      })),
+    ).toEqual(expectedO1Orders.map(({ symbol, qty }) => ({ symbol, side: Side.Buy, qty })))
+    expect(receipt254.plan.referenceNotionalMicros).toBeLessThanOrEqual(Number(o1BudgetMicros))
   }))

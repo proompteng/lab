@@ -7,7 +7,7 @@ import { FetchHttpClient } from 'effect/http'
 
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
 import { withShyCarry } from '@/src/strategy/macro-etf-core/planner'
-import { universe } from '@/src/strategy/macro-etf-core/policy'
+import { emptyWeights, universe } from '@/src/strategy/macro-etf-core/policy'
 import { readF4SignalHistory } from '@/src/strategy/macro-etf-core/signals'
 import { utcInstantFromEpochMillis } from '@/src/time'
 import { makeRunnerAlpaca, Side, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
@@ -44,6 +44,7 @@ const isTif = Schema.is(Schema.Enum(TimeInForce))
 const shareScale = 10n ** 18n
 const deadbandBps = Math.round(cashV3Rules.driftBand * 10_000)
 const defaultF4Share = cashV3Start.f4 / (cashV3Start.f4 + cashV3Start.o1)
+const allCarry = withShyCarry(emptyWeights())
 const macroV3PolicyDocument = Object.freeze({
   schema: 'bayn.macro-portfolio-v3-policy.v1',
   rules: cashV3Rules,
@@ -123,6 +124,12 @@ const applyExclusions = (weights: readonly number[], excluded: ReadonlySet<strin
   return excluded.has(cashV3Rules.carry) ? filtered : withShyCarry(filtered)
 }
 
+const priorO1ReviewLength = (totalCloses: number) => {
+  if (totalCloses <= cashV3Rules.firstO1OpenIndex) return null
+  const steps = Math.floor((totalCloses - 1 - cashV3Rules.firstO1OpenIndex) / cashV3Rules.reviewSessions)
+  return cashV3Rules.firstO1OpenIndex + steps * cashV3Rules.reviewSessions
+}
+
 const computeMacroV3Allocation = (market: Market, excludedSymbols: readonly string[]) =>
   Result.gen(function* () {
     const policyHash = yield* canonicalHashV1Result(macroV3PolicyDocument).pipe(
@@ -147,17 +154,59 @@ const computeMacroV3Allocation = (market: Market, excludedSymbols: readonly stri
       }),
     }))
 
-    const computed = yield* Result.try({
-      try: () => computeCashV3Targets(latestF4.weights, closeMarks, defaultF4Share),
-      catch: (cause) =>
-        failure('signal', cause instanceof Error ? cause.message : 'Failed to compute Macro V3 targets', cause),
-    })
+    const totalCloses = closeMarks.length
+    const calendarIndex = new Map(history.calendar.map((session, i) => [session.date, i]))
+    const observationCloseLength = (signalDate: string) => {
+      const index = calendarIndex.get(signalDate)
+      return index === undefined ? -1 : index + 1
+    }
+    const latestF4ObservationAt = (maxCloseLength: number) => {
+      for (let i = history.observations.length - 1; i >= 0; i--) {
+        const observation = history.observations[i]
+        const length = observationCloseLength(observation.signalDate)
+        if (length > 0 && length <= maxCloseLength) return { observation, length }
+      }
+      return undefined
+    }
+
+    const computeTargetsAt = (weights: readonly number[], closes: readonly CashV3Marks[]) =>
+      Result.try({
+        try: () => computeCashV3Targets(weights, closes, defaultF4Share),
+        catch: (cause) =>
+          failure('signal', cause instanceof Error ? cause.message : 'Failed to compute Macro V3 targets', cause),
+      })
+
+    const computed = yield* computeTargetsAt(latestF4.weights, closeMarks)
+    const f4ReviewDue = latestF4.signalDate === market.window.lastDate
+    const o1ReviewDue =
+      totalCloses >= cashV3Rules.firstO1OpenIndex &&
+      (totalCloses - cashV3Rules.firstO1OpenIndex) % cashV3Rules.reviewSessions === 0
+
+    const priorF4Entry = latestF4ObservationAt(totalCloses - 1)
+    const priorF4Raw =
+      priorF4Entry !== undefined && priorF4Entry.length >= cashV3Rules.covarianceSessions + 1
+        ? (yield* computeTargetsAt(priorF4Entry.observation.weights, closeMarks.slice(0, priorF4Entry.length))).f4
+        : allCarry
+
+    const priorO1Len = priorO1ReviewLength(totalCloses)
+    let priorO1Raw: readonly number[] = allCarry
+    if (priorO1Len !== null) {
+      const f4AtPriorO1 = latestF4ObservationAt(priorO1Len)
+      if (f4AtPriorO1 === undefined)
+        return yield* Result.fail(failure('signal', 'Missing F4 signal prior to last O1 review'))
+      priorO1Raw = (yield* computeTargetsAt(f4AtPriorO1.observation.weights, closeMarks.slice(0, priorO1Len))).o1
+    }
 
     const excluded = new Set([...excludedSymbols, ...market.missingCandidates])
-    const f4Weights = applyExclusions(computed.f4, excluded)
-    const o1Weights = applyExclusions(computed.o1, excluded)
-    const combinedWeights = applyExclusions(computed.combined, excluded)
-    for (const vector of [f4Weights, o1Weights, combinedWeights]) {
+    const priorF4Weights = applyExclusions(priorF4Raw, excluded)
+    const priorO1Weights = applyExclusions(priorO1Raw, excluded)
+    const f4Weights = f4ReviewDue ? applyExclusions(computed.f4, excluded) : priorF4Weights
+    const o1Weights = o1ReviewDue ? applyExclusions(computed.o1, excluded) : priorO1Weights
+    const combinedWeights = applyExclusions(
+      universe.map((_, i) => defaultF4Share * f4Weights[i] + (1 - defaultF4Share) * o1Weights[i]),
+      excluded,
+    )
+    for (const vector of [priorF4Weights, priorO1Weights, f4Weights, o1Weights, combinedWeights]) {
       if (
         vector.some((weight) => !Number.isFinite(weight) || weight < 0) ||
         vector.reduce((total, weight) => total + weight, 0) > 1 + 1e-12
@@ -165,13 +214,12 @@ const computeMacroV3Allocation = (market: Market, excludedSymbols: readonly stri
         return yield* Result.fail(failure('signal', 'Invalid Macro V3 target allocation'))
     }
 
-    const f4ReviewDue = latestF4.signalDate === market.window.lastDate
-    const o1ReviewDue =
-      history.closes.length >= cashV3Rules.firstO1OpenIndex &&
-      (history.closes.length - cashV3Rules.firstO1OpenIndex) % cashV3Rules.reviewSessions === 0
-
     return {
       policyHash,
+      priorWeights: {
+        f4: priorF4Weights,
+        o1: priorO1Weights,
+      },
       allocation: {
         f4PolicyHash: latestF4.policyHash,
         f4SignalSession: latestF4.signalDate,
@@ -188,6 +236,21 @@ const computeMacroV3Allocation = (market: Market, excludedSymbols: readonly stri
       },
     }
   })
+
+const splitPriorMicros = (
+  priorMicros: bigint,
+  priorF4Weight: number,
+  priorO1Weight: number,
+): { readonly f4: bigint; readonly o1: bigint } => {
+  if (priorMicros === 0n) return { f4: 0n, o1: 0n }
+  const f4Weighted = defaultF4Share * priorF4Weight
+  const o1Weighted = (1 - defaultF4Share) * priorO1Weight
+  const totalWeighted = f4Weighted + o1Weighted
+  const f4Fraction = totalWeighted > 0 ? f4Weighted / totalWeighted : defaultF4Share
+  const f4 = BigInt(Math.round(Number(priorMicros) * f4Fraction))
+  const clampedF4 = f4 < 0n ? 0n : f4 > priorMicros ? priorMicros : f4
+  return { f4: clampedF4, o1: priorMicros - clampedF4 }
+}
 
 const outsideCashV3Band = (
   rows: readonly { readonly weight: number; readonly priorMicros: bigint }[],
@@ -209,6 +272,7 @@ const planMacroV3Rebalance = (
   snapshot: Snapshot,
   options: Pick<Options, 'capitalBudgetCents' | 'tif'>,
   allocation: Result.Result.Success<ReturnType<typeof computeMacroV3Allocation>>['allocation'],
+  priorWeights: Result.Result.Success<ReturnType<typeof computeMacroV3Allocation>>['priorWeights'],
   market: Market,
 ) =>
   Result.gen(function* () {
@@ -265,6 +329,8 @@ const planMacroV3Rebalance = (
       Math.min(options.capitalBudgetCents, overnightCapCents - reservedGrossCents, equityCents - reservedGrossCents),
     )
     const budgetMicros = BigInt(budgetCents) * BigInt(microsPerCent)
+    const f4BudgetMicros = (budgetMicros * BigInt(cashV3Start.f4)) / BigInt(cashV3Start.f4 + cashV3Start.o1)
+    const o1BudgetMicros = budgetMicros - f4BudgetMicros
     const blocked =
       openOrders.length > 0
         ? 'Outstanding account orders can change quantities, cash or gross'
@@ -272,36 +338,79 @@ const planMacroV3Rebalance = (
           ? 'Broker account is blocked for trading'
           : null
 
-    const candidates = []
-    const drift = []
-    for (const { symbol, weight } of allocation.targets) {
+    const sleeveRows: {
+      readonly symbol: string
+      readonly price: number
+      readonly position: { held: bigint; available: bigint; gross: number } | undefined
+      readonly held: bigint
+      readonly priorMicros: bigint
+      readonly f4PriorMicros: bigint
+      readonly o1PriorMicros: bigint
+      readonly f4TargetMicros: bigint
+      readonly o1TargetMicros: bigint
+    }[] = []
+    const f4Drift: { readonly weight: number; readonly priorMicros: bigint }[] = []
+    const o1Drift: { readonly weight: number; readonly priorMicros: bigint }[] = []
+    let f4HeldMicros = 0n
+    let o1HeldMicros = 0n
+    for (const [i, symbol] of universe.entries()) {
       if (!managed.has(symbol)) continue
       const price = marks.get(symbol)
       if (price === undefined) return yield* Result.fail(failure('sizing', `Missing raw ETF close for ${symbol}`))
       const position = inventory.get(symbol)
       const held = position?.held ?? 0n
       const priorMicros = (held * BigInt(price)) / shareScale
-      drift.push({ weight, priorMicros })
-      const targetCents = Math.floor(weight * budgetCents)
-      const side = BigInt(targetCents) * BigInt(microsPerCent) > priorMicros ? Side.Buy : Side.Sell
-      const limit = limitCents(price, side)
-      const markedUnitCents =
-        position === undefined ? 0 : Math.ceil(position.gross / (Number(held) / Number(shareScale)))
-      const unitGross = Math.max(limit, Math.ceil(price / microsPerCent), markedUnitCents)
-      const quantity =
-        side === Side.Buy
-          ? Math.floor(targetCents / unitGross - Number(held) / Number(shareScale))
-          : Math.min(
-              Number((position?.available ?? 0n) / shareScale),
-              Number(held / shareScale) - Math.floor((targetCents * microsPerCent) / price),
-            )
-      if (quantity > 0) candidates.push({ symbol, side, price, limit, unitGross, quantity })
+      const priorSleeve = splitPriorMicros(priorMicros, priorWeights.f4[i], priorWeights.o1[i])
+      const f4Weight = allocation.f4Targets[i].weight
+      const o1Weight = allocation.o1Targets[i].weight
+      f4HeldMicros += priorSleeve.f4
+      o1HeldMicros += priorSleeve.o1
+      f4Drift.push({ weight: f4Weight, priorMicros: priorSleeve.f4 })
+      o1Drift.push({ weight: o1Weight, priorMicros: priorSleeve.o1 })
+      sleeveRows.push({
+        symbol,
+        price,
+        position,
+        held,
+        priorMicros,
+        f4PriorMicros: priorSleeve.f4,
+        o1PriorMicros: priorSleeve.o1,
+        f4TargetMicros: BigInt(Math.floor(f4Weight * Number(f4BudgetMicros))),
+        o1TargetMicros: BigInt(Math.floor(o1Weight * Number(o1BudgetMicros))),
+      })
     }
 
     const reviewDue = allocation.f4ReviewDue || allocation.o1ReviewDue
-    const rebalance =
-      reviewDue && (budgetMicros === 0n ? managedGrossCents > 0 : outsideCashV3Band(drift, budgetMicros))
-    const eligible = rebalance && blocked === null ? candidates : []
+    const f4Rebalance =
+      allocation.f4ReviewDue && (f4BudgetMicros === 0n ? f4HeldMicros > 0n : outsideCashV3Band(f4Drift, f4BudgetMicros))
+    const o1Rebalance =
+      allocation.o1ReviewDue && (o1BudgetMicros === 0n ? o1HeldMicros > 0n : outsideCashV3Band(o1Drift, o1BudgetMicros))
+    const rebalance = f4Rebalance || o1Rebalance
+
+    const candidates = []
+    if (rebalance && blocked === null) {
+      for (const row of sleeveRows) {
+        const f4DeltaMicros = f4Rebalance ? row.f4TargetMicros - row.f4PriorMicros : 0n
+        const o1DeltaMicros = o1Rebalance ? row.o1TargetMicros - row.o1PriorMicros : 0n
+        const deltaMicros = f4DeltaMicros + o1DeltaMicros
+        if (deltaMicros === 0n) continue
+        const targetMicros = row.priorMicros + deltaMicros
+        const side = deltaMicros > 0n ? Side.Buy : Side.Sell
+        const limit = limitCents(row.price, side)
+        const markedUnitCents =
+          row.position === undefined ? 0 : Math.ceil(row.position.gross / (Number(row.held) / Number(shareScale)))
+        const unitGross = Math.max(limit, Math.ceil(row.price / microsPerCent), markedUnitCents)
+        const quantity =
+          side === Side.Buy
+            ? Math.floor(Number(deltaMicros) / (unitGross * microsPerCent))
+            : Math.min(
+                Number((row.position?.available ?? 0n) / shareScale),
+                Number(row.held / shareScale) - Number((targetMicros < 0n ? 0n : targetMicros) / BigInt(row.price)),
+              )
+        if (quantity > 0) candidates.push({ symbol: row.symbol, side, price: row.price, limit, unitGross, quantity })
+      }
+    }
+    const eligible = candidates
     const buys = eligible.filter(({ side }) => side === Side.Buy)
     const desiredBuyCost = buys.reduce((sum, order) => sum + order.quantity * order.limit, 0)
     const desiredBuyGross = buys.reduce((sum, order) => sum + order.quantity * order.unitGross, 0)
@@ -385,8 +494,10 @@ export const runMacroV3Shadow = Effect.fn('macro-v3.shadow')(function* (args: re
   const snapshot = yield* readSnapshot(alpaca, expectedAccountId)
   const market = yield* readMarket(alpaca)
   const { window } = market
-  const { policyHash, allocation } = yield* Effect.fromResult(computeMacroV3Allocation(market, options.excludeSymbols))
-  const plan = yield* Effect.fromResult(planMacroV3Rebalance(snapshot, options, allocation, market))
+  const { policyHash, priorWeights, allocation } = yield* Effect.fromResult(
+    computeMacroV3Allocation(market, options.excludeSymbols),
+  )
+  const plan = yield* Effect.fromResult(planMacroV3Rebalance(snapshot, options, allocation, priorWeights, market))
   const observedAt = yield* Clock.currentTimeMillis
   if (observedAt >= window.cutoff)
     return yield* failure('calendar', 'Next-open planning window expired while building the plan')
