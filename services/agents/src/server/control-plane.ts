@@ -237,6 +237,12 @@ const installShutdownHandlers = () => {
   process.on('SIGINT', shutdown)
 }
 
+export const startCombinedControllerRuntime = () => {
+  configureRuntimeDependencies()
+  startControllerIfEnabled()
+  installShutdownHandlers()
+}
+
 export const startAgentsControllerServer = async () => {
   const { port, hostname, idleTimeoutSeconds } = resolveAgentsHttpServerListenConfig()
   const runtime = await createAgentsControlPlaneRuntime()

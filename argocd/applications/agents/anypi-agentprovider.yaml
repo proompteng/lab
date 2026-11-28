@@ -5,7 +5,7 @@ metadata:
 spec:
   binary: /usr/local/bin/anypi-runner
   workload:
-    image: registry.ide-newton.ts.net/lab/anypi:a5796fc2b@sha256:4e4e7ac9f646c061baaa7478ae42bf3acefc2ab46b2640ffa52b677cb8ed86ca
+    image: registry.ide-newton.ts.net/lab/anypi:kargo-sha-af30a4caff3cbce199eab7dbb7b6f7725126d373-run-46200522570@sha256:4bbc81db3ed5599c856004bc8bb1398eded48e0f2a3c35fdec76a2bad93c0286
   adapter:
     type: exec
   envTemplate:

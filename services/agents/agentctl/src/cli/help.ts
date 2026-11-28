@@ -12,6 +12,7 @@ Common tasks:
   agentctl run submit --agent <name> --impl <name> --runtime <type>
   agentctl run summary <name>
   agentctl inspect <name> [--json]
+  agentctl swarm <list|status|board|post|add|model|kill>
   agentctl steer <name> --message "..." [--wait]
   agentctl run batch --spec runs.yaml --verify --concurrency 8
   agentctl run list --active -o wide

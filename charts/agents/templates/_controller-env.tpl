@@ -129,3 +129,24 @@
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{- define "agents.swarmEnv" -}}
+{{- if not (hasKey .envVars "AGENTS_SWARM_PRIMITIVE_ENABLED") }}
+- name: AGENTS_SWARM_PRIMITIVE_ENABLED
+  value: {{ .root.Values.swarm.enabled | quote }}
+{{- end }}
+{{- with .root -}}
+{{- if .Values.swarm.coordination.enabled }}
+- name: AGENTS_SWARM_RUNNER_URL
+  value: {{ printf "http://%s.%s.svc:8092" (include "agents.swarmName" .) (.Values.namespaceOverride | default .Release.Namespace) | quote }}
+- name: AGENTS_SWARM_MONITOR_ENABLED
+  value: {{ .Values.swarm.coordination.monitor.enabled | quote }}
+- name: AGENTS_SWARM_MONITOR_STALE_SECONDS
+  value: {{ .Values.swarm.coordination.monitor.staleAfterSeconds | quote }}
+- name: AGENTS_SWARM_MONITOR_INTERVAL_SECONDS
+  value: {{ .Values.swarm.coordination.monitor.checkIntervalSeconds | quote }}
+- name: AGENTS_SWARM_MONITOR_STEER
+  value: {{ .Values.swarm.coordination.monitor.steer | quote }}
+{{- end }}
+{{- end }}
+{{- end }}

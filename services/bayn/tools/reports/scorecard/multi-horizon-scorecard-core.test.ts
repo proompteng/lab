@@ -12,7 +12,7 @@ import { canonicalHashV1Result } from '@/src/hash'
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
-import { runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
+import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
 import type { Position } from '@/tools/macro-canary-runner/alpaca'
@@ -730,6 +730,53 @@ const macroV3Receipt = (date: string, prior: string, accountId = coreAccount, po
     },
   })
 
+test('daily scorecard uses the New York run date, not UTC or the next-open date', () => {
+  const friday = '2026-11-27'
+  const monday = '2026-11-30'
+  const tuesday = '2026-12-01'
+  const intradayAccountId = '00000000-0000-4000-8000-000000000000'
+  const receipts = (date: string, next: string, closeAt: string, timestamp: string) => ({
+    macroCore: [resign({ ...coreReceipt(next, date, RunnerProfile.F4), signalCloseAt: closeAt, timestamp })],
+    macroCanary: [resign({ ...canaryReceipt(next, date), signalCloseAt: closeAt, timestamp })],
+    macroV3: [resign({ ...macroV3Receipt(next, date), signalCloseAt: closeAt, timestamp })],
+  })
+  const fridayClose = at(friday, '18:00:00.000')
+  const mondayClose = at(monday, '21:00:00.000')
+  const audit = (date: string, closeAt: string) => [report({ date, openAt: at(date, '14:30:00.000'), closeAt })]
+  const fridayPlans = receipts(friday, monday, fridayClose, '2026-11-28T01:20:00.000Z')
+  const fridayScorecard = Result.getOrThrow(
+    buildScorecard({ ...fridayPlans, intraday: audit(friday, fridayClose) }, { date: friday, intradayAccountId }),
+  )
+  expect(fridayScorecard.sessions.find(({ date }) => date === monday)).toMatchObject({
+    macroCore: { mode: Mode.Shadow },
+    macroCanary: { mode: Mode.Shadow },
+    macroV3: { mode: Mode.Shadow },
+  })
+
+  const mondayScope = { date: monday, intradayAccountId }
+  const mondayAudit = audit(monday, mondayClose)
+  const stale = Result.getOrThrow(buildScorecard({ ...fridayPlans, intraday: mondayAudit }, mondayScope))
+  expect(stale.blockingReasons).toContain('Missing fresh macro ETF core receipt')
+  expect(stale.blockingReasons).toContain('Missing fresh macro canary receipt')
+  expect(stale.macroV3).toMatchObject({ freshness: 'stale', staleReceipts: 1, latest: null })
+  expect(stale.sessions[0]).toMatchObject({ date: monday, macroCore: null, macroCanary: null, macroV3: null })
+
+  const mondayPlans = receipts(monday, tuesday, mondayClose, '2026-12-01T01:20:00.000Z')
+  const fresh = Result.getOrThrow(buildScorecard({ ...mondayPlans, intraday: mondayAudit }, mondayScope))
+  expect(fresh.sessions[0]).toMatchObject({
+    date: monday,
+    netMicros: mondayAudit[0].sessions[0].metrics.netRealizedMicros,
+  })
+  expect(fresh.sessions[1]).toMatchObject({
+    date: tuesday,
+    macroCore: { mode: Mode.Shadow },
+    macroCanary: { mode: Mode.Shadow },
+    macroV3: { mode: Mode.Shadow },
+  })
+  expect(fresh.macroV3).toMatchObject({ freshness: 'fresh', latestExecutionSession: tuesday })
+  expect(fresh.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+})
+
 test('reports Macro V3 shadow attribution, handles missing and stale receipts gracefully, and enforces shadow-only safety', () => {
   const { intraday, macroCore, macroCanary } = campaign(2)
   const date = calendar[0].date
@@ -1330,4 +1377,17 @@ test('CLI --macro-v3-dir handles a missing directory gracefully and loads valid 
   } finally {
     await rm(root, { force: true, recursive: true })
   }
+})
+
+test('classifies transient standby startup connection errors separately from SQL and permission errors', () => {
+  expect(isTransientConnectionCause({ cause: { code: 'ECONNREFUSED' } })).toBe(true)
+  expect(isTransientConnectionCause({ reason: { error: { message: 'connect ETIMEDOUT 10.244.5.220:5432' } } })).toBe(
+    true,
+  )
+  expect(isTransientConnectionCause({ code: 'EHOSTUNREACH' })).toBe(true)
+  expect(isTransientConnectionCause({ code: '57014', message: 'canceling statement due to statement timeout' })).toBe(
+    false,
+  )
+  expect(isTransientConnectionCause({ code: '42501', message: 'permission denied for view' })).toBe(false)
+  expect(isTransientConnectionCause(null)).toBe(false)
 })
