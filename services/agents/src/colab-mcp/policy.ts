@@ -6,7 +6,15 @@ import { z } from 'zod'
 import { asRecord } from '../server/primitives'
 import { COLAB_DISCOVERY_TIMEOUT_MS } from './config'
 import { ColabError } from './errors'
-import { creationRejected, toolPayload, type ColabUpstream, type UpstreamContext } from './upstream'
+import {
+  creationRejectedResult,
+  isNotFoundResult,
+  toolPayload,
+  type ColabUpstream,
+  type UpstreamContext,
+} from './upstream'
+
+const DEFAULT_UNOBSERVED_RESERVATION_TTL_MS = 120_000
 
 const MAX_RUNTIME_ID_LENGTH = 63
 const OWNER_PREFIX_RE = /^run-[0-9a-f]{12}-/
@@ -58,6 +66,12 @@ type Reservation = {
   requestId: string
   runtimeSpec: string
   caller: string
+  updatedAt: number
+}
+
+export type ColabRuntimePolicyOptions = {
+  unobservedTtlMs?: number
+  now?: () => number
 }
 
 const forbidden = () =>
@@ -368,10 +382,20 @@ const canonicalJson = (value: unknown): string => {
   return JSON.stringify(value)
 }
 
-export const createColabRuntimePolicy = (upstream: ColabUpstream, maxConcurrentRuntimes: number) => {
-  // Keep reservations after the call returns until Google lists the runtime or confirms a rejection.
+export const createColabRuntimePolicy = (
+  upstream: ColabUpstream,
+  maxConcurrentRuntimes: number,
+  options: ColabRuntimePolicyOptions = {},
+) => {
+  const unobservedTtlMs = options.unobservedTtlMs ?? DEFAULT_UNOBSERVED_RESERVATION_TTL_MS
+  const now = options.now ?? Date.now
+  // Keep reservations after the call returns until Google lists the runtime, confirms a rejection, or the
+  // unobserved grace window expires without the runtime ever appearing in a non-paginated list_runtimes check.
   const reservations = new Map<string, Reservation>()
   let admission = Promise.resolve()
+
+  const isExpiredUnobserved = (entry: Reservation) =>
+    entry.phase === 'unobserved' && now() - entry.updatedAt >= unobservedTtlMs
 
   return async (name: string, args: Record<string, unknown>, context: UpstreamContext, caller = '') => {
     const normalizedCaller = requireCaller(caller)
@@ -409,9 +433,9 @@ export const createColabRuntimePolicy = (upstream: ColabUpstream, maxConcurrentR
             for (const [reserved, entry] of reservations) {
               if (listed.has(reserved)) {
                 if (entry.phase === 'unobserved') {
-                  reservations.set(reserved, { ...entry, phase: 'observed' })
+                  reservations.set(reserved, { ...entry, phase: 'observed', updatedAt: now() })
                 }
-              } else if (!paginated && entry.phase === 'observed') {
+              } else if (!paginated && (entry.phase === 'observed' || isExpiredUnobserved(entry))) {
                 reservations.delete(reserved)
               }
             }
@@ -422,9 +446,17 @@ export const createColabRuntimePolicy = (upstream: ColabUpstream, maxConcurrentR
     }
 
     if (name === 'get_runtime') {
-      requireOwnedRuntimeTarget(args, normalizedCaller)
+      const targetRuntime = requireOwnedRuntimeTarget(args, normalizedCaller)
       const token = await upstream.getToken()
       const result = await upstream.callTool(name, args, token, context)
+      const reservation = reservations.get(targetRuntime)
+      if (reservation && reservation.caller === normalizedCaller) {
+        if (!result.isError && reservation.phase === 'unobserved') {
+          reservations.set(targetRuntime, { ...reservation, phase: 'observed', updatedAt: now() })
+        } else if (reservation.phase === 'unobserved' && isNotFoundResult(result)) {
+          reservations.delete(targetRuntime)
+        }
+      }
       return sanitizeRuntimeResult(result, normalizedCaller, { enforceOwnedName: true })
     }
 
@@ -494,15 +526,17 @@ export const createColabRuntimePolicy = (upstream: ColabUpstream, maxConcurrentR
       for (const [reserved, entry] of reservations) {
         if (active.has(reserved)) {
           if (entry.phase === 'unobserved') {
-            reservations.set(reserved, { ...entry, phase: 'observed' })
+            reservations.set(reserved, { ...entry, phase: 'observed', updatedAt: now() })
           }
-        } else if (entry.phase === 'observed') {
+        } else if (entry.phase === 'observed' || isExpiredUnobserved(entry)) {
           reservations.delete(reserved)
         } else {
           unlisted++
         }
       }
-      if (!matchingRetry) {
+      const existingAfterReconcile = reservations.get(resource)
+      const activeMatchingRetry = matchingRetry && existingAfterReconcile !== undefined
+      if (!activeMatchingRetry) {
         if (active.has(resource) || reservations.has(resource)) {
           throw new ColabError(
             'colab_runtime_already_reserved',
@@ -517,9 +551,15 @@ export const createColabRuntimePolicy = (upstream: ColabUpstream, maxConcurrentR
         }
       }
       context.signal.throwIfAborted()
-      isRetry = matchingRetry
+      isRetry = activeMatchingRetry
       wasObserved = active.has(resource)
-      reservations.set(resource, { phase: 'creating', requestId, runtimeSpec, caller: normalizedCaller })
+      reservations.set(resource, {
+        phase: 'creating',
+        requestId,
+        runtimeSpec,
+        caller: normalizedCaller,
+        updatedAt: now(),
+      })
     })
     // Only admission takes the lock. The slow creates can run concurrently up to the available slots.
     admission = check.then(
@@ -534,7 +574,7 @@ export const createColabRuntimePolicy = (upstream: ColabUpstream, maxConcurrentR
       result = await upstream.callTool(name, { ...parsed.data, requestId, runtimeId: id }, token, context)
       // A retry rejection (e.g. HTTP 429/401 or error) does not cancel an original in-flight creation at Google;
       // retain the uncertain reservation so the concurrency cap cannot be exceeded.
-      rejected = !isRetry && result.isError === true && creationRejected(toolPayload(result))
+      rejected = !isRetry && creationRejectedResult(result)
     } catch (error) {
       if (error instanceof ColabError && error.creationRejected) {
         rejected = !isRetry
@@ -552,6 +592,7 @@ export const createColabRuntimePolicy = (upstream: ColabUpstream, maxConcurrentR
           requestId,
           runtimeSpec,
           caller: normalizedCaller,
+          updatedAt: now(),
         })
       }
     }

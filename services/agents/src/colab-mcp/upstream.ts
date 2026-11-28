@@ -43,7 +43,14 @@ const rejectedStatuses = new Set([
   'FAILED_PRECONDITION',
   'RESOURCE_EXHAUSTED',
   'ALREADY_EXISTS',
+  'UNIMPLEMENTED',
+  'NOT_FOUND',
 ])
+
+const REJECTED_TEXT_PATTERNS = [
+  /\b(?:INVALID_ARGUMENT|UNAUTHENTICATED|PERMISSION_DENIED|FAILED_PRECONDITION|RESOURCE_EXHAUSTED|ALREADY_EXISTS|UNIMPLEMENTED|NOT_FOUND)\b/,
+  /\b(?:cannot assign|no available (?:gpu|tpu|backend|runtime)|quota exceeded|insufficient compute units|usage limit)\b/i,
+]
 
 export const upstreamErrorStatus = (result: unknown) =>
   asString(asRecord(asRecord(result)?.error)?.status) ?? asString(asRecord(result)?.status)
@@ -52,6 +59,22 @@ export const creationRejected = (result: unknown) => {
   const status = upstreamErrorStatus(result)
   if (status === null) return false
   return rejectedStatuses.has(status)
+}
+
+export const creationRejectedResult = (result: CallToolResult): boolean => {
+  if (!result.isError) return false
+  if (creationRejected(toolPayload(result))) return true
+  for (const block of result.content) {
+    if (block.type !== 'text') continue
+    if (REJECTED_TEXT_PATTERNS.some((pattern) => pattern.test(block.text))) return true
+  }
+  return false
+}
+
+export const isNotFoundResult = (result: CallToolResult): boolean => {
+  if (!result.isError) return false
+  if (upstreamErrorStatus(toolPayload(result)) === 'NOT_FOUND') return true
+  return result.content.some((block) => block.type === 'text' && /\bNOT_FOUND\b/.test(block.text))
 }
 
 const responseFor = (text: string, contentType: string | undefined, id: string) => {
