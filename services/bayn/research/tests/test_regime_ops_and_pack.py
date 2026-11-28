@@ -206,6 +206,60 @@ def test_batched_cpcv_portfolio_eval_matches_reference_cost_surface_and_is_stric
     assert np.array_equal(res_a.net_returns[:, :, : cut + 1], res_b.net_returns[:, :, : cut + 1])
 
 
+def test_batched_cpcv_portfolio_eval_rejects_missing_returns_on_held_or_targeted_assets() -> None:
+    """Missing asset returns must fail closed when held or targeted, while allowing unexposed NaNs."""
+    rng = np.random.default_rng(1302)
+    t_len, a_len = 80, 4
+    rets = 0.0005 + 0.01 * rng.standard_normal((t_len, a_len))
+    rets[30, 2] = np.nan
+
+    # Unexposed asset (weight == 0 before & at t=30) must succeed and match simulate_cost_surface.
+    unexposed_w = np.zeros((1, t_len, a_len), dtype=np.float64)
+    unexposed_w[:, :, 0] = 0.5
+    unexposed_w[:, :, 1] = -0.5
+    reb_mask = np.zeros((1, t_len), dtype=bool)
+    reb_mask[:, ::5] = True
+
+    backends: list[str] = ["cpu"]
+    try:
+        import torch
+
+        backends.append("torch-cpu")
+    except Exception:
+        torch = None  # type: ignore[assignment]
+
+    for backend in backends:
+        w_in: object = unexposed_w
+        r_in: object = rets
+        m_in: object = reb_mask
+        if backend == "torch-cpu":
+            assert torch is not None
+            w_in = torch.as_tensor(unexposed_w, dtype=torch.float64)
+            r_in = torch.as_tensor(rets, dtype=torch.float64)
+            m_in = torch.as_tensor(reb_mask, dtype=torch.bool)
+
+        for mask_opt in (None, m_in):
+            ok = batched_cpcv_portfolio_eval(w_in, r_in, rebalance_mask=mask_opt, device="cpu")
+            assert ok.net_returns is not None
+            assert np.all(np.isfinite(ok.net_returns))
+
+        # Held asset with NaN return at t=30 must fail closed.
+        held_w = unexposed_w.copy()
+        held_w[:, 25:30, 2] = 0.25
+        held_in: object = held_w if backend == "cpu" else torch.as_tensor(held_w, dtype=torch.float64)
+        for mask_opt in (None, m_in):
+            with pytest.raises(ValueError, match="Missing return for held asset"):
+                batched_cpcv_portfolio_eval(held_in, r_in, rebalance_mask=mask_opt, device="cpu")
+
+        # Targeted asset on a rebalance bar with NaN return at t=30 must fail closed.
+        target_w = unexposed_w.copy()
+        target_w[:, 30, 2] = 0.25
+        target_in: object = target_w if backend == "cpu" else torch.as_tensor(target_w, dtype=torch.float64)
+        for mask_opt in (None, m_in):
+            with pytest.raises(ValueError, match="Missing mark or return for targeted asset"):
+                batched_cpcv_portfolio_eval(target_in, r_in, rebalance_mask=mask_opt, device="cpu")
+
+
 def test_pack_dev_tensors_is_deterministic_and_enforces_holdout_barrier() -> None:
     dates = [(dt.date(2023, 1, 3) + dt.timedelta(days=i)).isoformat() for i in range(10)]
     symbols = ("SPY", "HYG", "IEF")

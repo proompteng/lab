@@ -438,13 +438,30 @@ def _simulate_batched_torch(
     c_count, t_len, a_len = weights_t.shape
     dtype = weights_t.dtype
     device = weights_t.device
-    clean_ret = torch.where(torch.isfinite(returns_t), returns_t, torch.zeros_like(returns_t))
+    valid_ret = torch.isfinite(returns_t)
+    has_missing_ret = not bool(torch.all(valid_ret).item())
+    clean_ret = torch.where(valid_ret, returns_t, torch.zeros_like(returns_t))
 
     if rebalance_mask_t is None:
         # Loop-free exact GPU path when every bar rebalances to `weights_t[:, t, :]`
         w_held = torch.zeros_like(weights_t)
         if t_len > 1:
             w_held[:, 1:, :] = weights_t[:, :-1, :]
+        if has_missing_ret:
+            missing = (~valid_ret).unsqueeze(0)
+            held_missing = (torch.abs(w_held) > 0.0) & missing
+            if bool(torch.any(held_missing).item()):
+                bad_c, bad_t, bad_a = torch.nonzero(held_missing, as_tuple=False)[0].tolist()
+                raise ValueError(
+                    f"Missing return for held asset {int(bad_a)} on index {int(bad_t)} (candidate index {int(bad_c)})"
+                )
+            target_missing = (torch.abs(weights_t) > 0.0) & missing
+            if bool(torch.any(target_missing).item()):
+                bad_c, bad_t, bad_a = torch.nonzero(target_missing, as_tuple=False)[0].tolist()
+                raise ValueError(
+                    f"Missing mark or return for targeted asset {int(bad_a)} on index {int(bad_t)} "
+                    f"(candidate index {int(bad_c)})"
+                )
         gross = torch.einsum("cta,ta->ct", w_held, clean_ret)
         short_notional = torch.sum(torch.clamp(-w_held, min=0.0), dim=-1)
         denom = 1.0 + gross
@@ -457,11 +474,20 @@ def _simulate_batched_torch(
         )
         traded_notional = torch.sum(torch.abs(weights_t - w_drifted), dim=-1)
     else:
+        day_has_missing = (~torch.all(valid_ret, dim=1)).detach().cpu().tolist() if has_missing_ret else None
         w_curr = torch.zeros((c_count, a_len), dtype=dtype, device=device)
         gross = torch.empty((c_count, t_len), dtype=dtype, device=device)
         traded_notional = torch.empty((c_count, t_len), dtype=dtype, device=device)
         short_notional = torch.empty((c_count, t_len), dtype=dtype, device=device)
         for t in range(t_len):
+            if day_has_missing is not None and day_has_missing[t]:
+                missing_t = (~valid_ret[t]).unsqueeze(0)
+                held_missing = (torch.abs(w_curr) > 0.0) & missing_t
+                if bool(torch.any(held_missing).item()):
+                    bad_c, bad_a = torch.nonzero(held_missing, as_tuple=False)[0].tolist()
+                    raise ValueError(
+                        f"Missing return for held asset {int(bad_a)} on index {t} (candidate index {int(bad_c)})"
+                    )
             r_day = clean_ret[t]
             short_notional[:, t] = torch.sum(torch.clamp(-w_curr, min=0.0), dim=-1)
             g_day = torch.sum(w_curr * r_day.unsqueeze(0), dim=-1)
@@ -476,6 +502,14 @@ def _simulate_batched_torch(
             )
             is_reb = rebalance_mask_t[:, t]
             target_day = weights_t[:, t, :]
+            if day_has_missing is not None and day_has_missing[t]:
+                target_missing = is_reb.unsqueeze(-1) & (torch.abs(target_day) > 0.0) & (~valid_ret[t]).unsqueeze(0)
+                if bool(torch.any(target_missing).item()):
+                    bad_c, bad_a = torch.nonzero(target_missing, as_tuple=False)[0].tolist()
+                    raise ValueError(
+                        f"Missing mark or return for targeted asset {int(bad_a)} on index {t} "
+                        f"(candidate index {int(bad_c)})"
+                    )
             day_traded = torch.sum(torch.abs(target_day - w_drifted), dim=-1)
             traded_notional[:, t] = torch.where(is_reb, day_traded, torch.zeros_like(day_traded))
             w_curr = torch.where(is_reb.unsqueeze(-1), target_day, w_drifted)
@@ -495,12 +529,29 @@ def _simulate_batched_np(
     short_borrow_annual_rate: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     c_count, t_len, a_len = weights_np.shape
-    clean_ret = np.where(np.isfinite(returns_np), returns_np, 0.0)
+    valid_ret = np.isfinite(returns_np)
+    has_missing_ret = not bool(np.all(valid_ret))
+    clean_ret = np.where(valid_ret, returns_np, 0.0)
 
     if rebalance_mask_np is None:
         w_held = np.zeros_like(weights_np)
         if t_len > 1:
             w_held[:, 1:, :] = weights_np[:, :-1, :]
+        if has_missing_ret:
+            missing = (~valid_ret)[None, :, :]
+            held_missing = (np.abs(w_held) > 0.0) & missing
+            if np.any(held_missing):
+                bad_c, bad_t, bad_a = np.argwhere(held_missing)[0].tolist()
+                raise ValueError(
+                    f"Missing return for held asset {int(bad_a)} on index {int(bad_t)} (candidate index {int(bad_c)})"
+                )
+            target_missing = (np.abs(weights_np) > 0.0) & missing
+            if np.any(target_missing):
+                bad_c, bad_t, bad_a = np.argwhere(target_missing)[0].tolist()
+                raise ValueError(
+                    f"Missing mark or return for targeted asset {int(bad_a)} on index {int(bad_t)} "
+                    f"(candidate index {int(bad_c)})"
+                )
         gross = np.einsum("cta,ta->ct", w_held, clean_ret)
         short_notional = np.sum(np.maximum(-w_held, 0.0), axis=-1)
         denom = 1.0 + gross
@@ -513,11 +564,19 @@ def _simulate_batched_np(
         )
         traded_notional = np.sum(np.abs(weights_np - w_drifted), axis=-1)
     else:
+        day_has_missing = ~np.all(valid_ret, axis=1) if has_missing_ret else None
         w_curr = np.zeros((c_count, a_len), dtype=np.float64)
         gross = np.empty((c_count, t_len), dtype=np.float64)
         traded_notional = np.empty((c_count, t_len), dtype=np.float64)
         short_notional = np.empty((c_count, t_len), dtype=np.float64)
         for t in range(t_len):
+            if day_has_missing is not None and bool(day_has_missing[t]):
+                held_missing = (np.abs(w_curr) > 0.0) & (~valid_ret[t])[None, :]
+                if np.any(held_missing):
+                    bad_c, bad_a = np.argwhere(held_missing)[0].tolist()
+                    raise ValueError(
+                        f"Missing return for held asset {int(bad_a)} on index {t} (candidate index {int(bad_c)})"
+                    )
             r_day = clean_ret[t]
             short_notional[:, t] = np.sum(np.maximum(-w_curr, 0.0), axis=-1)
             g_day = np.sum(w_curr * r_day[None, :], axis=-1)
@@ -532,6 +591,14 @@ def _simulate_batched_np(
             )
             is_reb = rebalance_mask_np[:, t]
             target_day = weights_np[:, t, :]
+            if day_has_missing is not None and bool(day_has_missing[t]):
+                target_missing = is_reb[:, None] & (np.abs(target_day) > 0.0) & (~valid_ret[t])[None, :]
+                if np.any(target_missing):
+                    bad_c, bad_a = np.argwhere(target_missing)[0].tolist()
+                    raise ValueError(
+                        f"Missing mark or return for targeted asset {int(bad_a)} on index {t} "
+                        f"(candidate index {int(bad_c)})"
+                    )
             day_traded = np.sum(np.abs(target_day - w_drifted), axis=-1)
             traded_notional[:, t] = np.where(is_reb, day_traded, 0.0)
             w_curr = np.where(is_reb[:, None], target_day, w_drifted)
