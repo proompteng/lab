@@ -30,6 +30,8 @@ export default Effect.gen(function* () {
     p_doc jsonb
   ) RETURNS void
   LANGUAGE sql
+  SECURITY DEFINER
+  SET search_path = pg_catalog, public
   AS $fn$
     INSERT INTO public.execution_decision_reference_targets (
       source_kind, source_row_key, cycle_id, decision_hash, intent_id, symbol,
@@ -59,9 +61,13 @@ export default Effect.gen(function* () {
     ON CONFLICT (source_kind, source_row_key, cycle_id, decision_hash, intent_id, symbol) DO NOTHING
   $fn$`
 
+  yield* sql`REVOKE ALL ON FUNCTION public.insert_execution_decision_reference_targets(text, text, text, text, jsonb) FROM PUBLIC`
+
   yield* sql`CREATE OR REPLACE FUNCTION public.project_execution_decision_reference_targets()
   RETURNS trigger
   LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path = pg_catalog, public
   AS $fn$
   DECLARE
     v_cycle_id text;
@@ -111,6 +117,8 @@ export default Effect.gen(function* () {
     RETURN NULL;
   END
   $fn$`
+
+  yield* sql`REVOKE ALL ON FUNCTION public.project_execution_decision_reference_targets() FROM PUBLIC`
 
   yield* sql`DROP TRIGGER IF EXISTS autonomous_cycle_shadow_decisions_reference_targets
     ON public.autonomous_cycle_shadow_decisions`
