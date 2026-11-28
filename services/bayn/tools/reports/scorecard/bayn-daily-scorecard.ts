@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Cause, Clock, Config, Console, Effect, FileSystem, Layer, Logger, Result, Schema } from 'effect'
+import { Cause, Clock, Config, Console, Effect, FileSystem, Layer, Logger, Result, Schedule, Schema } from 'effect'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
@@ -134,6 +134,34 @@ const readLatest = (fs: FileSystem.FileSystem, directory: string) =>
     Effect.mapError((cause) => scorecardError('Cannot read latest isolated shadow receipt', cause)),
   )
 
+const transientConnectionCodes = new Set([
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+  'ECONNRESET',
+])
+
+export const isTransientConnectionCause = (value: unknown, depth = 0): boolean => {
+  if (depth > 8 || value === null || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  if (typeof record['code'] === 'string' && transientConnectionCodes.has(record['code'])) return true
+  if (typeof record['message'] === 'string') {
+    for (const code of transientConnectionCodes) {
+      if (record['message'].includes(code)) return true
+    }
+  }
+  return (
+    isTransientConnectionCause(record['cause'], depth + 1) ||
+    isTransientConnectionCause(record['reason'], depth + 1) ||
+    isTransientConnectionCause(record['error'], depth + 1)
+  )
+}
+
+const standbyStartupRetryTimes = 4
+const standbyStartupRetrySchedule = Schedule.spaced('2 seconds')
+
 const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: string) =>
   Effect.gen(function* () {
     const username = yield* Config.schema(StrictNonEmptyStringSchema, 'BAYN_SCORECARD_POSTGRES_USERNAME')
@@ -163,6 +191,12 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
           startupParameters: { default_transaction_read_only: 'on', statement_timeout: '25s' },
         }),
       ),
+      // Short-lived CronJob pods can hit kube-router NetworkPolicy ipset sync for 1-3s at startup.
+      Effect.retry({
+        times: standbyStartupRetryTimes,
+        schedule: standbyStartupRetrySchedule,
+        while: (error) => isTransientConnectionCause(error),
+      }),
     )
   }).pipe(
     Effect.mapError((cause) =>
