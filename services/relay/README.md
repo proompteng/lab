@@ -143,7 +143,7 @@ with `issued_token_type`, `token_type: Bearer`, and `expires_in` between 1 and 8
   "type": "workload_identity",
   "federation": {
     "spiffe_id": "spiffe://proompteng.ai/ns/relay/sa/relay",
-    "audience": "//iam.googleapis.com/projects/952507162578/locations/global/workloadIdentityPools/proompteng-ai/providers/spire",
+    "audience": "//iam.googleapis.com/projects/37320590868/locations/global/workloadIdentityPools/proompteng-ai/providers/spire",
     "token_endpoint": "https://sts.googleapis.com/v1/token",
     "scopes": ["https://www.googleapis.com/auth/cloud-platform.read-only"]
   }
@@ -157,9 +157,9 @@ condition. Pool admission authenticates identities from our trust domain. Grant 
 exact SPIFFE subject; do not grant roles to the whole pool. This follows
 [Google's WIF guidance](https://docs.cloud.google.com/iam/docs/best-practices-for-using-workload-identity-federation)
 on sharing a provider while keeping authorization specific to external identities.
-For the Google test project `lab-wif-test-20261105`, the intended proof is a custom role containing only
-`resourcemanager.projects.get`, then an authorized HTTP GET to
-`https://cloudresourcemanager.googleapis.com/v3/projects/952507162578`.
+On project `proompteng`, Relay's SPIFFE subject holds the custom role `workloadProjectReader`. Its only permission is
+`resourcemanager.projects.get`, which authorizes a GET to
+`https://cloudresourcemanager.googleapis.com/v3/projects/37320590868`.
 [Google's STS contract](https://docs.cloud.google.com/iam/docs/reference/sts/rest/v1/TopLevel/token) defines the
 exchange; [Resource Manager calls are free](https://cloud.google.com/resource-manager/pricing).
 Creating a Google project alone does not configure its pool, provider, permission binding or Relay operation.
@@ -182,7 +182,7 @@ kubectl --context galactic-tailscale -n relay exec -i deployment/relay -c relay 
 ```
 
 This is an operator diagnostic under Kubernetes exec authority, not a Relay API operation. It does not create Ofz
-relationships or expose the probe to application clients. The checked example reads only the test project's metadata.
+relationships or expose the probe to application clients. The checked example reads only metadata for `proompteng`.
 Relay permits public IPv4 HTTPS egress for provider endpoints, using the same private-address exclusions as OpenCode.
 Applications still use fixed reviewed HTTPS destinations, verified certificates and no redirects or environment proxies.
 Roll out the reviewed image and network policy through Kargo before probing. Recovery is a Git revert and normal

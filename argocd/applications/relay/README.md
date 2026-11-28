@@ -19,9 +19,9 @@ revocation, native cluster RBAC failures and durable receipts against the deploy
 
 ## Google project metadata
 
-`google-project__read` reads only `projects/952507162578` using Relay's SPIRE identity and Google token exchange.
+`google-project__read` reads metadata for `proompteng` (`projects/37320590868`) using Relay's SPIRE identity and Google token exchange.
 The operation accepts an empty object. Its HTTPS destination, project, audience and scope are fixed in `config.json`.
-Ofz registers `google.project.read` on resource `google.project/952507162578` in the Proompteng workspace.
+Ofz registers `google.project.read` on resource `google.project/37320590868` in the Proompteng workspace.
 Enrollment grants no caller access. A workspace administrator assigns `reader` to the exact approved human or
 workload through the existing admin portal. The Google IAM binding separately authorizes Relay's machine identity.
 
