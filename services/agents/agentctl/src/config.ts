@@ -100,7 +100,14 @@ const resolveExplicitAddress = (flags: GlobalFlags, config: Config) =>
   config.address ||
   ''
 
-export const resolveConfig = (flags: GlobalFlags, config: Config): ResolvedConfigResult => {
+export const usesSteeringHttp = (flags: GlobalFlags, address: string) =>
+  !flags.kube &&
+  !flags.context &&
+  !flags.kubeconfig &&
+  process.env.AGENTCTL_MODE?.trim().toLowerCase() !== 'kube' &&
+  /^https?:\/\//i.test(address)
+
+export const resolveConfig = (flags: GlobalFlags, config: Config, command?: string): ResolvedConfigResult => {
   const namespace = flags.namespace || process.env.AGENTCTL_NAMESPACE || config.namespace || DEFAULT_NAMESPACE
   const mode = resolveMode(flags, config)
   const explicitAddress = resolveExplicitAddress(flags, config)
@@ -112,7 +119,8 @@ export const resolveConfig = (flags: GlobalFlags, config: Config): ResolvedConfi
   const output = normalizeOutput(flags.output) as OutputFormat
 
   const warnings: string[] = []
-  if (mode === 'kube' && explicitAddress) {
+  const steeringHttp = (command === 'inspect' || command === 'steer') && usesSteeringHttp(flags, address)
+  if (mode === 'kube' && explicitAddress && !steeringHttp) {
     warnings.push('gRPC address configured; use --grpc to enable gRPC mode.')
   }
 

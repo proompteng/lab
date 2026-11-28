@@ -178,6 +178,10 @@ agentctl run google --prompt-file task.md --repo owner/repo --base main --head g
 agentctl run batch --spec runs.yaml --verify --concurrency 8
 agentctl run list --agent google-agent --stale -o wide
 agentctl run summary <name> --json
+agentctl inspect <name> [--json]
+agentctl steer <name> --message "Use the existing test fixture." --wait --timeout 30
+agentctl steer <name> --mode pause
+agentctl steer <name> --mode resume
 agentctl get run
 agentctl get run <name>
 agentctl describe run <name>
@@ -243,6 +247,13 @@ Use `agentctl run summary NAME` or `agentctl run summary NAME --json` to read th
 shows run and workload phase, node, duration, model and effort, cumulative token counts, VCS branches, detected GitHub
 PR links, and the assistant message. It omits raw tool output and redacts credentials. When the logs or terminal
 status are incomplete, the summary identifies an unconfirmed or partial message rather than treating it as final.
+
+### Live steering
+
+Use [the supervision guide](https://github.com/proompteng/lab/blob/main/docs/agents/agentrun-supervision.md)
+for directive semantics and permissions. For these two commands, an HTTPS URL passed to `--server`
+selects the Agents HTTP endpoint. Set `AGENTCTL_TOKEN` to a Kubernetes bearer token for the operator.
+The default is direct kube mode; `--kube` or an explicit `--context` keeps that mode.
 
 ### Port-forwarding
 

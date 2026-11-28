@@ -239,7 +239,7 @@ export const createKubernetesTokenReviewer = (
     useBunTransport?: boolean
     makeBunClient?: (kubeConfig: KubeConfig, ApiClientType: typeof AuthenticationV1Api) => AuthenticationV1Api
   } = {},
-): TokenReviewer => {
+): ((token: string, audience?: string) => Promise<TokenReviewIdentity>) => {
   const config = options.kubeConfig ?? new KubeConfig()
   if (!options.kubeConfig) {
     config.loadFromDefault()
@@ -252,7 +252,7 @@ export const createKubernetesTokenReviewer = (
       body: {
         apiVersion: 'authentication.k8s.io/v1',
         kind: 'TokenReview',
-        spec: { token, audiences: [audience] },
+        spec: { token, ...(audience ? { audiences: [audience] } : {}) },
       } as V1TokenReview,
     })
     return {
