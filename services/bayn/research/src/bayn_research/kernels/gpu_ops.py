@@ -296,20 +296,30 @@ def garman_klass_vol(
         if estimator == "garman_klass":
             valid = torch.isfinite(o) & torch.isfinite(h) & torch.isfinite(lo) & torch.isfinite(c)
             valid &= (o > 0.0) & (h > 0.0) & (lo > 0.0) & (c > 0.0) & (h >= lo)
-            if has_triton() and c.is_cuda and o.is_contiguous() and h.is_contiguous():
-                bar_var = torch.empty_like(c)
-                n_elements = c.numel()
-                grid = (triton.cdiv(n_elements, 1024),)
-                TRITON_KERNEL_REGISTRY["garman_klass_bar_var"][grid](
-                    o.contiguous(),
-                    h.contiguous(),
-                    lo.contiguous(),
-                    c.contiguous(),
-                    bar_var,
-                    n_elements,
-                    _GK_COEFF,
-                    BLOCK_SIZE=1024,
+            if has_triton() and o.is_cuda and h.is_cuda and lo.is_cuda and c.is_cuda:
+                o_c = o.contiguous()
+                h_c = h.contiguous()
+                lo_c = lo.contiguous()
+                c_c = c.contiguous()
+                bar_var = torch.empty(
+                    c_c.shape,
+                    dtype=c_c.dtype,
+                    device=c_c.device,
+                    memory_format=torch.contiguous_format,
                 )
+                n_elements = c_c.numel()
+                if n_elements > 0:
+                    grid = (triton.cdiv(n_elements, 1024),)
+                    TRITON_KERNEL_REGISTRY["garman_klass_bar_var"][grid](
+                        o_c,
+                        h_c,
+                        lo_c,
+                        c_c,
+                        bar_var,
+                        n_elements,
+                        _GK_COEFF,
+                        BLOCK_SIZE=1024,
+                    )
             else:
                 safe_o = torch.where(valid, o, torch.ones_like(o))
                 safe_h = torch.where(valid, h, torch.ones_like(h))

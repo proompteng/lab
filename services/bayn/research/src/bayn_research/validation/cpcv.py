@@ -218,7 +218,7 @@ def compute_series_metrics(
     daily_returns: np.ndarray,
     daily_turnover: np.ndarray | None = None,
     daily_short_notional: np.ndarray | None = None,
-    short_borrow_annual_rate: float = 0.0,
+    short_borrow_annual_rate: float | None = 0.0,
 ) -> dict[str, float | None]:
     """Compute CAGR, annualized Sharpe, MaxDD, mean daily half-L1 turnover, and short-borrow drag."""
     arr = np.asarray(daily_returns, dtype=np.float64)
@@ -243,11 +243,15 @@ def compute_series_metrics(
     mean_turnover = (
         float(np.mean(daily_turnover)) if (daily_turnover is not None and len(daily_turnover) == t_len) else 0.0
     )
-    annual_borrow_drag = (
-        float(np.mean(daily_short_notional)) * short_borrow_annual_rate
-        if (daily_short_notional is not None and len(daily_short_notional) == t_len)
-        else 0.0
-    )
+    annual_borrow_drag: float | None
+    if short_borrow_annual_rate is None:
+        annual_borrow_drag = None
+    elif daily_short_notional is not None and len(daily_short_notional) == t_len:
+        annual_borrow_drag = float(np.mean(daily_short_notional)) * short_borrow_annual_rate
+    elif short_borrow_annual_rate == 0.0:
+        annual_borrow_drag = 0.0
+    else:
+        annual_borrow_drag = None
     return {
         "cagr": cagr,
         "sharpe": ann_sharpe,
@@ -577,6 +581,8 @@ def evaluate_cpcv(
     embargo_sessions: int = 5,
     candidate_ids: Sequence[str] | None = None,
     baselines: dict[str, np.ndarray] | None = None,
+    daily_short_notional: np.ndarray | None = None,
+    short_borrow_annual_rate: float | None = None,
 ) -> dict[str, Any]:
     """Run full Purged+Embargoed CPCV, PBO, DSR, cost surface, and baseline attribution."""
     if selection_cost_bp not in cost_bps or stress_cost_bp not in cost_bps:
@@ -591,6 +597,24 @@ def evaluate_cpcv(
         raise ValueError(f"cost axis ({n_costs}) does not match len(cost_bps) ({len(cost_bps)})")
     if to.shape != (n_trials, n_sessions):
         raise ValueError(f"daily_turnover shape {to.shape} does not match {(n_trials, n_sessions)}")
+
+    short_notional: np.ndarray | None = None
+    if short_borrow_annual_rate is not None and (
+        not math.isfinite(short_borrow_annual_rate) or short_borrow_annual_rate < 0.0
+    ):
+        raise ValueError(f"short_borrow_annual_rate must be non-negative and finite, got {short_borrow_annual_rate}")
+    if daily_short_notional is not None:
+        short_notional = np.asarray(daily_short_notional, dtype=np.float64)
+        if short_notional.shape != (n_trials, n_sessions):
+            raise ValueError(
+                f"daily_short_notional shape {short_notional.shape} does not match {(n_trials, n_sessions)}"
+            )
+        if not np.all(np.isfinite(short_notional)) or bool(np.any(short_notional < 0.0)):
+            raise ValueError("daily_short_notional must be finite and non-negative")
+        if short_borrow_annual_rate is None:
+            raise ValueError("short_borrow_annual_rate must be provided when daily_short_notional is specified")
+    elif short_borrow_annual_rate is not None and short_borrow_annual_rate > 0.0:
+        raise ValueError("daily_short_notional must be provided when short_borrow_annual_rate > 0")
 
     ids = tuple(candidate_ids) if candidate_ids is not None else tuple(f"cand-{i:04d}" for i in range(n_trials))
     splits = generate_cpcv_splits(
@@ -624,7 +648,12 @@ def evaluate_cpcv(
         cost_summary: dict[str, dict[str, float | None]] = {}
         for c_i, bp in enumerate(cost_bps):
             r_series = net[i, c_i]
-            full_metrics = compute_series_metrics(r_series, to[i])
+            full_metrics = compute_series_metrics(
+                r_series,
+                to[i],
+                daily_short_notional=short_notional[i] if short_notional is not None else None,
+                short_borrow_annual_rate=short_borrow_annual_rate,
+            )
             fold_tr: list[float] = []
             fold_te: list[float] = []
             for s_i, sp in enumerate(splits):

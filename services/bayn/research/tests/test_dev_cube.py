@@ -251,3 +251,102 @@ def test_dev_cube_verifies_sha256_before_reading_and_builds_ohlcv_vwap_tensor(tm
         bars.write_bytes(bytes(tampered))
         with pytest.raises(CubeIntegrityError, match="SHA-256"):
             verify_and_load_dev_cube(cdir)
+
+
+def _rewrite_baseline_file(
+    cube_dir: Path,
+    *,
+    fmt: str,
+    rows: list[dict[str, Any]],
+    cols: list[str],
+    declared_series: list[str],
+    has_baselines: bool = True,
+) -> None:
+    name = f"baseline_returns.{fmt}"
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+        if fmt == "jsonl.gz":
+            text = "\n".join(json.dumps({c: r.get(c) for c in cols}) for r in rows) + ("\n" if rows else "")
+            gz.write(text.encode("utf-8"))
+        else:
+            sio = io.StringIO()
+            writer = csv.DictWriter(sio, fieldnames=cols)
+            writer.writeheader()
+            for r in rows:
+                writer.writerow({c: "" if r.get(c) is None else r.get(c) for c in cols})
+            gz.write(sio.getvalue().encode("utf-8"))
+    raw = buf.getvalue()
+    (cube_dir / name).write_bytes(raw)
+    manifest_path = cube_dir / "MANIFEST.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["hasBaselines"] = has_baselines
+    manifest["baselineSeries"] = declared_series
+    for entry in manifest["files"]:
+        if entry["kind"] == "baseline_returns":
+            entry["sha256"] = hashlib.sha256(raw).hexdigest()
+            entry["bytes"] = len(raw)
+            entry["rowCount"] = len(rows)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
+def test_dev_cube_rejects_empty_or_partially_populated_declared_baseline_series(tmp_path: Path) -> None:
+    dates = _business_dates(12)
+    for fmt in ("jsonl.gz", "csv.gz"):
+        # 1. Empty baseline_returns file with hasBaselines=true MUST fail closed
+        empty_dir = tmp_path / f"empty_{fmt.replace('.', '_')}"
+        empty_dir.mkdir()
+        _write_cube(empty_dir, n_sessions=len(dates), fmt=fmt, include_macro_v3=False)
+        _rewrite_baseline_file(
+            empty_dir,
+            fmt=fmt,
+            rows=[],
+            cols=["date", "B0", "F4", "O1"],
+            declared_series=["B0", "F4", "O1"],
+        )
+        with pytest.raises(CubeIntegrityError, match="zero rows"):
+            verify_and_load_dev_cube(empty_dir)
+
+        # 2. Declared F4/O1 series completely unpopulated (None/"") MUST fail closed
+        missing_series_dir = tmp_path / f"missing_series_{fmt.replace('.', '_')}"
+        missing_series_dir.mkdir()
+        _write_cube(missing_series_dir, n_sessions=len(dates), fmt=fmt, include_macro_v3=False)
+        _rewrite_baseline_file(
+            missing_series_dir,
+            fmt=fmt,
+            rows=[{"date": d, "B0": 0.001, "F4": None, "O1": None} for d in dates],
+            cols=["date", "B0", "F4", "O1"],
+            declared_series=["B0", "F4", "O1"],
+        )
+        with pytest.raises(CubeIntegrityError, match="Missing declared baseline return series"):
+            verify_and_load_dev_cube(missing_series_dir)
+
+        # 3. Partial session coverage for a declared series MUST fail closed
+        partial_dir = tmp_path / f"partial_{fmt.replace('.', '_')}"
+        partial_dir.mkdir()
+        _write_cube(partial_dir, n_sessions=len(dates), fmt=fmt, include_macro_v3=False)
+        partial_rows = [
+            {"date": d, "B0": 0.001, "F4": None if i == 3 else 0.002, "O1": 0.0015} for i, d in enumerate(dates)
+        ]
+        _rewrite_baseline_file(
+            partial_dir,
+            fmt=fmt,
+            rows=partial_rows,
+            cols=["date", "B0", "F4", "O1"],
+            declared_series=["B0", "F4", "O1"],
+        )
+        with pytest.raises(CubeIntegrityError, match="Incomplete baseline return series F4"):
+            verify_and_load_dev_cube(partial_dir)
+
+        # 4. hasBaselines=true with empty baselineSeries list MUST fail closed
+        no_declared_dir = tmp_path / f"no_declared_{fmt.replace('.', '_')}"
+        no_declared_dir.mkdir()
+        _write_cube(no_declared_dir, n_sessions=len(dates), fmt=fmt, include_macro_v3=False)
+        _rewrite_baseline_file(
+            no_declared_dir,
+            fmt=fmt,
+            rows=[{"date": d, "B0": 0.001, "F4": 0.002, "O1": 0.0015} for d in dates],
+            cols=["date", "B0", "F4", "O1"],
+            declared_series=[],
+        )
+        with pytest.raises(CubeIntegrityError, match="baselineSeries"):
+            verify_and_load_dev_cube(no_declared_dir)

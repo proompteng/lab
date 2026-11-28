@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import numpy as np
@@ -219,6 +220,168 @@ def test_rolling_pca_removes_rank_one_common_factor_and_range_vol_matches_closed
     assert np.all(np.isnan(gk[:4]))
     assert np.allclose(gk[4:], math.sqrt(expected_gk_var * ANNUAL_SESSIONS))
     assert np.allclose(pk[4:], math.sqrt(expected_pk_var * ANNUAL_SESSIONS))
+
+
+def test_garman_klass_vol_non_contiguous_inputs_and_triton_dispatch_match_contiguous_reference() -> None:
+    """Transposed/non-contiguous inputs and flat Triton dispatch must match contiguous reference."""
+    data = _synthetic_ohlcv(t_len=36, a_len=6, seed=909)
+    ref = garman_klass_vol(data["opens"], data["highs"], data["lows"], data["closes"], window=10)
+
+    # 1. Non-contiguous NumPy views (transposed Fortran-ordered slices)
+    o_nc = np.ascontiguousarray(data["opens"].T).T
+    h_nc = np.ascontiguousarray(data["highs"].T).T
+    l_nc = np.ascontiguousarray(data["lows"].T).T
+    c_nc = np.ascontiguousarray(data["closes"].T).T
+    assert not o_nc.flags["C_CONTIGUOUS"]
+    assert not c_nc.flags["C_CONTIGUOUS"]
+    gk_nc = garman_klass_vol(o_nc, h_nc, l_nc, c_nc, window=10)
+    assert np.allclose(gk_nc, ref, atol=1e-12, equal_nan=True)
+
+    # 2. Stride-faithful mock CUDA/Triton path reproducing flat buffer writes
+    contiguous_format = object()
+
+    class _FakeCudaTensor:
+        def __init__(self, arr: np.ndarray, *, device: str = "cuda:0") -> None:
+            self._arr = arr
+            self.device = device
+            self.dtype = arr.dtype
+            self.shape = arr.shape
+            self.ndim = arr.ndim
+            self.is_cuda = True
+
+        def numel(self) -> int:
+            return int(self._arr.size)
+
+        def is_contiguous(self) -> bool:
+            return bool(self._arr.flags["C_CONTIGUOUS"])
+
+        def contiguous(self) -> _FakeCudaTensor:
+            if self.is_contiguous():
+                return self
+            return _FakeCudaTensor(np.ascontiguousarray(self._arr), device=self.device)
+
+        def to(self, *, dtype: Any) -> _FakeCudaTensor:
+            # Preserve non-contiguous strides on dtype cast (matches PyTorch Tensor.to semantics)
+            if self._arr.dtype == dtype:
+                return self
+            out = np.empty_like(self._arr, dtype=dtype, order="K")
+            np.copyto(out, self._arr)
+            return _FakeCudaTensor(out, device=self.device)
+
+        def unfold(self, *, dimension: int, size: int, step: int) -> _FakeCudaTensor:
+            assert dimension == 0 and step == 1
+            view = np.lib.stride_tricks.sliding_window_view(self._arr, window_shape=size, axis=0)
+            return _FakeCudaTensor(view, device=self.device)
+
+        def __and__(self, other: _FakeCudaTensor) -> _FakeCudaTensor:
+            return _FakeCudaTensor(self._arr & other._arr, device=self.device)
+
+        def __gt__(self, other: float) -> _FakeCudaTensor:
+            return _FakeCudaTensor(self._arr > other, device=self.device)
+
+        def __ge__(self, other: _FakeCudaTensor) -> _FakeCudaTensor:
+            return _FakeCudaTensor(self._arr >= other._arr, device=self.device)
+
+        def __mul__(self, other: float) -> _FakeCudaTensor:
+            return _FakeCudaTensor(self._arr * other, device=self.device)
+
+        def __setitem__(self, key: Any, value: _FakeCudaTensor) -> None:
+            self._arr[key] = value._arr
+
+    def _fake_empty(
+        shape: tuple[int, ...],
+        *,
+        dtype: Any,
+        device: str,
+        memory_format: Any = None,
+    ) -> _FakeCudaTensor:
+        assert memory_format is contiguous_format
+        return _FakeCudaTensor(np.empty(shape, dtype=dtype, order="C"), device=device)
+
+    def _fake_empty_like(tensor: _FakeCudaTensor) -> _FakeCudaTensor:
+        # Preserves non-contiguous strides, demonstrating why empty_like fails with flat Triton writes
+        return _FakeCudaTensor(np.empty_like(tensor._arr, order="K"), device=tensor.device)
+
+    fake_torch = SimpleNamespace(
+        Tensor=_FakeCudaTensor,
+        float64=np.float64,
+        contiguous_format=contiguous_format,
+        isfinite=lambda t: _FakeCudaTensor(np.isfinite(t._arr), device=t.device),
+        empty=_fake_empty,
+        empty_like=_fake_empty_like,
+        full=lambda shape, fill, *, dtype, device: _FakeCudaTensor(np.full(shape, fill, dtype=dtype), device=device),
+        full_like=lambda t, fill: _FakeCudaTensor(np.full_like(t._arr, fill), device=t.device),
+        zeros_like=lambda t: _FakeCudaTensor(np.zeros_like(t._arr), device=t.device),
+        ones_like=lambda t: _FakeCudaTensor(np.ones_like(t._arr), device=t.device),
+        where=lambda cond, x, y: _FakeCudaTensor(np.where(cond._arr, x._arr, y._arr), device=x.device),
+        all=lambda t, *, dim: _FakeCudaTensor(np.all(t._arr, axis=dim), device=t.device),
+        mean=lambda t, *, dim: _FakeCudaTensor(np.mean(t._arr, axis=dim), device=t.device),
+        clamp=lambda t, *, min: _FakeCudaTensor(np.maximum(t._arr, min), device=t.device),
+        sqrt=lambda t: _FakeCudaTensor(np.sqrt(t._arr), device=t.device),
+    )
+
+    kernel_calls: list[int] = []
+
+    class _FakeTritonKernel:
+        def __getitem__(self, grid: tuple[int, ...]) -> Any:
+            def _launch(
+                o_t: _FakeCudaTensor,
+                h_t: _FakeCudaTensor,
+                lo_t: _FakeCudaTensor,
+                c_t: _FakeCudaTensor,
+                out_t: _FakeCudaTensor,
+                n_elements: int,
+                gk_coeff: float,
+                *,
+                BLOCK_SIZE: int,
+            ) -> None:
+                _ = (grid, BLOCK_SIZE)
+                assert o_t.is_contiguous()
+                assert h_t.is_contiguous()
+                assert lo_t.is_contiguous()
+                assert c_t.is_contiguous()
+                assert out_t.is_contiguous()
+                kernel_calls.append(n_elements)
+                o_flat = o_t._arr.ravel(order="K")
+                h_flat = h_t._arr.ravel(order="K")
+                l_flat = lo_t._arr.ravel(order="K")
+                c_flat = c_t._arr.ravel(order="K")
+                valid = (o_flat > 0.0) & (h_flat > 0.0) & (l_flat > 0.0) & (c_flat > 0.0) & (h_flat >= l_flat)
+                hl = np.log(np.where(valid, h_flat, 1.0) / np.where(valid, l_flat, 1.0))
+                co = np.log(np.where(valid, c_flat, 1.0) / np.where(valid, o_flat, 1.0))
+                var = np.where(valid, 0.5 * hl * hl - gk_coeff * co * co, np.nan)
+                # Write linearly into physical storage order, mirroring Triton's tl.store(out_ptr + offsets, var)
+                out_t._arr.ravel(order="K")[:n_elements] = var
+
+            return _launch
+
+    fake_triton = SimpleNamespace(cdiv=lambda n, d: (n + d - 1) // d)
+    with (
+        mock.patch.object(gpu_ops, "torch", fake_torch),
+        mock.patch.object(gpu_ops, "triton", fake_triton),
+        mock.patch.dict(gpu_ops.TRITON_KERNEL_REGISTRY, {"garman_klass_bar_var": _FakeTritonKernel()}, clear=True),
+    ):
+        # Case A: contiguous opens/highs with transposed non-contiguous lows/closes
+        res_mixed = garman_klass_vol(
+            _FakeCudaTensor(np.ascontiguousarray(data["opens"])),
+            _FakeCudaTensor(np.ascontiguousarray(data["highs"])),
+            _FakeCudaTensor(l_nc),
+            _FakeCudaTensor(c_nc),
+            window=10,
+        )
+        assert np.allclose(res_mixed._arr, ref, atol=1e-12, equal_nan=True)
+
+        # Case B: all four tensors transposed and non-contiguous
+        res_all_nc = garman_klass_vol(
+            _FakeCudaTensor(o_nc),
+            _FakeCudaTensor(h_nc),
+            _FakeCudaTensor(l_nc),
+            _FakeCudaTensor(c_nc),
+            window=10,
+        )
+        assert np.allclose(res_all_nc._arr, ref, atol=1e-12, equal_nan=True)
+
+    assert len(kernel_calls) == 2
 
 
 def test_resolve_device_fails_closed_when_cuda_requested_without_torch_or_gpu() -> None:

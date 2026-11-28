@@ -109,6 +109,10 @@
       "pattern": "^gepa(?: \\(.*\\))?$"
     },
     {
+      "id": "research",
+      "pattern": "^research(?: \\(.*\\))?$"
+    },
+    {
       "id": "unit-tests",
       "pattern": "^unit-tests(?: \\(.*\\))?$"
     },

@@ -329,15 +329,38 @@ def verify_and_load_dev_cube(cube_dir: Path) -> DevCubeData:
         returns[1:] = np.where(valid, curr / prev - 1.0, np.nan)
 
     manifest_has_baselines = manifest.get("hasBaselines")
-    if manifest_has_baselines is True and "baseline_returns" not in by_kind:
-        raise CubeIntegrityError("MANIFEST.json declares hasBaselines=true but omits 'baseline_returns' file")
-    if manifest_has_baselines is False and "baseline_returns" in by_kind:
-        raise CubeIntegrityError("MANIFEST.json declares hasBaselines=false but includes 'baseline_returns' file")
+    raw_declared_series = manifest.get("baselineSeries")
+    declared_baseline_series: tuple[str, ...] | None = None
+    if raw_declared_series is not None:
+        if not isinstance(raw_declared_series, list) or any(
+            not isinstance(item, str) or not item.strip() for item in raw_declared_series
+        ):
+            raise CubeIntegrityError(
+                f"MANIFEST.json baselineSeries must be a list of non-empty strings, got {raw_declared_series!r}"
+            )
+        declared_baseline_series = tuple(dict.fromkeys(raw_declared_series))
+
+    if manifest_has_baselines is True:
+        if "baseline_returns" not in by_kind:
+            raise CubeIntegrityError("MANIFEST.json declares hasBaselines=true but omits 'baseline_returns' file")
+        if not declared_baseline_series:
+            raise CubeIntegrityError(
+                "MANIFEST.json declares hasBaselines=true without a non-empty 'baselineSeries' list"
+            )
+    if manifest_has_baselines is False:
+        if "baseline_returns" in by_kind:
+            raise CubeIntegrityError("MANIFEST.json declares hasBaselines=false but includes 'baseline_returns' file")
+        if declared_baseline_series:
+            raise CubeIntegrityError(
+                f"MANIFEST.json declares hasBaselines=false but lists baselineSeries={list(declared_baseline_series)!r}"
+            )
 
     baselines: dict[str, np.ndarray] = {}
     if "baseline_returns" in by_kind:
         date_to_idx = {d: i for i, d in enumerate(dates)}
         base_rows = iter_rows(by_kind["baseline_returns"])
+        if not base_rows:
+            raise CubeIntegrityError("baseline_returns cube contains zero rows")
         raw_series: dict[str, np.ndarray] = {}
         seen_baseline_dates: set[str] = set()
         for row in base_rows:
@@ -361,6 +384,14 @@ def verify_and_load_dev_cube(cube_dir: Path) -> DevCubeData:
                     if bkey not in raw_series:
                         raw_series[bkey] = np.full(t_len, np.nan, dtype=np.float64)
                     raw_series[bkey][idx] = val
+        if declared_baseline_series:
+            missing_declared = [bkey for bkey in declared_baseline_series if bkey not in raw_series]
+            if missing_declared:
+                raise CubeIntegrityError(
+                    f"Missing declared baseline return series in baseline_returns: {missing_declared}"
+                )
+        if not raw_series:
+            raise CubeIntegrityError("baseline_returns cube contains zero populated baseline series")
         for bkey, series in raw_series.items():
             missing_count = int(np.sum(~np.isfinite(series)))
             if missing_count > 0:

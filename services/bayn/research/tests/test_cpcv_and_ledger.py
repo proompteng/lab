@@ -137,6 +137,8 @@ def test_cost_surface_2_5_10_15_25_and_short_borrow_drag_are_monotone() -> None:
         embargo_sessions=3,
         candidate_ids=("ls-pair", "ls-quad"),
         baselines=baselines,
+        daily_short_notional=res_borrow.daily_short_notional,
+        short_borrow_annual_rate=res_borrow.short_borrow_annual_rate,
     )
     report_2 = evaluate_cpcv(
         res_borrow.net_returns,
@@ -148,10 +150,61 @@ def test_cost_surface_2_5_10_15_25_and_short_borrow_drag_are_monotone() -> None:
         embargo_sessions=3,
         candidate_ids=("ls-pair", "ls-quad"),
         baselines=baselines,
+        daily_short_notional=res_borrow.daily_short_notional,
+        short_borrow_annual_rate=res_borrow.short_borrow_annual_rate,
     )
     assert report_1 == report_2
     assert report_1["nSplits"] == 15
     assert set(report_1["candidates"][0]["baselines"]["correlations"].keys()) == {"B0", "Macro V3", "F4", "O1"}
+
+    # Short-borrow drag forwarded to CPCV cost summary MUST match simulate_cost_surface()
+    for m_idx in range(2):
+        for bp in DEFAULT_COST_SURFACE_BPS:
+            sim_drag = res_borrow.metrics_by_cost[m_idx][str(bp)]["annualShortBorrowDrag"]
+            cpcv_drag = report_1["candidates"][m_idx]["costSurface"][str(bp)]["annualShortBorrowDrag"]
+            assert sim_drag is not None and sim_drag > 0.0
+            assert cpcv_drag == pytest.approx(sim_drag)
+
+    # Omitting borrow metadata reports unavailable (None) rather than falsely claiming 0.0 drag
+    report_no_meta = evaluate_cpcv(
+        res_borrow.net_returns,
+        res_borrow.daily_turnover,
+        cost_bps=DEFAULT_COST_SURFACE_BPS,
+        n_groups=6,
+        k_test_groups=2,
+        purge_sessions=10,
+        embargo_sessions=3,
+        candidate_ids=("ls-pair", "ls-quad"),
+    )
+    assert report_no_meta["candidates"][0]["costSurface"]["5"]["annualShortBorrowDrag"] is None
+
+    # Explicit zero borrow rate reports 0.0 drag; incomplete borrow metadata raises ValueError
+    report_zero_rate = evaluate_cpcv(
+        res_zero_borrow.net_returns,
+        res_zero_borrow.daily_turnover,
+        cost_bps=DEFAULT_COST_SURFACE_BPS,
+        n_groups=6,
+        k_test_groups=2,
+        purge_sessions=10,
+        embargo_sessions=3,
+        short_borrow_annual_rate=0.0,
+    )
+    assert report_zero_rate["candidates"][0]["costSurface"]["5"]["annualShortBorrowDrag"] == 0.0
+
+    with pytest.raises(ValueError, match="short_borrow_annual_rate"):
+        evaluate_cpcv(
+            res_borrow.net_returns,
+            res_borrow.daily_turnover,
+            cost_bps=DEFAULT_COST_SURFACE_BPS,
+            daily_short_notional=res_borrow.daily_short_notional,
+        )
+    with pytest.raises(ValueError, match="daily_short_notional"):
+        evaluate_cpcv(
+            res_borrow.net_returns,
+            res_borrow.daily_turnover,
+            cost_bps=DEFAULT_COST_SURFACE_BPS,
+            short_borrow_annual_rate=0.02,
+        )
 
     # Correlation attribution prefers orthogonal candidate over a Macro V3 clone
     ortho = 0.0005 + 0.006 * rng.standard_normal(t_len)
@@ -170,6 +223,34 @@ def test_seeded_experiment_ledger_verifies_institutional_memory() -> None:
     assert by_id["ALPHA-6"].verdict == "NO_PROMOTION"
     assert by_id["ALPHA-7"].verdict == "NO_PROMOTION"
     assert by_id["ALPHA-8"].verdict == "NO_PROMOTION"
+
+    # Provenance invariants: never mislabel Holdout DSR as dev_dsr or F4/sleeve corr as corr_vs_macro_v3
+    assert by_id["ALPHA-5A"].dev_cpcv_pbo is None
+    assert by_id["ALPHA-5A"].dev_dsr is None
+    assert by_id["ALPHA-5A"].corr_vs_b0 is None
+    assert by_id["ALPHA-5A"].corr_vs_macro_v3 == pytest.approx(1.0)
+
+    assert by_id["ALPHA-6"].dev_cpcv_pbo is None
+    assert by_id["ALPHA-6"].dev_dsr is None
+    assert by_id["ALPHA-6"].corr_vs_b0 == pytest.approx(0.0764)
+    assert by_id["ALPHA-6"].corr_vs_macro_v3 is None
+    assert by_id["ALPHA-6"].holdout_cost_surface["10bp"]["b_long_21_holdout_dsr"] == pytest.approx(0.77207)
+    assert by_id["ALPHA-6"].holdout_cost_surface["10bp"]["b_long_21_holdout_corr_vs_f4"] == pytest.approx(0.6465)
+
+    assert by_id["ALPHA-7"].dev_cpcv_pbo is None
+    assert by_id["ALPHA-7"].dev_dsr is None
+    assert by_id["ALPHA-7"].corr_vs_b0 is None
+    assert by_id["ALPHA-7"].corr_vs_macro_v3 is None
+    assert by_id["ALPHA-7"].holdout_cost_surface["10bp"]["quality_plus_etf_holdout_dsr"] == pytest.approx(0.078)
+    assert by_id["ALPHA-7"].holdout_cost_surface["10bp"]["equity_vs_etf_sleeve_holdout_corr"] == pytest.approx(0.4675)
+
+    assert by_id["ALPHA-8"].dev_cpcv_pbo is None
+    assert by_id["ALPHA-8"].dev_dsr is None
+    assert by_id["ALPHA-8"].corr_vs_b0 == pytest.approx(-0.013)
+    assert by_id["ALPHA-8"].corr_vs_macro_v3 is None
+    assert by_id["ALPHA-8"].holdout_cost_surface["5bp"]["h4_holdout_dsr"] == pytest.approx(0.06156)
+    assert by_id["ALPHA-8"].holdout_cost_surface["10bp"]["h4_holdout_corr_vs_f4"] == pytest.approx(0.339)
+
     for rec in records:
         as_dict = rec.to_dict()
         for field in REQUIRED_LEDGER_FIELDS:
@@ -231,3 +312,36 @@ def test_experiment_ledger_round_trip_and_strict_schema_enforcement(tmp_path: Pa
             {**valid_payload, "experiment_id": "ALPHA-BAD-4", "artifact_sha256": "not-a-sha"},
             ledger_path=ledger_file,
         )
+
+
+def test_record_experiment_preserves_boundary_without_trailing_newline(tmp_path: Path) -> None:
+    ledger_file = tmp_path / "unterminated.jsonl"
+    first = ExperimentRecord(
+        experiment_id="ALPHA-BOUNDARY-1",
+        date="2026-11-28",
+        git_commit="52c89aed93192d3d7a38c734be955bfd6eff23d2",
+        compute_target="galactic-cpu",
+        hypothesis="First valid record without a trailing newline.",
+        universe=("SPY", "QQQ"),
+        dev_cpcv_pbo=0.2,
+        dev_dsr=0.85,
+        holdout_cost_surface={"5bp": {"sharpe": 1.1}},
+        corr_vs_b0=0.05,
+        corr_vs_macro_v3=0.1,
+        verdict="NO_PROMOTION",
+        artifact_sha256="a" * 64,
+    )
+    # Write canonical JSON without a trailing newline
+    ledger_file.write_text(first.to_canonical_json(), encoding="utf-8")
+    assert verify_ledger(ledger_file) == [first]
+
+    second_payload = {
+        **first.to_dict(),
+        "experiment_id": "ALPHA-BOUNDARY-2",
+        "artifact_sha256": "b" * 64,
+    }
+    second = record_experiment(second_payload, ledger_path=ledger_file)
+    assert verify_ledger(ledger_file) == [first, second]
+    raw_text = ledger_file.read_text(encoding="utf-8")
+    assert raw_text.endswith("\n")
+    assert raw_text.splitlines() == [first.to_canonical_json(), second.to_canonical_json()]

@@ -274,7 +274,12 @@ def record_experiment(
     if any(item.experiment_id == validated.experiment_id for item in existing):
         raise LedgerValidationError(f"Duplicate experiment_id {validated.experiment_id!r} already exists in {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = validated.to_canonical_json() + "\n"
+    needs_leading_newline = False
+    if path.exists():
+        raw_bytes = path.read_bytes()
+        if raw_bytes and not raw_bytes.endswith(b"\n"):
+            needs_leading_newline = True
+    line = ("\n" if needs_leading_newline else "") + validated.to_canonical_json() + "\n"
     with path.open("a", encoding="utf-8") as handle:
         handle.write(line)
     return validated
