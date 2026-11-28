@@ -1,13 +1,13 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { fixture, preset } from '../../src/strategy/macro-etf-core/fixtures.test-support'
-import { Profile } from '../../src/strategy/macro-etf-core/policy'
-import { replayMacroEtfCoreSignals } from '../../src/strategy/macro-etf-core/signals'
-import { MacroRiskState } from '../../src/strategy/macro-portfolio/risk'
-import { closeEvidence, type DailyFrame } from '../research/macro-etf-core-dual-horizon-data'
-import { wave5dTargets } from '../research/macro-etf-core-wave5d'
-import { costSweep, prepareCashWalkForward } from './walk-forward'
+import { fixture, preset } from '@/src/strategy/macro-etf-core/fixtures.test-support'
+import { Profile } from '@/src/strategy/macro-etf-core/policy'
+import { replayMacroEtfCoreSignals } from '@/src/strategy/macro-etf-core/signals'
+import { MacroRiskState } from '@/src/strategy/macro-portfolio/risk'
+import { closeEvidence, type DailyFrame } from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-data'
+import { wave5dTargets } from '@/tools/research/macro-etf-core/macro-etf-core-wave5d'
+import { costSweep, prepareCashWalkForward } from '@/tools/multi-account-daily-sleeves/walk-forward'
 
 const sessions = (length: number): DailyFrame[] => {
   const { bars, calendar } = fixture(length)

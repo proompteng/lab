@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 
 from collector import (
+    NONTERMINAL_JOB_GRACE_SECONDS,
     Collector,
     GitHub,
     Store,
@@ -1524,6 +1525,166 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(rejected["reason"], "loki_http_400")
         self.assertEqual(
             self.store.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0
+        )
+
+    def test_completed_run_with_nonterminal_job_retries_in_grace_window_then_finishes(
+        self,
+    ):
+        value = run() | {"conclusion": "cancelled"}
+        done = job()
+        stuck = job() | {
+            "id": done["id"] + 1,
+            "name": "Orphaned job (amd64)",
+            "status": "queued",
+            "conclusion": None,
+            "runner_name": None,
+            "started_at": None,
+            "completed_at": None,
+            "steps": [],
+        }
+        completed_at = timestamp(value["updated_at"])
+        self.store.installed_at = completed_at - 60
+        self.store.discover(value, completed_at + 10)
+        api = FakeGitHub({1: value}, {1: [done, stuck]})
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        within_grace = completed_at + NONTERMINAL_JOB_GRACE_SECONDS - 1
+        output = io.StringIO()
+        with (
+            patch("time.time", return_value=within_grace),
+            contextlib.redirect_stdout(output),
+            self.assertRaisesRegex(
+                RuntimeError, "Completed run still has nonterminal jobs"
+            ),
+        ):
+            observer.collect_pending(time.monotonic() + 20)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIsNotNone(self.store.pending())
+        self.assertEqual(
+            [
+                row["job_id"]
+                for row in self.store.db.execute("SELECT job_id FROM jobs").fetchall()
+            ],
+            [done["id"]],
+        )
+        self.assertIn(
+            f"ci_observability_oldest_live_pending_seconds {float(NONTERMINAL_JOB_GRACE_SECONDS - 1)}\n",
+            self.store.render(within_grace),
+        )
+
+        past_grace = completed_at + NONTERMINAL_JOB_GRACE_SECONDS
+        with (
+            patch("time.time", return_value=past_grace),
+            contextlib.redirect_stdout(output),
+        ):
+            observer.collect_pending(time.monotonic() + 20)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {
+                "event": "ci_attempt_stale_nonterminal_jobs_skipped",
+                "level": "warning",
+                "run_id": value["id"],
+                "attempt": value["run_attempt"],
+                "workflow": "temporal-worker-images.yml",
+                "stale_nonterminal_job_count": 1,
+                "stale_nonterminal_job_ids": [stuck["id"]],
+                "stale_nonterminal_statuses": ["queued"],
+            },
+        )
+        self.assertIsNone(self.store.pending())
+        self.assertEqual(
+            [
+                row["job_id"]
+                for row in self.store.db.execute("SELECT job_id FROM jobs").fetchall()
+            ],
+            [done["id"]],
+        )
+        attempt_row = self.store.db.execute(
+            "SELECT state, run FROM attempts WHERE run_id=? AND attempt=?",
+            (value["id"], value["run_attempt"]),
+        ).fetchone()
+        self.assertEqual(attempt_row["state"], "complete")
+        stored_run = json.loads(attempt_row["run"])
+        self.assertEqual(stored_run["job_count"], 1)
+        self.assertEqual(stored_run["duration_seconds"], 452)
+        self.assertEqual(
+            self.store.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 2
+        )
+        metrics = self.store.render(past_grace)
+        self.assertIn("ci_observability_oldest_live_pending_seconds 0\n", metrics)
+        self.assertIn("ci_observability_pending_attempts 0\n", metrics)
+        self.assertNotIn("nan", metrics.lower())
+        self.assertRegex(
+            metrics, r'ci_workflows_completed\{[^\n]*outcome="cancelled"[^\n]*\} 1'
+        )
+
+    def test_completed_run_with_only_stale_nonterminal_jobs_finishes_cleanly(self):
+        value = run() | {"conclusion": "cancelled", "run_started_at": None}
+        waiting = job() | {
+            "id": 900001,
+            "status": "waiting",
+            "conclusion": None,
+            "runner_name": None,
+            "started_at": None,
+            "completed_at": None,
+            "steps": [],
+        }
+        in_progress = job() | {
+            "id": 900002,
+            "status": "in_progress",
+            "conclusion": None,
+            "completed_at": None,
+            "steps": [],
+        }
+        completed_at = timestamp(value["updated_at"])
+        self.store.installed_at = completed_at - 60
+        self.store.discover(value, completed_at + 10)
+        api = FakeGitHub({1: value}, {1: [waiting, in_progress]})
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        past_grace = completed_at + NONTERMINAL_JOB_GRACE_SECONDS + 30
+        output = io.StringIO()
+        with (
+            patch("time.time", return_value=past_grace),
+            contextlib.redirect_stdout(output),
+        ):
+            observer.collect_pending(time.monotonic() + 20)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {
+                "event": "ci_attempt_stale_nonterminal_jobs_skipped",
+                "level": "warning",
+                "run_id": value["id"],
+                "attempt": value["run_attempt"],
+                "workflow": "temporal-worker-images.yml",
+                "stale_nonterminal_job_count": 2,
+                "stale_nonterminal_job_ids": [900001, 900002],
+                "stale_nonterminal_statuses": ["in_progress", "waiting"],
+            },
+        )
+        self.assertIsNone(self.store.pending())
+        self.assertEqual(
+            self.store.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0
+        )
+        attempt_row = self.store.db.execute(
+            "SELECT state, run FROM attempts WHERE run_id=? AND attempt=?",
+            (value["id"], value["run_attempt"]),
+        ).fetchone()
+        self.assertEqual(attempt_row["state"], "complete")
+        stored_run = json.loads(attempt_row["run"])
+        self.assertEqual(stored_run["job_count"], 0)
+        self.assertIsNone(stored_run["duration_seconds"])
+        self.assertEqual(stored_run["completed_at"], "2026-10-25T12:32:49+00:00")
+        self.assertEqual(
+            self.store.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 1
+        )
+        metrics = self.store.render(past_grace)
+        self.assertIn("ci_observability_oldest_live_pending_seconds 0\n", metrics)
+        self.assertNotIn("nan", metrics.lower())
+        self.assertRegex(
+            metrics, r'ci_workflows_completed\{[^\n]*outcome="cancelled"[^\n]*\} 1'
         )
 
 
