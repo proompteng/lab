@@ -1,7 +1,7 @@
 # OpenCode development server
 
 The `opencode` Argo Application owns namespace `opencode`. Its native OpenCode
-2.1.3 server runs at https://opencode.ide-newton.ts.net through a private Tailscale
+2.4.2 development server runs at https://opencode.ide-newton.ts.net through a private Tailscale
 Ingress. The image includes the same pinned `ciToolchain` as lab development,
 plus a compiler, Rust/Clippy/Rustfmt, Ruff, Lua, Protobuf, SSH, SQLite, the CI-pinned
 Promtool/Alloy validators and an init process. There is no Docker daemon
@@ -29,6 +29,19 @@ providers need their own credentials or credits; a catalog entry does not grant
 access or make paid inference free. Provider credentials are stored only in the
 personal home. No personal provider credentials are mounted into Bayn research.
 
+The development image includes Google's `agy` CLI. To use a personal Google AI
+subscription in the hosted workspace, run Antigravity directly and follow its
+Google sign-in instructions:
+
+```bash
+kubectl --context galactic-tailscale -n opencode exec -it deployment/opencode -c opencode -- \
+  sh -c 'cd /workspace/lab && exec agy'
+```
+
+Google's [Antigravity FAQ](https://antigravity.google/docs/faq) describes the
+consumer sign-in restrictions and supported API-key options for OpenCode's
+Google provider.
+
 The server creates a private 256-bit password once. Use the native API command
 from an administrator's checkout to create a one-time browser link:
 
@@ -51,8 +64,7 @@ boundary; Funnel is disabled.
 
 The development pod is an independent Relay client with service account `opencode` and SPIFFE identity
 `spiffe://proompteng.ai/ns/opencode/sa/opencode`. The image includes the `relay-client` MCP stdio bridge. The native
-OpenCode 2.1.3 configuration uses `mcp.servers.relay`, with separate startup/catalog/execution timeouts, matching
-[its pinned MCP schema](https://github.com/anomalyco/opencode/blob/v2.1.3/packages/schema/src/config/mcp.ts).
+OpenCode configuration uses `mcp.servers.relay` with separate startup, catalog, and execution timeouts.
 
 Tools come from Relay's registered operation catalog. Kubernetes pod status, bounded logs and events execute through
 Relay and Ofz; the OpenCode container receives no cluster credential. An Ofz administrator must explicitly assign
@@ -98,8 +110,10 @@ passes the existing verifier. A server revision cannot be relabeled as the worke
 The research gateway starts the pinned CLI once, then requires its authenticated
 `/api/info` response to report exactly `2.1.3` before serving readiness or proposals.
 Each start uses a new private password and isolated configuration; the native API
-and provider relay remain on loopback. The [Nix package](../../nix/images/opencode-cli.nix) retains the fixed hash and its
-independent `--version` install check. A second runtime `--version` invocation
+and provider relay remain on loopback. The research launcher uses
+`/app/opencode/opencode`, which resolves to the 2.1.3 build. The
+[Nix package](../../nix/images/opencode-cli.nix) verifies the fixed hash and version
+for each build. A second runtime `--version` invocation
 would bootstrap the CLI before the actual server without strengthening the live
 identity proof.
 
@@ -143,6 +157,10 @@ Warehouse/Stage `opencode` in `opencode-release` -> `kargo/opencode` -> Argo. Th
 updates the Kustomize input by digest. `bayn` keeps its trading runtime, Jev
 credentials, risk checks and capital authority. This deployment does not qualify
 Bayn's trading performance or complete prior failed financial experiments.
+
+The amd64 publisher uses the 24 GiB tmpfs runner. Skopeo's temporary layers
+exhausted the standard 16 GiB scratch mount after the image build. The arm64
+publisher uses the standard tmpfs runner.
 
 Validation: `python3 -m unittest discover -s services/opencode`, research receipt
 and native gateway tests, rendered manifests and the image's offline server/tool
