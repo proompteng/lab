@@ -78,7 +78,7 @@ class OpeningReplay:
         nav = cash.copy()
         net = np.zeros((len(fees), len(aims)))
         turnover, borrow, stale = np.zeros_like(net), np.zeros_like(net), np.zeros_like(net, dtype=bool)
-        applied_aim = np.zeros((len(fees), aims.shape[1]))
+        applied_target = np.zeros((len(fees), aims.shape[1]))
         applied_any = np.zeros(len(fees), dtype=bool)
         for t, days in enumerate(self.days, start=1):
             borrow_usd = -np.minimum(qty_value, 0).sum(axis=1) * (annual_borrow * days / 365)
@@ -89,20 +89,21 @@ class OpeningReplay:
                 raise ValueError("non-positive opening NAV")
             held_stale = np.any((open_value != 0) & ~self.quoted[t], axis=1)
             stale[:, t] = held_stale
-            # Stock books trade whenever the requested aim differs from the last applied aim
-            # (so targets deferred by an unquoted holding retry once quotes return); crypto allows partial fills.
-            aim_pending = (~applied_any) | np.any(applied_aim != aims[t - 1][None, :], axis=1)
-            should_trade = np.ones(len(fees), dtype=bool) if long_only else (aim_pending & ~held_stale)
+            # Compute today's quote-filtered target first; stock books trade whenever it differs from
+            # the last applied target (retrying both held-stale deferrals and quote-filtered entries
+            # without drift-rebalancing while quotes remain unchanged). Crypto allows daily partial fills.
+            target = np.where(self.quoted[t], aims[t - 1], 0)
+            if not long_only:
+                longs, shorts = target.clip(min=0), -target.clip(max=0)
+                matched = min(longs.sum(), shorts.sum())
+                target = (
+                    longs * (matched / longs.sum()) - shorts * (matched / shorts.sum())
+                    if matched > 0
+                    else np.zeros_like(target)
+                )
+            target_pending = (~applied_any) | np.any(applied_target != target[None, :], axis=1)
+            should_trade = np.ones(len(fees), dtype=bool) if long_only else (target_pending & ~held_stale)
             if np.any(should_trade):
-                target = np.where(self.quoted[t], aims[t - 1], 0)
-                if not long_only:
-                    longs, shorts = target.clip(min=0), -target.clip(max=0)
-                    matched = min(longs.sum(), shorts.sum())
-                    target = (
-                        longs * (matched / longs.sum()) - shorts * (matched / shorts.sum())
-                        if matched > 0
-                        else np.zeros_like(target)
-                    )
                 delta = np.where((should_trade & ~held_stale)[:, None], open_nav[:, None] * target - open_value, 0.0)
                 traded = np.abs(delta).sum(axis=1)
                 if annual_turnover_limit is not None:
@@ -121,7 +122,7 @@ class OpeningReplay:
                 open_value += delta
                 turnover[:, t] = traded / open_nav
                 executed = should_trade & ~held_stale
-                applied_aim[executed] = aims[t - 1]
+                applied_target[executed] = target
                 applied_any |= executed
 
             qty_value = open_value * self.intraday[t]

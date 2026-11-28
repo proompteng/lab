@@ -137,6 +137,20 @@ def test_deferred_equity_liquidation_retries_once_missing_quote_returns():
     assert result.returns[0, 4] == pytest.approx(0.0)
 
 
+def test_quote_filtered_equity_entry_retries_once_quote_returns():
+    dates = np.array(["2023-12-07", "2023-12-08", "2023-12-11", "2023-12-12", "2023-12-13"])
+    bars = np.full((5, 2, 6), 100.0)
+    bars[1, 0] = np.nan  # Unquoted at t=1 opening; flat book stays flat.
+    bars[2, 0] = np.nan  # Still unquoted at t=2; must stay flat with zero turnover.
+    bars[3, 0, 3] = 120.0  # Quote returns at t=3 open=100, close=120 -> +20% on +0.25 leg = +0.05 NAV.
+    aims = np.tile([0.25, -0.25], (len(dates), 1))
+    result = OpeningReplay(dates, bars).run(aims, (0,), annual_borrow=0.0, long_only=False)
+    assert result.turnover[0, 1] == 0.0
+    assert result.turnover[0, 2] == 0.0
+    assert result.turnover[0, 3] == pytest.approx(0.5)
+    assert result.returns[0, 3] == pytest.approx(0.05)
+
+
 def test_weekend_pnl_compounds_into_the_next_equity_session():
     dates = np.array(["2023-12-08", "2023-12-09", "2023-12-10", "2023-12-11"])
     result = compound_to_sessions(dates, np.array([0.1, -0.1, 0.3, 0.2]), dates[[0, 3]])
