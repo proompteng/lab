@@ -1,7 +1,10 @@
 import { startAgentsControllerServer } from './control-plane'
 import { handleRunnerSteering } from './v1/steering'
+import { startSwarmServer } from '../swarm/server'
 
-if (import.meta.main) {
+if (import.meta.main && process.env.AGENTS_SWARM_RUNNER_PORT) {
+  startSwarmServer()
+} else if (import.meta.main) {
   const port = process.env.AGENTS_STEERING_RUNNER_PORT
   if (port) {
     const runner = Bun.serve({

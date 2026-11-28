@@ -306,6 +306,17 @@ grpc:
 
 swarm:
   enabled: false
+  coordination:
+    # Enable after the coordination-capable controller and runner images are available.
+    enabled: false
+    replicaCount: 1
+    # Set only for namespaces that already restrict runner egress.
+    runnerEgress: false
+    monitor:
+      enabled: false
+      staleAfterSeconds: 300
+      checkIntervalSeconds: 30
+      steer: false
 
 validation:
   reservedEnvKeysEnforced: true

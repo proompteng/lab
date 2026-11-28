@@ -156,10 +156,11 @@ export const createSteeringStore = (
       )
       return gate ? [...outstanding, gate].sort((a, b) => a.seq - b.seq) : outstanding
     },
-    enqueue: (run: RunIdentity, input: SteeringInput, sender: string) => {
-      const id = crypto.randomUUID()
+    enqueue: (run: RunIdentity, input: SteeringInput, sender: string, id: string = crypto.randomUUID()) => {
       const createdAt = now().toISOString()
       return mutate(run, (queue) => {
+        const existing = queue.directives.find((directive) => directive.id === id)
+        if (existing) return { directive: existing, changed: false }
         const directive = agentRunSteeringDirectiveSchema.parse({
           ...input,
           id,

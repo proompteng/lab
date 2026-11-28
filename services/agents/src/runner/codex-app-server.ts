@@ -687,6 +687,14 @@ const ensureVcsCheckout = async (cwd: string, vcs: VcsWorkspaceContext, cacheRoo
       await runner('git', ['remote', 'set-url', 'origin', cloneUrl], { cwd }),
       'git remote set-url origin (the workspace must be a valid checkout with an origin remote)',
     )
+    if (process.env.AGENTS_SWARM_WORKSPACE === cwd) {
+      // A replacement runner owns the same PVC. Never reset away unlanded commits.
+      if (vcs.writeEnabled) {
+        const head = vcs.headBranch ?? vcs.baseBranch
+        assertCommandSuccess(await runner('git', ['checkout', head], { cwd }), `git checkout ${head}`)
+      }
+      return source
+    }
   } else {
     await mkdir(dirname(cwd), { recursive: true })
     if (await pathExists(cwd)) {

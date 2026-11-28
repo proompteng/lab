@@ -1,60 +1,42 @@
+# Install the codex-agent, google-agent, anypi-agent and github VCS provider first.
+# Replace the repository with one the specified Agents are authorized to access.
 apiVersion: swarm.proompteng.ai/v1alpha1
 kind: Swarm
 metadata:
-  name: platform-swarm
+  name: platform-review
   namespace: agents
 spec:
-  owner:
-    id: platform-owner
-    channel: swarm://owner/platform
-  domains:
-    - platform-reliability
-    - platform-evolution
-  objectives:
-    - continuously discover and implement control-plane improvements
-    - expand platform capabilities through measurable delivery gates
-  mode: assisted
-  timezone: UTC
-  cadence:
-    discoverEvery: 30m
-    planEvery: 1h
-    implementEvery: 1h
-    verifyEvery: 30m
-  discovery:
-    minCitations: 2
-    minConfidence: 0.75
-    sources:
-      - name: github-issues
-      - name: runtime-alerts
-  delivery:
-    repoAllowlist:
-      - example/platform
-    requiredChecks:
-      - lint
-      - type-check
-      - unit-tests
-    mergePolicy: merge-queue
-    deploymentTargets:
-      - agents
-  risk:
-    budgetRef: default-budget
-    approvalPolicyRef: default-approval
-    freezeAfterFailures: 3
-    freezeDuration: 60m
-  execution:
-    discover:
-      targetRef:
-        kind: AgentRun
-        name: agentrun-sample
-    plan:
-      targetRef:
-        kind: AgentRun
-        name: agentrun-sample
-    implement:
-      targetRef:
-        kind: OrchestrationRun
-        name: orchestrationrun-sample
-    verify:
-      targetRef:
-        kind: AgentRun
-        name: agentrun-sample
+  coordination:
+    title: Platform review
+    brief: |
+      Coordinate the API contract review and test fixture. Read the worker handoffs by sequence.
+      Ask the verifier to check the fixture before reporting the final result.
+    coordinator:
+      provider: codex
+      workspace: inherit
+    providers:
+      - name: codex
+        agentRef: codex-agent
+      - name: google
+        agentRef: google-agent
+      - name: anypi
+        agentRef: anypi-agent
+    vcs:
+      providerRef: github
+      repository: example/platform
+      baseBranch: main
+    steerMentions: true
+    workers:
+      - name: verifier
+        provider: google
+        workspace: inherit
+        brief: Review the API contract against current behavior and report gaps to @coordinator.
+      - name: fixture
+        provider: anypi
+        workspace: branch
+        brief: Add a focused regression fixture on your assigned branch and hand it off to @verifier.
+  monitor:
+    enabled: true
+    staleAfterSeconds: 300
+    checkIntervalSeconds: 30
+    steer: true

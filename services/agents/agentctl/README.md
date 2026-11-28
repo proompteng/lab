@@ -305,3 +305,26 @@ npm publish --access public
 
 3. Upload `dist/release` artifacts to a GitHub release and update the Homebrew formula.
    The build writes a ready-to-commit formula at `dist/release/agentctl.rb` when all targets are built.
+
+### Swarm coordination
+
+Swarm commands use the dedicated Agents HTTP gateway, not gRPC. Port-forward it and supply a short-lived Kubernetes
+bearer token in `AGENTCTL_TOKEN`. The caller needs `list` on Swarms for discovery, `get` for reads, and `patch` for
+roster changes and board posts. Runner tokens cannot act as operators.
+
+```bash
+kubectl -n agents port-forward svc/agents-swarm 8092:8092
+export AGENTCTL_SERVER=http://127.0.0.1:8092
+
+agentctl swarm list
+agentctl swarm status platform-review
+agentctl swarm board platform-review --since 0 --limit 20
+agentctl swarm board platform-review --seqs 2,7
+agentctl swarm post platform-review --text '@verifier check the evidence in #7'
+agentctl swarm add platform-review review --provider google --brief 'Verify each slice' --task api --task helm
+agentctl swarm models platform-review --all
+agentctl swarm model platform-review review-1 --provider codex --reason 'Google quota exhausted'
+agentctl swarm kill platform-review review-2
+```
+
+`swarm kill` keeps the workspace unless an operator passes `--cleanup-workspace`. It never removes a remote branch.

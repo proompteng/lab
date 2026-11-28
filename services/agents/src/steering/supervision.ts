@@ -189,6 +189,8 @@ export const inspectRun = async (run: Run, read: ReadTelemetry, now = Date.now()
     telemetrySource: source,
     telemetryError,
     heartbeatAt: snapshot?.heartbeatAt ?? null,
+    lastActivityAt: snapshot?.lastActivityAt ?? null,
+    threadId: snapshot?.threadId ? safe(snapshot.threadId) : null,
     paused: terminal ? false : (snapshot?.paused ?? null),
     model: asString(snapshot?.model ?? runner?.model) ? safe(String(snapshot?.model ?? runner?.model)) : null,
     effort: asString(snapshot?.effort ?? runner?.effort) ? safe(String(snapshot?.effort ?? runner?.effort)) : null,
