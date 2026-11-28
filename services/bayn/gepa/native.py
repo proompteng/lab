@@ -71,7 +71,8 @@ def evaluate(request, checkout, dependencies, output):
         [
             "bun",
             str(
-                Path(checkout) / "services/bayn/tools/jev/build-jev-instruction-variant.ts"
+                Path(checkout)
+                / "services/bayn/tools/jev/build-jev-instruction-variant.ts"
             ),
             "--spec",
             str(spec_path),

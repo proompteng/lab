@@ -179,7 +179,7 @@ jobs:
         ./src/intraday-replay/control-binding-command.test.ts
         ./src/intraday-replay/entry-timing-export.test.ts
         --parallel=2 --timeout=15000 &&
-        python3 -B -m unittest discover -s tools
+        python3 -B -m unittest discover -s tools/research/equities
 
   formal-verification:
     needs: changes

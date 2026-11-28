@@ -233,7 +233,7 @@ Reproduce from that private directory with:
 ```sh
 python3 services/bayn/tools/research/equities/sp100-universe-study.py \
   /tmp/bayn-jev-short-sp100/capture-expanded /private/new-study.json
-python3 -m unittest discover -s services/bayn/tools -p test_sp100_universe_study.py
+python3 -m unittest discover -s services/bayn/tools/research/equities -p test_sp100_universe_study.py
 ```
 
 The audit checks the issuer's original CSV hash and exact constituent rows, every successful response's bytes

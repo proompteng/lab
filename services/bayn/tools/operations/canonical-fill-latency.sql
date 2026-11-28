@@ -1,5 +1,5 @@
 -- psql -X -v source_revision=<verified deployed SHA> -v start_at=<UTC> -v end_at=<UTC> \
---   -f tools/canonical-fill-latency.sql
+--   -f tools/operations/canonical-fill-latency.sql
 -- Read-only account-scoped evidence. Verify the deployed revision covered the entire window separately:
 -- broker_events do not retain a per-event build revision. Order history timestamps are NOT fill clocks.
 \set ON_ERROR_STOP on
