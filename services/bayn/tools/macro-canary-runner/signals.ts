@@ -1,6 +1,6 @@
 import { Result } from 'effect'
 
-import { failure } from './contract'
+import { failure } from '@/tools/macro-canary-runner/contract'
 
 // Wave 5D's frozen base trial (proompteng/lab#16376).
 export const wave5dRevision = '12529c2cd54bcfc2f9f6ae8e4a11ab07817f9c54'
