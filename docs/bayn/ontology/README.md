@@ -5,7 +5,7 @@ catalog. Its links pin each definition and analysis to merged evidence. This cat
 it for execution, readiness, risk, reconciliation, or capital authority. A replay benchmark, catalog tag, or audit
 result cannot authorize an order.
 
-## Onboard the standby and mint a token
+## Onboard the standby
 
 1. After the [reviewed Bayn GitOps rollout](../../release-automation.md), verify the [cluster identity and context](../../runbooks/galactic-kubernetes-access.md).
    Check `kubectl -n bayn get endpointslice -l kubernetes.io/service-name=bayn-db-ro` and
@@ -28,10 +28,8 @@ result cannot authorize an order.
    Confirm the `bayn` database and its `public` schema are visible before applying (semantic compilation reports in
    `GET /api/semantic-compilation/status`). If the role cannot safely supply the required catalog metadata, stop;
    do not broaden its grants to work around ingestion.
-4. In **Settings → Tags**, add `Bayn canonical rule` once if absent. In the account menu, open **API Tokens**
-   (`/account/api-tokens`), create a token named `Bayn ontology seed sync`, and store the returned `auto_ontology_…`
-   value through the approved secret manager. Use a token with permissions to read the catalog and edit acronyms,
-   rules and custom analyses. Keep it out of Git, shell history, command arguments, and AgentRun artifacts.
+4. In **Settings → Tags**, add `Bayn canonical rule` once if absent. An existing admin session can publish the
+   reviewed entries through the private frontend. The CLI below accepts a publisher API token for unattended use.
 
 ## Validate and sync
 
