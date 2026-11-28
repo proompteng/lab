@@ -5,7 +5,7 @@ catalog. Its links pin each definition and analysis to merged evidence. This cat
 it for execution, readiness, risk, reconciliation, or capital authority. A replay benchmark, catalog tag, or audit
 result cannot authorize an order.
 
-## Onboard the standby and mint a token
+## Onboard the standby
 
 1. After the [reviewed Bayn GitOps rollout](../../release-automation.md), verify the [cluster identity and context](../../runbooks/galactic-kubernetes-access.md).
    Check `kubectl -n bayn get endpointslice -l kubernetes.io/service-name=bayn-db-ro` and
@@ -28,10 +28,8 @@ result cannot authorize an order.
    Confirm the `bayn` database and its `public` schema are visible before applying (semantic compilation reports in
    `GET /api/semantic-compilation/status`). If the role cannot safely supply the required catalog metadata, stop;
    do not broaden its grants to work around ingestion.
-4. In **Settings → Tags**, add `Bayn canonical rule` once if absent. In the account menu, open **API Tokens**
-   (`/account/api-tokens`), create a token named `Bayn ontology seed sync`, and store the returned `auto_ontology_…`
-   value through the approved secret manager. Use a token with permissions to read the catalog and edit acronyms,
-   rules and custom analyses. Keep it out of Git, shell history, command arguments, and AgentRun artifacts.
+4. In **Settings → Tags**, add `Bayn canonical rule` once if absent. An existing admin session can publish the
+   reviewed entries through the private frontend. The CLI below accepts a publisher API token for unattended use.
 
 ## Validate and sync
 
@@ -63,7 +61,8 @@ In 1.3.0 a rule is a saved search and tag, not an execution policy. The `Bayn [k
 invariant and sources; the search targets only the onboarded Bayn `public` schema. The rules API only lets sync
 rename, not change the search or tags. If one of those drifts, apply stops before any writes. Have a catalog operator
 review and reconcile that rule, including the tags it applied; the CLI intentionally does not delete/recreate it.
-Seed acronym names and `Bayn:` analysis names are reserved keys for this sync. Unrelated entries are left alone.
+Acronym names are global. The Agents bundle publishes `CNPG`. Bayn's `standby-only` rule describes its PostgreSQL
+replica. The Bayn publisher owns the acronym names in its seed and its `Bayn:` analysis names.
 
 ### SQL parameters and limits
 
@@ -83,12 +82,23 @@ not a live account-capability decision. Auction cutoffs refer to [Alpaca's order
 
 ### Execution quality through MCP
 
-After migration 0230 reaches the standby, verify both views appear in the Bayn catalog and sync the seed. Use
-`list_custom_analyses` in Auto Ontology MCP to find `Bayn: Daily execution order churn`,
-`Bayn: Daily execution fill slippage`, and `Bayn: Session fill fee drag`.
-Use `check_answerable` and `ask_question` with the `bayn` datasource and the relevant view below. For direct SQL,
+After migration 0230 reaches the standby, verify both views appear in the Bayn catalog and sync the seed. Use the
+UI's Analysis page or the [AgentRun gateway](../../agents/auto-ontology-mcp.md)'s `list_custom_analyses` tool
+to find `Bayn: Daily execution order churn`, `Bayn: Daily execution fill slippage`, and `Bayn: Session fill fee drag`.
+On the private NVIDIA MCP endpoint, use `check_answerable` and `ask_question` with a question about the relevant
+Bayn term. The server derives the database from the SQL and returns the executed query and rows. For direct SQL,
 bind the verified live account and an inclusive/exclusive pair of New York midnights. Daily rows cannot answer an
 intraday range.
+
+For a read-only release check, ask “Across all accounts and symbols, how many canceled orders does daily execution
+order churn report for the November 25, 2026 trading session?” Compare its SQL and result with this aggregate on
+the approved Bayn standby:
+
+```sql
+SELECT COALESCE(SUM(canceled_orders), 0) AS canceled_orders
+FROM public.execution_order_churn_daily
+WHERE session_date = DATE '2026-11-25';
+```
 
 - `public.execution_order_churn_daily` groups orders by the New York date of their first retained broker update and
   uses their latest status. This is not an as-of snapshot or a count of cancel requests. An order can be canceled
