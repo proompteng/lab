@@ -1866,10 +1866,61 @@ class CollectorTests(unittest.TestCase):
             observer.poll(now)
         self.assertEqual(observer.last_poll, now)
         self.assertIsNone(observer.today_catchup_runs)
-        self.assertEqual(len(observer.today_catchup_windows), 1)
+        # Interrupted 00:00..20:00 window is bisected into 00:00..10:00 and 10:00..20:00
+        # so subsequent retries make strict forward progress.
+        self.assertEqual(len(observer.today_catchup_windows), 2)
         self.assertEqual(
             self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 1
         )
+
+    def test_multipage_catchup_makes_forward_progress_across_polls(self):
+        api = GitHub("unused")
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        now = timestamp("2026-10-25T21:00:00Z")
+
+        def fake_get(path, conditional=False):
+            if "created=2026-10-25T00%3A00%3A00Z" not in path:
+                return {"total_count": 0, "workflow_runs": []}
+            if "&page=1" in path:
+                time.sleep(0.11)
+                return {
+                    "total_count": 101,
+                    "workflow_runs": [run() | {"id": 950001}],
+                }
+            if "&page=2" in path:
+                time.sleep(0.11)
+                return {
+                    "total_count": 101,
+                    "workflow_runs": [run() | {"id": 950002}],
+                }
+            return {"total_count": 0, "workflow_runs": []}
+
+        with (
+            patch("collector.TODAY_CATCHUP_BUDGET_SECONDS", 0.1),
+            patch.object(api, "pages", return_value=iter([])),
+            patch.object(api, "get", side_effect=fake_get),
+        ):
+            with patch("time.time", return_value=now):
+                observer.poll(now)
+            # Soft deadline stopped cleanly after page 1 while preserving the live iterator
+            self.assertIsNotNone(observer.today_catchup_runs)
+            self.assertEqual(
+                self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 1
+            )
+            with patch("time.time", return_value=now + 60):
+                observer.poll(now + 60)
+            with patch("time.time", return_value=now + 120):
+                observer.poll(now + 120)
+        self.assertIsNone(observer.today_catchup_runs)
+        ids = [
+            row["run_id"]
+            for row in self.store.db.execute(
+                "SELECT run_id FROM attempts ORDER BY run_id"
+            ).fetchall()
+        ]
+        self.assertEqual(ids, [950001, 950002])
 
 
 if __name__ == "__main__":

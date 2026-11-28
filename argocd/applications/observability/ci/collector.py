@@ -1544,12 +1544,12 @@ class Collector:
                 .replace("+00:00", "Z")
             )
 
-        catchup_deadline = time.monotonic() + TODAY_CATCHUP_BUDGET_SECONDS
+        started = time.monotonic()
+        soft_deadline = started + TODAY_CATCHUP_BUDGET_SECONDS
+        hard_deadline = started + TODAY_CATCHUP_BUDGET_SECONDS * 2
         try:
-            with before_deadline(catchup_deadline, "GitHub today catchup"):
-                while (
-                    time.monotonic() < catchup_deadline and self.api.remaining >= 2000
-                ):
+            with before_deadline(hard_deadline, "GitHub today catchup"):
+                while time.monotonic() < soft_deadline and self.api.remaining >= 2000:
                     if self.today_catchup_runs is None:
                         if not self.today_catchup_windows:
                             break
@@ -1575,8 +1575,16 @@ class Collector:
                         self.store.discover(run, now)
         except CollectionBudgetExceeded:
             # Defer slow catchup requests without failing foreground poll or active metrics.
+            # Subdivide interrupted windows so retries make forward progress instead of
+            # repeating page 1 indefinitely.
             if self.today_catchup_window is not None:
-                self.today_catchup_windows.appendleft(self.today_catchup_window)
+                start_ts, end_ts = self.today_catchup_window
+                if int(end_ts) - int(start_ts) > 1:
+                    mid_ts = float(int((start_ts + end_ts) // 2))
+                    self.today_catchup_windows.appendleft((mid_ts, end_ts))
+                    self.today_catchup_windows.appendleft((start_ts, mid_ts))
+                else:
+                    self.today_catchup_windows.appendleft(self.today_catchup_window)
             self.today_catchup_runs = None
             self.today_catchup_window = None
         except Exception:
