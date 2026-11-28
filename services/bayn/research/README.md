@@ -23,7 +23,7 @@ Galactic S3 archive (2016-01-04 .. 2023-12-29)
 ### 1. Export Dev-Split Cube on Galactic
 
 ```sh
-bun services/bayn/tools/export-dev-cube.ts \
+bun services/bayn/tools/research/dev-cube/export-dev-cube.ts \
   --out-dir /tmp/bayn-dev-cube \
   --dev-cutoff 2023-12-29 \
   --format jsonl.gz
