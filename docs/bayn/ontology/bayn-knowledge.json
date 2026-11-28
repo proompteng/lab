@@ -143,6 +143,22 @@
         "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/src/strategy/execution-model/passive-entry.ts",
         "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/docs/bayn/etf-noise-area-activation.md"
       ]
+    },
+    {
+      "name": "PEAD",
+      "description": "Post-Earnings Announcement Drift: multi-session residual return continuation following an earnings shock. In Bayn offline research (ALPHA-12 and ALPHA-15) across S&P 100 equities, PEAD must be constructed as a survivor-neutral stock-vs-stock long/short book. SEC EDGAR 8-K Item 2.02 and 10-Q/10-K verification cleanly separates earnings shocks from non-earnings noise on 2016-2023 dev, but daily-close execution with unconditional L1 no-trade bands failed the 2024-2026 sealed holdout gate (NO_PROMOTION).",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/943c72a8d5852595afc820abab31604620eeebeb/services/bayn/research/README.md",
+        "https://github.com/proompteng/lab/blob/943c72a8d5852595afc820abab31604620eeebeb/services/bayn/research/experiments/ledger.jsonl"
+      ]
+    },
+    {
+      "name": "EAP",
+      "description": "Earnings Announcement Premium (Frazzini-Lamont): pre-announcement drift ahead of scheduled quarterly earnings estimated strictly causally from prior-year same-quarter EDGAR filings or rolling quarterly cadence with zero future-date leakage. In ALPHA-15 dev tests (2016-2023), survivor-neutral sector-hedged EAP reached +1.065 Sharpe at 2 bp per side but suffered 39.9x annual one-way turnover (-0.370 Sharpe at 10 bp) and multi-year regime concentration.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/943c72a8d5852595afc820abab31604620eeebeb/services/bayn/research/README.md",
+        "https://github.com/proompteng/lab/blob/943c72a8d5852595afc820abab31604620eeebeb/services/bayn/research/experiments/ledger.jsonl"
+      ]
     }
   ],
   "rules": [
@@ -235,6 +251,24 @@
       "searchTerm": "execution_fill_slippage_daily",
       "sources": [
         "https://github.com/proompteng/lab/blob/8166466c0e2e4fdf2cd5ec1e584d541bcca36378/services/bayn/research/experiments/reports/alpha14-codex-ml-ontology.md"
+      ]
+    },
+    {
+      "key": "survivor-neutral-equity-ls",
+      "description": "Offline single-stock S&P 100 research strategies must use survivor-neutral stock-vs-stock dollar-neutral long/short books rather than long-only vs sector ETFs, which suffer severe survivorship bias. On sparse event books, force full exits when target weight returns to zero instead of applying unconditional L1 no-trade bands that accumulate stale dust positions.",
+      "searchTerm": "survivor_neutral_ls",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/943c72a8d5852595afc820abab31604620eeebeb/services/bayn/research/README.md",
+        "https://github.com/proompteng/lab/blob/943c72a8d5852595afc820abab31604620eeebeb/services/bayn/research/experiments/ledger.jsonl"
+      ]
+    },
+    {
+      "key": "causal-edgar-event-alignment",
+      "description": "Align SEC EDGAR 8-K Item 2.02 and 10-Q/10-K filings using acceptanceDateTime converted to America/New_York; filings accepted at or after 16:00 ET or on non-trading days map strictly to the next trading session. Never transmit post-2023-12-29 rows to external Colab GPUs and resolve ticker renames and predecessor CIK reorganizations before event studies.",
+      "searchTerm": "edgar_event_alignment",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/943c72a8d5852595afc820abab31604620eeebeb/services/bayn/research/README.md",
+        "https://github.com/proompteng/lab/blob/943c72a8d5852595afc820abab31604620eeebeb/services/bayn/research/experiments/ledger.jsonl"
       ]
     }
   ],
