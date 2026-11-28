@@ -85,6 +85,60 @@ describe('agents controller job-runtime module', () => {
     expect(resolveRunnerServiceAccount({})).toBe('runner-default')
   })
 
+  it.each(['codex-app-server', 'agy-cli'])('projects a steering-only identity into %s Jobs', async (adapter) => {
+    setEnv('AGENTS_STEERING_RUNNER_URL', 'http://agents-runner-steering.agents.svc.cluster.local:8091')
+    const resources: Record<string, unknown>[] = []
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        resources.push(resource)
+        return { ...resource, metadata: { ...(resource.metadata as object), uid: 'job-uid' } }
+      }),
+    }
+    const ref = await submitJobRun(
+      kube as never,
+      { metadata: { name: 'steerable', uid: 'run-uid', namespace: 'agents' }, spec: {} },
+      { metadata: { name: 'agent' }, spec: {} },
+      {
+        metadata: { name: 'provider' },
+        spec: {
+          adapter: { type: adapter, codex: { prompt: 'prompt' }, agy: { prompt: 'prompt' } },
+          workload: { serviceAccountName: 'provider-runner', automountServiceAccountToken: false },
+        },
+      },
+      { summary: 'Run summary' },
+      null,
+      'agents',
+      'registry.example/agents-codex-runner:tag',
+      'job',
+    )
+    expect(ref.uid).toBe('job-uid')
+    const podSpec = readJobPodSpec(resources.find((resource) => resource.kind === 'Job'))
+    expect(podSpec.serviceAccountName).toBe('provider-runner')
+    expect(podSpec.automountServiceAccountToken).toBe(false)
+    expect(podSpec.volumes).toContainEqual({
+      name: 'agents-steering-identity',
+      projected: {
+        sources: [{ serviceAccountToken: { audience: 'agents-steering', expirationSeconds: 600, path: 'token' } }],
+      },
+    })
+    const [runner] = podSpec.containers as Record<string, unknown>[]
+    expect(runner?.ports).toBeUndefined()
+    expect(runner?.volumeMounts).toContainEqual({
+      name: 'agents-steering-identity',
+      mountPath: '/var/run/secrets/agents-steering',
+      readOnly: true,
+    })
+    expect(runner?.env).toEqual(
+      expect.arrayContaining([
+        { name: 'AGENT_RUN_NAME', value: 'steerable' },
+        { name: 'AGENT_RUN_UID', value: 'run-uid' },
+        { name: 'AGENTS_STEERING_TOKEN_PATH', value: '/var/run/secrets/agents-steering/token' },
+      ]),
+    )
+    expect(resources.map(({ kind }) => kind)).not.toContain('RoleBinding')
+  })
+
   it.each([
     { projected: true, optIn: undefined, override: undefined, automount: false },
     { projected: true, optIn: true, override: undefined, automount: true },
