@@ -1,10 +1,22 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { applyRunnerArtifacts, loadRunnerSpec, loadRunSpec, resolveConfig, type AnypiConfig } from './config'
 import { createLogger } from './logger'
 import { runPiAgent } from './pi-session'
 import { verifyRequiredRuntimeTools } from './runtime-preflight'
+import {
+  buildSteeringFollowUpPrompt,
+  createAnypiSteering,
+  createAnypiSteeringTransport,
+  createAnypiTelemetry,
+  createAnypiWorkspaceDiffReader,
+  encodeAnypiRunnerStatus,
+  formatSteeringPrompt,
+  type AnypiSteeringController,
+  type AnypiTelemetry,
+} from './steering'
 import {
   buildAgentPrompt,
   buildCiRepairPrompt,
@@ -40,8 +52,6 @@ const timestampUtc = () => new Date().toISOString()
 
 const toErrorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
-const sleep = async (ms: number) => await new Promise((resolve) => setTimeout(resolve, ms))
-
 export const normalizeConventionalSummary = (raw: string | undefined, fallback: string) => {
   const summary = (raw?.trim() || fallback)
     .replace(/\s+/g, ' ')
@@ -52,7 +62,13 @@ export const normalizeConventionalSummary = (raw: string | undefined, fallback: 
 
 const writeStatus = async (path: string, status: AnypiStatus) => {
   await mkdir(dirname(path), { recursive: true })
-  await writeFile(path, `${JSON.stringify(status, null, 2)}\n`, 'utf8')
+  const encoded = encodeAnypiRunnerStatus(status)
+  if (encoded.logLine) {
+    await new Promise<void>((resolve, reject) => {
+      process.stdout.write(encoded.logLine!, (error) => (error ? reject(error) : resolve()))
+    })
+  }
+  await writeFile(path, encoded.message, 'utf8')
 }
 
 export const buildCommitMessage = (runSpec: AgentRunSpecPayload) => {
@@ -166,6 +182,7 @@ const baseStatus = (
   headBranch: git?.headBranch,
   worktree: config.worktree,
   model: config.model,
+  effort: config.thinkingLevel,
   providerModel: `${config.provider}/${config.model}`,
   thinkingLevel: config.thinkingLevel,
   contextWindow: config.contextWindow,
@@ -229,8 +246,11 @@ const runValidationPass = async (
   runSpec: AgentRunSpecPayload,
   worktree: string,
   log: (message: string) => Promise<void>,
+  signal?: AbortSignal,
 ) => {
-  const rawResults = await runValidationCommands(commands, git, worktree, log)
+  signal?.throwIfAborted()
+  const rawResults = await runValidationCommands(commands, git, worktree, log, signal)
+  signal?.throwIfAborted()
   const results = rawResults.map((result): ValidationResult => ({ ...result, ok: result.exitCode === 0 }))
   if (!failedValidation(results) && git) {
     const policyFailure = await validateChangedFilePolicy(git, runSpec)
@@ -242,17 +262,23 @@ const runValidationPass = async (
   return results
 }
 
-const waitForModelEndpoint = async (config: AnypiConfig, log: (message: string) => Promise<void>) => {
+const waitForModelEndpoint = async (
+  config: AnypiConfig,
+  log: (message: string) => Promise<void>,
+  signal?: AbortSignal,
+) => {
   const modelsUrl = `${config.baseUrl.replace(/\/+$/, '')}/models`
   const deadline = Date.now() + config.modelReadyTimeoutSeconds * 1000
   let lastError = 'not checked'
 
   while (Date.now() < deadline) {
+    signal?.throwIfAborted()
     try {
       const response = await fetch(modelsUrl, {
         headers: {
           Authorization: `Bearer ${config.apiKey}`,
         },
+        signal,
       })
       if (response.ok) {
         await log(`model endpoint ready: ${modelsUrl}`)
@@ -260,10 +286,11 @@ const waitForModelEndpoint = async (config: AnypiConfig, log: (message: string) 
       }
       lastError = `${response.status} ${response.statusText}`.trim()
     } catch (error) {
+      if (signal?.aborted) throw error
       lastError = toErrorMessage(error)
     }
     await log(`model endpoint not ready: ${modelsUrl} (${lastError})`)
-    await sleep(10_000)
+    await delay(10_000, undefined, { signal })
   }
 
   throw new Error(`model endpoint not ready after ${config.modelReadyTimeoutSeconds}s: ${modelsUrl} (${lastError})`)
@@ -279,7 +306,36 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
   const validationPlan = resolveValidationPlan(runSpec, config.validationCommands, config.validationPolicy)
   const status = baseStatus(config, runSpec, git, validationPlan)
 
+  const abortController = new AbortController()
+  const onSignal = (signal: NodeJS.Signals) => {
+    abortController.abort(new Error(`Anypi received ${signal}`))
+  }
+  const steeringTransport = createAnypiSteeringTransport(env)
+  const telemetryEnabled = Boolean(steeringTransport || env.AGENT_RUN_UID?.trim())
+  const telemetry: AnypiTelemetry | undefined = telemetryEnabled
+    ? createAnypiTelemetry({
+        model: config.model,
+        effort: config.thinkingLevel,
+        podName: env.AGENT_RUN_POD_NAME,
+        signal: abortController.signal,
+      })
+    : undefined
+  const steering: AnypiSteeringController | undefined = steeringTransport
+    ? createAnypiSteering({
+        transport: steeringTransport,
+        telemetry,
+        signal: abortController.signal,
+      })
+    : undefined
+
+  if (telemetryEnabled) {
+    process.once('SIGTERM', onSignal)
+    process.once('SIGINT', onSignal)
+  }
+
   try {
+    telemetry?.start()
+    steering?.start()
     await writeStatus(config.statusPath, status)
     await logger.info(`starting Anypi for ${status.runName ?? 'unknown run'}`)
     await logger.info(`prompt variant: ${status.promptVariant} ${status.promptHash}`)
@@ -288,12 +344,18 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
     }
     await verifyRequiredRuntimeTools(config.requiredTools, config.workspace, logger.info)
     await prepareRepository(config, git, logger.info)
-    await waitForModelEndpoint(config, logger.info)
+    if (telemetry) {
+      telemetry.setDiffReader(await createAnypiWorkspaceDiffReader(config.worktree, abortController.signal))
+      await telemetry.refreshDiff(abortController.signal)
+    }
+    await waitForModelEndpoint(config, logger.info, abortController.signal)
     const prompt = buildAgentPrompt(runSpec, config.worktree)
     status.promptChars = prompt.length
     const systemPrompt = config.allowSystemPromptOverride ? runSpec.systemPrompt : undefined
 
     let piText = ''
+    let turnCounter = 0
+    let followUpCounter = 0
     const sessionFiles: string[] = []
     const recordPiResult = async (result: Awaited<ReturnType<typeof runPiAgent>>, label?: string) => {
       piText = piText ? `${piText}\n\n${label ? `## ${label}\n` : ''}${result.text}` : result.text
@@ -305,6 +367,74 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
       }
     }
 
+    const drainFollowUpDirectives = async (labelPrefix: string): Promise<boolean> => {
+      if (!steering) return false
+      let ranFollowUp = false
+      while (true) {
+        const followUpDirectives = await steering.boundary()
+        if (followUpDirectives.length === 0) break
+        ranFollowUp = true
+        const followUpIndex = ++followUpCounter
+        let started = false
+        try {
+          const followUpResult = await runPiAgent(
+            config,
+            buildSteeringFollowUpPrompt(followUpDirectives, config.worktree),
+            logger.info,
+            {
+              sessionLabel: `${labelPrefix}-steering-${followUpIndex}`,
+              systemPrompt,
+              steering,
+              telemetry,
+              turnId: `turn-${++turnCounter}`,
+              abortSignal: abortController.signal,
+              onTurnStart: () => {
+                started = true
+                steering.settle(followUpDirectives, 'applied')
+              },
+            },
+          )
+          await recordPiResult(followUpResult, `Supervisor steering ${followUpIndex}`)
+          status.agentAttempts += 1
+          await writeStatus(config.statusPath, status)
+        } catch (error) {
+          if (!started) steering.settle(followUpDirectives, 'rejected', 'Follow-up turn did not start')
+          throw error
+        }
+      }
+      return ranFollowUp
+    }
+
+    const runSteeredPiTurn = async (basePrompt: string, sessionLabel: string, label?: string) => {
+      const preDirectives = (await steering?.boundary()) ?? []
+      const effectivePrompt =
+        preDirectives.length > 0 ? `${basePrompt}\n\n${formatSteeringPrompt(preDirectives)}` : basePrompt
+      let started = false
+      try {
+        const result = await runPiAgent(config, effectivePrompt, logger.info, {
+          sessionLabel,
+          systemPrompt,
+          steering,
+          telemetry,
+          turnId: `turn-${++turnCounter}`,
+          abortSignal: abortController.signal,
+          onTurnStart: () => {
+            started = true
+            if (preDirectives.length > 0) steering?.settle(preDirectives, 'applied')
+          },
+        })
+        await recordPiResult(result, label)
+        status.agentAttempts += 1
+        await writeStatus(config.statusPath, status)
+      } catch (error) {
+        if (!started && preDirectives.length > 0) {
+          steering?.settle(preDirectives, 'rejected', 'Follow-up turn did not start')
+        }
+        throw error
+      }
+      await drainFollowUpDirectives(sessionLabel)
+    }
+
     for (let attempt = 0; attempt <= config.noChangeRepairAttempts; attempt += 1) {
       const nextPrompt =
         attempt === 0
@@ -314,15 +444,11 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
               maxAttempts: config.noChangeRepairAttempts,
               worktree: config.worktree,
             })
-      await recordPiResult(
-        await runPiAgent(config, nextPrompt, logger.info, {
-          sessionLabel: attempt === 0 ? 'initial' : `no-change-repair-${attempt}`,
-          systemPrompt,
-        }),
+      await runSteeredPiTurn(
+        nextPrompt,
+        attempt === 0 ? 'initial' : `no-change-repair-${attempt}`,
         attempt === 0 ? undefined : `No-change repair ${attempt}`,
       )
-      status.agentAttempts = attempt + 1
-      await writeStatus(config.statusPath, status)
 
       const changed = await gitStatusShort(config.worktree, git?.env)
       const commitsAhead = git ? await countCommitsAhead(git) : 0
@@ -337,52 +463,59 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
 
     const validationCommands = status.validationPlan.commands
     let validationResults: ValidationResult[] = []
-    for (let attempt = 0; attempt <= config.validationRepairAttempts; attempt += 1) {
-      validationResults = await runValidationPass(validationCommands, git, runSpec, config.worktree, logger.info)
-      status.validationAttempts = attempt + 1
-      status.validations = validationResults
-      await writeStatus(config.statusPath, status)
-
-      const failed = failedValidation(validationResults)
-      if (!failed) break
-      if (attempt >= config.validationRepairAttempts) throw new Error(formatValidationError(failed))
-
-      await logger.error(
-        `${formatValidationError(failed)}; starting validation repair ${attempt + 1}/${config.validationRepairAttempts}`,
-      )
-      const beforeRepair = await getWorktreeProgress(git, config.worktree)
-      const repairPrompt = buildValidationRepairPrompt({
-        attempt: attempt + 1,
-        maxAttempts: config.validationRepairAttempts,
-        worktree: config.worktree,
-        results: validationResults,
-      })
-      const repairResult = await runPiAgent(config, repairPrompt, logger.info, {
-        sessionLabel: `validation-repair-${attempt + 1}`,
-        systemPrompt,
-      })
-      status.agentAttempts += 1
-      piText = `${piText}\n\n## Validation repair ${attempt + 1}\n${repairResult.text}`
-      status.tools = mergeTools(status.tools, repairResult.tools)
-      if (repairResult.sessionFile) {
-        sessionFiles.push(repairResult.sessionFile)
-        status.sessionFile = repairResult.sessionFile
-        status.sessionFiles = sessionFiles
-      }
-      const afterRepair = await getWorktreeProgress(git, config.worktree)
-      if (!hasWorktreeProgress(beforeRepair, afterRepair)) {
-        throw new Error(
-          `${formatValidationError(failed)}; validation repair ${attempt + 1} produced no worktree changes`,
+    const runValidationWithRepairs = async () => {
+      for (let attempt = 0; attempt <= config.validationRepairAttempts; attempt += 1) {
+        await drainFollowUpDirectives('pre-validation')
+        validationResults = await runValidationPass(
+          validationCommands,
+          git,
+          runSpec,
+          config.worktree,
+          logger.info,
+          abortController.signal,
         )
+        status.validationAttempts += 1
+        status.validations = validationResults
+        await writeStatus(config.statusPath, status)
+
+        const failed = failedValidation(validationResults)
+        if (!failed) return
+        if (attempt >= config.validationRepairAttempts) throw new Error(formatValidationError(failed))
+
+        await logger.error(
+          `${formatValidationError(failed)}; starting validation repair ${attempt + 1}/${config.validationRepairAttempts}`,
+        )
+        const beforeRepair = await getWorktreeProgress(git, config.worktree)
+        const repairPrompt = buildValidationRepairPrompt({
+          attempt: attempt + 1,
+          maxAttempts: config.validationRepairAttempts,
+          worktree: config.worktree,
+          results: validationResults,
+        })
+        await runSteeredPiTurn(repairPrompt, `validation-repair-${attempt + 1}`, `Validation repair ${attempt + 1}`)
+        const afterRepair = await getWorktreeProgress(git, config.worktree)
+        if (!hasWorktreeProgress(beforeRepair, afterRepair)) {
+          throw new Error(
+            `${formatValidationError(failed)}; validation repair ${attempt + 1} produced no worktree changes`,
+          )
+        }
       }
+    }
+
+    await runValidationWithRepairs()
+    while (await drainFollowUpDirectives('pre-commit')) {
+      await runValidationWithRepairs()
     }
 
     let pullRequest: PullRequestResult | undefined
     if (git) {
+      abortController.signal.throwIfAborted()
       const commit = await commitIfNeeded(git, buildCommitMessage(runSpec))
       if (!commit) throw new Error('Anypi produced no commits relative to the base branch')
       status.commit = commit
+      abortController.signal.throwIfAborted()
       await pushBranch(git)
+      abortController.signal.throwIfAborted()
       pullRequest = await createOrUpdatePullRequest(git, {
         title: buildPullRequestTitle(runSpec),
         body: await buildPullRequestBody({ runSpec, status, git, piText }),
@@ -398,9 +531,11 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
               timeoutSeconds: config.ciCheckTimeoutSeconds,
               intervalSeconds: config.ciCheckIntervalSeconds,
               requiredOnly: config.ciRequiredOnly,
+              signal: abortController.signal,
             },
             logger.info,
           )
+          abortController.signal.throwIfAborted()
           status.ciAttempts = attempt + 1
           status.ci = ci
           await writeStatus(config.statusPath, status)
@@ -409,35 +544,55 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
           if (attempt >= config.ciRepairAttempts) throw new Error(formatCiError(ci))
 
           await logger.error(`${formatCiError(ci)}; starting ci repair ${attempt + 1}/${config.ciRepairAttempts}`)
-          const repairResult = await runPiAgent(
-            config,
+          await runSteeredPiTurn(
             buildCiRepairPrompt({
               attempt: attempt + 1,
               maxAttempts: config.ciRepairAttempts,
               worktree: config.worktree,
               summary: formatCiRepairSummary(ci),
             }),
-            logger.info,
-            {
-              sessionLabel: `ci-repair-${attempt + 1}`,
-              systemPrompt,
-            },
+            `ci-repair-${attempt + 1}`,
+            `CI repair ${attempt + 1}`,
           )
-          await recordPiResult(repairResult, `CI repair ${attempt + 1}`)
-          status.agentAttempts += 1
 
-          validationResults = await runValidationPass(validationCommands, git, runSpec, config.worktree, logger.info)
+          validationResults = await runValidationPass(
+            validationCommands,
+            git,
+            runSpec,
+            config.worktree,
+            logger.info,
+            abortController.signal,
+          )
           status.validationAttempts += 1
           status.validations = validationResults
           await writeStatus(config.statusPath, status)
           const failed = failedValidation(validationResults)
           if (failed) throw new Error(formatValidationError(failed))
 
+          while (await drainFollowUpDirectives(`ci-pre-commit-${attempt + 1}`)) {
+            validationResults = await runValidationPass(
+              validationCommands,
+              git,
+              runSpec,
+              config.worktree,
+              logger.info,
+              abortController.signal,
+            )
+            status.validationAttempts += 1
+            status.validations = validationResults
+            await writeStatus(config.statusPath, status)
+            const steeredFailed = failedValidation(validationResults)
+            if (steeredFailed) throw new Error(formatValidationError(steeredFailed))
+          }
+
+          abortController.signal.throwIfAborted()
           const previousCommit: string | undefined = status.commit
           const repairedCommit = await commitIfNeeded(git, buildCommitMessage(runSpec))
           if (!repairedCommit || repairedCommit === previousCommit) throw new Error('CI repair produced no new commit')
           status.commit = repairedCommit
+          abortController.signal.throwIfAborted()
           await pushBranch(git)
+          abortController.signal.throwIfAborted()
           pullRequest = await createOrUpdatePullRequest(git, {
             title: buildPullRequestTitle(runSpec),
             body: await buildPullRequestBody({ runSpec, status, git, piText }),
@@ -446,6 +601,7 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
           await writeStatus(config.statusPath, status)
         }
 
+        abortController.signal.throwIfAborted()
         pullRequest = await createOrUpdatePullRequest(git, {
           title: buildPullRequestTitle(runSpec),
           body: await buildPullRequestBody({ runSpec, status, git, piText }),
@@ -455,6 +611,11 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
       }
     }
 
+    abortController.signal.throwIfAborted()
+    await steering?.close()
+    if (telemetry) {
+      status.telemetry = await telemetry.finish()
+    }
     status.status = 'succeeded'
     status.finishedAt = timestampUtc()
     await writeStatus(config.statusPath, status)
@@ -464,8 +625,20 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
     status.status = 'failed'
     status.finishedAt = timestampUtc()
     status.error = toErrorMessage(error)
+    telemetry?.recordError(status.error)
+    await steering?.close()
+    if (telemetry) {
+      status.telemetry = await telemetry.finish()
+    }
     await writeStatus(config.statusPath, status)
     await logger.error(status.error)
     throw error
+  } finally {
+    if (telemetryEnabled) {
+      process.off('SIGTERM', onSignal)
+      process.off('SIGINT', onSignal)
+    }
+    await steering?.close()
+    await telemetry?.finish()
   }
 }

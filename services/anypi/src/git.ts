@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { chmod, mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { runCommand, runShell } from './command'
 import type { AnypiConfig } from './config'
@@ -40,8 +41,6 @@ const envFlag = (value: string | undefined, fallback: boolean) => {
 }
 
 const trimTrailingSlash = (value: string) => value.replace(/\/+$/, '')
-
-const sleep = async (ms: number) => await new Promise((resolve) => setTimeout(resolve, ms))
 
 const repositoryOwner = (repository: string) => repository.split('/')[0]
 
@@ -375,14 +374,17 @@ export const runValidationCommands = async (
   git: GitContext | null,
   worktree: string,
   log: (message: string) => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<CommandResult[]> => {
   const results: CommandResult[] = []
   for (const command of commands) {
+    signal?.throwIfAborted()
     await log(`validation: ${command}`)
     const result = await runShell(command, {
       cwd: worktree,
       env: git?.env,
       allowFailure: true,
+      signal,
       onOutput: async (chunk) => {
         if (chunk.trim()) await log(chunk.trimEnd())
       },
@@ -445,6 +447,7 @@ export const waitForPullRequestChecks = async (
     timeoutSeconds: number
     intervalSeconds: number
     requiredOnly: boolean
+    signal?: AbortSignal
   },
   log: (message: string) => Promise<void>,
 ): Promise<CiWaitResult> => {
@@ -456,6 +459,7 @@ export const waitForPullRequestChecks = async (
   let effectiveRequiredOnly = options.requiredOnly
 
   while (Date.now() <= deadline) {
+    options.signal?.throwIfAborted()
     attempts += 1
     const readChecks = async (requiredOnly: boolean) => {
       const args = [
@@ -472,6 +476,7 @@ export const waitForPullRequestChecks = async (
         cwd: git.worktree,
         env: git.env,
         allowFailure: true,
+        signal: options.signal,
       })
     }
 
@@ -484,6 +489,7 @@ export const waitForPullRequestChecks = async (
       }
       lastChecks = isNoChecksReportedResult(result) ? [] : parseCiChecksResult(result)
     } catch (error) {
+      if (options.signal?.aborted) throw error
       return {
         ok: false,
         status: 'unavailable',
@@ -501,7 +507,7 @@ export const waitForPullRequestChecks = async (
 
     if (lastChecks.length === 0) {
       lastSummary = 'no pull request checks reported yet'
-      await sleep(options.intervalSeconds * 1000)
+      await delay(options.intervalSeconds * 1000, undefined, { signal: options.signal })
       continue
     }
     if (summary.failed.length > 0) {
@@ -527,7 +533,7 @@ export const waitForPullRequestChecks = async (
       }
     }
 
-    await sleep(options.intervalSeconds * 1000)
+    await delay(options.intervalSeconds * 1000, undefined, { signal: options.signal })
   }
 
   return {

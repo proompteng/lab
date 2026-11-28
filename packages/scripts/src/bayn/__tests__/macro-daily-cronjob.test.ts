@@ -83,14 +83,15 @@ test('each macro sleeve can only run in shadow and receives only its own account
     jobTemplate: { spec: { backoffLimit: 1, activeDeadlineSeconds: 600 } },
   })
   const { containers, volumes } = pod(macro)
-  expect(containers.map(({ name }) => name)).toEqual(['macro-core', 'macro-canary'])
+  expect(containers.map(({ name }) => name)).toEqual(['macro-core', 'macro-canary', 'macro-v3'])
   expect(volumes.filter(({ secret }) => secret !== undefined)).toEqual([])
-  for (const [container, sleeve, entrypoint] of [
-    [containers[0], 'core', 'run-macro-etf-core-rebalance'],
-    [containers[1], 'canary', 'run-macro-canary-etf-rebalance'],
+  for (const [container, sleeve, secretSleeve, entrypoint] of [
+    [containers[0], 'core', 'core', 'run-macro-etf-core-rebalance'],
+    [containers[1], 'canary', 'canary', 'run-macro-canary-etf-rebalance'],
+    [containers[2], 'macro-v3', 'core', 'run-macro-v3-rebalance'],
   ] as const) {
-    const name = `bayn-alpaca-macro-${sleeve}-auth`
-    const prefix = `BAYN_MACRO_${sleeve.toUpperCase()}_ALPACA`
+    const name = `bayn-alpaca-macro-${secretSleeve}-auth`
+    const prefix = `BAYN_MACRO_${secretSleeve.toUpperCase()}_ALPACA`
     expect(secretRefs(container)).toEqual({
       [`${prefix}_ACCOUNT_ID`]: { name, key: 'account-id' },
       [`${prefix}_KEY_ID`]: { name, key: 'key-id' },
@@ -102,7 +103,8 @@ test('each macro sleeve can only run in shadow and receives only its own account
     expect([...invocation.matchAll(/--mode(?:\s+|=)(\S+)/g)].map((match) => match[1])).toEqual(['shadow'])
     expect(invocation).not.toMatch(/\b(paper-submit|live)\b/)
     if (sleeve === 'core') expect(invocation).toContain('--profile F4')
-    if (sleeve === 'core') expect(invocation).toContain('--exclude-symbols ""')
+    if (sleeve === 'core' || sleeve === 'macro-v3') expect(invocation).toContain('--exclude-symbols ""')
+    expect(invocation).toContain(`dir=/tmp/bayn-macro-sleeves/${sleeve}`)
     expect(invocation).toContain('--capital-budget-usd 10000')
   }
 })
@@ -121,6 +123,8 @@ test('scorecard has only the audit login, Paper account ID, TLS trust, and a rea
   const [container] = pod(scorecard).containers
   expect(container.command).toEqual(['node', 'dist/bayn-daily-scorecard.js'])
   expect(container.args).toContain('--postgres')
+  expect(container.args).toContain('--macro-v3-dir')
+  expect(container.args).toContain('/tmp/bayn-macro-sleeves/macro-v3')
   expect(container.env).toEqual([
     {
       name: 'BAYN_SCORECARD_POSTGRES_USERNAME',
