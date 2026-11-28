@@ -4,10 +4,9 @@ import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 import {
-  AuthStorage,
   createAgentSession,
   createExtensionRuntime,
-  ModelRegistry,
+  ModelRuntime,
   type ResourceLoader,
   SessionManager,
   SettingsManager,
@@ -144,7 +143,9 @@ const createResourceLoader = async (worktree: string, systemPrompt: string): Pro
     getThemes: () => ({ themes: [], diagnostics: [] }),
     getAgentsFiles: () => ({ agentsFiles }),
     getSystemPrompt: () => systemPrompt,
+    getSystemPromptSource: () => undefined,
     getAppendSystemPrompt: () => [],
+    getAppendSystemPromptSources: () => [],
     extendResources: () => {},
     reload: async () => {},
   }
@@ -190,9 +191,13 @@ export const runPiAgent = async (
   const attemptSessionDir = resolveAttemptSessionDir(config.sessionDir, options.sessionLabel)
   await mkdir(attemptSessionDir, { recursive: true })
 
-  const authStorage = AuthStorage.create(config.authPath)
-  const modelRegistry = ModelRegistry.create(authStorage, config.modelsPath)
-  const model = modelRegistry.find(config.provider, config.model)
+  const modelRuntime = await ModelRuntime.create({
+    authPath: config.authPath,
+    modelsPath: config.modelsPath,
+    allowModelNetwork: false,
+    refreshOnCreate: false,
+  })
+  const model = modelRuntime.getModel(config.provider, config.model)
   if (!model) throw new Error(`Pi model not found: ${config.provider}/${config.model}`)
 
   const systemPrompt = resolveEffectiveSystemPrompt(config, options.systemPrompt)
@@ -207,8 +212,7 @@ export const runPiAgent = async (
   const { session, modelFallbackMessage } = await createAgentSession({
     cwd: config.worktree,
     agentDir: config.agentDir,
-    authStorage,
-    modelRegistry,
+    modelRuntime,
     model,
     thinkingLevel: config.thinkingLevel,
     resourceLoader,

@@ -88,8 +88,8 @@ export type AnypiTelemetrySnapshot = {
 
 export type AnypiSteerableSession = {
   readonly isStreaming: boolean
-  steer: (text: string) => Promise<void>
-  followUp?: (text: string) => Promise<void>
+  steer: (text: string) => Promise<unknown>
+  followUp?: (text: string) => Promise<unknown>
   abort: () => Promise<void>
 }
 

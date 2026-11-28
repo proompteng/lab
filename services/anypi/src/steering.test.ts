@@ -1,11 +1,19 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
+import {
+  createAgentSession,
+  createExtensionRuntime,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+} from '@earendil-works/pi-coding-agent'
 import { describe, expect, test, vi } from 'vitest'
 
+import { resolveConfig, writeModelsFile } from './config'
 import {
   AnypiSteeringRequestError,
   buildSteeringFollowUpPrompt,
@@ -405,6 +413,69 @@ describe('Anypi live steering', () => {
       expect(output).not.toContain('echo hidden')
     } finally {
       await rm(worktree, { recursive: true, force: true })
+    }
+  })
+
+  test('loads Flamingo models.json and binds a real pi-coding-agent 1.7.0 AgentSession', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'anypi-pi-sdk-170-'))
+    try {
+      const worktree = join(root, 'lab')
+      await mkdir(worktree, { recursive: true })
+      const config = resolveConfig({
+        ANYPI_WORKSPACE: root,
+        ANYPI_WORKTREE: worktree,
+        ANYPI_AGENT_DIR: join(root, '.anypi'),
+      })
+      await mkdir(config.agentDir, { recursive: true })
+      await writeFile(config.authPath, '{}\n', 'utf8')
+      await writeModelsFile(config)
+
+      const modelRuntime = await ModelRuntime.create({
+        authPath: config.authPath,
+        modelsPath: config.modelsPath,
+        allowModelNetwork: false,
+        refreshOnCreate: false,
+      })
+      const model = modelRuntime.getModel(config.provider, config.model)
+      expect(model).toBeDefined()
+      expect(model?.id).toBe('qwen38-flamingo')
+
+      const { session } = await createAgentSession({
+        cwd: worktree,
+        agentDir: config.agentDir,
+        modelRuntime,
+        model,
+        thinkingLevel: config.thinkingLevel,
+        tools: config.tools,
+        sessionManager: SessionManager.inMemory(worktree),
+        settingsManager: SettingsManager.inMemory({ defaultProjectTrust: 'never', quietStartup: true }),
+        resourceLoader: {
+          getExtensions: () => ({ extensions: [], errors: [], runtime: createExtensionRuntime() }),
+          getSkills: () => ({ skills: [], diagnostics: [] }),
+          getPrompts: () => ({ prompts: [], diagnostics: [] }),
+          getThemes: () => ({ themes: [], diagnostics: [] }),
+          getAgentsFiles: () => ({ agentsFiles: [] }),
+          getSystemPrompt: () => 'Test system prompt',
+          getSystemPromptSource: () => undefined,
+          getAppendSystemPrompt: () => [],
+          getAppendSystemPromptSources: () => [],
+          extendResources: () => {},
+          reload: async () => {},
+        },
+      })
+      try {
+        const queue = createInMemoryQueue()
+        const steering = createAnypiSteering({ transport: queue.transport, pollIntervalMs: 1_000 })
+        const binding = steering.bindSession(session)
+        expect(session.isStreaming).toBe(false)
+        expect(session.getActiveToolNames().length).toBeGreaterThan(0)
+        binding.unbind()
+        await steering.close()
+      } finally {
+        session.dispose()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
     }
   })
 })
