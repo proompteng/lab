@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { parse } from 'yaml'
+import { parse, parseAllDocuments } from 'yaml'
 
 type SecretRef = { name: string; key: string }
 type Container = {
@@ -39,8 +39,9 @@ type CronJob = {
   }
 }
 
-const read = (filename: string) =>
-  parse(readFileSync(resolve(import.meta.dir, '../../../../../argocd/applications/bayn', filename), 'utf8'))
+const readManifest = (filename: string) =>
+  readFileSync(resolve(import.meta.dir, '../../../../../argocd/applications/bayn', filename), 'utf8')
+const read = (filename: string) => parse(readManifest(filename))
 const macroFile = 'macro-daily-sleeves-cronjob.yaml'
 const scorecardFile = 'daily-scorecard-cronjob.yaml'
 const macro = read(macroFile) as CronJob
@@ -118,6 +119,43 @@ test('scorecard is enabled with bounded job retention', () => {
   })
 })
 
+test('one RBD claim hands receipts from the macro Pod to the read-only scorecard without replacing the old claim', () => {
+  const claimFile = 'macro-daily-sleeves-receipts.yaml'
+  const legacyClaim = 'bayn-macro-daily-sleeves-receipts'
+  const rbdClaim = 'bayn-macro-daily-sleeves-receipts-rbd'
+  const retain = { 'argocd.argoproj.io/sync-options': 'Prune=false,Delete=false' }
+  expect(kustomization.resources).toContain(claimFile)
+  expect(parseAllDocuments(readManifest(claimFile)).map((document) => document.toJSON())).toMatchObject([
+    {
+      kind: 'PersistentVolumeClaim',
+      metadata: { name: legacyClaim, annotations: retain },
+      spec: {
+        storageClassName: 'rook-cephfs',
+        accessModes: ['ReadWriteMany'],
+        resources: { requests: { storage: '1Gi' } },
+      },
+    },
+    {
+      kind: 'PersistentVolumeClaim',
+      metadata: { name: rbdClaim, annotations: retain },
+      spec: { storageClassName: 'rook-ceph-block', accessModes: ['ReadWriteOncePod'] },
+    },
+  ])
+  expect(pod(macro).volumes).toEqual([{ name: 'receipts', persistentVolumeClaim: { claimName: rbdClaim } }])
+  for (const container of pod(macro).containers)
+    expect(container.volumeMounts).toEqual([{ name: 'receipts', mountPath: '/tmp/bayn-macro-sleeves' }])
+  expect(pod(scorecard).volumes.find(({ name }) => name === 'receipts')?.persistentVolumeClaim).toEqual({
+    claimName: rbdClaim,
+    readOnly: true,
+  })
+  for (const job of [macro, scorecard]) {
+    expect(pod(job)).toMatchObject({
+      nodeSelector: { 'network.proompteng.ai/100g': 'true' },
+      securityContext: { runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532 },
+    })
+  }
+})
+
 test('scorecard has only the audit login, Paper account ID, TLS trust, and a read-only receipt mount', () => {
   expect(pod(scorecard).containers).toHaveLength(1)
   const [container] = pod(scorecard).containers
@@ -149,9 +187,5 @@ test('scorecard has only the audit login, Paper account ID, TLS trust, and a rea
   expect(pod(scorecard).volumes.find(({ name }) => name === 'postgres-ca')?.secret).toMatchObject({
     secretName: 'bayn-db-ca',
     items: [{ key: 'ca.crt', path: 'ca.crt' }],
-  })
-  expect(pod(scorecard).volumes.find(({ name }) => name === 'receipts')?.persistentVolumeClaim).toEqual({
-    claimName: 'bayn-macro-daily-sleeves-receipts',
-    readOnly: true,
   })
 })
