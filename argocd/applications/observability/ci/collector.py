@@ -74,6 +74,7 @@ COLLECTION_INTERVAL_SECONDS = 60
 POLL_BUDGET_SECONDS = 30
 LOKI_FLUSH_BUDGET_SECONDS = 15
 JOB_RETENTION_SECONDS = 90 * 86400
+NONTERMINAL_JOB_GRACE_SECONDS = 10 * 60
 CI_AUDIT_BUDGET_SECONDS = 5
 CI_AUDIT_ROW_LIMIT = 100
 COLLECTION_DELAY_METRIC = "ci_job_collection_delay_seconds"
@@ -1519,6 +1520,20 @@ class Collector:
             cache["reason"] = reason
         self.store.save_job(record, cache)
 
+    @staticmethod
+    def _attempt_completed_at(run, completed_jobs, pending):
+        timestamps = [
+            stamp
+            for value in (
+                run.get("updated_at"),
+                *(job.get("completed_at") for job in completed_jobs),
+            )
+            if (stamp := timestamp(value)) is not None
+        ]
+        if timestamps:
+            return max(timestamps)
+        return pending["priority"]
+
     def collect_attempt(self, pending, deadline: float):
         with before_deadline(deadline, "GitHub attempt metadata"):
             try:
@@ -1544,14 +1559,40 @@ class Collector:
                 )
             )
         jobs = [j for j in jobs if j["run_attempt"] == run["run_attempt"]]
+        completed_jobs = [j for j in jobs if j["status"] == "completed"]
+        nonterminal_jobs = [j for j in jobs if j["status"] != "completed"]
         workflow = run["path"].split("@", 1)[0].rsplit("/", 1)[-1]
-        for job in jobs:
+        for job in completed_jobs:
             if time.monotonic() >= deadline:
                 return
-            if job["status"] != "completed":
-                raise RuntimeError("Completed run still has nonterminal jobs")
             self.collect_job(job_record(run, job, self.families[workflow]), deadline)
-        self.store.finish(run, jobs)
+        if nonterminal_jobs:
+            completed_at = self._attempt_completed_at(run, completed_jobs, pending)
+            if (
+                completed_at is None
+                or time.time() - completed_at < NONTERMINAL_JOB_GRACE_SECONDS
+            ):
+                raise RuntimeError("Completed run still has nonterminal jobs")
+            print(
+                json.dumps(
+                    {
+                        "event": "ci_attempt_stale_nonterminal_jobs_skipped",
+                        "level": "warning",
+                        "run_id": run["id"],
+                        "attempt": run["run_attempt"],
+                        "workflow": workflow,
+                        "stale_nonterminal_job_count": len(nonterminal_jobs),
+                        "stale_nonterminal_job_ids": [
+                            j["id"] for j in nonterminal_jobs
+                        ],
+                        "stale_nonterminal_statuses": sorted(
+                            {j.get("status") or "unknown" for j in nonterminal_jobs}
+                        ),
+                    }
+                ),
+                flush=True,
+            )
+        self.store.finish(run, completed_jobs)
 
     def collect_pending(self, deadline: float):
         while time.monotonic() < deadline:
