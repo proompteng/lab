@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
@@ -105,11 +106,35 @@ const VALID_STATUSES = new Set<SteeringStatus>(['queued', 'delivered', 'applied'
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
+export const RUNNER_TERMINATION_BYTES = 4096
+export const RUNNER_STATUS_LOG_BYTES = 1_048_576
+export const RUNNER_STATUS_EVENT = 'runner_terminal_status'
+
+export const runnerStatusDigest = (status: object): string =>
+  createHash('sha256').update(JSON.stringify(status)).digest('hex')
+
+export const encodeAnypiRunnerStatus = (status: object): { message: string; logLine: string | null } => {
+  const message = `${JSON.stringify(status)}\n`
+  if (Buffer.byteLength(message) <= RUNNER_TERMINATION_BYTES) return { message, logLine: null }
+  const logLine = `${JSON.stringify({ event: { type: RUNNER_STATUS_EVENT, status } })}\n`
+  if (Buffer.byteLength(logLine) > RUNNER_STATUS_LOG_BYTES) {
+    throw new Error('runner status exceeds the log byte budget')
+  }
+  return {
+    message: `${JSON.stringify({ runnerStatusDigest: runnerStatusDigest(status) })}\n`,
+    logLine,
+  }
+}
+
 export const redactSteeringText = (text: string): string =>
   text
     .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#"<>\\]*@/gi, '$1[REDACTED]@')
     .replace(/(\bauthorization["']?\s*:\s*["']?(?:bearer|basic)[ \t]+)[^\s"'`,;<>\\]+/gi, '$1[REDACTED]')
     .replace(/(\bx-access-token:[ \t]*)[^@\s"'`,;<>\\]+/gi, '$1[REDACTED]')
+    .replace(
+      /\b([A-Z0-9_]*(?:AUTH|CREDENTIAL|PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_]*)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1$2[REDACTED]',
+    )
     .replace(/(?:gh[pousr]_|github_pat_)[a-z0-9_-]+/gi, '[REDACTED]')
     .replace(/\bhf_[A-Za-z0-9_]{20,}\b/g, '[REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]')

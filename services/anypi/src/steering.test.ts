@@ -23,7 +23,11 @@ import {
   createAnypiSteeringTransport,
   createAnypiTelemetry,
   createAnypiWorkspaceDiffReader,
+  encodeAnypiRunnerStatus,
   formatSteeringPrompt,
+  RUNNER_STATUS_EVENT,
+  RUNNER_TERMINATION_BYTES,
+  runnerStatusDigest,
   type AnypiSteerableSession,
   type SteeringAck,
   type SteeringDirective,
@@ -537,6 +541,56 @@ describe('Anypi live steering', () => {
     const combined = lines.join('')
     expect(combined).not.toContain(secretPassword)
     expect(combined).toContain('https://[REDACTED]@host.invalid/')
+  })
+
+  test('redacts named secret assignments in reasoning telemetry', async () => {
+    const lines: string[] = []
+    const telemetry = createAnypiTelemetry({
+      model: 'qwen38-flamingo',
+      effort: 'medium',
+      write: (line) => lines.push(line),
+    })
+
+    telemetry.recordReasoning('Using API_KEY=example-private-key and DATABASE_PASSWORD=example-private-password\n')
+    const snapshot = await telemetry.finish()
+
+    const combined = lines.join('') + JSON.stringify(snapshot)
+    expect(combined).not.toContain('example-private-key')
+    expect(combined).not.toContain('example-private-password')
+    expect(combined).toContain('API_KEY=[REDACTED]')
+    expect(combined).toContain('DATABASE_PASSWORD=[REDACTED]')
+  })
+
+  test('bounds oversized runner status to Kubernetes 4096-byte termination message with digest log line', () => {
+    const oversizedStatus = {
+      status: 'succeeded',
+      telemetry: {
+        version: 1,
+        state: 'finished',
+        recentEvents: Array.from({ length: 5 }, (_, i) => ({
+          at: '2026-11-28T00:00:00.000Z',
+          type: 'reasoning',
+          text: `Reasoning summary event ${i}: ${'detail '.repeat(35)}`,
+        })),
+        diff: {
+          at: '2026-11-28T00:00:00.000Z',
+          files: Array.from({ length: 24 }, (_, i) => ({
+            path: `services/very-long-package-directory-name/src/nested/module-${i}/implementation-file-name.ts`,
+            change: 'M',
+          })),
+          truncated: false,
+        },
+      },
+    }
+    expect(Buffer.byteLength(JSON.stringify(oversizedStatus))).toBeGreaterThan(RUNNER_TERMINATION_BYTES)
+
+    const encoded = encodeAnypiRunnerStatus(oversizedStatus)
+    expect(Buffer.byteLength(encoded.message)).toBeLessThanOrEqual(RUNNER_TERMINATION_BYTES)
+    expect(JSON.parse(encoded.message)).toEqual({ runnerStatusDigest: runnerStatusDigest(oversizedStatus) })
+    expect(encoded.logLine).not.toBeNull()
+    expect(JSON.parse(encoded.logLine!)).toEqual({
+      event: { type: RUNNER_STATUS_EVENT, status: oversizedStatus },
+    })
   })
 
   test('propagates AbortSignal to subprocesses and validation command loops', async () => {

@@ -12,6 +12,7 @@ import {
   createAnypiSteeringTransport,
   createAnypiTelemetry,
   createAnypiWorkspaceDiffReader,
+  encodeAnypiRunnerStatus,
   formatSteeringPrompt,
   type AnypiSteeringController,
   type AnypiTelemetry,
@@ -61,7 +62,13 @@ export const normalizeConventionalSummary = (raw: string | undefined, fallback: 
 
 const writeStatus = async (path: string, status: AnypiStatus) => {
   await mkdir(dirname(path), { recursive: true })
-  await writeFile(path, `${JSON.stringify(status, null, 2)}\n`, 'utf8')
+  const encoded = encodeAnypiRunnerStatus(status)
+  if (encoded.logLine) {
+    await new Promise<void>((resolve, reject) => {
+      process.stdout.write(encoded.logLine!, (error) => (error ? reject(error) : resolve()))
+    })
+  }
+  await writeFile(path, encoded.message, 'utf8')
 }
 
 export const buildCommitMessage = (runSpec: AgentRunSpecPayload) => {
