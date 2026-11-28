@@ -26,6 +26,7 @@ let
     "tools/research/equities/equity-edge-screen.ts"
     "tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts"
     "tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts"
+    "tools/multi-account-daily-sleeves/run-macro-v3-rebalance.ts"
     "tools/reports/scorecard/bayn-daily-scorecard.ts"
   ] else [
     "src/decision-construction-worker.ts"
@@ -61,6 +62,7 @@ let
     "equity-edge-screen"
     "run-macro-etf-core-rebalance"
     "run-macro-canary-etf-rebalance"
+    "run-macro-v3-rebalance"
     "bayn-daily-scorecard"
     "webull-research-command"
     "control-opening-command"
