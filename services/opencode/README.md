@@ -62,6 +62,16 @@ boundary; Funnel is disabled.
 
 ## Platform connectors
 
+The development server includes the `auto-ontology` MCP connector. Open
+**Settings > MCP**, select **Auto Ontology** (`auto-ontology`), and sign in with
+your Auto Ontology account. For a remote browser, paste the redirected loopback URL
+back into OpenCode's sign-in dialog when prompted. Your OAuth credentials remain
+in the development PVC.
+
+The development policy allows HTTPS to the two [Auto Ontology Tailscale Ingresses](../../argocd/applications/auto-ontology/tailscale-ingress.yaml).
+If either ingress is recreated with a different tailnet IP, resolve both names
+again and update the two addresses in the [OpenCode network policy](../../argocd/applications/opencode/networkpolicy.yaml).
+
 The development pod is an independent Relay client with service account `opencode` and SPIFFE identity
 `spiffe://proompteng.ai/ns/opencode/sa/opencode`. The image includes the `relay-client` MCP stdio bridge. The native
 OpenCode configuration uses `mcp.servers.relay` with separate startup, catalog, and execution timeouts.
