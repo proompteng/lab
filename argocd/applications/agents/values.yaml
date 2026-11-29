@@ -234,6 +234,14 @@ controllers:
       AGENTS_DB_POOL_MAX: "24"
 swarm:
   enabled: true
+  coordination:
+    enabled: true
+    replicaCount: 1
+    runnerEgress: false
+    monitor:
+      enabled: true
+      staleAfterSeconds: 300
+      checkIntervalSeconds: 30
 resources:
   requests:
     cpu: 200m
