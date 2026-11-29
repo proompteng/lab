@@ -503,6 +503,8 @@ describe('agents controller job-runtime module', () => {
     const standardImage = 'registry.example/agents-codex-runner:standard'
     setEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
     setEnv('AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH', testCase.hostPath)
+    const endpoint = testCase.disk ? 'http://tempo.example:4318' : undefined
+    setEnv('AGENTS_CODEX_RUNNER_OTLP_ENDPOINT', endpoint)
     setEnv(
       'AGENTS_AGENT_RUNNER_RESOURCES',
       testCase.noBudget
@@ -519,7 +521,7 @@ describe('agents controller job-runtime module', () => {
     await submitJobRun(
       kube as never,
       {
-        metadata: { name: 'lab-run', namespace: 'agents' },
+        metadata: { name: 'lab-run', namespace: 'agents', uid: 'lab-run-uid' },
         spec: {
           workload: {
             resources: {
@@ -549,7 +551,10 @@ describe('agents controller job-runtime module', () => {
 
     const podSpec = readJobPodSpec(kube.apply.mock.calls.find(([resource]) => resource.kind === 'Job')?.[0])
     const volumes = podSpec.volumes as { name: string; emptyDir?: { medium?: string; sizeLimit?: string } }[]
-    const [container] = podSpec.containers as { volumeMounts: { name: string; mountPath: string }[] }[]
+    const [container] = podSpec.containers as {
+      volumeMounts: { name: string; mountPath: string }[]
+      env: { name: string; value: string }[]
+    }[]
     const scratchAt = (path: string) => {
       const mount = container.volumeMounts.find((entry) => entry.mountPath === path)
       return volumes.find((volume) => volume.name === mount?.name)?.emptyDir
@@ -558,6 +563,11 @@ describe('agents controller job-runtime module', () => {
     expect(scratchAt('/workspace')).toEqual({ ...medium, sizeLimit: '16Gi' })
     expect(scratchAt('/opt/bun/install/cache')).toEqual({ ...medium, sizeLimit: '8Gi' })
     expect(scratchAt('/tmp')).toEqual({ medium: 'Memory', sizeLimit: '6Gi' })
+    const env = Object.fromEntries(container.env.map(({ name, value }) => [name, value]))
+    expect(env.AGENT_RUN_NAME).toBe('lab-run')
+    expect(env.OTEL_EXPORTER_OTLP_ENDPOINT).toBe(endpoint)
+    expect(env.AGENTS_RUNNER_DISK_SCRATCH).toBe(testCase.disk ? '/workspace,/opt/bun/install/cache' : undefined)
+    if (testCase.disk) expect(env.AGENTS_RUNNER_DISK_LIMIT_BYTES).toBe(String(16 * 1024 ** 3))
   })
 
   it('builds run spec with rendered event payload and optional vcs/system prompt', () => {

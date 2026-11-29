@@ -2,7 +2,11 @@
 
 Restate 1.8.1 uses three retained members on three physical hosts. Each member keeps its native node identity,
 metadata, logs and worker state on the existing generic `local-path` class backed by local NVMe. The three claims
-request 16Gi each. Local-path requests do not reserve space or impose quotas; monitor actual host free space.
+request 16Gi each. Local-path requests do not reserve space or impose quotas; monitor actual host free space. On Turin,
+`storage-restate-0`'s retained PV (`pvc-fbe0fade-23c8-4e12-8e4f-ed2a96bcca07`) binds to
+`/var/mnt/turin-nvme-transcend/restate/pvc-fbe0fade-23c8-4e12-8e4f-ed2a96bcca07_restate_storage-restate-0`
+(`/dev/disk/by-id/nvme-TS256GMTE652T2_I203860329`) to isolate `restate-0` I/O from system-disk workloads on
+`/var/local-path-provisioner` while preserving the immutable `local-path` claim class and UID.
 
 | Member | Host | Roles |
 | --- | --- | --- |

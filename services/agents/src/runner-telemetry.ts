@@ -48,6 +48,18 @@ export const mcpToolCountSchema = z.object({
   errors: count,
 })
 
+const trajectorySchema = z.object({
+  diskUsedBytes: count.nullable(),
+  diskLimitBytes: count.nullable(),
+  diskWarnAt75Pct: z.boolean().nullable(),
+  commandTotal: count,
+  commandFailed: count,
+  mcpCallErrors: count,
+  slowestToolMs: count.nullable(),
+  tokenCacheHitRatio: z.number().min(0).max(1).nullable(),
+  inferredTurns: count,
+})
+
 export const runnerTelemetrySchema = z.object({
   version: z.literal(1),
   state: z.enum(['starting', 'running', 'finished']),
@@ -79,6 +91,11 @@ export const runnerTelemetrySchema = z.object({
   errors: count.optional(),
   lastError: z.string().max(400).optional(),
   diff: runnerDiffSchema.nullable().optional(),
+  trajectory: trajectorySchema.optional(),
+  traceId: z
+    .string()
+    .regex(/^[a-f0-9]{32}$/)
+    .optional(),
 })
 
 export type RunnerTelemetry = z.infer<typeof runnerTelemetrySchema>
