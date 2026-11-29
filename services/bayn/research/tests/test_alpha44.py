@@ -29,7 +29,7 @@ def test_registration_locks_all_books():
     assert json.loads(REGISTRATION.read_bytes()) == registration()
     assert len(ARMS) == 12
     assert NATIVE_BOOKS == 504
-    assert PRIMARY.label == "res_tug_xbrl_invvol:K20:R42_3tranche"
+    assert PRIMARY.label == "res_tug_xbrl_invvol:continuous_sector_beta_neutral:R42_3tranche"
     assert WARMUP >= 504 and len(STOCKS) == 138 and "SNOW" not in STOCKS
 
 
@@ -158,21 +158,31 @@ assert len(alpha44_worker.canonical_trials.__name__) > 0
     assert result.returncode == 0, result.stderr
 
 
-def test_midranks_tie_missing_and_cohort_hysteresis():
+def test_midranks_tie_missing_and_soft_tail_preserves_breadth():
     torch = pytest.importorskip("torch")
-    from bayn_research.models.alpha44_book import midranks, side_book
+    from bayn_research.models.alpha44_book import midranks, soft_top30
 
     ranks = midranks(torch.tensor([[4.0, 2.0, 2.0, 1.0, torch.nan], [torch.nan, 0.0, torch.nan, torch.nan, torch.nan]]))
     torch.testing.assert_close(ranks[0], torch.tensor([0.5, 0.0, 0.0, -0.5, torch.nan]), equal_nan=True)
     assert ranks[1, 1] == 0
-    order = torch.arange(8)[None, :]
-    k = torch.tensor([[2]])
-    eligible = torch.ones_like(order, dtype=torch.bool)
-    old = torch.tensor([[0, 1, 1, 0, 0, -1, 0, -1]])
-    got = side_book(order, order.flip((-1,)), old, eligible, k)
-    assert got.tolist() == old.tolist()  # Third place is outside the entry tier, but inside the band.
-    eligible[0, 2] = False
-    assert side_book(order, order.flip((-1,)), got, eligible, k).tolist() == [[1, 1, 0, 0, 0, -1, 0, -1]]
+
+    scores = torch.linspace(-0.7, 0.9, len(STOCKS), dtype=torch.float64)
+    tapered = soft_top30(scores)
+    assert tapered.isfinite().all() and torch.count_nonzero(tapered) == len(STOCKS)
+    torch.testing.assert_close((tapered / scores)[[0, 29, -30, -1]], tapered.new_tensor([1.0, 0.5, 0.5, 1.0]))
+
+
+def test_proximal_deadband_stops_small_changes_without_freezing_material_trades():
+    torch = pytest.importorskip("torch")
+    from bayn_research.models.alpha44_book import proximal
+
+    active = torch.tensor([[True, True, True, False]])
+    aim = torch.tensor([[0.04, 0.0001, -0.01, -0.0301]], dtype=torch.float64)
+    previous = torch.zeros_like(aim)
+    previous[0, -1] = 0.01
+    expected_band = 0.125 * (0.04 + 0.0001 + 0.01) / 3
+    actual = proximal(aim, previous, active)
+    torch.testing.assert_close(actual, aim.new_tensor([[0.04 - expected_band, 0.0, -0.01 + expected_band, 0.0]]))
 
 
 def test_expanding_risk_parity_uses_mature_complete_intervals():
@@ -199,33 +209,33 @@ def test_expanding_risk_parity_uses_mature_complete_intervals():
     assert changed[-1].isfinite().all()
 
 
-def test_neutral_projection_on_prescribed_signs_and_causal_vol_cap():
+def test_projection_preserves_full_breadth_and_neutralizes_every_sector_and_beta():
     torch = pytest.importorskip("torch")
-    from bayn_research.models.alpha44_book import neutral, sector_matrix, size
+    from bayn_research.models.alpha44_book import project, sector_matrix, size
 
-    n = len(STOCKS)
-    raw = torch.zeros((3, n), dtype=torch.float64)
-    raw[:, :25] = 1
-    raw[:, 25:50] = -1
-    beta = torch.linspace(0.7, 1.5, n, dtype=raw.dtype).repeat(3, 1)
-    beta[0, 23:25] = 1.23  # Feasible, but a narrow overlap among the signs.
-    beta[1, 0] = 1.4
-    projected = neutral(raw, beta)
-    assert (projected[:2].abs().sum(dim=-1) > 0).all()
-    assert torch.count_nonzero(projected[2]) == 0  # Disjoint attainable betas.
-    torch.testing.assert_close(projected.sum(dim=-1), torch.zeros(3, dtype=raw.dtype), atol=1e-12, rtol=0)
-    assert ((projected * beta).sum(dim=-1).abs() < 1e-12).all()
-    assert ((projected * raw) >= -1e-12).all() and torch.count_nonzero(projected[raw == 0]) == 0
-
+    names = len(STOCKS)
+    rng = torch.Generator().manual_seed(44)
+    raw = torch.randn((2, names), dtype=torch.float64, generator=rng)
+    beta = torch.randn((2, names), dtype=raw.dtype, generator=rng) + 1
+    eligible = torch.ones_like(raw, dtype=torch.bool)
+    eligible[1, :3] = False
+    beta[~eligible] = torch.nan
     groups = sector_matrix(torch.device("cpu"))
-    history = torch.ones((3, n, 63), dtype=torch.float32) * torch.linspace(-0.3, 0.3, 63)
-    history[:, 25:] = 0
-    quiet, _ = size(raw, beta, torch.zeros_like(history), groups)
-    loud, forecast = size(raw, beta, history, groups)
-    assert torch.all(loud.abs().sum(dim=-1) <= quiet.abs().sum(dim=-1))
-    assert (forecast[:2] > 0.095).all() and (loud[:2].abs().sum(dim=-1) < quiet[:2].abs().sum(dim=-1)).all()
-    assert quiet.abs().max().item() <= 0.045 + 1e-12
+    projected = project(raw, beta, eligible, groups)
+    assert torch.count_nonzero(projected[0]) == names
+    assert torch.count_nonzero(projected[~eligible]) == 0
+    assert (projected @ groups).abs().max() < 1e-12
+    assert (projected * beta.nan_to_num()).sum(dim=-1).abs().max() < 1e-12
+    assert projected.sum(dim=-1).abs().max() < 1e-12
+
+    swing = torch.linspace(-0.3, 0.3, 63, dtype=torch.float32)
+    history = projected.sign().float()[..., None] * swing
+    quiet, _ = size(projected, torch.zeros_like(history), groups, unit_gross=True)
+    loud, forecast = size(projected, history, groups, unit_gross=True)
+    assert (forecast > 0.095).all() and (loud.abs().sum(dim=-1) < quiet.abs().sum(dim=-1)).all()
     assert (quiet.abs() @ groups).max().item() <= 0.30 + 1e-12
+    assert quiet.abs().max().item() <= 0.045 + 1e-12 and quiet.abs().sum(dim=-1).max() <= 1 + 1e-12
+    assert (loud @ groups).abs().max() < 1e-12
 
 
 def test_price_pillars_match_shared_alpha42_regression_and_ignore_future_prices():
@@ -283,6 +293,14 @@ def test_native_targets_are_non_cash_on_every_scheduled_synthetic_review():
     assert torch.equal(weights.abs().sum(dim=-1) > 0, reviewed)
     assert weights.sum(dim=-1).abs().max() < 1e-12
     assert forecasts.isfinite().all()
+    groups = sector_matrix(torch.device("cpu"))
+    assert (weights @ groups).abs().max() < 1e-12
+    phase_zero = [i for i, (_, offset) in enumerate(schedule.books) if not offset]
+    canonical = Schedule(length, torch.device("cpu"), native=False)
+    dense, mask, _ = targets(signals, blend, canonical, groups)
+    assert torch.equal(mask, reviewed[phase_zero])
+    assert torch.count_nonzero(dense[~mask]) > 0
+    torch.testing.assert_close(dense[mask], weights[phase_zero][mask], rtol=1e-10, atol=1e-12)
 
 
 def test_worker_refuses_cpu_fallback(tmp_path, monkeypatch):
@@ -292,3 +310,24 @@ def test_worker_refuses_cpu_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(RuntimeError, match="no CPU or ROCm fallback"):
         run(tmp_path, {})
+
+
+def test_formal_accepts_blackwell_and_requires_both_bootstrap_families():
+    from bayn_research.experiments.alpha44_formal import _matches_accelerator, verify_bootstrap
+    from bayn_research.experiments.alpha44_protocol import BLOCK_LENGTH, BOOTSTRAP_DRAWS, BOOTSTRAP_SEED
+
+    assert _matches_accelerator("G4", "NVIDIA RTX PRO 6000 Blackwell Server Edition")
+    assert not _matches_accelerator("L4", "NVIDIA RTX PRO 6000 Blackwell Server Edition")
+    p_values = {"white_rc_p_5_10": [0.16, 0.71], "hansen_spa_p_5_10": [0.053, 0.49]}
+    proof = {
+        "draws": BOOTSTRAP_DRAWS,
+        "mean_block": BLOCK_LENGTH,
+        "seed": BOOTSTRAP_SEED,
+        "sessions": 103,
+        "phase_pooled_arms": p_values,
+        "all_native_phases": p_values.copy(),
+    }
+    verify_bootstrap(proof, 103)
+    proof["all_native_phases"]["hansen_spa_p_5_10"] = [0.0, 0.49]
+    with pytest.raises(ValueError, match="invalid CUDA bootstrap p-values"):
+        verify_bootstrap(proof, 103)

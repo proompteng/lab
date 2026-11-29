@@ -7,7 +7,7 @@ from bayn_research.data.alpha34_equities import DEV_END, DEV_START, SECTOR_MANIF
 
 EXPERIMENT = "ALPHA-44"
 HYPOTHESIS = (
-    "Concentrated staggered residual momentum, session tug-of-war and original-vintage quality "
+    "Sector-neutral staggered residual momentum, session tug-of-war and original-vintage quality "
     "can reduce next-open trading drag and add orthogonal net log growth."
 )
 RES_HORIZONS = (63, 126, 252)
@@ -30,23 +30,26 @@ BLOCK_LENGTH, BOOTSTRAP_DRAWS, BOOTSTRAP_SEED = 20, 20_000, 4421
 GROUPS, TEST_GROUPS, PURGE, EMBARGO = 6, 3, 20, 5
 BORROW = 0.005
 FAMILIES = ("res_tug_equal", "res_tug_xbrl_invvol")
+SHAPES = ("continuous_sector_beta_neutral", "soft_top30_sector_beta_neutral")
+SOFT_TOP_K = 30
+DEADBAND_FRACTION = 0.125
 FACTORS = ("gross_profit_assets", "roa", "ocf_assets", "negative_sloan_accruals", "seasonal_sue_roa")
 
 
 @dataclass(frozen=True)
 class Arm:
     family: str
-    k: int
+    shape: str
     cadence: int
 
     @property
     def label(self) -> str:
-        return f"{self.family}:K{self.k}:R{self.cadence}_3tranche"
+        return f"{self.family}:{self.shape}:R{self.cadence}_3tranche"
 
 
-ARMS = tuple(Arm(*params) for params in product(FAMILIES, (20, 30), CADENCES))
+ARMS = tuple(Arm(*params) for params in product(FAMILIES, SHAPES, CADENCES))
 LABELS = tuple(arm.label for arm in ARMS)
-PRIMARY = Arm(FAMILIES[1], 20, 42)
+PRIMARY = Arm(FAMILIES[1], SHAPES[0], 42)
 NATIVE_BOOKS = sum(arm.cadence for arm in ARMS)
 
 
@@ -81,12 +84,18 @@ def registration() -> dict:
         },
         "portfolio": {
             "tranches": TRANCHES,
-            "hysteresis": "retain through ceil(1.5*K) eligible rank; fill vacancies in score order; "
-            "top/bottom K only for entry; retention beats opposite entry; ticker order breaks ties",
+            "shapes": list(SHAPES),
+            "continuous": "use all eligible blended scores on each cohort date",
+            "soft_top30": "multiply continuous scores by an exponential rank taper with half weight at "
+            "distance 29 from either cross-sectional tail; no hard cutoff",
+            "proximal_deadband_fraction": DEADBAND_FRACTION,
+            "proximal_deadband": "soft-threshold the change from the previous settled target by 12.5% of "
+            "mean absolute eligible-name target change, then reproject and cap without scaling back up",
             "phase_offsets": "separately initialize offsets 0..R-1 at first review minus 2R plus offset; "
             "refresh one cohort every R/3 sessions; phase zero drives primary and formal receipts",
-            "projection": "net equal cohorts, restrict support and signs, neutralize dollar and 126-session SPY beta; "
-            "scale down for gross, name and sector caps",
+            "projection": "net equal cohorts, project on the eligible-name nullspace of all 11 GICS sector "
+            "indicators and trailing 126-session SPY beta (dollar neutrality is implied); "
+            "normalize the aim to unit gross, then scale down for name, sector and volatility caps",
             "max_name": NAME_CAP,
             "max_sector_gross": SECTOR_CAP,
             "max_gross": GROSS_CAP,
@@ -97,6 +106,7 @@ def registration() -> dict:
             "execution": "next-open, defer whole rebalance across missing marks, charge actual full notional",
             "annual_borrow": BORROW,
             "cost_bps": list(COSTS),
+            "annual_traded_notional_target": [2, 4],
         },
         "cpcv": {
             "warmup": WARMUP,

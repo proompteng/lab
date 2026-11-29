@@ -276,13 +276,14 @@ def constraint_metrics(w, schedule, signals, groups):
     values = {
         "dollar_error": executed.sum(dim=-1).abs().max().item(),
         "beta_error": (executed * beta).sum(dim=-1).abs().max().item(),
+        "sector_error": (executed @ groups).abs().max().item(),
         "max_gross": gross.max().item(),
         "max_name": executed.abs().max().item(),
         "max_sector_gross": (executed.abs() @ groups).max().item(),
         "mean_event_gross": gross.mean().item(),
     }
     if (
-        max(values["dollar_error"], values["beta_error"]) > 1e-11
+        max(values["dollar_error"], values["beta_error"], values["sector_error"]) > 1e-11
         or values["max_gross"] > 1 + 1e-12
         or values["max_name"] > NAME_CAP + 1e-12
         or values["max_sector_gross"] > SECTOR_CAP + 1e-12

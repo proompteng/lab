@@ -1,4 +1,4 @@
-"""CUDA pure-pillar ranks, expanding risk parity, and staggered concentrated targets."""
+"""CUDA pure-pillar ranks, expanding risk parity and staggered sector-neutral targets."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from torch import Tensor
 from bayn_research.data.alpha34_equities import SECTOR_COLUMNS, STOCKS
 from bayn_research.experiments.alpha44_protocol import (
     ARMS,
+    DEADBAND_FRACTION,
     FAMILIES,
     FEATURE_START,
     GROSS_CAP,
@@ -19,7 +20,9 @@ from bayn_research.experiments.alpha44_protocol import (
     PILLAR_HISTORY,
     RES_HORIZONS,
     SECTOR_CAP,
+    SHAPES,
     SKIP,
+    SOFT_TOP_K,
     TRANCHES,
     TUG_HORIZONS,
     VOL_TARGET,
@@ -126,137 +129,128 @@ class Signals:
         return torch.stack((equal, invvol)), vol_weights
 
 
-def side_book(long_order: Tensor, short_order: Tensor, previous: Tensor, eligible: Tensor, k: Tensor) -> Tensor:
-    positions = torch.arange(previous.shape[-1], device=previous.device)
-
-    def retain(order, sign):
-        ranked = torch.gather(previous, -1, order)
-        keep = (positions < (3 * k + 1) // 2) & (ranked == sign) & torch.gather(eligible, -1, order)
-        return torch.zeros_like(keep).scatter(-1, order, keep)
-
-    def fill(order, keep, other):
-        vacant = k - keep.sum(dim=-1, keepdim=True)
-        candidates = torch.gather(eligible & ~keep & ~other, -1, order)
-        entry = candidates & (positions < k) & (candidates.cumsum(dim=-1) <= vacant)
-        return keep | torch.zeros_like(entry).scatter(-1, order, entry)
-
-    long, short = retain(long_order, 1), retain(short_order, -1)
-    long = fill(long_order, long, short)
-    short = fill(short_order, short, long)
-    ready = eligible.sum(dim=-1, keepdim=True) >= 2 * k
-    return (long.to(torch.int8) - short.to(torch.int8)) * ready
+def soft_top30(scores: Tensor) -> Tensor:
+    rank = midranks(scores)
+    names = scores.isfinite().sum(dim=-1, keepdim=True)
+    distance = (0.5 - rank.abs()) * (names - 1)
+    return scores * torch.exp2(-distance / (SOFT_TOP_K - 1))
 
 
-def neutral(raw: Tensor, beta: Tensor) -> Tensor:
-    """Closed-form sign-preserving dollar/beta projection on the net cohort support."""
-    positive, negative = raw.clamp_min(0), (-raw).clamp_min(0)
-    pos_sum, neg_sum = positive.sum(dim=-1, keepdim=True), negative.sum(dim=-1, keepdim=True)
-    long = 0.5 * positive / pos_sum.clamp_min(1)
-    short = 0.5 * negative / neg_sum.clamp_min(1)
-    w = long - short
-    beta = beta.nan_to_num()
-    side_mean = torch.where(
-        raw > 0, 2 * (long * beta).sum(dim=-1, keepdim=True), 2 * (short * beta).sum(dim=-1, keepdim=True)
+def project(raw: Tensor, beta: Tensor, eligible: Tensor, groups: Tensor) -> Tensor:
+    """Remove the span of the sector indicators and sector-demeaned market beta."""
+    value = torch.stack((raw, beta.nan_to_num()), dim=1) * eligible[:, None, :]
+    counts = (eligible.to(raw.dtype) @ groups).clamp_min(1)
+    means = (value @ groups) / counts[:, None, :]
+    sector_neutral, market = ((value - means @ groups.T) * eligible[:, None, :]).unbind(dim=1)
+    norm_sq = market.square().sum(dim=-1, keepdim=True)
+    loading = (sector_neutral * market).sum(dim=-1, keepdim=True) / norm_sq.clamp_min(1e-24)
+    return sector_neutral - market * loading
+
+
+def size(weights: Tensor, history: Tensor, groups: Tensor, *, unit_gross: bool = False) -> tuple[Tensor, Tensor]:
+    if unit_gross:
+        weights = weights / weights.abs().sum(dim=-1, keepdim=True).clamp_min(1e-15)
+    absolute = weights.abs()
+    limits = torch.minimum(
+        NAME_CAP / absolute.amax(dim=-1, keepdim=True),
+        SECTOR_CAP / (absolute @ groups).amax(dim=-1, keepdim=True),
     )
-    centered = beta - side_mean
-    exposure = (w * beta).sum(dim=-1, keepdim=True)
-    variance = (w.abs() * centered.square()).sum(dim=-1, keepdim=True)
-    shift = -exposure * w.abs() * centered / variance.clamp_min(1e-15)
-    # Move along the beta gradient only until the first weight would cross zero.
-    opposed = shift * raw.sign() < 0
-    step = torch.where(opposed, w.abs() / shift.abs(), torch.inf).amin(dim=-1, keepdim=True).clamp_max(1)
-    tilted = w + step * shift
-    left = (tilted * beta).sum(dim=-1, keepdim=True)
-    # If that boundary binds, the opposite extreme of the same support either
-    # brackets zero or proves that no noncash book on these signs can be neutral.
-    direction = torch.where(left >= 0, 1.0, -1.0)
-    long_edge = (beta * direction).masked_fill(raw <= 0, torch.inf).argmin(dim=-1, keepdim=True)
-    short_edge = (beta * direction).masked_fill(raw >= 0, -torch.inf).argmax(dim=-1, keepdim=True)
-    boundary = 0.5 * (
-        torch.zeros_like(raw).scatter(-1, long_edge, 1.0) - torch.zeros_like(raw).scatter(-1, short_edge, 1.0)
-    )
-    edge = (boundary * beta).sum(dim=-1, keepdim=True)
-    fraction = left.abs() / (left - edge).abs().clamp_min(1e-15)
-    blend = tilted + fraction.clamp_max(1) * (boundary - tilted)
-    feasible = (left.abs() <= 1e-12) | (left * edge <= 0)
-    return torch.where((pos_sum > 0) & (neg_sum > 0) & feasible, torch.where(left.abs() <= 1e-12, tilted, blend), 0.0)
+    scale = torch.minimum(GROSS_CAP / absolute.sum(dim=-1, keepdim=True), limits).clamp(max=1)
+    weights = weights * scale
+    pnl = (weights.to(torch.float32)[..., None] * history).sum(dim=1)
+    forecast = pnl.std(dim=-1, correction=1).to(weights.dtype) * math.sqrt(252)
+    return weights * (VOL_TARGET / forecast).clamp(max=1)[:, None], forecast
 
 
-def size(raw: Tensor, beta: Tensor, history: Tensor, groups: Tensor) -> tuple[Tensor, Tensor]:
-    w = neutral(raw, beta)
-    absolute = w.abs()
-    scale = torch.minimum(
-        GROSS_CAP / absolute.sum(dim=-1, keepdim=True),
-        torch.minimum(
-            NAME_CAP / absolute.amax(dim=-1, keepdim=True), SECTOR_CAP / (absolute @ groups).amax(dim=-1, keepdim=True)
-        ),
-    ).clamp(max=1)
-    w *= scale
-    pnl = (w.to(torch.float32)[..., None] * history).sum(dim=1)
-    forecast = pnl.std(dim=-1, correction=1).to(w.dtype) * math.sqrt(252)
-    w *= (VOL_TARGET / forecast).clamp(max=1)[:, None]
-    return w, forecast
+def proximal(aim: Tensor, previous: Tensor, eligible: Tensor) -> Tensor:
+    change = (aim - previous) * eligible
+    band = DEADBAND_FRACTION * change.abs().sum(dim=-1, keepdim=True) / eligible.sum(dim=-1, keepdim=True).clamp_min(1)
+    return previous * eligible + change.sign() * (change.abs() - band).clamp_min(0)
 
 
 class Schedule:
     def __init__(self, length: int, device: torch.device, *, native: bool):
         self.books = tuple((i, offset) for i, arm in enumerate(ARMS) for offset in range(arm.cadence if native else 1))
         self.family = torch.tensor([FAMILIES.index(ARMS[i].family) for i, _ in self.books], device=device)
-        self.k = torch.tensor([ARMS[i].k for i, _ in self.books], device=device)[:, None]
-        age = np.arange(length)[:, None] - [WARMUP - 2 * ARMS[i].cadence + offset for i, offset in self.books]
+        self.shape = torch.tensor([SHAPES.index(ARMS[i].shape) for i, _ in self.books], device=device)
+        start = np.array([WARMUP - 2 * ARMS[i].cadence + offset for i, offset in self.books])
+        age = np.arange(length)[:, None] - start
         step = np.array([ARMS[i].cadence // TRANCHES for i, _ in self.books])
-        due = (age >= 0) & (age % step == 0)
-        self.first = int(np.flatnonzero(due.any(axis=1))[0])
-        self.mask = torch.as_tensor(due[WARMUP:].T.copy(), device=device)
-        books, days = np.nonzero(due[WARMUP:].T)
+        due = ((age >= 0) & (age % step == 0)).T
+        self.start = torch.as_tensor(start, device=device)
+        self.step = torch.as_tensor(step, device=device)
+        self.first = int(start.min())
+        self.mask = torch.as_tensor(due[:, WARMUP:].copy(), device=device)
+        books, days = np.nonzero(due[:, WARMUP:])
         self.rows = torch.as_tensor(books, device=device)
         self.days = torch.as_tensor(days, device=device)
-        self.updates = []
-        for row in range(self.first, length):
-            indices = np.flatnonzero(due[row])
-            self.updates.append(
-                (
-                    torch.as_tensor(indices, device=device),
-                    torch.as_tensor((age[row, indices] // step[indices]) % TRANCHES, device=device),
-                )
-            )
         self.native = native
+        # Batch calendar events by each book's update ordinal rather than walking
+        # every daily row. Dates within one batch need not be identical.
+        reviews = np.cumsum(due, axis=1)
+        books, days = np.nonzero(due)
+        ordinals = reviews[books, days]
+        self.events = [
+            tuple(torch.as_tensor(x[ordinals == ordinal], device=device) for x in (books, days))
+            for ordinal in range(1, int(ordinals.max()) + 1)
+        ]
+        if not native:
+            days = np.arange(length - WARMUP)
+            settled = np.maximum.accumulate(np.where(due[:, WARMUP:], days + 1, 0), axis=1)
+            self.previous = torch.as_tensor(
+                np.column_stack((np.zeros(len(due), dtype=int), settled[:, :-1])), device=device
+            )
 
 
 def targets(signals: Signals, blend: Tensor, schedule: Schedule, groups: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     eligible = blend.isfinite()
-    long = torch.argsort(torch.where(eligible, blend, -torch.inf), dim=-1, descending=True, stable=True)
-    short = torch.argsort(torch.where(eligible, blend, torch.inf), dim=-1, stable=True)
-    n, review = len(schedule.books), blend.shape[1] - WARMUP
-    state = torch.zeros((n, TRANCHES, len(STOCKS)), device=blend.device, dtype=torch.int8)
-    raw = torch.zeros((n, review, len(STOCKS)), device=blend.device, dtype=torch.int8)
-    for t, (idx, cohort) in enumerate(schedule.updates, start=schedule.first):
-        state *= eligible[schedule.family, t, None, :]
-        if idx.numel():
-            family = schedule.family[idx]
-            state[idx, cohort] = side_book(
-                long[family, t], short[family, t], state[idx, cohort], eligible[family, t], schedule.k[idx]
-            )
-        if t >= WARMUP:
-            if schedule.native:
-                raw[idx, t - WARMUP] = state[idx].sum(dim=1).to(torch.int8)
-            else:
-                raw[:, t - WARMUP] = state.sum(dim=1).to(torch.int8)
+    missed = (~eligible).cumsum(dim=1)
+    shapes = torch.stack((blend.nan_to_num(), soft_top30(blend).nan_to_num()), dim=1)
+    n, review, assets = len(schedule.books), blend.shape[1] - WARMUP, len(STOCKS)
+    tranches = torch.arange(TRANCHES, device=blend.device)
+    previous = blend.new_zeros((n, assets))
+    # Column zero keeps the pre-review target, not a precounted execution.
+    plan = blend.new_zeros((n, review + 1, assets))
+    forecasts = blend.new_zeros((n, review + 1))
 
-    weights = blend.new_zeros(raw.shape)
+    def update(book, day, prior):
+        family, shape = schedule.family[book], schedule.shape[book]
+        start, step = schedule.start[book], schedule.step[book]
+        latest = day - (day - start) % step
+        origin = latest[:, None] - step[:, None] * tranches
+        gather = torch.maximum(origin, start[:, None])
+        history = shapes[family[:, None], shape[:, None], gather]
+        # A name that became ineligible since its cohort date cannot reappear
+        # as an incumbent when its quote or warmup history resumes.
+        uninterrupted = missed[family, day, None, :] == missed[family[:, None], gather]
+        weights = (history * uninterrupted * (origin >= start[:, None])[..., None]).mean(dim=1)
+        active = eligible[family, day]
+        beta, risk = signals.beta[day], signals.history[day]
+        aim, forecast = size(project(weights, beta, active, groups), risk, groups, unit_gross=True)
+        trimmed = proximal(aim, prior, active)
+        settled, _ = size(project(trimmed, beta, active, groups), risk, groups)
+        return settled, forecast
+
+    for rows, days in schedule.events:
+        settled, forecast = update(rows, days, previous[rows])
+        previous[rows] = settled
+        column = (days - WARMUP + 1).clamp_min(0)
+        plan[rows, column] = settled
+        forecasts[rows, column] = forecast
+
     if schedule.native:
-        rows, days = schedule.rows, schedule.days
+        weights = plan[:, 1:]
     else:
-        rows = torch.arange(n, device=blend.device).repeat_interleave(review)
-        days = torch.arange(review, device=blend.device).repeat(n)
-    forecast = blend.new_empty(len(days))
-    for start in range(0, len(days), 2048):
-        book = rows[start : start + 2048]
-        day = days[start : start + 2048]
-        w, vol = size(raw[book, day].to(blend.dtype), signals.beta[WARMUP + day], signals.history[WARMUP + day], groups)
-        weights[book, day] = w
-        forecast[start : start + 2048] = vol
-    return weights, schedule.mask, forecast
+        # Canonical phase stresses shift only the mask and need a valid shadow
+        # aim on every date. A non-event aim never advances the research state.
+        weights = plan[:, 1:].clone()
+        rows, days = (~schedule.mask).nonzero(as_tuple=True)
+        for offset in range(0, len(days), 2048):
+            book = rows[offset : offset + 2048]
+            day = days[offset : offset + 2048]
+            prior = plan[book, schedule.previous[book, day]]
+            weights[book, day] = update(book, day + WARMUP, prior)[0]
+    return weights, schedule.mask, forecasts[:, 1:][schedule.mask]
 
 
 def sector_matrix(device) -> Tensor:
