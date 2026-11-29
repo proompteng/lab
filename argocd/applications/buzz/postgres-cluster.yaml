@@ -45,6 +45,8 @@ spec:
   postgresql:
     parameters:
       password_encryption: scram-sha-256
+      shared_buffers: 512MB
+      effective_cache_size: 1536MB
       wal_buffers: 16MB
       wal_compression: lz4
       max_wal_size: 2GB

@@ -12,6 +12,7 @@ import {
 import {
   CandidateBirthManifestSchema,
   RecursiveDiscoveryVerdict,
+  StrategyFamilySchema,
   computeCpcvPbo,
   computeDeflatedSharpeRatio,
   computeMatrixLogGrowthAndCapacity,
@@ -21,6 +22,8 @@ import {
   validateCohortAlphaBudget,
   type CandidateBirthManifest,
 } from './recursive-discovery'
+
+type LegacyManifest = Extract<CandidateBirthManifest, { family: typeof StrategyFamilySchema.Type }>
 
 const seededSeries = (seed: number, length: number, mean: number, amplitude: number): number[] => {
   let state = seed >>> 0
@@ -42,10 +45,7 @@ const commitCohort = (
   return { registry, cohortDigest: record.cohortDigest }
 }
 
-const makeManifest = (
-  cohort: RegisteredCohort,
-  overrides: Partial<Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }>> = {},
-): Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }> => ({
+const makeManifest = (cohort: RegisteredCohort, overrides: Partial<LegacyManifest> = {}): LegacyManifest => ({
   schemaVersion: 'bayn.recursive-candidate-manifest.v1',
   candidateId: cohort.memberIds[0] ?? 'cand-ortho-1',
   cohortId: cohort.cohortId,
@@ -74,7 +74,7 @@ const makeManifest = (
 
 const makeSingletonSetup = (
   candidateId = 'cand-ortho-1',
-  overrides: Partial<Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }>> = {},
+  overrides: Partial<LegacyManifest> = {},
 ): {
   readonly cohort: RegisteredCohort
   readonly registry: CohortRegistry
@@ -111,6 +111,30 @@ test('recursive discovery admits a bound intraday log-growth manifest without le
   expect(parse(input)).toEqual(input)
   expect(() => parse({ ...input, parameters: makeManifest(cohort).parameters })).toThrow()
   expect(() => parse({ ...input, parameters: { ...input.parameters, architecture: 'unregistered' } })).toThrow()
+})
+
+test('recursive discovery binds the residual-PCA design and input to its manifest hash', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    family: 'equity-residual-pca',
+    universe: ['AAPL', 'MSFT'],
+    parameters: {
+      lookbackSessions: 60,
+      eigenfactorCount: 3,
+      factorMode: 'sector_plus_pca',
+      entryScoreHundredths: 125,
+      strategySourceSha256: 'a'.repeat(64),
+      packSha256: 'b'.repeat(64),
+    },
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, eigenfactorCount: 1 } })).toThrow()
+  expect(() => parse({ ...input, parameters: { ...input.parameters, lookbackSessions: 90 } })).toThrow()
+  const digest = Result.getOrThrow(hashCandidateBirthManifest(input))
+  const changed = parse({ ...input, parameters: { ...input.parameters, packSha256: 'c'.repeat(64) } })
+  expect(Result.getOrThrow(hashCandidateBirthManifest(changed))).not.toBe(digest)
 })
 
 describe('programmatic recursive discovery funnel', () => {
@@ -463,6 +487,43 @@ describe('programmatic recursive discovery funnel', () => {
     )
     expect(preLive.verdict).toBe(RecursiveDiscoveryVerdict.PromoteToAuthorizedMicro)
     expect(preLive.grantsLiveCapitalAuthority).toBe(false)
+
+    const unregistered = {
+      manifest: { ...manifest, candidateId: 'unregistered-dev-candidate' },
+      registeredCohort: cohort,
+      cohortRegistry: registry,
+      candidateReturns: orthoAlpha,
+      familyReturnMatrix: familyMatrix,
+      incumbentSleeveReturns: [incumbent1, incumbent2],
+      incumbentPortfolioReturns: incumbentPortfolio,
+      totalTrialsEvaluated: 6,
+    }
+    expect(Result.isFailure(evaluateRecursiveCandidate(unregistered))).toBe(true)
+    const retrospective = {
+      ...unregistered,
+      manifest: { ...unregistered.manifest, evaluationMode: 'retrospective-only' as const },
+    }
+    const diagnostic = Result.getOrThrow(evaluateRecursiveCandidate(retrospective))
+    expect(diagnostic).toMatchObject({
+      verdict: RecursiveDiscoveryVerdict.DevDiagnosticOnly,
+      retrospectiveOnly: true,
+      grantsLiveCapitalAuthority: false,
+      prospectiveSelectorEValue: null,
+      prospectivePromoted: false,
+    })
+    expect(diagnostic.cpcvPbo).toEqual(preLive.cpcvPbo)
+    expect(diagnostic.logGrowth).toEqual(preLive.logGrowth)
+    expect(Result.isFailure(evaluateRecursiveCandidate({ ...retrospective, prospectiveReturnDiffsMicros: [] }))).toBe(
+      true,
+    )
+    expect(
+      Result.isFailure(
+        evaluateRecursiveCandidate({
+          ...retrospective,
+          manifest: { ...retrospective.manifest, cohortDigest: '0'.repeat(64) },
+        }),
+      ),
+    ).toBe(true)
 
     const postBirthQualified = Result.getOrThrow(
       evaluateRecursiveCandidate({
