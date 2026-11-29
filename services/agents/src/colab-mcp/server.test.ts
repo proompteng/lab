@@ -14,7 +14,7 @@ import { connectColabBridge } from './bridge'
 import { resolveColabGatewayConfig } from './config'
 import { createColabTokenProvider } from './oauth'
 import { ownerPrefix } from './policy'
-import { createColabGatewayHandler } from './server'
+import { COLAB_MAX_REQUEST_BYTES, createColabGatewayHandler } from './server'
 import { COLAB_TOOLS, createColabUpstream } from './upstream'
 
 const identity = {
@@ -252,7 +252,9 @@ it.each([
         ? toolResult({ runtimes: [] })
         : new Response(privateProxy, { status: httpStatus }),
   })
-  await expect(call('create_runtime', { runtime: {} })).resolves.toMatchObject({ error: { data: { code: rpcCode } } })
+  await expect(call('create_runtime', { runtime: {} })).resolves.toMatchObject({
+    error: { data: { code: rpcCode, errorCode } },
+  })
   expect(audit).toHaveBeenLastCalledWith(
     expect.objectContaining({ tool: 'create_runtime', status: 'rpc_error', errorCode }),
   )
@@ -261,6 +263,28 @@ it.each([
     `agents_colab_mcp_tool_calls_total{error_code="${errorCode}",status="rpc_error",tool="create_runtime"} 1\n`,
   )
   expect(JSON.stringify(audit.mock.calls) + metrics).not.toContain(privateProxy)
+})
+
+it('accepts multi-megabyte execute_code payloads up to 4 MiB and rejects payloads above 4 MiB with 413', async () => {
+  const { rpc } = fixture({
+    callTool: async ({ params }) => {
+      if (params.name === 'execute_code') return toolResult({ stdout: 'ok\n' })
+      return toolResult({ runtimes: [] })
+    },
+  })
+  const send = (codeBytes: number) =>
+    rpc('tools/call', {
+      name: 'execute_code',
+      arguments: { session: `${ownedRuntime('gpu')}/sessions/s1`, code: 'a'.repeat(codeBytes) },
+    })
+
+  const accepted = await send(1024 * 1024)
+  expect(accepted.status).toBe(200)
+  await expect(accepted.json()).resolves.toMatchObject({ result: { structuredContent: { stdout: 'ok\n' } } })
+
+  const rejected = await send(COLAB_MAX_REQUEST_BYTES + 1024)
+  expect(rejected.status).toBe(413)
+  await expect(rejected.json()).resolves.toEqual({ error: 'request_too_large' })
 })
 
 it('keeps the Google quota code when the HTTP error has a structured body', async () => {
