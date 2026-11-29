@@ -149,15 +149,24 @@ class Attention(nn.Module):
             nn.LayerNorm(WIDTH), nn.Linear(WIDTH, 2 * WIDTH), nn.GELU(), nn.Linear(2 * WIDTH, WIDTH)
         )
 
-    def forward(self, x: Tensor, *, causal: bool, valid: Tensor | None = None) -> Tensor:
+    def forward(
+        self, x: Tensor, *, causal: bool, valid: Tensor | None = None, terminal: Tensor | None = None
+    ) -> Tensor:
         batch, count, _ = x.shape
         q, k, v = self.qkv(self.norm(x)).view(batch, count, 3, HEADS, WIDTH // HEADS).permute(2, 0, 3, 1, 4).unbind()
+        if terminal is not None:
+            # The only consumed query is the final valid token. Its causal keys
+            # are precisely the compact prefix; older queries cannot affect it.
+            q = q.gather(2, terminal[:, None, None, None].expand(-1, HEADS, 1, WIDTH // HEADS))
+            x = x.gather(1, terminal[:, None, None].expand(-1, 1, WIDTH))
+            valid = torch.arange(count, device=x.device) <= terminal[:, None]
+            causal = False
         mask = None if valid is None else valid[:, None, None, :]
         # Flash accepts a structural causal mask, not arbitrary missing cross-sectional keys.
         backend = SDPBackend.FLASH_ATTENTION if causal and x.is_cuda and q.dtype == torch.bfloat16 else SDPBackend.MATH
         with sdpa_kernel(backend):
             mixed = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal)
-        x = x + self.out(mixed.transpose(1, 2).reshape(batch, count, WIDTH))
+        x = x + self.out(mixed.transpose(1, 2).reshape(batch, x.size(1), WIDTH))
         return x + self.ff(x)
 
 
@@ -194,9 +203,14 @@ class Master(nn.Module):
         gate = self.gate(macro).float().softmax(dim=-1) * x.shape[-1]
         h = self.project(x * gate[:, None, None]) + self.position.to(dtype=self.project.weight.dtype)
         h = h.gather(2, order[..., None].expand(-1, -1, -1, WIDTH))
-        # Every real query precedes the invalid suffix. It cannot attend to an unquoted time step.
-        h = self.temporal(h.reshape(batch * stocks, steps, WIDTH), causal=True).reshape(batch, stocks, steps, WIDTH)
-        h = h.gather(2, last[..., None, None].expand(-1, -1, -1, WIDTH)).squeeze(2)
+        history = h.reshape(batch * stocks, steps, WIDTH)
+        if h.is_cuda and torch.cuda.get_device_capability(h.device)[0] < 8:
+            # Turing uses math SDPA; do not materialize the discarded causal queries.
+            h = self.temporal(history, causal=True, terminal=last.flatten()).reshape(batch, stocks, WIDTH)
+        else:
+            # BF16 FlashAttention accepts the structural causal mask.
+            h = self.temporal(history, causal=True).reshape(batch, stocks, steps, WIDTH)
+            h = h.gather(2, last[..., None, None].expand(-1, -1, -1, WIDTH)).squeeze(2)
         h = torch.where(valid[..., None], h, 0)
         h = self.cross(h, causal=False, valid=valid)
         h = torch.where(valid[..., None], h, 0)

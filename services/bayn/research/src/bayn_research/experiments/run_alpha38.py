@@ -177,7 +177,14 @@ async def _study(execute: Execute, remote_work: str) -> dict:
         ):
             raise ColabFailure("colab_alpha38_worker_observation_invalid")
         expected_pid = result["pid"]
-        print("ALPHA-38 CUDA worker still running; waiting on the same process", file=sys.stderr, flush=True)
+        progress = result.get("progress", {})
+        complete = progress.get("completed_paths", 0)
+        seconds = progress.get("cuda_seconds", 0)
+        print(
+            f"ALPHA-38 CUDA worker still running; {complete}/21 paths, {seconds:.1f} CUDA seconds",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 async def _readback_chunk(execute: Execute) -> int:

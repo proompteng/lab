@@ -223,6 +223,7 @@ class Study:
             mask[fold.train_indices] = True
             self.masks.append(mask)
         self.models: dict[tuple, list[Master]] = {}
+        self.ensemble_forecasts: dict[tuple, Tensor] = {}
         self.refit_counts: dict[str, list[int]] = {name: [] for name in TRIALS}
         self.paths: dict[tuple[str, bytes], tuple[np.ndarray, np.ndarray]] = {}
         self.device_seconds = 0.0
@@ -264,6 +265,18 @@ class Study:
             forecasts.append(alpha)
         return torch.cat(forecasts)
 
+    def ensemble(
+        self, fit_key: tuple, models: list[Master], inputs: Inputs, start: int, stop: int, *, original: bool
+    ) -> Tensor:
+        key = fit_key, start, stop
+        cached = self.ensemble_forecasts.get(key) if original else None
+        if cached is not None:
+            return cached
+        forecast = torch.stack([self.forecasts(model, inputs, start, stop) for model in models]).mean(dim=0)
+        if original:
+            self.ensemble_forecasts[key] = forecast
+        return forecast
+
     def calibrate(self) -> int:
         """Fix one step budget before computing any scores, using only measured kernel time."""
         bars, count = self.panel.bars, len(self.panel.dates)
@@ -292,7 +305,8 @@ class Study:
             torch.cuda.synchronize()
             pred_times.append((time.monotonic() - now) / (5 * BATCH))
 
-        # Account for the selected trial's additional canonical future-shock rebuilds.
+        # Use the uncached inference count as a conservative reservation;
+        # perturbed causal paths must not reuse the original output cache.
         fit_seconds_per_update = np.mean(fit_times) * len(fitting) * len(SEEDS) * 1.10
         prediction_seconds = np.mean(pred_times) * scored * len(SEEDS) * 1.10
         updates = int(np.clip((1_650 - prediction_seconds) / fit_seconds_per_update, 4, 128))
@@ -340,9 +354,7 @@ class Study:
                 models = [self.optimizer_steps(trial, fit, seed, inputs, labels, self.updates) for seed in SEEDS]
                 if original:
                     self.models[fit_key] = models
-            alphas[fit.date : stop] = torch.stack(
-                [self.forecasts(model, inputs, fit.date, stop) for model in models]
-            ).mean(dim=0)
+            alphas[fit.date : stop] = self.ensemble(fit_key, models, inputs, fit.date, stop, original=original)
         weights, mask = make_path(alphas, inputs, schedule[0].date, trial)
         if not bool(torch.isfinite(weights).all()):
             raise ValueError("invalid CUDA weight path")

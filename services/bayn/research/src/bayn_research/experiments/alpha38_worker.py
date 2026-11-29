@@ -16,10 +16,15 @@ WAIT_SECONDS = 240
 ARTIFACT_ARCHIVE = "readback.zip"
 
 
+def write_status(path: Path, status: dict) -> None:
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(status, allow_nan=False), encoding="utf-8")
+    pending.replace(path)
+
+
 def run(work: Path) -> None:
     # The notebook releases a detached observation without stopping this process.
     result = work / "worker-result.json"
-    pending = result.with_suffix(".tmp")
     try:
         from bayn_research.data.alpha38 import load_panel
         from bayn_research.experiments.alpha38_gpu import Study
@@ -29,13 +34,15 @@ def run(work: Path) -> None:
         study = Study(load_panel(work / "panel.npz"))
         for fold in range(1 + len(study.folds)):
             study.run_fold(fold)
-            print(f"ALPHA-38 path {fold}/{len(study.folds)}; {study.device_seconds:.1f} CUDA seconds", flush=True)
+            write_status(
+                work / "worker-progress.json",
+                {"completed_paths": fold + 1, "cuda_seconds": round(study.device_seconds, 1)},
+            )
         readbacks = finalize(study, work, admission)
         status = {"state": "completed", "readbacks": readbacks, "archive": pack_readback(work, readbacks)}
     except Exception as exc:
         status = {"state": "failed", "error": f"{type(exc).__name__}: {exc}"[:2000]}
-    pending.write_text(json.dumps(status, allow_nan=False), encoding="utf-8")
-    pending.replace(result)
+    write_status(result, status)
 
 
 def pack_readback(work: Path, readbacks: dict) -> dict:
@@ -81,7 +88,9 @@ def observe(work: Path) -> dict:
     else:
         try:
             if not select.select([descriptor], [], [], WAIT_SECONDS)[0]:
-                return {"state": "running", "pid": pid}
+                progress = work / "worker-progress.json"
+                status = json.loads(progress.read_bytes()) if progress.is_file() else {}
+                return {"state": "running", "pid": pid, "progress": status}
         finally:
             os.close(descriptor)
         with suppress(ChildProcessError):

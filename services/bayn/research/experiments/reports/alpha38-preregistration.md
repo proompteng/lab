@@ -60,7 +60,10 @@ The fixed primary is `master_factorvae-10bp-R21_monthly`. No development result 
   T4 HIGHMEM, then T4 STANDARD, only after definitive allocation rejection. Keep at least one
   minute between requests and wait two minutes between unsuccessful rounds. Use BF16 CUDA
   FlashAttention for the causal dense attention when supported, and CUDA SDPA with the explicit
-  validity mask across stocks. T4 runs FP16 CUDA SDPA, not a CPU fallback. Save and reload the
+  validity mask across stocks. T4 runs FP16 CUDA SDPA, evaluating only the final consumed
+  temporal query with the identical causal prefix. Forecasts are reused only for identical fits
+  and date ranges on the original panel; future-shock probes still rebuild their forecasts.
+  Save and reload the
   five final primary seed states, and require bitwise prediction parity and SHA-256 readback.
   Launch training and finalization once in an independent CUDA worker inside the same runtime.
   A 240-second exit-event wait observes that same worker without restarting training when the

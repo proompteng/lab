@@ -27,6 +27,7 @@ from bayn_research.experiments.alpha38_gpu import (  # noqa: E402
     SEEDS,
     TRIALS,
     WARMUP_SESSIONS,
+    Study,
     checkpoint_parity,
     fit_history,
     generate_cpcv_splits,
@@ -35,7 +36,7 @@ from bayn_research.experiments.alpha38_gpu import (  # noqa: E402
     stationary_indices,
     validate_path,
 )
-from bayn_research.models.alpha38_master_factorvae import Inputs, Master, target  # noqa: E402
+from bayn_research.models.alpha38_master_factorvae import WIDTH, Attention, Inputs, Master, target  # noqa: E402
 
 
 @pytest.fixture
@@ -385,3 +386,38 @@ def test_compressed_transport_preserves_and_checks_every_artifact(tmp_path):
     assert {name: (output / name).read_bytes() for name in CHECKED_FILES} == payload
     with pytest.raises(ColabFailure, match="colab_alpha38_readback_mismatch"):
         _unpack_readback(output, packed[:-1], result)
+
+
+def test_turing_terminal_query_matches_full_causal_layer_and_gradient():
+    torch.manual_seed(38038)
+    layer = Attention()
+    indices = torch.tensor([0, 13, 41])
+    features = torch.randn(len(indices), 42, WIDTH, requires_grad=True)
+    query = indices[:, None, None].expand(-1, 1, WIDTH)
+    dense = layer(features, causal=True).gather(1, query)
+    terminal = layer(features, causal=True, terminal=indices)
+    torch.testing.assert_close(terminal, dense, atol=2e-6, rtol=2e-6)
+    parameters = (features, *tuple(layer.parameters()))
+    dense_grad = torch.autograd.grad(dense.square().mean(), parameters)
+    terminal_grad = torch.autograd.grad(terminal.square().mean(), parameters)
+    for actual, reference in zip(terminal_grad, dense_grad, strict=True):
+        torch.testing.assert_close(actual, reference, atol=2e-6, rtol=2e-6)
+
+
+def test_cuda_ensemble_reuses_only_identical_unperturbed_inputs(monkeypatch):
+    study = object.__new__(Study)
+    study.ensemble_forecasts = {}
+    calls = []
+
+    def forecast(model, inputs, start, stop):
+        calls.append((model, inputs, start, stop))
+        return torch.full((stop - start, N_STOCKS), model + inputs, dtype=torch.float32)
+
+    monkeypatch.setattr(study, "forecasts", forecast)
+    fit = ("same fit",)
+    first = study.ensemble(fit, SEEDS, 1, 566, 569, original=True)
+    same = study.ensemble(fit, SEEDS, 1, 566, 569, original=True)
+    changed = study.ensemble(fit, SEEDS, 2, 566, 569, original=False)
+    assert torch.equal(first, same)
+    torch.testing.assert_close(changed, first + 1)
+    assert len(calls) == 2 * len(SEEDS)
