@@ -30,7 +30,11 @@ No model embeddings, phase returns, CPCV/PBO, DSR, SPA, canonical stress scores 
 
 ## Resume with the exact staged inputs
 
-The staged objects passed authenticated byte-length and SHA-256 readback and returned HTTP 403 on unsigned GETs. Recover them into a fresh private directory with the file names below, verify the hashes in `launch.json`, then run the Colab launcher at `a59b787f02501e057c5920f56a36582ae460e441`. Use the [README replay and publication steps](../../README.md#reproduce-alpha-43-on-colab) after the detached worker succeeds.
+The staged objects passed authenticated byte-length and SHA-256 readback and returned HTTP 403 on unsigned GETs.
+Recover `study.zip`, `alpha43.npz`, and `inputs.json` into a fresh private directory and verify their hashes.
+The original `worker.zip` and `launch.json` are historical evidence only. Restage the current committed source
+before launching: the original worker used an extraction layout that could not import the canonical evaluator.
+Follow the [README staging, replay and publication steps](../../README.md#reproduce-alpha-43-on-colab).
 
 - [`alpha43.npz`](s3://agents-artifacts/bayn-research-experiments/alpha43/staged/32303eec04d9896f5b537f464110b3fc0c6001cf326c7343d13b8d10c1f363b1.fundamentals.npz)
 - [`inputs.json`](s3://agents-artifacts/bayn-research-experiments/alpha43/staged/9f07aa296e09b04c12dcdc64c56c04f6602d87cb1181701ea87e4037d0886bdf.admission.json)

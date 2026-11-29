@@ -27,7 +27,16 @@ from bayn_research.experiments.alpha43_protocol import (
     PURGE,
     TRIALS,
 )
-from bayn_research.experiments.run_alpha39 import REPO, ROOT, _bun, _comparison, _git, _json, _shadow_request
+from bayn_research.experiments.run_alpha39 import (
+    REPO,
+    ROOT,
+    _bun,
+    _comparison,
+    _git,
+    _json,
+    _shadow_request,
+    _write_worker_archive,
+)
 from bayn_research.playground.store import _UPLOAD_RECEIPT, upload_receipt
 from bayn_research.validation.portfolio import OpeningReplay
 
@@ -46,8 +55,7 @@ def stage(work: Path) -> dict:
     if _git("status", "--porcelain", "--", str(source)):
         raise ValueError("commit research source changes before staging")
     worker = work / "worker.zip"
-    with worker.open("xb") as stream:
-        stream.write(_git("archive", "--format=zip", "--prefix=src/", f"{commit}:{source}", "bayn_research"))
+    _write_worker_archive(commit, worker)
     paths["worker.zip"] = file_sha(worker)
     record = {
         "commit": commit,

@@ -37,19 +37,8 @@ def _json(path: Path, data: dict) -> None:
         out.write(json_bytes(data) + b"\n")
 
 
-def stage(work: Path) -> dict:
-    """Seal committed source and verified input hashes before transmitting data or reading any score."""
-    pack = work / "study.zip"
-    digest = file_sha(pack)
-    read_pack(pack, digest)
-    commit = _git("rev-parse", "HEAD").decode().strip()
-    for path in (REGISTRY, PREREGISTRATION):
-        if _git("show", f"{commit}:{path.relative_to(REPO)}") != path.read_bytes():
-            raise ValueError(f"ALPHA-39 requires the committed preregistration: {path.name}")
+def _write_worker_archive(commit: str, source: Path) -> None:
     source_entry = (ROOT / "src").relative_to(REPO)
-    if _git("status", "--porcelain", "--", str(source_entry)):
-        raise ValueError("commit ALPHA-39 source changes before staging")
-    source = work / "worker.zip"
     with source.open("xb") as worker:
         # Preserve the checkout depth used to resolve the canonical evaluator's sibling paths.
         worker.write(
@@ -67,6 +56,22 @@ def stage(work: Path) -> dict:
             "from pathlib import Path\nimport sys\n"
             "sys.path.insert(0, str(Path(__file__).parent / 'lab/services/bayn/research/src'))\n",
         )
+
+
+def stage(work: Path) -> dict:
+    """Seal committed source and verified input hashes before transmitting data or reading any score."""
+    pack = work / "study.zip"
+    digest = file_sha(pack)
+    read_pack(pack, digest)
+    commit = _git("rev-parse", "HEAD").decode().strip()
+    for path in (REGISTRY, PREREGISTRATION):
+        if _git("show", f"{commit}:{path.relative_to(REPO)}") != path.read_bytes():
+            raise ValueError(f"ALPHA-39 requires the committed preregistration: {path.name}")
+    source_entry = (ROOT / "src").relative_to(REPO)
+    if _git("status", "--porcelain", "--", str(source_entry)):
+        raise ValueError("commit ALPHA-39 source changes before staging")
+    source = work / "worker.zip"
+    _write_worker_archive(commit, source)
     record = {
         "commit": commit,
         "source_sha256": file_sha(source),

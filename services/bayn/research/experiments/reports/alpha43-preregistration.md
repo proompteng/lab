@@ -20,10 +20,11 @@ higher Sharpe or diversification.
 - SEC: all 5,955 registered original 10-K/10-Q filings. No amendment or later comparative overwrite.
   Only use observations after the later New York acceptance/filing date and one complete subsequent exchange
   session. No raw post-cutoff prices, filings, or separate sealed tape go to Colab.
-- One 60-minute Colab GPU lease. Try A100 highmem, A100 standard, L4 standard, T4 highmem, T4 standard in order.
+- One 60-minute Colab GPU lease. Try H100 standard, G4 standard, A100 highmem, A100 standard, L4 standard,
+  T4 highmem, T4 standard in order.
   Recheck capacity after 150 seconds when neither slot is available. The reused encoder requires native BF16;
   reject a T4 that cannot run it, without FP16 or CPU substitution. Upload at most 180 KiB per chunk, launch a
-  detached worker in `/tmp/work`, poll every 50 seconds, then delete the session and runtime and verify empty inventory.
+  detached worker in `/tmp/work`, poll every 60 seconds, then delete the session and runtime and verify empty inventory.
 
 ## Signals and sizing
 

@@ -1,5 +1,11 @@
 import asyncio
+import os
+import subprocess
+import sys
+import zipfile
 from collections import Counter
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pytest
@@ -8,7 +14,8 @@ from bayn_research.data import alpha43
 from bayn_research.data.alpha28 import file_sha
 from bayn_research.data.alpha39 import Panel
 from bayn_research.data.alpha43 import align_yields, annual_yields, original_quality
-from bayn_research.experiments.alpha39_colab import run
+from bayn_research.experiments import run_alpha43
+from bayn_research.experiments.alpha39_colab import _matches_accelerator, run
 from bayn_research.experiments.alpha43_colab import SPEC_ORDER
 from bayn_research.experiments.alpha43_protocol import CAP, EVAL_START, PRIMARY, TRIALS
 from bayn_research.models.sec_nlp_lazy_prices import Fact, Filing
@@ -94,7 +101,16 @@ def test_dev_loader_preserves_roster_and_filters_only_pre_ipo_snow(second, tmp_p
 def test_colab_attempts_both_t4_shapes_and_cleans_up_rejected_precision():
     events = []
     resources = []
-    specs = [{"accelerator": acc, "shape": shape, "variant": "VARIANT_GPU"} for acc, shape in SPEC_ORDER]
+    expected = (
+        ("H100", "SHAPE_STANDARD"),
+        ("G4", "SHAPE_STANDARD"),
+        ("A100", "SHAPE_HIGHMEM"),
+        ("A100", "SHAPE_STANDARD"),
+        ("L4", "SHAPE_STANDARD"),
+        ("T4", "SHAPE_HIGHMEM"),
+        ("T4", "SHAPE_STANDARD"),
+    )
+    specs = [{"accelerator": acc, "shape": shape, "variant": "VARIANT_GPU"} for acc, shape in expected]
     seen = []
 
     async def call(method, args):
@@ -102,7 +118,7 @@ def test_colab_attempts_both_t4_shapes_and_cleans_up_rejected_precision():
         if method == "list_runtimes":
             return {"runtimes": [{"name": name} for name in resources]}
         if method == "list_runtime_specs":
-            return {"runtimeSpecs": [{"key": s, "eligible": True} for s in specs]}
+            return {"runtimeSpecs": [{"key": s, "eligible": True} for s in reversed(specs)]}
         if method == "create_runtime":
             spec = args["runtime"]["runtimeSpec"]
             seen.append(spec)
@@ -129,6 +145,53 @@ def test_colab_attempts_both_t4_shapes_and_cleans_up_rejected_precision():
     assert seen == specs
     assert events.count("delete_session") == events.count("delete_runtime") == 2
     assert events[-1] == "list_runtimes" and not resources
+
+
+def test_g4_uses_observed_blackwell_device_name_and_vram():
+    assert _matches_accelerator("G4", "NVIDIA RTX PRO 6000 Blackwell Server Edition", 95 * 1024**3)
+    assert not _matches_accelerator("G4", "NVIDIA RTX 5090 Blackwell", 32 * 1024**3)
+    assert not _matches_accelerator("G4", None, None)
+
+
+def test_staged_worker_imports_canonical_evaluator_at_colab_depth(monkeypatch):
+    real_git = run_alpha43._git
+
+    def git(*args):
+        if args[0] == "status":
+            return b""
+        if args[0] == "show":
+            return (run_alpha43.REPO / args[1].split(":", 1)[1]).read_bytes()
+        return real_git(*args)
+
+    monkeypatch.setattr(run_alpha43, "_git", git)
+    monkeypatch.setattr(run_alpha43, "load", lambda *_: None)
+    # A nested pytest tmp_path would hide the IndexError seen under Colab's /tmp/work.
+    with TemporaryDirectory(prefix="alpha43-worker-", dir="/tmp") as directory:
+        work = Path(directory).resolve()
+        for name in ("study.zip", "alpha43.npz"):
+            (work / name).write_bytes(b"mocked input admission")
+        run_alpha43.stage(work)
+        with zipfile.ZipFile(work / "worker.zip") as artifact:
+            artifact.extractall(work)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from bayn_research.playground import evaluate; "
+                "from bayn_research.experiments.ontology_bridge import ONTOLOGY_DIR; "
+                "print(evaluate.__file__); print(ONTOLOGY_DIR)",
+            ],
+            cwd=work,
+            env={**os.environ, "PYTHONPATH": str(work / "src")},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        evaluator, ontology = [Path(line) for line in result.stdout.splitlines()]
+        assert evaluator.is_relative_to(work)
+        assert ontology == work / "src/lab/docs/bayn/ontology"
 
 
 def test_neutralization_preserves_support_and_solves_reduced_feasible_gross():

@@ -47,6 +47,13 @@ UNKNOWN_OUTCOME = {"DEADLINE_EXCEEDED", "UNAVAILABLE", "colab_upstream_timeout",
 Execute = Callable[[str], Awaitable[dict]]
 
 
+def _matches_accelerator(accelerator: str, device_name: str | None, vram_bytes: int | None) -> bool:
+    assigned = device_name or ""
+    if accelerator == "G4":  # Colab's allocation alias is not the CUDA device name.
+        return "Blackwell" in assigned and vram_bytes is not None and vram_bytes >= 90 * 1024**3
+    return accelerator in assigned
+
+
 async def retry(call: ToolCall, method: str, args: dict, sleep=asyncio.sleep) -> dict:
     rate_delays = iter((15, 30, 60))
     timeout_delays = iter((1, 2, 4, 8))
@@ -301,13 +308,9 @@ async def launch(work: Path, *, wait_for_inputs: bool) -> dict:
         )
         device = json.loads(hardware["stdout"].strip().splitlines()[-1])
         print(f"Colab assigned {spec}: {device}", flush=True)
-        assigned = device["device_name"] or ""
-        matches = (
-            ("Blackwell" in assigned and device["vram_bytes"] >= 90 * 1024**3)
-            if spec["accelerator"] == "G4"
-            else spec["accelerator"] in assigned
-        )
-        if not device["bf16"] or not matches:
+        if not device["bf16"] or not _matches_accelerator(
+            spec["accelerator"], device["device_name"], device["vram_bytes"]
+        ):
             raise ColabFailure("alpha39_native_bf16_unavailable")
         # Install into a private path; do not replace Colab PyTorch/Triton. Run during local staging.
         await execute(

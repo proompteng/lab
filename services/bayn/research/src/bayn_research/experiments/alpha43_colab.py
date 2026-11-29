@@ -9,19 +9,19 @@ import time
 from pathlib import Path
 
 from bayn_research.data.alpha28 import file_sha
-from bayn_research.experiments.alpha39_colab import CHUNK_BYTES, bridge, read_remote, write_remote
+from bayn_research.experiments.alpha39_colab import (
+    CHUNK_BYTES,
+    SPEC_ORDER,
+    _matches_accelerator,
+    bridge,
+    read_remote,
+    write_remote,
+)
 from bayn_research.playground.colab_runner import ColabFailure
 
-SPEC_ORDER = (
-    ("A100", "SHAPE_HIGHMEM"),
-    ("A100", "SHAPE_STANDARD"),
-    ("L4", "SHAPE_STANDARD"),
-    ("T4", "SHAPE_HIGHMEM"),
-    ("T4", "SHAPE_STANDARD"),
-)
 INPUTS = ("worker.zip", "study.zip", "alpha43.npz")
 ARTIFACTS = ("encoding.json", "checkpoint.npz", "gpu.json", "canonical.json")
-POLL_SECONDS = 50
+POLL_SECONDS = 60
 CAPACITY_RETRY_SECONDS = 150
 
 
@@ -54,13 +54,16 @@ from pathlib import Path
 import torch
 print(json.dumps({
     'name': torch.cuda.get_device_name() if torch.cuda.is_available() else None,
+    'vram_bytes': torch.cuda.get_device_properties(0).total_memory if torch.cuda.is_available() else None,
     'native_bf16': torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation=False),
     'torch': str(torch.__version__), 'cuda': torch.version.cuda,
 }))
 """)
         )
         print(f"Colab assigned {spec['accelerator']}/{spec['shape']}: {device}", flush=True)
-        if not device["native_bf16"] or spec["accelerator"] not in (device["name"] or ""):
+        if not device["native_bf16"] or not _matches_accelerator(
+            spec["accelerator"], device["name"], device["vram_bytes"]
+        ):
             # Reuse the shared transport's narrow hardware-rejection path; T4 has no native BF16.
             raise ColabFailure("alpha39_native_bf16_unavailable")
         await execute("root = Path('/tmp/work'); root.mkdir(mode=0o700); os.chdir(root)")
