@@ -106,7 +106,7 @@ test('recursive discovery admits a bound intraday log-growth manifest without le
       strategySourceSha256: 'a'.repeat(64),
       packSha256: 'b'.repeat(64),
     },
-  }
+  } satisfies CandidateBirthManifest
   const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
   expect(parse(input)).toEqual(input)
   expect(() => parse({ ...input, parameters: makeManifest(cohort).parameters })).toThrow()
