@@ -20,7 +20,10 @@ import {
   hashCandidateBirthManifest,
   validateCohortAlphaBudget,
   type CandidateBirthManifest,
+  type StrategyFamily,
 } from './recursive-discovery'
+
+type GridManifest = Extract<CandidateBirthManifest, { family: StrategyFamily }>
 
 const seededSeries = (seed: number, length: number, mean: number, amplitude: number): number[] => {
   let state = seed >>> 0
@@ -42,10 +45,7 @@ const commitCohort = (
   return { registry, cohortDigest: record.cohortDigest }
 }
 
-const makeManifest = (
-  cohort: RegisteredCohort,
-  overrides: Partial<Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }>> = {},
-): Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }> => ({
+const makeManifest = (cohort: RegisteredCohort, overrides: Partial<GridManifest> = {}): GridManifest => ({
   schemaVersion: 'bayn.recursive-candidate-manifest.v1',
   candidateId: cohort.memberIds[0] ?? 'cand-ortho-1',
   cohortId: cohort.cohortId,
@@ -74,7 +74,7 @@ const makeManifest = (
 
 const makeSingletonSetup = (
   candidateId = 'cand-ortho-1',
-  overrides: Partial<Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }>> = {},
+  overrides: Partial<GridManifest> = {},
 ): {
   readonly cohort: RegisteredCohort
   readonly registry: CohortRegistry

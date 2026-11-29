@@ -15,11 +15,6 @@ const stageObjects = [
   [development.calendar, 'sip-calendar.json', development.calendarSha256],
   [development.bars, 'sip.tsv.gz', receipts.datasets.blind.sha256],
 ] as const
-const outputs = [
-  ['canonical.json', 'bayn-research-results/ALPHA-32', '.json'],
-  ['formal-evidence.json.gz', 'bayn-research-experiments/alpha32', '.json.gz'],
-  ['checkpoint.npz', 'bayn-research-experiments/alpha32', '.npz'],
-] as const
 
 async function sha256(body: ReadableStream<Uint8Array>) {
   const hash = new Bun.CryptoHasher('sha256')
@@ -68,6 +63,18 @@ async function stage(client: S3Client, directory: string) {
 }
 
 async function publish(client: S3Client, directory: string) {
+  const native: unknown = await Bun.file(join(directory, 'native.json')).json()
+  if (typeof native !== 'object' || native === null || !('backend' in native)) {
+    throw new Error('ALPHA-32 publication requires a native compute receipt')
+  }
+  const backend = native.backend
+  if (backend !== 'cpu' && backend !== 'cuda') throw new Error('Unknown ALPHA-32 compute backend')
+  const prefix = `bayn-research-experiments/alpha32${backend === 'cpu' ? '/cpu-diagnostic' : ''}`
+  const outputs = [
+    ['canonical.json', 'bayn-research-results/ALPHA-32', '.json'],
+    ['formal-evidence.json.gz', prefix, '.json.gz'],
+    ['checkpoint.npz', prefix, '.npz'],
+  ] as const
   const result = new Map<string, { uri: string; sha256: string }>()
   for (const [name, prefix, extension] of outputs) {
     const file = Bun.file(join(directory, name))
