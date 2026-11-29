@@ -62,16 +62,19 @@ class Design:
         return cls(fits, windows)
 
 
-def fitted(market: Market, index: int, masks: list[np.ndarray], width: int):
+def fitted(market: Market, index: int, masks: list[np.ndarray], width: int, *, lane: int = 0):
     arm = Arm(market, TRIALS[index])
     scores = arm.scores(masks)
     if len(masks) != width:
-        if len(masks) != 1:
-            raise ValueError("A prefix rebuild needs a single fit")
-        # Keep CUDA GEMM dimensions identical to the original run during per-fold probes.
+        if len(masks) != 1 or not 0 <= lane < width:
+            raise ValueError("A prefix rebuild needs a single fit and its original CUDA lane")
+        # CUDA reductions are also sensitive to row alignment. Preserve the original
+        # lane offset as well as the dimensions; an odd lane is not lane zero.
         scores = scores.expand(-1, width, -1).contiguous()
+    elif lane != 0:
+        raise ValueError("A full fit bank starts at lane zero")
     targets, review, diagnostics = target_weights(arm, scores)
-    return targets[: len(masks)], review, diagnostics
+    return targets[lane : lane + len(masks)], review, diagnostics
 
 
 def _scenarios(market: Market, weights, masks, costs, *, shy=None):
@@ -166,7 +169,7 @@ def _canonical(panel, manifest, design, weight_bank, masks):
             if i != candidate:
                 raise ValueError("An unregistered canonical path requested altered input")
             altered = panel | {"bars": np.concatenate((panel["bars"][:WARMUP], bars))}
-            rebuilt, review, _ = fitted(build_market(altered), i, [fit_mask(training)], len(design.fits))
+            rebuilt, review, _ = fitted(build_market(altered), i, [fit_mask(training)], len(design.fits), lane=row)
             weights = rebuilt[0].cpu().numpy()
             changed = ~(np.equal(bars, reference_tape) | (np.isnan(bars) & np.isnan(reference_tape)))
             cut = int(np.flatnonzero(changed.any(axis=(1, 2)))[0])

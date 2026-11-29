@@ -10,6 +10,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import numpy as np
@@ -304,6 +305,27 @@ def test_risk_repair_reapplies_dollar_gross_after_redistribution():
     assert abs(float(result.sum())) < 1e-12
     assert 0 < float(sized_vol(result, cov)) <= 0.120000000001
     assert float(contribution.max() / contribution.sum()) <= 0.100000001
+
+
+def test_fold_prefix_rebuild_preserves_original_batched_cuda_lane(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from bayn_research.experiments import alpha41_worker
+
+    def arm(_market, _trial):
+        return SimpleNamespace(scores=lambda fits: torch.zeros((2, len(fits), 3), dtype=torch.float64))
+
+    def controller(_arm, scores):
+        # A lane-specific floating-point sentinel models a CUDA alignment-sensitive reduction.
+        lanes = torch.arange(scores.shape[1], dtype=torch.float64)
+        return scores.transpose(0, 1).contiguous() + lanes[:, None, None] * 1e-16, None, {}
+
+    monkeypatch.setattr(alpha41_worker, "Arm", arm)
+    monkeypatch.setattr(alpha41_worker, "target_weights", controller)
+    masks = [np.ones(3, dtype=bool)] * 4
+    original, _, _ = alpha41_worker.fitted(None, 0, masks, 4)
+    rebuilt, _, _ = alpha41_worker.fitted(None, 0, [masks[3]], 4, lane=3)
+    assert original[3:4].numpy().tobytes() == rebuilt.numpy().tobytes()
+    assert original[0:1].numpy().tobytes() != rebuilt.numpy().tobytes()
 
 
 def test_colab_retries_all_shapes_and_proves_owned_delete_before_return():
