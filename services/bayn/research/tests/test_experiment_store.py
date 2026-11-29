@@ -107,6 +107,7 @@ class _InMemoryCursor:
                     row["notes"],
                 )
                 for row in self._db.rows.values()
+                if row["verdict"] in ("PROMOTED", "NO_PROMOTION")
             ]
             return
         raise AssertionError(f"Unexpected SQL: {sql}")
@@ -165,6 +166,9 @@ def test_record_load_and_ontology_bridge_round_trip_via_postgres(tmp_path: Path)
     saved = record_experiment(rec, db_connection=db, artifact_s3_uri=uri)
     assert saved == rec
     assert db.committed == 1
+
+    # An unfinished RUNNING experiment row in Postgres must not break completed-record readers.
+    db.rows["ALPHA-RUNNING"] = {**db.rows["ALPHA-99"], "experiment_id": "ALPHA-RUNNING", "verdict": "RUNNING"}
 
     loaded = load_ledger(db_connection=db)
     assert loaded == [rec]

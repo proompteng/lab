@@ -58,6 +58,7 @@ SELECT
   artifact_sha256,
   notes
 FROM public.research_experiments
+WHERE verdict IN ('PROMOTED', 'NO_PROMOTION')
 ORDER BY recorded_at ASC, experiment_id ASC
 """.strip()
 
