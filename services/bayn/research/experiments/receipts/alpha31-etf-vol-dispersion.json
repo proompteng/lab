@@ -1,0 +1,52 @@
+{
+  "experiment_id": "ALPHA-31",
+  "date": "2026-11-29",
+  "git_commit": "791891cf621bbde9136c1ddfa025c5440663acdf",
+  "compute_target": "galactic-cpu-reference (Colab runtime allocation blocked)",
+  "hypothesis": "Lagged credit, rates and real-asset shocks predict neutral sector dispersion after SIP risk controls; a jump-conditioned Treasury, gold and cash collar improves marginal compound growth under the shadow allocator.",
+  "universe": [
+    "DBC",
+    "DIA",
+    "EEM",
+    "EFA",
+    "GLD",
+    "HYG",
+    "IEF",
+    "IWM",
+    "LQD",
+    "QQQ",
+    "SHY",
+    "SLV",
+    "SMH",
+    "SPY",
+    "TIP",
+    "TLT",
+    "USO",
+    "UUP",
+    "VNQ",
+    "XLB",
+    "XLC",
+    "XLE",
+    "XLF",
+    "XLI",
+    "XLK",
+    "XLP",
+    "XLRE",
+    "XLU",
+    "XLV",
+    "XLY"
+  ],
+  "dev_cpcv_pbo": 0.35,
+  "dev_dsr": 0.8529441317648868,
+  "holdout_cost_surface": {
+    "sealed_holdout": {
+      "status": "untouched",
+      "looks_consumed": 0
+    }
+  },
+  "corr_vs_b0": -0.015900323750873444,
+  "corr_vs_macro_v3": 0.24504401957546465,
+  "verdict": "NO_PROMOTION",
+  "artifact_sha256": "3dd6d2f9397ca04782049381681b9f632d24aca187f4995bc7c1268ad8f4a75d",
+  "notes": "B primary no promotion. Both primaries failed Macro V3 correlation, PBO, DSR and portfolio stresses. The exact formal returns-only shadow lifted compound growth over the incumbents while actual symbol ownership rejected the shared book. The artifact SHA binds the private canonical 31B receipt; the report links both sealed-look-free development receipts and formal evidence."
+}
