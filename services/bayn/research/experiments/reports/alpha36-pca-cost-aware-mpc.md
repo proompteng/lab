@@ -1,0 +1,87 @@
+# ALPHA-36: transaction-cost-aware residual PCA
+
+## Development preflight, not a CUDA verdict
+
+The independently replayed primary reduced annual all-legs turnover to 40.76 times NAV at 5 bp, versus
+76.46 for [ALPHA-29](https://github.com/proompteng/lab/pull/16666). It missed the registered 6–15 range
+and remained negative net of costs. The shadow candidate lowered terminal log wealth by 57.21 basis points.
+This preflight does not substitute for the live CUDA sweep, the 20,000-draw inference, or the final canonical
+receipt. No sealed evaluation, promotion, broker action, or capital authority was used.
+
+The [fixed preregistration](alpha36-preregistration.md) was hashed before scoring:
+`c4541c45b9763887c15668406051a6bba37953c3a5b755310790d72903e5fde6`. The strategy source is committed at
+`409afa1cc96443fb915696486818d8938d32a7c0`. The registered archive pack is
+`4c08eae389d1ceb47a67134c8fbd7fb4c832b0701ed75ae64add84111466590a`. The study passes only the 138 U.S.
+stocks' open and close marks, the aligned incumbent returns, and the 2,012 development dates ending
+2023-12-29 into the candidate program. No crypto or ETF marks enter that program. The tape and thresholds
+are retrospective rather than point-in-time membership evidence.
+
+### Fixed primary: K3, 10 bp ADMM, five-session cadence
+
+| One-way cost | Annualized Sharpe |   CAGR | Max drawdown |
+| -----------: | ----------------: | -----: | -----------: |
+|         0 bp |             0.090 |  0.31% |       11.99% |
+|         2 bp |            -0.082 | -0.50% |       14.72% |
+|         5 bp |            -0.340 | -1.71% |       19.75% |
+|        10 bp |            -0.766 | -3.69% |       30.49% |
+|        15 bp |            -1.185 | -5.64% |       39.99% |
+
+All fee tiers include 50 bp annual short borrow. Turnover uses total traded notional divided by
+pre-fee NAV, times 252, not half-L1 turnover. This distinction puts ALPHA-29's 38.23 one-way and 76.46
+all-legs figures on the same scale.
+
+The maximum primary target dollar imbalance was `6.67e-14`; the maximum diagonal variance share was
+8.59%. Those are target constraints, not claims about a drifted book. A feasible unchanged target has an
+exact no-trade certificate when every cumulative marginal gain is within the L1 cost. Rolling neutrality
+can make the prior target infeasible and force turnover even when the expected reversion is small.
+
+The per-name relative variance-share constraint is nonconvex. The controller enforces it through a convex
+inner restriction in volatility coordinates. The largest primary three-stage primal-to-dual gap bound
+was 24.71 bp in the development preflight. The bound is not the measured objective loss, but it does not
+certify that all first actions are numerically near the convex optimum. This run also does not certify
+the global optimum of the original nonconvex constraint.
+
+### Formal checks
+
+Recursive Discovery returned `REJECT_CAPACITY` under the retrospective-only candidate manifest.
+The same registered family supplied all 12 return paths. The discovery runner uses its own modeled
+slippage and impact, so this verdict does not replace the canonical five-cost replay.
+
+Both formal shadow runs used the same dated streams, incumbent weights, fees and risk policy. The
+treatment differed only by admitting a simulated capped candidate on 2017-03-08. It received nonzero
+weight on 1,461 sessions, never exceeded 2.5%, and ended retired. The exact terminal wealth ratio
+was `118202411243/118880607471`. Its natural log is
+`-0.00572118645670630957382331599516134069219184400`. This is the treatment-minus-control
+effect, not the difference between the treatment and the static equal-weight incumbent mix.
+
+| Evidence                   | Private S3 object                                                                                                                  |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Formal Recursive Discovery | `s3://agents-artifacts/bayn-research-experiments/alpha36/f20b5fc57fa62f5551e9dc83dde68f04f36377e775382f9b7bca50548dfe44f6.json`    |
+| Shadow without admission   | `s3://agents-artifacts/bayn-research-experiments/alpha36/d1b650a4a8b4251a6e38d7554399989755b1b8833ba853fb79ff8340558503e7.json.gz` |
+| Shadow with admission      | `s3://agents-artifacts/bayn-research-experiments/alpha36/75b94a7edb370164a98e22151eaeb0277984e5c02516f784b56c50ac5655bc34.json.gz` |
+
+All three artifacts matched their SHA-256 keys on signed readback. Anonymous HEAD requests were denied.
+The [ontology delta](alpha36-ontology-delta.json) is a review proposal, not a live update. The Agents
+memory gateway did not advertise the optional `record_research_experiment` tool.
+
+### Reproduction
+
+Use the registered dev pack directory returned by `bayn-playground dev-pack`. From the checkout root:
+
+```bash
+R="$PWD/services/bayn/research"
+W="$(mktemp -d)"
+research() { uv run --directory "$R" --extra gpu "$@"; }
+research python -m bayn_research.experiments.run_alpha36 prepare "$PACK" "$W/panel.npz"
+read -r -a symbols <<< "$(research python -c 'from bayn_research.experiments.alpha36_pca import SYMBOLS; print(" ".join(SYMBOLS))')"
+hypothesis="$(research python -c 'from bayn_research.experiments.alpha36_pca import HYPOTHESIS; print(HYPOTHESIS)')"
+research bayn-playground evaluate --pack "$PACK" --strategy "$R/scripts/alpha36-strategy.py" \
+  --selected k3-l1_admm_kappa10bp-r5 --symbols "${symbols[@]}" --experiment-id ALPHA-36 \
+  --hypothesis "$hypothesis" --cpcv-test-groups 3 --defer-unquoted --output "$W/canonical.json"
+research python -m bayn_research.experiments.run_alpha36 colab "$W/panel.npz" "$W/gpu"
+research python -m bayn_research.experiments.alpha36_formal \
+  "$W/panel.npz" "$W/canonical.json" "$W/formal" --gpu "$W/gpu"
+```
+
+Use the already authorized Colab identity. A rejected GPU allocation is a blocker, not authorization to
+run the CUDA workload on CPU. Keep weights, checkpoints, and raw tool results out of Git.

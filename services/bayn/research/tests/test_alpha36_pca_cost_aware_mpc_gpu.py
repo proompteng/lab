@@ -17,6 +17,7 @@ from bayn_research.experiments.alpha36_pca import (  # noqa: E402
     risk_inputs,
     solve_paths,
 )
+from bayn_research.experiments.run_alpha36 import eligible_gpu_specs  # noqa: E402
 from bayn_research.kernels.cost_aware_mpc import IMPACT, control  # noqa: E402
 
 
@@ -26,6 +27,18 @@ def one_thread():
     torch.set_num_threads(1)
     yield
     torch.set_num_threads(before)
+
+
+def test_colab_selects_approved_gpu_order_and_never_uses_cpu():
+    def spec(accelerator, highmem=False, eligible=True, variant="VARIANT_GPU"):
+        return dict(
+            eligible=eligible,
+            key=dict(accelerator=accelerator, variant=variant, shape="SHAPE_HIGHMEM" if highmem else "SHAPE_STANDARD"),
+        )
+
+    a100, h100, t4 = spec("A100", True), spec("H100"), spec("T4", True)
+    rows = [h100, spec("B200", True, False), spec("NONE", True, variant="VARIANT_CPU"), t4, a100]
+    assert eligible_gpu_specs(rows) == [h100["key"], a100["key"], t4["key"]]
 
 
 def test_dev_cutoff_precedes_tensor_load(tmp_path):

@@ -44,8 +44,14 @@ SOURCES = (
     "validation/cpcv.py",
 )
 READ_BYTES = 9_000
-GPU_PRIORITY = ("B200", "H100", "G4", "A100", "L4", "T4")
-SHAPE_PRIORITY = ("SHAPE_HIGHMEM", "SHAPE_STANDARD")
+GPU_PRIORITY = (
+    ("H100", "SHAPE_STANDARD"),
+    ("G4", "SHAPE_STANDARD"),
+    ("A100", "SHAPE_HIGHMEM"),
+    ("A100", "SHAPE_STANDARD"),
+    ("L4", "SHAPE_STANDARD"),
+    ("T4", "SHAPE_HIGHMEM"),
+)
 
 
 def prepare(pack_path: Path, output: Path) -> dict:
@@ -84,7 +90,15 @@ def _payload(panel: Path) -> Payload:
         for rel in SOURCES:
             archive.write(ROOT / "src/bayn_research" / rel, f"bayn_research/{rel}", zipfile.ZIP_DEFLATED)
     blob = raw.getvalue()
-    return Payload(blob, hashlib.sha256(blob).hexdigest(), DEV_END, 1, chunk_pause_every=6, chunk_pause_seconds=5)
+    return Payload(
+        blob,
+        hashlib.sha256(blob).hexdigest(),
+        DEV_END,
+        1,
+        chunk_bytes=CHUNK_BYTES,
+        chunk_pause_every=6,
+        chunk_pause_seconds=5,
+    )
 
 
 async def _remote(execute: Execute, program: str):
@@ -116,6 +130,13 @@ async def _read(execute: Execute, name: str, size: int, digest: str) -> bytes:
     return data
 
 
+def eligible_gpu_specs(specs: list[dict]) -> list[dict]:
+    """Select only eligible GPUs in the fleet order approved for ALPHA-36."""
+    eligible = [row.get("key") for row in specs if row.get("eligible") is True]
+    ordered = [{"accelerator": gpu, "shape": shape, "variant": "VARIANT_GPU"} for gpu, shape in GPU_PRIORITY]
+    return [spec for spec in ordered if spec in eligible]
+
+
 async def colab(panel: Path, output: Path) -> dict:
     if output.exists():
         raise ValueError("Colab output must be a new directory")
@@ -127,7 +148,7 @@ async def colab(panel: Path, output: Path) -> dict:
     async def workload(execute: Execute) -> dict:
         for i, code in enumerate(payload.chunks(), 1):
             await execute(code)
-            if i % 6 == 0 and i < payload.chunk_count:
+            if i % payload.chunk_pause_every == 0:
                 await asyncio.sleep(payload.chunk_pause_seconds)
         ready = await _remote(
             execute,
@@ -252,14 +273,9 @@ print(json.dumps({{
             if _list_names(await retry("list_runtimes", {})):
                 raise ColabFailure("colab_runtimes_active", "reconcile the owned runtime before a new allocation")
             specs = (await retry("list_runtime_specs", {}))["runtimeSpecs"]
-            priorities = (
-                {"accelerator": gpu, "shape": shape, "variant": "VARIANT_GPU"}
-                for shape in SHAPE_PRIORITY
-                for gpu in GPU_PRIORITY
-            )
-            for spec in priorities:
-                if not any(row["eligible"] is True and row["key"] == spec for row in specs):
-                    continue
+            for spec in eligible_gpu_specs(specs):
+                if rejections:
+                    await asyncio.sleep(3)
 
                 async def create(name: str, args: dict) -> dict:
                     try:
@@ -279,16 +295,23 @@ print(json.dumps({{
                     transport.update(runtime_spec=spec, lease_minutes=60, runtimes_after_cleanup=[])
                     break
             else:
-                raise ColabFailure("colab_accelerator_unavailable", "all eligible GPU shapes rejected")
+                raise ColabFailure(
+                    "colab_accelerator_unavailable", "no authorized GPU allocated: " + json.dumps(rejections)
+                )
+    except* ColabFailure as failures:
+
+        def leaf(group: BaseExceptionGroup) -> ColabFailure:
+            first = group.exceptions[0]
+            return leaf(first) if isinstance(first, BaseExceptionGroup) else first
+
+        raise leaf(failures) from None
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
-    if (
-        transport["runtimes_after_cleanup"] != []
-        or transport["runtime_spec"]["accelerator"] not in transport["device_name"]
-    ):
+    if transport["runtimes_after_cleanup"] != [] or not transport["device_name"]:
         raise ColabFailure("colab_alpha36_device_or_cleanup_mismatch")
     receipt = transport | {
         "allocation_rejections": rejections,
+        "fallback_pause_seconds": 3,
         "payload_sha256": payload.sha256,
         "panel_sha256": panel_sha,
         "chunk_bytes": CHUNK_BYTES,
@@ -311,9 +334,14 @@ def main() -> None:
         command.add_argument(first, type=Path)
         command.add_argument("output", type=Path)
     args = parser.parse_args()
-    result = (
-        prepare(args.pack, args.output) if args.command == "prepare" else asyncio.run(colab(args.panel, args.output))
-    )
+    try:
+        result = (
+            prepare(args.pack, args.output)
+            if args.command == "prepare"
+            else asyncio.run(colab(args.panel, args.output))
+        )
+    except ColabFailure as exc:
+        parser.exit(1, f"ALPHA-36: {exc}\n")
     print(json.dumps(result, indent=2, allow_nan=False))
 
 

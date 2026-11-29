@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "409afa1cc96443fb915696486818d8938d32a7c0",
+  "referencedTables": [],
+  "verificationNote": "Verified the no-trade sufficient condition and feasibility against an analytic optimum; replayed matched retrospective shadow inputs and read back their private SHA-256-addressed results. The development preflight is not live CUDA or prospective evidence.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "residual-pca-turnover-neutrality",
+      "description": "A residual equity portfolio's transaction-cost no-trade certificate requires the prior portfolio to remain feasible under the current neutrality constraints. Report all-legs turnover consistently and distinguish constraints on targets from exposures in the drifted executed book.",
+      "searchTerm": "residual_pca_turnover",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/409afa1cc96443fb915696486818d8938d32a7c0/services/bayn/research/src/bayn_research/kernels/cost_aware_mpc.py",
+        "https://github.com/proompteng/lab/pull/16666"
+      ]
+    }
+  ]
+}
