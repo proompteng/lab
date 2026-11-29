@@ -17,7 +17,13 @@ import {
 } from '../../src/system-assessment/execution-plans'
 import type { ProtectionIntentEvidence } from '../../src/system-assessment/execution-plans'
 import { replacementProtectionFixture } from '../../src/system-assessment/protection-evidence.test-support'
-import { cryptoPersistenceDocumentFixture } from '../../src/system-assessment/decision-persistence.test-support'
+import {
+  cryptoPersistenceDocumentFixture,
+  makePersistenceDocumentFixture,
+  persistenceDocumentFixture,
+} from '../../src/system-assessment/decision-persistence.test-support'
+import { isEquityShortProtection } from '../../src/execution/contracts'
+import { isShortExitPlan } from '../../src/strategy/funded-exit-plan'
 import { executionIntentIdForDecodedPlan, clientOrderIdForIntentId } from '../../src/execution/intents/domain'
 import { bindExecutionEvidence } from '../../src/system-assessment/execution-evidence'
 import { momentumControlCandidates } from '../../src/strategy/repeated-momentum/signals'
@@ -65,6 +71,10 @@ import { replayRateCardFixture } from '../../src/testing/inference-rate-card.tes
 import { validateSystemRegistration } from '../../src/system-assessment/policy'
 import { frozenQuantityAtoms } from '../../src/system-assessment/frozen-control-report'
 import { makeExecutionRiskPolicy } from '../../src/execution/risk-policy'
+import {
+  isExecutionMandateRecoveryRestriction,
+  strategyProtocolCutoverRestrictionReason,
+} from '../../src/execution/mandate'
 import { SafetyViolationKind } from '../../src/system-assessment/assessment'
 import { indexCashHistory, projectSessionCash } from '../../src/system-assessment/cash-history'
 import { CashAdjustmentKind, cashFlowTotals } from '../../src/system-assessment/cash-flows'
@@ -202,7 +212,6 @@ import { topicPartitionKey } from '../../src/market-data/streaming/projection'
 import { decodeJevResolution, JevResolutionStatus, makeJevResolution } from '../../src/jev/resolution'
 
 import { formalModelExecutable, runFormalModel as model } from '../../src/system-assessment/formal-model.test-support'
-import { persistenceDocumentFixture } from '../../src/system-assessment/decision-persistence.test-support'
 import { emptySourceCutFixture } from '../../src/system-assessment/source-cut.test-support'
 import {
   decisionAdmissionWitnesses,
@@ -2699,21 +2708,34 @@ formal('pinned Lean executable conformance', () => {
             for (const killState of Object.values(KillState))
               for (const generationMaximum of [null, ...Object.values(Authority)])
                 for (const generationAccountId of [null, 'account'])
-                  cases.push({
-                    mutationOperation,
-                    closeOnly,
-                    authority: {
-                      maximum,
-                      effective,
-                      killState,
-                      generationMaximum,
-                      generationAccountId,
-                      generationHash: testHash('immutable generation'),
-                    },
-                  })
+                  for (const reason of ['operator hold', strategyProtocolCutoverRestrictionReason])
+                    cases.push({
+                      mutationOperation,
+                      closeOnly,
+                      authority: {
+                        maximum,
+                        effective,
+                        killState,
+                        generationMaximum,
+                        generationAccountId,
+                        generationHash: testHash('immutable generation'),
+                        reason,
+                      },
+                    })
       }
-    expect(cases).toHaveLength(196)
-    expect(model(cases.map((c) => ({ operation: 'mutationAuthority', ...c })))).toEqual(
+    expect(cases).toHaveLength(388)
+    expect(
+      model(
+        cases.map((c) => ({
+          operation: 'mutationAuthority',
+          ...c,
+          authority:
+            c.authority === null
+              ? null
+              : { ...c.authority, systemRecovery: isExecutionMandateRecoveryRestriction(c.authority.reason) },
+        })),
+      ),
+    ).toEqual(
       cases.map((c) => {
         const result = decideMutationAuthority(c.mutationOperation, c.authority ?? undefined, c.closeOnly)
         return Result.isSuccess(result) ? result.success : null
@@ -4065,13 +4087,6 @@ formal('native protection order conformance', () => {
   const leanTarget = (plan: ExecutionOrderPlan) => {
     const { document, target, risk } = plan
     const protection = risk.protection
-    if (
-      protection !== undefined &&
-      protection._tag !== 'Bracket' &&
-      protection._tag !== 'Oco' &&
-      protection._tag !== 'StopLimit'
-    )
-      throw new Error('This conformance fixture covers retained long protection')
     return {
       owner: {
         intent: plan.intentId,
@@ -4088,7 +4103,7 @@ formal('native protection order conformance', () => {
       protection:
         protection === undefined
           ? { kind: 'NONE' }
-          : protection._tag === 'StopLimit'
+          : protection._tag === 'StopLimit' || protection._tag === 'EquityShortStopLimit'
             ? { kind: protection._tag, trigger: protection.stopPriceMicros }
             : {
                 kind: protection._tag,
@@ -4362,5 +4377,324 @@ formal('native protection order conformance', () => {
     )
     expect(cases.some((row) => row.accepted)).toBe(true)
     expect(cases.some((row) => !row.accepted)).toBe(true)
+  }, 30000)
+
+  test('signed equity short valuation, realism, protection intents and bracket groups conform to Lean', async () => {
+    // 1. Signed long + short valuation (including ask-side ceiling liability & crypto short rejection)
+    const signedPos = fc.record({
+      symbol: fc.constantFrom('AAPL', 'GOOGL', 'QQQ', 'BTC/USD'),
+      quantityAtoms: fc.bigInt({ min: -10_000_000_000_000n, max: 10_000_000_000_000n }).map(String),
+      priceMicros: fc.bigInt({ min: 0n, max: 100_000_000_000n }).map(String),
+      askQuoted: fc.boolean(),
+      costBasisMicros: fc.bigInt({ min: -100_000_000_000_000n, max: 100_000_000_000_000n }).map(String),
+    })
+    const valSamples = fc.sample(
+      fc.record({
+        cashMicros: fc.option(fc.bigInt({ min: -1_000_000_000_000n, max: 1_000_000_000_000n }).map(String), {
+          nil: null,
+        }),
+        positions: fc.option(fc.array(signedPos, { maxLength: 3 }), { nil: null }),
+      }),
+      { seed: 261128, numRuns: 400 },
+    )
+    valSamples.push(
+      {
+        cashMicros: '127915626500',
+        positions: [
+          {
+            symbol: 'GOOGL',
+            quantityAtoms: '-103000000000',
+            priceMicros: '275880000',
+            askQuoted: true,
+            costBasisMicros: '-27915626500',
+          },
+        ],
+      },
+      {
+        cashMicros: '1000000000',
+        positions: [
+          {
+            symbol: 'GOOGL',
+            quantityAtoms: '-1500000001',
+            priceMicros: '100000001',
+            askQuoted: true,
+            costBasisMicros: '-150000000',
+          },
+        ],
+      },
+      {
+        cashMicros: '1000000000',
+        positions: [
+          {
+            symbol: 'BTC/USD',
+            quantityAtoms: '-1000000000',
+            priceMicros: '100000000',
+            askQuoted: true,
+            costBasisMicros: '-100000000',
+          },
+        ],
+      },
+    )
+    const valActual = valSamples.map((sample) =>
+      accountMarkValue({
+        accountBindingHash: 'account',
+        sourceHash: 'source',
+        at: '2026-11-27T15:30:00.000Z',
+        availableAt: '2026-11-27T15:30:00.000Z',
+        cashMicros: sample.cashMicros,
+        valuation:
+          sample.positions === null
+            ? null
+            : {
+                inventorySourceHash: 'inventory',
+                positions: sample.positions.map((p) =>
+                  p.askQuoted
+                    ? {
+                        symbol: p.symbol,
+                        quantityAtoms: p.quantityAtoms,
+                        askPriceMicros: p.priceMicros,
+                        costBasisMicros: p.costBasisMicros,
+                        quoteSourceHash: 'quote',
+                      }
+                    : {
+                        symbol: p.symbol,
+                        quantityAtoms: p.quantityAtoms,
+                        bidPriceMicros: p.priceMicros,
+                        costBasisMicros: p.costBasisMicros,
+                        quoteSourceHash: 'quote',
+                      },
+                ),
+              },
+      }),
+    )
+    expect(valActual.some((v) => v !== null && BigInt(v.unrealizedPnlMicros) < 0n)).toBe(true)
+    expect(model(valSamples.map((sample) => ({ operation: 'signedMarkedValue', ...sample })))).toEqual(valActual)
+
+    // 2. Short conditional pricing realism (BUY cover on NativeProtection & ReconciledLiquidation)
+    const { input, verifiedSources } = supportedAssessmentFixture()
+    const decision = input.realism.decisions[0]!
+    const fill = input.realism.fills[0]!
+    const pricingSource = testHash('short pricing basis')
+    const origin = Date.parse('2026-11-27T15:02:00.000Z')
+    const at = (offset: number) => new Date(origin + offset).toISOString()
+    const realismInputs: unknown[] = []
+    const realismExpected: boolean[] = []
+    for (const kind of ['NativeProtection', 'ReconciledLiquidation'] as const)
+      for (const short of [false, true])
+        for (const side of [OrderSide.Buy, OrderSide.Sell])
+          for (const evidenceKind of [ExecutionEvidenceKind.Broker, ExecutionEvidenceKind.Model]) {
+            const sources = new Set([...verifiedSources, pricingSource])
+            const actual = Result.getOrThrow(
+              measureRealism(
+                {
+                  expectedDecisionIds: [decision.decisionId],
+                  expectedFillIds: [fill.fillId],
+                  unsupportedAssumptions: [],
+                  decisions: [
+                    {
+                      ...decision,
+                      decisionAt: at(0),
+                      persistedAt: at(1),
+                      inputs: [{ contentHash: decision.snapshotHash, availableAt: at(-10) }],
+                    },
+                  ],
+                  fills: [
+                    {
+                      ...fill,
+                      side,
+                      kind: evidenceKind,
+                      limitPriceAtoms: fill.fillPriceAtoms,
+                      pricing: {
+                        _tag: kind,
+                        sourceHash: pricingSource,
+                        availableAt: at(2),
+                        ...(short ? { positionSide: 'SHORT' as const } : {}),
+                      },
+                      routingStartedAt: at(2),
+                      requestDispatchedAt: at(3),
+                      submissionDeadlineAt: at(5),
+                      filledAt: at(4),
+                      expiresAt: at(10),
+                    },
+                  ],
+                },
+                sources,
+              ),
+            )
+            realismExpected.push(actual.status === 'SUPPORTED')
+            realismInputs.push({
+              operation: 'executionTiming',
+              decisionAt: '0',
+              persistedAt: '1',
+              routingStartedAt: '2',
+              requestDispatchedAt: '3',
+              submissionDeadlineAt: '5',
+              filledAt: '4',
+              expiresAt: '10',
+              evidenceKind,
+              side,
+              verifiedSources: [...sources],
+              pricing: { kind, source: pricingSource, availableAt: '2', short },
+            })
+          }
+    expect(model(realismInputs)).toEqual(realismExpected)
+    expect(realismExpected.filter(Boolean).length).toBe(4)
+
+    // 3. Short native bracket & independent OCO/StopLimit order groups and protection intents
+    const shortDoc = await Effect.runPromise(makePersistenceDocumentFixture('jev-short-test', 1, true))
+    const bracket = bracketEvidenceFixture(shortDoc)
+    const shortRoot = bracket.cut.orders[0]!
+    const shortChildren = bracket.cut.orders.slice(1)
+    const shortPlan = Result.getOrThrow(orderedExecutionPlan(shortDoc, 0))
+    const groupCases = [
+      { id: shortRoot.order.brokerOrderId, root: shortRoot, children: shortChildren, plan: shortPlan },
+      ...shortChildren.map((child) => ({
+        id: child.order.brokerOrderId,
+        root: shortRoot,
+        children: shortChildren,
+        plan: shortPlan,
+      })),
+      { id: shortRoot.order.brokerOrderId, root: shortRoot, children: shortChildren.slice(0, 1), plan: shortPlan },
+      {
+        id: shortChildren[0]!.order.brokerOrderId,
+        root: shortRoot,
+        children: [
+          { ...shortChildren[0]!, order: { ...shortChildren[0]!.order, side: OrderSide.Sell } },
+          shortChildren[1]!,
+        ],
+        plan: shortPlan,
+      },
+    ]
+    const groupExpected = groupCases.map((c) => {
+      const result = resolveExecutionOrderTerms(c.id, c.root, c.children, c.plan)
+      if (Result.isFailure(result)) return { status: 'INVALID' }
+      if (result.success._tag === 'Missing') return { status: 'MISSING' }
+      return {
+        status: 'BOUND',
+        quantity: result.success.quantityAtoms,
+        limitPrice: result.success.limitPriceMicros,
+        protection: result.success.protection,
+      }
+    })
+    expect(
+      model(
+        groupCases.map((c) => ({
+          operation: 'nativeOrderGroup',
+          id: c.id,
+          root: leanReceipt(c.root),
+          children: c.children.map(leanReceipt),
+          target: leanTarget(c.plan),
+        })),
+      ),
+    ).toEqual(groupExpected)
+    expect(groupExpected.some((r) => r.status === 'BOUND' && r.protection === 'EquityShortBracket')).toBe(true)
+    expect(groupExpected.some((r) => r.status === 'MISSING')).toBe(true)
+    expect(groupExpected.some((r) => r.status === 'INVALID')).toBe(true)
+
+    const protInputs: unknown[] = []
+    const protExpected: boolean[] = []
+    for (const kind of ['Oco', 'StopLimit'] as const) {
+      const f = replacementProtectionFixture(shortDoc, kind)
+      const e = f.evidence
+      const plan = e.plan
+      const terms = plan.protection!
+      const stratDecision = shortDoc.strategyDecision
+      if (stratDecision === undefined || !('exitPolicy' in stratDecision)) throw new Error('Expected short entry')
+      const entryPlan = stratDecision.exitPolicy.plans[f.parent.symbol]!
+      const owner = {
+        account: shortDoc.bindings.accountId,
+        cycle: shortDoc.bindings.cycleId,
+        decision: shortDoc.bindings.strategyDecisionHash,
+        policy: shortDoc.bindings.policyHash,
+        strategy: shortDoc.bindings.strategyName,
+        generation: shortDoc.bindings.authorityGenerationHash,
+        entry: shortDoc.contentHash,
+        symbol: f.parent.symbol,
+      }
+      const { sourceHash: _s, ...sourceMaterial } = e
+      const { decisionId: _r, ...risk } = e.riskDecision
+      const { contentHash: _h, reconciliationId: _id, ...reconciliation } = e.reconciliation
+      const entryShort = isShortExitPlan(entryPlan)
+      const termsShort = isEquityShortProtection(terms)
+      for (const flipSide of [false, true]) {
+        const candidatePlan = flipSide ? { ...plan, side: OrderSide.Sell } : plan
+        const candidateEvidence = flipSide ? { ...e, plan: candidatePlan } : e
+        protInputs.push({
+          operation: 'protectionIntent',
+          entry: {
+            owner,
+            dispatchable: shortDoc.dispatchable,
+            short: entryShort,
+            maximumQuantity: entryPlan.maximumQuantityAtoms,
+            stop: entryPlan.levels.stopPriceMicros,
+            stopLimit: entryPlan.levels.stopLimitPriceMicros,
+            profit: entryPlan.levels.profitLimitPriceMicros,
+            createdAt: String(Date.parse(shortDoc.createdAt)),
+            maximumBrokerAge: String(shortDoc.riskPolicy!.maxBrokerStateAgeMs),
+            maximumRiskTtl: String(shortDoc.riskPolicy!.decisionTtlMs),
+          },
+          evidence: {
+            owner: {
+              account: candidatePlan.accountId,
+              cycle: candidatePlan.cycleId,
+              decision: candidatePlan.decisionHash,
+              policy: candidatePlan.policyHash,
+              strategy: candidatePlan.strategyName,
+              generation: candidateEvidence.authorityGenerationHash,
+              entry: 'entryDecisionHash' in terms ? terms.entryDecisionHash : shortDoc.contentHash,
+              symbol: candidatePlan.symbol,
+            },
+            sourceHash: candidateEvidence.sourceHash,
+            expectedSourceHash: testHash(sourceMaterial),
+            intent: candidateEvidence.intentId,
+            expectedIntent: Result.getOrThrow(
+              executionIntentIdForDecodedPlan(candidatePlan, candidateEvidence.authorityGenerationHash),
+            ),
+            client: candidateEvidence.clientOrderId,
+            expectedClient: clientOrderIdForIntentId(candidateEvidence.intentId),
+            riskId: candidateEvidence.riskDecision.decisionId,
+            expectedRiskId: testHash(risk),
+            riskIntent: candidateEvidence.riskDecision.intentId,
+            riskPolicy: candidateEvidence.riskDecision.policyHash,
+            riskOutcome: candidateEvidence.riskDecision.outcome,
+            reconciliationId: candidateEvidence.reconciliation.reconciliationId,
+            expectedReconciliationId: testHash({
+              schemaVersion: 'bayn.paper-reconciliation-id.v1',
+              material: reconciliation,
+            }),
+            reconciliationHash: candidateEvidence.reconciliation.contentHash,
+            expectedReconciliationHash: testHash({
+              ...reconciliation,
+              reconciliationId: candidateEvidence.reconciliation.reconciliationId,
+            }),
+            reconciliationAccount: candidateEvidence.reconciliation.accountId,
+            reconciliationStatus: candidateEvidence.reconciliation.status,
+            replan: candidatePlan.replanGenerationHash,
+            expectedReplan: testHash({
+              entryDecisionHash: shortDoc.contentHash,
+              reconciliationId: candidateEvidence.reconciliation.reconciliationId,
+              protection: terms,
+            }),
+            side: candidatePlan.side,
+            kind: terms._tag,
+            short: termsShort,
+            orderType: candidatePlan.orderType,
+            timeInForce: candidatePlan.timeInForce,
+            quantity: candidatePlan.quantityAtoms,
+            limitPrice: candidatePlan.limitPriceMicros,
+            stop: terms.stopPriceMicros,
+            stopLimit: terms._tag === 'EquityShortOco' ? terms.stopLimitPriceMicros : '0',
+            profit: terms._tag === 'EquityShortOco' ? terms.profitLimitPriceMicros : '0',
+            createdAt: String(Date.parse(candidatePlan.createdAt)),
+            decidedAt: String(Date.parse(candidateEvidence.riskDecision.decidedAt)),
+            expiresAt: String(Date.parse(candidateEvidence.riskDecision.expiresAt)),
+            reconciledAt: String(Date.parse(candidateEvidence.reconciliation.reconciledAt)),
+          },
+        })
+        protExpected.push(Result.isSuccess(executionOrderPlans(f.cut.decisions, [candidateEvidence])))
+      }
+    }
+    expect(model(protInputs)).toEqual(protExpected)
+    expect(protExpected).toEqual([true, false, true, false])
   }, 30000)
 })

@@ -493,12 +493,13 @@ describe('agents controller job-runtime module', () => {
   )
 
   it.each([
-    { name: 'cache enabled', hostPath: '/var/lib/agents-workspace-cache', disk: true },
-    { name: 'cache disabled', disk: true },
+    { name: 'cache enabled', hostPath: '/var/lib/agents-workspace-cache', disk: true, packages: true },
+    { name: 'cache disabled', disk: true, packages: true },
+    { name: 'existing storage budget', storageLimit: '16Gi', disk: true },
     { name: 'low disk request', storageRequest: '4Gi', disk: false },
     { name: 'low disk limit', storageLimit: '15.5Gi', disk: false },
     { name: 'no disk budget', noBudget: true, disk: false },
-    { name: 'another repository', repository: 'org/other', disk: false },
+    { name: 'another repository', repository: 'org/other', disk: false, packages: true },
   ])('keeps Lab checkout and Bun cache off tmpfs when disk is budgeted ($name)', async (testCase) => {
     const standardImage = 'registry.example/agents-codex-runner:standard'
     setEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
@@ -511,7 +512,7 @@ describe('agents controller job-runtime module', () => {
         ? undefined
         : JSON.stringify({
             requests: { 'ephemeral-storage': '8Gi' },
-            limits: { memory: '32Gi', 'ephemeral-storage': '16Gi' },
+            limits: { memory: '32Gi', 'ephemeral-storage': '48Gi' },
           }),
     )
     const kube = {
@@ -553,7 +554,7 @@ describe('agents controller job-runtime module', () => {
     const volumes = podSpec.volumes as { name: string; emptyDir?: { medium?: string; sizeLimit?: string } }[]
     const [container] = podSpec.containers as {
       volumeMounts: { name: string; mountPath: string }[]
-      env: { name: string; value: string }[]
+      env: { name: string; value?: string }[]
     }[]
     const scratchAt = (path: string) => {
       const mount = container.volumeMounts.find((entry) => entry.mountPath === path)
@@ -567,7 +568,23 @@ describe('agents controller job-runtime module', () => {
     expect(env.AGENT_RUN_NAME).toBe('lab-run')
     expect(env.OTEL_EXPORTER_OTLP_ENDPOINT).toBe(endpoint)
     expect(env.AGENTS_RUNNER_DISK_SCRATCH).toBe(testCase.disk ? '/workspace,/opt/bun/install/cache' : undefined)
-    if (testCase.disk) expect(env.AGENTS_RUNNER_DISK_LIMIT_BYTES).toBe(String(16 * 1024 ** 3))
+    if (testCase.disk) {
+      expect(env.AGENTS_RUNNER_DISK_LIMIT_BYTES).toBe(String((testCase.storageLimit ? 16 : 48) * 1024 ** 3))
+    }
+    expect(scratchAt('/var/cache/agents-runner')).toEqual(testCase.packages ? { sizeLimit: '8Gi' } : undefined)
+    for (const [name, dir] of Object.entries({
+      UV_CACHE_DIR: 'uv',
+      PIP_CACHE_DIR: 'pip',
+      HF_HOME: 'hf',
+      BAYN_RESEARCH_CACHE_DIR: 'bayn',
+    })) {
+      expect(container.env.find((entry) => entry.name === name)?.value).toBe(
+        testCase.packages ? `/var/cache/agents-runner/${dir}` : undefined,
+      )
+    }
+    expect(container.env.find((entry) => entry.name === 'BAYN_RESEARCH_SHARED_CACHE_DIR')?.value).toBe(
+      testCase.hostPath ? '/var/cache/agents-shared/bayn' : undefined,
+    )
   })
 
   it('builds run spec with rendered event payload and optional vcs/system prompt', () => {

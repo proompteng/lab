@@ -384,7 +384,7 @@ controller:
         ephemeral-storage: "8Gi"
       limits:
         memory: "32Gi"
-        ephemeral-storage: "16Gi"
+        ephemeral-storage: "48Gi"
   namespaces:
     - agents
     - synthesis

@@ -250,6 +250,7 @@ export interface MutationAuthoritySnapshot {
   readonly maximum: Authority
   readonly effective: Authority
   readonly killState: KillState
+  readonly reason?: string
   readonly generationHash: string
   readonly generationMaximum: Authority | null
   readonly generationAccountId: string | null
