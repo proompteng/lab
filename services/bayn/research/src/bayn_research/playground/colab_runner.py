@@ -445,6 +445,19 @@ async def run_workload(
                 retried = True
                 await sleep(delay)
 
+    async def retry_rate_limit_only(name: str, args: dict) -> dict:
+        rate_limit_delays = iter((15.0, 30.0, 60.0))
+        while True:
+            try:
+                return await call(name, args)
+            except ColabFailure as exc:
+                if exc.code != "RATE_LIMITED":
+                    raise
+                delay = next(rate_limit_delays, None)
+                if delay is None:
+                    raise
+                await sleep(delay)
+
     if _list_names(await retry("list_runtimes", {})):
         raise ColabFailure("colab_runtimes_active", "delete this AgentRun's earlier runtimes before starting another")
     specs = (await retry("list_runtime_specs", {})).get("runtimeSpecs", [])
@@ -475,7 +488,7 @@ async def run_workload(
         candidates = [(key["accelerator"], key) for key in matched]
     for index, (target, spec) in enumerate(candidates):
         allow_fallback = auto or index < len(candidates) - 1
-        create = call if auto and _is_premium_accelerator(target) else retry
+        create = retry_rate_limit_only if auto and _is_premium_accelerator(target) else retry
         receipt = await _run_attempt(
             workload, retry, spec, create=create, lease_minutes=lease_minutes, auto=allow_fallback, sleep=sleep
         )
@@ -486,6 +499,8 @@ async def run_workload(
                 "lease_minutes": lease_minutes,
                 "runtimes_after_cleanup": [],
             }
+        if index < len(candidates) - 1:
+            await sleep(2.0)
     raise ColabFailure("colab_accelerator_unavailable", ", ".join(preferences))
 
 

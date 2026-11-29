@@ -337,6 +337,32 @@ def test_explicit_accelerator_prefers_highmem_and_falls_back_to_standard(tmp_pat
     assert attempted == [("T4", "SHAPE_HIGHMEM"), ("T4", "SHAPE_STANDARD")]
 
 
+def test_auto_retries_rate_limited_create_and_paces_between_fallbacks(tmp_path, monkeypatch):
+    monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
+    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    specs = [
+        {"eligible": True, "key": {"accelerator": "H100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "G4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+    ]
+    delays: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    fake = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={
+            ("H100", "SHAPE_STANDARD"): ("RATE_LIMITED", "FAILED_PRECONDITION"),
+            ("G4", "SHAPE_STANDARD"): ("RATE_LIMITED",),
+        },
+    )
+    result = asyncio.run(run_payload(payload, fake.call, accelerator="auto", lease_minutes=60, sleep=record_sleep))
+    assert result["accelerator"] == "G4"
+    assert delays == [15.0, 2.0, 15.0]
+
+
 @pytest.mark.parametrize("minutes", [0, 61, True])
 def test_invalid_leases_never_reach_colab(tmp_path, minutes):
     payload = payload_for(build_pack(tmp_path, synthetic=True))

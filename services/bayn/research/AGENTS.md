@@ -4,12 +4,13 @@ Follow [skills/bayn-quant-research/SKILL.md](../../../skills/bayn-quant-research
 [playground quickstart](README.md#30-second-quickstart). Run `bayn-playground context` before choosing a hypothesis.
 Check the falsified families and explain what new mechanism or architectural leap justifies another test.
 
-- **Big GPUs first — no CPU fallback for training or large sweeps.** Run heavy deep learning, full-corpus SEC NLP
-  embeddings, convex ADMM optimization, and 20,000-draw stationary block-bootstraps on **Colab GPUs**
+- **Big Colab GPUs first — no CPU fallback for training or large sweeps.** Run heavy deep learning, full-corpus SEC NLP
+  embeddings, convex ADMM optimization, and 20,000-draw stationary block-bootstraps on dedicated **Google Colab GPUs**
   (`accelerator="auto"` -> `H100 -> G4 -> A100 -> L4 -> T4`, preferring `SHAPE_HIGHMEM`, with default `180 KiB` chunks
-  to stay below Google Colab's `786 KiB` `execute_code` limit) or **Galactic `turin` 96 GB Blackwell GPUs**
-  (`nvidia.com/gpu: "1"`). Keep ONE persistent GPU session saturated with substantive math rather than churning runtimes
-  for sub-second toy ops.
+  to stay below Google Colab's `786 KiB` `execute_code` limit and `lease_minutes=60`). Keep ONE persistent GPU session
+  saturated with substantive math rather than churning runtimes for sub-second toy ops. If using Galactic `turin`'s
+  shared time-sliced Blackwell GPU (`nvidia.com/gpu: "1"`), verify free VRAM first and never starve live serving
+  workloads (`flamingo`).
 - **Zero crypto.** Liquid US equities and ETFs inside `TradingScope.lean` only.
 - Use the registered `dev-pack`; never export anything after `2023-12-29` to Colab. Use the synthetic pack for
   smoke checks. Report unavailable archive coverage. Do not substitute prices or stock histories. Always apply
