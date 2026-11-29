@@ -80,6 +80,7 @@ dst.chmod(0o755)
 PY
 
 research_dir="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${tmp_dir}/repo/services/bayn/research")"
+repo_dir="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${tmp_dir}/repo")"
 
 assert_eq() {
   local label="$1" actual="$2" expected="$3"
@@ -102,6 +103,14 @@ assert_eq "reordered flags run" "${out}" "BAKED_ruff:PWD=${research_dir}:PYTHONP
 # 3. Invoked from inside services/bayn/research without --directory
 out="$(cd "${research_dir}" && "${wrapper}" run --locked --extra dev python -m bayn_research.receipt_integrity)"
 assert_eq "cwd inside research" "${out}" "BAKED_python:PWD=${research_dir}:PYTHONPATH=${research_dir}/src:ARGS=-m bayn_research.receipt_integrity"
+
+# 3b. --project preserves caller working directory (unlike --directory / -C)
+out="$(cd "${repo_dir}" && "${wrapper}" run --project services/bayn/research --extra dev pytest services/bayn/research/tests -q)"
+assert_eq "project preserves cwd" "${out}" "BAKED_pytest:PWD=${repo_dir}:PYTHONPATH=${research_dir}/src:ARGS=services/bayn/research/tests -q"
+
+# 3c. Combining --directory and --project falls through to real uv
+out="$(cd "${repo_dir}" && "${wrapper}" run --directory services/bayn/research --project services/bayn/research pytest tests)"
+assert_eq "mixed directory and project fallback" "${out}" "FALLBACK_UV:run --directory services/bayn/research --project services/bayn/research pytest tests"
 
 # 4. bayn-playground dispatch with -- separator
 out="$(cd "${tmp_dir}/repo" && "${wrapper}" run -q -C services/bayn/research -- bayn-playground context --format json)"

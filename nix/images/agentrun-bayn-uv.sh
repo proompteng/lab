@@ -7,7 +7,8 @@ set -euo pipefail
 # through to real uv unchanged.
 if [[ $# -ge 1 && ($1 == run || $1 == sync) && -z ${VIRTUAL_ENV:-}${UV_PROJECT_ENVIRONMENT:-}${UV_PYTHON:-} ]]; then
   subcmd=$1
-  dir=""
+  work_dir=""
+  project_dir=""
   matched=1
   idx=2
   args=("$@")
@@ -16,20 +17,36 @@ if [[ $# -ge 1 && ($1 == run || $1 == sync) && -z ${VIRTUAL_ENV:-}${UV_PROJECT_E
   while ((idx <= n)); do
     arg=${args[idx - 1]}
     case "$arg" in
-      --directory | --project | -C)
-        if ((idx + 1 > n)); then
+      --directory | -C)
+        if ((idx + 1 > n)) || [[ -n "$work_dir" || -n "$project_dir" ]]; then
           matched=0
           break
         fi
-        dir=${args[idx]}
+        work_dir=${args[idx]}
         ((idx += 2))
         ;;
       --directory=*)
-        dir=${arg#--directory=}
+        if [[ -n "$work_dir" || -n "$project_dir" ]]; then
+          matched=0
+          break
+        fi
+        work_dir=${arg#--directory=}
         ((idx += 1))
         ;;
+      --project)
+        if ((idx + 1 > n)) || [[ -n "$work_dir" || -n "$project_dir" ]]; then
+          matched=0
+          break
+        fi
+        project_dir=${args[idx]}
+        ((idx += 2))
+        ;;
       --project=*)
-        dir=${arg#--project=}
+        if [[ -n "$work_dir" || -n "$project_dir" ]]; then
+          matched=0
+          break
+        fi
+        project_dir=${arg#--project=}
         ((idx += 1))
         ;;
       --extra)
@@ -60,7 +77,7 @@ if [[ $# -ge 1 && ($1 == run || $1 == sync) && -z ${VIRTUAL_ENV:-}${UV_PROJECT_E
   done
 
   if ((matched == 1)); then
-    target_dir=${dir:-.}
+    target_dir=${work_dir:-${project_dir:-.}}
     if project=$(@coreutils@/realpath -e -- "$target_dir" 2>/dev/null) &&
       [[ "$project" == */services/bayn/research ]] &&
       [[ ! -e "$project/.venv" && ! -e "$project/uv.toml" && ! -e "$project/.python-version" ]] &&
@@ -74,7 +91,9 @@ if [[ $# -ge 1 && ($1 == run || $1 == sync) && -z ${VIRTUAL_ENV:-}${UV_PROJECT_E
         cmd=("${args[@]:idx - 1}")
         case "${cmd[0]}" in
           bayn-playground | python | python3 | pytest | ruff)
-            cd -- "$project"
+            if [[ -n "$work_dir" ]]; then
+              cd -- "$project"
+            fi
             export PATH="@python@:@ruff@:$PATH"
             export PYTHONPATH="$project/src${PYTHONPATH:+:$PYTHONPATH}"
             if [[ ${cmd[0]} == bayn-playground ]]; then
