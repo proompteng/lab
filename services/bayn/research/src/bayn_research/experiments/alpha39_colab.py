@@ -40,6 +40,7 @@ SPEC_ORDER = (
     ("A100", "SHAPE_STANDARD"),
     ("L4", "SHAPE_STANDARD"),
     ("T4", "SHAPE_HIGHMEM"),
+    ("T4", "SHAPE_STANDARD"),
 )
 ALLOCATION_REJECTED = {"FAILED_PRECONDITION", "RESOURCE_EXHAUSTED", "colab_capacity_rejected", "RATE_LIMITED"}
 UNKNOWN_OUTCOME = {"DEADLINE_EXCEEDED", "UNAVAILABLE", "colab_upstream_timeout", "colab_runtime_creation_unconfirmed"}

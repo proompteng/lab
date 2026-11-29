@@ -11,7 +11,7 @@ import pytest
 from sklearn.covariance import ledoit_wolf as sklearn_ledoit_wolf
 
 from bayn_research.data.alpha39 import Document, check_filing, economic_mentions, effective_session, graph_window
-from bayn_research.experiments.alpha39_colab import SPEC_ORDER, retry, run
+from bayn_research.experiments.alpha39_colab import retry, run
 from bayn_research.models.sec_nlp_lazy_prices import Filing
 from bayn_research.playground.colab_runner import ColabFailure
 from bayn_research.validation.portfolio import OpeningReplay
@@ -206,9 +206,26 @@ def test_cuda_checkpoint_and_deferral_match(tmp_path, monkeypatch):
     assert stale[0].tolist() == [2, 2]
 
 
-def test_allocation_uses_order_and_reconciles_session_and_runtime():
+@pytest.mark.parametrize(
+    ("attempts", "native_bf16"),
+    (
+        ([("H100", "SHAPE_STANDARD"), ("G4", "SHAPE_STANDARD"), ("A100", "SHAPE_HIGHMEM")], True),
+        (
+            [
+                ("A100", "SHAPE_HIGHMEM"),
+                ("A100", "SHAPE_STANDARD"),
+                ("L4", "SHAPE_STANDARD"),
+                ("T4", "SHAPE_HIGHMEM"),
+                ("T4", "SHAPE_STANDARD"),
+            ],
+            False,
+        ),
+    ),
+)
+def test_allocation_uses_order_and_reconciles_session_and_runtime(attempts, native_bf16):
     events, delays, names = [], [], []
-    specs = [{"key": {"accelerator": a, "shape": s, "variant": "VARIANT_GPU"}, "eligible": True} for a, s in SPEC_ORDER]
+    specs = [{"key": {"accelerator": a, "shape": s, "variant": "VARIANT_GPU"}, "eligible": True} for a, s in attempts]
+    target = specs[-1]["key"]
 
     async def call(method, args):
         events.append((method, args))
@@ -217,7 +234,7 @@ def test_allocation_uses_order_and_reconciles_session_and_runtime():
         if method == "list_runtimes":
             return {"runtimes": [{"name": name} for name in names]}
         if method == "create_runtime":
-            if args["runtime"]["runtimeSpec"]["accelerator"] != "A100":
+            if args["runtime"]["runtimeSpec"] != target:
                 raise ColabFailure("FAILED_PRECONDITION")
             assert uuid.UUID(args["requestId"]).version == 4
             names.append("runtimes/" + args["runtimeId"])
@@ -229,19 +246,27 @@ def test_allocation_uses_order_and_reconciles_session_and_runtime():
         return {}
 
     async def workload(_, spec):
-        assert spec["shape"] == "SHAPE_HIGHMEM"
+        assert spec == target
+        if not native_bf16:
+            raise ColabFailure("alpha39_native_bf16_unavailable")
         return {"measured": True}
 
     async def sleep(seconds):
         delays.append(seconds)
 
-    receipt = asyncio.run(run(call, workload, sleep=sleep, progress=lambda _: None))
-    tries = [args["runtime"]["runtimeSpec"]["accelerator"] for method, args in events if method == "create_runtime"]
-    assert tries == ["H100", "G4", "A100"]
-    assert delays == [3, 3]
+    if native_bf16:
+        receipt = asyncio.run(run(call, workload, sleep=sleep, progress=lambda _: None))
+        assert receipt["lease_minutes"] == 60
+        assert receipt["runtimes_after_cleanup"] == []
+    else:
+        with pytest.raises(ColabFailure, match="alpha39_native_bf16_unavailable"):
+            asyncio.run(run(call, workload, sleep=sleep, progress=lambda _: None))
+
+    tries = [args["runtime"]["runtimeSpec"] for method, args in events if method == "create_runtime"]
+    assert tries == [entry["key"] for entry in specs]
+    assert delays == [3] * (len(attempts) - 1)
     assert [m for m, _ in events[-3:]] == ["delete_session", "delete_runtime", "list_runtimes"]
-    assert receipt["lease_minutes"] == 60
-    assert receipt["runtimes_after_cleanup"] == []
+    assert names == []
 
 
 def test_rate_limited_requests_retry_the_same_id():
