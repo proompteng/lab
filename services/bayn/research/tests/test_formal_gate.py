@@ -9,8 +9,11 @@ from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlsplit
 
+import numpy as np
 import pytest
 
+from bayn_research.playground.dev_pack import build_pack, load_daily
+from bayn_research.playground.evaluate import evaluate
 from bayn_research.playground.formal_gate import COHORT_REGISTRY, REPOSITORY, RUNNER, formal_evaluate
 from bayn_research.playground.store import upload_receipt
 
@@ -224,3 +227,48 @@ def test_upload_checks_exact_bytes_and_readback_after_create_or_same_key(tmp_pat
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(tmp_path, monkeypatch):
+    pack = build_pack(tmp_path, synthetic=True)
+    daily = load_daily(pack)
+    missing = 125
+    daily["equity_bars"][missing, 0] = np.nan
+    monkeypatch.setattr("bayn_research.playground.evaluate.load_daily", lambda _: daily)
+
+    def trial(sign):
+        def build(dates, symbols, bars, train_mask):
+            weights = np.zeros(bars.shape[:2])
+            weights[:, 0] = 0.5 * sign
+            weights[:, 1] = -0.5 * sign
+            # Known exclusion: close at the open before the unquoted day.
+            weights[missing - 2 : missing] = 0
+            mask = np.arange(len(dates)) % 4 == 0
+            mask[missing - 2] = True
+            return weights, mask
+
+        return build
+
+    report = evaluate(
+        pack,
+        {"primary": trial(1), "reverse": trial(-1)},
+        selected="primary",
+        experiment_id="STRESS",
+        hypothesis="Every required phase must be executable",
+        git_commit="a" * 40,
+        strategy_sha256="b" * 64,
+        phase_period=4,
+    )
+    result = report["stress"]["phase_average"]
+    assert result["status"] == "unexecutable"
+    assert result["phases"] == 4
+    assert [row["offset_sessions"] for row in result["failed_offsets"]] == [1, 2]
+    assert all("no quote at execution row 125" in row["error"] for row in result["failed_offsets"])
+    assert "cost_surface" not in result
+    assert report["dev_gates"]["phase_average"] is False
+    assert report["stress"]["one_day_execution_lag"]["status"] == "unexecutable"
+    assert report["dev_gates"]["one_day_execution_lag"] is False
+    assert report["dev_gates"]["causality"] is True
+    assert report["verdict"] == "NO_PROMOTION"
+    assert not report["eligible_to_request_sealed"]
+    assert report["cost_surface"]["5"]["sharpe"] is not None
