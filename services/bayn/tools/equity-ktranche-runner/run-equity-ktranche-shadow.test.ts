@@ -348,18 +348,36 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       expect(Result.isFailure(missingDirResult)).toBe(true)
       expect(existsSync(missingDirOut)).toBe(false)
 
-      // Write phase-0 session #0, then consecutive off-phase sessions #1, #2, #3 into the SAME directory.
-      // Off-phase consecutive days MUST NOT satisfy phase-0 K4 warmup!
-      await runtime.runPromise(
+      // Publishing inside --prior-receipts-dir requires canonical <sessionDate>.json filename for atomic session uniqueness
+      const nonCanonicalOut = join(receiptsDir, 'arbitrary-name.json')
+      const nonCanonicalResult = await runtime.runPromise(
         runEquityKTrancheShadow([
           '--input',
           s0Input,
           '--output',
-          join(receiptsDir, `${phase0Sessions[0].date}.json`),
+          nonCanonicalOut,
           '--prior-receipts-dir',
           receiptsDir,
-        ]),
+        ]).pipe(Effect.result),
       )
+      expect(Result.isFailure(nonCanonicalResult)).toBe(true)
+      expect(existsSync(nonCanonicalOut)).toBe(false)
+
+      // Concurrent invocations for phase-0 session #0 targeting canonical <sessionDate>.json serialize atomically via fs.link
+      const s0Out = join(receiptsDir, `${phase0Sessions[0].date}.json`)
+      const [concA, concB] = await Promise.all([
+        runtime.runPromise(
+          runEquityKTrancheShadow(['--input', s0Input, '--output', s0Out, '--prior-receipts-dir', receiptsDir]).pipe(
+            Effect.result,
+          ),
+        ),
+        runtime.runPromise(
+          runEquityKTrancheShadow(['--input', s0Input, '--output', s0Out, '--prior-receipts-dir', receiptsDir]).pipe(
+            Effect.result,
+          ),
+        ),
+      ])
+      expect([Result.isSuccess(concA), Result.isSuccess(concB)].filter(Boolean).length).toBe(1)
       const offPhaseSessions = [
         { date: '2023-08-02', index: 1 },
         { date: '2023-08-03', index: 2 },

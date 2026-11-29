@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
@@ -573,6 +573,22 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
       )
 
       const outputDir = dirname(options.output)
+      const priorDir = options.priorReceiptsDir
+      if (priorDir !== undefined) {
+        const [realOutDir, realPriorDir] = yield* Effect.all([
+          fs.realPath(resolve(outputDir)).pipe(Effect.orElseSucceed(() => resolve(outputDir))),
+          fs.realPath(resolve(priorDir)).pipe(Effect.orElseSucceed(() => resolve(priorDir))),
+        ])
+        if (realOutDir === realPriorDir) {
+          const expectedFilename = `${receipt.sessionDate}.json`
+          if (basename(options.output) !== expectedFilename) {
+            return yield* failure(
+              'config',
+              `Receipts published into --prior-receipts-dir must use canonical session filename ${expectedFilename}`,
+            )
+          }
+        }
+      }
       const tmpPath = join(outputDir, `.${basename(options.output)}.tmp.${process.pid}.${randomUUID()}`)
       yield* Effect.ensuring(
         Effect.gen(function* () {
