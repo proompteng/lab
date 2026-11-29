@@ -55,7 +55,7 @@ spec:
     parameters:
       shared_buffers: 512MB
       effective_cache_size: 1536MB
-      archive_timeout: 5min
+      archive_timeout: 60s
       wal_buffers: 16MB
       wal_compression: lz4
       max_wal_size: 2GB
