@@ -1,0 +1,200 @@
+{
+  "arms": [
+    "tail_only:K1",
+    "tail_only:K4",
+    "anchor_only:K1",
+    "anchor_only:K4",
+    "xbrl_delta_only:K1",
+    "xbrl_delta_only:K4",
+    "tail_anchor:K1",
+    "tail_anchor:K4",
+    "tail_xbrl_delta:K1",
+    "tail_xbrl_delta:K4",
+    "tail_anchor_xbrl_delta:K1",
+    "tail_anchor_xbrl_delta:K4"
+  ],
+  "authority_state": "OBSERVE",
+  "book": {
+    "annual_short_borrow": 0.005,
+    "annualized_forecast_vol_cap": 0.1,
+    "concentration_repair": {
+      "inner_share": 0.098,
+      "max_iterations": 32,
+      "method": "alternate ALPHA-35 risk-cone and sector/beta projection when above cap",
+      "nonconvergence": "fail closed"
+    },
+    "conviction": "z-score the expert blend, then sign(z) * abs(z)^p",
+    "conviction_exponent": 2.0,
+    "diagonal_share_cap": 0.1,
+    "execution": "R10 next-open decisions; defer whole rebalances across gaps; no execution deadband",
+    "gross_cap": 1.0,
+    "mixes_tail_anchor_xbrl_delta": {
+      "anchor_only": [0.0, 1.0, 0.0],
+      "tail_anchor": [0.6, 0.4, 0.0],
+      "tail_anchor_xbrl_delta": [0.45, 0.25, 0.3],
+      "tail_only": [1.0, 0.0, 0.0],
+      "tail_xbrl_delta": [0.6, 0.0, 0.4],
+      "xbrl_delta_only": [0.0, 0.0, 1.0]
+    },
+    "native_phases": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    "overlap": "average up to K available tranches 10 sessions apart, then reproject and resize",
+    "projection": "11 GICS sector indicators and SPY beta on available stocks",
+    "replay_fees_bp": [0, 2, 5, 10, 15],
+    "sizing": "project, repair risk concentration if needed, then size to minimum of unit gross and vol cap",
+    "standardization": "population z-score per eligible seed, then average and z-score per expert",
+    "tranche_depths": [1, 4]
+  },
+  "bootstrap": {
+    "benchmark": "25% sleeve plus 75% equal-weight B0 and Macro V3 vs benchmark alone, daily log growth",
+    "draws": 20000,
+    "mean_block": 20,
+    "method": "synchronized CUDA stationary White RC and consistent Hansen SPA at 5 and 10 bp",
+    "scope": "phase-pooled arms and all native phases on the full review and in every test split",
+    "seed": 4421
+  },
+  "causality": {
+    "canonical_price_probes": 23,
+    "each_fold": "midpoint price/SPY shock and future original filing shock",
+    "full_review_probe_fractions": ["1/3", "1/2", "2/3"],
+    "native_price_and_filing_probes_per_kind": 23
+  },
+  "comparisons": {
+    "allocator": "same calendar and carry; baseline, ALPHA-54, ALPHA-50, and both; 2.5% per research sleeve",
+    "alpha50_index": "s3://agents-artifacts/bayn-research-results/ALPHA-50/9461e15087d986ddaab7843d9dfc063961ac5903bb088b5d67145108fd870bd2.artifact-index.json",
+    "correlation": "Pearson on exact overlapping 5 bp phase-pooled daily returns",
+    "full_traded_nav_per_year_target": [2, 8]
+  },
+  "compute": {
+    "allocation": "all eligible NVIDIA GPU tiers, highest first",
+    "chunk_kib": 180,
+    "cpu_fallback": false,
+    "lease_minutes": 60,
+    "maximum_slot_wait_seconds": 3600,
+    "poll_seconds": 60,
+    "result_zip_bytes_lt": 500000,
+    "slot_wait_seconds": 75,
+    "target": "Google Colab NVIDIA CUDA"
+  },
+  "cpcv": {
+    "embargo_sessions": 5,
+    "first_training_feature_session_index": 252,
+    "groups": 6,
+    "purge_sessions": 20,
+    "splits": 20,
+    "test_groups": 3,
+    "warmup_sessions": 555
+  },
+  "experiment": "ALPHA-54",
+  "extends": "ALPHA-50",
+  "gates": {
+    "absolute_correlation_below": 0.2,
+    "canonical_10bp_min": 1.0,
+    "canonical_and_formal_gates_unchanged": true,
+    "canonical_pbo_strictly_below": 0.25,
+    "dsr_min": 0.95,
+    "pbo_max": 0.25,
+    "positive_test_fraction_min": 0.8,
+    "require_all_native_folds_and_phases": true,
+    "require_alpha50_orthogonality": true,
+    "require_bitwise_price_and_filing_prefix": true,
+    "require_positive_joint_incremental_log_growth": true,
+    "require_positive_shadow_log_growth": true,
+    "sharpe_10bp_min": 0.9,
+    "sharpe_5bp_min": 1.1,
+    "stresses": ["ex_top_1", "inverse_vol_20", "one_day_execution_lag", "phase_average"]
+  },
+  "hypothesis": "Higher-moment lottery and liquidity shocks, skip-month anchor/FIP momentum and original-vintage YoY accounting deltas may diversify ALPHA-50 and add net log growth inside its fixed four-tranche engine.",
+  "primary": "tail_anchor_xbrl_delta:K4",
+  "primary_aggregation": "equal average of independently replayed daily net returns over all 10 native offsets",
+  "schema": "bayn.research.alpha54.preregistration.v1",
+  "source": {
+    "crypto": 0,
+    "dev": ["2016-01-04", "2023-12-29"],
+    "etf_role": "SPY risk reference; SHY cash carry; no ETF positions",
+    "sealed_looks": 0,
+    "sector_manifest_sha256": "ffaa9d30d69d38307f69ec77f07c12cdd82c7407131a110bc3b88421b0f1676e",
+    "stocks": 138,
+    "us_listed_etfs": [
+      "SPY",
+      "QQQ",
+      "IWM",
+      "SMH",
+      "XLK",
+      "XLF",
+      "XLV",
+      "XLY",
+      "XLC",
+      "XLI",
+      "XLP",
+      "XLE",
+      "XLU",
+      "XLRE",
+      "XLB",
+      "TLT",
+      "IEF",
+      "SHY",
+      "HYG",
+      "LQD",
+      "GLD",
+      "SLV",
+      "USO"
+    ]
+  },
+  "training": {
+    "architecture": "ALPHA-42 attention-gated MLP",
+    "cadence_sessions": 10,
+    "experts": {
+      "AnchorFipExpert": {
+        "extra_cost_penalty": 0,
+        "features": [
+          "high_52w_dist",
+          "low_52w_dist",
+          "range_pos_252",
+          "ret_252_skip21",
+          "ret_126_skip21",
+          "fip_252_skip21",
+          "fip_126_skip21",
+          "trend_tstat_126_skip21",
+          "trend_tstat_252_skip21",
+          "dd_from_63_high"
+        ],
+        "macro_mask": false,
+        "tau0_bp": 15
+      },
+      "TailLotteryExpert": {
+        "extra_cost_penalty": 0,
+        "features": [
+          "max5_21",
+          "min5_21",
+          "lottery_asym_21",
+          "idio_skew_63",
+          "idio_skew_126",
+          "downside_semivol_ratio_63",
+          "vol_of_vol_63",
+          "idio_vol_compression_21_126",
+          "beta_compression_63_252",
+          "amihud_shock_21_126",
+          "dvol_shock_21_126",
+          "hl_range_ratio_21_126"
+        ],
+        "macro_mask": false,
+        "tau0_bp": 15
+      }
+    },
+    "fees_bp": [5, 10],
+    "fit_history_sessions": 504,
+    "hidden_width": 16,
+    "include_risk": false,
+    "objective": "ALPHA-42 net-of-fees and borrow differentiable log growth plus the registered Sharpe term",
+    "policies_per_fit": 10,
+    "refit_every_sessions": 100,
+    "seeds": [0, 1, 2, 3, 4]
+  },
+  "xbrl": {
+    "admission": "ALPHA-44 original CIK, accession, filed date and period; wait one full session",
+    "factors": ["delta_gross_prof", "delta_roa", "delta_cfo_assets", "delta_accrual_quality", "sue_roa"],
+    "parameters": 0,
+    "score": "equal mean of available daily population z-scores; missing composite neutral after scaling",
+    "sue_scale": "sample standard deviation of all finite prior original-vintage YoY ROA surprises, at least four"
+  }
+}
