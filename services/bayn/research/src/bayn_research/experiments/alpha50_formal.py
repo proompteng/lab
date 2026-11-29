@@ -118,13 +118,13 @@ def verify_admission(pack_path, inputs, cuda):
     return gpu, canonical, panel
 
 
-def cpcv_cost(train, test):
+def cpcv_cost(train, test, *, labels=LABELS, primary=PRIMARY_INDEX):
     complete = bool(np.isfinite(train).all() and np.isfinite(test).all())
-    pbo = compute_pbo(train, test, LABELS) if complete else None
+    pbo = compute_pbo(train, test, labels) if complete else None
     return {
         "pbo": pbo.pbo if pbo is not None else None,
         "complete_folds": complete,
-        "positive_test_fraction": float(np.mean(test[:, PRIMARY_INDEX] > 0)),
+        "positive_test_fraction": float(np.mean(test[:, primary] > 0)),
         "pbo_ranks": pbo.split_selections if pbo is not None else [],
     }
 
@@ -143,10 +143,23 @@ def verify_phase_evidence(paths, dates, gpu, canonical):
         or not (np.isfinite(turnover) & (turnover >= 0)).all()
     ):
         raise ValueError("CUDA result does not cover every registered phase, cost, and date")
+    cpcv = verify_fold_evidence(paths, dates, gpu, canonical)
+    for bp in FOLD_COSTS:
+        net = pooled[:, COSTS.index(bp)]
+        sd = net.std(axis=-1, ddof=1)
+        cpcv[str(bp)]["dsr"], _ = deflated_sharpe_ratio(
+            net[PRIMARY_INDEX], len(ARMS), float((net.mean(axis=-1) / sd).std(ddof=1)) if (sd > 0).all() else 0.0
+        )
+    verify_primary_surfaces(zero[PRIMARY_INDEX], pooled[PRIMARY_INDEX], canonical)
+    all_phases_active = bool(np.isfinite(sr).all() and (fills > 0).all())
+    return pooled, turnover[:, :, COSTS.index(5)].mean(axis=1), cpcv, all_phases_active
+
+
+def verify_fold_evidence(paths, dates, gpu, canonical, *, labels=LABELS, primary=PRIMARY_INDEX):
     splits = generate_cpcv_splits(len(dates), GROUPS, TEST_GROUPS, PURGE, EMBARGO)
     if len(canonical["causality"]) != len(splits) + 3:
         raise ValueError("canonical evidence is missing full-review or CPCV causality probes")
-    fold_shape = (len(ARMS), CADENCE, len(FOLD_COSTS))
+    fold_shape = (len(labels), CADENCE, len(FOLD_COSTS))
     zero_folds = {"train": [], "test": []}
     for split, row in zip(splits, gpu["folds"], strict=True):
         if row["split"] != split.split_id or row["test_groups"] != list(split.test_groups):
@@ -171,46 +184,43 @@ def verify_phase_evidence(paths, dates, gpu, canonical):
     verify_audit(gpu, len(dates))
     ztrain, ztest = (np.stack(zero_folds[mode]) for mode in zero_folds)
     train, test = (paths[f"phase_pooled_{mode}_sharpe"] for mode in zero_folds)
-    if train.shape != (len(splits), len(FOLD_COSTS), len(ARMS)) or test.shape != train.shape:
+    if train.shape != (len(splits), len(FOLD_COSTS), len(labels)) or test.shape != train.shape:
         raise ValueError("invalid phase-pooled split matrices")
 
     cpcv = {}
     for i, bp in enumerate(FOLD_COSTS):
         ref = canonical["cpcv"][str(bp)]
-        phase_zero = cpcv_cost(ztrain[:, i], ztest[:, i])
+        phase_zero = cpcv_cost(ztrain[:, i], ztest[:, i], labels=labels, primary=primary)
         if any(
             phase_zero[key] != ref[key] for key in ("pbo", "complete_folds", "positive_test_fraction")
         ) or not np.allclose(
-            ztest[:, i, PRIMARY_INDEX], np.asarray(ref["selected_test_sharpe"], dtype=float), atol=1e-11, equal_nan=True
+            ztest[:, i, primary], np.asarray(ref["selected_test_sharpe"], dtype=float), atol=1e-11, equal_nan=True
         ):
             raise ValueError(f"CUDA phase-zero CPCV disagrees with the canonical evaluator at {bp} bp")
-        cpcv[str(bp)] = cpcv_cost(train[:, i], test[:, i])
-        net = pooled[:, COSTS.index(bp)]
-        sd = net.std(axis=-1, ddof=1)
-        cpcv[str(bp)]["dsr"], _ = deflated_sharpe_ratio(
-            net[PRIMARY_INDEX], len(ARMS), float((net.mean(axis=-1) / sd).std(ddof=1)) if (sd > 0).all() else 0.0
-        )
+        cpcv[str(bp)] = cpcv_cost(train[:, i], test[:, i], labels=labels, primary=primary)
+    return cpcv
+
+
+def verify_primary_surfaces(zero, pooled, canonical):
     phase_stress = canonical["stress"]["phase_average"]
     for net, surface in ((zero, canonical["cost_surface"]), (pooled, phase_stress.get("cost_surface", {}))):
         for bp, row in surface.items():
-            for key, value in performance(net[PRIMARY_INDEX, COSTS.index(int(bp))], 252).items():
+            for key, value in performance(net[COSTS.index(int(bp))], 252).items():
                 if value != row[key] and (
                     value is None or row[key] is None or not math.isclose(value, row[key], abs_tol=1e-11)
                 ):
                     raise ValueError(f"CUDA primary cost surface disagrees with the canonical {bp} bp {key}")
-    all_phases_active = bool(np.isfinite(sr).all() and (fills > 0).all())
-    return pooled, turnover[:, :, COSTS.index(5)].mean(axis=1), cpcv, all_phases_active
 
 
-def native_prefix_passes(rows):
+def native_prefix_passes(rows, *, labels=LABELS, price_only=PRICE_ONLY_INDICES):
     for row in rows:
         probes = row["causality"]
         price, filing = (probes[key] for key in ("future_prices_and_spy", "future_original_filings"))
         if not (
             price["bitwise_prefix"]
-            and 0 < price["native_paths_changed"] <= len(ARMS) * CADENCE
+            and 0 < price["native_paths_changed"] <= len(labels) * CADENCE
             and filing["bitwise_prefix"]
-            and filing["native_paths_changed"] == (len(ARMS) - len(PRICE_ONLY_INDICES)) * CADENCE
+            and filing["native_paths_changed"] == (len(labels) - len(price_only)) * CADENCE
             and filing["price_only_unchanged"]
         ):
             return False
