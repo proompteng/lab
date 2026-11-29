@@ -206,6 +206,6 @@
   "corr_vs_b0": 0.05758573262489918,
   "corr_vs_macro_v3": -0.09213632741947063,
   "verdict": "NO_PROMOTION",
-  "artifact_sha256": "d86f426567da5bbb932f9c3362ecabf2c49a5600525d52b36911115693611058",
+  "artifact_sha256": "e923188a88fc4d958bb8dcdd469804d19634324851310382db42e13a42ef5877",
   "notes": "Fixed R63 sector/beta-neutral composite failed standalone and anti-overfitting gates. All 138 stocks participated; zero sealed looks. Formal capacity rejected and paired shadow log growth was negative. artifact_sha256 binds the checked-in Markdown report."
 }

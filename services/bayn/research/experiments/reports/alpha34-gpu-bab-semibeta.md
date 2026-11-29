@@ -93,7 +93,7 @@ corporate-action and borrow economics. Passing quote admission does not establis
 
 ## Formal results
 
-Recursive Discovery ran the unchanged numerical gates in explicit retrospective mode. It verified the committed
+Recursive Discovery ran the unchanged numerical gates in the shared, manifest-bound retrospective-only mode. It verified the committed
 cohort digest without enrolling ALPHA-34 or consuming prospective alpha. All twelve arms entered the cost and
 overfitting calculations. At the registered hypothetical $250,000 AUM, the minimum stock median dollar ADV was
 $116.38 million and the modeled capacity ceiling was zero. Formal PBO was 0 and median out-of-sample Sharpe was
@@ -145,5 +145,5 @@ Private S3 objects were read back and checked against their SHA-256 keys:
 - [Canonical evaluator receipt](s3://agents-artifacts/bayn-research-results/ALPHA-34/333979cb5dd1816004d343d072dc44bac708c7b3a3029062e18e7e54a0613864.json)
 - [GPU sweep receipt](s3://agents-artifacts/bayn-research-experiments/alpha34/20cae9171ce609f1036b3fd7d391467470408a3ad2a8fd4a923e3ec25425b500.json)
 - [GPU checkpoints](s3://agents-artifacts/bayn-research-experiments/alpha34/0bf0ce2016f60df22a0080ab90d17d7ef23e1da862840cb2b3ed9beac94a6b96.npz)
-- [Recursive Discovery report](s3://agents-artifacts/bayn-research-experiments/alpha34/0b63877ac600eb2a7f7b14b096ebc5fe7d6f9f8ca6d8b56a2c6f34d7739e6878.json.gz)
-- [Full private evidence index, including paired shadow reports and inputs](s3://agents-artifacts/bayn-research-experiments/alpha34/bd4af8ebf3b433794f6066cf0d2d1de7917c5b738f68fe4c086bf1164b3b8466.json)
+- [Recursive Discovery report](s3://agents-artifacts/bayn-research-experiments/alpha34/359053426b424950176e75510c3c1e35fb989747de0e18768fd07f988a65b71c.json.gz)
+- [Full private evidence index, including paired shadow reports and inputs](s3://agents-artifacts/bayn-research-experiments/alpha34/276c0b180996b16aafc089fde57505e44111fd0c23b5e4664841a9358ecf9b29.json)

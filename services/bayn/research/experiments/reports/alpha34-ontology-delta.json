@@ -20,7 +20,7 @@
       "description": "Low correlation and a positive static Sharpe lift do not prove higher terminal wealth. Replay the same dated incumbent streams with and without the candidate, using the same carry, gate policy and fee basis. Report the log of the exact terminal wealth ratio separately from recursive capacity and canonical CPCV.",
       "searchTerm": "intraday_alpha_baseline_preparations",
       "sources": [
-        "https://github.com/proompteng/lab/blob/706af611f259ba3112d8e5f34a388f8a0d7c05b1/services/bayn/research/src/bayn_research/experiments/alpha34_formal.py",
+        "https://github.com/proompteng/lab/blob/92d415eedc9475a7560b82a0a6b5e92c8c9c65b8/services/bayn/research/src/bayn_research/experiments/alpha34_formal.py",
         "https://github.com/proompteng/lab/blob/50e87833cdc9f5eebed826b0f0b4b354a775d27f/services/bayn/research/src/bayn_research/experiments/alpha34_bab_semibeta.py"
       ]
     }
