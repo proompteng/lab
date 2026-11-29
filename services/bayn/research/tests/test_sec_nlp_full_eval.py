@@ -172,9 +172,57 @@ def test_lift_requires_same_window_improvement_and_strict_fixed_hurdle():
     assert not study._lift_gates(surface)["lift_vs_aligned_dev_mix"]
 
 
-def test_sec_nlp_full_eval_never_self_certifies_without_canonical_evaluate():
-    import inspect
+def test_sec_nlp_full_eval_never_self_certifies_without_canonical_evaluate(tmp_path, monkeypatch):
+    from types import SimpleNamespace
 
-    source = inspect.getsource(study.evaluate)
-    assert '"canonical_evaluation_required": True' in source
-    assert '"dev_qualified": False' in source
+    market = SimpleNamespace(dates=["2023-12-28", "2023-12-29"], symbols=["AAA", "BBB", "CCC", "DDD"])
+    sec_inputs = SimpleNamespace(
+        coverage={
+            "errors": [],
+            "filings_by_form": dict(study.FILINGS_BY_FORM),
+            "discovered_filings": sum(study.FILINGS_BY_FORM.values()),
+            "facts": study.EXPECTED_FACTS,
+        },
+        records={s: ["doc"] for s in market.symbols},
+        facts={s: ["fact"] for s in market.symbols},
+    )
+    features = SimpleNamespace(
+        text_alignment={"acc-1": 1},
+        quality=np.ones((2, 4, 4)),
+        tnic_telemetry={"snapshots": 1},
+    )
+    fake_path = SimpleNamespace(
+        net=np.zeros((len(sec.COSTS), 2)),
+        turnover=np.zeros((len(sec.COSTS), 2)),
+        short=np.zeros((len(sec.COSTS), 2)),
+        contribution=np.array([4.0, 3.0, 2.0, 1.0]),
+    )
+    passing_surface = {
+        "5": {"sharpe": 1.5, "baseline_sharpe": 1.9, "marginal_sharpe_lift": 0.2},
+        "10": {"sharpe": 1.2, "baseline_sharpe": 1.5, "marginal_sharpe_lift": 0.1},
+    }
+
+    monkeypatch.setattr(sec, "load_market", lambda _path: market)
+    monkeypatch.setattr(sec, "_data_digest", lambda *_a: "digest-ok")
+    monkeypatch.setattr(sec, "load_sec_inputs", lambda *_a: sec_inputs)
+    monkeypatch.setattr(sec, "build_features", lambda *_a, **_kw: features)
+    monkeypatch.setattr(study, "_replay", lambda *_a, **_kw: (fake_path, {"active": 4}))
+    monkeypatch.setattr(study, "audit_shares", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(
+        sec,
+        "_score_candidates",
+        lambda _m, configs, *_a, **_kw: (
+            [
+                {"id": cfg.id, "cost_surface": {k: dict(v) for k, v in passing_surface.items()}, "gates": {"dev": True}}
+                for cfg in configs
+            ],
+            {"5": 0.05, "10": 0.05},
+            None,
+        ),
+    )
+    monkeypatch.setattr(sec, "_metrics", lambda *_a, **_kw: {k: dict(v) for k, v in passing_surface.items()})
+
+    result = study.evaluate(tmp_path / "market.json.gz", tmp_path / "sec", expected_inputs_sha256="digest-ok")
+    assert result["concentration_screen_passed"] is True
+    assert result["canonical_evaluation_required"] is True
+    assert result["dev_qualified"] is False
