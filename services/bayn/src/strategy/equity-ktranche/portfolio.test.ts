@@ -531,6 +531,45 @@ describe('ALPHA-58 macro-orthogonal sector-capped K-tranche production champion'
     ).toBe(true)
   })
 
+  test('fails closed when a fresh ALPHA-58 tranche exhausts feasibility repair even with valid prior tranches', () => {
+    const policy = Result.getOrThrow(alpha58EquityKTranchePolicy())
+    const strategy = makeEquityKTrancheStrategy(policy)
+
+    // Produce a valid prior tranche on the full 138-stock universe.
+    const validBase = makeSyntheticMarket(101)
+    const validRng = seeded(501)
+    const validMacroBeta = Array.from({ length: equityKTrancheUniverse.length }, () => -0.4 + 0.8 * validRng())
+    const prior = Result.getOrThrow(
+      strategy.decide({
+        market: { ...validBase, risk: { ...validBase.risk, macroBeta: validMacroBeta } },
+      }),
+    ).currentTranche
+
+    // Only 12 eligible names across 2 sectors (all XLK + 2 XLF) with skewed diagonal vols:
+    // alternating repair exhausts iterations without clearing both the 0.15 sector net cap and 0.10 diagonal cap.
+    const n = equityKTrancheUniverse.length
+    const xlkIndices = equityKTrancheSectorColumns[5] ?? []
+    const xlfIndices = equityKTrancheSectorColumns[3] ?? []
+    const activeSet = new Set<number>([...xlkIndices.slice(0, 10), ...xlfIndices.slice(0, 2)])
+    const available = Array.from({ length: n }, (_, i) => activeSet.has(i))
+    const diagonalVol = validBase.risk.diagonalVol.map((v, i) => (i === xlfIndices[0] ? 5.0 : v))
+    const constrained = makeSyntheticMarket(999, { spikeIndex: xlfIndices[0] })
+
+    const result = strategy.decide({
+      market: {
+        ...constrained,
+        priorSamePhaseTranches: [prior, prior, prior],
+        risk: {
+          ...constrained.risk,
+          available,
+          diagonalVol,
+          macroBeta: validMacroBeta,
+        },
+      },
+    })
+    expect(Result.isFailure(result)).toBe(true)
+  })
+
   test('rolls K4 tranches and lifts MetaAllocator shadow wealth when stacked alongside B0, Macro V3, and ALPHA-50', () => {
     const policy = Result.getOrThrow(alpha58EquityKTranchePolicy())
     const strategy = makeEquityKTrancheStrategy(policy)

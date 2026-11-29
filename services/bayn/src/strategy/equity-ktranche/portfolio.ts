@@ -578,7 +578,11 @@ export const sizeMacroOrthogonalBook = (
   // Match Python `GROSS_LIMIT - 4 * torch.finfo(float64).eps` roundoff headroom below unit gross.
   const ceiling = grossLimit - 4 * Number.EPSILON
   const scale = Math.min(ceiling / Math.max(gross, NORM_EPS), volTarget / Math.max(vol, NORM_EPS))
-  return Result.succeed(w.map((v) => v * scale))
+  const scaled = w.map((v) => v * scale)
+  // Audit every sized tranche before returning or blending into K4 so non-convergent repair fails closed.
+  const audited = auditNeutralBook(scaled, risk, basis, policy, 1)
+  if (Result.isFailure(audited)) return Result.fail(audited.failure)
+  return Result.succeed(scaled)
 }
 
 const auditNeutralBook = (
