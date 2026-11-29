@@ -16,8 +16,16 @@ spec:
         bypassrls: false
         passwordSecret:
           name: jangar-audit-ro-db
+  resources:
+    requests:
+      cpu: 250m
+      memory: 2Gi
+    limits:
+      memory: 8Gi
   postgresql:
     parameters:
+      shared_buffers: 2GB
+      effective_cache_size: 6GB
       wal_buffers: 16MB
       wal_compression: lz4
       max_wal_size: 4GB
