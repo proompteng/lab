@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "e59358a52568c10433e2c1ce277df27230dab73b",
+  "referencedTables": [],
+  "verificationNote": "The exact 138-stock and 30-ETF projection admitted 2012 development sessions through 2023-12-29. Local mask, causal prefix, and posterior isolation checks passed. The authorized bridge rejected every eligible GPU before allocation; the scoped inventory remained empty. No GPU model, candidate result, or sealed observation was measured.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha38-causal-masked-stock-attention",
+      "description": "Keep unquoted stock tokens outside the attended temporal prefix and mask their cross-sectional keys. Release point-in-time accounting only after filing. Fit the FactorVAE posterior only in training and keep allocation weights a function of the causal prior, not of its realized return labels.",
+      "searchTerm": "masked_stock_attention",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/e59358a52568c10433e2c1ce277df27230dab73b/services/bayn/research/tests/test_alpha38_master_factorvae_gpu.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha38-colab-eligibility-is-not-allocation",
+      "description": "Verify actual owned CUDA runtime allocation and device identity separately from GPU eligibility. Record unavailable allocation without inventing a canonical performance artifact or accepting CPU training instead of Colab.",
+      "searchTerm": "colab_runtime_availability",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/e59358a52568c10433e2c1ce277df27230dab73b/services/bayn/research/src/bayn_research/experiments/alpha38_colab.py"
+      ]
+    }
+  ]
+}
