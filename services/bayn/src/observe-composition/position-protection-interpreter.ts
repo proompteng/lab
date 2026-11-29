@@ -6,7 +6,7 @@ import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { loadIntradaySnapshot } from './intraday-market-data'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
-import { Effect, Option, Result } from 'effect'
+import { Effect, Option } from 'effect'
 
 import { BrokerMutationError, MutationOperation } from '../broker/alpaca-mutations/model'
 import type { AutonomousCycle } from '../cycle/model'
@@ -26,7 +26,7 @@ import { IntentStore, planExecutionIntent } from '../execution/intents/domain'
 import { MutationStore } from '../execution/mutations/model'
 import {
   decidePositionProtection,
-  type PositionProtectionAction,
+  protectionLookupAllowed,
   type ProtectionOrderState,
 } from '../execution/position-protection'
 import { canonicalHashV1Result } from '../hash'
@@ -38,18 +38,15 @@ import {
   oppositeAlphaBandCrossed,
   JevExitReason,
   jevMaximumHoldDueAt,
-  jevProtectiveStopCrossed,
   type JevExitTarget,
 } from '../jev/exit'
-import { decodeIntradayQuoteRows } from '../market-data/intraday/rows'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import type { ReconciliationPassResult } from '../reconciler'
 import { BrokerMode, evaluate, type Policy, type State } from '../risk'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { currentUtcInstant } from '../time'
 import { quantityScale } from '../quantity'
-import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
-import { isIntradayAlphaExitPlan, isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
+import { isIntradayAlphaExitPlan, isShortExitPlan } from '../strategy/funded-exit-plan'
 import type { CycleWaitReason } from '../cycle/runner/readiness'
 import { CycleRunnerError } from '../cycle/runner/model'
 import {
@@ -60,25 +57,6 @@ import {
 import { mutationRunnerError } from './mutation-interpreter'
 import type { ExecutionCapability, ObserveAutonomousCycleInput, PostMutationReconciliation } from './model'
 
-export const shouldReanchorProtectionCancel = (input: {
-  readonly fillAnchored: boolean
-  readonly closeDue: boolean
-  readonly exitRequested: boolean
-  readonly quantityAtoms: bigint
-  readonly action: PositionProtectionAction
-  readonly protection: ProtectionOrderState
-  readonly orderOwnerProtection: Parameters<typeof isBracketProtection>[0]
-}): boolean =>
-  input.fillAnchored &&
-  !input.closeDue &&
-  !input.exitRequested &&
-  input.quantityAtoms !== 0n &&
-  isBracketProtection(input.orderOwnerProtection) &&
-  ((input.protection._tag === 'Armed' &&
-    input.protection.method === 'BRACKET' &&
-    input.action._tag === 'CancelProtection') ||
-    (input.protection._tag === 'Absent' && (input.action._tag === 'Arm' || input.action._tag === 'Wait')))
-
 const terminal = (status: OrderStatus) =>
   [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(status)
 
@@ -86,36 +64,6 @@ type ProtectionAdvance =
   | { readonly _tag: 'Ready'; readonly exitTarget?: JevExitTarget }
   | { readonly _tag: 'Step'; readonly step: PreparedMutationCycleStep }
   | PostMutationReconciliation
-
-/**
- * Single-exchange IEX quotes frequently widen one side past stop while Alpaca's already-armed consolidated
- * STOP_LIMIT/OCO/BRACKET remains valid. Only cancel healthy native broker protection for ProtectiveStop when
- * non-IEX evidence or the opposite side of the quote also crosses stop (indicating a genuine market break/gap).
- */
-export const armedNativeProtectionRequiresStopCancellation = (
-  target: JevExitTarget,
-  plan: FundedEntryExitPlan,
-): boolean => {
-  if (target.reason !== JevExitReason.ProtectiveStop) return true
-  const trigger = target.evidence.trigger
-  if (trigger.reason !== JevExitReason.ProtectiveStop) return true
-  if (trigger.manifest['feed'] !== 'iex') return true
-  const decodedQuotes = decodeIntradayQuoteRows(trigger.rows.quotes)
-  if (Result.isFailure(decodedQuotes)) return true
-  const quotes = decodedQuotes.success.filter((row) => row.symbol === plan.levels.symbol)
-  if (quotes.length === 0 || quotes.some((row) => row.feed !== 'iex')) return true
-  let latest = quotes[0]
-  if (latest === undefined) return true
-  for (const row of quotes) {
-    if (compareIntradayInstants(row.event_at, latest.event_at) >= 0) latest = row
-  }
-  const short = isShortExitPlan(plan)
-  const oppositeSize = Number(short ? latest.bid_size : latest.ask_size)
-  if (!Number.isFinite(oppositeSize) || oppositeSize <= 0) return true
-  const oppositePrice = Number(short ? latest.bid_price : latest.ask_price)
-  const oppositeMicros = priceNumberToMicros(oppositePrice, short ? 'bid' : 'ask', short ? 'DOWN' : 'UP')
-  return Result.isSuccess(oppositeMicros) ? jevProtectiveStopCrossed(oppositeMicros.success, plan.levels) : true
-}
 
 /** One account writer owns entry settlement, native coverage, cancellation and residual liquidation. */
 export const advancePositionProtection = (request: {
@@ -170,7 +118,10 @@ export const advancePositionProtection = (request: {
       const cancel = yield* mutations.latest(record.intent.intentId, MutationOperation.Cancel)
       const recovery = yield* Effect.fromResult(decidePreparedMutationRecovery(record.intent, submit, cancel))
       if (recovery._tag === 'Recover')
-        return mutationRecoveryIsDue(recovery.event, observedAt)
+        return protectionLookupAllowed(
+          recovery.operation === MutationOperation.Cancel ? 'Canceling' : 'Unknown',
+          mutationRecoveryIsDue(recovery.event, observedAt),
+        )
           ? execute(
               record.intent.intentId,
               recovery.operation === MutationOperation.Submit ? 'RECOVER_SUBMIT' : 'RECOVER_CANCEL',
@@ -346,23 +297,30 @@ export const advancePositionProtection = (request: {
                 ),
           }
       }
-      const nativeStatus = decidePositionProtection({
+      if (new Set(open.map(({ intentId }) => intentId)).size > 1) {
+        protection = { _tag: 'Overlapping' }
+      } else if (protection._tag === 'Absent' && open.length > 0) {
+        const orphan = open[0]
+        if (orphan?.intentId === undefined) return wait('PROTECTION_CANCEL_PENDING')
+        const owner = protective.find(({ intent }) => intent.intentId === orphan.intentId)
+        protection = {
+          _tag: 'Orphaned',
+          intentId: orphan.intentId,
+          bracketOwner: isBracketProtection(owner?.intent.protection),
+        }
+      }
+      const action = decidePositionProtection({
         plan,
         prices,
         entry: { _tag: 'Settled' },
         quantityAtoms,
         protection,
-        exitDue: false,
+        exitDue: request.closeDue,
+        ...(management._tag === 'Exit' ? { exitTarget: management.target } : {}),
+        fillAnchored,
         observedAt,
       })
-      if (
-        !request.closeDue &&
-        management._tag === 'Exit' &&
-        management.target.reason === JevExitReason.ProtectiveStop &&
-        nativeStatus._tag === 'Wait' &&
-        nativeStatus.reason === 'PROTECTED' &&
-        !armedNativeProtectionRequiresStopCancellation(management.target, plan)
-      ) {
+      if (action._tag === 'Wait' && action.reason === 'IEX_STOP_UNCONFIRMED' && management._tag === 'Exit') {
         const targetPortfolio = management.target.evidence.portfolio
         const firstFill =
           targetPortfolio.purpose === JevPurpose.Manage
@@ -398,39 +356,18 @@ export const advancePositionProtection = (request: {
           },
         }
       }
-      const action = decidePositionProtection({
-        plan,
-        prices,
-        entry: { _tag: 'Settled' },
-        quantityAtoms,
-        protection,
-        exitDue: request.closeDue || management._tag === 'Exit',
-        observedAt,
-      })
-      // Even a terminal parent can leave children pending. The durable cancel command latches the exit;
-      // a fresh, exact account observation must show every protective order settled before close can proceed.
-      if (
-        action._tag === 'CancelProtection' ||
-        (open.length > 0 && (action._tag === 'Complete' || protection._tag === 'Absent'))
-      ) {
-        const order = open[0]
+      // Even a terminal parent can leave children pending. Liquidation requires a new observation
+      // proving no working protective child or a verified standalone residual release.
+      if (action._tag === 'CancelProtection' || action._tag === 'ReanchorProtection') {
+        const order = open.find((candidate) => candidate.intentId === action.intentId)
         if (order?.intentId === undefined || capability._tag === 'RecoveryOnly')
           return wait('PROTECTION_CANCEL_PENDING')
-        const orderOwner = protective.find((record) => record.intent.intentId === order.intentId)
         const advanced = yield* capability.executionProgram
           .cancelProtectionOrder(
             order.intentId,
             order.brokerOrderId,
             management._tag === 'Exit' ? management.target : undefined,
-            shouldReanchorProtectionCancel({
-              fillAnchored,
-              closeDue: request.closeDue,
-              exitRequested: management._tag === 'Exit',
-              quantityAtoms,
-              action,
-              protection,
-              orderOwnerProtection: orderOwner?.intent.protection,
-            }),
+            action._tag === 'ReanchorProtection',
           )
           .pipe(
             Effect.catch((cause) => {

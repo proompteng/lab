@@ -500,3 +500,43 @@ test('a public health pass without market data still probes its dependencies and
       })
     }),
   ))
+
+test('a stale probe configuration cannot restore eligibility after a failed capital readback', () => {
+  const current = readyState()
+  const broker = {
+    configured: true,
+    expectedAccountId: 'test-account',
+    executionEligible: false,
+    executionDisabledReason: 'CAPITAL_ACTIVATION_NOT_PREPARED',
+    accountId: null,
+    accountBound: null,
+    readAvailable: null,
+    checkedAt: null,
+    error: null,
+  } as const
+  const { next } = deriveHealthTransition(
+    {
+      ...current,
+      broker,
+      capitalActivation: { _tag: 'Pending', requestHash: null, reason: 'PREPARATION_FAILED' },
+      autonomousCycleLoop: { ...current.autonomousCycleLoop, owner: 'Process' },
+    },
+    {
+      config,
+      results: {
+        ...results,
+        broker: { _tag: 'Available', value: { accountId: broker.expectedAccountId, permissionError: null } },
+      },
+      broker: { ...broker, executionEligible: true, executionDisabledReason: null },
+      cycleFiber: { _tag: 'Running' },
+      clock: { _tag: 'Available', checkedAt, checkedAtMs: Date.parse(checkedAt) },
+    },
+  )
+  expect(next.broker).toMatchObject({
+    readAvailable: true,
+    accountBound: true,
+    executionEligible: false,
+    executionDisabledReason: broker.executionDisabledReason,
+  })
+  expect(readinessResponseDecision(next).status).toBe(503)
+})

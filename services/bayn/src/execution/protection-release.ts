@@ -1,4 +1,5 @@
 import { Clock, Effect, Result, Schema } from 'effect'
+import { getNextSnapshot, initialTransition, setup } from 'xstate'
 
 import {
   OrderCollection,
@@ -58,6 +59,76 @@ const unchanged = (known: JevExitTarget['evidence']['portfolio']['brokerState'][
   known.side === (current.side === BrokerOrderSide.Buy ? OrderSide.Buy : OrderSide.Sell) &&
   known.filledQuantityAtoms === current.filledQuantityAtoms
 
+type ReleaseEvent =
+  | {
+      readonly type: 'CHECK_BASIS'
+      readonly cancelBound: boolean
+      readonly postedInventory: boolean
+      readonly knownGroup: boolean
+    }
+  | { readonly type: 'CHECK_GROUP'; readonly brokerGroup: boolean; readonly unchanged: boolean }
+  | { readonly type: 'CHECK_ACCOUNT'; readonly fresh: boolean; readonly unchanged: boolean }
+  | { readonly type: 'DECODE_READBACK'; readonly valid: boolean }
+
+export const protectionReleaseMachine = setup({
+  types: { events: {} as ReleaseEvent },
+  guards: {
+    wrongBinding: ({ event }) => event.type === 'CHECK_BASIS' && !event.cancelBound,
+    missingInventory: ({ event }) => event.type === 'CHECK_BASIS' && !event.postedInventory,
+    unknownGroup: ({ event }) => event.type === 'CHECK_BASIS' && !event.knownGroup,
+    wrongBrokerGroup: ({ event }) => event.type === 'CHECK_GROUP' && !event.brokerGroup,
+    changedGroup: ({ event }) => event.type === 'CHECK_GROUP' && !event.unchanged,
+    staleReadback: ({ event }) => event.type === 'CHECK_ACCOUNT' && !event.fresh,
+    changedAccount: ({ event }) => event.type === 'CHECK_ACCOUNT' && !event.unchanged,
+    validReadback: ({ event }) => event.type === 'DECODE_READBACK' && event.valid,
+  },
+}).createMachine({
+  id: 'protectionRelease',
+  initial: 'CheckBasis',
+  states: {
+    CheckBasis: {
+      on: {
+        CHECK_BASIS: [
+          { guard: 'wrongBinding', target: 'cancel-binding' },
+          { guard: 'missingInventory', target: 'posted-inventory' },
+          { guard: 'unknownGroup', target: 'known-group' },
+          { target: 'ReadGroup' },
+        ],
+      },
+    },
+    ReadGroup: {
+      on: {
+        CHECK_GROUP: [
+          { guard: 'wrongBrokerGroup', target: 'broker-group' },
+          { guard: 'changedGroup', target: 'changed-group' },
+          { target: 'ReadAccount' },
+        ],
+      },
+    },
+    ReadAccount: {
+      on: {
+        CHECK_ACCOUNT: [
+          { guard: 'staleReadback', target: 'stale-readback' },
+          { guard: 'changedAccount', target: 'changed-account' },
+          { target: 'DecodeReadback' },
+        ],
+      },
+    },
+    DecodeReadback: {
+      on: { DECODE_READBACK: [{ guard: 'validReadback', target: 'Verified' }, { target: 'readback-shape' }] },
+    },
+    Verified: { type: 'final' },
+    'cancel-binding': { type: 'final' },
+    'posted-inventory': { type: 'final' },
+    'known-group': { type: 'final' },
+    'broker-group': { type: 'final' },
+    'changed-group': { type: 'final' },
+    'stale-readback': { type: 'final' },
+    'changed-account': { type: 'final' },
+    'readback-shape': { type: 'final' },
+  },
+})
+
 /** A release readback proves one residual against prior posted fills; it never establishes a new account reconciliation. */
 export const readProtectionRelease = (
   read: ProtectionReleaseReadback,
@@ -67,70 +138,79 @@ export const readProtectionRelease = (
   Effect.gen(function* () {
     const { protectionIntent, command, acceptedAt, trigger, postedFills } = basis
     const portfolio = trigger.evidence.portfolio
-    if (
-      portfolio.purpose !== JevPurpose.Manage ||
-      protectionIntent.protection === undefined ||
-      isStopProtection(protectionIntent.protection) ||
-      protectionIntent.intentId !== command.intentId ||
-      protectionIntent.accountId !== command.accountId ||
-      portfolio.brokerState.account.accountId !== command.accountId ||
-      trigger.cycleId !== protectionIntent.cycleId ||
-      !portfolio.protectionIntentIds.includes(command.intentId) ||
-      trigger.symbols[0] !== protectionIntent.symbol ||
-      trigger.observedAt > command.requestedAt ||
-      command.requestedAt >= trigger.commitDeadlineAt ||
-      acceptedAt < command.requestedAt
-    )
-      return { _tag: 'Unproven', reason: 'cancel-binding' } as const
-    const state = portfolio.brokerState
-    const [position] = state.positions
-    if (
-      state.positions.length !== 1 ||
-      position?.symbol !== protectionIntent.symbol ||
-      BigInt(position.quantityAtoms) === 0n ||
-      postedFills.reduce((sum, fill) => sum + BigInt(fill.signedQuantityAtoms), 0n) !== BigInt(position.quantityAtoms)
-    )
-      return { _tag: 'Unproven', reason: 'posted-inventory' } as const
-    const known = state.orders.filter(({ intentId }) => intentId === command.intentId)
-    if (
-      state.orders.some(
+    const protection = protectionIntent.protection
+    const state = portfolio.purpose === JevPurpose.Manage ? portfolio.brokerState : undefined
+    const cancelBound =
+      portfolio.purpose === JevPurpose.Manage &&
+      protection !== undefined &&
+      !isStopProtection(protection) &&
+      protectionIntent.intentId === command.intentId &&
+      protectionIntent.accountId === command.accountId &&
+      portfolio.brokerState.account.accountId === command.accountId &&
+      trigger.cycleId === protectionIntent.cycleId &&
+      portfolio.protectionIntentIds.includes(command.intentId) &&
+      trigger.symbols[0] === protectionIntent.symbol &&
+      trigger.observedAt <= command.requestedAt &&
+      command.requestedAt < trigger.commitDeadlineAt &&
+      acceptedAt >= command.requestedAt
+    const position = state?.positions.length === 1 ? state.positions[0] : undefined
+    const postedInventory =
+      position?.symbol === protectionIntent.symbol &&
+      BigInt(position.quantityAtoms) !== 0n &&
+      postedFills.reduce((sum, fill) => sum + BigInt(fill.signedQuantityAtoms), 0n) === BigInt(position.quantityAtoms)
+    const known = state?.orders.filter(({ intentId }) => intentId === command.intentId) ?? []
+    const knownGroup =
+      state !== undefined &&
+      !state.orders.some(
         (order) =>
           order.intentId !== command.intentId &&
           ![OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(order.status),
-      ) ||
-      !known.some(({ brokerOrderId }) => brokerOrderId === command.brokerOrderId)
+      ) &&
+      known.some(({ brokerOrderId }) => brokerOrderId === command.brokerOrderId)
+    const basisChecked = getNextSnapshot(protectionReleaseMachine, initialTransition(protectionReleaseMachine)[0], {
+      type: 'CHECK_BASIS',
+      cancelBound,
+      postedInventory,
+      knownGroup,
+    })
+    if (
+      !basisChecked.matches('ReadGroup') ||
+      state === undefined ||
+      protection === undefined ||
+      isStopProtection(protection)
     )
-      return { _tag: 'Unproven', reason: 'known-group' } as const
+      return { _tag: 'Unproven', reason: basisChecked.value } as const
 
     const root = yield* read.orderByClientId(protectionIntent.clientOrderId)
     const legs = verifyProtectionGroup(root.value, {
       symbol: protectionIntent.symbol,
       quantityAtoms: protectionIntent.quantityAtoms,
-      protection: protectionIntent.protection,
+      protection,
     })
-    if (
-      Result.isFailure(legs) ||
-      root.value.clientOrderId !== protectionIntent.clientOrderId ||
-      root.evidence.observedAt < acceptedAt
-    )
-      return { _tag: 'Unproven', reason: 'broker-group' } as const
-    const group = [root.value, ...legs.success]
-    if (
-      known.length !== group.length ||
-      !group.some(
-        (order) => order.brokerOrderId === command.brokerOrderId && order.status === BrokerOrderStatus.Canceled,
-      ) ||
-      group.some(
-        (order) =>
-          !terminalBrokerStatuses.has(order.status) ||
-          order.replacedBy !== undefined ||
-          order.replaces !== undefined ||
-          !known.some((member) => unchanged(member, order)) ||
-          order.filledQuantityAtoms !==
-            (postedFills.find(({ orderId }) => orderId === order.brokerOrderId)?.filledQuantityAtoms ?? '0'),
-      )
-    )
-      return { _tag: 'Unproven', reason: 'changed-group' } as const
+    const brokerGroup =
+      Result.isSuccess(legs) &&
+      root.value.clientOrderId === protectionIntent.clientOrderId &&
+      root.evidence.observedAt >= acceptedAt
+    const group = Result.isSuccess(legs) ? [root.value, ...legs.success] : []
+    const groupChecked = getNextSnapshot(protectionReleaseMachine, basisChecked, {
+      type: 'CHECK_GROUP',
+      brokerGroup,
+      unchanged:
+        known.length === group.length &&
+        group.some(
+          (order) => order.brokerOrderId === command.brokerOrderId && order.status === BrokerOrderStatus.Canceled,
+        ) &&
+        group.every(
+          (order) =>
+            terminalBrokerStatuses.has(order.status) &&
+            order.replacedBy === undefined &&
+            order.replaces === undefined &&
+            known.some((member) => unchanged(member, order)) &&
+            order.filledQuantityAtoms ===
+              (postedFills.find(({ orderId }) => orderId === order.brokerOrderId)?.filledQuantityAtoms ?? '0'),
+        ),
+    })
+    if (!groupChecked.matches('ReadAccount')) return { _tag: 'Unproven', reason: groupChecked.value } as const
 
     const { account, openOrders, positions } = yield* Effect.all(
       {
@@ -141,21 +221,20 @@ export const readProtectionRelease = (
       { concurrency: 3 },
     )
     const checkedAtMs = yield* Clock.currentTimeMillis
-    if (
-      [root, account, openOrders, positions].some(({ evidence: { observedAt } }) => {
+    const accountChecked = getNextSnapshot(protectionReleaseMachine, groupChecked, {
+      type: 'CHECK_ACCOUNT',
+      fresh: [root, account, openOrders, positions].every(({ evidence: { observedAt } }) => {
         const age = checkedAtMs - Date.parse(observedAt)
-        return !Number.isFinite(age) || age < 0 || age >= maximumObservationAgeMs
-      })
-    )
-      return { _tag: 'Unproven', reason: 'stale-readback' } as const
-    if (
-      [account, openOrders, positions].some(({ evidence }) => evidence.observedAt < root.evidence.observedAt) ||
-      account.value.id !== command.accountId ||
-      account.value.cashMicros !== state.account.cashMicros ||
-      openOrders.value.length !== 0 ||
-      Result.isFailure(validateStablePositionSnapshot(state.positions, positions.value))
-    )
-      return { _tag: 'Unproven', reason: 'changed-account' } as const
+        return Number.isFinite(age) && age >= 0 && age < maximumObservationAgeMs
+      }),
+      unchanged:
+        [account, openOrders, positions].every(({ evidence }) => evidence.observedAt >= root.evidence.observedAt) &&
+        account.value.id === command.accountId &&
+        account.value.cashMicros === state.account.cashMicros &&
+        openOrders.value.length === 0 &&
+        Result.isSuccess(validateStablePositionSnapshot(state.positions, positions.value)),
+    })
+    if (!accountChecked.matches('DecodeReadback')) return { _tag: 'Unproven', reason: accountChecked.value } as const
 
     const readback = Schema.decodeUnknownResult(
       VerifiedProtectionReleaseSchema,
@@ -170,7 +249,13 @@ export const readProtectionRelease = (
       openOrders,
       positions,
     })
-    return Result.isSuccess(readback) ? readback.success : ({ _tag: 'Unproven', reason: 'readback-shape' } as const)
+    const result = getNextSnapshot(protectionReleaseMachine, accountChecked, {
+      type: 'DECODE_READBACK',
+      valid: Result.isSuccess(readback),
+    })
+    return result.matches('Verified') && Result.isSuccess(readback)
+      ? readback.success
+      : ({ _tag: 'Unproven', reason: result.value } as const)
   }).pipe(
     Effect.tap((outcome) =>
       Effect.annotateCurrentSpan({
