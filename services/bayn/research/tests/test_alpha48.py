@@ -134,3 +134,51 @@ def test_worker_rejects_no_cuda_before_touching_inputs(monkeypatch, tmp_path):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(RuntimeError, match="no CPU fallback"):
         run(tmp_path, {}, "float32")
+
+
+def test_sec_uses_both_form_states_and_waits_for_acceptance_plus_full_session(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from bayn_research.data.alpha39 import SECTIONS, Document
+    from bayn_research.models import alpha48_pillars
+    from bayn_research.models.alpha39_sec_gat import Encoding
+    from bayn_research.models.sec_nlp_lazy_prices import Filing
+
+    monkeypatch.setattr(alpha48_pillars, "WARMUP", 1)
+    monkeypatch.setattr(alpha48_pillars, "SEC_REFRESH", 1)
+    dates = np.array(
+        [
+            "2019-01-02",
+            "2019-01-04",
+            "2019-04-04",
+            "2020-01-03",
+            "2020-01-06",
+            "2020-01-07",
+            "2020-01-08",
+            "2020-01-09",
+            "2020-01-10",
+            "2020-01-13",
+        ]
+    )
+    symbols = np.array(["AAPL", "MSFT"])
+    docs = []
+    vectors = torch.full((8, len(SECTIONS), 2), torch.nan)
+    for j, symbol in enumerate(symbols):
+        for k, (form, filed, end) in enumerate(
+            (
+                ("10-K", "2019-01-03", "2018-12-31"),
+                ("10-Q", "2019-04-03", "2019-03-31"),
+                ("10-K", "2020-01-03", "2019-12-31"),
+                ("10-Q", "2020-01-08", "2019-12-31"),
+            )
+        ):
+            pos = 4 * j + k
+            cik = f"{j + 1:010d}"
+            accepted = "2020-01-06T15:00:00Z" if k == 2 else None
+            doc = Filing(symbol, cik, f"{cik}-{filed[2:4]}-{pos:06d}", form, filed, accepted, end, "filing.htm")
+            docs.append(Document(doc, {"risk": "text", "mda": "text"}, ()))
+            vectors[pos, :2] = torch.tensor([-1.0 if j == 1 and k == 2 else 1.0, 0.0])
+    encoded = Encoding(vectors, torch.zeros_like(vectors), None, {})
+    scores = alpha48_pillars.sec_score(dates, symbols, tuple(docs), encoded)
+    # Earliest use is Wednesday, not the filed day or Tuesday after Monday acceptance.
+    assert scores[:5].isnan().all()
+    torch.testing.assert_close(scores[5:], torch.tensor([[0.5, -0.5]]).expand(4, -1))
