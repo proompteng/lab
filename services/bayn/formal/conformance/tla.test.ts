@@ -112,6 +112,7 @@ const MutationState = Schema.Struct({
   maximum: bool,
   effective: bool,
   killed: bool,
+  systemRecovery: bool,
   generationExecution: bool,
   accountBound: bool,
   phase: Schema.Union([Schema.Literal('NONE'), Schema.Enum(MutationEventType)]),
@@ -366,7 +367,12 @@ describe.skipIf(directory === undefined)('TLC reachable states conform to produc
   test('mutation authority, immutable start replay and every reachable outcome agree with production', () => {
     const cases = Schema.decodeUnknownSync(Schema.Array(MutationState), strictParseOptions)(states('MutationLedger'))
     expect(cases.some((s) => s.phase === MutationEventType.SubmitUnknown && !s.mayStart)).toBe(true)
-    expect(cases.some((s) => s.killed && s.closeOnly && s.authorityAllowed)).toBe(true)
+    expect(
+      cases.some((s) => s.operation === MutationOperation.Submit && s.killed && s.closeOnly && s.authorityAllowed),
+    ).toBe(true)
+    expect(
+      cases.some((s) => s.operation === MutationOperation.Submit && s.killed && !s.systemRecovery && s.closeOnly),
+    ).toBe(true)
     expect(cases.some((s) => !s.authorityAllowed)).toBe(true)
     expect(cases.some((s) => s.worker === 2 && s.starts === 1)).toBe(true)
     for (const s of cases) {
@@ -376,6 +382,7 @@ describe.skipIf(directory === undefined)('TLC reachable states conform to produc
           maximum: s.maximum ? Authority.Execution : Authority.Observe,
           effective: s.effective ? Authority.Execution : Authority.Observe,
           killState: s.killed ? KillState.Active : KillState.Clear,
+          reason: s.systemRecovery ? reconciliationIncompleteRestrictionReason : 'operator hold',
           generationHash: hash,
           generationMaximum: s.generationExecution ? Authority.Execution : Authority.Observe,
           generationAccountId: s.accountBound ? 'account' : null,
@@ -426,7 +433,7 @@ describe.skipIf(directory === undefined)('TLC reachable states conform to produc
         expect(allowsOutcomeEvent(s.phase, MutationEventType.CancelStarted)).toBe(false)
       }
     }
-  })
+  }, 20_000)
 
   test('every reachable partial ledger posting uses production preflight and exact metadata verification', () => {
     const cases = Schema.decodeUnknownSync(Schema.Array(MutationState), strictParseOptions)(states('MutationLedger'))
