@@ -2,7 +2,7 @@
   "experiment_id": "ALPHA-31",
   "date": "2026-11-29",
   "git_commit": "791891cf621bbde9136c1ddfa025c5440663acdf",
-  "compute_target": "galactic-cpu-reference (archive CUDA transfer blocked)",
+  "compute_target": "galactic-cpu-reference (Colab runtime allocation blocked)",
   "hypothesis": "Lagged credit, rates and real-asset shocks predict neutral sector dispersion after SIP risk controls; a jump-conditioned Treasury, gold and cash collar improves marginal compound growth under the shadow allocator.",
   "universe": [
     "DBC",

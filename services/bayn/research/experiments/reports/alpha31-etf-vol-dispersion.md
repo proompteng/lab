@@ -4,7 +4,7 @@
 primary sleeves cut modeled drawdown at the formal 2.5% shadow stake, but neither separated from
 Macro V3 or beat SHY on standalone compound growth at 5 or 10 bp. The sealed holdout stayed
 untouched, with zero looks. No capital authority changed. The archive CUDA benchmark remains blocked
-at the scoped Colab bulk upload.
+at scoped Colab runtime allocation.
 
 ## Method
 
@@ -117,15 +117,25 @@ and pass that checkpoint to `score`. Do not report the CPU run as a CUDA run.
 
 ## Compute and publication
 
-The archive transfer was configured for three 3,133,440-byte-cap chunks through
-`run_workload_on_bridge`. Colab initially returned `FAILED_PRECONDITION` on L4 allocation.
-The permitted T4 fallback allocated, but the first bulk `execute_code` was rejected. Scoped probes
-received `The service is currently unavailable.` at both 4,177,920 and 1,048,576 code bytes, while a
-small execution succeeded. A subsequent L4 allocation also failed at the first archive chunk,
-including after the gateway recovered from a transient outage. The owned runtime inventory was
-reconciled and read back empty. There is no archive CUDA timing, parity result, or GPU checkpoint.
-The remaining unblocker is a scoped Colab bridge and upstream path that accepts the configured
-multi-megabyte `execute_code` requests. Smaller-chunk runs would not verify this transfer contract.
+The first attempt tried the original large chunks. T4 allocated after a definite L4 rejection,
+but the first bulk `execute_code` failed. Scoped probes received
+`The service is currently unavailable.` at 4,177,920 and 1,048,576 code bytes while a small execution
+succeeded. A later L4 allocation reproduced the bulk failure.
+
+The [#16665 correction](https://github.com/proompteng/lab/pull/16665) superseded the large-chunk plan.
+The launcher now uses 184,320-byte raw chunks, sleeps five seconds after each six uploads, and uses
+the bridge's backoff for HTTP 429. The reruns could not reach the first upload. Standard L4 and T4
+returned `FAILED_PRECONDITION`, and the eligible high-memory T4 request ended
+`colab_runtime_creation_unconfirmed` after a precondition rejection during retries. The final scoped
+inventory was empty. A confirmed L4 or T4 allocation on the existing bridge is needed to finish the
+archive CUDA sweep, timing, parity, and GPU checkpoint. A CPU receipt does not satisfy that requirement.
+
+The supplemental stationary bootstrap ran locally on CPU as a reference only. It used three fixed
+seeds, two mean block lengths and 512 paired draws per configuration. For 31B at 5 bp, all six
+central 95% intervals for annualized marginal log growth versus the static 50/50 book included zero.
+The medians ranged from −0.277% to −0.247% per year. This comparison is not the formal allocator
+counterfactual. The Turing-compatible batched ridge solver passed an independent LAPACK parity test,
+but it and the bootstrap remain unverified on the archive GPU workload.
 
 | Private artifact                                                                                                                                                            | SHA-256                                                            |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -134,8 +144,9 @@ multi-megabyte `execute_code` requests. Smaller-chunk runs would not verify this
 | [Recursive and shadow summary](s3://agents-artifacts/bayn-research-experiments/alpha31/b5c7d22e1d18a6189f82839c246915ae28615a99262e888190ad75cc75ea94be.json)               | `b5c7d22e1d18a6189f82839c246915ae28615a99262e888190ad75cc75ea94be` |
 | [Formal shadow snapshots](s3://agents-artifacts/bayn-research-experiments/alpha31/7ac892b5112fad3319ff4c6942d13fc89b10d1f1154a2482c0b3380471996a6d.json.gz)                 | `7ac892b5112fad3319ff4c6942d13fc89b10d1f1154a2482c0b3380471996a6d` |
 | [CPU sweep and leave-one-out checkpoints](s3://agents-artifacts/bayn-research-experiments/alpha31/7e28108109446bd6ffa7a0653bb2c4b0d46e77598d00ec9bafa3b5e041d94c37.json.gz) | `7e28108109446bd6ffa7a0653bb2c4b0d46e77598d00ec9bafa3b5e041d94c37` |
+| [CPU stationary-bootstrap reference](s3://agents-artifacts/bayn-research-experiments/alpha31/94eda90b2524421466e7bf61a4b6614b65ac5786b408e8140720c1791ac0db4b.json.gz)      | `94eda90b2524421466e7bf61a4b6614b65ac5786b408e8140720c1791ac0db4b` |
 
-All five signed S3 readbacks matched the SHA-256 keys. All anonymous GETs returned 403. The registered
+All six signed S3 readbacks matched the SHA-256 keys. All anonymous GETs returned 403. The registered
 pack SHA-256 was `8b18bbb186cc5401d5da6f6cbc385efb8e1eef215a9702ed477b820249160a00`.
 The admitted tensor SHA-256 was `3b5560eb040d0e93bad59ec05577f031229cf43a9b0f9118c02420c16bfdf84c`.
 The cross-trial reference ran PyTorch 2.10.0+cpu; the canonical scores reproduced its primary and
