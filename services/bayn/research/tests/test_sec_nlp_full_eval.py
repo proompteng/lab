@@ -170,3 +170,11 @@ def test_lift_requires_same_window_improvement_and_strict_fixed_hurdle():
     assert all(study._lift_gates(surface).values())
     surface["10"]["marginal_sharpe_lift"] = 0
     assert not study._lift_gates(surface)["lift_vs_aligned_dev_mix"]
+
+
+def test_sec_nlp_full_eval_never_self_certifies_without_canonical_evaluate():
+    import inspect
+
+    source = inspect.getsource(study.evaluate)
+    assert '"canonical_evaluation_required": True' in source
+    assert '"dev_qualified": False' in source

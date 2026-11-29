@@ -324,7 +324,11 @@ def evaluate(
         "pbo": pbo,
         "diagnostic_leader_id": rows[finalist]["id"],
         "stress": stress,
-        "dev_qualified": finalist in eligible and all(result["survives"] for result in stress.values()),
+        "concentration_screen_passed": finalist in eligible and all(result["survives"] for result in stress.values()),
+        "canonical_evaluation_required": True,
+        # Qualification must come from bayn_research.playground.evaluate, which checks inverse-vol,
+        # execution-lag, and phase stresses in addition to ex-top concentration.
+        "dev_qualified": False,
         "finbert": finbert,
         "sealed_holdout": {"status": "untouched", "looks_consumed": 0},
         "elapsed_seconds": time.perf_counter() - start,
