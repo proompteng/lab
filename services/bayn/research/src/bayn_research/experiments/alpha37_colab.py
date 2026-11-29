@@ -11,7 +11,7 @@ import re
 import signal
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import timedelta
 from pathlib import Path
 from typing import Protocol
@@ -37,6 +37,7 @@ SPECS = (
     ("A100", "SHAPE_STANDARD"),
     ("L4", "SHAPE_STANDARD"),
     ("T4", "SHAPE_HIGHMEM"),
+    ("T4", "SHAPE_STANDARD"),
 )
 LEASE_MINUTES = 60
 CAPACITY_ROUND_PAUSE = 150
@@ -65,6 +66,8 @@ async def run_workload(
     workload: Callable[[Execute], Awaitable[dict]],
     call: ToolCall,
     *,
+    specs: Sequence[tuple[str, str]] = SPECS,
+    resume_runtime: str | None = None,
     sleep=asyncio.sleep,
     monotonic=time.monotonic,
 ) -> dict:
@@ -104,14 +107,23 @@ async def run_workload(
                 print(f"ALPHA-37 {name}: {code}; retrying the same request in {delay}s", flush=True)
                 await sleep(delay)
 
-    async def attempt_gpu(spec: dict) -> tuple[dict, str | None]:
+    async def attempt_gpu(spec: dict, existing: str | None = None) -> tuple[dict, str | None]:
         accelerator, shape = spec["accelerator"], spec["shape"]
-        reattach_until = monotonic() + (LEASE_MINUTES - 3) * 60
-        rid = f"bayn-exp-{int(time.time()) + LEASE_MINUTES * 60}-{uuid.uuid4().hex[:16]}"
-        runtime, session = None, None
+        expires = int(time.time()) + LEASE_MINUTES * 60
+        rid = f"bayn-exp-{expires}-{uuid.uuid4().hex[:16]}"
+        if existing is not None:
+            match = re.search(r"(bayn-exp-(\d+)-[0-9a-f]{16})$", existing)
+            if match is None or not RUNTIME.fullmatch(existing):
+                raise ColabFailure("colab_resume_name_invalid")
+            rid, expires = match[1], int(match[2])
+        reattach_until = monotonic() + expires - time.time() - 3 * 60
+        runtime, session = existing, None
         rejected = None
         cleanup = {}
-        print(f"ALPHA-37 requesting {accelerator} {shape} for {LEASE_MINUTES} minutes", flush=True)
+        if existing is None:
+            print(f"ALPHA-37 requesting {accelerator} {shape} for {LEASE_MINUTES} minutes", flush=True)
+        else:
+            print(f"ALPHA-37 reattaching to owned {accelerator} {shape} lease without reallocating", flush=True)
 
         def owned(name: str) -> bool:
             return bool(RUNTIME.fullmatch(name) and name.endswith((f"/{rid}", f"-{rid}")))
@@ -146,13 +158,17 @@ async def run_workload(
 
         try:
             try:
-                assigned = await retry(
-                    "create_runtime",
-                    {
-                        "runtime": {"runtimeSpec": spec},
-                        "runtimeId": rid,
-                        "requestId": str(uuid.uuid4()),
-                    },
+                assigned = (
+                    {"name": existing, "runtimeSpec": spec}
+                    if existing is not None
+                    else await retry(
+                        "create_runtime",
+                        {
+                            "runtime": {"runtimeSpec": spec},
+                            "runtimeId": rid,
+                            "requestId": str(uuid.uuid4()),
+                        },
+                    )
                 )
             except ColabFailure as failure:
                 if failure.code not in CAPACITY:
@@ -200,15 +216,37 @@ async def run_workload(
             return cleanup, rejected
         return {**result, **cleanup}, None
 
-    if _list_names(await retry("list_runtimes", {})):
+    active = _list_names(await retry("list_runtimes", {}))
+    if resume_runtime is not None:
+        if active != [resume_runtime]:
+            raise ColabFailure("colab_resume_owned_inventory_mismatch")
+        assigned = await retry("get_runtime", {"name": resume_runtime})
+        spec = assigned.get("runtimeSpec", {})
+        if (
+            assigned.get("name") != resume_runtime
+            or spec.get("variant") != "VARIANT_GPU"
+            or (spec.get("accelerator"), spec.get("shape")) not in specs
+        ):
+            raise ColabFailure("colab_resume_runtime_spec_mismatch")
+        result, rejected = await attempt_gpu(spec, existing=resume_runtime)
+        if rejected:
+            raise ColabFailure("colab_resume_failed", rejected)
+        return {
+            **result,
+            "runtime_spec": spec,
+            "lease_minutes": LEASE_MINUTES,
+            "prior_attempts": [],
+            "resumed_transfer": True,
+        }
+    if active:
         raise ColabFailure("colab_runtimes_active", "reconcile existing owned runtimes before starting ALPHA-37")
-    specs = (await retry("list_runtime_specs", {})).get("runtimeSpecs")
-    if not isinstance(specs, list) or not all(isinstance(row, dict) for row in specs):
+    eligibility = (await retry("list_runtime_specs", {})).get("runtimeSpecs")
+    if not isinstance(eligibility, list) or not all(isinstance(row, dict) for row in eligibility):
         raise ColabFailure("colab_runtime_specs_invalid")
     attempts = []
-    for accelerator, shape in SPECS:
+    for accelerator, shape in specs:
         spec = {"accelerator": accelerator, "shape": shape, "variant": "VARIANT_GPU"}
-        if not any(row.get("eligible") is True and row.get("key") == spec for row in specs):
+        if not any(row.get("eligible") is True and row.get("key") == spec for row in eligibility):
             attempts.append({**spec, "status": "ineligible"})
             continue
         if any(row["status"] in CAPACITY for row in attempts):
@@ -222,9 +260,40 @@ async def run_workload(
     raise ColabFailure("colab_accelerator_unavailable", json.dumps(attempts))
 
 
-async def run_bridge(payload: Payload, output: Path) -> dict:
+async def run_bridge(
+    payload: Payload,
+    output: Path,
+    *,
+    specs=SPECS,
+    resume_runtime: str | None = None,
+    uploaded: int = 0,
+) -> dict:
+    if not 0 <= uploaded < payload.chunk_count or (uploaded and resume_runtime is None):
+        raise ValueError("provide the number of acknowledged slices for the exact owned lease")
+
     async def workload(execute: Execute) -> dict:
+        if uploaded:
+            size = uploaded * UPLOAD_CHUNK
+            prefix = hashlib.sha256(payload.packed[:size]).hexdigest()
+            await execute(f"""
+import hashlib
+from pathlib import Path
+if 'worker_result' in globals():
+    raise ValueError('CUDA already ran; reconcile its execution, not its upload')
+resume_target = Path({payload.remote_path!r})
+for partial in Path('/tmp').glob('bayn-*.zip'):
+    with partial.open('rb') as stream:
+        data = stream.read({size})
+    if hashlib.sha256(data).hexdigest() == {prefix!r}:
+        resume_target.write_bytes(data)
+        break
+else:
+    raise ValueError('acknowledged upload prefix did not match the admitted payload')
+""")
+            print(f"ALPHA-37 verified and resumed {uploaded}/{payload.chunk_count} owned upload slices", flush=True)
         for i, chunk in enumerate(payload.chunks(), start=1):
+            if i <= uploaded:
+                continue
             await execute(chunk)
             if i < payload.chunk_count and i % CHUNK_PAUSE_EVERY == 0:
                 print(f"ALPHA-37 uploaded {i}/{payload.chunk_count} verified slices", flush=True)
@@ -343,7 +412,7 @@ with evidence.open('rb') as stream:
         try:
             while receipt is None:
                 try:
-                    receipt = await run_workload(workload, call)
+                    receipt = await run_workload(workload, call, specs=specs, resume_runtime=resume_runtime)
                 except ColabFailure as error:
                     if error.code != "colab_accelerator_unavailable":
                         raise

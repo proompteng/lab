@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from datetime import date
 from io import BytesIO
@@ -350,3 +351,47 @@ def test_bundled_worker_imports_the_unchanged_cli_from_the_colab_layout(tmp_path
         env={**os.environ, "PYTHONPATH": os.pathsep.join((str(bundle), os.environ.get("PYTHONPATH", "")))},
         check=True,
     )
+
+
+def test_resume_only_reattaches_to_the_exact_owned_runtime_and_never_allocates():
+    name = f"runtimes/run-test-bayn-exp-{int(time.time()) + 3000}-0123456789abcdef"
+    owned = [name]
+    actions = []
+    spec = {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
+
+    async def call(tool, args):
+        actions.append(tool)
+        match tool:
+            case "list_runtimes":
+                return {"runtimes": [{"name": value} for value in owned]}
+            case "get_runtime":
+                assert args["name"] == name
+                return {"name": name, "runtimeSpec": spec}
+            case "create_session":
+                assert args["parent"] == name
+                return {"name": name + "/sessions/alpha37"}
+            case "execute_code":
+                return {"value": args["code"]}
+            case "delete_session":
+                return {}
+            case "delete_runtime":
+                owned.clear()
+                return {}
+        raise AssertionError(tool)
+
+    async def workload(execute):
+        return await execute("verify uploaded prefix, then train")
+
+    result = asyncio.run(run_workload(workload, call, resume_runtime=name))
+    assert result["resumed_transfer"] is True
+    assert result["value"] == "verify uploaded prefix, then train"
+    assert actions == [
+        "list_runtimes",
+        "get_runtime",
+        "create_session",
+        "execute_code",
+        "delete_session",
+        "delete_runtime",
+        "list_runtimes",
+    ]
+    assert result["runtimes_after_cleanup"] == []

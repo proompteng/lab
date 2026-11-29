@@ -17,6 +17,7 @@ from bayn_research.data.alpha37 import DEV_END, MACROS, MEMBERS, check_calendar,
 from bayn_research.experiments.alpha37_colab import (
     CHUNK_PAUSE_EVERY,
     CHUNK_PAUSE_SECONDS,
+    SPECS,
     UPLOAD_CHUNK,
     run_bridge,
 )
@@ -157,7 +158,7 @@ def _binding(directory: Path) -> tuple[dict, dict[str, bytes]]:
     return metadata, files
 
 
-def _gpu(directory: Path) -> dict:
+def _gpu(directory: Path, *, a100_first: bool = False, resume_runtime: str | None = None, uploaded: int = 0) -> dict:
     packet = directory / "panel.npz"
     load_panel(packet)
     binding, files = _binding(directory)
@@ -178,7 +179,8 @@ def _gpu(directory: Path) -> dict:
         chunk_pause_every=CHUNK_PAUSE_EVERY,
         chunk_pause_seconds=CHUNK_PAUSE_SECONDS,
     )
-    result = asyncio.run(run_bridge(payload, output))
+    specs = SPECS[2:] if a100_first else SPECS
+    result = asyncio.run(run_bridge(payload, output, specs=specs, resume_runtime=resume_runtime, uploaded=uploaded))
     _json(directory / "transport.json", result)
     return result
 
@@ -191,10 +193,18 @@ def main() -> None:
     prep.add_argument("sectors", type=Path)
     prep.add_argument("facts", type=Path)
     prep.add_argument("directory", type=Path)
-    commands.add_parser("gpu").add_argument("directory", type=Path)
+    gpu = commands.add_parser("gpu")
+    gpu.add_argument("directory", type=Path)
+    gpu.add_argument("--a100-first", action="store_true", help="skip H100 and G4 during a regional capacity dip")
+    gpu.add_argument("--resume-runtime", help="resume an existing ALPHA-37 run before worker submission")
+    gpu.add_argument("--uploaded", type=int, default=0, help="first confirmed upload slices in that runtime")
     args = parser.parse_args()
     directory = args.directory.resolve()
-    result = prepare(args.pack, args.sectors, args.facts, directory) if args.command == "prepare" else _gpu(directory)
+    result = (
+        prepare(args.pack, args.sectors, args.facts, directory)
+        if args.command == "prepare"
+        else _gpu(directory, a100_first=args.a100_first, resume_runtime=args.resume_runtime, uploaded=args.uploaded)
+    )
     print(json.dumps(result, indent=2, allow_nan=False))
 
 
