@@ -97,8 +97,8 @@ jobs:
       image_name: agents-codex-runner
       package_attr: agents-codex-runner-image
       tag: sha-${{ github.sha }}
-      tmpfs: ${{ github.event_name != 'workflow_dispatch' || inputs.tmpfs }}
-      amd64_tmpfs_large: ${{ github.event_name != 'workflow_dispatch' || inputs.tmpfs }}
+      # Pre-baked ML playground closure exceeds the 16Gi arc-*-tmpfs scratch cap on both amd64 and arm64.
+      tmpfs: false
       publish_kargo_tag: false
       pr_number: ${{ github.event.pull_request.number || '' }}
     secrets: inherit
