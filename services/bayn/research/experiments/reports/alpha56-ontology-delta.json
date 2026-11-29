@@ -1,0 +1,28 @@
+{
+  "changes": [
+    {
+      "description": "The ALPHA-56 four-sleeve shadow measured +6.951032 bp/year vs B0 + Macro V3 and -2.266859 bp/year vs the same portfolio already holding ALPHA-50. Report both counterfactuals with a matched calendar, carry, and allocator policy. Feature separation and realized return correlation are different tests.",
+      "key": "alpha56-compare-both-shadow-baselines",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/03dbf897dd1697196b486851286e6787db34673f/services/bayn/research/experiments/preregistrations/alpha56.json",
+        "https://github.com/proompteng/lab/blob/03dbf897dd1697196b486851286e6787db34673f/services/bayn/research/src/bayn_research/experiments/alpha56_formal.py"
+      ]
+    },
+    {
+      "description": "Keep the complete discovery return family, the fixed primary at all fees, and all native fold statistics. A lossless byte-lane archive can preserve the preregistered test while staying inside a bounded CUDA transfer. A retrospective scope cannot supply prospective e-BH.",
+      "key": "alpha56-bind-compact-exact-phase-evidence",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/03dbf897dd1697196b486851286e6787db34673f/services/bayn/research/src/bayn_research/experiments/alpha56_protocol.py",
+        "https://github.com/proompteng/lab/blob/03dbf897dd1697196b486851286e6787db34673f/services/bayn/research/tests/test_alpha56.py"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "03dbf897dd1697196b486851286e6787db34673f",
+  "verificationNote": "leadlag_macro_qmj:K4 on Tesla T4: +0.106/-0.022 phase-pooled Sharpe, 0.550/0.400 pooled PBO, 0.251/0.069 pooled DSR at 5/10 bp. At 5 bp rho_ALPHA50=+0.135145571878; turnover 9.310x/yr. Shadow -2.354550 bp/yr standalone; +6.951032 bp/yr joint vs B0 + Macro V3, -2.266859 bp/yr incremental vs that baseline plus ALPHA-50. Canonical gates 5/14; recursive discovery REJECT_CAPACITY, no prospective e-BH. NO_PROMOTION, OBSERVE, zero sealed looks."
+}

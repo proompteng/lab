@@ -52,6 +52,7 @@ class Experts:
         )
         self.bank = fitter(data, panel.stocks, panel.dates, device, arms=EXPERTS, cadence=CADENCE)
         review = slice(self.bank.warmup, None)
+        self.spy_beta = data.spy_beta[review]
         self.risk = Risk(
             self.bank.available[review],
             torch.as_tensor(data.basis[review], device=device),

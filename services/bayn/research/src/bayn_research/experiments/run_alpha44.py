@@ -91,6 +91,7 @@ class Study:
     max_wait_seconds: int | None = None
     rank_all_gpu_specs: bool = False
     extra_inputs: tuple[tuple[str, str], ...] = ()
+    panel_loader: Callable = load_panel
     result_compression: int = zipfile.ZIP_DEFLATED
 
 
@@ -136,7 +137,7 @@ def prepare_inputs(pack_path: Path, facts: Path, output: Path, *, study=ALPHA44)
 
 def bundle(directory: Path, *, study=ALPHA44) -> tuple[Payload, dict, list[str]]:
     binding = json.loads((directory / "inputs.json").read_bytes())
-    load_panel(directory / "panel.npz", binding["panel_sha256"], warmup=study.warmup)
+    study.panel_loader(directory / "panel.npz", binding["panel_sha256"], warmup=study.warmup)
     if sha256_file(directory / "calendar.parquet") != binding["calendar_sha256"]:
         raise ValueError("calendar witness changed after preparation")
     reg = study.registration_path.read_bytes()

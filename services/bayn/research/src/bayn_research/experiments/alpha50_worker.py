@@ -32,7 +32,6 @@ from bayn_research.experiments.alpha50_protocol import (
     HYPOTHESIS,
     LABELS,
     PRICE_ONLY_INDICES,
-    PRIMARY,
     PRIMARY_INDEX,
     registration,
 )
@@ -51,6 +50,10 @@ TRIALS = canonical_trials()
 _builders = None
 
 
+def full_review_paths(net, pooled):
+    return {"family": net[:, 0].cpu().numpy(), "phase_pooled_family": pooled.cpu().numpy()}
+
+
 @dataclass(frozen=True)
 class Grid:
     experiment: str = EXPERIMENT
@@ -59,6 +62,10 @@ class Grid:
     price_only: tuple[int, ...] = PRICE_ONLY_INDICES
     experts: Callable = Experts
     targets: Callable = targets
+    audit: Callable = constraint_audit
+    review_paths: Callable = full_review_paths
+    shock: Callable = price_shock
+    price_probe: str = "future_prices_and_spy"
     warmup: int = WARMUP
     comparison_start: int | None = None
 
@@ -95,7 +102,7 @@ class Builders:
 def canonical_trials():
     if _builders is None:
         raise RuntimeError("canonical ALPHA-50 builders require the initialized CUDA worker")
-    return {label: partial(_builders.build, i) for i, label in enumerate(LABELS)}
+    return {label: partial(_builders.build, i) for i, label in enumerate(_builders.grid.labels)}
 
 
 def prefix_evidence(reference, changed, pivot, *, price_only=PRICE_ONLY_INDICES):
@@ -137,7 +144,7 @@ def score(panel, builders, device, *, extra_filings=()):
     replay = opening_inputs(tape, device)
     baseline = torch.as_tensor(panel.baseline[warmup:], device=device)
     pivot = filing_pivot(len(panel.dates), warmup=warmup)
-    original, shocked = grid.experts(panel, device), grid.experts(price_shock(panel, pivot), device)
+    original, shocked = grid.experts(panel, device), grid.experts(grid.shock(panel, pivot), device)
     quality = original.quality(panel.quality)
     shocked_filings = original.quality(panel.shocked_quality)
     quality_under_price_shock = shocked.quality(panel.quality)
@@ -158,9 +165,9 @@ def score(panel, builders, device, *, extra_filings=()):
         relative_pivot = pivot - warmup
         provenance = {
             "fitting": fitting,
-            "constraints": constraint_audit(daily, original.risk),
+            "constraints": grid.audit(daily, original.risk),
             "causality": {
-                "future_prices_and_spy": prefix_evidence(
+                grid.price_probe: prefix_evidence(
                     daily,
                     build_targets(shocked_price, quality_under_price_shock, shocked.risk),
                     relative_pivot,
@@ -183,14 +190,14 @@ def score(panel, builders, device, *, extra_filings=()):
         if split is None:
             extra_causality = []
             for extra_pivot, extra_quality in extra_filings:
-                altered = grid.experts(price_shock(panel, extra_pivot), device)
+                altered = grid.experts(grid.shock(panel, extra_pivot), device)
                 alternate_price, _ = altered.price(fit)
                 relative = extra_pivot - warmup
                 extra_causality.append(
                     {
                         "pivot": str(panel.dates[extra_pivot]),
                         "causality": {
-                            "future_prices_and_spy": prefix_evidence(
+                            grid.price_probe: prefix_evidence(
                                 daily,
                                 build_targets(alternate_price, altered.quality(panel.quality), altered.risk),
                                 relative,
@@ -221,9 +228,8 @@ def score(panel, builders, device, *, extra_filings=()):
                     net[:, :, fee_indices], pooled[:, fee_indices], baseline, np.arange(len(dates)), grid
                 ),
             }
+            arrays.update(grid.review_paths(net, pooled))
             arrays.update(
-                family=net[:, 0].cpu().numpy(),
-                phase_pooled_family=pooled.cpu().numpy(),
                 phase_full_sharpe=sharpe(net).cpu().numpy(),
                 phase_full_fills=(turn > 0).sum(dim=-1).cpu().numpy(),
                 phase_full_turnover=(252 * turn.mean(dim=-1)).cpu().numpy(),
@@ -258,43 +264,45 @@ def score(panel, builders, device, *, extra_filings=()):
     )
 
 
-def run(root: Path, binding: dict):
+def run_study(root: Path, binding: dict, *, grid: Grid, hypothesis, schema, protocol):
     global _builders
+    experiment = grid.experiment
+    primary = grid.labels[grid.primary_index]
     if not torch.cuda.is_available() or not torch.version.cuda or torch.version.hip:
-        raise RuntimeError("ALPHA-50 requires NVIDIA CUDA; no CPU or ROCm fallback")
-    if json.loads((root / "preregistration.json").read_bytes()) != registration():
-        raise ValueError("ALPHA-50 worker preregistration mismatch")
+        raise RuntimeError(f"{experiment} requires NVIDIA CUDA; no CPU or ROCm fallback")
+    if json.loads((root / "preregistration.json").read_bytes()) != protocol():
+        raise ValueError(f"{experiment} worker preregistration mismatch")
     torch.use_deterministic_algorithms(True)
     torch.backends.cuda.matmul.allow_tf32 = False
     device = torch.device("cuda:0")
-    panel = load_panel(root / "panel.npz", binding["panel_sha256"], warmup=WARMUP)
+    panel = load_panel(root / "panel.npz", binding["panel_sha256"], warmup=grid.warmup)
     started = monotonic()
-    print(f"{EXPERIMENT} on {torch.cuda.get_device_name(0)}: admitted {len(panel.dates)} dev sessions", flush=True)
-    _builders = Builders(panel, device)
+    print(f"{experiment} on {torch.cuda.get_device_name(0)}: admitted {len(panel.dates)} dev sessions", flush=True)
+    _builders = Builders(panel, device, grid)
     try:
         arrays, checkpoint, study = score(panel, _builders, device)
-        print(f"{EXPERIMENT} running unchanged bayn-playground evaluate --defer-unquoted", flush=True)
+        print(f"{experiment} running unchanged bayn-playground evaluate --defer-unquoted", flush=True)
         canonical_cli(
             root,
             panel,
             binding,
-            warmup=WARMUP,
+            warmup=grid.warmup,
             strategy_source=STRATEGY,
-            selected=PRIMARY,
-            experiment=EXPERIMENT,
-            hypothesis=HYPOTHESIS,
+            selected=primary,
+            experiment=experiment,
+            hypothesis=hypothesis,
             cadence=CADENCE,
         )
     finally:
         _builders = None
     torch.cuda.synchronize()
-    np.savez_compressed(root / "phases.npz", dates=panel.dates[WARMUP:], arms=LABELS, costs=COSTS, **arrays)
+    np.savez_compressed(root / "phases.npz", dates=panel.dates[grid.warmup :], arms=grid.labels, costs=COSTS, **arrays)
     np.savez_compressed(root / "checkpoint.npz", **checkpoint)
     write_json(
         root / "gpu.json",
         study
         | {
-            "schema": CUDA_SCHEMA,
+            "schema": schema,
             "binding": binding,
             "device": torch.cuda.get_device_name(0),
             "capability": torch.cuda.get_device_capability(0),
@@ -302,11 +310,15 @@ def run(root: Path, binding: dict):
             "torch": torch.__version__,
             "workload_seconds": round(monotonic() - started, 3),
             "canonical_sha256": sha256_file(root / "canonical.json"),
-            "arms": LABELS,
-            "primary": PRIMARY,
+            "arms": grid.labels,
+            "primary": primary,
             "seeds": SEEDS,
             "crypto_observations": 0,
             "sealed_looks": 0,
             "authority_state": "OBSERVE",
         },
     )
+
+
+def run(root: Path, binding: dict):
+    run_study(root, binding, grid=Grid(), hypothesis=HYPOTHESIS, schema=CUDA_SCHEMA, protocol=registration)
