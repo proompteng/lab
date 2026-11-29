@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import psycopg
@@ -16,6 +18,70 @@ EVALUATION_SCHEMA = "bayn.playground.evaluation.v1"
 ARTIFACT_URI = re.compile(r"s3://agents-artifacts/bayn-research-results/[A-Za-z0-9._/-]+")
 EXPERIMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 CONNECT_OPTIONS = {"connect_timeout": 4, "options": "-c statement_timeout=4000", "client_encoding": "UTF8"}
+
+_UPLOAD_RECEIPT = """
+import { S3Client } from "bun"
+
+const [key, expected] = process.argv.slice(1)
+const fail = (message) => {
+  console.error(message)
+  process.exit(1)
+}
+
+try {
+  const client = new S3Client({
+    endpoint: Bun.env.AGENTS_ARTIFACTS_ENDPOINT,
+    bucket: "agents-artifacts",
+    region: "us-east-1",
+  })
+  const bytes = await Bun.stdin.arrayBuffer()
+  const request = (method, options) => fetch(client.presign(key, { method, expiresIn: 60 }), {
+    ...options, method, redirect: "error", decompress: false, signal: AbortSignal.timeout(25_000),
+  })
+  const put = await request("PUT", {
+    headers: { "If-None-Match": "*", "Content-Type": "application/json" },
+    body: bytes,
+  })
+  await put.body?.cancel()
+  if (!put.ok && put.status !== 412) fail(`S3 receipt upload failed (HTTP ${put.status})`)
+  const stored = await request("GET")
+  if (!stored.ok || !stored.body) fail(`S3 receipt readback failed (HTTP ${stored.status})`)
+  const digest = new Bun.CryptoHasher("sha256")
+  let size = 0
+  for await (const chunk of stored.body) {
+    size += chunk.byteLength
+    if (size > bytes.byteLength) fail("S3 receipt readback SHA-256 mismatch")
+    digest.update(chunk)
+  }
+  if (size !== bytes.byteLength || digest.digest("hex") !== expected) fail("S3 receipt readback SHA-256 mismatch")
+} catch {
+  // Library errors can contain a presigned URL. Never print the raw exception.
+  fail("S3 receipt transport failed; verify the configured artifact endpoint and credentials")
+}
+"""
+
+
+def upload_receipt(path: Path, experiment_id: str) -> str:
+    """Write exact receipt bytes to the Agents artifact bucket and verify readback, including on retry."""
+    if not EXPERIMENT_ID.fullmatch(experiment_id):
+        raise ValueError("invalid artifact experiment ID")
+    if not os.getenv("AGENTS_ARTIFACTS_ENDPOINT"):
+        raise ValueError("configure AGENTS_ARTIFACTS_ENDPOINT for the approved artifact store")
+    raw = path.read_bytes()
+    if not isinstance(json.loads(raw), dict):
+        raise ValueError("expected a JSON receipt object")
+    digest = hashlib.sha256(raw).hexdigest()
+    key = f"bayn-research-results/{experiment_id}/{digest}.json"
+    result = subprocess.run(
+        ["bun", "--no-install", "-e", _UPLOAD_RECEIPT, "--", key, digest],
+        input=raw,
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode().strip() or f"S3 receipt helper exited {result.returncode}")
+    return f"s3://agents-artifacts/{key}"
 
 
 def store_receipt(path: Path, artifact_uri: str, url: str) -> dict:

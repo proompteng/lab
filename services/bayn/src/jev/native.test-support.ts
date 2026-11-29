@@ -1,4 +1,4 @@
-import { isContinuousMarket } from '../market-hours'
+import { exchangeSessions, isContinuousMarket, type MarketHours } from '../market-hours'
 import { jevPositionExitPolicy } from './exit-policy'
 import { jevEntryEconomics } from './entry-economics'
 import { entryCompletionFixture, chartAssessmentsFixture } from './entry-inference.test-support'
@@ -7,7 +7,6 @@ import { makeNativeChartEvidence } from './chart-evidence'
 import { entryProposalExitPlan } from './strategy-exit-plan'
 import { makeJevTradingSignalRequest } from './trading-signals'
 import type { VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
-import { exchangeSessions } from '../market-hours'
 import { Result, Schema } from 'effect'
 import { IsoDateSchema } from '../schemas'
 
@@ -28,7 +27,12 @@ import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/str
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { makeJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
-import { decodeJevProtocol, defaultJevProtocolDocument, retainedJevProtocolV40Document } from './protocol'
+import {
+  decodeJevProtocol,
+  defaultJevProtocolDocument,
+  retainedJevProtocolV40Document,
+  type JevProtocol,
+} from './protocol'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { makeStrategyProtocolHashResult } from '../contracts'
@@ -100,17 +104,12 @@ export const withObservedEntryBars = <
   }
 }
 
-export const nativeJevFixture = (
-  purpose: JevPurpose = JevPurpose.Entry,
-  observedAt?: string,
-  accountId = 'jev-native-test',
+export const nativeJevMarketInputs = (
+  purpose: JevPurpose,
+  observedAt: string | undefined,
   protocolDocument: unknown = defaultJevProtocolDocument,
-  cycleBindingId = 'a'.repeat(64),
-  returns: Readonly<Record<string, number>> = { AAPL: 0.02, AMZN: 0.01 },
   calendar?: ReturnType<typeof streamingFixtureRequest>['calendar'],
-  observedPriceChoices = true,
   momentum = true,
-  shortFavored = false,
 ) => {
   const base = streamingFixtureRequest()
   const protocol = Result.getOrThrow(decodeJevProtocol(protocolDocument))
@@ -158,6 +157,54 @@ export const nativeJevFixture = (
           ),
         }
       : { ...timedQuery, symbols: ['AAPL', 'SPY'], candidateSymbols: ['AAPL'] }
+  return { protocol, query }
+}
+
+export const nativeJevCycleDraft = (
+  protocol: JevProtocol,
+  calendar: MarketHours,
+  accountId: string,
+  cycleBindingId: string,
+) => {
+  const session = exchangeSessions(calendar)[0]
+  const executionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
+  if (session === undefined || executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
+    throw new Error('Native fixture requires an intraday session')
+  return Result.getOrThrow(
+    makeIntradayCycleDraft(
+      {
+        cycleBindingId,
+        strategyName: 'jev',
+        strategyProtocolHash: Result.getOrThrow(
+          makeStrategyProtocolHashResult({
+            name: 'jev',
+            behaviorHash: jevBehaviorHash,
+            parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
+            parameterSchemaVersion: protocol.schemaVersion,
+          }),
+        ),
+        accountId,
+        executionPolicy,
+      },
+      calendar,
+      session,
+    ),
+  )
+}
+
+export const nativeJevFixture = (
+  purpose: JevPurpose = JevPurpose.Entry,
+  observedAt?: string,
+  accountId = 'jev-native-test',
+  protocolDocument: unknown = defaultJevProtocolDocument,
+  cycleBindingId = 'a'.repeat(64),
+  returns: Readonly<Record<string, number>> = { AAPL: 0.02, AMZN: 0.01 },
+  calendar?: ReturnType<typeof streamingFixtureRequest>['calendar'],
+  observedPriceChoices = true,
+  momentum = true,
+  shortFavored = false,
+) => {
+  const { protocol, query } = nativeJevMarketInputs(purpose, observedAt, protocolDocument, calendar, momentum)
   const {
     cut,
     query: snapshotQuery,
@@ -323,30 +370,7 @@ export const nativeJevFixture = (
           },
     ),
   )
-  const session = exchangeSessions(snapshot.manifest.calendar)[0]
-  const executionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
-  if (session === undefined || executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
-    throw new Error('Native fixture requires an intraday session')
-  const draft = Result.getOrThrow(
-    makeIntradayCycleDraft(
-      {
-        cycleBindingId,
-        strategyName: 'jev',
-        strategyProtocolHash: Result.getOrThrow(
-          makeStrategyProtocolHashResult({
-            name: 'jev',
-            behaviorHash: jevBehaviorHash,
-            parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
-            parameterSchemaVersion: protocol.schemaVersion,
-          }),
-        ),
-        accountId,
-        executionPolicy,
-      },
-      snapshot.manifest.calendar,
-      session,
-    ),
-  )
+  const draft = nativeJevCycleDraft(protocol, snapshot.manifest.calendar, accountId, cycleBindingId)
   const input = {
     cycleId: draft.identity.cycleId,
     authorityGenerationHash: 'b'.repeat(64),
