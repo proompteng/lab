@@ -106,8 +106,9 @@ def prepare(pack_path: Path, output: Path) -> dict:
     }
 
 
-def _payload(input_path: Path) -> Payload:
-    load_tensor(input_path)
+def _payload(input_path: Path) -> tuple[Payload, str]:
+    tensor = input_path.read_bytes()
+    load_tensor(io.BytesIO(tensor))
     src = ROOT / "src"
     paths = (
         "data/etf_regime.py",
@@ -117,22 +118,22 @@ def _payload(input_path: Path) -> Payload:
         "validation/portfolio.py",
     )
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-        bundle.writestr("bayn_research/__init__.py", "")
-        bundle.writestr("alpha27.npz", input_path.read_bytes())
+    with zipfile.ZipFile(buf, "w") as bundle:
+        bundle.writestr(zipfile.ZipInfo("bayn_research/__init__.py"), b"")
+        bundle.writestr(zipfile.ZipInfo("alpha27.npz"), tensor)
         for path in paths:
             name = "bayn_research/" + path
-            bundle.writestr(name, (src / name).read_bytes())
+            bundle.writestr(zipfile.ZipInfo(name), (src / name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
     raw = buf.getvalue()
     if len(raw) > MAX_ARCHIVE_BYTES:
         raise ValueError("ALPHA-27 payload exceeds the Colab transfer bound")
-    return Payload(raw, hashlib.sha256(raw).hexdigest(), DEV_END, 1)
+    return Payload(raw, hashlib.sha256(raw).hexdigest(), DEV_END, 1), hashlib.sha256(tensor).hexdigest()
 
 
-async def colab(input_path: Path, output: Path) -> dict:
+async def colab(input_path: Path, output: Path, *, accelerators: tuple[str, ...] = ("A100", "L4", "T4")) -> dict:
     if output.exists():
         raise ValueError("ALPHA-27 requires a new sweep path")
-    payload = _payload(input_path)
+    payload, tensor_sha256 = _payload(input_path)
     attempts = {}
 
     async def workload(execute) -> dict:
@@ -173,7 +174,7 @@ except Exception:
             raise ColabFailure("colab_alpha27_calendar_mismatch")
         return results
 
-    for gpu in ("A100", "L4", "T4"):
+    for gpu in accelerators:
         try:
             result = await run_workload_on_bridge(workload, accelerator=gpu)
         except ColabFailure as failure:
@@ -187,7 +188,7 @@ except Exception:
                 accelerator=gpu,
                 fallback_attempts=attempts,
                 payload_sha256=payload.sha256,
-                tensor_sha256=sha256_file(input_path),
+                tensor_sha256=tensor_sha256,
             )
             with output.open("xb") as stream:
                 stream.write(gzip.compress(canonical_json_dumps(result).encode(), mtime=0))

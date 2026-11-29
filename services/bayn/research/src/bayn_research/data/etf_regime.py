@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
-from typing import NamedTuple
+from typing import BinaryIO, NamedTuple
 
 import numpy as np
 
@@ -50,7 +50,7 @@ class DevTensor(NamedTuple):
     intraday: np.ndarray
 
 
-def load_tensor(path: Path) -> DevTensor:
+def load_tensor(path: Path | BinaryIO) -> DevTensor:
     """Validate the calendar before decompressing any market arrays."""
     with np.load(path, allow_pickle=False) as arrays:
         if set(arrays.files) != {"dates", "symbols", "intraday_symbols", "bars", "baseline", "intraday"}:
@@ -79,4 +79,11 @@ def load_tensor(path: Path) -> DevTensor:
         or not np.isfinite(intraday).any(axis=(0, 2)).all()
     ):
         raise ValueError("invalid ETF returns or benchmark payload")
+    quoted = np.isfinite(bars[..., 0])
+    if (
+        np.isinf(bars).any()
+        or not np.array_equal(np.isfinite(bars), np.broadcast_to(quoted[..., None], bars.shape))
+        or (bars[quoted, :4] <= 0).any()
+    ):
+        raise ValueError("invalid ETF execution bars")
     return DevTensor(dates, bars, baseline, intraday)

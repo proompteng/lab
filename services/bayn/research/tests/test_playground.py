@@ -121,6 +121,7 @@ def test_chunk_retry_cannot_duplicate_bytes_and_launcher_stays_small(tmp_path, m
     ("output", "status"),
     [
         ("colab_upstream_error: network failed", "colab_upstream_error"),
+        ("Colab returned HTTP 429.", "RATE_LIMITED"),
         ("colab_runtime_limit_reached: too many runtimes", "colab_runtime_limit_reached"),
         ("Google cannot assign a GPU", "FAILED_PRECONDITION"),
         ("Precondition check failed.", "FAILED_PRECONDITION"),

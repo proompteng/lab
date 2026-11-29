@@ -37,7 +37,7 @@ def _pad(values: torch.Tensor, rows: int) -> torch.Tensor:
 
 def _weighted_residual(signal, beta, precision):
     """Inverse-volatility sizing subject to dollar and SPY-beta neutrality."""
-    mass = precision.sum(-1, keepdim=True).clamp_min(1)
+    mass = precision.sum(-1, keepdim=True).clamp_min(1e-15)
     centered_beta = beta - (precision * beta).sum(-1, keepdim=True) / mass
     centered_signal = signal - (precision * signal).sum(-1, keepdim=True) / mass
     denom = (precision * centered_beta.square()).sum(-1, keepdim=True)

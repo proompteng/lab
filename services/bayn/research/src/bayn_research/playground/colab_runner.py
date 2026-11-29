@@ -146,6 +146,8 @@ def payload_for(pack: DevPack, program: str | None = None, *, repetitions: int =
 
 
 def _colab_status(text: str) -> str:
+    if re.search(r"\bHTTP 429\b", text):
+        return "RATE_LIMITED"
     status = re.search(
         r"\b(colab_[a-z_]{1,64}|DEADLINE_EXCEEDED|UNAVAILABLE|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|"
         r"PERMISSION_DENIED|NOT_FOUND|RATE_LIMITED)\b",
@@ -279,7 +281,7 @@ async def run_workload(
         try:
             created = await retry("create_runtime", request)
         except ColabFailure as exc:
-            if exc.code in {"FAILED_PRECONDITION", "RATE_LIMITED", "RESOURCE_EXHAUSTED"}:
+            if exc.code in {"FAILED_PRECONDITION", "RATE_LIMITED", "RESOURCE_EXHAUSTED", "colab_runtime_limit_reached"}:
                 raise ColabFailure("colab_capacity_rejected", exc.code) from None
             raise
         candidate = created.get("name")
@@ -368,7 +370,8 @@ async def run_workload_on_bridge(workload: Workload, *, accelerator: str) -> dic
             except McpError as exc:
                 data = exc.error.data
                 code = data.get("code") if isinstance(data, dict) else None
-                raise ColabFailure(str(code or "colab_mcp_error")) from None
+                reason = _colab_status(exc.error.message)
+                raise ColabFailure(reason if reason != "colab_tool_error" else str(code or "colab_mcp_error")) from None
             data = result.structuredContent
             if data is None and len(result.content) == 1 and result.content[0].type == "text":
                 try:
