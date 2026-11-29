@@ -399,6 +399,10 @@ run_with_helm3 helm template agents "${CHART_DIR}" --namespace agents --kube-ver
   --set autoOntologyMcpGateway.enabled=true --show-only templates/auto-ontology-mcp-gateway.yaml |
   kubeconform --strict --summary
 
+run_with_helm3 helm template agents "${CHART_DIR}" --namespace agents --kube-version "${KUBE_VERSION_FOR_HELM}" \
+  --values "${ARGOCD_AGENTS_DIR}/values.yaml" --show-only templates/memory-mcp-gateway.yaml |
+  kubeconform --strict --summary
+
 CRD_SCHEMA_VERSION="${KUBECONFORM_K8S_VERSION:-1.27.0}"
 crd_schema_dir="$(mktemp -d)"
 trap 'rm -rf "${crd_schema_dir}"' EXIT

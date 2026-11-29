@@ -10,7 +10,8 @@
     "lint": "bunx oxfmt --check src"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "0.79.4"
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@modelcontextprotocol/sdk": "^1.29.0"
   },
   "devDependencies": {
     "@types/bun": "1.4.2",

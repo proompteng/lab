@@ -12,6 +12,18 @@ export type CommandRunner = (command: string, args: string[], options?: CommandO
 export const detachRunnerProcess = process.platform !== 'win32'
 export const RUNNER_PROCESS_TERM_GRACE_MS = 1_000
 
+export const signalRunnerProcess = (child: ChildProcess, value: NodeJS.Signals | 0) => {
+  if (detachRunnerProcess && child.pid) {
+    try {
+      process.kill(-child.pid, value)
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false
+    }
+  }
+  return child.kill(value)
+}
+
 export const waitForRunnerProcess = (
   child: ChildProcess,
   { signal, timeoutMs }: CommandOptions = {},
@@ -23,18 +35,6 @@ export const waitForRunnerProcess = (
     let cancellation: { reason: unknown } | undefined
     let closed = false
 
-    const signalProcess = (value: NodeJS.Signals | 0) => {
-      if (detachRunnerProcess && child.pid) {
-        try {
-          process.kill(-child.pid, value)
-          return true
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return child.kill(value)
-          return false
-        }
-      }
-      return child.kill(value)
-    }
     const cleanup = () => {
       clearTimeout(deadline)
       clearTimeout(escalation)
@@ -44,10 +44,10 @@ export const waitForRunnerProcess = (
     const cancel = (reason: unknown) => {
       if (cancellation) return
       cancellation = { reason }
-      signalProcess('SIGTERM')
+      signalRunnerProcess(child, 'SIGTERM')
       escalation = setTimeout(() => {
         escalation = undefined
-        signalProcess('SIGKILL')
+        signalRunnerProcess(child, 'SIGKILL')
         if (closed) {
           cleanup()
           reject(reason)
@@ -71,7 +71,7 @@ export const waitForRunnerProcess = (
     child.once('close', (code, childSignal) => {
       closed = true
       // Even if the leader and its pipes closed, a descendant can ignore SIGTERM.
-      if (cancellation && escalation && signalProcess(0)) return
+      if (cancellation && escalation && signalRunnerProcess(child, 0)) return
       cleanup()
       if (cancellation) reject(cancellation.reason)
       else resolve({ exitCode: code ?? 1, signal: childSignal })

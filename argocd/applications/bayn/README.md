@@ -20,11 +20,10 @@ explicit target configuration; the research service's scoped database identity i
 
 ## Daily shadow sleeves and scorecard
 
-`bayn-macro-daily-sleeves` runs weekdays at 20:20 New York time, after the SIP embargo. Its two containers each
-verify the account ID from their own paper Secret and run only in shadow, capped at $10,000 per sleeve. F4 keeps its
-full allocation because it does not share the intraday account. Only the plan hash, mode and hypothetical order count
-are logged. The private receipts volume retains the latest complete JSON per sleeve; each writer publishes its file
-atomically.
+`bayn-macro-daily-sleeves` runs weekdays at 20:20 New York time, after the SIP embargo. F4 and Macro V3 verify the
+Macro Core Paper account, and O1 verifies the separate Macro Canary Paper account. All three run only in shadow with
+a $10,000 budget per runner. F4 keeps its full allocation because it does not share the intraday account. The private
+receipts volume retains the latest complete JSON per runner; each writer publishes its file atomically.
 
 `bayn-daily-scorecard` runs weekdays at 20:35 New York time. It selects
 [Paper Account #1](../../../docs/bayn/multi-account-sleeve-architecture.md#account-layout) with the non-secret
@@ -34,9 +33,21 @@ execution database or broker credentials. The scorecard reads same-day shadow re
 and reports missing evidence rather than reusing stale receipts. It cannot qualify the shared-account strategy
 or submit orders. At most three successful and three failed Jobs are kept, and finished Jobs expire after one hour.
 
-Both CronJobs use the research image digest selected by the Bayn Kargo Stage. On promotion, Argo reconciles the
-receipts claim and network policies before the CronJobs. To pause either schedule, suspend it through GitOps and
-keep the receipts claim. Argo reports suspended CronJobs as `Suspended`, which can block Kargo readiness.
+Both CronJobs use the research image digest selected by the Bayn Kargo Stage. Argo reconciles the receipts claim and
+network policies before the CronJobs. The jobs share `bayn-macro-daily-sleeves-receipts-rbd`
+(`rook-ceph-block`, `ReadWriteOncePod`): the three writers run in one Pod, and the separate scorecard Pod mounts
+the same claim read-only. The access mode prevents simultaneous mounts if the jobs overlap; the scheduler can
+still place successive jobs on either 100G node. Start both on schedule: a scorecard that runs before the writer
+cannot certify that the new receipts were produced.
+
+The old `bayn-macro-daily-sleeves-receipts` claim stays intact and is not mounted by either job. Its bound CephFS
+claim cannot be converted in place, and prior `latest.json` files are not inputs to a new daily run. Do not copy
+stale receipts forward or delete either claim. For rollout, reconcile both job templates on the same revision
+before the next writer starts. Confirm both claims are bound, then prove that a non-root writer on the new claim
+can atomically publish a file and a subsequent read-only mount can read it, including a handoff between 100G
+nodes. Verify all three receipts and the scorecard on the same New York date. If the handoff fails, retain both
+claims and pause the schedules through GitOps while repairing it. Argo reports suspended CronJobs as
+`Suspended`, which can block Kargo readiness.
 
 ## Streaming broker delivery
 

@@ -406,6 +406,116 @@ export const CanaryReceipt = Schema.Struct({
 })
 export type CanaryReceipt = typeof CanaryReceipt.Type
 
+export const MacroV3Receipt = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.macro-v3-rebalance-receipt.v1'),
+  ...common,
+  profile: Schema.Literal('V3'),
+  policyHash: Sha256Schema,
+  configuredExclusions: symbols,
+  configuredBudgetCents: Count,
+  signalBars: Schema.Struct({
+    ...signalBars,
+    sessions: Count,
+    snapshotSha256: Sha256Schema,
+    missingCandidates: symbols,
+  }),
+  allocation: Schema.Struct({
+    f4PolicyHash: Sha256Schema,
+    f4SignalSession: Date,
+    f4ReviewDue: Bool,
+    o1ReviewDue: Bool,
+    f4Share: Weight,
+    volatilityScale: Weight,
+    targetVolatility: PositiveFiniteSchema,
+    covarianceSessionsUsed: Count,
+    excludedSymbols: symbols,
+    f4Targets: coreTargets,
+    o1Targets: coreTargets,
+    targets: coreTargets,
+  }),
+  plan: Schema.Struct({
+    ...commonPlan,
+    reviewDue: Bool,
+    collarBps: Count,
+    deadbandBps: Count,
+    reservedGrossCents: Count,
+    referenceNotionalMicros: Count,
+    expectedTurnover: Finite,
+    expectedSleeveTurnover: Schema.NullOr(Finite),
+  }),
+})
+export type MacroV3Receipt = typeof MacroV3Receipt.Type
+
+const NullableId = Schema.NullOr(Id)
+export const ExecutionQualityFillSlippageRow = Schema.Struct({
+  sessionDate: Date,
+  symbol: SymbolSchema,
+  side: Schema.Enum(OrderSide),
+  strategyName: NullableId,
+  strategyParameterSchemaVersion: NullableId,
+  fillCount: Count,
+  totalNotionalMicros: UnsignedMicros,
+  totalFillFeeMicros: Micros,
+  limitBenchmarkFillCount: Count,
+  limitPriceImprovementBps: bps,
+  limitPriceImprovementMicros: Finite,
+  limitBenchmarkNotionalMicros: Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+  referenceBenchmarkFillCount: Count,
+  referenceSlippageBps: bps,
+  referenceSlippageMicros: Finite,
+  referenceBenchmarkNotionalMicros: Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+  fillFeeBps: bps,
+})
+export type ExecutionQualityFillSlippageRow = typeof ExecutionQualityFillSlippageRow.Type
+
+export const ExecutionQualityOrderChurnRow = Schema.Struct({
+  sessionDate: Date,
+  symbol: SymbolSchema,
+  strategyName: NullableId,
+  strategyParameterSchemaVersion: NullableId,
+  orderCount: Count,
+  filledOrders: Count,
+  canceledOrders: Count,
+  expiredOrders: Count,
+  rejectedOrders: Count,
+  partiallyExecutedOrders: Count,
+  intentOrderCount: Count,
+  filledIntents: Count,
+  cancelRatio: bps,
+  partialFillRate: bps,
+  ordersPerFilledIntent: bps,
+})
+export type ExecutionQualityOrderChurnRow = typeof ExecutionQualityOrderChurnRow.Type
+
+export const ExecutionQualityWindowFilledIntentsByGroup = Schema.Struct({
+  strategyName: NullableId,
+  symbol: SymbolSchema,
+  filledIntents: Count,
+})
+export type ExecutionQualityWindowFilledIntentsByGroup = typeof ExecutionQualityWindowFilledIntentsByGroup.Type
+
+const uniqueStrategySymbols = (rows: readonly { readonly strategyName: string | null; readonly symbol: string }[]) =>
+  new Set(rows.map(({ strategyName, symbol }) => `${strategyName === null ? 'null' : `id:${strategyName}`}\0${symbol}`))
+    .size === rows.length
+
+export const ExecutionQualityWindowFilledIntents = Schema.Struct({
+  overall: Count,
+  byStrategySymbol: Schema.Array(ExecutionQualityWindowFilledIntentsByGroup).check(
+    Schema.makeFilter(uniqueStrategySymbols, {
+      expected: 'unique (strategyName, symbol) window filled-intent counts',
+    }),
+  ),
+})
+export type ExecutionQualityWindowFilledIntents = typeof ExecutionQualityWindowFilledIntents.Type
+
+export const ExecutionQualityInput = Schema.Struct({
+  windowSessions: Count,
+  fillSlippage: Schema.Array(ExecutionQualityFillSlippageRow),
+  orderChurn: Schema.Array(ExecutionQualityOrderChurnRow),
+  windowFilledIntents: Schema.optionalKey(ExecutionQualityWindowFilledIntents),
+})
+export type ExecutionQualityInput = typeof ExecutionQualityInput.Type
+
 // Standalone wire contract of the read-only SIP verifier (#16399). No runtime import from the shadow lane.
 const Summary = Schema.Struct({ count: Count, median: bps, p75: bps, p95: bps })
 const FeedReport = Schema.Struct({

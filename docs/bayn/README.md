@@ -21,6 +21,7 @@ account, and reconciliation state before operating. Runbooks and research eviden
 
 ## Active Architecture Docs
 
+- [State machines](state-machines.md) — cycle, execution, recovery, protection, readiness, and authority charts.
 - [Durable broker events](durable-broker-event-architecture.md) — trade-update projection and the durable activity cursor.
 - [Streaming market data and Flink features](streaming-market-data-design.md) — source and replay contracts;
   see [streaming operations](../../services/bayn/src/market-data/streaming/README.md) for the configured runtime.

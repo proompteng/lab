@@ -1,4 +1,5 @@
 import { DateTime, pipe, Result } from 'effect'
+import { getNextSnapshot, setup } from 'xstate'
 
 import type { RuntimeBuildMetadata } from '../config/model'
 
@@ -209,10 +210,61 @@ export const nextAuthorityVersion = (current: {
       })
 }
 
+type AuthorityGenerationEvent =
+  | { readonly type: 'REGISTER_OBSERVE'; readonly generationHash: string }
+  | { readonly type: 'ACTIVATE_GRANT'; readonly generationHash: string }
+
+export const authorityGenerationMachine = setup({
+  types: {
+    context: {} as { readonly currentHash: string | null },
+    events: {} as AuthorityGenerationEvent,
+  },
+  guards: {
+    sameGeneration: ({ context, event }) => context.currentHash === event.generationHash,
+  },
+}).createMachine({
+  id: 'authorityGeneration',
+  initial: 'Uninitialized',
+  context: { currentHash: null },
+  states: {
+    Uninitialized: { on: { REGISTER_OBSERVE: 'InitializeObserve' } },
+    Observe: {
+      on: {
+        REGISTER_OBSERVE: [{ guard: 'sameGeneration', target: 'ReplayObserve' }, { target: 'RotateObserve' }],
+        ACTIVATE_GRANT: 'ActivateGrant',
+      },
+    },
+    Execution: {
+      on: {
+        REGISTER_OBSERVE: [{ guard: 'sameGeneration', target: 'MaximumConflict' }, { target: 'RotateObserve' }],
+        ACTIVATE_GRANT: { guard: 'sameGeneration', target: 'ReplayGrant' },
+      },
+    },
+    InitializeObserve: { type: 'final' },
+    ReplayObserve: { type: 'final' },
+    RotateObserve: { type: 'final' },
+    MaximumConflict: { type: 'final' },
+    ActivateGrant: { type: 'final' },
+    ReplayGrant: { type: 'final' },
+  },
+})
+
+const nextGeneration = (current: AuthorityState | undefined, event: AuthorityGenerationEvent) =>
+  getNextSnapshot(
+    authorityGenerationMachine,
+    authorityGenerationMachine.resolveState({
+      value:
+        current === undefined ? 'Uninitialized' : current.maximum === Authority.Execution ? 'Execution' : 'Observe',
+      context: { currentHash: current?.generationHash ?? null },
+    }),
+    event,
+  )
+
 export const decideObserveGeneration = (
   input: ObserveGenerationRequest,
   current: AuthorityState | undefined,
 ): Result.Result<ObserveGenerationDecision, CapitalGrantAlgebraFailure> => {
+  const next = nextGeneration(current, { type: 'REGISTER_OBSERVE', generationHash: input.generationHash })
   if (current === undefined) {
     return Result.succeed({
       _tag: 'InitializeObserveGeneration',
@@ -220,17 +272,15 @@ export const decideObserveGeneration = (
       maximum: input.maximum,
     })
   }
-  if (current.generationHash === input.generationHash) {
-    if (current.maximum !== input.maximum) {
-      return fail({
-        _tag: 'AuthorityMaximumConflict',
-        generationHash: input.generationHash,
-        requestedMaximum: input.maximum,
-        durableMaximum: current.maximum,
-      })
-    }
-    return Result.succeed({ _tag: 'ReplayObserveGeneration', current })
+  if (next.matches('MaximumConflict')) {
+    return fail({
+      _tag: 'AuthorityMaximumConflict',
+      generationHash: input.generationHash,
+      requestedMaximum: input.maximum,
+      durableMaximum: current.maximum,
+    })
   }
+  if (next.matches('ReplayObserve')) return Result.succeed({ _tag: 'ReplayObserveGeneration', current })
   return Result.map(
     nextAuthorityVersion(current),
     (authorityVersion): ObserveGenerationDecision => ({
@@ -492,7 +542,8 @@ export const decideCapitalGrantActivation = (
   current: AuthorityState,
   binding: { readonly configuredGenerationHash: string },
 ): Result.Result<CapitalGrantActivationDecision, CapitalGrantAlgebraFailure> => {
-  if (current.maximum !== Authority.Execution) {
+  const next = nextGeneration(current, { type: 'ACTIVATE_GRANT', generationHash: binding.configuredGenerationHash })
+  if (next.matches('ActivateGrant')) {
     return Result.map(
       nextAuthorityVersion(current),
       (authorityVersion): CapitalGrantActivationDecision => ({
@@ -502,7 +553,7 @@ export const decideCapitalGrantActivation = (
       }),
     )
   }
-  return current.generationHash === binding.configuredGenerationHash
+  return next.matches('ReplayGrant')
     ? Result.succeed({ _tag: 'ReplayCapitalGrantGeneration', current })
     : fail({
         _tag: 'DurableCapitalGrantGenerationMismatch',
