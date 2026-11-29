@@ -31,10 +31,12 @@ from bayn_research.playground.colab_runner import (
     Execute,
     Payload,
     ToolCall,
+    _accelerator_rank,
     _colab_status,
     _list_names,
     _mcp_failure,
     _run_attempt,
+    _shape_rank,
 )
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
@@ -50,13 +52,6 @@ ALLOCATION_PAUSE_SECONDS = 180
 SLOT_WAIT_SECONDS = 60 * 60
 WORKER_POLL_SECONDS = 50
 WORKER_WAIT_SECONDS = 55 * 60
-GPU_PRIORITY = (
-    ("A100", "SHAPE_HIGHMEM"),
-    ("A100", "SHAPE_STANDARD"),
-    ("L4", "SHAPE_STANDARD"),
-    ("T4", "SHAPE_HIGHMEM"),
-    ("T4", "SHAPE_STANDARD"),
-)
 
 
 def prepare(pack_path: Path, output: Path) -> dict:
@@ -165,10 +160,28 @@ async def _read(execute: Execute, path: Path, size: int, digest: str, *, chunk_b
 
 
 def eligible_gpu_specs(specs: list[dict]) -> list[dict]:
-    """Select only eligible GPUs in the fleet order approved for ALPHA-36."""
-    eligible = [row.get("key") for row in specs if row.get("eligible") is True]
-    ordered = [{"accelerator": gpu, "shape": shape, "variant": "VARIANT_GPU"} for gpu, shape in GPU_PRIORITY]
-    return [spec for spec in ordered if spec in eligible]
+    """Select all eligible GPU specs in the mandatory H100 -> G4 -> A100 -> L4 -> T4 fleet order."""
+    seen: set[tuple[str, str, str]] = set()
+    selected: list[dict] = []
+    for row in specs:
+        if row.get("eligible") is not True:
+            continue
+        key = row.get("key")
+        if not isinstance(key, dict) or key.get("variant") != "VARIANT_GPU":
+            continue
+        accelerator = str(key.get("accelerator") or "")
+        shape = str(key.get("shape") or "")
+        if not accelerator or accelerator.upper() == "NONE":
+            continue
+        identity = (accelerator, shape, "VARIANT_GPU")
+        if identity in seen:
+            continue
+        seen.add(identity)
+        selected.append({"accelerator": accelerator, "shape": shape, "variant": "VARIANT_GPU"})
+    return sorted(
+        selected,
+        key=lambda spec: (_accelerator_rank(spec["accelerator"]), _shape_rank(spec["shape"]), spec["accelerator"]),
+    )
 
 
 async def _wait_for_gpu(

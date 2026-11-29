@@ -55,9 +55,27 @@ def test_colab_selects_approved_gpu_order_and_never_uses_cpu():
             key=dict(accelerator=accelerator, variant=variant, shape="SHAPE_HIGHMEM" if highmem else "SHAPE_STANDARD"),
         )
 
-    high_a100, a100, l4, high_t4, t4 = spec("A100", True), spec("A100"), spec("L4"), spec("T4", True), spec("T4")
-    rows = [l4, t4, a100, spec("G4"), high_a100, spec("H100"), high_t4, spec("NONE", True, variant="VARIANT_CPU")]
-    assert eligible_gpu_specs(rows) == [item["key"] for item in (high_a100, a100, l4, high_t4, t4)]
+    h100, g4, high_a100, a100, l4, high_t4, t4 = (
+        spec("H100"),
+        spec("G4"),
+        spec("A100", True),
+        spec("A100"),
+        spec("L4"),
+        spec("T4", True),
+        spec("T4"),
+    )
+    rows = [
+        l4,
+        t4,
+        a100,
+        g4,
+        high_a100,
+        h100,
+        high_t4,
+        spec("H100", eligible=False),
+        spec("NONE", True, variant="VARIANT_CPU"),
+    ]
+    assert eligible_gpu_specs(rows) == [item["key"] for item in (h100, g4, high_a100, a100, l4, high_t4, t4)]
 
 
 def test_colab_retries_ranked_shapes_after_180_seconds_and_restarts_after_shared_limit():
