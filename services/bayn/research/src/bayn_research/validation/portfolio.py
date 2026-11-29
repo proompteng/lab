@@ -27,10 +27,10 @@ class OpeningReplay:
         if (
             dates.ndim != 1
             or bars.ndim != 3
-            or (bars.shape[0] != len(dates) or bars.shape[-1] != 6 or bars.shape[1] == 0)
+            or (bars.shape[0] != len(dates) or bars.shape[-1] not in (4, 6) or bars.shape[1] == 0)
             or len(dates) < 2
         ):
-            raise ValueError("expected an aligned (sessions, assets, 6) bar panel")
+            raise ValueError("expected aligned OHLC or OHLCV+VWAP bars")
         opens, closes = bars[..., 0], bars[..., 3]
         self.quoted = np.isfinite(opens) & np.isfinite(closes)
         if (
@@ -64,6 +64,7 @@ class OpeningReplay:
         rebalance_mask: np.ndarray | None = None,
         contribution_fee: int | None = None,
         record_order_units: bool = False,
+        defer_unquoted: bool = False,
     ) -> PortfolioPath:
         if (
             aims.shape != self.quoted.shape
@@ -76,6 +77,7 @@ class OpeningReplay:
             or (long_only and (np.any(aims < 0) or annual_borrow != 0))
             or (long_only is False and np.any(np.abs(aims.sum(axis=1)) > 1e-12))
             or (long_only is None and rebalance_mask is None)
+            or (defer_unquoted and (long_only is not None or rebalance_mask is None))
             or (
                 rebalance_mask is not None
                 and (rebalance_mask.shape != (len(aims),) or rebalance_mask.dtype != np.bool_)
@@ -95,6 +97,7 @@ class OpeningReplay:
         applied_any = np.zeros(len(fees), dtype=bool)
         contribution_index = None if contribution_fee is None else fees_bps.index(contribution_fee)
         contributions = None if contribution_index is None else np.zeros_like(aims)
+        pending = None
         for t, days in enumerate(self.days, start=1):
             borrow_usd = -np.minimum(qty_value, 0).sum(axis=1) * (annual_borrow * days / 365)
             cash -= borrow_usd
@@ -124,9 +127,21 @@ class OpeningReplay:
             should_trade = np.ones(len(fees), dtype=bool) if long_only else (target_pending & ~held_stale)
             if rebalance_mask is not None:
                 event = bool(rebalance_mask[t - 1])
-                if held_stale.any() or (event and np.any((aims[t - 1] != 0) & ~self.quoted[t])):
-                    raise ValueError(f"held or targeted asset has no quote at execution row {t}")
-                should_trade = np.full(len(fees), event)
+                if defer_unquoted:
+                    # Keep the whole book unchanged until both held and intended names have an
+                    # opening quote. Partial or retroactive fills can turn a neutral book directional.
+                    if event:
+                        pending = aims[t - 1]
+                    available = pending is not None and not (
+                        held_stale.any() or np.any((pending != 0) & ~self.quoted[t])
+                    )
+                    should_trade = np.full(len(fees), available)
+                    if available:
+                        target, pending = pending, None
+                else:
+                    if held_stale.any() or (event and np.any((aims[t - 1] != 0) & ~self.quoted[t])):
+                        raise ValueError(f"held or targeted asset has no quote at execution row {t}")
+                    should_trade = np.full(len(fees), event)
             if np.any(should_trade):
                 delta = np.where((should_trade & ~held_stale)[:, None], open_nav[:, None] * target - open_value, 0.0)
                 traded = np.abs(delta).sum(axis=1)
