@@ -2,7 +2,8 @@ import { Result } from 'effect'
 
 import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
 import { OperationalError } from '../../errors'
-import { CycleState, type AutonomousCycle } from '../model'
+import type { AutonomousCycle } from '../model'
+import { isTerminalCycleState } from '../transitions'
 import type { CycleRecoverySelection } from './recovery-model'
 import {
   CycleDecisionBuildError,
@@ -19,25 +20,15 @@ export const finishRecoveryResult = (
   selection: Extract<CycleRecoverySelection, { readonly action: 'FINISH' }>,
   cycle: AutonomousCycle,
 ): Result.Result<CycleRunResult, CycleRunnerError> => {
-  const result = (action: 'BLOCKED' | 'COMPLETED' | 'NO_TRADE'): Result.Result<CycleRunResult, CycleRunnerError> =>
-    Result.succeed({ outcome: 'RECOVERED', action, observedAt: selection.observedAt, cycle })
-
-  switch (cycle.state) {
-    case CycleState.Completed:
-      return result('COMPLETED')
-    case CycleState.NoTrade:
-      return result('NO_TRADE')
-    case CycleState.Blocked:
-      return result('BLOCKED')
-    default:
-      return Result.fail(
+  return isTerminalCycleState(cycle.state)
+    ? Result.succeed({ outcome: 'RECOVERED', action: cycle.state, observedAt: selection.observedAt, cycle })
+    : Result.fail(
         runnerError({
           operation: 'recover-cycle',
           failure: 'contract',
           message: 'cycle finish did not produce a terminal state',
         }),
       )
-  }
 }
 
 export interface CyclePassLogFacts {

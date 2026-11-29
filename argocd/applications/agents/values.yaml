@@ -1,8 +1,8 @@
 replicaCount: 1
 image:
   repository: registry.ide-newton.ts.net/lab/agents-controller
-  tag: kargo-sha-bcfb5bd4a8f214d1c16f7f8f7ced1782a3483cbb-run-46209442820
-  digest: sha256:0cf01c3d5ccb7bbab3021dfccd950a1c40007be7f751fcf6ed0e94032d7f1279
+  tag: kargo-sha-0d052ef5e779e3861164e9c94cfd16a964a4df83-run-46211930478
+  digest: sha256:eed4d7ab690e53287cd272f890f04139757fde37cacbdc38e6c26d052be684cc
   pullPolicy: IfNotPresent
 imagePolicy:
   requireDigest: true
@@ -14,8 +14,8 @@ tolerations:
 controlPlane:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-control-plane
-    tag: kargo-sha-bcfb5bd4a8f214d1c16f7f8f7ced1782a3483cbb-run-46209442820
-    digest: sha256:adddd07a6b4f39c8813408c82ac13c26e28eb9a9d7b07015cc2712f3b56cc299
+    tag: kargo-sha-0d052ef5e779e3861164e9c94cfd16a964a4df83-run-46211930478
+    digest: sha256:1fa7f429cfe0162ab59b5705a39c18495c3746ec7502d13802cfef86d9da03ad
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
@@ -24,20 +24,122 @@ controlPlane:
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
       AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
       AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
-      AGENTS_SOURCE_HEAD_SHA: bcfb5bd4a8f214d1c16f7f8f7ced1782a3483cbb
-      AGENTS_GITOPS_REVISION: bcfb5bd4a8f214d1c16f7f8f7ced1782a3483cbb
-      AGENTS_SOURCE_CI_RUN_ID: "46209442820"
+      AGENTS_SOURCE_HEAD_SHA: 0d052ef5e779e3861164e9c94cfd16a964a4df83
+      AGENTS_GITOPS_REVISION: 0d052ef5e779e3861164e9c94cfd16a964a4df83
+      AGENTS_SOURCE_CI_RUN_ID: "46211930478"
       AGENTS_SOURCE_CI_CONCLUSION: success
-      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:adddd07a6b4f39c8813408c82ac13c26e28eb9a9d7b07015cc2712f3b56cc299
-      AGENTS_SERVING_BUILD_COMMIT: bcfb5bd4a8f214d1c16f7f8f7ced1782a3483cbb
-      AGENTS_SERVING_IMAGE_DIGEST: sha256:adddd07a6b4f39c8813408c82ac13c26e28eb9a9d7b07015cc2712f3b56cc299
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:1fa7f429cfe0162ab59b5705a39c18495c3746ec7502d13802cfef86d9da03ad
+      AGENTS_SERVING_BUILD_COMMIT: 0d052ef5e779e3861164e9c94cfd16a964a4df83
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:1fa7f429cfe0162ab59b5705a39c18495c3746ec7502d13802cfef86d9da03ad
 runner:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
-    tag: kargo-sha-bcfb5bd4a8f214d1c16f7f8f7ced1782a3483cbb-run-46209442820
-    digest: sha256:989c94bce5eba11f2f3296952f90d19b553abf06074ce4c92dd84ab848686bad
+    tag: kargo-sha-0d052ef5e779e3861164e9c94cfd16a964a4df83-run-46211930478
+    digest: sha256:6ee7a603773d81bbd2ac92dd7ae1a2617ff2f2e59aae4160edd7b03682ba8911
 autoOntologyMcpGateway:
   enabled: true
+memoryMcpGateway:
+  enabled: true
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: agents-db-next
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: saigak
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: saigak
+      ports:
+        - port: 11434
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - &runner-kubernetes-service
+      to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - port: 443
+          protocol: TCP
+    # kube-router can also see the translated target of the Kubernetes Service.
+    - &runner-kubernetes-servers
+      to:
+        - ipBlock:
+            cidr: 100.100.244.141/32
+        - ipBlock:
+            cidr: 100.100.244.142/32
+        - ipBlock:
+            cidr: 100.100.244.190/32
+      ports:
+        - port: 6443
+          protocol: TCP
+  runnerEgress:
+    # Retain model, artifact and other workload connectivity. Do not open the Agents API,
+    # its ingress proxies, direct observability writers, or the Auto Ontology backend.
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: NotIn
+                values: [agents, auto-ontology, observability, tailscale, traefik]
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - agents-auto-ontology-mcp-gateway
+                  - agents-colab-mcp-gateway
+                  - agents-linear-mcp-gateway
+                  - agents-observability-query
+      ports:
+        - port: 8080
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-swarm
+      ports:
+        - port: 8092
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-controllers
+      ports:
+        - port: 8091
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+    - *runner-kubernetes-service
+    - *runner-kubernetes-servers
 colabMcpGateway:
   enabled: true
   quotaProject: proompteng
@@ -64,8 +166,8 @@ agentsShell:
   enabled: true
   image:
     repository: registry.ide-newton.ts.net/lab/agents-shell
-    tag: kargo-sha-bcfb5bd4a8f214d1c16f7f8f7ced1782a3483cbb-run-46209442820
-    digest: sha256:464133bdc4b9fbc2c6c7e4096bea47e80fd02e87b9c611f139076c8e4e165503
+    tag: kargo-sha-0d052ef5e779e3861164e9c94cfd16a964a4df83-run-46211930478
+    digest: sha256:a52b8fbd9ad8be41adcb3bf9b65df733e8751b755c040010e9496bb20b878be4
     pullPolicy: IfNotPresent
   env:
     vars:
@@ -216,8 +318,8 @@ controllers:
   replicaCount: 2
   image:
     repository: registry.ide-newton.ts.net/lab/agents-controller
-    tag: kargo-sha-bcfb5bd4a8f214d1c16f7f8f7ced1782a3483cbb-run-46209442820
-    digest: sha256:0cf01c3d5ccb7bbab3021dfccd950a1c40007be7f751fcf6ed0e94032d7f1279
+    tag: kargo-sha-0d052ef5e779e3861164e9c94cfd16a964a4df83-run-46211930478
+    digest: sha256:eed4d7ab690e53287cd272f890f04139757fde37cacbdc38e6c26d052be684cc
   autoscaling:
     enabled: false
   resources:
@@ -249,6 +351,9 @@ resources:
 readinessProbe:
   timeoutSeconds: 5
 controller:
+  admissionPolicy:
+    secrets:
+      blocked: [agents-db-app, auto-ontology-mcp-token]
   defaultWorkload:
     nodeSelector: {}
     tolerations:

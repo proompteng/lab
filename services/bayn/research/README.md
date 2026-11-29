@@ -62,12 +62,13 @@ gk_vol = garman_klass_vol(cube.opens, cube.highs, cube.lows, cube.closes, window
 imbalance = vwap_imbalance_features(cube.closes, cube.vwaps, cube.volumes, cube.highs, cube.lows, window=20)
 ```
 
-### 3. Record Experiment Outcome in the Append-Only Ledger
+### 3. Record Experiment Outcome in PostgreSQL (`public.research_experiments`)
 
-Every substantive research run appends one canonical JSON line to `services/bayn/research/experiments/ledger.jsonl` via `bayn_research.experiments.record_experiment(...)`:
+Every substantive research run persists its verified record via `bayn_research.experiments.record_experiment(...)`:
 
+- Set `BAYN_RESEARCH_DATABASE_URL` (or pass `database_url=...`, `artifact_s3_uri="s3://..."`) to upsert directly into PostgreSQL `public.research_experiments` (queried concurrently via Auto Ontology without Git merge contention on `ledger.jsonl`). When no database target is configured, `record_experiment(...)` falls back to local JSONL recording for offline tests.
 - Required fields: `experiment_id`, `date`, `git_commit`, `compute_target`, `hypothesis`, `universe`, `dev_cpcv_pbo`, `dev_dsr`, `holdout_cost_surface`, `corr_vs_b0`, `corr_vs_macro_v3`, `verdict` (`"PROMOTED"` or `"NO_PROMOTION"`), and `artifact_sha256`.
-- Seeded with verified institutional memory from `ALPHA-5A` (Macro V3, `PROMOTED`), `ALPHA-5B` (Stepped `PASSIVE_NBBO`, `PROMOTED`), and `ALPHA-6` / `ALPHA-7` / `ALPHA-8` (`NO_PROMOTION`).
+- Seeded with verified institutional memory from `ALPHA-5A` through `ALPHA-16`.
 
 ### 4. Single Sealed Holdout Check & Production Compilation
 

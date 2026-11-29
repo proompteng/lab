@@ -44,7 +44,7 @@ test('defaults to offline dry-run and rejects unknown arguments', () => {
 })
 
 test('the checked-in seed decodes strictly and every analysis uses the shared binding contract', () => {
-  expect(Result.getOrThrow(prepareKnowledge(seed))).toHaveLength(8)
+  expect(Result.getOrThrow(prepareKnowledge(seed))).toHaveLength(9)
   expect(seed.acronyms.map(({ name }) => name)).toEqual([
     'B0',
     'F4',
@@ -70,6 +70,7 @@ test('the checked-in seed decodes strictly and every analysis uses the shared bi
     'PassiveNBBO',
     'PEAD',
     'EAP',
+    'ResearchExperiment',
   ])
   expect(Result.isFailure(decodeSeed({ ...seed, observations: [] }))).toBe(true)
   expect(
