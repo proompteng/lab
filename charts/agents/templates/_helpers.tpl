@@ -202,3 +202,7 @@ url
 app.kubernetes.io/name: agents-swarm
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
+
+{{- define "agents.memoryMcpName" -}}
+{{- printf "%s-memory-mcp-gateway" (include "agents.fullname" . | trunc 30 | trimSuffix "-") -}}
+{{- end -}}

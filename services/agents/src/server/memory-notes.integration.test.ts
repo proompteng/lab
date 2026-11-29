@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { asRecord } from '@proompteng/agent-contracts'
@@ -14,6 +15,8 @@ import { Kysely, PostgresDialect, sql } from 'kysely'
 import { Pool } from 'pg'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
+import { memoryIdentityFixture } from '../memory-mcp/__tests__/identity'
+import { createMemoryMcpHandler } from '../memory-mcp/server'
 import {
   AgentsShellRunner,
   createAgentsShellServer,
@@ -493,4 +496,116 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
       }
     },
   )
+  it('authenticates the read/write compounding cycle against the same pgvector notes and save keys', async () => {
+    const { verify, rotate } = memoryIdentityFixture()
+    const handler = createMemoryMcpHandler({ verify, store })
+    const client = new Client({ name: 'memory-gateway-integration', version: '1' })
+    let token = 'test-projected-token'
+    const transport = new StreamableHTTPClientTransport(new URL('http://test.invalid/mcp'), {
+      fetch: (input, init) => {
+        const headers = new Headers(init?.headers)
+        headers.set('authorization', `Bearer ${token}`)
+        return handler(new Request(input, { ...init, headers }))
+      },
+    })
+    const input = {
+      namespace: 'runner-loop',
+      summary: 'MCTS candidate evidence verified',
+      content: 'MCTS candidate verification is pinned to the observed revision.',
+      tags: ['bayn', 'mcts'],
+      commit: 'c'.repeat(40),
+      verification: 'The fixture revision and expected ranking matched.',
+      artifactUri: 's3://bayn-research/receipts/check.json',
+    }
+    const call = (name: string, args: Record<string, unknown>) =>
+      client.callTool({ name, arguments: args }, CallToolResultSchema)
+    const save = async (patch: Partial<typeof input> = {}) => {
+      const result = await call('persist_memory', { ...input, ...patch })
+      expect(result.isError).toBeUndefined()
+      const id = asRecord(result.structuredContent)?.id
+      if (typeof id !== 'string') throw new Error('Expected a persisted note ID')
+      return id
+    }
+    const retire = (id: string, replacementId: string) =>
+      call('memory_retire', { id, replacementId, retirementReason: 'The new commit verifies the corrected behavior.' })
+
+    try {
+      await client.connect(transport)
+      const denied = await call('persist_memory', { ...input, summary: 'ghp_testCredential' })
+      expect(denied.structuredContent).toEqual({ error: 'sensitive_input' })
+      expect(await store.count({ namespace: 'runner-loop' })).toBe(0)
+
+      const [original, retry] = await Promise.all([save(), save({ tags: ['mcts', 'bayn'] })])
+      expect(original).toBe(retry)
+      expect(await store.count({ namespace: 'runner-loop' })).toBe(1)
+      expect((await store.get(original))?.metadata).toMatchObject({
+        agentRunUid: 'run-uid',
+        agentRunName: 'memory-canary',
+        agentRunNamespace: 'synthesis',
+        agentProvider: 'custom-provider',
+        repository: 'proompteng/lab',
+        commit: input.commit,
+        verification: input.verification,
+        artifactUri: input.artifactUri,
+      })
+
+      const foreign = await store.persist({
+        namespace: input.namespace,
+        content: 'Older MCTS candidate from another project.',
+        metadata: { repository: 'other/repo' },
+      })
+      const older = await store.persist({
+        namespace: input.namespace,
+        summary: 'MCTS candidate contacts fixture@example.test',
+        content: 'MCTS candidate contacts fixture@example.test',
+        tags: ['bayn', 'mcts'],
+        metadata: { repository: 'proompteng/lab' },
+      })
+      expect((await call('memory_get', { id: older.id })).structuredContent).toEqual({ error: 'not_found' })
+      const otherNamespace = await save({ namespace: 'another-domain' })
+      expect((await retire(original, otherNamespace)).structuredContent).toEqual({ error: 'replacement_denied' })
+      const corrected = await save({ content: 'MCTS candidate verification uses the corrected replay window.' })
+      expect((await retire(foreign.id, corrected)).structuredContent).toEqual({ error: 'replacement_denied' })
+      const retired = await retire(original, corrected)
+      expect(retired.structuredContent).toMatchObject({
+        id: original,
+        replacementId: corrected,
+        retiredAt: expect.any(String),
+      })
+      expect((await retire(original, corrected)).structuredContent).toEqual(retired.structuredContent)
+
+      rotate('next-projected-token')
+      await expect(call('memory_get', { id: original })).rejects.toThrow()
+      token = 'next-projected-token'
+      const latest = await save({ content: 'MCTS candidate verification uses a pinned artifact and replay window.' })
+      expect((await retire(corrected, latest)).structuredContent).toMatchObject({ replacementId: latest })
+      expect(
+        (await call('retrieve_memory', { query: 'MCTS candidate', namespace: input.namespace, tags: ['bayn'] }))
+          .structuredContent,
+      ).toMatchObject({ memories: [{ id: latest, commit: input.commit }] })
+      const history = await call('memory_list', {
+        namespace: input.namespace,
+        tags: ['mcts'],
+        includeRetired: true,
+        repository: 'proompteng/lab',
+      })
+      expect(JSON.stringify(history)).not.toContain('fixture@example.test')
+      expect(history.structuredContent).toMatchObject({
+        memories: expect.arrayContaining([
+          expect.objectContaining({ id: latest, retiredAt: null }),
+          expect.objectContaining({ id: original, replacementId: corrected }),
+          expect.objectContaining({ id: corrected, replacementId: latest }),
+        ]),
+      })
+      expect((await call('memory_get', { id: original })).structuredContent).toMatchObject({
+        memory: {
+          id: original,
+          replacementId: corrected,
+          retirementReason: 'The new commit verifies the corrected behavior.',
+        },
+      })
+    } finally {
+      await client.close()
+    }
+  })
 })

@@ -189,6 +189,8 @@ describe('agents controller job-runtime module', () => {
     'projects the current swarm assignment and preserves provider MCP configuration for %s',
     async (type) => {
       const gateway = 'http://agents-swarm.agents.svc:8092'
+      const memoryUrl = 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp'
+      setEnv('AGENTS_MEMORY_MCP_URL', memoryUrl)
       setEnv('AGENTS_SWARM_RUNNER_URL', gateway)
       setEnv('AGENTS_STEERING_RUNNER_URL', 'http://agents-runner-steering.agents.svc:8091')
       const binding = vi.spyOn(swarmResources, 'validateSwarmLaunch').mockResolvedValueOnce({
@@ -263,6 +265,8 @@ describe('agents controller job-runtime module', () => {
       const env = Object.fromEntries(container!.env.map(({ name, value }) => [name, value]))
       expect(Object.keys(env)).toHaveLength(container!.env.length)
       expect(env).toMatchObject({
+        AGENTS_MEMORY_MCP_URL: memoryUrl,
+        AGENTS_MEMORY_MCP_TOKEN_PATH: '/var/run/secrets/agents-memory-mcp/token',
         AGENTS_SWARM_NAME: 'release-test',
         AGENTS_SWARM_MEMBER: 'worker-a',
         AGENTS_SWARM_UID: 'swarm-uid',
@@ -273,16 +277,50 @@ describe('agents controller job-runtime module', () => {
         AGENT_RUN_UID: 'run-uid',
       })
       expect(container!.volumeMounts.map(({ mountPath }) => mountPath)).toContain('/var/run/agents-swarm/bridge.mjs')
+      const projection = (pod.volumes as { name: string; projected?: { sources: unknown[] } }[]).find(({ projected }) =>
+        projected?.sources.some(
+          (source) =>
+            (source as { serviceAccountToken?: { audience: string } }).serviceAccountToken?.audience ===
+            'agents.proompteng.ai/memory-mcp',
+        ),
+      )
+      expect(projection?.projected?.sources).toEqual([
+        { serviceAccountToken: { audience: 'agents.proompteng.ai/memory-mcp', expirationSeconds: 600, path: 'token' } },
+      ])
+      expect(container!.volumeMounts).toContainEqual({
+        name: projection?.name,
+        mountPath: '/var/run/secrets/agents-memory-mcp',
+        readOnly: true,
+      })
       const mapData = resources
         .filter(({ kind }) => kind === 'ConfigMap')
         .map(({ data }) => data as Record<string, string>)
       const runner = JSON.parse(mapData.find((data) => data['agent-runner.json'])!['agent-runner.json']!)
+      const run = JSON.parse(mapData.find((data) => data['run.json'])!['run.json']!)
+      expect(run.mcpServers.agents_memory).toEqual({
+        transport: 'streamable-http',
+        url: memoryUrl,
+        tokenPath: '/var/run/secrets/agents-memory-mcp/token',
+      })
+      const prompt =
+        type === 'codex-app-server' ? runner.adapter.codex.prompt : (runner.adapter.agy?.prompt ?? run.prompt)
+      expect(prompt).toContain('agents_memory/retrieve_memory')
+      expect(prompt).toContain('agents_memory/persist_memory')
+      expect(prompt).toContain('agents_memory/memory_retire')
+      expect(prompt).toContain('Public board brief')
       if (type === 'codex-app-server') {
         expect(runner.adapter.codex).toMatchObject({
           threadId: 'persisted',
           model: 'selected',
           threadConfig: {
-            mcp_servers: { original: { command: '/original' }, swarm: { command: 'bun' } },
+            mcp_servers: {
+              original: { command: '/original' },
+              swarm: { command: 'bun' },
+              agents_memory: {
+                command: '/usr/local/bin/agents-memory-mcp-bridge',
+                env: { AGENTS_MEMORY_MCP_URL: memoryUrl },
+              },
+            },
           },
         })
       }
@@ -293,6 +331,10 @@ describe('agents controller job-runtime module', () => {
           mcpServers: {
             original: { command: '/original' },
             swarm: { command: 'bun' },
+            agents_memory: {
+              command: '/usr/local/bin/agents-memory-mcp-bridge',
+              env: { AGENTS_MEMORY_MCP_URL: memoryUrl },
+            },
           },
         })
       }
@@ -1029,6 +1071,61 @@ describe('agents controller job-runtime module', () => {
       names: ['run-1-inputs', 'run-1-spec'],
       missing: ['run-1-inputs'],
     })
+  })
+
+  it('reuses the explicit memory token in the production Codex provider', async () => {
+    setEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
+    const applied: Record<string, unknown>[] = []
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        applied.push(resource)
+        return resource
+      }),
+    }
+    const provider = parse(
+      readFileSync(
+        new URL('../../../../../argocd/applications/agents/codex-agentprovider.yaml', import.meta.url),
+        'utf8',
+      ),
+    ) as Record<string, unknown>
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'codex-memory', uid: 'memory-uid', namespace: 'agents' }, spec: {} },
+      { metadata: { name: 'codex-agent' }, spec: {} },
+      provider,
+      { text: 'Check new verified lessons' },
+      null,
+      'agents',
+      'registry.example/agents-codex-runner:standard',
+      'job',
+    )
+    const pod = readJobPodSpec(applied.find(({ kind }) => kind === 'Job'))
+    expect(pod.serviceAccountName).toBe('codex-auto-ontology-runner')
+    expect(pod.automountServiceAccountToken).toBe(true)
+    const [container] = pod.containers as { volumeMounts: { name: string; mountPath: string }[] }[]
+    expect(
+      container?.volumeMounts.filter(({ mountPath }) => mountPath === '/var/run/secrets/agents-memory-mcp'),
+    ).toHaveLength(1)
+    const projectedTokens = (
+      pod.volumes as { projected?: { sources: { serviceAccountToken?: { audience: string } }[] } }[]
+    ).flatMap(
+      ({ projected }) =>
+        projected?.sources.flatMap(({ serviceAccountToken }) => serviceAccountToken?.audience ?? []) ?? [],
+    )
+    expect(projectedTokens).toEqual([
+      'agents.proompteng.ai/auto-ontology-mcp',
+      'agents.proompteng.ai/colab-mcp',
+      'agents.proompteng.ai/memory-mcp',
+    ])
+    const config = applied.find(({ kind, data }) => kind === 'ConfigMap' && 'agent-runner.json' in (data as object))
+    const data = config?.data as Record<string, string> | undefined
+    const runner = JSON.parse(data?.['agent-runner.json'] ?? '{}')
+    expect(Object.keys(runner.adapter.codex.threadConfig.mcp_servers).sort()).toEqual([
+      'agents_memory',
+      'auto_ontology',
+      'colab',
+    ])
   })
 
   it('mounts the real Google provider MCP config and both audience-bound tokens without Colab ADC', async () => {

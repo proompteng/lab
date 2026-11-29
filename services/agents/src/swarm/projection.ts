@@ -1,3 +1,4 @@
+import { addAgyMcpServer } from '../server/agents-controller/provider-mcp'
 import { asRecord } from '../server/primitives'
 import { SWARM_BRIDGE_PATH, SWARM_WORKSPACE_PATH, type SwarmRunConfig } from './schema'
 import { swarmRunnerScript } from './runner-script'
@@ -11,7 +12,6 @@ export const SWARM_BRIDGE_ENV = [
   'AGENT_RUN_UID',
   'AGENT_RUN_NAMESPACE',
 ]
-const agyMcpConfigPath = '/root/.gemini/config/mcp_config.json'
 const command = { command: 'bun', args: [SWARM_BRIDGE_PATH] }
 
 export const projectSwarmAdapter = (
@@ -59,17 +59,5 @@ export const addSwarmRunnerFiles = (
 ) => {
   if (entries.some(({ path }) => path === SWARM_BRIDGE_PATH)) throw new Error('Swarm MCP bridge path is reserved')
   entries.push({ path: SWARM_BRIDGE_PATH, content: swarmRunnerScript })
-  if (adapterType !== 'agy-cli') return
-  const existing = entries.find(({ path }) => path === agyMcpConfigPath)
-  const previous = asRecord(existing ? JSON.parse(existing.content) : {})
-  if (!previous) throw new Error('Expected an object in AgentProvider Antigravity MCP config')
-  const content = JSON.stringify({
-    ...previous,
-    mcpServers: {
-      ...asRecord(previous.mcpServers),
-      swarm: { ...command, timeoutSeconds: 86400 },
-    },
-  })
-  if (existing) existing.content = content
-  else entries.push({ path: agyMcpConfigPath, content })
+  if (adapterType === 'agy-cli') addAgyMcpServer(entries, 'swarm', { ...command, timeoutSeconds: 86400 })
 }
