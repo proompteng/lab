@@ -81,6 +81,10 @@ def main() -> None:
         "--symbols", nargs="+", help="evaluate only these pack equity or ETF columns, in this order"
     )
     eval_parser.add_argument("--phase-period", type=int)
+    eval_parser.add_argument("--cpcv-test-groups", type=int, choices=(2, 3), default=2)
+    eval_parser.add_argument(
+        "--defer-unquoted", action="store_true", help="defer an entire rebalance across quote gaps"
+    )
     eval_parser.add_argument("--experiment-id")
     eval_parser.add_argument("--hypothesis")
     eval_parser.add_argument("--output", type=Path)
@@ -148,6 +152,8 @@ def _run(args: argparse.Namespace) -> None:
                 expected=expected,
                 symbols=tuple(args.symbols) if args.symbols else None,
                 phase_period=args.phase_period,
+                cpcv_test_groups=args.cpcv_test_groups,
+                defer_unquoted=args.defer_unquoted,
             ),
             args.output,
         )

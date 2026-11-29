@@ -61,9 +61,11 @@ class Payload:
     def remote_path(self) -> str:
         return f"/tmp/bayn-{self.sha256}.zip"
 
-    def chunks(self) -> Iterator[str]:
-        for start in range(0, len(self.packed), CHUNK_BYTES):
-            chunk = base64.b64encode(self.packed[start : start + CHUNK_BYTES]).decode("ascii")
+    def chunks(self, chunk_bytes: int = CHUNK_BYTES) -> Iterator[str]:
+        if not 0 < chunk_bytes <= 176 * 1024:
+            raise ValueError("Colab chunk does not fit the 256 KiB gateway envelope")
+        for start in range(0, len(self.packed), chunk_bytes):
+            chunk = base64.b64encode(self.packed[start : start + chunk_bytes]).decode("ascii")
             # Absolute writes make a repeated execution safe even after a lost response.
             mode = "w+b" if start == 0 else "r+b"
             yield (
@@ -190,32 +192,33 @@ def _list_names(result: dict) -> list[str]:
     return [row["name"] for row in rows]
 
 
-async def run_payload(
-    payload: Payload,
+async def run_scoped_job(
     call: ToolCall,
+    job: Callable[[Callable[[str], Awaitable[dict]]], Awaitable[dict]],
     *,
     accelerator: str = "L4",
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    execute_backoff: tuple[float, ...] = (0.5, 1, 2, 4),
+    provision_once: bool = False,
 ) -> dict:
     async def retry(name: str, args: dict) -> dict:
-        for attempt in range(5):
+        delays = execute_backoff if name == "execute_code" else (0.5, 1, 2, 4)
+        if name == "create_runtime" and provision_once:
+            delays = ()
+        for attempt in range(len(delays) + 1):
             try:
                 return await call(name, args)
             except ColabFailure as exc:
-                if (
-                    exc.code
-                    not in {
-                        "colab_upstream_error",
-                        "colab_upstream_timeout",
-                        "colab_runtime_creation_unconfirmed",
-                        "DEADLINE_EXCEEDED",
-                        "UNAVAILABLE",
-                        "RESOURCE_EXHAUSTED",
-                    }
-                    or attempt == 4
-                ):
+                if exc.code not in {
+                    "colab_upstream_error",
+                    "colab_upstream_timeout",
+                    "colab_runtime_creation_unconfirmed",
+                    "DEADLINE_EXCEEDED",
+                    "UNAVAILABLE",
+                    "RESOURCE_EXHAUSTED",
+                } or attempt == len(delays):
                     raise
-                await sleep(0.5 * 2**attempt)
+                await sleep(delays[attempt])
         raise RuntimeError("unreachable retry state")
 
     if _list_names(await retry("list_runtimes", {})):
@@ -251,7 +254,17 @@ async def run_payload(
             )
 
     try:
-        created = await retry("create_runtime", request)
+        try:
+            created = await retry("create_runtime", request)
+        except ColabFailure as exc:
+            if provision_once and exc.code in {
+                "FAILED_PRECONDITION",
+                "RESOURCE_EXHAUSTED",
+                "colab_upstream_error",
+                "colab_runtime_creation_unconfirmed",
+            }:
+                raise ColabFailure("colab_provisioning_failed", exc.code) from exc
+            raise
         candidate = created.get("name")
         if (
             not isinstance(candidate, str)
@@ -268,13 +281,38 @@ async def run_payload(
         def execute(code: str) -> Awaitable[dict]:
             return retry("execute_code", {"session": session, "executionId": str(uuid.uuid4()), "code": code})
 
-        for code in chain(payload.chunks(), (payload.launcher(),)):
+        async def execute_checked(code: str) -> dict:
             result = await execute(code)
             error = result.get("executionError")
             if error or result.get("outputTruncated"):
                 raise ColabFailure(
                     "colab_execution_failed", str(error.get("name", "")) if isinstance(error, dict) else ""
                 )
+            return result
+
+        receipt = await job(execute_checked)
+    finally:
+        cleanup_task = asyncio.create_task(cleanup())
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            await cleanup_task
+            raise
+        except ColabFailure as exc:
+            raise ColabFailure("colab_cleanup_unconfirmed", f"{runtime or runtime_id}; {exc.code}") from None
+    return {**receipt, "runtimes_after_cleanup": []}
+
+
+async def run_payload(
+    payload: Payload,
+    call: ToolCall,
+    *,
+    accelerator: str = "L4",
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> dict:
+    async def job(execute):
+        for code in chain(payload.chunks(), (payload.launcher(),)):
+            result = await execute(code)
         out = result.get("stdout")
         if not isinstance(out, str) or not out.strip():
             raise ColabFailure("colab_receipt_missing")
@@ -290,19 +328,12 @@ async def run_payload(
             or receipt.get("parity_pass") is not True
         ):
             raise ColabFailure("colab_receipt_invalid")
-    finally:
-        cleanup_task = asyncio.create_task(cleanup())
-        try:
-            await asyncio.shield(cleanup_task)
-        except asyncio.CancelledError:
-            await cleanup_task
-            raise
-        except ColabFailure as exc:
-            raise ColabFailure("colab_cleanup_unconfirmed", f"{runtime or runtime_id}; {exc.code}") from None
-    return {**receipt, "runtimes_after_cleanup": []}
+        return receipt
+
+    return await run_scoped_job(call, job, accelerator=accelerator, sleep=sleep)
 
 
-async def run_on_bridge(payload: Payload, *, accelerator: str = "L4") -> dict:
+async def with_mcp_bridge(job: Callable[[ToolCall], Awaitable[dict]]) -> dict:
     # The existing stdio bridge refreshes the projected identity; no tokens enter Colab.
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
     failure = None
@@ -337,7 +368,7 @@ async def run_on_bridge(payload: Payload, *, accelerator: str = "L4") -> dict:
         loop.add_signal_handler(signal.SIGTERM, task.cancel)
         try:
             await session.initialize()
-            receipt = await run_payload(payload, call, accelerator=accelerator)
+            receipt = await job(call)
         except asyncio.CancelledError:
             failure = ColabFailure("colab_interrupted")
         except ColabFailure as exc:
@@ -352,3 +383,10 @@ async def run_on_bridge(payload: Payload, *, accelerator: str = "L4") -> dict:
     if receipt is None:
         raise ColabFailure("colab_receipt_missing")
     return receipt
+
+
+async def run_on_bridge(payload: Payload, *, accelerator: str = "L4") -> dict:
+    async def job(call):
+        return await run_payload(payload, call, accelerator=accelerator)
+
+    return await with_mcp_bridge(job)
