@@ -292,6 +292,8 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
             "result_bytes": size,
             "download_seconds": round(monotonic() - started, 3),
             "chunk_bytes": CHUNK_BYTES,
+            "worker_pid": pid,
+            "poll_seconds": 60,
         }
 
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))

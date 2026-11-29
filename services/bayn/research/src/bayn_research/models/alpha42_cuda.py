@@ -175,8 +175,10 @@ class CudaFitter:
         arms=ARMS,
         cadence=CADENCE,
         model: nn.Module | None = None,
+        warmup=WARMUP,
     ):
         self.cadence = cadence
+        self.warmup = warmup
         self.device = device
         self.dates, self.stocks, self.host_available = dates, stocks, data.available
         self.stock = torch.as_tensor(data.stocks, device=device)
@@ -199,6 +201,16 @@ class CudaFitter:
         available = self.available[index]
         scores = self.model(self.stock[index], self.macro[index], available)
         return aim(scores / self.diagonal[index][:, None, :], available, self.basis[index], self.history[index])
+
+    def step(self, loss):
+        loss.sum().backward()
+        gradients = [p.grad for p in self.model.parameters()]
+        norm = sum(g.reshape(self.model.n_policies, -1).square().sum(dim=-1) for g in gradients).sqrt()
+        if not norm.isfinite().all():
+            raise ValueError("Nonfinite CUDA portfolio objective gradient")
+        for gradient in gradients:
+            gradient.mul_(norm.clamp(min=1).reciprocal().reshape((-1,) + (1,) * (gradient.ndim - 1)))
+        self.optimizer.step()
 
     def fit(self, fits, day, epochs, after=None):
         groups = training_trajectories(self.stocks, self.host_available, fits, day, cadence=self.cadence)
@@ -243,14 +255,7 @@ class CudaFitter:
             vol = ((returns.square().sum(dim=(0, 3)) / count) - mean_return.square()).clamp(min=1e-8).sqrt()
             friction = (torch.cat(turnover).sum(dim=0) * self.fees).mean(dim=-1) / count
             loss = (-average - 0.01 * mean_return / vol).mean(dim=-1) + self.model.penalty * friction
-            loss.sum().backward()
-            gradients = [p.grad for p in self.model.parameters()]
-            norm = sum(g.reshape(self.model.n_policies, -1).square().sum(dim=-1) for g in gradients).sqrt()
-            if not norm.isfinite().all():
-                raise ValueError("Nonfinite CUDA portfolio objective gradient")
-            for gradient in gradients:
-                gradient.mul_(norm.clamp(min=1).reciprocal().reshape((-1,) + (1,) * (gradient.ndim - 1)))
-            self.optimizer.step()
+            self.step(loss)
         return int(valid.sum()), groups[-1][-1]
 
     def outcomes(self, selected):
@@ -270,9 +275,9 @@ class CudaFitter:
         return tuple(torch.as_tensor(x, device=self.device) for x in (ratios(openings), ratios(close), gaps))
 
     def reset_warmup(self, review_mask):
-        fits = np.r_[np.ones(WARMUP - PURGE, dtype=bool), np.zeros(PURGE, dtype=bool), review_mask]
+        fits = np.r_[np.ones(self.warmup - PURGE, dtype=bool), np.zeros(PURGE, dtype=bool), review_mask]
         if self.initial_state is None:
-            self.last_initial_count, self.last_warmup_decision = self.fit(fits, WARMUP, INITIAL_EPOCHS)
+            self.last_initial_count, self.last_warmup_decision = self.fit(fits, self.warmup, INITIAL_EPOCHS)
             if not self.last_initial_count:
                 raise ValueError("CUDA training requires a nonempty causal warmup")
             self.initial_state = {name: value.detach().clone() for name, value in self.model.state_dict().items()}
@@ -284,9 +289,9 @@ class CudaFitter:
 
     def evaluation_segments(self, review_mask):
         fits, last = self.reset_warmup(review_mask)
-        for day in range(WARMUP, len(self.dates), REFIT_EVERY):
+        for day in range(self.warmup, len(self.dates), REFIT_EVERY):
             count = 0
-            if day > WARMUP:
+            if day > self.warmup:
                 count, last = self.fit(fits, day, REFIT_EPOCHS, after=last)
             yield day, min(day + REFIT_EVERY, len(self.dates)), count
 
