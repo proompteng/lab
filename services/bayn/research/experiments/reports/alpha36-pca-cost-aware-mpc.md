@@ -89,7 +89,8 @@ research python -m bayn_research.experiments.alpha36_formal \
   "$W/panel.npz" "$W/canonical.json" "$W/formal" --gpu "$W/gpu"
 ```
 
-Use the already authorized Colab identity. The launcher waits 180 seconds between allocation attempts.
+Use the already authorized Colab identity. Request high-memory A100 first, then standard A100, L4, or T4.
+The launcher waits 180 seconds between allocation attempts.
 It sends the verified development payload in 180 KiB chunks, runs the entire computation in one GPU
 execution, reads and verifies its outputs, then deletes the runtime. It does not fall back to CPU.
 Keep weights, checkpoints, and raw tool results out of Git.

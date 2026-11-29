@@ -48,9 +48,9 @@ def test_colab_selects_approved_gpu_order_and_never_uses_cpu():
             key=dict(accelerator=accelerator, variant=variant, shape="SHAPE_HIGHMEM" if highmem else "SHAPE_STANDARD"),
         )
 
-    a100, h100, t4 = spec("A100", True), spec("H100"), spec("T4", True)
-    rows = [h100, spec("B200", True, False), spec("NONE", True, variant="VARIANT_CPU"), t4, a100]
-    assert eligible_gpu_specs(rows) == [h100["key"], a100["key"], t4["key"]]
+    high_a100, a100, l4, high_t4, t4 = spec("A100", True), spec("A100"), spec("L4"), spec("T4", True), spec("T4")
+    rows = [l4, t4, a100, spec("G4"), high_a100, spec("H100"), high_t4, spec("NONE", True, variant="VARIANT_CPU")]
+    assert eligible_gpu_specs(rows) == [item["key"] for item in (high_a100, a100, l4, high_t4, t4)]
 
 
 def test_colab_retries_ranked_shapes_after_180_seconds_and_restarts_after_shared_limit():
@@ -58,16 +58,16 @@ def test_colab_retries_ranked_shapes_after_180_seconds_and_restarts_after_shared
 
     async def attempt(spec):
         trace.append(spec["accelerator"])
-        if trace == ["H100", 180, "G4"]:
+        if trace == ["A100", 180, "L4"]:
             raise ColabFailure("colab_alpha36_slot_busy")
-        return {"device_name": "H100"} if trace == ["H100", 180, "G4", 180, "H100"] else None
+        return {"device_name": "A100"} if trace == ["A100", 180, "L4", 180, "A100"] else None
 
     async def sleep(seconds):
         trace.append(seconds)
 
-    h100, g4 = {"accelerator": "H100"}, {"accelerator": "G4"}
-    assert asyncio.run(_wait_for_gpu([h100, g4], attempt, sleep=sleep)) == ({"device_name": "H100"}, h100)
-    assert trace == ["H100", 180, "G4", 180, "H100"]
+    a100, l4 = {"accelerator": "A100"}, {"accelerator": "L4"}
+    assert asyncio.run(_wait_for_gpu([a100, l4], attempt, sleep=sleep)) == ({"device_name": "A100"}, a100)
+    assert trace == ["A100", 180, "L4", 180, "A100"]
 
 
 def test_colab_runs_the_entire_study_in_one_execution(tmp_path, monkeypatch):
