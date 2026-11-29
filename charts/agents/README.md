@@ -12,7 +12,16 @@ The chart is published on Artifact Hub:
 
 - Artifact Hub: <https://artifacthub.io/packages/helm/agents/agents>
 - OCI chart: `oci://ghcr.io/proompteng/charts/agents`
-- Current chart version: `0.10.1`
+- Current chart version: `0.11.0`
+
+## AgentRun memory
+
+Enable `memoryMcpGateway.enabled` with matching controller and runner images to project memory into every Job-backed
+AgentRun. This requires an explicit `controller.namespaces` list (or the release namespace), and an existing memory
+database and embedding configuration. The gateway adds roles for those namespaces; runner service accounts gain no
+Kubernetes permissions. The chart isolates runner egress to the memory gateway and DNS unless you add
+`memoryMcpGateway.runnerEgress` rules for your model and other approved services. Remove overlapping allow-all policies
+for AgentRun Pods, because NetworkPolicies are additive. See the [compounding memory runbook](../../docs/agents/compounding-memory.md).
 
 ## Start Here
 
@@ -136,7 +145,7 @@ Install:
 
 ```bash
 helm upgrade --install agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.10.1 \
+  --version 0.11.0 \
   --namespace agents \
   --values agents-values.yaml \
   --wait
@@ -160,7 +169,7 @@ same HTTP port.
 Run the chart smoke examples from the published package:
 
 ```bash
-helm pull oci://ghcr.io/proompteng/charts/agents --version 0.10.1 --untar
+helm pull oci://ghcr.io/proompteng/charts/agents --version 0.11.0 --untar
 
 kubectl -n agents apply -f agents/examples/agentprovider-smoke.yaml
 kubectl -n agents apply -f agents/examples/agent-smoke.yaml
@@ -214,7 +223,7 @@ That is deliberate. The chart should be safe to install into a namespace and the
 
 ```bash
 helm template agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.10.1 \
+  --version 0.11.0 \
   --namespace agents \
   --values agents-values.yaml
 ```
@@ -225,7 +234,7 @@ The chart includes an opt-in test Pod that curls the in-cluster health endpoint 
 
 ```bash
 helm upgrade --install agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.10.1 \
+  --version 0.11.0 \
   --namespace agents \
   --values agents-values.yaml \
   --set tests.enabled=true \

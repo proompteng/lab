@@ -24,6 +24,7 @@ export const DEFAULT_REQUIRED_RUNTIME_TOOLS = [
 export type AnypiConfig = {
   swarmBridge?: string
   autoOntologyTokenPath?: string
+  memoryMcp?: { tokenPath: string; url: string }
   workspace: string
   worktree: string
   agentDir: string
@@ -124,9 +125,12 @@ export const resolveConfig = (env: NodeJS.ProcessEnv = process.env): AnypiConfig
     (swarmBridge && env.AGENTS_SWARM_WORKSPACE) || readEnv(env, 'ANYPI_WORKTREE', resolve(workspace, 'lab'))
   const agentDir = readEnv(env, 'ANYPI_AGENT_DIR', resolve(workspace, '.anypi'))
   const runSpecPath = readEnv(env, 'AGENT_RUN_SPEC', resolve(workspace, 'run.json'))
+  const memoryUrl = env.AGENTS_MEMORY_MCP_URL?.trim()
+  const memoryTokenPath = env.AGENTS_MEMORY_MCP_TOKEN_PATH?.trim()
   const runnerSpecPath = readEnv(env, 'AGENT_RUNNER_SPEC_PATH', resolve(workspace, 'agent-runner.json'))
   return {
     ...(swarmBridge ? { swarmBridge } : {}),
+    ...(memoryUrl && memoryTokenPath && { memoryMcp: { url: memoryUrl, tokenPath: memoryTokenPath } }),
     autoOntologyTokenPath: env.AGENTS_MCP_IDENTITY_TOKEN_PATH?.trim() || undefined,
     workspace,
     worktree,

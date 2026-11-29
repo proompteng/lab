@@ -14,10 +14,17 @@ const trafficNeutralSafetyNamespaces = [
   'synthesis',
   'torghut',
 ]
+const excludeAgentRunJobs = { key: 'agents.proompteng.ai/run-uid', operator: 'DoesNotExist' }
+const synthesisSafetySelector = { matchExpressions: [excludeAgentRunJobs] }
 const agentsSafetySelector = {
   matchExpressions: [
-    { key: 'app.kubernetes.io/name', operator: 'NotIn', values: ['auto-ontology-sync', 'agents-observability-query'] },
+    {
+      key: 'app.kubernetes.io/name',
+      operator: 'NotIn',
+      values: ['auto-ontology-sync', 'agents-observability-query', 'agents-memory-mcp-gateway'],
+    },
     { key: 'agents.proompteng.ai/provider', operator: 'NotIn', values: ['codex', 'google'] },
+    excludeAgentRunJobs,
   ],
 }
 const retiredSafetyNamespace = 'bayn'
@@ -305,7 +312,10 @@ export function validateProductionContent(files: ProductionFiles): string[] {
 
     if (
       !trafficNeutralSafetyNamespaces.includes(namespace) ||
-      JSON.stringify(policy.spec?.podSelector) !== JSON.stringify(namespace === 'agents' ? agentsSafetySelector : {}) ||
+      JSON.stringify(policy.spec?.podSelector) !==
+        JSON.stringify(
+          namespace === 'agents' ? agentsSafetySelector : namespace === 'synthesis' ? synthesisSafetySelector : {},
+        ) ||
       JSON.stringify(policy.spec?.ingress) !== '[{}]' ||
       JSON.stringify(policy.spec?.egress) !== '[{}]'
     ) {
@@ -352,6 +362,8 @@ export function validateProductionContent(files: ProductionFiles): string[] {
     "kubectl -n bayn get pods -l 'network-policy.proompteng.ai/retired-rollout-policy=bayn' -o json",
     'if $namespace == "agents" then',
     JSON.stringify(agentsSafetySelector),
+    'elif $namespace == "synthesis" then',
+    JSON.stringify(synthesisSafetySelector),
     'else {} end',
     '.spec.ingress == [{}]',
     '.spec.egress == [{}]',

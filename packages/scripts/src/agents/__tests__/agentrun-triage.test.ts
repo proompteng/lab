@@ -4,6 +4,8 @@ import { beforeAll, expect, test } from 'bun:test'
 
 const root = join(import.meta.dir, '../../../../..')
 const name = 'agents-observability-query'
+const memoryGateway = 'agents-memory-mcp-gateway'
+const runUidLabel = 'agents.proompteng.ai/run-uid'
 const providerLabel = 'agents.proompteng.ai/provider'
 const runLabel = 'agents.proompteng.ai/agent-run'
 const nsLabel = 'kubernetes.io/metadata.name'
@@ -156,47 +158,74 @@ test('restricts runner observability traffic to the query proxy and preserves Ku
   }
   const proxySelector = { matchLabels: { 'app.kubernetes.io/name': name } }
   const tcp = (port: number) => ({ port, protocol: 'TCP' })
-  expect(get(agents, 'NetworkPolicy', 'agentrun-triage-egress').spec).toEqual({
-    podSelector: runnerSelector,
-    policyTypes: ['Egress'],
-    egress: [
-      {
-        to: [
-          {
-            namespaceSelector: {
-              matchExpressions: [
-                { key: nsLabel, operator: 'NotIn', values: ['observability', 'tailscale', 'traefik'] },
-              ],
+  for (const namespace of ['agents', 'synthesis']) {
+    const policy = agents.find(
+      (item) =>
+        item.kind === 'NetworkPolicy' &&
+        item.metadata.name === `${memoryGateway}-runner-egress` &&
+        item.metadata.namespace === namespace,
+    )
+    expect(policy?.spec?.podSelector).toEqual({
+      matchExpressions: [{ key: runUidLabel, operator: 'Exists' }],
+    })
+    const egress = policy?.spec?.egress ?? []
+    expect(egress).toEqual(
+      expect.arrayContaining([
+        {
+          to: [
+            {
+              namespaceSelector: {
+                matchExpressions: [
+                  {
+                    key: nsLabel,
+                    operator: 'NotIn',
+                    values: ['agents', 'auto-ontology', 'observability', 'tailscale', 'traefik'],
+                  },
+                ],
+              },
             },
-            podSelector: { matchExpressions: [{ key: 'app.kubernetes.io/name', operator: 'NotIn', values: [name] }] },
-          },
-        ],
-      },
-      {
-        to: [
-          {
-            ipBlock: {
-              cidr: '0.0.0.0/0',
-              except: [
-                '10.0.0.0/8',
-                '100.64.0.0/10',
-                '127.0.0.0/8',
-                '169.254.0.0/16',
-                '172.16.0.0/12',
-                '192.168.0.0/16',
-              ],
+          ],
+        },
+        {
+          to: [
+            {
+              ipBlock: {
+                cidr: '0.0.0.0/0',
+                except: [
+                  '10.0.0.0/8',
+                  '100.64.0.0/10',
+                  '127.0.0.0/8',
+                  '169.254.0.0/16',
+                  '172.16.0.0/12',
+                  '192.168.0.0/16',
+                ],
+              },
             },
-          },
-        ],
-      },
-      { to: [{ ipBlock: { cidr: '10.96.0.1/32' } }], ports: [tcp(443)] },
-      {
-        to: ['100.100.244.141', '100.100.244.142', '100.100.244.190'].map((ip) => ({ ipBlock: { cidr: `${ip}/32` } })),
-        ports: [tcp(6443)],
-      },
-      { to: [{ podSelector: proxySelector }], ports: [tcp(8080)] },
-    ],
-  })
+          ],
+        },
+        { to: [{ ipBlock: { cidr: '10.96.0.1/32' } }], ports: [tcp(443)] },
+        {
+          to: ['100.100.244.141', '100.100.244.142', '100.100.244.190'].map((ip) => ({
+            ipBlock: { cidr: `${ip}/32` },
+          })),
+          ports: [tcp(6443)],
+        },
+        expect.objectContaining({
+          to: [
+            {
+              namespaceSelector: { matchLabels: { [nsLabel]: 'agents' } },
+              podSelector: {
+                matchExpressions: [
+                  { key: 'app.kubernetes.io/name', operator: 'In', values: expect.arrayContaining([name]) },
+                ],
+              },
+            },
+          ],
+          ports: [tcp(8080)],
+        }),
+      ]),
+    )
+  }
   const observability = { matchLabels: { [nsLabel]: 'observability' } }
   expect(get(agents, 'NetworkPolicy', name).spec).toEqual({
     podSelector: proxySelector,
@@ -274,9 +303,19 @@ test('restricts runner observability traffic to the query proxy and preserves Ku
   )
   expect(safety?.spec?.podSelector).toEqual({
     matchExpressions: [
-      { key: 'app.kubernetes.io/name', operator: 'NotIn', values: ['auto-ontology-sync', name] },
+      { key: 'app.kubernetes.io/name', operator: 'NotIn', values: ['auto-ontology-sync', name, memoryGateway] },
       { key: providerLabel, operator: 'NotIn', values: ['codex', 'google'] },
+      { key: runUidLabel, operator: 'DoesNotExist' },
     ],
+  })
+  const synthesis = kubeRouter.find(
+    (item) =>
+      item.kind === 'NetworkPolicy' &&
+      item.metadata.namespace === 'synthesis' &&
+      item.metadata.name === 'kube-router-rollout-allow-all',
+  )
+  expect(synthesis?.spec?.podSelector).toEqual({
+    matchExpressions: [{ key: runUidLabel, operator: 'DoesNotExist' }],
   })
 })
 

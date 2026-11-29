@@ -141,6 +141,22 @@ autoOntologyMcpGateway:
       cpu: '1'
       memory: 512Mi
 
+# Requires the memory gateway and bridge in the promoted controller and runner images.
+memoryMcpGateway:
+  enabled: false
+  replicaCount: 2
+  # Restrict gateway egress to the database, embeddings, DNS and Kubernetes API.
+  egress: []
+  # The chart allows the gateway and DNS. Add only the runner traffic your deployment needs.
+  runnerEgress: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: '1'
+      memory: 512Mi
+
 # One writer per Colab identity. The gateway enforces the runtime cap in process.
 colabMcpGateway:
   enabled: false

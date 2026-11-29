@@ -17,6 +17,7 @@ import {
 import type { AnypiConfig } from './config'
 import { writeModelsFile } from './config'
 import { connectAutoOntology } from './auto-ontology'
+import { connectMcpGateway } from './mcp-gateway'
 import { buildSystemPrompt } from './prompt'
 import type { AnypiSteeringController, AnypiTelemetry } from './steering'
 
@@ -88,7 +89,7 @@ const formatKeyValue = (args: unknown, key: string) => {
 }
 
 export const formatToolExecutionSummary = (toolName: string, args: unknown) => {
-  if (toolName.startsWith('auto_ontology_')) return ''
+  if (toolName.startsWith('auto_ontology_') || toolName.startsWith('agents_memory_')) return ''
   if (!args || typeof args !== 'object') return ''
 
   if (toolName === 'bash') {
@@ -204,12 +205,25 @@ export const runPiAgent = async (
   const autoOntology = config.autoOntologyTokenPath
     ? await connectAutoOntology(config.autoOntologyTokenPath)
     : undefined
+  let memory: Awaited<ReturnType<typeof connectMcpGateway>> | undefined
   try {
+    if (config.memoryMcp) {
+      try {
+        memory = await connectMcpGateway({
+          name: 'agents_memory',
+          tokenPath: config.memoryMcp.tokenPath,
+          url: new URL(config.memoryMcp.url),
+        })
+      } catch {
+        await log('AgentRun memory MCP is unavailable.')
+      }
+    }
     const customTools = config.swarmBridge ? await loadSwarmTools(config.swarmBridge) : []
     if (autoOntology) customTools.push(...autoOntology.tools)
+    if (memory) customTools.push(...memory.tools)
     return await runPiSession(config, prompt, log, options, customTools)
   } finally {
-    await autoOntology?.close()
+    await Promise.all([autoOntology?.close(), memory?.close()])
   }
 }
 
