@@ -291,7 +291,7 @@ def test_gpu_bridge_429_idempotence_fallback_and_verified_cleanup():
     assert result["runtimes_after_cleanup"] == [] and result["lease_minutes"] == 60
 
 
-def test_detached_worker_observes_its_pid_at_55_second_intervals_and_returns_terminal_receipt():
+def test_detached_worker_observes_its_pid_at_60_second_intervals_and_returns_terminal_receipt():
     from bayn_research.experiments.alpha37_colab import WORKER_STATUS, wait_worker
 
     states = iter(
@@ -313,7 +313,7 @@ def test_detached_worker_observes_its_pid_at_55_second_intervals_and_returns_ter
 
     result = asyncio.run(wait_worker(execute, sleep=sleep))
     assert calls == [WORKER_STATUS] * 3
-    assert delays == [55, 55]
+    assert delays == [60, 60]
     assert result["pid"] == 71 and result["exit_code"] == 0
     assert result["sha256"] == "b" * 64
 
