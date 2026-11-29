@@ -3,9 +3,9 @@
 import argparse
 import gzip
 import json
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -35,8 +35,7 @@ DURATION, INFLATION, CREDIT = ("TLT", "IEF"), ("TIP", "IEF"), ("HYG", "LQD")
 METALS, ENERGY, DOLLAR, INTL = ("SLV", "GLD"), ("USO", "DBC"), ("UUP", PARK), ("EEM", "EFA")
 
 
-@dataclass(frozen=True)
-class Trial:
+class Trial(NamedTuple):
     pairs: tuple[tuple[str, str], ...]
     defensive: bool = False
 
@@ -56,7 +55,9 @@ def target_weights(bars: np.ndarray, symbols: tuple[str, ...], trial: Trial, exc
     """Return target weights indexed by the completed signal close, not execution date."""
     if bars.ndim != 3 or bars.shape[1:] != (len(symbols), 6) or len(bars) <= CARRY_WINDOW:
         raise ValueError("ETF panel must have (sessions, symbols, 6) with a complete carry window")
-    closes = bars[..., 3]
+    # The pack's column selection and the shock copy have different strides. Use one
+    # reduction order so equal past bars produce bitwise equal targets.
+    closes = np.ascontiguousarray(bars[..., 3])
     if len(set(symbols)) != len(symbols) or not np.isfinite(closes).all() or np.any(closes <= 0):
         raise ValueError("ETF signals require distinct symbols and complete positive closes")
     column = {symbol: i for i, symbol in enumerate(symbols)}
@@ -96,8 +97,7 @@ def target_weights(bars: np.ndarray, symbols: tuple[str, ...], trial: Trial, exc
     return weights
 
 
-@dataclass(frozen=True)
-class Replay:
+class Replay(NamedTuple):
     returns: np.ndarray
     one_way_turnover: np.ndarray
     submitted: np.ndarray  # Signed whole units, sized before the execution session opens.
@@ -109,7 +109,7 @@ class Replay:
 
 def replay(bars: np.ndarray, aims: np.ndarray, bps: int) -> Replay:
     """Use the completed close and NAV to size shares. The open can only price or reject them."""
-    opens, closes = bars[..., 0], bars[..., 3]
+    opens, closes = (np.ascontiguousarray(bars[..., column]) for column in (0, 3))
     if (
         aims.shape != closes.shape
         or not np.isfinite(aims).all()

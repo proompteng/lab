@@ -129,6 +129,23 @@ def test_all_six_rules_are_cash_funded_and_canonical_builders_ignore_training_me
     assert len(_cpcv(paths, 1)["test_groups"]) == 20
 
 
+def test_playground_future_shock_is_bitwise_causal_across_array_layouts():
+    rng = np.random.default_rng(2)
+    closes = 100 * np.exp(rng.normal(0.002, 0.08, (400, len(SYMBOLS))).cumsum(axis=0))
+    bars = _bars(closes)[:, np.arange(len(SYMBOLS))]
+    t = 210
+    altered = future_shock(bars, t)
+    assert bars.strides != altered.strides
+
+    dates = (np.datetime64("2022-01-01", "D") + np.arange(len(bars))).astype(str)
+    mask = np.ones(len(bars), dtype=bool)
+    build = TRIALS["metal-dollar-inflation"]
+    first, shocked = build(dates, SYMBOLS, bars, mask), build(dates, SYMBOLS, altered, mask)
+    assert first[0][: t + 1].any()
+    for before, after in zip(first, shocked, strict=True):
+        assert before[: t + 1].tobytes() == after[: t + 1].tobytes()
+
+
 def test_volatility_management_caps_a_winning_pair_using_only_its_completed_returns():
     col = SYMBOLS.index("SLV")
     slopes = np.full(len(SYMBOLS), 0.0001)
