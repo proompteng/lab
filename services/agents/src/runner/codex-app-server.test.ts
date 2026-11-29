@@ -14,7 +14,7 @@ import {
   type Turn,
 } from '@proompteng/codex'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { extractRunnerStatusFromJobPods } from '../server/agents-controller/runner-status'
+import { observeJobRunner } from '../server/agents-controller/runner-status'
 import { RUNNER_STATUS_EVENT, RUNNER_TERMINATION_BYTES } from '../runner-status'
 import { resolveWorkspaceMirrorPath } from '../workspace-cache'
 
@@ -344,10 +344,10 @@ describe('codex app-server runner adapter', () => {
       })),
       logs: vi.fn(async () => `${logs}later diagnostic\n`),
     }
-    const retained = await extractRunnerStatusFromJobPods(kube, 'agents', 'job')
+    const { status: retained } = await observeJobRunner(kube, 'agents', 'job')
     expect(retained).toMatchObject({
       status: 'succeeded',
-      telemetry: { state: 'finished' },
+      telemetry: { state: 'finished', trajectory: { commandTotal: 0, commandFailed: 0, inferredTurns: 0 } },
       result: { text: '界'.repeat(256) },
     })
     expect(retained?.artifacts?.outputArtifacts).toHaveLength(3)

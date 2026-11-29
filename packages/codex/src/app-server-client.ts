@@ -81,6 +81,7 @@ type JsonRpcRequestMethod =
   | 'turn/steer'
 type JsonRpcRequest = { id: RequestId; method: JsonRpcRequestMethod; params: unknown }
 type JsonRpcNotification = { method: string; params?: unknown }
+type AppServerLogLevel = 'debug' | 'info' | 'warn' | 'error'
 type JsonRpcErrorObject = { code?: unknown; message?: unknown; data?: unknown }
 
 export type StreamDelta =
@@ -106,6 +107,7 @@ export type StreamDelta =
 type ToolPayload = Omit<Extract<StreamDelta, { type: 'tool' }>, 'type'>
 
 type TurnStream = {
+  threadId: string
   push: (delta: StreamDelta) => void
   complete: (turn: Turn | null) => void
   fail: (error: unknown) => void
@@ -158,8 +160,8 @@ export type CodexAppServerOptions = {
    */
   persistExtendedHistory?: boolean
   clientInfo?: ClientInfo
-  logger?: (level: 'info' | 'warn' | 'error', message: string, meta?: Record<string, unknown>) => void
-  onNotification?: (notification: { method: string; params?: unknown }) => void
+  logger?: (level: AppServerLogLevel, message: string, meta?: Record<string, unknown>) => void
+  onNotification?: (notification: JsonRpcNotification & { inferredTurn?: boolean }) => void
   onRequestUserInput?: (
     params: ToolRequestUserInputParams,
   ) => ToolRequestUserInputResponse | Promise<ToolRequestUserInputResponse>
@@ -315,7 +317,7 @@ const streamErrorToError = (payload: unknown): Error => {
   return jsonRpcErrorToError(payload)
 }
 
-const createTurnStream = (): TurnStream => {
+const createTurnStream = (threadId: string): TurnStream => {
   const queue: Array<StreamDelta | { done: true; turn: Turn | null } | { failed: true; error: unknown }> = []
   let resolver: (() => void) | null = null
   let closed = false
@@ -373,6 +375,7 @@ const createTurnStream = (): TurnStream => {
   })()
 
   stream = {
+    threadId,
     push,
     complete,
     fail,
@@ -783,7 +786,7 @@ export class CodexAppServerClient {
       collaborationMode: null,
     }
 
-    const stream = createTurnStream()
+    const stream = createTurnStream(activeThreadId)
     this.pendingTurnStreams.set(activeThreadId, stream)
 
     let turnResp: TurnStartResponse
@@ -1105,9 +1108,27 @@ export class CodexAppServerClient {
     })
   }
 
-  private handleNotification(notification: JsonRpcNotification): void {
+  private handleNotification(raw: JsonRpcNotification): void {
+    const { method } = raw
+    let notification: JsonRpcNotification & { inferredTurn?: boolean } = raw
+    if (
+      raw.params &&
+      typeof raw.params === 'object' &&
+      (method.startsWith('item/') || method === 'thread/tokenUsage/updated') &&
+      !('turnId' in raw.params && typeof raw.params.turnId === 'string')
+    ) {
+      const explicit = this.findTurnId(raw.params)
+      const binding = explicit ? undefined : this.resolveTurnStream(raw.params)
+      const turnId = explicit ?? (binding?.turnId.startsWith('pending:') ? undefined : binding?.turnId)
+      if (turnId) {
+        notification = {
+          ...raw,
+          params: { ...raw.params, threadId: this.findThreadId(raw.params) ?? binding?.stream.threadId, turnId },
+          ...(binding?.inferred ? { inferredTurn: true } : {}),
+        }
+      }
+    }
     this.onNotification?.(notification)
-    const { method } = notification
     const params = notification.params
 
     const routeToStream = (
@@ -1120,7 +1141,7 @@ export class CodexAppServerClient {
       if (!resolved) {
         const activeTurnIds = Array.from(this.turnStreams.keys())
         const turnId = this.findTurnId(targetParams)
-        this.log('info', 'dropping notification for inactive turn stream', {
+        this.log('debug', 'dropping notification for inactive turn stream', {
           method,
           turnId,
           activeTurnIds,
@@ -1135,7 +1156,7 @@ export class CodexAppServerClient {
       if (!delta) return
       routeToStream(params, (stream) => {
         if (stream.lastReasoningDelta === delta) {
-          this.log('info', 'skipping duplicate reasoning delta', { delta })
+          this.log('debug', 'skipping duplicate reasoning delta', { deltaBytes: delta.length })
           return
         }
         stream.lastReasoningDelta = delta
@@ -1148,7 +1169,7 @@ export class CodexAppServerClient {
         targetParams,
         (stream) => {
           if (stream.lastMessageDelta === delta) {
-            this.log('info', 'skipping duplicate agent message delta', {
+            this.log('debug', 'skipping duplicate agent message delta', {
               method,
               deltaBytes: delta.length,
             })
@@ -1159,7 +1180,7 @@ export class CodexAppServerClient {
           for (const piece of pieces) {
             if (piece.type === 'message') {
               if (stream.lastMessageDelta === piece.delta) {
-                this.log('info', 'skipping duplicate split agent message delta', {
+                this.log('debug', 'skipping duplicate split agent message delta', {
                   method,
                   deltaBytes: piece.delta.length,
                 })
@@ -1171,7 +1192,7 @@ export class CodexAppServerClient {
             }
 
             if (stream.lastReasoningDelta === piece.delta) {
-              this.log('info', 'skipping duplicate split reasoning delta', {
+              this.log('debug', 'skipping duplicate split reasoning delta', {
                 method,
                 deltaBytes: piece.delta.length,
               })
@@ -1505,14 +1526,18 @@ export class CodexAppServerClient {
       case 'item/agentMessage/delta': {
         const params = notification.params as AgentMessageDeltaNotification
         pushMessage(params, params.delta, { trackItem: true })
-        this.log('info', 'agent message delta', { deltaBytes: params.delta.length })
+        this.log('debug', 'agent message delta', { deltaBytes: params.delta.length })
         break
       }
       case 'item/reasoning/summaryTextDelta':
       case 'item/reasoning/textDelta': {
         const params = notification.params as { delta?: string }
         if (params?.delta) pushReasoning(params.delta)
-        this.log('info', 'agent reasoning delta', { method, params: notification.params })
+        this.log('debug', 'agent reasoning delta', { method, deltaBytes: params?.delta?.length })
+        break
+      }
+      case 'item/reasoning/summaryPartAdded': {
+        this.log('debug', 'codex app-server notification', { method })
         break
       }
       case 'turn/completed': {
@@ -1520,7 +1545,7 @@ export class CodexAppServerClient {
         this.threadLastTurns.set(params.threadId, params.turn)
         this.notifyThreadStatusWaiters()
         const turnId = this.findTurnId(params) ?? params.turn.id
-        this.reconcileActiveTurnId(turnId)
+        this.reconcileActiveTurnId(turnId, params.threadId)
         const resolved = this.resolveTurnStream(params) ?? { stream: this.turnStreams.get(turnId), turnId }
         if (resolved.stream) {
           if (params.turn.status === 'failed') {
@@ -1544,8 +1569,8 @@ export class CodexAppServerClient {
         break
       }
       case 'turn/started': {
-        const params = notification.params as { turn: Turn }
-        this.reconcileActiveTurnId(params.turn.id)
+        const params = notification.params as { turn: Turn; threadId: string }
+        if (!this.pendingTurnStreams.has(params.threadId)) this.reconcileActiveTurnId(params.turn.id, params.threadId)
         this.log('info', 'turn started', { turnId: params.turn.id })
         break
       }
@@ -1655,10 +1680,11 @@ export class CodexAppServerClient {
       }
       case 'account/rateLimits/updated': {
         const params = notification.params as AccountRateLimitsUpdatedNotification
-        routeToStream(params, (stream) => {
-          stream.push({ type: 'rate_limits', rateLimits: params.rateLimits })
-        })
-        this.log('info', 'account rate limits updated', { params })
+        // Quota is account-scoped. Preserve the single-stream update without treating it as turn inference.
+        if (this.turnStreams.size === 1) {
+          this.turnStreams.values().next().value?.push({ type: 'rate_limits', rateLimits: params.rateLimits })
+        }
+        this.log('debug', 'account rate limits updated')
         break
       }
       case 'error': {
@@ -1668,7 +1694,7 @@ export class CodexAppServerClient {
           notification.params !== null &&
           (notification.params as { willRetry?: unknown }).willRetry === true
         const notificationTurnId = this.findTurnId(notification.params)
-        if (notificationTurnId) this.reconcileActiveTurnId(notificationTurnId)
+        if (notificationTurnId) this.reconcileActiveTurnId(notificationTurnId, this.findThreadId(notification.params))
         const resolved = this.resolveTurnStream(notification.params)
         if (resolved) {
           resolved.stream.push({ type: 'error', error: errorPayload })
@@ -1699,7 +1725,6 @@ export class CodexAppServerClient {
     if (!params || typeof params !== 'object') return null
     const obj = params as { [key: string]: unknown }
 
-    if (typeof obj.id === 'string') return obj.id
     if (typeof obj.turnId === 'string') return obj.turnId
     if (typeof obj.turn_id === 'string') return obj.turn_id
     if (obj.turn && typeof (obj.turn as { id?: unknown }).id === 'string') return (obj.turn as { id: string }).id
@@ -1714,7 +1739,7 @@ export class CodexAppServerClient {
       if (typeof msg.turnID === 'string') return msg.turnID
     }
 
-    return null
+    return typeof obj.id === 'string' ? obj.id : null
   }
 
   private findThreadId(params: unknown): string | null {
@@ -1769,15 +1794,15 @@ export class CodexAppServerClient {
     return null
   }
 
-  private resolveTurnStream(params: unknown): { stream: TurnStream; turnId: string } | null {
+  private resolveTurnStream(params: unknown): { stream: TurnStream; turnId: string; inferred?: boolean } | null {
     const turnIdFromParams = this.findTurnId(params)
     const itemIdFromParams = this.findItemId(params)
-    let turnId = turnIdFromParams ?? (itemIdFromParams ? (this.itemTurnMap.get(itemIdFromParams) ?? null) : null)
+    const turnId = turnIdFromParams ?? (itemIdFromParams ? (this.itemTurnMap.get(itemIdFromParams) ?? null) : null)
     const threadId = this.findThreadId(params)
 
     if (turnId) {
       const stream = this.turnStreams.get(turnId)
-      if (stream) return { stream, turnId }
+      if (stream && (!threadId || stream.threadId === threadId)) return { stream, turnId }
     }
 
     if (threadId) {
@@ -1796,25 +1821,20 @@ export class CodexAppServerClient {
       }
     }
 
-    if (!turnId) {
-      const activeTurnIds = Array.from(this.turnStreams.keys())
-      if (activeTurnIds.length !== 1) {
-        this.log('info', 'ignoring notification without turnId; multiple active turns', { activeTurnIds })
-        return null
-      }
-      const [onlyActive] = activeTurnIds
-      if (!onlyActive) return null
-      turnId = onlyActive
-      this.log('info', 'inferring turn for notification without turnId', { activeTurnIds, inferredTurnId: onlyActive })
-    }
-    const stream = this.turnStreams.get(turnId)
-    if (!stream) return null
-    return { stream, turnId }
+    if (turnId) return null
+    const candidates = [...this.turnStreams].filter(([, stream]) => !threadId || stream.threadId === threadId)
+    if (candidates.length !== 1 || (!threadId && this.pendingTurnStreams.size > 0)) return null
+    const [boundTurnId, stream] = candidates[0]!
+    if (threadId) return { stream, turnId: boundTurnId }
+    this.log('debug', 'inferring turn for notification without turnId', { inferredTurnId: boundTurnId })
+    return { stream, turnId: boundTurnId, inferred: true }
   }
 
-  private reconcileActiveTurnId(turnId: string): void {
+  private reconcileActiveTurnId(turnId: string, threadId: string | null): void {
     if (this.turnStreams.has(turnId)) return
-    const activeTurnIds = Array.from(this.turnStreams.keys())
+    const activeTurnIds = [...this.turnStreams]
+      .filter(([, stream]) => !threadId || stream.threadId === threadId)
+      .map(([id]) => id)
     if (activeTurnIds.length !== 1) return
     const [previousTurnId] = activeTurnIds
     if (!previousTurnId || previousTurnId === turnId) return
@@ -1842,31 +1862,15 @@ export class CodexAppServerClient {
   }
 
   private trackItemFromParams(params: unknown): void {
-    let turnId = this.findTurnId(params)
+    const turnId = this.findTurnId(params)
     const itemId = this.findItemId(params)
-    if (!itemId) return
-
-    if (!turnId) {
-      const activeTurnIds = Array.from(this.turnStreams.keys())
-      if (activeTurnIds.length !== 1) {
-        this.log('info', 'ignoring item notification without turnId', { itemId, activeTurnIds })
-        return
-      }
-
-      const [inferred] = activeTurnIds
-      if (!inferred || !this.turnStreams.has(inferred)) return
-
-      this.log('info', 'inferring turn for item without turnId', {
-        itemId,
-        inferredTurnId: inferred,
-        activeTurnIds,
-      })
-      turnId = inferred
+    if (
+      turnId &&
+      itemId &&
+      (this.turnStreams.has(turnId) || this.pendingTurnStreams.has(this.findThreadId(params) ?? ''))
+    ) {
+      this.trackItemForTurn(turnId, itemId)
     }
-
-    if (!turnId) return
-
-    this.trackItemForTurn(turnId, itemId)
   }
 
   private trackItemForTurn(turnId: string, itemId: string): void {
@@ -1940,11 +1944,12 @@ export class CodexAppServerClient {
     return promise
   }
 
-  private log(level: 'info' | 'warn' | 'error', message: string, meta?: Record<string, unknown>): void {
+  private log(level: AppServerLogLevel, message: string, meta?: Record<string, unknown>): void {
     if (this.logger) {
       this.logger(level, message, meta)
       return
     }
+    if (level === 'debug' && process.env.CODEX_LOG_LEVEL !== 'debug') return
 
     const entry = {
       ts: new Date().toISOString(),

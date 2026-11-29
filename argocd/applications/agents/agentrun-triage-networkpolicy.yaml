@@ -67,3 +67,57 @@ spec:
           protocol: UDP
         - port: 53
           protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: codex-runner-tempo-egress
+  namespace: agents
+spec:
+  podSelector:
+    matchLabels:
+      agents.proompteng.ai/provider: codex
+    matchExpressions:
+      - key: agents.proompteng.ai/run-uid
+        operator: Exists
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tempo
+              app.kubernetes.io/instance: observability-tempo-v3
+              app.kubernetes.io/component: distributor
+      ports:
+        - port: 4318
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: codex-runner-tempo-egress
+  namespace: synthesis
+spec:
+  podSelector:
+    matchLabels:
+      agents.proompteng.ai/provider: codex
+    matchExpressions:
+      - key: agents.proompteng.ai/run-uid
+        operator: Exists
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tempo
+              app.kubernetes.io/instance: observability-tempo-v3
+              app.kubernetes.io/component: distributor
+      ports:
+        - port: 4318
+          protocol: TCP

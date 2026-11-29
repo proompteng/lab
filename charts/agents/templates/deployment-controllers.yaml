@@ -20,6 +20,9 @@
 {{- with .Values.telemetry.otlpEndpoint -}}
 {{- $_ := set $envVars "OTEL_EXPORTER_OTLP_ENDPOINT" . -}}
 {{- end -}}
+{{- if and .Values.telemetry.runnerTracingEnabled .Values.telemetry.otlpEndpoint -}}
+{{- $_ := set $envVars "AGENTS_CODEX_RUNNER_OTLP_ENDPOINT" .Values.telemetry.otlpEndpoint -}}
+{{- end -}}
 {{- if not (hasKey $envVars "AGENTS_MIGRATIONS") -}}
 {{- $_ := set $envVars "AGENTS_MIGRATIONS" "skip" -}}
 {{- end -}}

@@ -34,11 +34,13 @@ import {
 
 import { uploadOutputArtifacts } from './artifact-upload'
 import { createCodexSteering } from './codex-steering'
+import { readRunnerDiskUsage } from './disk-usage'
 import { checkCodexAuth, checkCodexExecutable, checkWorkspaceDirectory, readRunnerInputFile } from './preflight'
 import { type CommandOptions, type CommandResult, type CommandRunner, runProcessCommand } from './process-command'
 import { redactCredentials, runnerErrorMessage, stringifyRunnerOutput } from '../runner-redact'
 import { createRemoteFlushDeadline, runnerSignalExitCode, waitWithSignal } from './shutdown'
 import { createRunnerTelemetry, createTelemetryPublisher } from './telemetry'
+import { createTrajectoryTracing } from './trajectory-tracing'
 import { createRunnerSteering, createSteeringTransport, steeringPrompt, type SteeringTransport } from './steering'
 import { createWorkspaceDiffReader } from './workspace-diff'
 import {
@@ -1489,17 +1491,19 @@ export const runCodexAppServerAdapter = async (
     telemetry: null,
   }
   const remoteFlush = createRemoteFlushDeadline(options.abortSignal)
+  let tracing: ReturnType<typeof createTrajectoryTracing>
 
   try {
     state.logStream = await openLog(logPath).catch((cause: unknown) => {
       throw new CodexRunnerLogError({ operation: 'open-log', path: logPath, cause })
     })
-    const publishTelemetry = options.publishTelemetry ?? createTelemetryPublisher()
     const write = (line: string) => {
       state.logStream?.stream.write(line)
       process.stdout.write(line)
     }
+    const publishTelemetry = options.publishTelemetry ?? createTelemetryPublisher(process.env, fetch, write)
     const logger: NonNullable<CodexAppServerOptions['logger']> = (level, message, meta) => {
+      if (level === 'debug' && process.env.CODEX_LOG_LEVEL !== 'debug') return
       // Notification payloads must go through telemetry, which redacts across chunks.
       write(
         `${stringifyRunnerOutput({
@@ -1522,6 +1526,13 @@ export const runCodexAppServerAdapter = async (
         })}\n`,
       )
     }
+    const run = process.env.AGENT_RUN_NAME
+    if (run)
+      tracing = createTrajectoryTracing(process.env, (message) => {
+        write(
+          `${stringifyRunnerOutput({ ts: now().toISOString(), level: 'warn', component: 'runner-tracing', message })}\n`,
+        )
+      })
     const reportStartupPhase: ReportStartupPhase = (phase, started, outcome = 'ok') => {
       const finished = performance.now()
       write(
@@ -1538,12 +1549,27 @@ export const runCodexAppServerAdapter = async (
         })}\n`,
       )
     }
+    const diskLimit = Number(process.env.AGENTS_RUNNER_DISK_LIMIT_BYTES)
     state.telemetry = createRunnerTelemetry({
       model: adapter.model,
       effort: adapter.effort,
       now,
       podName: process.env.AGENT_RUN_POD_NAME,
       signal: options.abortSignal,
+      trajectory: {
+        readDisk: (signal) => readRunnerDiskUsage(process.env.AGENTS_RUNNER_DISK_SCRATCH, signal),
+        diskLimitBytes: Number.isSafeInteger(diskLimit) && diskLimit > 0 ? diskLimit : null,
+      },
+      ...(tracing && run
+        ? {
+            trace: {
+              tracer: tracing.tracer,
+              run,
+              namespace: process.env.AGENT_RUN_NAMESPACE,
+              uid: process.env.AGENT_RUN_UID,
+            },
+          }
+        : {}),
       readDiff: (signal) => state.readDiff?.(signal) ?? Promise.resolve(null),
       publish: async (snapshot, signal) => {
         const workspaceTmpfsUsedBytes = await readRunnerWorkspaceTmpfsBytes()
@@ -1636,6 +1662,11 @@ export const runCodexAppServerAdapter = async (
       }
     }
     // The terminal heartbeat is queued synchronously before closing the log for upload.
+    if (!options.abortSignal?.aborted) {
+      await waitWithSignal(state.telemetry?.refreshDisk(signal) ?? Promise.resolve(), AbortSignal.timeout(800)).catch(
+        () => undefined,
+      )
+    }
     const [telemetry, stopError, artifactError] = await Promise.all([
       state.telemetry?.finish(signal),
       stopClient(),
@@ -1697,6 +1728,8 @@ export const runCodexAppServerAdapter = async (
         process.stderr.write(`failed to write Codex app-server runner status: ${describeRunnerError(statusError)}\n`)
       }
     }
+    state.telemetry?.finishTrace(cancelled ? 'cancelled' : exitCode === 0 ? 'succeeded' : 'failed')
+    await tracing?.close()
   }
 
   if (caughtError) {

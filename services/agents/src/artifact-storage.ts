@@ -36,6 +36,14 @@ const firstNonEmpty = (...values: Array<string | undefined | null>) => {
   return null
 }
 
+export class ArtifactUploadConfigurationError extends Error {
+  constructor(readonly missingCredentials: boolean) {
+    super(
+      'artifact upload requires AGENTS_ARTIFACTS_ENDPOINT, AGENTS_ARTIFACTS_ACCESS_KEY_ID, AGENTS_ARTIFACTS_SECRET_ACCESS_KEY, and AGENTS_ARTIFACTS_BUCKET',
+    )
+  }
+}
+
 export const resolveArtifactUploadConfig = (
   env: Record<string, string | undefined> = process.env,
 ): ArtifactUploadConfig | null => {
@@ -60,9 +68,7 @@ export const resolveArtifactUploadConfig = (
   const bucket = firstNonEmpty(env.AGENTS_ARTIFACTS_BUCKET, env.MINIO_BUCKET, env.ARTIFACT_BUCKET)
   if (!endpointRaw && !accessKey && !secretKey && !bucket) return null
   if (!endpointRaw || !accessKey || !secretKey || !bucket) {
-    throw new Error(
-      'artifact upload requires AGENTS_ARTIFACTS_ENDPOINT, AGENTS_ARTIFACTS_ACCESS_KEY_ID, AGENTS_ARTIFACTS_SECRET_ACCESS_KEY, and AGENTS_ARTIFACTS_BUCKET',
-    )
+    throw new ArtifactUploadConfigurationError(!accessKey || !secretKey)
   }
 
   const explicitSecure = parseBool(env.AGENTS_ARTIFACTS_SECURE) || parseBool(env.MINIO_SECURE)

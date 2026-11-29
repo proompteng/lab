@@ -1,6 +1,7 @@
-import type { AgentRunSteeringDirective } from '../steering/schema'
+import { type Span, SpanStatusCode, type Tracer } from '@proompteng/otel/sdk-trace'
 
-import { putS3Object, resolveArtifactUploadConfig } from '../artifact-storage'
+import { ArtifactUploadConfigurationError, putS3Object, resolveArtifactUploadConfig } from '../artifact-storage'
+import type { AgentRunSteeringDirective } from '../steering/schema'
 
 import { runnerQuotaSchema, runnerUsageSchema, runnerTelemetryKey, type RunnerTelemetry } from '../runner-telemetry'
 
@@ -12,7 +13,7 @@ const HEARTBEAT_INTERVAL_MS = 30_000
 const TELEMETRY_PUT_TIMEOUT_MS = 8_000
 const MAX_DELTA_CHARS = 65_536
 
-type Notification = { method: string; params?: unknown }
+type Notification = { method: string; params?: unknown; inferredTurn?: boolean }
 type Tool = RunnerTelemetry['activeTools'][number]
 type DeltaType = 'output' | 'message' | 'reasoning'
 type Options = {
@@ -24,6 +25,11 @@ type Options = {
   heartbeatIntervalMs?: number
   publish?: (snapshot: RunnerTelemetry, signal?: AbortSignal) => Promise<void>
   signal?: AbortSignal
+  trajectory?: {
+    readDisk: (signal?: AbortSignal) => Promise<number | null>
+    diskLimitBytes: number | null
+  }
+  trace?: { tracer: Tracer; run: string; namespace?: string; uid?: string }
   write: (line: string) => void
 }
 
@@ -47,6 +53,19 @@ export const createRunnerTelemetry = (options: Options) => {
   const now = options.now ?? (() => new Date())
   const startedAt = now().toISOString()
   const active = new Map<string, Tool>()
+  const toolSpans = new Map<string, Span>()
+  const completedTools = new Set<string>()
+  const inferredTurns = new Set<string>()
+  const rootSpan = options.trace?.tracer.startSpan('agents.agentrun', {
+    startTime: Date.parse(startedAt),
+    attributes: {
+      'agent.run': options.trace.run,
+      ...(options.trace.namespace ? { 'k8s.namespace.name': options.trace.namespace } : {}),
+      ...(options.trace.uid ? { 'agent.run.uid': options.trace.uid } : {}),
+    },
+  })
+  const traceId = rootSpan?.spanContext().traceId
+  let turnSpan: Span | undefined
   const mcp = new Map<string, NonNullable<RunnerTelemetry['mcpTools']>[number]>()
   const recent: NonNullable<RunnerTelemetry['recentEvents']> = []
   const streamedOutput = new Set<string>()
@@ -54,6 +73,18 @@ export const createRunnerTelemetry = (options: Options) => {
   let inFlight: Promise<void> | undefined
   let timer: ReturnType<typeof setInterval> | undefined
   let completion: Promise<RunnerTelemetry> | undefined
+  let diskReading: Promise<void> | undefined
+  const trajectory: RunnerTelemetry['trajectory'] = options.trajectory && {
+    diskUsedBytes: null,
+    diskLimitBytes: options.trajectory.diskLimitBytes,
+    diskWarnAt75Pct: null,
+    commandTotal: 0,
+    commandFailed: 0,
+    mcpCallErrors: 0,
+    slowestToolMs: null,
+    tokenCacheHitRatio: null,
+    inferredTurns: 0,
+  }
   const current: RunnerTelemetry = {
     version: 1,
     state: 'starting',
@@ -80,6 +111,8 @@ export const createRunnerTelemetry = (options: Options) => {
     activeToolCount: active.size,
     recentEvents: [...recent],
     mcpTools: [...mcp.values()].map((count) => ({ ...count })),
+    ...(trajectory ? { trajectory: { ...trajectory } } : {}),
+    ...(traceId ? { traceId } : {}),
   })
   const emit = (event: Record<string, unknown>) =>
     options.write(`${stringifyRunnerOutput({ ts: now().toISOString(), event })}\n`)
@@ -150,13 +183,36 @@ export const createRunnerTelemetry = (options: Options) => {
   const emitHeartbeat = () => {
     current.heartbeatAt = now().toISOString()
     const value = snapshot()
-    emit({ type: 'heartbeat', telemetry: value })
+    options.write(
+      `${stringifyRunnerOutput({
+        ts: current.heartbeatAt,
+        ...(traceId ? { trace_id: traceId } : {}),
+        event: { type: 'heartbeat', telemetry: value },
+      })}\n`,
+    )
     return value
+  }
+  const refreshDisk = (signal?: AbortSignal) => {
+    if (!options.trajectory || !trajectory || signal?.aborted) return
+    const readDisk = options.trajectory.readDisk
+    diskReading ??= Promise.resolve()
+      .then(() => readDisk(signal))
+      .catch(() => null)
+      .then((used) => {
+        trajectory.diskUsedBytes = used
+        trajectory.diskWarnAt75Pct =
+          used !== null && trajectory.diskLimitBytes !== null ? used >= trajectory.diskLimitBytes * 0.75 : null
+      })
+      .finally(() => {
+        diskReading = undefined
+      })
+    return diskReading
   }
   const flush = () => {
     if (completion || options.signal?.aborted) return
     // The heartbeat is independent of the diff read and object-store write.
     const value = emitHeartbeat()
+    void refreshDisk(options.signal)
     const publishBeat = () =>
       options.readDiff
         ? refreshDiff(options.signal).then(() => publish({ ...value, diff: current.diff }, options.signal))
@@ -168,7 +224,20 @@ export const createRunnerTelemetry = (options: Options) => {
       })
     return inFlight
   }
-  const observe = ({ method, params: raw }: Notification) => {
+  const finishTurn = (at: number, outcome: string) => {
+    for (const span of toolSpans.values()) {
+      span.setAttribute('tool.outcome', 'incomplete')
+      span.end(at)
+    }
+    toolSpans.clear()
+    if (turnSpan) {
+      turnSpan.setAttribute('turn.outcome', outcome)
+      if (outcome === 'failed') turnSpan.setStatus({ code: SpanStatusCode.ERROR })
+      turnSpan.end(at)
+      turnSpan = undefined
+    }
+  }
+  const observe = ({ method, params: raw, inferredTurn }: Notification) => {
     if (completion) return
     const params = record(raw)
     const thread = text(params.threadId) || text(record(params.thread).id)
@@ -176,12 +245,25 @@ export const createRunnerTelemetry = (options: Options) => {
     if (thread) current.threadId = thread
     const turn = text(params.turnId) || text(record(params.turn).id)
     if (turn) current.turnId = turn
+    if (trajectory && inferredTurn && turn && !inferredTurns.has(turn)) {
+      inferredTurns.add(turn)
+      trajectory.inferredTurns++
+    }
     const at = now().toISOString()
     switch (method) {
       case 'turn/started':
         current.paused = false
         flushDeltas()
+        finishTurn(Date.parse(at), 'incomplete')
+        if (rootSpan && options.trace) {
+          turnSpan = options.trace.tracer.startSpan('codex.turn', {
+            parentSpan: rootSpan,
+            startTime: Date.parse(at),
+            attributes: { 'turn.id': turn },
+          })
+        }
         active.clear()
+        completedTools.clear()
         streamedOutput.clear()
         current.state = 'running'
         current.lastActivityAt = at
@@ -189,6 +271,7 @@ export const createRunnerTelemetry = (options: Options) => {
         break
       case 'turn/completed':
         flushDeltas()
+        finishTurn(Date.parse(at), text(record(params.turn).status) || 'unknown')
         active.clear()
         current.lastActivityAt = at
         emit({
@@ -214,12 +297,29 @@ export const createRunnerTelemetry = (options: Options) => {
           item.isError === true ||
           record(item.result).isError === true ||
           Boolean(item.error) ||
+          item.success === false ||
           (typeof item.exitCode === 'number' && item.exitCode !== 0)
         const started = method === 'item/started'
         const previous = active.get(id)
+        const measuredDurationMs =
+          typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) && item.durationMs >= 0
+            ? Math.round(item.durationMs)
+            : previous
+              ? Math.max(0, Date.parse(at) - Date.parse(previous.startedAt))
+              : undefined
         // Keep only tool names, not command arguments or file contents, in recent activity.
         const display = text(item.tool) || kind
         const label = server ? `${server}/${display}` : display
+        const spanAt = (startTime: number) =>
+          turnSpan &&
+          options.trace?.tracer.startSpan(server ? 'codex.mcp.call' : 'codex.tool', {
+            parentSpan: turnSpan,
+            startTime,
+            attributes: {
+              'tool.kind': kind,
+              ...(server ? { 'mcp.server': server, 'mcp.tool': display } : {}),
+            },
+          })
         current.lastActivityAt = at
         if (started) {
           if (!previous && server) countMcp(server)
@@ -229,6 +329,8 @@ export const createRunnerTelemetry = (options: Options) => {
             title: (server ? label : title).slice(0, 256),
             startedAt: previous?.startedAt ?? at,
           })
+          const span = previous ? undefined : spanAt(Date.parse(at))
+          if (span) toolSpans.set(id, span)
         } else {
           active.delete(id)
           if (server && !previous) countMcp(server)
@@ -236,9 +338,35 @@ export const createRunnerTelemetry = (options: Options) => {
             if (server) countMcp(server, true)
             current.errors = (current.errors ?? 0) + 1
           }
+          const firstCompletion = !completedTools.has(id)
+          if (firstCompletion) completedTools.add(id)
+          if (trajectory && firstCompletion) {
+            if (kind === 'commandExecution') {
+              trajectory.commandTotal++
+              if (failed) trajectory.commandFailed++
+            }
+            if (server && failed) trajectory.mcpCallErrors++
+            if (measuredDurationMs !== undefined) {
+              trajectory.slowestToolMs = Math.max(trajectory.slowestToolMs ?? 0, measuredDurationMs)
+            }
+          }
+          const span =
+            toolSpans.get(id) ??
+            (firstCompletion && measuredDurationMs !== undefined
+              ? spanAt(Math.max(Date.parse(startedAt), Date.parse(at) - measuredDurationMs))
+              : undefined)
+          if (span) {
+            span.setAttribute('tool.outcome', failed ? 'failed' : 'completed')
+            if (typeof item.exitCode === 'number') span.setAttribute('tool.exit_code', item.exitCode)
+            if (failed) span.setStatus({ code: SpanStatusCode.ERROR })
+            span.end(Date.parse(at))
+            toolSpans.delete(id)
+          }
         }
         remember('tool', `${started ? 'Started' : failed ? 'Failed' : 'Completed'} ${label}`)
         const output = typeof item.aggregatedOutput === 'string' ? redactCredentials(item.aggregatedOutput) : ''
+        const durationMs =
+          typeof item.durationMs === 'number' ? item.durationMs : started ? undefined : measuredDurationMs
         emit({
           type: 'tool',
           id,
@@ -248,7 +376,7 @@ export const createRunnerTelemetry = (options: Options) => {
           ...(server ? { server } : {}),
           ...(failed ? { failed: true } : {}),
           ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
-          ...(typeof item.durationMs === 'number' ? { durationMs: item.durationMs } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
           ...(output && !streamedOutput.has(id)
             ? { output: output.slice(0, MAX_DELTA_CHARS), outputTruncated: output.length > MAX_DELTA_CHARS }
             : {}),
@@ -279,6 +407,14 @@ export const createRunnerTelemetry = (options: Options) => {
           return
         }
         current.usage = parsed.data
+        if (trajectory) {
+          const { inputTokens, cachedInputTokens } = parsed.data
+          trajectory.tokenCacheHitRatio = inputTokens > 0 ? Math.min(1, cachedInputTokens / inputTokens) : null
+          if (trajectory.tokenCacheHitRatio !== null) {
+            rootSpan?.setAttribute('tokens.cache_hit_ratio', trajectory.tokenCacheHitRatio)
+            turnSpan?.setAttribute('tokens.cache_hit_ratio', trajectory.tokenCacheHitRatio)
+          }
+        }
         current.lastActivityAt = at
         emit({ type: 'usage', usage: current.usage })
         break
@@ -311,6 +447,7 @@ export const createRunnerTelemetry = (options: Options) => {
     if (timer) clearInterval(timer)
     flushDeltas()
     active.clear()
+    finishTurn(now().getTime(), 'incomplete')
     current.state = 'finished'
     current.paused = false
     emitHeartbeat()
@@ -327,6 +464,12 @@ export const createRunnerTelemetry = (options: Options) => {
   return {
     observe,
     refreshDiff,
+    refreshDisk,
+    finishTrace: (outcome: string) => {
+      rootSpan?.setAttribute('agent.run.outcome', outcome)
+      if (outcome === 'failed') rootSpan?.setStatus({ code: SpanStatusCode.ERROR })
+      rootSpan?.end(now().getTime())
+    },
     setPaused: (paused: boolean) => {
       current.paused = paused
       void flush()
@@ -346,13 +489,29 @@ export const createRunnerTelemetry = (options: Options) => {
   }
 }
 
-export const createTelemetryPublisher = (env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch) => {
+export const createTelemetryPublisher = (
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+  write: (line: string) => void = (line) => process.stdout.write(line),
+) => {
   const namespace = env.AGENT_RUN_NAMESPACE
   const uid = env.AGENT_RUN_UID
   if (!namespace || !uid) return undefined
+  const notice = (level: string, type: string, message?: string) =>
+    write(`${stringifyRunnerOutput({ ts: new Date().toISOString(), level, event: { type, message } })}\n`)
+  let config
+  try {
+    config = resolveArtifactUploadConfig(env)
+  } catch (error) {
+    if (error instanceof ArtifactUploadConfigurationError && error.missingCredentials) {
+      notice('info', 'artifact_upload_disabled_missing_credentials')
+    } else {
+      notice('warn', 'telemetry_error', runnerErrorMessage(error))
+    }
+    return undefined
+  }
+  if (!config) return undefined
   return async (snapshot: RunnerTelemetry, signal?: AbortSignal) => {
-    const config = resolveArtifactUploadConfig(env)
-    if (!config) return
     await putS3Object({
       config,
       key: runnerTelemetryKey(namespace, uid),
