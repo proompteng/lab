@@ -355,7 +355,7 @@ def _score_paths(tape, cpu, paths, labels, fit_sets):
             ],
         }
     if max(errors) >= 1e-12:
-        raise ValueError(f"GPU replay disagrees with OpeningReplay: {max(errors):.3g}")
+        raise ValueError(f"weekly replay disagrees with OpeningReplay: {max(errors):.3g}")
     return summary, float(max(errors))
 
 
@@ -381,7 +381,7 @@ def _causal_audit(data, arms, mixes, device):
                 prefix = pivot
             changed_arms = signal_arms(
                 torch.from_numpy(bars[..., 3]).to(device),
-                intraday_controls(torch.from_numpy(intra).to(device), fused=True),
+                intraday_controls(torch.from_numpy(intra).to(device), fused=device.type == "cuda"),
             )
             original_replay = OpeningReplay(data.dates[: pivot + 1], data.bars[: pivot + 1])
             altered_replay = OpeningReplay(data.dates[: pivot + 1], bars[: pivot + 1])
@@ -409,16 +409,14 @@ def _causal_audit(data, arms, mixes, device):
     return evidence
 
 
-def develop(data: DevTensor) -> dict:
-    """Run the prespecified full GPU development grid, including 30 refitted leave-outs."""
-    if not torch.cuda.is_available():
-        raise RuntimeError("ALPHA-27 scoring requires a CUDA device")
-    device = torch.device("cuda")
+def development_sweep(data: DevTensor, device: torch.device) -> dict:
+    """Run the prespecified development grid, including 30 refitted leave-outs."""
+    fused = device.type == "cuda"
     begin = time.monotonic()
     close = torch.from_numpy(data.bars[..., 3].copy()).to(device)
     intra = torch.from_numpy(data.intraday).to(device)
-    benchmark = _benchmark(intra)
-    arms = signal_arms(close, intraday_controls(intra, fused=True))
+    benchmark = _benchmark(intra) if fused else None
+    arms = signal_arms(close, intraday_controls(intra, fused=fused))
     tape, cpu = weekly_tape(data.dates, data.bars, device), OpeningReplay(data.dates, data.bars)
     shy = data.bars[:, ETFS.index("SHY"), 3]
     labels = np.column_stack((np.r_[0.0, shy[1:] / shy[:-1] - 1], data.baseline))
@@ -437,7 +435,7 @@ def develop(data: DevTensor) -> dict:
         errors.append(error)
     probes = _causal_audit(data, arms, checkpoints, device)
     for symbol in ETFS:
-        excluded = signal_arms(close, intraday_controls(intra, fused=True, exclude=symbol), exclude=symbol)
+        excluded = signal_arms(close, intraday_controls(intra, fused=fused, exclude=symbol), exclude=symbol)
         mix = fit_mixtures(tape, excluded, label_tensor, fit_sets[:1], starts)[0]
         path = targets(excluded, mix)
         if path[:, ETFS.index(symbol)].count_nonzero():
@@ -446,10 +444,10 @@ def develop(data: DevTensor) -> dict:
         leave_one_checkpoints[symbol] = mix.cpu().tolist()
         errors.append(error)
     return {
-        "device": torch.cuda.get_device_name(),
-        "cuda": torch.version.cuda,
+        "device": torch.cuda.get_device_name(device) if fused else "local-cpu",
+        "cuda": torch.version.cuda if fused else None,
         "torch": str(torch.__version__),
-        "triton": __import__("triton").__version__,
+        "triton": __import__("triton").__version__ if fused else None,
         "max_date": str(data.dates[-1]),
         "sessions": len(data.dates),
         "fit_seconds_including_features": fit_seconds,
@@ -462,3 +460,10 @@ def develop(data: DevTensor) -> dict:
         "checkpoints": {name: values.cpu().tolist() for name, values in checkpoints.items()},
         "leave_one_etf_out_checkpoints": leave_one_checkpoints,
     }
+
+
+def develop(data: DevTensor) -> dict:
+    """The Colab route never substitutes a CPU score for GPU evidence."""
+    if not torch.cuda.is_available():
+        raise RuntimeError("ALPHA-27 Colab scoring requires a CUDA device")
+    return development_sweep(data, torch.device("cuda"))

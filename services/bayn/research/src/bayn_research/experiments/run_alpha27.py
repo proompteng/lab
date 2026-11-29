@@ -32,6 +32,7 @@ from bayn_research.playground.colab_runner import (
     Payload,
     run_workload_on_bridge,
 )
+from bayn_research.playground.context import PROMOTION_GATES
 from bayn_research.playground.dev_pack import ROOT, load_daily, open_pack, sha256_file
 from bayn_research.validation.portfolio import OpeningReplay
 
@@ -328,13 +329,58 @@ def recursive(input_path: Path, checkpoint: Path, cohort_path: Path, registry: P
     return results
 
 
+def research_gates(sweep: dict, canonical: dict, discovery: dict) -> dict:
+    """Keep the extra ALPHA-27 vetoes separate from the shared canonical gates."""
+    chosen, leave_out = sweep["trials"][model.SELECTED], sweep["leave_one_etf_out"]
+    if set(leave_out) != set(ETFS) or set(discovery) != set(model.TRIAL_IDS):
+        raise ValueError("missing leave-one-out or recursive evidence")
+    for cost in ("5", "10"):
+        # Replay the frozen GPU fits independently; neither evaluator may silently drift.
+        np.testing.assert_allclose(
+            chosen[cost]["test_sharpe"], canonical["cpcv"][cost]["selected_test_sharpe"], rtol=0, atol=1e-10
+        )
+        np.testing.assert_allclose(
+            chosen[cost]["sharpe"], canonical["cost_surface"][cost]["sharpe"], rtol=0, atol=1e-10
+        )
+
+    def passes(costs):
+        for cost in ("5", "10"):
+            row = costs[cost]
+            if not (
+                row["sharpe"] is not None
+                and row["sharpe"] >= PROMOTION_GATES[f"sharpe_{cost}bp_min"]
+                and abs(row["rho_B0"]) < PROMOTION_GATES["abs_rho_b0_lt"]
+                and abs(row["rho_MacroV3"]) < PROMOTION_GATES["abs_rho_macro_v3_lt"]
+                and row["mean_log_growth_over_shy"] > 0
+            ):
+                return False
+        return True
+
+    failed_symbols = [name for name in ETFS if not passes(leave_out[name])]
+    gates = {
+        "canonical": all(canonical["dev_gates"].values()),
+        "strict_both_fees": passes(chosen),
+        "leave_one_etf_out": not failed_symbols,
+        "recursive": (
+            discovery[model.SELECTED]["verdict"] == "QUALIFIED_FOR_AUTHORITY_REVIEW"
+            and discovery[model.SELECTED]["grantsLiveCapitalAuthority"] is False
+        ),
+        "causal_orders": (
+            len(sweep["causality"]) == 6 and all(row["max_order_delta"] == 0 for row in sweep["causality"])
+        ),
+    }
+    return {"gates": gates, "leave_out_failures": failed_symbols, "sealed_looks": 0}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     for name, paths in {
         "prepare": ("pack", "output"),
         "colab": ("input", "sweep"),
+        "reference": ("input", "sweep"),
         "recursive": ("input", "sweep", "cohort", "registry", "work"),
+        "gates": ("sweep", "canonical", "discovery"),
     }.items():
         command = actions.add_parser(name)
         for path in paths:
@@ -345,8 +391,19 @@ def main() -> None:
         result = prepare(args.pack, args.output)
     elif args.action == "colab":
         result = asyncio.run(colab(args.input, args.sweep))
-    else:
+    elif args.action == "reference":
+        data = args.input.read_bytes()
+        sweep = model.development_sweep(load_tensor(io.BytesIO(data)), torch.device("cpu"))
+        sweep["tensor_sha256"] = hashlib.sha256(data).hexdigest()
+        with args.sweep.open("xb") as stream:
+            stream.write(gzip.compress(canonical_json_dumps(sweep).encode(), mtime=0))
+        result = {"device": sweep["device"], "max_date": sweep["max_date"], "sweep_sha256": sha256_file(args.sweep)}
+    elif args.action == "recursive":
         result = recursive(args.input, args.sweep, args.cohort, args.registry, args.work)
+    else:
+        with gzip.open(args.sweep, "rt", encoding="utf-8") as stream:
+            sweep = json.load(stream)
+        result = research_gates(sweep, json.loads(args.canonical.read_text()), json.loads(args.discovery.read_text()))
     print(canonical_json_dumps(result))
 
 

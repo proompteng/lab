@@ -253,3 +253,31 @@ def test_colab_retries_l4_without_probing_a100(tmp_path, monkeypatch, torch_lib)
     result = asyncio.run(run_alpha27.colab(tmp_path / "dev.npz", tmp_path / "sweep.json.gz"))
     assert result["fallback_attempts"] == {"L4": ["colab_runtime_limit_reached"]}
     assert calls == ["L4", "L4"] and delays == [65]
+
+
+def test_study_vetoes_boundary_correlation_and_requires_every_leave_out(torch_lib):
+    from bayn_research.experiments.run_alpha27 import research_gates
+    from bayn_research.models.etf_regime_loggrowth_gpu import SELECTED, TRIAL_IDS
+
+    row = {"sharpe": 1.2, "rho_B0": 0.01, "rho_MacroV3": -0.03, "mean_log_growth_over_shy": 0.001, "test_sharpe": [1.0]}
+    metrics = {"5": row, "10": row}
+    canonical = {
+        "cpcv": {"5": {"selected_test_sharpe": [1.0]}, "10": {"selected_test_sharpe": [1.0]}},
+        "cost_surface": metrics,
+        "dev_gates": {"representative_gate": True},
+    }
+    sweep = {
+        "trials": {SELECTED: metrics},
+        "leave_one_etf_out": {symbol: metrics for symbol in ETFS},
+        "causality": [{"max_order_delta": 0}] * 6,
+    }
+    recursive = {
+        name: {"verdict": "QUALIFIED_FOR_AUTHORITY_REVIEW", "grantsLiveCapitalAuthority": False} for name in TRIAL_IDS
+    }
+    assert all(research_gates(sweep, canonical, recursive)["gates"].values())
+    sweep["leave_one_etf_out"]["XLK"] = {"5": row, "10": {**row, "rho_B0": -0.20}}
+    decision = research_gates(sweep, canonical, recursive)
+    assert decision["leave_out_failures"] == ["XLK"] and not decision["gates"]["leave_one_etf_out"]
+    del sweep["leave_one_etf_out"]["GLD"]
+    with pytest.raises(ValueError, match="missing leave-one-out"):
+        research_gates(sweep, canonical, recursive)
