@@ -674,15 +674,81 @@ export type CommittedCohortRecord = typeof CommittedCohortRecordSchema.Type
 
 export const CohortRegistrySnapshotSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.cohort-registry.v1'),
+  lifetimeAlphaNumerator: PositiveIntegerSchema,
+  lifetimeAlphaDenominator: PositiveIntegerSchema,
   records: Schema.Array(CommittedCohortRecordSchema),
 })
 export type CohortRegistrySnapshot = typeof CohortRegistrySnapshotSchema.Type
 
+export interface CohortLifetimeAlphaBudget {
+  readonly alphaNumerator: number
+  readonly alphaDenominator: number
+}
+
+export const defaultCohortLifetimeAlphaBudget: CohortLifetimeAlphaBudget = {
+  alphaNumerator: 1,
+  alphaDenominator: 20,
+}
+
+const gcdBigInt = (a: bigint, b: bigint): bigint => {
+  let x = a < 0n ? -a : a
+  let y = b < 0n ? -b : b
+  while (y !== 0n) {
+    const t = x % y
+    x = y
+    y = t
+  }
+  return x
+}
+
+const validateCumulativeRegistryAlpha = (
+  entries: Iterable<{ readonly alphaNumerator: number; readonly alphaDenominator: number }>,
+  lifetime: CohortLifetimeAlphaBudget,
+): Result.Result<void, SystemAssessmentError> => {
+  const maxNum = BigInt(lifetime.alphaNumerator)
+  const maxDenom = BigInt(lifetime.alphaDenominator)
+  if (maxNum <= 0n || maxDenom <= 0n || maxNum > maxDenom) {
+    return Result.fail(
+      new SystemAssessmentError({
+        message: 'Cohort registry lifetime alpha requires 0 < alphaNumerator <= alphaDenominator',
+      }),
+    )
+  }
+  let sumNum = 0n
+  let sumDenom = 1n
+  for (const entry of entries) {
+    const num = BigInt(entry.alphaNumerator)
+    const denom = BigInt(entry.alphaDenominator)
+    if (num <= 0n || denom <= 0n || num > denom) {
+      return Result.fail(
+        new SystemAssessmentError({
+          message: 'Each registered cohort requires 0 < alphaNumerator <= alphaDenominator',
+        }),
+      )
+    }
+    const nextNum = sumNum * denom + num * sumDenom
+    const nextDenom = sumDenom * denom
+    const divisor = gcdBigInt(nextNum, nextDenom)
+    sumNum = nextNum / divisor
+    sumDenom = nextDenom / divisor
+  }
+  if (sumNum * maxDenom > maxNum * sumDenom) {
+    return Result.fail(
+      new SystemAssessmentError({
+        message: `Cumulative registered cohort alpha ${sumNum.toString()}/${sumDenom.toString()} exceeds lifetime registry budget ${maxNum.toString()}/${maxDenom.toString()}`,
+      }),
+    )
+  }
+  return Result.succeed(undefined)
+}
+
 /**
- * Single-assignment registry enforcing `cohortId -> cohortDigest` immutability across evaluations.
- * Rejects rebinding an existing `cohortId` to a different member roster or alpha budget after commitment.
+ * Single-assignment registry enforcing `cohortId -> cohortDigest` immutability AND cumulative
+ * lifetime FDR alpha conservation (`sum_g alpha_g <= lifetimeAlpha`) across all registered cohorts.
  */
 export interface CohortRegistry {
+  readonly lifetimeAlphaNumerator: number
+  readonly lifetimeAlphaDenominator: number
   register(cohort: RegisteredCohort, committedAt: string): Result.Result<CommittedCohortRecord, SystemAssessmentError>
   verifyCommitted(
     cohort: RegisteredCohort,
@@ -709,8 +775,10 @@ const cloneFrozenCohortRecord = (record: CommittedCohortRecord): CommittedCohort
 
 export const createCohortRegistry = (
   initialRecords: readonly CommittedCohortRecord[] = [],
+  lifetimeAlpha: CohortLifetimeAlphaBudget = defaultCohortLifetimeAlphaBudget,
 ): Result.Result<CohortRegistry, SystemAssessmentError> =>
   Result.gen(function* () {
+    yield* validateCumulativeRegistryAlpha([], lifetimeAlpha)
     const records = new Map<string, CommittedCohortRecord>()
 
     for (const raw of initialRecords) {
@@ -747,7 +815,14 @@ export const createCohortRegistry = (
       }
     }
 
+    yield* validateCumulativeRegistryAlpha(
+      [...records.values()].map((entry) => entry.cohort),
+      lifetimeAlpha,
+    )
+
     return {
+      lifetimeAlphaNumerator: lifetimeAlpha.alphaNumerator,
+      lifetimeAlphaDenominator: lifetimeAlpha.alphaDenominator,
       register(cohort, committedAt) {
         return Result.gen(function* () {
           const validTimestamp = yield* Schema.decodeUnknownResult(UtcInstantSchema)(committedAt).pipe(
@@ -768,6 +843,10 @@ export const createCohortRegistry = (
             }
             return cloneFrozenCohortRecord(existing)
           }
+          yield* validateCumulativeRegistryAlpha(
+            [...[...records.values()].map((entry) => entry.cohort), validCohort],
+            lifetimeAlpha,
+          )
           const created = cloneFrozenCohortRecord({
             schemaVersion: 'bayn.committed-cohort-record.v1',
             cohortId: validCohort.cohortId,
@@ -836,6 +915,8 @@ export const createCohortRegistry = (
       snapshot() {
         return Object.freeze({
           schemaVersion: 'bayn.cohort-registry.v1' as const,
+          lifetimeAlphaNumerator: lifetimeAlpha.alphaNumerator,
+          lifetimeAlphaDenominator: lifetimeAlpha.alphaDenominator,
           records: Object.freeze([...records.values()].map(cloneFrozenCohortRecord)),
         })
       },

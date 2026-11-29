@@ -562,49 +562,74 @@ export const computeDeflatedSharpeRatio = (input: {
   })
 }
 
-/** Solves `A x = b` via Gaussian elimination with partial pivoting (for small regularized second-moment matrices). */
-const solveLinearSystem = (matrix: readonly (readonly number[])[], rhs: readonly number[]): number[] | null => {
-  const n = rhs.length
-  const aug = matrix.map((row, idx) => [...row, rhs[idx] ?? 0])
-  for (let col = 0; col < n; col += 1) {
-    let pivotRow = col
-    let pivotAbs = Math.abs(aug[col]?.[col] ?? 0)
-    for (let r = col + 1; r < n; r += 1) {
-      const candidate = Math.abs(aug[r]?.[col] ?? 0)
-      if (candidate > pivotAbs) {
-        pivotAbs = candidate
-        pivotRow = r
+/**
+ * Unregularized orthogonal projection onto the linear span of `incumbentSleeveReturns` via
+ * Modified Gram-Schmidt under the empirical inner product `<u, v> = (1/n) sum_t u_t v_t`.
+ * Avoids ridge shrinkage bias that can otherwise manufacture positive marginal alpha for an
+ * exact duplicate or linear combination of incumbent sleeves.
+ */
+const orthogonalResidualFromIncumbentSpan = (
+  candidate: readonly number[],
+  incumbentRows: readonly (readonly number[])[],
+): Result.Result<
+  { readonly residual: readonly number[]; readonly residualSecondMoment: number },
+  RecursiveDiscoveryError
+> => {
+  const n = candidate.length
+  const basis: number[][] = []
+  for (const row of incumbentRows) {
+    const v = Array.from({ length: n }, (_, t) => row[t] ?? 0)
+    for (let t = 0; t < n; t += 1) {
+      if (!Number.isFinite(v[t])) {
+        return Result.fail(new RecursiveDiscoveryError({ message: 'Incumbent sleeve returns must be finite' }))
       }
     }
-    if (pivotAbs < 1e-14) return null
-    if (pivotRow !== col) {
-      const tmp = aug[col]
-      const swapped = aug[pivotRow]
-      if (tmp !== undefined && swapped !== undefined) {
-        aug[col] = swapped
-        aug[pivotRow] = tmp
-      }
+    for (const u of basis) {
+      let dot = 0
+      for (let t = 0; t < n; t += 1) dot += (v[t] ?? 0) * (u[t] ?? 0)
+      dot /= n
+      for (let t = 0; t < n; t += 1) v[t] = (v[t] ?? 0) - dot * (u[t] ?? 0)
     }
-    const pivot = aug[col]?.[col] ?? 1
-    for (let r = col + 1; r < n; r += 1) {
-      const factor = (aug[r]?.[col] ?? 0) / pivot
-      for (let c = col; c <= n; c += 1) {
-        const cur = aug[r]?.[c] ?? 0
-        const pivVal = aug[col]?.[c] ?? 0
-        const targetRow = aug[r]
-        if (targetRow !== undefined) targetRow[c] = cur - factor * pivVal
-      }
+    let normSq = 0
+    for (let t = 0; t < n; t += 1) {
+      const vt = v[t] ?? 0
+      normSq += vt * vt
+    }
+    normSq /= n
+    if (normSq > 1e-18) {
+      const invNorm = 1 / Math.sqrt(normSq)
+      for (let t = 0; t < n; t += 1) v[t] = (v[t] ?? 0) * invNorm
+      basis.push(v)
     }
   }
-  const x = Array.from({ length: n }, () => 0)
-  for (let r = n - 1; r >= 0; r -= 1) {
-    let sum = aug[r]?.[n] ?? 0
-    for (let c = r + 1; c < n; c += 1) {
-      sum -= (aug[r]?.[c] ?? 0) * (x[c] ?? 0)
-    }
-    x[r] = sum / (aug[r]?.[r] ?? 1)
+
+  const residual = Array.from({ length: n }, (_, t) => candidate[t] ?? 0)
+  for (const u of basis) {
+    let dot = 0
+    for (let t = 0; t < n; t += 1) dot += (residual[t] ?? 0) * (u[t] ?? 0)
+    dot /= n
+    for (let t = 0; t < n; t += 1) residual[t] = (residual[t] ?? 0) - dot * (u[t] ?? 0)
   }
-  return x
+  let residualSecondMoment = 0
+  for (let t = 0; t < n; t += 1) {
+    const rt = residual[t] ?? 0
+    residualSecondMoment += rt * rt
+  }
+  residualSecondMoment /= n
+  return Result.succeed({ residual, residualSecondMoment })
+}
+
+const computeSampleVariance = (values: readonly number[]): number => {
+  if (values.length < 2) return 0
+  let sum = 0
+  for (const v of values) sum += v
+  const mean = sum / values.length
+  let sq = 0
+  for (const v of values) {
+    const d = v - mean
+    sq += d * d
+  }
+  return sq / (values.length - 1)
 }
 
 /**
@@ -708,53 +733,23 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
   candNetM2 /= n
   portMean /= n
 
-  // Build second-moment matrix Q = E[X X^T] + ridge * I and cross-second-moment vector c = E[X * X_net]
-  const ridge = input.ridgeShrinkage ?? 1e-6
-  const muInc: number[] = Array.from({ length: k }, () => 0)
-  const cVec: number[] = Array.from({ length: k }, () => 0)
-  const qMat: number[][] = Array.from({ length: k }, () => Array.from({ length: k }, () => 0))
+  // Exact unregularized projection onto the incumbent span via Modified Gram-Schmidt:
+  // y_perp = (I - P_X) y_net gives exact marginal alpha E[y_perp] and residual second moment E[y_perp^2]
+  // with zero ridge bias (any linear combination of incumbent sleeves yields y_perp = 0 -> zero novelty).
+  const projectionResult = orthogonalResidualFromIncumbentSpan(netCandidateReturns, input.incumbentSleeveReturns)
+  if (Result.isFailure(projectionResult)) return Result.fail(projectionResult.failure)
+  const { residual: yPerp, residualSecondMoment: exactResidualM2 } = projectionResult.success
 
-  for (let i = 0; i < k; i += 1) {
-    const rowI = input.incumbentSleeveReturns[i]
-    if (rowI === undefined) continue
-    let sMu = 0
-    let sC = 0
-    for (let t = 0; t < n; t += 1) {
-      const xi = rowI[t] ?? 0
-      sMu += xi
-      sC += xi * (netCandidateReturns[t] ?? 0)
-    }
-    muInc[i] = sMu / n
-    cVec[i] = sC / n
-    for (let j = i; j < k; j += 1) {
-      const rowJ = input.incumbentSleeveReturns[j]
-      if (rowJ === undefined) continue
-      let sQ = 0
-      for (let t = 0; t < n; t += 1) sQ += (rowI[t] ?? 0) * (rowJ[t] ?? 0)
-      const val = sQ / n + (i === j ? ridge : 0)
-      const qRowI = qMat[i]
-      const qRowJ = qMat[j]
-      if (qRowI !== undefined) qRowI[j] = val
-      if (qRowJ !== undefined) qRowJ[i] = val
-    }
+  const spanRedundant = exactResidualM2 <= 1e-12 * Math.max(1e-12, candNetM2)
+  let exactMarginalAlpha = 0
+  if (!spanRedundant) {
+    for (let t = 0; t < n; t += 1) exactMarginalAlpha += yPerp[t] ?? 0
+    exactMarginalAlpha /= n
   }
-
-  const qInvMu = solveLinearSystem(qMat, muInc)
-  const qInvC = solveLinearSystem(qMat, cVec)
-  if (qInvMu === null || qInvC === null) {
-    return Result.fail(new RecursiveDiscoveryError({ message: 'Singular incumbent second-moment matrix' }))
-  }
-
-  let cDotQInvMu = 0
-  let cDotQInvC = 0
-  for (let i = 0; i < k; i += 1) {
-    cDotQInvMu += (cVec[i] ?? 0) * (qInvMu[i] ?? 0)
-    cDotQInvC += (cVec[i] ?? 0) * (qInvC[i] ?? 0)
-  }
-
-  const marginalAlpha = candNetMean - cDotQInvMu
-  const residualSecondMoment = Math.max(1e-12, candNetM2 - cDotQInvC)
-  const matrixDeltaLogGrowth = marginalAlpha > 0 ? (marginalAlpha * marginalAlpha) / (2 * residualSecondMoment) : 0
+  const marginalAlpha = spanRedundant ? 0 : exactMarginalAlpha
+  const residualSecondMoment = Math.max(1e-12, exactResidualM2)
+  const matrixDeltaLogGrowth =
+    !spanRedundant && marginalAlpha > 0 ? (marginalAlpha * marginalAlpha) / (2 * residualSecondMoment) : 0
 
   // Cross-check scalar orthogonality using exact integer Lean-conformant kernel helper on NET candidate returns
   let varC = 0
@@ -770,14 +765,16 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
   const sdC = Math.sqrt(Math.max(1e-18, varC / (n - 1)))
   const sdP = Math.sqrt(Math.max(1e-18, varP / (n - 1)))
   const corr = Math.max(-1, Math.min(1, covCP / (n - 1) / (sdC * sdP)))
-  const scalarOrthogonalityPassed = hasPositiveMarginalLogGrowth({
-    scale: COMPOUNDING_SCALE,
-    newMeanMicros: BigInt(Math.round(candNetMean * Number(COMPOUNDING_SCALE))),
-    newVolMicros: BigInt(Math.max(1, Math.round(sdC * Number(COMPOUNDING_SCALE)))),
-    portfolioMeanMicros: BigInt(Math.round(portMean * Number(COMPOUNDING_SCALE))),
-    portfolioVolMicros: BigInt(Math.max(1, Math.round(sdP * Number(COMPOUNDING_SCALE)))),
-    corrMicros: BigInt(Math.round(corr * Number(COMPOUNDING_SCALE))),
-  })
+  const scalarOrthogonalityPassed =
+    !spanRedundant &&
+    hasPositiveMarginalLogGrowth({
+      scale: COMPOUNDING_SCALE,
+      newMeanMicros: BigInt(Math.round(candNetMean * Number(COMPOUNDING_SCALE))),
+      newVolMicros: BigInt(Math.max(1, Math.round(sdC * Number(COMPOUNDING_SCALE)))),
+      portfolioMeanMicros: BigInt(Math.round(portMean * Number(COMPOUNDING_SCALE))),
+      portfolioVolMicros: BigInt(Math.max(1, Math.round(sdP * Number(COMPOUNDING_SCALE)))),
+      corrMicros: BigInt(Math.round(corr * Number(COMPOUNDING_SCALE))),
+    })
 
   // Capacity impact model: net(A) = (grossCandMean - linearSlip) - impactCoeff * sqrt(A / ADV)
   const grossAfterLinear = grossCandMean - linearSlip
@@ -829,6 +826,11 @@ export const evaluateRecursiveCandidate = (input: {
   readonly incumbentSleeveReturns: readonly (readonly number[])[]
   readonly incumbentPortfolioReturns: readonly number[]
   readonly totalTrialsEvaluated: number
+  /**
+   * Optional cross-trial Sharpe variance across all evaluated parameterizations.
+   * When omitted, derived conservatively as `max(1 / T, Var(net family Sharpes))`.
+   */
+  readonly trialSharpeVariance?: number
   /** Prospective post-birth excess log-returns in micro-units (strictly AFTER `manifest.bornAt`). */
   readonly prospectiveReturnDiffsMicros?: readonly bigint[]
   /**
@@ -926,11 +928,6 @@ export const evaluateRecursiveCandidate = (input: {
     }
 
     const manifestHash = yield* hashCandidateBirthManifest(input.manifest)
-    const cpcvPbo = yield* computeCpcvPbo({ candidateReturnMatrix: input.familyReturnMatrix })
-    const dsr = yield* computeDeflatedSharpeRatio({
-      returns: input.candidateReturns,
-      totalTrialsEvaluated: input.totalTrialsEvaluated,
-    })
     const logGrowth = yield* computeMatrixLogGrowthAndCapacity({
       candidateReturns: input.candidateReturns,
       incumbentSleeveReturns: input.incumbentSleeveReturns,
@@ -939,6 +936,26 @@ export const evaluateRecursiveCandidate = (input: {
       impactCoeffBps: input.manifest.impactCoeffBps,
       targetAumUsd: input.manifest.targetAumUsd,
       referenceAdvUsd: input.manifest.referenceAdvUsd,
+    })
+
+    // Consistently apply modeled per-period execution cost BEFORE evaluating CPCV/PBO and DSR/HAC Sharpe gates
+    const modeledPeriodCost =
+      (input.manifest.oneWaySlippageBps +
+        input.manifest.impactCoeffBps *
+          Math.sqrt(Math.max(0, input.manifest.targetAumUsd / input.manifest.referenceAdvUsd))) /
+      10_000
+    const netCandidateReturns = input.candidateReturns.map((r) => r - modeledPeriodCost)
+    const netFamilyReturnMatrix = input.familyReturnMatrix.map((row) => row.map((r) => r - modeledPeriodCost))
+    const cpcvPbo = yield* computeCpcvPbo({ candidateReturnMatrix: netFamilyReturnMatrix })
+
+    // Derive cross-trial Sharpe variance from the evaluated net family when not explicitly supplied
+    const empiricalFamilySharpeVar = computeSampleVariance(netFamilyReturnMatrix.map(sampleSharpeRatio))
+    const effectiveTrialSharpeVariance =
+      input.trialSharpeVariance ?? Math.max(1 / Math.max(1, netCandidateReturns.length), empiricalFamilySharpeVar)
+    const dsr = yield* computeDeflatedSharpeRatio({
+      returns: netCandidateReturns,
+      totalTrialsEvaluated: input.totalTrialsEvaluated,
+      trialSharpeVariance: effectiveTrialSharpeVariance,
     })
 
     const rejectionReasons: string[] = []
@@ -1050,14 +1067,14 @@ export const evaluateRecursiveCandidate = (input: {
     let verdict: RecursiveDiscoveryVerdict
     if (prospectiveDecayed) {
       verdict = RecursiveDiscoveryVerdict.DemoteDecay
-    } else if (overfitRejected) {
-      verdict = RecursiveDiscoveryVerdict.RejectOverfit
-    } else if (negativeLogGrowthRejected) {
-      verdict = RecursiveDiscoveryVerdict.RejectNegativeLogGrowth
-    } else if (redundantRejected) {
-      verdict = RecursiveDiscoveryVerdict.RejectRedundant
     } else if (capacityRejected) {
       verdict = RecursiveDiscoveryVerdict.RejectCapacity
+    } else if (negativeLogGrowthRejected) {
+      verdict = RecursiveDiscoveryVerdict.RejectNegativeLogGrowth
+    } else if (overfitRejected) {
+      verdict = RecursiveDiscoveryVerdict.RejectOverfit
+    } else if (redundantRejected) {
+      verdict = RecursiveDiscoveryVerdict.RejectRedundant
     } else if (prospectiveSeries === undefined || prospectiveSeries.length === 0) {
       verdict = RecursiveDiscoveryVerdict.PromoteToAuthorizedMicro
     } else if (prospectivePromoted) {

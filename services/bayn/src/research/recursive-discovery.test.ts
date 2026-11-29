@@ -532,4 +532,103 @@ describe('programmatic recursive discovery funnel', () => {
     expect(grid.length).toBe(8)
     expect(new Set(grid.map((m) => m.cohortDigest)).size).toBe(1)
   })
+
+  test('Codex PR review regressions: net-of-cost DSR, cross-trial Sharpe variance, registry lifetime alpha budget, and exact span-redundancy detection', () => {
+    // 1. Net-of-cost DSR: 240 bars alternating 0.001 / 0.009, 46 bps slip + 1 bp impact at A = ADV -> net DSR ~ 0.443 < 0.9
+    const costSensitive = Array.from({ length: 240 }, (_, i) => (i % 2 === 0 ? 0.001 : 0.009))
+    const zeroInc = Array.from({ length: 240 }, () => 0)
+    const costSetup = makeSingletonSetup('cand-net-dsr', {
+      oneWaySlippageBps: 46,
+      impactCoeffBps: 1,
+      targetAumUsd: 100_000_000,
+      referenceAdvUsd: 100_000_000,
+    })
+    const costEval = Result.getOrThrow(
+      evaluateRecursiveCandidate({
+        manifest: costSetup.manifest,
+        registeredCohort: costSetup.cohort,
+        cohortRegistry: costSetup.registry,
+        candidateReturns: costSensitive,
+        familyReturnMatrix: [costSensitive, costSensitive.map((r) => r - 0.0005)],
+        incumbentSleeveReturns: [zeroInc],
+        incumbentPortfolioReturns: zeroInc,
+        totalTrialsEvaluated: 2,
+      }),
+    )
+    expect(costEval.dsr.dsrProbability).toBeLessThan(0.9)
+    expect(costEval.verdict).toBe(RecursiveDiscoveryVerdict.RejectOverfit)
+
+    // 2. Cross-trial Sharpe variance: dispersed trials (trialSharpeVariance = 4, N = 6) defeat candidate SR ~ 0.83
+    const strongSeries = seededSeries(777, 240, 0.0038, 0.008)
+    const weakSeries = seededSeries(888, 240, 0.0, 0.009)
+    const inc1 = seededSeries(11, 240, 0.0012, 0.007)
+    const dispersedSetup = makeSingletonSetup('cand-dispersed')
+    const dispersedEval = Result.getOrThrow(
+      evaluateRecursiveCandidate({
+        manifest: dispersedSetup.manifest,
+        registeredCohort: dispersedSetup.cohort,
+        cohortRegistry: dispersedSetup.registry,
+        candidateReturns: strongSeries,
+        familyReturnMatrix: [strongSeries, weakSeries],
+        incumbentSleeveReturns: [inc1],
+        incumbentPortfolioReturns: inc1,
+        totalTrialsEvaluated: 6,
+        trialSharpeVariance: 4,
+      }),
+    )
+    expect(dispersedEval.dsr.dsrProbability).toBeLessThan(0.05)
+    expect(dispersedEval.verdict).toBe(RecursiveDiscoveryVerdict.RejectOverfit)
+
+    // 3. Registry enforces cumulative lifetime FDR alpha budget (default 1/20) across registrations
+    const reg = Result.getOrThrow(createCohortRegistry([], { alphaNumerator: 1, alphaDenominator: 20 }))
+    Result.getOrThrow(
+      reg.register(
+        { cohortId: 'gen-1', memberIds: ['a'], alphaNumerator: 1, alphaDenominator: 40 },
+        '2026-10-01T13:00:00.000Z',
+      ),
+    )
+    Result.getOrThrow(
+      reg.register(
+        { cohortId: 'gen-2', memberIds: ['b'], alphaNumerator: 1, alphaDenominator: 40 },
+        '2026-10-02T13:00:00.000Z',
+      ),
+    )
+    // Next cohort pushes sum to 3/40 > 1/20 -> MUST fail closed!
+    expect(
+      Result.isFailure(
+        reg.register(
+          { cohortId: 'gen-3', memberIds: ['c'], alphaNumerator: 1, alphaDenominator: 40 },
+          '2026-10-03T13:00:00.000Z',
+        ),
+      ),
+    ).toBe(true)
+
+    // 4. Exact unregularized span redundancy: candidate with net returns === incumbent sleeve x must have ZERO novelty!
+    const xSleeve = Array.from({ length: 240 }, (_, i) => (i % 2 === 0 ? 0.001 : 0.003))
+    const s2Sleeve = Array.from({ length: 240 }, (_, i) => (i % 4 < 2 ? 0.01 : -0.01))
+    const compPort = xSleeve.map((v, i) => 0.5 * v + 0.5 * (s2Sleeve[i] ?? 0))
+    const grossCopyOfX = xSleeve.map((v) => v + 0.0004)
+    const spanSetup = makeSingletonSetup('cand-span-copy', {
+      oneWaySlippageBps: 3,
+      impactCoeffBps: 1,
+      targetAumUsd: 100_000_000,
+      referenceAdvUsd: 100_000_000,
+    })
+    const spanEval = Result.getOrThrow(
+      evaluateRecursiveCandidate({
+        manifest: spanSetup.manifest,
+        registeredCohort: spanSetup.cohort,
+        cohortRegistry: spanSetup.registry,
+        candidateReturns: grossCopyOfX,
+        familyReturnMatrix: [grossCopyOfX, grossCopyOfX.map((r) => r - 0.0002)],
+        incumbentSleeveReturns: [xSleeve, s2Sleeve],
+        incumbentPortfolioReturns: compPort,
+        totalTrialsEvaluated: 2,
+      }),
+    )
+    expect(spanEval.logGrowth.marginalAlpha).toBe(0)
+    expect(spanEval.logGrowth.matrixDeltaLogGrowth).toBe(0)
+    expect(spanEval.logGrowth.scalarOrthogonalityPassed).toBe(false)
+    expect(spanEval.verdict).toBe(RecursiveDiscoveryVerdict.RejectRedundant)
+  })
 })

@@ -1,27 +1,36 @@
 import { randomUUID } from 'node:crypto'
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs'
-import { Result, Schema } from 'effect'
+import { NodeRuntime } from '@effect/platform-node'
+import { Data, Effect, Schema } from 'effect'
 
 import {
   CohortRegistrySnapshotSchema,
   EBhCandidateSchema,
   RegisteredCohortSchema,
   createCohortRegistry,
+  defaultCohortLifetimeAlphaBudget,
   hashRegisteredCohort,
   unsafeBrandStoppedEValue,
   type RegisteredCohort,
 } from '../src/system-assessment/sequential-confidence'
-import { UtcInstantSchema } from '../src/schemas'
+import { PositiveFiniteSchema, PositiveIntegerSchema, UtcInstantSchema } from '../src/schemas'
 import {
   CandidateBirthManifestSchema,
   evaluateRecursiveCandidate,
   type CandidateBirthManifest,
 } from '../src/research/recursive-discovery'
 
+class RecursiveDiscoveryCliError extends Data.TaggedError('RecursiveDiscoveryCliError')<{
+  readonly message: string
+  readonly cause?: unknown
+}> {}
+
 const RegisterCohortCliInputSchema = Schema.fromJsonString(
   Schema.Struct({
     cohort: RegisteredCohortSchema,
     committedAt: UtcInstantSchema,
+    lifetimeAlphaNumerator: Schema.optional(PositiveIntegerSchema),
+    lifetimeAlphaDenominator: Schema.optional(PositiveIntegerSchema),
   }),
 )
 
@@ -34,6 +43,7 @@ const DiscoveryCliInputSchema = Schema.fromJsonString(
     incumbentSleeveReturns: Schema.Array(Schema.Array(Schema.Finite)),
     incumbentPortfolioReturns: Schema.Array(Schema.Finite),
     totalTrialsEvaluated: Schema.Int.check(Schema.isGreaterThan(0)),
+    trialSharpeVariance: Schema.optional(PositiveFiniteSchema),
     prospectiveReturnDiffsMicros: Schema.optional(Schema.Array(Schema.String)),
     cohortPeerSelectorEValues: Schema.optional(Schema.Array(EBhCandidateSchema)),
   }),
@@ -41,15 +51,33 @@ const DiscoveryCliInputSchema = Schema.fromJsonString(
 
 const CohortRegistryJsonSchema = Schema.fromJsonString(CohortRegistrySnapshotSchema)
 
-const loadRegistry = (registryPath: string) => {
-  if (!existsSync(registryPath)) {
-    throw new Error(`Committed cohort registry file not found: ${registryPath}`)
-  }
-  const snapshot = Result.getOrThrow(
-    Schema.decodeUnknownResult(CohortRegistryJsonSchema)(readFileSync(registryPath, 'utf8')),
-  )
-  return Result.getOrThrow(createCohortRegistry(snapshot.records))
-}
+const loadRegistry = (registryPath: string) =>
+  Effect.gen(function* () {
+    const raw = yield* Effect.try({
+      try: () => {
+        if (!existsSync(registryPath)) {
+          throw new Error(`Committed cohort registry file not found: ${registryPath}`)
+        }
+        return readFileSync(registryPath, 'utf8')
+      },
+      catch: (cause) =>
+        new RecursiveDiscoveryCliError({ message: `Failed to read cohort registry ${registryPath}`, cause }),
+    })
+    const snapshot = yield* Schema.decodeUnknownEffect(CohortRegistryJsonSchema)(raw).pipe(
+      Effect.mapError((cause) => new RecursiveDiscoveryCliError({ message: 'Invalid cohort registry JSON', cause })),
+    )
+    return yield* Effect.fromResult(
+      createCohortRegistry(snapshot.records, {
+        alphaNumerator: snapshot.lifetimeAlphaNumerator,
+        alphaDenominator: snapshot.lifetimeAlphaDenominator,
+      }),
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new RecursiveDiscoveryCliError({ message: `Failed to load cohort registry: ${cause.message}`, cause }),
+      ),
+    )
+  })
 
 const seeded = (seed: number, length: number, mean: number, amp: number): number[] => {
   let state = seed >>> 0
@@ -59,7 +87,7 @@ const seeded = (seed: number, length: number, mean: number, amp: number): number
   })
 }
 
-const runDemo = () => {
+const runDemo = Effect.gen(function* () {
   const T = 240
   const inc1 = seeded(11, T, 0.0012, 0.007)
   const inc2 = seeded(22, T, 0.001, 0.006)
@@ -72,8 +100,8 @@ const runDemo = () => {
     alphaNumerator: 1,
     alphaDenominator: 40,
   }
-  const registry = Result.getOrThrow(createCohortRegistry())
-  const committed = Result.getOrThrow(registry.register(demoCohort, '2026-10-01T13:00:00.000Z'))
+  const registry = yield* Effect.fromResult(createCohortRegistry())
+  const committed = yield* Effect.fromResult(registry.register(demoCohort, '2026-10-01T13:00:00.000Z'))
   const baseManifest: CandidateBirthManifest = {
     schemaVersion: 'bayn.recursive-candidate-manifest.v1',
     candidateId: 'demo-ortho-alpha',
@@ -99,40 +127,40 @@ const runDemo = () => {
     cohortAlphaDenominator: 40,
     bornAt: '2026-10-01T13:30:00.000Z',
   }
-  const results = [
-    Result.getOrThrow(
-      evaluateRecursiveCandidate({
-        manifest: baseManifest,
-        registeredCohort: demoCohort,
-        cohortRegistry: registry,
-        candidateReturns: ortho,
-        familyReturnMatrix: [ortho, noise],
-        incumbentSleeveReturns: [inc1, inc2],
-        incumbentPortfolioReturns: incPort,
-        totalTrialsEvaluated: 6,
-        prospectiveReturnDiffsMicros: Array.from({ length: 180 }, (_, i) => (i % 2 === 0 ? 7_500n : -1_500n)),
-      }),
-    ),
-    Result.getOrThrow(
-      evaluateRecursiveCandidate({
-        manifest: {
-          ...baseManifest,
-          candidateId: 'demo-overcap',
-          targetAumUsd: 50_000_000_000,
-          referenceAdvUsd: 100_000_000,
-        },
-        registeredCohort: demoCohort,
-        cohortRegistry: registry,
-        candidateReturns: ortho,
-        familyReturnMatrix: [ortho, noise],
-        incumbentSleeveReturns: [inc1, inc2],
-        incumbentPortfolioReturns: incPort,
-        totalTrialsEvaluated: 6,
-      }),
-    ),
-  ]
-  process.stdout.write(`${JSON.stringify(results, null, 2)}\n`)
-}
+  const first = yield* Effect.fromResult(
+    evaluateRecursiveCandidate({
+      manifest: baseManifest,
+      registeredCohort: demoCohort,
+      cohortRegistry: registry,
+      candidateReturns: ortho,
+      familyReturnMatrix: [ortho, noise],
+      incumbentSleeveReturns: [inc1, inc2],
+      incumbentPortfolioReturns: incPort,
+      totalTrialsEvaluated: 6,
+      prospectiveReturnDiffsMicros: Array.from({ length: 180 }, (_, i) => (i % 2 === 0 ? 7_500n : -1_500n)),
+    }),
+  )
+  const second = yield* Effect.fromResult(
+    evaluateRecursiveCandidate({
+      manifest: {
+        ...baseManifest,
+        candidateId: 'demo-overcap',
+        targetAumUsd: 50_000_000_000,
+        referenceAdvUsd: 100_000_000,
+      },
+      registeredCohort: demoCohort,
+      cohortRegistry: registry,
+      candidateReturns: ortho,
+      familyReturnMatrix: [ortho, noise],
+      incumbentSleeveReturns: [inc1, inc2],
+      incumbentPortfolioReturns: incPort,
+      totalTrialsEvaluated: 6,
+    }),
+  )
+  yield* Effect.sync(() => {
+    process.stdout.write(`${JSON.stringify([first, second], null, 2)}\n`)
+  })
+})
 
 const sleepMs = (ms: number) => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
@@ -203,61 +231,127 @@ const writeRegistryAtomically = (registryPath: string, payload: string) => {
   }
 }
 
-const arg = process.argv[2]
-if (arg === '--demo' || arg === undefined) {
-  runDemo()
-} else if (arg === '--register-cohort') {
-  const cohortFile = process.argv[3]
-  const registryPath = process.argv[4]
-  if (cohortFile === undefined || registryPath === undefined) {
-    throw new Error('Usage: run-recursive-discovery.ts --register-cohort <cohort.json> <registry.json>')
-  }
-  const decoded = Result.getOrThrow(
-    Schema.decodeUnknownResult(RegisterCohortCliInputSchema)(readFileSync(cohortFile, 'utf8')),
-  )
-  const record = withRegistryFileLock(registryPath, () => {
-    const existing = existsSync(registryPath) ? loadRegistry(registryPath) : Result.getOrThrow(createCohortRegistry())
-    const committed = Result.getOrThrow(existing.register(decoded.cohort, decoded.committedAt))
-    writeRegistryAtomically(registryPath, `${JSON.stringify(existing.snapshot(), null, 2)}\n`)
-    return committed
+const runRegisterCohort = (cohortFile: string, registryPath: string) =>
+  Effect.gen(function* () {
+    const raw = yield* Effect.try({
+      try: () => readFileSync(cohortFile, 'utf8'),
+      catch: (cause) =>
+        new RecursiveDiscoveryCliError({ message: `Failed to read cohort registration file ${cohortFile}`, cause }),
+    })
+    const decoded = yield* Schema.decodeUnknownEffect(RegisterCohortCliInputSchema)(raw).pipe(
+      Effect.mapError(
+        (cause) => new RecursiveDiscoveryCliError({ message: 'Invalid cohort registration JSON', cause }),
+      ),
+    )
+    const committed = yield* Effect.try({
+      try: () =>
+        withRegistryFileLock(registryPath, () => {
+          const existing = existsSync(registryPath)
+            ? (() => {
+                const snap = Schema.decodeUnknownSync(CohortRegistryJsonSchema)(readFileSync(registryPath, 'utf8'))
+                const loaded = createCohortRegistry(snap.records, {
+                  alphaNumerator: snap.lifetimeAlphaNumerator,
+                  alphaDenominator: snap.lifetimeAlphaDenominator,
+                })
+                if (loaded._tag === 'Failure') throw new Error(loaded.failure.message)
+                return loaded.success
+              })()
+            : (() => {
+                const lifetime =
+                  decoded.lifetimeAlphaNumerator !== undefined && decoded.lifetimeAlphaDenominator !== undefined
+                    ? {
+                        alphaNumerator: decoded.lifetimeAlphaNumerator,
+                        alphaDenominator: decoded.lifetimeAlphaDenominator,
+                      }
+                    : defaultCohortLifetimeAlphaBudget
+                const created = createCohortRegistry([], lifetime)
+                if (created._tag === 'Failure') throw new Error(created.failure.message)
+                return created.success
+              })()
+          const result = existing.register(decoded.cohort, decoded.committedAt)
+          if (result._tag === 'Failure') throw new Error(result.failure.message)
+          writeRegistryAtomically(registryPath, `${JSON.stringify(existing.snapshot(), null, 2)}\n`)
+          return result.success
+        }),
+      catch: (cause) =>
+        new RecursiveDiscoveryCliError({ message: `Failed to commit cohort registration to ${registryPath}`, cause }),
+    })
+    yield* Effect.sync(() => {
+      process.stdout.write(`${JSON.stringify(committed, null, 2)}\n`)
+    })
   })
-  process.stdout.write(`${JSON.stringify(record, null, 2)}\n`)
-} else {
+
+const runEvaluation = (inputFile: string, registryPath: string) =>
+  Effect.gen(function* () {
+    const registry = yield* loadRegistry(registryPath)
+    const raw = yield* Effect.try({
+      try: () => readFileSync(inputFile, 'utf8'),
+      catch: (cause) =>
+        new RecursiveDiscoveryCliError({ message: `Failed to read evaluation input ${inputFile}`, cause }),
+    })
+    const decoded = yield* Schema.decodeUnknownEffect(DiscoveryCliInputSchema)(raw).pipe(
+      Effect.mapError((cause) => new RecursiveDiscoveryCliError({ message: 'Invalid evaluation input JSON', cause })),
+    )
+    const computedDigest = yield* Effect.fromResult(hashRegisteredCohort(decoded.registeredCohort))
+    if (computedDigest !== decoded.manifest.cohortDigest) {
+      return yield* new RecursiveDiscoveryCliError({
+        message: `Supplied registeredCohort digest ${computedDigest} disagrees with manifest.cohortDigest ${decoded.manifest.cohortDigest}`,
+      })
+    }
+    const evaluation = yield* Effect.fromResult(
+      evaluateRecursiveCandidate({
+        manifest: decoded.manifest,
+        registeredCohort: decoded.registeredCohort,
+        cohortRegistry: registry,
+        candidateReturns: decoded.candidateReturns,
+        familyReturnMatrix: decoded.familyReturnMatrix,
+        incumbentSleeveReturns: decoded.incumbentSleeveReturns,
+        incumbentPortfolioReturns: decoded.incumbentPortfolioReturns,
+        totalTrialsEvaluated: decoded.totalTrialsEvaluated,
+        ...(decoded.trialSharpeVariance === undefined ? {} : { trialSharpeVariance: decoded.trialSharpeVariance }),
+        ...(decoded.prospectiveReturnDiffsMicros === undefined
+          ? {}
+          : { prospectiveReturnDiffsMicros: decoded.prospectiveReturnDiffsMicros.map(BigInt) }),
+        ...(decoded.cohortPeerSelectorEValues === undefined
+          ? {}
+          : {
+              cohortPeerSelectorEValues: decoded.cohortPeerSelectorEValues.map((peer) => ({
+                strategyId: peer.strategyId,
+                selectorEValue: unsafeBrandStoppedEValue(BigInt(peer.eValue.wealth), BigInt(peer.eValue.initialWealth)),
+              })),
+            }),
+      }),
+    )
+    yield* Effect.sync(() => {
+      process.stdout.write(`${JSON.stringify(evaluation, null, 2)}\n`)
+    })
+  })
+
+const main = Effect.gen(function* () {
+  const arg = process.argv[2]
+  if (arg === '--demo' || arg === undefined) {
+    return yield* runDemo
+  }
+  if (arg === '--register-cohort') {
+    const cohortFile = process.argv[3]
+    const registryPath = process.argv[4]
+    if (cohortFile === undefined || registryPath === undefined) {
+      return yield* new RecursiveDiscoveryCliError({
+        message: 'Usage: run-recursive-discovery.ts --register-cohort <cohort.json> <registry.json>',
+      })
+    }
+    return yield* runRegisterCohort(cohortFile, registryPath)
+  }
   const registryFlag = process.argv[3]
   const registryPath = process.argv[4]
   if (registryFlag !== '--registry' || registryPath === undefined) {
-    throw new Error('Usage: run-recursive-discovery.ts <evaluation.json> --registry <committed-registry.json>')
+    return yield* new RecursiveDiscoveryCliError({
+      message: 'Usage: run-recursive-discovery.ts <evaluation.json> --registry <committed-registry.json>',
+    })
   }
-  const registry = loadRegistry(registryPath)
-  const decoded = Result.getOrThrow(Schema.decodeUnknownResult(DiscoveryCliInputSchema)(readFileSync(arg, 'utf8')))
-  const computedDigest = Result.getOrThrow(hashRegisteredCohort(decoded.registeredCohort))
-  if (computedDigest !== decoded.manifest.cohortDigest) {
-    throw new Error(
-      `Supplied registeredCohort digest ${computedDigest} disagrees with manifest.cohortDigest ${decoded.manifest.cohortDigest}`,
-    )
-  }
-  const evaluation = Result.getOrThrow(
-    evaluateRecursiveCandidate({
-      manifest: decoded.manifest,
-      registeredCohort: decoded.registeredCohort,
-      cohortRegistry: registry,
-      candidateReturns: decoded.candidateReturns,
-      familyReturnMatrix: decoded.familyReturnMatrix,
-      incumbentSleeveReturns: decoded.incumbentSleeveReturns,
-      incumbentPortfolioReturns: decoded.incumbentPortfolioReturns,
-      totalTrialsEvaluated: decoded.totalTrialsEvaluated,
-      ...(decoded.prospectiveReturnDiffsMicros === undefined
-        ? {}
-        : { prospectiveReturnDiffsMicros: decoded.prospectiveReturnDiffsMicros.map(BigInt) }),
-      ...(decoded.cohortPeerSelectorEValues === undefined
-        ? {}
-        : {
-            cohortPeerSelectorEValues: decoded.cohortPeerSelectorEValues.map((peer) => ({
-              strategyId: peer.strategyId,
-              selectorEValue: unsafeBrandStoppedEValue(BigInt(peer.eValue.wealth), BigInt(peer.eValue.initialWealth)),
-            })),
-          }),
-    }),
-  )
-  process.stdout.write(`${JSON.stringify(evaluation, null, 2)}\n`)
+  return yield* runEvaluation(arg, registryPath)
+})
+
+if (import.meta.main) {
+  NodeRuntime.runMain(main)
 }
