@@ -136,6 +136,20 @@ export const CandidateBirthManifestSchema = Schema.Union([
   }),
   Schema.Struct({
     ...birthManifestFields,
+    evaluationMode: Schema.Literal('retrospective-only'),
+    family: Schema.Literal('equity-sdf-gan-kelly'),
+    parameters: Schema.Struct({
+      objective: Schema.Literals(['sdf_gan_kelly', 'kelly_e2e_l1_only']),
+      trainFeeBps: Schema.Literals([5, 15, 25]),
+      rebalanceSessions: Schema.Literals([21, 63]),
+      seedCount: Schema.Literal(5),
+      strategySourceSha256: Sha256Schema,
+      packSha256: Sha256Schema,
+      tensorSha256: Sha256Schema,
+    }),
+  }),
+  Schema.Struct({
+    ...birthManifestFields,
     family: Schema.Literal('equity-residual-pca-mpc'),
     evaluationMode: Schema.Literal('retrospective-only'),
     parameters: Schema.Struct({
