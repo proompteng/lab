@@ -46,6 +46,8 @@ CODE = (
 )
 CPU = torch.device("cpu")
 EXPERIMENT = "ALPHA-28"
+SMALL_UPLOAD = 160 * 1024
+RESULT_PAGE = 24 * 1024
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -85,9 +87,31 @@ async def colab(work: Path) -> None:
     async def workload(execute) -> dict:
         nonlocal started
         started = True
-        for chunk in payload.chunks(chunk_bytes=MAX_CHUNK_BYTES):
-            await execute(chunk)
-        observed = await execute(f"""
+        calls = 0
+
+        async def paced(code):
+            nonlocal calls
+            if calls and calls % 6 == 0:
+                await asyncio.sleep(12)
+            calls += 1
+            return await execute(code)
+
+        chunk_bytes = MAX_CHUNK_BYTES
+        transport_rejection = None
+        chunks = payload.chunks(chunk_bytes=chunk_bytes)
+        try:
+            await paced(next(chunks))
+        except ColabFailure as exc:
+            if exc.code != "colab_tool_error":
+                raise
+            # An upstream executor can reject a request the 4 MiB gateway admitted.
+            # The first absolute write is safe to restart from byte zero in this session.
+            transport_rejection = exc.code
+            chunk_bytes = SMALL_UPLOAD
+            chunks = payload.chunks(chunk_bytes=chunk_bytes)
+        for chunk in chunks:
+            await paced(chunk)
+        observed = await paced(f"""
 import base64, gzip, hashlib, io, json, sys, tempfile, traceback, zipfile
 from pathlib import Path
 import numpy as np
@@ -128,8 +152,8 @@ except Exception:
             if not 0 < size <= 2 * 1024 * 1024:
                 raise ColabFailure("colab_alpha28_output_exceeds_limit", key)
             data = bytearray()
-            for i in range(0, size, 9000):
-                part = await execute(f"print(base64.b64encode(returned[{key!r}][{i}:{i + 9000}]).decode())")
+            for i in range(0, size, RESULT_PAGE):
+                part = await paced(f"print(base64.b64encode(returned[{key!r}][{i}:{i + RESULT_PAGE}]).decode())")
                 data.extend(base64.b64decode(part["stdout"].strip(), validate=True))
             if len(data) != size or hashlib.sha256(data).hexdigest() != expected:
                 raise ColabFailure("colab_alpha28_output_digest_mismatch", key)
@@ -138,6 +162,8 @@ except Exception:
             **json.loads(gzip.decompress(output["metrics"])),
             "checkpoint_bytes": output["checkpoint"],
             "checkpoint_sha256": meta["checkpoint"]["sha256"],
+            "upload_chunk_bytes": chunk_bytes,
+            "upload_request_rejection": transport_rejection,
         }
 
     l4_rejection = None
@@ -161,7 +187,7 @@ except Exception:
         "tensor_sha256": tensor_sha,
         "payload_sha256": payload.sha256,
         "payload_bytes": len(payload.packed),
-        "payload_chunks": (len(payload.packed) + MAX_CHUNK_BYTES - 1) // MAX_CHUNK_BYTES,
+        "payload_chunks": (len(payload.packed) + result["upload_chunk_bytes"] - 1) // result["upload_chunk_bytes"],
     }
     write_json(result_path, receipt)
 

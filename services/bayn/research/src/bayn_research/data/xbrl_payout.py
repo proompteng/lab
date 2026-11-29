@@ -33,7 +33,7 @@ TAGS = {
 INSTANT = {"assets", "liabilities"}
 PAYOUT = ("repurchases", "dividends", "issuance")
 FEATURES = ("roa", "gross_margin", "low_accruals", "low_leverage", "cash_operating", "asset_growth", "net_payout")
-type Book = dict[str, dict[tuple[str | None, str], tuple[int, float]]]
+Book = dict[str, dict[tuple[str | None, str], tuple[int, float]]]
 
 
 def iso(value: str) -> str:
