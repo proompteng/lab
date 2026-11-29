@@ -84,12 +84,19 @@ async def run(
     progress: Callable[[str], None] = print,
     spec_order: tuple[tuple[str, str], ...] = SPEC_ORDER,
     session_id: str = "alpha39",
+    capacity_retry_seconds: float | None = None,
 ) -> dict:
     async def invoke(method, args):
         return await retry(call, method, args, sleep)
 
-    if _list_names(await invoke("list_runtimes", {})):
-        raise ColabFailure("colab_runtimes_active", "refusing to reuse or delete an unverified runtime")
+    async def require_empty():
+        while names := _list_names(await invoke("list_runtimes", {})):
+            if len(names) < 2 or capacity_retry_seconds is None:
+                raise ColabFailure("colab_runtimes_active", "refusing to reuse or delete an unverified runtime")
+            progress(f"Colab slots occupied; checking again after {capacity_retry_seconds}s")
+            await sleep(capacity_retry_seconds)
+
+    await require_empty()
     specs = (await invoke("list_runtime_specs", {}))["runtimeSpecs"]
     failures = []
     last_attempt = False
@@ -100,6 +107,8 @@ async def run(
             continue
         if last_attempt:
             await sleep(3)
+        if capacity_retry_seconds is not None:
+            await require_empty()
         last_attempt = True
         progress(f"allocating {accelerator}/{shape} for {LEASE_MINUTES} minutes")
         deadline = time.monotonic() + LEASE_MINUTES * 60
@@ -240,7 +249,7 @@ async def read_remote(execute: Execute, directory: Path, name: str, receipt: lis
     return {"bytes": size, "sha256": digest}
 
 
-async def bridge(workload, *, spec_order=SPEC_ORDER, session_id="alpha39"):
+async def bridge(workload, *, spec_order=SPEC_ORDER, session_id="alpha39", capacity_retry_seconds=None):
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
     failure = None
     receipt = None
@@ -275,6 +284,7 @@ async def bridge(workload, *, spec_order=SPEC_ORDER, session_id="alpha39"):
                 progress=lambda msg: print(msg, flush=True),
                 spec_order=spec_order,
                 session_id=session_id,
+                capacity_retry_seconds=capacity_retry_seconds,
             )
         except (ColabFailure, OSError, ValueError, TimeoutError) as exc:
             failure = exc
