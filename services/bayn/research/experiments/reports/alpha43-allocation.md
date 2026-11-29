@@ -1,6 +1,6 @@
 # ALPHA-43: Development inputs and Colab allocation
 
-**Unscored. No promotion.** Colab did not provide a usable GPU in the registered order. The study did not run. No CPU scoring substituted for CUDA, and zero sealed looks were consumed. Bayn authority remained `OBSERVE`.
+**Historical allocation attempts; no scoring in these attempts.** Colab did not provide a usable GPU. No CPU scoring substituted for CUDA, and zero sealed looks were consumed. Bayn authority remained `OBSERVE`. See the [completed CUDA development run](alpha43-development.md) for the scored results.
 
 [Preregistration](alpha43-preregistration.md) · [Bound receipt](../receipts/alpha43-allocation.json) · [Ontology delta](alpha43-allocation-ontology-delta.json)
 
@@ -55,8 +55,7 @@ did not change. The stage-layout and allocation-order regressions passed before 
 
 At `3c3e5e53de9ced94094cf2da8d465f764107bdcf`, the bridge tried all seven registered shapes in order across three cycles,
 with 150-second pauses between cycles. All 21 requests returned `FAILED_PRECONDITION`, including three
-attempts at each T4 shape. The scoped inventory was empty after the last attempt. No worker started, so
-ALPHA-43 remains unscored. It now needs any one allocatable GPU in the registered Colab order, including a T4.
+attempts at each T4 shape. The scoped inventory was empty after the last attempt. No worker started in these cycles.
 
 The [revised allocation evidence](s3://agents-artifacts/bayn-research-results/ALPHA-43/f05b741d90d4869c4c57be1eaa4255ce3900b6f7f1f1f4ac190a818a0e780582.json) passed authenticated SHA-256 readback.
 Resume with the same three input files above and the corrected [launch manifest](s3://agents-artifacts/bayn-research-experiments/alpha43/staged/578d0446c7733488ac713e3f8f7cea2f6adc66743822af3c96e2b16d4d51f93e.launch.json)
