@@ -2,7 +2,7 @@
   "schemaVersion": "bayn.ontology.knowledge-delta.v1",
   "sourceCommit": "409afa1cc96443fb915696486818d8938d32a7c0",
   "referencedTables": [],
-  "verificationNote": "Verified the no-trade sufficient condition and feasibility against an analytic optimum; replayed matched retrospective shadow inputs and read back their private SHA-256-addressed results. The development preflight is not live CUDA or prospective evidence.",
+  "verificationNote": "Verified the no-trade sufficient condition against an analytic optimum, the complete 12-trial canonical development replay with 23 bitwise causal prefix probes, and the matched shadow counterfactual. Private SHA-256-addressed artifacts matched on readback. These checks alone are not live CUDA or prospective evidence.",
   "changes": [
     {
       "kind": "rule",
@@ -12,6 +12,16 @@
       "sources": [
         "https://github.com/proompteng/lab/blob/409afa1cc96443fb915696486818d8938d32a7c0/services/bayn/research/src/bayn_research/kernels/cost_aware_mpc.py",
         "https://github.com/proompteng/lab/pull/16666"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "residual-pca-cpcv-undefined-sharpe",
+      "description": "An undefined in-sample or out-of-sample Sharpe leaves the registered CPCV family's PBO undefined. Report the failed gate; do not replace undefined Sharpes with zero or drop a trial or fold after scoring.",
+      "searchTerm": "cpcv_pbo",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/409afa1cc96443fb915696486818d8938d32a7c0/services/bayn/research/src/bayn_research/playground/evaluate.py",
+        "https://github.com/proompteng/lab/blob/409afa1cc96443fb915696486818d8938d32a7c0/services/bayn/research/experiments/reports/alpha36-preregistration.md"
       ]
     }
   ]

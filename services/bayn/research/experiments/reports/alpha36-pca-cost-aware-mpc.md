@@ -1,12 +1,12 @@
 # ALPHA-36: transaction-cost-aware residual PCA
 
-## Development preflight, not a CUDA verdict
+## Canonical development verdict: no promotion
 
-The independently replayed primary reduced annual all-legs turnover to 40.76 times NAV at 5 bp, versus
+The fixed primary reduced annual all-legs turnover to 40.76 times NAV at 5 bp, versus
 76.46 for [ALPHA-29](https://github.com/proompteng/lab/pull/16666). It missed the registered 6–15 range
 and remained negative net of costs. The shadow candidate lowered terminal log wealth by 57.21 basis points.
-This preflight does not substitute for the live CUDA sweep, the 20,000-draw inference, or the final canonical
-receipt. No sealed evaluation, promotion, broker action, or capital authority was used.
+The canonical replay returned `NO_PROMOTION`. The CPU replay and formal checks do not substitute for the
+live CUDA sweep or the 20,000-draw inference. No sealed evaluation, broker action, or capital authority was used.
 
 The [fixed preregistration](alpha36-preregistration.md) was hashed before scoring:
 `c4541c45b9763887c15668406051a6bba37953c3a5b755310790d72903e5fde6`. The strategy source is committed at
@@ -30,6 +30,26 @@ All fee tiers include 50 bp annual short borrow. Turnover uses total traded noti
 pre-fee NAV, times 252, not half-L1 turnover. This distinction puts ALPHA-29's 38.23 one-way and 76.46
 all-legs figures on the same scale.
 
+The canonical evaluator evaluated all 12 preregistered paths with 20 purged CPCV folds and passed all 23 fresh
+rebuilds for bitwise causal prefixes, including one probe per fold. The paths were distinct, but fold 0 had
+undefined out-of-sample Sharpe for the primary; the evaluator therefore left complete-family PBO undefined
+at both 5 and 10 bp rather than omitting any trial or fold. DSR was 0.01579 and 0.000016 respectively, with
+2 of 20 positive primary test folds at each cost. At 5 bp, the primary's correlations were −0.00772 with B0
+and +0.02114 with Macro V3. A fixed 25% candidate share in the canonical comparison lowered Sharpe by 0.136.
+
+| Canonical stress      | Sharpe at 5 bp | Sharpe at 10 bp |
+| --------------------- | -------------: | --------------: |
+| Exclude top name: SPG |         −0.262 |          −0.688 |
+| Inverse volatility    |         −0.468 |          −0.926 |
+| One-day execution lag |         −0.220 |          −0.645 |
+| Five-phase average    |         −0.339 |          −0.846 |
+
+The exact canonical replay is identified by the following private S3 URI:
+`s3://agents-artifacts/bayn-research-results/ALPHA-36/0c937ceba911803982992162cf6909ef529849f31bde24cba461235928ce5ce2.json`.
+Its SHA-256 matched on signed readback; anonymous HEAD was denied. The evaluator's separate machine
+preregistration digest was `d155f64037889d2cb8fbecd3c1dfd8fac2eae1dea80296fbb66cd91c27f4d50d`.
+Orders with a missing mark defer in full to the next fully quoted open, including the RTX gap on 2020-03-31.
+
 The maximum primary target dollar imbalance was `6.67e-14`; the maximum diagonal variance share was
 8.59%. Those are target constraints, not claims about a drifted book. A feasible unchanged target has an
 exact no-trade certificate when every cumulative marginal gain is within the L1 cost. Rolling neutrality
@@ -44,7 +64,7 @@ the global optimum of the original nonconvex constraint.
 On the first 640 development dates, the intact 12-arm CPU batch and a standalone primary build produced
 bitwise-identical primary targets and events. Shocked prices in the last 35 dates changed later targets
 without changing the earlier target or event bytes. This check matches the canonical evaluator's batch
-shapes but does not replace its full fold-by-fold causality checks or CUDA parity.
+shapes and supplements the full canonical causality checks without claiming CUDA parity.
 
 ### Formal checks
 
