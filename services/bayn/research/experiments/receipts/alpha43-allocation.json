@@ -1,5 +1,5 @@
 {
-  "artifact_sha256": "cbcbfb18211679e8755d7635db3863891961409ba79894aabc6ae929f018a166",
+  "artifact_sha256": "0541a6efe52d2e526c30e62a19f7c4b9564d4cc076136af70a1856982723effb",
   "compute_target": "colab-gpu-unavailable",
   "corr_vs_b0": null,
   "corr_vs_macro_v3": null,
@@ -7,7 +7,7 @@
   "dev_cpcv_pbo": null,
   "dev_dsr": null,
   "experiment_id": "ALPHA-43",
-  "git_commit": "a59b787f02501e057c5920f56a36582ae460e441",
+  "git_commit": "3c3e5e53de9ced94094cf2da8d465f764107bdcf",
   "holdout_cost_surface": {
     "0bp_dev": {
       "sharpe": null,
@@ -35,7 +35,7 @@
     }
   },
   "hypothesis": "Concentration and netting of four distinct equity signal pillars improve net risk-adjusted returns.",
-  "notes": "artifact_sha256 binds the checked-in Markdown report. Unscored: no usable GPU after three registered Colab allocation cycles. No CPU fallback or sealed look. Private allocation receipt: s3://agents-artifacts/bayn-research-results/ALPHA-43/e1373d4e23361ce145bd3a69ec718066f47432f57a559f546e41fddf6eb90682.json.",
+  "notes": "artifact_sha256 binds the checked-in Markdown report. Unscored: Colab rejected the original native-only protocol and the 21 requests for the revised protocol. No CPU fallback or sealed look. Revised allocation receipt: s3://agents-artifacts/bayn-research-results/ALPHA-43/f05b741d90d4869c4c57be1eaa4255ce3900b6f7f1f1f4ac190a818a0e780582.json.",
   "universe": [
     "AAPL",
     "ABBV",

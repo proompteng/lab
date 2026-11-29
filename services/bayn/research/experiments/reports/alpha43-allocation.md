@@ -45,3 +45,20 @@ Follow the [README staging, replay and publication steps](../../README.md#reprod
 - [`worker.zip`](s3://agents-artifacts/bayn-research-experiments/alpha43/staged/c8fdd40f376463b9a2071cfdd9fda3d0317b5c4e5c8fb4b486095bd282fd9cd5.worker.zip)
 
 The Auto Ontology delta carries verified input-admission rules only. It is a proposal, not a live catalog or audit database write.
+
+## Retry after the runtime and precision fixes
+
+A follow-up Tesla T4 Standard allocation provided a hardware probe only. It reported no native BF16 and
+was deleted before staging or inference. The [revised protocol](alpha43-preregistration.md) now permits
+deterministic CUDA float32 only on T4; H100, G4, A100 and L4 still require native BF16. The pack and trial family
+did not change. The stage-layout and allocation-order regressions passed before the next allocation.
+
+At `3c3e5e53de9ced94094cf2da8d465f764107bdcf`, the bridge tried all seven registered shapes in order across three cycles,
+with 150-second pauses between cycles. All 21 requests returned `FAILED_PRECONDITION`, including three
+attempts at each T4 shape. The scoped inventory was empty after the last attempt. No worker started, so
+ALPHA-43 remains unscored. It now needs any one allocatable GPU in the registered Colab order, including a T4.
+
+The [revised allocation evidence](s3://agents-artifacts/bayn-research-results/ALPHA-43/f05b741d90d4869c4c57be1eaa4255ce3900b6f7f1f1f4ac190a818a0e780582.json) passed authenticated SHA-256 readback.
+Resume with the same three input files above and the corrected [launch manifest](s3://agents-artifacts/bayn-research-experiments/alpha43/staged/578d0446c7733488ac713e3f8f7cea2f6adc66743822af3c96e2b16d4d51f93e.launch.json)
+and [worker archive](s3://agents-artifacts/bayn-research-experiments/alpha43/staged/b58719b4bd9d898a9894c1717e58cdd314c02485db1e81a80d15210ce85ae317.worker.zip). Those two artifacts passed SHA-256 readback at the
+revised source revision.
