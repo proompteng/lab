@@ -12,7 +12,7 @@ import { canonicalHashV1Result } from '@/src/hash'
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
-import { runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
+import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
 import type { Position } from '@/tools/macro-canary-runner/alpaca'
@@ -683,4 +683,711 @@ test('CLI reads local receipt directories, writes private exclusive output and r
   } finally {
     await rm(root, { force: true, recursive: true })
   }
+})
+
+const macroV3Receipt = (date: string, prior: string, accountId = coreAccount, positions: Position[] = []) =>
+  signed({
+    ...common(date, prior, accountId, positions),
+    schemaVersion: 'bayn.macro-v3-rebalance-receipt.v1',
+    profile: 'V3',
+    policyHash: digest,
+    configuredExclusions: [],
+    configuredBudgetCents: 1_000_000,
+    signalBars: { ...signalBars, sessions: 268, snapshotSha256: digest, missingCandidates: [] },
+    allocation: {
+      f4PolicyHash: digest,
+      f4SignalSession: prior,
+      f4ReviewDue: true,
+      o1ReviewDue: false,
+      f4Share: 35 / 60,
+      volatilityScale: 0.72,
+      targetVolatility: 0.07,
+      covarianceSessionsUsed: 126,
+      excludedSymbols: [],
+      f4Targets: universe.map((symbol) => ({ symbol, weight: Number(symbol === 'SHY') })),
+      o1Targets: universe.map((symbol) => ({ symbol, weight: Number(symbol === 'GLD') })),
+      targets: universe.map((symbol) => ({
+        symbol,
+        weight: symbol === 'SHY' ? 0.6 : symbol === 'GLD' ? 0.4 : 0,
+      })),
+    },
+    plan: {
+      ...basePlan(),
+      budgetCents: 1_000_000,
+      equityCents: 1_000_000,
+      cashCents: 600_000,
+      buyingPowerCents: 600_000,
+      managedGrossCents: 400_000,
+      maximumProjectedGrossCents: 1_000_000,
+      reservedGrossCents: 0,
+      reviewDue: true,
+      rebalanceDue: true,
+      collarBps: 15,
+      deadbandBps: 1200,
+      referenceNotionalMicros: 4_000_000_000,
+      expectedTurnover: 0.2,
+      expectedSleeveTurnover: 0.2,
+    },
+  })
+
+test('daily scorecard uses the New York run date, not UTC or the next-open date', () => {
+  const friday = '2026-11-27'
+  const monday = '2026-11-30'
+  const tuesday = '2026-12-01'
+  const intradayAccountId = '00000000-0000-4000-8000-000000000000'
+  const receipts = (date: string, next: string, closeAt: string, timestamp: string) => ({
+    macroCore: [resign({ ...coreReceipt(next, date, RunnerProfile.F4), signalCloseAt: closeAt, timestamp })],
+    macroCanary: [resign({ ...canaryReceipt(next, date), signalCloseAt: closeAt, timestamp })],
+    macroV3: [resign({ ...macroV3Receipt(next, date), signalCloseAt: closeAt, timestamp })],
+  })
+  const fridayClose = at(friday, '18:00:00.000')
+  const mondayClose = at(monday, '21:00:00.000')
+  const audit = (date: string, closeAt: string) => [report({ date, openAt: at(date, '14:30:00.000'), closeAt })]
+  const fridayPlans = receipts(friday, monday, fridayClose, '2026-11-28T01:20:00.000Z')
+  const fridayScorecard = Result.getOrThrow(
+    buildScorecard({ ...fridayPlans, intraday: audit(friday, fridayClose) }, { date: friday, intradayAccountId }),
+  )
+  expect(fridayScorecard.sessions.find(({ date }) => date === monday)).toMatchObject({
+    macroCore: { mode: Mode.Shadow },
+    macroCanary: { mode: Mode.Shadow },
+    macroV3: { mode: Mode.Shadow },
+  })
+
+  const mondayScope = { date: monday, intradayAccountId }
+  const mondayAudit = audit(monday, mondayClose)
+  const stale = Result.getOrThrow(buildScorecard({ ...fridayPlans, intraday: mondayAudit }, mondayScope))
+  expect(stale.blockingReasons).toContain('Missing fresh macro ETF core receipt')
+  expect(stale.blockingReasons).toContain('Missing fresh macro canary receipt')
+  expect(stale.macroV3).toMatchObject({ freshness: 'stale', staleReceipts: 1, latest: null })
+  expect(stale.sessions[0]).toMatchObject({ date: monday, macroCore: null, macroCanary: null, macroV3: null })
+
+  const mondayPlans = receipts(monday, tuesday, mondayClose, '2026-12-01T01:20:00.000Z')
+  const fresh = Result.getOrThrow(buildScorecard({ ...mondayPlans, intraday: mondayAudit }, mondayScope))
+  expect(fresh.sessions[0]).toMatchObject({
+    date: monday,
+    netMicros: mondayAudit[0].sessions[0].metrics.netRealizedMicros,
+  })
+  expect(fresh.sessions[1]).toMatchObject({
+    date: tuesday,
+    macroCore: { mode: Mode.Shadow },
+    macroCanary: { mode: Mode.Shadow },
+    macroV3: { mode: Mode.Shadow },
+  })
+  expect(fresh.macroV3).toMatchObject({ freshness: 'fresh', latestExecutionSession: tuesday })
+  expect(fresh.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+})
+
+test('reports Macro V3 shadow attribution, handles missing and stale receipts gracefully, and enforces shadow-only safety', () => {
+  const { intraday, macroCore, macroCanary } = campaign(2)
+  const date = calendar[0].date
+  const next = calendar[1].date
+  const scope = { date, intradayAccountId: '00000000-0000-4000-8000-000000000000' }
+  const core = resign({ ...macroCore[1], timestamp: at(date, '22:00:00') })
+  const canary = { ...macroCanary[1], timestamp: at(date, '22:00:00') }
+  const v3Positions: Position[] = [{ symbol: 'SHY', side: 'long', qty: '50', market_value: '4000.00' }]
+  const freshV3 = resign({ ...macroV3Receipt(next, date, coreAccount, v3Positions), timestamp: at(date, '22:00:00') })
+
+  // First run with missing Macro V3 receipt succeeds cleanly without crashing.
+  const missing = Result.getOrThrow(
+    buildScorecard({ intraday: [intraday[0]], macroCore: [core], macroCanary: [canary], macroV3: [] }, scope),
+  )
+  expect(missing.macroV3).toEqual({
+    freshness: 'missing',
+    freshSessions: 0,
+    staleReceipts: 0,
+    latestExecutionSession: null,
+    latestTimestamp: null,
+    latest: null,
+  })
+  expect(renderScorecardMarkdown(missing)).toContain('Macro V3 shadow: missing')
+
+  // Fresh Macro V3 sharing the read-only macro-core shadow account reports equity, positions, turnover and freshness.
+  const fresh = Result.getOrThrow(
+    buildScorecard({ intraday: [intraday[0]], macroCore: [core], macroCanary: [canary], macroV3: [freshV3] }, scope),
+  )
+  expect(fresh.macroV3).toMatchObject({
+    freshness: 'fresh',
+    freshSessions: 1,
+    staleReceipts: 0,
+    latestExecutionSession: next,
+    latest: {
+      profile: 'V3',
+      mode: Mode.Shadow,
+      planSha256: freshV3.planSha256,
+      equityCents: 1_000_000,
+      budgetCents: 1_000_000,
+      managedGrossCents: 400_000,
+      positionCount: 1,
+      expectedTurnover: 0.2,
+      expectedSleeveTurnover: 0.2,
+      volatilityScale: 0.72,
+    },
+  })
+  expect(fresh.macroV3?.latest?.targetPositions).toEqual([
+    { symbol: 'SHY', weight: 0.6 },
+    { symbol: 'GLD', weight: 0.4 },
+  ])
+  expect(fresh.sessions.find((row) => row.date === next)?.macroV3?.profile).toBe('V3')
+  expect(renderScorecardMarkdown(fresh)).toContain('Macro V3 shadow (fresh')
+
+  // Stale Macro V3 receipt reports freshness='stale' without crashing.
+  const staleV3 = resign({
+    ...macroV3Receipt(date, '2025-12-31', coreAccount),
+    timestamp: at('2025-12-31', '22:00:00'),
+  })
+  const stale = Result.getOrThrow(
+    buildScorecard({ intraday: [intraday[0]], macroCore: [core], macroCanary: [canary], macroV3: [staleV3] }, scope),
+  )
+  expect(stale.macroV3).toEqual({
+    freshness: 'stale',
+    freshSessions: 0,
+    staleReceipts: 1,
+    latestExecutionSession: date,
+    latestTimestamp: staleV3.timestamp,
+    latest: null,
+  })
+
+  // Safety invariants: non-shadow mode, intraday account collision, and tampered planSha256 are rejected.
+  expect(
+    Result.isFailure(
+      buildScorecard(
+        {
+          intraday: [intraday[0]],
+          macroCore: [core],
+          macroCanary: [canary],
+          macroV3: [{ ...freshV3, mode: Mode.PaperSubmit }],
+        },
+        scope,
+      ),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      buildScorecard(
+        {
+          intraday: [intraday[0]],
+          macroCore: [core],
+          macroCanary: [canary],
+          macroV3: [
+            resign({
+              ...macroV3Receipt(next, date, scope.intradayAccountId),
+              timestamp: at(date, '22:00:00'),
+            }),
+          ],
+        },
+        scope,
+      ),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      buildScorecard({
+        intraday: [],
+        macroCore: [],
+        macroCanary: [],
+        macroV3: [{ ...freshV3, plan: { ...freshV3.plan, budgetCents: 999 } }],
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('aggregates 0230 execution quality slippage and order churn overall, by strategy/symbol, and when views are empty', () => {
+  const empty = score({
+    intraday: [],
+    macroCore: [],
+    macroCanary: [],
+    executionQuality: { windowSessions: 30, fillSlippage: [], orderChurn: [] },
+  })
+  expect(empty.executionQuality).toEqual({
+    windowSessions: 30,
+    observedSessions: 0,
+    firstSession: null,
+    lastSession: null,
+    summary: {
+      fillCount: 0,
+      totalNotionalMicros: '0',
+      totalFillFeeMicros: '0',
+      limitBenchmarkFillCount: 0,
+      avgLimitPriceImprovementBps: null,
+      referenceBenchmarkFillCount: 0,
+      avgReferenceSlippageBps: null,
+      avgFillFeeBps: null,
+      orderCount: 0,
+      filledOrders: 0,
+      canceledOrders: 0,
+      expiredOrders: 0,
+      rejectedOrders: 0,
+      partiallyExecutedOrders: 0,
+      intentOrderCount: 0,
+      filledIntents: 0,
+      cancelRatio: null,
+      partialFillRate: null,
+      ordersPerFilledIntent: null,
+      replaceChurnRatio: null,
+    },
+    byStrategySymbol: [],
+  })
+
+  const fillSlippage = [
+    {
+      sessionDate: '2026-01-05',
+      symbol: 'QQQ',
+      side: OrderSide.Buy,
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+      fillCount: 2,
+      totalNotionalMicros: '20000000000',
+      totalFillFeeMicros: '200000',
+      limitBenchmarkFillCount: 2,
+      limitPriceImprovementBps: 1.5,
+      limitPriceImprovementMicros: 3_000_000,
+      limitBenchmarkNotionalMicros: 20_000_000_000,
+      referenceBenchmarkFillCount: 2,
+      referenceSlippageBps: -0.5,
+      referenceSlippageMicros: -1_000_000,
+      referenceBenchmarkNotionalMicros: 20_000_000_000,
+      fillFeeBps: 0.1,
+    },
+    {
+      sessionDate: '2026-01-06',
+      symbol: 'QQQ',
+      side: OrderSide.Sell,
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+      fillCount: 1,
+      totalNotionalMicros: '10000000000',
+      totalFillFeeMicros: '400000',
+      limitBenchmarkFillCount: 1,
+      limitPriceImprovementBps: 4.5,
+      limitPriceImprovementMicros: 4_500_000,
+      limitBenchmarkNotionalMicros: 10_000_000_000,
+      referenceBenchmarkFillCount: 1,
+      referenceSlippageBps: 1.0,
+      referenceSlippageMicros: 1_000_000,
+      referenceBenchmarkNotionalMicros: 10_000_000_000,
+      fillFeeBps: 0.4,
+    },
+    {
+      sessionDate: '2026-01-06',
+      symbol: 'SMH',
+      side: OrderSide.Buy,
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+      fillCount: 1,
+      totalNotionalMicros: '10000000000',
+      totalFillFeeMicros: '200000',
+      limitBenchmarkFillCount: 1,
+      limitPriceImprovementBps: 2.0,
+      limitPriceImprovementMicros: 2_000_000,
+      limitBenchmarkNotionalMicros: 10_000_000_000,
+      referenceBenchmarkFillCount: 0,
+      referenceSlippageBps: null,
+      referenceSlippageMicros: 0,
+      referenceBenchmarkNotionalMicros: 0,
+      fillFeeBps: 0.2,
+    },
+  ]
+  const orderChurn = [
+    {
+      sessionDate: '2026-01-05',
+      symbol: 'QQQ',
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+      orderCount: 4,
+      filledOrders: 2,
+      canceledOrders: 2,
+      expiredOrders: 0,
+      rejectedOrders: 0,
+      partiallyExecutedOrders: 1,
+      intentOrderCount: 4,
+      filledIntents: 2,
+      cancelRatio: 0.5,
+      partialFillRate: 0.25,
+      ordersPerFilledIntent: 2,
+    },
+    {
+      sessionDate: '2026-01-06',
+      symbol: 'SMH',
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+      orderCount: 2,
+      filledOrders: 1,
+      canceledOrders: 0,
+      expiredOrders: 1,
+      rejectedOrders: 0,
+      partiallyExecutedOrders: 0,
+      intentOrderCount: 2,
+      filledIntents: 1,
+      cancelRatio: 0,
+      partialFillRate: 0,
+      ordersPerFilledIntent: 2,
+    },
+  ]
+
+  const windowFilledIntents = {
+    overall: 3,
+    byStrategySymbol: [
+      { strategyName: 'jev', symbol: 'QQQ', filledIntents: 2 },
+      { strategyName: 'jev', symbol: 'SMH', filledIntents: 1 },
+    ],
+  }
+  const result = score({
+    intraday: [],
+    macroCore: [],
+    macroCanary: [],
+    executionQuality: { windowSessions: 30, fillSlippage, orderChurn, windowFilledIntents },
+  })
+  const reordered = score({
+    intraday: [],
+    macroCore: [],
+    macroCanary: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: fillSlippage.toReversed(),
+      orderChurn: orderChurn.toReversed(),
+      windowFilledIntents: {
+        overall: windowFilledIntents.overall,
+        byStrategySymbol: windowFilledIntents.byStrategySymbol.toReversed(),
+      },
+    },
+  })
+  expect(Result.getOrThrow(renderScorecardJson(reordered))).toBe(Result.getOrThrow(renderScorecardJson(result)))
+
+  expect(result.executionQuality).toMatchObject({
+    windowSessions: 30,
+    observedSessions: 2,
+    firstSession: '2026-01-05',
+    lastSession: '2026-01-06',
+    summary: {
+      fillCount: 4,
+      totalNotionalMicros: '40000000000',
+      totalFillFeeMicros: '800000',
+      limitBenchmarkFillCount: 4,
+      referenceBenchmarkFillCount: 3,
+      orderCount: 6,
+      filledOrders: 3,
+      canceledOrders: 2,
+      expiredOrders: 1,
+      partiallyExecutedOrders: 1,
+      intentOrderCount: 6,
+      filledIntents: 3,
+      cancelRatio: 0.4,
+      ordersPerFilledIntent: 2,
+      replaceChurnRatio: 1,
+    },
+  })
+  expect(result.executionQuality?.summary.avgLimitPriceImprovementBps).toBeCloseTo(
+    (2 * 1.5 + 1 * 4.5 + 1 * 2.0) / 4,
+    10,
+  )
+  expect(result.executionQuality?.summary.avgReferenceSlippageBps).toBeCloseTo((2 * -0.5 + 1 * 1.0) / 3, 10)
+  expect(result.executionQuality?.summary.avgFillFeeBps).toBeCloseTo(0.2, 10)
+  expect(result.executionQuality?.byStrategySymbol).toHaveLength(2)
+  expect(result.executionQuality?.byStrategySymbol[0]).toMatchObject({
+    strategyName: 'jev',
+    symbol: 'QQQ',
+    sessions: 2,
+    fillCount: 3,
+    totalNotionalMicros: '30000000000',
+    cancelRatio: 0.5,
+  })
+  expect(result.executionQuality?.byStrategySymbol[1]).toMatchObject({
+    strategyName: 'jev',
+    symbol: 'SMH',
+    sessions: 1,
+    fillCount: 1,
+    avgReferenceSlippageBps: null,
+    cancelRatio: 0,
+  })
+  expect(renderScorecardMarkdown(result)).toContain('Execution quality (2/30 sessions): 4 fills')
+
+  // Verify benchmark-notional weighting when fill sizes differ dramatically ($100 @ 100bp vs $10,000 @ 0bp).
+  const unequal = score({
+    intraday: [],
+    macroCore: [],
+    macroCanary: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [
+        {
+          sessionDate: '2026-01-05',
+          symbol: 'QQQ',
+          side: OrderSide.Buy,
+          strategyName: 'jev',
+          strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+          fillCount: 1,
+          totalNotionalMicros: '100000000',
+          totalFillFeeMicros: '0',
+          limitBenchmarkFillCount: 1,
+          limitPriceImprovementBps: 100,
+          limitPriceImprovementMicros: 1_000_000,
+          limitBenchmarkNotionalMicros: 100_000_000,
+          referenceBenchmarkFillCount: 1,
+          referenceSlippageBps: 100,
+          referenceSlippageMicros: 1_000_000,
+          referenceBenchmarkNotionalMicros: 100_000_000,
+          fillFeeBps: 0,
+        },
+        {
+          sessionDate: '2026-01-06',
+          symbol: 'QQQ',
+          side: OrderSide.Buy,
+          strategyName: 'jev',
+          strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+          fillCount: 1,
+          totalNotionalMicros: '10000000000',
+          totalFillFeeMicros: '0',
+          limitBenchmarkFillCount: 1,
+          limitPriceImprovementBps: 0,
+          limitPriceImprovementMicros: 0,
+          limitBenchmarkNotionalMicros: 10_000_000_000,
+          referenceBenchmarkFillCount: 1,
+          referenceSlippageBps: 0,
+          referenceSlippageMicros: 0,
+          referenceBenchmarkNotionalMicros: 10_000_000_000,
+          fillFeeBps: 0,
+        },
+      ],
+      orderChurn: [],
+    },
+  })
+  expect(unequal.executionQuality?.summary.avgLimitPriceImprovementBps).toBeCloseTo(100 / 101, 10)
+  expect(unequal.executionQuality?.summary.avgReferenceSlippageBps).toBeCloseTo(100 / 101, 10)
+  expect(unequal.executionQuality?.byStrategySymbol[0]?.avgLimitPriceImprovementBps).toBeCloseTo(100 / 101, 10)
+  expect(unequal.executionQuality?.byStrategySymbol[0]?.avgReferenceSlippageBps).toBeCloseTo(100 / 101, 10)
+})
+
+test('deduplicates multi-session filled intents using windowFilledIntents and avoids summing daily counts across sessions', () => {
+  const multiSessionChurn = [
+    {
+      // Day 1: original order for intent_1 partially filled, then canceled/replaced.
+      sessionDate: '2026-01-05',
+      symbol: 'QQQ',
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+      orderCount: 1,
+      filledOrders: 0,
+      canceledOrders: 1,
+      expiredOrders: 0,
+      rejectedOrders: 0,
+      partiallyExecutedOrders: 1,
+      intentOrderCount: 1,
+      filledIntents: 1,
+      cancelRatio: 1,
+      partialFillRate: 1,
+      ordersPerFilledIntent: 1,
+    },
+    {
+      // Day 2: replacement order for the SAME intent_1 filled on the next session.
+      sessionDate: '2026-01-06',
+      symbol: 'QQQ',
+      strategyName: 'jev',
+      strategyParameterSchemaVersion: 'bayn.intraday-alpha-policy.v3',
+      orderCount: 1,
+      filledOrders: 1,
+      canceledOrders: 0,
+      expiredOrders: 0,
+      rejectedOrders: 0,
+      partiallyExecutedOrders: 0,
+      intentOrderCount: 1,
+      filledIntents: 1,
+      cancelRatio: 0,
+      partialFillRate: 0,
+      ordersPerFilledIntent: 1,
+    },
+  ]
+
+  const deduplicated = score({
+    intraday: [],
+    macroCore: [],
+    macroCanary: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [],
+      orderChurn: multiSessionChurn,
+      windowFilledIntents: {
+        overall: 1,
+        byStrategySymbol: [{ strategyName: 'jev', symbol: 'QQQ', filledIntents: 1 }],
+      },
+    },
+  })
+  expect(deduplicated.executionQuality?.observedSessions).toBe(2)
+  expect(deduplicated.executionQuality?.summary).toMatchObject({
+    orderCount: 2,
+    intentOrderCount: 2,
+    filledIntents: 1,
+    ordersPerFilledIntent: 2,
+    replaceChurnRatio: 1,
+  })
+  expect(deduplicated.executionQuality?.byStrategySymbol).toHaveLength(1)
+  expect(deduplicated.executionQuality?.byStrategySymbol[0]).toMatchObject({
+    strategyName: 'jev',
+    symbol: 'QQQ',
+    sessions: 2,
+    intentOrderCount: 2,
+    filledIntents: 1,
+    ordersPerFilledIntent: 2,
+    replaceChurnRatio: 1,
+  })
+
+  // Without windowFilledIntents across >1 observed sessions, do NOT silently sum daily distinct counts.
+  const withoutWindowCounts = score({
+    intraday: [],
+    macroCore: [],
+    macroCanary: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [],
+      orderChurn: multiSessionChurn,
+    },
+  })
+  expect(withoutWindowCounts.executionQuality?.summary).toMatchObject({
+    intentOrderCount: 2,
+    filledIntents: null,
+    ordersPerFilledIntent: null,
+    replaceChurnRatio: null,
+  })
+  expect(withoutWindowCounts.executionQuality?.byStrategySymbol[0]).toMatchObject({
+    intentOrderCount: 2,
+    filledIntents: null,
+    ordersPerFilledIntent: null,
+    replaceChurnRatio: null,
+  })
+
+  // Single-session inputs cleanly fall back to the session's filledIntents when windowFilledIntents is absent.
+  const singleSession = score({
+    intraday: [],
+    macroCore: [],
+    macroCanary: [],
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [],
+      orderChurn: [multiSessionChurn[0]],
+    },
+  })
+  expect(singleSession.executionQuality?.observedSessions).toBe(1)
+  expect(singleSession.executionQuality?.summary).toMatchObject({
+    intentOrderCount: 1,
+    filledIntents: 1,
+    ordersPerFilledIntent: 1,
+    replaceChurnRatio: 0,
+  })
+  expect(singleSession.executionQuality?.byStrategySymbol[0]).toMatchObject({
+    intentOrderCount: 1,
+    filledIntents: 1,
+    ordersPerFilledIntent: 1,
+    replaceChurnRatio: 0,
+  })
+
+  // Duplicate (strategyName, symbol) entries in windowFilledIntents are rejected by schema validation.
+  expect(
+    Result.isFailure(
+      buildScorecard({
+        intraday: [],
+        macroCore: [],
+        macroCanary: [],
+        executionQuality: {
+          windowSessions: 30,
+          fillSlippage: [],
+          orderChurn: multiSessionChurn,
+          windowFilledIntents: {
+            overall: 1,
+            byStrategySymbol: [
+              { strategyName: 'jev', symbol: 'QQQ', filledIntents: 1 },
+              { strategyName: 'jev', symbol: 'QQQ', filledIntents: 1 },
+            ],
+          },
+        },
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('CLI --macro-v3-dir handles a missing directory gracefully and loads valid Macro V3 receipts when present', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bayn-scorecard-v3-cli-'))
+  try {
+    const bundle = campaign(1)
+    const intraday = join(root, 'intraday')
+    const macroCore = join(root, 'macro-core')
+    const macroCanary = join(root, 'macro-canary')
+    const missingV3Dir = join(root, 'macro-v3-missing')
+    const presentV3Dir = join(root, 'macro-v3-present')
+    await Promise.all([intraday, macroCore, macroCanary, presentV3Dir].map((directory) => mkdir(directory)))
+    const v3 = macroV3Receipt(calendar[0].date, '2025-12-31')
+    await Promise.all([
+      writeFile(join(intraday, 'sessions.json'), JSON.stringify(bundle.intraday)),
+      writeFile(join(macroCore, 'sessions.json'), JSON.stringify(bundle.macroCore)),
+      writeFile(join(macroCanary, 'sessions.json'), JSON.stringify(bundle.macroCanary)),
+      writeFile(join(presentV3Dir, 'latest.json'), JSON.stringify(v3)),
+    ])
+    const run = (argv: string[]) =>
+      Effect.runPromise(
+        runScorecard(argv).pipe(
+          // @effect-diagnostics-next-line strictEffectProvide:off -- test runtime boundary
+          Effect.provide(NodeFileSystem.layer),
+          Effect.result,
+        ),
+      )
+
+    const outMissing = join(root, 'out-missing.json')
+    expect(
+      Result.isSuccess(
+        await run([
+          '--intraday-dir',
+          intraday,
+          '--macro-core-dir',
+          macroCore,
+          '--macro-canary-dir',
+          macroCanary,
+          '--macro-v3-dir',
+          missingV3Dir,
+          '--format',
+          'json',
+          '--output',
+          outMissing,
+        ]),
+      ),
+    ).toBe(true)
+    expect(JSON.parse(await readFile(outMissing, 'utf8')).macroV3).toMatchObject({ freshness: 'missing', latest: null })
+
+    const outPresent = join(root, 'out-present.json')
+    expect(
+      Result.isSuccess(
+        await run([
+          '--intraday-dir',
+          intraday,
+          '--macro-core-dir',
+          macroCore,
+          '--macro-canary-dir',
+          macroCanary,
+          '--macro-v3-dir',
+          presentV3Dir,
+          '--format',
+          'json',
+          '--output',
+          outPresent,
+        ]),
+      ),
+    ).toBe(true)
+    expect(JSON.parse(await readFile(outPresent, 'utf8')).macroV3).toMatchObject({
+      freshness: 'fresh',
+      freshSessions: 1,
+      latest: { profile: 'V3', planSha256: v3.planSha256 },
+    })
+  } finally {
+    await rm(root, { force: true, recursive: true })
+  }
+})
+
+test('classifies transient standby startup connection errors separately from SQL and permission errors', () => {
+  expect(isTransientConnectionCause({ cause: { code: 'ECONNREFUSED' } })).toBe(true)
+  expect(isTransientConnectionCause({ reason: { error: { message: 'connect ETIMEDOUT 10.244.5.220:5432' } } })).toBe(
+    true,
+  )
+  expect(isTransientConnectionCause({ code: 'EHOSTUNREACH' })).toBe(true)
+  expect(isTransientConnectionCause({ code: '57014', message: 'canceling statement due to statement timeout' })).toBe(
+    false,
+  )
+  expect(isTransientConnectionCause({ code: '42501', message: 'permission denied for view' })).toBe(false)
+  expect(isTransientConnectionCause(null)).toBe(false)
 })

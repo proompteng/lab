@@ -15,6 +15,7 @@ on:
       - 'services/bayn/src/opencode*'
       - 'services/bayn/src/opencode/**'
       - 'nix/images/opencode*.nix'
+      - 'nix/images/antigravity-cli.nix'
       - 'nix/images/bayn-deps-hash.nix'
       - 'nix/images/bayn-runtime-root.nix'
       - 'flake.nix'

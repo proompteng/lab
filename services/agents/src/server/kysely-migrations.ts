@@ -3,6 +3,7 @@ import * as agentsMemoryNoteRetirement from './migrations/20261111_agents_memory
 import * as agentsMemorySaveKeys from './migrations/20261112_agents_memory_save_keys'
 import * as agentsAuditReaderGrants from './migrations/20261128_agents_audit_reader_grants'
 import * as ciAuditProjection from './migrations/20261128_ci_audit_projection'
+import * as swarmBoard from './migrations/20261129_agents_swarm_board'
 import { type Migration, type MigrationProvider, Migrator, sql } from 'kysely'
 
 import type { Db } from './db'
@@ -35,6 +36,7 @@ class StaticMigrationProvider implements MigrationProvider {
 }
 
 const migrations: MigrationMap = {
+  '20261129_agents_swarm_board': swarmBoard,
   '20261128_ci_audit_projection': ciAuditProjection,
   '20261128_agents_audit_reader_grants': agentsAuditReaderGrants,
   '20261112_agents_memory_save_keys': agentsMemorySaveKeys,
