@@ -98,6 +98,18 @@ export const CandidateBirthManifestSchema = Schema.Union([
       packSha256: Sha256Schema,
     }),
   }),
+  Schema.Struct({
+    ...birthManifestFields,
+    family: Schema.Literal('intraday-liquidity'),
+    parameters: Schema.Struct({
+      signal: Schema.Literals(['close', 'early_close', 'opening', 'hysteresis', 'erc', 'shrink']),
+      executionClock: Schema.Literals(['next-open', 'overnight', 'intraday', 'carry']),
+      priorObservedSessions: PositiveIntegerSchema.check(Schema.isGreaterThanOrEqualTo(60)),
+      diagonalVarianceShareCapBps: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(1200)),
+      strategySourceSha256: Sha256Schema,
+      canonicalPackSha256: Sha256Schema,
+    }),
+  }),
 ])
 export type CandidateBirthManifest = typeof CandidateBirthManifestSchema.Type
 
