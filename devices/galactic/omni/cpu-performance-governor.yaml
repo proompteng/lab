@@ -1,0 +1,4 @@
+apiVersion: v1alpha1
+kind: UdevRulesConfig
+rules:
+  - ACTION=="add|change", SUBSYSTEM=="cpu", TEST=="cpufreq/scaling_governor", ATTR{cpufreq/scaling_governor}="performance"

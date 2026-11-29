@@ -74,7 +74,7 @@ spec:
             - name: TEMPORAL_TASK_QUEUE
               value: bumba
             - name: TEMPORAL_WORKER_BUILD_ID
-              value: bumba@1814e87725b108fc424e0fe5a8b247e894a8ff78
+              value: bumba@30eae1df99a99686e89872d0aaa01e84d9f01465
             - name: TEMPORAL_WORKFLOW_CONCURRENCY
               value: "12"
             - name: TEMPORAL_ACTIVITY_CONCURRENCY
@@ -161,7 +161,7 @@ spec:
             - name: OPENAI_API_BASE_URL
               value: http://flamingo.flamingo.svc.cluster.local/v1
             - name: OPENAI_COMPLETION_MODEL
-              value: qwen38-flamingo
+              value: qwen38-flash-next-flamingo
             - name: OPENAI_COMPLETION_REASONING_EFFORT
               value: none
             - name: OPENAI_COMPLETION_TEMPERATURE

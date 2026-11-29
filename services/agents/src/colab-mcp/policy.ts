@@ -7,6 +7,7 @@ import { asRecord } from '../server/primitives'
 import { COLAB_DISCOVERY_TIMEOUT_MS } from './config'
 import { ColabError } from './errors'
 import {
+  colabToolErrorCode,
   creationRejectedResult,
   isNotFoundResult,
   toolPayload,
@@ -522,7 +523,12 @@ export const createColabRuntimePolicy = (
       const list = await upstream.callTool('list_runtimes', {}, token, context, COLAB_DISCOVERY_TIMEOUT_MS)
       const payload = admissionRuntimeListSchema.safeParse(toolPayload(list))
       if (list.isError || !payload.success) {
-        throw new ColabError('colab_runtime_count_unavailable', 'Could not verify the current Colab runtime count.')
+        throw new ColabError(
+          'colab_runtime_count_unavailable',
+          'Could not verify the current Colab runtime count.',
+          false,
+          list.isError ? colabToolErrorCode(list) : undefined,
+        )
       }
       const active = new Set('runtimes' in payload.data ? payload.data.runtimes.map((runtime) => runtime.name) : [])
       const existing = reservations.get(resource)
@@ -585,6 +591,20 @@ export const createColabRuntimePolicy = (
       // A retry rejection (e.g. HTTP 429/401 or error) does not cancel an original in-flight creation at Google;
       // retain the uncertain reservation so the concurrency cap cannot be exceeded.
       rejected = !isRetry && creationRejectedResult(result)
+      if (!isRetry && result.isError && !rejected) {
+        try {
+          const probe = await upstream.callTool(
+            'get_runtime',
+            { name: resource },
+            token,
+            context,
+            COLAB_DISCOVERY_TIMEOUT_MS,
+          )
+          if (isNotFoundResult(probe)) rejected = true
+        } catch {
+          // Keep the conservative unobserved reservation if NOT_FOUND cannot be confirmed.
+        }
+      }
     } catch (error) {
       if (error instanceof ColabError && error.creationRejected) {
         rejected = !isRetry
@@ -593,6 +613,8 @@ export const createColabRuntimePolicy = (
       throw new ColabError(
         'colab_runtime_creation_unconfirmed',
         `Colab did not confirm creation of ${resource}. Check list_runtimes before trying again.`,
+        false,
+        error instanceof ColabError ? error.errorCode : undefined,
       )
     } finally {
       if (rejected) reservations.delete(resource)

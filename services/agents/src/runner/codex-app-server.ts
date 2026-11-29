@@ -71,7 +71,7 @@ export const readRunnerWorkspaceTmpfsBytes = async (path = '/workspace') => {
   return stats?.type === TMPFS_MAGIC ? (stats.blocks - stats.bfree) * stats.bsize : undefined
 }
 
-export type CodexAppServerRunnerStatus = {
+type CodexAppServerRunnerStatus = {
   provider: string
   adapter: 'codex-app-server'
   exitCode: number
@@ -128,7 +128,7 @@ export type RunCodexAppServerAdapterOptions = {
 
 export type { CommandOptions, CommandResult, CommandRunner } from './process-command'
 
-export type StartupPhase = 'git_checkout' | 'bun_bootstrap' | 'app_server_ready' | 'first_turn_started'
+type StartupPhase = 'git_checkout' | 'bun_bootstrap' | 'app_server_ready' | 'first_turn_started'
 export type ReportStartupPhase = (phase: StartupPhase, started: number, outcome?: string) => void
 
 export class CodexRunnerInputError extends Data.TaggedError('CodexRunnerInputError')<{
@@ -390,7 +390,7 @@ const isDirectory = async (path: string): Promise<boolean> => {
   }
 }
 
-export const RunnerCommandLive = Layer.succeed(RunnerCommand, {
+const RunnerCommandLive = Layer.succeed(RunnerCommand, {
   run: (command, args, options) =>
     Effect.tryPromise({
       try: (signal) =>
@@ -1231,7 +1231,7 @@ type CodexAppServerAdapterState = {
   readDiff?: Awaited<ReturnType<typeof createWorkspaceDiffReader>>
 }
 
-export const runCodexAppServerAdapterEffect = ({
+const runCodexAppServerAdapterEffect = ({
   spec,
   adapter,
   options,
@@ -1379,7 +1379,7 @@ ${steeringPrompt(directives)}`
           threadId: response.threadId,
           turnId: response.turnId,
         })
-        codexSteering?.turnCompleted(response.turnId)
+        codexSteering?.turnCompleted(response.threadId, response.turnId)
         state.finalTurn = completion.turn
         state.responseText = completion.responseText
         state.responseTruncated = completion.responseTruncated
@@ -1555,21 +1555,20 @@ export const runCodexAppServerAdapter = async (
       effort: adapter.effort,
       now,
       podName: process.env.AGENT_RUN_POD_NAME,
+      run: run
+        ? {
+            name: run,
+            provider: spec.provider,
+            namespace: process.env.AGENT_RUN_NAMESPACE,
+            uid: process.env.AGENT_RUN_UID,
+          }
+        : undefined,
+      tracer: tracing?.tracer,
       signal: options.abortSignal,
       trajectory: {
         readDisk: (signal) => readRunnerDiskUsage(process.env.AGENTS_RUNNER_DISK_SCRATCH, signal),
         diskLimitBytes: Number.isSafeInteger(diskLimit) && diskLimit > 0 ? diskLimit : null,
       },
-      ...(tracing && run
-        ? {
-            trace: {
-              tracer: tracing.tracer,
-              run,
-              namespace: process.env.AGENT_RUN_NAMESPACE,
-              uid: process.env.AGENT_RUN_UID,
-            },
-          }
-        : {}),
       readDiff: (signal) => state.readDiff?.(signal) ?? Promise.resolve(null),
       publish: async (snapshot, signal) => {
         const workspaceTmpfsUsedBytes = await readRunnerWorkspaceTmpfsBytes()
@@ -1590,8 +1589,7 @@ export const runCodexAppServerAdapter = async (
     const steeringTransport = options.steeringTransport ?? createSteeringTransport(process.env)
     if (steeringTransport) {
       state.steering = createRunnerSteering({
-        transport: steeringTransport,
-        telemetry: state.telemetry,
+        ...state.telemetry.forSteering(steeringTransport),
         signal: options.abortSignal,
         pollIntervalMs: options.steeringPollIntervalMs,
       })

@@ -46,7 +46,7 @@ test('a Pi model can call a discovered gateway tool after the workload token rot
             ],
           }
       const event = (delta: unknown, finish_reason: string | null) =>
-        `data: ${JSON.stringify({ id: 'reply', model: 'qwen38-flamingo', choices: [{ index: 0, delta, finish_reason }] })}\n\n`
+        `data: ${JSON.stringify({ id: 'reply', model: 'qwen38-flash-next-flamingo', choices: [{ index: 0, delta, finish_reason }] })}\n\n`
       response.writeHead(200, { 'content-type': 'text/event-stream' })
       response.end(event(delta, null) + event({}, toolResult ? 'stop' : 'tool_calls') + 'data: [DONE]\n\n')
       return

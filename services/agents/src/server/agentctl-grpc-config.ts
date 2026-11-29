@@ -40,10 +40,6 @@ export const resolveAgentctlGrpcConfig = (env: EnvSource = process.env): Agentct
   }
 }
 
-export const validateAgentctlGrpcConfig = (env: EnvSource = process.env) => {
-  resolveAgentctlGrpcConfig(env)
-}
-
 export const __private = {
   parsePort,
 }
