@@ -3,18 +3,18 @@
 import json
 import subprocess
 import sys
-from datetime import date
 from itertools import pairwise
 from zipfile import ZipFile
 
 import numpy as np
 import pytest
 
-from bayn_research.data.alpha45 import shock_facts
+from bayn_research.data.alpha45 import read_panel, shock_facts
 from bayn_research.experiments.alpha45_protocol import LABELS, MIXES, PRIMARY, SCHEDULES, registration
 from bayn_research.experiments.run_alpha45 import PACKAGE, REGISTRATION, SOURCE_ROOT, gpu_order, worker_source
 from bayn_research.models.alpha42_features import WARMUP
 from bayn_research.models.sec_nlp_lazy_prices import Fact, Filing
+from bayn_research.playground.dev_pack import sha256_file
 from bayn_research.validation.portfolio import OpeningReplay
 
 
@@ -45,6 +45,7 @@ def test_worker_import_does_not_use_editable_tree(tmp_path):
             "-c",
             f"""
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 editable = Path({str(PACKAGE.parent)!r}).resolve()
 sys.path[:] = [p for p in sys.path if Path(p).resolve() != editable]
@@ -52,10 +53,30 @@ sys.path.insert(0, {str(tmp_path / SOURCE_ROOT)!r})
 from bayn_research.experiments import alpha45_gpu
 assert Path(alpha45_gpu.__file__).is_relative_to(Path({str(tmp_path)!r}))
 assert len(alpha45_gpu.LABELS) == 12
+if find_spec('torch') is not None:
+    from bayn_research.models import alpha45_cuda
+    assert Path(alpha45_cuda.__file__).is_relative_to(Path({str(tmp_path)!r}))
 """,
         ],
         check=True,
     )
+
+
+def test_worker_rejects_the_sealed_calendar_before_loading_bars(tmp_path):
+    path = tmp_path / "panel.npz"
+    # Reading the object arrays would fail independently with allow_pickle=False.
+    untrusted = np.array([None])
+    np.savez(
+        path,
+        dates=["2024-01-02"],
+        symbols=[],
+        bars=untrusted,
+        baseline=untrusted,
+        quality=untrusted,
+        filing_shocks=untrusted,
+    )
+    with pytest.raises(ValueError, match="only admits development sessions"):
+        read_panel(path, sha256_file(path))
 
 
 def test_future_original_filing_shock_waits_one_full_session():
@@ -68,23 +89,20 @@ def test_future_original_filing_shock_waits_one_full_session():
         Filing("AAPL", cik, b, "10-Q", "2020-08-07", None, "2020-06-30", "b.htm"),
     ]
     facts = []
-    for f in filings:
-        start = date.fromisoformat(f.period_end).replace(day=1).isoformat()
+    for f, start in zip(filings, ("2020-01-01", "2020-04-01"), strict=True):
         facts.extend(
             [
                 Fact("assets", None, f.period_end, f.filed, f.accession, 0, 100.0),
                 Fact("income", start, f.period_end, f.filed, f.accession, 0, 14.0),
             ]
         )
-    # Use genuine quarter-length data. A fabricated comparison from a later original accession must be ignored.
-    facts[1] = Fact("income", "2020-01-01", "2020-03-31", filings[0].filed, a, 0, 14.0)
-    facts[3] = Fact("income", "2020-04-01", "2020-06-30", filings[1].filed, b, 0, 14.0)
+    # A comparison from a later accession must not rewrite the original quarter.
     facts.append(Fact("income", "2020-01-01", "2020-03-31", filings[1].filed, b, 0, 999.0))
     calendar = ["2020-06-02", "2020-06-03", "2020-08-07", "2020-08-10", "2020-08-11"]
     base = original_quality(calendar, filings, facts)
     shock = original_quality(calendar, filings, shock_facts(facts, filings, "2020-08-07"))
     assert base[:4].tobytes() == shock[:4].tobytes()
-    assert base[0, 1] != base[0, 1]  # A full following session has not elapsed.
+    assert np.isnan(base[0, 1])  # A full following session has not elapsed.
     assert base[1:, 1].tolist() == pytest.approx([0.14, 0.14, 0.14, 0.14])
     assert shock[4, 1] == pytest.approx(-0.28)
 
@@ -157,3 +175,105 @@ def test_native_next_open_replay_matches_deferral_and_supersession():
     assert traded[1, 0, 0, 0, 0] == 0
     assert traded[2, 0, 0, 0, 0] > 0
     assert traded[3, 0, 0, 0, 0] == 0
+
+
+def test_native_phases_update_their_own_tranche_aim_before_one_deadband():
+    torch = pytest.importorskip("torch")
+    from bayn_research.models.alpha45_cuda import Signals, order_path
+
+    # Synthetic fully eligible basis. Both halves are sector/dollar neutral.
+    device = torch.device("cpu")
+    sessions, assets = 55, 24
+    signals = Signals.__new__(Signals)
+    signals.device = device
+    signals.basis = torch.zeros((WARMUP + sessions, 2, assets))
+    signals.basis[:, 0, :12] = 12**-0.5
+    signals.basis[:, 1, 12:] = 12**-0.5
+    signals.available = torch.ones((WARMUP + sessions, assets), dtype=torch.bool)
+    signals.diag = torch.full((WARMUP + sessions, assets), 0.01)
+    signals.history = torch.zeros((WARMUP + sessions, 3, assets))
+    aim = torch.tensor([1, -1] * (assets // 2)) / assets
+    mixed = (aim[None, :] * torch.linspace(0.4, 1, sessions)[:, None])[:, None, None, :]
+    schedule = SCHEDULES[1]
+    days, weights, trades = order_path(signals, mixed, schedule, native=True)
+    dense, mask = order_path(signals, mixed, schedule, native=False)
+    assert days.shape[1] == schedule.period
+    assert days[:3, :2].tolist() == [[0, 1], [10, 11], [21, 22]]
+    torch.testing.assert_close(
+        weights[0, 0, 0, 0], (mixed[0, 0, 0] / 2 - aim.sign() * 0.002).double(), atol=1e-8, rtol=0
+    )
+    assert trades[0].all()
+    assert torch.count_nonzero(mask[:21]).item() == 2
+    torch.testing.assert_close(weights[:3, 0], dense[days[:3, 0]], atol=1e-8, rtol=0)
+    assert not torch.equal(weights[0, 0], weights[0, 1])  # Phase 1 reads its own first close.
+    torch.testing.assert_close(weights.sum(dim=-1), torch.zeros_like(weights[..., 0]), atol=1e-8, rtol=0)
+    assert weights.abs().sum(dim=-1).max() <= 1
+
+
+def test_colab_waits_for_slots_then_uses_standard_t4_and_cleans_up():
+    import asyncio
+
+    from bayn_research.experiments.alpha39_colab import run
+    from bayn_research.playground.colab_runner import ColabFailure
+
+    attempted, sleeps, calls = [], [], []
+    occupied = True
+    runtime = None
+    specs = [
+        {"accelerator": a, "shape": s, "variant": "VARIANT_GPU"}
+        for a, s in gpu_order()
+        if s == "SHAPE_STANDARD" or a in ("A100", "T4")
+    ]
+
+    async def call(tool, args):
+        nonlocal runtime, occupied
+        calls.append(tool)
+        if tool == "list_runtimes":
+            if occupied:
+                occupied = False
+                return {"runtimes": [{"name": "runtimes/other-a"}, {"name": "runtimes/other-b"}]}
+            return {"runtimes": [{"name": runtime}] if runtime else []}
+        if tool == "list_runtime_specs":
+            return {"runtimeSpecs": [{"key": s, "eligible": True} for s in specs]}
+        if tool == "create_runtime":
+            assert calls[-2] == "list_runtimes"
+            spec = args["runtime"]["runtimeSpec"]
+            attempted.append(spec)
+            if spec != specs[-1]:
+                raise ColabFailure("FAILED_PRECONDITION")
+            runtime = "runtimes/" + args["runtimeId"]
+            return {"name": runtime}
+        if tool == "create_session":
+            return {"name": runtime + "/sessions/" + args["sessionId"]}
+        if tool == "delete_session":
+            assert args["name"] == runtime + "/sessions/alpha45"
+        elif tool == "delete_runtime":
+            assert args["name"] == runtime
+            runtime = None
+        else:
+            pytest.fail(f"unexpected tool {tool}")
+        return {}
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    async def workload(_execute, spec):
+        assert spec == specs[-1]
+        return {"worked": True}
+
+    result = asyncio.run(
+        run(
+            call,
+            workload,
+            sleep=sleep,
+            progress=lambda _: None,
+            spec_order=gpu_order(),
+            session_id="alpha45",
+            capacity_retry_seconds=150,
+        )
+    )
+    assert sleeps[0] == 150
+    assert attempted == specs
+    assert result["worked"] and result["lease_minutes"] == 60
+    assert result["session_deleted"] and result["runtime_deleted"] and result["runtimes_after_cleanup"] == []
+    assert calls[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]
