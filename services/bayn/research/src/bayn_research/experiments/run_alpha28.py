@@ -302,7 +302,8 @@ def _canonical(panel: Panel, panel_path: Path, aim: model.Aims, selected: int, c
                 raise ValueError("canonical runner changed the ALPHA-28 calendar or cohort")
             if reference_bars is None:
                 reference_bars = bars
-            result = aim if bars is reference_bars else model.build_aims(panel, torch.tensor(bars), scored)
+            edited = torch.from_numpy(bars.copy(order="C")) if bars is not reference_bars else None
+            result = aim if edited is None else model.build_aims(panel, edited, scored)
             return result.weights[i].numpy(), result.reviews[i].numpy()
 
         return build
@@ -474,8 +475,11 @@ def score(work: Path) -> None:
     checkpoint_path = work / "gpu-checkpoint.npz"
     if file_sha(panel_path) != gpu["tensor_sha256"] or file_sha(checkpoint_path) != gpu["checkpoint_sha256"]:
         raise ValueError("GPU checkpoint or development tensor digest mismatch")
-    if gpu["git_commit"] != _git("rev-parse", "HEAD") or gpu["runtimes_after_cleanup"] != []:
-        raise ValueError("score the exact research commit after verified runtime cleanup")
+    if gpu["runtimes_after_cleanup"] != []:
+        raise ValueError("score only after verified runtime cleanup")
+    if _payload(panel_path, gpu["tensor_sha256"]).sha256 != gpu["payload_sha256"]:
+        raise ValueError("the current Colab code and data must exactly reproduce the measured payload")
+    commit = _git("rev-parse", "HEAD")
     with np.load(checkpoint_path, allow_pickle=False) as data:
         checkpoint = dict(data)
     if not np.array_equal(checkpoint["dates"], panel.dates) or tuple(checkpoint["trial_ids"]) != model.TRIALS:
@@ -494,7 +498,7 @@ def score(work: Path) -> None:
         aim.weights[selected].numpy()[reviews], checkpoint["selected_review_weights"], atol=1e-10, rtol=1e-9
     )
     prefix_audit = audit_open_prefix(panel, aim, selected)
-    receipt = _canonical(panel, panel_path, aim, selected, gpu["git_commit"])
+    receipt = _canonical(panel, panel_path, aim, selected, commit)
     if "cost_surface" not in receipt["stress"]["phase_average"] or not receipt["dev_gates"]["causality"]:
         raise ValueError("canonical phase execution or causal checks failed")
     np.testing.assert_allclose(

@@ -383,6 +383,7 @@ async def run_workload(
     *,
     accelerator: str = "L4",
     lease_minutes: int = DEFAULT_LEASE_MINUTES,
+    pace_opaque_execute_errors: bool = False,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> dict:
     if type(lease_minutes) is not int or not 1 <= lease_minutes <= MAX_LEASE_MINUTES:
@@ -399,7 +400,11 @@ async def run_workload(
                 if name == "create_runtime" and retried and exc.code in ALLOCATION_REJECTIONS:
                     # A definite rejection of a retry says nothing about an earlier unconfirmed creation.
                     raise ColabFailure("colab_runtime_creation_unconfirmed") from exc
-                if exc.code == "RATE_LIMITED":
+                # A large upload on an older gateway can report throttling as an opaque execute error.
+                opaque_throttle = (
+                    pace_opaque_execute_errors and name == "execute_code" and exc.code == "colab_upstream_error"
+                )
+                if exc.code == "RATE_LIMITED" or opaque_throttle:
                     delay = next(rate_limit_delays, None)
                 elif exc.code in {
                     "colab_upstream_error",
@@ -532,7 +537,11 @@ async def _run_attempt(
 
 
 async def run_workload_on_bridge(
-    workload: Workload, *, accelerator: str = "L4", lease_minutes: int = DEFAULT_LEASE_MINUTES
+    workload: Workload,
+    *,
+    accelerator: str = "L4",
+    lease_minutes: int = DEFAULT_LEASE_MINUTES,
+    pace_opaque_execute_errors: bool = False,
 ) -> dict:
     # The existing stdio bridge refreshes the projected identity; no tokens enter Colab.
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
@@ -566,7 +575,13 @@ async def run_workload_on_bridge(
         loop.add_signal_handler(signal.SIGTERM, task.cancel)
         try:
             await session.initialize()
-            receipt = await run_workload(workload, call, accelerator=accelerator, lease_minutes=lease_minutes)
+            receipt = await run_workload(
+                workload,
+                call,
+                accelerator=accelerator,
+                lease_minutes=lease_minutes,
+                pace_opaque_execute_errors=pace_opaque_execute_errors,
+            )
         except asyncio.CancelledError:
             failure = ColabFailure("colab_interrupted")
         except ColabFailure as exc:
