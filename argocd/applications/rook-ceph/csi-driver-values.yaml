@@ -17,7 +17,7 @@ operatorConfig:
     generateOMapInfo: false
     fsGroupPolicy: File
     attachRequired: true
-    deployCsiAddons: false
+    deployCsiAddons: true
     cephFsClientType: autodetect
     kernelMountOptions: {}
     fuseMountOptions: {}
@@ -75,7 +75,7 @@ drivers:
     generateOMapInfo: false
     fsGroupPolicy: File
     attachRequired: true
-    deployCsiAddons: false
+    deployCsiAddons: true
     cephFsClientType: autodetect
     kernelMountOptions: {}
     fuseMountOptions: {}
