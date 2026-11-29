@@ -123,7 +123,7 @@ jobs:
           - platform: linux/arm64
             arch: arm64
             runner: arc-arm64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ (github.event_name != 'workflow_dispatch' || inputs.tmpfs) && format('{0}-tmpfs', matrix.runner) || matrix.runner }}
     timeout-minutes: 45
     steps:
       - name: Checkout

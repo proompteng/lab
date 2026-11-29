@@ -14,7 +14,13 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
-from bayn_research.experiments.ledger import DEFAULT_LEDGER_PATH, ExperimentRecord, LedgerValidationError, load_ledger
+from bayn_research.experiments.ledger import (
+    _UNSET,
+    DEFAULT_LEDGER_PATH,
+    ExperimentRecord,
+    LedgerValidationError,
+    load_ledger,
+)
 
 ONTOLOGY_DIR = DEFAULT_LEDGER_PATH.parents[4] / "docs" / "bayn" / "ontology"
 DEFAULT_SCHEMA = ONTOLOGY_DIR / "knowledge-delta.schema.json"
@@ -33,10 +39,15 @@ def _read_json(path: Path) -> Any:
         raise KnowledgeValidationError(f"cannot read {path.name}") from exc
 
 
-def _ledger(path: Path) -> list[ExperimentRecord]:
+def _ledger(
+    path: Path | None = _UNSET,
+    *,
+    database_url: str | None = None,
+    db_connection: Any | None = None,
+) -> list[ExperimentRecord]:
     try:
-        rows = load_ledger(path)
-    except (OSError, LedgerValidationError):
+        rows = load_ledger(path, database_url=database_url, db_connection=db_connection)
+    except (OSError, LedgerValidationError, ValueError, RuntimeError):
         raise KnowledgeValidationError("cannot load the verified experiment ledger") from None
     if not rows:
         raise KnowledgeValidationError("an experiment ledger with verified rows is required")
@@ -58,11 +69,17 @@ def build_knowledge_delta(
     rules: Sequence[Mapping[str, Any]] = (),
     analyses: Sequence[Mapping[str, Any]] = (),
     referenced_tables: Sequence[str] = (),
-    ledger_path: Path = DEFAULT_LEDGER_PATH,
+    ledger_path: Path | None = _UNSET,
+    database_url: str | None = None,
+    db_connection: Any | None = None,
     schema_path: Path = DEFAULT_SCHEMA,
 ) -> dict:
     """Use the selected ledger row's actual source commit to propose explicitly verified changes."""
-    records = [row for row in _ledger(ledger_path) if row.experiment_id == experiment_id]
+    records = [
+        row
+        for row in _ledger(ledger_path, database_url=database_url, db_connection=db_connection)
+        if row.experiment_id == experiment_id
+    ]
     if len(records) != 1:
         raise KnowledgeValidationError("expected exactly one matching ledger experiment")
     schema = _read_json(schema_path)
@@ -88,7 +105,9 @@ def build_knowledge_delta(
 
 def build_research_context_digest(
     *,
-    ledger_path: Path = DEFAULT_LEDGER_PATH,
+    ledger_path: Path | None = _UNSET,
+    database_url: str | None = None,
+    db_connection: Any | None = None,
     knowledge_path: Path = DEFAULT_KNOWLEDGE,
     schema_path: Path = DEFAULT_SCHEMA,
     limit: int = 8,
@@ -114,7 +133,7 @@ def build_research_context_digest(
             _validate({"kind": kind, **entry}, changes, f"catalog {collection}")
             context[collection].append({key: value for key, value in entry.items() if key != "sql"})
 
-    all_records = _ledger(ledger_path)
+    all_records = _ledger(ledger_path, database_url=database_url, db_connection=db_connection)
     promoted = [record for record in reversed(all_records) if record.verdict == "PROMOTED"]
     others = [record for record in reversed(all_records) if record.verdict != "PROMOTED"]
     for record in (promoted + others)[:limit]:
