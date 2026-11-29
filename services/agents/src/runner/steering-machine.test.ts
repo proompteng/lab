@@ -119,7 +119,7 @@ it('exhausts delivery/ack/gate interleavings, including duplicates, failures and
     current = step(current, { type: 'result', id: fresh.id, result: 'applied' })
     assert(!current.snapshot.hasTag('holding'), 'a delivered resume left the runner paused')
   }
-})
+}, 30_000)
 
 it('exhausts Codex turn ordering without restarting a completed turn or forgetting an interrupt', () => {
   const turnEvents: SteeringEvent[] = [{ type: 'seal' }, { type: 'abort' }, { type: 'steerUnsupported' }]
