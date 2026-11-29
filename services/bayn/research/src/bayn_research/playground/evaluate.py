@@ -122,8 +122,27 @@ def _causality(build: Builder, dates, symbols, bars, fits, reference, pivots: tu
     rng = np.random.default_rng(713)
     for pivot in pivots:
         altered = bars.copy()
-        factors = rng.uniform(0.55, 1.65, (len(dates) - pivot, len(symbols), 1))
-        altered[pivot:] *= factors
+        tail = altered[pivot:]
+        shape = tail.shape[:2]
+        level = rng.uniform(0.55, 1.65, (*shape, 1))
+        tail *= level
+        # Perturb within-bar candle direction and price/volume ratios, not just price levels.
+        swapped_open = tail[..., 3] * rng.uniform(0.90, 0.98, shape)
+        swapped_close = tail[..., 0] * rng.uniform(1.02, 1.12, shape)
+        flip = rng.choice(np.array([False, True]), size=shape)
+        new_open = np.where(flip, swapped_close, swapped_open)
+        new_close = np.where(flip, swapped_open, swapped_close)
+        # Guarantee candle direction reverses when original open != close.
+        was_up = tail[..., 3] > tail[..., 0]
+        was_down = tail[..., 3] < tail[..., 0]
+        hi_oc = np.maximum(new_open, new_close)
+        lo_oc = np.minimum(new_open, new_close)
+        tail[..., 0] = np.where(was_up, hi_oc, np.where(was_down, lo_oc, new_open))
+        tail[..., 3] = np.where(was_up, lo_oc, np.where(was_down, hi_oc, new_close))
+        tail[..., 1] = np.maximum(tail[..., 1], hi_oc) * rng.uniform(1.01, 1.07, shape)
+        tail[..., 2] = np.minimum(tail[..., 2], lo_oc) * rng.uniform(0.93, 0.99, shape)
+        if tail.shape[-1] > 4:
+            tail[..., 4:] *= rng.uniform(0.50, 1.80, (*shape, tail.shape[-1] - 4))
         altered.flags.writeable = False
         result = _weights(build, dates, symbols, altered, fits)
         out.append(
@@ -252,7 +271,8 @@ def evaluate(
     for i, label in enumerate(trial_ids):
         trial = reference if label == selected else _weights(trials[label], dates, symbols, bars, fits)
         trial_hashes[label] = _path_hash(*trial)
-        trade_hashes.add(_path_hash(trial[0][trial[1]], trial[1]))
+        exec_mask = trial[1][:-1]
+        trade_hashes.add(_path_hash(trial[0][:-1][exec_mask], exec_mask))
         full_returns = (
             path.returns[[COSTS.index(bp) for bp in FOLD_COSTS]]
             if label == selected

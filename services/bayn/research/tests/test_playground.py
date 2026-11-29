@@ -278,6 +278,48 @@ def test_future_dependent_builder_and_unranked_pbo_cannot_pass(tmp_path):
     assert report["dev_cpcv_pbo"] is None
     assert not report["dev_gates"]["pbo"]
     assert not report["eligible_to_request_sealed"]
+
+    # Next-session candle direction leak (close[t+1] > open[t+1]) must also fail causality probes.
+    def candle_direction_leak(dates, symbols, bars, train_mask):
+        weights, mask = demo.TRIALS["momentum"](dates, symbols, bars, train_mask)
+        leaked = weights.copy()
+        next_up = np.zeros_like(weights, dtype=bool)
+        next_up[:-1] = bars[1:, :, 3] > bars[1:, :, 0]
+        leaked = np.where(next_up, np.abs(leaked), -np.abs(leaked))
+        return leaked, mask
+
+    candle_report = evaluate(
+        pack,
+        {"candle_leak": candle_direction_leak},
+        selected="candle_leak",
+        experiment_id="CANDLE_LEAK",
+        hypothesis="Next-session candle direction leak test",
+        git_commit="a" * 40,
+        strategy_sha256="b" * 64,
+    )
+    assert not candle_report["dev_gates"]["causality"]
+
+    # Two trials differing only on the unexecuted terminal target must fail distinct_trials.
+    def terminal_only_variant(dates, symbols, bars, train_mask):
+        weights, mask = demo.TRIALS["momentum"](dates, symbols, bars, train_mask)
+        alt_w = weights.copy()
+        alt_m = mask.copy()
+        alt_w[-1] = -alt_w[-1] + 0.25
+        alt_m[-1] = True
+        return alt_w, alt_m
+
+    dup_report = evaluate(
+        pack,
+        {"base": demo.TRIALS["momentum"], "terminal_only": terminal_only_variant},
+        selected="base",
+        experiment_id="TERMINAL_DUP",
+        hypothesis="Terminal unexecuted target duplicate test",
+        git_commit="a" * 40,
+        strategy_sha256="b" * 64,
+    )
+    assert not dup_report["dev_gates"]["distinct_trials"]
+    assert not dup_report["eligible_to_request_sealed"]
+
     gates = _economic_gates(
         {
             "cost_surface": {"5": {"sharpe": 1.10}, "10": {"sharpe": 1.00}},
