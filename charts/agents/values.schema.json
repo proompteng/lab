@@ -425,6 +425,17 @@
       },
       "additionalProperties": false
     },
+    "memoryMcpGateway": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "egress": { "type": "array", "items": { "type": "object" } },
+        "runnerEgress": { "type": "array", "items": { "type": "object" } },
+        "resources": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
     "colabMcpGateway": {
       "type": "object",
       "properties": {

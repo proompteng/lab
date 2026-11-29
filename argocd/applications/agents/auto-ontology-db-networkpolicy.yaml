@@ -12,6 +12,9 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: auto-ontology
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-memory-mcp-gateway
       ports:
         - port: 5432
           protocol: TCP
