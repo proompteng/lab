@@ -223,8 +223,11 @@ async def allocate(
                 await sleep(max(0, due.get(name, 0) - time.monotonic()))
                 due[name] = time.monotonic() + interval[name]
             try:
-                if name == "create_runtime" and courtesy_seconds is not None and await check_slot():
-                    raise ColabFailure("colab_runtimes_active", "refusing to overwrite an existing lease")
+                if name == "create_runtime" and courtesy_seconds is not None:
+                    active = await check_slot()
+                    owned_suffix = args["runtimeId"]
+                    if any(not runtime.endswith(("/" + owned_suffix, "-" + owned_suffix)) for runtime in active):
+                        raise ColabFailure("colab_runtimes_active", "refusing to overwrite an existing lease")
                 return await call(name, args)
             except ColabFailure as error:
                 if name == "create_runtime" and uncertain_create and error.code in ALLOCATION_REJECTIONS:
