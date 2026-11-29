@@ -20,6 +20,7 @@ import {
   hashCandidateBirthManifest,
   validateCohortAlphaBudget,
   type CandidateBirthManifest,
+  type StrategyFamily,
 } from './recursive-discovery'
 
 const seededSeries = (seed: number, length: number, mean: number, amplitude: number): number[] => {
@@ -42,10 +43,9 @@ const commitCohort = (
   return { registry, cohortDigest: record.cohortDigest }
 }
 
-const makeManifest = (
-  cohort: RegisteredCohort,
-  overrides: Partial<Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }>> = {},
-): Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }> => ({
+type LegacyBirthManifest = Extract<CandidateBirthManifest, { family: StrategyFamily }>
+
+const makeManifest = (cohort: RegisteredCohort, overrides: Partial<LegacyBirthManifest> = {}): LegacyBirthManifest => ({
   schemaVersion: 'bayn.recursive-candidate-manifest.v1',
   candidateId: cohort.memberIds[0] ?? 'cand-ortho-1',
   cohortId: cohort.cohortId,
@@ -74,7 +74,7 @@ const makeManifest = (
 
 const makeSingletonSetup = (
   candidateId = 'cand-ortho-1',
-  overrides: Partial<Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }>> = {},
+  overrides: Partial<LegacyBirthManifest> = {},
 ): {
   readonly cohort: RegisteredCohort
   readonly registry: CohortRegistry
@@ -111,6 +111,30 @@ test('recursive discovery admits a bound intraday log-growth manifest without le
   expect(parse(input)).toEqual(input)
   expect(() => parse({ ...input, parameters: makeManifest(cohort).parameters })).toThrow()
   expect(() => parse({ ...input, parameters: { ...input.parameters, architecture: 'unregistered' } })).toThrow()
+})
+
+test('a spillover birth binds the frozen grid, source and development pack', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    family: 'cross-firm-spillover',
+    parameters: {
+      signal: 'combined',
+      neutrality: 'sector_beta',
+      refitEverySessions: 21,
+      registrationSha256: 'a'.repeat(64),
+      strategySourceSha256: 'b'.repeat(64),
+      packSha256: 'c'.repeat(64),
+    },
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, refitEverySessions: 5 } })).toThrow()
+  const { registrationSha256, ...unbound } = input.parameters
+  expect(() => parse({ ...input, parameters: unbound })).toThrow()
+  expect(hashCandidateBirthManifest(input)).not.toEqual(
+    hashCandidateBirthManifest({ ...input, parameters: { ...input.parameters, registrationSha256: 'd'.repeat(64) } }),
+  )
 })
 
 describe('programmatic recursive discovery funnel', () => {
