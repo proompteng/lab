@@ -187,3 +187,23 @@ def test_paired_blend_charges_both_sides_of_the_close_reset():
     book = blend(returns, (0.5, 0.5), 10)
     # At the first close, the reset sells 0.025 NAV of the winner and buys 0.025 of the loser.
     np.testing.assert_allclose(book, [0.05 - 0.001 * 0.05, -0.05])
+
+
+def test_concentration_exclusion_preserves_original_vol_cap_for_survivors():
+    # High-volatility asset driving the portfolio volatility cap must not rescale surviving weights when excluded.
+    bars = _tape(240).copy()
+    trial = next(iter(RULES.values()))
+    first_pair_symbol = trial.pairs[0][0]
+    idx = SYMBOLS.index(first_pair_symbol)
+    t = np.arange(len(bars))
+    high_vol_closes = 100.0 * np.exp(0.004 * t + 0.14 * np.sin(t * 0.85))
+    bars[:, idx, 0] = high_vol_closes * 0.995
+    bars[:, idx, 1] = high_vol_closes * 1.02
+    bars[:, idx, 2] = high_vol_closes * 0.98
+    bars[:, idx, 3] = high_vol_closes
+
+    full_weights = target_weights(bars, SYMBOLS, trial)
+    ex_weights = target_weights(bars, SYMBOLS, trial, excluded=(first_pair_symbol,))
+    assert np.all(ex_weights[:, idx] == 0.0)
+    surviving = [i for i in range(len(SYMBOLS)) if i != idx]
+    np.testing.assert_array_equal(ex_weights[:, surviving], full_weights[:, surviving])

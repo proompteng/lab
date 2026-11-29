@@ -84,8 +84,6 @@ def target_weights(bars: np.ndarray, symbols: tuple[str, ...], trial: Trial, exc
         if trial.defensive:
             seed[:, park] += ~(buy_a | buy_b)
     seed /= len(trial.pairs)
-    for symbol in excluded:
-        seed[:, column[symbol]] = 0.0  # Do not reallocate an excluded holding's risk budget.
 
     daily = closes[1:] / closes[:-1] - 1
     history = np.lib.stride_tricks.sliding_window_view(daily, VAR_WINDOW, axis=0)[first - VAR_WINDOW :]
@@ -94,6 +92,8 @@ def target_weights(bars: np.ndarray, symbols: tuple[str, ...], trial: Trial, exc
     scale = VOL_TARGET**2 / np.maximum(VOL_TARGET**2, variance)
     weights = np.zeros_like(closes)
     weights[first:] = (1 - CASH_RESERVE) * scale[:, None] * seed
+    for symbol in excluded:
+        weights[:, column[symbol]] = 0.0  # Send excluded target budgets to cash without rescaling survivors.
     return weights
 
 
