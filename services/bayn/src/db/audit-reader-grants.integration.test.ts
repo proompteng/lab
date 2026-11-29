@@ -7,6 +7,7 @@ import auditReaderGrants from '../../migrations/0226_audit_reader_grants'
 import auditReaderViewGrant from '../../migrations/0227_audit_reader_view_grant'
 import executionQualityBenchmarkNotional from '../../migrations/0231_execution_quality_benchmark_notional'
 import executionDecisionReferenceTargets from '../../migrations/0232_execution_decision_reference_targets'
+import researchExperiments from '../../migrations/0233_research_experiments'
 import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import { Broker, OrderSide, OrderStatus } from '../execution/contracts'
@@ -189,13 +190,14 @@ integration('Bayn audit reader grants', () => {
         const sql = yield* PgClient.PgClient
         yield* postgresMigrations
         expect(
-          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230, 231, 232) ORDER BY migration_id`,
+          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230, 231, 232, 233) ORDER BY migration_id`,
         ).toEqual([
           { migration_id: 226, name: 'audit_reader_grants' },
           { migration_id: 227, name: 'audit_reader_view_grant' },
           { migration_id: 230, name: 'execution_quality_audit_views' },
           { migration_id: 231, name: 'execution_quality_benchmark_notional' },
           { migration_id: 232, name: 'execution_decision_reference_targets' },
+          { migration_id: 233, name: 'research_experiments' },
         ])
         expect(yield* sql`SELECT rolname FROM pg_roles WHERE rolname = 'bayn_audit_ro'`).toEqual([])
 
@@ -213,6 +215,8 @@ integration('Bayn audit reader grants', () => {
               yield* executionQualityBenchmarkNotional
               yield* executionDecisionReferenceTargets
               yield* executionDecisionReferenceTargets
+              yield* researchExperiments
+              yield* researchExperiments
               yield* sql`SET LOCAL ROLE bayn_audit_ro`
               expect(
                 yield* sql`
@@ -243,6 +247,22 @@ integration('Bayn audit reader grants', () => {
               ).toEqual([])
               expect(yield* sql`SELECT 1 FROM public.orders LIMIT 0`).toEqual([])
               expect(yield* sql`SELECT 1 FROM public.broker_fee_accounting_evidence LIMIT 0`).toEqual([])
+              const ledgerAnalysis = seed.analyses.find(
+                (item) => item.name === 'Bayn: Alpha research experiment ledger',
+              )
+              if (ledgerAnalysis === undefined) throw new Error('Missing Alpha research experiment ledger analysis')
+              const allExperiments = yield* sql.unsafe<Record<string, unknown>>(ledgerAnalysis.sql, [
+                'ALL',
+                '2026-11-27T00:00:00Z',
+                '2026-11-29T00:00:00Z',
+              ])
+              expect(allExperiments).toHaveLength(13)
+              const promotedExperiments = yield* sql.unsafe<Record<string, unknown>>(ledgerAnalysis.sql, [
+                'PROMOTED',
+                '2026-11-27T00:00:00Z',
+                '2026-11-29T00:00:00Z',
+              ])
+              expect(promotedExperiments.map((row) => row['experiment_id'])).toEqual(['ALPHA-5A', 'ALPHA-5B'])
               for (const analysis of seed.analyses) {
                 const rows = yield* sql.unsafe(analysis.sql, [
                   'fixture-account',
