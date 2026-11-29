@@ -10,7 +10,10 @@ import signal
 import sys
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
+from http import HTTPStatus
+from time import monotonic
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -44,6 +47,9 @@ OBSERVATION_FAILURES = {
     "colab_runtime_creation_unconfirmed",
 }
 LEASE_MINUTES = 60
+CREATE_INTERVAL = 60
+CAPACITY_PAUSE = 120
+CAPACITY_WAIT = {"RATE_LIMITED", "colab_runtime_limit_reached"}
 
 
 def device_matches(accelerator: str, device: str) -> bool:
@@ -61,6 +67,8 @@ async def bridge(workload: Workload, attempts: list[dict]) -> dict:
             try:
                 response = await session.call_tool(name, args, read_timeout_seconds=timedelta(seconds=665))
             except McpError as exc:
+                if exc.error.code == HTTPStatus.REQUEST_TIMEOUT:
+                    raise ColabFailure("DEADLINE_EXCEEDED") from None
                 raise _mcp_failure(exc) from None
             data = response.structuredContent
             if data is None and len(response.content) == 1 and response.content[0].type == "text":
@@ -96,20 +104,29 @@ async def bridge(workload: Workload, attempts: list[dict]) -> dict:
 
 
 async def run(workload: Workload, call: ToolCall, attempts: list[dict], *, lease_minutes: int) -> dict:
+    next_create = 0.0
+
+    async def pace_create() -> None:
+        nonlocal next_create
+        delay = next_create - monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        next_create = monotonic() + CREATE_INTERVAL
+
     async def retry(tool: str, args: dict) -> dict:
-        uncertain_create = False
         throttles = iter((15, 30, 60))
         detached = 0
         while True:
             try:
                 return await call(tool, args)
             except ColabFailure as exc:
-                if uncertain_create and exc.code in TERMINAL_ALLOCATION:
+                if tool == "create_runtime" and detached and exc.code in TERMINAL_ALLOCATION | CAPACITY_WAIT:
                     raise ColabFailure("colab_runtime_creation_unconfirmed") from exc
-                if (
-                    exc.code == "RATE_LIMITED"
-                    or (tool == "create_runtime" and exc.code == "colab_runtime_limit_reached")
-                    or (tool == "execute_code" and exc.code in {"RESOURCE_EXHAUSTED", "colab_upstream_error"})
+                if tool == "create_runtime" and exc.code in CAPACITY_WAIT:
+                    # The request was not admitted. Give the highest tier a fresh attempt next round.
+                    raise
+                if exc.code == "RATE_LIMITED" or (
+                    tool == "execute_code" and exc.code in {"RESOURCE_EXHAUSTED", "colab_upstream_error"}
                 ):
                     delay = next(throttles, None)
                     if delay is None:
@@ -117,24 +134,55 @@ async def run(workload: Workload, call: ToolCall, attempts: list[dict], *, lease
                     await asyncio.sleep(random.uniform(0.8, 1.2) * delay)
                 elif exc.code in OBSERVATION_FAILURES and detached < (5 if tool == "execute_code" else 2):
                     detached += 1
-                    uncertain_create = tool == "create_runtime"
-                    await asyncio.sleep(1)
+                    if tool == "create_runtime":
+                        await pace_create()
+                    else:
+                        if tool == "execute_code":
+                            print("ALPHA-38 reattaching to the same Colab execution", file=sys.stderr, flush=True)
+                        await asyncio.sleep(1)
                 else:
                     raise
 
+    round_number = 0
+    while True:
+        round_number += 1
+        receipt = await _round(workload, retry, pace_create, attempts, lease_minutes, round_number)
+        if receipt is not None:
+            return receipt
+        print(
+            f"ALPHA-38 round {round_number}: no capacity; retrying highest eligible after {CAPACITY_PAUSE}s",
+            file=sys.stderr,
+            flush=True,
+        )
+        await asyncio.sleep(CAPACITY_PAUSE)
+
+
+async def _round(
+    workload: Workload,
+    retry: ToolCall,
+    pace_create: Callable[[], Awaitable[None]],
+    attempts: list[dict],
+    lease_minutes: int,
+    round_number: int,
+) -> dict | None:
     if _list_names(await retry("list_runtimes", {})):
         raise ColabFailure("colab_runtimes_active", "an owned runtime is still allocated; reconcile it first")
     rows = (await retry("list_runtime_specs", {})).get("runtimeSpecs")
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ColabFailure("colab_runtime_specs_invalid")
+    eligible = False
     for accelerator, shape in PREFERENCES:
         spec = {"accelerator": accelerator, "shape": shape, "variant": "VARIANT_GPU"}
-        state = {"spec": spec, "eligible": any(row.get("key") == spec and row.get("eligible") is True for row in rows)}
+        state = {
+            "round": round_number,
+            "spec": spec,
+            "eligible": any(row.get("key") == spec and row.get("eligible") is True for row in rows),
+        }
         attempts.append(state)
         if not state["eligible"]:
             continue
-        if any("allocation_error" in attempt for attempt in attempts[:-1]):
-            await asyncio.sleep(3)
+        eligible = True
+        await pace_create()
         rid = f"bayn-exp-{int(time.time()) + lease_minutes * 60}-{uuid.uuid4().hex[:16]}"
         create = {"runtime": {"runtimeSpec": spec}, "runtimeId": rid, "requestId": str(uuid.uuid4())}
         state["requested_runtime_id"] = rid
@@ -173,6 +221,8 @@ async def run(workload: Workload, call: ToolCall, attempts: list[dict], *, lease
             except ColabFailure as exc:
                 state["allocation_error"] = exc.code
                 print(f"ALPHA-38 {accelerator}/{shape}: {exc.code}", file=sys.stderr, flush=True)
+                if exc.code in CAPACITY_WAIT:
+                    return None
                 if exc.code not in TERMINAL_ALLOCATION:
                     raise
                 continue
@@ -196,8 +246,10 @@ async def run(workload: Workload, call: ToolCall, attempts: list[dict], *, lease
                     "execute_code", {"session": session_name, "executionId": str(uuid.uuid4()), "code": code}
                 )
                 error = result.get("executionError")
-                if error or result.get("outputTruncated"):
-                    raise ColabFailure("colab_execution_failed", str(error)[:2_000] if error else "output truncated")
+                if error:
+                    raise ColabFailure("colab_execution_failed", str(error)[:2_000])
+                if result.get("outputTruncated"):
+                    raise ColabFailure("colab_output_truncated")
                 return result
 
             device = json.loads(
@@ -227,10 +279,6 @@ async def run(workload: Workload, call: ToolCall, attempts: list[dict], *, lease
         if state.get("delete_session") != "confirmed" or state.get("runtimes_after_cleanup") != []:
             raise ColabFailure("colab_cleanup_unconfirmed")
         return {**receipt, "runtime_spec": spec, "lease_minutes": lease_minutes, "runtimes_after_cleanup": []}
-    raise ColabFailure(
-        "colab_accelerator_unavailable",
-        ", ".join(
-            f"{a['spec']['accelerator']}/{a['spec']['shape']}:{a.get('allocation_error', 'ineligible')}"
-            for a in attempts
-        ),
-    )
+    if not eligible:
+        raise ColabFailure("colab_accelerator_unavailable", "no registered GPU specifications are eligible")
+    return None

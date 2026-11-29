@@ -19,7 +19,7 @@ import numpy as np
 from bayn_research.data.alpha38 import DEV_END, ETFS, N_STOCKS, align_accounting, check_dates, load_panel
 from bayn_research.data.xbrl_payout import sector_roster
 from bayn_research.experiments.alpha38_colab import bridge, device_matches
-from bayn_research.playground.colab_runner import ColabFailure, Payload
+from bayn_research.playground.colab_runner import ColabFailure, Execute, Payload
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
 REMOTE_SOURCES = (
@@ -44,7 +44,7 @@ REMOTE_SOURCES = (
 )
 CHECKED_FILES = ("canonical.json", "returns.npz", "checkpoints.pt", "gpu.json")
 CHUNK_BYTES, CHUNK_PAUSE_EVERY, CHUNK_PAUSE_SECONDS = 184_320, 6, 5
-READBACK_CHUNK = 9_000
+READBACK_CHUNKS = (36_000, 18_000, 9_000)
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -143,6 +143,42 @@ def _json_result(response: dict):
     return json.loads(response["stdout"].strip().splitlines()[-1])
 
 
+async def _study(execute: Execute) -> dict:
+    # Colab observation deadlines can detach from a running cell. The bridge reuses
+    # the same execution ID; a replay after completion returns its existing index.
+    return _json_result(
+        await execute("""
+if 'alpha38_meta' not in globals():
+    if 'alpha38_started' in globals():
+        raise RuntimeError("ALPHA-38 execution already entered; do not restart the study")
+    alpha38_started = True
+    study = Study(load_panel(work / 'panel.npz'))
+    print(f"ALPHA-38 frozen CUDA-only calibration: {study.calibration}", flush=True)
+    for fold in range(21):
+        study.run_fold(fold)
+        print(f"ALPHA-38 path {fold}/20 complete; {study.device_seconds:.1f} CUDA seconds", flush=True)
+    alpha38_meta = finalize(study, work, admission)
+print(json.dumps(alpha38_meta))
+""")
+    )
+
+
+async def _readback_chunk(execute: Execute) -> int:
+    # Probe only text output size. This keeps exact checkpoint and return bytes
+    # transferable within the lease, even when the gateway paces all executions.
+    for size in READBACK_CHUNKS:
+        chars = 4 * ((size + 2) // 3)
+        try:
+            result = await execute(f"print('A' * {chars})")
+        except ColabFailure as exc:
+            if exc.code != "colab_output_truncated":
+                raise
+        else:
+            if result.get("stdout", "").strip() == "A" * chars:
+                return size
+    raise ColabFailure("colab_alpha38_readback_unavailable")
+
+
 async def colab(work: Path) -> dict:
     payload, admission = payload_for(work)
     output = work / "colab"
@@ -163,7 +199,7 @@ async def colab(work: Path) -> dict:
             if count % CHUNK_PAUSE_EVERY == 0 and count < payload.chunk_count:
                 print(f"ALPHA-38 uploaded {count}/{payload.chunk_count}", file=sys.stderr, flush=True)
                 await asyncio.sleep(CHUNK_PAUSE_SECONDS)
-        response = await execute(f"""
+        await execute(f"""
 import base64, hashlib, io, tempfile, zipfile
 from pathlib import Path
 bundle = Path({payload.remote_path!r}).read_bytes()
@@ -180,22 +216,12 @@ from bayn_research.experiments.alpha38_remote import finalize
 admission = {admission!r}
 if hashlib.sha256((work / 'panel.npz').read_bytes()).hexdigest() != admission['panel_sha256']:
     raise ValueError('ALPHA-38 tensor does not match admitted bytes')
-study = Study(load_panel(work / 'panel.npz'))
-print(json.dumps(study.calibration))
 """)
-        print(f"ALPHA-38 frozen CUDA-only calibration: {_json_result(response)}", file=sys.stderr, flush=True)
-        for fold in range(21):
-            before = time.monotonic()
-            response = await execute(
-                f"study.run_fold({fold}); print(json.dumps({{'gpu_seconds': study.device_seconds}}))"
-            )
-            print(
-                f"ALPHA-38 {'walk-forward' if fold == 0 else f'CPCV {fold}/20'} "
-                f"{time.monotonic() - before:.1f}s; {_json_result(response)}",
-                file=sys.stderr,
-                flush=True,
-            )
-        meta = _json_result(await execute("print(json.dumps(finalize(study, work, admission)))"))
+        readback_chunk = await _readback_chunk(execute)
+        before = time.monotonic()
+        print("ALPHA-38 single CUDA study execution started", file=sys.stderr, flush=True)
+        meta = await _study(execute)
+        print(f"ALPHA-38 CUDA study returned after {time.monotonic() - before:.1f}s", file=sys.stderr, flush=True)
         if set(meta) != set(CHECKED_FILES):
             raise ColabFailure("colab_alpha38_readback_missing")
         for name in CHECKED_FILES:
@@ -203,11 +229,11 @@ print(json.dumps(study.calibration))
             if type(size) is not int or not 0 < size <= 2_000_000:
                 raise ColabFailure("colab_alpha38_readback_size", name)
             with (output / name).open("xb") as stream:
-                for start in range(0, size, READBACK_CHUNK):
+                for start in range(0, size, readback_chunk):
                     response = await execute(f"""
 with (work / {name!r}).open('rb') as f:
     f.seek({start})
-    print(base64.b64encode(f.read({READBACK_CHUNK})).decode())
+    print(base64.b64encode(f.read({readback_chunk})).decode())
 """)
                     stream.write(base64.b64decode(response["stdout"].strip(), validate=True))
             file = output / name
@@ -226,7 +252,7 @@ with (work / {name!r}).open('rb') as f:
             or gpu["checkpoint"]["sha256"] != meta["checkpoints.pt"]["sha256"]
         ):
             raise ColabFailure("colab_alpha38_invalid_receipt")
-        return {"gpu": gpu, "readbacks": meta}
+        return {"gpu": gpu, "readbacks": meta, "readback_chunk_bytes": readback_chunk}
 
     try:
         receipt = await bridge(workload, attempts)

@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
+from contextlib import redirect_stdout
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -10,6 +13,7 @@ import pytest
 from bayn_research.data.alpha38 import KEYS, N_STOCKS, Panel, check_dates, load_panel
 from bayn_research.data.etf_regime import ETFS, SECTORS
 from bayn_research.experiments import alpha38_colab as colab
+from bayn_research.experiments.run_alpha38 import _readback_chunk, _study
 from bayn_research.playground.colab_runner import ColabFailure
 
 torch = pytest.importorskip("torch")
@@ -177,10 +181,13 @@ def test_five_gpu_checkpoint_states_reproduce_causal_predictions(sample, tmp_pat
 def test_colab_exact_fallback_order_and_cleanup_even_if_compute_fails(monkeypatch):
     attempted, pauses, closed = [], [], []
     active = []
+    now = 0.0
     expected = [("H100", "SHAPE_STANDARD"), ("G4", "SHAPE_STANDARD"), ("A100", "SHAPE_HIGHMEM")]
     specs = [dict(accelerator=a, shape=s, variant="VARIANT_GPU") for a, s in expected]
 
     async def sleep(seconds):
+        nonlocal now
+        now += seconds
         pauses.append(seconds)
 
     async def call(name, args):
@@ -210,7 +217,113 @@ def test_colab_exact_fallback_order_and_cleanup_even_if_compute_fails(monkeypatc
         raise RuntimeError("compute failed")
 
     monkeypatch.setattr(colab.asyncio, "sleep", sleep)
+    monkeypatch.setattr(colab, "monotonic", lambda: now)
     with pytest.raises(RuntimeError, match="compute failed"):
         asyncio.run(colab.run(work, call, [], lease_minutes=60))
-    assert attempted == expected and pauses == [3, 3]
+    assert attempted == expected and pauses == [60, 60]
     assert active == [] and closed == ["delete_session", "delete_runtime"]
+
+
+@pytest.mark.parametrize("admission_error", ["FAILED_PRECONDITION", "colab_runtime_limit_reached", "RATE_LIMITED"])
+def test_colab_waits_then_retries_highest_and_reattaches_to_one_execution(monkeypatch, admission_error):
+    specs = [
+        dict(accelerator=accelerator, shape=shape, variant="VARIANT_GPU")
+        for accelerator, shape in colab.PREFERENCES[:2]
+    ]
+    active, creates, executions = [], [], []
+    now = 0.0
+
+    async def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    async def call(name, args):
+        if name == "list_runtime_specs":
+            return {"runtimeSpecs": [{"key": spec, "eligible": True} for spec in specs]}
+        if name == "list_runtimes":
+            return {"runtimes": [{"name": runtime} for runtime in active]}
+        if name == "create_runtime":
+            accelerator = args["runtime"]["runtimeSpec"]["accelerator"]
+            creates.append((accelerator, now))
+            if len(creates) <= (2 if admission_error == "FAILED_PRECONDITION" else 1):
+                raise ColabFailure(admission_error)
+            active.append("runtimes/" + args["runtimeId"])
+            return {"name": active[0]}
+        if name == "create_session":
+            return {"name": active[0] + "/sessions/alpha38"}
+        if name == "execute_code":
+            if args["code"] != "full CUDA cell":
+                return {"stdout": json.dumps("NVIDIA H100 80GB HBM3")}
+            executions.append(args)
+            if len(executions) == 1:
+                raise ColabFailure("DEADLINE_EXCEEDED")
+            return {"stdout": "finished"}
+        if name == "delete_runtime":
+            active.remove(args["name"])
+        return {}
+
+    async def work(execute):
+        return await execute("full CUDA cell")
+
+    monkeypatch.setattr(colab.asyncio, "sleep", sleep)
+    monkeypatch.setattr(colab, "monotonic", lambda: now)
+    attempts = []
+    receipt = asyncio.run(colab.run(work, call, attempts, lease_minutes=60))
+    if admission_error == "FAILED_PRECONDITION":
+        assert creates == [("H100", 0), ("G4", 60), ("H100", 180)]
+    else:
+        assert creates == [("H100", 0), ("H100", 120)]
+    assert len(executions) == 2
+    assert executions[0] == executions[1]
+    assert attempts[-1]["round"] == 2
+    assert attempts[-1]["delete_session"] == attempts[-1]["delete_runtime"] == "confirmed"
+    assert receipt["stdout"] == "finished" and receipt["runtimes_after_cleanup"] == []
+
+
+def test_one_colab_cell_runs_all_paths_and_reuses_completed_result():
+    folds, evaluations, requests = [], [], []
+
+    class StudyProbe:
+        device_seconds = 0.0
+
+        def __init__(self, panel):
+            assert panel == Path("/alpha38/panel.npz")
+            self.calibration = {}
+
+        def run_fold(self, fold):
+            folds.append(fold)
+
+    def finish(_study, _work, _admission):
+        evaluations.append(tuple(folds))
+        return {"canonical.json": {"bytes": 1}}
+
+    namespace = dict(
+        Study=StudyProbe, load_panel=lambda path: path, json=json, work=Path("/alpha38"), finalize=finish, admission={}
+    )
+
+    async def execute(code):
+        requests.append(code)
+        with redirect_stdout(io.StringIO()) as stdout:
+            exec(code, namespace)
+        return {"stdout": stdout.getvalue()}
+
+    assert asyncio.run(_study(execute)) == {"canonical.json": {"bytes": 1}}
+    assert len(requests) == 1
+    assert evaluations == [tuple(range(21))]
+    assert asyncio.run(_study(execute)) == {"canonical.json": {"bytes": 1}}
+    assert len(requests) == 2
+    assert folds == list(range(21)) and len(evaluations) == 1
+
+
+def test_readback_chooses_largest_verified_untruncated_output():
+    lengths = []
+
+    async def execute(source):
+        chars = int(re.fullmatch(r"print\('A' \* (\d+)\)", source)[1])
+        lengths.append(chars)
+        if len(lengths) == 1:
+            raise ColabFailure("colab_output_truncated")
+        return {"stdout": "A" * chars + "\n"}
+
+    assert asyncio.run(_readback_chunk(execute)) == 18_000
+    assert lengths == [48_000, 24_000]
