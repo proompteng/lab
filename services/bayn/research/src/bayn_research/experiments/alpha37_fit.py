@@ -73,7 +73,9 @@ class Study:
         self.tail: tuple[int, tuple[Generator, ...]] | None = None
 
         def tensor(array):
-            return torch.tensor(array, device=device)
+            # Advanced column selection and the canonical perturbation copy
+            # have different strides. Keep the floating-point reduction order.
+            return torch.tensor(np.ascontiguousarray(array), device=device)
 
         bars, macro = tensor(panel.bars), tensor(panel.macro)
         self.state = market_state(bars, macro, tensor(panel.quality))

@@ -159,6 +159,9 @@ def test_model_prefix_is_bitwise_equal_on_fresh_fits():
     from bayn_research.models.alpha37_sdf_gan_kelly import PRIMARY, SEEDS
 
     panel = _panel()
+    # Canonical column selection preserves different strides from a C-order
+    # perturbation copy. The values, not the array layout, bind the prefix.
+    panel = replace(panel, bars=np.asfortranarray(panel.bars)[:, np.arange(len(panel.symbols))])
     at = 153
     stock, macro, quality, baseline = (x.copy() for x in (panel.bars, panel.macro, panel.quality, panel.baseline))
     stock[at:, ..., :5] *= 1.4
@@ -171,10 +174,12 @@ def test_model_prefix_is_bitwise_equal_on_fresh_fits():
     old_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
-        outputs = []
+        outputs, betas = [], []
         for tape in (panel, changed):
             study = Study(tape, torch.device("cpu"))
+            betas.append(study.state.beta[:at].contiguous().numpy().tobytes())
             outputs.append(study.targets((study.fit(rows, PRIMARY, SEEDS[0], 2),), target_rows))
+        assert betas[0] == betas[1]
         assert torch.equal(outputs[0][: at - 143], outputs[1][: at - 143])
         assert not torch.equal(outputs[0][at - 143 :], outputs[1][at - 143 :])
     finally:

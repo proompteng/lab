@@ -75,6 +75,18 @@ def _budget(study: Study, masks: list[np.ndarray]) -> dict:
     }
 
 
+def _check_layout_prefix(panel, study: Study, device: torch.device) -> None:
+    """Verify the observed source of prefix failure before the expensive fits."""
+    pivot = len(panel.dates) // 2
+    altered = panel.bars.copy(order="C")
+    altered[pivot:, :, :4] *= 1.1
+    probe = Study(replace(panel, bars=altered), device)
+    for field in ("characteristics", "macro_windows", "beta", "variance", "eligible"):
+        x, y = (getattr(item.state, field)[:pivot].contiguous().view(torch.uint8) for item in (study, probe))
+        if not torch.equal(x, y):
+            raise ValueError(f"CUDA layout prefix differed in {field} before {panel.dates[pivot]}")
+
+
 def run(work: Path) -> None:
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
         raise RuntimeError("ALPHA-37 requires one real Colab CUDA device and has no CPU mode")
@@ -94,6 +106,7 @@ def run(work: Path) -> None:
     panel = load_panel(packet)
     timing = Timing()
     study = Study(panel, device, timing)
+    _check_layout_prefix(panel, study, device)
     n = len(panel.dates)
     folds = generate_cpcv_splits(n, k_test_groups=3, purge_sessions=PURGE, embargo_sessions=EMBARGO)
     masks = [np.ones(n, dtype=bool)]
@@ -196,8 +209,11 @@ def run(work: Path) -> None:
     ):
         cli.main()
     canonical = json.loads(canonical_path.read_bytes())
-    if replays != len(GRID) * (1 + len(folds)) or probes != 23 or not canonical["dev_gates"]["causality"]:
-        raise ValueError("incomplete ALPHA-37 canonical replay or bitwise prefix causality failure")
+    if replays != len(GRID) * (1 + len(folds)) or probes != 23:
+        raise ValueError(f"incomplete canonical ALPHA-37 run: {replays} paths and {probes} prefix probes")
+    failed_prefixes = [row for row in canonical["causality"] if not row["bitwise_equal_prefix"]]
+    if failed_prefixes or not canonical["dev_gates"]["causality"]:
+        raise ValueError(f"{len(failed_prefixes)} canonical bitwise prefix failures: {failed_prefixes[:3]}")
     if study.max_eligible != STOCKS:
         raise ValueError("not all 138 stocks reached a causal eligible state")
     for index, fee in enumerate(FOLD_FEES):
