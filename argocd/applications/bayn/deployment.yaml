@@ -171,6 +171,7 @@ spec:
               path: /livez
               port: http
             periodSeconds: 2
+            timeoutSeconds: 3
             failureThreshold: 30
           readinessProbe:
             httpGet:
