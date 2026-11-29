@@ -16,6 +16,6 @@
   "corr_vs_b0": -0.042564595584889564,
   "corr_vs_macro_v3": -0.0006718109199079073,
   "verdict": "NO_PROMOTION",
-  "artifact_sha256": "ea827d1635ac0d265903d1a3a3973a5f47bd9174462444038fc0f7fcd02dd51d",
+  "artifact_sha256": "1f8158f1a5231dcbe72709a6ec1abdc9146a8c8510e5c574f90b119ddc7b7b2b",
   "notes": "L4 55 trials, 20 folds per tape. Headline fields are cmom-28-cash-10-equal on extended Binance. SR at 15/25bp +1.251552/+1.194892, 13/20 folds. Best exact Alpaca lead_breakout-28-cash-10-equal SR +0.432021/+0.377919, PBO 0.75. Low correlation did not clear the gate. Zero holdout looks. Artifact hash binds the experiment report."
 }
