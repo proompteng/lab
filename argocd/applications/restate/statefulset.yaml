@@ -72,8 +72,8 @@ spec:
               cpu: 500m
               memory: 2Gi
             limits:
-              cpu: "2"
-              memory: 4Gi
+              cpu: "6"
+              memory: 8Gi
           ports:
             - containerPort: 9070
               name: admin
@@ -137,8 +137,6 @@ spec:
               value: "2"
             - name: RESTATE_SHUTDOWN_TIMEOUT
               value: 60s
-            - name: RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE
-              value: 1Gi
             - name: RESTATE_LISTEN_MODE
               value: tcp
             - name: RESTATE_WORKER__SNAPSHOTS__DESTINATION
