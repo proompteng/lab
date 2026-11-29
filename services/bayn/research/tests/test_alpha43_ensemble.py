@@ -147,6 +147,55 @@ def test_colab_attempts_both_t4_shapes_and_cleans_up_rejected_precision():
     assert events[-1] == "list_runtimes" and not resources
 
 
+@pytest.mark.parametrize(
+    ("cleanup_issue", "failure"),
+    [(None, None), ("delete_runtime", "PERMISSION_DENIED"), ("list_runtimes", "colab_cleanup_unconfirmed")],
+)
+def test_colab_retains_result_only_after_verified_runtime_teardown(cleanup_issue, failure):
+    events = []
+    resources = []
+    spec = {"accelerator": "T4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
+
+    async def call(method, args):
+        events.append(method)
+        if method == "list_runtimes":
+            return {"runtimes": [{"name": name} for name in resources]}
+        if method == "list_runtime_specs":
+            return {"runtimeSpecs": [{"key": spec, "eligible": True}]}
+        if method == "create_runtime":
+            resources.append("runtimes/" + args["runtimeId"])
+            return {"name": resources[0]}
+        if method == "create_session":
+            return {"name": args["parent"] + "/sessions/" + args["sessionId"]}
+        if method == "delete_session":
+            raise ColabFailure("colab_tool_error")
+        if method == "delete_runtime":
+            if cleanup_issue == method:
+                raise ColabFailure(failure)
+            resources.remove(args["name"])
+            if cleanup_issue == "list_runtimes":
+                resources.append("runtimes/other")
+            return {}
+        pytest.fail(f"unexpected Colab call {method}")
+
+    async def workload(_, granted):
+        assert granted == spec
+        return {"completed": True}
+
+    task = run(call, workload, spec_order=(("T4", "SHAPE_STANDARD"),), session_id="alpha43")
+    if failure is not None:
+        with pytest.raises(ColabFailure, match=failure):
+            asyncio.run(task)
+        if cleanup_issue == "list_runtimes":
+            assert resources == ["runtimes/other"]
+    else:
+        result = asyncio.run(task)
+        assert result["completed"] and result["session_deleted"] and result["runtime_deleted"]
+        assert result["session_delete_error"] == "colab_tool_error"
+        assert result["runtimes_after_cleanup"] == []
+        assert events[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]
+
+
 def test_g4_uses_observed_blackwell_device_name_and_vram():
     assert _matches_accelerator("G4", "NVIDIA RTX PRO 6000 Blackwell Server Edition", 95 * 1024**3)
     assert not _matches_accelerator("G4", "NVIDIA RTX 5090 Blackwell", 32 * 1024**3)

@@ -108,6 +108,7 @@ async def run(
         receipt = None
         attempted_session = False
         session_deleted = False
+        session_delete_error = None
         runtime_deleted = False
 
         def owns(name: str, identifier=identifier) -> bool:
@@ -116,14 +117,13 @@ async def run(
             )
 
         async def cleanup(attempted_session, session, runtime, identifier, owns) -> None:
-            nonlocal session_deleted, runtime_deleted
-            close_error = None
+            nonlocal session_deleted, session_delete_error, runtime_deleted
             if attempted_session:
                 try:
                     await invoke("delete_session", {"name": session})
                     session_deleted = True
                 except ColabFailure as exc:
-                    close_error = exc
+                    session_delete_error = exc.code
             if runtime:
                 await invoke("delete_runtime", {"name": runtime, "allowMissing": True})
                 runtime_deleted = True
@@ -134,8 +134,12 @@ async def run(
                     runtime_deleted = True
             if names and _list_names(await invoke("list_runtimes", {})):
                 raise ColabFailure("colab_cleanup_unconfirmed", identifier)
-            if close_error is not None:
-                raise ColabFailure("colab_delete_session_unconfirmed", close_error.code) from close_error
+            if session_delete_error is not None:
+                if not runtime_deleted:
+                    raise ColabFailure("colab_delete_session_unconfirmed", session_delete_error)
+                # A session cannot survive deletion of its runtime. Retain the error separately from teardown proof.
+                progress(f"Session delete returned {session_delete_error}; verified parent runtime removal")
+                session_deleted = True
 
         try:
             try:
@@ -190,6 +194,7 @@ async def run(
                 "failed_allocations": failures,
                 "lease_minutes": LEASE_MINUTES,
                 "session_deleted": session_deleted,
+                "session_delete_error": session_delete_error,
                 "runtime_deleted": runtime_deleted,
                 "runtimes_after_cleanup": [],
             }
