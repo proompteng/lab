@@ -4,7 +4,7 @@
     "certificate": "relaxed convex dual upper bound minus feasible primal objective",
     "convex_steps": 128,
     "rho": 0.12,
-    "ridge": 1e-08
+    "ridge": 1e-8
   },
   "alpha_scale": 0.016,
   "annual_volatility_target": 0.09,
@@ -14,19 +14,10 @@
     "draws": 20000,
     "expected_block": 21,
     "seed": 35,
-    "tests": [
-      "White reality check",
-      "Hansen consistent SPA"
-    ]
+    "tests": ["White reality check", "Hansen consistent SPA"]
   },
   "borrow_annual": 0.005,
-  "costs_bps": [
-    0,
-    2,
-    5,
-    10,
-    15
-  ],
+  "costs_bps": [0, 2, 5, 10, 15],
   "covariance": "Ledoit-Wolf scaled identity; center on observed dates, zero centered residual on missing rows",
   "cpcv": {
     "embargo": 5,
@@ -34,10 +25,7 @@
     "purge": 20,
     "test_groups": 3
   },
-  "development": [
-    "2016-01-04",
-    "2023-12-29"
-  ],
+  "development": ["2016-01-04", "2023-12-29"],
   "gamma": 4.0,
   "gross_limit": 1,
   "hypothesis": "First-reported earnings, cash profitability and filing changes improve a beta-neutral XBRL sleeve.",
@@ -71,11 +59,7 @@
     "embargo": 5,
     "folds": 4,
     "purge": 20,
-    "seeds": [
-      35,
-      350,
-      3500
-    ],
+    "seeds": [35, 350, 3500],
     "test_sessions": 252
   },
   "warmup": 252

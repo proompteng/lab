@@ -8,7 +8,8 @@ ALPHA-35 used zero sealed looks and grants no live-capital authority.
 ## Registration and inputs
 
 - The [12-trial preregistration](../preregistrations/alpha35.json) fixes the signal mix, solver, cadence,
-  and primary before scoring. Its SHA-256 is `0a123cd7629529580c8f4e53517a89d577d0a9b8d3d71bac1e5c85c42c40ed51`.
+  and primary before scoring (pre-scoring S3 JSON snapshot SHA-256:
+  `0a123cd7629529580c8f4e53517a89d577d0a9b8d3d71bac1e5c85c42c40ed51`).
 - The official SIP development pack (`1908634610ef2fa1c50ee2069a0a2f95f63fd9e5a29dfd8cd04cc5f9762aa5f3`) has 2,012 sessions
   (2016-01-04 to 2023-12-29) and 138 stocks in the pinned ALPHA-18 GICS roster. The
   [formal market scope](../../../formal/Bayn/TradingScope.lean) permits equity entries only.
