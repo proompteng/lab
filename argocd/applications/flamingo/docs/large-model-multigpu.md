@@ -63,7 +63,7 @@ args:
   - --port
   - "8000"
   - --model
-  - nvidia/Qwen3.8-Flash-Next-NVFP4
+  - local-inference-lab/Qwen3.8-Flash-Next-NVFP4
   - --served-model-name
   - qwen38-flash-next-flamingo
   - --trust-remote-code
