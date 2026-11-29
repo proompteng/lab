@@ -94,11 +94,15 @@ def payload_for(equities: Path, *, chunk_bytes: int) -> Payload:
     workload.read_equities(equities)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("equities.npz", equities.read_bytes())
+        archive.writestr(zipfile.ZipInfo("equities.npz"), equities.read_bytes())
         for prefix in ("bayn_research", "bayn_research/experiments", "bayn_research/validation"):
-            archive.writestr(f"{prefix}/__init__.py", "")
+            archive.writestr(zipfile.ZipInfo(f"{prefix}/__init__.py"), "")
         for file in GPU_FILES:
-            archive.writestr(f"bayn_research/{file}", (SOURCE / file).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+            archive.writestr(
+                zipfile.ZipInfo(f"bayn_research/{file}"),
+                (SOURCE / file).read_bytes(),
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
     raw = buffer.getvalue()
     return Payload(
         raw,
