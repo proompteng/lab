@@ -502,8 +502,8 @@ describe('chat completions handler', () => {
   })
 
   it('passes the resolved default model to the Codex factory when the request omits it', async () => {
-    process.env.JANGAR_MODELS = 'qwen38-flamingo,gpt-6.2-sol'
-    process.env.JANGAR_DEFAULT_MODEL = 'qwen38-flamingo'
+    process.env.JANGAR_MODELS = 'qwen38-flash-next-flamingo,gpt-6.2-sol'
+    process.env.JANGAR_DEFAULT_MODEL = 'qwen38-flash-next-flamingo'
     const mockClient = {
       runTurnStream: vi.fn(async () => ({
         turnId: 'turn-default',
@@ -524,10 +524,10 @@ describe('chat completions handler', () => {
       }),
     )
     expect(await response.text()).toContain('flamingo-ok')
-    expect(factory).toHaveBeenCalledWith({ defaultModel: 'qwen38-flamingo' })
+    expect(factory).toHaveBeenCalledWith({ defaultModel: 'qwen38-flash-next-flamingo' })
     expect(mockClient.runTurnStream).toHaveBeenCalledWith(
       expect.any(String),
-      expect.objectContaining({ model: 'qwen38-flamingo' }),
+      expect.objectContaining({ model: 'qwen38-flash-next-flamingo' }),
     )
   })
 

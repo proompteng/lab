@@ -91,6 +91,29 @@ const makeSingletonSetup = (
   return { cohort, registry, manifest }
 }
 
+test('retrospective equity BAB manifest binds the preregistered signal and cadence', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    candidateId: 'ALPHA-34',
+    family: 'equity-bab-semibeta',
+    evaluationMode: 'retrospective-only',
+    universe: ['AAPL', 'MSFT', 'SHY'],
+    parameters: {
+      signal: 'bab_semibeta_skew',
+      cadenceSessions: 63,
+      neutrality: 'sector_and_beta',
+      varianceShareCapBps: 1000,
+      protocolSha256: 'a'.repeat(64),
+      packSha256: 'b'.repeat(64),
+    },
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, cadenceSessions: 42 } })).toThrow()
+  expect(() => parse({ ...input, parameters: { ...input.parameters, protocolSha256: 'unknown' } })).toThrow()
+})
+
 test('recursive discovery admits a bound intraday log-growth manifest without legacy tuning fields', () => {
   const { cohort } = makeSingletonSetup()
   const input = {
@@ -111,6 +134,30 @@ test('recursive discovery admits a bound intraday log-growth manifest without le
   expect(parse(input)).toEqual(input)
   expect(() => parse({ ...input, parameters: makeManifest(cohort).parameters })).toThrow()
   expect(() => parse({ ...input, parameters: { ...input.parameters, architecture: 'unregistered' } })).toThrow()
+})
+
+test('a spillover birth binds the frozen grid, source and development pack', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    family: 'cross-firm-spillover',
+    parameters: {
+      signal: 'combined',
+      neutrality: 'sector_beta',
+      refitEverySessions: 21,
+      registrationSha256: 'a'.repeat(64),
+      strategySourceSha256: 'b'.repeat(64),
+      packSha256: 'c'.repeat(64),
+    },
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, refitEverySessions: 5 } })).toThrow()
+  const { registrationSha256: _registrationSha256, ...unbound } = input.parameters
+  expect(() => parse({ ...input, parameters: unbound })).toThrow()
+  const digest = Result.getOrThrow(hashCandidateBirthManifest(input))
+  const changed = parse({ ...input, parameters: { ...input.parameters, registrationSha256: 'd'.repeat(64) } })
+  expect(Result.getOrThrow(hashCandidateBirthManifest(changed))).not.toBe(digest)
 })
 
 test('cost-aware residual PCA manifests bind the controller and are retrospective only', () => {
@@ -162,6 +209,26 @@ test('recursive discovery binds the residual-PCA design and input to its manifes
   const digest = Result.getOrThrow(hashCandidateBirthManifest(input))
   const changed = parse({ ...input, parameters: { ...input.parameters, packSha256: 'c'.repeat(64) } })
   expect(Result.getOrThrow(hashCandidateBirthManifest(changed))).not.toBe(digest)
+})
+
+test('recursive discovery admits an equity liquidity manifest with its listing and concentration limits', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    family: 'intraday-liquidity',
+    parameters: {
+      signal: 'shrink',
+      executionClock: 'carry',
+      priorObservedSessions: 60,
+      diagonalVarianceShareCapBps: 1200,
+      strategySourceSha256: 'a'.repeat(64),
+      canonicalPackSha256: 'b'.repeat(64),
+    },
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, diagonalVarianceShareCapBps: 1201 } })).toThrow()
+  expect(() => parse({ ...input, parameters: { ...input.parameters, priorObservedSessions: 59 } })).toThrow()
 })
 
 describe('programmatic recursive discovery funnel', () => {

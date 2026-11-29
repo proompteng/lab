@@ -221,9 +221,9 @@ through the existing identity, authority and Kargo delivery contracts.
 
 ## Shared proposal model
 
-The editor uses Flamingo's `qwen38-flamingo`, backed by `nvidia/Qwen3.8-27B-NVFP4`, through
+The editor uses Flamingo's `qwen38-flash-next-flamingo`, backed by `nvidia/Qwen3.8-Flash-Next-NVFP4`, through
 `http://flamingo.flamingo.svc.cluster.local/v1/chat/completions`. The model and tokenizer revisions are pinned to
-`482ca0f3832238542f8f5295dde86b5f22711d80`. Every accepted response must contain Flamingo's loaded serving identity
+`fc694b54fb0174e0913e6adf86691ef85a4ead47`. Every accepted response must contain Flamingo's loaded serving identity
 and the matching model name in the stream. The registered policy enables thinking with a 4,096-token output cap,
 temperature 0.6, top-p 0.95 and top-k 20. The complete wire response and actual usage remain in the immutable receipt.
 
