@@ -758,7 +758,7 @@ To use Flamingo for completions and the self-hosted embeddings model on `saigak`
 
 ```bash
 export OPENAI_API_BASE_URL='http://flamingo.flamingo.svc.cluster.local/v1'
-export JANGAR_FLAMINGO_MODEL='qwen38-flamingo'
+export JANGAR_FLAMINGO_MODEL='qwen38-flash-next-flamingo'
 export JANGAR_FLAMINGO_REASONING_EFFORT='xhigh'
 export OPENAI_EMBEDDING_API_BASE_URL='http://saigak.saigak.svc.cluster.local:11434/v1'
 export OPENAI_EMBEDDING_MODEL='qwen3-embedding-saigak:8b'

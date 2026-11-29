@@ -38,6 +38,18 @@ replacements:
         options:
           create: true
   - source:
+      kind: ConfigMap
+      name: paperless-config
+      fieldPath: data.PAPERLESS_AI_LLM_MODEL
+    targets:
+      - select:
+          kind: Deployment
+          name: paperless
+        fieldPaths:
+          - spec.template.metadata.annotations.[paperless.proompteng.ai/ai-llm-model]
+        options:
+          create: true
+  - source:
       kind: Deployment
       name: paperless
       fieldPath: spec.template.spec.containers.[name=paperless].image

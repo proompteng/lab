@@ -125,7 +125,7 @@ describe('Anypi live steering', () => {
     const queue = createInMemoryQueue()
     const lines: string[] = []
     const telemetry = createAnypiTelemetry({
-      model: 'qwen38-flamingo',
+      model: 'qwen38-flash-next-flamingo',
       effort: 'medium',
       podName: 'anypi-pod-1',
       write: (line) => lines.push(line),
@@ -239,7 +239,7 @@ describe('Anypi live steering', () => {
     const queue = createInMemoryQueue()
     const lines: string[] = []
     const telemetry = createAnypiTelemetry({
-      model: 'qwen38-flamingo',
+      model: 'qwen38-flash-next-flamingo',
       effort: 'medium',
       write: (line) => lines.push(line),
     })
@@ -362,7 +362,7 @@ describe('Anypi live steering', () => {
       // Verify 404 eviction resilience in flushAcks and zero token leakage in errors/telemetry.
       const lines: string[] = []
       const telemetry = createAnypiTelemetry({
-        model: 'qwen38-flamingo',
+        model: 'qwen38-flash-next-flamingo',
         effort: 'medium',
         write: (line) => lines.push(line),
       })
@@ -413,7 +413,7 @@ describe('Anypi live steering', () => {
 
       const lines: string[] = []
       const telemetry = createAnypiTelemetry({
-        model: 'qwen38-flamingo',
+        model: 'qwen38-flash-next-flamingo',
         effort: 'medium',
         podName: 'anypi-pod-2',
         readDiff: diffReader,
@@ -431,7 +431,7 @@ describe('Anypi live steering', () => {
       expect(finalSnapshot).toMatchObject({
         version: 1,
         state: 'finished',
-        model: 'qwen38-flamingo',
+        model: 'qwen38-flash-next-flamingo',
         effort: 'medium',
         podName: 'anypi-pod-2',
         threadId: 'session-abc',
@@ -480,7 +480,7 @@ describe('Anypi live steering', () => {
       })
       const model = modelRuntime.getModel(config.provider, config.model)
       expect(model).toBeDefined()
-      expect(model?.id).toBe('qwen38-flamingo')
+      expect(model?.id).toBe('qwen38-flash-next-flamingo')
 
       const { session } = await createAgentSession({
         cwd: worktree,
@@ -523,7 +523,7 @@ describe('Anypi live steering', () => {
 
   test('accumulates token usage across fresh Pi sessions in the same AgentRun', async () => {
     const telemetry = createAnypiTelemetry({
-      model: 'qwen38-flamingo',
+      model: 'qwen38-flash-next-flamingo',
       effort: 'medium',
       write: () => {},
     })
@@ -562,7 +562,7 @@ describe('Anypi live steering', () => {
   test('preserves credential-prefix redaction across long single-line reasoning streams', async () => {
     const lines: string[] = []
     const telemetry = createAnypiTelemetry({
-      model: 'qwen38-flamingo',
+      model: 'qwen38-flash-next-flamingo',
       effort: 'medium',
       write: (line) => lines.push(line),
     })
@@ -582,7 +582,7 @@ describe('Anypi live steering', () => {
   test('redacts named secret assignments in reasoning telemetry', async () => {
     const lines: string[] = []
     const telemetry = createAnypiTelemetry({
-      model: 'qwen38-flamingo',
+      model: 'qwen38-flash-next-flamingo',
       effort: 'medium',
       write: (line) => lines.push(line),
     })

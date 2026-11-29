@@ -15,7 +15,7 @@ import { getCodexClient, resetCodexClient } from '~/server/codex-client'
 import { resolveCodexClientConfig } from '~/server/runtime-tooling-config'
 
 const flamingoEnv = {
-  JANGAR_FLAMINGO_MODEL: 'qwen38-flamingo',
+  JANGAR_FLAMINGO_MODEL: 'qwen38-flash-next-flamingo',
   JANGAR_FLAMINGO_REASONING_EFFORT: 'xhigh',
   OPENAI_API_BASE_URL: 'http://flamingo.test/v1',
 }
@@ -29,10 +29,10 @@ describe('Codex provider selection', () => {
 
   it('routes the configured Flamingo model to its Responses provider without OpenAI credentials', async () => {
     for (const [name, value] of Object.entries(flamingoEnv)) vi.stubEnv(name, value)
-    await Effect.runPromise(getCodexClient({ defaultModel: 'qwen38-flamingo' }))
+    await Effect.runPromise(getCodexClient({ defaultModel: 'qwen38-flash-next-flamingo' }))
     expect(construct).toHaveBeenCalledWith(
       expect.objectContaining({
-        defaultModel: 'qwen38-flamingo',
+        defaultModel: 'qwen38-flash-next-flamingo',
         defaultEffort: 'xhigh',
         cliConfigOverrides: expect.arrayContaining([
           'model_provider="flamingo"',
@@ -62,7 +62,9 @@ describe('Codex provider selection', () => {
   })
 
   it('rejects an incomplete Flamingo configuration before starting Codex', () => {
-    expect(() => resolveCodexClientConfig({ JANGAR_FLAMINGO_MODEL: 'qwen38-flamingo' })).toThrow('OPENAI_API_BASE_URL')
+    expect(() => resolveCodexClientConfig({ JANGAR_FLAMINGO_MODEL: 'qwen38-flash-next-flamingo' })).toThrow(
+      'OPENAI_API_BASE_URL',
+    )
     expect(() => resolveCodexClientConfig({ ...flamingoEnv, JANGAR_FLAMINGO_REASONING_EFFORT: 'high' })).toThrow(
       'JANGAR_FLAMINGO_REASONING_EFFORT',
     )
