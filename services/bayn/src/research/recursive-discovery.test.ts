@@ -12,6 +12,7 @@ import {
 import {
   CandidateBirthManifestSchema,
   RecursiveDiscoveryVerdict,
+  StrategyFamilySchema,
   computeCpcvPbo,
   computeDeflatedSharpeRatio,
   computeMatrixLogGrowthAndCapacity,
@@ -21,6 +22,8 @@ import {
   validateCohortAlphaBudget,
   type CandidateBirthManifest,
 } from './recursive-discovery'
+
+type LegacyManifest = Extract<CandidateBirthManifest, { family: typeof StrategyFamilySchema.Type }>
 
 const seededSeries = (seed: number, length: number, mean: number, amplitude: number): number[] => {
   let state = seed >>> 0
@@ -42,9 +45,7 @@ const commitCohort = (
   return { registry, cohortDigest: record.cohortDigest }
 }
 
-type StandardManifest = Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' | 'equity-bab-semibeta' }>
-
-const makeManifest = (cohort: RegisteredCohort, overrides: Partial<StandardManifest> = {}): StandardManifest => ({
+const makeManifest = (cohort: RegisteredCohort, overrides: Partial<LegacyManifest> = {}): LegacyManifest => ({
   schemaVersion: 'bayn.recursive-candidate-manifest.v1',
   candidateId: cohort.memberIds[0] ?? 'cand-ortho-1',
   cohortId: cohort.cohortId,
@@ -73,7 +74,7 @@ const makeManifest = (cohort: RegisteredCohort, overrides: Partial<StandardManif
 
 const makeSingletonSetup = (
   candidateId = 'cand-ortho-1',
-  overrides: Partial<StandardManifest> = {},
+  overrides: Partial<LegacyManifest> = {},
 ): {
   readonly cohort: RegisteredCohort
   readonly registry: CohortRegistry
@@ -89,6 +90,29 @@ const makeSingletonSetup = (
   const manifest = makeManifest(cohort, { candidateId, ...overrides })
   return { cohort, registry, manifest }
 }
+
+test('retrospective equity BAB manifest binds the preregistered signal and cadence', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    candidateId: 'ALPHA-34',
+    family: 'equity-bab-semibeta',
+    evaluationMode: 'retrospective-only',
+    universe: ['AAPL', 'MSFT', 'SHY'],
+    parameters: {
+      signal: 'bab_semibeta_skew',
+      cadenceSessions: 63,
+      neutrality: 'sector_and_beta',
+      varianceShareCapBps: 1000,
+      protocolSha256: 'a'.repeat(64),
+      packSha256: 'b'.repeat(64),
+    },
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, cadenceSessions: 42 } })).toThrow()
+  expect(() => parse({ ...input, parameters: { ...input.parameters, protocolSha256: 'unknown' } })).toThrow()
+})
 
 test('recursive discovery admits a bound intraday log-growth manifest without legacy tuning fields', () => {
   const { cohort } = makeSingletonSetup()
@@ -112,27 +136,28 @@ test('recursive discovery admits a bound intraday log-growth manifest without le
   expect(() => parse({ ...input, parameters: { ...input.parameters, architecture: 'unregistered' } })).toThrow()
 })
 
-test('retrospective equity BAB manifest binds the preregistered signal and cadence', () => {
+test('recursive discovery binds the residual-PCA design and input to its manifest hash', () => {
   const { cohort } = makeSingletonSetup()
   const input = {
     ...makeManifest(cohort),
-    candidateId: 'ALPHA-34',
-    family: 'equity-bab-semibeta',
-    evaluationMode: 'retrospective-only',
-    universe: ['AAPL', 'MSFT', 'SHY'],
+    family: 'equity-residual-pca',
+    universe: ['AAPL', 'MSFT'],
     parameters: {
-      signal: 'bab_semibeta_skew',
-      cadenceSessions: 63,
-      neutrality: 'sector_and_beta',
-      varianceShareCapBps: 1000,
-      protocolSha256: 'a'.repeat(64),
+      lookbackSessions: 60,
+      eigenfactorCount: 3,
+      factorMode: 'sector_plus_pca',
+      entryScoreHundredths: 125,
+      strategySourceSha256: 'a'.repeat(64),
       packSha256: 'b'.repeat(64),
     },
   } satisfies CandidateBirthManifest
   const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
   expect(parse(input)).toEqual(input)
-  expect(() => parse({ ...input, parameters: { ...input.parameters, cadenceSessions: 42 } })).toThrow()
-  expect(() => parse({ ...input, parameters: { ...input.parameters, protocolSha256: 'unknown' } })).toThrow()
+  expect(() => parse({ ...input, parameters: { ...input.parameters, eigenfactorCount: 1 } })).toThrow()
+  expect(() => parse({ ...input, parameters: { ...input.parameters, lookbackSessions: 90 } })).toThrow()
+  const digest = Result.getOrThrow(hashCandidateBirthManifest(input))
+  const changed = parse({ ...input, parameters: { ...input.parameters, packSha256: 'c'.repeat(64) } })
+  expect(Result.getOrThrow(hashCandidateBirthManifest(changed))).not.toBe(digest)
 })
 
 describe('programmatic recursive discovery funnel', () => {
