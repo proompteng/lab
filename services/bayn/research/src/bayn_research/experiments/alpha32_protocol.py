@@ -11,11 +11,58 @@ HYPOTHESIS = (
     "can add net log-growth to B0 and Macro V3 without concentration in a single name."
 )
 FIRST, LAST, SESSIONS, SLOTS = "2016-01-04", "2023-12-29", 2012, 78
-ETFS = frozenset("ARKK GLD IEF IWM QQQ SMH SPY TLT USO XBI XLE XLF XLI XLK XLV XLY".split())
+ETFS = frozenset(
+    ["ARKK", "GLD", "IEF", "IWM", "QQQ", "SMH", "SPY", "TLT", "USO", "XBI", "XLE", "XLF", "XLI", "XLK", "XLV", "XLY"]
+)
 STOCKS = tuple(
-    "AAPL ALAB AMAT AMD AMZN ANET APP ARM ASML AVGO CEG COHR COIN CRDO CRWD GEV GOOGL HOOD INTC KLAC LITE "
-    "LRCX META MRVL MSFT MSTR MU NET NFLX NOW NVDA ORCL PANW PLTR SHOP SMCI SNDK SNOW SOFI SPOT TSLA "
-    "TSM UBER VRT VST WDC".split()
+    [
+        "AAPL",
+        "ALAB",
+        "AMAT",
+        "AMD",
+        "AMZN",
+        "ANET",
+        "APP",
+        "ARM",
+        "ASML",
+        "AVGO",
+        "CEG",
+        "COHR",
+        "COIN",
+        "CRDO",
+        "CRWD",
+        "GEV",
+        "GOOGL",
+        "HOOD",
+        "INTC",
+        "KLAC",
+        "LITE",
+        "LRCX",
+        "META",
+        "MRVL",
+        "MSFT",
+        "MSTR",
+        "MU",
+        "NET",
+        "NFLX",
+        "NOW",
+        "NVDA",
+        "ORCL",
+        "PANW",
+        "PLTR",
+        "SHOP",
+        "SMCI",
+        "SNDK",
+        "SNOW",
+        "SOFI",
+        "SPOT",
+        "TSLA",
+        "TSM",
+        "UBER",
+        "VRT",
+        "VST",
+        "WDC",
+    ]
 )
 FEES = (0, 2, 5, 10, 15)
 GROSS = 0.8
@@ -35,7 +82,7 @@ class Trial:
 
 TRIALS = {
     "ALPHA-32A-NEXT-OPEN": Trial("close", "next-open"),
-    "ALPHA-32A-OVERNIGHT": Trial("early-close", "overnight"),
+    "ALPHA-32A-OVERNIGHT": Trial("early_close", "overnight"),
     "ALPHA-32B-OPENING": Trial("opening", "intraday"),
     "ALPHA-32B-HYSTERESIS": Trial("hysteresis", "carry"),
     "ALPHA-32C-ERC": Trial("erc", "carry"),

@@ -113,6 +113,26 @@ test('recursive discovery admits a bound intraday log-growth manifest without le
   expect(() => parse({ ...input, parameters: { ...input.parameters, architecture: 'unregistered' } })).toThrow()
 })
 
+test('recursive discovery admits an equity liquidity manifest with its listing and concentration limits', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    family: 'intraday-liquidity',
+    parameters: {
+      signal: 'shrink',
+      executionClock: 'carry',
+      priorObservedSessions: 60,
+      diagonalVarianceShareCapBps: 1200,
+      strategySourceSha256: 'a'.repeat(64),
+      canonicalPackSha256: 'b'.repeat(64),
+    },
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, diagonalVarianceShareCapBps: 1201 } })).toThrow()
+  expect(() => parse({ ...input, parameters: { ...input.parameters, priorObservedSessions: 59 } })).toThrow()
+})
+
 describe('programmatic recursive discovery funnel', () => {
   test('cohort alpha budgeting enforces sum(alpha_g) <= lifetime alpha across generations', () => {
     expect(

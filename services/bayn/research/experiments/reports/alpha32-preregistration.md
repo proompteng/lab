@@ -58,3 +58,13 @@ Register a six-name recursive discovery cohort with alpha 1/40 before looking at
 B0 and Macro V3 returns, with and without the selected candidate. Apply only hypothetical shadow/micro actions.
 Report the exact integer final-wealth comparison and corresponding log ratio, separately from the CLI's static
 50/50 comparison. Neither dev test authorizes capital or a sealed look.
+
+## Security identity check before scoring
+
+The archive uses tickers, not permanent security IDs. Admission checks rejected a prior use of `SNOW` and
+pre-merger `VRT` history before producing any trial scores. Use
+[Snowflake's first NYSE trading date, 2020-09-16](https://www.sec.gov/Archives/edgar/data/1640147/000164014722000023/snow-20220131.htm)
+and [Vertiv's first post-combination trading date, 2020-02-10](https://www.sec.gov/Archives/edgar/data/1674101/000119312521143296/d137112ddef14a.htm)
+as the earliest admissible RTH sessions for those issuers. Neither exception waives the 60-session rule.
+A carry book can exit or refresh before its ordinary hold window if its prior target loses eligibility or exceeds
+the current causal diagonal-variance limit.
