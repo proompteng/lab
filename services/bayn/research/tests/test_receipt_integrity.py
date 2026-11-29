@@ -5,8 +5,11 @@ import pytest
 
 from bayn_research.experiments.layout import (
     cohort_path,
+    committed_study_bytes,
+    legacy_study_relpaths,
     ontology_delta_path,
     preregistration_path,
+    protocol_path,
     receipt_path,
     report_path,
     study_slug,
@@ -121,5 +124,17 @@ def test_layout_helpers_match_checked_in_study_paths():
     assert cohort_path("ALPHA-39").is_file()
     assert receipt_path("ALPHA-39", phase="colab-development").is_file()
     assert report_path("ALPHA-39", phase="colab-development").is_file()
+    assert legacy_study_relpaths("services/bayn/research/experiments/studies/alpha29/cohort.json") == (
+        "services/bayn/research/experiments/alpha29-retrospective-cohort.json",
+    )
+    assert legacy_study_relpaths("services/bayn/research/experiments/studies/alpha34/protocol.md") == (
+        "services/bayn/research/experiments/reports/alpha34-protocol.md",
+    )
+    assert legacy_study_relpaths("services/bayn/research/experiments/studies/alpha50/preregistration.json") == (
+        "services/bayn/research/experiments/preregistrations/alpha50.json",
+        "services/bayn/research/experiments/alpha50-preregistration.json",
+    )
+    assert committed_study_bytes("HEAD", cohort_path("ALPHA-29")) == cohort_path("ALPHA-29").read_bytes()
+    assert committed_study_bytes("HEAD", protocol_path("ALPHA-34")) == protocol_path("ALPHA-34").read_bytes()
     with pytest.raises(ValueError, match="Invalid Bayn study identifier"):
         study_slug("../escape")

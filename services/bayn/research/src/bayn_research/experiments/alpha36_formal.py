@@ -27,6 +27,7 @@ from bayn_research.experiments.alpha36_pca import (
     risk_inputs,
     solve_paths,
 )
+from bayn_research.experiments.layout import committed_study_bytes
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.experiments.run_alpha36 import PREREGISTRATION, SOURCES
 from bayn_research.playground.dev_pack import ROOT, sha256_file
@@ -48,8 +49,7 @@ def _cli(name: str, *args: Path | str) -> bytes:
 
 
 def _committed_bytes(commit: str, path: Path) -> bytes:
-    rel = path.relative_to(ROOT.parents[2]).as_posix()
-    return subprocess.check_output(["git", "show", f"{commit}:{rel}"], cwd=ROOT)
+    return committed_study_bytes(commit, path, cwd=ROOT)
 
 
 def _bound_source(commit: str) -> str:

@@ -45,6 +45,7 @@ from bayn_research.experiments.alpha44_protocol import (
     VOL_RANGE,
     WARMUP,
 )
+from bayn_research.experiments.layout import committed_study_bytes
 from bayn_research.experiments.run_alpha42 import LEASE_MINUTES
 from bayn_research.experiments.run_alpha44 import ALPHA44, OUTPUTS, SRC
 from bayn_research.playground.colab_runner import AUTO_ACCELERATORS, AUTO_SHAPES, CHUNK_BYTES
@@ -88,9 +89,7 @@ def verify_source(binding, *, study=ALPHA44):
         name = f"{SRC}/bayn_research/{module}"
         raw = subprocess.check_output(["git", "show", f"{commit}:{name}"], cwd=ROOT)
         digest.update(name.encode() + b"\0" + hashlib.sha256(raw).digest())
-    reg = subprocess.check_output(
-        ["git", "show", f"{commit}:{study.registration_path.relative_to(ROOT.parents[2]).as_posix()}"], cwd=ROOT
-    )
+    reg = committed_study_bytes(commit, study.registration_path, cwd=ROOT)
     if (
         digest.hexdigest() != binding["source_bundle_sha256"]
         or hashlib.sha256(reg).hexdigest() != binding["preregistration_sha256"]

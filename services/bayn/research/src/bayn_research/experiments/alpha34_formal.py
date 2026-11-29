@@ -23,6 +23,7 @@ from bayn_research.experiments.alpha34_bab_semibeta import (
     replay,
     target,
 )
+from bayn_research.experiments.layout import committed_study_bytes
 from bayn_research.experiments.run_alpha34 import CHECKPOINT, REPORT, _payload, _write_json
 from bayn_research.kernels.bab_semibeta_ops import rolling_features
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
@@ -33,7 +34,6 @@ from bayn_research.validation.portfolio import OpeningReplay
 REPO = ROOT.parents[2]
 REGISTRY = ROOT / "experiments" / "cohort-registry.json"
 PROTOCOL = ROOT / "experiments" / "studies" / "alpha34" / "protocol.md"
-LEGACY_PROTOCOL = "services/bayn/research/experiments/reports/alpha34-protocol.md"
 INCUMBENTS = ("B0", "Macro V3")
 SLEEVES = (*INCUMBENTS, "ALPHA-34")
 
@@ -43,13 +43,7 @@ def _git(*args: str) -> bytes:
 
 
 def _committed_protocol_bytes(commit: str) -> bytes:
-    protocol = PROTOCOL.relative_to(REPO).as_posix()
-    for candidate in (protocol, LEGACY_PROTOCOL):
-        try:
-            return _git("show", f"{commit}:{candidate}")
-        except subprocess.CalledProcessError:
-            continue
-    return _git("show", f"{commit}:{protocol}")
+    return committed_study_bytes(commit, PROTOCOL, repo_root=REPO)
 
 
 def _run(tool: str, input_path: Path, output_path: Path, *args: str) -> dict:
