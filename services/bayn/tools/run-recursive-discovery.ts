@@ -170,24 +170,37 @@ const withRegistryFileLock = <T>(registryPath: string, fn: () => T): T => {
 
 const writeRegistryAtomically = (registryPath: string, payload: string) => {
   const tmpPath = `${registryPath}.tmp.${process.pid}.${randomUUID()}`
+  const bytes = Buffer.from(payload, 'utf8')
   const fd = openSync(tmpPath, 'wx', 0o600)
+  let closed = false
   try {
-    writeSync(fd, payload, undefined, 'utf8')
-    fsyncSync(fd)
-  } catch (error) {
-    try {
-      closeSync(fd)
-    } finally {
-      try {
-        unlinkSync(tmpPath)
-      } catch {
-        // Best-effort temp cleanup
+    let offset = 0
+    while (offset < bytes.byteLength) {
+      const written = writeSync(fd, bytes, offset, bytes.byteLength - offset)
+      if (written <= 0) {
+        throw new Error(`Incomplete cohort registry write: wrote ${offset} of ${bytes.byteLength} bytes`)
       }
+      offset += written
+    }
+    fsyncSync(fd)
+    closeSync(fd)
+    closed = true
+    renameSync(tmpPath, registryPath)
+  } catch (error) {
+    if (!closed) {
+      try {
+        closeSync(fd)
+      } catch {
+        // Best-effort fd cleanup
+      }
+    }
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // Best-effort temp cleanup
     }
     throw error
   }
-  closeSync(fd)
-  renameSync(tmpPath, registryPath)
 }
 
 const arg = process.argv[2]
