@@ -87,6 +87,11 @@ def _discovery_input(payload: object, records: list[dict]) -> dict:
                 isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in row
             ):
                 raise ValueError("daily turnover must contain finite non-negative traded NAV fractions")
+        if not any(
+            arm == candidate and arm_turnover == cand_turnover
+            for arm, arm_turnover in zip(family, family_turnover, strict=True)
+        ):
+            raise ValueError("family must include a row matching both candidateReturns and candidateDailyTurnover")
 
     prospective_fields = payload.keys() & PROSPECTIVE_FIELDS
     if prospective_fields:

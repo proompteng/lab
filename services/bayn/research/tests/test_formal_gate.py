@@ -190,6 +190,13 @@ def test_formal_cli_uses_capacity_and_rejects_manifest_mismatches(tmp_path, evid
             ),
             "non-negative",
         ),
+        (
+            lambda p: p.update(
+                candidateDailyTurnover=[0.01] * len(p["developmentDates"]),
+                familyDailyTurnoverMatrix=[[1.0] * len(p["developmentDates"]) for _ in p["familyReturnMatrix"]],
+            ),
+            "matching both candidateReturns and candidateDailyTurnover",
+        ),
         (lambda p: p.update(cohortPeerSelectorEValues=[]), "external e-values"),
         (lambda p: p.update(thresholds={}), "threshold overrides"),
     ],
