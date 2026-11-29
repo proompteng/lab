@@ -68,3 +68,21 @@ numerical parity, use the same fee-aware next-open ledger, score CPCV return arr
 and perturb future daily/RTH/shadow outcomes as well as the execution-day close while holding its
 open fixed. Save aggregate evidence in Git and private content-addressed receipts and GPU checkpoints
 with readback. No strategy or score can authorize another data window.
+
+## Execution amendment before the CUDA run
+
+The original six strategies, two primary choices, and all development gates remain fixed.
+After [#16665](https://github.com/proompteng/lab/pull/16665) identified the upstream request
+limit, use 184,320-byte raw chunks with five seconds of pacing after each six uploads. Use the
+existing bridge backoff for HTTP 429. Try L4 first and fall back to T4 only on definite allocation
+rejection. The RTH read selects the 16 ETF symbols and excludes all SNOW rows, including
+pre-IPO prints before 2020-09-16.
+
+The supplemental CUDA robustness diagnostic uses a paired circular stationary bootstrap of the
+realized fee-aware paths. Freeze seeds 31, 3101 and 731, geometric mean block lengths five and
+20 sessions, and 512 replicates per seed and block length. Resample the same dates jointly for
+all candidates, both incumbents and SHY. Report central 95% intervals, medians and positive
+fractions for net Sharpe, annualized log growth over SHY, and the annualized log increment of a
+25% sleeve substitution into the static 50/50 B0 and Macro V3 book. This is conditional on the
+already fitted paths; it is not a new trial, a promotion gate, or a resampling of the exact
+formal allocator.

@@ -156,6 +156,55 @@ def _prefix_orders(data: Alpha31Data, device: torch.device, paths: Paths, train:
     return receipt
 
 
+BOOTSTRAP_SEEDS = (31, 3101, 731)
+BOOTSTRAP_BLOCKS = (5, 20)
+BOOTSTRAP_DRAWS = 512
+
+
+def stationary_indices(sessions: int, draws: int, block_length: int, seed: int) -> np.ndarray:
+    """Circular stationary bootstrap with geometric block lengths and shared draw indices."""
+    rng = np.random.default_rng(seed)
+    steps = np.arange(sessions)[None, :]
+    starts = rng.random((draws, sessions)) < 1 / block_length
+    starts[:, 0] = True
+    last_start = np.maximum.accumulate(np.where(starts, steps, 0), axis=1)
+    anchors = rng.integers(0, sessions, size=(draws, sessions))
+    return (np.take_along_axis(anchors, last_start, axis=1) + steps - last_start) % sessions
+
+
+def bootstrap_robustness(paths: np.ndarray, baseline: np.ndarray, shy: np.ndarray, device: torch.device) -> dict:
+    """Resample realized net paths jointly; not a refit or an exact shadow wealth replay."""
+    net = torch.as_tensor(paths, device=device)
+    static = torch.as_tensor(baseline.mean(axis=1), device=device)
+    carry = torch.as_tensor(shy, device=device)
+    sessions = paths.shape[-1]
+    quantiles = net.new_tensor((0.025, 0.5, 0.975))
+
+    def summarize(values: torch.Tensor) -> dict:
+        return {
+            "q025_median_q975": torch.quantile(values, quantiles, dim=-1).movedim(0, -1).cpu().tolist(),
+            "positive_fraction": (values > 0).to(net.dtype).mean(dim=-1).cpu().tolist(),
+        }
+
+    configs = []
+    for seed in BOOTSTRAP_SEEDS:
+        for block_length in BOOTSTRAP_BLOCKS:
+            indices = torch.as_tensor(stationary_indices(sessions, BOOTSTRAP_DRAWS, block_length, seed), device=device)
+            sample, reference, cash = net[..., indices], static[indices], carry[indices]
+            configs.append(
+                {
+                    "seed": seed,
+                    "mean_block_sessions": block_length,
+                    "net_sharpe": summarize(sample.mean(-1) * (252**0.5) / sample.std(-1, correction=1)),
+                    "annualized_log_growth_over_shy": summarize((sample.log1p() - cash.log1p()).mean(-1) * 252),
+                    "annualized_log_lift_vs_static_50_50": summarize(
+                        ((0.75 * reference + 0.25 * sample).log1p() - reference.log1p()).mean(-1) * 252
+                    ),
+                }
+            )
+    return {"draws_per_config": BOOTSTRAP_DRAWS, "trial_order": list(TRIALS), "fee_bps": list(FEES), "configs": configs}
+
+
 @torch.inference_mode()
 def develop(data: Alpha31Data, device: torch.device) -> dict:
     torch.set_num_threads(4)
@@ -249,6 +298,7 @@ def develop(data: Alpha31Data, device: torch.device) -> dict:
         "causal_orders": {"cpu": reference_orders, "device": device_orders},
         "trials": {key: summarize(results[i]) for i, key in enumerate(TRIALS)},
         "leave_one_etf_out": leave_out,
+        "stationary_bootstrap": bootstrap_robustness(paths[0], data.baseline, shy, device),
         "checkpoints": {
             "dates": data.dates[list(checkpoints)].tolist(),
             "targets": models.weights[0][:, checkpoints].tolist(),

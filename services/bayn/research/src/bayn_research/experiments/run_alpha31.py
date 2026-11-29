@@ -27,7 +27,6 @@ from bayn_research.experiments.run_alpha27 import pack_intraday
 from bayn_research.models.alpha31_etf_vol_dispersion import A_MAX_AGE, A_PRIMARY, B_CADENCE, PRIMARY, TRIALS
 from bayn_research.playground.colab_runner import (
     ALLOCATION_REJECTIONS,
-    MAX_CHUNK_BYTES,
     ColabFailure,
     Payload,
     run_workload_on_bridge,
@@ -50,6 +49,7 @@ REMOTE_SOURCES = (
     "validation/cpcv.py",
     "validation/portfolio.py",
 )
+UPLOAD_CHUNK_BYTES = 180 * 1024
 MAX_CHECKPOINT_BYTES = 128 * 1024
 
 
@@ -110,9 +110,15 @@ def make_payload(input_path: Path) -> tuple[Payload, str]:
                 zipfile.ZipInfo(name), (ROOT / "src" / name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED
             )
     packed = out.getvalue()
-    payload = Payload(packed, hashlib.sha256(packed).hexdigest(), DEV_END, 1, chunk_bytes=MAX_CHUNK_BYTES)
-    if payload.chunk_count > 4:
-        raise ValueError("ALPHA-31 ETF transfer exceeds four MAX_CHUNK_BYTES uploads")
+    payload = Payload(
+        packed,
+        hashlib.sha256(packed).hexdigest(),
+        DEV_END,
+        1,
+        chunk_bytes=UPLOAD_CHUNK_BYTES,
+        chunk_pause_every=6,
+        chunk_pause_seconds=5,
+    )
     return payload, hashlib.sha256(raw).hexdigest()
 
 
@@ -125,8 +131,12 @@ async def colab(input_path: Path, output: Path) -> dict:
     async def workload(execute) -> dict:
         nonlocal workload_started
         workload_started = True
-        for chunk in payload.chunks(chunk_bytes=MAX_CHUNK_BYTES):
+        for index, chunk in enumerate(payload.chunks(), start=1):
             await execute(chunk)
+            if index < payload.chunk_count and index % payload.chunk_pause_every == 0:
+                print(f"ALPHA-31 uploaded {index}/{payload.chunk_count} chunks", file=sys.stderr, flush=True)
+                await asyncio.sleep(payload.chunk_pause_seconds)
+        print("ALPHA-31 admitted archive uploaded; starting CUDA evaluation", file=sys.stderr, flush=True)
         response = await execute(f"""
 import base64, gzip, hashlib, io, json, sys, tempfile, traceback, zipfile
 from pathlib import Path
@@ -182,7 +192,9 @@ except Exception:
         tensor_sha256=tensor_sha256,
         payload_sha256=payload.sha256,
         payload_bytes=len(payload.packed),
-        chunk_bytes=MAX_CHUNK_BYTES,
+        chunk_bytes=payload.chunk_bytes,
+        chunk_pause_every=payload.chunk_pause_every,
+        chunk_pause_seconds=payload.chunk_pause_seconds,
         upload_execute_code_calls=payload.chunk_count,
     )
     _save_checkpoint(output, result)
