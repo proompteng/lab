@@ -17,7 +17,6 @@ from bayn_research.experiments import alpha33_supply_chain_leadlag_gpu as model
 from bayn_research.experiments import alpha33_workload as workload
 from bayn_research.playground.colab_runner import (
     ALLOCATION_REJECTIONS,
-    MAX_CHUNK_BYTES,
     Payload,
     run_workload_on_bridge,
 )
@@ -35,6 +34,8 @@ GPU_FILES = (
 )
 DOWNLOAD_BYTES = 512 * 1024
 MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
+# The 4 MiB Agents gateway ceiling is not the upstream execute_code limit (see #16665).
+CHUNK_BYTES, CHUNK_PAUSE_EVERY, CHUNK_PAUSE_SECONDS = 184_320, 6, 5
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -99,7 +100,15 @@ def payload_for(equities: Path, *, chunk_bytes: int) -> Payload:
         for file in GPU_FILES:
             archive.writestr(f"bayn_research/{file}", (SOURCE / file).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
     raw = buffer.getvalue()
-    return Payload(raw, hashlib.sha256(raw).hexdigest(), model.LAST, 1, chunk_bytes=chunk_bytes)
+    return Payload(
+        raw,
+        hashlib.sha256(raw).hexdigest(),
+        model.LAST,
+        1,
+        chunk_bytes=chunk_bytes,
+        chunk_pause_every=CHUNK_PAUSE_EVERY,
+        chunk_pause_seconds=CHUNK_PAUSE_SECONDS,
+    )
 
 
 def _stdout(result: dict) -> str:
@@ -110,15 +119,17 @@ def _stdout(result: dict) -> str:
 
 
 async def run_colab(equities: Path, output: Path, accelerator: str) -> dict:
-    payload = payload_for(equities, chunk_bytes=MAX_CHUNK_BYTES)
+    payload = payload_for(equities, chunk_bytes=CHUNK_BYTES)
     checkpoint = f"/tmp/alpha33-{payload.sha256}.npz"
     local_checkpoint = output / "gpu-checkpoint.npz"
     if local_checkpoint.exists() or (output / "gpu-receipt.json").exists():
         raise FileExistsError("the output directory already has GPU evidence")
 
     async def run(execute):
-        for code in payload.chunks():
+        for index, code in enumerate(payload.chunks(), start=1):
             await execute(code)
+            if index < payload.chunk_count and index % payload.chunk_pause_every == 0:
+                await asyncio.sleep(payload.chunk_pause_seconds)
         print(f"Uploaded {payload.chunk_count} chunks; starting {accelerator} sweep.", flush=True)
         launch = f"""
 import hashlib, io, json, os, sys, traceback, zipfile
@@ -172,7 +183,13 @@ with open({checkpoint!r}, "rb") as f:
         raise ValueError("Colab runtime cleanup is unconfirmed")
     with local_checkpoint.open("xb") as handle:
         handle.write(receipt.pop("checkpoint_data"))
-    receipt["upload"] = {"bytes": len(payload.packed), "chunk_bytes": MAX_CHUNK_BYTES, "chunks": payload.chunk_count}
+    receipt["upload"] = {
+        "bytes": len(payload.packed),
+        "chunk_bytes": payload.chunk_bytes,
+        "chunks": payload.chunk_count,
+        "pause_every": payload.chunk_pause_every,
+        "pause_seconds": payload.chunk_pause_seconds,
+    }
     write_json(output / "gpu-receipt.json", receipt)
     return receipt
 

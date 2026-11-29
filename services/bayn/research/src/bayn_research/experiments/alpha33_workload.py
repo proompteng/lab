@@ -35,6 +35,8 @@ BORROW = 0.005
 PURGE, EMBARGO, TEST_GROUPS = 20, 5, 3
 TRIAL_IDS = tuple(sorted(GRID))
 PRIMARY_INDEX = TRIAL_IDS.index(PRIMARY)
+BOOTSTRAP_SEEDS = (33, 3301, 3302)
+BOOTSTRAP_REPLICATES, BOOTSTRAP_MEAN_BLOCK = 2_000, 20
 
 
 class Replay(NamedTuple):
@@ -217,6 +219,51 @@ def cpu_reference(source) -> dict:
     return {"schema": "bayn.alpha33.cpu-reference.v1", **summary(result, baseline)}
 
 
+def stationary_bootstrap(
+    net: np.ndarray, baseline: np.ndarray, device: str, *, reps: int = BOOTSTRAP_REPLICATES
+) -> dict:
+    """Resample common sessions with circular stationary blocks; do not refit or pick trials."""
+    import torch
+
+    incumbent = baseline.mean(axis=1)
+    paired_log = np.log1p(0.75 * incumbent + 0.25 * net[0]) - np.log1p(incumbent)
+    sample = torch.as_tensor(np.column_stack((net.T, paired_log)), device=device)
+    n = len(sample)
+    positions = torch.arange(n, device=device)[None, :]
+    quantiles = torch.tensor([0.025, 0.5, 0.975], dtype=sample.dtype, device=device)
+    labels = ("sharpe_5bp", "sharpe_10bp", "paired_log_growth_lift_5bp")
+    results = {}
+    for seed in BOOTSTRAP_SEEDS:
+        rng = torch.Generator(device=device).manual_seed(seed)
+        metrics = []
+        for start in range(0, reps, 128):
+            shape = (min(128, reps - start), n)
+            restart = torch.rand(shape, device=device, generator=rng) < (1 / BOOTSTRAP_MEAN_BLOCK)
+            origin = torch.randint(n, shape, device=device, generator=rng)
+            last_start = torch.where(restart, positions, 0).cummax(dim=1).values
+            indices = (origin.gather(1, last_start) + positions - last_start) % n
+            boot = sample[indices]
+            returns = boot[..., :2]
+            std = returns.std(dim=1, correction=1)
+            sharpes = torch.where(std > 0, 252**0.5 * returns.mean(dim=1) / std, float("nan"))
+            metrics.append(torch.column_stack((sharpes, boot[..., 2].sum(dim=1))))
+        draws = torch.cat(metrics)
+        if not torch.isfinite(draws).all():
+            raise ValueError("stationary bootstrap produced undefined statistics")
+        percentiles = torch.quantile(draws, quantiles, dim=0).T.cpu().tolist()
+        positive = (draws > 0).to(sample.dtype).mean(dim=0).cpu().tolist()
+        results[str(seed)] = {
+            label: {"p025": p[0], "median": p[1], "p975": p[2], "fraction_positive": above}
+            for label, p, above in zip(labels, percentiles, positive, strict=True)
+        }
+    return {
+        "method": "stationary circular blocks",
+        "replicates_per_seed": reps,
+        "mean_block": BOOTSTRAP_MEAN_BLOCK,
+        "seeds": results,
+    }
+
+
 def run_remote(source, checkpoint: Path, expected_accelerator: str, payload_sha256: str) -> dict:
     dates, symbols, bars, baseline = read_equities(source)
     # No dependency or accelerator loads before admission of the transferred calendar and exact roster.
@@ -273,6 +320,7 @@ def run_remote(source, checkpoint: Path, expected_accelerator: str, payload_sha2
         if max(parity.values()) > 1e-8 or not np.array_equal(cpu.full.selected[1], gpu.full.selected[1]):
             raise ValueError(f"CPU/CUDA parity failure: {parity}")
 
+        bootstrap = stationary_bootstrap(gpu.full.returns[:, PRIMARY_INDEX], baseline, "cuda")
         selected, mask = gpu.full.selected
         pivot = len(dates) // 2
         shocked = bars.copy()
@@ -332,6 +380,7 @@ def run_remote(source, checkpoint: Path, expected_accelerator: str, payload_sha2
         "parity": parity,
         "weights_sha256": hashlib.sha256(selected.tobytes() + mask.tobytes()).hexdigest(),
         "cuda_prefix_probe": {"first_shocked_bar": str(dates[pivot]), "bitwise_through_shocked_bar": True},
+        "stationary_bootstrap": bootstrap,
         **summary(gpu, baseline),
         "checkpoint": {
             "bytes": checkpoint.stat().st_size,

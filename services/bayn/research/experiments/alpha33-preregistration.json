@@ -18,7 +18,7 @@
     "sealed_looks": 0
   },
   "strategy_sha256": "cdb17ae106fd091b7b982a125164a94841e77ad59b61ef719b94f23f429913ad",
-  "workload_sha256": "adc6d22ebbdeb355c09a1056f01327216cc2f1cd89e6f3997f1b59bbf5e20a6e",
+  "workload_sha256": "f3f9ecfa158620c597693cec849a8673812886caa434a88dfa03f0af371aab14",
   "trial_ids": [
     "combined-R10-dollar_beta",
     "combined-R10-sector_beta",
@@ -46,13 +46,7 @@
     "max_diagonal_variance_share": 0.1,
     "l1_turnover_band": 0.1,
     "warmup_sessions": 258,
-    "cost_bps": [
-      0,
-      2,
-      5,
-      10,
-      15
-    ],
+    "cost_bps": [0, 2, 5, 10, 15],
     "annual_short_borrow": 0.005,
     "cpcv": {
       "groups": 6,
@@ -88,15 +82,9 @@
     "cohort_committed_at": "2026-11-29T07:22:57.435Z"
   },
   "shadow": {
-    "incumbent_initial_scores_micros": [
-      2000000,
-      1000000
-    ],
+    "incumbent_initial_scores_micros": [2000000, 1000000],
     "candidate_initial_score_micros": 1000000,
-    "incumbent_max_weights_micros": [
-      500000,
-      750000
-    ],
+    "incumbent_max_weights_micros": [500000, 750000],
     "candidate_max_weight_micros": 25000,
     "max_drawdown_micros": 150000,
     "max_step_loss_micros": 50000,
@@ -112,5 +100,11 @@
   "amendment": {
     "initial_registration_commit": "fe62da695fbdc82366a9c76d2540f161a71a3ccb",
     "reason": "The initial result failed the bitwise prefix gate and did not reproduce across mixed-pack and equity-only array layouts. Freeze feasible risk rows before another date is clipped and canonicalize OHLCV layout. No grid, primary, parameter, cost or gate changed; the first run is excluded."
+  },
+  "robustness": {
+    "method": "paired stationary circular bootstrap as requested after pre-registration; no refit or reselection",
+    "seeds": [33, 3301, 3302],
+    "replicates_per_seed": 2000,
+    "mean_block_sessions": 20
   }
 }
