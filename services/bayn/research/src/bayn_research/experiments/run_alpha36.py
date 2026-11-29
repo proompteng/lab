@@ -13,6 +13,7 @@ import random
 import signal
 import textwrap
 import zipfile
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
 
@@ -44,6 +45,8 @@ SOURCES = (
     "validation/cpcv.py",
 )
 READ_BYTES = 9_000
+ALLOCATION_PAUSE_SECONDS = 180
+SLOT_WAIT_SECONDS = 60 * 60
 GPU_PRIORITY = (
     ("H100", "SHAPE_STANDARD"),
     ("G4", "SHAPE_STANDARD"),
@@ -137,22 +140,42 @@ def eligible_gpu_specs(specs: list[dict]) -> list[dict]:
     return [spec for spec in ordered if spec in eligible]
 
 
-async def colab(panel: Path, output: Path) -> dict:
-    if output.exists():
-        raise ValueError("Colab output must be a new directory")
-    prereg = sha256_file(PREREGISTRATION)
-    payload = _payload(panel)
-    panel_sha = sha256_file(panel)
-    artifacts: dict[str, bytes] = {}
+async def _wait_for_gpu(
+    specs: list[dict],
+    attempt: Callable[[dict], Awaitable[dict | None]],
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> tuple[dict, dict]:
+    if not specs:
+        raise ColabFailure("colab_accelerator_unavailable", "no approved GPU spec is eligible")
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + SLOT_WAIT_SECONDS
+    attempted = False
+    while True:
+        for spec in specs:
+            if attempted:
+                if clock() + ALLOCATION_PAUSE_SECONDS >= deadline:
+                    raise ColabFailure("colab_accelerator_unavailable", "no GPU slot opened during the allocation wait")
+                print(f"ALPHA-36 waiting {ALLOCATION_PAUSE_SECONDS}s before the next allocation", flush=True)
+                await sleep(ALLOCATION_PAUSE_SECONDS)
+            attempted = True
+            try:
+                receipt = await attempt(spec)
+            except ColabFailure as exc:
+                if exc.code != "colab_alpha36_slot_busy":
+                    raise
+                # A shared slot limit applies to all shapes; resume from the top of the ranked list.
+                break
+            if receipt is not None:
+                return receipt, spec
 
-    async def workload(execute: Execute) -> dict:
-        for i, code in enumerate(payload.chunks(), 1):
-            await execute(code)
-            if i % payload.chunk_pause_every == 0:
-                await asyncio.sleep(payload.chunk_pause_seconds)
-        ready = await _remote(
-            execute,
-            f"""
+
+async def _compute_study(execute: Execute, payload: Payload, panel_sha: str, prereg: str) -> dict:
+    # One execution ID covers setup, timing, every fold and omission, and the bootstrap.
+    # The bridge retries the same ID to reattach if a long cell outlives a response deadline.
+    files = await _remote(
+        execute,
+        f"""
 import base64, hashlib, os, sys, tempfile, zipfile
 from pathlib import Path
 os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
@@ -171,35 +194,43 @@ from bayn_research.experiments.alpha36_gpu import LiveStudy
 out = root / 'result'
 out.mkdir()
 study = LiveStudy(panel)
-print(json.dumps({{'device': study.marks.device.type, 'sessions': len(study.dates)}}))
-""",
-        )
-        if ready != {"device": "cuda", "sessions": 2012}:
-            raise ColabFailure("colab_alpha36_not_cuda")
-        parity = await _remote(execute, "parity = study.benchmark()\nprint(json.dumps(parity))")
-        print(f"ALPHA-36 CUDA parity: {json.dumps(parity)}", flush=True)
-        for start, end in ((0, 5), (5, 9), (9, 13), (13, 17), (17, 21)):
-            observed = await _remote(execute, f"print(json.dumps(study.walk({start}, {end})))")
-            if observed != list(range(start, end)):
-                raise ColabFailure("colab_alpha36_fold_mismatch")
-            print(f"ALPHA-36 CUDA walks verified: through {end - 1}/20", flush=True)
-        sectors = list(SECTORS)
-        for offset in range(0, len(sectors), 3):
-            batch = sectors[offset : offset + 3]
-            if await _remote(execute, f"print(json.dumps(study.omit({batch!r})))") != batch:
-                raise ColabFailure("colab_alpha36_omission_mismatch")
-            print(f"ALPHA-36 CUDA omissions verified: {', '.join(batch)}", flush=True)
-        files = await _remote(
-            execute,
-            f"""
+if study.marks.device.type != 'cuda' or len(study.dates) != 2012:
+    raise ValueError('expected the entire 2012-session CUDA study')
+parity = study.benchmark()
+for start, end in ((0, 5), (5, 9), (9, 13), (13, 17), (17, 21)):
+    if study.walk(start, end) != list(range(start, end)):
+        raise ValueError(f'unexpected CPCV fold indices in batch {{start}}:{{end}}')
+sectors = {list(SECTORS)!r}
+for offset in range(0, len(sectors), 3):
+    batch = sectors[offset : offset + 3]
+    if study.omit(batch) != batch:
+        raise ValueError(f'unexpected sector omissions in batch {{batch}}')
 study.finish(out, {prereg!r}, parity)
 print(json.dumps({{
     p.name: [p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()] for p in out.iterdir()
 }}))
 """,
-        )
-        if set(files) != {"checkpoint.npz", "gpu.json"}:
-            raise ColabFailure("colab_alpha36_missing_artifacts")
+    )
+    if not isinstance(files, dict) or set(files) != {"checkpoint.npz", "gpu.json"}:
+        raise ColabFailure("colab_alpha36_missing_artifacts")
+    return files
+
+
+async def colab(panel: Path, output: Path) -> dict:
+    if output.exists():
+        raise ValueError("Colab output must be a new directory")
+    prereg = sha256_file(PREREGISTRATION)
+    payload = _payload(panel)
+    panel_sha = sha256_file(panel)
+    artifacts: dict[str, bytes] = {}
+
+    async def workload(execute: Execute) -> dict:
+        for i, code in enumerate(payload.chunks(), 1):
+            await execute(code)
+            if i % payload.chunk_pause_every == 0:
+                await asyncio.sleep(payload.chunk_pause_seconds)
+        print("ALPHA-36 starting the full CUDA study in one execution", flush=True)
+        files = await _compute_study(execute, payload, panel_sha, prereg)
         for name, (size, digest) in sorted(files.items()):
             artifacts[name] = await _read(execute, name, size, digest)
         gpu = json.loads(artifacts["gpu.json"])
@@ -273,31 +304,28 @@ print(json.dumps({{
             if _list_names(await retry("list_runtimes", {})):
                 raise ColabFailure("colab_runtimes_active", "reconcile the owned runtime before a new allocation")
             specs = (await retry("list_runtime_specs", {}))["runtimeSpecs"]
-            for spec in eligible_gpu_specs(specs):
-                if rejections:
-                    await asyncio.sleep(3)
 
+            async def attempt(spec: dict) -> dict | None:
                 async def create(name: str, args: dict) -> dict:
                     try:
                         return await retry(name, args)
                     except ColabFailure as exc:
-                        if exc.code in ALLOCATION_REJECTIONS:
+                        slot_busy = exc.code in {"GATEWAY_RUNTIME_LIMIT", "colab_runtime_limit_reached"}
+                        if slot_busy or exc.code in ALLOCATION_REJECTIONS:
                             rejected = args["runtime"]["runtimeSpec"] | {"code": exc.code}
                             rejections.append(rejected)
                             print(f"ALPHA-36 allocation rejected: {json.dumps(rejected)}", flush=True)
+                        if slot_busy:
+                            raise ColabFailure("colab_alpha36_slot_busy") from exc
                         raise
 
                 print(f"ALPHA-36 requesting Colab {spec['accelerator']} {spec['shape']}", flush=True)
-                transport = await _run_attempt(
+                return await _run_attempt(
                     workload, retry, spec, create=create, lease_minutes=60, auto=True, sleep=jittered
                 )
-                if transport is not None:
-                    transport.update(runtime_spec=spec, lease_minutes=60, runtimes_after_cleanup=[])
-                    break
-            else:
-                raise ColabFailure(
-                    "colab_accelerator_unavailable", "no authorized GPU allocated: " + json.dumps(rejections)
-                )
+
+            transport, spec = await _wait_for_gpu(eligible_gpu_specs(specs), attempt)
+            transport.update(runtime_spec=spec, lease_minutes=60, runtimes_after_cleanup=[])
     except* ColabFailure as failures:
 
         def leaf(group: BaseExceptionGroup) -> ColabFailure:
@@ -311,7 +339,7 @@ print(json.dumps({{
         raise ColabFailure("colab_alpha36_device_or_cleanup_mismatch")
     receipt = transport | {
         "allocation_rejections": rejections,
-        "fallback_pause_seconds": 3,
+        "fallback_pause_seconds": ALLOCATION_PAUSE_SECONDS,
         "payload_sha256": payload.sha256,
         "panel_sha256": panel_sha,
         "chunk_bytes": CHUNK_BYTES,

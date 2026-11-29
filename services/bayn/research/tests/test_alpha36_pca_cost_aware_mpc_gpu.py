@@ -1,3 +1,11 @@
+import asyncio
+import hashlib
+import sys
+from contextlib import redirect_stdout
+from io import StringIO
+from types import SimpleNamespace
+from zipfile import ZipFile
+
 import numpy as np
 import pytest
 
@@ -5,11 +13,14 @@ from bayn_research.validation.portfolio import OpeningReplay
 
 torch = pytest.importorskip("torch")
 
+from bayn_research.experiments import alpha36_gpu  # noqa: E402
 from bayn_research.experiments.alpha36_gpu import COSTS, read_panel, replay, superior_ability  # noqa: E402
 from bayn_research.experiments.alpha36_pca import (  # noqa: E402
     ATOL,
+    GRID,
     PRIMARY,
     RTOL,
+    SECTORS,
     SYMBOLS,
     Risk,
     fill_pending,
@@ -17,8 +28,9 @@ from bayn_research.experiments.alpha36_pca import (  # noqa: E402
     risk_inputs,
     solve_paths,
 )
-from bayn_research.experiments.run_alpha36 import eligible_gpu_specs  # noqa: E402
+from bayn_research.experiments.run_alpha36 import _compute_study, _wait_for_gpu, eligible_gpu_specs  # noqa: E402
 from bayn_research.kernels.cost_aware_mpc import IMPACT, control  # noqa: E402
+from bayn_research.playground.colab_runner import ColabFailure  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +51,81 @@ def test_colab_selects_approved_gpu_order_and_never_uses_cpu():
     a100, h100, t4 = spec("A100", True), spec("H100"), spec("T4", True)
     rows = [h100, spec("B200", True, False), spec("NONE", True, variant="VARIANT_CPU"), t4, a100]
     assert eligible_gpu_specs(rows) == [h100["key"], a100["key"], t4["key"]]
+
+
+def test_colab_retries_ranked_shapes_after_180_seconds_and_restarts_after_shared_limit():
+    trace = []
+
+    async def attempt(spec):
+        trace.append(spec["accelerator"])
+        if trace == ["H100", 180, "G4"]:
+            raise ColabFailure("colab_alpha36_slot_busy")
+        return {"device_name": "H100"} if trace == ["H100", 180, "G4", 180, "H100"] else None
+
+    async def sleep(seconds):
+        trace.append(seconds)
+
+    h100, g4 = {"accelerator": "H100"}, {"accelerator": "G4"}
+    assert asyncio.run(_wait_for_gpu([h100, g4], attempt, sleep=sleep)) == ({"device_name": "H100"}, h100)
+    assert trace == ["H100", 180, "G4", 180, "H100"]
+
+
+def test_colab_runs_the_entire_study_in_one_execution(tmp_path, monkeypatch):
+    packet = tmp_path / "payload.zip"
+    panel = b"DEVELOPMENT-TEST-PANEL"
+    with ZipFile(packet, "w") as archive:
+        archive.writestr("panel.npz", panel)
+    payload = SimpleNamespace(remote_path=str(packet), sha256=hashlib.sha256(packet.read_bytes()).hexdigest())
+    received = []
+
+    class Study:
+        def __init__(self, input_panel):
+            assert input_panel.read_bytes() == panel
+            self.marks = SimpleNamespace(device=SimpleNamespace(type="cuda"))
+            self.dates = range(2012)
+            received.append("prepare")
+
+        def benchmark(self):
+            received.append("benchmark")
+            return {"parity_pass": True}
+
+        def walk(self, start, end):
+            received.extend(range(start, end))
+            return list(range(start, end))
+
+        def omit(self, sectors):
+            received.extend(sectors)
+            return sectors
+
+        def finish(self, output, prereg, parity):
+            assert prereg == "registered" and parity == {"parity_pass": True}
+            received.append("finish")
+            (output / "checkpoint.npz").write_bytes(b"checkpoint")
+            (output / "gpu.json").write_bytes(b"{}")
+
+    monkeypatch.setattr(alpha36_gpu, "LiveStudy", Study)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    kernel = {}
+    calls = []
+
+    async def execute(code):
+        calls.append(code)
+        with redirect_stdout(StringIO()) as stdout:
+            exec(code, kernel)
+        return {"stdout": stdout.getvalue()}
+
+    try:
+        files = asyncio.run(_compute_study(execute, payload, hashlib.sha256(panel).hexdigest(), "registered"))
+    finally:
+        if "work" in kernel:
+            kernel["work"].cleanup()
+    assert len(calls) == 1
+    assert received == ["prepare", "benchmark", *range(21), *SECTORS, "finish"]
+    assert files == {
+        "checkpoint.npz": [10, hashlib.sha256(b"checkpoint").hexdigest()],
+        "gpu.json": [2, hashlib.sha256(b"{}").hexdigest()],
+    }
 
 
 def test_dev_cutoff_precedes_tensor_load(tmp_path):
@@ -66,33 +153,37 @@ def _marks(device="cpu"):
     return torch.as_tensor(marks, dtype=torch.float64, device=device)
 
 
-def _build(marks):
+def _build(marks, trials=(PRIMARY,)):
     risk = risk_inputs(marks)
-    fit = ou_forecast(risk, 3, torch.ones((len(marks), 1), dtype=torch.bool, device=marks.device))
-    return risk, fit, solve_paths(marks, risk, {3: fit}, (PRIMARY,), (0,))
+    train = torch.ones((len(marks), 1), dtype=torch.bool, device=marks.device)
+    fits = {k: ou_forecast(risk, k, train) for k in {trial.factors for trial in trials}}
+    return risk, fits[PRIMARY.factors], solve_paths(marks, risk, fits, trials, (0,) * len(trials))
 
 
 def test_future_shock_preserves_causal_pca_ou_and_submissions_bitwise():
     marks = _marks()
     pivot = 375
-    risk, prediction, plan = _build(marks)
+    # The evaluator builds the intact tape as a family but each shock as a single arm.
+    risk, prediction, plan = _build(marks, GRID)
+    primary = GRID.index(PRIMARY)
     altered = marks.clone()
     altered[pivot:, ::2] *= 1.8
     shocked_risk, shocked_ou, shocked_plan = _build(altered)
     for left, right in (
         (risk.factors[: pivot + 1], shocked_risk.factors[: pivot + 1]),
         (prediction.gap[:pivot], shocked_ou.gap[:pivot]),
-        (plan.weights[:pivot], shocked_plan.weights[:pivot]),
-        (plan.events[:pivot], shocked_plan.events[:pivot]),
+        (plan.weights[:pivot, primary], shocked_plan.weights[:pivot, 0]),
+        (plan.events[:pivot, primary], shocked_plan.events[:pivot, 0]),
     ):
         assert left.numpy().tobytes() == right.numpy().tobytes()
-    assert plan.weights[:pivot].abs().max() > 0
-    assert not torch.equal(plan.weights[pivot:], shocked_plan.weights[pivot:])
-    assert plan.diagnostics[:, :5].max(0).values.tolist() == pytest.approx(
-        [0.0, 0.0, 0.0, plan.weights.abs().sum(-1).max().item(), plan.diagnostics[0, 4].item()], abs=1e-12
+    assert plan.weights[:pivot, primary].abs().max() > 0
+    assert not torch.equal(plan.weights[pivot:, primary], shocked_plan.weights[pivot:, 0])
+    primary_bounds = plan.diagnostics[primary]
+    assert primary_bounds[:4].tolist() == pytest.approx(
+        [0.0, 0.0, 0.0, plan.weights[:, primary].abs().sum(-1).max().item()], abs=1e-12
     )
-    assert plan.diagnostics[0, 3] <= 1 + 1e-12
-    assert plan.diagnostics[0, 4] <= 0.10 + 1e-12
+    assert primary_bounds[3] <= 1 + 1e-12
+    assert primary_bounds[4] <= 0.10 + 1e-12
 
 
 def test_ou_pair_mask_and_equilibrium_match_lagged_ols():

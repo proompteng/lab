@@ -41,6 +41,11 @@ was 24.71 bp in the development preflight. The bound is not the measured objecti
 certify that all first actions are numerically near the convex optimum. This run also does not certify
 the global optimum of the original nonconvex constraint.
 
+On the first 640 development dates, the intact 12-arm CPU batch and a standalone primary build produced
+bitwise-identical primary targets and events. Shocked prices in the last 35 dates changed later targets
+without changing the earlier target or event bytes. This check matches the canonical evaluator's batch
+shapes but does not replace its full fold-by-fold causality checks or CUDA parity.
+
 ### Formal checks
 
 Recursive Discovery returned `REJECT_CAPACITY` under the retrospective-only candidate manifest.
@@ -54,13 +59,14 @@ was `118202411243/118880607471`. Its natural log is
 `-0.00572118645670630957382331599516134069219184400`. This is the treatment-minus-control
 effect, not the difference between the treatment and the static equal-weight incumbent mix.
 
-| Evidence                   | Private S3 object                                                                                                                  |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Formal Recursive Discovery | `s3://agents-artifacts/bayn-research-experiments/alpha36/f20b5fc57fa62f5551e9dc83dde68f04f36377e775382f9b7bca50548dfe44f6.json`    |
-| Shadow without admission   | `s3://agents-artifacts/bayn-research-experiments/alpha36/d1b650a4a8b4251a6e38d7554399989755b1b8833ba853fb79ff8340558503e7.json.gz` |
-| Shadow with admission      | `s3://agents-artifacts/bayn-research-experiments/alpha36/75b94a7edb370164a98e22151eaeb0277984e5c02516f784b56c50ac5655bc34.json.gz` |
+| Evidence                        | Private S3 object                                                                                                                  |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Formal Recursive Discovery      | `s3://agents-artifacts/bayn-research-experiments/alpha36/f20b5fc57fa62f5551e9dc83dde68f04f36377e775382f9b7bca50548dfe44f6.json`    |
+| Shadow without admission        | `s3://agents-artifacts/bayn-research-experiments/alpha36/d1b650a4a8b4251a6e38d7554399989755b1b8833ba853fb79ff8340558503e7.json.gz` |
+| Shadow with admission           | `s3://agents-artifacts/bayn-research-experiments/alpha36/75b94a7edb370164a98e22151eaeb0277984e5c02516f784b56c50ac5655bc34.json.gz` |
+| CPU batch-shape causality audit | `s3://agents-artifacts/bayn-research-experiments/alpha36/b3ffd02ad623fd4b4743bea2ca4e739cefa0fb15d012c4a661b7478235e8edaa.json`    |
 
-All three artifacts matched their SHA-256 keys on signed readback. Anonymous HEAD requests were denied.
+All four artifacts matched their SHA-256 keys on signed readback. Anonymous HEAD requests were denied.
 The [ontology delta](alpha36-ontology-delta.json) is a review proposal, not a live update. The Agents
 memory gateway did not advertise the optional `record_research_experiment` tool.
 
@@ -83,5 +89,7 @@ research python -m bayn_research.experiments.alpha36_formal \
   "$W/panel.npz" "$W/canonical.json" "$W/formal" --gpu "$W/gpu"
 ```
 
-Use the already authorized Colab identity. A rejected GPU allocation is a blocker, not authorization to
-run the CUDA workload on CPU. Keep weights, checkpoints, and raw tool results out of Git.
+Use the already authorized Colab identity. The launcher waits 180 seconds between allocation attempts.
+It sends the verified development payload in 180 KiB chunks, runs the entire computation in one GPU
+execution, reads and verifies its outputs, then deletes the runtime. It does not fall back to CPU.
+Keep weights, checkpoints, and raw tool results out of Git.
