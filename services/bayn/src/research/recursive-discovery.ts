@@ -49,16 +49,14 @@ export const HypothesisParametersSchema = Schema.Struct({
 })
 export type HypothesisParameters = typeof HypothesisParametersSchema.Type
 
-export const CandidateBirthManifestSchema = Schema.Struct({
+const birthManifestFields = {
   schemaVersion: Schema.Literal('bayn.recursive-candidate-manifest.v1'),
   candidateId: StrictNonEmptyStringSchema,
   cohortId: StrictNonEmptyStringSchema,
   /** Canonical SHA-256 commitment to the full registered cohort roster (`memberIds` + `cohortId` + `alpha`). */
   cohortDigest: Sha256Schema,
   generation: PositiveIntegerSchema,
-  family: StrategyFamilySchema,
   universe: Schema.Array(SymbolSchema),
-  parameters: HypothesisParametersSchema,
   oneWaySlippageBps: PositiveFiniteSchema,
   impactCoeffBps: PositiveFiniteSchema,
   targetAumUsd: PositiveFiniteSchema,
@@ -66,7 +64,29 @@ export const CandidateBirthManifestSchema = Schema.Struct({
   cohortAlphaNumerator: PositiveIntegerSchema,
   cohortAlphaDenominator: PositiveIntegerSchema,
   bornAt: UtcInstantSchema,
-})
+}
+
+export const CandidateBirthManifestSchema = Schema.Union([
+  Schema.Struct({
+    ...birthManifestFields,
+    family: StrategyFamilySchema,
+    parameters: HypothesisParametersSchema,
+  }),
+  Schema.Struct({
+    ...birthManifestFields,
+    family: Schema.Literal('intraday-loggrowth'),
+    parameters: Schema.Struct({
+      architecture: Schema.Literals(['linear', 'bilinear', 'attention']),
+      track: Schema.Literals(['A', 'B']),
+      holdingsSessions: PositiveIntegerSchema,
+      rollingFitSessions: PositiveIntegerSchema,
+      refitEverySessions: PositiveIntegerSchema,
+      varianceShareCapBps: PositiveIntegerSchema,
+      strategySourceSha256: Sha256Schema,
+      packSha256: Sha256Schema,
+    }),
+  }),
+])
 export type CandidateBirthManifest = typeof CandidateBirthManifestSchema.Type
 
 export const RecursiveDiscoveryVerdict = {
@@ -827,6 +847,11 @@ export const evaluateRecursiveCandidate = (input: {
   readonly incumbentSleeveReturns: readonly (readonly number[])[]
   readonly incumbentPortfolioReturns: readonly number[]
   readonly totalTrialsEvaluated: number
+  readonly cpcvDesign?: {
+    readonly testGroups: number
+    readonly purgeBars: number
+    readonly embargoBars: number
+  }
   /**
    * Optional cross-trial Sharpe variance across all evaluated parameterizations.
    * When omitted, derived conservatively as `max(1 / T, Var(net family Sharpes))`.
@@ -947,7 +972,7 @@ export const evaluateRecursiveCandidate = (input: {
       10_000
     const netCandidateReturns = input.candidateReturns.map((r) => r - modeledPeriodCost)
     const netFamilyReturnMatrix = input.familyReturnMatrix.map((row) => row.map((r) => r - modeledPeriodCost))
-    const cpcvPbo = yield* computeCpcvPbo({ candidateReturnMatrix: netFamilyReturnMatrix })
+    const cpcvPbo = yield* computeCpcvPbo({ candidateReturnMatrix: netFamilyReturnMatrix, ...input.cpcvDesign })
 
     // Derive cross-trial Sharpe variance from the evaluated net family when not explicitly supplied
     const empiricalFamilySharpeVar = computeSampleVariance(netFamilyReturnMatrix.map(sampleSharpeRatio))
