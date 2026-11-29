@@ -48,7 +48,8 @@ The exact canonical replay is identified by the following private S3 URI:
 `s3://agents-artifacts/bayn-research-results/ALPHA-36/0c937ceba911803982992162cf6909ef529849f31bde24cba461235928ce5ce2.json`.
 Its SHA-256 matched on signed readback; anonymous HEAD was denied. The evaluator's separate machine
 preregistration digest was `d155f64037889d2cb8fbecd3c1dfd8fac2eae1dea80296fbb66cd91c27f4d50d`.
-Orders with a missing mark defer in full to the next fully quoted open, including the RTX gap on 2020-03-31.
+Orders with a missing mark defer in full to the next fully quoted open. The verified panel has no usable
+RTX open on the four consecutive sessions from 2020-03-31 through 2020-04-03.
 
 The maximum primary target dollar imbalance was `6.67e-14`; the maximum diagonal variance share was
 8.59%. Those are target constraints, not claims about a drifted book. A feasible unchanged target has an
@@ -69,8 +70,8 @@ shapes and supplements the full canonical causality checks without claiming CUDA
 ### Formal checks
 
 Recursive Discovery returned `REJECT_CAPACITY` under the retrospective-only candidate manifest.
-The same registered family supplied all 12 return paths. The discovery runner uses its own modeled
-slippage and impact, so this verdict does not replace the canonical five-cost replay.
+All 12 rebuilt return paths matched the canonical target hashes. The discovery runner uses its own
+modeled slippage and impact, so this verdict does not replace the canonical five-cost replay.
 
 Both formal shadow runs used the same dated streams, incumbent weights, fees and risk policy. The
 treatment differed only by admitting a simulated capped candidate on 2017-03-08. It received nonzero
@@ -84,9 +85,10 @@ effect, not the difference between the treatment and the static equal-weight inc
 | Formal Recursive Discovery      | `s3://agents-artifacts/bayn-research-experiments/alpha36/f20b5fc57fa62f5551e9dc83dde68f04f36377e775382f9b7bca50548dfe44f6.json`    |
 | Shadow without admission        | `s3://agents-artifacts/bayn-research-experiments/alpha36/d1b650a4a8b4251a6e38d7554399989755b1b8833ba853fb79ff8340558503e7.json.gz` |
 | Shadow with admission           | `s3://agents-artifacts/bayn-research-experiments/alpha36/75b94a7edb370164a98e22151eaeb0277984e5c02516f784b56c50ac5655bc34.json.gz` |
+| Canonical formal binding        | `s3://agents-artifacts/bayn-research-experiments/alpha36/fed37486f705d5949ab73c2861e08d174763c41ec9e0520d565bea05068d1e07.json`    |
 | CPU batch-shape causality audit | `s3://agents-artifacts/bayn-research-experiments/alpha36/b3ffd02ad623fd4b4743bea2ca4e739cefa0fb15d012c4a661b7478235e8edaa.json`    |
 
-All four artifacts matched their SHA-256 keys on signed readback. Anonymous HEAD requests were denied.
+All five artifacts matched their SHA-256 keys on signed readback. Anonymous HEAD requests were denied.
 The [ontology delta](alpha36-ontology-delta.json) is a review proposal, not a live update. The Agents
 memory gateway did not advertise the optional `record_research_experiment` tool.
 
