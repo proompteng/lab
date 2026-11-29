@@ -8,6 +8,7 @@ configMapGenerator:
       - config.river=host-metrics-alloy-config.river
 
 resources:
+  - csi-addons
   - bayn-research-storage.yaml
   - bayn-research-objectbucket.yaml
   - host-metrics-alloy-daemonset.yaml

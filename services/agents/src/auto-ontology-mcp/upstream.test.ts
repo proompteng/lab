@@ -3,12 +3,12 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { createAutoOntologyUpstream } from './upstream'
 
-const upstreamWith = (fetch: FetchLike, chatTimeoutMs = 25) =>
+const upstreamWith = (fetch: FetchLike, chatTimeoutMs = 25, timeoutMs = 10_000) =>
   createAutoOntologyUpstream({
     url: new URL('http://localhost:3000'),
     token: 'auto_ontology_test',
     maxResponseBytes: 1024,
-    timeoutMs: 10_000,
+    timeoutMs,
     chatTimeoutMs,
     fetch,
   })
@@ -17,28 +17,34 @@ const ask = (response: Response) => upstreamWith(async () => response).askQuesti
 const sse = (body: string) => new Response(body, { headers: { 'content-type': 'text/event-stream' } })
 
 describe('Auto Ontology upstream limits', () => {
-  it('waits past the regular timeout for a JSON answerability response', async () => {
-    const chatTimeoutMs = 75_000
-    vi.useFakeTimers()
-    // Native AbortSignal.timeout does not use Vitest's fake clock.
-    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
-      const controller = new AbortController()
-      setTimeout(() => controller.abort(), ms)
-      return controller.signal
-    })
-    try {
-      const fetch = vi.fn<FetchLike>(async () => {
-        await new Promise<void>((resolve) => setTimeout(resolve, 10_001))
-        return Response.json({ answerable: true })
+  it('fails answerability at the shorter deadline when the frontend never sends headers', async () => {
+    const fetch = vi.fn<FetchLike>(async (_, init) => {
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
       })
-      const result = upstreamWith(fetch, chatTimeoutMs).checkAnswerable({ question: 'Count rows' }, signal)
-      await Promise.all([expect(result).resolves.toEqual({ answerable: true }), vi.advanceTimersByTimeAsync(10_001)])
-      expect(new Headers(fetch.mock.calls[0]?.[1]?.headers).get('accept')).toBe('application/json')
-      expect(timeout).toHaveBeenCalledExactlyOnceWith(chatTimeoutMs)
-    } finally {
-      timeout.mockRestore()
-      vi.useRealTimers()
-    }
+    })
+    await expect(
+      upstreamWith(fetch, 250, 25).checkAnswerable({ question: 'Count rows' }, signal),
+    ).rejects.toMatchObject({
+      code: 'upstream_timeout',
+      message: expect.stringContaining('waiting for headers (25ms)'),
+    })
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(new Headers(fetch.mock.calls[0]?.[1]?.headers).get('accept')).toBe('application/json')
+  })
+
+  it('returns a split terminal result without waiting for stream EOF or DONE', async () => {
+    const cancel = vi.fn()
+    const data = new TextEncoder().encode(': ping\r\n\r\ndata: {"type":"result","answer":{"response":"café"}}\r\n\r\n')
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let offset = 0; offset < data.byteLength; offset++) controller.enqueue(data.slice(offset, offset + 1))
+      },
+      cancel,
+    })
+    const response = new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+    await expect(ask(response)).resolves.toMatchObject({ answer: 'café', rows: [] })
+    expect(cancel).toHaveBeenCalledOnce()
   })
 
   it('cancels a stalled chat body within its deadline, even after headers arrive', async () => {

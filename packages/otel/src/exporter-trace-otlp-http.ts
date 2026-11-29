@@ -9,6 +9,7 @@ type ExporterConfig = {
   headers?: Record<string, string>
   timeoutMillis?: number
   protocol?: OtlpProtocol
+  logErrors?: boolean
 }
 
 export class OTLPTraceExporter implements SpanExporter {
@@ -16,6 +17,7 @@ export class OTLPTraceExporter implements SpanExporter {
   readonly #headers?: Record<string, string>
   readonly #timeoutMillis?: number
   readonly #protocol: OtlpProtocol
+  readonly #logErrors?: boolean
   #shutdown = false
 
   constructor(config: ExporterConfig) {
@@ -23,6 +25,7 @@ export class OTLPTraceExporter implements SpanExporter {
     this.#headers = config.headers
     this.#timeoutMillis = config.timeoutMillis
     this.#protocol = config.protocol ?? 'http/json'
+    this.#logErrors = config.logErrors
   }
 
   export(spans: SpanData[], resultCallback: (result: { code: ExportResultCode; error?: Error }) => void): void {
@@ -54,6 +57,7 @@ export class OTLPTraceExporter implements SpanExporter {
         {
           url: this.#url,
           headers: this.#headers,
+          logErrors: this.#logErrors,
           ...(this.#timeoutMillis ? { timeoutMillis: this.#timeoutMillis } : {}),
         },
         body,
@@ -67,6 +71,7 @@ export class OTLPTraceExporter implements SpanExporter {
       {
         url: this.#url,
         headers: this.#headers,
+        logErrors: this.#logErrors,
         ...(this.#timeoutMillis ? { timeoutMillis: this.#timeoutMillis } : {}),
       },
       body,

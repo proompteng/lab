@@ -40,8 +40,8 @@ const targets = {
 const tengriPublisherPath = '.github/workflows/tengri-images.yml'
 const baynPostgresTestHelpers = [
   'services/bayn/src/testing/postgres-template.test-support.ts',
-  'services/bayn/tools/postgres-file-preload.ts',
-  'services/bayn/tools/postgres-test-databases.ts',
+  'services/bayn/tools/ci/postgres-file-preload.ts',
+  'services/bayn/tools/ci/postgres-test-databases.ts',
 ] as const
 
 const publicationWorkflows = readdirSync('.github/workflows').filter((filename) => {
@@ -193,7 +193,7 @@ test.each(['bayn-build-push.yml', 'opencode-build-push.yml'])(
     }
     for (const runtime of [
       'services/bayn/src/execution/controller.ts',
-      'services/bayn/tools/compile-frozen-control.ts',
+      'services/bayn/tools/control/compile-frozen-control.ts',
       'services/bayn/package.json',
       'nix/images/bayn-runtime-root.nix',
       'patches/effect@4.1.4.patch',
@@ -710,7 +710,6 @@ test('Jangar CI selects runtime and dependency changes without taking Agents or 
     'charts/agents/templates/deployment.yaml',
     'argocd/applications/observability/graf-mimir-rules.yaml',
     'services/agents/src/server/control-plane.ts',
-    'docs/jangar/architecture-inventory.md',
     'packages/codex/src/app-server-client.test.ts',
     'packages/temporal-bun-sdk/tests/client.test.ts',
     'packages/temporal-bun-sdk/README.md',
@@ -1015,8 +1014,13 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   const full = ['full', 'pr_checks', 'postgres', 'archive']
   const complete = [...full, 'formal', 'gepa']
   const docs = 'docs/bayn/test-suite-audit-2026-11-27.md'
-  const tool = 'services/bayn/tools/research-10yr-pure-etf-dual-horizon.ts'
-  for (const paths of [[docs], [tool], [docs, tool], ['services/bayn/tools/native-arrival-coverage.md']])
+  const tool = 'services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts'
+  for (const paths of [
+    [docs],
+    [tool],
+    [docs, tool],
+    ['services/bayn/tools/reports/native-arrival/native-arrival-coverage.md'],
+  ])
     expect(selected(paths)).toEqual(['fast'])
   for (const event of ['merge_group', 'workflow_dispatch', 'push']) expect(selected([tool], event)).toEqual(complete)
 
@@ -1027,11 +1031,11 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
     '.github/workflows/common-monorepo.yml',
     '.github/actions/affected-inputs/action.yml',
     'nix/images/bayn.nix',
-    'services/bayn/tools/compile-frozen-control.ts',
-    'services/bayn/tools/test-postgres.ts',
-    'services/bayn/tools/test-ledger.ts',
-    'services/bayn/tools/retire-broker-polls.integration.test.ts',
-    'services/bayn/tools/run-macro-etf-core-rebalance.ts',
+    'services/bayn/tools/control/compile-frozen-control.ts',
+    'services/bayn/tools/ci/test-postgres.ts',
+    'services/bayn/tools/ci/test-ledger.ts',
+    'services/bayn/tools/operations/retire-broker-polls.integration.test.ts',
+    'services/bayn/tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts',
     ...baynPostgresTestHelpers.filter((path) => path.startsWith('services/bayn/tools/')),
   ]) {
     expect(selected([path]), path).toEqual(full)
@@ -1066,7 +1070,7 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
     'package.json',
   ])
     expect(selected([path]), path).toEqual(complete)
-  expect(selected(['services/bayn/tools/build-jev-instruction-variant.ts'])).toEqual([...full, 'gepa'])
+  expect(selected(['services/bayn/tools/jev/build-jev-instruction-variant.ts'])).toEqual([...full, 'gepa'])
 
   for (const path of [
     'services/bayn/formal/Bayn/Reliability.lean',
@@ -1135,18 +1139,18 @@ test('Bayn publication still watches runtime rather than test or offline inputs'
     'services/bayn/formal/conformance/economics.test.ts',
     'services/bayn/README.md',
     'services/bayn/tools/macro-canary-runner/README.md',
-    'services/bayn/tools/benchmark-forward-performance.md',
+    'services/bayn/tools/benchmarks/benchmark-forward-performance.md',
     'services/bayn/AGENTS.md',
     'services/bayn/.gitignore',
-    'services/bayn/tools/research-10yr-pure-etf-dual-horizon.ts',
-    'services/bayn/tools/research-sip-momentum-data.ts',
+    'services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts',
+    'services/bayn/tools/research/sip/research-sip-momentum-data.ts',
     'services/bayn/src/jev/entry-economics.test.ts',
     'services/bayn/src/jev/native.test-support.ts',
     'services/bayn/src/testing/streaming-market-fixture.ts',
-    'services/bayn/tools/test-postgres.ts',
-    'services/bayn/tools/test-ledger.ts',
-    'services/bayn/tools/ci-unit-timings.json',
-    'services/bayn/tools/verify-image-metadata.ts',
+    'services/bayn/tools/ci/test-postgres.ts',
+    'services/bayn/tools/ci/test-ledger.ts',
+    'services/bayn/tools/ci/ci-unit-timings.json',
+    'services/bayn/tools/ci/verify-image-metadata.ts',
     'packages/scripts/src/bayn/market-data-replay-ci.test.ts',
     'packages/scripts/src/bayn/verify-research-commands.sh',
   ])
@@ -1155,9 +1159,9 @@ test('Bayn publication still watches runtime rather than test or offline inputs'
   for (const path of [
     'services/bayn/src/jev/entry-economics.ts',
     'services/bayn/migrations/20261106-cost-evidence.sql',
-    'services/bayn/tools/compile-frozen-control.ts',
-    'services/bayn/tools/record-jev-compiler-dependencies.ts',
-    'services/bayn/tools/equity-edge-screen.ts',
+    'services/bayn/tools/control/compile-frozen-control.ts',
+    'services/bayn/tools/jev/record-jev-compiler-dependencies.ts',
+    'services/bayn/tools/research/equities/equity-edge-screen.ts',
     'services/bayn/src/research-command.ts',
     'services/bayn/gepa/native.py',
     'services/dorvud/websockets/src/main/kotlin/ai/proompteng/dorvud/ws/BrokerFeedMain.kt',

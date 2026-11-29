@@ -26,6 +26,17 @@
 {{- $envFromSecretRefs := .Values.envFromSecretRefs | default (list) -}}
 {{- $envFromConfigMapRefs := .Values.envFromConfigMapRefs | default (list) -}}
 {{- $reservedEnvKeysEnforced := .Values.validation.reservedEnvKeysEnforced | default false -}}
+{{- if .Values.swarm.coordination.enabled -}}
+{{- if not (and .Values.swarm.enabled .Values.controller.enabled .Values.supportingController.enabled) -}}
+{{- $errors = append $errors "swarm.coordination.enabled requires swarm.enabled, controller.enabled and supportingController.enabled." -}}
+{{- end -}}
+{{- if not (or .Values.database.url .Values.database.secretRef.name .Values.database.createSecret.enabled) -}}
+{{- $errors = append $errors "swarm.coordination.enabled requires the Agents database." -}}
+{{- end -}}
+{{- if and .Values.swarm.coordination.runnerEgress (has "*" (splitList "," (include "agents.supportingNamespaces" .))) -}}
+{{- $errors = append $errors "swarm.coordination.runnerEgress requires explicit supporting controller namespaces." -}}
+{{- end -}}
+{{- end -}}
 {{- $imagePolicy := .Values.imagePolicy | default dict -}}
 {{- $sha256DigestPattern := "^sha256:[a-fA-F0-9]{64}$" -}}
 {{- $sha256ImageReferencePattern := "@sha256:[a-fA-F0-9]{64}$" -}}
@@ -108,6 +119,10 @@
 {{- end -}}
 {{- end -}}
 {{- range $runtimeEnvKey, $_ := $runtimeEnvScopeVars }}
+{{- if and $.Values.swarm.coordination.enabled (hasPrefix "AGENTS_SWARM_" $runtimeEnvKey) }}
+{{- $errors = append $errors (printf "%s.%s is managed by swarm.coordination." $runtimeEnvScopeLabel $runtimeEnvKey) -}}
+{{- end -}}
+
 {{- if regexMatch "^JANGAR_" $runtimeEnvKey }}
 {{- $errors = append $errors (printf "%s.%s is not supported in the Agents chart; use AGENTS_* env names or chart values instead." $runtimeEnvScopeLabel $runtimeEnvKey) -}}
 {{- end -}}

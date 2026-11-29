@@ -1,6 +1,6 @@
 import type { ConnectorRegistration } from '../onboarding'
 
-const target = { name: 'proompteng-ai', kind: 'google.project', id: '952507162578' }
+const target = { name: 'proompteng', kind: 'google.project', id: '37320590868' }
 
 export default {
   connector: {
@@ -11,8 +11,7 @@ export default {
       type: 'workload_identity',
       federation: {
         spiffe_id: 'spiffe://proompteng.ai/ns/relay/sa/relay',
-        audience:
-          '//iam.googleapis.com/projects/952507162578/locations/global/workloadIdentityPools/proompteng-ai/providers/spire',
+        audience: `//iam.googleapis.com/projects/${target.id}/locations/global/workloadIdentityPools/proompteng-ai/providers/spire`,
         token_endpoint: 'https://sts.googleapis.com/v1/token',
         scopes: ['https://www.googleapis.com/auth/cloud-platform.read-only'],
       },
@@ -21,14 +20,14 @@ export default {
       {
         operation: {
           name: 'read',
-          description: "Read the federation test project's metadata",
+          description: 'Read metadata for the proompteng Google Cloud project',
           action: 'google.project.read',
           read_only: true,
           target,
           input_schema: { type: 'object', properties: {}, additionalProperties: false },
         },
         method: 'GET',
-        path: '/v3/projects/952507162578',
+        path: `/v3/projects/${target.id}`,
       },
     ],
   },

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "a6e3ea024ca4f789b47765bb0d2ecfe512e1d2c6",
+  "referencedTables": [],
+  "verificationNote": "ALPHA-21 on NVIDIA L4 evaluated 55 candidates without touching the sealed holdout. Best extended cash trial SR at 25 bps +1.194892, grid PBO 0.35; best exact Alpaca cash trial SR at 25 bps +0.377919, grid PBO 0.75. No nomination; proposal only.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha21-crypto-venue-parity",
+      "description": "Require the same cash-or-long candidate to meet the development gates on both public and digest-verified Alpaca spot marks. Match roster, UTC dates and cold state on the common interval. Do not qualify a candidate on public cost sensitivity alone or substitute BCH for the XRP in the Alpaca tape.",
+      "searchTerm": "intraday_alpha_baseline_preparations",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/a6e3ea024ca4f789b47765bb0d2ecfe512e1d2c6/services/bayn/research/src/bayn_research/models/crypto_risk_factors.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha21-crypto-calendar-pairing",
+      "description": "For daily crypto versus XNYS attribution, compound only UTC returns marked by the last midnight before each equity close, preserving weekends and holidays. Report listing-aware missing prices and derivative coverage explicitly. Low correlation is not evidence of marginal Sharpe lift.",
+      "searchTerm": "intraday_alpha_baseline_preparations",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/a6e3ea024ca4f789b47765bb0d2ecfe512e1d2c6/services/bayn/research/src/bayn_research/models/crypto_risk_factors.py"
+      ]
+    }
+  ]
+}

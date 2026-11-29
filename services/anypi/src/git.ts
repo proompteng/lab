@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { runCommand, runShell } from './command'
 import type { AnypiConfig } from './config'
@@ -40,8 +42,6 @@ const envFlag = (value: string | undefined, fallback: boolean) => {
 }
 
 const trimTrailingSlash = (value: string) => value.replace(/\/+$/, '')
-
-const sleep = async (ms: number) => await new Promise((resolve) => setTimeout(resolve, ms))
 
 const repositoryOwner = (repository: string) => repository.split('/')[0]
 
@@ -169,14 +169,34 @@ export const prepareRepository = async (
     await mkdir(config.worktree, { recursive: true })
     return
   }
-  await log(`cloning ${git.repository} ${git.baseBranch} into ${git.worktree}`)
-  await safeRemoveWorktree(config.workspace, git.worktree)
-  await mkdir(dirname(git.worktree), { recursive: true })
-  await runCommand('git', ['clone', '--branch', git.baseBranch, '--single-branch', git.cloneUrl, git.worktree], {
-    cwd: config.workspace,
-    env: git.env,
-  })
-  await runCommand('git', ['checkout', '-B', git.headBranch], { cwd: git.worktree, env: git.env })
+  if (config.swarmBridge && existsSync(resolve(git.worktree, '.git'))) {
+    await runCommand('git', ['remote', 'set-url', 'origin', git.cloneUrl], { cwd: git.worktree, env: git.env })
+    if (git.writeEnabled) await runCommand('git', ['checkout', git.headBranch], { cwd: git.worktree, env: git.env })
+  } else {
+    await log(`cloning ${git.repository} ${git.baseBranch} into ${git.worktree}`)
+    // A swarm checkout is a volume mount, not a disposable directory.
+    if (!config.swarmBridge) await safeRemoveWorktree(config.workspace, git.worktree)
+    await mkdir(dirname(git.worktree), { recursive: true })
+    await runCommand('git', ['clone', '--branch', git.baseBranch, '--single-branch', git.cloneUrl, git.worktree], {
+      cwd: config.workspace,
+      env: git.env,
+    })
+    if (config.swarmBridge && git.writeEnabled && git.headBranch !== git.baseBranch) {
+      const prior = await runCommand('git', ['fetch', 'origin', `refs/heads/${git.headBranch}`], {
+        cwd: git.worktree,
+        env: git.env,
+        allowFailure: true,
+      })
+      if (prior.exitCode !== 0 && !prior.stderr.includes("couldn't find remote ref"))
+        throw new Error('Could not confirm the swarm branch on the remote')
+      await runCommand('git', ['checkout', '-b', git.headBranch, ...(prior.exitCode === 0 ? ['FETCH_HEAD'] : [])], {
+        cwd: git.worktree,
+        env: git.env,
+      })
+    } else if (!config.swarmBridge) {
+      await runCommand('git', ['checkout', '-B', git.headBranch], { cwd: git.worktree, env: git.env })
+    }
+  }
   const authorName = process.env.VCS_COMMIT_AUTHOR_NAME || process.env.GIT_AUTHOR_NAME
   const authorEmail = process.env.VCS_COMMIT_AUTHOR_EMAIL || process.env.GIT_AUTHOR_EMAIL
   if (authorName) await runCommand('git', ['config', 'user.name', authorName], { cwd: git.worktree, env: git.env })
@@ -375,14 +395,17 @@ export const runValidationCommands = async (
   git: GitContext | null,
   worktree: string,
   log: (message: string) => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<CommandResult[]> => {
   const results: CommandResult[] = []
   for (const command of commands) {
+    signal?.throwIfAborted()
     await log(`validation: ${command}`)
     const result = await runShell(command, {
       cwd: worktree,
       env: git?.env,
       allowFailure: true,
+      signal,
       onOutput: async (chunk) => {
         if (chunk.trim()) await log(chunk.trimEnd())
       },
@@ -445,6 +468,7 @@ export const waitForPullRequestChecks = async (
     timeoutSeconds: number
     intervalSeconds: number
     requiredOnly: boolean
+    signal?: AbortSignal
   },
   log: (message: string) => Promise<void>,
 ): Promise<CiWaitResult> => {
@@ -456,6 +480,7 @@ export const waitForPullRequestChecks = async (
   let effectiveRequiredOnly = options.requiredOnly
 
   while (Date.now() <= deadline) {
+    options.signal?.throwIfAborted()
     attempts += 1
     const readChecks = async (requiredOnly: boolean) => {
       const args = [
@@ -472,6 +497,7 @@ export const waitForPullRequestChecks = async (
         cwd: git.worktree,
         env: git.env,
         allowFailure: true,
+        signal: options.signal,
       })
     }
 
@@ -484,6 +510,7 @@ export const waitForPullRequestChecks = async (
       }
       lastChecks = isNoChecksReportedResult(result) ? [] : parseCiChecksResult(result)
     } catch (error) {
+      if (options.signal?.aborted) throw error
       return {
         ok: false,
         status: 'unavailable',
@@ -501,7 +528,7 @@ export const waitForPullRequestChecks = async (
 
     if (lastChecks.length === 0) {
       lastSummary = 'no pull request checks reported yet'
-      await sleep(options.intervalSeconds * 1000)
+      await delay(options.intervalSeconds * 1000, undefined, { signal: options.signal })
       continue
     }
     if (summary.failed.length > 0) {
@@ -527,7 +554,7 @@ export const waitForPullRequestChecks = async (
       }
     }
 
-    await sleep(options.intervalSeconds * 1000)
+    await delay(options.intervalSeconds * 1000, undefined, { signal: options.signal })
   }
 
   return {

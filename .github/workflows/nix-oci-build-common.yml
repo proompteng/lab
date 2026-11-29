@@ -26,6 +26,10 @@ on:
         description: Build both platform archives on the standard tmpfs runners
         type: boolean
         default: false
+      amd64_tmpfs_large:
+        description: Use the large tmpfs runner for the amd64 image build and upload
+        type: boolean
+        default: false
       latest:
         required: false
         type: boolean
@@ -83,7 +87,7 @@ jobs:
           - platform: linux/arm64
             arch: arm64
             runner: arc-arm64
-    runs-on: ${{ format('{0}{1}', matrix.runner, inputs.tmpfs && '-tmpfs' || '') }}
+    runs-on: ${{ inputs.amd64_tmpfs_large && matrix.arch == 'amd64' && 'arc-amd64-tmpfs-large' || format('{0}{1}', matrix.runner, inputs.tmpfs && '-tmpfs' || '') }}
     env:
       ATTIC_CACHE_ENDPOINT: http://attic.attic.svc.cluster.local
       ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}

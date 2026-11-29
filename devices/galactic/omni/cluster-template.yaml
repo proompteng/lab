@@ -267,6 +267,33 @@ patches:
       src: 10.244.4.0/23
       dst: 100.100.244.190/32
       table: "100"
+      ---
+      apiVersion: v1alpha1
+      kind: EthernetConfig
+      name: enp1s0f1np1
+      rings:
+        rx: 8192
+        tx: 8192
+      channels:
+        combined: 16
+  - idOverride: 38-12345678-9abc-deff-1234-56789abcdeff-storage-sysctls
+    annotations:
+      description: 100GbE socket buffers, BBR/FQ pacing, and bounded VM dirty writeback on Altra
+      name: Altra 100G network and VM writeback sysctls
+    inline: |
+      machine:
+        sysctls:
+          net.core.rmem_max: "67108864"
+          net.core.wmem_max: "67108864"
+          net.ipv4.tcp_rmem: "4096 131072 67108864"
+          net.ipv4.tcp_wmem: "4096 131072 67108864"
+          net.core.netdev_max_backlog: "65536"
+          net.core.netdev_budget: "600"
+          net.core.default_qdisc: "fq"
+          net.ipv4.tcp_congestion_control: "bbr"
+          vm.dirty_background_bytes: "67108864"
+          vm.dirty_bytes: "536870912"
+          vm.swappiness: "1"
 ---
 kind: Machine
 name: 8bf7ec00-171c-11f1-8000-7cc255f16774
@@ -458,6 +485,33 @@ patches:
       src: 10.244.0.0/23
       dst: 100.100.244.142/32
       table: "100"
+      ---
+      apiVersion: v1alpha1
+      kind: EthernetConfig
+      name: ens1f1np1
+      rings:
+        rx: 8192
+        tx: 8192
+      channels:
+        combined: 16
+  - idOverride: 38-8bf7ec00-171c-11f1-8000-7cc255f16774-storage-sysctls
+    annotations:
+      description: 100GbE socket buffers, BBR/FQ pacing, and bounded VM dirty writeback on Turin
+      name: Turin 100G network and VM writeback sysctls
+    inline: |
+      machine:
+        sysctls:
+          net.core.rmem_max: "67108864"
+          net.core.wmem_max: "67108864"
+          net.ipv4.tcp_rmem: "4096 131072 67108864"
+          net.ipv4.tcp_wmem: "4096 131072 67108864"
+          net.core.netdev_max_backlog: "65536"
+          net.core.netdev_budget: "600"
+          net.core.default_qdisc: "fq"
+          net.ipv4.tcp_congestion_control: "bbr"
+          vm.dirty_background_bytes: "67108864"
+          vm.dirty_bytes: "536870912"
+          vm.swappiness: "1"
   - idOverride: 36-8bf7ec00-171c-11f1-8000-7cc255f16774-tigerbeetle-storage
     annotations:
       name: Retained Turin TigerBeetle directory
