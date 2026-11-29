@@ -199,6 +199,7 @@ async def allocate(
     courtesy_seconds=None,
     allowed_specs=None,
     max_wait_seconds=None,
+    fallback_pause_seconds=0,
 ):
     due: dict[str, float] = {}
     interval = {"create_runtime": 31.0, "execute_code": 10.25}
@@ -222,6 +223,8 @@ async def allocate(
                 await sleep(max(0, due.get(name, 0) - time.monotonic()))
                 due[name] = time.monotonic() + interval[name]
             try:
+                if name == "create_runtime" and courtesy_seconds is not None and await check_slot():
+                    raise ColabFailure("colab_runtimes_active", "refusing to overwrite an existing lease")
                 return await call(name, args)
             except ColabFailure as error:
                 if name == "create_runtime" and uncertain_create and error.code in ALLOCATION_REJECTIONS:
@@ -252,8 +255,6 @@ async def allocate(
         return active
 
     async def create(name, args):
-        if courtesy_seconds is not None and await check_slot():
-            raise ColabFailure("colab_runtimes_active", "refusing to overwrite an existing lease")
         while True:
             if not remaining_wait():
                 raise ColabFailure("colab_accelerator_unavailable", "CUDA lease wait expired")
@@ -284,7 +285,9 @@ async def allocate(
             specs = [spec for spec in specs if (spec["accelerator"], spec["shape"]) in allowed_specs]
         if not specs:
             raise ColabFailure("colab_accelerator_unavailable", "no requested spec is eligible")
-        for spec in specs:
+        for position, spec in enumerate(specs):
+            if position and fallback_pause_seconds:
+                await wait_for_slot(fallback_pause_seconds)
             print(f"Requesting Colab {spec['accelerator']} {spec['shape']}", flush=True)
             receipt = await _run_attempt(
                 workload, retry, spec, create=create, lease_minutes=LEASE_MINUTES, auto=True, sleep=sleep

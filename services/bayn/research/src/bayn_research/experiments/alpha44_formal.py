@@ -319,6 +319,12 @@ def formal_replays(
         discovery[label] = {
             k: result[k] for k in ("verdict", "rejectionReasons", "prospectiveSelectorEValue", "prospectivePromoted")
         }
+        if turnover_rows is not None:
+            discovery[label].update(
+                gates=result["gates"],
+                estimatedCapacityCeilingUsd=result["logGrowth"]["estimatedCapacityCeilingUsd"],
+                annualizedTurnover=result["logGrowth"]["annualizedTurnover"],
+            )
 
     shadows = {}
     for mode, extra in (("control", None), ("treatment", primary_5bp)):

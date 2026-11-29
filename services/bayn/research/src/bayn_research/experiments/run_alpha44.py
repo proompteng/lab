@@ -90,6 +90,8 @@ class Study:
     slot_wait_seconds: int = 150
     max_wait_seconds: int | None = None
     rank_all_gpu_specs: bool = False
+    allowed_specs: tuple[tuple[str, str], ...] = ()
+    fallback_pause_seconds: int = 0
     extra_inputs: tuple[tuple[str, str], ...] = ()
     panel_loader: Callable = load_panel
     result_compression: int = zipfile.ZIP_DEFLATED
@@ -328,7 +330,12 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
                 work,
                 call,
                 courtesy_seconds=study.slot_wait_seconds,
-                allowed_specs=None if study.rank_all_gpu_specs else set(product(AUTO_ACCELERATORS, AUTO_SHAPES)),
+                allowed_specs=(
+                    set(study.allowed_specs)
+                    if study.allowed_specs
+                    else (None if study.rank_all_gpu_specs else set(product(AUTO_ACCELERATORS, AUTO_SHAPES)))
+                ),
+                fallback_pause_seconds=study.fallback_pause_seconds,
                 max_wait_seconds=study.max_wait_seconds,
             )
         except ColabFailure as exc:
