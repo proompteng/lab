@@ -47,6 +47,7 @@ CODE = (
 CPU = torch.device("cpu")
 EXPERIMENT = "ALPHA-28"
 SMALL_UPLOAD = 160 * 1024
+MEDIUM_UPLOAD = 768 * 1024
 RESULT_PAGE = 24 * 1024
 
 
@@ -76,11 +77,47 @@ def _payload(path: Path, expected_sha: str) -> Payload:
     return Payload(raw, hashlib.sha256(raw).hexdigest(), CANONICAL_DEV_CUTOFF, 1)
 
 
+def _preflight(payload: Payload) -> str:
+    """Compile the actual CUDA paths before spending time transferring real prices."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(payload.packed)) as full, zipfile.ZipFile(buffer, "w") as source:
+        for name in CODE:
+            member = f"bayn_research/{name}"
+            source.writestr(member, full.read(member), compress_type=zipfile.ZIP_DEFLATED)
+    encoded = base64.b64encode(buffer.getvalue()).decode()
+    return f"""
+import base64, io, sys, tempfile, traceback, zipfile
+try:
+    with tempfile.TemporaryDirectory() as d:
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode({encoded!r}))) as z:
+            z.extractall(d)
+        sys.path.insert(0, d)
+        import torch
+        from bayn_research.kernels.opening_batch import replay_cuda
+        from bayn_research.models.alpha28_xbrl_payout_gpu import lead_lag
+        cuda = torch.device("cuda")
+        r = torch.randn((64, 6), dtype=torch.float64, generator=torch.Generator().manual_seed(28))
+        torch.testing.assert_close(lead_lag(r.cuda()).cpu(), lead_lag(r), equal_nan=True)
+        bar = torch.ones((8, 8), device=cuda, dtype=torch.float64)
+        replay_cuda(bar[None] * 0, bar[:1].bool(), bar, bar, bar.bool(), bar[0, :-1].long(), (5,))
+        torch.cuda.synchronize()
+    print("ALPHA28_CUDA_PREFLIGHT_OK")
+except Exception:
+    print(traceback.format_exc(limit=14))
+finally:
+    sys.path.pop(0)
+    for module in list(sys.modules):
+        if module == "bayn_research" or module.startswith("bayn_research."):
+            del sys.modules[module]
+"""
+
+
 async def colab(work: Path) -> None:
     result_path, checkpoint_path = work / "gpu.json", work / "gpu-checkpoint.npz"
     if result_path.exists() or checkpoint_path.exists():
         raise FileExistsError("ALPHA-28 live run requires fresh GPU output paths")
     tensor_sha = json.loads((work / "inputs.json").read_bytes())["sha256"]
+    commit = _git("rev-parse", "HEAD")
     payload = _payload(work / "inputs.npz", tensor_sha)
     started = False
 
@@ -96,19 +133,21 @@ async def colab(work: Path) -> None:
             calls += 1
             return await execute(code)
 
-        chunk_bytes = MAX_CHUNK_BYTES
-        transport_rejection = None
-        chunks = payload.chunks(chunk_bytes=chunk_bytes)
-        try:
-            await paced(next(chunks))
-        except ColabFailure as exc:
-            if exc.code != "colab_tool_error":
-                raise
-            # An upstream executor can reject a request the 4 MiB gateway admitted.
-            # The first absolute write is safe to restart from byte zero in this session.
-            transport_rejection = exc.code
-            chunk_bytes = SMALL_UPLOAD
+        checked = (await paced(_preflight(payload)))["stdout"].strip()
+        if not checked.endswith("ALPHA28_CUDA_PREFLIGHT_OK"):
+            raise ColabFailure("colab_alpha28_cuda_preflight_failed", checked)
+        transport_rejections = {}
+        for chunk_bytes in (MAX_CHUNK_BYTES, MEDIUM_UPLOAD, SMALL_UPLOAD):
             chunks = payload.chunks(chunk_bytes=chunk_bytes)
+            try:
+                await paced(next(chunks))
+            except ColabFailure as exc:
+                if exc.code != "colab_tool_error" or chunk_bytes == SMALL_UPLOAD:
+                    raise
+                # The first absolute write can restart from byte zero in the same session.
+                transport_rejections[str(chunk_bytes)] = exc.code
+            else:
+                break
         for chunk in chunks:
             await paced(chunk)
         observed = await paced(f"""
@@ -163,7 +202,7 @@ except Exception:
             "checkpoint_bytes": output["checkpoint"],
             "checkpoint_sha256": meta["checkpoint"]["sha256"],
             "upload_chunk_bytes": chunk_bytes,
-            "upload_request_rejection": transport_rejection,
+            "upload_request_rejections": transport_rejections,
         }
 
     l4_rejection = None
@@ -182,7 +221,7 @@ except Exception:
         **result,
         "experiment_id": EXPERIMENT,
         "l4_allocation_rejection": l4_rejection,
-        "git_commit": _git("rev-parse", "HEAD"),
+        "git_commit": commit,
         "max_date": CANONICAL_DEV_CUTOFF,
         "tensor_sha256": tensor_sha,
         "payload_sha256": payload.sha256,

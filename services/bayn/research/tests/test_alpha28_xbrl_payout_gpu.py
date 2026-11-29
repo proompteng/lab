@@ -169,6 +169,22 @@ def test_torch_signal_prefix_under_future_shocks():
         assert original[100:].numpy().tobytes() != edited[100:].numpy().tobytes()
 
 
+def test_shrunk_covariance_elimination_matches_lapack():
+    torch = pytest.importorskip("torch")
+    from bayn_research.models.alpha28_xbrl_payout_gpu import solve_shrunk_covariance
+
+    rng = np.random.default_rng(28)
+    raw = torch.from_numpy(rng.normal(size=(5, 12, 4)))
+    cross = torch.from_numpy(rng.normal(size=(5, 12, 12)))
+    covariance = raw @ raw.mT + 0.25 * torch.eye(12)
+    torch.testing.assert_close(
+        solve_shrunk_covariance(covariance, cross),
+        torch.linalg.solve(covariance, cross),
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+
 def test_cuda_replay_matches_independent_cpu_at_all_costs():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

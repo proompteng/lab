@@ -66,6 +66,21 @@ def midrank(values: torch.Tensor) -> torch.Tensor:
     return torch.where(valid, (less.to(values.dtype) + 0.5 * same) / valid.sum(-1, keepdim=True) - 0.5, math.nan)
 
 
+def solve_shrunk_covariance(covariance: torch.Tensor, cross: torch.Tensor) -> torch.Tensor:
+    # The 0.25 identity shrink makes the covariance strictly positive definite, so
+    # elimination does not need pivoting. CUDA tensor operations also work on Turing,
+    # where the installed torch.linalg.solve backend lacks a device kernel.
+    n = covariance.shape[-1]
+    system = torch.cat((covariance, cross), dim=-1)
+    for k in range(n):
+        row = system[:, k : k + 1] / system[:, k : k + 1, k : k + 1]
+        column = system[:, :, k : k + 1].clone()
+        column[:, k] = 0
+        system.addcmul_(column, row, value=-1)
+        system[:, k : k + 1] = row
+    return system[:, :, n:]
+
+
 def lead_lag(returns: torch.Tensor, window: int = 60) -> torch.Tensor:
     """Batched ALPHA-16 diffusion: demean, shrink on a trailing window, zero self edges, diffuse."""
     residuals = returns - _nanmean(returns, 1, 4).unsqueeze(-1)
@@ -82,7 +97,8 @@ def lead_lag(returns: torch.Tensor, window: int = 60) -> torch.Tensor:
     cross = sum((z[:, :-lag].transpose(1, 2) @ z[:, lag:]) / (lag * (window - lag - 1)) for lag in lags) / sum(
         1 / lag for lag in lags
     )
-    edges = torch.linalg.solve(covariance, cross) * (1 - identity)
+    solve = solve_shrunk_covariance if returns.is_cuda else torch.linalg.solve
+    edges = solve(covariance, cross) * (1 - identity)
     indegree = edges.abs().sum(1)
     diffusion = (z[:, -1:, :] @ edges).squeeze(1) / indegree.clamp_min(1e-12)
     usable = valid & (valid.sum(1, keepdim=True) >= 4)
