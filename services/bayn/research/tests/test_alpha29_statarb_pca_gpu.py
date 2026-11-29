@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from hashlib import sha256
 
@@ -11,7 +12,9 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from bayn_research.experiments import alpha29_statarb as study  # noqa: E402
+from bayn_research.experiments import run_alpha29  # noqa: E402
 from bayn_research.kernels.residual_pca_ops import Fit, fit_ou, rolling_fits  # noqa: E402
+from bayn_research.playground.colab_runner import MAX_CHUNK_BYTES, ColabFailure, Payload  # noqa: E402
 from bayn_research.validation.portfolio import OpeningReplay  # noqa: E402
 
 
@@ -63,6 +66,41 @@ def test_crypto_and_etf_symbols_rejected_before_prices(tmp_path):
         np.savez(path, dates=dev_dates(), symbols=symbols, ohlc=np.array([None], dtype=object))
         with pytest.raises(ValueError, match="exact US stock roster"):
             study.read_panel(path)
+
+
+def test_transport_keeps_the_bridge_chunk_limit_and_reassembles_exact_bytes():
+    raw = np.random.default_rng(29).bytes(1_900_000)
+    payload = Payload(raw, sha256(raw).hexdigest(), study.DEV_END, 1, chunk_bytes=MAX_CHUNK_BYTES)
+    fragments = run_alpha29.payload_parts(payload)
+    assert len(fragments) == 3
+    assert all(fragment.chunk_bytes == MAX_CHUNK_BYTES and fragment.chunk_count == 1 for fragment in fragments)
+    assert b"".join(fragment.packed for fragment in fragments) == raw
+
+
+@pytest.mark.parametrize(
+    ("l4_error", "attempted"),
+    [
+        ("colab_tool_error", ["L4"]),
+        ("colab_runtime_creation_unconfirmed", ["L4"]),
+        ("colab_accelerator_unavailable", ["L4", "T4"]),
+    ],
+)
+def test_only_definite_l4_rejection_can_trigger_automatic_t4(tmp_path, monkeypatch, l4_error, attempted):
+    seen = []
+    raw = b"bounded transfer"
+    payload = Payload(raw, sha256(raw).hexdigest(), study.DEV_END, 1, chunk_bytes=MAX_CHUNK_BYTES)
+    monkeypatch.setattr(run_alpha29, "payload_for", lambda _: (payload, payload.sha256))
+
+    async def bridge(_workload, *, accelerator, pace_opaque_execute_errors):
+        seen.append(accelerator)
+        assert pace_opaque_execute_errors
+        raise ColabFailure(l4_error if accelerator == "L4" else "T4_TEST_FAILURE")
+
+    monkeypatch.setattr(run_alpha29, "run_workload_on_bridge", bridge)
+    with pytest.raises(ColabFailure, match=l4_error if attempted == ["L4"] else "T4_TEST_FAILURE"):
+        asyncio.run(run_alpha29.colab(tmp_path / "panel.npz", tmp_path / "output"))
+    assert seen == attempted
+    assert not (tmp_path / "output").exists()
 
 
 def test_cumulative_residual_ou_uses_exact_ar1_transition():
