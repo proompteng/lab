@@ -23,7 +23,7 @@ from bayn_research.data.alpha34_equities import DEV_END
 from bayn_research.data.alpha44 import fetch_facts, load_panel, prepare
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha44_protocol import LABELS, PRIMARY, WARMUP, registration
-from bayn_research.experiments.run_alpha42 import PAGE_BYTES, STATUS_CELL, allocate, source_commit
+from bayn_research.experiments.run_alpha42 import LEASE_MINUTES, PAGE_BYTES, STATUS_CELL, allocate, source_commit
 from bayn_research.playground.colab_runner import CHUNK_BYTES, ColabFailure, Payload, _colab_status, _mcp_failure
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
@@ -251,8 +251,26 @@ async def run_colab(directory: Path, output: Path) -> dict:
         raise failure
     if receipt is None:
         raise ColabFailure("colab_receipt_missing")
+    return accept_readback(raw, {"binding": binding, "payload_sha256": payload.sha256}, receipt, output)
+
+
+def accept_readback(raw, manifest: dict, receipt: dict, output: Path) -> dict:
+    """Admit exact bytes after either scoped bridge or connected Colab MCP cleanup."""
+    if (
+        not 0 < len(raw) <= 4 * 1024 * 1024
+        or hashlib.sha256(raw).hexdigest() != receipt["result_sha256"]
+        or receipt["payload_sha256"] != manifest["payload_sha256"]
+        or receipt["chunk_bytes"] != CHUNK_BYTES
+        or receipt["lease_minutes"] != LEASE_MINUTES
+        or receipt["runtimes_after_cleanup"] != []
+    ):
+        raise ValueError("ALPHA-44 readback checksum, lease or cleanup mismatch")
+    binding = manifest["binding"]
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-        if sorted(archive.namelist()) != sorted(OUTPUTS):
+        if (
+            sorted(archive.namelist()) != sorted(OUTPUTS)
+            or sum(member.file_size for member in archive.infolist()) > 4 * 1024 * 1024
+        ):
             raise ValueError("unexpected ALPHA-44 output members")
         files = {name: archive.read(name) for name in OUTPUTS}
     gpu = json.loads(files["gpu.json"])
@@ -280,6 +298,27 @@ async def run_colab(directory: Path, output: Path) -> dict:
     return {"device": gpu["device"], "seconds": gpu["workload_seconds"], **receipt}
 
 
+def emit(directory: Path, output: Path) -> dict:
+    payload, binding, members = bundle(directory)
+    output.mkdir(mode=0o700)
+    for i, cell in enumerate(payload.chunks()):
+        (output / f"chunk-{i:03d}.py").write_text(cell, encoding="ascii")
+    (output / "launcher.py").write_text(launcher(payload, binding, members), encoding="ascii")
+    (output / "status.py").write_text(STATUS, encoding="ascii")
+    manifest = {"chunks": payload.chunk_count, "payload_sha256": payload.sha256, "binding": binding}
+    write_json(output / "manifest.json", manifest)
+    return manifest
+
+
+def accept_manual(emitted: Path, result: Path, transport: Path, output: Path) -> dict:
+    return accept_readback(
+        result.read_bytes(),
+        json.loads((emitted / "manifest.json").read_bytes()),
+        json.loads(transport.read_bytes()),
+        output,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
@@ -287,6 +326,8 @@ def main() -> None:
         "fetch-facts": (("directory",), fetch_facts),
         "prepare": (("pack", "facts", "output"), prepare_inputs),
         "gpu": (("inputs", "output"), lambda *args: asyncio.run(run_colab(*args))),
+        "emit": (("inputs", "output"), emit),
+        "accept": (("emitted", "result", "transport", "output"), accept_manual),
     }
     for name, (fields, _) in commands.items():
         cmd = subs.add_parser(name)
@@ -296,6 +337,8 @@ def main() -> None:
     fields, run = commands[args.command]
     try:
         result = run(*(getattr(args, field) for field in fields))
+    except asyncio.CancelledError:
+        parser.exit(1, "ALPHA-44: interrupted\n")
     except (ColabFailure, ValueError, OSError) as error:
         parser.exit(1, f"ALPHA-44: {error}\n")
     if result is not None:

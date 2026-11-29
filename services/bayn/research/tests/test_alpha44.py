@@ -331,3 +331,85 @@ def test_formal_accepts_blackwell_and_requires_both_bootstrap_families():
     proof["all_native_phases"]["hansen_spa_p_5_10"] = [0.0, 0.49]
     with pytest.raises(ValueError, match="invalid CUDA bootstrap p-values"):
         verify_bootstrap(proof, 103)
+
+
+def test_manual_readback_checks_result_digest_and_empty_runtime_inventory(tmp_path):
+    import hashlib
+    import io
+    import zipfile
+
+    from bayn_research.experiments.alpha44_protocol import LABELS
+    from bayn_research.experiments.run_alpha44 import accept_readback
+
+    binding = {"source_commit": "A trial fixture, not CUDA evidence."}
+    gpu = {
+        "binding": binding,
+        "primary": PRIMARY.label,
+        "arms": list(LABELS),
+        "authority_state": "OBSERVE",
+        "sealed_looks": 0,
+        "crypto_observations": 0,
+        "cuda": "fixture",
+        "device": "fixture",
+        "workload_seconds": 1.0,
+    }
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, "w") as bundle:
+        bundle.writestr("canonical.json", "{}")
+        bundle.writestr("gpu.json", json.dumps(gpu))
+        bundle.writestr("phases.npz", b"fixture")
+    raw = payload.getvalue()
+    manifest = {"binding": binding, "payload_sha256": "0" * 64}
+    transport = {
+        "payload_sha256": manifest["payload_sha256"],
+        "result_sha256": hashlib.sha256(raw).hexdigest(),
+        "lease_minutes": 60,
+        "chunk_bytes": 180 * 1024,
+        "runtimes_after_cleanup": [],
+    }
+    output = tmp_path / "result"
+    with pytest.raises(ValueError, match="checksum, lease or cleanup mismatch"):
+        accept_readback(raw + b"\n", manifest, transport, output)
+    with pytest.raises(ValueError, match="checksum, lease or cleanup mismatch"):
+        accept_readback(raw, manifest, transport | {"runtimes_after_cleanup": ["runtimes/still-owned"]}, output)
+    assert not output.exists()
+    accept_readback(raw, manifest, transport, output)
+    assert json.loads((output / "gpu.json").read_bytes()) == gpu
+
+
+def test_replay_preserves_float64_calendar_borrow_factors():
+    torch = pytest.importorskip("torch")
+    from bayn_research.experiments.alpha44_protocol import BORROW
+    from bayn_research.experiments.alpha44_worker import opening_inputs
+
+    tape = SimpleNamespace(
+        days=np.array([1, 3, 4]),
+        overnight=np.ones((4, 2)),
+        intraday=np.ones((4, 2)),
+        quoted=np.ones((4, 2), dtype=bool),
+    )
+    *_, spans = opening_inputs(tape, torch.device("cpu"))
+    assert spans.dtype == torch.float64
+    np.testing.assert_array_equal((BORROW * spans / 365).numpy(), BORROW * tape.days / 365)
+
+
+def test_fixed_target_replay_proof_checks_loans_and_stale_gap_inventory():
+    torch = pytest.importorskip("torch")
+    from bayn_research.experiments.alpha44_protocol import BORROW, COSTS
+    from bayn_research.experiments.alpha44_worker import replay_match
+    from bayn_research.validation.portfolio import OpeningReplay
+
+    dates = np.array(["2023-01-06", "2023-01-09", "2023-01-10", "2023-01-11", "2023-01-12"])
+    bars = np.ones((len(dates), 2, 4))
+    bars[2, 1] = np.nan
+    tape = OpeningReplay(dates, bars)
+    plan = np.tile([0.5, -0.5], (len(dates), 1))
+    reviews = np.ones(len(dates), dtype=bool)
+    reference = tape.run(plan, COSTS, annual_borrow=BORROW, long_only=None, rebalance_mask=reviews, defer_unquoted=True)
+    series = tuple(torch.from_numpy(x.copy()) for x in (reference.returns, reference.turnover, reference.borrow))
+    stale = torch.from_numpy(reference.stale_holding_days.sum(axis=-1))
+    assert (stale == 1).all()
+    assert all(error == 0 for error in replay_match(tape, (plan, reviews), series, stale).values())
+    series[-1][0, 2] += 1e-10
+    with pytest.raises(ValueError, match="short_borrow"):
+        replay_match(tape, (plan, reviews), series, stale)

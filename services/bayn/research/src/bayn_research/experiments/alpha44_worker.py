@@ -24,6 +24,7 @@ from bayn_research.experiments.alpha44_protocol import (
     BLOCK_LENGTH,
     BOOTSTRAP_DRAWS,
     BOOTSTRAP_SEED,
+    BORROW,
     COSTS,
     EMBARGO,
     EXPERIMENT,
@@ -265,6 +266,9 @@ def canonical(root, panel, device, binding):
             ],
         ):
             cli.main()
+        full = np.ones(len(panel.dates) - WARMUP, dtype=bool).tobytes()
+        weights, reviews = _builders.cache[full]
+        return weights[PRIMARY_INDEX], reviews[PRIMARY_INDEX]
     finally:
         _builders = None
 
@@ -308,6 +312,37 @@ def perturb(panel, device):
     }
 
 
+def opening_inputs(tape, device):
+    # With integer day counts Triton evaluates 0.005 * days / 365 as float32
+    # before applying the loan to the float64 position. Match the canonical
+    # calendar factor at float64 precision without changing the fee or borrow model.
+    return (
+        torch.tensor(tape.overnight, device=device),
+        torch.tensor(tape.intraday, device=device),
+        torch.tensor(tape.quoted, device=device),
+        torch.tensor(tape.days, dtype=torch.float64, device=device),
+    )
+
+
+def replay_match(tape, phase, paths, stale):
+    target, mask = phase
+    reference = tape.run(target, COSTS, annual_borrow=BORROW, long_only=None, rebalance_mask=mask, defer_unquoted=True)
+    errors = {
+        label: float(np.max(np.abs(a.cpu().numpy() - b)))
+        for label, a, b in zip(
+            ("returns", "turnover", "short_borrow"),
+            paths,
+            (reference.returns, reference.turnover, reference.borrow),
+            strict=True,
+        )
+    }
+    if max(errors.values()) > 1e-12 or not np.array_equal(
+        stale.cpu().numpy(), reference.stale_holding_days.sum(axis=-1)
+    ):
+        raise ValueError(f"Fixed-target CUDA/canonical next-open replay discrepancy: {errors}")
+    return errors
+
+
 def cuda_study(panel, device):
     from bayn_research.kernels.opening_batch import replay_cuda
 
@@ -315,11 +350,11 @@ def cuda_study(panel, device):
     bars = panel.stocks[WARMUP:]
     baseline = torch.tensor(panel.baseline[WARMUP:], device=device)
     tape = OpeningReplay(dates, bars)
-    replay_inputs = [torch.tensor(x, device=device) for x in (tape.overnight, tape.intraday, tape.quoted, tape.days)]
+    replay_inputs = opening_inputs(tape, device)
     schedule = Schedule(len(panel.dates), device, native=True)
     groups = sector_matrix(device)
     signals = Signals.from_bars(
-        *(torch.tensor(x, device=device) for x in (panel.stocks, panel.spy[:, 3], panel.quality))
+        *(torch.tensor(np.ascontiguousarray(x), device=device) for x in (panel.stocks, panel.spy[:, 3], panel.quality))
     )
     pivot, shocks = perturb(panel, device)
     prefix = pivot - WARMUP
@@ -327,7 +362,7 @@ def cuda_study(panel, device):
     anchor_rows = phase_ranges[:-1].tolist()
     folds = generate_cpcv_splits(len(dates), GROUPS, TEST_GROUPS, PURGE, EMBARGO)
     phase_evidence, fold_rows, pbo_train, pbo_test = {}, [], [], []
-    metrics, bootstrap_full, base_evidence = None, None, None
+    metrics, bootstrap_full, base_evidence, anchor, replay_parity = None, None, None, None, None
     for fold in [None, *folds]:
         fit = np.ones(len(panel.dates), dtype=bool)
         if fold is not None:
@@ -362,6 +397,13 @@ def cuda_study(panel, device):
 
         fees = COSTS if fold is None else (5, 10)
         net, turnover, borrow, stale = replay_cuda(w, mask, *replay_inputs, fees)
+        if fold is None:
+            selected = anchor_rows[PRIMARY_INDEX]
+            anchor = w[selected].cpu().numpy(), mask[selected].cpu().numpy()
+            replay_parity = replay_match(
+                tape, anchor, (net[selected], turnover[selected], borrow[selected]), stale[selected]
+            )
+            print(f"CUDA/canonical next-open path parity: {replay_parity}", flush=True)
         del w
         pool = torch.stack([net[a:b].mean(dim=0) for a, b in pairwise(phase_ranges)])
         if fold is None:
@@ -412,18 +454,23 @@ def cuda_study(panel, device):
         str(bp): compute_pbo(np.stack(pbo_train)[:, c], np.stack(pbo_test)[:, c], LABELS).pbo
         for c, bp in enumerate((5, 10))
     }
-    return phase_evidence, {
-        "phase_books": schedule.books,
-        "review": [str(dates[0]), str(dates[-1])],
-        "warmup": [str(panel.dates[0]), str(panel.dates[WARMUP - 1])],
-        "causal_pivot": str(panel.dates[pivot]),
-        "causality": base_evidence,
-        "constraints": metrics,
-        "bootstrap": bootstrap_full,
-        "folds": fold_rows,
-        "phase_pooled_pbo": pbo,
-        "complete_folds": all(fold["complete"] for fold in fold_rows),
-    }
+    return (
+        phase_evidence,
+        anchor,
+        {
+            "phase_books": schedule.books,
+            "review": [str(dates[0]), str(dates[-1])],
+            "warmup": [str(panel.dates[0]), str(panel.dates[WARMUP - 1])],
+            "causal_pivot": str(panel.dates[pivot]),
+            "causality": base_evidence,
+            "constraints": metrics,
+            "replay_parity": replay_parity,
+            "bootstrap": bootstrap_full,
+            "folds": fold_rows,
+            "phase_pooled_pbo": pbo,
+            "complete_folds": all(fold["complete"] for fold in fold_rows),
+        },
+    )
 
 
 def run(root: Path, binding: dict):
@@ -436,9 +483,14 @@ def run(root: Path, binding: dict):
     panel = load_panel(root / "panel.npz", binding["panel_sha256"])
     started = time.monotonic()
     print(f"ALPHA-44 on {torch.cuda.get_device_name(0)}: admitted {len(panel.dates)} dev sessions", flush=True)
-    evidence, study = cuda_study(panel, device)
+    evidence, anchor, study = cuda_study(panel, device)
     print("Running unchanged bayn-playground evaluate --defer-unquoted", flush=True)
-    canonical(root, panel, device, binding)
+    dense, reviews = canonical(root, panel, device, binding)
+    planned, events = anchor
+    maximum = float(np.max(np.abs(planned[events] - dense[events])))
+    if not np.array_equal(events, reviews) or maximum > 1e-11:
+        raise ValueError(f"Phase-zero CUDA/canonical target mismatch: max {maximum:.3g}")
+    study["phase_zero_target_max_abs_error"] = maximum
     raw = (root / "canonical.json").read_bytes()
     primary = json.loads(raw)
     paths = evidence["family"][PRIMARY_INDEX]
@@ -454,7 +506,7 @@ def run(root: Path, binding: dict):
             )
             for k in got
         ):
-            raise ValueError(f"CUDA next-open replay contradicts the canonical {bp} bp receipt")
+            raise ValueError(f"CUDA/canonical {bp} bp mismatch: CUDA={got!r}; canonical={expected!r}")
     torch.cuda.synchronize()
     np.savez_compressed(root / "phases.npz", dates=panel.dates[WARMUP:], arms=LABELS, costs=COSTS, **evidence)
     write_json(

@@ -123,6 +123,9 @@ def validate(pack_path, inputs, cuda):
         or gpu["schema"] != "bayn.research.alpha44.cuda.v1"
         or gpu["git_preregistration_before_score"] != binding["source_commit"]
         or gpu["canonical_sha256"] != transport["files"]["canonical.json"]
+        or set(gpu["replay_parity"]) != {"returns", "turnover", "short_borrow"}
+        or any(not 0 <= error <= 1e-12 for error in gpu["replay_parity"].values())
+        or not 0 <= gpu["phase_zero_target_max_abs_error"] <= 1e-11
         or receipt["git_commit"] != binding["source_commit"]
         or receipt["experiment_id"] != EXPERIMENT
         or receipt["universe"] != list(STOCKS)
