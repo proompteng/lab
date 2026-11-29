@@ -178,6 +178,11 @@ jobs:
       KARGO_TAG: kargo-sha-${{ github.sha }}-run-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            .github/actions/setup-nix-toolchain
+            packages/scripts/src/bayn
+            packages/scripts/src/shared
       - uses: ./.github/actions/setup-nix-toolchain
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

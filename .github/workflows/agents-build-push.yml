@@ -234,6 +234,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            .github/actions/setup-nix-toolchain
+            argocd/applications/agents
+            packages/scripts/src/agents
+            packages/scripts/src/shared
 
       - name: Set up Nix toolchain
         uses: ./.github/actions/setup-nix-toolchain
@@ -331,6 +337,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            .github/actions/setup-nix-toolchain
+            packages/scripts/src/shared
 
       - name: Set up Nix toolchain
         uses: ./.github/actions/setup-nix-toolchain
