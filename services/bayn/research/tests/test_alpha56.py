@@ -31,6 +31,7 @@ from bayn_research.experiments.run_alpha42 import allocate, eligible_specs
 from bayn_research.experiments.run_alpha56 import ALPHA56
 from bayn_research.kernels.xbrl_factor_ops import XbrlFact
 from bayn_research.models.alpha42_features import CADENCE, RESIDUAL_NAMES, RISK_NAMES, TUG_NAMES, Panel
+from bayn_research.models.alpha54_sleeve4 import ANCHOR_NAMES, DELTA_NAMES, TAIL_NAMES
 from bayn_research.models.alpha56_sleeve5 import (
     FACTOR_LEGS,
     QMJ_NAMES,
@@ -53,38 +54,6 @@ GPU_ORDER = (
     ("L4", "SHAPE_STANDARD"),
     ("T4", "SHAPE_HIGHMEM"),
     ("T4", "SHAPE_STANDARD"),
-)
-# ALPHA-54's preregistered features pinned at 920b90d362fc686f150263edc3b779d7ec8226cc.
-ALPHA54_FEATURES = set(
-    [
-        "max5_21",
-        "min5_21",
-        "lottery_asym_21",
-        "idio_skew_63",
-        "idio_skew_126",
-        "downside_semivol_ratio_63",
-        "vol_of_vol_63",
-        "idio_vol_compression_21_126",
-        "beta_compression_63_252",
-        "amihud_shock_21_126",
-        "dvol_shock_21_126",
-        "hl_range_ratio_21_126",
-        "high_52w_dist",
-        "low_52w_dist",
-        "range_pos_252",
-        "ret_252_skip21",
-        "ret_126_skip21",
-        "fip_252_skip21",
-        "fip_126_skip21",
-        "trend_tstat_126_skip21",
-        "trend_tstat_252_skip21",
-        "dd_from_63_high",
-        "delta_gross_prof",
-        "delta_roa",
-        "delta_cfo_assets",
-        "delta_accrual_quality",
-        "sue_roa",
-    ]
 )
 
 
@@ -212,7 +181,7 @@ def test_preregistered_grid_and_raw_features_are_disjoint():
     features = set(lead + macro + QMJ_NAMES)
     assert len(features) == 26
     assert features.isdisjoint((*RESIDUAL_NAMES, *TUG_NAMES, *RISK_NAMES, *FACTORS))
-    assert features.isdisjoint(ALPHA54_FEATURES)
+    assert features.isdisjoint((*TAIL_NAMES, *ANCHOR_NAMES, *DELTA_NAMES))
 
 
 def test_peer_leaders_exclude_focal_stock_before_ranking():
