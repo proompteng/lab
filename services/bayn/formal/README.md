@@ -666,3 +666,39 @@ six safety classes, proves missing evidence and known violations cannot pass, an
 Executable conformance covers every omitted class and each check status. PostgreSQL integration exercises the
 journals in real admission transactions, including concurrent authority writes, rollback, append-only rejection and
 historical receipt replay. These proofs do not authenticate provider receipts; that assumption is recorded in each audit.
+
+## Sequential statistics, multiplicative compounding, active strategies and meta-allocation
+
+- **Signed equity-short parity** (`Valuation.lean`, `NativeOrders.lean`, `ProtectionIntents.lean`, `Execution.lean`):
+  Extended valuation, protection terms, order groups, and conditional pricing realism to cover equity shorts using
+  ask-quoted ceiling liabilities (`signedMarkedValue`), BUY exit legs, and `EquityShortBracket`/`EquityShortOco` /
+  `EquityShortStopLimit` tags while explicitly forbidding short crypto positions (`short_crypto_cannot_be_marked`).
+- **Anytime-valid sequential statistics and FDR control** (`Bayn/SequentialConfidence.lean`, `BaynProbability.lean`,
+  `src/system-assessment/sequential-confidence.ts`, `conformance/sequential-confidence.test.ts`):
+  Proves conservative directed floor/ceil return quantization (`directed_quantization_sandwiches_exact`), integer-floor
+  supermartingale preservation (`step_e_value_conservative`, `discretized_e_process_dominated_by_continuous`), single-step
+  betting supermartingales (`betting_wealth_step_condExp_le`), Ville's anytime-valid inequality (`ville_anytime_valid_type_i_bound`),
+  global-filtration stopped e-value validity (`stopped_supermartingale_valid_e_value`), first-selection witness cumulative
+  Wang–Ramdas e-BH FDR control (`e_bh_fdr_control`, `first_selection_witness_fdr`), recursive cohort alpha-budget FDR
+  (`cohort_cumulative_fdp_le_sum`), convex e-value mixtures (`e_value_convex_mixture_valid`), Ramdas–Wang peak adjustment
+  (`adjusted_peak_squared_bound`), per-witness `W0` scale-invariant normalized e-BH (`e_bh_normalized_witness_scale_invariant`),
+  and heavy-tail rational Catoni e-factors (`catoni_rational_factor_condExp_le`).
+  Raw diagnostic peaks are separated by type from validated normalized `{ wealth, initialWealth }` selector e-values;
+  Page-CUSUM decay tracking provides an e-detector ARL guarantee rather than a lifetime Type-I error bound.
+- **Multiplicative compounding kernel and active strategy invariants** (`Bayn/CompoundingKernel.lean`,
+  `Bayn/ActiveStrategies.lean`, `BaynProbability.lean`, `src/compounding/kernel.ts`, `conformance/compounding.test.ts`):
+  Proves exact integer CPPI drawdown-barrier survival (`cppi_drawdown_barrier_guarantees_survival`,
+  `cppi_net_cost_reserved_survival`), quadratic Kelly optimality / half-Kelly efficiency / overbetting destruction,
+  certified cubic remainder log-growth bounds (`log_one_plus_quadratic_lower_bound`), capacity drag monotonicity,
+  marginal log-growth orthogonality, `etf-noise-area` breakout mutual exclusion / exact collar bounds / price-dependent
+  inward Alpaca tick-quantized stop-limit collar bounds across both sides of `$1.00`
+  (`noise_area_short_alpaca_quantized_collar_bounds`, `noise_area_long_alpaca_quantized_collar_bounds` — explicitly
+  recording that production inward tick rounding strictly enforces `maxCollarBps` while permitting `< 1` actual limit
+  tick underrun below `minCollarBps`, e.g., `49.0244 bps` on the `$103.49 / $1 ATR` fill) / budget conservation,
+  `macro-etf-core` deadband and SHY residual carry, and `protection-close-basis` signed exposure reduction without sign flip.
+- **Two-tier water-filling meta-allocator** (`Bayn/MetaAllocator.lean`, `src/compounding/meta-allocator.ts`,
+  `conformance/compounding.test.ts`):
+  Proves global capital conservation (`meta_allocation_conserves_capital`), portfolio-wide aggregate experiment budgeting
+  (`experiment_allocation_respects_aggregate_budget`), kill/decay zeroing, per-sleeve caps, iterative water-filling
+  without capital stranding, and log-gradient score floors. All outputs are strictly advisory sizing evidence and never
+  grant broker or live capital authority.
