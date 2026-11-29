@@ -234,3 +234,18 @@ def test_cuda_matches_cpu_for_full_ridge_targets_and_next_open_returns(equity_pa
         ).returns
 
     np.testing.assert_allclose(net(cpu_weights), net(gpu_weights), rtol=0, atol=1e-10)
+
+
+def test_stationary_bootstrap_pairs_each_candidate_draw_with_its_incumbent_sessions():
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(43)
+    baseline = rng.normal(0, 0.01, size=(128, 2))
+    incumbent = baseline.mean(axis=1)
+    net = np.vstack((incumbent, incumbent - 0.001))
+    first = workload.stationary_bootstrap(net, baseline, "cpu", reps=128)
+    assert first == workload.stationary_bootstrap(net, baseline, "cpu", reps=128)
+    assert set(first["seeds"]) == {str(s) for s in workload.BOOTSTRAP_SEEDS}
+    for run in first["seeds"].values():
+        paired = run["paired_log_growth_lift_5bp"]
+        assert max(abs(paired[key]) for key in ("p025", "median", "p975")) < 1e-15
+        assert run["sharpe_5bp"]["median"] > run["sharpe_10bp"]["median"]
