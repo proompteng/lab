@@ -102,18 +102,25 @@ const panel = (
   )
 
 const loadInputs = (
-  phase: 'dev' | 'sealed' | 'playground' | 'alpha24' | 'alpha28' | 'alpha43',
+  phase: 'dev' | 'sealed' | 'playground' | 'alpha24' | 'alpha28' | 'alpha43' | 'alpha56',
   intradayPath?: string,
 ) =>
   Effect.gen(function* () {
     const sealed = phase === 'sealed'
     const playground = phase === 'playground'
-    const equityResearch = phase === 'alpha28' || phase === 'alpha43'
+    const equityResearch = phase === 'alpha28' || phase === 'alpha43' || phase === 'alpha56'
     const last = sealed ? holdoutEnd : devEnd
     const { daily, macro } = receipts.datasets
     const intraday = yield* withArchive(async (archive) => {
       const hash = equityResearch ? createHash('sha256') : undefined
+      let calendarWitness: string | undefined
       const dev = await (async () => {
+        if (phase === 'alpha56') {
+          return loadDevelopment(archive, (line) => {
+            if (calendarWitness === undefined && line.startsWith(`AAPL\t${devEnd}T`))
+              calendarWitness = line.split('\t', 2)[1]
+          })
+        }
         if (intradayPath === undefined) return loadDevelopment(archive)
         const output = await open(intradayPath, 'wx', 0o600)
         let pending: string[] = []
@@ -148,6 +155,7 @@ const loadInputs = (
         holdoutCalendar,
         universe: decodeUniverse(manifest),
         rthSha256: hash?.digest('hex'),
+        calendarWitness,
       }
     })
     return yield* withS3Archive(async (archive) => {
@@ -263,6 +271,33 @@ const loadInputs = (
         if (netB0 === null) throw new Error(`Unresolved B0 exit: ${equityDates[i]}`)
         return [netB0 / capital, (f4 + o1) / (prior.f4 + prior.o1) - 1]
       })
+      if (phase === 'alpha56') {
+        // Use the registered cash/rates/sector basket, replacing the two unused
+        // specialty references with the checked DIA and UUP supplements.
+        const etfs = [
+          ...macroUniverse.slice(0, 23).filter((symbol) => symbol !== 'SMH' && symbol !== 'SLV'),
+          'DIA',
+          'UUP',
+        ]
+        if (!intraday.calendarWitness || etfs.length !== 23 || new Set(etfs).size !== 23)
+          throw new Error('Missing ALPHA-56 ETF roster or calendar witness')
+        const symbols = [...stocks, ...etfs].sort()
+        for (const [date, rows] of equity) {
+          for (const [symbol, value] of supplement.get(date) ?? []) {
+            if (rows.has(symbol)) throw new Error(`Duplicate daily supplement: ${symbol} ${date}`)
+            rows.set(symbol, value)
+          }
+        }
+        return {
+          schemaVersion: 'bayn.alpha56.market.v1',
+          dates: equityDates,
+          symbols,
+          stocks,
+          bars: panel(equityDates, symbols, equity),
+          baseline,
+          calendarWitness: intraday.calendarWitness,
+        }
+      }
       if (equityResearch) {
         const closes = (symbol: string) =>
           equityDates.map((date) => {
@@ -337,7 +372,8 @@ NodeRuntime.runMain(
         phase !== 'playground' &&
         phase !== 'alpha24' &&
         phase !== 'alpha28' &&
-        phase !== 'alpha43') ||
+        phase !== 'alpha43' &&
+        phase !== 'alpha56') ||
       output === undefined ||
       output.length === 0 ||
       extra.length > 0 ||
@@ -347,7 +383,7 @@ NodeRuntime.runMain(
     )
       return yield* new Alpha14InputsError({
         message:
-          'Usage: alpha14-inputs.ts dev|sealed|alpha24|alpha43 <daily-output> OR playground|alpha28 <daily-output> <rth-output>',
+          'Usage: alpha14-inputs.ts dev|sealed|alpha24|alpha43|alpha56 <daily-output> OR playground|alpha28 <daily-output> <rth-output>',
       })
     const inputs = yield* loadInputs(phase, intraday)
     yield* Effect.tryPromise(() => writeFile(output, Bun.gzipSync(JSON.stringify(inputs)), { flag: 'wx', mode: 0o600 }))

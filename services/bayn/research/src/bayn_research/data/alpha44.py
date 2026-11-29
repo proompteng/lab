@@ -98,7 +98,7 @@ def fetch_facts(directory: Path) -> None:
         list(executor.map(fetch, STOCKS))
 
 
-def snapshots(dates, entities, pivot, shock) -> np.ndarray:
+def snapshots(dates, entities, pivot, shock, *, evaluate=quarters, width=None) -> np.ndarray:
     if shock != 1:
         # Perturb original accounting events, not precomputed daily scores. Assets
         # stay positive while income and operating cash move in opposite directions.
@@ -111,7 +111,9 @@ def snapshots(dates, entities, pivot, shock) -> np.ndarray:
             )
             for cik, records in entities.items()
         }
-    return xbrl.align_snapshots(dates, entities, len(FACTORS), quarters, first_reported=True)
+    return xbrl.align_snapshots(
+        dates, entities, len(FACTORS) if width is None else width, evaluate, first_reported=True
+    )
 
 
 def prepare(pack_path: Path, facts: Path, output: Path, *, warmup=WARMUP) -> dict:
