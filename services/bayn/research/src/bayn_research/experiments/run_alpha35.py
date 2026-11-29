@@ -49,7 +49,7 @@ from bayn_research.playground.colab_runner import (
     _mcp_failure,
     _run_attempt,
 )
-from bayn_research.playground.dev_pack import load_daily, open_pack, sha256_file
+from bayn_research.playground.dev_pack import DevPack, open_pack, sha256_file
 
 PACKAGE = Path(__file__).resolve().parents[1]
 SOURCES = (
@@ -71,11 +71,18 @@ GPU_TIERS = ("B200", "H100", "G4", "A100", "L4", "T4")
 GPU_SHAPES = ("SHAPE_HIGHMEM", "SHAPE_STANDARD")
 
 
+def read_equities(pack: DevPack) -> dict[str, np.ndarray]:
+    # open_pack has verified the archive and calendars. Do not decode any crypto prices.
+    fields = ("equity_dates", "equity_symbols", "equity_bars", "stock_mask", "baseline")
+    with np.load(pack.path / "daily.npz", allow_pickle=False) as daily:
+        return {name: daily[name] for name in fields}
+
+
 def prepare(pack_path: Path, sectors_path: Path, sec_path: Path, facts_path: Path, out: Path) -> dict:
     pack = open_pack(pack_path, pack_path.name)
     if pack.manifest["kind"] != "archive":
         raise ValueError("ALPHA-35 requires the registered development archive")
-    data = load_daily(pack)
+    data = read_equities(pack)
     dates, roster = data["equity_dates"], data["equity_symbols"]
     symbols = tuple(roster[data["stock_mask"]].tolist())
     by_sector = json.loads(sectors_path.read_bytes())
@@ -283,6 +290,54 @@ def gpu_preferences(specs: dict) -> list[dict]:
     return eligible
 
 
+def emit_for_mcp(directory: Path, registration: Path, output: Path) -> dict:
+    payload, manifest, members = bundle_for(directory, registration)
+    root = f"/tmp/alpha35-{payload.sha256}"
+    output.mkdir(mode=0o700)
+    for n, code in enumerate(payload.chunks(), start=1):
+        (output / f"chunk-{n:04}.py").write_text(code, encoding="ascii")
+    (output / "launcher.py").write_text(_launcher(payload, manifest, members, root), encoding="utf-8")
+    meta = {
+        "input_manifest": manifest,
+        "remote_result": f"{root}/result.zip",
+        "payload_sha256": payload.sha256,
+        "chunks": payload.chunk_count,
+        "chunk_bytes": CHUNK_BYTES,
+        "chunk_pause_every": payload.chunk_pause_every,
+        "chunk_pause_seconds": payload.chunk_pause_seconds,
+    }
+    (output / "manifest.json").write_bytes(evidence_bytes(meta))
+    return meta
+
+
+def accept_readback(raw: bytes, manifest: dict, transport: dict, output: Path) -> dict:
+    if hashlib.sha256(raw).hexdigest() != transport.get("colab_result_sha256"):
+        raise ColabFailure("colab_receipt_invalid", "ALPHA-35 output SHA-256 mismatch")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        if sorted(archive.namelist()) != sorted(OUTPUTS):
+            raise ColabFailure("colab_receipt_invalid", "ALPHA-35 result members")
+        evidence = json.loads(archive.read("evaluation.json"))
+        if (
+            evidence["input_manifest"] != manifest
+            or evidence["trials"] != list(LABELS)
+            or evidence["sessions"] != 2012
+            or evidence["sealed_looks"] != 0
+            or evidence["compute"]["gpu_total_compute_seconds"] < 10
+            or not evidence["compute"]["device_name"]
+            or not evidence["compute"]["cuda"]
+            or transport.get("runtimes_after_cleanup") != []
+        ):
+            raise ColabFailure("colab_receipt_invalid", "ALPHA-35 scoring proof does not match request")
+        blobs = {name: archive.read(name) for name in OUTPUTS[1:]}
+    evidence["transport"] = transport
+    evidence["files"] = {name: hashlib.sha256(blob).hexdigest() for name, blob in blobs.items()}
+    output.mkdir(mode=0o700)
+    for name, blob in blobs.items():
+        (output / name).write_bytes(blob)
+    (output / "evaluation.json").write_bytes(evidence_bytes(evidence))
+    return evidence["compute"] | {"transport": evidence["transport"]}
+
+
 async def run_colab(directory: Path, registration: Path, output: Path) -> dict:
     payload, manifest, members = bundle_for(directory, registration)
     root = f"/tmp/alpha35-{payload.sha256}"
@@ -319,33 +374,13 @@ async def run_colab(directory: Path, registration: Path, output: Path) -> dict:
             raise ColabFailure("colab_receipt_invalid", "ALPHA-35 output SHA-256 mismatch")
         return {"colab_result_sha256": descriptor["sha256"]}
 
-    transport = await _bridge(workload)
-    with zipfile.ZipFile(io.BytesIO(raw_result)) as archive:
-        if sorted(archive.namelist()) != sorted(OUTPUTS):
-            raise ColabFailure("colab_receipt_invalid", "ALPHA-35 result members")
-        evidence = json.loads(archive.read("evaluation.json"))
-        if (
-            evidence["input_manifest"] != manifest
-            or evidence["trials"] != list(LABELS)
-            or evidence["sessions"] != 2012
-            or evidence["sealed_looks"] != 0
-            or evidence["compute"]["gpu_total_compute_seconds"] < 10
-            or not evidence["compute"]["device_name"]
-            or not evidence["compute"]["cuda"]
-            or transport["runtimes_after_cleanup"] != []
-        ):
-            raise ColabFailure("colab_receipt_invalid", "ALPHA-35 scoring proof does not match request")
-        output.mkdir(mode=0o700)
-        for name in OUTPUTS[1:]:
-            (output / name).write_bytes(archive.read(name))
-    evidence["transport"] = transport | {
+    transport = (await _bridge(workload)) | {
         "payload_sha256": payload.sha256,
         "chunk_bytes": CHUNK_BYTES,
         "chunk_pause_every": payload.chunk_pause_every,
         "chunk_pause_seconds": payload.chunk_pause_seconds,
     }
-    (output / "evaluation.json").write_bytes(evidence_bytes(evidence))
-    return evidence["compute"] | {"transport": evidence["transport"]}
+    return accept_readback(bytes(raw_result), manifest, transport, output)
 
 
 def canonical_trials(directory: Path, outputs: Path) -> dict:
@@ -354,7 +389,10 @@ def canonical_trials(directory: Path, outputs: Path) -> dict:
     manifest = evidence["input_manifest"]
     panel = load_panel(directory / "panel.npz", manifest["panel_sha256"])
     docs = decode_text(directory / "text", panel.symbols, manifest["text_sha256"])
-    changes = json.loads(gzip.decompress((outputs / "filing-changes.json.gz").read_bytes()))
+    raw = (outputs / "filing-changes.json.gz").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != evidence["files"]["filing-changes.json.gz"]:
+        raise ValueError("ALPHA-35 FinBERT readback SHA-256 mismatch")
+    changes = json.loads(gzip.decompress(raw))
     filing = filing_panel(panel, docs, changes)
     _, _, market, _, _, factors, groups = on_device(panel, filing, "cpu")
     torch.set_num_threads(2)
@@ -393,9 +431,10 @@ def main() -> None:
     prep = sub.add_parser("prepare")
     for name in ("pack", "sectors", "sec", "facts", "output"):
         prep.add_argument(name, type=Path)
-    gpu = sub.add_parser("gpu")
-    for name in ("inputs", "preregistration", "output"):
-        gpu.add_argument(name, type=Path)
+    for command in ("gpu", "emit"):
+        gpu = sub.add_parser(command)
+        for name in ("inputs", "preregistration", "output"):
+            gpu.add_argument(name, type=Path)
     args = cli.parse_args()
     if args.command == "preregister":
         with args.output.open("xb") as file:
@@ -403,6 +442,8 @@ def main() -> None:
         value = {"primary": PRIMARY, "preregistration_sha256": sha256_file(args.output)}
     elif args.command == "prepare":
         value = prepare(args.pack, args.sectors, args.sec, args.facts, args.output)
+    elif args.command == "emit":
+        value = emit_for_mcp(args.inputs, args.preregistration, args.output)
     else:
         value = asyncio.run(run_colab(args.inputs, args.preregistration, args.output))
     print(json.dumps(value, indent=2, allow_nan=False))

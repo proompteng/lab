@@ -13,7 +13,8 @@ import numpy as np
 
 from bayn_research.experiments.alpha35_eval import COSTS, EMBARGO, LABELS, PRIMARY, PURGE, TRIALS, load_panel
 from bayn_research.experiments.alpha35_worker import evidence_bytes
-from bayn_research.playground.dev_pack import ROOT, load_daily, open_pack, sha256_file
+from bayn_research.experiments.run_alpha35 import read_equities
+from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
 COHORT = "alpha35-dev-research"
 CID = tuple(f"ALPHA-35-{i + 1:02}" for i in range(len(LABELS)))
@@ -135,7 +136,11 @@ def evaluate(pack_path: Path, inputs: Path, outputs: Path, registered: Path, dir
     panel = load_panel(inputs / "panel.npz", evidence["input_manifest"]["panel_sha256"])
     if evidence["sealed_looks"] != 0 or evidence["transport"]["runtimes_after_cleanup"] != []:
         raise ValueError("Expected verified dev-only CUDA evidence")
-    with np.load(outputs / "checkpoint.npz", allow_pickle=False) as checkpoint:
+    checkpoint_path = outputs / "checkpoint.npz"
+    checkpoint_sha = sha256_file(checkpoint_path)
+    if checkpoint_sha != evidence["files"]["checkpoint.npz"]:
+        raise ValueError("ALPHA-35 CUDA checkpoint SHA-256 mismatch")
+    with np.load(checkpoint_path, allow_pickle=False) as checkpoint:
         if (
             not np.array_equal(checkpoint["dates"], panel.dates)
             or checkpoint["symbols"].tolist() != list(panel.symbols)
@@ -150,7 +155,7 @@ def evaluate(pack_path: Path, inputs: Path, outputs: Path, registered: Path, dir
     cohort = record["cohort"]
     if tuple(cohort["memberIds"]) != CID or record["committedAt"] >= born:
         raise ValueError("Formal scans require the preregistered twelve-member development cohort")
-    data = load_daily(pack)
+    data = read_equities(pack)
     if not np.array_equal(panel.dates, data["equity_dates"]) or not np.array_equal(panel.baseline, data["baseline"]):
         raise ValueError("Formal inputs do not match the canonical benchmark tape")
     bars = data["equity_bars"][:, data["stock_mask"]]
@@ -220,7 +225,7 @@ def evaluate(pack_path: Path, inputs: Path, outputs: Path, registered: Path, dir
     log_lift = math.log1p((treatment_micros - control_micros) / control_micros)
     summary = {
         "source_commit": evidence["input_manifest"]["source_commit"],
-        "checkpoint_sha256": sha256_file(outputs / "checkpoint.npz"),
+        "checkpoint_sha256": checkpoint_sha,
         "registry_sha256": sha256_file(registered / "registry.json"),
         "cohort_digest": record["cohortDigest"],
         "recursive": {"scenario": scenario, "outcomes": outcomes},
