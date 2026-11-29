@@ -136,6 +136,12 @@ The Galactic scorer requires replay parity and an exclusive lock before reading 
 
 Canonical dev tape SHA-256: `9a57f4192c61d675fc7a75af3df06e14443b5518c81c8c2560f859e00b48bf05`.
 Dev NPZ SHA-256: `7f03cc1a2b9fe1d02c799e350b14d2b6ff1419b89ab4a0f4407efb6c02106802`.
+The source-only archive, built with `git archive <preregistered-commit> services/bayn/research/src/bayn_research | gzip -n`,
+has SHA-256 `681876bbc77cfe9ef7186fd3a029d801fc851686632edb7a086371a9e51e1b72`.
+
+The [receipt](../receipts/alpha17-vrp-cross-asset-carry.json) round-tripped through the
+[PostgreSQL experiment adapter](https://github.com/proompteng/lab/pull/16617) using its local DB test fixture.
+The adapter preserved the verdict, report digest, and explicit zero sealed looks. No live database write was made.
 
 ## Development results
 
