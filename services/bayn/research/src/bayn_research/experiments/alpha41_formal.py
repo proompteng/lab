@@ -130,6 +130,18 @@ def shadow_input(dates, baseline, shy, symbols, candidate=None) -> dict:
     }
 
 
+def warmup_reference_adv(bars: np.ndarray) -> tuple[float, int]:
+    dollars = bars[..., 3] * bars[..., 4]
+    observed = np.isfinite(dollars).any(axis=0)
+    if not observed.any():
+        raise ValueError("No warmup observations for the formal liquidity scenario")
+    reference = float(np.quantile(np.nanmedian(dollars[:, observed], axis=0), 0.10))
+    if not math.isfinite(reference) or reference <= 0:
+        raise ValueError("Warmup observations do not support a positive reference ADV")
+    # Pre-IPO names remain in the cohort; they cannot provide historical volume they did not have.
+    return reference, int(observed.sum())
+
+
 def evaluate(inputs: Path, gpu: Path, registration: Path, output: Path) -> dict:
     output.mkdir(mode=0o700)
     evidence = json.loads((gpu / "sweep.json").read_bytes())
@@ -164,8 +176,7 @@ def evaluate(inputs: Path, gpu: Path, registration: Path, output: Path) -> dict:
     if cohort["cohortId"] != COHORT or tuple(cohort["memberIds"]) != IDS or record["committedAt"] >= born:
         raise ValueError("Expected the twelve preregistered ALPHA-41 candidates")
 
-    bar = panel["bars"][:WARMUP]
-    reference_adv = float(np.quantile(np.nanmedian(bar[..., 3] * bar[..., 4], axis=0), 0.10))
+    reference_adv, observed_adv_symbols = warmup_reference_adv(panel["bars"][:WARMUP])
     scenario = {"oneWaySlippageBps": 5, "impactCoeffBps": 10, "targetAumUsd": 250_000, "referenceAdvUsd": reference_adv}
     family = returns[..., 0].T.tolist()
     baseline = panel["baseline"][WARMUP:]
@@ -237,7 +248,12 @@ def evaluate(inputs: Path, gpu: Path, registration: Path, output: Path) -> dict:
         "checkpoint_sha256": digest,
         "registry_sha256": sha256_file(registry),
         "cohort_digest": record["cohortDigest"],
-        "recursive": {"scenario": scenario, "outcomes": dispositions, "prospective_observations_supplied": False},
+        "recursive": {
+            "scenario": scenario,
+            "warmup_symbols_with_adv": observed_adv_symbols,
+            "outcomes": dispositions,
+            "prospective_observations_supplied": False,
+        },
         "shadow": {
             "selected": PRIMARY,
             "sessions": len(dates),

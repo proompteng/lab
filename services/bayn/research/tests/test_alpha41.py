@@ -16,6 +16,7 @@ from zipfile import ZipFile
 import numpy as np
 import pytest
 
+from bayn_research.experiments.alpha41_formal import warmup_reference_adv
 from bayn_research.experiments.alpha41_spec import (
     DRAWS,
     LABELS,
@@ -201,6 +202,15 @@ def test_cpcv_has_fixed_training_warmup_and_excludes_every_unmatured_or_cut_labe
         changed = mask.copy()
         changed[1500:] = ~changed[1500:]
         assert training_origins(mask, 1500, 21).tobytes() == training_origins(changed, 1500, 21).tobytes()
+
+
+def test_formal_liquidity_does_not_use_pre_ipo_missing_volume():
+    bars = np.full((3, 3, 6), np.nan)
+    bars[:, :2, 3] = 10
+    bars[:, :2, 4] = [[100, 210], [150, 230], [200, 250]]
+    assert warmup_reference_adv(bars) == (1580.0, 2)
+    with pytest.raises(ValueError, match="No warmup observations"):
+        warmup_reference_adv(bars[:, 2:])
 
 
 def test_preregistration_and_gpu_selection_are_exact():
