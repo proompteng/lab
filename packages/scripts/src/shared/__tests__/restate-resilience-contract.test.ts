@@ -156,7 +156,21 @@ test('Restate uses generic NVMe claims and native worker roles', () => {
   expect(roles['node-0.toml']).toContain('"worker"')
   expect(roles['node-1.toml']).not.toContain('"worker"')
   expect(roles['node-2.toml']).toContain('"worker"')
+  for (const workerConfig of [roles['node-0.toml'], roles['node-2.toml']]) {
+    expect(workerConfig).toContain('rocksdb-total-memory-size = "3Gi"')
+    expect(workerConfig).toContain('rocksdb-total-memtables-ratio = 0.4')
+    expect(workerConfig).toContain('cleanup-interval = "10m"')
+    expect(workerConfig).toContain('record-cache-memory-size = "512Mi"')
+    expect(workerConfig).toContain('rocksdb-max-background-compactions = 4')
+  }
+  expect(roles['node-1.toml']).toContain('rocksdb-total-memory-size = "1Gi"')
+  expect(roles['node-1.toml']).toContain('rocksdb-total-memtables-ratio = 0.5')
   const env = spec.containers[0].env
+  expect(env.find((entry: { name: string }) => entry.name === 'RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE')).toBeUndefined()
+  expect(spec.containers[0].resources).toEqual({
+    requests: { cpu: '500m', memory: '2Gi' },
+    limits: { cpu: '6', memory: '8Gi' },
+  })
   expect(env.find((entry: { name: string }) => entry.name === 'POD_INDEX').valueFrom.fieldRef.fieldPath).toBe(
     "metadata.labels['apps.kubernetes.io/pod-index']",
   )
