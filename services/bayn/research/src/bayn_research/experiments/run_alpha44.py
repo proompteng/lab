@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from itertools import product
 from pathlib import Path
+from time import monotonic
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -83,6 +84,13 @@ class Study:
     sources: tuple[str, ...]
     worker_module: str
     outputs: tuple[str, ...]
+    local_sources: tuple[Path, ...] = ()
+    max_result_bytes: int = 4 * 1024 * 1024 + 1
+    result_page_bytes: int = PAGE_BYTES
+    slot_wait_seconds: int = 150
+    max_wait_seconds: int | None = None
+    rank_all_gpu_specs: bool = False
+    extra_inputs: tuple[tuple[str, str], ...] = ()
 
 
 ALPHA44 = Study(
@@ -134,7 +142,13 @@ def bundle(directory: Path, *, study=ALPHA44) -> tuple[Payload, dict, list[str]]
     if json.loads(reg) != study.protocol():
         raise ValueError(f"checked-in preregistration differs from the executable {study.experiment} protocol")
     commit = source_commit(
-        [Path(__file__), study.runner_path, study.registration_path, *(PACKAGE / name for name in study.sources)]
+        [
+            Path(__file__),
+            study.runner_path,
+            study.registration_path,
+            *study.local_sources,
+            *(PACKAGE / name for name in study.sources),
+        ]
     )
     members = {
         "panel.npz": (directory / "panel.npz").read_bytes(),
@@ -142,6 +156,10 @@ def bundle(directory: Path, *, study=ALPHA44) -> tuple[Payload, dict, list[str]]
         "preregistration.json": reg,
         "source.commit": subprocess.check_output(["git", "cat-file", "commit", commit], cwd=ROOT),
     }
+    for name, key in study.extra_inputs:
+        members[name] = (directory / name).read_bytes()
+        if hashlib.sha256(members[name]).hexdigest() != binding[key]:
+            raise ValueError(f"{study.experiment} input digest mismatch: {name}")
     source_digest = hashlib.sha256()
     for source in study.sources:
         name = f"{SRC}/bayn_research/{source}"
@@ -181,6 +199,8 @@ run(root, {binding!r})
 with zipfile.ZipFile(root / "result.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
     for name in {study.outputs!r}:
         archive.write(root / name, name)
+if (root / "result.zip").stat().st_size >= {study.max_result_bytes}:
+    raise ValueError("compressed result exceeds the registered size limit")
 """
 
 
@@ -240,22 +260,37 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
                 print(progress, flush=True)
                 previous = progress
         size = result["bytes"]
-        if type(size) is not int or not 0 < size <= 4 * 1024 * 1024:
+        if type(size) is not int or not 0 < size < study.max_result_bytes:
             raise ColabFailure("colab_receipt_invalid", "result ZIP size")
-        for position in range(0, size, PAGE_BYTES):
-            reply = await execute(
-                "from base64 import b64encode\n"
-                "with (study_root / 'result.zip').open('rb') as f:\n"
-                f"    _ = f.seek({position})\n"
-                f"    print(b64encode(f.read({PAGE_BYTES})).decode('ascii'))\n"
-            )
-            page = base64.b64decode(reply["stdout"].strip(), validate=True)
-            if len(page) != min(PAGE_BYTES, size - position):
+        started = monotonic()
+        page_bytes = study.result_page_bytes
+        while (position := len(raw)) < size:
+            try:
+                reply = await execute(
+                    "from base64 import b64encode\n"
+                    "with (study_root / 'result.zip').open('rb') as f:\n"
+                    f"    _ = f.seek({position})\n"
+                    f"    page = b64encode(f.read({page_bytes})).decode('ascii')\n"
+                    "    for i in range(0, len(page), 16384): print(page[i:i+16384])\n"
+                )
+            except ColabFailure as error:
+                if error.code != "colab_output_truncated" or page_bytes <= PAGE_BYTES:
+                    raise
+                page_bytes = max(PAGE_BYTES, page_bytes * 3 // 5)
+                continue
+            page = base64.b64decode("".join(reply["stdout"].splitlines()), validate=True)
+            if len(page) != min(page_bytes, size - position):
                 raise ColabFailure("colab_receipt_invalid", "readback page length")
             raw.extend(page)
         if hashlib.sha256(raw).hexdigest() != result["sha256"]:
             raise ColabFailure("colab_receipt_invalid", "readback SHA-256")
-        return {"payload_sha256": payload.sha256, "result_sha256": result["sha256"], "chunk_bytes": CHUNK_BYTES}
+        return {
+            "payload_sha256": payload.sha256,
+            "result_sha256": result["sha256"],
+            "result_bytes": size,
+            "download_seconds": round(monotonic() - started, 3),
+            "chunk_bytes": CHUNK_BYTES,
+        }
 
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
     receipt, failure = None, None
@@ -275,6 +310,8 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
                 raise ColabFailure("colab_tool_response_invalid")
             if name == "execute_code" and (error := data.get("executionError")):
                 raise ColabFailure("colab_execution_failed", f"{error.get('name')}: {error.get('value')}")
+            if name == "execute_code" and data.get("outputTruncated"):
+                raise ColabFailure("colab_output_truncated")
             return data
 
         loop, task = asyncio.get_running_loop(), asyncio.current_task()
@@ -284,7 +321,11 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
         try:
             await client.initialize()
             receipt = await allocate(
-                work, call, courtesy_seconds=150, allowed_specs=set(product(AUTO_ACCELERATORS, AUTO_SHAPES))
+                work,
+                call,
+                courtesy_seconds=study.slot_wait_seconds,
+                allowed_specs=None if study.rank_all_gpu_specs else set(product(AUTO_ACCELERATORS, AUTO_SHAPES)),
+                max_wait_seconds=study.max_wait_seconds,
             )
         except ColabFailure as exc:
             failure = exc
@@ -302,7 +343,7 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
 def accept_readback(raw, manifest: dict, receipt: dict, output: Path, *, study=ALPHA44) -> dict:
     """Admit exact bytes after either scoped bridge or connected Colab MCP cleanup."""
     if (
-        not 0 < len(raw) <= 4 * 1024 * 1024
+        not 0 < len(raw) < study.max_result_bytes
         or hashlib.sha256(raw).hexdigest() != receipt["result_sha256"]
         or receipt["payload_sha256"] != manifest["payload_sha256"]
         or receipt["chunk_bytes"] != CHUNK_BYTES
@@ -331,6 +372,7 @@ def accept_readback(raw, manifest: dict, receipt: dict, output: Path, *, study=A
     ):
         raise ValueError("Colab receipt did not bind the registered CUDA study")
     output.mkdir(mode=0o700)
+    (output / "result.zip").write_bytes(raw)
     for name, content in files.items():
         (output / name).write_bytes(content)
     write_json(
