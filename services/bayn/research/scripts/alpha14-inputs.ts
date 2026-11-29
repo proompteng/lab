@@ -102,20 +102,21 @@ const panel = (
   )
 
 const loadInputs = (
-  phase: 'dev' | 'sealed' | 'playground' | 'alpha24' | 'alpha28' | 'alpha43' | 'alpha54',
+  phase: 'dev' | 'sealed' | 'playground' | 'alpha24' | 'alpha28' | 'alpha43' | 'alpha54' | 'alpha56',
   intradayPath?: string,
 ) =>
   Effect.gen(function* () {
     const sealed = phase === 'sealed'
     const playground = phase === 'playground'
-    const equityResearch = phase === 'alpha28' || phase === 'alpha43' || phase === 'alpha54'
+    const withCalendarWitness = phase === 'alpha54' || phase === 'alpha56'
+    const equityResearch = phase === 'alpha28' || phase === 'alpha43' || withCalendarWitness
     const last = sealed ? holdoutEnd : devEnd
     const { daily, macro } = receipts.datasets
     const intraday = yield* withArchive(async (archive) => {
       const hash = equityResearch ? createHash('sha256') : undefined
       let calendarWitness: string | undefined
       const dev = await (async () => {
-        if (phase === 'alpha54') {
+        if (withCalendarWitness) {
           return loadDevelopment(archive, (line) => {
             if (calendarWitness === undefined && line.startsWith(`AAPL\t${devEnd}T`))
               calendarWitness = line.split('\t', 2)[1]
@@ -272,15 +273,34 @@ const loadInputs = (
         if (netB0 === null) throw new Error(`Unresolved B0 exit: ${equityDates[i]}`)
         return [netB0 / capital, (f4 + o1) / (prior.f4 + prior.o1) - 1]
       })
-      if (phase === 'alpha54') {
-        const etfs = macroUniverse.slice(0, 23)
-        if (!intraday.calendarWitness || etfs.some((symbol) => !intraday.universe.etfs.includes(symbol)))
-          throw new Error('Missing ALPHA-54 registered ETF or calendar evidence')
+      if (withCalendarWitness) {
+        const macroBeta = phase === 'alpha56'
+        // Use the registered cash/rates/sector basket, replacing the two unused
+        // specialty references with the checked DIA and UUP supplements for ALPHA-56.
+        const core = macroUniverse.slice(0, 23)
+        const etfs = macroBeta ? [...core.filter((symbol) => symbol !== 'SMH' && symbol !== 'SLV'), 'DIA', 'UUP'] : core
+        if (
+          !intraday.calendarWitness ||
+          etfs.length !== 23 ||
+          new Set(etfs).size !== 23 ||
+          core.some((symbol) => !intraday.universe.etfs.includes(symbol))
+        )
+          throw new Error(`Missing ${phase} ETF roster or calendar witness`)
         const symbols = [...stocks, ...etfs]
+        if (macroBeta) {
+          symbols.sort()
+          for (const [date, rows] of equity) {
+            for (const [symbol, value] of supplement.get(date) ?? []) {
+              if (rows.has(symbol)) throw new Error(`Duplicate daily supplement: ${symbol} ${date}`)
+              rows.set(symbol, value)
+            }
+          }
+        }
         return {
-          schemaVersion: 'bayn.alpha54.market.v1',
+          schemaVersion: macroBeta ? 'bayn.alpha56.market.v1' : 'bayn.alpha54.market.v1',
           dates: equityDates,
           symbols,
+          ...(macroBeta ? { stocks } : {}),
           bars: panel(equityDates, symbols, equity),
           baseline,
           calendarWitness: intraday.calendarWitness,
@@ -361,7 +381,8 @@ NodeRuntime.runMain(
         phase !== 'alpha24' &&
         phase !== 'alpha28' &&
         phase !== 'alpha43' &&
-        phase !== 'alpha54') ||
+        phase !== 'alpha54' &&
+        phase !== 'alpha56') ||
       output === undefined ||
       output.length === 0 ||
       extra.length > 0 ||
@@ -371,7 +392,7 @@ NodeRuntime.runMain(
     )
       return yield* new Alpha14InputsError({
         message:
-          'Usage: alpha14-inputs.ts dev|sealed|alpha24|alpha43|alpha54 <daily-output> OR playground|alpha28 <daily-output> <rth-output>',
+          'Usage: alpha14-inputs.ts dev|sealed|alpha24|alpha43|alpha54|alpha56 <daily-output> OR playground|alpha28 <daily-output> <rth-output>',
       })
     const inputs = yield* loadInputs(phase, intraday)
     yield* Effect.tryPromise(() => writeFile(output, Bun.gzipSync(JSON.stringify(inputs)), { flag: 'wx', mode: 0o600 }))
