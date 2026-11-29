@@ -218,7 +218,18 @@ def classify_discovery_failure(result: subprocess.CompletedProcess, *, cash: boo
 
 
 def formal_replays(
-    panel, family, registered, directory, binding, *, study, cohort_id, member_ids, policy_parameters, primary_index
+    panel,
+    family,
+    registered,
+    directory,
+    binding,
+    *,
+    study,
+    cohort_id,
+    member_ids,
+    policy_parameters,
+    primary_index,
+    family_fees=COSTS,
 ):
     registry = registered / "registry.json"
     (record,) = read_json(registry)["records"]
@@ -235,7 +246,7 @@ def formal_replays(
     shy = panel.shy[study.warmup :, 3]
     carry = np.r_[0, shy[1:] / shy[:-1] - 1]
     adv, stocks = reference_adv(panel.stocks[study.warmup - ADV_SESSIONS : study.warmup])
-    zero_fee = family[:, 0].tolist()  # Still charges borrow; the formal CLI adds its own execution model.
+    zero_fee = family[:, family_fees.index(0)].tolist()  # Still charges borrow.
     discovery = {}
     for i, (label, candidate, parameters) in enumerate(zip(study.labels, member_ids, policy_parameters, strict=True)):
         path = directory / f"{candidate}.input.json"
@@ -298,15 +309,10 @@ def formal_replays(
         }
 
     shadows = {}
-    for mode, extra in (("control", None), ("treatment", family[primary_index, COSTS.index(5)])):
-        path = directory / f"shadow-{mode}.input.json"
-        write_json(path, shadow_input(dates, reference, carry, extra, experiment=study.experiment))
-        raw = bun(SHADOW, "--input", path)
-        result = json.loads(raw)
-        if result["grantsLiveCapitalAuthority"] is not False or len(result["snapshots"]) != len(dates):
-            raise ValueError("missing formal shadow sessions or unexpected authority")
-        (directory / f"shadow-{mode}.json").write_bytes(raw)
-        shadows[mode] = result["snapshots"]
+    for mode, extra in (("control", None), ("treatment", family[primary_index, family_fees.index(5)])):
+        shadows[mode] = run_shadow(
+            directory, mode, shadow_input(dates, reference, carry, extra, experiment=study.experiment)
+        )
     control, treatment = (int(shadows[mode][-1]["closingWealthMicros"]) for mode in ("control", "treatment"))
     lift = math.log(treatment / control)
     return {
@@ -324,6 +330,21 @@ def formal_replays(
             ),
         },
     }
+
+
+def run_shadow(directory, mode, replay):
+    path = directory / f"shadow-{mode}.input.json"
+    write_json(path, replay)
+    raw = bun(SHADOW, "--input", path)
+    result = json.loads(raw)
+    expected_dates = [session["sessionDate"] for session in replay["sessions"]]
+    if (
+        result["grantsLiveCapitalAuthority"] is not False
+        or [session["sessionDate"] for session in result["snapshots"]] != expected_dates
+    ):
+        raise ValueError("missing formal shadow sessions or unexpected authority")
+    (directory / f"shadow-{mode}.json").write_bytes(raw)
+    return result["snapshots"]
 
 
 def run_formal(pack, inputs, cuda, registered, directory):
