@@ -614,7 +614,7 @@ export default Effect.gen(function* () {
     holdout_cost_surface jsonb NOT NULL DEFAULT '{}'::jsonb,
     artifact_s3_uri text,
     artifact_sha256 text NOT NULL CHECK (artifact_sha256 ~ '^[0-9a-f]{64}$'),
-    git_commit text NOT NULL CHECK (git_commit ~ '^[0-9a-f]{40}$'),
+    git_commit text NOT NULL CHECK (git_commit ~ '^[0-9a-f]{7,40}$'),
     notes text,
     recorded_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()

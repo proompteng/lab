@@ -14,6 +14,8 @@ from bayn_research.experiments.ledger import (
 from bayn_research.experiments.store import (
     UPSERT_RESEARCH_EXPERIMENT_SQL,
     build_upsert_params,
+    build_upsert_payload,
+    upsert_experiment,
     validate_s3_artifact_uri,
 )
 
@@ -25,9 +27,11 @@ __all__ = [
     "ExperimentRecord",
     "LedgerValidationError",
     "build_upsert_params",
+    "build_upsert_payload",
     "canonical_json_dumps",
     "load_ledger",
     "record_experiment",
+    "upsert_experiment",
     "validate_s3_artifact_uri",
     "verify_ledger",
 ]

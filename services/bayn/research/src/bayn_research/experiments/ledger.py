@@ -271,14 +271,45 @@ def verify_ledger(ledger_path: Path = DEFAULT_LEDGER_PATH) -> list[ExperimentRec
     return records
 
 
+_UNSET: Any = object()
+
+
 def record_experiment(
     record: ExperimentRecord | Mapping[str, Any],
     *,
-    ledger_path: Path = DEFAULT_LEDGER_PATH,
+    ledger_path: Path | None = _UNSET,
+    database_url: str | None = None,
+    artifact_s3_uri: str | None = None,
+    db_connection: Any | None = None,
 ) -> ExperimentRecord:
-    """Atomically validate and append one canonical JSON record under an exclusive file lock."""
+    """Validate and persist an experiment record to PostgreSQL and/or a local JSONL ledger.
+
+    When `database_url`, `BAYN_RESEARCH_DATABASE_URL`, or `db_connection` is configured,
+    upserts directly into `public.research_experiments` (avoiding Git merge contention on
+    `ledger.jsonl` unless an explicit `ledger_path` is also requested). When no database
+    target is configured, appends atomically to `ledger_path` (defaulting to `DEFAULT_LEDGER_PATH`).
+    """
+    from bayn_research.experiments.store import upsert_experiment
+
     validated = record if isinstance(record, ExperimentRecord) else ExperimentRecord.from_dict(record)
-    path = Path(ledger_path)
+    effective_db_url = database_url if database_url is not None else os.environ.get("BAYN_RESEARCH_DATABASE_URL")
+    use_postgres = db_connection is not None or bool(effective_db_url and effective_db_url.strip())
+
+    if use_postgres:
+        upsert_experiment(
+            validated,
+            database_url=effective_db_url,
+            artifact_s3_uri=artifact_s3_uri,
+            connection=db_connection,
+        )
+        if ledger_path is _UNSET or ledger_path is None:
+            return validated
+
+    target_path = DEFAULT_LEDGER_PATH if ledger_path is _UNSET else ledger_path
+    if target_path is None:
+        raise ValueError("Either ledger_path or a PostgreSQL target (database_url/db_connection) is required")
+
+    path = Path(target_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _IN_PROCESS_LEDGER_LOCK, path.open("a+b") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
