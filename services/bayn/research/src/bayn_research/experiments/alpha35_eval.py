@@ -15,6 +15,7 @@ from torch import Tensor
 
 from bayn_research.kernels import alpha35_cuda as kernels
 from bayn_research.models.alpha35_inputs import FUNDAMENTALS, NLP, validate_calendar
+from bayn_research.models.sec_nlp_lazy_prices import ROSTER_SHA256, _sha
 from bayn_research.validation.cpcv import generate_cpcv_splits
 
 MIXES = ("xbrl_sue_roa", "xbrl_4factor", "xbrl_4factor_plus_filing_nlp")
@@ -121,6 +122,8 @@ def load_panel(path: Path, expected_sha256: str) -> Panel:
         or set(data["sector_ids"].tolist()) != set(range(len(sectors)))
     ):
         raise ValueError("Unexpected sector or US equity roster")
+    if _sha(dict(zip(symbols, (sectors[i] for i in data["sector_ids"]), strict=True))) != ROSTER_SHA256:
+        raise ValueError("ALPHA-35 sector map differs from the registered SP100 roster")
     shape = (len(dates), len(symbols))
     opens, closes = data["opens"], data["closes"]
     quoted = np.isfinite(opens)
