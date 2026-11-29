@@ -230,6 +230,7 @@ def formal_replays(
     policy_parameters,
     primary_index,
     family_fees=COSTS,
+    shadow_returns=None,
 ):
     registry = registered / "registry.json"
     (record,) = read_json(registry)["records"]
@@ -309,7 +310,8 @@ def formal_replays(
         }
 
     shadows = {}
-    for mode, extra in (("control", None), ("treatment", family[primary_index, family_fees.index(5)])):
+    treatment_returns = family[primary_index, family_fees.index(5)] if shadow_returns is None else shadow_returns
+    for mode, extra in (("control", None), ("treatment", treatment_returns)):
         shadows[mode] = run_shadow(
             directory, mode, shadow_input(dates, reference, carry, extra, experiment=study.experiment)
         )

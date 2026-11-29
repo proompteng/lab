@@ -11,6 +11,7 @@ import signal
 import subprocess
 import time
 import zipfile
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 
@@ -257,7 +258,15 @@ async def allocate(
             if not remaining_wait():
                 raise ColabFailure("colab_accelerator_unavailable", "CUDA lease wait expired")
             try:
-                return await retry(name, args)
+                # A lease can be created after the local caller is interrupted. Let the
+                # allocation settle before the attempt's finalizer inventories owned leases.
+                creation = asyncio.create_task(retry(name, args))
+                try:
+                    return await asyncio.shield(creation)
+                except asyncio.CancelledError:
+                    with suppress(ColabFailure):
+                        await creation
+                    raise
             except ColabFailure as error:
                 if courtesy_seconds is None or error.code != "colab_runtime_limit_reached":
                     raise
