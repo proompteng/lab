@@ -140,7 +140,7 @@
       "description": "Proompteng design workspace",
       "secretEnv": "PENPOT_OIDC_CLIENT_SECRET",
       "redirectUris": [
-        "https://penpot.ide-newton.ts.net/api/auth/oauth/oidc/callback"
+        "https://penpot.ide-newton.ts.net/api/auth/oidc/callback"
       ],
       "webOrigins": [
         "https://penpot.ide-newton.ts.net"
@@ -155,6 +155,10 @@
       "redirectUris": [
         "https://pgadmin.ide-newton.ts.net/oauth2/authorize",
         "https://pgadmin.k8s.proompteng.ai/oauth2/authorize"
+      ],
+      "postLogoutRedirectUris": [
+        "https://pgadmin.ide-newton.ts.net/",
+        "https://pgadmin.k8s.proompteng.ai/"
       ],
       "webOrigins": [
         "https://pgadmin.ide-newton.ts.net",

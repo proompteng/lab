@@ -132,6 +132,15 @@ def build_client_doc(spec: dict, secret: str) -> dict:
     if len(secret) < 32:
         raise RuntimeError(f"OIDC client secret for {spec['clientId']} is too short")
     pkce_required = bool(spec.get("pkceRequired", False))
+    attributes = {
+        "pkce.code.challenge.required": "true" if pkce_required else "false",
+        "pkce.code.challenge.method": "S256" if pkce_required else "",
+        "use.refresh.tokens": "true",
+        "oauth2.device.authorization.grant.enabled": "false",
+    }
+    post_logout_uris = spec.get("postLogoutRedirectUris")
+    if post_logout_uris:
+        attributes["post.logout.redirect.uris"] = "##".join(post_logout_uris)
     return {
         "clientId": spec["clientId"],
         "name": spec["name"],
@@ -148,12 +157,7 @@ def build_client_doc(spec: dict, secret: str) -> dict:
         "secret": secret,
         "redirectUris": spec["redirectUris"],
         "webOrigins": spec["webOrigins"],
-        "attributes": {
-            "pkce.code.challenge.required": "true" if pkce_required else "false",
-            "pkce.code.challenge.method": "S256" if pkce_required else "",
-            "use.refresh.tokens": "true",
-            "oauth2.device.authorization.grant.enabled": "false",
-        },
+        "attributes": attributes,
     }
 
 
@@ -169,17 +173,27 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
             realm_path + f"/authentication/flows/{BROWSER_FLOW_ALIAS}/executions",
             token,
         )
-        providers = {e.get("providerId") for e in existing_execs if e.get("providerId")}
-        required_providers = {
-            "auth-cookie",
-            "auth-username-password-form",
-            "auth-username-form",
-            "webauthn-authenticator",
-            "webauthn-authenticator-passwordless",
+        actual_requirements = {
+            (entry.get("providerId") or entry.get("displayName")): entry.get("requirement")
+            for entry in existing_execs
+            if entry.get("providerId") or entry.get("displayName")
         }
-        if required_providers.issubset(providers):
+        expected_requirements = {
+            "auth-cookie": "ALTERNATIVE",
+            FORMS_SUBFLOW_ALIAS: "ALTERNATIVE",
+            "auth-username-password-form": "ALTERNATIVE",
+            SECURITY_KEY_SUBFLOW_ALIAS: "ALTERNATIVE",
+            "auth-username-form": "REQUIRED",
+            WEBAUTHN_VERIFY_SUBFLOW_ALIAS: "REQUIRED",
+            "webauthn-authenticator": "ALTERNATIVE",
+            "webauthn-authenticator-passwordless": "ALTERNATIVE",
+        }
+        if len(existing_execs) == len(expected_requirements) and all(
+            actual_requirements.get(key) == req
+            for key, req in expected_requirements.items()
+        ):
             return
-        # Rebuild stale custom flow cleanly after temporarily switching browserFlow to built-in browser.
+        # Rebuild stale or partial custom flow cleanly after temporarily switching browserFlow.
         realm_doc = request("GET", realm_path, token)
         if realm_doc.get("browserFlow") == BROWSER_FLOW_ALIAS:
             realm_doc["browserFlow"] = "browser"
