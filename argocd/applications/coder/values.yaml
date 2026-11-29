@@ -8,6 +8,8 @@ coder:
         value: "https://coder.proompteng.ai"
       - name: CODER_SESSION_DURATION
         value: "720h"
+      - name: CODER_DEFAULT_OAUTH_REFRESH_LIFETIME
+        value: "2160h"
       - name: CODER_OIDC_ISSUER_URL
         value: "https://auth.proompteng.ai/realms/platform"
       - name: CODER_OIDC_CLIENT_ID
