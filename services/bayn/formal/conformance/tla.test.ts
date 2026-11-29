@@ -6,7 +6,8 @@ import { Result, Schema } from 'effect'
 import { MutationOperation } from '../../src/broker/alpaca-mutations/model'
 import { AutonomousCycleSchema, CycleState } from '../../src/cycle/model'
 import { DecisionReadinessReason, type DecisionReadiness } from '../../src/cycle/runner/readiness'
-import { Authority, KillState, OrderSide } from '../../src/execution/contracts'
+import { Authority, KillState, OrderSide, OrderType } from '../../src/execution/contracts'
+import { protectionCloseReducesPosition, type ProtectionCloseBasis } from '../../src/execution/protection-close-basis'
 import { reconciliationIncompleteRestrictionReason } from '../../src/execution/authority'
 import {
   completeExecutionControllerTick,
@@ -32,6 +33,7 @@ import { nativeJevFixture } from '../../src/jev/native.test-support'
 import { preflightTransfers, verifyExactTransfers } from '../../src/ledger-plan/verification'
 import type { LedgerTransferRecord } from '../../src/ledger-plan/model'
 import { decisionReadinessContinuationDelayMs } from '../../src/observe-composition/recovery-driver'
+import { allocateMetaPortfolio } from '../../src/compounding/meta-allocator'
 import { strictParseOptions } from '../../src/schemas'
 
 const directory = process.env['BAYN_TLA_STATE_DIRECTORY']
@@ -153,6 +155,53 @@ const CancellationAdmissionState = Schema.Struct({
   admittedEligible: bool,
   eligible: bool,
   canAdmit: bool,
+})
+const PositionExitLivenessState = Schema.Struct({
+  now: int,
+  position: int,
+  brokerCutReady: bool,
+  iexReady: bool,
+  exitPhase: Schema.Literals(['HOLDING', 'FLAT', 'CLOSE_MARKET_DATA_UNAVAILABLE', 'CLOSE_WINDOW_EXPIRED']),
+  marketWakeSuppressed: bool,
+  marketWakeThrottled: bool,
+  usedBrokerMarkFallback: bool,
+  closeAttempts: int,
+})
+const BrokerExecutionRaceState = Schema.Struct({
+  position: int,
+  accountedPosition: int,
+  side: Schema.Literals(['BUY', 'SELL']),
+  qty: int,
+  killed: bool,
+  closeOnly: bool,
+  brokerPhase: Schema.Literals(['IDLE', 'SUBMIT_STARTED', 'SUBMIT_UNKNOWN', 'CANCEL_STARTED', 'FILLED', 'CANCELED']),
+  reconcileRequired: bool,
+  reducesPosition: bool,
+  mayAdmitSubmit: bool,
+})
+const SelfImprovementGateState = Schema.Struct({
+  state1: Schema.Literals(['PaperShadow', 'AuthorizedMicro', 'Qualified', 'CapitalAuthorized', 'Draining', 'Retired']),
+  state2: Schema.Literals(['PaperShadow', 'AuthorizedMicro', 'Qualified', 'CapitalAuthorized', 'Draining', 'Retired']),
+  manifest1: int,
+  manifest2: int,
+  evidence1: int,
+  evidence2: int,
+  applied1: bool,
+  applied2: bool,
+  alloc1: int,
+  alloc2: int,
+  pending1: int,
+  pending2: int,
+  allocEpoch1: int,
+  allocEpoch2: int,
+  live1: bool,
+  live2: bool,
+  symbolOwner: Schema.Literals(['NONE', 'S1', 'S2']),
+  killEpoch: int,
+  floorEpoch: int,
+  marketAvailable: bool,
+  totalReserved: int,
+  expReserved: int,
 })
 const hash = 'a'.repeat(64)
 const revision = (source: number) => String(source).repeat(40)
@@ -470,5 +519,226 @@ describe.skipIf(directory === undefined)('TLC reachable states conform to produc
         Result.isSuccess(verifyExactTransfers('verify-existing-transfers', 'TLC replay', existing, expected)),
       ).toBe(s.exact)
     }
+  })
+
+  test('position exit liveness throttles unavailable close data and suppresses expired close-window wakes', () => {
+    const cases = Schema.decodeUnknownSync(
+      Schema.Array(PositionExitLivenessState),
+      strictParseOptions,
+    )(states('PositionExitLiveness'))
+    expect(cases.some((s) => s.exitPhase === 'FLAT' && s.usedBrokerMarkFallback)).toBe(true)
+    expect(cases.some((s) => s.exitPhase === 'CLOSE_WINDOW_EXPIRED' && s.marketWakeSuppressed)).toBe(true)
+    expect(cases.some((s) => s.exitPhase === 'CLOSE_MARKET_DATA_UNAVAILABLE' && s.marketWakeThrottled)).toBe(true)
+    expect(cases.some((s) => s.position < 0)).toBe(true)
+    expect(cases.some((s) => s.position > 0)).toBe(true)
+    const state = {
+      schemaVersion: 1,
+      active: true,
+      epoch: 1,
+      sourceRevision: revision(1),
+      planHash: hash,
+      initialSequence: 0,
+      nextSequence: 0,
+      nextDueAt: at(0),
+      marketEligibleAt: at(0),
+    } as const
+    const tick = { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 0 } as const
+    for (const s of cases) {
+      if (s.exitPhase === 'CLOSE_WINDOW_EXPIRED') {
+        const completed = Result.getOrThrow(
+          completeExecutionControllerTick(
+            state,
+            tick,
+            {
+              completedAt: at(1),
+              outcome: { _tag: ExecutionControllerOutcome.Completed, receiptHash: hash, nextDelayMs: 30_000 },
+              observation: {
+                result: 'SUCCESS',
+                outcome: 'WAITING',
+                waitReason: 'CLOSE_WINDOW_EXPIRED',
+                observedAt: at(1),
+              },
+            },
+            revision(1),
+          ),
+        )
+        expect(completed.marketDataWakeSuppressed === true).toBe(s.marketWakeSuppressed)
+      }
+      if (s.exitPhase === 'CLOSE_MARKET_DATA_UNAVAILABLE') {
+        const completed = Result.getOrThrow(
+          completeExecutionControllerTick(
+            state,
+            tick,
+            {
+              completedAt: at(1),
+              outcome: {
+                _tag: ExecutionControllerOutcome.Completed,
+                receiptHash: hash,
+                nextDelayMs: 30_000,
+                nextWakeAt: at(31),
+              },
+              observation: {
+                result: 'SUCCESS',
+                outcome: 'WAITING',
+                waitReason: 'CLOSE_MARKET_DATA_UNAVAILABLE',
+                observedAt: at(1),
+              },
+            },
+            revision(1),
+          ),
+        )
+        expect(completed.marketEligibleAt === at(31)).toBe(s.marketWakeThrottled)
+      }
+    }
+  })
+
+  test('broker execution races enforce signed position reduction on both long and short close orders', () => {
+    const cases = Schema.decodeUnknownSync(
+      Schema.Array(BrokerExecutionRaceState),
+      strictParseOptions,
+    )(states('BrokerExecutionRaces'))
+    expect(cases.some((s) => s.brokerPhase === 'SUBMIT_UNKNOWN' && s.reconcileRequired)).toBe(true)
+    expect(cases.some((s) => s.brokerPhase === 'CANCEL_STARTED' && s.reconcileRequired)).toBe(true)
+    expect(cases.some((s) => s.brokerPhase === 'FILLED' && s.accountedPosition !== s.position)).toBe(true)
+    expect(cases.some((s) => s.killed && s.closeOnly && s.mayAdmitSubmit && s.position < 0 && s.side === 'BUY')).toBe(
+      true,
+    )
+    expect(cases.some((s) => s.killed && s.closeOnly && s.mayAdmitSubmit && s.position > 0 && s.side === 'SELL')).toBe(
+      true,
+    )
+    for (const s of cases) {
+      if (s.position === 0) {
+        expect(s.reducesPosition).toBe(false)
+        continue
+      }
+      const basis: ProtectionCloseBasis = {
+        proofId: hash,
+        accountId: 'account',
+        cycleId: hash,
+        reconciliationId: hash,
+        authorityGenerationHash: hash,
+        protectionIntentId: hash,
+        symbol: 'GOOGL',
+        signedQuantityAtoms: String(BigInt(s.position) * 1_000_000_000n),
+        checkedAt: at(0),
+        releasedOrderIds: ['child-1', 'child-2'],
+      }
+      const reduces = protectionCloseReducesPosition(basis, {
+        accountId: 'account',
+        cycleId: hash,
+        authorityGenerationHash: hash,
+        symbol: 'GOOGL',
+        side: s.side === 'BUY' ? OrderSide.Buy : OrderSide.Sell,
+        quantityAtoms: String(BigInt(s.qty) * 1_000_000_000n),
+        orderType: OrderType.Limit,
+      })
+      expect(reduces).toBe(s.reducesPosition)
+    }
+  })
+
+  test('self-improvement gate enforces aggregate experiment budget, kill dominance and disjoint symbol ownership', () => {
+    const cases = Schema.decodeUnknownSync(
+      Schema.Array(SelfImprovementGateState),
+      strictParseOptions,
+    )(states('SelfImprovementGate'))
+    expect(cases.some((s) => s.state1 === 'AuthorizedMicro' && !s.live1 && s.expReserved === 1)).toBe(true)
+    expect(cases.some((s) => s.state1 === 'Qualified' && !s.live1)).toBe(true)
+    expect(cases.some((s) => s.state1 === 'CapitalAuthorized' && s.live1)).toBe(true)
+    expect(cases.some((s) => s.state1 === 'Draining' && s.pending1 > 0 && s.symbolOwner === 'S1')).toBe(true)
+    expect(cases.some((s) => s.killEpoch === 1 && s.alloc1 === 0 && s.alloc2 === 0)).toBe(true)
+
+    for (const s of cases) {
+      expect(s.totalReserved <= 2).toBe(true)
+      expect(s.expReserved <= 1).toBe(true)
+      const plan = Result.getOrThrow(
+        allocateMetaPortfolio({
+          globalKill: false,
+          totalCapMicros: '2000000',
+          aggregateExperimentCapMicros: '1000000',
+          shadowMicroCapMicros: '1000000',
+          sleeves: [
+            {
+              sleeveId: 'S1',
+              scoreMicros: s.alloc1 > 0 ? String(s.alloc1 * 1_000_000) : '0',
+              promoted: s.live1,
+              decayed: s.state1 === 'Draining' || s.state1 === 'Retired',
+              killed: false,
+              maxWeightMicros: '2000000',
+              ownedSymbols: ['QQQ'],
+            },
+            {
+              sleeveId: 'S2',
+              scoreMicros: s.alloc2 > 0 ? String(s.alloc2 * 1_000_000) : '0',
+              promoted: s.live2,
+              decayed: s.state2 === 'Draining' || s.state2 === 'Retired',
+              killed: false,
+              maxWeightMicros: '2000000',
+              ownedSymbols: ['QQQ'],
+            },
+          ],
+        }),
+      )
+      expect(BigInt(plan.allocatedMicros) <= 2_000_000n).toBe(true)
+      expect(BigInt(plan.experimentAllocatedMicros) <= 1_000_000n).toBe(true)
+    }
+
+    // Explicit production conformance controls for aggregate experiment cap & overlapping symbol writers
+    const aggCheck = Result.getOrThrow(
+      allocateMetaPortfolio({
+        globalKill: false,
+        totalCapMicros: '2000000',
+        aggregateExperimentCapMicros: '1000000',
+        shadowMicroCapMicros: '1000000',
+        sleeves: [
+          {
+            sleeveId: 'exp-1',
+            scoreMicros: '1000000',
+            promoted: false,
+            decayed: false,
+            killed: false,
+            maxWeightMicros: '1000000',
+            ownedSymbols: ['SPY'],
+          },
+          {
+            sleeveId: 'exp-2',
+            scoreMicros: '1000000',
+            promoted: false,
+            decayed: false,
+            killed: false,
+            maxWeightMicros: '1000000',
+            ownedSymbols: ['IWM'],
+          },
+        ],
+      }),
+    )
+    expect(aggCheck.experimentAllocatedMicros).toBe('1000000')
+
+    const overlapCheck = allocateMetaPortfolio({
+      globalKill: false,
+      totalCapMicros: '2000000',
+      aggregateExperimentCapMicros: '1000000',
+      shadowMicroCapMicros: '1000000',
+      sleeves: [
+        {
+          sleeveId: 'S1',
+          scoreMicros: '1000000',
+          promoted: true,
+          decayed: false,
+          killed: false,
+          maxWeightMicros: '1000000',
+          ownedSymbols: ['QQQ'],
+        },
+        {
+          sleeveId: 'S2',
+          scoreMicros: '1000000',
+          promoted: true,
+          decayed: false,
+          killed: false,
+          maxWeightMicros: '1000000',
+          ownedSymbols: ['QQQ'],
+        },
+      ],
+    })
+    expect(Result.isFailure(overlapCheck)).toBe(true)
   })
 })

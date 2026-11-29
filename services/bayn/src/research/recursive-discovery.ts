@@ -1,0 +1,898 @@
+import { Data, Result, Schema } from 'effect'
+
+import { canonicalHashV1Result } from '../hash'
+import {
+  PositiveFiniteSchema,
+  PositiveIntegerSchema,
+  StrictNonEmptyStringSchema,
+  SymbolSchema,
+  UtcInstantSchema,
+} from '../schemas'
+import { COMPOUNDING_SCALE, capacityAdjustedNetReturnMicros, hasPositiveMarginalLogGrowth } from '../compounding/kernel'
+import {
+  defaultSequentialEProcessConfig,
+  evaluateBettingMixtureSeries,
+  selectEBhStrategies,
+  type SelectorEValue,
+  type SequentialEProcessConfig,
+} from '../system-assessment/sequential-confidence'
+
+export class RecursiveDiscoveryError extends Data.TaggedError('RecursiveDiscoveryError')<{
+  readonly message: string
+}> {}
+
+export const StrategyFamilySchema = Schema.Literals([
+  'etf-noise-area',
+  'macro-etf-core',
+  'cross-sectional-carry',
+  'volatility-managed-trend',
+])
+export type StrategyFamily = typeof StrategyFamilySchema.Type
+
+export const HypothesisParametersSchema = Schema.Struct({
+  lookbackSessions: PositiveIntegerSchema,
+  bandMultiplierBps: PositiveIntegerSchema,
+  rebalanceDeadbandBps: PositiveIntegerSchema,
+  stopAtrMultipleBps: PositiveIntegerSchema,
+  collarFloorBps: PositiveIntegerSchema,
+  collarCapBps: PositiveIntegerSchema,
+  volTargetBps: PositiveIntegerSchema,
+})
+export type HypothesisParameters = typeof HypothesisParametersSchema.Type
+
+export const CandidateBirthManifestSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.recursive-candidate-manifest.v1'),
+  candidateId: StrictNonEmptyStringSchema,
+  cohortId: StrictNonEmptyStringSchema,
+  generation: PositiveIntegerSchema,
+  family: StrategyFamilySchema,
+  universe: Schema.Array(SymbolSchema),
+  parameters: HypothesisParametersSchema,
+  oneWaySlippageBps: PositiveFiniteSchema,
+  impactCoeffBps: PositiveFiniteSchema,
+  targetAumUsd: PositiveFiniteSchema,
+  referenceAdvUsd: PositiveFiniteSchema,
+  cohortAlphaNumerator: PositiveIntegerSchema,
+  cohortAlphaDenominator: PositiveIntegerSchema,
+  bornAt: UtcInstantSchema,
+})
+export type CandidateBirthManifest = typeof CandidateBirthManifestSchema.Type
+
+export const RecursiveDiscoveryVerdict = {
+  QualifiedForAuthorityReview: 'QUALIFIED_FOR_AUTHORITY_REVIEW',
+  PromoteToAuthorizedMicro: 'PROMOTE_TO_AUTHORIZED_MICRO',
+  HoldPaperShadow: 'HOLD_PAPER_SHADOW',
+  DemoteDecay: 'DEMOTE_DECAY',
+  RejectOverfit: 'REJECT_OVERFIT',
+  RejectRedundant: 'REJECT_REDUNDANT',
+  RejectCapacity: 'REJECT_CAPACITY',
+  RejectNegativeLogGrowth: 'REJECT_NEGATIVE_LOG_GROWTH',
+} as const
+export type RecursiveDiscoveryVerdict = (typeof RecursiveDiscoveryVerdict)[keyof typeof RecursiveDiscoveryVerdict]
+
+export interface CpcvPboDiagnostics {
+  readonly splitCount: number
+  readonly pbo: number
+  readonly medianOosSharpe: number
+  readonly medianLogit: number
+  readonly purgeBars: number
+  readonly embargoBars: number
+}
+
+export interface DsrDiagnostics {
+  readonly sampleSharpe: number
+  readonly expectedMaxNullSharpe: number
+  readonly skewness: number
+  /** Ordinary (non-excess) sample kurtosis `gamma_4` per Bailey & Lopez de Prado (2014). */
+  readonly ordinaryKurtosis: number
+  readonly dsrProbability: number
+  /** Newey-West HAC autocorrelation-aware Sharpe SE using exact Sharpe influence function. */
+  readonly hacSharpeSe: number
+  readonly hacDeflatedProbability: number
+  readonly totalTrialsEvaluated: number
+}
+
+export interface MatrixLogGrowthDiagnostics {
+  readonly incrementalLogGrowthMean: number
+  readonly incrementalArithmeticMean: number
+  readonly marginalAlpha: number
+  readonly residualSecondMoment: number
+  readonly matrixDeltaLogGrowth: number
+  readonly scalarOrthogonalityPassed: boolean
+  readonly netExpectedReturnAtTargetAum: number
+  readonly estimatedCapacityCeilingUsd: number
+}
+
+export interface RecursiveCandidateEvaluation {
+  readonly candidateId: string
+  readonly manifestHash: string
+  readonly cohortId: string
+  readonly generation: number
+  readonly verdict: RecursiveDiscoveryVerdict
+  /** Strictly advisory research/qualification evidence; never grants broker or live capital authority. */
+  readonly grantsLiveCapitalAuthority: false
+  readonly cpcvPbo: CpcvPboDiagnostics
+  readonly dsr: DsrDiagnostics
+  readonly logGrowth: MatrixLogGrowthDiagnostics
+  readonly prospectiveSelectorEValue: SelectorEValue | null
+  readonly prospectivePromoted: boolean
+  readonly prospectiveDecayed: boolean
+  readonly rejectionReasons: readonly string[]
+}
+
+export interface RecursiveGateThresholds {
+  readonly maxPbo: number
+  readonly minMedianOosSharpe: number
+  readonly minDsrProbability: number
+  readonly minHacDsrProbability: number
+  readonly minIncrementalLogGrowth: number
+  readonly minMatrixDeltaLogGrowth: number
+  readonly eProcessConfig: SequentialEProcessConfig
+}
+
+export const defaultRecursiveGateThresholds: RecursiveGateThresholds = {
+  maxPbo: 0.35,
+  minMedianOosSharpe: 0.01,
+  minDsrProbability: 0.9,
+  minHacDsrProbability: 0.85,
+  minIncrementalLogGrowth: 0.00005,
+  minMatrixDeltaLogGrowth: 1e-7,
+  eProcessConfig: defaultSequentialEProcessConfig,
+}
+
+/** Standard normal CDF via Abramowitz-Stegun 7.1.26 error function approximation (max error < 1.5e-7). */
+export const normalCdf = (x: number): number => {
+  const sign = x < 0 ? -1 : 1
+  const z = Math.abs(x) / Math.SQRT2
+  const t = 1 / (1 + 0.3275911 * z)
+  const poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
+  const erf = 1 - poly * Math.exp(-z * z)
+  return 0.5 * (1 + sign * erf)
+}
+
+/** Acklam rational approximation to standard normal quantile `Phi^{-1}(p)` for `0 < p < 1`. */
+export const normalInvCdf = (p: number): number => {
+  if (!(p > 0 && p < 1)) return p <= 0 ? -8 : 8
+  const a1 = -3.969683028665376e1
+  const a2 = 2.209460984245205e2
+  const a3 = -2.759285104469687e2
+  const a4 = 1.38357751867269e2
+  const a5 = -3.066479806614716e1
+  const a6 = 2.506628277459239
+  const b1 = -5.447609879822406e1
+  const b2 = 1.615858368580409e2
+  const b3 = -1.556989798598866e2
+  const b4 = 6.680131188771972e1
+  const b5 = -1.328068155288572e1
+  const c1 = -7.784894002430293e-3
+  const c2 = -3.223964580411365e-1
+  const c3 = -2.400758277161838
+  const c4 = -2.549732539343734
+  const c5 = 4.374664141464968
+  const c6 = 2.938163982698783
+  const d1 = 7.784695709041462e-3
+  const d2 = 3.224671290700398e-1
+  const d3 = 2.445134137142996
+  const d4 = 3.754408661907416
+  const pLow = 0.02425
+  const pHigh = 1 - pLow
+  if (p < pLow) {
+    const q = Math.sqrt(-2 * Math.log(p))
+    return (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1)
+  }
+  if (p <= pHigh) {
+    const q = p - 0.5
+    const r = q * q
+    return (
+      ((((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q) /
+      (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1)
+    )
+  }
+  const q = Math.sqrt(-2 * Math.log(1 - p))
+  return -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1)
+}
+
+/** Exact rational check that recursive cohort alpha budgets sum to at most lifetime alpha `num/denom`. */
+export const validateCohortAlphaBudget = (
+  cohorts: readonly { readonly alphaNumerator: bigint; readonly alphaDenominator: bigint }[],
+  lifetimeAlphaNumerator: bigint,
+  lifetimeAlphaDenominator: bigint,
+): Result.Result<true, RecursiveDiscoveryError> => {
+  if (
+    lifetimeAlphaNumerator <= 0n ||
+    lifetimeAlphaDenominator <= 0n ||
+    lifetimeAlphaNumerator > lifetimeAlphaDenominator
+  ) {
+    return Result.fail(new RecursiveDiscoveryError({ message: 'Invalid lifetime alpha budget' }))
+  }
+  let sumNum = 0n
+  let sumDen = 1n
+  for (const cohort of cohorts) {
+    if (cohort.alphaNumerator <= 0n || cohort.alphaDenominator <= 0n) {
+      return Result.fail(new RecursiveDiscoveryError({ message: 'Cohort alpha budget must be strictly positive' }))
+    }
+    sumNum = sumNum * cohort.alphaDenominator + cohort.alphaNumerator * sumDen
+    sumDen = sumDen * cohort.alphaDenominator
+  }
+  if (sumNum * lifetimeAlphaDenominator > lifetimeAlphaNumerator * sumDen) {
+    return Result.fail(
+      new RecursiveDiscoveryError({
+        message: 'Cumulative cohort alpha budgets exceed the registered lifetime FDR budget',
+      }),
+    )
+  }
+  return Result.succeed(true)
+}
+
+/** Deterministic canonical SHA-256 hash binding code family, parameters, costs, capital band, and cohort. */
+export const hashCandidateBirthManifest = (
+  manifest: CandidateBirthManifest,
+): Result.Result<string, RecursiveDiscoveryError> =>
+  canonicalHashV1Result(manifest).pipe(
+    Result.mapError((error) => new RecursiveDiscoveryError({ message: `Manifest hashing failed: ${String(error)}` })),
+  )
+
+/** Deterministic programmatic hypothesis grid over typed parameters (replaces ungrounded LLM prose mutation). */
+export const generateHypothesisGrid = (input: {
+  readonly cohortId: string
+  readonly generation: number
+  readonly family: StrategyFamily
+  readonly universe: readonly string[]
+  readonly lookbackGrid: readonly number[]
+  readonly bandMultiplierBpsGrid: readonly number[]
+  readonly volTargetBpsGrid: readonly number[]
+  readonly bornAt: string
+  readonly targetAumUsd: number
+  readonly referenceAdvUsd: number
+  readonly cohortAlphaNumerator: number
+  readonly cohortAlphaDenominator: number
+}): readonly CandidateBirthManifest[] => {
+  const manifests: CandidateBirthManifest[] = []
+  let idx = 0
+  for (const lookbackSessions of input.lookbackGrid) {
+    for (const bandMultiplierBps of input.bandMultiplierBpsGrid) {
+      for (const volTargetBps of input.volTargetBpsGrid) {
+        idx += 1
+        manifests.push({
+          schemaVersion: 'bayn.recursive-candidate-manifest.v1',
+          candidateId: `${input.cohortId}-g${input.generation}-c${idx}`,
+          cohortId: input.cohortId,
+          generation: input.generation,
+          family: input.family,
+          universe: input.universe,
+          parameters: {
+            lookbackSessions,
+            bandMultiplierBps,
+            rebalanceDeadbandBps: 500,
+            stopAtrMultipleBps: 15_000,
+            collarFloorBps: 50,
+            collarCapBps: 150,
+            volTargetBps,
+          },
+          oneWaySlippageBps: 5,
+          impactCoeffBps: 15,
+          targetAumUsd: input.targetAumUsd,
+          referenceAdvUsd: input.referenceAdvUsd,
+          cohortAlphaNumerator: input.cohortAlphaNumerator,
+          cohortAlphaDenominator: input.cohortAlphaDenominator,
+          bornAt: input.bornAt,
+        })
+      }
+    }
+  }
+  return manifests
+}
+
+const sampleSharpeRatio = (returns: readonly number[]): number => {
+  const n = returns.length
+  if (n < 2) return 0
+  let sum = 0
+  for (const r of returns) sum += r
+  const mean = sum / n
+  let sq = 0
+  for (const r of returns) {
+    const d = r - mean
+    sq += d * d
+  }
+  const variance = sq / (n - 1)
+  if (variance <= 1e-18) return mean > 0 ? 10 : mean < 0 ? -10 : 0
+  return mean / Math.sqrt(variance)
+}
+
+const combinations = (n: number, k: number): number[][] => {
+  const out: number[][] = []
+  const current: number[] = []
+  const recurse = (start: number) => {
+    if (current.length === k) {
+      out.push([...current])
+      return
+    }
+    for (let i = start; i <= n - (k - current.length); i += 1) {
+      current.push(i)
+      recurse(i + 1)
+      current.pop()
+    }
+  }
+  recurse(0)
+  return out
+}
+
+/**
+ * Combinatorial Purged Cross-Validation (CPCV) and Probability of Backtest Overfitting (PBO)
+ * per Bailey, Borwein, Lopez de Prado & Zhu (2015).
+ * Explicitly reports `medianOosSharpe` alongside `pbo` so losing families with PBO=0 cannot pass.
+ * Research diagnostic only — combinatorial paths reuse observations and are NOT independent samples.
+ */
+export const computeCpcvPbo = (input: {
+  /** Matrix `[candidateIdx][barIdx]` of equal-length periodic net returns. */
+  readonly candidateReturnMatrix: readonly (readonly number[])[]
+  readonly numGroups?: number
+  readonly testGroups?: number
+  readonly purgeBars?: number
+  readonly embargoBars?: number
+}): Result.Result<CpcvPboDiagnostics, RecursiveDiscoveryError> => {
+  const numCandidates = input.candidateReturnMatrix.length
+  const totalBars = input.candidateReturnMatrix[0]?.length ?? 0
+  const numGroups = input.numGroups ?? 6
+  const testGroups = input.testGroups ?? 2
+  const purgeBars = input.purgeBars ?? 2
+  const embargoBars = input.embargoBars ?? 2
+
+  if (numCandidates < 2) {
+    return Result.fail(new RecursiveDiscoveryError({ message: 'CPCV/PBO requires at least 2 candidate series' }))
+  }
+  if (input.candidateReturnMatrix.some((row) => row.length !== totalBars)) {
+    return Result.fail(new RecursiveDiscoveryError({ message: 'All candidate return rows must have identical length' }))
+  }
+  if (numGroups < 3 || testGroups < 1 || testGroups >= numGroups || totalBars < numGroups * 4) {
+    return Result.fail(
+      new RecursiveDiscoveryError({ message: 'Insufficient bars or invalid group partition for CPCV' }),
+    )
+  }
+
+  const groupBounds: Array<{ readonly start: number; readonly end: number }> = []
+  for (let g = 0; g < numGroups; g += 1) {
+    const start = Math.floor((g * totalBars) / numGroups)
+    const end = Math.floor(((g + 1) * totalBars) / numGroups)
+    groupBounds.push({ start, end })
+  }
+
+  const splits = combinations(numGroups, testGroups)
+  const logits: number[] = []
+  const oosWinnerSharpes: number[] = []
+  let underperformedCount = 0
+
+  for (const testGroupIndices of splits) {
+    const testMask = new Uint8Array(totalBars)
+    const excludedTrainMask = new Uint8Array(totalBars)
+    for (const g of testGroupIndices) {
+      const bounds = groupBounds[g]
+      if (bounds === undefined) continue
+      for (let t = bounds.start; t < bounds.end; t += 1) {
+        testMask[t] = 1
+        excludedTrainMask[t] = 1
+      }
+      const purgeStart = Math.max(0, bounds.start - purgeBars)
+      for (let t = purgeStart; t < bounds.start; t += 1) excludedTrainMask[t] = 1
+      const embargoEnd = Math.min(totalBars, bounds.end + embargoBars)
+      for (let t = bounds.end; t < embargoEnd; t += 1) excludedTrainMask[t] = 1
+    }
+
+    const isSharpes: number[] = []
+    const oosSharpes: number[] = []
+    for (let c = 0; c < numCandidates; c += 1) {
+      const row = input.candidateReturnMatrix[c]
+      if (row === undefined) continue
+      const trainSlice: number[] = []
+      const testSlice: number[] = []
+      for (let t = 0; t < totalBars; t += 1) {
+        const val = row[t]
+        if (val === undefined) continue
+        if (testMask[t] === 1) testSlice.push(val)
+        else if (excludedTrainMask[t] === 0) trainSlice.push(val)
+      }
+      isSharpes.push(sampleSharpeRatio(trainSlice))
+      oosSharpes.push(sampleSharpeRatio(testSlice))
+    }
+
+    let bestIdx = 0
+    let bestIs = -Infinity
+    for (let c = 0; c < isSharpes.length; c += 1) {
+      const sr = isSharpes[c]
+      if (sr !== undefined && sr > bestIs) {
+        bestIs = sr
+        bestIdx = c
+      }
+    }
+    const winnerOos = oosSharpes[bestIdx] ?? 0
+    oosWinnerSharpes.push(winnerOos)
+
+    let worseOrEqualCount = 0
+    for (const sr of oosSharpes) {
+      if (sr < winnerOos) worseOrEqualCount += 1
+    }
+    // Mid-rank relative position strictly inside (0, 1) to avoid infinite logit at boundary ranks
+    const relRank = (worseOrEqualCount + 0.5) / numCandidates
+    const logit = Math.log(relRank / (1 - relRank))
+    logits.push(logit)
+    if (logit < 0) underperformedCount += 1
+  }
+
+  const sortedLogits = [...logits].sort((a, b) => a - b)
+  const sortedOos = [...oosWinnerSharpes].sort((a, b) => a - b)
+  const mid = Math.floor(sortedLogits.length / 2)
+  const medianLogit = sortedLogits[mid] ?? 0
+  const medianOosSharpe = sortedOos[mid] ?? 0
+
+  return Result.succeed({
+    splitCount: splits.length,
+    pbo: underperformedCount / splits.length,
+    medianOosSharpe,
+    medianLogit,
+    purgeBars,
+    embargoBars,
+  })
+}
+
+/**
+ * Deflated Sharpe Ratio (DSR) per Bailey & Lopez de Prado (2014) plus Newey-West HAC
+ * autocorrelation-aware Sharpe SE using the exact Sharpe influence function
+ * `phi_t = (r_t - mu)/sigma - (mu / (2 * sigma^3)) * ((r_t - mu)^2 - sigma^2)`.
+ * Uses ORDINARY kurtosis `gamma_4` (not excess kurtosis) and raw `totalTrialsEvaluated`.
+ */
+export const computeDeflatedSharpeRatio = (input: {
+  readonly returns: readonly number[]
+  readonly totalTrialsEvaluated: number
+  /** Cross-sectional variance of trial Sharpe ratios `V[{SR_n}]` (defaults conservatively to `1 / (T - 1)`). */
+  readonly trialSharpeVariance?: number
+  readonly hacMaxLag?: number
+}): Result.Result<DsrDiagnostics, RecursiveDiscoveryError> => {
+  const n = input.returns.length
+  if (n < 10 || !Number.isSafeInteger(input.totalTrialsEvaluated) || input.totalTrialsEvaluated < 1) {
+    return Result.fail(
+      new RecursiveDiscoveryError({ message: 'DSR requires at least 10 observations and totalTrialsEvaluated >= 1' }),
+    )
+  }
+
+  let sum = 0
+  for (const r of input.returns) sum += r
+  const mean = sum / n
+  let m2 = 0
+  let m3 = 0
+  let m4 = 0
+  for (const r of input.returns) {
+    const d = r - mean
+    const d2 = d * d
+    m2 += d2
+    m3 += d2 * d
+    m4 += d2 * d2
+  }
+  const variance = m2 / (n - 1)
+  if (variance <= 1e-18) {
+    return Result.fail(new RecursiveDiscoveryError({ message: 'DSR undefined for zero-variance return series' }))
+  }
+  const sd = Math.sqrt(variance)
+  const popVar = m2 / n
+  const popSd = Math.sqrt(popVar)
+  const skewness = m3 / n / (popSd * popSd * popSd)
+  const ordinaryKurtosis = m4 / n / (popVar * popVar)
+  const sr = mean / sd
+
+  // Expected maximum null Sharpe SR_0 under raw trial count N_trials (Euler-Mascheroni gamma = 0.5772156649)
+  const eulerGamma = 0.5772156649015329
+  const trials = input.totalTrialsEvaluated
+  const trialVar = input.trialSharpeVariance ?? 1 / (n - 1)
+  const expectedMaxNullSharpe =
+    trials <= 1
+      ? 0
+      : Math.sqrt(Math.max(0, trialVar)) *
+        ((1 - eulerGamma) * normalInvCdf(1 - 1 / trials) + eulerGamma * normalInvCdf(1 - 1 / (trials * Math.E)))
+
+  const denomVar = Math.max(1e-9, 1 - skewness * sr + ((ordinaryKurtosis - 1) / 4) * sr * sr)
+  const dsrZ = ((sr - expectedMaxNullSharpe) * Math.sqrt(n - 1)) / Math.sqrt(denomVar)
+  const dsrProbability = normalCdf(dsrZ)
+
+  // Newey-West HAC variance of exact Sharpe influence function phi_t
+  const phi: number[] = []
+  const sigma3 = sd * sd * sd
+  for (const r of input.returns) {
+    const d = r - mean
+    phi.push(d / sd - (mean / (2 * sigma3)) * (d * d - variance))
+  }
+  const maxLag = Math.min(input.hacMaxLag ?? Math.max(1, Math.floor(Math.pow(n, 1 / 3))), n - 2)
+  let longRunVar = 0
+  for (let t = 0; t < n; t += 1) {
+    const pt = phi[t] ?? 0
+    longRunVar += pt * pt
+  }
+  longRunVar /= n
+  for (let lag = 1; lag <= maxLag; lag += 1) {
+    const bartlett = 1 - lag / (maxLag + 1)
+    let cov = 0
+    for (let t = lag; t < n; t += 1) {
+      cov += (phi[t] ?? 0) * (phi[t - lag] ?? 0)
+    }
+    longRunVar += 2 * bartlett * (cov / n)
+  }
+  const hacSharpeSe = Math.sqrt(Math.max(1e-12, longRunVar / n))
+  const hacDeflatedProbability = normalCdf((sr - expectedMaxNullSharpe) / hacSharpeSe)
+
+  return Result.succeed({
+    sampleSharpe: sr,
+    expectedMaxNullSharpe,
+    skewness,
+    ordinaryKurtosis,
+    dsrProbability,
+    hacSharpeSe,
+    hacDeflatedProbability,
+    totalTrialsEvaluated: trials,
+  })
+}
+
+/** Solves `A x = b` via Gaussian elimination with partial pivoting (for small regularized second-moment matrices). */
+const solveLinearSystem = (matrix: readonly (readonly number[])[], rhs: readonly number[]): number[] | null => {
+  const n = rhs.length
+  const aug = matrix.map((row, idx) => [...row, rhs[idx] ?? 0])
+  for (let col = 0; col < n; col += 1) {
+    let pivotRow = col
+    let pivotAbs = Math.abs(aug[col]?.[col] ?? 0)
+    for (let r = col + 1; r < n; r += 1) {
+      const candidate = Math.abs(aug[r]?.[col] ?? 0)
+      if (candidate > pivotAbs) {
+        pivotAbs = candidate
+        pivotRow = r
+      }
+    }
+    if (pivotAbs < 1e-14) return null
+    if (pivotRow !== col) {
+      const tmp = aug[col]
+      const swapped = aug[pivotRow]
+      if (tmp !== undefined && swapped !== undefined) {
+        aug[col] = swapped
+        aug[pivotRow] = tmp
+      }
+    }
+    const pivot = aug[col]?.[col] ?? 1
+    for (let r = col + 1; r < n; r += 1) {
+      const factor = (aug[r]?.[col] ?? 0) / pivot
+      for (let c = col; c <= n; c += 1) {
+        const cur = aug[r]?.[c] ?? 0
+        const pivVal = aug[col]?.[c] ?? 0
+        const targetRow = aug[r]
+        if (targetRow !== undefined) targetRow[c] = cur - factor * pivVal
+      }
+    }
+  }
+  const x = Array.from({ length: n }, () => 0)
+  for (let r = n - 1; r >= 0; r -= 1) {
+    let sum = aug[r]?.[n] ?? 0
+    for (let c = r + 1; c < n; c += 1) {
+      sum -= (aug[r]?.[c] ?? 0) * (x[c] ?? 0)
+    }
+    x[r] = sum / (aug[r]?.[r] ?? 1)
+  }
+  return x
+}
+
+/**
+ * Full second-moment matrix marginal log-growth & capacity-ceiling evaluator:
+ * - Uses discrete-time second-moment matrix `Q = E[X X^T] = Sigma + mu mu^T` with diagonal ridge shrinkage.
+ * - Computes exact marginal alpha `a = mu_n - c^T Q^{-1} mu`, residual second moment `v = m_n - c^T Q^{-1} c`,
+ *   and unconstrained log-growth gain `Delta g* = max(a, 0)^2 / (2 v)`.
+ * - Directly evaluates exact incremental log-growth `E[log(1 + r_new) - log(1 + r_bench)]` to defeat
+ *   arithmetic-positive / geometric-negative volatility drag traps (e.g. +5% / -4.9%).
+ * - Models square-root market impact `C(A) = linearSlip + impactCoeff * sqrt(A / ADV)` and finite capacity ceiling `A*`.
+ */
+export const computeMatrixLogGrowthAndCapacity = (input: {
+  readonly candidateReturns: readonly number[]
+  /** Incumbent sleeve return series `[sleeveIdx][barIdx]` (at least 1 sleeve). */
+  readonly incumbentSleeveReturns: readonly (readonly number[])[]
+  /** Incumbent composite portfolio return series `[barIdx]` (same length). */
+  readonly incumbentPortfolioReturns: readonly number[]
+  readonly oneWaySlippageBps: number
+  readonly impactCoeffBps: number
+  readonly targetAumUsd: number
+  readonly referenceAdvUsd: number
+  readonly ridgeShrinkage?: number
+}): Result.Result<MatrixLogGrowthDiagnostics, RecursiveDiscoveryError> => {
+  const n = input.candidateReturns.length
+  const k = input.incumbentSleeveReturns.length
+  if (n < 10 || k < 1 || input.incumbentPortfolioReturns.length !== n) {
+    return Result.fail(
+      new RecursiveDiscoveryError({
+        message: 'Matrix log-growth requires >= 10 aligned observations and >= 1 incumbent sleeve',
+      }),
+    )
+  }
+  if (input.incumbentSleeveReturns.some((row) => row.length !== n)) {
+    return Result.fail(
+      new RecursiveDiscoveryError({ message: 'Incumbent sleeve return rows must align with candidate' }),
+    )
+  }
+
+  // Exact incremental log-growth vs incumbent portfolio (defeats arithmetic > 0, geometric < 0 traps!)
+  let incLogSum = 0
+  let incArithSum = 0
+  let candMean = 0
+  let candM2 = 0
+  let portMean = 0
+  for (let t = 0; t < n; t += 1) {
+    const rC = input.candidateReturns[t] ?? 0
+    const rP = input.incumbentPortfolioReturns[t] ?? 0
+    if (rC <= -0.99 || rP <= -0.99) {
+      return Result.fail(new RecursiveDiscoveryError({ message: 'Return series contains total-ruin bar (<= -99%)' }))
+    }
+    incLogSum += Math.log(1 + rC) - Math.log(1 + rP)
+    incArithSum += rC - rP
+    candMean += rC
+    candM2 += rC * rC
+    portMean += rP
+  }
+  const incrementalLogGrowthMean = incLogSum / n
+  const incrementalArithmeticMean = incArithSum / n
+  candMean /= n
+  candM2 /= n
+  portMean /= n
+
+  // Build second-moment matrix Q = E[X X^T] + ridge * I and cross-second-moment vector c = E[X * X_new]
+  const ridge = input.ridgeShrinkage ?? 1e-6
+  const muInc: number[] = Array.from({ length: k }, () => 0)
+  const cVec: number[] = Array.from({ length: k }, () => 0)
+  const qMat: number[][] = Array.from({ length: k }, () => Array.from({ length: k }, () => 0))
+
+  for (let i = 0; i < k; i += 1) {
+    const rowI = input.incumbentSleeveReturns[i]
+    if (rowI === undefined) continue
+    let sMu = 0
+    let sC = 0
+    for (let t = 0; t < n; t += 1) {
+      const xi = rowI[t] ?? 0
+      sMu += xi
+      sC += xi * (input.candidateReturns[t] ?? 0)
+    }
+    muInc[i] = sMu / n
+    cVec[i] = sC / n
+    for (let j = i; j < k; j += 1) {
+      const rowJ = input.incumbentSleeveReturns[j]
+      if (rowJ === undefined) continue
+      let sQ = 0
+      for (let t = 0; t < n; t += 1) sQ += (rowI[t] ?? 0) * (rowJ[t] ?? 0)
+      const val = sQ / n + (i === j ? ridge : 0)
+      const qRowI = qMat[i]
+      const qRowJ = qMat[j]
+      if (qRowI !== undefined) qRowI[j] = val
+      if (qRowJ !== undefined) qRowJ[i] = val
+    }
+  }
+
+  const qInvMu = solveLinearSystem(qMat, muInc)
+  const qInvC = solveLinearSystem(qMat, cVec)
+  if (qInvMu === null || qInvC === null) {
+    return Result.fail(new RecursiveDiscoveryError({ message: 'Singular incumbent second-moment matrix' }))
+  }
+
+  let cDotQInvMu = 0
+  let cDotQInvC = 0
+  for (let i = 0; i < k; i += 1) {
+    cDotQInvMu += (cVec[i] ?? 0) * (qInvMu[i] ?? 0)
+    cDotQInvC += (cVec[i] ?? 0) * (qInvC[i] ?? 0)
+  }
+
+  const marginalAlpha = candMean - cDotQInvMu
+  const residualSecondMoment = Math.max(1e-12, candM2 - cDotQInvC)
+  const matrixDeltaLogGrowth = marginalAlpha > 0 ? (marginalAlpha * marginalAlpha) / (2 * residualSecondMoment) : 0
+
+  // Cross-check scalar orthogonality using exact integer Lean-conformant kernel helper
+  let varC = 0
+  let varP = 0
+  let covCP = 0
+  for (let t = 0; t < n; t += 1) {
+    const dc = (input.candidateReturns[t] ?? 0) - candMean
+    const dp = (input.incumbentPortfolioReturns[t] ?? 0) - portMean
+    varC += dc * dc
+    varP += dp * dp
+    covCP += dc * dp
+  }
+  const sdC = Math.sqrt(Math.max(1e-18, varC / (n - 1)))
+  const sdP = Math.sqrt(Math.max(1e-18, varP / (n - 1)))
+  const corr = Math.max(-1, Math.min(1, covCP / (n - 1) / (sdC * sdP)))
+  const scalarOrthogonalityPassed = hasPositiveMarginalLogGrowth({
+    scale: COMPOUNDING_SCALE,
+    newMeanMicros: BigInt(Math.round(candMean * Number(COMPOUNDING_SCALE))),
+    newVolMicros: BigInt(Math.max(1, Math.round(sdC * Number(COMPOUNDING_SCALE)))),
+    portfolioMeanMicros: BigInt(Math.round(portMean * Number(COMPOUNDING_SCALE))),
+    portfolioVolMicros: BigInt(Math.max(1, Math.round(sdP * Number(COMPOUNDING_SCALE)))),
+    corrMicros: BigInt(Math.round(corr * Number(COMPOUNDING_SCALE))),
+  })
+
+  // Capacity impact model: net(A) = (candMean - linearSlip) - impactCoeff * sqrt(A / ADV)
+  const linearSlip = input.oneWaySlippageBps / 10_000
+  const impactCoeff = input.impactCoeffBps / 10_000
+  const participationSqrt = Math.sqrt(Math.max(0, input.targetAumUsd / input.referenceAdvUsd))
+  const grossAfterLinear = candMean - linearSlip
+  const netExpectedReturnAtTargetAum = grossAfterLinear - impactCoeff * participationSqrt
+  // Also cross-check via Lean-conformant integer capacity drag
+  const leanNetMicros = capacityAdjustedNetReturnMicros(
+    COMPOUNDING_SCALE,
+    BigInt(Math.round(grossAfterLinear * Number(COMPOUNDING_SCALE))),
+    BigInt(Math.round(impactCoeff * Number(COMPOUNDING_SCALE))),
+    BigInt(Math.round(participationSqrt * Number(COMPOUNDING_SCALE))),
+  )
+  const conservativeNetReturn = Math.min(
+    netExpectedReturnAtTargetAum,
+    Number(leanNetMicros) / Number(COMPOUNDING_SCALE),
+  )
+  const estimatedCapacityCeilingUsd =
+    grossAfterLinear <= 0 || impactCoeff <= 0 ? 0 : input.referenceAdvUsd * Math.pow(grossAfterLinear / impactCoeff, 2)
+
+  return Result.succeed({
+    incrementalLogGrowthMean,
+    incrementalArithmeticMean,
+    marginalAlpha,
+    residualSecondMoment,
+    matrixDeltaLogGrowth,
+    scalarOrthogonalityPassed,
+    netExpectedReturnAtTargetAum: conservativeNetReturn,
+    estimatedCapacityCeilingUsd,
+  })
+}
+
+/**
+ * Full 5-gate programmatic recursive discovery evaluation for a frozen candidate manifest:
+ * 1. CPCV + PBO anti-overfitting research diagnostic (requiring `pbo <= maxPbo` AND `medianOosSharpe > 0`).
+ * 2. DSR + Newey-West HAC autocorrelation-aware Sharpe diagnostic (using raw trial count + ordinary kurtosis).
+ * 3. Full-matrix marginal log-growth + exact geometric log-growth trap guard.
+ * 4. Capacity & square-root market-impact ceiling check at `targetAumUsd`.
+ * 5. Prospective post-birth betting-mixture e-process + Page-CUSUM decay + cohort Wang–Ramdas e-BH.
+ *
+ * Strictly advisory evidence: `grantsLiveCapitalAuthority` is ALWAYS `false`.
+ */
+export const evaluateRecursiveCandidate = (input: {
+  readonly manifest: CandidateBirthManifest
+  readonly candidateReturns: readonly number[]
+  readonly familyReturnMatrix: readonly (readonly number[])[]
+  readonly incumbentSleeveReturns: readonly (readonly number[])[]
+  readonly incumbentPortfolioReturns: readonly number[]
+  readonly totalTrialsEvaluated: number
+  /** Prospective post-birth excess log-returns in micro-units (strictly AFTER `manifest.bornAt`). */
+  readonly prospectiveReturnDiffsMicros?: readonly bigint[]
+  /** Peer stopped e-values in the same immutable cohort for Wang–Ramdas e-BH family control. */
+  readonly cohortPeerSelectorEValues?: readonly {
+    readonly strategyId: string
+    readonly selectorEValue: SelectorEValue
+  }[]
+  readonly thresholds?: RecursiveGateThresholds
+}): Result.Result<RecursiveCandidateEvaluation, RecursiveDiscoveryError> =>
+  Result.gen(function* () {
+    const thresholds = input.thresholds ?? defaultRecursiveGateThresholds
+    const manifestHash = yield* hashCandidateBirthManifest(input.manifest)
+    const cpcvPbo = yield* computeCpcvPbo({ candidateReturnMatrix: input.familyReturnMatrix })
+    const dsr = yield* computeDeflatedSharpeRatio({
+      returns: input.candidateReturns,
+      totalTrialsEvaluated: input.totalTrialsEvaluated,
+    })
+    const logGrowth = yield* computeMatrixLogGrowthAndCapacity({
+      candidateReturns: input.candidateReturns,
+      incumbentSleeveReturns: input.incumbentSleeveReturns,
+      incumbentPortfolioReturns: input.incumbentPortfolioReturns,
+      oneWaySlippageBps: input.manifest.oneWaySlippageBps,
+      impactCoeffBps: input.manifest.impactCoeffBps,
+      targetAumUsd: input.manifest.targetAumUsd,
+      referenceAdvUsd: input.manifest.referenceAdvUsd,
+    })
+
+    const rejectionReasons: string[] = []
+    if (cpcvPbo.pbo > thresholds.maxPbo || cpcvPbo.medianOosSharpe < thresholds.minMedianOosSharpe) {
+      rejectionReasons.push(
+        `CPCV/PBO failed (pbo=${cpcvPbo.pbo.toFixed(3)}, medianOosSharpe=${cpcvPbo.medianOosSharpe.toFixed(4)})`,
+      )
+    }
+    if (
+      dsr.dsrProbability < thresholds.minDsrProbability ||
+      dsr.hacDeflatedProbability < thresholds.minHacDsrProbability
+    ) {
+      rejectionReasons.push(
+        `DSR/HAC failed (dsr=${dsr.dsrProbability.toFixed(3)}, hacDsr=${dsr.hacDeflatedProbability.toFixed(3)}, trials=${dsr.totalTrialsEvaluated})`,
+      )
+    }
+
+    const overfitRejected = rejectionReasons.length > 0
+
+    let negativeLogGrowthRejected = false
+    if (logGrowth.incrementalLogGrowthMean < thresholds.minIncrementalLogGrowth) {
+      negativeLogGrowthRejected = true
+      rejectionReasons.push(
+        `Incremental log-growth below hurdle (${logGrowth.incrementalLogGrowthMean.toFixed(6)} < ${thresholds.minIncrementalLogGrowth})`,
+      )
+    }
+
+    let redundantRejected = false
+    if (logGrowth.matrixDeltaLogGrowth < thresholds.minMatrixDeltaLogGrowth || !logGrowth.scalarOrthogonalityPassed) {
+      redundantRejected = true
+      rejectionReasons.push(
+        `Insufficient marginal portfolio log-growth (deltaG=${logGrowth.matrixDeltaLogGrowth.toExponential(2)}, ortho=${String(logGrowth.scalarOrthogonalityPassed)})`,
+      )
+    }
+
+    let capacityRejected = false
+    if (
+      logGrowth.netExpectedReturnAtTargetAum <= 0 ||
+      input.manifest.targetAumUsd >= logGrowth.estimatedCapacityCeilingUsd
+    ) {
+      capacityRejected = true
+      rejectionReasons.push(
+        `Capacity exhausted at targetAumUsd=${input.manifest.targetAumUsd} (ceiling=${Math.round(logGrowth.estimatedCapacityCeilingUsd)})`,
+      )
+    }
+
+    let prospectiveSelectorEValue: SelectorEValue | null = null
+    let prospectivePromoted = false
+    let prospectiveDecayed = false
+
+    const prospectiveSeries = input.prospectiveReturnDiffsMicros
+    if (prospectiveSeries !== undefined && prospectiveSeries.length > 0) {
+      const cohortMinMultiplier =
+        (BigInt(input.manifest.cohortAlphaDenominator) + BigInt(input.manifest.cohortAlphaNumerator) - 1n) /
+        BigInt(input.manifest.cohortAlphaNumerator)
+      const basePromoMultiplier = BigInt(thresholds.eProcessConfig.promotionMultiplier)
+      const effectivePromoMultiplier =
+        cohortMinMultiplier > basePromoMultiplier ? cohortMinMultiplier : basePromoMultiplier
+      const cohortEConfig: SequentialEProcessConfig = {
+        ...thresholds.eProcessConfig,
+        promotionMultiplier: effectivePromoMultiplier.toString(),
+      }
+      const mixed = yield* evaluateBettingMixtureSeries(cohortEConfig, prospectiveSeries).pipe(
+        Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })),
+      )
+      prospectiveSelectorEValue = mixed.mixtureSelectorEValue
+      prospectiveDecayed = mixed.adaptiveOutcome.decayed
+      if (!prospectiveDecayed && mixed.mixturePromoted) {
+        const cohortCandidates = [
+          { strategyId: input.manifest.candidateId, selectorEValue: mixed.mixtureSelectorEValue },
+          ...(input.cohortPeerSelectorEValues ?? []),
+        ]
+        const ebh = yield* selectEBhStrategies(
+          cohortCandidates,
+          BigInt(input.manifest.cohortAlphaDenominator),
+          BigInt(thresholds.eProcessConfig.initialWealth),
+          BigInt(input.manifest.cohortAlphaNumerator),
+        ).pipe(Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })))
+        prospectivePromoted = ebh.selectedIds.includes(input.manifest.candidateId)
+      }
+    }
+
+    let verdict: RecursiveDiscoveryVerdict
+    if (prospectiveDecayed) {
+      verdict = RecursiveDiscoveryVerdict.DemoteDecay
+    } else if (overfitRejected) {
+      verdict = RecursiveDiscoveryVerdict.RejectOverfit
+    } else if (negativeLogGrowthRejected) {
+      verdict = RecursiveDiscoveryVerdict.RejectNegativeLogGrowth
+    } else if (redundantRejected) {
+      verdict = RecursiveDiscoveryVerdict.RejectRedundant
+    } else if (capacityRejected) {
+      verdict = RecursiveDiscoveryVerdict.RejectCapacity
+    } else if (prospectiveSeries === undefined || prospectiveSeries.length === 0) {
+      verdict = RecursiveDiscoveryVerdict.PromoteToAuthorizedMicro
+    } else if (prospectivePromoted) {
+      verdict = RecursiveDiscoveryVerdict.QualifiedForAuthorityReview
+    } else {
+      verdict = RecursiveDiscoveryVerdict.HoldPaperShadow
+    }
+
+    return {
+      candidateId: input.manifest.candidateId,
+      manifestHash,
+      cohortId: input.manifest.cohortId,
+      generation: input.manifest.generation,
+      verdict,
+      grantsLiveCapitalAuthority: false,
+      cpcvPbo,
+      dsr,
+      logGrowth,
+      prospectiveSelectorEValue,
+      prospectivePromoted,
+      prospectiveDecayed,
+      rejectionReasons,
+    }
+  })
