@@ -59,6 +59,8 @@ class Grid:
     price_only: tuple[int, ...] = PRICE_ONLY_INDICES
     experts: Callable = Experts
     targets: Callable = targets
+    shock: Callable = price_shock
+    price_probe: str = "future_prices_and_spy"
 
 
 class Builders:
@@ -130,7 +132,7 @@ def score(panel, builders, device, *, extra_filings=()):
     replay = opening_inputs(tape, device)
     baseline = torch.as_tensor(panel.baseline[WARMUP:], device=device)
     pivot = filing_pivot(len(panel.dates), warmup=WARMUP)
-    original, shocked = grid.experts(panel, device), grid.experts(price_shock(panel, pivot), device)
+    original, shocked = grid.experts(panel, device), grid.experts(grid.shock(panel, pivot), device)
     quality = original.quality(panel.quality)
     shocked_filings = original.quality(panel.shocked_quality)
     quality_under_price_shock = shocked.quality(panel.quality)
@@ -153,7 +155,7 @@ def score(panel, builders, device, *, extra_filings=()):
             "fitting": fitting,
             "constraints": constraint_audit(daily, original.risk),
             "causality": {
-                "future_prices_and_spy": prefix_evidence(
+                grid.price_probe: prefix_evidence(
                     daily,
                     build_targets(shocked_price, quality_under_price_shock, shocked.risk),
                     relative_pivot,
@@ -176,14 +178,14 @@ def score(panel, builders, device, *, extra_filings=()):
         if split is None:
             extra_causality = []
             for extra_pivot, extra_quality in extra_filings:
-                altered = grid.experts(price_shock(panel, extra_pivot), device)
+                altered = grid.experts(grid.shock(panel, extra_pivot), device)
                 alternate_price, _ = altered.price(fit)
                 relative = extra_pivot - WARMUP
                 extra_causality.append(
                     {
                         "pivot": str(panel.dates[extra_pivot]),
                         "causality": {
-                            "future_prices_and_spy": prefix_evidence(
+                            grid.price_probe: prefix_evidence(
                                 daily,
                                 build_targets(alternate_price, altered.quality(panel.quality), altered.risk),
                                 relative,
