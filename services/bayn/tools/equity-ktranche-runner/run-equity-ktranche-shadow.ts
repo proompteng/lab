@@ -339,11 +339,20 @@ const derivePriorTranchesFromReceipts = (
 
     const samePhase = sortedAll.filter((row) => (sessionIndex - row.sessionIndex) % cadence === 0)
     const maxPrior = Math.max(0, policy.parameters.trancheDepth - 1)
-    if (maxPrior === 0 || samePhase.length === 0) return []
+    const expectedPriorCount = Math.min(Math.floor(sessionIndex / cadence), maxPrior)
+    if (samePhase.length < expectedPriorCount) {
+      return yield* Result.fail(
+        failure(
+          'state',
+          `Incomplete same-phase history for sessionIndex #${sessionIndex}: expected ${expectedPriorCount} prior cadence-${cadence} receipts, found ${samePhase.length}`,
+        ),
+      )
+    }
+    if (expectedPriorCount === 0) return []
 
-    const selected = samePhase.slice(-maxPrior)
-    for (let k = 0; k < selected.length; k += 1) {
-      const expectedIndex = sessionIndex - (selected.length - k) * cadence
+    const selected = samePhase.slice(-expectedPriorCount)
+    for (let k = 0; k < expectedPriorCount; k += 1) {
+      const expectedIndex = sessionIndex - (expectedPriorCount - k) * cadence
       const actual = selected[k]
       if (actual === undefined || actual.sessionIndex !== expectedIndex) {
         return yield* Result.fail(
@@ -580,7 +589,7 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
           fs.realPath(resolve(priorDir)).pipe(Effect.orElseSucceed(() => resolve(priorDir))),
         ])
         if (realOutDir === realPriorDir) {
-          const expectedFilename = `${receipt.sessionDate}.json`
+          const expectedFilename = `session-${receipt.sessionIndex}.json`
           if (basename(options.output) !== expectedFilename) {
             return yield* failure(
               'config',

@@ -292,7 +292,7 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
           sessionIndex: phase0Sessions[0].index,
         }),
       )
-      const blockedOut = join(receiptsDir, `${phase0Sessions[0].date}.json`)
+      const blockedOut = join(receiptsDir, `session-${phase0Sessions[0].index}.json`)
       const blockedWarmup = await runtime.runPromise(
         runEquityKTrancheShadow([
           '--input',
@@ -306,6 +306,30 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       )
       expect(Result.isFailure(blockedWarmup)).toBe(true)
       expect(existsSync(blockedOut)).toBe(false)
+
+      // Later same-phase session #10 cannot publish into an empty history before #0 commits (prevents stale-history race)
+      const earlyS10Input = join(dir, 'early-s10.json')
+      await Bun.write(
+        earlyS10Input,
+        JSON.stringify({
+          ...makeShadowInput(11, { includeMacroBeta: true }),
+          sessionDate: phase0Sessions[1]!.date,
+          sessionIndex: phase0Sessions[1]!.index,
+        }),
+      )
+      const earlyS10Out = join(receiptsDir, `session-${phase0Sessions[1]!.index}.json`)
+      const earlyS10Result = await runtime.runPromise(
+        runEquityKTrancheShadow([
+          '--input',
+          earlyS10Input,
+          '--output',
+          earlyS10Out,
+          '--prior-receipts-dir',
+          receiptsDir,
+        ]).pipe(Effect.result),
+      )
+      expect(Result.isFailure(earlyS10Result)).toBe(true)
+      expect(existsSync(earlyS10Out)).toBe(false)
 
       // Mixed owners rejected even when --prior-receipts-dir is initially empty
       const mixedInput = join(dir, 'mixed.json')
@@ -363,8 +387,8 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       expect(Result.isFailure(nonCanonicalResult)).toBe(true)
       expect(existsSync(nonCanonicalOut)).toBe(false)
 
-      // Concurrent invocations for phase-0 session #0 targeting canonical <sessionDate>.json serialize atomically via fs.link
-      const s0Out = join(receiptsDir, `${phase0Sessions[0].date}.json`)
+      // Concurrent invocations for phase-0 session #0 targeting canonical session-0.json serialize atomically via fs.link
+      const s0Out = join(receiptsDir, `session-${phase0Sessions[0].index}.json`)
       const [concA, concB] = await Promise.all([
         runtime.runPromise(
           runEquityKTrancheShadow(['--input', s0Input, '--output', s0Out, '--prior-receipts-dir', receiptsDir]).pipe(
@@ -398,7 +422,7 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
             '--input',
             offIn,
             '--output',
-            join(receiptsDir, `${off.date}.json`),
+            join(receiptsDir, `session-${off.index}.json`),
             '--prior-receipts-dir',
             receiptsDir,
           ]),
@@ -411,7 +435,7 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       for (let idx = 1; idx < phase0Sessions.length; idx += 1) {
         const session = phase0Sessions[idx]!
         const inputPath = join(dir, `in-${session.index}.json`)
-        const outputPath = join(receiptsDir, `${session.date}.json`)
+        const outputPath = join(receiptsDir, `session-${session.index}.json`)
         await Bun.write(
           inputPath,
           JSON.stringify({
@@ -500,7 +524,7 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       expect(Result.isFailure(driftResult)).toBe(true)
 
       // Tampering with a prior receipt breaks canonical planSha256 verification and fails closed
-      const tamperedPath = join(receiptsDir, `${phase0Sessions[4]!.date}.json`)
+      const tamperedPath = join(receiptsDir, `session-${phase0Sessions[4]!.index}.json`)
       const original = JSON.parse(readFileSync(tamperedPath, 'utf8')) as { currentTranche: number[] }
       original.currentTranche[0] = (original.currentTranche[0] ?? 0) + 0.01
       await Bun.write(tamperedPath, JSON.stringify(original))
