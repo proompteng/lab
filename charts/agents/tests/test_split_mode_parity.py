@@ -166,6 +166,21 @@ class SplitModeParityTest(unittest.TestCase):
         self.assertEqual(deployment["template"]["spec"]["topologySpreadConstraints"], spread)
         self.assertEqual(budget["metadata"]["annotations"], {"test": "annotation"})
         self.assertEqual(budget["spec"], {"selector": deployment["selector"], "maxUnavailable": "50%"})
+        self.assertFalse(manifests["ServiceAccount", "anypi-auto-ontology-runner"]["automountServiceAccountToken"])
+        ingress = manifests["NetworkPolicy", GATEWAY]["spec"]["ingress"][0]
+        self.assertEqual(
+            ingress["from"][0]["podSelector"]["matchExpressions"][0]["values"],
+            ["codex", "google", "anypi"],
+        )
+        self.assertIn(
+            {
+                "apiGroups": ["agents.proompteng.ai"],
+                "resources": ["agentproviders"],
+                "resourceNames": ["codex", "google", "anypi"],
+                "verbs": ["get"],
+            },
+            manifests["Role", GATEWAY]["rules"],
+        )
         self.assertNotIn(
             ("PodDisruptionBudget", GATEWAY), render({"autoOntologyMcpGateway": {**gateway, "enabled": False}})
         )

@@ -55,7 +55,7 @@ rules:
     verbs: ["get"]
   - apiGroups: ["agents.proompteng.ai"]
     resources: ["agentproviders"]
-    resourceNames: ["codex", "google"]
+    resourceNames: ["codex", "google", "anypi"]
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -201,7 +201,7 @@ spec:
             matchExpressions:
               - key: agents.proompteng.ai/provider
                 operator: In
-                values: [codex, google]
+                values: [codex, google, anypi]
       ports:
         - port: 8080
           protocol: TCP
