@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
 import { parseArgs } from 'node:util'
 
@@ -7,6 +8,7 @@ import { Clock, Console, Data, Effect, FileSystem, Layer, Logger, Result, Schema
 import { canonicalHashV1Result } from '@/src/hash'
 import { strictParseOptions } from '@/src/schemas'
 import {
+  EquityKTrancheProfile,
   alpha58EquityKTranchePolicy,
   defaultEquityKTranchePolicy,
   type EquityKTranchePolicy,
@@ -36,6 +38,9 @@ export enum ShadowProfileFlag {
 }
 
 export const equityKTrancheShadowReceiptSchemaVersion = 'bayn.equity-ktranche-shadow-receipt.v1' as const
+export const equityKTranchePhaseStateSchemaVersion = 'bayn.equity-ktranche-phase-state.v1' as const
+
+export type EquityKTranchePhaseState = 'WARMUP' | 'STEADY_K4'
 
 const defaultBudgetCents = 250_000 // $2,500 (2.5% micro-experiment cap on $100k shadow equity)
 
@@ -43,6 +48,18 @@ const isProfileFlag = Schema.is(Schema.Enum(ShadowProfileFlag))
 
 const NullableFinite = Schema.NullOr(Schema.Finite)
 const SessionDateSchema = Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/))
+
+const PhaseStateFileSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(equityKTranchePhaseStateSchemaVersion),
+  experimentId: Schema.String,
+  profile: Schema.Enum(EquityKTrancheProfile),
+  policyHash: Schema.String,
+  symbols: Schema.Array(Schema.String),
+  lastSessionDate: SessionDateSchema,
+  recentSamePhaseTranches: Schema.Array(Schema.Array(Schema.Finite)),
+})
+
+export type EquityKTranchePhaseStateFile = typeof PhaseStateFileSchema.Type
 
 const ShadowInputSchema = Schema.Struct({
   sessionDate: SessionDateSchema,
@@ -67,6 +84,7 @@ export const usage = [
   'Usage: bun services/bayn/tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts',
   '  --input <context.json> --output <new-receipt.json>',
   '  [--mode shadow] [--profile ALPHA-58|ALPHA-50] [--capital-budget-usd 2500]',
+  '  [--state-file <phase-state.json>] [--require-steady-k4]',
   '  Equity K-tranche is OBSERVE/shadow-only and never submits broker orders.',
 ].join('\n')
 
@@ -82,12 +100,22 @@ export const parseOptions = (args: readonly string[]) =>
             input: { type: 'string' },
             output: { type: 'string' },
             'capital-budget-usd': { type: 'string' },
+            'state-file': { type: 'string' },
+            'require-steady-k4': { type: 'boolean', default: false },
           },
           tokens: true,
         }),
       catch: () => failure('config', usage),
     })
-    const { mode, profile, input, output, 'capital-budget-usd': budget } = values
+    const {
+      mode,
+      profile,
+      input,
+      output,
+      'capital-budget-usd': budget,
+      'state-file': stateFile,
+      'require-steady-k4': requireSteadyK4,
+    } = values
     if (mode !== Mode.Shadow) {
       return yield* Result.fail(
         failure('config', 'Equity K-tranche only supports --mode shadow; broker submission is forbidden'),
@@ -101,6 +129,7 @@ export const parseOptions = (args: readonly string[]) =>
       input.trim().length === 0 ||
       output === undefined ||
       output.trim().length === 0 ||
+      (stateFile !== undefined && stateFile.trim().length === 0) ||
       (budget !== undefined && !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,2})?$/.test(budget))
     ) {
       return yield* Result.fail(failure('config', usage))
@@ -117,6 +146,8 @@ export const parseOptions = (args: readonly string[]) =>
       input,
       output,
       capitalBudgetCents,
+      ...(stateFile === undefined ? {} : { stateFile }),
+      requireSteadyK4,
     }
   })
 
@@ -144,6 +175,9 @@ export type EquityKTrancheShadowReceipt = Readonly<{
   readonly inputSha256: string
   readonly planSha256: string
   readonly sessionDate: string
+  readonly trancheState: EquityKTranchePhaseState
+  readonly priorTrancheCount: number
+  readonly targetTrancheCount: number
   readonly capitalBudgetCents: number
   readonly grossNotionalMicros: string
   readonly netNotionalMicros: string
@@ -164,7 +198,10 @@ const resolvePolicy = (profile: ShadowProfileFlag) =>
 
 export const planEquityKTrancheShadow = (
   rawInput: unknown,
-  options: Pick<ShadowOptions, 'profile' | 'capitalBudgetCents'>,
+  options: Pick<ShadowOptions, 'profile' | 'capitalBudgetCents'> & {
+    readonly requireSteadyK4?: boolean
+    readonly persistedPhaseState?: EquityKTranchePhaseStateFile
+  },
   timestamp: string,
 ): Result.Result<EquityKTrancheShadowReceipt, EquityKTrancheShadowError> =>
   Result.gen(function* () {
@@ -178,13 +215,61 @@ export const planEquityKTrancheShadow = (
       Result.mapError((cause) => failure('input', 'Cannot hash equity K-tranche shadow input', cause)),
     )
     const policy = yield* resolvePolicy(options.profile)
+
+    let priorSamePhaseTranches: readonly (readonly number[])[]
+    if (options.persistedPhaseState !== undefined) {
+      if (decoded.priorSamePhaseTranches !== undefined) {
+        return yield* Result.fail(
+          failure(
+            'state',
+            'Cannot supply both --state-file and input.priorSamePhaseTranches; keep one phase-state owner',
+          ),
+        )
+      }
+      const state = options.persistedPhaseState
+      if (
+        state.profile !== policy.profile ||
+        state.policyHash !== policy.hash ||
+        state.experimentId !== policy.parameters.experimentId
+      ) {
+        return yield* Result.fail(
+          failure(
+            'state',
+            `Phase state profile/hash (${state.experimentId}) does not match ${policy.parameters.experimentId}`,
+          ),
+        )
+      }
+      if (
+        state.symbols.length !== policy.universe.length ||
+        state.symbols.some((symbol, idx) => symbol !== policy.universe[idx])
+      ) {
+        return yield* Result.fail(failure('state', 'Phase state symbols do not match the canonical policy universe'))
+      }
+      if (decoded.sessionDate <= state.lastSessionDate) {
+        return yield* Result.fail(
+          failure(
+            'state',
+            `Session date ${decoded.sessionDate} must be strictly after persisted lastSessionDate ${state.lastSessionDate}`,
+          ),
+        )
+      }
+      if (state.recentSamePhaseTranches.length > policy.parameters.trancheDepth - 1) {
+        return yield* Result.fail(
+          failure('state', `Phase state has too many prior tranches (${state.recentSamePhaseTranches.length})`),
+        )
+      }
+      priorSamePhaseTranches = state.recentSamePhaseTranches
+    } else {
+      priorSamePhaseTranches = decoded.priorSamePhaseTranches ?? []
+    }
+
     const market: EquityKTrancheMarketContext = {
       sessionDate: decoded.sessionDate,
       symbols: decoded.symbols,
       residualSeedScores: decoded.residualSeedScores,
       tugSeedScores: decoded.tugSeedScores,
       xbrlQualityScores: toFiniteOrNaN(decoded.xbrlQualityScores),
-      priorSamePhaseTranches: decoded.priorSamePhaseTranches ?? [],
+      priorSamePhaseTranches,
       risk: {
         available: decoded.risk.available,
         spyBeta: toFiniteOrNaN(decoded.risk.spyBeta),
@@ -203,6 +288,18 @@ export const planEquityKTrancheShadow = (
     const decision = yield* strategy
       .decide({ market })
       .pipe(Result.mapError((cause) => failure('strategy', cause.message, cause)))
+
+    const targetTrancheCount = policy.parameters.trancheDepth
+    const trancheState: EquityKTranchePhaseState =
+      decision.audit.trancheCount >= targetTrancheCount ? 'STEADY_K4' : 'WARMUP'
+    if (options.requireSteadyK4 === true && trancheState !== 'STEADY_K4') {
+      return yield* Result.fail(
+        failure(
+          'state',
+          `--require-steady-k4 requires ${targetTrancheCount} blended tranches, but only ${decision.audit.trancheCount} active (${priorSamePhaseTranches.length} prior)`,
+        ),
+      )
+    }
 
     const budgetMicros = BigInt(options.capitalBudgetCents) * BigInt(microsPerCent)
     const targets: EquityKTrancheShadowTargetLeg[] = []
@@ -262,6 +359,9 @@ export const planEquityKTrancheShadow = (
       policyHash: policy.hash,
       inputSha256,
       sessionDate: decision.sessionDate,
+      trancheState,
+      priorTrancheCount: priorSamePhaseTranches.length,
+      targetTrancheCount,
       capitalBudgetCents: options.capitalBudgetCents,
       grossNotionalMicros: grossNotionalMicros.toString(),
       netNotionalMicros: netNotionalMicros.toString(),
@@ -297,8 +397,43 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
       const parsed = yield* parseJson(rawText).pipe(
         Effect.mapError((cause) => failure('input', `Input file is not valid JSON: ${options.input}`, cause)),
       )
+
+      let persistedPhaseState: EquityKTranchePhaseStateFile | undefined
+      if (options.stateFile !== undefined) {
+        const exists = yield* fs
+          .exists(options.stateFile)
+          .pipe(Effect.mapError((cause) => failure('state', `Cannot inspect state file: ${options.stateFile}`, cause)))
+        if (exists) {
+          const stateRaw = yield* fs
+            .readFileString(options.stateFile)
+            .pipe(Effect.mapError((cause) => failure('state', `Cannot read state file: ${options.stateFile}`, cause)))
+          const stateJson = yield* parseJson(stateRaw).pipe(
+            Effect.mapError((cause) => failure('state', `State file is not valid JSON: ${options.stateFile}`, cause)),
+          )
+          persistedPhaseState = yield* Effect.fromResult(
+            Schema.decodeUnknownResult(
+              PhaseStateFileSchema,
+              strictParseOptions,
+            )(stateJson).pipe(
+              Result.mapError((cause) => failure('state', `Invalid phase state file: ${options.stateFile}`, cause)),
+            ),
+          )
+        }
+      }
+
       const timestamp = utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
-      const receipt = yield* Effect.fromResult(planEquityKTrancheShadow(parsed, options, timestamp))
+      const receipt = yield* Effect.fromResult(
+        planEquityKTrancheShadow(
+          parsed,
+          {
+            profile: options.profile,
+            capitalBudgetCents: options.capitalBudgetCents,
+            requireSteadyK4: options.requireSteadyK4,
+            ...(persistedPhaseState === undefined ? {} : { persistedPhaseState }),
+          },
+          timestamp,
+        ),
+      )
 
       const receiptFile = yield* fs
         .open(options.output, newPrivateFile)
@@ -313,29 +448,69 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
         Effect.ignore,
       )
 
+      if (options.stateFile !== undefined) {
+        const policy = yield* Effect.fromResult(resolvePolicy(options.profile))
+        const prior = persistedPhaseState?.recentSamePhaseTranches ?? []
+        const maxPrior = Math.max(0, policy.parameters.trancheDepth - 1)
+        const nextTranches = maxPrior === 0 ? [] : [...prior, receipt.currentTranche].slice(-maxPrior)
+        const nextState: EquityKTranchePhaseStateFile = {
+          schemaVersion: equityKTranchePhaseStateSchemaVersion,
+          experimentId: receipt.experimentId,
+          profile: receipt.profile,
+          policyHash: receipt.policyHash,
+          symbols: [...policy.universe],
+          lastSessionDate: receipt.sessionDate,
+          recentSamePhaseTranches: nextTranches,
+        }
+        const tmpStatePath = `${options.stateFile}.tmp.${process.pid}.${randomUUID()}`
+        const tmpFile = yield* fs
+          .open(tmpStatePath, newPrivateFile)
+          .pipe(
+            Effect.mapError((cause) => failure('state', `Cannot create temporary state file: ${tmpStatePath}`, cause)),
+          )
+        yield* writeRecord(tmpFile, nextState).pipe(
+          Effect.mapError((cause) => failure('state', `Failed writing phase state: ${tmpStatePath}`, cause)),
+          Effect.tapError(() => fs.remove(tmpStatePath).pipe(Effect.ignore)),
+        )
+        yield* fs.rename(tmpStatePath, options.stateFile).pipe(
+          Effect.mapError((cause) => failure('state', `Failed committing phase state: ${options.stateFile}`, cause)),
+          Effect.tapError(() => fs.remove(tmpStatePath).pipe(Effect.ignore)),
+        )
+        yield* fs.open(dirname(options.stateFile), { flag: 'r' }).pipe(
+          Effect.flatMap((dir) => dir.sync),
+          Effect.ignore,
+        )
+      }
+
       return receipt
     }),
   )
 
 if (import.meta.main) {
+  const args = process.argv.slice(2)
   NodeRuntime.runMain(
-    runEquityKTrancheShadow(Bun.argv.slice(2)).pipe(
-      Effect.tap((receipt) =>
-        Console.log(
-          JSON.stringify({
-            schemaVersion: receipt.schemaVersion,
-            experimentId: receipt.experimentId,
-            profile: receipt.profile,
-            sessionDate: receipt.sessionDate,
-            authority: receipt.authority,
-            grossNotionalMicros: receipt.grossNotionalMicros,
-            activeNames: receipt.audit.activeNames,
-            planSha256: receipt.planSha256,
-          }),
+    args.length === 1 && args[0] === '--help'
+      ? Console.log(usage)
+      : runEquityKTrancheShadow(args).pipe(
+          Effect.tap((receipt) =>
+            Console.log(
+              JSON.stringify({
+                schemaVersion: receipt.schemaVersion,
+                experimentId: receipt.experimentId,
+                profile: receipt.profile,
+                sessionDate: receipt.sessionDate,
+                trancheState: receipt.trancheState,
+                priorTrancheCount: receipt.priorTrancheCount,
+                targetTrancheCount: receipt.targetTrancheCount,
+                authority: receipt.authority,
+                grossNotionalMicros: receipt.grossNotionalMicros,
+                activeNames: receipt.audit.activeNames,
+                planSha256: receipt.planSha256,
+              }),
+            ),
+          ),
+          // @effect-diagnostics-next-line strictEffectProvide:off -- CLI entry point composes its platform layer once
+          Effect.provide(Layer.mergeAll(NodeFileSystem.layer, Logger.layer([Logger.consolePretty()]))),
         ),
-      ),
-      // @effect-diagnostics-next-line strictEffectProvide:off -- CLI entry point composes its platform layer once
-      Effect.provide(Layer.mergeAll(NodeFileSystem.layer, Logger.layer([Logger.consolePretty()]))),
-    ),
   )
 }

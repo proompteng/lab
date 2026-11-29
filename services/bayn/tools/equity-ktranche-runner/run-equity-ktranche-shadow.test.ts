@@ -92,7 +92,22 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       input: '/tmp/in.json',
       output: '/tmp/out.json',
       capitalBudgetCents: 1_000_000,
+      requireSteadyK4: false,
     })
+
+    const withState = Result.getOrThrow(
+      parseOptions([
+        '--input',
+        '/tmp/in.json',
+        '--output',
+        '/tmp/out.json',
+        '--state-file',
+        '/tmp/state.json',
+        '--require-steady-k4',
+      ]),
+    )
+    expect(withState.stateFile).toBe('/tmp/state.json')
+    expect(withState.requireSteadyK4).toBe(true)
 
     expect(
       Result.isFailure(
@@ -229,6 +244,95 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
         runEquityKTrancheShadow(['--input', inputPath, '--output', outputPath]).pipe(Effect.result),
       )
       expect(Result.isFailure(second)).toBe(true)
+    } finally {
+      await runtime.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('tracks WARMUP -> STEADY_K4 across 4 persisted phase-state sessions and enforces --require-steady-k4', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bayn-ktranche-state-'))
+    const runtime = ManagedRuntime.make(NodeFileSystem.layer)
+    try {
+      const statePath = join(dir, 'phase-state.json')
+      const dates = ['2023-08-01', '2023-09-01', '2023-10-02', '2023-11-01', '2023-12-01']
+
+      // Session 1 with --require-steady-k4 fails closed during warmup
+      const s1Input = join(dir, 's1.json')
+      await Bun.write(
+        s1Input,
+        JSON.stringify({ ...makeShadowInput(10, { includeMacroBeta: true }), sessionDate: dates[0] }),
+      )
+      const blockedWarmup = await runtime.runPromise(
+        runEquityKTrancheShadow([
+          '--input',
+          s1Input,
+          '--output',
+          join(dir, 'blocked.json'),
+          '--state-file',
+          statePath,
+          '--require-steady-k4',
+        ]).pipe(Effect.result),
+      )
+      expect(Result.isFailure(blockedWarmup)).toBe(true)
+
+      // Sessions 1..3 warm up (trancheCount 1, 2, 3), Session 4 reaches STEADY_K4 (4), Session 5 keeps sliding window of 3 prior tranches
+      for (let idx = 0; idx < dates.length; idx += 1) {
+        const inputPath = join(dir, `in-${idx}.json`)
+        const outputPath = join(dir, `out-${idx}.json`)
+        await Bun.write(
+          inputPath,
+          JSON.stringify({ ...makeShadowInput(100 + idx, { includeMacroBeta: true }), sessionDate: dates[idx] }),
+        )
+        const args = ['--input', inputPath, '--output', outputPath, '--state-file', statePath]
+        if (idx >= 3) args.push('--require-steady-k4')
+        const receipt = await runtime.runPromise(runEquityKTrancheShadow(args))
+        const expectedPrior = Math.min(idx, 3)
+        expect(receipt.priorTrancheCount).toBe(expectedPrior)
+        expect(receipt.audit.trancheCount).toBe(expectedPrior + 1)
+        expect(receipt.targetTrancheCount).toBe(4)
+        expect(receipt.trancheState).toBe(idx >= 3 ? 'STEADY_K4' : 'WARMUP')
+      }
+
+      expect(statSync(statePath).mode & 0o777).toBe(0o600)
+
+      // Duplicate/out-of-order sessionDate against state-file fails closed
+      const replayInput = join(dir, 'replay.json')
+      await Bun.write(
+        replayInput,
+        JSON.stringify({ ...makeShadowInput(999, { includeMacroBeta: true }), sessionDate: dates[4] }),
+      )
+      const replayResult = await runtime.runPromise(
+        runEquityKTrancheShadow([
+          '--input',
+          replayInput,
+          '--output',
+          join(dir, 'replay-out.json'),
+          '--state-file',
+          statePath,
+        ]).pipe(Effect.result),
+      )
+      expect(Result.isFailure(replayResult)).toBe(true)
+
+      // Profile drift against ALPHA-58 state-file fails closed
+      const driftInput = join(dir, 'drift.json')
+      await Bun.write(
+        driftInput,
+        JSON.stringify({ ...makeShadowInput(500, { includeMacroBeta: true }), sessionDate: '2023-12-29' }),
+      )
+      const driftResult = await runtime.runPromise(
+        runEquityKTrancheShadow([
+          '--profile',
+          'ALPHA-50',
+          '--input',
+          driftInput,
+          '--output',
+          join(dir, 'drift-out.json'),
+          '--state-file',
+          statePath,
+        ]).pipe(Effect.result),
+      )
+      expect(Result.isFailure(driftResult)).toBe(true)
     } finally {
       await runtime.dispose()
       rmSync(dir, { recursive: true, force: true })
