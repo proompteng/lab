@@ -31,6 +31,28 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  name: agents-colab-mcp-gateway-metrics
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agents-colab-mcp-gateway
+      app.kubernetes.io/instance: agents
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: observability-cluster-metrics-alloy
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
   name: agents-colab-mcp-runner-egress
 spec:
   # Preserve the Agents namespace's traffic-neutral policy for other runner traffic.
