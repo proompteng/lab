@@ -416,25 +416,30 @@ def prepare_sec_inputs(roster: Mapping[str, Sequence[str]], out: Path, *, throug
     _prepare_sec_inputs(roster, out, through)
 
 
+def resolve_ciks(client: SecClient, symbols: Sequence[str]) -> dict[str, tuple[str, ...]]:
+    mapping = client.json("https://www.sec.gov/files/company_tickers.json")
+    by_symbol = {entry["ticker"]: str(entry["cik_str"]).zfill(10) for entry in mapping.values()}
+    resolved = {}
+    for symbol in symbols:
+        lookup = "MRSH" if symbol == "MMC" else symbol
+        ciks = tuple(dict.fromkeys(cik for cik in (by_symbol.get(lookup), CIK_OVERRIDES.get(symbol)) if cik))
+        if not ciks or not all(_CIK.fullmatch(cik) for cik in ciks):
+            raise ValueError(f"No verified CIK for {symbol}")
+        resolved[symbol] = ciks
+    return resolved
+
+
 def _prepare_sec_inputs(roster: Mapping[str, Sequence[str]], out: Path, through: str) -> None:
     context = multiprocessing.get_context("spawn")
     request_clock = context.Value("d", 0.0)
     client = SecClient(request_clock)
-    mapping = client.json("https://www.sec.gov/files/company_tickers.json")
-    by_symbol = {entry["ticker"]: str(entry["cik_str"]).zfill(10) for entry in mapping.values()}
     symbols = sorted(symbol for group in roster.values() for symbol in group)
     if not symbols or len(set(symbols)) != len(symbols) or any(not re.fullmatch(r"[A-Z.-]+", s) for s in symbols):
         raise ValueError("Invalid SEC roster")
     out.mkdir(parents=True, exist_ok=True)
     budget = 99_000_000
 
-    def ciks_for(symbol: str) -> tuple[str, ...]:
-        lookup = "MRSH" if symbol == "MMC" else symbol
-        ciks = tuple(dict.fromkeys(cik for cik in (by_symbol.get(lookup), CIK_OVERRIDES.get(symbol)) if cik))
-        if not ciks:
-            raise ValueError(f"No verified CIK for {symbol}")
-        return ciks
-
+    by_symbol = resolve_ciks(client, symbols)
     existing = {path.name.removesuffix(".json.gz"): path for path in out.glob("*.json.gz")}
     for symbol, path in existing.items():
         prior = _read_json_gz(path)
@@ -446,7 +451,7 @@ def _prepare_sec_inputs(roster: Mapping[str, Sequence[str]], out: Path, through:
         max_workers=12, mp_context=context, initializer=_init_sec_worker, initargs=(request_clock,)
     ) as pool:
         for future in as_completed(
-            pool.submit(_ingest_symbol, symbol, ciks_for(symbol), through) for symbol in pending
+            pool.submit(_ingest_symbol, symbol, by_symbol[symbol], through) for symbol in pending
         ):
             data = future.result()
             blob = gzip.compress(json.dumps(data, allow_nan=False, separators=(",", ":")).encode(), mtime=0)
@@ -1483,9 +1488,11 @@ def _fold_benchmark(net: np.ndarray, masks: np.ndarray, device: str) -> tuple[np
 
 
 def _metrics(
-    net: np.ndarray, turnover: np.ndarray, short: np.ndarray, market: Market, selection: slice = slice(None)
+    net: np.ndarray, turnover: np.ndarray, short: np.ndarray, market: Market, selection: slice | None = None
 ) -> dict:
     from bayn_research.validation.cpcv import annualized_sharpe, compute_series_metrics
+
+    selection = slice(None) if selection is None else selection
 
     out = {}
     for i, bp in enumerate(COSTS):

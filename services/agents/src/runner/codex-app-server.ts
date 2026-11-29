@@ -71,7 +71,7 @@ export const readRunnerWorkspaceTmpfsBytes = async (path = '/workspace') => {
   return stats?.type === TMPFS_MAGIC ? (stats.blocks - stats.bfree) * stats.bsize : undefined
 }
 
-export type CodexAppServerRunnerStatus = {
+type CodexAppServerRunnerStatus = {
   provider: string
   adapter: 'codex-app-server'
   exitCode: number
@@ -128,7 +128,7 @@ export type RunCodexAppServerAdapterOptions = {
 
 export type { CommandOptions, CommandResult, CommandRunner } from './process-command'
 
-export type StartupPhase = 'git_checkout' | 'bun_bootstrap' | 'app_server_ready' | 'first_turn_started'
+type StartupPhase = 'git_checkout' | 'bun_bootstrap' | 'app_server_ready' | 'first_turn_started'
 export type ReportStartupPhase = (phase: StartupPhase, started: number, outcome?: string) => void
 
 export class CodexRunnerInputError extends Data.TaggedError('CodexRunnerInputError')<{
@@ -390,7 +390,7 @@ const isDirectory = async (path: string): Promise<boolean> => {
   }
 }
 
-export const RunnerCommandLive = Layer.succeed(RunnerCommand, {
+const RunnerCommandLive = Layer.succeed(RunnerCommand, {
   run: (command, args, options) =>
     Effect.tryPromise({
       try: (signal) =>
@@ -1231,7 +1231,7 @@ type CodexAppServerAdapterState = {
   readDiff?: Awaited<ReturnType<typeof createWorkspaceDiffReader>>
 }
 
-export const runCodexAppServerAdapterEffect = ({
+const runCodexAppServerAdapterEffect = ({
   spec,
   adapter,
   options,

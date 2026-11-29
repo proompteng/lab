@@ -13,4 +13,4 @@ resources:
 - gc-cronjob.yaml
 images:
 - name: registry.ide-newton.ts.net/lab/attic
-  digest: sha256:95ecd049636fca77fc8826a5230ca4a09e989297875a8d2cb04ef6958908814d
+  digest: sha256:7c050a2f68b17c8f952706758330929c471931b8ad24fc47071212571d446d38
