@@ -786,6 +786,22 @@ spec:
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.2.helm.valuesObject.template.spec.containers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.3.helm.valuesObject.template.spec.initContainers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.3.helm.valuesObject.template.spec.containers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.4.helm.valuesObject.template.spec.initContainers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.4.helm.valuesObject.template.spec.containers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.5.helm.valuesObject.template.spec.initContainers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.5.helm.valuesObject.template.spec.containers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.6.helm.valuesObject.template.spec.initContainers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.6.helm.valuesObject.template.spec.containers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
         - uses: git-commit
           as: commit
           config:
@@ -1664,6 +1680,8 @@ spec:
       value: registry.ide-newton.ts.net/lab/agents-shell
     - name: agentsCodexRunnerImage
       value: registry.ide-newton.ts.net/lab/agents-codex-runner
+    - name: anypiImage
+      value: registry.ide-newton.ts.net/lab/anypi
   requestedFreight:
     - origin:
         kind: Warehouse
@@ -1677,7 +1695,7 @@ spec:
       steps:
         - uses: fail
           as: validate-image-tags
-          if: '${{ imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsControlPlaneImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsShellImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsCodexRunnerImage).Tag }}'
+          if: '${{ imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsControlPlaneImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsShellImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsCodexRunnerImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.anypiImage).Tag }}'
           config:
             message: agents images must be built from the same commit
         - uses: git-clone
@@ -1747,6 +1765,12 @@ spec:
                 value: '${{ imageFrom(vars.agentsCodexRunnerImage).Tag }}'
               - key: runner.image.digest
                 value: '${{ imageFrom(vars.agentsCodexRunnerImage).Digest }}'
+        - uses: yaml-update
+          config:
+            path: ./out/argocd/applications/agents/anypi-agentprovider.yaml
+            updates:
+              - key: spec.workload.image
+                value: '${{ vars.anypiImage }}:${{ imageFrom(vars.anypiImage).Tag }}@${{ imageFrom(vars.anypiImage).Digest }}'
         - uses: git-commit
           as: commit
           config:
@@ -2165,7 +2189,7 @@ spec:
                 newName: ${{ vars.brokerFeedImageRepo }}
                 digest: ${{ imageFrom(vars.brokerFeedImageRepo).Digest }}
         - uses: yaml-update
-          if: ${{ outputs.baynLineage.mandate != '' }}
+          if: ${{ outputs.baynLineage.mandate != '' && outputs.baynDeployment.lineageIndex != nil && outputs.baynDeployment.lineageIndex != '' && outputs.baynDeployment.lineageIndex != '-1' && outputs.baynDeployment.lineageIndex != '<nil>' }}
           config:
             path: ./out/argocd/applications/bayn/deployment.yaml
             updates:
@@ -2191,7 +2215,7 @@ spec:
               - name: digestIndex
                 fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'BAYN_IMAGE_DIGEST'))
         - uses: yaml-update
-          if: ${{ outputs.baynLineage.mandate != '' }}
+          if: ${{ outputs.baynLineage.mandate != '' && outputs.baynController.lineageIndex != nil && outputs.baynController.lineageIndex != '' && outputs.baynController.lineageIndex != '-1' && outputs.baynController.lineageIndex != '<nil>' }}
           config:
             path: ./out/argocd/applications/bayn/execution-controller.yaml
             updates:
@@ -2221,7 +2245,7 @@ spec:
               - name: generationIndex
                 fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'BAYN_EXECUTION_ACTIVATION_GENERATION'))
         - uses: yaml-update
-          if: ${{ outputs.baynLineage.mandate != '' }}
+          if: ${{ outputs.baynLineage.mandate != '' && outputs.baynActivation.lineageIndex != nil && outputs.baynActivation.lineageIndex != '' && outputs.baynActivation.lineageIndex != '-1' && outputs.baynActivation.lineageIndex != '<nil>' }}
           config:
             path: ./out/argocd/applications/bayn/execution-activation.yaml
             updates:

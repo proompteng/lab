@@ -214,21 +214,31 @@ const collectPodRunnerStatuses = async (
   return statuses
 }
 
-export const extractRunnerStatusFromJobPods = async (
+export const observeJobRunner = async (
   kube: Pick<KubernetesClient, 'list' | 'logs'>,
   namespace: string,
   jobName: string,
   preferredStatuses: RunnerTerminalPhase[] = [],
 ) => {
+  const pods = await listJobPods(kube, namespace, jobName)
   const candidates: RunnerTerminalStatus[] = []
-  for (const pod of await listJobPods(kube, namespace, jobName)) {
+  const pod = pods[0]
+  const containers = readNested(pod, ['status', 'containerStatuses'])
+  const runner = Array.isArray(containers) ? containers.find((entry) => asRecord(entry)?.name === 'agent-runner') : null
+  const podFailure =
+    readNested(pod, ['status', 'reason']) === 'Evicted'
+      ? { reason: 'Evicted', message: asString(readNested(pod, ['status', 'message'])) ?? 'AgentRun pod was evicted' }
+      : readNested(runner, ['state', 'terminated', 'reason']) === 'OOMKilled'
+        ? { reason: 'OOMKilled', message: 'AgentRun runner exceeded its memory budget' }
+        : null
+  for (const pod of pods) {
     candidates.push(...(await collectPodRunnerStatuses(pod, kube, namespace)))
   }
   for (const preferred of preferredStatuses) {
     const match = candidates.find((candidate) => candidate.status === preferred)
-    if (match) return match
+    if (match) return { status: match, podFailure }
   }
-  return candidates[0] ?? null
+  return { status: candidates[0] ?? null, podFailure }
 }
 
 export const runnerStatusToTerminalOutcome = (status: RunnerTerminalStatus): RunnerTerminalOutcome => {

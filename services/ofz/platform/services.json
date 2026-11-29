@@ -79,8 +79,8 @@
         },
         {
           "kind": "google.project",
-          "id": "952507162578",
-          "name": "proompteng-ai"
+          "id": "37320590868",
+          "name": "proompteng"
         }
       ],
       "initial_clients": ["tengri-web", "opencode"],

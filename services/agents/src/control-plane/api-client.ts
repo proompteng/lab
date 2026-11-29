@@ -97,11 +97,6 @@ export const createIdempotencyKey = () => {
   return formatUuidV4(bytes)
 }
 
-export const fetchPrimitiveDefinitions = async () => {
-  const response = await assertOk(await fetch('/api/primitives'))
-  return (await response.json()) as PrimitiveListResponse
-}
-
 export type PrimitiveResourceQuery = {
   namespace?: string
   phase?: string

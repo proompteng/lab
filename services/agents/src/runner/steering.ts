@@ -1,0 +1,260 @@
+import { readFile } from 'node:fs/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+import { createActor } from 'xstate'
+
+import {
+  type AgentRunSteeringDirective,
+  type SteeringAck,
+  agentRunSteeringDirectiveSchema,
+  steeringDirectivesSchema,
+  steeringPath,
+} from '../steering/schema'
+
+import { waitWithSignal } from './shutdown'
+import { steeringMachine, type TerminalAck } from './steering-machine'
+import type { createRunnerTelemetry } from './telemetry'
+
+const POLL_MS = 2_500
+const HTTP_TIMEOUT_MS = 2_000
+const ACTION_TIMEOUT_MS = 8_000
+
+type Directive = AgentRunSteeringDirective
+
+export type SteeringTransport = {
+  list: (after: number, signal: AbortSignal) => Promise<Directive[]>
+  ack: (id: string, value: SteeringAck, signal: AbortSignal) => Promise<Directive>
+}
+
+class SteeringRequestError extends Error {
+  constructor(readonly status: number) {
+    super('Steering API returned HTTP ' + status)
+  }
+}
+
+export const createSteeringTransport = (env: NodeJS.ProcessEnv): SteeringTransport | undefined => {
+  const {
+    AGENTS_STEERING_RUNNER_URL: base,
+    AGENTS_STEERING_TOKEN_PATH: tokenPath,
+    AGENT_RUN_NAME: name,
+    AGENT_RUN_NAMESPACE: namespace,
+    AGENT_RUN_UID: uid,
+  } = env
+  if (!base || !tokenPath || !name || !namespace || !uid) return undefined
+  const request = async (path: string, signal: AbortSignal, body?: SteeringAck) => {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(HTTP_TIMEOUT_MS)])
+    // The kubelet rotates this Pod-bound token. Never log it or send it through a redirect.
+    const token = (await readFile(tokenPath, { encoding: 'utf8', signal: deadline })).trim()
+    const response = await fetch(new URL(path, base), {
+      method: body ? 'POST' : 'GET',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-agent-run-uid': uid },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: deadline,
+      redirect: 'error',
+    })
+    if (!response.ok) throw new SteeringRequestError(response.status)
+    return response.json()
+  }
+  return {
+    list: async (after, signal) => {
+      const result = await request(`${steeringPath(name, namespace)}&runner=true&after=${after}`, signal)
+      return steeringDirectivesSchema.parse(result.directives)
+    },
+    ack: async (id, ack, signal) => {
+      const result = await request(steeringPath(name, namespace, `steering/${id}/ack`), signal, ack)
+      return agentRunSteeringDirectiveSchema.parse(result.directive)
+    },
+  }
+}
+
+type ActiveSteering = (directive: Directive, signal: AbortSignal) => Promise<'applied' | 'follow-up'>
+
+export const steeringPrompt = (directives: readonly Directive[]) =>
+  directives.map(({ seq, message }) => `[SUPERVISOR STEERING #${seq}]: ${message}`).join('\n\n')
+
+export const createRunnerSteering = ({
+  transport,
+  telemetry,
+  signal: externalSignal,
+  pollIntervalMs = POLL_MS,
+}: {
+  transport: SteeringTransport
+  telemetry: Pick<ReturnType<typeof createRunnerTelemetry>, 'steeringEvent' | 'setPaused' | 'observe'>
+  signal?: AbortSignal
+  pollIntervalMs?: number
+}) => {
+  const controller = new AbortController()
+  const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal
+  const machine = createActor(steeringMachine)
+  machine.on('directive', ({ directive, status }) => telemetry.steeringEvent(directive, status))
+  machine.on('paused', ({ value }) => telemetry.setPaused(value))
+  machine.start()
+  const snapshot = () => machine.getSnapshot()
+  const send = machine.send.bind(machine)
+  const isOpen = () => snapshot().matches('open')
+  let active: ActiveSteering | undefined
+  let pause: ((signal: AbortSignal) => Promise<void>) | undefined
+  let inFlight: Promise<void> | undefined
+  let reportedFailure = false
+  let timer: ReturnType<typeof setInterval> | undefined
+
+  const abort = () => {
+    clearInterval(timer)
+    send({ type: 'abort' })
+  }
+  if (signal.aborted) abort()
+  else signal.addEventListener('abort', abort, { once: true })
+
+  const isMissing = (error: unknown) => error instanceof SteeringRequestError && error.status === 404
+
+  const flushAcks = async (flushSignal: AbortSignal) => {
+    for (const [id, item] of snapshot().context.work) {
+      if (item.stage !== 'ack') continue
+      flushSignal.throwIfAborted()
+      try {
+        await transport.ack(id, item.ack, flushSignal)
+      } catch (error) {
+        // The durable ack may have succeeded before the terminal entry was evicted.
+        if (!isMissing(error)) throw error
+      }
+      send({ type: 'acknowledged', id })
+    }
+  }
+  const apply = async (received: Directive) => {
+    const actionSignal = AbortSignal.any([signal, AbortSignal.timeout(ACTION_TIMEOUT_MS)])
+    const { id, mode, seq } = received
+    const result = (value: 'applied' | 'follow-up' | 'rejected', note?: string) =>
+      send({ type: 'result', id, result: value, note })
+    try {
+      actionSignal.throwIfAborted()
+      if (mode === 'pause' || mode === 'resume') {
+        if (mode === 'pause' && seq > snapshot().context.gateSeq && !snapshot().hasTag('holding') && pause) {
+          await waitWithSignal(pause(actionSignal), actionSignal)
+        }
+        result('applied', mode === 'pause' ? 'Hold at the next turn boundary' : undefined)
+      } else if (
+        active &&
+        (mode === 'interrupt' || ![...snapshot().context.work.values()].some(({ stage }) => stage === 'queued')) &&
+        (await waitWithSignal(active(received, actionSignal), actionSignal)) === 'applied'
+      ) {
+        result('applied')
+      } else {
+        result('follow-up')
+      }
+    } catch {
+      result('rejected', 'Provider did not confirm steering')
+    }
+  }
+  const receive = async () => {
+    const list = await transport.list(snapshot().context.after, signal)
+    let failure: { cause: unknown } | undefined
+    let checkpoint = snapshot().context.after
+    // An uncertain delivery can be retried, but it must not block a later resume.
+    // Only checkpoint the processed prefix; the machine remembers later claims across polls.
+    for (const directive of list.toSorted((a, b) => a.seq - b.seq)) {
+      if (!isOpen()) break
+      if (directive.status === 'applied') {
+        send({ type: 'gate', directive })
+        continue
+      }
+      const offer = { type: 'offer', directive } as const
+      if (snapshot().can(offer)) {
+        send(offer)
+        const { id } = directive
+        try {
+          const received = await transport.ack(id, { status: 'delivered' }, signal)
+          if (
+            received.id !== id ||
+            received.seq !== directive.seq ||
+            received.mode !== directive.mode ||
+            received.status === 'queued'
+          ) {
+            throw new Error('Steering delivery acknowledgement does not match the directive')
+          }
+          send({ type: 'claim', id, result: received.status === 'delivered' ? 'delivered' : 'missing' })
+        } catch (error) {
+          const missing = isMissing(error)
+          send({ type: 'claim', id, result: missing ? 'missing' : 'retry' })
+          if (!missing) failure ??= { cause: error }
+        }
+        const delivering = snapshot().context.delivery
+        if (isOpen() && delivering?.stage === 'applying') await apply(delivering.directive)
+      }
+      if (failure === undefined) checkpoint = Math.max(checkpoint, directive.seq)
+    }
+    send({ type: 'checkpoint', after: checkpoint })
+    if (failure) throw failure.cause
+  }
+  const poll = () => {
+    if (!isOpen()) return Promise.resolve()
+    inFlight ??= receive()
+      .finally(() => flushAcks(signal))
+      .then(
+        () => {
+          reportedFailure = false
+        },
+        () => {
+          if (!reportedFailure && !signal.aborted) {
+            telemetry.observe({
+              method: 'error',
+              params: { error: { message: 'Steering queue temporarily unavailable' } },
+            })
+            reportedFailure = true
+          }
+        },
+      )
+      .finally(() => {
+        inFlight = undefined
+      })
+    return inFlight
+  }
+
+  const seal = () => {
+    send({ type: 'seal' })
+    clearInterval(timer)
+  }
+  return {
+    machine,
+    start: () => {
+      if (!isOpen()) return
+      timer ??= setInterval(() => void poll(), pollIntervalMs)
+      timer.unref()
+    },
+    seal,
+    setPauseHandler: (handler: typeof pause) => {
+      pause = handler
+    },
+    setActive: (handler: typeof active) => {
+      active = handler
+    },
+    boundary: async () => {
+      await poll()
+      while (snapshot().hasTag('holding')) {
+        send({ type: 'boundary' })
+        await sleep(pollIntervalMs, undefined, { signal })
+        await poll()
+      }
+      signal.throwIfAborted()
+      if (!isOpen()) return []
+      const queued = [...snapshot().context.work.values()]
+        .filter(({ stage }) => stage === 'queued')
+        .map(({ directive }) => directive)
+        .sort((a, b) => a.seq - b.seq)
+      send({ type: 'take' })
+      return queued
+    },
+    settle: (directives: readonly Directive[], status: TerminalAck['status'], note?: string) => {
+      const ack = { status, ...(note ? { note } : {}) }
+      for (const { id } of directives) send({ type: 'settle', id, ack })
+    },
+    close: async (flushSignal?: AbortSignal) => {
+      seal()
+      if (flushSignal && !flushSignal.aborted && !signal.aborted) {
+        const deadline = AbortSignal.any([flushSignal, AbortSignal.timeout(2_500)])
+        await waitWithSignal(inFlight ?? Promise.resolve(), deadline).catch(() => undefined)
+        if (!deadline.aborted) await waitWithSignal(flushAcks(deadline), deadline).catch(() => undefined)
+      }
+      controller.abort()
+    },
+  }
+}

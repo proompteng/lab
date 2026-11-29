@@ -13,69 +13,14 @@ import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
-import { armedNativeProtectionRequiresStopCancellation } from './position-protection-interpreter'
+import {
+  armedNativeProtectionRequiresStopCancellation,
+  decidePositionProtection,
+} from '../execution/position-protection'
+
+import { buildLongStopTarget } from './position-protection.test-support'
 
 describe('armed native protection IEX stop confirmation', () => {
-  const buildLongStopTarget = (
-    quoteTransform: (
-      bid: number,
-      stopPrice: number,
-    ) => {
-      readonly feed?: 'iex' | 'sip'
-      readonly bidPrice: number
-      readonly askPrice: number
-      readonly bidSize?: number
-      readonly askSize?: number
-    },
-  ) => {
-    const held = nativeJevFixture(JevPurpose.Manage, '2026-09-04T14:30:32.000Z')
-    if (held.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
-    const plan = Result.getOrThrow(jevManagedExitPlan(held.portfolio))
-    const observedAt = held.observation.payload.observedAt
-    const query = Result.getOrThrow(
-      jevPricingQuery(
-        held.draft,
-        held.protocol,
-        held.snapshot.manifest.calendar,
-        observedAt,
-        ['AAPL'],
-        IntradaySnapshotPurpose.Liquidation,
-      ),
-    )
-    const raw = makeIntradayMomentumTestSnapshot(held.protocol, { ...query, archiveWatermarks: [] }, { AAPL: -0.02 })
-    const stopPrice = Number(plan.levels.stopPriceMicros) / 1_000_000
-    const nextRaw = {
-      ...raw,
-      quotes: raw.quotes.map((quote) => {
-        const next = quoteTransform(quote.bidPrice, stopPrice)
-        return {
-          ...quote,
-          ...(next.feed === undefined ? {} : { feed: next.feed }),
-          bidPrice: next.bidPrice,
-          askPrice: next.askPrice,
-          ...(next.bidSize === undefined ? {} : { bidSize: next.bidSize }),
-          ...(next.askSize === undefined ? {} : { askSize: next.askSize }),
-        }
-      }),
-    }
-    const snapshot = streamingFixtureFromRaw(nextRaw, query).snapshot
-    const target = Result.getOrThrow(
-      decideJevExit({
-        cycleId: held.draft.identity.cycleId,
-        sessionDate: held.snapshot.manifest.sessionDate,
-        protocol: held.protocol,
-        portfolio: held.portfolio,
-        observedAt,
-        trigger: {
-          reason: JevExitReason.ProtectiveStop,
-          manifest: snapshot.manifest,
-          rows: Result.getOrThrow(persistIntradayRecordRows(snapshot)),
-        },
-      }),
-    )
-    return { plan, target }
-  }
-
   const buildShortStopTarget = (
     quoteTransform: (stopPrice: number) => {
       readonly feed?: 'iex' | 'sip'
@@ -241,13 +186,36 @@ describe('armed native protection IEX stop confirmation', () => {
     }
   })
 
-  test('fails safe and cancels armed protection when opposite IEX size is zero', () => {
+  test('zero opposite IEX size cannot authorize removing healthy native protection', () => {
     const { plan, target } = buildLongStopTarget((_bid, stopPrice) => ({
       bidPrice: stopPrice - 0.1,
       askPrice: stopPrice + 0.15,
       askSize: 0,
     }))
-    expect(armedNativeProtectionRequiresStopCancellation(target, plan)).toBe(true)
+    expect(armedNativeProtectionRequiresStopCancellation(target, plan)).toBe(false)
+    const quantityAtoms = BigInt(plan.maximumQuantityAtoms)
+    const facts = {
+      plan,
+      entry: { _tag: 'Settled' as const },
+      protection: {
+        _tag: 'Armed' as const,
+        intentId: 'native-stop',
+        method: 'BRACKET' as const,
+        quantityAtoms,
+        stopPriceMicros: BigInt(plan.levels.stopPriceMicros),
+        stopLimitPriceMicros: BigInt(plan.levels.stopLimitPriceMicros),
+        profitLimitPriceMicros: BigInt(plan.levels.profitLimitPriceMicros),
+      },
+      quantityAtoms,
+      exitDue: false,
+      exitTarget: target,
+      observedAt: target.observedAt,
+    }
+    expect(decidePositionProtection(facts)).toEqual({ _tag: 'Wait', reason: 'IEX_STOP_UNCONFIRMED' })
+    expect(decidePositionProtection({ ...facts, exitDue: true })).toEqual({
+      _tag: 'CancelProtection',
+      intentId: 'native-stop',
+    })
   })
 
   test('defers canceling armed short protection for wide single-sided IEX ask spikes while bid stays below stop', () => {

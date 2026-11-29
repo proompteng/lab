@@ -57,6 +57,8 @@ spec:
           image: opencode-main
           command: [node, /app/opencode/research.js]
           env:
+            - name: BAYN_OPENCODE_BINARY
+              value: /app/opencode/opencode
             - name: BAYN_EGRESS_PROXY
               value: http://bayn-egress-proxy.bayn.svc.cluster.local:3129
           ports:
@@ -136,6 +138,28 @@ spec:
         - port: 4096
           protocol: TCP
   egress:
+    # The backend on 3001 trusts the frontend's identity headers; do not expose it here.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: auto-ontology
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: auto-ontology
+              app.kubernetes.io/component: frontend
+      ports:
+        - port: 3000
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: auto-ontology
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: auto-ontology-mcp
+      ports:
+        - port: 3003
+          protocol: TCP
     - to:
         - namespaceSelector:
             matchLabels:

@@ -1,33 +1,29 @@
-import { spawn } from 'node:child_process'
+import childProcess from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
 
-import { CodexAppServerClient } from './app-server-client'
-
-vi.mock('node:child_process', () => ({
-  spawn: vi.fn(),
-}))
+import { CodexAppServerBootstrapTimeoutError, CodexAppServerClient } from './app-server-client'
 
 class FakeChildProcess extends EventEmitter {
+  pid = 1
+  exitCode: number | null = null
+  signalCode: NodeJS.Signals | null = null
   stdin = new PassThrough()
   stdout = new PassThrough()
   stderr = new PassThrough()
   killed = false
 
-  kill(): boolean {
+  kill(signal: NodeJS.Signals = 'SIGTERM'): boolean {
     this.killed = true
-    this.emit('exit', 0, null)
+    this.signalCode = signal
+    this.emit('exit', null, signal)
     return true
   }
 }
 
-const spawnMock = spawn as unknown as {
-  mock: { calls: unknown[][] }
-  mockReturnValue: (value: unknown) => void
-  mockReset: () => void
-}
+let spawnMock: MockInstance<typeof childProcess.spawn>
 
 const writeLine = (child: FakeChildProcess, payload: unknown) => {
   child.stdout.write(Buffer.from(`${JSON.stringify(payload)}\n`))
@@ -158,7 +154,7 @@ const respondToGoalSet = async (child: FakeChildProcess, inspect?: (request: Jso
 
 const setupClient = (options: ConstructorParameters<typeof CodexAppServerClient>[0] = {}) => {
   const child = new FakeChildProcess()
-  spawnMock.mockReturnValue(child as unknown as ReturnType<typeof spawn>)
+  spawnMock.mockReturnValue(child as unknown as ReturnType<typeof childProcess.spawn>)
   const client = new CodexAppServerClient({ logger: () => {}, ...options })
   return { child, client }
 }
@@ -190,11 +186,59 @@ const withTimeout = async <T>(promise: Promise<T>, label: string): Promise<T> =>
 
 describe('CodexAppServerClient v2 notifications', () => {
   beforeEach(() => {
-    spawnMock.mockReset()
+    spawnMock = vi.spyOn(childProcess, 'spawn')
   })
 
   afterEach(() => {
-    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('allows 60 seconds for the initialize handshake before stopping the child', async () => {
+    const schedule = vi.spyOn(globalThis, 'setTimeout')
+    const { child, client } = setupClient()
+    const readiness = client.ensureReady().catch((error) => error)
+    try {
+      const [expire, timeoutMs] = schedule.mock.calls[0] ?? []
+      expect(timeoutMs).toBe(60_000)
+      expect(child.killed).toBe(false)
+      expire?.()
+
+      expect(await readiness).toBeInstanceOf(CodexAppServerBootstrapTimeoutError)
+      expect(child.killed).toBe(true)
+    } finally {
+      client.stop()
+    }
+  })
+
+  it('waits for child exit and escalates if startup shutdown ignores SIGTERM', async () => {
+    const gracePeriod = new AbortController()
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(gracePeriod.signal)
+    const { child, client } = setupClient()
+    const readiness = client.ensureReady().catch((error) => error)
+    const forced = Promise.withResolvers<void>()
+    const kill = vi.spyOn(child, 'kill').mockImplementation((signal) => {
+      child.killed = true
+      if (signal === 'SIGKILL') forced.resolve()
+      return true
+    })
+
+    const stopping = client.stopAndWait()
+    expect(kill).toHaveBeenCalledTimes(1)
+    gracePeriod.abort()
+    await forced.promise
+    expect(kill).toHaveBeenLastCalledWith('SIGKILL')
+    child.signalCode = 'SIGKILL'
+    child.emit('exit', null, child.signalCode)
+    await stopping
+    expect(await readiness).toMatchObject({ message: expect.stringContaining('SIGKILL') })
+  })
+
+  it('propagates child spawn errors instead of treating them as bootstrap timeouts', async () => {
+    const { child, client } = setupClient()
+    const error = new Error('spawn codex ENOENT')
+    const ready = client.ensureReady()
+    child.emit('error', error)
+    await expect(ready).rejects.toBe(error)
   })
 
   it('observes continuation notifications after the requested turn stream has closed', async () => {
@@ -218,8 +262,82 @@ describe('CodexAppServerClient v2 notifications', () => {
       params: { threadId: 'thread-observed', turnId: 'next-turn', tokenUsage: { total: { totalTokens: 42 } } },
     }
     writeLine(child, continuation)
-    await vi.waitFor(() => expect(observed).toHaveBeenCalledWith(continuation))
+    expect(observed).toHaveBeenCalledWith(continuation)
     client.stop()
+  })
+
+  it('binds sparse item notifications and keeps reasoning, quota, usage and tools flowing without info chatter', async () => {
+    const observed = vi.fn()
+    const logger = vi.fn()
+    const { child, client } = setupClient({ onNotification: observed, logger })
+    try {
+      await respondToInitialize(child)
+      const started = client.runTurnStream('task')
+      await respondToThreadStart(child, 'thread-1')
+      await respondToTurnStart(child, 'turn-1')
+      const { stream } = await started
+      const send = (method: string, params: unknown) => writeLine(child, { method, params })
+      send('item/started', { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'reasoning', type: 'reasoning' } })
+      send('item/reasoning/summaryPartAdded', { itemId: 'reasoning', summaryIndex: 0 })
+      send('item/reasoning/summaryTextDelta', { itemId: 'reasoning', delta: 'known item' })
+      send('item/reasoning/summaryTextDelta', { itemId: 'other', threadId: 'different-thread', delta: 'wrong thread' })
+      send('item/reasoning/summaryTextDelta', { itemId: 'unbound', delta: 'single-stream fallback' })
+      send('account/rateLimits/updated', { rateLimits: { primary: null, secondary: null } })
+      send('thread/tokenUsage/updated', { threadId: 'thread-1', tokenUsage: { total: { inputTokens: 2 } } })
+      send('item/completed', {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: {
+          id: 'cmd',
+          type: 'commandExecution',
+          command: 'test',
+          exitCode: 0,
+        },
+      })
+      send('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } })
+      expect(await drainStream(stream)).toEqual([
+        { type: 'reasoning', delta: 'known item' },
+        { type: 'reasoning', delta: 'single-stream fallback' },
+        { type: 'rate_limits', rateLimits: { primary: null, secondary: null } },
+        { type: 'usage', usage: { total: { inputTokens: 2 } } },
+        expect.objectContaining({ type: 'tool', toolKind: 'command', id: 'cmd' }),
+      ])
+      expect(observed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          params: {
+            itemId: 'reasoning',
+            turnId: 'turn-1',
+            threadId: 'thread-1',
+            delta: 'known item',
+          },
+        }),
+      )
+      expect(observed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inferredTurn: true,
+          params: {
+            itemId: 'unbound',
+            turnId: 'turn-1',
+            threadId: 'thread-1',
+            delta: 'single-stream fallback',
+          },
+        }),
+      )
+      expect(
+        logger.mock.calls
+          .filter(([, message]) =>
+            [
+              'inferring turn for notification without turnId',
+              'agent reasoning delta',
+              'account rate limits updated',
+              'codex app-server notification',
+            ].includes(message),
+          )
+          .map(([level]) => level),
+      ).toEqual(Array(6).fill('debug'))
+    } finally {
+      client.stop()
+    }
   })
 
   it('opts into experimental app-server APIs during initialize', async () => {
@@ -304,26 +422,6 @@ describe('CodexAppServerClient v2 notifications', () => {
     })
     expect(onAttestationGenerate).toHaveBeenCalledWith({})
 
-    client.stop()
-  })
-
-  it('responds to current time requests with whole Unix seconds', async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-07-17T08:30:45.999Z'))
-    const { child, client } = setupClient()
-    await respondToInitialize(child)
-    await client.ensureReady()
-
-    writeLine(child, {
-      id: 41,
-      method: 'currentTime/read',
-      params: { threadId: 'thread-1' },
-    })
-
-    await expect(nextMessage(child)).resolves.toEqual({
-      id: 41,
-      result: { currentTimeAt: 1_784_277_045 },
-    })
     client.stop()
   })
 
@@ -903,6 +1001,130 @@ describe('CodexAppServerClient v2 notifications', () => {
     client.stop()
   })
 
+  it('routes active deltas and releases all turn entries across 1,024 seeded notification sequences', async () => {
+    for (let seed = 1; seed <= 1_024; seed++) {
+      let state = seed
+      const roll = (n: number) => {
+        state ^= state << 13
+        state ^= state >>> 17
+        state ^= state << 5
+        return (state >>> 0) % n
+      }
+      const { child, client } = setupClient()
+      const threadId = 'chaos-thread'
+      const notify = (method: string, params: object) => ({ method, params })
+      const turn = (id: string, status: 'inProgress' | 'completed') => ({ id, status, items: [], error: null })
+      const ended = (id: string) => notify('turn/completed', { threadId, turn: turn(id, 'completed') })
+      const started = (id: string) => notify('turn/started', { threadId, turn: turn(id, 'inProgress') })
+      const delta = (text: string, identity: object) => notify('item/agentMessage/delta', { delta: text, ...identity })
+      try {
+        await respondToInitialize(child)
+        const first = client.runTurnStream('first')
+        await respondToThreadStart(child, threadId)
+        await respondToTurnStart(child, 'old')
+        const { stream: old } = await first
+        writeLines(child, [
+          started('old'),
+          delta('first', { threadId, turnId: 'old', itemId: 'old-item' }),
+          ended('old'),
+        ])
+        await drainStream(old)
+
+        const next = client.runTurnStream('second', { threadId })
+        await respondToThreadResume(child, threadId)
+        const request = await nextRequest(child)
+        expect(request.method).toBe('turn/start')
+        const expected: { type: string; delta: string }[] = []
+        const events: unknown[] = []
+        for (let index = 0; index < 12; index++) {
+          const text = `active-${seed}-${index}`
+          const identity = [
+            { threadId, turnId: 'new', itemId: 'active-item' },
+            { threadId, itemId: 'active-item' },
+            { itemId: 'active-item' },
+            {},
+          ][roll(4)]!
+          const message = delta(text, identity)
+          if (roll(2)) events.push(started('old'))
+          if (roll(2)) events.push(ended('old'))
+          if (roll(3) === 0)
+            events.push(
+              notify('error', {
+                threadId,
+                turnId: 'old',
+                willRetry: false,
+                error: { message: 'late failure' },
+              }),
+            )
+          events.push(delta('late explicit', { threadId, turnId: 'old', itemId: 'late-item' }))
+          if (roll(2)) events.push(delta('late sparse', { itemId: roll(2) ? 'old-item' : 'late-item' }))
+          if (roll(2)) events.push(started('new'))
+          events.push(message)
+          if (roll(2)) events.push(message)
+          expected.push({ type: 'message', delta: text })
+        }
+        if (roll(4) === 0) {
+          writeLines(child, events)
+          client.stop()
+          await expect(next, `seed ${seed} pending close`).rejects.toThrow()
+        } else {
+          const split = roll(events.length)
+          const stopMidTurn = roll(2) === 0
+          const responseId = roll(4) === 0 ? 'provisional' : 'new'
+          writeLines(child, [
+            ...events.slice(0, split),
+            ...(responseId === 'provisional' ? [started('new')] : []),
+            { id: request.id, result: { turn: turn(responseId, 'inProgress') } },
+            ...events.slice(split),
+            ...(stopMidTurn ? [] : [ended('new'), ended('new')]),
+          ])
+          if (stopMidTurn) {
+            if (roll(2)) vi.spyOn(child, 'kill').mockReturnValue(true)
+            client.stop()
+          }
+          const { stream, turnId } = await next
+          expect(turnId, `seed ${seed}`).toBe('new')
+          const observed: unknown[] = []
+          const consume = async () => {
+            for await (const value of stream) observed.push(value)
+          }
+          if (stopMidTurn)
+            await expect(withTimeout(consume(), `seed ${seed} close`)).rejects.toThrow(/codex app-server/)
+          else await withTimeout(consume(), `seed ${seed} completion`)
+          expect(observed, `seed ${seed}`).toEqual(expected)
+          client.stop()
+        }
+        writeLines(child, [ended('new'), delta('after close', { threadId, turnId: 'new', itemId: 'zombie' })])
+        expect(client['turnStreams'].size, `seed ${seed}`).toBe(0)
+        expect(client['pendingTurnStreams'].size, `seed ${seed}`).toBe(0)
+        expect(client['itemTurnMap'].size, `seed ${seed}`).toBe(0)
+        expect(client['retiredTurns'].size + client['retiredItems'].size, `seed ${seed}`).toBe(0)
+      } finally {
+        client.stop()
+      }
+    }
+  }, 15_000)
+
+  it('releases a turn when a consumer closes the iterator before reading it', async () => {
+    const { child, client } = setupClient()
+    try {
+      await respondToInitialize(child)
+      const first = client.runTurnStream('first')
+      await respondToThreadStart(child, 'thread-reused')
+      await respondToTurnStart(child, 'turn-1')
+      const { stream } = await first
+      writeLine(child, {
+        method: 'item/agentMessage/delta',
+        params: { threadId: 'thread-reused', turnId: 'turn-1', itemId: 'first', delta: 'unconsumed' },
+      })
+      await stream.return(null)
+      expect(client['turnStreams'].size).toBe(0)
+      expect(client['itemTurnMap'].size).toBe(0)
+    } finally {
+      client.stop()
+    }
+  })
+
   it('omits summary override from turn/start payload by default', async () => {
     const { child, client } = setupClient()
     await respondToInitialize(child)
@@ -921,6 +1143,58 @@ describe('CodexAppServerClient v2 notifications', () => {
       params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [], error: null } },
     })
     await drainStream(stream as unknown as AsyncGenerator<unknown, unknown, void>)
+  })
+
+  it('targets an expected turn for steering and keeps the stream open through an interrupt', async () => {
+    const { child, client } = setupClient()
+    await respondToInitialize(child)
+    await client.ensureReady()
+    const run = client.runTurnStream('task')
+    await respondToThreadStart(child, 'thread-1')
+    await respondToTurnStart(child, 'turn-1')
+    const { stream } = await run
+
+    const unsupported = client.steerTurn('thread-1', 'turn-1', 'correct it')
+    const request = await nextRequest(child)
+    expect(request).toMatchObject({
+      method: 'turn/steer',
+      params: {
+        threadId: 'thread-1',
+        expectedTurnId: 'turn-1',
+        input: [{ type: 'text', text: 'correct it', text_elements: [] }],
+      },
+    })
+    writeLine(child, { id: request.id, error: { code: -32601, message: 'Method not found' } })
+    expect(await unsupported).toBe('unsupported')
+
+    const legacy = client.steerTurn('thread-1', 'turn-1', 'correct it')
+    const legacyRequest = await nextRequest(child)
+    writeLine(child, {
+      id: legacyRequest.id,
+      error: { code: -32600, message: 'Invalid request: unknown variant `turn/steer`' },
+    })
+    expect(await legacy).toBe('unsupported')
+
+    const inactive = client.steerTurn('thread-1', 'turn-1', 'queue this')
+    const inactiveRequest = await nextRequest(child)
+    writeLine(child, { id: inactiveRequest.id, error: { code: -32600, message: 'no active turn to steer' } })
+    expect(await inactive).toBe('inactive')
+
+    const steer = client.steerTurn('thread-1', 'turn-1', 'try this')
+    const steerRequest = await nextRequest(child)
+    writeLine(child, { id: steerRequest.id, result: { turnId: 'turn-1' } })
+    expect(await steer).toBe('applied')
+
+    const stop = client.interruptTurn('turn-1', 'thread-1', { keepStream: true })
+    const interrupt = await nextRequest(child)
+    expect(interrupt).toMatchObject({ method: 'turn/interrupt', params: { threadId: 'thread-1', turnId: 'turn-1' } })
+    writeLine(child, { id: interrupt.id, result: {} })
+    await stop
+    writeLine(child, {
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'interrupted', items: [], error: null } },
+    })
+    expect(await stream.next()).toMatchObject({ done: true, value: { status: 'interrupted' } })
   })
 
   it('sets a thread goal before starting a turn when a goal is provided', async () => {
@@ -1362,7 +1636,7 @@ describe('CodexAppServerClient v2 notifications', () => {
     await drainStream(stream as unknown as AsyncGenerator<unknown, unknown, void>)
   })
 
-  it('skips duplicate agent message deltas', async () => {
+  it('skips duplicate deltas for one item without dropping identical text from a different item', async () => {
     const { child, client } = setupClient()
     await respondToInitialize(child)
     await client.ensureReady()
@@ -1393,12 +1667,20 @@ describe('CodexAppServerClient v2 notifications', () => {
     })
 
     writeLine(child, {
+      method: 'item/agentMessage/delta',
+      params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'item-2', delta: 'Cool' },
+    })
+
+    writeLine(child, {
       method: 'turn/completed',
       params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [], error: null } },
     })
 
     const deltas = await drainStream(stream as unknown as AsyncGenerator<unknown, unknown, void>)
-    expect(deltas).toEqual([{ type: 'message', delta: 'Cool' }])
+    expect(deltas).toEqual([
+      { type: 'message', delta: 'Cool' },
+      { type: 'message', delta: 'Cool' },
+    ])
   })
 
   it('splits embedded reasoning details out of agent message deltas', async () => {

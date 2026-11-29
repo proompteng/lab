@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto'
 
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 const metricsMocks = vi.hoisted(() => ({
+  clearAgentsControllerGauges: vi.fn(),
   recordReconcileDurationMs: vi.fn(),
-  recordAgentRunOutcome: vi.fn(),
+  recordAgentRunPhaseSnapshot: vi.fn(),
+  recordAgentRunTerminalMetrics: vi.fn(),
   recordAgentRunResyncAdoptions: vi.fn(),
   recordAgentRunUntouchedBacklog: vi.fn(),
   recordAgentRunUntouchedOldestAgeSeconds: vi.fn(),
@@ -14,8 +16,10 @@ const metricsMocks = vi.hoisted(() => ({
   recordAgentRunRetentionDeleteErrors: vi.fn(),
   recordAgentRunRetentionDeletes: vi.fn(),
   recordAgentConcurrency: vi.fn(),
+  recordAgentConcurrencyLimit: vi.fn(),
   recordAgentQueueDepth: vi.fn(),
   recordAgentRateLimitRejection: vi.fn(),
+  recordRunnerCompletion: vi.fn(),
 }))
 
 const featureFlagsMocks = vi.hoisted(() => ({
@@ -67,6 +71,9 @@ import {
   stopAgentsController,
 } from '~/server/agents-controller'
 import { RESOURCE_MAP } from '~/server/kube-types'
+import { asString, readNested } from '../primitives'
+import { createControllerState } from './namespace-state'
+import { AgentRunIndex } from './queue-state'
 
 configureAgentsControllerRuntime({
   createPrimitivesStore: primitivesStoreMocks.createPrimitivesStore,
@@ -81,14 +88,14 @@ const defaultConcurrency = {
   repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map<string, number>() },
 }
 
-const buildInFlight = (
-  overrides: Partial<{ total: number; perAgent: Map<string, number>; perRepository: Map<string, number> }> = {},
-) => ({
-  total: 0,
-  perAgent: new Map<string, number>(),
-  perRepository: new Map<string, number>(),
-  ...overrides,
-})
+const indexRuns = (runs: Record<string, unknown>[]) => {
+  const index = new AgentRunIndex()
+  for (const run of runs) {
+    const name = asString(readNested(run, ['metadata', 'name']))
+    if (name) index.update('agents', name, run)
+  }
+  return index
+}
 
 const buildAgentRun = (overrides: Record<string, unknown> = {}) => ({
   apiVersion: 'agents.proompteng.ai/v1alpha1',
@@ -323,7 +330,7 @@ describe('agents controller startup', () => {
 
   it('adopts untouched AgentRuns during controller resync', async () => {
     stopAgentsController()
-    const state = { namespaces: new Map() }
+    const state = createControllerState()
     const kube = buildKube({
       list: vi.fn(async (resource: string) => {
         if (resource === RESOURCE_MAP.AgentRun) {
@@ -361,18 +368,28 @@ describe('agents controller startup', () => {
       }),
     })
 
-    await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+    await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
 
     expect(kube.patch).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-resync', 'agents', {
       metadata: { finalizers: [finalizer] },
     })
     expect(getLastStatus(kube as never).phase).toBe('Running')
     expect(__test.getRuntimeMutableState().agentRunIngestionState.get('agents')?.untouchedRunCount).toBe(1)
+    expect(metricsMocks.recordAgentConcurrency).toHaveBeenLastCalledWith(0, { scope: 'namespace', namespace: 'agents' })
+    expect(metricsMocks.recordAgentConcurrencyLimit).toHaveBeenLastCalledWith(defaultConcurrency.cluster, {
+      scope: 'cluster',
+    })
+    expect(metricsMocks.recordAgentQueueDepth).toHaveBeenCalledWith(1, {
+      scope: 'namespace',
+      namespace: 'agents',
+      source: 'snapshot',
+    })
+    expect(metricsMocks.recordAgentRunUntouchedBacklog).toHaveBeenLastCalledWith(1, { namespace: 'agents' })
   })
 
   it('does not count Template AgentRuns as untouched during controller resync', async () => {
     stopAgentsController()
-    const state = { namespaces: new Map() }
+    const state = createControllerState()
     const kube = buildKube({
       list: vi.fn(async (resource: string) => {
         if (resource === RESOURCE_MAP.AgentRun) {
@@ -399,11 +416,12 @@ describe('agents controller startup', () => {
       }),
     })
 
-    await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+    await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
 
     expect(kube.patch).not.toHaveBeenCalled()
     expect(kube.applyStatus).not.toHaveBeenCalled()
     expect(__test.getRuntimeMutableState().agentRunIngestionState.get('agents')?.untouchedRunCount).toBe(0)
+    expect(metricsMocks.recordAgentRunUntouchedBacklog).toHaveBeenLastCalledWith(0, { namespace: 'agents' })
   })
 
   it('cleans stale terminal runtime Pods during controller resync', async () => {
@@ -416,7 +434,7 @@ describe('agents controller startup', () => {
     process.env.AGENTS_CONTROLLER_RUNTIME_DEBRIS_MAX_DELETES_PER_NAMESPACE = '10'
 
     try {
-      const state = { namespaces: new Map() }
+      const state = createControllerState()
       const deleteMock = vi.fn(async () => ({}))
       const kube = buildKube({
         delete: deleteMock,
@@ -441,7 +459,7 @@ describe('agents controller startup', () => {
         }),
       })
 
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
 
       expect(deleteMock).toHaveBeenCalledWith('pod', 'run-1-step-1-attempt-1-abcd', 'agents', { wait: false })
     } finally {
@@ -466,7 +484,7 @@ describe('agents controller startup', () => {
 
     try {
       const oldFinishedAt = new Date(Date.now() - 120_000).toISOString()
-      const state = { namespaces: new Map() }
+      const state = createControllerState()
       const deleteMock = vi.fn(async () => ({}))
       const run = (name: string, ttlSecondsAfterFinished?: number) =>
         buildAgentRun({
@@ -497,16 +515,14 @@ describe('agents controller startup', () => {
         }),
       })
 
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
 
       expect(deleteMock).toHaveBeenCalledTimes(2)
       expect(deleteMock).toHaveBeenNthCalledWith(1, RESOURCE_MAP.AgentRun, 'run-zero-ttl', 'agents', { wait: false })
       expect(deleteMock).toHaveBeenNthCalledWith(2, RESOURCE_MAP.AgentRun, 'run-default-ttl', 'agents', {
         wait: false,
       })
-      const retainedRuns = Array.from(
-        ((state.namespaces as Map<string, { runs: Map<string, unknown> }>).get('agents')?.runs ?? new Map()).keys(),
-      )
+      const retainedRuns = state.runs.list('agents').map((run) => readNested(run, ['metadata', 'name']))
       expect(retainedRuns).toEqual(['run-over-budget'])
     } finally {
       if (previousRetention === undefined) delete process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS
@@ -529,7 +545,7 @@ describe('agents controller startup', () => {
 
     try {
       const oldUpdatedAt = new Date(Date.now() - 120_000).toISOString()
-      const state = { namespaces: new Map() }
+      const state = createControllerState()
       const deleteMock = vi.fn(async () => ({}))
       const agentRun = buildAgentRun({
         metadata: {
@@ -557,7 +573,7 @@ describe('agents controller startup', () => {
         }),
       })
 
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
 
       expect(deleteMock).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-no-finished-at', 'agents', { wait: false })
     } finally {
@@ -578,7 +594,7 @@ describe('agents controller startup', () => {
 
     try {
       const oldFinishedAt = new Date(Date.now() - 120_000).toISOString()
-      const state = { namespaces: new Map() }
+      const state = createControllerState()
       const deleteMock = vi.fn(async () => ({}))
       const agentRun = buildAgentRun({
         metadata: {
@@ -607,7 +623,7 @@ describe('agents controller startup', () => {
         }),
       })
 
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
 
       expect(deleteMock).not.toHaveBeenCalled()
     } finally {
@@ -622,7 +638,7 @@ describe('agents controller startup', () => {
 
   it('adopts missed AgentRuns on watch restart resync', async () => {
     stopAgentsController()
-    const state = { namespaces: new Map() }
+    const state = createControllerState()
     const kube = buildKube({
       list: vi.fn(async (resource: string) => {
         if (resource === RESOURCE_MAP.AgentRun) {
@@ -662,13 +678,7 @@ describe('agents controller startup', () => {
       }),
     })
 
-    await __test.resyncAgentRunsForNamespace(
-      kube as never,
-      'agents',
-      state as never,
-      defaultConcurrency,
-      'watch_restart',
-    )
+    await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'watch_restart')
 
     expect(kube.patch).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-watch-restart', 'agents', {
       metadata: { finalizers: [finalizer] },
@@ -703,10 +713,8 @@ describe('agents controller startup', () => {
         buildAgentRun(),
         'agents',
         [],
-        [],
+        new AgentRunIndex(),
         defaultConcurrency,
-        buildInFlight(),
-        0,
       )
       messages = infoSpy.mock.calls.map((call) => String(call[0]))
     } finally {
@@ -755,7 +763,7 @@ describe('agents controller startup', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     expect(kube.delete).toHaveBeenCalledWith('job', 'run-template-step-1-attempt-1', 'agents', {
       wait: false,
@@ -776,7 +784,7 @@ describe('agents controller startup', () => {
     stopAgentsController()
     const previousDebug = process.env.AGENTS_CONTROLLER_DEBUG_LOGS
     const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {})
-    const state = { namespaces: new Map() }
+    const state = createControllerState()
     const kube = buildKube({
       list: vi.fn(async (resource: string) => {
         if (resource === RESOURCE_MAP.AgentRun) {
@@ -816,13 +824,13 @@ describe('agents controller startup', () => {
 
     try {
       delete process.env.AGENTS_CONTROLLER_DEBUG_LOGS
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
       let messages = infoSpy.mock.calls.map((call) => String(call[0]))
       expect(messages.some((message) => message.includes('agentrun_resync_adopted'))).toBe(false)
 
       infoSpy.mockClear()
       process.env.AGENTS_CONTROLLER_DEBUG_LOGS = 'true'
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
       messages = infoSpy.mock.calls.map((call) => String(call[0]))
       expect(messages.some((message) => message.includes('agentrun_resync_adopted'))).toBe(true)
     } finally {
@@ -841,7 +849,7 @@ describe('agents controller startup', () => {
     vi.setSystemTime(new Date('2026-01-20T00:03:00Z'))
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {})
-    const state = { namespaces: new Map() }
+    const state = createControllerState()
     const staleRun = buildAgentRun({
       metadata: {
         name: 'run-stale',
@@ -865,9 +873,9 @@ describe('agents controller startup', () => {
     })
 
     try {
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
       vi.advanceTimersByTime(1500)
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
 
       let stallMessages = warnSpy.mock.calls
         .map((call) => String(call[0]))
@@ -881,13 +889,13 @@ describe('agents controller startup', () => {
         return { items: [] }
       })
 
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
       let recoveryMessages = infoSpy.mock.calls
         .map((call) => String(call[0]))
         .filter((line) => line.includes('agentrun_ingestion_recovered'))
       expect(recoveryMessages).toHaveLength(0)
 
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state as never, defaultConcurrency, 'manual')
+      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
 
       recoveryMessages = infoSpy.mock.calls
         .map((call) => String(call[0]))
@@ -991,7 +999,7 @@ describe('agents controller reconcileAgentRun', () => {
     agentRun.metadata.finalizers = []
 
     await expect(
-      __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0),
+      __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency),
     ).resolves.toBeUndefined()
 
     expect(patchMock).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', {
@@ -1010,7 +1018,7 @@ describe('agents controller reconcileAgentRun', () => {
     ;(agentRun.metadata as unknown as Record<string, unknown>).deletionTimestamp = new Date().toISOString()
 
     await expect(
-      __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0),
+      __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency),
     ).resolves.toBeUndefined()
 
     expect(patchMock).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', {
@@ -1047,7 +1055,7 @@ describe('agents controller reconcileAgentRun', () => {
     const agentRun = buildAgentRun()
     agentRun.metadata.finalizers = []
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     expect(kube.patch).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', {
       metadata: { finalizers: [finalizer] },
@@ -1103,10 +1111,8 @@ describe('agents controller reconcileAgentRun', () => {
         buildAgentRun(),
         'agents',
         [],
-        [],
+        new AgentRunIndex(),
         defaultConcurrency,
-        buildInFlight(),
-        0,
       )
 
       const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
@@ -1191,7 +1197,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       expect(getAppliedJobContainerResources(apply)).toEqual({
         requests: {
@@ -1286,7 +1292,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       expect(getAppliedJobContainerResources(apply)).toEqual({
         requests: {
@@ -1335,10 +1341,12 @@ describe('agents controller reconcileAgentRun', () => {
       agentRun,
       'agents',
       [],
-      [],
+      indexRuns(
+        Array.from({ length: defaultConcurrency.perAgent }, (_, i) =>
+          buildAgentRun({ metadata: { name: `running-${i}` }, status: { phase: 'Running' } }),
+        ),
+      ),
       defaultConcurrency,
-      buildInFlight({ perAgent: new Map([['agent-1', defaultConcurrency.perAgent]]) }),
-      0,
     )
 
     const blockedStatus = getLastStatus(kube)
@@ -1353,7 +1361,7 @@ describe('agents controller reconcileAgentRun', () => {
       status: blockedStatus,
     })
 
-    await __test.reconcileAgentRun(kube as never, mutated, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, mutated, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Running')
@@ -1384,7 +1392,7 @@ describe('agents controller reconcileAgentRun', () => {
       })
 
       const agentRun = buildAgentRun()
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       const acceptedStatus = getLastStatus(kube)
       expect(acceptedStatus.phase).toBe('Running')
@@ -1398,7 +1406,7 @@ describe('agents controller reconcileAgentRun', () => {
         status: acceptedStatus,
       })
 
-      await __test.reconcileAgentRun(kube as never, mutated, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, mutated, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       const status = getLastStatus(kube)
       expect(status.phase).toBe('Failed')
@@ -1429,16 +1437,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(
-        kube as never,
-        terminalRun,
-        'agents',
-        [],
-        [],
-        defaultConcurrency,
-        buildInFlight(),
-        0,
-      )
+      await __test.reconcileAgentRun(kube as never, terminalRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       expect(kube.applyStatus).not.toHaveBeenCalled()
     } finally {
@@ -1470,13 +1469,16 @@ describe('agents controller reconcileAgentRun', () => {
       agentRun,
       'agents',
       [],
-      [],
+      indexRuns([
+        buildAgentRun({
+          metadata: { name: 'running' },
+          status: { phase: 'Running', vcs: { repository: 'proompteng/lab' } },
+        }),
+      ]),
       {
         ...defaultConcurrency,
         repoConcurrency: { enabled: true, defaultLimit: 1, overrides: new Map() },
       },
-      buildInFlight({ perRepository: new Map([['proompteng/lab', 1]]) }),
-      0,
     )
 
     const status = getLastStatus(kube)
@@ -1544,7 +1546,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     expect(findCondition(status, 'Duplicate')).toBeUndefined()
@@ -1577,7 +1579,7 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun()
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1617,7 +1619,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1653,7 +1655,7 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun()
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1693,7 +1695,7 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun()
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1729,7 +1731,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -1777,7 +1779,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -1839,7 +1841,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1884,7 +1886,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1903,7 +1905,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1920,7 +1922,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1938,7 +1940,7 @@ describe('agents controller reconcileAgentRun', () => {
         status: { phase: 'Succeeded', finishedAt },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       expect(kube.delete).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', { wait: false })
     } finally {
@@ -1968,7 +1970,7 @@ describe('agents controller reconcileAgentRun', () => {
         status: { phase: 'Failed', finishedAt },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       expect(kube.delete).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', { wait: false })
     } finally {
@@ -1998,7 +2000,7 @@ describe('agents controller reconcileAgentRun', () => {
         status: { phase: 'Succeeded', finishedAt },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       expect(kube.delete).not.toHaveBeenCalled()
     } finally {
@@ -2020,7 +2022,7 @@ describe('agents controller reconcileAgentRun', () => {
         status: { phase: 'Succeeded', finishedAt: new Date().toISOString() },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       expect(kube.delete).not.toHaveBeenCalled()
     } finally {
@@ -2065,7 +2067,7 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun()
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2153,7 +2155,7 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun()
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job') as Record<string, unknown> | undefined
@@ -2201,7 +2203,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2250,7 +2252,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2331,7 +2333,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -2390,7 +2392,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2508,7 +2510,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2597,7 +2599,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -2649,7 +2651,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -2697,7 +2699,7 @@ describe('agents controller reconcileAgentRun', () => {
 
       const agentRun = buildAgentRun()
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
       const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2822,7 +2824,7 @@ describe('agents controller reconcileAgentRun', () => {
       })
 
       const agentRun = buildAgentRun()
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       const defaultTemplate = (((lastJob ?? {}) as { spec?: unknown }).spec as { template?: unknown } | undefined)
         ?.template as Record<string, unknown> | undefined
@@ -2868,16 +2870,7 @@ describe('agents controller reconcileAgentRun', () => {
       }
 
       lastJob = null
-      await __test.reconcileAgentRun(
-        kube as never,
-        overrideRun,
-        'agents',
-        [],
-        [],
-        defaultConcurrency,
-        buildInFlight(),
-        0,
-      )
+      await __test.reconcileAgentRun(kube as never, overrideRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       const overrideTemplate = (((lastJob ?? {}) as { spec?: unknown }).spec as { template?: unknown } | undefined)
         ?.template as Record<string, unknown> | undefined
@@ -2958,7 +2951,7 @@ describe('agents controller reconcileAgentRun', () => {
       })
 
       const agentRun = buildAgentRun()
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       const defaultTemplate = (((lastJob ?? {}) as { spec?: unknown }).spec as { template?: unknown } | undefined)
         ?.template as Record<string, unknown> | undefined
@@ -3006,7 +2999,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       const status = getLastStatus(kube)
       const condition = findCondition(status, 'InvalidSpec')
@@ -3049,7 +3042,7 @@ describe('agents controller reconcileAgentRun', () => {
 
       const agentRun = buildAgentRun()
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       const status = getLastStatus(kube)
       const condition = findCondition(status, 'InvalidSpec')
@@ -3111,7 +3104,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     expect(lastJob).toBeTruthy()
 
@@ -3152,13 +3145,25 @@ describe('agents controller reconcileAgentRun', () => {
     expect(requiredVar?.value).toBe('true')
   })
 
-  it('advances workflow steps and completes', async () => {
+  it.each([
+    'registry.ide-newton.ts.net/lab/agents-smoke-runner:nix',
+    `registry.ide-newton.ts.net/lab/agents-smoke-runner:sha-${'a'.repeat(40)}@sha256:${'b'.repeat(64)}`,
+  ])('advances workflow steps on the configured smoke runner (%s) and completes', async (runnerImage) => {
+    vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', runnerImage)
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
+    })
     const jobStatuses = new Map<string, Record<string, unknown>>()
     const apply = vi.fn(async (resource: Record<string, unknown>) => {
       const metadata = (resource.metadata ?? {}) as Record<string, unknown>
       const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
       const applied = { ...resource, metadata: { ...metadata, uid } }
       if (resource.kind === 'Job') {
+        expect(resource).toMatchObject({
+          spec: {
+            template: { spec: { containers: [{ image: runnerImage, command: ['/usr/local/bin/agent-runner'] }] } },
+          },
+        })
         const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
         if (name) {
           jobStatuses.set(name, applied)
@@ -3196,14 +3201,13 @@ describe('agents controller reconcileAgentRun', () => {
         agentRef: { name: 'agent-1' },
         implementationSpecRef: { name: 'impl-1' },
         runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
         workflow: {
           steps: [{ name: 'step-one' }, { name: 'step-two' }],
         },
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const firstStatus = getLastStatus(kube)
     expect(firstStatus.phase).toBe('Running')
@@ -3221,16 +3225,7 @@ describe('agents controller reconcileAgentRun', () => {
     })
 
     const secondAgentRun = { ...agentRun, status: firstStatus }
-    await __test.reconcileAgentRun(
-      kube as never,
-      secondAgentRun,
-      'agents',
-      [],
-      [],
-      defaultConcurrency,
-      buildInFlight(),
-      0,
-    )
+    await __test.reconcileAgentRun(kube as never, secondAgentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const secondStatus = getLastStatus(kube)
     const secondWorkflow = (secondStatus.workflow as Record<string, unknown>) ?? {}
@@ -3246,16 +3241,7 @@ describe('agents controller reconcileAgentRun', () => {
     })
 
     const thirdAgentRun = { ...agentRun, status: secondStatus }
-    await __test.reconcileAgentRun(
-      kube as never,
-      thirdAgentRun,
-      'agents',
-      [],
-      [],
-      defaultConcurrency,
-      buildInFlight(),
-      0,
-    )
+    await __test.reconcileAgentRun(kube as never, thirdAgentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const thirdStatus = getLastStatus(kube)
     const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
@@ -3349,7 +3335,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const runningStatus = getLastStatus(kube)
     const workflow = (runningStatus.workflow as Record<string, unknown>) ?? {}
@@ -3367,10 +3353,8 @@ describe('agents controller reconcileAgentRun', () => {
       { ...agentRun, status: runningStatus },
       'agents',
       [],
-      [],
+      new AgentRunIndex(),
       defaultConcurrency,
-      buildInFlight(),
-      0,
     )
 
     const status = getLastStatus(kube)
@@ -3385,11 +3369,43 @@ describe('agents controller reconcileAgentRun', () => {
     ])
   })
 
-  it('continues and stops loop workflow steps with CEL expressions', async () => {
+  it('continues and stops loop steps and accounts for each committed runner completion once', async () => {
+    metricsMocks.recordRunnerCompletion.mockClear()
     const previousLoopsEnabled = process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
     process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = 'true'
     try {
+      const telemetry = {
+        version: 1,
+        state: 'finished',
+        startedAt: '2026-01-20T00:00:10Z',
+        heartbeatAt: '2026-01-20T00:00:45Z',
+        lastActivityAt: null,
+        model: 'gpt-6.2-sol',
+        effort: 'max',
+        podName: 'workflow-runner',
+        threadId: null,
+        turnId: null,
+        activeTools: [],
+        activeToolCount: 0,
+        usage: {
+          inputTokens: 100,
+          cachedInputTokens: 50,
+          cacheWriteInputTokens: 0,
+          outputTokens: 20,
+          reasoningOutputTokens: 5,
+          totalTokens: 120,
+        },
+        quota: {
+          limitId: 'codex',
+          limitName: null,
+          primary: { usedPercent: 86, windowDurationMins: 10080, resetsAt: 1796400000 },
+          secondary: null,
+        },
+        publishErrors: 2,
+      }
       const jobStatuses = new Map<string, Record<string, unknown>>()
+      const runnerMessages = new Map<string, string>()
+      let resourceVersion = 1
       const apply = vi.fn(async (resource: Record<string, unknown>) => {
         const metadata = (resource.metadata ?? {}) as Record<string, unknown>
         const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
@@ -3404,6 +3420,12 @@ describe('agents controller reconcileAgentRun', () => {
       })
       const kube = buildKube({
         apply,
+        applyStatus: vi.fn(async (resource: Record<string, unknown>) => {
+          const version = (resource.metadata as Record<string, unknown>).resourceVersion
+          if (version !== undefined && version !== String(resourceVersion)) throw new Error('stale workflow status')
+          resourceVersion += 1
+          return resource
+        }),
         get: vi.fn(async (resource: string, name: string) => {
           if (resource === RESOURCE_MAP.Agent) {
             return {
@@ -3424,6 +3446,17 @@ describe('agents controller reconcileAgentRun', () => {
             return jobStatuses.get(name) ?? null
           }
           return null
+        }),
+        list: vi.fn(async (resource: string, _namespace: string, selector?: string) => {
+          const message =
+            resource === 'pods' && selector?.startsWith('job-name=')
+              ? runnerMessages.get(selector.slice('job-name='.length))
+              : undefined
+          return {
+            items: message
+              ? [{ status: { containerStatuses: [{ name: 'agent-runner', state: { terminated: { message } } }] } }]
+              : [],
+          }
         }),
       })
 
@@ -3456,7 +3489,41 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      const currentRun = () => ({
+        ...agentRun,
+        metadata: { ...agentRun.metadata, resourceVersion: String(resourceVersion) },
+        status: getLastStatus(kube),
+      })
+      const reconcile = (run = currentRun()) =>
+        __test.reconcileAgentRun(kube as never, run, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      const completeJob = (name: string, keepLooping: boolean, runnerTelemetry: typeof telemetry) => {
+        const job = jobStatuses.get(name)
+        jobStatuses.set(name, {
+          ...job,
+          metadata: {
+            ...(job?.metadata as Record<string, unknown>),
+            annotations: { 'agents.proompteng.ai/loop-control': JSON.stringify({ continue: keepLooping }) },
+          },
+          status: { succeeded: 1 },
+        })
+        runnerMessages.set(
+          name,
+          JSON.stringify({
+            status: 'succeeded',
+            finishedAt: runnerTelemetry.heartbeatAt,
+            telemetry: runnerTelemetry,
+          }),
+        )
+      }
+
+      const initialRun = currentRun()
+      await reconcile({ ...initialRun, metadata: { ...initialRun.metadata, finalizers: [] } })
+      expect(kube.patch).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', {
+        metadata: { finalizers: [finalizer], resourceVersion: initialRun.metadata.resourceVersion },
+      })
+      expect(kube.applyStatus).not.toHaveBeenCalled()
+      resourceVersion += 1 // The watch resumes with the version written by the finalizer patch.
+      await reconcile()
 
       const firstStatus = getLastStatus(kube)
       const firstWorkflow = firstStatus.workflow as Record<string, unknown>
@@ -3465,25 +3532,21 @@ describe('agents controller reconcileAgentRun', () => {
       expect(firstJobName).toContain('iter-1')
       expect(firstStep.phase).toBe('Running')
 
-      jobStatuses.set(firstJobName ?? '', {
-        ...jobStatuses.get(firstJobName ?? ''),
-        metadata: {
-          ...((jobStatuses.get(firstJobName ?? '')?.metadata as Record<string, unknown> | undefined) ?? {}),
-          annotations: { 'agents.proompteng.ai/loop-control': '{"continue":true}' },
-        },
-        status: { succeeded: 1, startTime: '2026-01-20T00:00:00Z', completionTime: '2026-01-20T00:01:00Z' },
-      })
+      completeJob(firstJobName!, true, telemetry)
+      const staleRun = currentRun()
+      kube.applyStatus.mockRejectedValueOnce(new Error('workflow status unavailable'))
+      await expect(reconcile(staleRun)).rejects.toThrow('workflow status unavailable')
+      expect(metricsMocks.recordRunnerCompletion).not.toHaveBeenCalled()
 
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: firstStatus },
-        'agents',
-        [],
-        [],
-        defaultConcurrency,
-        buildInFlight(),
-        0,
-      )
+      await reconcile(staleRun)
+      expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledExactlyOnceWith({
+        outcome: 'Succeeded',
+        agent: 'agent-1',
+        model: 'gpt-6.2-sol',
+        effort: 'max',
+        durationSeconds: 35,
+        telemetry,
+      })
 
       const secondStatus = getLastStatus(kube)
       const secondWorkflow = secondStatus.workflow as Record<string, unknown>
@@ -3491,17 +3554,11 @@ describe('agents controller reconcileAgentRun', () => {
       expect(secondStep.phase).toBe('Pending')
       expect((secondStep.loop as Record<string, unknown> | undefined)?.currentIteration).toBe(2)
       expect((secondStep.loop as Record<string, unknown> | undefined)?.completedIterations).toBe(1)
+      const nextRun = currentRun()
+      await expect(reconcile(staleRun)).rejects.toThrow('stale workflow status')
+      expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledTimes(1)
 
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: secondStatus },
-        'agents',
-        [],
-        [],
-        defaultConcurrency,
-        buildInFlight(),
-        0,
-      )
+      await reconcile(nextRun)
 
       const thirdStatus = getLastStatus(kube)
       const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
@@ -3510,25 +3567,13 @@ describe('agents controller reconcileAgentRun', () => {
       expect(thirdStep.phase).toBe('Running')
       expect(secondJobName).toContain('iter-2')
 
-      jobStatuses.set(secondJobName ?? '', {
-        ...jobStatuses.get(secondJobName ?? ''),
-        metadata: {
-          ...((jobStatuses.get(secondJobName ?? '')?.metadata as Record<string, unknown> | undefined) ?? {}),
-          annotations: { 'agents.proompteng.ai/loop-control': '{"continue":false}' },
-        },
-        status: { succeeded: 1, startTime: '2026-01-20T00:02:00Z', completionTime: '2026-01-20T00:03:00Z' },
-      })
-
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: thirdStatus },
-        'agents',
-        [],
-        [],
-        defaultConcurrency,
-        buildInFlight(),
-        0,
-      )
+      const secondTelemetry = {
+        ...telemetry,
+        startedAt: '2026-01-20T00:02:10Z',
+        heartbeatAt: '2026-01-20T00:02:30Z',
+      }
+      completeJob(secondJobName!, false, secondTelemetry)
+      await reconcile()
 
       const fourthStatus = getLastStatus(kube)
       const fourthWorkflow = fourthStatus.workflow as Record<string, unknown>
@@ -3538,6 +3583,16 @@ describe('agents controller reconcileAgentRun', () => {
       expect(fourthStep.phase).toBe('Succeeded')
       expect((fourthStep.loop as Record<string, unknown> | undefined)?.completedIterations).toBe(2)
       expect((fourthStep.loop as Record<string, unknown> | undefined)?.stopReason).toBe('LoopConditionFalse')
+      expect(metricsMocks.recordRunnerCompletion).toHaveBeenLastCalledWith({
+        outcome: 'Succeeded',
+        agent: 'agent-1',
+        model: 'gpt-6.2-sol',
+        effort: 'max',
+        durationSeconds: 20,
+        telemetry: secondTelemetry,
+      })
+      await reconcile()
+      expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledTimes(2)
     } finally {
       if (previousLoopsEnabled === undefined) {
         delete process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
@@ -3619,7 +3674,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       const firstStatus = getLastStatus(kube)
       const firstWorkflow = firstStatus.workflow as Record<string, unknown>
@@ -3646,10 +3701,8 @@ describe('agents controller reconcileAgentRun', () => {
         { ...agentRun, status: firstStatus },
         'agents',
         [],
-        [],
+        new AgentRunIndex(),
         defaultConcurrency,
-        buildInFlight(),
-        0,
       )
 
       const secondStatus = getLastStatus(kube)
@@ -3663,10 +3716,8 @@ describe('agents controller reconcileAgentRun', () => {
         { ...agentRun, status: secondStatus },
         'agents',
         [],
-        [],
+        new AgentRunIndex(),
         defaultConcurrency,
-        buildInFlight(),
-        0,
       )
 
       const thirdStatus = getLastStatus(kube)
@@ -3694,10 +3745,8 @@ describe('agents controller reconcileAgentRun', () => {
         { ...agentRun, status: thirdStatus },
         'agents',
         [],
-        [],
+        new AgentRunIndex(),
         defaultConcurrency,
-        buildInFlight(),
-        0,
       )
 
       const fourthStatus = getLastStatus(kube)
@@ -3787,7 +3836,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
       const firstStatus = getLastStatus(kube)
       const firstWorkflow = firstStatus.workflow as Record<string, unknown>
       const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
@@ -3804,10 +3853,8 @@ describe('agents controller reconcileAgentRun', () => {
         { ...agentRun, status: firstStatus },
         'agents',
         [],
-        [],
+        new AgentRunIndex(),
         defaultConcurrency,
-        buildInFlight(),
-        0,
       )
 
       const secondStatus = getLastStatus(kube)
@@ -3897,7 +3944,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
       const firstStatus = getLastStatus(kube)
       const firstWorkflow = firstStatus.workflow as Record<string, unknown>
       const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
@@ -3914,10 +3961,8 @@ describe('agents controller reconcileAgentRun', () => {
         { ...agentRun, status: firstStatus },
         'agents',
         [],
-        [],
+        new AgentRunIndex(),
         defaultConcurrency,
-        buildInFlight(),
-        0,
       )
 
       const secondStatus = getLastStatus(kube)
@@ -4007,7 +4052,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
       const firstStatus = getLastStatus(kube)
       const firstWorkflow = firstStatus.workflow as Record<string, unknown>
       const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
@@ -4028,10 +4073,8 @@ describe('agents controller reconcileAgentRun', () => {
         { ...agentRun, status: firstStatus },
         'agents',
         [],
-        [],
+        new AgentRunIndex(),
         defaultConcurrency,
-        buildInFlight(),
-        0,
       )
 
       const secondStatus = getLastStatus(kube)
@@ -4112,7 +4155,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
       const firstStatus = getLastStatus(kube)
       const firstWorkflow = firstStatus.workflow as Record<string, unknown>
       const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
@@ -4129,10 +4172,8 @@ describe('agents controller reconcileAgentRun', () => {
         { ...agentRun, status: firstStatus },
         'agents',
         [],
-        [],
+        new AgentRunIndex(),
         defaultConcurrency,
-        buildInFlight(),
-        0,
       )
       const secondStatus = getLastStatus(kube)
       const secondWorkflow = secondStatus.workflow as Record<string, unknown>
@@ -4145,10 +4186,8 @@ describe('agents controller reconcileAgentRun', () => {
         { ...agentRun, status: secondStatus },
         'agents',
         [],
-        [],
+        new AgentRunIndex(),
         defaultConcurrency,
-        buildInFlight(),
-        0,
       )
       const thirdStatus = getLastStatus(kube)
       const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
@@ -4166,10 +4205,8 @@ describe('agents controller reconcileAgentRun', () => {
         { ...agentRun, status: thirdStatus },
         'agents',
         [],
-        [],
+        new AgentRunIndex(),
         defaultConcurrency,
-        buildInFlight(),
-        0,
       )
 
       const fourthStatus = getLastStatus(kube)
@@ -4241,7 +4278,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const workflow = (status.workflow as Record<string, unknown> | undefined) ?? {}
@@ -4304,7 +4341,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const warning = findCondition(status, 'Warning')
@@ -4380,7 +4417,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const warning = findCondition(status, 'Warning')
@@ -4391,7 +4428,15 @@ describe('agents controller reconcileAgentRun', () => {
     expect(steps[0]?.message).toBe('Runtime ConfigMap missing; retrying')
   })
 
-  it('retries workflow steps with backoff', async () => {
+  it('records a failed runner attempt when a workflow step retries with backoff', async () => {
+    metricsMocks.recordRunnerCompletion.mockClear()
+    const runnerMessage = JSON.stringify({
+      status: 'failed',
+      startedAt: '2026-01-20T00:00:10Z',
+      finishedAt: '2026-01-20T00:00:30Z',
+      model: 'gpt-6.2-sol',
+      effort: 'max',
+    })
     const jobStatuses = new Map<string, Record<string, unknown>>()
     const apply = vi.fn(async (resource: Record<string, unknown>) => {
       const metadata = (resource.metadata ?? {}) as Record<string, unknown>
@@ -4428,9 +4473,22 @@ describe('agents controller reconcileAgentRun', () => {
         }
         return null
       }),
+      list: vi.fn(async (resource: string, _namespace: string, selector?: string) => ({
+        items:
+          resource === 'pods' && selector?.startsWith('job-name=')
+            ? [
+                {
+                  status: {
+                    containerStatuses: [{ name: 'agent-runner', state: { terminated: { message: runnerMessage } } }],
+                  },
+                },
+              ]
+            : [],
+      })),
     })
 
     const agentRun = buildAgentRun({
+      metadata: { name: 'run-1', namespace: 'agents', generation: 1, finalizers: [finalizer], resourceVersion: '7' },
       spec: {
         agentRef: { name: 'agent-1' },
         implementationSpecRef: { name: 'impl-1' },
@@ -4442,7 +4500,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const firstStatus = getLastStatus(kube)
     const firstWorkflow = firstStatus.workflow as Record<string, unknown>
@@ -4454,22 +4512,22 @@ describe('agents controller reconcileAgentRun', () => {
     })
 
     const secondAgentRun = { ...agentRun, status: firstStatus }
-    await __test.reconcileAgentRun(
-      kube as never,
-      secondAgentRun,
-      'agents',
-      [],
-      [],
-      defaultConcurrency,
-      buildInFlight(),
-      0,
-    )
+    await __test.reconcileAgentRun(kube as never, secondAgentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const secondStatus = getLastStatus(kube)
     const secondWorkflow = secondStatus.workflow as Record<string, unknown>
     const secondSteps = (secondWorkflow.steps as Record<string, unknown>[]) ?? []
     expect(secondSteps[0]?.phase).toBe('Retrying')
     expect(secondSteps[0]?.nextRetryAt).toBeTruthy()
+    expect(secondStatus.phase).toBe('Running')
+    expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledExactlyOnceWith({
+      outcome: 'Failed',
+      agent: 'agent-1',
+      model: 'gpt-6.2-sol',
+      effort: 'max',
+      durationSeconds: 20,
+      telemetry: undefined,
+    })
 
     const retryStatus = {
       ...secondStatus,
@@ -4484,22 +4542,14 @@ describe('agents controller reconcileAgentRun', () => {
       },
     }
     const thirdAgentRun = { ...agentRun, status: retryStatus }
-    await __test.reconcileAgentRun(
-      kube as never,
-      thirdAgentRun,
-      'agents',
-      [],
-      [],
-      defaultConcurrency,
-      buildInFlight(),
-      0,
-    )
+    await __test.reconcileAgentRun(kube as never, thirdAgentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const thirdStatus = getLastStatus(kube)
     const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
     const thirdSteps = (thirdWorkflow.steps as Record<string, unknown>[]) ?? []
     expect(thirdSteps[0]?.attempt).toBe(2)
     expect(thirdSteps[0]?.phase).toBe('Running')
+    expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledTimes(1)
   })
 
   it('propagates failed workflow job reason and message onto AgentRun status', async () => {
@@ -4550,7 +4600,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const firstStatus = getLastStatus(kube)
     const firstWorkflow = firstStatus.workflow as Record<string, unknown>
@@ -4576,10 +4626,8 @@ describe('agents controller reconcileAgentRun', () => {
       { ...agentRun, status: firstStatus },
       'agents',
       [],
-      [],
+      new AgentRunIndex(),
       defaultConcurrency,
-      buildInFlight(),
-      0,
     )
 
     const failedStatus = getLastStatus(kube)
@@ -4658,7 +4706,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const firstStatus = getLastStatus(kube)
     const firstWorkflow = firstStatus.workflow as Record<string, unknown>
@@ -4684,10 +4732,8 @@ describe('agents controller reconcileAgentRun', () => {
       { ...agentRun, status: firstStatus },
       'agents',
       [],
-      [],
+      new AgentRunIndex(),
       defaultConcurrency,
-      buildInFlight(),
-      0,
     )
 
     const failedStatus = getLastStatus(kube)
@@ -4767,7 +4813,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const firstStatus = getLastStatus(kube)
     const firstWorkflow = firstStatus.workflow as Record<string, unknown>
@@ -4793,10 +4839,8 @@ describe('agents controller reconcileAgentRun', () => {
       { ...agentRun, status: firstStatus },
       'agents',
       [],
-      [],
+      new AgentRunIndex(),
       defaultConcurrency,
-      buildInFlight(),
-      0,
     )
 
     const failedStatus = getLastStatus(kube)
@@ -4840,12 +4884,51 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
     expect(status.reason).toBe('DeadlineExceeded')
     expect(status.message).toBe('job exceeded active deadline')
+  })
+
+  it.each([
+    ['Evicted', { reason: 'Evicted', message: 'The node had disk pressure' }],
+    ['OOMKilled', { containerStatuses: [{ name: 'agent-runner', state: { terminated: { reason: 'OOMKilled' } } }] }],
+  ])('commits and meters %s without requiring a runner termination receipt', async (reason, podStatus) => {
+    metricsMocks.recordAgentRunTerminalMetrics.mockClear()
+    const kube = buildKube({
+      get: vi.fn(async (resource: string) => {
+        if (resource === RESOURCE_MAP.Agent) return { spec: { providerRef: { name: 'codex' } } }
+        if (resource === 'job') {
+          return { status: { conditions: [{ type: 'Failed', status: 'True', reason: 'BackoffLimitExceeded' }] } }
+        }
+        return null
+      }),
+      list: vi.fn(async (resource: string) => ({ items: resource === 'pods' ? [{ status: podStatus }] : [] })),
+    })
+    const agentRun = buildAgentRun({
+      status: {
+        phase: 'Running',
+        startedAt: '2026-05-19T12:00:00Z',
+        runtimeRef: { type: 'job', name: 'job-1', namespace: 'agents' },
+      },
+    })
+    const reconcile = () =>
+      __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    kube.applyStatus.mockRejectedValueOnce(new Error('terminal status unavailable'))
+    await expect(reconcile()).rejects.toThrow('terminal status unavailable')
+    expect(metricsMocks.recordAgentRunTerminalMetrics).not.toHaveBeenCalled()
+    await reconcile()
+    expect(getLastStatus(kube)).toMatchObject({ phase: 'Failed', reason })
+    expect(metricsMocks.recordAgentRunTerminalMetrics).toHaveBeenCalledExactlyOnceWith({
+      namespace: 'agents',
+      provider: 'codex',
+      runtime: 'job',
+      outcome: 'Failed',
+      reason,
+      durationSeconds: expect.any(Number),
+    })
   })
 
   it('warns when a direct job runtime loses mounted ConfigMaps', async () => {
@@ -4886,7 +4969,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const warning = findCondition(status, 'Warning')
@@ -4895,7 +4978,25 @@ describe('agents controller reconcileAgentRun', () => {
     expect(warning?.message).toContain('run-1-spec')
   })
 
-  it('propagates runner terminal status and output artifacts from direct job pods', async () => {
+  it('accounts for runner telemetry only after persisting direct Job completion', async () => {
+    metricsMocks.recordRunnerCompletion.mockClear()
+    const telemetry = {
+      version: 1,
+      state: 'finished',
+      startedAt: '2026-05-19T12:00:10Z',
+      heartbeatAt: '2026-05-19T12:00:45Z',
+      lastActivityAt: null,
+      model: 'gpt-6.2-sol',
+      effort: 'max',
+      podName: 'job-1-pod',
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      activeTools: [],
+      activeToolCount: 0,
+      usage: null,
+      quota: null,
+      publishErrors: 2,
+    }
     const runnerMessage = JSON.stringify({
       status: 'succeeded',
       adapter: 'codex-app-server',
@@ -4903,6 +5004,9 @@ describe('agents controller reconcileAgentRun', () => {
       exitCode: 0,
       threadId: 'thread-1',
       turnId: 'turn-1',
+      startedAt: '2026-05-19T12:00:10Z',
+      finishedAt: '2026-05-19T12:00:45Z',
+      telemetry,
       artifacts: {
         outputArtifacts: [{ name: 'summary', key: 'runs/run-1/summary.json' }],
       },
@@ -4936,6 +5040,7 @@ describe('agents controller reconcileAgentRun', () => {
     })
 
     const agentRun = buildAgentRun({
+      metadata: { name: 'run-1', namespace: 'agents', generation: 1, finalizers: [finalizer], resourceVersion: '7' },
       status: {
         phase: 'Running',
         runtimeRef: { type: 'job', name: 'job-1', namespace: 'agents' },
@@ -4943,7 +5048,27 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    const reconcile = () =>
+      __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    kube.applyStatus.mockRejectedValueOnce(new Error('stale resource version'))
+    await expect(reconcile()).rejects.toThrow('stale resource version')
+    expect(metricsMocks.recordRunnerCompletion).not.toHaveBeenCalled()
+
+    await reconcile()
+    expect(kube.applyStatus).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        metadata: { name: 'run-1', namespace: 'agents', resourceVersion: '7' },
+      }),
+    )
+    expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledExactlyOnceWith({
+      outcome: 'Succeeded',
+      agent: 'agent-1',
+      provider: 'codex',
+      model: 'gpt-6.2-sol',
+      effort: 'max',
+      durationSeconds: 35,
+      telemetry,
+    })
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Succeeded')
@@ -4952,6 +5077,7 @@ describe('agents controller reconcileAgentRun', () => {
       adapter: 'codex-app-server',
       threadId: 'thread-1',
       turnId: 'turn-1',
+      telemetry,
     })
     expect(status.artifacts).toEqual([
       { name: 'existing', path: '/workspace/existing.json' },
@@ -5010,7 +5136,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Cancelled')
@@ -5069,7 +5195,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -5135,7 +5261,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const workflow = (status.workflow as Record<string, unknown> | undefined) ?? {}
@@ -5209,7 +5335,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     const status = getLastStatus(kube)
     const workflow = (status.workflow as Record<string, unknown> | undefined) ?? {}
@@ -5234,7 +5360,7 @@ describe('agents controller reconcileAgentRun', () => {
     agentRun.spec = { ...(agentRun.spec as Record<string, unknown>), ttlSecondsAfterFinished: 30 }
     agentRun.status = { phase: 'Succeeded', finishedAt }
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
     expect(deleteMock).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', { wait: false })
   })
@@ -5251,7 +5377,7 @@ describe('agents controller reconcileAgentRun', () => {
         status: { phase: 'Failed', finishedAt },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       expect(deleteMock).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', { wait: false })
     } finally {
@@ -5272,10 +5398,8 @@ describe('agents controller reconcileAgentRun', () => {
       buildAgentRun(),
       'agents',
       [],
-      [],
+      new AgentRunIndex(),
       defaultConcurrency,
-      buildInFlight(),
-      0,
     )
 
     expect(recordReconcileDurationMs).toHaveBeenCalled()
@@ -5283,6 +5407,20 @@ describe('agents controller reconcileAgentRun', () => {
 })
 
 describe('agents controller queue and rate limits', () => {
+  it.each([
+    ['Running', 'Pending'],
+    ['Succeeded', 'Running'],
+    ['Failed', 'Pending'],
+    ['Cancelled', 'Succeeded'],
+  ])('does not regress %s to %s', async (previousPhase, phase) => {
+    const kube = buildKube()
+    const run = buildAgentRun({ status: { phase: previousPhase } })
+
+    await __test.setStatus(kube as never, run, { phase })
+
+    expect(kube.applyStatus).not.toHaveBeenCalled()
+  })
+
   it('blocks AgentRun when queue limit is exceeded', async () => {
     const previousQueue = process.env.AGENTS_CONTROLLER_QUEUE_NAMESPACE
     process.env.AGENTS_CONTROLLER_QUEUE_NAMESPACE = '1'
@@ -5302,16 +5440,7 @@ describe('agents controller queue and rate limits', () => {
         }),
       ]
 
-      await __test.reconcileAgentRun(
-        kube as never,
-        agentRun,
-        'agents',
-        [],
-        existingRuns,
-        defaultConcurrency,
-        buildInFlight(),
-        0,
-      )
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], indexRuns(existingRuns), defaultConcurrency)
 
       const status = getLastStatus(kube)
       const condition = findCondition(status, 'Blocked')
@@ -5374,7 +5503,19 @@ describe('agents controller queue and rate limits', () => {
     __test.resetControllerRateState()
 
     try {
-      const kube = buildKube()
+      const kube = buildKube({
+        get: vi.fn(async (kind: string) => {
+          if (kind === RESOURCE_MAP.Agent) {
+            return {
+              metadata: { name: 'agent-1' },
+              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'fixture' } },
+            }
+          }
+          if (kind === RESOURCE_MAP.AgentProvider) return { metadata: { name: 'provider-1' }, spec: {} }
+          if (kind === RESOURCE_MAP.ImplementationSpec) return { spec: { text: 'run the fixture' } }
+          return null
+        }),
+      })
       const agentRun = buildAgentRun({
         metadata: {
           name: 'run-rate-1',
@@ -5392,18 +5533,10 @@ describe('agents controller queue and rate limits', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], [], defaultConcurrency, buildInFlight(), 0)
+      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      expect(getLastStatus(kube).phase).toBe('Running')
 
-      await __test.reconcileAgentRun(
-        kube as never,
-        agentRunTwo,
-        'agents',
-        [],
-        [],
-        defaultConcurrency,
-        buildInFlight(),
-        0,
-      )
+      await __test.reconcileAgentRun(kube as never, agentRunTwo, 'agents', [], new AgentRunIndex(), defaultConcurrency)
 
       const status = getLastStatus(kube)
       const condition = findCondition(status, 'Blocked')
@@ -5476,7 +5609,7 @@ describe('agents controller resolveVcsContext', () => {
         issueNumber: '123',
       },
       allowedSecrets: [],
-      existingRuns: [
+      runs: indexRuns([
         {
           metadata: { name: 'run-2' },
           status: {
@@ -5484,7 +5617,7 @@ describe('agents controller resolveVcsContext', () => {
             vcs: { repository: 'proompteng/lab', headBranch: 'codex/123' },
           },
         },
-      ],
+      ]),
     })
 
     expect(result.ok).toBe(true)
@@ -5533,7 +5666,7 @@ describe('agents controller resolveVcsContext', () => {
         repository: 'proompteng/lab',
       },
       allowedSecrets: [],
-      existingRuns: [],
+      runs: new AgentRunIndex(),
     })
 
     expect(result.ok).toBe(true)
