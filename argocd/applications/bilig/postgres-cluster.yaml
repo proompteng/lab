@@ -74,6 +74,8 @@ spec:
   postgresql:
     parameters:
       archive_mode: "on"
+      shared_buffers: 256MB
+      effective_cache_size: 768MB
       wal_buffers: 16MB
       wal_compression: lz4
       max_wal_size: 2GB
