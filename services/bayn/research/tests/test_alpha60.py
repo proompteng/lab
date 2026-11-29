@@ -1,0 +1,278 @@
+"""ALPHA-60 protocol, exact risk, causal attention and compact transport checks."""
+
+import asyncio
+import datetime as dt
+import json
+import zipfile
+from dataclasses import replace
+
+import numpy as np
+import pytest
+import torch
+
+from bayn_research.data.alpha34_equities import STOCKS
+from bayn_research.data.alpha44 import snapshots
+from bayn_research.experiments.alpha60_features import build
+from bayn_research.experiments.alpha60_inputs import StudyPanel
+from bayn_research.experiments.alpha60_protocol import (
+    CADENCE,
+    COSTS,
+    ETFS,
+    FACTORS,
+    LABELS,
+    MIN_TRAINING_SECONDS,
+    MODELS,
+    PRIMARY_INDEX,
+    RESULT_BYTES,
+    WARMUP,
+    WIDTH,
+    WINDOW,
+    registration,
+)
+from bayn_research.experiments.alpha60_training import (
+    Probe,
+    admissible_training,
+    epoch_schedule,
+    fit_mask,
+    holding_loss,
+)
+from bayn_research.experiments.alpha60_worker import (
+    books,
+    joint_shock,
+    prefix_canonical,
+    read_returns,
+    result_arrays,
+    run,
+    write_phases,
+)
+from bayn_research.experiments.run_alpha42 import allocate, eligible_specs
+from bayn_research.experiments.run_alpha60 import ALPHA60
+from bayn_research.kernels.xbrl_factor_ops import XbrlFact
+from bayn_research.models.alpha60_st_transformer import Attention, FactorGraphTransformer
+from bayn_research.validation.cpcv import generate_cpcv_splits
+
+
+@pytest.fixture(scope="module")
+def synthetic():
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(2)
+    rng = np.random.default_rng(60)
+    days = 340
+    date = np.datetime64("2021-01-01") + np.arange(days).astype("timedelta64[D]")
+    dates = np.datetime_as_string(date, unit="D")
+
+    def prices(count):
+        close = 100 * np.exp(rng.normal(0, 0.01, (days, count)).cumsum(axis=0))
+        return np.stack((close * 0.995, close * 1.02, close * 0.97, close, np.ones_like(close) * 50000, close), axis=-1)
+
+    stocks = prices(len(STOCKS))
+    stocks[:180, 2] = np.nan
+    panel = StudyPanel(
+        dates,
+        stocks,
+        ETFS,
+        prices(len(ETFS)),
+        rng.normal(0, 0.005, (days, 2)),
+        rng.normal(size=(days, len(STOCKS), len(FACTORS))),
+    )
+    yield panel
+    torch.set_num_threads(old_threads)
+
+
+def test_preregistered_gpu_ladder_retries_and_cleans_owned_lease():
+    raw = registration()
+    assert json.loads(ALPHA60.registration_path.read_bytes()) == raw
+    assert ALPHA60.rank_all_gpu_specs
+    ladder = [
+        ("H100", "SHAPE_STANDARD"),
+        ("G4", "SHAPE_STANDARD"),
+        ("A100", "SHAPE_HIGHMEM"),
+        ("A100", "SHAPE_STANDARD"),
+        ("L4", "SHAPE_STANDARD"),
+        ("T4", "SHAPE_HIGHMEM"),
+        ("T4", "SHAPE_STANDARD"),
+    ]
+    specs = {
+        "runtimeSpecs": [
+            *(
+                {"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": a, "shape": s}}
+                for a, s in reversed(ladder)
+            ),
+            {"eligible": True, "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_HIGHMEM"}},
+        ]
+    }
+    assert [(k["accelerator"], k["shape"]) for k in eligible_specs(specs)] == ladder
+    calls, delays = [], []
+    runtime = None
+
+    async def call(name, args):
+        nonlocal runtime
+        calls.append((name, args))
+        if name == "list_runtimes":
+            return {"runtimes": [] if runtime is None else [{"name": runtime}]}
+        if name == "list_runtime_specs":
+            return specs
+        if name == "create_runtime":
+            from bayn_research.playground.colab_runner import ColabFailure
+
+            if len([1 for tool, _ in calls if tool == "create_runtime"]) <= 3 * len(ladder):
+                raise ColabFailure("RESOURCE_EXHAUSTED")
+            runtime = "runtimes/" + args["runtimeId"]
+            return {"name": runtime}
+        if name == "create_session":
+            return {"name": args["parent"] + "/sessions/" + args["sessionId"]}
+        if name == "delete_runtime":
+            assert args["name"] == runtime
+            runtime = None
+        return {}
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    async def workload(_):
+        return {"result": "native NVIDIA"}
+
+    receipt = asyncio.run(
+        allocate(
+            workload,
+            call,
+            sleep=sleep,
+            courtesy_seconds=ALPHA60.slot_wait_seconds,
+            max_wait_seconds=ALPHA60.max_wait_seconds,
+        )
+    )
+    assert [args["runtime"]["runtimeSpec"]["accelerator"] for tool, args in calls if tool == "create_runtime"] == [
+        *(a for a, _ in ladder * 3),
+        "H100",
+    ]
+    assert delays.count(75) == 3
+    assert receipt["lease_minutes"] == 60 and receipt["runtimes_after_cleanup"] == []
+    assert [tool for tool, _ in calls[-3:]] == ["delete_session", "delete_runtime", "list_runtimes"]
+
+
+def test_cpcv_windows_and_refit_maturity():
+    n = 1760
+    splits = generate_cpcv_splits(n, 6, 3, 20, 5)
+    assert len(splits) == 20
+    index = np.arange(n)
+    for split in splits:
+        mask = fit_mask(np.isin(index, split.train_indices), extends_purge=0 in split.test_groups)
+        decisions = admissible_training(mask)
+        assert len(decisions) > 20
+        for t in decisions:
+            assert mask[t - WINDOW + 1 : t + CADENCE + 1].all()
+        i = split.test_indices[len(split.test_indices) // 2] + WARMUP
+        assert not ((decisions >= i - CADENCE) & (decisions < i + WINDOW)).any()
+    for epochs in range(35, 46):
+        schedule = epoch_schedule(epochs, 8)
+        assert schedule.sum() == epochs
+        assert schedule.min() >= 4 and schedule.max() <= 6
+
+
+def test_full_model_size_and_masked_attention(synthetic):
+    torch.manual_seed(60)
+    net = FactorGraphTransformer().eval()
+    assert 1_200_000 <= sum(p.numel() for p in net.parameters()) <= 2_000_000
+    assert len(net.blocks) == 4 and all(b.graph is not None and b.temporal is not None for b in net.blocks)
+    assert all(b.graph is None for b in FactorGraphTransformer("temporal_only").blocks)
+    assert all(b.temporal is None for b in FactorGraphTransformer("graph_only").blocks)
+    temporal = Attention(graph=False).eval()
+    x = torch.randn(3, 30, WIDTH)
+    changed = x.clone()
+    changed[:, 15:] *= -7
+    with torch.no_grad():
+        a, b = temporal(x), temporal(changed)
+        assert torch.equal(a[:, :15], b[:, :15]) and not torch.equal(a[:, 15:], b[:, 15:])
+        data = build(synthetic, "cpu")
+        args = list(data.inputs(torch.tensor([WARMUP, WARMUP + 1])))
+        args[-1][:, 0] = False
+        base = net(*args)
+        args[0] = args[0].clone()
+        args[0][:, 0] += 12  # That stock cannot contribute a key at the current graph date.
+        assert torch.equal(base, net(*args))
+        assert base.shape == (2, len(STOCKS))
+
+
+def test_exact_neutral_book_and_differentiable_cost(synthetic):
+    data = build(synthetic, "cpu")
+    generator = torch.Generator().manual_seed(60)
+    scores = torch.randn(len(synthetic.dates) - WARMUP, len(STOCKS), dtype=torch.float64, generator=generator)
+    risk = data.risk.rows(slice(WARMUP, None))
+    weighted = books(data, {name: scores * (i + 1) for i, name in enumerate(MODELS)})
+    assert weighted.shape == (len(scores), len(LABELS), len(STOCKS))
+    assert (weighted.abs().sum(dim=-1) > 0.9).any()
+    audit = risk.audit(weighted)
+    assert audit["max_dollar_error"] <= 1e-10
+    assert audit["max_beta_error"] <= 1e-10
+    assert audit["max_macro_beta_error"] <= 1e-10
+    assert audit["max_sector_net"] <= 0.15
+    assert audit["max_diagonal_share"] <= 0.10
+    assert torch.equal(weighted[:, PRIMARY_INDEX], books(data, {"st_full": scores * 5}, primary_only=True))
+    w = weighted[:3, PRIMARY_INDEX].detach().clone().requires_grad_()
+    days = torch.tensor([WARMUP, WARMUP + CADENCE, WARMUP + 3 * CADENCE])
+    loss = holding_loss(w, days, data.labels[days], data.borrow[days])
+    assert loss.isfinite()
+    (gradient,) = torch.autograd.grad(loss, w)
+    assert gradient.isfinite().all() and bool(gradient.abs().sum() > 0)
+
+
+def test_price_etf_and_original_filing_shocks_are_bitwise_causal(synthetic):
+    t = WARMUP + 20
+    base = build(synthetic, "cpu")
+    changed = joint_shock(synthetic, t)
+    assert not np.array_equal(changed.etfs[t:], synthetic.etfs[t:])
+    shock = build(changed, "cpu")
+    Probe("price", shock, t, t + CADENCE, MODELS).check_prefix(base)
+    assert not torch.equal(base.correlation[t:], shock.correlation[t:])
+    assert not torch.equal(base.macro[t:], shock.macro[t:])
+
+    filed = dt.date.fromisoformat(synthetic.dates[t])
+    start, end = dt.date(2021, 7, 1), dt.date(2021, 9, 30)
+    facts = tuple(
+        XbrlFact(name, start if name != "assets" else None, end, filed, "0000320193-21-000001", 0, value)
+        for name, value in {"assets": 100, "gross": 23, "cash": 15, "income": 12}.items()
+    )
+    originals = snapshots(synthetic.dates, {"cik": facts}, filed, 1)
+    altered = snapshots(synthetic.dates, {"cik": facts}, filed, 2)
+    assert originals[: t + 2].tobytes() == altered[: t + 2].tobytes()
+    assert originals[t + 2 :].tobytes() != altered[t + 2 :].tobytes()
+    quality = synthetic.quality.copy()
+    quality[:, 0] = originals
+    unaltered = build(replace(synthetic, quality=quality), "cpu")
+    quality[:, 0] = altered
+    xbrl = build(replace(synthetic, quality=quality), "cpu")
+    Probe("filing", xbrl, t + 2, t + 12, MODELS).check_prefix(unaltered)
+    assert not torch.equal(unaltered.stock[t + 2 :], xbrl.stock[t + 2 :])
+    bars = synthetic.stocks[WARMUP:]
+    (perturbed,) = prefix_canonical(synthetic.dates[WARMUP:], bars, np.arange(len(bars)) < 50, (t - WARMUP,))
+    assert perturbed[: t - WARMUP].tobytes() == bars[: t - WARMUP].tobytes()
+    assert perturbed[t - WARMUP :].tobytes() != bars[t - WARMUP :].tobytes()
+
+
+def test_compact_zip_preserves_exact_primary_and_fold_layout(tmp_path):
+    rng = np.random.default_rng(60)
+    n = 1760
+    gross = rng.normal(0, 0.002, size=(len(LABELS), 10, 1, n))
+    costs = rng.exponential(0.08, size=gross.shape)
+    net = torch.as_tensor(gross - costs * (np.asarray(COSTS)[None, None, :, None] * 1e-4))
+    pooled = net.mean(dim=1)
+    arrays = result_arrays(net, pooled, torch.ones_like(net))
+    original = {k: arrays[k].copy() for k in ("primary_phase_zero", "primary_pooled", "family_zero")}
+    arrays["test_sharpe"] = rng.normal(size=(20, 2, 12))
+    arrays["train_sharpe"] = arrays["test_sharpe"].copy()
+    write_phases(tmp_path / "phases.npz", np.arange(n), arrays)
+    with zipfile.ZipFile(tmp_path / "result.zip", mode="w", compression=zipfile.ZIP_LZMA) as result:
+        result.write(tmp_path / "phases.npz", "phases.npz")
+        result.writestr("gpu.json", json.dumps({"warm_cuda_training_seconds": MIN_TRAINING_SECONDS}))
+    assert (tmp_path / "result.zip").stat().st_size <= RESULT_BYTES
+    with np.load(tmp_path / "phases.npz", allow_pickle=False) as raw:
+        returns = read_returns(raw)
+        assert raw["test_sharpe"].shape == (20, 2, 12)
+        for key, expected in original.items():
+            assert returns[key].tobytes() == expected.tobytes()
+
+
+def test_worker_refuses_cpu_training(monkeypatch, tmp_path):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="no CPU or ROCm fallback"):
+        run(tmp_path, {})
