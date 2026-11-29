@@ -184,7 +184,7 @@ def shadow_input(dates, basis, carry, extra=None, *, experiment=EXPERIMENT):
         dict(sleeveId=name, ownedSymbols=[symbol], initialScoreMicros=score, maxWeightMicros=cap, manifestGen=0)
         for name, symbol, score, cap in zip(
             names,
-            ("B0-INDEX", "MACRO-V3-INDEX", experiment.replace("-", "") + "-INDEX"),
+            ("B0-INDEX", "MACRO-V3-INDEX", f"{experiment.replace('-', '')}-INDEX"),
             ("2000000", "1000000", "1000000"),
             ("250000", "650000", "25000"),
             strict=False,

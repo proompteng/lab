@@ -1,0 +1,28 @@
+{
+  "changes": [
+    {
+      "description": "Run every native execution offset from cash with its own tranche state and shared deadband. Average daily net returns after charging each phase's next-open costs; a shifted mask on an already computed path is a separate stress, not native offset replay.",
+      "key": "alpha45-recompute-native-phase-tranche-state",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/9ec72a811a1ab93728f004224307a3244937b243/services/bayn/research/src/bayn_research/models/alpha45_cuda.py",
+        "https://github.com/proompteng/lab/blob/9ec72a811a1ab93728f004224307a3244937b243/services/bayn/research/src/bayn_research/experiments/alpha45_gpu.py"
+      ]
+    },
+    {
+      "description": "Shock original accession-matched filing facts before constructing the alternate accounting path. Verify the prefix is unchanged and accounting-containing mixes respond later, while price-only mixes remain unchanged. Compare actual submitted weights and masks, not just score dates.",
+      "key": "alpha45-vintage-shocks-before-signal-release",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/9ec72a811a1ab93728f004224307a3244937b243/services/bayn/research/src/bayn_research/data/alpha45.py",
+        "https://github.com/proompteng/lab/blob/9ec72a811a1ab93728f004224307a3244937b243/services/bayn/research/src/bayn_research/experiments/alpha45_gpu.py"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "9ec72a811a1ab93728f004224307a3244937b243",
+  "verificationNote": "ALPHA-45 used NVIDIA RTX PRO 6000 Blackwell Server Edition for 12 preregistered arms, five seeds, 20 CPCV splits, all 21/21/42 phases, and 20,000 synchronized draws. Primary SR -0.172/-0.245 at 5/10 bp; traded notional 2.05x/year. Canonical 5bp PBO 0.2, DSR 0.04327525514435626; shadow lift -3.849 bp/year. Price and filing prefix checks: True / True. Development only; NO_PROMOTION; OBSERVE; no sealed look."
+}

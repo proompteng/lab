@@ -37,7 +37,7 @@ def write_json(path: Path, value) -> None:
     path.write_text(json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def calendar_view(panel, directory, source_sha256) -> DevPack:
+def calendar_view(panel, directory, source_sha256, *, experiment="alpha42") -> DevPack:
     """Adapt a verified equity-only projection to the canonical reader's daily codec.
 
     No alternate archive or prices are supplied: the unused mandatory crypto fields
@@ -61,7 +61,7 @@ def calendar_view(panel, directory, source_sha256) -> DevPack:
         max_date=np.asarray(max_date),
     )
     manifest = {
-        "schema": "bayn.research.alpha42.canonical-calendar-view.v1",
+        "schema": f"bayn.research.{experiment}.canonical-calendar-view.v1",
         "kind": "archive",
         "source_pack_sha256": source_sha256,
         "warmup_sessions_excluded": WARMUP,

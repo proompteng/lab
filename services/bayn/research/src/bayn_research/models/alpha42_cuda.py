@@ -27,6 +27,7 @@ from bayn_research.models.alpha42_features import (
     WARMUP,
     WEIGHT_DECAY,
     WIDTH,
+    Arm,
     Features,
     training_trajectories,
 )
@@ -85,7 +86,9 @@ def trades(weights, previous):
 
 
 class PolicyBank(nn.Module):
-    def __init__(self, n_macro: int, device: torch.device, *, arms=ARMS):
+    def __init__(
+        self, n_macro: int | None, device: torch.device, *, arms: tuple[Arm, ...] = ARMS, include_risk: bool = True
+    ):
         super().__init__()
         if device.type != "cuda":
             raise ValueError("ALPHA-42 policy initialization and training require CUDA")
@@ -94,11 +97,10 @@ class PolicyBank(nn.Module):
         generators = [torch.Generator(device=device).manual_seed(seed) for seed in SEEDS]
 
         def layer(fan_in: int, fan_out: int):
+            radius = 1 / math.sqrt(max(1, fan_in))
             bank = torch.stack(
                 [
-                    torch.empty(fan_in, fan_out, device=device).uniform_(
-                        -1 / math.sqrt(fan_in), 1 / math.sqrt(fan_in), generator=generator
-                    )
+                    torch.empty(fan_in, fan_out, device=device).uniform_(-radius, radius, generator=generator)
                     for generator in generators
                 ]
             )
@@ -106,7 +108,8 @@ class PolicyBank(nn.Module):
 
         self.embed = layer(n_in, WIDTH)
         self.attention = layer(WIDTH, 1)
-        self.regime = layer(n_macro, WIDTH) if n_macro else None
+        # ALPHA-45 keeps its zero-width parameter; ALPHA-46 omits it from checkpoints.
+        self.regime = layer(n_macro, WIDTH) if n_macro is not None else None
         self.gate = layer(WIDTH, WIDTH)
         self.residual = layer(WIDTH, WIDTH)
         self.score = layer(WIDTH, 1)
@@ -115,7 +118,7 @@ class PolicyBank(nn.Module):
             "feature_mask",
             torch.tensor(
                 [
-                    [True] * len(RISK_NAMES) + [arm.tug] * len(TUG_NAMES) + [arm.residual] * len(RESIDUAL_NAMES)
+                    [include_risk] * len(RISK_NAMES) + [arm.tug] * len(TUG_NAMES) + [arm.residual] * len(RESIDUAL_NAMES)
                     for arm in arms
                     for _ in SEEDS
                 ],
@@ -166,7 +169,7 @@ class CudaFitter:
         self.history = torch.as_tensor(np.ascontiguousarray(data.risk_history), device=device)
         self.diagonal = torch.as_tensor(data.diagonal_vol, device=device)
         self.fees = torch.tensor(COSTS, device=device, dtype=torch.float32) / 10_000
-        self.model = PolicyBank(self.macro.shape[1], device, arms=arms)
+        self.model = PolicyBank(self.macro.shape[1] or None, device, arms=arms)
         self.optimizer = self.new_optimizer()
         self.initial_state = None
         self.last_initial_count = 0
