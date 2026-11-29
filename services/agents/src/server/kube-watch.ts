@@ -1,5 +1,4 @@
 import type { KubeConfig } from '@kubernetes/client-node'
-import { Context, Effect, Layer } from 'effect'
 
 import { buildKubernetesResourceCollectionPath, getNativeKubeClients } from './kube-types'
 import {
@@ -56,12 +55,6 @@ export type ResourceWatchStarterDependencies = {
   recordRestart?: (labels: WatchReasonMetricLabels) => void
   startKubernetesWatch?: typeof startKubernetesWatch
 }
-
-export type ResourceWatchService = {
-  start: (options: WatchOptions) => Effect.Effect<WatchHandle>
-}
-
-export class ResourceWatch extends Context.Service<ResourceWatch, ResourceWatchService>()('ResourceWatch') {}
 
 const DEFAULT_RESTART_DELAY_MS = 2_000
 const DEFAULT_MAX_RESTART_DELAY_MS = 60_000
@@ -303,12 +296,3 @@ export const createResourceWatchStarter = (deps: ResourceWatchStarterDependencie
 }
 
 export const startResourceWatch = createResourceWatchStarter()
-
-export const makeResourceWatchService = (deps: ResourceWatchStarterDependencies = {}): ResourceWatchService => {
-  const start = createResourceWatchStarter(deps)
-  return {
-    start: (options) => Effect.sync(() => start(options)),
-  }
-}
-
-export const ResourceWatchLive = Layer.succeed(ResourceWatch, makeResourceWatchService())

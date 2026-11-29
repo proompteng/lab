@@ -141,7 +141,27 @@ describe('Omni cluster template secret rendering', () => {
       entry.startsWith('kind: Machine\nname: ff115a00-c307-11f0-a28f-648eab3e4100'),
     )
     expect(ryzenDoc).not.toContain('kind: EthernetConfig')
-    expect(ryzenDoc).not.toContain('vm.dirty_bytes')
+    expect(ryzenDoc).toContain('vm.dirty_background_bytes: "67108864"')
+    expect(ryzenDoc).toContain('vm.dirty_bytes: "268435456"')
+    expect(ryzenDoc).toContain('vm.swappiness: "1"')
+    expect(ryzenDoc).toContain('- file: cpu-performance-governor.yaml')
+    expect(ryzenDoc).toContain('imageMaximumGCAge: 168h')
+
+    const altraDoc = documents.find((entry) =>
+      entry.startsWith('kind: Machine\nname: 12345678-9abc-deff-1234-56789abcdeff'),
+    )
+    expect(altraDoc).toContain('- file: cpu-performance-governor.yaml')
+    expect(altraDoc).toContain('imageMaximumGCAge: 168h')
+
+    const turinDoc = documents.find((entry) =>
+      entry.startsWith('kind: Machine\nname: 8bf7ec00-171c-11f1-8000-7cc255f16774'),
+    )
+    expect(turinDoc).toContain('imageGCHighThresholdPercent: 60')
+    expect(turinDoc).toContain('imageGCLowThresholdPercent: 45')
+    expect(turinDoc).toContain('imageMaximumGCAge: 168h')
+
+    const govRules = readFileSync(new URL('./cpu-performance-governor.yaml', import.meta.url), 'utf8')
+    expect(govRules).toContain('ATTR{cpufreq/scaling_governor}="performance"')
 
     expect(udevRules.match(/ATTR\{queue\/read_ahead_kb\}="256"/g)).toHaveLength(7)
     expect(udevRules.match(/ATTR\{queue\/nr_requests\}="256"/g)).toHaveLength(6)

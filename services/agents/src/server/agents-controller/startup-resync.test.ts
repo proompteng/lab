@@ -135,14 +135,20 @@ const buildJobApi = (initial: ReturnType<typeof makeJobRun>[]) => {
 }
 
 describe('agents controller startup resync', () => {
+  let handles: Array<{ stop: () => void }>
+
   beforeEach(() => {
+    handles = []
     stopAgentsController()
     __test.resetControllerRateState()
     watchMocks.startResourceWatch.mockClear()
   })
 
   afterEach(() => {
+    __test.stopWatchHandles(handles)
     stopAgentsController()
+    configureAgentsControllerRuntime({ createPrimitivesStore: undefined })
+    __test.getRuntimeMutableState().primitivesStoreRef = null
     vi.restoreAllMocks()
     vi.unstubAllEnvs()
     vi.useRealTimers()
@@ -163,7 +169,6 @@ describe('agents controller startup resync', () => {
         return { items: [] }
       }),
     })
-    const handles: Array<{ stop: () => void }> = []
     const startup = __test.startNamespaceWatches(
       kube as never,
       'agents',
@@ -191,7 +196,6 @@ describe('agents controller startup resync', () => {
       releaseManualResync()
       await startup
       await awaitNamespaceIdle('agents')
-      __test.stopWatchHandles(handles)
     }
   })
 
@@ -264,32 +268,27 @@ describe('agents controller startup resync', () => {
       throw Object.assign(new Error('resourceVersion conflict'), { code: 409 })
     })
 
-    const handles: Array<{ stop: () => void }> = []
-    try {
-      await __test.startNamespaceWatches(kube as never, 'agents', createControllerState(), defaultConcurrency, handles)
-      await awaitNamespaceIdle('agents')
-      expect(kube.get).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'replayed', 'agents')
-      expect(kube.applyStatus).toHaveBeenCalledTimes(1)
+    await __test.startNamespaceWatches(kube as never, 'agents', createControllerState(), defaultConcurrency, handles)
+    await awaitNamespaceIdle('agents')
+    expect(kube.get).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'replayed', 'agents')
+    expect(kube.applyStatus).toHaveBeenCalledTimes(1)
 
-      await vi.advanceTimersByTimeAsync(500)
-      await awaitNamespaceIdle('agents')
+    await vi.advanceTimersByTimeAsync(500)
+    await awaitNamespaceIdle('agents')
 
-      expect(kube.applyStatus.mock.calls[1]?.[0]).toMatchObject({
-        metadata: { resourceVersion: '11' },
-        status: {
-          phase: 'Running',
-          runtimeRef: { name: 'replayed-job', uid: 'uid-replayed-job' },
-          specHash: hashAgentRunImmutableSpec(run),
-        },
-      })
-      expect(kube.apply.mock.calls.filter(([resource]) => resource.kind === 'Job')).toHaveLength(1)
-      expect(kube.runs.get('agents/replayed')?.status).toMatchObject({
+    expect(kube.applyStatus.mock.calls[1]?.[0]).toMatchObject({
+      metadata: { resourceVersion: '11' },
+      status: {
         phase: 'Running',
+        runtimeRef: { name: 'replayed-job', uid: 'uid-replayed-job' },
         specHash: hashAgentRunImmutableSpec(run),
-      })
-    } finally {
-      __test.stopWatchHandles(handles)
-    }
+      },
+    })
+    expect(kube.apply.mock.calls.filter(([resource]) => resource.kind === 'Job')).toHaveLength(1)
+    expect(kube.runs.get('agents/replayed')?.status).toMatchObject({
+      phase: 'Running',
+      specHash: hashAgentRunImmutableSpec(run),
+    })
   })
 
   it('enforces immutability after adopting a Job whose initial Running status write conflicted with a spec mutation', async () => {
@@ -313,25 +312,20 @@ describe('agents controller startup resync', () => {
       throw Object.assign(new Error('resourceVersion conflict'), { code: 409 })
     })
 
-    const handles: Array<{ stop: () => void }> = []
-    try {
-      await __test.startNamespaceWatches(kube as never, 'agents', createControllerState(), defaultConcurrency, handles)
-      await awaitNamespaceIdle('agents')
-      await vi.advanceTimersByTimeAsync(500)
-      await awaitNamespaceIdle('agents')
+    await __test.startNamespaceWatches(kube as never, 'agents', createControllerState(), defaultConcurrency, handles)
+    await awaitNamespaceIdle('agents')
+    await vi.advanceTimersByTimeAsync(500)
+    await awaitNamespaceIdle('agents')
 
-      expect(kube.apply.mock.calls.filter(([resource]) => resource.kind === 'Job')).toHaveLength(1)
-      expect(kube.delete).toHaveBeenCalledWith('job', 'mutated-in-flight-job', 'agents', { wait: false })
-      expect(kube.runs.get('agents/mutated-in-flight')?.status).toMatchObject({
-        phase: 'Failed',
-        specHash: originalSpecHash,
-        conditions: expect.arrayContaining([
-          expect.objectContaining({ type: 'Failed', status: 'True', reason: 'SpecImmutableViolation' }),
-        ]),
-      })
-    } finally {
-      __test.stopWatchHandles(handles)
-    }
+    expect(kube.apply.mock.calls.filter(([resource]) => resource.kind === 'Job')).toHaveLength(1)
+    expect(kube.delete).toHaveBeenCalledWith('job', 'mutated-in-flight-job', 'agents', { wait: false })
+    expect(kube.runs.get('agents/mutated-in-flight')?.status).toMatchObject({
+      phase: 'Failed',
+      specHash: originalSpecHash,
+      conditions: expect.arrayContaining([
+        expect.objectContaining({ type: 'Failed', status: 'True', reason: 'SpecImmutableViolation' }),
+      ]),
+    })
   })
 
   it('keeps a terminal phase found during conflict refresh even if an older watch update arrives', async () => {
@@ -348,20 +342,15 @@ describe('agents controller startup resync', () => {
     })
     const state = createControllerState()
     state.runs.update('agents', 'finishing', run)
-    const handles: Array<{ stop: () => void }> = []
-    try {
-      await __test.startNamespaceWatches(kube as never, 'agents', state, defaultConcurrency, handles)
-      await awaitNamespaceIdle('agents')
-      void getWatch(RESOURCE_MAP.AgentRun).onEvent({ type: 'MODIFIED', object: run })
-      await vi.advanceTimersByTimeAsync(500)
-      await awaitNamespaceIdle('agents')
+    await __test.startNamespaceWatches(kube as never, 'agents', state, defaultConcurrency, handles)
+    await awaitNamespaceIdle('agents')
+    void getWatch(RESOURCE_MAP.AgentRun).onEvent({ type: 'MODIFIED', object: run })
+    await vi.advanceTimersByTimeAsync(500)
+    await awaitNamespaceIdle('agents')
 
-      expect(kube.applyStatus).toHaveBeenCalledTimes(1)
-      expect(state.runs.get('agents', 'finishing')?.status).toMatchObject({ phase: 'Cancelled' })
-      expect(kube.runs.get('agents/finishing')?.status).toMatchObject({ phase: 'Cancelled' })
-    } finally {
-      __test.stopWatchHandles(handles)
-    }
+    expect(kube.applyStatus).toHaveBeenCalledTimes(1)
+    expect(state.runs.get('agents', 'finishing')?.status).toMatchObject({ phase: 'Cancelled' })
+    expect(kube.runs.get('agents/finishing')?.status).toMatchObject({ phase: 'Cancelled' })
   })
 
   it('wakes a concurrency-blocked run in another namespace when cluster capacity frees', async () => {
@@ -370,28 +359,23 @@ describe('agents controller startup resync', () => {
     const kube = buildJobApi([running, waiting])
     const state = createControllerState()
     const concurrency = { ...defaultConcurrency, cluster: 1 }
-    const handles: Array<{ stop: () => void }> = []
-    try {
-      await __test.startNamespaceWatches(kube as never, 'agents', state, concurrency, handles)
-      await awaitNamespaceIdle('agents')
-      await __test.startNamespaceWatches(kube as never, 'agents-other', state, concurrency, handles)
-      await awaitNamespaceIdle('agents-other')
-      expect(kube.runs.get('agents-other/waiting')?.status).toMatchObject({
-        phase: 'Pending',
-        conditions: expect.arrayContaining([expect.objectContaining({ type: 'Blocked', reason: 'ConcurrencyLimit' })]),
-      })
-      expect(kube.jobs.size).toBe(0)
-      kube.list.mockClear()
+    await __test.startNamespaceWatches(kube as never, 'agents', state, concurrency, handles)
+    await awaitNamespaceIdle('agents')
+    await __test.startNamespaceWatches(kube as never, 'agents-other', state, concurrency, handles)
+    await awaitNamespaceIdle('agents-other')
+    expect(kube.runs.get('agents-other/waiting')?.status).toMatchObject({
+      phase: 'Pending',
+      conditions: expect.arrayContaining([expect.objectContaining({ type: 'Blocked', reason: 'ConcurrencyLimit' })]),
+    })
+    expect(kube.jobs.size).toBe(0)
+    kube.list.mockClear()
 
-      kube.revise(running, { phase: 'Succeeded', finishedAt: new Date().toISOString() })
-      await awaitNamespaceIdle('agents-other')
+    kube.revise(running, { phase: 'Succeeded', finishedAt: new Date().toISOString() })
+    await awaitNamespaceIdle('agents-other')
 
-      expect(kube.runs.get('agents-other/waiting')?.status).toMatchObject({ phase: 'Running' })
-      expect(kube.jobs.has('agents-other/waiting-job')).toBe(true)
-      expect(kube.list).not.toHaveBeenCalled()
-    } finally {
-      __test.stopWatchHandles(handles)
-    }
+    expect(kube.runs.get('agents-other/waiting')?.status).toMatchObject({ phase: 'Running' })
+    expect(kube.jobs.has('agents-other/waiting-job')).toBe(true)
+    expect(kube.list).not.toHaveBeenCalled()
   })
 
   it('retries a rate-blocked run at the window reset without a Job signal or resync', async () => {
@@ -399,28 +383,23 @@ describe('agents controller startup resync', () => {
     vi.stubEnv('AGENTS_CONTROLLER_RATE_WINDOW_SECONDS', '2')
     vi.stubEnv('AGENTS_CONTROLLER_RATE_NAMESPACE', '1')
     const kube = buildJobApi([makeJobRun('first'), makeJobRun('second')])
-    const handles: Array<{ stop: () => void }> = []
-    try {
-      await __test.startNamespaceWatches(kube as never, 'agents', createControllerState(), defaultConcurrency, handles)
-      await awaitNamespaceIdle('agents')
-      expect(kube.jobs.has('agents/first-job')).toBe(true)
-      expect(kube.runs.get('agents/second')?.status).toMatchObject({
-        phase: 'Pending',
-        conditions: expect.arrayContaining([expect.objectContaining({ type: 'Blocked', reason: 'RateLimit' })]),
-      })
-      kube.list.mockClear()
+    await __test.startNamespaceWatches(kube as never, 'agents', createControllerState(), defaultConcurrency, handles)
+    await awaitNamespaceIdle('agents')
+    expect(kube.jobs.has('agents/first-job')).toBe(true)
+    expect(kube.runs.get('agents/second')?.status).toMatchObject({
+      phase: 'Pending',
+      conditions: expect.arrayContaining([expect.objectContaining({ type: 'Blocked', reason: 'RateLimit' })]),
+    })
+    kube.list.mockClear()
 
-      await vi.advanceTimersByTimeAsync(1999)
-      expect(kube.jobs.has('agents/second-job')).toBe(false)
-      await vi.advanceTimersByTimeAsync(1)
-      await awaitNamespaceIdle('agents')
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(kube.jobs.has('agents/second-job')).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    await awaitNamespaceIdle('agents')
 
-      expect(kube.jobs.has('agents/second-job')).toBe(true)
-      expect(kube.runs.get('agents/second')?.status).toMatchObject({ phase: 'Running' })
-      expect(kube.list).not.toHaveBeenCalled()
-    } finally {
-      __test.stopWatchHandles(handles)
-    }
+    expect(kube.jobs.has('agents/second-job')).toBe(true)
+    expect(kube.runs.get('agents/second')?.status).toMatchObject({ phase: 'Running' })
+    expect(kube.list).not.toHaveBeenCalled()
   })
 
   it('reserves capacity during a Job create and wakes a rate-blocked run when the create fails', async () => {
@@ -439,7 +418,6 @@ describe('agents controller startup resync', () => {
       }
       return apply(resource)
     })
-    const handles: Array<{ stop: () => void }> = []
     const state = createControllerState()
     try {
       await __test.startNamespaceWatches(kube as never, 'agents', state, defaultConcurrency, handles)
@@ -461,14 +439,12 @@ describe('agents controller startup resync', () => {
       expect([...kube.jobs.keys()]).toEqual(['agents-other/next-job'])
     } finally {
       finish.resolve()
-      __test.stopWatchHandles(handles)
     }
   })
 
   it('does not resync AgentRuns for normal watch stream closures', async () => {
     const list = vi.fn(async () => ({ items: [] }))
     const kube = buildKube({ list })
-    const handles: Array<{ stop: () => void }> = []
 
     await __test.startNamespaceWatches(kube as never, 'agents', createControllerState(), defaultConcurrency, handles, {
       agentRunResourceVersion: '42',
@@ -485,8 +461,6 @@ describe('agents controller startup resync', () => {
     void agentRunWatch.onRestart?.('watch_error')
     await awaitNamespaceIdle('agents')
     expect(list).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'agents')
-
-    __test.stopWatchHandles(handles)
   })
 
   it('does not let delayed watch events rewind an authoritative relist', async () => {
@@ -513,7 +487,6 @@ describe('agents controller startup resync', () => {
       }),
     })
     const state = createControllerState()
-    const handles: Array<{ stop: () => void }> = []
     try {
       await __test.startNamespaceWatches(kube as never, namespace, state, defaultConcurrency, handles)
       await listStarted.promise
@@ -527,7 +500,6 @@ describe('agents controller startup resync', () => {
       expect(kube.applyStatus).not.toHaveBeenCalled()
     } finally {
       initialList.resolve({ items: [] })
-      __test.stopWatchHandles(handles)
     }
   })
 
@@ -560,24 +532,19 @@ describe('agents controller startup resync', () => {
       .mockResolvedValueOnce({ metadata: { resourceVersion: '205' }, items: [deletingRun] })
     const kube = buildKube({ list })
     const state = createControllerState()
-    const handles: Array<{ stop: () => void }> = []
-    try {
-      await __test.startNamespaceWatches(kube as never, namespace, state, defaultConcurrency, handles)
-      await awaitNamespaceIdle(namespace)
-      const watch = getWatch(RESOURCE_MAP.AgentRun)
+    await __test.startNamespaceWatches(kube as never, namespace, state, defaultConcurrency, handles)
+    await awaitNamespaceIdle(namespace)
+    const watch = getWatch(RESOURCE_MAP.AgentRun)
 
-      await __test.resyncAgentRunsForNamespace(kube as never, namespace, state, defaultConcurrency, 'periodic')
-      // Watch delivers the MODIFIED event already covered by listVersion=205.
-      void watch.onEvent({ type: 'MODIFIED', object: deletingRun })
-      await awaitNamespaceIdle(namespace)
+    await __test.resyncAgentRunsForNamespace(kube as never, namespace, state, defaultConcurrency, 'periodic')
+    // Watch delivers the MODIFIED event already covered by listVersion=205.
+    void watch.onEvent({ type: 'MODIFIED', object: deletingRun })
+    await awaitNamespaceIdle(namespace)
 
-      expect(kube.delete).toHaveBeenCalledWith('job', 'job-deleting', namespace, expect.anything())
-      expect(kube.patch).toHaveBeenCalledExactlyOnceWith(RESOURCE_MAP.AgentRun, 'deleting-run', namespace, {
-        metadata: { finalizers: [], resourceVersion: '205' },
-      })
-    } finally {
-      __test.stopWatchHandles(handles)
-    }
+    expect(kube.delete).toHaveBeenCalledWith('job', 'job-deleting', namespace, expect.anything())
+    expect(kube.patch).toHaveBeenCalledExactlyOnceWith(RESOURCE_MAP.AgentRun, 'deleting-run', namespace, {
+      metadata: { finalizers: [], resourceVersion: '205' },
+    })
   })
 
   it('records a terminal idempotency receipt even if the run is removed before its task starts', async () => {
@@ -593,54 +560,47 @@ describe('agents controller startup resync', () => {
     })
     const state = createControllerState()
     const kube = buildKube()
-    const handles: Array<{ stop: () => void }> = []
-    try {
-      await __test.startNamespaceWatches(kube as never, 'agents', state, defaultConcurrency, handles)
-      await awaitNamespaceIdle('agents')
-      const watch = getWatch(RESOURCE_MAP.AgentRun)
-      const finishedAt = '2026-01-20T00:00:00Z'
-      const terminal = {
-        metadata: { name: 'done', namespace: 'agents', uid: 'done-uid', resourceVersion: '2' },
-        spec: { agentRef: { name: 'agent' }, idempotencyKey: 'receipt' },
-        status: { phase: 'Succeeded', finishedAt },
-      }
-      void watch.onEvent({ type: 'MODIFIED', object: terminal })
-      void watch.onEvent({ type: 'DELETED', object: terminal })
-      await awaitNamespaceIdle('agents')
-      expect(markAgentRunIdempotencyKeyTerminal).toHaveBeenCalledExactlyOnceWith({
-        namespace: 'agents',
-        agentName: 'agent',
-        idempotencyKey: 'receipt',
-        terminalPhase: 'Succeeded',
-        terminalAt: finishedAt,
-      })
-      expect(state.runs.get('agents', 'done')).toBeUndefined()
-      expect(kube.patch).not.toHaveBeenCalled()
-      expect(kube.applyStatus).not.toHaveBeenCalled()
-
-      void watch.onEvent({
-        type: 'MODIFIED',
-        object: {
-          ...terminal,
-          metadata: {
-            ...terminal.metadata,
-            name: 'cleanup',
-            uid: 'cleanup-uid',
-            deletionTimestamp: finishedAt,
-            finalizers: ['agents.proompteng.ai/runtime-cleanup'],
-          },
-        },
-      })
-      await awaitNamespaceIdle('agents')
-      expect(kube.patch).toHaveBeenCalledExactlyOnceWith(RESOURCE_MAP.AgentRun, 'cleanup', 'agents', {
-        metadata: { finalizers: [], resourceVersion: '2' },
-      })
-      expect(markAgentRunIdempotencyKeyTerminal).toHaveBeenCalledTimes(1)
-    } finally {
-      __test.stopWatchHandles(handles)
-      configureAgentsControllerRuntime({ createPrimitivesStore: undefined })
-      __test.getRuntimeMutableState().primitivesStoreRef = null
+    await __test.startNamespaceWatches(kube as never, 'agents', state, defaultConcurrency, handles)
+    await awaitNamespaceIdle('agents')
+    const watch = getWatch(RESOURCE_MAP.AgentRun)
+    const finishedAt = '2026-01-20T00:00:00Z'
+    const terminal = {
+      metadata: { name: 'done', namespace: 'agents', uid: 'done-uid', resourceVersion: '2' },
+      spec: { agentRef: { name: 'agent' }, idempotencyKey: 'receipt' },
+      status: { phase: 'Succeeded', finishedAt },
     }
+    void watch.onEvent({ type: 'MODIFIED', object: terminal })
+    void watch.onEvent({ type: 'DELETED', object: terminal })
+    await awaitNamespaceIdle('agents')
+    expect(markAgentRunIdempotencyKeyTerminal).toHaveBeenCalledExactlyOnceWith({
+      namespace: 'agents',
+      agentName: 'agent',
+      idempotencyKey: 'receipt',
+      terminalPhase: 'Succeeded',
+      terminalAt: finishedAt,
+    })
+    expect(state.runs.get('agents', 'done')).toBeUndefined()
+    expect(kube.patch).not.toHaveBeenCalled()
+    expect(kube.applyStatus).not.toHaveBeenCalled()
+
+    void watch.onEvent({
+      type: 'MODIFIED',
+      object: {
+        ...terminal,
+        metadata: {
+          ...terminal.metadata,
+          name: 'cleanup',
+          uid: 'cleanup-uid',
+          deletionTimestamp: finishedAt,
+          finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+        },
+      },
+    })
+    await awaitNamespaceIdle('agents')
+    expect(kube.patch).toHaveBeenCalledExactlyOnceWith(RESOURCE_MAP.AgentRun, 'cleanup', 'agents', {
+      metadata: { finalizers: [], resourceVersion: '2' },
+    })
+    expect(markAgentRunIdempotencyKeyTerminal).toHaveBeenCalledTimes(1)
   })
 
   it('records terminal idempotency receipts observed by periodic relist even when the MODIFIED watch event is covered', async () => {
@@ -682,34 +642,27 @@ describe('agents controller startup resync', () => {
       .mockResolvedValueOnce({ metadata: { resourceVersion: '206' }, items: [terminalRun] })
     const kube = buildKube({ list })
     const state = createControllerState()
-    const handles: Array<{ stop: () => void }> = []
-    try {
-      await __test.startNamespaceWatches(kube as never, namespace, state, defaultConcurrency, handles)
-      await awaitNamespaceIdle(namespace)
-      const watch = getWatch(RESOURCE_MAP.AgentRun)
+    await __test.startNamespaceWatches(kube as never, namespace, state, defaultConcurrency, handles)
+    await awaitNamespaceIdle(namespace)
+    const watch = getWatch(RESOURCE_MAP.AgentRun)
 
-      await __test.resyncAgentRunsForNamespace(kube as never, namespace, state, defaultConcurrency, 'periodic')
-      // Watch delivers the MODIFIED event already covered by listVersion=205.
-      void watch.onEvent({ type: 'MODIFIED', object: terminalRun })
-      await awaitNamespaceIdle(namespace)
+    await __test.resyncAgentRunsForNamespace(kube as never, namespace, state, defaultConcurrency, 'periodic')
+    // Watch delivers the MODIFIED event already covered by listVersion=205.
+    void watch.onEvent({ type: 'MODIFIED', object: terminalRun })
+    await awaitNamespaceIdle(namespace)
 
-      expect(markAgentRunIdempotencyKeyTerminal).toHaveBeenCalledExactlyOnceWith({
-        namespace,
-        agentName: 'agent',
-        idempotencyKey: 'relist-receipt',
-        terminalPhase: 'Succeeded',
-        terminalAt: finishedAt,
-      })
+    expect(markAgentRunIdempotencyKeyTerminal).toHaveBeenCalledExactlyOnceWith({
+      namespace,
+      agentName: 'agent',
+      idempotencyKey: 'relist-receipt',
+      terminalPhase: 'Succeeded',
+      terminalAt: finishedAt,
+    })
 
-      // Subsequent steady-state relists must not repeatedly write the already-terminal receipt.
-      await __test.resyncAgentRunsForNamespace(kube as never, namespace, state, defaultConcurrency, 'periodic')
-      await awaitNamespaceIdle(namespace)
-      expect(markAgentRunIdempotencyKeyTerminal).toHaveBeenCalledTimes(1)
-    } finally {
-      __test.stopWatchHandles(handles)
-      configureAgentsControllerRuntime({ createPrimitivesStore: undefined })
-      __test.getRuntimeMutableState().primitivesStoreRef = null
-    }
+    // Subsequent steady-state relists must not repeatedly write the already-terminal receipt.
+    await __test.resyncAgentRunsForNamespace(kube as never, namespace, state, defaultConcurrency, 'periodic')
+    await awaitNamespaceIdle(namespace)
+    expect(markAgentRunIdempotencyKeyTerminal).toHaveBeenCalledTimes(1)
   })
 
   it('preserves terminal idempotency receipts for expired already-terminal runs seeded at startup', async () => {
@@ -749,29 +702,22 @@ describe('agents controller startup resync', () => {
     )
     const kube = buildKube({ list })
     const state = createControllerState()
-    const handles: Array<{ stop: () => void }> = []
-    try {
-      state.runs.update(namespace, 'expired-terminal-run', expiredTerminalRun)
-      await __test.startNamespaceWatches(kube as never, namespace, state, defaultConcurrency, handles, {
-        agentRunResourceVersion: '100',
-      })
-      await awaitNamespaceIdle(namespace)
+    state.runs.update(namespace, 'expired-terminal-run', expiredTerminalRun)
+    await __test.startNamespaceWatches(kube as never, namespace, state, defaultConcurrency, handles, {
+      agentRunResourceVersion: '100',
+    })
+    await awaitNamespaceIdle(namespace)
 
-      expect(kube.delete).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'expired-terminal-run', namespace, {
-        wait: false,
-      })
-      expect(markAgentRunIdempotencyKeyTerminal).toHaveBeenCalledExactlyOnceWith({
-        namespace,
-        agentName: 'agent',
-        idempotencyKey: 'startup-expired-receipt',
-        terminalPhase: 'Succeeded',
-        terminalAt: finishedAt,
-      })
-    } finally {
-      __test.stopWatchHandles(handles)
-      configureAgentsControllerRuntime({ createPrimitivesStore: undefined })
-      __test.getRuntimeMutableState().primitivesStoreRef = null
-    }
+    expect(kube.delete).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'expired-terminal-run', namespace, {
+      wait: false,
+    })
+    expect(markAgentRunIdempotencyKeyTerminal).toHaveBeenCalledExactlyOnceWith({
+      namespace,
+      agentName: 'agent',
+      idempotencyKey: 'startup-expired-receipt',
+      terminalPhase: 'Succeeded',
+      terminalAt: finishedAt,
+    })
   })
 
   it('reconciles Running workflow continuations observed by periodic relist even when the MODIFIED watch event is covered', async () => {
@@ -862,24 +808,19 @@ describe('agents controller startup resync', () => {
     })
     const kube = buildKube({ list, get, apply })
     const state = createControllerState()
-    const handles: Array<{ stop: () => void }> = []
-    try {
-      await __test.startNamespaceWatches(kube as never, namespace, state, defaultConcurrency, handles)
-      await awaitNamespaceIdle(namespace)
-      apply.mockClear()
-      kube.applyStatus.mockClear()
-      const watch = getWatch(RESOURCE_MAP.AgentRun)
+    await __test.startNamespaceWatches(kube as never, namespace, state, defaultConcurrency, handles)
+    await awaitNamespaceIdle(namespace)
+    apply.mockClear()
+    kube.applyStatus.mockClear()
+    const watch = getWatch(RESOURCE_MAP.AgentRun)
 
-      await __test.resyncAgentRunsForNamespace(kube as never, namespace, state, defaultConcurrency, 'periodic')
-      // Watch delivers the MODIFIED event already covered by listVersion=205.
-      void watch.onEvent({ type: 'MODIFIED', object: continuingWorkflow })
-      await awaitNamespaceIdle(namespace)
+    await __test.resyncAgentRunsForNamespace(kube as never, namespace, state, defaultConcurrency, 'periodic')
+    // Watch delivers the MODIFIED event already covered by listVersion=205.
+    void watch.onEvent({ type: 'MODIFIED', object: continuingWorkflow })
+    await awaitNamespaceIdle(namespace)
 
-      const appliedJobs = apply.mock.calls.filter(([resource]) => resource.kind === 'Job')
-      expect(appliedJobs).toHaveLength(1)
-    } finally {
-      __test.stopWatchHandles(handles)
-    }
+    const appliedJobs = apply.mock.calls.filter(([resource]) => resource.kind === 'Job')
+    expect(appliedJobs).toHaveLength(1)
   })
 
   it('dispatches and completes a 200-run watch burst without replaying stale observations', async () => {
@@ -980,7 +921,6 @@ describe('agents controller startup resync', () => {
       return updated
     })
     const kube = buildKube({ list, get, apply, applyStatus }) as never
-    const handles: Array<{ stop: () => void }> = []
     try {
       await __test.startNamespaceWatches(kube, namespace, state, concurrency, handles)
       await listStarted.promise
@@ -1032,7 +972,6 @@ describe('agents controller startup resync', () => {
       expect(__test.getRuntimeMutableState().namespaceQueues.has(namespace)).toBe(false)
     } finally {
       initialList.resolve({ items: [] })
-      __test.stopWatchHandles(handles)
       __test.resetControllerRateState()
     }
   })

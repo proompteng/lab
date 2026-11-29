@@ -1,4 +1,4 @@
-import { parseBooleanEnv, readAgentsEnv, readAgentsRawEnv, type EnvSource } from './runtime-env'
+import { parseBooleanEnv, readAgentsEnv, type EnvSource } from './runtime-env'
 
 const DNS_LABEL_REGEX = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/
 
@@ -87,7 +87,7 @@ export const parseNamespaceScopeEnv = (
   options: { fallback: string[]; label: string },
   env: EnvSource = process.env,
 ): string[] => {
-  const raw = readAgentsRawEnv(env, envName)
+  const raw = env[envName]
   if (raw == null) return options.fallback
   if (raw.trim() === '') {
     throw new NamespaceScopeConfigError(
