@@ -5,7 +5,7 @@ metadata:
 spec:
   binary: /usr/local/bin/anypi-runner
   workload:
-    image: registry.ide-newton.ts.net/lab/anypi:kargo-sha-760f714405a87f3d074901a56c0e12c3cd25927e-run-46241959948@sha256:5fb5eb43230dbd9a349597ff70804fbe8f527b6601afe2763da79c97e5edbe6e
+    image: registry.ide-newton.ts.net/lab/anypi:kargo-sha-c4dcd7d17d89c07d78aa62792bd9dc8f3408e696-run-46245585359@sha256:59de3c01167d76353750dfa0cf73fbac92732f2149333f83567e2a0cf031a33d
     serviceAccountName: anypi-auto-ontology-runner
     automountServiceAccountToken: false
     serviceAccountToken:
@@ -17,7 +17,7 @@ spec:
   envTemplate:
     AGENTS_MCP_IDENTITY_TOKEN_PATH: /var/run/secrets/agents-auto-ontology-mcp/token
     ANYPI_PROVIDER: flamingo
-    ANYPI_MODEL: qwen38-flamingo
+    ANYPI_MODEL: qwen38-flash-next-flamingo
     ANYPI_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1
     ANYPI_API_KEY: flamingo-local
     ANYPI_MODEL_READY_TIMEOUT_SECONDS: "1800"
