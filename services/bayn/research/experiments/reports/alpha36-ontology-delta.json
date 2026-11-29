@@ -2,7 +2,7 @@
   "schemaVersion": "bayn.ontology.knowledge-delta.v1",
   "sourceCommit": "409afa1cc96443fb915696486818d8938d32a7c0",
   "referencedTables": [],
-  "verificationNote": "Verified the no-trade sufficient condition against an analytic optimum, the complete 12-trial canonical development replay with 23 bitwise causal prefix probes, and the matched shadow counterfactual. Private SHA-256-addressed artifacts matched on readback. These checks alone are not live CUDA or prospective evidence.",
+  "verificationNote": "Verified the no-trade sufficient condition against an analytic optimum, the complete 12-trial canonical development replay with 23 bitwise causal prefix probes, and the matched shadow counterfactual. Also verified the live Tesla T4 statistics for the full family and 20,000 bootstrap draws by private SHA-256 readback. The initial GPU checkpoint did not complete readback. All evidence is development-only.",
   "changes": [
     {
       "kind": "rule",

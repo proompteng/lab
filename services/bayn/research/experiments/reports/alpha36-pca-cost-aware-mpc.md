@@ -6,7 +6,7 @@ The fixed primary reduced annual all-legs turnover to 40.76 times NAV at 5 bp, v
 76.46 for [ALPHA-29](https://github.com/proompteng/lab/pull/16666). It missed the registered 6–15 range
 and remained negative net of costs. The shadow candidate lowered terminal log wealth by 57.21 basis points.
 The canonical replay returned `NO_PROMOTION`. The CPU replay and formal checks do not substitute for the
-live CUDA sweep or the 20,000-draw inference. No sealed evaluation, broker action, or capital authority was used.
+separate CUDA evidence below. No sealed evaluation, broker action, or capital authority was used.
 
 The [fixed preregistration](alpha36-preregistration.md) was hashed before scoring:
 `c4541c45b9763887c15668406051a6bba37953c3a5b755310790d72903e5fde6`. The strategy source is committed at
@@ -92,6 +92,34 @@ All five artifacts matched their SHA-256 keys on signed readback. Anonymous HEAD
 The [ontology delta](alpha36-ontology-delta.json) is a review proposal, not a live update. The Agents
 memory gateway did not advertise the optional `record_research_experiment` tool.
 
+### Initial live result: computation verified, checkpoint export incomplete
+
+One Colab high-memory **Tesla T4** completed the full 2,012-session, 138-stock, 12-arm sweep, all 20
+CPCV folds, all 11 leave-one-sector-out replays, and 20,000 stationary bootstrap draws. Summed CUDA-event
+time was **2,460.431879 seconds** with PyTorch `2.14.1+cu130` and CUDA `13.0`. On the fixed 640-session
+benchmark, CUDA took 33.592042 seconds versus 51.389447 seconds with two CPU threads (**1.529810×**).
+The maximum weight and OU-gap differences were `2.7608402543e-11` and `1.5216161664e-12`. CPU/CUDA
+trade-event parity and the bitwise CUDA prefix test passed in that benchmark.
+
+No arm reached the 6–15× annual turnover target: the minimum at 5 bp was 30.33×. Even the best observed
+Sharpe was negative at both 5 bp (−0.191) and 10 bp (−0.610). These family maxima do not replace the
+registered primary. The White Reality Check and Hansen consistent SPA tests found no significant gain:
+
+| Benchmark                           | White Reality Check p | Hansen consistent SPA p |
+| ----------------------------------- | --------------------: | ----------------------: |
+| 5 bp versus cash                    |              0.879506 |                1.000000 |
+| 10 bp versus cash                   |              0.995350 |                1.000000 |
+| 5 bp, 25% funded versus incumbents  |              0.971601 |                1.000000 |
+| 10 bp, 25% funded versus incumbents |              0.997400 |                1.000000 |
+
+The exact GPU statistics matched the worker's SHA-256 and a subsequent signed private S3 readback:
+`s3://agents-artifacts/bayn-research-experiments/alpha36/541e216a707146be9111b09815ab27d8880fabfe9687e5517ec92d000e333191.json`.
+A notebook RPC failed during the transfer of the 667,143-byte checkpoint, so the checkpoint and full
+CPU/CUDA fold-path comparison were not recovered from this lease. Cleanup left an independently verified
+empty runtime inventory. The partial transport receipt records the declared checkpoint digest without
+claiming a readback:
+`s3://agents-artifacts/bayn-research-experiments/alpha36/1010bc309bed614ecf3867312426d997a3ce11806cff1cf91f67fe136a222658.json`.
+
 ### Reproduction
 
 Use the registered dev pack directory returned by `bayn-playground dev-pack`. From the checkout root:
@@ -117,5 +145,7 @@ It sends the verified development payload in 180 KiB chunks and starts one detac
 single allocated runtime. Small status cells every 50 seconds avoid relying on one long notebook request.
 If kernel startup returns an opaque tool error, it retries the same session ID on the allocated GPU before
 releasing the lease.
-The launcher reads and verifies the worker's outputs before deleting the runtime. It does not fall back to CPU.
+It probes the largest intact result response before starting the worker. It stages the verified GPU statistics
+first, then reads the exact checkpoint. The final output directory is published only after both files and the
+runtime cleanup are verified. This tool does not fall back to CPU.
 Keep weights, checkpoints, and raw tool results out of Git.

@@ -45,7 +45,7 @@ SOURCES = (
     "kernels/cost_aware_mpc.py",
     "validation/cpcv.py",
 )
-READ_BYTES = 9_000
+READBACK_CHUNKS = (144_000, 72_000, 36_000, 18_000, 12_000, 9_000)
 ALLOCATION_PAUSE_SECONDS = 180
 SLOT_WAIT_SECONDS = 60 * 60
 WORKER_POLL_SECONDS = 50
@@ -117,19 +117,46 @@ async def _remote(execute: Execute, program: str):
     return last
 
 
-async def _read(execute: Execute, path: Path, size: int, digest: str) -> bytes:
+async def _readback_chunk(execute: Execute) -> int:
+    # The upload limit is independent of the notebook's output cap. Check real
+    # base64 throughput before giving most of the lease to the CUDA worker.
+    for size in READBACK_CHUNKS:
+        expected = base64.b64encode(hashlib.shake_256(b"ALPHA-36 readback").digest(size)).decode()
+        try:
+            reply = await execute(
+                "import base64, hashlib\n"
+                f"print(base64.b64encode(hashlib.shake_256(b'ALPHA-36 readback').digest({size})).decode())"
+            )
+        except ColabFailure as exc:
+            if str(exc) not in {"colab_execution_failed", "colab_tool_error"}:
+                raise
+            continue
+        if reply.get("stdout", "").strip() == expected:
+            return size
+    raise ColabFailure("colab_alpha36_readback_unavailable")
+
+
+async def _read(execute: Execute, path: Path, size: int, digest: str, *, chunk_bytes: int) -> bytes:
     if not 0 < size <= 8 * 1024 * 1024:
         raise ColabFailure("colab_alpha36_output_size", path.name)
     chunks = []
-    for i in range(0, size, READ_BYTES):
-        reply = await execute(
+    for i in range(0, size, chunk_bytes):
+        code = (
             "import base64\n"
             f"with open({str(path)!r}, 'rb') as f:\n"
             f"    _ = f.seek({i})\n"
-            f"    print(base64.b64encode(f.read({READ_BYTES})).decode())"
+            f"    print(base64.b64encode(f.read({chunk_bytes})).decode())"
         )
+        try:
+            reply = await execute(code)
+        except ColabFailure as exc:
+            if exc.code != "colab_tool_error":
+                raise
+            # A byte-range read is safe to replay; this does not restart training.
+            await asyncio.sleep(1)
+            reply = await execute(code)
         chunks.append(base64.b64decode(reply["stdout"].strip(), validate=True))
-        if len(chunks) % 6 == 0 and i + READ_BYTES < size:
+        if len(chunks) % 6 == 0 and i + chunk_bytes < size:
             await asyncio.sleep(5)
     data = b"".join(chunks)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
@@ -314,22 +341,23 @@ else:
 
 
 async def colab(panel: Path, output: Path) -> dict:
-    if output.exists():
-        raise ValueError("Colab output must be a new directory")
+    partial = output.with_name(output.name + ".partial")
+    if output.exists() or partial.exists():
+        raise ValueError("Both the Colab output and its partial staging directory must be new")
     prereg = sha256_file(PREREGISTRATION)
     payload = _payload(panel)
     panel_sha = sha256_file(panel)
-    artifacts: dict[str, bytes] = {}
 
     async def workload(execute: Execute) -> dict:
         for i, code in enumerate(payload.chunks(), 1):
             await execute(code)
             if i % payload.chunk_pause_every == 0:
                 await asyncio.sleep(payload.chunk_pause_seconds)
+        readback_chunk = await _readback_chunk(execute)
+        print(f"ALPHA-36 verified {readback_chunk:,}-byte Colab result chunks", flush=True)
         output_root, files = await _compute_study(execute, payload, panel_sha, prereg)
-        for name, (size, digest) in sorted(files.items()):
-            artifacts[name] = await _read(execute, output_root / name, size, digest)
-        gpu = json.loads(artifacts["gpu.json"])
+        stats = await _read(execute, output_root / "gpu.json", *files["gpu.json"], chunk_bytes=readback_chunk)
+        gpu = json.loads(stats)
         if not (
             gpu["parity"]["parity_pass"]
             and gpu["sessions"] == 2012
@@ -341,7 +369,15 @@ async def colab(panel: Path, output: Path) -> dict:
             and gpu["sealed_looks"] == 0
         ):
             raise ColabFailure("colab_alpha36_invalid_receipt")
-        return {"device_name": gpu["device_name"], "files": files}
+        partial.mkdir(mode=0o700)
+        (partial / "gpu.json").write_bytes(stats)
+        (partial / "worker-files.json").write_text(json.dumps(files, indent=2) + "\n")
+        print("ALPHA-36 verified the GPU receipt; downloading the exact CUDA checkpoint", flush=True)
+        checkpoint = await _read(
+            execute, output_root / "checkpoint.npz", *files["checkpoint.npz"], chunk_bytes=readback_chunk
+        )
+        (partial / "checkpoint.npz").write_bytes(checkpoint)
+        return {"device_name": gpu["device_name"], "files": files, "readback_chunk_bytes": readback_chunk}
 
     async def jittered(delay: float) -> None:
         await asyncio.sleep(delay * random.uniform(0.8, 1.2))
@@ -426,10 +462,9 @@ async def colab(panel: Path, output: Path) -> dict:
         "execution_mode": "detached-single-worker",
         "worker_poll_seconds": WORKER_POLL_SECONDS,
     }
-    output.mkdir(mode=0o700)
-    for name, blob in artifacts.items():
-        (output / name).write_bytes(blob)
-    (output / "transport.json").write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n")
+    (partial / "transport.json").write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n")
+    (partial / "worker-files.json").unlink()
+    partial.rename(output)
     return receipt
 
 

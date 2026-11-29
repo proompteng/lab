@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import json
-from contextlib import redirect_stdout
+from contextlib import asynccontextmanager, redirect_stdout
 from io import StringIO
 from types import SimpleNamespace
 from zipfile import ZipFile
@@ -13,6 +13,7 @@ from bayn_research.validation.portfolio import OpeningReplay
 
 torch = pytest.importorskip("torch")
 
+from bayn_research.experiments import run_alpha36  # noqa: E402
 from bayn_research.experiments.alpha36_gpu import COSTS, read_panel, replay, superior_ability  # noqa: E402
 from bayn_research.experiments.alpha36_pca import (  # noqa: E402
     ATOL,
@@ -30,6 +31,7 @@ from bayn_research.experiments.alpha36_pca import (  # noqa: E402
 from bayn_research.experiments.run_alpha36 import (  # noqa: E402
     _compute_study,
     _read,
+    _readback_chunk,
     _retry_tool,
     _wait_for_gpu,
     eligible_gpu_specs,
@@ -153,6 +155,136 @@ def test_unclassified_error_is_not_retried_outside_session_startup(tool):
         asyncio.run(_retry_tool(call, tool, {}, sleep=sleep))
 
 
+def test_readback_probe_uses_largest_exact_response():
+    lengths = []
+
+    async def execute(code):
+        with redirect_stdout(StringIO()) as stdout:
+            exec(code, {})
+        data = stdout.getvalue().strip()
+        lengths.append(len(data))
+        if len(data) > 48_000:
+            raise ColabFailure("colab_execution_failed")
+        if len(data) == 48_000:
+            return {"stdout": ("B" if data.startswith("A") else "A") + data[1:]}
+        return {"stdout": data}
+
+    assert asyncio.run(_readback_chunk(execute)) == 18_000
+    assert lengths == [192_000, 96_000, 48_000, 24_000]
+
+
+def test_checkpoint_read_retries_one_range_instead_of_restarting(tmp_path):
+    file = tmp_path / "checkpoint.npz"
+    original = hashlib.shake_256(b"checkpoint-fixture").digest(35_811)
+    file.write_bytes(original)
+    calls = []
+
+    async def execute(code):
+        calls.append(code)
+        if len(calls) == 2:
+            raise ColabFailure("colab_tool_error")
+        with redirect_stdout(StringIO()) as stdout:
+            exec(code, {})
+        return {"stdout": stdout.getvalue()}
+
+    params = (execute, file, len(original), hashlib.sha256(original).hexdigest())
+    assert asyncio.run(_read(*params, chunk_bytes=18_000)) == original
+    assert len(calls) == 3 and calls[0] != calls[1] == calls[2]
+
+
+@pytest.mark.parametrize("checkpoint_error", [False, True])
+def test_colab_stages_exact_statistics_first_and_only_publishes_complete_transfer(
+    tmp_path, monkeypatch, checkpoint_error
+):
+    panel = tmp_path / "panel.npz"
+    panel.write_bytes(b"panel")
+    output = tmp_path / "result"
+    partial = tmp_path / "result.partial"
+    payload = SimpleNamespace(
+        sha256="f" * 64, chunks=lambda: iter(()), chunk_pause_every=6, chunk_pause_seconds=5, chunk_count=0
+    )
+    gpu = json.dumps(
+        {
+            "parity": {"parity_pass": True},
+            "sessions": 2012,
+            "trials": len(GRID),
+            "cpcv_folds": 20,
+            "bootstrap": {"draws": 20_000},
+            "prereg_sha256": run_alpha36.sha256_file(run_alpha36.PREREGISTRATION),
+            "max_date": run_alpha36.DEV_END,
+            "sealed_looks": 0,
+            "device_name": "Tesla T4",
+        }
+    ).encode()
+    files = {"gpu.json": gpu, "checkpoint.npz": b"checkpoint"}
+    manifest = {name: [len(data), hashlib.sha256(data).hexdigest()] for name, data in files.items()}
+    spec = {"accelerator": "T4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
+    trace = []
+
+    async def none():
+        return None
+
+    async def call_tool(tool, args, **kwargs):
+        result = (
+            {"runtimeSpecs": [{"eligible": True, "key": spec}]} if tool == "list_runtime_specs" else {"runtimes": []}
+        )
+        return SimpleNamespace(isError=False, structuredContent=result)
+
+    @asynccontextmanager
+    async def fake_stdio(params):
+        yield None, None
+
+    @asynccontextmanager
+    async def fake_session(read, write):
+        yield SimpleNamespace(initialize=none, call_tool=call_tool)
+
+    async def fake_attempt(workload, retry, selected, **kwargs):
+        assert selected == spec
+        try:
+            return await workload(None)
+        finally:
+            assert not output.exists()
+            trace.append("cleanup")
+
+    async def probe(execute):
+        return 36_000
+
+    async def study(*args):
+        return tmp_path / "remote", manifest
+
+    async def read(execute, path, size, checksum, *, chunk_bytes):
+        assert chunk_bytes == 36_000 and [size, checksum] == manifest[path.name]
+        trace.append(path.name)
+        if path.name == "checkpoint.npz":
+            assert (partial / "gpu.json").read_bytes() == gpu
+            if checkpoint_error:
+                raise ColabFailure("colab_tool_error")
+        return files[path.name]
+
+    for name, value in {
+        "_payload": lambda path: payload,
+        "stdio_client": fake_stdio,
+        "ClientSession": fake_session,
+        "_run_attempt": fake_attempt,
+        "_readback_chunk": probe,
+        "_compute_study": study,
+        "_read": read,
+    }.items():
+        monkeypatch.setattr(run_alpha36, name, value)
+
+    if checkpoint_error:
+        with pytest.raises(ColabFailure, match="colab_tool_error"):
+            asyncio.run(run_alpha36.colab(panel, output))
+        assert not output.exists()
+        assert {p.name for p in partial.iterdir()} == {"gpu.json", "worker-files.json"}
+    else:
+        receipt = asyncio.run(run_alpha36.colab(panel, output))
+        assert receipt["readback_chunk_bytes"] == 36_000 and receipt["runtimes_after_cleanup"] == []
+        assert {p.name for p in output.iterdir()} == {*files, "transport.json"}
+        assert (output / "checkpoint.npz").read_bytes() == files["checkpoint.npz"] and not partial.exists()
+    assert trace == ["gpu.json", "checkpoint.npz", "cleanup"]
+
+
 @pytest.mark.parametrize("bad_panel", [False, True])
 def test_colab_runs_one_detached_worker_and_polls_short_cells(tmp_path, bad_panel):
     packet = tmp_path / "payload.zip"
@@ -236,7 +368,10 @@ class LiveStudy:
         "gpu.json": [2, hashlib.sha256(b"{}").hexdigest()],
     }
     assert output_root == root / "result"
-    assert asyncio.run(_read(execute, output_root / "checkpoint.npz", *files["checkpoint.npz"])) == b"checkpoint"
+    assert (
+        asyncio.run(_read(execute, output_root / "checkpoint.npz", *files["checkpoint.npz"], chunk_bytes=9_000))
+        == b"checkpoint"
+    )
 
 
 def test_dev_cutoff_precedes_tensor_load(tmp_path):
