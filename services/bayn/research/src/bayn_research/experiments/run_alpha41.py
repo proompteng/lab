@@ -261,7 +261,9 @@ try:
 except BaseException as exc:
     import traceback
     traceback.print_exc()
-    payload = {"state": "error", "kind": type(exc).__name__, "detail": str(exc)[:900]}
+    frames = traceback.extract_tb(exc.__traceback__)[-4:]
+    stack = " > ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in frames)
+    payload = {"state": "error", "kind": type(exc).__name__, "detail": (f"{stack}: {exc}")[:900]}
 tmp = status.with_suffix(".tmp")
 tmp.write_text(json.dumps(payload))
 tmp.replace(status)

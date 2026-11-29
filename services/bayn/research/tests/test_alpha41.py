@@ -196,6 +196,27 @@ def test_preregistration_and_gpu_selection_are_exact():
     assert [(row["accelerator"], row["shape"]) for row in gpu_specs({"runtimeSpecs": specs})] == list(ACCELERATORS)
 
 
+def test_risk_repair_reapplies_dollar_gross_after_redistribution():
+    torch = pytest.importorskip("torch")
+    from bayn_research.kernels.alpha41_cuda import feasible_target, sized_vol
+
+    # Capping two high-risk names redistributes risk into lower-vol names, which
+    # can increase dollar gross even if the input book was exactly at its limit.
+    side = torch.tensor([0.30, *([0.20 / 9] * 9)], dtype=torch.float64)
+    w = torch.cat((side, -side))[None, None]
+    sigma = torch.tensor([2.0, *([0.3] * 9)] * 2, dtype=w.dtype)[None, None]
+    cov = torch.diag_embed(sigma[:, 0].square())
+    mask = torch.ones_like(w, dtype=torch.bool)
+    sectors = torch.ones((w.shape[-1], 1), dtype=w.dtype)
+    result, blocked = feasible_target(w, mask, torch.zeros_like(w), sectors, cov, sigma, 0.12)
+    contribution = (result * sigma).square()
+    assert not bool(blocked.any())
+    assert 0.99 < float(result.abs().sum()) <= 1.000000000001
+    assert abs(float(result.sum())) < 1e-12
+    assert 0 < float(sized_vol(result, cov)) <= 0.120000000001
+    assert float(contribution.max() / contribution.sum()) <= 0.100000001
+
+
 def test_colab_retries_all_shapes_and_proves_owned_delete_before_return():
     clock, waits, creates, same_id = [0.0], [], [], []
     runtimes = {}

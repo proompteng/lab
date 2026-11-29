@@ -343,6 +343,16 @@ def _risk_repair(w: Tensor, mask: Tensor, beta: Tensor, sectors: Tensor, root: T
     return torch.where(blocked, 0.0, w), blocked.squeeze(-1)
 
 
+def feasible_target(
+    w: Tensor, mask: Tensor, beta: Tensor, sectors: Tensor, covariance: Tensor, root: Tensor, vol: float
+) -> tuple[Tensor, Tensor]:
+    w, abstain = _risk_repair(w, mask, beta, sectors, root)
+    # The diagonal-risk projection can increase dollar L1. Scale the repaired
+    # book, not its input; scaling preserves neutrality and relative risk shares.
+    scale = (vol / sized_vol(w, covariance).clamp_min(1e-12)).clamp_max(1.0)
+    return gross_bound(w * scale), abstain
+
+
 def target_weights(arm: Arm, scores: Tensor) -> tuple[Tensor, Tensor, dict]:
     """Keep a stateful scheduled book and a shadow target at every close for phase tests."""
     market, settings = arm.market, arm.trial.control
@@ -369,11 +379,9 @@ def target_weights(arm: Arm, scores: Tensor) -> tuple[Tensor, Tensor, dict]:
         m, b = mask[start:stop], beta[start:stop]
         anchor = neutral(before.expand(stop - start, -1, -1), m, b, sectors)
         delta = gp_delta(aim[start:stop], anchor, settings)
-        w = gross_bound(anchor + gross_bound(neutral(delta, m, b, sectors), budget))
-        w, abstain = _risk_repair(w, m, b, sectors, root[start:stop])
         # Time-varying beta may invalidate yesterday's basis. Always repair before publishing an order.
-        cap = (settings.annual_vol / sized_vol(w, risk[start:stop]).clamp_min(1e-12)).clamp_max(1.0)
-        return w * cap, abstain
+        w = gross_bound(anchor + gross_bound(neutral(delta, m, b, sectors), budget))
+        return feasible_target(w, m, b, sectors, risk[start:stop], root[start:stop], settings.annual_vol)
 
     for t in range(0, len(scores), cadence):
         end = min(len(scores), t + cadence)
@@ -385,10 +393,13 @@ def target_weights(arm: Arm, scores: Tensor) -> tuple[Tensor, Tensor, dict]:
     review = torch.arange(len(scores), device=scores.device) % cadence == 0
     selected, observed = weights[review], risk[review]
     amount = selected.abs().sum(dim=-1)
+    max_gross = float(weights.abs().sum(dim=-1).max())
+    if not torch.isfinite(weights).all() or max_gross > 1 + 1e-12:
+        raise ValueError(f"Invalid scheduled or shadow gross after the final feasibility repair: {max_gross!r}")
     exposures = (selected * market.beta[WARMUP:][review, None]).sum(dim=-1)
     variance_share = shared.variance_share(selected, observed.diagonal(dim1=-2, dim2=-1))
     diagnostic = {
-        "max_gross": float(amount.max()),
+        "max_gross": max_gross,
         "max_dollar_residual": float(selected.sum(dim=-1).abs().max()),
         "max_sector_residual": float((selected @ sectors).abs().max()),
         "max_spy_beta_residual": float(exposures.abs().max()),
