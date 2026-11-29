@@ -5,6 +5,25 @@ export const MEMORY_MCP_GATEWAY = 'agents-memory-mcp-gateway'
 export const MEMORY_MCP_SERVER = 'agents_memory'
 export const MEMORY_MCP_BRIDGE = '/usr/local/bin/agents-memory-mcp-bridge'
 
+export const baynResearchWriterDatabaseUrl = (value: string | undefined) => {
+  const input = value?.trim()
+  if (!input) return undefined
+  const url = URL.parse(input)
+  if (
+    !url ||
+    !['postgres:', 'postgresql:'].includes(url.protocol) ||
+    !url.hostname ||
+    url.pathname.length <= 1 ||
+    url.username !== 'bayn_research_writer' ||
+    url.searchParams.has('user') ||
+    url.searchParams.get('sslmode')?.trim().toLowerCase() === 'disable' ||
+    url.hash
+  ) {
+    throw new Error('BAYN_RESEARCH_WRITER_DATABASE_URL must be a PostgreSQL URL for bayn_research_writer')
+  }
+  return url
+}
+
 export const memoryMcpUrl = (value: string) => {
   const url = new URL(value)
   if (

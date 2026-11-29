@@ -63,8 +63,9 @@ cannot clean up, for example after pod eviction. Do not rely on expiry for norma
 
 5. Publish only the aggregate receipt and reviewed facts. Upload the exact receipt bytes to the existing Bayn
    research results path in `agents-artifacts`, under `<experiment-id>/<sha256>.json`. Verify that hash on readback.
-   With `BAYN_RESEARCH_DATABASE_URL` set to the approved research writer, record the URI and receipt, then save the returned `memory_note` through the
-   existing [Agents memory helper](../../../skills/memories/SKILL.md):
+   An AgentRun should use [`record_research_experiment`](#3-record-experiment-outcome-in-postgresql-publicresearch_experiments)
+   to write both the experiment and its memory summary without a database credential. The operator CLI can record
+   the receipt separately when run with the approved writer connection:
 
    ```sh
    HASH=$(sha256sum "$RECEIPT" | cut -d ' ' -f1)
@@ -160,9 +161,33 @@ imbalance = vwap_imbalance_features(cube.closes, cube.vwaps, cube.volumes, cube.
 
 ### 3. Record Experiment Outcome in PostgreSQL (`public.research_experiments`)
 
-Every substantive research run persists its verified record via `bayn_research.experiments.record_experiment(...)`:
+If the gateway advertises `agents_memory/record_research_experiment`, pass the verified aggregate
+`ExperimentRecord` fields directly, with a full 40-hex `git_commit` and optional `artifact_s3_uri`. Use the verified
+private S3 receipt URI and its 64-hex `artifact_sha256`. Include nulls for unmeasured PBO, DSR and correlations.
+Use new experiment IDs for independent receipts. Upserting an existing ID changes the research row; it does not
+change Bayn execution or capital authority.
 
-- Set `BAYN_RESEARCH_DATABASE_URL` (or pass `database_url=...`, `artifact_s3_uri="s3://..."`) to upsert directly into PostgreSQL `public.research_experiments` (queried concurrently via Auto Ontology without Git merge contention on `ledger.jsonl`). When no database target is configured, `record_experiment(...)` falls back to local JSONL recording for offline tests.
+The tool returns the experiment ID and the `bayn-alpha-research` memory note ID only after both stores acknowledge.
+The two databases commit independently. `research_write_unconfirmed` means the gateway did not attempt a memory save;
+`research_memory_unconfirmed` means Bayn acknowledged the upsert but the note save was not confirmed. Before retrying,
+check the current experiment: repeat the exact input only if it is still current or no row exists. The same AgentRun
+and note inputs reuse a memory note ID. The tool validates the schema, not the underlying metrics or receipt bytes.
+Only URI references in the approved memory buckets are eligible for the memory note's artifact metadata.
+
+**Optional gateway setup.** Before the Bayn image applies [migration 0234](../migrations/0234_research_writer_role.ts),
+have the database administrator provision `bayn_research_writer` with no role memberships or elevated attributes.
+The migration can create a `NOLOGIN` role with a privileged migrator, but the production schema owner lacks
+`CREATEROLE`. If the role is missing at startup, the migration leaves the writer disabled and emits a notice.
+If provisioned later, rerun the migration's idempotent SQL block as the schema owner. Do not reset migration history.
+
+After the grants are in place, provision the writer login through the approved secret-management path. Supply its
+TLS PostgreSQL URL as `BAYN_RESEARCH_WRITER_DATABASE_URL` only on `agents-memory-mcp-gateway`. Allow only that gateway,
+not AgentRun Pods, to reach the Bayn primary for this write. Do not substitute `bayn_app` or `bayn_audit_ro`. This
+opt-in exposes the write tool to the gateway's authenticated AgentRuns; leave it unset on memory-only gateways.
+
+For direct, operator-managed Python use, `bayn_research.experiments.record_experiment(...)` remains available:
+
+- Set `BAYN_RESEARCH_DATABASE_URL` (or pass `database_url=...`, `artifact_s3_uri="s3://..."`) to upsert directly into PostgreSQL. When no database target is configured, `record_experiment(...)` falls back to local JSONL recording for offline tests.
 - Required fields: `experiment_id`, `date`, `git_commit`, `compute_target`, `hypothesis`, `universe`, `dev_cpcv_pbo`, `dev_dsr`, `holdout_cost_surface`, `corr_vs_b0`, `corr_vs_macro_v3`, `verdict` (`"PROMOTED"` or `"NO_PROMOTION"`), and `artifact_sha256`.
 - Seeded with verified institutional memory from `ALPHA-5A` through `ALPHA-16`.
 
