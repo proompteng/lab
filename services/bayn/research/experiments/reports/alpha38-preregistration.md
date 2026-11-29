@@ -62,6 +62,9 @@ The fixed primary is `master_factorvae-10bp-R21_monthly`. No development result 
   FlashAttention for the causal dense attention when supported, and CUDA SDPA with the explicit
   validity mask across stocks. T4 runs FP16 CUDA SDPA, not a CPU fallback. Save and reload the
   five final primary seed states, and require bitwise prediction parity and SHA-256 readback.
+  Launch training and finalization once in an independent CUDA worker inside the same runtime.
+  A 240-second exit-event wait observes that same worker without restarting training when the
+  notebook connection times out. Transfer all four output files losslessly and verify each digest.
   Canonical fill accounting is the unchanged CPU ledger inside that same session; no model
   training or prediction is done on the CPU. Delete the session and runtime and require an
   empty owned-runtime list on exit.

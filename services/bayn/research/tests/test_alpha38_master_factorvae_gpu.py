@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
+import os
 import re
-from contextlib import redirect_stdout
-from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -13,7 +15,8 @@ import pytest
 from bayn_research.data.alpha38 import KEYS, N_STOCKS, Panel, check_cpcv, check_dates, load_panel
 from bayn_research.data.etf_regime import ETFS, SECTORS
 from bayn_research.experiments import alpha38_colab as colab
-from bayn_research.experiments.run_alpha38 import _readback_chunk, _study
+from bayn_research.experiments import alpha38_worker
+from bayn_research.experiments.run_alpha38 import CHECKED_FILES, _readback_chunk, _study, _unpack_readback
 from bayn_research.playground.colab_runner import ColabFailure
 
 torch = pytest.importorskip("torch")
@@ -300,39 +303,58 @@ def test_colab_waits_then_retries_highest_and_reattaches_to_one_execution(monkey
     assert receipt["stdout"] == "finished" and receipt["runtimes_after_cleanup"] == []
 
 
-def test_one_colab_cell_runs_all_paths_and_reuses_completed_result():
-    folds, evaluations, requests = [], [], []
-
-    class StudyProbe:
-        device_seconds = 0.0
-
-        def __init__(self, panel):
-            assert panel == Path("/alpha38/panel.npz")
-            self.calibration = {}
-
-        def run_fold(self, fold):
-            folds.append(fold)
-
-    def finish(_study, _work, _admission):
-        evaluations.append(tuple(folds))
-        return {"canonical.json": {"bytes": 1}}
-
-    namespace = dict(
-        Study=StudyProbe, load_panel=lambda path: path, json=json, work=Path("/alpha38"), finalize=finish, admission={}
+def test_study_reobserves_same_worker_without_relaunch(monkeypatch):
+    calls, pauses = [], []
+    results = iter(
+        (
+            {"state": "running", "pid": 42},
+            ColabFailure("colab_execution_interrupted"),
+            {"state": "running", "pid": 42},
+            {"state": "completed", "readbacks": {"canonical.json": {"bytes": 1}}},
+        )
     )
 
     async def execute(code):
-        requests.append(code)
-        with redirect_stdout(io.StringIO()) as stdout:
-            exec(code, namespace)
-        return {"stdout": stdout.getvalue()}
+        calls.append(code)
+        result = next(results)
+        if isinstance(result, Exception):
+            raise result
+        return {"stdout": json.dumps(result)}
 
-    assert asyncio.run(_study(execute)) == {"canonical.json": {"bytes": 1}}
-    assert len(requests) == 1
-    assert evaluations == [tuple(range(21))]
-    assert asyncio.run(_study(execute)) == {"canonical.json": {"bytes": 1}}
-    assert len(requests) == 2
-    assert folds == list(range(21)) and len(evaluations) == 1
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    monkeypatch.setattr(colab.asyncio, "sleep", sleep)
+    assert asyncio.run(_study(execute, "/alpha38"))["readbacks"] == {"canonical.json": {"bytes": 1}}
+    assert len(calls) == 4 and len(set(calls)) == 1
+    assert pauses == [15]
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Colab worker observation uses Linux pidfds")
+def test_worker_survives_detached_observer_and_has_one_launch(monkeypatch, tmp_path):
+    real_popen = subprocess.Popen
+    trace = []
+    child_code = """
+import pathlib, sys, time
+work = pathlib.Path(sys.argv[1])
+time.sleep(0.15)
+with (work / 'worker-result.json').open('x') as result:
+    result.write('{"state":"completed","readbacks":{"canonical.json":{"bytes":1}}}')
+"""
+
+    def launch(_command, **kwargs):
+        assert kwargs["start_new_session"] is True
+        trace.append("launch")
+        return real_popen([sys.executable, "-c", child_code, str(tmp_path)], **kwargs)
+
+    monkeypatch.setattr(alpha38_worker.subprocess, "Popen", launch)
+    monkeypatch.setattr(alpha38_worker, "WAIT_SECONDS", 0.0)
+    assert alpha38_worker.observe(tmp_path)["state"] == "running"
+    monkeypatch.setattr(alpha38_worker, "WAIT_SECONDS", 2.0)
+    expected = {"state": "completed", "readbacks": {"canonical.json": {"bytes": 1}}}
+    assert alpha38_worker.observe(tmp_path) == expected
+    assert alpha38_worker.observe(tmp_path) == expected
+    assert trace == ["launch"]
 
 
 def test_readback_chooses_largest_verified_untruncated_output():
@@ -347,3 +369,19 @@ def test_readback_chooses_largest_verified_untruncated_output():
 
     assert asyncio.run(_readback_chunk(execute)) == 18_000
     assert lengths == [48_000, 24_000]
+
+
+def test_compressed_transport_preserves_and_checks_every_artifact(tmp_path):
+    payload = {name: bytes([i, 0, 255]) * 256 for i, name in enumerate(CHECKED_FILES)}
+    meta = {name: {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()} for name, raw in payload.items()}
+    for name, raw in payload.items():
+        (tmp_path / name).write_bytes(raw)
+    transport = alpha38_worker.pack_readback(tmp_path, meta)
+    result = {"archive": transport, "readbacks": meta}
+    packed = (tmp_path / alpha38_worker.ARTIFACT_ARCHIVE).read_bytes()
+    output = tmp_path / "decoded"
+    output.mkdir()
+    assert _unpack_readback(output, packed, result) == meta
+    assert {name: (output / name).read_bytes() for name in CHECKED_FILES} == payload
+    with pytest.raises(ColabFailure, match="colab_alpha38_readback_mismatch"):
+        _unpack_readback(output, packed[:-1], result)

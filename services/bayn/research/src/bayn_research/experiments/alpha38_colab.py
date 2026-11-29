@@ -244,6 +244,8 @@ async def _round(
                 )
                 error = result.get("executionError")
                 if error:
+                    if isinstance(error, dict) and error.get("name") == "KeyboardInterrupt":
+                        raise ColabFailure("colab_execution_interrupted")
                     raise ColabFailure("colab_execution_failed", str(error)[:2_000])
                 if result.get("outputTruncated"):
                     raise ColabFailure("colab_output_truncated")
