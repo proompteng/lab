@@ -7,7 +7,7 @@ spec:
   workload:
     image: registry.ide-newton.ts.net/lab/anypi:a5796fc2b@sha256:4e4e7ac9f646c061baaa7478ae42bf3acefc2ab46b2640ffa52b677cb8ed86ca
     serviceAccountName: anypi-auto-ontology-runner
-    automountServiceAccountToken: true
+    automountServiceAccountToken: false
     serviceAccountToken:
       audience: agents.proompteng.ai/auto-ontology-mcp
       expirationSeconds: 600

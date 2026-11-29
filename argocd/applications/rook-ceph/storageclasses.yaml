@@ -10,9 +10,12 @@ spec:
     size: 2
   parameters:
     # The default RBD pool is a hot data pool. Give the PG autoscaler enough
-    # signal to raise PG parallelism for concurrent clients without changing replica safety.
+    # signal to raise PG parallelism for concurrent clients without changing replica safety,
+    # and compress compressible DB/log/metadata blocks inline with lz4.
     bulk: "true"
     pg_num_min: "128"
+    compression_mode: "aggressive"
+    compression_algorithm: "lz4"
 ---
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
@@ -20,6 +23,8 @@ metadata:
   name: rook-ceph-block
   annotations:
     storageclass.kubernetes.io/is-default-class: "true"
+    argocd.argoproj.io/sync-options: Force=true,Replace=true
+    reclaimspace.csiaddons.openshift.io/schedule: "0 3 * * 0"
 provisioner: rook-ceph.rbd.csi.ceph.com
 allowVolumeExpansion: true
 reclaimPolicy: Delete
@@ -29,7 +34,7 @@ mountOptions:
 parameters:
   clusterID: rook-ceph
   pool: replicapool
-  imageFeatures: layering
+  imageFeatures: layering,exclusive-lock,object-map,fast-diff
   csi.storage.k8s.io/fstype: ext4
   csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
   csi.storage.k8s.io/provisioner-secret-namespace: rook-ceph
@@ -84,11 +89,22 @@ spec:
       parameters:
         bulk: "true"
         pg_num_min: "128"
+        # Stretch cold 55 TiB media pool deep-scrub cadence to 14 days while keeping
+        # replicapool at 7 days so scrub reads stay bounded under osd_max_scrubs=2.
+        deep_scrub_interval: "1209600"
   metadataServer:
     # Keep a single active MDS until RWX benchmarks show metadata saturation.
     activeCount: 1
     activeStandby: true
     placement:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: network.proompteng.ai/100g
+                  operator: In
+                  values:
+                    - "true"
       podAntiAffinity:
         requiredDuringSchedulingIgnoredDuringExecution:
           - labelSelector:

@@ -153,6 +153,11 @@
       "name": "EAP",
       "description": "Earnings Announcement Premium (Frazzini-Lamont): pre-announcement drift ahead of scheduled quarterly earnings estimated strictly causally from prior-year same-quarter EDGAR filings or rolling quarterly cadence with zero future-date leakage. In ALPHA-15 dev tests (2016-2023), survivor-neutral sector-hedged EAP reached +1.065 Sharpe at 2 bp per side but suffered 39.9x annual one-way turnover (-0.370 Sharpe at 10 bp) and multi-year regime concentration.",
       "sources": ["https://github.com/proompteng/lab/pull/16612"]
+    },
+    {
+      "name": "ResearchExperiment",
+      "description": "Structured Bayn alpha research record persisted in PostgreSQL public.research_experiments rather than a Git-contended JSONL file. Stores experiment identity, hypothesis, universe, compute target, CPCV PBO, DSR, correlations vs B0 and Macro V3, verdict (PROMOTED, NO_PROMOTION, or RUNNING), cost surface JSONB, git commit, and content-addressed S3 artifact URI and SHA-256.",
+      "sources": ["https://github.com/proompteng/lab/pull/16613"]
     }
   ],
   "rules": [
@@ -258,6 +263,12 @@
       "description": "Align SEC EDGAR 8-K Item 2.02 and 10-Q/10-K filings using acceptanceDateTime converted to America/New_York; filings accepted at or after the session close cutoff (13:00 ET on NYSE early-close half-days, 16:00 ET on regular sessions) or on non-trading days map strictly to the next trading session. Never transmit post-2023-12-29 rows to external Colab GPUs and resolve ticker renames and predecessor CIK reorganizations before event studies.",
       "searchTerm": "edgar_event_alignment",
       "sources": ["https://github.com/proompteng/lab/pull/16612"]
+    },
+    {
+      "key": "research-experiment-storage",
+      "description": "Persist structured alpha research facts in PostgreSQL public.research_experiments so concurrent agents query them via Auto Ontology without Git merge conflicts. Store heavy backtest receipts, curves, and tensors in S3 object storage referenced by artifact_s3_uri and artifact_sha256, and store cross-run semantic lessons in Agents pgvector memory.",
+      "searchTerm": "research_experiments",
+      "sources": ["https://github.com/proompteng/lab/pull/16613"]
     }
   ],
   "analyses": [
@@ -359,6 +370,13 @@
         "https://github.com/proompteng/lab/blob/ee59e457aea8fac882d97807307cf252be4a07e2/services/bayn/migrations/0105_crypto_cash_fee_settlement.ts",
         "https://github.com/proompteng/lab/pull/16392"
       ]
+    },
+    {
+      "name": "Bayn: Alpha research experiment ledger",
+      "description": "Query verified alpha research experiments from public.research_experiments. Bind $1 to ALL, PROMOTED, NO_PROMOTION, or RUNNING, and $2/$3 to the inclusive start and exclusive end recorded_at UTC bounds. Heavy receipts live in S3 object storage referenced by artifact_s3_uri and artifact_sha256; PROMOTED research rows do not grant live capital authority.",
+      "sql": "SELECT experiment_id, experiment_date, verdict, compute_target, dev_cpcv_pbo, dev_dsr,\n  corr_vs_b0, corr_vs_macro_v3, artifact_s3_uri, artifact_sha256, git_commit,\n  hypothesis, holdout_cost_surface, notes\nFROM public.research_experiments\nWHERE ($1::text = 'ALL' OR verdict = $1::text)\n  AND recorded_at >= $2::timestamptz\n  AND recorded_at < $3::timestamptz\nORDER BY experiment_date DESC, experiment_id",
+      "referencedTables": ["public.research_experiments"],
+      "sources": ["https://github.com/proompteng/lab/pull/16613"]
     }
   ]
 }

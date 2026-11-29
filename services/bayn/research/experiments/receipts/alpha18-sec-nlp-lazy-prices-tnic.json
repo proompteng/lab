@@ -1,5 +1,5 @@
 {
-  "artifact_sha256": "f8dc8669236cfc75332ba97e39bdf4545d30000622b5d977a1087d2cde932c9d",
+  "artifact_sha256": "58e87c742b3fe4aa8cc77e1a7a914c71314d3afea25312f406042e62cd2ea5fa",
   "compute_target": "colab-l4-gpu-smoke-only",
   "corr_vs_b0": null,
   "corr_vs_macro_v3": null,

@@ -30,6 +30,13 @@ describe('Agents Codex runner image layout', () => {
     expect(tools()).toContain('doInstallCheck = true')
   })
 
+  it('packages the memory bridge under the controller-projected executable path', () => {
+    const content = image()
+    expect(content).toContain('bun build services/agents/scripts/codex/memory-mcp-bridge.ts --target bun')
+    expect(content).toContain('$out/usr/local/bin/agents-memory-mcp-bridge')
+    expect(content).toContain('/app/services/agents/scripts/codex/memory-mcp-bridge.js')
+  })
+
   it('includes the pinned pstack bundle in the runner outside the mounted Codex home', () => {
     const content = image()
     const runnerContents = content.match(/runnerRuntimeContents\s*=\s*runnerTools\.contents\s*\+\+\s*\[([^\]]*)\]/)?.[1]

@@ -67,8 +67,10 @@ cold-peer election requests can reach a newly connected peer. Log-server and par
 | Peer connect, handshake and HTTP/2 keep-alive timeout | 10s each |
 | Metadata-client connect and keep-alive timeout | 10s each |
 | Pod resources | `requests`: `500m` CPU / `2Gi` RAM (fits Ryzen); `limits`: `6` CPU / `8Gi` RAM |
-| Worker RocksDB & Bifrost (`restate-0`, `restate-2`) | `3Gi` total (`0.4` memtables ratio → `1.8Gi` shared block cache, `0.65`/`0.33`/`0.02` worker/log/metadata ratios), `cleanup-interval=10m`, `512Mi` Bifrost record cache, `2` flushes / `4` compactions / `2` sub-compactions / L0 trigger `4` |
-| Non-worker RocksDB (`restate-1`) | `1Gi` total (`0.5` memtables ratio → `512Mi` shared block cache), `2` log-server compactions / `2` sub-compactions |
+| Service routing | `Service/restate` uses `trafficDistribution: PreferSameNode` so Turin/Altra workloads hit their node-local Restate worker (`restate-0`/`restate-2`) instead of hopping across Ryzen's link, with automatic fallback when a local pod is unready |
+| Internal networking | `[networking] disable-compression = true` on all nodes (avoids HTTP/2 compression on small internal Bifrost/shuffle batches) |
+| Worker RocksDB & Bifrost (`restate-0`, `restate-2`) | `3Gi` total (`0.4` memtables ratio → `1.8Gi` shared block cache, `0.65`/`0.33`/`0.02` worker/log/metadata ratios), `cleanup-interval=10m`, `trim-delay-interval=2m`, WAL and L0/L1 compression disabled (WAL + fsync and L2+ compression retained), `512Mi` Bifrost record cache, `readahead-records=64` / `read-batch-size=128KiB`, `2` flushes / `4` compactions / `2` sub-compactions / L0 trigger `4` |
+| Non-worker RocksDB (`restate-1`) | `1Gi` total (`0.5` memtables ratio → `512Mi` shared block cache), log-server WAL and L0/L1 compression disabled (WAL + fsync retained), `2` log-server compactions / `2` sub-compactions |
 
 Metadata heartbeats remain two ticks apart. Leader replacement can exceed Bayn's 30s pass deadline; Bayn retains its
 normal restriction, settlement and recovery behavior. These settings are not an availability or latency guarantee.

@@ -1,4 +1,8 @@
 import { Redacted, Result, Schema } from 'effect'
+import { getNextSnapshot, setup } from 'xstate'
+
+import type { BrokerHealthObservation, ProbeResult } from '../health/model'
+import type { BrokerConfiguration, BrokerStatus } from '../runtime-state'
 
 import {
   BrokerEnvironment,
@@ -236,5 +240,81 @@ export const renderBrokerConnectionDecodeFailure = (failure: BrokerConnectionDec
       return `invalid durable broker identity: ${failure.cause._tag}`
     case 'InvalidBrokerProxyUrl':
       return `invalid broker proxy URL: ${failure.reason}`
+  }
+}
+
+type ProbeEvent = {
+  readonly type: 'PROBE'
+  readonly expectedAccountId: string
+  readonly observation: ProbeResult<BrokerHealthObservation>
+}
+
+const probeTransitions = [
+  { guard: 'unavailable', target: 'Unavailable' },
+  { guard: 'identityDrift', target: 'AccountMismatch' },
+  { guard: 'permissionDenied', target: 'PermissionDenied' },
+  { target: 'Usable' },
+] as const
+
+export const brokerConnectionMachine = setup({
+  types: { events: {} as ProbeEvent },
+  guards: {
+    unavailable: ({ event }) => event.observation._tag === 'Unavailable',
+    identityDrift: ({ event }) =>
+      event.observation._tag === 'Available' && event.observation.value.accountId !== event.expectedAccountId,
+    permissionDenied: ({ event }) =>
+      event.observation._tag === 'Available' && event.observation.value.permissionError !== null,
+  },
+}).createMachine({
+  id: 'brokerConnection',
+  initial: 'Unchecked',
+  states: {
+    Unchecked: { on: { PROBE: probeTransitions } },
+    Usable: { on: { PROBE: probeTransitions } },
+    Unavailable: { on: { PROBE: probeTransitions } },
+    AccountMismatch: { on: { PROBE: probeTransitions } },
+    PermissionDenied: { on: { PROBE: probeTransitions } },
+  },
+})
+
+export const projectBrokerConnection = (
+  current: BrokerStatus | null,
+  broker: BrokerConfiguration,
+  result: ProbeResult<BrokerHealthObservation> | null,
+  checkedAt: string | null,
+): BrokerStatus => {
+  const observation = result ?? { _tag: 'Unavailable', error: 'broker probe did not run' }
+  const snapshot = brokerConnectionMachine.resolveState({
+    value:
+      current === null || current.readAvailable === null
+        ? 'Unchecked'
+        : current.accountId === null
+          ? 'Unavailable'
+          : current.accountBound !== true
+            ? 'AccountMismatch'
+            : current.readAvailable
+              ? 'Usable'
+              : 'PermissionDenied',
+  })
+  const next = getNextSnapshot(brokerConnectionMachine, snapshot, {
+    type: 'PROBE',
+    expectedAccountId: broker.expectedAccountId,
+    observation,
+  })
+  return {
+    ...broker,
+    configured: true,
+    accountId: observation._tag === 'Available' ? observation.value.accountId : null,
+    accountBound: next.matches('Usable') || next.matches('PermissionDenied'),
+    readAvailable: observation._tag === 'Available' && observation.value.permissionError === null,
+    checkedAt,
+    error: next.matches('AccountMismatch')
+      ? 'Alpaca account identity drift detected'
+      : observation._tag === 'Available'
+        ? observation.value.permissionError
+        : observation.error,
+    ...(observation._tag === 'Unavailable' && observation.observationFailure !== undefined
+      ? { observationFailure: observation.observationFailure }
+      : {}),
   }
 }
