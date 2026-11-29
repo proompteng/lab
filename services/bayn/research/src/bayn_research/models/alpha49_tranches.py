@@ -21,11 +21,10 @@ from bayn_research.kernels.alpha35_cuda import project_concentration
 from bayn_research.models.alpha42_cuda import CudaFitter, forecast_vol, project, risk_share
 from bayn_research.models.alpha42_features import (
     CADENCE,
+    FEATURE_START,
     GROSS_LIMIT,
     MAX_DIAGONAL_SHARE,
-    SEEDS,
     VOL_TARGET,
-    WARMUP,
     features,
 )
 from bayn_research.models.alpha44_book import pillar
@@ -40,17 +39,25 @@ class Risk:
 
 
 class Experts:
-    def __init__(self, panel: Panel, device: torch.device):
+    def __init__(self, panel: Panel, device: torch.device, *, fitter=CudaFitter, feature_start=FEATURE_START):
         if device.type != "cuda":
             raise ValueError("ALPHA-49 policy training requires CUDA")
-        data = features(panel.stocks, panel.spy[:, None], ("SPY",), include_macro=False, basis_dtype=np.float64)
-        self.bank = CudaFitter(data, panel.stocks, panel.dates, device, arms=EXPERTS, cadence=CADENCE)
-        self.spy_beta = data.spy_beta[WARMUP:]
+        data = features(
+            panel.stocks,
+            panel.spy[:, None],
+            ("SPY",),
+            include_macro=False,
+            basis_dtype=np.float64,
+            feature_start=feature_start,
+        )
+        self.bank = fitter(data, panel.stocks, panel.dates, device, arms=EXPERTS, cadence=CADENCE)
+        review = slice(self.bank.warmup, None)
+        self.spy_beta = data.spy_beta[review]
         self.risk = Risk(
-            self.bank.available[WARMUP:],
-            torch.as_tensor(data.basis[WARMUP:], device=device),
-            self.bank.history[WARMUP:].double(),
-            self.bank.diagonal[WARMUP:].double(),
+            self.bank.available[review],
+            torch.as_tensor(data.basis[review], device=device),
+            self.bank.history[review].double(),
+            self.bank.diagonal[review].double(),
         )
 
     def price(self, fit: np.ndarray) -> tuple[Tensor, dict]:
@@ -60,15 +67,15 @@ class Experts:
             with torch.no_grad():
                 scores.append(bank.model(bank.stock[day:end], bank.macro[day:end], bank.available[day:end]).double())
             refits += int(count > 0)
-        return torch.cat(scores).unflatten(1, (len(EXPERTS), len(SEEDS))), {
+        return torch.cat(scores).unflatten(1, (len(EXPERTS), -1)), {
             "warmup_decisions": bank.last_initial_count,
             "last_warmup_decision_index": bank.last_warmup_decision,
             "refits_with_new_labels": refits,
-            "final_tau_bp": (10_000 * bank.model.tau().detach().flatten()).reshape(len(EXPERTS), len(SEEDS)).tolist(),
+            "final_tau_bp": (10_000 * bank.model.tau().detach()).reshape(len(EXPERTS), -1).tolist(),
         }
 
     def quality(self, snapshots: np.ndarray) -> Tensor:
-        values = torch.as_tensor(snapshots[WARMUP:], device=self.bank.device)
+        values = torch.as_tensor(snapshots[self.bank.warmup :], device=self.bank.device)
         return pillar(values.transpose(1, 2), self.risk.available, 2)
 
 
