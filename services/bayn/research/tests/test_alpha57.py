@@ -152,6 +152,64 @@ def test_h40_labels_keep_the_inclusive_boundary_and_ignore_every_excluded_sessio
     np.testing.assert_array_equal(training_decisions(bars, available, fit, 252), selected[:-1])
 
 
+def test_every_cpcv_split_excludes_h40_labels_crossing_unmarked_rows():
+    pytest.importorskip("torch")
+    from bayn_research.models.alpha57_precision import horizon_outcomes, training_decisions
+    from bayn_research.validation.cpcv import generate_cpcv_splits
+
+    review = 720
+    dates = np.busday_offset("2019-01-02", np.arange(WARMUP + review)).astype(str)
+    rng = np.random.default_rng(5740)
+    bars = rng.uniform(90, 110, size=(len(dates), 4, 6))
+    available = np.ones(bars.shape[:2], dtype=bool)
+    splits = generate_cpcv_splits(review, 6, 3, 20, 5)
+    assert len(splits) == 20
+    for split in splits:
+        fit = np.zeros(len(dates), dtype=bool)
+        fit[: WARMUP - 20] = True
+        fit[WARMUP + split.train_indices] = True
+        selected = training_decisions(bars, available, fit, len(dates) - 1)
+        assert len(selected) > 0
+        assert fit[selected[:, None] + np.arange(HORIZON + 1)].all()
+        changed = bars.copy()
+        changed[~fit] = np.nan
+        np.testing.assert_array_equal(training_decisions(changed, available, fit, len(dates) - 1), selected)
+        for left, right in zip(
+            horizon_outcomes(bars, dates, selected), horizon_outcomes(changed, dates, selected), strict=True
+        ):
+            assert left.tobytes() == right.tobytes()
+
+
+def test_matched_allocator_changes_only_the_two_registered_overlays(tmp_path, monkeypatch):
+    from bayn_research.experiments import alpha57_formal
+
+    monkeypatch.setattr(alpha57_formal, "ALPHA50_WARMUP", 1)
+    panel = types.SimpleNamespace(
+        dates=np.array(["2020-01-01", "2020-01-02", "2020-01-03", "2020-01-06"]),
+        baseline=np.array([[0.01, 0.02]] * 4),
+        shy=np.array([[1.0, 1.0, 1.0, 100.0], [1.0, 1.0, 1.0, 102.0]] * 2),
+    )
+    replays = {}
+
+    def run_shadow(_directory, mode, spec):
+        replays[mode] = spec
+        return [{"closingWealthMicros": str(1000 + 20 * len(replays)), "openingPlan": {"sleeveWeights": []}}]
+
+    monkeypatch.setattr(alpha57_formal, "run_shadow", run_shadow)
+    result = alpha57_formal.shadow_comparison(panel, np.array([0.03, 0.04, 0.05]), np.full(3, -0.01), tmp_path)
+    control, _, _, joint = replays.values()
+    assert [row["sleeveId"] for row in joint["config"]["sleeves"]] == ["B0", "Macro V3", "ALPHA-57", "ALPHA-50"]
+    assert (
+        joint["config"]["aggregateExperimentCapMicros"] == control["config"]["aggregateExperimentCapMicros"] == "50000"
+    )
+    for baseline, a50, a57, both in zip(*(x["sessions"] for x in replays.values()), strict=True):
+        assert {row["sessionDate"] for row in (baseline, a50, a57, both)} == {baseline["sessionDate"]}
+        assert {row["carryReturnMicros"] for row in (baseline, a50, a57, both)} == {baseline["carryReturnMicros"]}
+        assert both["observations"] == a57["observations"] + a50["observations"][2:]
+        assert both["observations"][:2] == baseline["observations"]
+    assert result["alpha57_incremental_over_alpha50_bp_per_year"] > 0
+
+
 def test_price_and_original_filing_shocks_leave_covariance_and_weights_bitwise_causal():
     torch = pytest.importorskip("torch")
     from bayn_research.models.alpha44_book import pillar
