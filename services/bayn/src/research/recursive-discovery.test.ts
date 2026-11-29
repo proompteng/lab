@@ -42,10 +42,9 @@ const commitCohort = (
   return { registry, cohortDigest: record.cohortDigest }
 }
 
-const makeManifest = (
-  cohort: RegisteredCohort,
-  overrides: Partial<Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }>> = {},
-): Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }> => ({
+type StandardManifest = Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' | 'equity-bab-semibeta' }>
+
+const makeManifest = (cohort: RegisteredCohort, overrides: Partial<StandardManifest> = {}): StandardManifest => ({
   schemaVersion: 'bayn.recursive-candidate-manifest.v1',
   candidateId: cohort.memberIds[0] ?? 'cand-ortho-1',
   cohortId: cohort.cohortId,
@@ -74,7 +73,7 @@ const makeManifest = (
 
 const makeSingletonSetup = (
   candidateId = 'cand-ortho-1',
-  overrides: Partial<Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }>> = {},
+  overrides: Partial<StandardManifest> = {},
 ): {
   readonly cohort: RegisteredCohort
   readonly registry: CohortRegistry
@@ -111,6 +110,56 @@ test('recursive discovery admits a bound intraday log-growth manifest without le
   expect(parse(input)).toEqual(input)
   expect(() => parse({ ...input, parameters: makeManifest(cohort).parameters })).toThrow()
   expect(() => parse({ ...input, parameters: { ...input.parameters, architecture: 'unregistered' } })).toThrow()
+})
+
+test('retrospective diagnostics use the same gates without spending cohort alpha or qualifying for authority', () => {
+  const { cohort, registry } = makeSingletonSetup()
+  const registered = makeManifest(cohort)
+  const candidate = seededSeries(777, 240, 0.0038, 0.008)
+  const other = seededSeries(888, 240, 0, 0.009)
+  const b0 = seededSeries(11, 240, 0.0012, 0.007)
+  const macro = seededSeries(22, 240, 0.001, 0.006)
+  const base = {
+    registeredCohort: cohort,
+    cohortRegistry: registry,
+    candidateReturns: candidate,
+    familyReturnMatrix: [candidate, other],
+    incumbentSleeveReturns: [b0, macro],
+    incumbentPortfolioReturns: b0.map((v, i) => (v + (macro[i] ?? 0)) / 2),
+    totalTrialsEvaluated: 6,
+  }
+  const normal = Result.getOrThrow(evaluateRecursiveCandidate({ ...base, manifest: registered }))
+  expect(normal.verdict).toBe(RecursiveDiscoveryVerdict.PromoteToAuthorizedMicro)
+  const manifest = Schema.decodeUnknownSync(CandidateBirthManifestSchema)({
+    ...registered,
+    candidateId: 'ALPHA-34',
+    family: 'equity-bab-semibeta',
+    universe: ['AAPL', 'MSFT', 'SHY'],
+    parameters: {
+      signal: 'bab_semibeta_skew',
+      cadenceSessions: 63,
+      neutrality: 'sector_and_beta',
+      varianceShareCapBps: 1000,
+      protocolSha256: 'a'.repeat(64),
+      packSha256: 'b'.repeat(64),
+    },
+  })
+  expect(Result.isFailure(evaluateRecursiveCandidate({ ...base, manifest }))).toBe(true)
+  const input = { ...base, manifest, retrospectiveOnly: true } as const
+  const result = Result.getOrThrow(evaluateRecursiveCandidate(input))
+  expect(result.verdict).toBe(RecursiveDiscoveryVerdict.HoldPaperShadow)
+  expect(result.retrospectiveOnly).toBe(true)
+  expect(result.grantsLiveCapitalAuthority).toBe(false)
+  expect(result.prospectiveSelectorEValue).toBeNull()
+  expect(result.cpcvPbo).toEqual(normal.cpcvPbo)
+  expect(result.dsr).toEqual(normal.dsr)
+  expect(result.logGrowth).toEqual(normal.logGrowth)
+  expect(Result.isFailure(evaluateRecursiveCandidate({ ...input, prospectiveReturnDiffsMicros: [] }))).toBe(true)
+  expect(Result.isFailure(evaluateRecursiveCandidate({ ...input, cohortPeerProspectiveSeries: {} }))).toBe(true)
+  expect(Result.isFailure(evaluateRecursiveCandidate({ ...input, cohortPeerSelectorEValues: [] }))).toBe(true)
+  expect(
+    Result.isFailure(evaluateRecursiveCandidate({ ...input, manifest: { ...manifest, cohortDigest: '0'.repeat(64) } })),
+  ).toBe(true)
 })
 
 describe('programmatic recursive discovery funnel', () => {

@@ -85,6 +85,18 @@ export const CandidateBirthManifestSchema = Schema.Union([
       packSha256: Sha256Schema,
     }),
   }),
+  Schema.Struct({
+    ...birthManifestFields,
+    family: Schema.Literal('equity-bab-semibeta'),
+    parameters: Schema.Struct({
+      signal: Schema.Literals(['bab_fp', 'semibeta_asym', 'bab_semibeta_skew']),
+      cadenceSessions: Schema.Literals([21, 63]),
+      neutrality: Schema.Literals(['beta_only', 'sector_and_beta']),
+      varianceShareCapBps: PositiveIntegerSchema,
+      protocolSha256: Sha256Schema,
+      packSha256: Sha256Schema,
+    }),
+  }),
 ])
 export type CandidateBirthManifest = typeof CandidateBirthManifestSchema.Type
 
@@ -134,6 +146,7 @@ export interface MatrixLogGrowthDiagnostics {
 }
 
 export interface RecursiveCandidateEvaluation {
+  readonly retrospectiveOnly?: true
   readonly candidateId: string
   readonly manifestHash: string
   readonly cohortId: string
@@ -841,6 +854,8 @@ export const evaluateRecursiveCandidate = (input: {
   readonly registeredCohort: RegisteredCohort
   /** Single-assignment pre-registration registry binding `cohortId -> cohortDigest` before `manifest.bornAt`. */
   readonly cohortRegistry: CohortRegistry
+  /** Development-only diagnostics do not add a cohort member or spend prospective alpha. */
+  readonly retrospectiveOnly?: true
   readonly candidateReturns: readonly number[]
   readonly familyReturnMatrix: readonly (readonly number[])[]
   readonly incumbentSleeveReturns: readonly (readonly number[])[]
@@ -876,6 +891,7 @@ export const evaluateRecursiveCandidate = (input: {
 }): Result.Result<RecursiveCandidateEvaluation, RecursiveDiscoveryError> =>
   Result.gen(function* () {
     const thresholds = input.thresholds ?? defaultRecursiveGateThresholds
+    const retrospectiveOnly = input.retrospectiveOnly === true
     const cohort = yield* validateRegisteredCohort(input.registeredCohort).pipe(
       Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })),
     )
@@ -887,7 +903,7 @@ export const evaluateRecursiveCandidate = (input: {
       )
     }
     const cohortMemberSet = new Set(cohort.memberIds)
-    if (!cohortMemberSet.has(input.manifest.candidateId)) {
+    if (!retrospectiveOnly && !cohortMemberSet.has(input.manifest.candidateId)) {
       return yield* Result.fail(
         new RecursiveDiscoveryError({
           message: `Candidate ${input.manifest.candidateId} is not registered in cohort ${cohort.cohortId}`,
@@ -907,6 +923,16 @@ export const evaluateRecursiveCandidate = (input: {
     const committedCohort = yield* input.cohortRegistry
       .verifyCommitted(cohort, input.manifest.cohortDigest, input.manifest.bornAt)
       .pipe(Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })))
+    if (
+      retrospectiveOnly &&
+      (input.prospectiveReturnDiffsMicros !== undefined ||
+        input.cohortPeerProspectiveSeries !== undefined ||
+        input.cohortPeerSelectorEValues !== undefined)
+    ) {
+      return yield* Result.fail(
+        new RecursiveDiscoveryError({ message: 'Retrospective diagnostics cannot use prospective evidence' }),
+      )
+    }
     if (input.cohortPeerProspectiveSeries !== undefined && input.cohortPeerSelectorEValues !== undefined) {
       return yield* Result.fail(
         new RecursiveDiscoveryError({
@@ -1100,6 +1126,8 @@ export const evaluateRecursiveCandidate = (input: {
       verdict = RecursiveDiscoveryVerdict.RejectOverfit
     } else if (redundantRejected) {
       verdict = RecursiveDiscoveryVerdict.RejectRedundant
+    } else if (retrospectiveOnly) {
+      verdict = RecursiveDiscoveryVerdict.HoldPaperShadow
     } else if (prospectiveSeries === undefined || prospectiveSeries.length === 0) {
       verdict = RecursiveDiscoveryVerdict.PromoteToAuthorizedMicro
     } else if (prospectivePromoted) {
@@ -1109,6 +1137,7 @@ export const evaluateRecursiveCandidate = (input: {
     }
 
     return {
+      ...(retrospectiveOnly ? { retrospectiveOnly: true as const } : {}),
       candidateId: input.manifest.candidateId,
       manifestHash,
       cohortId: input.manifest.cohortId,

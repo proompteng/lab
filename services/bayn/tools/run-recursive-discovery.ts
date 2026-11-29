@@ -38,6 +38,7 @@ const DiscoveryCliInputSchema = Schema.fromJsonString(
   Schema.Struct({
     manifest: CandidateBirthManifestSchema,
     registeredCohort: RegisteredCohortSchema,
+    retrospectiveOnly: Schema.optional(Schema.Literal(true)),
     candidateReturns: Schema.Array(Schema.Finite),
     familyReturnMatrix: Schema.Array(Schema.Array(Schema.Finite)),
     incumbentSleeveReturns: Schema.Array(Schema.Array(Schema.Finite)),
@@ -310,6 +311,7 @@ const runEvaluation = (inputFile: string, registryPath: string) =>
         manifest: decoded.manifest,
         registeredCohort: decoded.registeredCohort,
         cohortRegistry: registry,
+        ...(decoded.retrospectiveOnly === true ? { retrospectiveOnly: true } : {}),
         candidateReturns: decoded.candidateReturns,
         familyReturnMatrix: decoded.familyReturnMatrix,
         incumbentSleeveReturns: decoded.incumbentSleeveReturns,
