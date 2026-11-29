@@ -22,8 +22,8 @@ turnover control improve on those fixed combinations. It does not assume that th
   fixed-encoder experiment, not an assertion that its weights were knowable in 2016–2023.
 - Compare comparable fiscal periods by year and sequential quarter using only already admitted filings.
   Project risk sections against fixed semantic distress clusters. Use annual, previously filed Item 1 and MD&A
-  for the prior-fiscal-year cosine graph. Retain up to eight cosine peers per issuer and explicit ticker
-  co-mentions, with a weak same-sector prior and self-loops. Disclosures of a ticker do not verify a supplier.
+  for the prior-fiscal-year cosine graph. Retain up to eight cosine peers per issuer. Add ticker or named issuer co-mentions near commercial terms from the
+  newest admitted periodic filing, a weak same-sector prior, and self-loops. A co-mention does not verify a supplier.
 - Compute gross profit/assets, negative Sloan accruals, and standardized seasonal ROA surprise from filed XBRL
   vintages. Restatements cannot rewrite a prior session.
 
