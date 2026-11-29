@@ -1,0 +1,185 @@
+import asyncio
+from collections import Counter
+
+import numpy as np
+import pytest
+
+from bayn_research.data.alpha43 import align_yields, annual_yields, original_quality
+from bayn_research.experiments.alpha39_colab import run
+from bayn_research.experiments.alpha43_colab import SPEC_ORDER
+from bayn_research.experiments.alpha43_protocol import CAP, EVAL_START, PRIMARY, TRIALS
+from bayn_research.models.sec_nlp_lazy_prices import Fact, Filing
+from bayn_research.playground.colab_runner import ColabFailure
+
+CIK = "0000320193"
+ORIGINAL = "0000320193-20-000001"
+AMENDED = "0000320193-20-000002"
+
+
+def test_original_quality_waits_one_complete_session_and_ignores_amendment():
+    filing = Filing("AAPL", CIK, ORIGINAL, "10-Q", "2020-05-01", None, "2020-03-31", "a.htm")
+    dates = ["2020-05-01", "2020-05-04", "2020-05-05", "2020-05-06", "2020-05-07"]
+    facts = [
+        Fact("assets", None, filing.period_end, filing.filed, ORIGINAL, 0, 100),
+        Fact("income", "2020-01-01", filing.period_end, filing.filed, ORIGINAL, 0, 10),
+        Fact("cash", "2020-01-01", filing.period_end, filing.filed, ORIGINAL, 0, 15),
+        Fact("gross", "2020-01-01", filing.period_end, filing.filed, ORIGINAL, 0, 30),
+        Fact("income", "2020-01-01", filing.period_end, "2020-05-05", AMENDED, 0, -50),
+    ]
+    aligned = original_quality(dates, [filing], facts)
+    assert np.isnan(aligned[:2]).all()
+    np.testing.assert_allclose(aligned[2:, :4], np.tile([0.30, 0.10, 0.15, 0.05], (3, 1)))
+
+
+def test_yields_use_original_same_period_facts_and_do_not_invent_missing_issuance():
+    filing = Filing("AAPL", CIK, ORIGINAL, "10-K", "2020-11-06", None, "2020-09-30", "a.htm")
+    row = {"form": "10-K", "filed": filing.filed, "end": filing.period_end, "accn": ORIGINAL}
+    gaap = {
+        tag: {"units": {"USD": [{**row, "start": "2019-10-01", "val": value}]}}
+        for tag, value in {
+            "PaymentsForRepurchaseOfCommonStock": 30,
+            "PaymentsOfDividendsCommonStock": 20,
+            "ProceedsFromIssuanceOfCommonStock": 10,
+            "NetCashProvidedByUsedInOperatingActivities": 80,
+        }.items()
+    }
+    payload = {
+        "cik": int(CIK),
+        "facts": {
+            "dei": {"EntityPublicFloat": {"units": {"USD": [{**row, "end": "2020-03-31", "val": 1000}]}}},
+            "us-gaap": gaap,
+        },
+    }
+    yields = annual_yields(payload, [filing], CIK)
+    assert yields == {ORIGINAL: (0.04, 0.08)}
+    dates = np.asarray(["2020-11-06", "2020-11-09", "2020-11-10"])
+    aligned = align_yields(dates, [filing], yields)
+    assert np.isnan(aligned[:2]).all()
+    np.testing.assert_array_equal(aligned[2], [0.04, 0.08])
+    del gaap["ProceedsFromIssuanceOfCommonStock"]
+    missing, cash = annual_yields(payload, [filing], CIK)[ORIGINAL]
+    assert np.isnan(missing) and cash == 0.08
+
+
+def test_registered_grid_exercises_every_cadence_concentration_and_weighting():
+    assert len({a.name for a in TRIALS}) == 12
+    assert Counter(a.cadence for a in TRIALS) == {42: 4, 63: 4, 126: 4}
+    assert Counter(a.k for a in TRIALS) == {15: 4, 20: 4, 25: 4}
+    assert Counter(a.weighting for a in TRIALS) == {"precision": 6, "ridge": 6}
+    assert PRIMARY in TRIALS
+
+
+def test_colab_attempts_both_t4_shapes_and_cleans_up_rejected_precision():
+    events = []
+    resources = []
+    specs = [{"accelerator": acc, "shape": shape, "variant": "VARIANT_GPU"} for acc, shape in SPEC_ORDER]
+    seen = []
+
+    async def call(method, args):
+        events.append(method)
+        if method == "list_runtimes":
+            return {"runtimes": [{"name": name} for name in resources]}
+        if method == "list_runtime_specs":
+            return {"runtimeSpecs": [{"key": s, "eligible": True} for s in specs]}
+        if method == "create_runtime":
+            spec = args["runtime"]["runtimeSpec"]
+            seen.append(spec)
+            if spec["accelerator"] != "T4":
+                raise ColabFailure("FAILED_PRECONDITION")
+            resources.append("runtimes/" + args["runtimeId"])
+            return {"name": resources[-1]}
+        if method == "create_session":
+            assert args["sessionId"] == "alpha43"
+            return {"name": args["parent"] + "/sessions/alpha43"}
+        if method == "delete_runtime":
+            resources.remove(args["name"])
+        return {}
+
+    async def workload(_, spec):
+        assert spec["accelerator"] == "T4"
+        raise ColabFailure("alpha39_native_bf16_unavailable")
+
+    async def sleep(_):
+        return None
+
+    with pytest.raises(ColabFailure, match="alpha39_no_gpu_allocated"):
+        asyncio.run(run(call, workload, sleep=sleep, spec_order=SPEC_ORDER, session_id="alpha43"))
+    assert seen == specs
+    assert events.count("delete_session") == events.count("delete_runtime") == 2
+    assert events[-1] == "list_runtimes" and not resources
+
+
+def test_neutralization_preserves_support_and_solves_reduced_feasible_gross():
+    torch = pytest.importorskip("torch")
+    from bayn_research.models.alpha43_ensemble import neutral_book
+
+    # At 100% gross the low beta long tail cannot finance an exactly hedged book under the cap.
+    aim = torch.tensor([[1.0] * 12 + [-1.0] * 12 + [0.0]], dtype=torch.float64)
+    beta = torch.tensor([[0.8] + [1.55] * 11 + [1.0] * 12 + [2.0]], dtype=torch.float64)
+    result = neutral_book(aim, beta)
+    assert (result * aim >= 0).all()
+    assert result[0, -1] == 0
+    assert result.abs().max() <= CAP + 1e-13
+    assert result.abs().sum().item() == pytest.approx(2 * CAP * (1 + 0.2 / 0.55))
+    assert result.sum().abs() < 1e-13
+    assert (result * beta).sum().abs() < 1e-13
+    assert (neutral_book(aim, torch.where(aim > 0, 2.0, 1.0)) == 0).all()
+
+
+def test_hysteresis_keeps_an_incumbent_inside_the_buffer_then_exits():
+    torch = pytest.importorskip("torch")
+    from bayn_research.models.alpha43_ensemble import _tails
+
+    scores = torch.arange(20, dtype=torch.float64)[None]
+    allowed = torch.ones_like(scores, dtype=torch.bool)
+    k = 4
+    prior = _tails(scores, allowed, scores * 0, k)
+    altered = scores.clone()
+    altered[0, 19] = 14.5  # Rank six, outside Top-4 but still in the hold buffer.
+    assert _tails(altered, allowed, prior, k)[0, 19] > 0
+    altered[0, 19] = 12.5
+    assert _tails(altered, allowed, prior, k)[0, 19] == 0
+
+
+def test_maturity_and_prefix_with_real_stateful_tranche_rebuilds():
+    torch = pytest.importorskip("torch")
+    from bayn_research.models.alpha43_ensemble import Study, _fit
+
+    torch.set_num_threads(2)
+    n, symbols = EVAL_START + 90, 66
+    generator = torch.Generator().manual_seed(4301)
+
+    def rand(*shape):
+        return torch.randn(shape, generator=generator, dtype=torch.float64)
+
+    market = rand(n) * 0.008
+    spy = 100 * (1 + market).cumprod(0)
+    membership = torch.eye(11, dtype=torch.float64).repeat_interleave(6, dim=0)
+    prices = 100 * (1 + market[:, None] + rand(n, symbols) * 0.02).cumprod(0)
+    bars = prices[..., None].repeat(1, 1, 6)
+    bars[..., 0] *= 1 + rand(n, symbols) * 0.005
+    accounting, filing = rand(n, symbols, 8), rand(n, symbols, 6)
+    first = Study(bars, spy, membership, accounting, filing)
+    n_eval = n - EVAL_START
+    fit = np.ones(n_eval, dtype=bool)
+    full = first.paths(PRIMARY, fit, 4)
+    p = EVAL_START + 42
+    changed = bars.clone()
+    changed[p:] *= 1 + 0.1 * rand(n - p, symbols, 6)
+    alternate = Study(changed, spy, membership, accounting, filing).paths(PRIMARY, fit, 4)
+    a = full.weights[:, : p - EVAL_START].contiguous()
+    b = alternate.weights[:, : p - EVAL_START].contiguous()
+    assert a.numpy().tobytes() == b.numpy().tobytes()
+    assert torch.equal(full.reviews, alternate.reviews)
+    assert (full.weights[:, p - EVAL_START :] != alternate.weights[:, p - EVAL_START :]).any()
+    assert full.risk["gross"] <= 1 + 1e-12
+    assert full.risk["name_cap"] <= CAP + 1e-12
+    assert full.risk["beta_abs"] < 1e-10
+    assert full.risk["warmup_mature_observations"] >= 63
+    assert full.weights[:, 42:].abs().sum() > 0
+    masked = torch.ones(n, dtype=torch.bool)
+    masked[p] = False
+    _, ridge, samples = _fit(first.rank, bars[..., 0], masked)
+    _, unmasked, all_samples = _fit(first.rank, bars[..., 0], torch.ones_like(masked))
+    assert torch.equal(ridge[:p], unmasked[:p])
+    assert all_samples[p + 2] - samples[p + 2] == 3

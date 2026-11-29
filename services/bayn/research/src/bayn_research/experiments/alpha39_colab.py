@@ -75,6 +75,8 @@ async def run(
     *,
     sleep=asyncio.sleep,
     progress: Callable[[str], None] = print,
+    spec_order: tuple[tuple[str, str], ...] = SPEC_ORDER,
+    session_id: str = "alpha39",
 ) -> dict:
     async def invoke(method, args):
         return await retry(call, method, args, sleep)
@@ -84,7 +86,7 @@ async def run(
     specs = (await invoke("list_runtime_specs", {}))["runtimeSpecs"]
     failures = []
     last_attempt = False
-    for accelerator, shape in SPEC_ORDER:
+    for accelerator, shape in spec_order:
         spec = {"accelerator": accelerator, "shape": shape, "variant": "VARIANT_GPU"}
         if not any(row.get("key") == spec and row.get("eligible") is True for row in specs):
             failures.append([accelerator, shape, "not_eligible"])
@@ -142,9 +144,9 @@ async def run(
             if not isinstance(name, str) or not owns(name):
                 raise ColabFailure("colab_runtime_response_invalid")
             runtime = name
-            session = runtime + "/sessions/alpha39"
+            session = runtime + "/sessions/" + session_id
             attempted_session = True
-            opened = await invoke("create_session", {"parent": runtime, "sessionId": "alpha39"})
+            opened = await invoke("create_session", {"parent": runtime, "sessionId": session_id})
             if opened.get("name") != session:
                 raise ColabFailure("colab_session_response_invalid")
 
@@ -226,7 +228,7 @@ async def read_remote(execute: Execute, directory: Path, name: str, receipt: lis
     return {"bytes": size, "sha256": digest}
 
 
-async def bridge(workload):
+async def bridge(workload, *, spec_order=SPEC_ORDER, session_id="alpha39"):
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
     failure = None
     receipt = None
@@ -255,7 +257,13 @@ async def bridge(workload):
         loop.add_signal_handler(signal.SIGTERM, task.cancel)
         try:
             await session.initialize()
-            receipt = await run(call, workload, progress=lambda msg: print(msg, flush=True))
+            receipt = await run(
+                call,
+                workload,
+                progress=lambda msg: print(msg, flush=True),
+                spec_order=spec_order,
+                session_id=session_id,
+            )
         except (ColabFailure, OSError, ValueError, TimeoutError) as exc:
             failure = exc
         finally:
