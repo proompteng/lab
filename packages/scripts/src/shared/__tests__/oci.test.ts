@@ -1336,13 +1336,32 @@ describe('native OCI build workflows', () => {
     const publishReceiptsIndex = agentsBuildWorkflow.indexOf('name: Publish complete Agents receipt set for Kargo')
     expect(uploadValuesIndex).toBeGreaterThan(-1)
     expect(publishReceiptsIndex).toBeGreaterThan(uploadValuesIndex)
-    expect(agentsBuildWorkflow.match(/--defer-kargo-tag/g)).toHaveLength(4)
+    expect(agentsBuildWorkflow.match(/--defer-kargo-tag/g)).toHaveLength(5)
     expect(agentsBuildWorkflow).toContain('bun run packages/scripts/src/shared/oci.ts publish-kargo-tag')
     expect(agentsBuildWorkflow).toContain('KARGO_TAG: kargo-sha-${{ github.sha }}-run-${{ github.run_id }}')
     expect(agentsBuildWorkflow).toContain('CONTROLLER_DIGEST: ${{ steps.controller-receipt.outputs.digest }}')
     expect(agentsBuildWorkflow).toContain('CONTROL_PLANE_DIGEST: ${{ steps.control-plane-receipt.outputs.digest }}')
     expect(agentsBuildWorkflow).toContain('AGENTS_SHELL_DIGEST: ${{ steps.agents-shell-receipt.outputs.digest }}')
     expect(agentsBuildWorkflow).toContain('RUNNER_DIGEST: ${{ steps.runner-receipt.outputs.digest }}')
+    expect(agentsBuildWorkflow).toContain("'services/anypi/**'")
+    expect(agentsBuildWorkflow).toContain('IMAGE: registry.ide-newton.ts.net/lab/anypi')
+    expect(agentsBuildWorkflow).toContain('ANYPI_IMAGE: registry.ide-newton.ts.net/lab/anypi')
+    expect(agentsBuildWorkflow).toContain('ANYPI_REFERENCE: ${{ steps.anypi-receipt.outputs.reference }}')
+    expect(jobs['anypi-image']).toMatchObject({
+      'runs-on':
+        "${{ (github.event_name != 'workflow_dispatch' || inputs.tmpfs) && format('{0}-tmpfs', matrix.runner) || matrix.runner }}",
+      strategy: {
+        matrix: {
+          include: [
+            { platform: 'linux/amd64', arch: 'amd64', runner: 'arc-amd64' },
+            { platform: 'linux/arm64', arch: 'arm64', runner: 'arc-arm64' },
+          ],
+        },
+      },
+    })
+    expect(jobs['publish-kargo-receipts']).toMatchObject({
+      needs: ['write-values', 'anypi-image'],
+    })
 
     expect(flake).toContain('import ./nix/images/agents.nix')
     expect(agentsImageModule).toContain('import ./openai-codex-cli.nix')

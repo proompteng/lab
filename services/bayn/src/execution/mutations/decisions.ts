@@ -1,4 +1,5 @@
 import { Result, Schema } from 'effect'
+import { getNextSnapshot, initialTransition } from 'xstate'
 
 import {
   MutationOperation,
@@ -7,6 +8,8 @@ import {
 } from '../../broker/alpaca-mutations/model'
 import { canonicalHashV1Result } from '../../hash'
 import { Authority, IntentState, KillState, OrderSide, TerminalOutcome } from '../contracts'
+import { nextIntentState, type IntentEvent } from '../intents/lifecycle'
+import { mutationLedgerMachine } from './lifecycle'
 import { legacyMutationEventSchemaVersion, legacyMutationIdentitySchemaVersion } from '../legacy-wire'
 import { strictParseOptions } from '../../schemas'
 import {
@@ -20,12 +23,11 @@ import {
   type MutationCanonicalizationFailure,
   type MutationEvent,
   type MutationIntentSnapshot,
-  type MutationIntentTransition,
+  type MutationIntentWrite,
   type MutationOutcomeDecision,
   type MutationOutcomeDefinition,
   type MutationOutcomeFacts,
   type MutationOutcomeInput,
-  type MutationReplayIntentExpectation,
   type MutationReplayIntentSnapshot,
   type MutationStartDecision,
   type MutationStartInput,
@@ -33,7 +35,6 @@ import {
   type MutationStoreError,
   type OutcomeStoreOperation,
   type StartStoreOperation,
-  type SubmitRecoveryWriteDecision,
 } from './model'
 import { MutationStoreError as MutationStoreErrorValue } from './model'
 
@@ -440,7 +441,10 @@ export const decideMutationStart = (
       }),
     )
   }
-  if (intent.state !== requiredState) {
+  const next = nextIntentState(intent.state, {
+    type: operation === MutationOperation.Submit ? 'START_SUBMIT' : 'START_CANCEL',
+  })
+  if (intent.state !== requiredState || next === undefined) {
     return Result.fail(
       storeError({
         operation: storeOperation,
@@ -459,14 +463,24 @@ export const decideMutationStart = (
     )
   }
 
+  const started = getNextSnapshot(mutationLedgerMachine, initialTransition(mutationLedgerMachine)[0], {
+    type: operation === MutationOperation.Submit ? MutationEventType.SubmitStarted : MutationEventType.CancelStarted,
+  }).value
+  if (started !== MutationEventType.SubmitStarted && started !== MutationEventType.CancelStarted)
+    return Result.fail(
+      storeError({
+        operation: storeOperation,
+        failure: 'invariant',
+        message: 'mutation could not enter its reserved state',
+      }),
+    )
   return Result.map(
     makeEventResult(storeOperation, {
       mutationId: expectedMutationId.success,
       intentId: input.intentId,
       sequence: 1,
       operation,
-      eventType:
-        operation === MutationOperation.Submit ? MutationEventType.SubmitStarted : MutationEventType.CancelStarted,
+      eventType: started,
       requestHash: input.requestHash,
       consistencyDelayMs: input.consistencyDelayMs,
       ...(input.brokerOrderId === undefined ? {} : { brokerOrderId: input.brokerOrderId }),
@@ -474,160 +488,93 @@ export const decideMutationStart = (
     }),
     (event): MutationStartDecision => ({
       event,
-      intentTransition: operation === MutationOperation.Submit ? 'ApprovedToIoStarted' : 'KeepIntentState',
+      ...(next === intent.state ? {} : { intentTransition: { from: intent.state, to: next, terminalOutcome: null } }),
     }),
   )
 }
 
-export const decideMutationOutcomeDefinition = (definition: MutationOutcomeDefinition): MutationOutcomeFacts => {
+export const mutationOutcomeOperation = (definition: MutationOutcomeDefinition): MutationOperation =>
+  'operation' in definition
+    ? definition.operation
+    : definition._tag === 'CancelAccepted' || definition._tag === 'CancelUnknown'
+      ? MutationOperation.Cancel
+      : MutationOperation.Submit
+
+const mutationOutcomeFacts = (definition: MutationOutcomeDefinition): MutationOutcomeFacts => {
+  const operation = mutationOutcomeOperation(definition)
+  const base = { operation, eventType: MutationEventType[definition._tag] }
+  const skip = { _tag: 'SkipCancelFirstRead' } as const
   switch (definition._tag) {
     case 'SubmitAccepted':
       return {
-        operation: MutationOperation.Submit,
-        eventType: MutationEventType.SubmitAccepted,
-        transition: {
-          _tag: 'TransitionFromIoStarted',
-          nextState: definition.terminalOutcome === undefined ? IntentState.Acknowledged : IntentState.Terminal,
-          ...(definition.terminalOutcome === undefined ? {} : { terminalOutcome: definition.terminalOutcome }),
-        },
-        replayIntent: {
-          _tag: 'ExactReplayIntent',
-          snapshot: {
-            state: definition.terminalOutcome === undefined ? IntentState.Acknowledged : IntentState.Terminal,
-            terminalOutcome: definition.terminalOutcome ?? null,
-          },
-        },
-        cancelFirst: { _tag: 'SkipCancelFirstRead' },
+        ...base,
+        intentEvent: { type: 'SUBMIT_ACCEPTED', terminalOutcome: definition.terminalOutcome },
+        cancelFirst: skip,
       }
     case 'SubmitRejected':
-      return {
-        operation: MutationOperation.Submit,
-        eventType: MutationEventType.SubmitRejected,
-        transition: {
-          _tag: 'TransitionFromIoStarted',
-          nextState: IntentState.Terminal,
-          terminalOutcome: TerminalOutcome.Rejected,
-        },
-        replayIntent: {
-          _tag: 'ExactReplayIntent',
-          snapshot: {
-            state: IntentState.Terminal,
-            terminalOutcome: TerminalOutcome.Rejected,
-          },
-        },
-        cancelFirst: { _tag: 'SkipCancelFirstRead' },
-      }
     case 'SubmitDenied':
-      return {
-        operation: MutationOperation.Submit,
-        eventType: MutationEventType.SubmitDenied,
-        transition: {
-          _tag: 'TransitionFromIoStarted',
-          nextState: IntentState.Terminal,
-          terminalOutcome: TerminalOutcome.Rejected,
-        },
-        replayIntent: {
-          _tag: 'ExactReplayIntent',
-          snapshot: {
-            state: IntentState.Terminal,
-            terminalOutcome: TerminalOutcome.Rejected,
-          },
-        },
-        cancelFirst: { _tag: 'SkipCancelFirstRead' },
-      }
+      return { ...base, intentEvent: { type: 'SUBMIT_REJECTED' }, cancelFirst: skip }
     case 'SubmitUnknown':
-      return {
-        operation: MutationOperation.Submit,
-        eventType: MutationEventType.SubmitUnknown,
-        transition: { _tag: 'TransitionFromIoStarted', nextState: IntentState.Unknown },
-        replayIntent: {
-          _tag: 'ExactReplayIntent',
-          snapshot: {
-            state: IntentState.Unknown,
-            terminalOutcome: null,
-          },
-        },
-        cancelFirst: { _tag: 'SkipCancelFirstRead' },
-      }
+      return { ...base, intentEvent: { type: 'SUBMIT_UNKNOWN' }, cancelFirst: skip }
     case 'CancelAccepted':
-      return {
-        operation: MutationOperation.Cancel,
-        eventType: MutationEventType.CancelAccepted,
-        transition: { _tag: 'KeepIntentState' },
-        cancelFirst: { _tag: 'SkipCancelFirstRead' },
-      }
     case 'CancelUnknown':
-      return {
-        operation: MutationOperation.Cancel,
-        eventType: MutationEventType.CancelUnknown,
-        transition: { _tag: 'KeepIntentState' },
-        cancelFirst: { _tag: 'SkipCancelFirstRead' },
-      }
+      return { ...base, cancelFirst: skip }
     case 'RecoveryFound':
-      return {
-        operation: definition.operation,
-        eventType: MutationEventType.RecoveryFound,
-        transition:
-          definition.operation === MutationOperation.Submit
-            ? {
-                _tag: 'RecoverSubmit',
-                nextState: definition.terminalOutcome === undefined ? IntentState.Acknowledged : IntentState.Terminal,
-                ...(definition.terminalOutcome === undefined ? {} : { terminalOutcome: definition.terminalOutcome }),
-              }
-            : definition.terminalOutcome === undefined
-              ? { _tag: 'KeepIntentState' }
-              : {
-                  _tag: 'RecoverCancelTerminal',
-                  nextState: IntentState.Terminal,
-                  terminalOutcome: definition.terminalOutcome,
-                },
-        ...(definition.operation === MutationOperation.Submit
-          ? {
-              replayIntent: {
-                _tag: 'ExactReplayIntent',
-                snapshot: {
-                  state: definition.terminalOutcome === undefined ? IntentState.Acknowledged : IntentState.Terminal,
-                  terminalOutcome: definition.terminalOutcome ?? null,
-                },
-              },
-            }
-          : definition.terminalOutcome === undefined
-            ? { replayIntent: { _tag: 'NonTerminalReplayIntent' } }
-            : {
-                replayIntent: {
-                  _tag: 'ExactReplayIntent',
-                  snapshot: {
-                    state: IntentState.Terminal,
-                    terminalOutcome: definition.terminalOutcome,
-                  },
-                },
-              }),
-        cancelFirst:
-          definition.operation === MutationOperation.Submit
-            ? { _tag: 'RequireNoDurableCancellation' }
-            : { _tag: 'SkipCancelFirstRead' },
-      }
     case 'RecoveryNotFound':
-      return {
-        operation: definition.operation,
-        eventType: MutationEventType.RecoveryNotFound,
-        transition: { _tag: 'KeepIntentState' },
-        cancelFirst:
-          definition.operation === MutationOperation.Submit
-            ? { _tag: 'RequireNoDurableCancellation' }
-            : { _tag: 'SkipCancelFirstRead' },
-      }
     case 'RecoveryUnknown':
       return {
-        operation: definition.operation,
-        eventType: MutationEventType.RecoveryUnknown,
-        transition: { _tag: 'KeepIntentState' },
-        cancelFirst:
-          definition.operation === MutationOperation.Submit
-            ? { _tag: 'RequireNoDurableCancellation' }
-            : { _tag: 'SkipCancelFirstRead' },
+        ...base,
+        ...(definition._tag !== 'RecoveryFound'
+          ? {}
+          : operation === MutationOperation.Cancel && definition.terminalOutcome === undefined
+            ? { checkNonterminalReplay: true as const }
+            : { intentEvent: { type: 'RECOVERY_CONFIRMED' as const, terminalOutcome: definition.terminalOutcome } }),
+        cancelFirst: operation === MutationOperation.Submit ? { _tag: 'RequireNoDurableCancellation' } : skip,
       }
   }
+}
+
+const terminalOutcomeFor = (event: IntentEvent): TerminalOutcome | null =>
+  event.type === 'SUBMIT_REJECTED'
+    ? TerminalOutcome.Rejected
+    : 'terminalOutcome' in event
+      ? (event.terminalOutcome ?? null)
+      : null
+
+const nonterminal = (current: MutationReplayIntentSnapshot | undefined): boolean =>
+  current !== undefined && current.state !== IntentState.Terminal && current.terminalOutcome === null
+
+const planIntentWrites = (
+  operation: OutcomeStoreOperation,
+  facts: MutationOutcomeFacts,
+  current: MutationReplayIntentSnapshot | undefined,
+): Result.Result<readonly MutationIntentWrite[], MutationStoreError> => {
+  const event = facts.intentEvent
+  if (event === undefined) {
+    if (facts.checkNonterminalReplay !== true || nonterminal(current)) return Result.succeed([])
+  } else if (current !== undefined && current.terminalOutcome === null && current.state !== IntentState.Recovered) {
+    const writes: MutationIntentWrite[] = []
+    let from: IntentState = current.state
+    if (event.type === 'RECOVERY_CONFIRMED') {
+      const recovered = nextIntentState(from, { type: 'IDENTIFIED' })
+      if (recovered !== undefined) {
+        writes.push({ from, to: recovered, terminalOutcome: null })
+        from = recovered
+      }
+    }
+    const to = nextIntentState(from, event)
+    if (to !== undefined) {
+      if (to !== from) writes.push({ from, to, terminalOutcome: terminalOutcomeFor(event) })
+      return Result.succeed(writes)
+    }
+  }
+  return Result.fail(
+    storeError({
+      operation,
+      failure: 'conflict',
+      message: 'mutation outcome does not match the current durable intent state',
+    }),
+  )
 }
 
 export const outcomeStoreOperation = (definition: MutationOutcomeDefinition): OutcomeStoreOperation => {
@@ -647,35 +594,8 @@ export const outcomeStoreOperation = (definition: MutationOutcomeDefinition): Ou
   }
 }
 
-const isRecoveryEventType = (eventType: MutationEventType): boolean =>
-  eventType === MutationEventType.RecoveryFound ||
-  eventType === MutationEventType.RecoveryNotFound ||
-  eventType === MutationEventType.RecoveryUnknown
-
-export const allowsOutcomeEvent = (previous: MutationEventType, next: MutationEventType): boolean => {
-  switch (previous) {
-    case MutationEventType.SubmitStarted:
-      return (
-        next === MutationEventType.SubmitAccepted ||
-        next === MutationEventType.SubmitRejected ||
-        next === MutationEventType.SubmitDenied ||
-        next === MutationEventType.SubmitUnknown
-      )
-    case MutationEventType.CancelStarted:
-      return next === MutationEventType.CancelAccepted || next === MutationEventType.CancelUnknown
-    case MutationEventType.SubmitAccepted:
-    case MutationEventType.SubmitUnknown:
-    case MutationEventType.CancelAccepted:
-    case MutationEventType.CancelUnknown:
-    case MutationEventType.RecoveryFound:
-    case MutationEventType.RecoveryNotFound:
-    case MutationEventType.RecoveryUnknown:
-      return isRecoveryEventType(next)
-    case MutationEventType.SubmitRejected:
-    case MutationEventType.SubmitDenied:
-      return false
-  }
-}
+export const allowsOutcomeEvent = (previous: MutationEventType, next: MutationEventType): boolean =>
+  mutationLedgerMachine.resolveState({ value: previous }).can({ type: next })
 
 export const sameMutationOutcome = (previous: MutationEvent, event: MutationEvent): boolean =>
   previous.eventType === event.eventType &&
@@ -689,16 +609,19 @@ export const sameMutationOutcome = (previous: MutationEvent, event: MutationEven
   previous.brokerOrderId === event.brokerOrderId
 
 const matchesReplayIntent = (
-  expected: MutationReplayIntentExpectation,
+  facts: MutationOutcomeFacts,
   current: MutationReplayIntentSnapshot | undefined,
 ): boolean => {
-  if (current === undefined) return false
-  switch (expected._tag) {
-    case 'ExactReplayIntent':
-      return current.state === expected.snapshot.state && current.terminalOutcome === expected.snapshot.terminalOutcome
-    case 'NonTerminalReplayIntent':
-      return current.state !== IntentState.Terminal && current.terminalOutcome === null
-  }
+  if (facts.intentEvent === undefined) return facts.checkNonterminalReplay !== true || nonterminal(current)
+  const expected = nextIntentState(
+    facts.intentEvent.type === 'RECOVERY_CONFIRMED' ? IntentState.Recovered : IntentState.IoStarted,
+    facts.intentEvent,
+  )
+  return (
+    current !== undefined &&
+    current.state === expected &&
+    current.terminalOutcome === terminalOutcomeFor(facts.intentEvent)
+  )
 }
 
 const decideMutationEventContract = (
@@ -773,7 +696,7 @@ export const decideMutationOutcome = (
   currentIntent: MutationReplayIntentSnapshot | undefined,
 ): Result.Result<MutationOutcomeDecision, MutationStoreError> => {
   const storeOperation = outcomeStoreOperation(definition)
-  const facts = decideMutationOutcomeDefinition(definition)
+  const facts = mutationOutcomeFacts(definition)
   if (previous === undefined) {
     return Result.fail(
       storeError({ operation: storeOperation, failure: 'invariant', message: 'mutation STARTED event does not exist' }),
@@ -847,7 +770,7 @@ export const decideMutationOutcome = (
   if (Result.isFailure(eventResult)) return Result.fail(eventResult.failure)
   const event = eventResult.success
   if (sameMutationOutcome(previous, event)) {
-    if (facts.replayIntent !== undefined && !matchesReplayIntent(facts.replayIntent, currentIntent)) {
+    if (!matchesReplayIntent(facts, currentIntent)) {
       return Result.fail(
         storeError({
           operation: storeOperation,
@@ -878,12 +801,12 @@ export const decideMutationOutcome = (
   }
   const eventContract = decideMutationEventContract(storeOperation, event)
   if (Result.isFailure(eventContract)) return Result.fail(eventContract.failure)
-  return Result.succeed({
+  return Result.map(planIntentWrites(storeOperation, facts, currentIntent), (intentWrites) => ({
     _tag: 'AppendMutation',
     event,
-    transition: facts.transition,
+    intentWrites,
     cancelFirst: facts.cancelFirst,
-  })
+  }))
 }
 
 export const decideCancelFirst = (
@@ -944,65 +867,6 @@ export const decideMutationOutcomeWrite = (
           message: 'intent mutation outcome lost its race',
         }),
       )
-
-export const decideSubmitRecoveryWrite = (
-  storeOperation: OutcomeStoreOperation,
-  recoveredIntentIds: readonly string[],
-  transition: Extract<MutationIntentTransition, { readonly _tag: 'RecoverSubmit' }>,
-): Result.Result<SubmitRecoveryWriteDecision, MutationStoreError> => {
-  if (recoveredIntentIds.length === 1) return Result.succeed({ _tag: 'TransitionRecoveredIntent' })
-  if (recoveredIntentIds.length === 0 && transition.nextState === IntentState.Terminal) {
-    return Result.succeed({ _tag: 'TransitionAcknowledgedTerminalIntent' })
-  }
-  if (recoveredIntentIds.length === 0 && transition.nextState === IntentState.Acknowledged) {
-    return Result.succeed({ _tag: 'VerifyAcknowledgedIntent' })
-  }
-  return Result.fail(
-    storeError({ operation: storeOperation, failure: 'conflict', message: 'unknown intent recovery lost its race' }),
-  )
-}
-
-export const decideAcknowledgedRecovery = (
-  storeOperation: OutcomeStoreOperation,
-  acknowledged: boolean | undefined,
-): Result.Result<void, MutationStoreError> =>
-  acknowledged === true
-    ? Result.succeed(undefined)
-    : Result.fail(
-        storeError({
-          operation: storeOperation,
-          failure: 'conflict',
-          message: 'submit recovery requires an unresolved durable intent',
-        }),
-      )
-
-export const decideRecoveredOutcomeWrite = (
-  storeOperation: OutcomeStoreOperation,
-  transitionedIntentIds: readonly string[],
-  acknowledgedTerminal: boolean,
-): Result.Result<void, MutationStoreError> =>
-  transitionedIntentIds.length === 1
-    ? Result.succeed(undefined)
-    : Result.fail(
-        storeError({
-          operation: storeOperation,
-          failure: 'conflict',
-          message: acknowledgedTerminal
-            ? 'acknowledged intent terminal recovery lost its race'
-            : 'recovered intent outcome lost its race',
-        }),
-      )
-
-export const decideCancelRecoveryState = (
-  storeOperation: OutcomeStoreOperation,
-  recoveredIntentIds: readonly string[],
-): Result.Result<IntentState.Acknowledged | IntentState.Recovered, MutationStoreError> => {
-  if (recoveredIntentIds.length === 0) return Result.succeed(IntentState.Acknowledged)
-  if (recoveredIntentIds.length === 1) return Result.succeed(IntentState.Recovered)
-  return Result.fail(
-    storeError({ operation: storeOperation, failure: 'conflict', message: 'intent mutation outcome lost its race' }),
-  )
-}
 
 export const decodeStartInput = (
   operation: MutationOperation,

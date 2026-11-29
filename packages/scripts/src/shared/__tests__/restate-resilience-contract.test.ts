@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 
 import { expect, test } from 'bun:test'
@@ -153,10 +154,48 @@ test('Restate uses generic NVMe claims and native worker roles', () => {
     },
   ])
   const roles = YAML.parse(readRepoFile('argocd/applications/restate/node-roles-configmap.yaml')).data
+  const service = YAML.parse(readRepoFile('argocd/applications/restate/service.yaml'))
+  expect(service.spec.trafficDistribution).toBe('PreferSameNode')
+  const expectedConfigHash = createHash('sha256')
+    .update(
+      JSON.stringify(
+        Object.keys(roles)
+          .sort()
+          .map((key) => [key, roles[key]]),
+      ),
+    )
+    .digest('hex')
+  expect(statefulSet.spec.template.metadata.annotations['restate.proompteng.ai/node-config-sha256']).toBe(
+    expectedConfigHash,
+  )
   expect(roles['node-0.toml']).toContain('"worker"')
   expect(roles['node-1.toml']).not.toContain('"worker"')
   expect(roles['node-2.toml']).toContain('"worker"')
+  for (const config of [roles['node-0.toml'], roles['node-1.toml'], roles['node-2.toml']]) {
+    expect(config).toContain('disable-compression = true')
+    expect(config).toContain('rocksdb-disable-wal-compression = true')
+    expect(config).toContain('rocksdb-disable-l0-l1-compression = true')
+    expect(config).not.toContain('rocksdb-disable-wal-fsync = true')
+    expect(config).not.toContain('rocksdb-disable-wal = true')
+  }
+  for (const workerConfig of [roles['node-0.toml'], roles['node-2.toml']]) {
+    expect(workerConfig).toContain('rocksdb-total-memory-size = "3Gi"')
+    expect(workerConfig).toContain('rocksdb-total-memtables-ratio = 0.4')
+    expect(workerConfig).toContain('cleanup-interval = "10m"')
+    expect(workerConfig).toContain('trim-delay-interval = "2m"')
+    expect(workerConfig).toContain('record-cache-memory-size = "512Mi"')
+    expect(workerConfig).toContain('readahead-records = 64')
+    expect(workerConfig).toContain('read-batch-size = "128KiB"')
+    expect(workerConfig).toContain('rocksdb-max-background-compactions = 4')
+  }
+  expect(roles['node-1.toml']).toContain('rocksdb-total-memory-size = "1Gi"')
+  expect(roles['node-1.toml']).toContain('rocksdb-total-memtables-ratio = 0.5')
   const env = spec.containers[0].env
+  expect(env.find((entry: { name: string }) => entry.name === 'RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE')).toBeUndefined()
+  expect(spec.containers[0].resources).toEqual({
+    requests: { cpu: '500m', memory: '2Gi' },
+    limits: { cpu: '6', memory: '8Gi' },
+  })
   expect(env.find((entry: { name: string }) => entry.name === 'POD_INDEX').valueFrom.fieldRef.fieldPath).toBe(
     "metadata.labels['apps.kubernetes.io/pod-index']",
   )

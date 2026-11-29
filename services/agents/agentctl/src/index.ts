@@ -87,7 +87,7 @@ const main = async () => {
   }
   const teardownPager = setupPager(flags.pager)
   const config = await loadConfig()
-  const { resolved, warnings } = resolveConfig(flags, config)
+  const { resolved, warnings } = resolveConfig(flags, config, argv[0])
   warnings.forEach((warning) => {
     console.warn(`warning: ${warning}`)
   })
