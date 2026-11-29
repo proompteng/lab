@@ -1,5 +1,4 @@
 import { createTemporalClient, loadTemporalConfig } from '@proompteng/temporal-bun-sdk'
-import { Context, Effect, Layer, ManagedRuntime } from 'effect'
 
 import { resolveBooleanFeatureToggle, type BooleanFeatureToggleRequest } from '../feature-flags'
 import { createKubeGateway, type KubeGateway } from '../kube-gateway'
@@ -90,7 +89,6 @@ import {
   resolveAuthSecretConfig,
   resolveSecretValue,
   resolveVcsContext,
-  resolveVcsPrRateLimits,
   secretHasKey,
 } from './vcs-context'
 import { createWorkflowReconciler, type CompletedWorkflowRunner } from './workflow-reconciler'
@@ -199,28 +197,10 @@ export const configureAgentsControllerRuntime = (dependencies: AgentsControllerR
   Object.assign(runtimeDependencies, dependencies)
 }
 
-let runtimeMutableState: AgentsControllerMutableState<ControllerState> = createMutableState<ControllerState>({
+const runtimeMutableState: AgentsControllerMutableState<ControllerState> = createMutableState<ControllerState>({
   started: controllerState.started,
   crdCheckState: controllerState.crdCheckState,
 })
-
-const hasActiveControllerRuntimeState = (state: AgentsControllerMutableState<ControllerState>) =>
-  state.started ||
-  state.starting ||
-  state.reconciling ||
-  state.watchHandles.length > 0 ||
-  state.controllerSnapshot !== null
-
-const initializeRuntimeMutableStateForLayer = () => {
-  if (hasActiveControllerRuntimeState(runtimeMutableState)) {
-    runtimeMutableState.crdCheckState = controllerState.crdCheckState
-    return
-  }
-  runtimeMutableState = createMutableState<ControllerState>({
-    started: controllerState.started,
-    crdCheckState: controllerState.crdCheckState,
-  })
-}
 
 const nowIso = () => new Date().toISOString()
 
@@ -1934,43 +1914,6 @@ const stopAgentsControllerInternal = () => {
   controllerState.agentRunIngestion = []
 }
 
-export type AgentsControllerService = {
-  start: Effect.Effect<void, Error>
-  stop: Effect.Effect<void, never>
-  getHealth: Effect.Effect<AgentsControllerHealth, never>
-}
-
-export class AgentsController extends Context.Service<AgentsController, AgentsControllerService>()(
-  'AgentsController',
-) {}
-
-export const AgentsControllerLive = Layer.effect(
-  AgentsController,
-  Effect.gen(function* () {
-    initializeRuntimeMutableStateForLayer()
-    yield* Effect.addFinalizer(() => Effect.sync(() => stopAgentsControllerInternal()))
-    return {
-      start: Effect.tryPromise({
-        try: () => startAgentsControllerInternal(),
-        catch: (error) => (error instanceof Error ? error : new Error(String(error))),
-      }),
-      stop: Effect.sync(() => {
-        stopAgentsControllerInternal()
-      }),
-      getHealth: Effect.sync(() => getAgentsControllerHealth()),
-    } satisfies AgentsControllerService
-  }),
-)
-
-const agentsControllerRuntime = ManagedRuntime.make(AgentsControllerLive)
-
-export const startAgentsControllerEffect = Effect.flatMap(AgentsController, (service) => service.start)
-export const stopAgentsControllerEffect = Effect.flatMap(AgentsController, (service) => service.stop)
-export const getAgentsControllerHealthEffect = Effect.flatMap(AgentsController, (service) => service.getHealth)
-
-export const runAgentsControllerEffect = <A, E>(effect: Effect.Effect<A, E, AgentsController>): Promise<A> =>
-  agentsControllerRuntime.runPromise(effect)
-
 export const startAgentsController = async () => {
   await startAgentsControllerInternal()
 }
@@ -1980,32 +1923,23 @@ export const stopAgentsController = () => {
 }
 
 export const __test = {
-  initializeRuntimeMutableStateForLayer,
   getRuntimeMutableState: () => runtimeMutableState,
   checkCrds,
   clearGithubAppTokenCache,
   resetControllerRateState,
   fetchGithubAppToken,
   setStatus,
-  resolveAgentRunArtifactsLimitConfig,
-  limitAgentRunStatusArtifacts,
-  buildArtifactsLimitMessage,
   resolveAgentsControllerFeatureEnabled: shouldStartWithFeatureFlag,
   reconcileAgentRun: reconcileAgentRunWithMetrics,
   reconcileVersionControlProvider,
   reconcileMemory,
-  resolveVcsPrRateLimits,
-  resolveJobImage,
   resolveVcsContext,
   shouldDependencyEventTriggerFullReconcile,
-  getAgentRunRetentionDecision,
-  getAgentRunUntouchedReasons,
   resyncAgentRunsForNamespace: async (...args: Parameters<typeof queueAgentRunResync>) => {
     await queueAgentRunResync(...args)
     await runtimeMutableState.namespaceQueues.get(args[1])?.tail
   },
   startNamespaceWatches,
   syncControllerAgentRunIngestionHealth,
-  assessAgentRunIngestion,
   stopWatchHandles,
 }

@@ -265,10 +265,3 @@ export const resolveImplementationSourceWebhookConfig = (
     ? Math.max(1, parsePositiveInt(readAgentsEnv(env, 'AGENTS_IMPLEMENTATION_SOURCE_WEBHOOK_RETRY_MAX_ATTEMPTS'), 1))
     : null,
 })
-
-export const validateAgentsControllerRuntimeConfig = (env: EnvSource = process.env) => {
-  resolveAgentsControllerBehaviorConfig(env)
-  resolveAgentsControllerAuthSecretConfig(env)
-  resolveAgentRunnerDefaultsConfig(env)
-  resolveImplementationSourceWebhookConfig(env)
-}
