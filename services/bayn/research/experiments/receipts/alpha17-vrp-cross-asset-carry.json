@@ -59,6 +59,6 @@
   "corr_vs_b0": -0.0556637351151976,
   "corr_vs_macro_v3": 0.04425243364705294,
   "verdict": "NO_PROMOTION",
-  "artifact_sha256": "13b0d9b1835279a0311af7d46c42f8d2256767cadaf47305ee2f1e7d8fe0c747",
+  "artifact_sha256": "92d0366aca02278e69747b42d0fada71ab72fb3525489202cbf691ff7e250e58",
   "notes": "0/60 matched all dev gates; 0 holdout looks. Best calendar at 200 bp borrow: SR 0.755952/0.706628 at 5/10 bp, 6/20 splits, 0.924374x/yr one-way. At 500 bp + 1 day lag: 0.440082/0.392949. Zero-borrow top variant SR 0.510893 at 5 bp. CPU diagnostic only: L4 allocation failed. VXZ Series B was audited, not traded. artifact_sha256 binds the checked-in Markdown report."
 }

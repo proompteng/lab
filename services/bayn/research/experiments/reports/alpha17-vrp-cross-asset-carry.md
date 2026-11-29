@@ -233,12 +233,12 @@ import json
 from pathlib import Path
 from bayn_research.models.vrp_cross_asset_carry import Tape, benchmark, develop, require_dev
 
-tape = Tape.load(Path('dev.npz'))
-assert str(tape.dates.max()) <= '2023-12-29'
+tape = Tape.load(Path("dev.npz"))
+assert str(tape.dates.max()) <= "2023-12-29"
 require_dev(tape)
-result = develop(tape, device='cuda')
-result['benchmark'] = benchmark(tape)
-Path('alpha17-dev-result.json').write_text(json.dumps(result, sort_keys=True, allow_nan=False))
+result = develop(tape, device="cuda")
+result["benchmark"] = benchmark(tape)
+Path("alpha17-dev-result.json").write_text(json.dumps(result, sort_keys=True, allow_nan=False))
 ```
 
 No execution code, release configuration, or trading authority changed. The scope of this rejection is the 60 registered ETF configurations under the stated dates and costs. It does not reject a strategy using executable futures curves, actual cross-currency funding spreads, or locate-aware intraday marks.
