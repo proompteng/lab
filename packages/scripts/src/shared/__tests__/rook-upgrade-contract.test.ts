@@ -207,7 +207,7 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
   })
   expect(clusterValues.monitoring).toEqual({ enabled: false, createPrometheusRules: false })
   expect(clusterValues.cephClusterSpec.upgradeOSDRequiresHealthyPGs).toBe(true)
-  expect(clusterValues.cephClusterSpec.csi.cephfs.kernelMountOptions).toBe('ms_mode=crc')
+  expect(clusterValues.cephClusterSpec.csi.cephfs.kernelMountOptions).toBe('ms_mode=crc,read_from_replica=balance')
   expect(driverValues.operatorConfig.driverSpecDefaults).toMatchObject({
     clusterName: 'rook-ceph',
     cephFsClientType: 'autodetect',
