@@ -254,3 +254,82 @@ def test_variance_cap_and_hedge_contract_are_enforced_on_ensemble():
     torch.testing.assert_close((w[:, :-1] * beta[:, :-1]).sum(-1) + w[:, -1], torch.zeros(8), atol=1e-7, rtol=0)
     risk_share = (w * risk).square()
     assert (risk_share.amax(-1) <= MAX_VARIANCE_SHARE * risk_share.sum(-1)).all()
+
+
+def test_canonical_builder_rebuilds_features_and_fits_on_perturbed_bars_and_masks(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from bayn_research.experiments import alpha25_strategy as strat
+    from bayn_research.experiments.alpha25_data import HEDGE, SLOTS, STOCKS
+
+    torch.set_num_threads(2)
+    n = 300
+    roster = (*STOCKS, HEDGE)
+    m = len(roster)
+    all_days = np.arange("2022-01-03", "2023-12-29", dtype="datetime64[D]")
+    dates = all_days[np.is_busday(all_days)][:n].astype(str)
+    rng = np.random.default_rng(2525)
+    daily_close = 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.015, (n, m)), axis=0))
+    daily_open = daily_close * rng.uniform(0.992, 1.008, (n, m))
+    daily_high = np.maximum(daily_open, daily_close) * rng.uniform(1.002, 1.02, (n, m))
+    daily_low = np.minimum(daily_open, daily_close) * rng.uniform(0.98, 0.998, (n, m))
+    daily_vol = rng.uniform(1e6, 5e6, (n, m))
+    daily_bars = np.stack((daily_open, daily_high, daily_low, daily_close, daily_vol, daily_close), axis=-1)
+
+    intraday_steps = np.exp(np.cumsum(rng.normal(0.0, 0.0015, (n, m, SLOTS)), axis=-1))
+    close_5m = (daily_close[..., None] * intraday_steps / intraday_steps[..., -1:]).astype(np.float32)
+    vwap_5m = (close_5m * rng.uniform(0.999, 1.001, (n, m, SLOTS))).astype(np.float32)
+    vol_5m = rng.uniform(1e3, 1e4, (n, m, SLOTS)).astype(np.float32)
+    data = {
+        "dates": dates,
+        "symbols": np.asarray(roster),
+        "close": close_5m,
+        "volume": vol_5m,
+        "vwap": vwap_5m,
+        "open": daily_open.astype(np.float32),
+        "slots": np.full(n, SLOTS, dtype=np.int32),
+        "daily_symbols": np.asarray(roster),
+        "daily_stock_mask": np.asarray([s != HEDGE for s in roster], dtype=bool),
+        "daily_bars": daily_bars.copy(),
+    }
+    high = daily_high.astype(np.float32)
+    low = daily_low.astype(np.float32)
+
+    design_calls, fit_calls = [], []
+    real_make_designs = strat.make_designs
+    real_fit = strat.fit_walk_forward
+
+    def spy_designs(*args, **kwargs):
+        design_calls.append(1)
+        return real_make_designs(*args, **kwargs)
+
+    def spy_fit(*args, **kwargs):
+        fit_calls.append(1)
+        return real_fit(*args, **kwargs)
+
+    monkeypatch.setattr(strat, "make_designs", spy_designs)
+    monkeypatch.setattr(strat, "fit_walk_forward", spy_fit)
+
+    trials = strat.build_trials(data, high, low, device="cpu")
+    full_mask = np.ones(n, dtype=bool)
+    base_w, base_mask = trials["25A-linear-ex-mstr"](dates, roster, daily_bars, full_mask)
+
+    # Perturbing future bars must rebuild features + refit while keeping prefix weights bitwise identical.
+    pivot = 260
+    shocked = daily_bars.copy()
+    shocked[pivot:, :, 0] *= 1.25
+    shocked[pivot:, :, 3] *= 0.80
+    shocked[pivot:, :, 1] = np.maximum(shocked[pivot:, :, 0], shocked[pivot:, :, 3]) * 1.03
+    shocked[pivot:, :, 2] = np.minimum(shocked[pivot:, :, 0], shocked[pivot:, :, 3]) * 0.97
+    shocked_w, _ = trials["25A-linear-ex-mstr"](dates, roster, shocked, full_mask)
+
+    # Arbitrary train_mask not in any precomputed fold table must trigger a fresh fit and change post-cut weights.
+    custom_mask = full_mask.copy()
+    custom_mask[80:160] = False
+    masked_w, _ = trials["25A-linear-ex-mstr"](dates, roster, daily_bars, custom_mask)
+
+    assert len(design_calls) == 3
+    assert len(fit_calls) == 3
+    assert base_mask.any() and np.any(base_w[pivot:] != 0)
+    assert base_w[:pivot].tobytes() == shocked_w[:pivot].tobytes()
+    assert not np.array_equal(base_w[pivot:], shocked_w[pivot:])
+    assert not np.array_equal(base_w[252:], masked_w[252:])
