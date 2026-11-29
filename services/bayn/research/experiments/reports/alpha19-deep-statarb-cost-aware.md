@@ -302,8 +302,14 @@ bundle for transfer, never the original archive or the local baseline replay inp
        source.extractall(package)
    env = dict(os.environ, PYTHONPATH=str(package), OPENBLAS_NUM_THREADS="1", CUBLAS_WORKSPACE_CONFIG=":4096:8")
    subprocess.run(
-       [sys.executable, "-m", "bayn_research.models.deep_statarb_cost_aware", "develop",
-        str(panel), str(root / "dev-result.json")],
+       [
+           sys.executable,
+           "-m",
+           "bayn_research.models.deep_statarb_cost_aware",
+           "develop",
+           str(panel),
+           str(root / "dev-result.json"),
+       ],
        env=env,
        check=True,
    )
