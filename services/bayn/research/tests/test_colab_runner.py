@@ -131,10 +131,22 @@ def test_extra_npz_near_64_mib_fits_gateway_requests_and_rejects_larger_files(tm
 
 
 class FakeColab:
-    def __init__(self, payload, available, *, a100_reject=(), execution_failure=False, leftover=False):
+    def __init__(
+        self,
+        payload,
+        available,
+        *,
+        a100_reject=(),
+        reject_by_spec=None,
+        specs=None,
+        execution_failure=False,
+        leftover=False,
+    ):
         self.payload = payload
         self.available = available
         self.a100_reject = iter(a100_reject)
+        self.reject_by_spec = {k: iter(v) for k, v in (reject_by_spec or {}).items()}
+        self.specs = specs
         self.execution_failure = execution_failure
         self.leftover = leftover
         self.calls = []
@@ -148,6 +160,8 @@ class FakeColab:
                 runtime = "runtimes/unexpected"
             return {"runtimes": [{"name": runtime}] if runtime else []}
         if name == "list_runtime_specs":
+            if self.specs is not None:
+                return {"runtimeSpecs": self.specs}
             return {
                 "runtimeSpecs": [
                     {
@@ -158,7 +172,11 @@ class FakeColab:
                 ],
             }
         if name == "create_runtime":
-            if args["runtime"]["runtimeSpec"]["accelerator"] == "A100" and (reason := next(self.a100_reject, None)):
+            spec = args["runtime"]["runtimeSpec"]
+            spec_key = (spec["accelerator"], spec["shape"])
+            if spec_key in self.reject_by_spec and (reason := next(self.reject_by_spec[spec_key], None)):
+                raise ColabFailure(reason)
+            if spec["accelerator"] == "A100" and (reason := next(self.a100_reject, None)):
                 raise ColabFailure(reason)
             self.runtime = f"runtimes/run-1234567890ab-{args['runtimeId']}"
             return {"name": self.runtime}
@@ -256,6 +274,93 @@ def test_auto_never_downgrades_on_uncertain_creation_or_failed_execution(
     assert all(args == creates[0] and args["runtimeId"].startswith("bayn-exp-1795921800-") for args in creates)
     if execution:
         assert [name for name, _ in fake.calls[-3:]] == ["delete_session", "delete_runtime", "list_runtimes"]
+
+
+def test_auto_prefers_h100_g4_and_highmem_shapes_before_standard(tmp_path, monkeypatch):
+    monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
+    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    specs = [
+        {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "G4", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+        {
+            "eligible": True,
+            "key": {"accelerator": "NVIDIA_H100_80GB", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"},
+        },
+    ]
+    fake = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={
+            ("NVIDIA_H100_80GB", "SHAPE_HIGHMEM"): ("FAILED_PRECONDITION",),
+            ("G4", "SHAPE_HIGHMEM"): ("RESOURCE_EXHAUSTED",),
+            ("L4", "SHAPE_STANDARD"): ("FAILED_PRECONDITION",),
+        },
+    )
+    result = asyncio.run(run_payload(payload, fake.call, accelerator="auto", lease_minutes=30, sleep=_no_delay))
+    assert result["accelerator"] == "T4"
+    attempted = [
+        (args["runtime"]["runtimeSpec"]["accelerator"], args["runtime"]["runtimeSpec"]["shape"])
+        for name, args in fake.calls
+        if name == "create_runtime"
+    ]
+    assert attempted == [
+        ("NVIDIA_H100_80GB", "SHAPE_HIGHMEM"),
+        ("G4", "SHAPE_HIGHMEM"),
+        ("L4", "SHAPE_STANDARD"),
+        ("T4", "SHAPE_HIGHMEM"),
+    ]
+
+
+def test_explicit_accelerator_prefers_highmem_and_falls_back_to_standard(tmp_path, monkeypatch):
+    monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
+    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    specs = [
+        {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+    ]
+    fake = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={("T4", "SHAPE_HIGHMEM"): ("FAILED_PRECONDITION",)},
+    )
+    result = asyncio.run(run_payload(payload, fake.call, accelerator="T4", lease_minutes=30, sleep=_no_delay))
+    assert result["accelerator"] == "T4"
+    attempted = [
+        (args["runtime"]["runtimeSpec"]["accelerator"], args["runtime"]["runtimeSpec"]["shape"])
+        for name, args in fake.calls
+        if name == "create_runtime"
+    ]
+    assert attempted == [("T4", "SHAPE_HIGHMEM"), ("T4", "SHAPE_STANDARD")]
+
+
+def test_auto_retries_rate_limited_create_and_paces_between_fallbacks(tmp_path, monkeypatch):
+    monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
+    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    specs = [
+        {"eligible": True, "key": {"accelerator": "H100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "G4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+    ]
+    delays: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    fake = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={
+            ("H100", "SHAPE_STANDARD"): ("RATE_LIMITED", "FAILED_PRECONDITION"),
+            ("G4", "SHAPE_STANDARD"): ("RATE_LIMITED",),
+        },
+    )
+    result = asyncio.run(run_payload(payload, fake.call, accelerator="auto", lease_minutes=60, sleep=record_sleep))
+    assert result["accelerator"] == "G4"
+    assert delays == [15.0, 2.0, 15.0]
 
 
 @pytest.mark.parametrize("minutes", [0, 61, True])
