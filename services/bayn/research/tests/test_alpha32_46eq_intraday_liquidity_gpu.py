@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,13 +14,14 @@ from bayn_research.data.alpha32_sip import (
     NINE55,
     TEN,
     Tape,
+    _read_sip,
     components,
     encode_dollars,
     encode_moves,
     load_tape,
     verify_tape,
 )
-from bayn_research.experiments import alpha32_canonical
+from bayn_research.experiments import alpha32_canonical, alpha32_colab
 from bayn_research.experiments import alpha32_protocol as protocol
 from bayn_research.experiments.alpha25_colab import upload
 from bayn_research.experiments.alpha32_replay import replay
@@ -44,7 +46,7 @@ from bayn_research.kernels.alpha32_liquidity import (
     tensor_inputs,
 )
 from bayn_research.playground.cli import _load_strategy
-from bayn_research.playground.colab_runner import CHUNK_BYTES
+from bayn_research.playground.colab_runner import CHUNK_BYTES, ColabFailure
 
 
 def development_days(n):
@@ -107,6 +109,53 @@ def test_paced_wire_chunk_is_lossless_and_replay_safe(tmp_path, monkeypatch):
     assert (tmp_path / "transport.zip").read_bytes() == raw
 
 
+def test_colab_pauses_after_six_chunks_and_does_not_downgrade_after_execution(tmp_path, monkeypatch):
+    source = tmp_path / "worker.zip"
+    source.write_bytes(b"A" * (12 * CHUNK_BYTES + 1))
+    (tmp_path / "equity.npz").write_bytes(b"verified test data")
+    monkeypatch.setattr(alpha32_colab, "bundle", lambda _: source)
+    pause, accelerators = [], []
+    fail = False
+
+    async def sleep(seconds):
+        pause.append(seconds)
+
+    async def download(_execute, _name, output):
+        with zipfile.ZipFile(output, "w") as data:
+            data.writestr("checkpoint.npz", b"checkpoint")
+            data.writestr("native.json", b"{}")
+        return hashlib.sha256(output.read_bytes()).hexdigest()
+
+    async def bridge(workload, *, accelerator, pace_opaque_execute_errors):
+        accelerators.append(accelerator)
+        assert pace_opaque_execute_errors
+        if accelerator == "L4" and not fail:
+            raise ColabFailure("FAILED_PRECONDITION")
+
+        async def execute(code):
+            if fail:
+                raise ColabFailure("RESOURCE_EXHAUSTED")
+            assert len(code.encode()) < 256 * 1024
+            return {"stdout": "ALPHA32_READY" if code.startswith("import base64") else "ALPHA32_COMPLETE"}
+
+        return {**await workload(execute), "accelerator": accelerator, "runtimes_after_cleanup": []}
+
+    monkeypatch.setattr(alpha32_colab, "run_workload_on_bridge", bridge)
+    monkeypatch.setattr(alpha32_colab, "download", download)
+    monkeypatch.setattr(alpha32_colab.asyncio, "sleep", sleep)
+    args = {"chunk_bytes": CHUNK_BYTES, "chunk_pause_every": 6, "chunk_pause_seconds": 5}
+    receipt = asyncio.run(alpha32_colab.run_colab(tmp_path, **args))
+    assert (accelerators, pause) == (["L4", "T4"], [5, 5])
+    assert receipt["upload_chunks"] == 13
+    assert receipt["l4_allocation_rejection"] == "FAILED_PRECONDITION"
+    for filename in ("native.json", "checkpoint.npz", "result.zip"):
+        (tmp_path / filename).unlink()
+    fail = True
+    with pytest.raises(ColabFailure, match="RESOURCE_EXHAUSTED"):
+        asyncio.run(alpha32_colab.run_colab(tmp_path, **args))
+    assert accelerators == ["L4", "T4", "L4"]
+
+
 def test_stationary_block_sampling_uses_circular_successors_and_fixed_seeds():
     torch = pytest.importorskip("torch")
     idx = stationary_indices(256, 64, 20, 32, "cpu")
@@ -130,6 +179,22 @@ def test_active_listing_uses_only_sixty_consecutive_completed_sessions():
     assert eligible[80, 0] and not eligible[81:141, 0].any() and eligible[141, 0]
     observed[77:, 1] = False
     assert listing_mask(observed)[:78].tobytes() == eligible[:78].tobytes()
+
+
+def test_pre_ipo_snow_history_is_not_admitted_as_snowflake(tmp_path):
+    dates = np.asarray(["2020-09-15", "2020-09-16"])
+    starts = np.asarray(["2020-09-15T13:30:00", "2020-09-16T13:30:00"], dtype="datetime64[s]").astype(np.int64)
+    tape = tmp_path / "sip.tsv"
+    tape.write_text(
+        "symbol\tt\to\th\tl\tc\tv\tn\tvw\n"
+        "SNOW\t2020-09-15T13:30:00Z\t10\t11\t9\t10\t1000\t1\t10\n"
+        "SNOW\t2020-09-16T13:30:00Z\t100\t110\t90\t101\t1000\t1\t100\n"
+    )
+    bars, excluded = _read_sip(tape, tmp_path / "admitted.parquet", dates, starts, np.full(2, 78), {"SNOW": 2})
+    column = protocol.STOCKS.index("SNOW")
+    assert excluded["SNOW"] == 1
+    assert not np.isfinite(bars[0, column]).any()
+    assert bars[1, column, 0, 3] == 101
 
 
 def test_feature_math_for_real_bucket_split_and_closing_vwap():

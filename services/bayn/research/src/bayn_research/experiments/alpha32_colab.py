@@ -52,11 +52,21 @@ def source_sha256() -> str:
     return hash_.hexdigest()
 
 
-async def run_colab(work: Path, *, chunk_bytes: int, chunk_pause_every: int, chunk_pause_seconds: int) -> dict:
+async def run_colab(
+    work: Path,
+    *,
+    chunk_bytes: int,
+    chunk_pause_every: int,
+    chunk_pause_seconds: int,
+    prior_l4_rejection: str | None = None,
+) -> dict:
     if (chunk_bytes, chunk_pause_every, chunk_pause_seconds) != (CHUNK_BYTES, 6, 5):
         raise ValueError("ALPHA-32 requires paced 180 KiB Colab chunks")
     if any((work / name).exists() for name in ("native.json", "checkpoint.npz", "colab.json", "result.zip")):
         raise ValueError("ALPHA-32 will not replace existing Colab outputs")
+    rejections = {"FAILED_PRECONDITION", "RESOURCE_EXHAUSTED"}
+    if prior_l4_rejection is not None and prior_l4_rejection not in rejections:
+        raise ValueError("a resumed T4 attempt requires a verified L4 allocation rejection")
     source = bundle(work)
     sha = digest(source)
     source_sha = source_sha256()
@@ -144,15 +154,21 @@ async def run_colab(work: Path, *, chunk_bytes: int, chunk_pause_every: int, chu
             "successful_execute_calls": calls,
         }
 
+    async def fallback(rejection: str) -> dict:
+        print(f"Colab L4 allocation rejected ({rejection}); attempting T4", flush=True)
+        result = await run_workload_on_bridge(workload, accelerator="T4", pace_opaque_execute_errors=True)
+        return {**result, "l4_allocation_rejection": rejection}
+
+    if prior_l4_rejection is not None:
+        # The bridge still requires a fresh empty runtime listing before creating the fallback.
+        return await fallback(prior_l4_rejection)
     try:
         return await run_workload_on_bridge(workload, accelerator="L4", pace_opaque_execute_errors=True)
     except ColabFailure as exc:
         # RATE_LIMITED, a timeout, an ineligible spec and a worker error are not allocation rejections.
-        if entered_workload or exc.code not in {"FAILED_PRECONDITION", "RESOURCE_EXHAUSTED"}:
+        if entered_workload or exc.code not in rejections:
             raise
-        print(f"Colab L4 allocation rejected ({exc.code}); attempting T4", flush=True)
-        result = await run_workload_on_bridge(workload, accelerator="T4", pace_opaque_execute_errors=True)
-        return {**result, "l4_allocation_rejection": exc.code}
+        return await fallback(exc.code)
 
 
 if __name__ == "__main__":
