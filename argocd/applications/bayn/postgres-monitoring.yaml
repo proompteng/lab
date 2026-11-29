@@ -181,3 +181,47 @@ data:
         - tuples_fetched_total:
             usage: COUNTER
             description: Generation index heap tuples fetched since PostgreSQL statistics reset
+    bayn_table_storage:
+      primary: true
+      target_databases: [bayn]
+      query: |
+        SELECT stats.relname AS table_name,
+               pg_catalog.pg_total_relation_size(stats.relid) AS total_bytes,
+               COALESCE(stats.n_live_tup, 0) AS live_tuples,
+               COALESCE(stats.n_dead_tup, 0) AS dead_tuples,
+               COALESCE(stats.n_mod_since_analyze, 0) AS mod_since_analyze,
+               COALESCE(stats.seq_scan, 0) AS seq_scans_total,
+               COALESCE(stats.idx_scan, 0) AS idx_scans_total
+        FROM pg_catalog.pg_stat_user_tables AS stats
+        WHERE stats.schemaname = 'public'
+          AND stats.relname IN (
+            'execution_controller_observations',
+            'autonomous_cycle_shadow_decisions',
+            'intraday_candidate_observations',
+            'streaming_snapshot_references',
+            'broker_events',
+            'jev_evaluation_requests'
+          )
+        ORDER BY stats.relname
+      metrics:
+        - table_name:
+            usage: LABEL
+            description: Monitored Bayn operational or evidence table name
+        - total_bytes:
+            usage: GAUGE
+            description: Total heap, TOAST, and index bytes for the table
+        - live_tuples:
+            usage: GAUGE
+            description: Estimated live tuples from PostgreSQL planner statistics
+        - dead_tuples:
+            usage: GAUGE
+            description: Estimated dead tuples pending vacuum
+        - mod_since_analyze:
+            usage: GAUGE
+            description: Estimated rows modified since last ANALYZE
+        - seq_scans_total:
+            usage: COUNTER
+            description: Sequential scans since PostgreSQL statistics reset
+        - idx_scans_total:
+            usage: COUNTER
+            description: Index scans since PostgreSQL statistics reset
