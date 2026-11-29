@@ -47,6 +47,8 @@ SOURCES = (
 READ_BYTES = 9_000
 ALLOCATION_PAUSE_SECONDS = 180
 SLOT_WAIT_SECONDS = 60 * 60
+WORKER_POLL_SECONDS = 50
+WORKER_WAIT_SECONDS = 55 * 60
 GPU_PRIORITY = (
     ("A100", "SHAPE_HIGHMEM"),
     ("A100", "SHAPE_STANDARD"),
@@ -89,6 +91,7 @@ def _payload(panel: Path) -> Payload:
     raw = io.BytesIO()
     with zipfile.ZipFile(raw, "w") as archive:
         archive.write(panel, "panel.npz")
+        archive.writestr("bayn_research/__init__.py", "")
         for rel in SOURCES:
             archive.write(ROOT / "src/bayn_research" / rel, f"bayn_research/{rel}", zipfile.ZIP_DEFLATED)
     blob = raw.getvalue()
@@ -113,13 +116,14 @@ async def _remote(execute: Execute, program: str):
     return last
 
 
-async def _read(execute: Execute, name: str, size: int, digest: str) -> bytes:
+async def _read(execute: Execute, path: Path, size: int, digest: str) -> bytes:
     if not 0 < size <= 8 * 1024 * 1024:
-        raise ColabFailure("colab_alpha36_output_size", name)
+        raise ColabFailure("colab_alpha36_output_size", path.name)
     chunks = []
     for i in range(0, size, READ_BYTES):
         reply = await execute(
-            f"with (out / {name!r}).open('rb') as f:\n"
+            "import base64\n"
+            f"with open({str(path)!r}, 'rb') as f:\n"
             f"    _ = f.seek({i})\n"
             f"    print(base64.b64encode(f.read({READ_BYTES})).decode())"
         )
@@ -128,7 +132,7 @@ async def _read(execute: Execute, name: str, size: int, digest: str) -> bytes:
             await asyncio.sleep(5)
     data = b"".join(chunks)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
-        raise ColabFailure("colab_alpha36_sha256_mismatch", name)
+        raise ColabFailure("colab_alpha36_sha256_mismatch", path.name)
     return data
 
 
@@ -169,50 +173,114 @@ async def _wait_for_gpu(
                 return receipt, spec
 
 
-async def _compute_study(execute: Execute, payload: Payload, panel_sha: str, prereg: str) -> dict:
-    # One execution ID covers setup, timing, every fold and omission, and the bootstrap.
-    # The bridge retries the same ID to reattach if a long cell outlives a response deadline.
-    files = await _remote(
+async def _compute_study(
+    execute: Execute,
+    payload: Payload,
+    panel_sha: str,
+    prereg: str,
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> tuple[Path, dict]:
+    root = Path(payload.remote_path).with_suffix(".study")
+    worker = f"""
+import hashlib, json, os, sys, zipfile
+from pathlib import Path
+
+os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
+root = Path(__file__).resolve().parent
+
+def compute():
+    packet = Path({payload.remote_path!r})
+    if hashlib.sha256(packet.read_bytes()).hexdigest() != {payload.sha256!r}:
+        raise ValueError('payload digest mismatch')
+    with zipfile.ZipFile(packet) as z:
+        z.extractall(root)
+    panel = root / 'panel.npz'
+    if hashlib.sha256(panel.read_bytes()).hexdigest() != {panel_sha!r}:
+        raise ValueError('equity panel digest mismatch')
+    sys.path.insert(0, str(root))
+    from bayn_research.experiments.alpha36_gpu import LiveStudy
+    out = root / 'result'
+    out.mkdir()
+    study = LiveStudy(panel)
+    if study.marks.device.type != 'cuda' or len(study.dates) != 2012:
+        raise ValueError('expected the entire 2012-session CUDA study')
+    parity = study.benchmark()
+    for start, end in ((0, 5), (5, 9), (9, 13), (13, 17), (17, 21)):
+        if study.walk(start, end) != list(range(start, end)):
+            raise ValueError(f'unexpected CPCV fold indices in batch {{start}}:{{end}}')
+    sectors = {list(SECTORS)!r}
+    for offset in range(0, len(sectors), 3):
+        batch = sectors[offset : offset + 3]
+        if study.omit(batch) != batch:
+            raise ValueError(f'unexpected sector omissions in batch {{batch}}')
+    study.finish(out, {prereg!r}, parity)
+    return {{'files': {{
+        p.name: [p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()] for p in out.iterdir()
+    }}}}
+
+try:
+    status = compute()
+except Exception as exc:
+    status = {{'error': f'{{type(exc).__name__}}: {{exc}}'[:1500]}}
+temporary = root / 'status.tmp'
+temporary.write_text(json.dumps(status))
+temporary.replace(root / 'status.json')
+"""
+    # A notebook cell can be interrupted by upstream even while its runtime is healthy.
+    # Keep one CUDA process, own its outputs in a fresh directory, and acknowledge each status in a short cell.
+    started = await _remote(
         execute,
         f"""
-import base64, hashlib, os, sys, tempfile, zipfile
+import subprocess, sys
 from pathlib import Path
-os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
-packet = Path({payload.remote_path!r})
-if hashlib.sha256(packet.read_bytes()).hexdigest() != {payload.sha256!r}:
-    raise ValueError('payload digest mismatch')
-work = tempfile.TemporaryDirectory()
-root = Path(work.name)
-with zipfile.ZipFile(packet) as z:
-    z.extractall(root)
-panel = root / 'panel.npz'
-if hashlib.sha256(panel.read_bytes()).hexdigest() != {panel_sha!r}:
-    raise ValueError('equity panel digest mismatch')
-sys.path.insert(0, work.name)
-from bayn_research.experiments.alpha36_gpu import LiveStudy
-out = root / 'result'
-out.mkdir()
-study = LiveStudy(panel)
-if study.marks.device.type != 'cuda' or len(study.dates) != 2012:
-    raise ValueError('expected the entire 2012-session CUDA study')
-parity = study.benchmark()
-for start, end in ((0, 5), (5, 9), (9, 13), (13, 17), (17, 21)):
-    if study.walk(start, end) != list(range(start, end)):
-        raise ValueError(f'unexpected CPCV fold indices in batch {{start}}:{{end}}')
-sectors = {list(SECTORS)!r}
-for offset in range(0, len(sectors), 3):
-    batch = sectors[offset : offset + 3]
-    if study.omit(batch) != batch:
-        raise ValueError(f'unexpected sector omissions in batch {{batch}}')
-study.finish(out, {prereg!r}, parity)
-print(json.dumps({{
-    p.name: [p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()] for p in out.iterdir()
-}}))
+root = Path({str(root)!r})
+pid_file = root / 'worker.pid'
+if not root.exists():
+    root.mkdir(mode=0o700)
+    script = root / 'worker.py'
+    script.write_text({worker!r})
+    with (root / 'worker.log').open('wb') as log:
+        worker = subprocess.Popen(
+            [sys.executable, '-u', str(script)], cwd=root, start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+        )
+    pid_file.write_text(str(worker.pid))
+print(json.dumps({{'pid': int(pid_file.read_text())}}))
 """,
     )
-    if not isinstance(files, dict) or set(files) != {"checkpoint.npz", "gpu.json"}:
-        raise ColabFailure("colab_alpha36_missing_artifacts")
-    return files
+    if not isinstance(started, dict) or type(started.get("pid")) is not int or started["pid"] <= 0:
+        raise ColabFailure("colab_alpha36_worker_not_started")
+    print(f"ALPHA-36 started one detached CUDA worker; polling every {WORKER_POLL_SECONDS}s", flush=True)
+    try:
+        async with asyncio.timeout(WORKER_WAIT_SECONDS):
+            while True:
+                await sleep(WORKER_POLL_SECONDS)
+                status = await _remote(
+                    execute,
+                    f"""
+from pathlib import Path
+status = Path({str(root / "status.json")!r})
+try:
+    state = Path('/proc/{started["pid"]}/stat').read_text().rpartition(')')[2].split()[0]
+except FileNotFoundError:
+    state = None
+if status.is_file():
+    print(status.read_text())
+elif state is None or state == 'Z':
+    raise RuntimeError('detached CUDA worker exited before recording a result')
+else:
+    print(json.dumps({{'running': True}}))
+""",
+                )
+                if status == {"running": True}:
+                    continue
+                files = status.get("files") if isinstance(status, dict) else None
+                if not isinstance(files, dict) or set(files) != {"checkpoint.npz", "gpu.json"}:
+                    raise ColabFailure("colab_alpha36_missing_artifacts")
+                return root / "result", files
+    except TimeoutError as exc:
+        raise ColabFailure("colab_alpha36_worker_deadline") from exc
 
 
 async def colab(panel: Path, output: Path) -> dict:
@@ -228,10 +296,9 @@ async def colab(panel: Path, output: Path) -> dict:
             await execute(code)
             if i % payload.chunk_pause_every == 0:
                 await asyncio.sleep(payload.chunk_pause_seconds)
-        print("ALPHA-36 starting the full CUDA study in one execution", flush=True)
-        files = await _compute_study(execute, payload, panel_sha, prereg)
+        output_root, files = await _compute_study(execute, payload, panel_sha, prereg)
         for name, (size, digest) in sorted(files.items()):
-            artifacts[name] = await _read(execute, name, size, digest)
+            artifacts[name] = await _read(execute, output_root / name, size, digest)
         gpu = json.loads(artifacts["gpu.json"])
         if not (
             gpu["parity"]["parity_pass"]
@@ -345,6 +412,8 @@ async def colab(panel: Path, output: Path) -> dict:
         "upload_calls": payload.chunk_count,
         "chunk_pause_every": payload.chunk_pause_every,
         "chunk_pause_seconds": payload.chunk_pause_seconds,
+        "execution_mode": "detached-single-worker",
+        "worker_poll_seconds": WORKER_POLL_SECONDS,
     }
     output.mkdir(mode=0o700)
     for name, blob in artifacts.items():

@@ -1,6 +1,6 @@
 import asyncio
 import hashlib
-import sys
+import json
 from contextlib import redirect_stdout
 from io import StringIO
 from types import SimpleNamespace
@@ -13,7 +13,6 @@ from bayn_research.validation.portfolio import OpeningReplay
 
 torch = pytest.importorskip("torch")
 
-from bayn_research.experiments import alpha36_gpu  # noqa: E402
 from bayn_research.experiments.alpha36_gpu import COSTS, read_panel, replay, superior_ability  # noqa: E402
 from bayn_research.experiments.alpha36_pca import (  # noqa: E402
     ATOL,
@@ -28,7 +27,7 @@ from bayn_research.experiments.alpha36_pca import (  # noqa: E402
     risk_inputs,
     solve_paths,
 )
-from bayn_research.experiments.run_alpha36 import _compute_study, _wait_for_gpu, eligible_gpu_specs  # noqa: E402
+from bayn_research.experiments.run_alpha36 import _compute_study, _read, _wait_for_gpu, eligible_gpu_specs  # noqa: E402
 from bayn_research.kernels.cost_aware_mpc import IMPACT, control  # noqa: E402
 from bayn_research.playground.colab_runner import ColabFailure  # noqa: E402
 
@@ -70,62 +69,90 @@ def test_colab_retries_ranked_shapes_after_180_seconds_and_restarts_after_shared
     assert trace == ["A100", 180, "L4", 180, "A100"]
 
 
-def test_colab_runs_the_entire_study_in_one_execution(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bad_panel", [False, True])
+def test_colab_runs_one_detached_worker_and_polls_short_cells(tmp_path, bad_panel):
     packet = tmp_path / "payload.zip"
     panel = b"DEVELOPMENT-TEST-PANEL"
+    fake_cuda = """
+import json
+import os
+from types import SimpleNamespace
+
+class LiveStudy:
+    def __init__(self, panel):
+        assert panel.read_bytes() == b"DEVELOPMENT-TEST-PANEL"
+        assert os.getsid(0) == os.getpid()
+        assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+        self.marks = SimpleNamespace(device=SimpleNamespace(type="cuda"))
+        self.dates = range(2012)
+        print(json.dumps("prepare"))
+
+    def benchmark(self):
+        print(json.dumps("benchmark"))
+        return {"parity_pass": True}
+
+    def walk(self, start, end):
+        for i in range(start, end):
+            print(json.dumps(i))
+        return list(range(start, end))
+
+    def omit(self, sectors):
+        for name in sectors:
+            print(json.dumps(name))
+        return sectors
+
+    def finish(self, output, prereg, parity):
+        assert prereg == "registered" and parity == {"parity_pass": True}
+        print(json.dumps("finish"))
+        (output / "checkpoint.npz").write_bytes(b"checkpoint")
+        (output / "gpu.json").write_bytes(b"{}")
+"""
     with ZipFile(packet, "w") as archive:
         archive.writestr("panel.npz", panel)
+        archive.writestr("bayn_research/__init__.py", "")
+        archive.writestr("bayn_research/experiments/alpha36_gpu.py", fake_cuda)
     payload = SimpleNamespace(remote_path=str(packet), sha256=hashlib.sha256(packet.read_bytes()).hexdigest())
-    received = []
-
-    class Study:
-        def __init__(self, input_panel):
-            assert input_panel.read_bytes() == panel
-            self.marks = SimpleNamespace(device=SimpleNamespace(type="cuda"))
-            self.dates = range(2012)
-            received.append("prepare")
-
-        def benchmark(self):
-            received.append("benchmark")
-            return {"parity_pass": True}
-
-        def walk(self, start, end):
-            received.extend(range(start, end))
-            return list(range(start, end))
-
-        def omit(self, sectors):
-            received.extend(sectors)
-            return sectors
-
-        def finish(self, output, prereg, parity):
-            assert prereg == "registered" and parity == {"parity_pass": True}
-            received.append("finish")
-            (output / "checkpoint.npz").write_bytes(b"checkpoint")
-            (output / "gpu.json").write_bytes(b"{}")
-
-    monkeypatch.setattr(alpha36_gpu, "LiveStudy", Study)
-    monkeypatch.setattr(sys, "path", sys.path.copy())
-    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     kernel = {}
-    calls = []
+    waits = []
+
+    def cell(code, namespace):
+        with redirect_stdout(StringIO()) as stdout:
+            exec(code, namespace)
+        return stdout.getvalue()
 
     async def execute(code):
-        calls.append(code)
-        with redirect_stdout(StringIO()) as stdout:
-            exec(code, kernel)
-        return {"stdout": stdout.getvalue()}
+        if "subprocess.Popen" in code:
+            started = cell(code, kernel)
+            # A lost launch response cannot start a second process.
+            assert cell(code, {}) == started
+            return {"stdout": started}
+        return {"stdout": cell(code, {})}
 
+    async def wait(seconds):
+        waits.append(seconds)
+        await asyncio.sleep(0.025)
+
+    panel_sha = ("0" * 64) if bad_panel else hashlib.sha256(panel).hexdigest()
+    compute = _compute_study(execute, payload, panel_sha, "registered", sleep=wait)
     try:
-        files = asyncio.run(_compute_study(execute, payload, hashlib.sha256(panel).hexdigest(), "registered"))
+        if bad_panel:
+            with pytest.raises(ColabFailure, match="equity panel digest mismatch"):
+                asyncio.run(compute)
+            return
+        output_root, files = asyncio.run(compute)
     finally:
-        if "work" in kernel:
-            kernel["work"].cleanup()
-    assert len(calls) == 1
+        if "worker" in kernel:
+            kernel["worker"].wait(timeout=5)
+    assert waits and set(waits) == {50}
+    root = packet.with_suffix(".study")
+    received = [json.loads(line) for line in (root / "worker.log").read_text().splitlines()]
     assert received == ["prepare", "benchmark", *range(21), *SECTORS, "finish"]
     assert files == {
         "checkpoint.npz": [10, hashlib.sha256(b"checkpoint").hexdigest()],
         "gpu.json": [2, hashlib.sha256(b"{}").hexdigest()],
     }
+    assert output_root == root / "result"
+    assert asyncio.run(_read(execute, output_root / "checkpoint.npz", *files["checkpoint.npz"])) == b"checkpoint"
 
 
 def test_dev_cutoff_precedes_tensor_load(tmp_path):
