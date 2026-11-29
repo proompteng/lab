@@ -250,25 +250,53 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
     }
   })
 
-  test('chains immutable SHA-256 receipts from WARMUP -> STEADY_K4 and fails closed on tampering, drift, or replay', async () => {
+  test('chains immutable SHA-256 receipts by cadence-10 phase from WARMUP -> STEADY_K4 and fails closed on off-phase, gaps, tampering, drift, or replay', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'bayn-ktranche-chain-'))
     const receiptsDir = join(dir, 'receipts')
     mkdirSync(receiptsDir, { mode: 0o700 })
     const runtime = ManagedRuntime.make(NodeFileSystem.layer)
     try {
-      const dates = ['2023-08-01', '2023-09-01', '2023-10-02', '2023-11-01', '2023-12-01']
+      const phase0Sessions = [
+        { date: '2023-08-01', index: 0 },
+        { date: '2023-08-15', index: 10 },
+        { date: '2023-08-29', index: 20 },
+        { date: '2023-09-13', index: 30 },
+        { date: '2023-09-27', index: 40 },
+      ]
 
-      // Session 1 fails closed if --require-steady-k4 is enabled during warmup
-      const s1Input = join(dir, 's1.json')
+      // Missing sessionIndex with --prior-receipts-dir fails closed
+      const noIdxInput = join(dir, 'no-idx.json')
       await Bun.write(
-        s1Input,
-        JSON.stringify({ ...makeShadowInput(10, { includeMacroBeta: true }), sessionDate: dates[0] }),
+        noIdxInput,
+        JSON.stringify({ ...makeShadowInput(9, { includeMacroBeta: true }), sessionDate: phase0Sessions[0].date }),
       )
-      const blockedOut = join(receiptsDir, `${dates[0]}.json`)
+      const noIdxResult = await runtime.runPromise(
+        runEquityKTrancheShadow([
+          '--input',
+          noIdxInput,
+          '--output',
+          join(dir, 'no-idx-out.json'),
+          '--prior-receipts-dir',
+          receiptsDir,
+        ]).pipe(Effect.result),
+      )
+      expect(Result.isFailure(noIdxResult)).toBe(true)
+
+      // Session 0 fails closed if --require-steady-k4 is enabled during warmup
+      const s0Input = join(dir, 's0.json')
+      await Bun.write(
+        s0Input,
+        JSON.stringify({
+          ...makeShadowInput(10, { includeMacroBeta: true }),
+          sessionDate: phase0Sessions[0].date,
+          sessionIndex: phase0Sessions[0].index,
+        }),
+      )
+      const blockedOut = join(receiptsDir, `${phase0Sessions[0].date}.json`)
       const blockedWarmup = await runtime.runPromise(
         runEquityKTrancheShadow([
           '--input',
-          s1Input,
+          s0Input,
           '--output',
           blockedOut,
           '--prior-receipts-dir',
@@ -286,7 +314,8 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
         mixedInput,
         JSON.stringify({
           ...makeShadowInput(777, { includeMacroBeta: true }),
-          sessionDate: dates[0],
+          sessionDate: phase0Sessions[0].date,
+          sessionIndex: phase0Sessions[0].index,
           priorSamePhaseTranches: [zeroTranche],
         }),
       )
@@ -309,7 +338,7 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       const missingDirResult = await runtime.runPromise(
         runEquityKTrancheShadow([
           '--input',
-          s1Input,
+          s0Input,
           '--output',
           missingDirOut,
           '--prior-receipts-dir',
@@ -319,13 +348,59 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       expect(Result.isFailure(missingDirResult)).toBe(true)
       expect(existsSync(missingDirOut)).toBe(false)
 
-      // Sessions 1..3 warm up (1, 2, 3 active tranches), Session 4 reaches STEADY_K4 (4), Session 5 slides last 3 prior
-      for (let idx = 0; idx < dates.length; idx += 1) {
-        const inputPath = join(dir, `in-${idx}.json`)
-        const outputPath = join(receiptsDir, `${dates[idx]}.json`)
+      // Write phase-0 session #0, then consecutive off-phase sessions #1, #2, #3 into the SAME directory.
+      // Off-phase consecutive days MUST NOT satisfy phase-0 K4 warmup!
+      await runtime.runPromise(
+        runEquityKTrancheShadow([
+          '--input',
+          s0Input,
+          '--output',
+          join(receiptsDir, `${phase0Sessions[0].date}.json`),
+          '--prior-receipts-dir',
+          receiptsDir,
+        ]),
+      )
+      const offPhaseSessions = [
+        { date: '2023-08-02', index: 1 },
+        { date: '2023-08-03', index: 2 },
+        { date: '2023-08-04', index: 3 },
+      ]
+      for (const off of offPhaseSessions) {
+        const offIn = join(dir, `off-${off.index}.json`)
+        await Bun.write(
+          offIn,
+          JSON.stringify({
+            ...makeShadowInput(50 + off.index, { includeMacroBeta: true }),
+            sessionDate: off.date,
+            sessionIndex: off.index,
+          }),
+        )
+        const offReceipt = await runtime.runPromise(
+          runEquityKTrancheShadow([
+            '--input',
+            offIn,
+            '--output',
+            join(receiptsDir, `${off.date}.json`),
+            '--prior-receipts-dir',
+            receiptsDir,
+          ]),
+        )
+        expect(offReceipt.priorTrancheCount).toBe(0)
+        expect(offReceipt.trancheState).toBe('WARMUP')
+      }
+
+      // Phase-0 sessions #10, #20 warm up (1, 2 prior same-phase tranches); #30 reaches STEADY_K4 (3 prior); #40 slides last 3
+      for (let idx = 1; idx < phase0Sessions.length; idx += 1) {
+        const session = phase0Sessions[idx]!
+        const inputPath = join(dir, `in-${session.index}.json`)
+        const outputPath = join(receiptsDir, `${session.date}.json`)
         await Bun.write(
           inputPath,
-          JSON.stringify({ ...makeShadowInput(100 + idx, { includeMacroBeta: true }), sessionDate: dates[idx] }),
+          JSON.stringify({
+            ...makeShadowInput(100 + idx, { includeMacroBeta: true }),
+            sessionDate: session.date,
+            sessionIndex: session.index,
+          }),
         )
         const args = ['--input', inputPath, '--output', outputPath, '--prior-receipts-dir', receiptsDir]
         if (idx >= 3) args.push('--require-steady-k4')
@@ -338,11 +413,37 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
         expect(statSync(outputPath).mode & 0o777).toBe(0o600)
       }
 
+      // Skipped same-phase cadence step (#60 after #40, missing #50) fails closed
+      const gapInput = join(dir, 'gap.json')
+      await Bun.write(
+        gapInput,
+        JSON.stringify({
+          ...makeShadowInput(888, { includeMacroBeta: true }),
+          sessionDate: '2023-10-25',
+          sessionIndex: 60,
+        }),
+      )
+      const gapResult = await runtime.runPromise(
+        runEquityKTrancheShadow([
+          '--input',
+          gapInput,
+          '--output',
+          join(dir, 'gap-out.json'),
+          '--prior-receipts-dir',
+          receiptsDir,
+        ]).pipe(Effect.result),
+      )
+      expect(Result.isFailure(gapResult)).toBe(true)
+
       // Duplicate / non-monotonic sessionDate fails closed
       const replayInput = join(dir, 'replay.json')
       await Bun.write(
         replayInput,
-        JSON.stringify({ ...makeShadowInput(999, { includeMacroBeta: true }), sessionDate: dates[4] }),
+        JSON.stringify({
+          ...makeShadowInput(999, { includeMacroBeta: true }),
+          sessionDate: phase0Sessions[4]!.date,
+          sessionIndex: phase0Sessions[4]!.index,
+        }),
       )
       const replayResult = await runtime.runPromise(
         runEquityKTrancheShadow([
@@ -360,7 +461,11 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       const driftInput = join(dir, 'drift.json')
       await Bun.write(
         driftInput,
-        JSON.stringify({ ...makeShadowInput(500, { includeMacroBeta: true }), sessionDate: '2023-12-29' }),
+        JSON.stringify({
+          ...makeShadowInput(500, { includeMacroBeta: true }),
+          sessionDate: '2023-10-11',
+          sessionIndex: 50,
+        }),
       )
       const driftResult = await runtime.runPromise(
         runEquityKTrancheShadow([
@@ -377,7 +482,7 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       expect(Result.isFailure(driftResult)).toBe(true)
 
       // Tampering with a prior receipt breaks canonical planSha256 verification and fails closed
-      const tamperedPath = join(receiptsDir, `${dates[4]}.json`)
+      const tamperedPath = join(receiptsDir, `${phase0Sessions[4]!.date}.json`)
       const original = JSON.parse(readFileSync(tamperedPath, 'utf8')) as { currentTranche: number[] }
       original.currentTranche[0] = (original.currentTranche[0] ?? 0) + 0.01
       await Bun.write(tamperedPath, JSON.stringify(original))

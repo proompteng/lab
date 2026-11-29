@@ -1,4 +1,5 @@
-import { dirname, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { basename, dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
@@ -46,6 +47,7 @@ const isProfileFlag = Schema.is(Schema.Enum(ShadowProfileFlag))
 
 const NullableFinite = Schema.NullOr(Schema.Finite)
 const SessionDateSchema = Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/))
+const NonNegativeIntSchema = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
 const PhaseStateSchema = Schema.Literals(['WARMUP', 'STEADY_K4'])
 
 const TargetLegSchema = Schema.Struct({
@@ -83,6 +85,7 @@ export const EquityKTrancheShadowReceiptSchema = Schema.Struct({
   inputSha256: Sha256Schema,
   planSha256: Sha256Schema,
   sessionDate: SessionDateSchema,
+  sessionIndex: Schema.optionalKey(NonNegativeIntSchema),
   trancheState: PhaseStateSchema,
   priorTrancheCount: Schema.Finite,
   targetTrancheCount: Schema.Finite,
@@ -98,6 +101,7 @@ export const EquityKTrancheShadowReceiptSchema = Schema.Struct({
 
 const ShadowInputSchema = Schema.Struct({
   sessionDate: SessionDateSchema,
+  sessionIndex: Schema.optionalKey(NonNegativeIntSchema),
   symbols: Schema.Array(Schema.String),
   residualSeedScores: Schema.Array(Schema.Array(Schema.Finite)),
   tugSeedScores: Schema.Array(Schema.Array(Schema.Finite)),
@@ -210,6 +214,7 @@ export type EquityKTrancheShadowReceipt = Readonly<{
   readonly inputSha256: string
   readonly planSha256: string
   readonly sessionDate: string
+  readonly sessionIndex?: number
   readonly trancheState: EquityKTranchePhaseState
   readonly priorTrancheCount: number
   readonly targetTrancheCount: number
@@ -254,9 +259,26 @@ const derivePriorTranchesFromReceipts = (
   priorReceipts: readonly EquityKTrancheShadowReceipt[],
   policy: EquityKTranchePolicy,
   sessionDate: string,
+  sessionIndex: number | undefined,
 ): Result.Result<readonly (readonly number[])[], EquityKTrancheShadowError> =>
   Result.gen(function* () {
+    if (sessionIndex === undefined) {
+      return yield* Result.fail(
+        failure(
+          'state',
+          'input.sessionIndex is required with --prior-receipts-dir to establish exact cadenceSessions phase identity',
+        ),
+      )
+    }
+    const cadence = policy.parameters.cadenceSessions
     const seenDates = new Set<string>()
+    const seenIndices = new Set<number>()
+    const validated: Array<{
+      readonly sessionDate: string
+      readonly sessionIndex: number
+      readonly currentTranche: readonly number[]
+    }> = []
+
     for (const prior of priorReceipts) {
       if (
         prior.profile !== policy.profile ||
@@ -270,6 +292,14 @@ const derivePriorTranchesFromReceipts = (
           ),
         )
       }
+      if (prior.sessionIndex === undefined) {
+        return yield* Result.fail(
+          failure(
+            'state',
+            `Prior receipt ${prior.sessionDate} is missing sessionIndex required for cadence verification`,
+          ),
+        )
+      }
       if (prior.currentTranche.length !== policy.universe.length) {
         return yield* Result.fail(
           failure('state', `Prior receipt ${prior.sessionDate} tranche length does not match policy universe`),
@@ -278,22 +308,53 @@ const derivePriorTranchesFromReceipts = (
       if (seenDates.has(prior.sessionDate)) {
         return yield* Result.fail(failure('state', `Duplicate prior receipt sessionDate: ${prior.sessionDate}`))
       }
-      if (prior.sessionDate >= sessionDate) {
+      if (seenIndices.has(prior.sessionIndex)) {
+        return yield* Result.fail(failure('state', `Duplicate prior receipt sessionIndex: ${prior.sessionIndex}`))
+      }
+      if (prior.sessionDate >= sessionDate || prior.sessionIndex >= sessionIndex) {
         return yield* Result.fail(
           failure(
             'state',
-            `Session date ${sessionDate} must be strictly after prior receipt session ${prior.sessionDate}`,
+            `Session ${sessionDate} (#${sessionIndex}) must be strictly after prior receipt ${prior.sessionDate} (#${prior.sessionIndex})`,
           ),
         )
       }
       seenDates.add(prior.sessionDate)
+      seenIndices.add(prior.sessionIndex)
+      validated.push({
+        sessionDate: prior.sessionDate,
+        sessionIndex: prior.sessionIndex,
+        currentTranche: prior.currentTranche,
+      })
     }
+
+    const sortedAll = validated.toSorted((a, b) => a.sessionDate.localeCompare(b.sessionDate))
+    for (let i = 1; i < sortedAll.length; i += 1) {
+      if ((sortedAll[i]?.sessionIndex ?? -1) <= (sortedAll[i - 1]?.sessionIndex ?? -1)) {
+        return yield* Result.fail(
+          failure('state', 'Prior receipts have non-monotonic sessionDate vs sessionIndex ordering'),
+        )
+      }
+    }
+
+    const samePhase = sortedAll.filter((row) => (sessionIndex - row.sessionIndex) % cadence === 0)
     const maxPrior = Math.max(0, policy.parameters.trancheDepth - 1)
-    if (maxPrior === 0) return []
-    return [...priorReceipts]
-      .toSorted((a, b) => a.sessionDate.localeCompare(b.sessionDate))
-      .slice(-maxPrior)
-      .map((row) => row.currentTranche)
+    if (maxPrior === 0 || samePhase.length === 0) return []
+
+    const selected = samePhase.slice(-maxPrior)
+    for (let k = 0; k < selected.length; k += 1) {
+      const expectedIndex = sessionIndex - (selected.length - k) * cadence
+      const actual = selected[k]
+      if (actual === undefined || actual.sessionIndex !== expectedIndex) {
+        return yield* Result.fail(
+          failure(
+            'state',
+            `Same-phase cadence gap detected: expected sessionIndex ${expectedIndex} (cadence=${cadence}) before #${sessionIndex}, found #${String(actual?.sessionIndex)}`,
+          ),
+        )
+      }
+    }
+    return selected.map((row) => row.currentTranche)
   })
 
 export const planEquityKTrancheShadow = (
@@ -330,6 +391,7 @@ export const planEquityKTrancheShadow = (
         options.priorReceipts,
         policy,
         decoded.sessionDate,
+        decoded.sessionIndex,
       )
     } else {
       priorSamePhaseTranches = decoded.priorSamePhaseTranches ?? []
@@ -431,6 +493,7 @@ export const planEquityKTrancheShadow = (
       policyHash: policy.hash,
       inputSha256,
       sessionDate: decision.sessionDate,
+      ...(decoded.sessionIndex === undefined ? {} : { sessionIndex: decoded.sessionIndex }),
       trancheState,
       priorTrancheCount: priorSamePhaseTranches.length,
       targetTrancheCount,
@@ -463,7 +526,7 @@ const loadPriorReceiptsFromDir = (fs: FileSystem.FileSystem, directory: string) 
     const entries = yield* fs
       .readDirectory(directory)
       .pipe(Effect.mapError((cause) => failure('state', `Cannot read prior receipts directory: ${directory}`, cause)))
-    const jsonFiles = entries.filter((name) => name.endsWith('.json')).toSorted()
+    const jsonFiles = entries.filter((name) => !name.startsWith('.') && name.endsWith('.json')).toSorted()
     return yield* Effect.forEach(jsonFiles, (file) =>
       Effect.gen(function* () {
         const fullPath = join(directory, file)
@@ -509,22 +572,35 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
         ),
       )
 
-      yield* Effect.scoped(
+      const outputDir = dirname(options.output)
+      const tmpPath = join(outputDir, `.${basename(options.output)}.tmp.${process.pid}.${randomUUID()}`)
+      yield* Effect.ensuring(
         Effect.gen(function* () {
-          const receiptFile = yield* fs
-            .open(options.output, newPrivateFile)
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const stagedFile = yield* fs
+                .open(tmpPath, newPrivateFile)
+                .pipe(
+                  Effect.mapError((cause) =>
+                    failure('receipt', `Cannot stage temporary receipt file: ${tmpPath}`, cause),
+                  ),
+                )
+              yield* writeRecord(stagedFile, receipt).pipe(
+                Effect.mapError((cause) => failure('receipt', 'Failed writing equity K-tranche shadow receipt', cause)),
+              )
+            }),
+          )
+          yield* fs
+            .link(tmpPath, options.output)
             .pipe(
               Effect.mapError((cause) =>
-                failure('receipt', `Cannot create new receipt file: ${options.output}`, cause),
+                failure('receipt', `Cannot publish new receipt file: ${options.output}`, cause),
               ),
             )
-          yield* writeRecord(receiptFile, receipt).pipe(
-            Effect.mapError((cause) => failure('receipt', 'Failed writing equity K-tranche shadow receipt', cause)),
-            Effect.tapError(() => fs.remove(options.output).pipe(Effect.ignore)),
-          )
         }),
+        fs.remove(tmpPath).pipe(Effect.ignore),
       )
-      yield* fs.open(dirname(options.output), { flag: 'r' }).pipe(
+      yield* fs.open(outputDir, { flag: 'r' }).pipe(
         Effect.flatMap((dir) => dir.sync),
         Effect.ignore,
       )
