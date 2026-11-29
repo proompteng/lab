@@ -304,21 +304,19 @@ const provide = (
     Effect.provideService(ReconciliationClock, clock),
   )
 
+const firstOrderPage = {
+  rows: [],
+  ids: HashSet.empty<string>(),
+  cursor: undefined,
+  previousSubmittedAt: undefined,
+  observedAt: undefined,
+}
+
 describe('reconciliation pure decisions', () => {
   test('classifies order and fill pages without effects', () => {
     const firstOrder = order(0)
     const orderPageEvidence = evidence('order-page')
-    const orderPage = decideOrderPage(
-      {
-        rows: [],
-        ids: HashSet.empty(),
-        cursor: undefined,
-        previousSubmittedAt: undefined,
-        observedAt: undefined,
-      },
-      500,
-      { value: [firstOrder], evidence: orderPageEvidence },
-    )
+    const orderPage = decideOrderPage(firstOrderPage, 500, { value: [firstOrder], evidence: orderPageEvidence })
     expect(orderPage).toEqual(
       Result.succeed({
         _tag: 'Complete',
@@ -329,20 +327,10 @@ describe('reconciliation pure decisions', () => {
       }),
     )
 
-    const missingTimestamp = decideOrderPage(
-      {
-        rows: [],
-        ids: HashSet.empty(),
-        cursor: undefined,
-        previousSubmittedAt: undefined,
-        observedAt: undefined,
-      },
-      500,
-      {
-        value: [(({ submittedAt: _submittedAt, ...orderWithoutSubmittedAt }) => orderWithoutSubmittedAt)(firstOrder)],
-        evidence: orderPageEvidence,
-      },
-    )
+    const missingTimestamp = decideOrderPage(firstOrderPage, 500, {
+      value: [(({ submittedAt: _submittedAt, ...orderWithoutSubmittedAt }) => orderWithoutSubmittedAt)(firstOrder)],
+      evidence: orderPageEvidence,
+    })
     expect(missingTimestamp).toMatchObject({
       _tag: 'Failure',
       failure: {
@@ -369,13 +357,7 @@ describe('reconciliation pure decisions', () => {
   })
 
   test('rejects duplicate, reversed and nonadvancing order pages', () => {
-    const state = {
-      rows: [],
-      ids: HashSet.empty<string>(),
-      cursor: undefined,
-      previousSubmittedAt: undefined,
-      observedAt: undefined,
-    }
+    const state = firstOrderPage
     const first = order(1)
     const last = order(0)
     const pageEvidence = evidence('descending-order-page')
@@ -411,17 +393,7 @@ describe('reconciliation pure decisions', () => {
     const secondSibling = { ...order(0), submittedAt: '2026-10-19T12:00:00.00000002Z' }
     const pageEvidence = evidence('nanosecond-order-page')
     const next = Result.getOrThrow(
-      decideOrderPage(
-        {
-          rows: [],
-          ids: HashSet.empty(),
-          cursor: undefined,
-          previousSubmittedAt: undefined,
-          observedAt: undefined,
-        },
-        3,
-        { value: [newest, firstSibling, secondSibling], evidence: pageEvidence },
-      ),
+      decideOrderPage(firstOrderPage, 3, { value: [newest, firstSibling, secondSibling], evidence: pageEvidence }),
     )
     if (next._tag !== 'Continue') throw new Error('The whole boundary group must be reread')
     expect(next.state.cursor).toBe(newest.submittedAt)
@@ -441,13 +413,7 @@ describe('reconciliation pure decisions', () => {
   })
 
   test('nested bracket children consume the page limit without ending older order history', () => {
-    const state = {
-      rows: [],
-      ids: HashSet.empty<string>(),
-      cursor: undefined,
-      previousSubmittedAt: undefined,
-      observedAt: undefined,
-    }
+    const state = firstOrderPage
     const newest: BrokerOrder = {
       ...order(3),
       orderClass: OrderClass.Bracket,
@@ -1666,33 +1632,30 @@ describe('execution reconciliation loop', () => {
     },
   )
 
-  test('rejects duplicate fee history before accounting', async () => {
-    const fee = { accountId: account.id, activityId: 'fee-1', date: '2026-07-22', netAmountMicros: '-230000' }
-    const read: BrokerReadShape = {
-      ...emptyRead(),
-      feeActivities: () => Effect.succeed({ value: { items: [fee, fee] }, evidence: evidence('fees') }),
-    }
-    const control: StoreControl = { writes: 0, reconciliations: [], restrictions: [] }
-    const failure = await Effect.runPromise(provide(read, makeStore(control)).pipe(Effect.flip))
-    expect(failure).toMatchObject({ failure: { _tag: 'Pagination', reason: 'InvalidFeeHistory' } })
-    expect(control.writes).toBe(0)
-    expect(control.restrictions).toEqual(['reconciliation pass incomplete'])
-  })
-
-  test('rejects a future UTC-day fee before accounting', async () => {
+  test.each([
+    { name: 'duplicate', date: '2026-10-15', count: 2, message: 'fee history repeated an activity identity' },
+    {
+      name: 'future UTC-day',
+      date: '2026-10-16',
+      count: 1,
+      message: 'fee history contains a date after its UTC capture cut',
+    },
+  ])('rejects $name fee history before accounting', async ({ date, count, message }) => {
+    const cut = '2026-10-15T23:59:59.999Z'
+    const fee = { accountId, activityId: 'fee-1', date, netAmountMicros: '-230000' }
     const read: BrokerReadShape = {
       ...emptyRead(),
       feeActivities: () =>
         Effect.succeed({
-          value: { items: [{ accountId, activityId: 'future-fee', date: '2026-10-16', netAmountMicros: '-200000' }] },
-          evidence: { ...evidence('future-fee'), observedAt: '2026-10-15T23:59:59.999Z' },
+          value: { items: Array.from({ length: count }, () => fee) },
+          evidence: evidence('fees', cut),
         }),
     }
     const control: StoreControl = { writes: 0, reconciliations: [], restrictions: [] }
     const failure = await Effect.runPromise(
-      provide(read, makeStore(control), fence, Effect.succeed('2026-10-15T23:59:59.999Z')).pipe(Effect.flip),
+      provide(read, makeStore(control), fence, Effect.succeed(cut)).pipe(Effect.flip),
     )
-    expect(failure).toMatchObject({ failure: { _tag: 'Pagination', reason: 'InvalidFeeHistory' } })
+    expect(failure).toMatchObject({ message, failure: { _tag: 'Pagination', reason: 'InvalidFeeHistory' } })
     expect(control.writes).toBe(0)
     expect(control.restrictions).toEqual(['reconciliation pass incomplete'])
   })
