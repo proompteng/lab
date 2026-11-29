@@ -28,7 +28,7 @@
     </#if>
     <#if properties.styles?has_content>
         <#list properties.styles?split(' ') as style>
-            <link href="${url.resourcesPath}/${style}?v=20261129" rel="stylesheet" />
+            <link href="${url.resourcesPath}/${style}?v=20261129b" rel="stylesheet" />
         </#list>
     <#elseif themeResources?? && themeResources.styles?has_content>
         <@themeResourceTags.renderStyles themeResources.styles url.resourcesPath />
