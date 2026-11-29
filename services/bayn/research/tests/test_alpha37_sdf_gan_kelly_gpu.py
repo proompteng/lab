@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import date
 from io import BytesIO
@@ -320,3 +323,30 @@ def test_long_cuda_execution_reattaches_instead_of_restart_after_multiple_observ
     assert requests == [requests[0]] * 6
     assert result["stdout"] == "one CUDA receipt"
     assert result["runtimes_after_cleanup"] == []
+
+
+def test_bundled_worker_imports_the_unchanged_cli_from_the_colab_layout(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    from bayn_research.experiments.alpha37_colab import COLAB_SOURCE_ROOT
+    from bayn_research.experiments.run_alpha37 import REMOTE_MODULES, SOURCE
+
+    bundle = tmp_path / COLAB_SOURCE_ROOT
+    for member in REMOTE_MODULES:
+        path = bundle / "bayn_research" / member
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((SOURCE / member).read_bytes())
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; "
+            "from bayn_research.experiments import alpha37_cuda; "
+            "from bayn_research.experiments.ontology_bridge import ONTOLOGY_DIR; "
+            "assert Path(alpha37_cuda.__file__).is_relative_to(Path.cwd()); "
+            "assert ONTOLOGY_DIR == Path.cwd() / 'docs/bayn/ontology'",
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(bundle), os.environ.get("PYTHONPATH", "")))},
+        check=True,
+    )

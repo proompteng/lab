@@ -26,6 +26,7 @@ from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
 SOURCE = ROOT / "src" / "bayn_research"
 REMOTE_MODULES = (
+    "__init__.py",
     "data/alpha37.py",
     "data/dev_cube.py",
     "experiments/alpha37_cuda.py",
@@ -150,7 +151,8 @@ def _binding(directory: Path) -> tuple[dict, dict[str, bytes]]:
             raise ValueError(f"worktree differs from committed ALPHA-37 source: {relative}")
         hashes[relative] = hashlib.sha256(raw).hexdigest()
         if path != PROTOCOL and path.relative_to(SOURCE).as_posix() in REMOTE_MODULES:
-            files[f"bayn_research/{path.relative_to(SOURCE).as_posix()}"] = raw
+            # The unchanged canonical CLI resolves repo-relative paths on import.
+            files[relative] = raw
     metadata.update({"commit": commit, "preregistration_commit": revision, "source_sha256": hashes})
     return metadata, files
 

@@ -41,6 +41,7 @@ SPECS = (
 LEASE_MINUTES = 60
 CAPACITY_ROUND_PAUSE = 150
 MAX_WORKER_SECONDS = 50 * 60
+COLAB_SOURCE_ROOT = "services/bayn/research/src"
 UPLOAD_CHUNK, CHUNK_PAUSE_EVERY, CHUNK_PAUSE_SECONDS = 184320, 6, 5
 RATE_LIMIT_DELAYS = (15, 30, 60)
 CAPACITY = {"FAILED_PRECONDITION", "RESOURCE_EXHAUSTED", "RATE_LIMITED", "colab_runtime_limit_reached"}
@@ -250,7 +251,8 @@ if 'worker_result' not in globals():
             finished = subprocess.run(
                 [sys.executable, '-u', '-m', 'bayn_research.experiments.alpha37_cuda', str(base)],
                 cwd=base, stdout=output, stderr=subprocess.STDOUT, timeout={MAX_WORKER_SECONDS},
-                env={{**os.environ, 'CUBLAS_WORKSPACE_CONFIG': ':4096:8'}},
+                env={{**os.environ, 'PYTHONPATH': str(base / {COLAB_SOURCE_ROOT!r}),
+                      'CUBLAS_WORKSPACE_CONFIG': ':4096:8'}},
             )
             worker_result = {{'exit_code': finished.returncode}}
         except subprocess.TimeoutExpired:
@@ -350,6 +352,7 @@ with evidence.open('rb') as stream:
                     )
                     await asyncio.sleep(CAPACITY_ROUND_PAUSE)
         except asyncio.CancelledError:
+            owner.uncancel()
             failure = ColabFailure("colab_interrupted")
         except (ColabFailure, OSError, ValueError) as error:
             failure = error
