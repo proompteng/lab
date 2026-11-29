@@ -258,7 +258,8 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
 Read the [preregistration](experiments/reports/alpha39-preregistration.md) first. Use an authorized Colab bridge and
 the registered SIP development export and EDGAR collector. Do not use the generic multi-asset pack for this study:
 the stock-only input contains all 138 equity columns, no crypto rows, and two aligned incumbent return streams.
-The separate sealed tape is not an input.
+The separate sealed tape is not an input. The initial [Colab conformance](experiments/reports/alpha39-colab-conformance.md)
+records input and encoder checks, not a portfolio result.
 
 1. From the Bayn service directory run
    `bun --no-install research/scripts/alpha14-inputs.ts alpha28 "$WORK/market.json.gz" "$WORK/rth.tsv"`.
