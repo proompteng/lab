@@ -17,6 +17,7 @@ class PortfolioPath:
     borrow: np.ndarray  # fraction of prior close NAV
     stale_holding_days: np.ndarray  # one per cost scenario, aggregated at report time
     gross_contributions: np.ndarray | None = None  # (session, asset), for a selected fee tier
+    order_units: np.ndarray | None = None  # cost, session, asset; signed before the closing mark
 
 
 class OpeningReplay:
@@ -50,6 +51,7 @@ class OpeningReplay:
         np.divide(opens[1:], marks[:-1], out=self.overnight[1:], where=self.quoted[1:] & np.isfinite(marks[:-1]))
         self.intraday = np.ones_like(opens)
         np.divide(closes, opens, out=self.intraday, where=self.quoted)
+        self.opens = opens.copy()
 
     def run(
         self,
@@ -61,6 +63,7 @@ class OpeningReplay:
         annual_turnover_limit: float | None = None,
         rebalance_mask: np.ndarray | None = None,
         contribution_fee: int | None = None,
+        record_order_units: bool = False,
     ) -> PortfolioPath:
         if (
             aims.shape != self.quoted.shape
@@ -87,6 +90,7 @@ class OpeningReplay:
         nav = cash.copy()
         net = np.zeros((len(fees), len(aims)))
         turnover, borrow, stale = np.zeros_like(net), np.zeros_like(net), np.zeros_like(net, dtype=bool)
+        order_units = np.zeros((len(fees), *aims.shape)) if record_order_units else None
         applied_target = np.zeros((len(fees), aims.shape[1]))
         applied_any = np.zeros(len(fees), dtype=bool)
         contribution_index = None if contribution_fee is None else fees_bps.index(contribution_fee)
@@ -138,6 +142,8 @@ class OpeningReplay:
                     scale = available / np.maximum(np.maximum(buys, available), 1e-15)
                     delta = np.where(delta > 0, delta * scale[:, None], delta)
                 traded = np.abs(delta).sum(axis=1)
+                if order_units is not None:
+                    np.divide(delta, self.opens[t], out=order_units[:, t], where=self.quoted[t])
                 cash -= delta.sum(axis=1) + fees * traded
                 open_value += delta
                 turnover[:, t] = traded / open_nav
@@ -156,7 +162,7 @@ class OpeningReplay:
             net[:, t] = nav_next / nav - 1
             borrow[:, t] = borrow_usd / nav
             nav = nav_next
-        return PortfolioPath(net, turnover, borrow, stale, contributions)
+        return PortfolioPath(net, turnover, borrow, stale, gross_contributions=contributions, order_units=order_units)
 
 
 def performance(returns: np.ndarray, sessions_per_year: int) -> dict[str, float | None]:

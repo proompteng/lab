@@ -211,6 +211,21 @@ describePostgres('PostgreSQL mutation admission', () => {
     await contender?.dispose()
   })
 
+  test('an operator hold blocks final submit after a system recovery close reservation', async () => {
+    await owner.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* MutationStore
+        const fence = yield* WriterFence
+        yield* sql`UPDATE intents SET state = 'IO_STARTED', side = 'SELL' WHERE intent_id = ${intentId}`
+        yield* fence.transaction(store.authorizeSubmit(intentId, true))
+
+        yield* sql`UPDATE authority_state SET reason = 'operator hold', version = 3`
+        expectAdmissionRejected(yield* fence.transaction(store.authorizeSubmit(intentId, true)).pipe(Effect.result))
+      }),
+    )
+  })
+
   test.each([
     ['terminal intent', IntentState.Terminal, MutationEventType.SubmitUnknown, null, false],
     ['unknown submit', IntentState.Unknown, MutationEventType.SubmitUnknown, null, true],

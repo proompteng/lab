@@ -47,11 +47,16 @@ describe('Nix OCI build runner storage', () => {
     }
   })
 
-  it('uses the large amd64 tmpfs only for OpenCode publication', () => {
+  it('uses the large amd64 tmpfs for OpenCode and agents-codex-runner publication', () => {
     const publication = readWorkflow('opencode-build-push.yml')
     expect(callerTmpfs('opencode-build-push.yml', 'image')).toBe(true)
     expect(publication.getIn(['jobs', 'image', 'with', 'amd64_tmpfs_large'])).toBe(true)
     expect(readWorkflow('opencode-ci.yml').getIn(['jobs', 'image', 'with', 'amd64_tmpfs_large'])).toBeUndefined()
+
+    const agentsBuild = readWorkflow('agents-build-push.yml')
+    expect(agentsBuild.getIn(['jobs', 'runner-image', 'with', 'amd64_tmpfs_large'])).toBe(
+      "${{ github.event_name != 'workflow_dispatch' || inputs.tmpfs }}",
+    )
   })
 
   it.each([
