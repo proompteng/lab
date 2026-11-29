@@ -136,6 +136,10 @@ spec:
     parameters:
       archive_timeout: 60s
       wal_buffers: 16MB
+      wal_compression: lz4
+      max_wal_size: 2GB
+      checkpoint_timeout: 15min
+      checkpoint_completion_target: "0.9"
       wal_sync_method: fdatasync
       track_wal_io_timing: "on"
       track_commit_timestamp: "on"

@@ -393,6 +393,12 @@ describe('native Restate execution server', () => {
       idempotencyRetention: 7 * 24 * 60 * 60_000,
       journalRetention: 0,
     })
+    expect(services[0]?.handlers?.find(({ name }) => name === 'wake')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: true,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
     expect(services[0]?.handlers?.find(({ name }) => name === 'health')).toMatchObject({
       ty: 'SHARED',
       ingressPrivate: false,
@@ -413,12 +419,17 @@ describe('native Restate execution server', () => {
       ingressPrivate: false,
       idempotencyRetention: 7 * 24 * 60 * 60_000,
     })
-    for (const name of ['catchup', 'heartbeat'])
-      expect(services[3]?.handlers?.find((handler) => handler.name === name)).toMatchObject({
-        ty: 'EXCLUSIVE',
-        ingressPrivate: false,
-        idempotencyRetention: 7 * 24 * 60 * 60_000,
-      })
+    expect(services[3]?.handlers?.find(({ name }) => name === 'catchup')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: false,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+    })
+    expect(services[3]?.handlers?.find(({ name }) => name === 'heartbeat')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: false,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
     expect(services[4]?.handlers?.find(({ name }) => name === 'watch')).toMatchObject({ ingressPrivate: true })
     expect(services[1]?.handlers?.find(({ name }) => name === 'refresh')).toMatchObject({
       ty: 'EXCLUSIVE',

@@ -1,4 +1,5 @@
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -17,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 
 from collector import (
+    NONTERMINAL_JOB_GRACE_SECONDS,
     Collector,
     GitHub,
     Store,
@@ -1525,6 +1527,400 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(
             self.store.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0
         )
+
+    def test_completed_run_with_nonterminal_job_retries_in_grace_window_then_finishes(
+        self,
+    ):
+        value = run() | {"conclusion": "cancelled"}
+        done = job()
+        stuck = job() | {
+            "id": done["id"] + 1,
+            "name": "Orphaned job (amd64)",
+            "status": "queued",
+            "conclusion": None,
+            "runner_name": None,
+            "started_at": None,
+            "completed_at": None,
+            "steps": [],
+        }
+        completed_at = timestamp(value["updated_at"])
+        self.store.installed_at = completed_at - 60
+        self.store.discover(value, completed_at + 10)
+        api = FakeGitHub({1: value}, {1: [done, stuck]})
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        within_grace = completed_at + NONTERMINAL_JOB_GRACE_SECONDS - 1
+        output = io.StringIO()
+        with (
+            patch("time.time", return_value=within_grace),
+            contextlib.redirect_stdout(output),
+            self.assertRaisesRegex(
+                RuntimeError, "Completed run still has nonterminal jobs"
+            ),
+        ):
+            observer.collect_pending(time.monotonic() + 20)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIsNotNone(self.store.pending())
+        self.assertEqual(
+            [
+                row["job_id"]
+                for row in self.store.db.execute("SELECT job_id FROM jobs").fetchall()
+            ],
+            [done["id"]],
+        )
+        self.assertIn(
+            f"ci_observability_oldest_live_pending_seconds {float(NONTERMINAL_JOB_GRACE_SECONDS - 1)}\n",
+            self.store.render(within_grace),
+        )
+
+        past_grace = completed_at + NONTERMINAL_JOB_GRACE_SECONDS
+        with (
+            patch("time.time", return_value=past_grace),
+            contextlib.redirect_stdout(output),
+        ):
+            observer.collect_pending(time.monotonic() + 20)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {
+                "event": "ci_attempt_stale_nonterminal_jobs_skipped",
+                "level": "warning",
+                "run_id": value["id"],
+                "attempt": value["run_attempt"],
+                "workflow": "temporal-worker-images.yml",
+                "stale_nonterminal_job_count": 1,
+                "stale_nonterminal_job_ids": [stuck["id"]],
+                "stale_nonterminal_statuses": ["queued"],
+            },
+        )
+        self.assertIsNone(self.store.pending())
+        self.assertEqual(
+            [
+                row["job_id"]
+                for row in self.store.db.execute("SELECT job_id FROM jobs").fetchall()
+            ],
+            [done["id"]],
+        )
+        attempt_row = self.store.db.execute(
+            "SELECT state, run FROM attempts WHERE run_id=? AND attempt=?",
+            (value["id"], value["run_attempt"]),
+        ).fetchone()
+        self.assertEqual(attempt_row["state"], "complete")
+        stored_run = json.loads(attempt_row["run"])
+        self.assertEqual(stored_run["job_count"], 1)
+        self.assertEqual(stored_run["duration_seconds"], 452)
+        self.assertEqual(
+            self.store.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 2
+        )
+        metrics = self.store.render(past_grace)
+        self.assertIn("ci_observability_oldest_live_pending_seconds 0\n", metrics)
+        self.assertIn("ci_observability_pending_attempts 0\n", metrics)
+        self.assertNotIn("nan", metrics.lower())
+        self.assertRegex(
+            metrics, r'ci_workflows_completed\{[^\n]*outcome="cancelled"[^\n]*\} 1'
+        )
+
+    def test_completed_run_with_only_stale_nonterminal_jobs_finishes_cleanly(self):
+        value = run() | {"conclusion": "cancelled", "run_started_at": None}
+        waiting = job() | {
+            "id": 900001,
+            "status": "waiting",
+            "conclusion": None,
+            "runner_name": None,
+            "started_at": None,
+            "completed_at": None,
+            "steps": [],
+        }
+        in_progress = job() | {
+            "id": 900002,
+            "status": "in_progress",
+            "conclusion": None,
+            "completed_at": None,
+            "steps": [],
+        }
+        completed_at = timestamp(value["updated_at"])
+        self.store.installed_at = completed_at - 60
+        self.store.discover(value, completed_at + 10)
+        api = FakeGitHub({1: value}, {1: [waiting, in_progress]})
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        past_grace = completed_at + NONTERMINAL_JOB_GRACE_SECONDS + 30
+        output = io.StringIO()
+        with (
+            patch("time.time", return_value=past_grace),
+            contextlib.redirect_stdout(output),
+        ):
+            observer.collect_pending(time.monotonic() + 20)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {
+                "event": "ci_attempt_stale_nonterminal_jobs_skipped",
+                "level": "warning",
+                "run_id": value["id"],
+                "attempt": value["run_attempt"],
+                "workflow": "temporal-worker-images.yml",
+                "stale_nonterminal_job_count": 2,
+                "stale_nonterminal_job_ids": [900001, 900002],
+                "stale_nonterminal_statuses": ["in_progress", "waiting"],
+            },
+        )
+        self.assertIsNone(self.store.pending())
+        self.assertEqual(
+            self.store.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0
+        )
+        attempt_row = self.store.db.execute(
+            "SELECT state, run FROM attempts WHERE run_id=? AND attempt=?",
+            (value["id"], value["run_attempt"]),
+        ).fetchone()
+        self.assertEqual(attempt_row["state"], "complete")
+        stored_run = json.loads(attempt_row["run"])
+        self.assertEqual(stored_run["job_count"], 0)
+        self.assertIsNone(stored_run["duration_seconds"])
+        self.assertEqual(stored_run["completed_at"], "2026-10-25T12:32:49+00:00")
+        self.assertEqual(
+            self.store.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 1
+        )
+        metrics = self.store.render(past_grace)
+        self.assertIn("ci_observability_oldest_live_pending_seconds 0\n", metrics)
+        self.assertNotIn("nan", metrics.lower())
+        self.assertRegex(
+            metrics, r'ci_workflows_completed\{[^\n]*outcome="cancelled"[^\n]*\} 1'
+        )
+
+    def test_busy_day_poll_bounds_recent_window_and_resumes_today_catchup(self):
+        api = FakeGitHub({}, {})
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        now = timestamp("2026-10-25T21:00:00Z")
+        calls = []
+        mono = [100.0]
+
+        def fake_runs(start, end, **_kwargs):
+            calls.append((start, end))
+            if start == "2026-10-25T20:00:00Z":
+                yield run() | {"id": 910001}
+                return
+            for index in range(3):
+                mono[0] += 3.0
+                yield run() | {"id": 910010 + index}
+
+        with (
+            patch.object(api, "pages", return_value=iter([])),
+            patch.object(api, "runs", side_effect=fake_runs, create=True),
+            patch("time.time", return_value=now),
+            patch("time.monotonic", side_effect=lambda: mono[0]),
+        ):
+            observer.poll(now)
+            self.assertEqual(observer.last_poll, now)
+            self.assertIsNotNone(observer.today_catchup_runs)
+            self.assertEqual(
+                self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0],
+                3,
+            )
+            now2 = now + 60
+            mono[0] = 200.0
+            with patch("time.time", return_value=now2):
+                observer.poll(now2)
+            self.assertIsNone(observer.today_catchup_runs)
+            self.assertEqual(observer.today_catchup_done, dt.date(2026, 10, 25))
+            self.assertEqual(
+                self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0],
+                4,
+            )
+            now3 = now2 + 60
+            mono[0] = 300.0
+            with patch("time.time", return_value=now3):
+                observer.poll(now3)
+        self.assertEqual(
+            calls,
+            [
+                ("2026-10-25T20:00:00Z", "2026-10-25T21:00:00Z"),
+                ("2026-10-25T00:00:00Z", "2026-10-25T20:00:00Z"),
+                ("2026-10-25T20:50:00Z", "2026-10-25T21:01:00Z"),
+                ("2026-10-25T20:51:00Z", "2026-10-25T21:02:00Z"),
+            ],
+        )
+
+    def test_today_catchup_defers_under_quota_reserve_and_drains_on_recovery(self):
+        api = FakeGitHub({}, {})
+        api.remaining = 1500
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        now = timestamp("2026-10-25T21:00:00Z")
+        calls = []
+
+        def fake_runs(start, end, **_kwargs):
+            calls.append((start, end))
+            if start == "2026-10-25T00:00:00Z":
+                yield run() | {"id": 920001}
+
+        with (
+            patch.object(api, "pages", return_value=iter([])),
+            patch.object(api, "runs", side_effect=fake_runs, create=True),
+            patch("time.time", return_value=now),
+        ):
+            observer.poll(now)
+            self.assertEqual(calls, [("2026-10-25T20:00:00Z", "2026-10-25T21:00:00Z")])
+            self.assertEqual(len(observer.today_catchup_windows), 1)
+            api.remaining = 3000
+            now2 = now + 60
+            with patch("time.time", return_value=now2):
+                observer.poll(now2)
+        self.assertEqual(
+            calls,
+            [
+                ("2026-10-25T20:00:00Z", "2026-10-25T21:00:00Z"),
+                ("2026-10-25T20:50:00Z", "2026-10-25T21:01:00Z"),
+                ("2026-10-25T00:00:00Z", "2026-10-25T20:00:00Z"),
+            ],
+        )
+        self.assertEqual(
+            self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 1
+        )
+
+    def test_periodic_same_day_rescan_discovers_short_rerun_and_bounds_cache(self):
+        api = GitHub("unused")
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        now = timestamp("2026-10-25T21:00:00Z")
+        calls = []
+        attempt = [1]
+
+        def fake_runs(start, end, conditional=True):
+            calls.append((start, end, conditional))
+            if start == "2026-10-25T00:00:00Z":
+                yield run() | {"id": 930001, "run_attempt": attempt[0]}
+
+        with (
+            patch.object(api, "pages", return_value=iter([])),
+            patch.object(api, "runs", side_effect=fake_runs),
+        ):
+            with patch("time.time", return_value=now):
+                observer.poll(now)
+            # Run normal 60-second idle polls across 5+ minutes; idle polls must not
+            # reset last_today_rescan and must trigger periodic rescan once 300s elapses.
+            attempt[0] = 2
+            for step in range(1, 7):
+                tick = now + step * 60
+                with patch("time.time", return_value=tick):
+                    observer.poll(tick)
+        earlier_rescans = [call for call in calls if call[0] == "2026-10-25T00:00:00Z"]
+        self.assertEqual(len(earlier_rescans), 2)
+        self.assertTrue(all(conditional is False for _, _, conditional in calls))
+        attempts = [
+            row["attempt"]
+            for row in self.store.db.execute(
+                "SELECT attempt FROM attempts WHERE run_id=930001 ORDER BY attempt"
+            ).fetchall()
+        ]
+        self.assertEqual(attempts, [1, 2])
+
+        def cached_response(*_args, **_kwargs):
+            value = io.BytesIO(
+                json.dumps({"total_count": 0, "workflow_runs": []}).encode()
+            )
+            value.headers = {
+                "ETag": '"tag"',
+                "X-RateLimit-Remaining": "4999",
+                "X-RateLimit-Reset": str(int(now + 3600)),
+            }
+            return value
+
+        with (
+            patch("collector.GITHUB_CACHE_MAX_ENTRIES", 2),
+            patch.object(api.opener, "open", side_effect=cached_response),
+        ):
+            api.get("actions/runs?a=1", conditional=True)
+            api.get("actions/runs?a=2", conditional=True)
+            api.get("actions/runs?a=3", conditional=True)
+        self.assertEqual(
+            list(api.cache.keys()), ["actions/runs?a=2", "actions/runs?a=3"]
+        )
+
+    def test_blocking_today_catchup_timeout_defers_without_failing_foreground_poll(
+        self,
+    ):
+        api = FakeGitHub({}, {})
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        now = timestamp("2026-10-25T21:00:00Z")
+
+        def slow_catchup_runs(start, end, **_kwargs):
+            if start == "2026-10-25T20:00:00Z":
+                yield run() | {"id": 940001}
+                return
+            time.sleep(0.5)
+            yield run() | {"id": 940002}
+
+        with (
+            patch("collector.TODAY_CATCHUP_BUDGET_SECONDS", 0.05),
+            patch.object(api, "pages", return_value=iter([])),
+            patch.object(api, "runs", side_effect=slow_catchup_runs, create=True),
+            patch("time.time", return_value=now),
+        ):
+            observer.poll(now)
+        self.assertEqual(observer.last_poll, now)
+        self.assertIsNone(observer.today_catchup_runs)
+        # Interrupted 00:00..20:00 window is bisected into 00:00..10:00 and 10:00..20:00
+        # so subsequent retries make strict forward progress.
+        self.assertEqual(len(observer.today_catchup_windows), 2)
+        self.assertEqual(
+            self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 1
+        )
+
+    def test_multipage_catchup_makes_forward_progress_across_polls(self):
+        api = GitHub("unused")
+        observer = Collector(
+            self.store, api, {"temporal-worker-images.yml": []}, "http://unused"
+        )
+        now = timestamp("2026-10-25T21:00:00Z")
+
+        def fake_get(path, conditional=False):
+            if "created=2026-10-25T00%3A00%3A00Z" not in path:
+                return {"total_count": 0, "workflow_runs": []}
+            if "&page=1" in path:
+                time.sleep(0.11)
+                return {
+                    "total_count": 101,
+                    "workflow_runs": [run() | {"id": 950001}],
+                }
+            if "&page=2" in path:
+                time.sleep(0.11)
+                return {
+                    "total_count": 101,
+                    "workflow_runs": [run() | {"id": 950002}],
+                }
+            return {"total_count": 0, "workflow_runs": []}
+
+        with (
+            patch("collector.TODAY_CATCHUP_BUDGET_SECONDS", 0.1),
+            patch.object(api, "pages", return_value=iter([])),
+            patch.object(api, "get", side_effect=fake_get),
+        ):
+            with patch("time.time", return_value=now):
+                observer.poll(now)
+            # Soft deadline stopped cleanly after page 1 while preserving the live iterator
+            self.assertIsNotNone(observer.today_catchup_runs)
+            self.assertEqual(
+                self.store.db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 1
+            )
+            with patch("time.time", return_value=now + 60):
+                observer.poll(now + 60)
+            with patch("time.time", return_value=now + 120):
+                observer.poll(now + 120)
+        self.assertIsNone(observer.today_catchup_runs)
+        ids = [
+            row["run_id"]
+            for row in self.store.db.execute(
+                "SELECT run_id FROM attempts ORDER BY run_id"
+            ).fetchall()
+        ]
+        self.assertEqual(ids, [950001, 950002])
 
 
 if __name__ == "__main__":

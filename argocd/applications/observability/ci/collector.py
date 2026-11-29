@@ -72,8 +72,14 @@ MAX_LOG_BYTES = 16 * 1024 * 1024
 LOKI_MAX_SAMPLE_AGE_SECONDS = 168 * 3600
 COLLECTION_INTERVAL_SECONDS = 60
 POLL_BUDGET_SECONDS = 30
+POLL_RECENT_WINDOW_SECONDS = 3600
+POLL_RECENT_OVERLAP_SECONDS = 600
+TODAY_CATCHUP_BUDGET_SECONDS = 5
+TODAY_RESCAN_INTERVAL_SECONDS = 300
+GITHUB_CACHE_MAX_ENTRIES = 256
 LOKI_FLUSH_BUDGET_SECONDS = 15
 JOB_RETENTION_SECONDS = 90 * 86400
+NONTERMINAL_JOB_GRACE_SECONDS = 10 * 60
 CI_AUDIT_BUDGET_SECONDS = 5
 CI_AUDIT_ROW_LIMIT = 100
 COLLECTION_DELAY_METRIC = "ci_job_collection_delay_seconds"
@@ -1147,7 +1153,10 @@ def before_deadline(deadline: float, operation: str) -> Iterator[None]:
 
 class GitHub:
     def __init__(self, token):
-        self.token, self.cache = token, {}
+        self.token = token
+        self.cache: collections.OrderedDict[str, tuple[str, dict]] = (
+            collections.OrderedDict()
+        )
         self.blocked_until, self.remaining = 0, 5000
         self.reset_at = 0
         self.opener = urllib.request.build_opener(NoRedirect)
@@ -1171,6 +1180,7 @@ class GitHub:
             self.backoff(error)
             if error.code == 304 and path in self.cache:
                 error.close()
+                self.cache.move_to_end(path)
                 return self.cache[path][1]
             code = error.code
             error.close()
@@ -1184,6 +1194,9 @@ class GitHub:
                 ]
             if conditional and response.headers.get("ETag"):
                 self.cache[path] = (response.headers["ETag"], data)
+                self.cache.move_to_end(path)
+                while len(self.cache) > GITHUB_CACHE_MAX_ENTRIES:
+                    self.cache.popitem(last=False)
             return data
 
     def check_quota(self):
@@ -1216,9 +1229,9 @@ class GitHub:
                 break
             page += 1
 
-    def runs(self, start, end):
+    def runs(self, start, end, conditional=True):
         query = urllib.parse.urlencode({"created": f"{start}..{end}"})
-        data = self.get("actions/runs?" + query + "&per_page=100&page=1", True)
+        data = self.get("actions/runs?" + query + "&per_page=100&page=1", conditional)
         if data["total_count"] > 1000:
             a, b = timestamp(start), timestamp(end)
             if b - a <= 1:
@@ -1230,13 +1243,13 @@ class GitHub:
                 .isoformat()
                 .replace("+00:00", "Z")
             )
-            yield from self.runs(start, mid)
-            yield from self.runs(mid, end)
+            yield from self.runs(start, mid, conditional)
+            yield from self.runs(mid, end, conditional)
             return
         yield from data["workflow_runs"]
         for page in range(2, math.ceil(data["total_count"] / 100) + 1):
             yield from self.get(
-                "actions/runs?" + query + f"&per_page=100&page={page}", True
+                "actions/runs?" + query + f"&per_page=100&page={page}", conditional
             )["workflow_runs"]
 
     def log(self, job_id):
@@ -1348,6 +1361,15 @@ class Collector:
         self.cache_errors = 0
         self.history_day = 0
         self.history_runs = None
+        self.today_date: dt.date | None = None
+        self.today_covered_until = 0.0
+        self.today_catchup_windows: collections.deque[tuple[float, float]] = (
+            collections.deque()
+        )
+        self.today_catchup_window: tuple[float, float] | None = None
+        self.today_catchup_runs = None
+        self.today_catchup_done: dt.date | None = None
+        self.last_today_rescan = 0.0
         self.pending_after: tuple[float, int, int] | None = None
         self.metrics = b""
         self.phases = CollectionPhases()
@@ -1357,9 +1379,10 @@ class Collector:
 
     def poll(self, now):
         with before_deadline(time.monotonic() + POLL_BUDGET_SECONDS, "GitHub poll"):
-            active, metrics = self._poll_current(now)
+            active, metrics, today = self._poll_current(now)
         self.active_runs, self.active_metrics = active, metrics
         self.last_poll = time.time()
+        self._drain_today_catchup(now, today)
 
     def _poll_current(self, now):
         active = {}
@@ -1451,12 +1474,125 @@ class Collector:
             for encoded, value in current_phases.items()
         )
         today = dt.datetime.fromtimestamp(now, UTC).date()
+        today_start = dt.datetime(
+            today.year, today.month, today.day, tzinfo=UTC
+        ).timestamp()
+        today_end = today_start + 86399
+        if self.today_date != today:
+            self.today_date = today
+            self.today_covered_until = 0.0
+            self.today_catchup_windows.clear()
+            self.today_catchup_window = None
+            self.today_catchup_runs = None
+            self.today_catchup_done = None
+            self.last_today_rescan = 0.0
+        if self.last_poll > 0:
+            recent_start = max(
+                today_start,
+                now - POLL_RECENT_WINDOW_SECONDS,
+                self.last_poll - POLL_RECENT_OVERLAP_SECONDS,
+            )
+        else:
+            recent_start = max(today_start, now - POLL_RECENT_WINDOW_SECONDS)
+        recent_end = min(today_end, max(recent_start, math.ceil(now)))
+
+        def iso_utc(ts: float) -> str:
+            return (
+                dt.datetime.fromtimestamp(int(ts), UTC)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+
         for run in self.api.runs(
-            today.isoformat() + "T00:00:00Z", today.isoformat() + "T23:59:59Z"
+            iso_utc(recent_start), iso_utc(recent_end), conditional=False
         ):
             if self.selected(run):
                 self.store.discover(run, now)
-        return active, metrics
+
+        gap_start = max(today_start, self.today_covered_until)
+        if recent_start > gap_start:
+            self.today_catchup_done = None
+            self.today_catchup_windows.append((gap_start, recent_start))
+        elif recent_start <= today_start and self.today_catchup_done != today:
+            self.today_catchup_done = today
+            self.last_today_rescan = now
+        elif (
+            recent_start > today_start
+            and self.today_catchup_done == today
+            and not self.today_catchup_windows
+            and self.today_catchup_runs is None
+            and now - self.last_today_rescan >= TODAY_RESCAN_INTERVAL_SECONDS
+        ):
+            # Periodically rescan earlier same-day creation intervals so short reruns
+            # of morning runs are rediscovered within the 5-minute target without
+            # blocking foreground polls on busy days.
+            self.today_catchup_done = None
+            self.today_catchup_windows.append((today_start, recent_start))
+        self.today_covered_until = max(self.today_covered_until, recent_end)
+        return active, metrics, today
+
+    def _drain_today_catchup(self, now, today):
+        if self.api.remaining < 2000 or (
+            self.today_catchup_runs is None and not self.today_catchup_windows
+        ):
+            return
+
+        def iso_utc(ts: float) -> str:
+            return (
+                dt.datetime.fromtimestamp(int(ts), UTC)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+
+        started = time.monotonic()
+        soft_deadline = started + TODAY_CATCHUP_BUDGET_SECONDS
+        hard_deadline = started + TODAY_CATCHUP_BUDGET_SECONDS * 2
+        try:
+            with before_deadline(hard_deadline, "GitHub today catchup"):
+                while time.monotonic() < soft_deadline and self.api.remaining >= 2000:
+                    if self.today_catchup_runs is None:
+                        if not self.today_catchup_windows:
+                            break
+                        self.today_catchup_window = self.today_catchup_windows.popleft()
+                        self.today_catchup_runs = iter(
+                            self.api.runs(
+                                iso_utc(self.today_catchup_window[0]),
+                                iso_utc(self.today_catchup_window[1]),
+                                conditional=False,
+                            )
+                        )
+                    try:
+                        run = next(self.today_catchup_runs)
+                    except StopIteration:
+                        self.today_catchup_runs = None
+                        self.today_catchup_window = None
+                        if not self.today_catchup_windows:
+                            self.today_catchup_done = today
+                            self.last_today_rescan = now
+                            break
+                        continue
+                    if self.selected(run):
+                        self.store.discover(run, now)
+        except CollectionBudgetExceeded:
+            # Defer slow catchup requests without failing foreground poll or active metrics.
+            # Subdivide interrupted windows so retries make forward progress instead of
+            # repeating page 1 indefinitely.
+            if self.today_catchup_window is not None:
+                start_ts, end_ts = self.today_catchup_window
+                if int(end_ts) - int(start_ts) > 1:
+                    mid_ts = float(int((start_ts + end_ts) // 2))
+                    self.today_catchup_windows.appendleft((mid_ts, end_ts))
+                    self.today_catchup_windows.appendleft((start_ts, mid_ts))
+                else:
+                    self.today_catchup_windows.appendleft(self.today_catchup_window)
+            self.today_catchup_runs = None
+            self.today_catchup_window = None
+        except Exception:
+            if self.today_catchup_window is not None:
+                self.today_catchup_windows.appendleft(self.today_catchup_window)
+            self.today_catchup_runs = None
+            self.today_catchup_window = None
+            raise
 
     def history(self, now, days=90, windows=30):
         today = dt.datetime.fromtimestamp(now, UTC).date()
@@ -1519,6 +1655,20 @@ class Collector:
             cache["reason"] = reason
         self.store.save_job(record, cache)
 
+    @staticmethod
+    def _attempt_completed_at(run, completed_jobs, pending):
+        timestamps = [
+            stamp
+            for value in (
+                run.get("updated_at"),
+                *(job.get("completed_at") for job in completed_jobs),
+            )
+            if (stamp := timestamp(value)) is not None
+        ]
+        if timestamps:
+            return max(timestamps)
+        return pending["priority"]
+
     def collect_attempt(self, pending, deadline: float):
         with before_deadline(deadline, "GitHub attempt metadata"):
             try:
@@ -1544,14 +1694,40 @@ class Collector:
                 )
             )
         jobs = [j for j in jobs if j["run_attempt"] == run["run_attempt"]]
+        completed_jobs = [j for j in jobs if j["status"] == "completed"]
+        nonterminal_jobs = [j for j in jobs if j["status"] != "completed"]
         workflow = run["path"].split("@", 1)[0].rsplit("/", 1)[-1]
-        for job in jobs:
+        for job in completed_jobs:
             if time.monotonic() >= deadline:
                 return
-            if job["status"] != "completed":
-                raise RuntimeError("Completed run still has nonterminal jobs")
             self.collect_job(job_record(run, job, self.families[workflow]), deadline)
-        self.store.finish(run, jobs)
+        if nonterminal_jobs:
+            completed_at = self._attempt_completed_at(run, completed_jobs, pending)
+            if (
+                completed_at is None
+                or time.time() - completed_at < NONTERMINAL_JOB_GRACE_SECONDS
+            ):
+                raise RuntimeError("Completed run still has nonterminal jobs")
+            print(
+                json.dumps(
+                    {
+                        "event": "ci_attempt_stale_nonterminal_jobs_skipped",
+                        "level": "warning",
+                        "run_id": run["id"],
+                        "attempt": run["run_attempt"],
+                        "workflow": workflow,
+                        "stale_nonterminal_job_count": len(nonterminal_jobs),
+                        "stale_nonterminal_job_ids": [
+                            j["id"] for j in nonterminal_jobs
+                        ],
+                        "stale_nonterminal_statuses": sorted(
+                            {j.get("status") or "unknown" for j in nonterminal_jobs}
+                        ),
+                    }
+                ),
+                flush=True,
+            )
+        self.store.finish(run, completed_jobs)
 
     def collect_pending(self, deadline: float):
         while time.monotonic() < deadline:

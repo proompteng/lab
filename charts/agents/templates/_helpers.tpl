@@ -193,3 +193,16 @@ url
 {{- end -}}
 {{- join "," $namespaces -}}
 {{- end -}}
+
+{{- define "agents.swarmName" -}}
+{{- printf "%s-swarm" (include "agents.fullname" . | trunc 57 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "agents.swarmSelectorLabels" -}}
+app.kubernetes.io/name: agents-swarm
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{- define "agents.memoryMcpName" -}}
+{{- printf "%s-memory-mcp-gateway" (include "agents.fullname" . | trunc 30 | trimSuffix "-") -}}
+{{- end -}}

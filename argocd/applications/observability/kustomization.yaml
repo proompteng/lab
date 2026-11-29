@@ -35,6 +35,7 @@ resources:
   - graf-bumba-dashboard-configmap.yaml
   - arc-runner-capacity-dashboard-configmap.yaml
   - agents-fleet-operations-dashboard-configmap.yaml
+  - agents-trajectories-dashboard-configmap.yaml
   - bayn-cycle-operations-dashboard-configmap.yaml
   - bayn-cache-performance-dashboard-configmap.yaml
   - bayn-multi-sleeve-operations-dashboard-configmap.yaml

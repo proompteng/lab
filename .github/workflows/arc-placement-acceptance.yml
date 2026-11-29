@@ -54,7 +54,7 @@ jobs:
             '{jobBudgetStart:$start,workDeadline:($start + 95 * 60)}' > "$RUNNER_TEMP/arc-native/budget.json"
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup-buildkit
-      - name: Verify Ceph scratch, Nix, and BuildKit output bytes
+      - name: Verify tmpfs scratch, Nix, and BuildKit output bytes
         shell: bash
         run: |
           set -euo pipefail
@@ -64,11 +64,13 @@ jobs:
           buildkit_root="${BUILDKIT_HOST#unix://}"
           buildkit_root="${buildkit_root%/buildkitd.sock}/cache"
           test -d "$buildkit_root"
+          root_dev="$(stat -c %d /)"
           scratch_device=''
           for path in /nix /home/runner/.cache /tmp /var/tmp "$CARGO_HOME" "$RUSTUP_HOME" /home/runner/_work "$RUNNER_TEMP" "$buildkit_root"; do
-            read -r device fstype < <(df -P -T "$path" | awk 'NR == 2 {print $1, $2}')
-            test "$fstype" = ext4
-            [[ "$device" =~ ^/dev/rbd[0-9]+$ ]]
+            fstype="$(stat -f -c %T "$path")"
+            device="tmpfs:$(stat -c %d "$path")"
+            test "$fstype" = tmpfs
+            test "$(stat -c %d "$path")" != "$root_dev"
             if [[ -z "$scratch_device" ]]; then scratch_device="$device"; else test "$device" = "$scratch_device"; fi
           done
           scratch_capacity_bytes="$(df -P -B1 /nix | awk 'NR == 2 {print $2}')"
@@ -208,10 +210,10 @@ jobs:
             all(.[];
               ((.architecture == "amd64" and .node == "turin") or
                (.architecture == "arm64" and .node == "talos-192-168-1-85")) and
-              .scratchFilesystem == "ext4" and
+              .scratchFilesystem == "tmpfs" and
               .scratchCapacityBytes >= (60 * 1024 * 1024 * 1024) and
               .scratchCapacityBytes <= (64 * 1024 * 1024 * 1024) and
-              (.scratchDevice | test("^/dev/rbd[0-9]+$")) and
+              (.scratchDevice | test("^tmpfs:[0-9]+$")) and
               (.runnerTemp | startswith("/home/runner/_work/")) and
               (.buildkitRoot | startswith("/home/runner/_work/")) and
               .inputBytes == 16777216 and .outputBytes == .inputBytes and .inputSha256 == .outputSha256) and
@@ -264,14 +266,14 @@ jobs:
                 .schemaVersion == "arc.native-image-qualification.v1" and
                 .status == "passed" and .exitCode == 0 and
                 .sourceRevision == $source and .packageAttr == "bayn-image" and .role == "build" and
-                .node == "turin" and .scratchFilesystem == "ext4" and
-                (.scratchDevice | test("^/dev/rbd[0-9]+$")) and
+                .node == "turin" and .scratchFilesystem == "tmpfs" and
+                (.scratchDevice | test("^tmpfs:[0-9]+$")) and
                 valid_iterations and
                 .nativeStart == .iterations[0].start and
                 .nativeEnd == .iterations[-1].end and
                 .nativeEnd - .nativeStart >= 2100)
             ) | not then
-              error("Native receipts must describe ten distinct Turin RBD builders with successful, ordered, nonoverlapping rebuild/inspection iterations at the dispatch source")
+              error("Native receipts must describe ten distinct Turin tmpfs builders with successful, ordered, nonoverlapping rebuild/inspection iterations at the dispatch source")
             else
               common_native_work_seconds as $seconds |
               if $seconds < 1800 then

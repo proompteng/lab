@@ -107,7 +107,7 @@ RUN mkdir -p /workspace /app/services/anypi \
   && printf '%s\n' '#!/bin/sh' 'exec bun /app/services/anypi/src/main.ts "$@"' > /usr/local/bin/anypi-runner \
   && chmod +x /usr/local/bin/anypi-runner \
   && cd /app/services/anypi \
-  && bun -e "await import('@earendil-works/pi-coding-agent')" \
+  && bun -e "await import('./src/pi-session.ts')" \
   && test -x /usr/local/bin/anypi-runner \
   && printf '%s\n' "${LAB_GIT_SHA}" > /app/services/anypi/build-sha.txt
 

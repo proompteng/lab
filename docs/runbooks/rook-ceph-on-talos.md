@@ -182,15 +182,18 @@ Current GitOps target in `argocd/applications/rook-ceph/cluster-values.yaml`:
 1. `bluestore_cache_autotune: "true"`
 1. `osd_mclock_profile: "high_client_ops"` without custom scheduler overrides
 1. `osd_scrub_begin_hour: "0"` and `osd_scrub_end_hour: "0"`
-1. `osd_max_scrubs: "3"`
+1. `osd_max_scrubs: "2"` (paired with 14-day `deep_scrub_interval` on cold `cephfs-data0`)
 1. `osd_scrub_chunk_min: "5"` and `osd_scrub_chunk_max: "5"`
 1. `osd_deep_scrub_stride: "4194304"` (4 MiB)
 1. `osd_mclock_max_sequential_bandwidth_hdd: "285212672"` (272MiB/s)
-1. `osd_memory_target: "8589934592"` (8Gi)
+1. `osd_memory_target: "51539607552"` (48Gi) with pinned RocksDB L0/index/filter blocks
 1. `osd_scrub_auto_repair: "true"` with `osd_scrub_auto_repair_num_errors: "5"`
-1. OSD pod resources: request `1000m` CPU and `8Gi` memory, limit `12Gi`
-1. Manager pod resources: request `500m` CPU and `1Gi` memory, limit `4Gi`
-1. CSI read affinity enabled with `kubernetes.io/hostname`
+1. OSD pod resources: request `1000m` CPU and `48Gi` memory, limit `60Gi`
+1. Manager pod resources: request `500m` CPU and `1Gi` memory, limit `8Gi` (pinned to 100GbE hosts)
+1. `rbd_default_map_options: "ms_mode=prefer-crc,read_from_replica=balance"` with `csi.readAffinity.enabled: false`
+1. `rgw_enable_usage_log: "false"` with RGW and MDS pinned to 100GbE hosts (`network.proompteng.ai/100g: "true"`)
+1. `replicapool` inline BlueStore compression (`compression_mode: aggressive`, `compression_algorithm: lz4`)
+1. `rook-ceph-block` `imageFeatures: layering,exclusive-lock,object-map,fast-diff` with weekly staggered CSI-Addons space reclamation (`reclaimspace.csiaddons.openshift.io/schedule: "0 3 * * 0"`)
 
 Do not leave recovery-only overrides in the Ceph config store after backfill is
 done. In particular, remove these if they were set for a maintenance window:
@@ -244,11 +247,11 @@ Expected readback:
 1. No degraded, remapped, recovering, backfilling, undersized, or misplaced PGs.
 1. Every OSD uses `high_client_ops`, its built-in shares above, and all-day scrub eligibility.
 1. `osd_mclock_max_sequential_bandwidth_hdd` is `285212672`.
-1. `osd_memory_target` is `8589934592`.
+1. `osd_memory_target` is `51539607552` (48Gi).
 1. `osd_scrub_auto_repair` is `true`.
 1. `osd_scrub_auto_repair_num_errors` is `5`.
 1. Any remaining recovery override drift is tracked separately from scrub progress.
-1. Every OSD deployment reports memory request `8Gi` and limit `12Gi`.
+1. Every OSD deployment reports memory request `48Gi` and limit `60Gi`.
 
 ## Deep-Scrub Progress Monitoring
 

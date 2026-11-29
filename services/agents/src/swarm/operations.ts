@@ -1,0 +1,302 @@
+import type { z } from 'zod'
+
+import type { KubernetesClient } from '../server/kube-types'
+import { advanceMember, canReplaceMember, isAssigned, reservation } from './member-machine'
+import { resolveProfile, swarmModels, type Swarm } from './resources'
+import {
+  MAX_MEMBERS,
+  MAX_WAIT_SECONDS,
+  SwarmError,
+  workerName,
+  type BoardPost,
+  type SwarmAction,
+  type boardRead,
+  type postInput,
+  type waitInput,
+  type SwarmKey,
+} from './schema'
+import type { SwarmSignals } from './signals'
+import {
+  after,
+  memberSnapshot,
+  nowIso,
+  redactBoardText,
+  workspaceClaim,
+  type Actor,
+  type Member,
+  type Roster,
+} from './state'
+import type { BoardTransaction, SwarmStore } from './store'
+
+export const requireMember = (actor: Actor, roster: Roster) => {
+  if (!('run' in actor)) return undefined
+  const member = roster.members.find(({ name }) => name === actor.name)
+  if (!member || !isAssigned(member) || member.run?.name !== actor.run.name || member.run.uid !== actor.run.uid) {
+    throw new SwarmError(403, 'Runner is no longer the active member')
+  }
+  return member
+}
+
+const mayManage = (actor: Actor, member: Member) =>
+  actor.name === 'human' ||
+  actor.name === 'coordinator' ||
+  actor.name === member.name ||
+  actor.name === member.spawnedBy
+
+export const handoffGuide =
+  'Use Auto Ontology (auto_ontology) to check domain terminology and prior analyses when relevant. ' +
+  'Post a handoff with the result, evidence, branch/commit or PR, and what the next worker should do. ' +
+  'For the final coordinator handoff, save reusable lessons with the authorized Agents memory_save tool, including the repository and verified commit. Cite the note ID in the handoff. If memory_save is not available, include the distilled lesson in your handoff for an operator to save. ' +
+  'Do not put secrets or raw transcripts on the board or in memory.'
+
+const snapshot = (value: BoardTransaction['value']) => ({
+  title: value.title,
+  head: value.head,
+  members: value.roster.members.map(memberSnapshot),
+})
+
+const landableBranch = (key: SwarmKey, name: string) => `codex/swarm-${key.name}-${name}`
+
+type MemberInput = {
+  name: string
+  brief: string
+  agentRef: string
+  provider: string
+  model?: string
+  workspace?: Member['workspaceMode']
+  fork?: Member
+}
+
+const spawn = async (tx: BoardTransaction, swarm: Swarm, input: MemberInput, sender: string) => {
+  const key = swarm.metadata
+  const vcs = swarm.spec.coordination.vcs
+  const workspaceMode = input.workspace ?? 'inherit'
+  if (workspaceMode !== 'inherit' && !vcs) throw new SwarmError(400, 'Isolated branches require swarm VCS')
+  const forkNote = input.fork
+    ? `\nForked from ${input.fork.name}. Read its brief #${input.fork.briefSeq}${input.fork.lastPost ? ` and last post #${input.fork.lastPost.seq}` : ''} for context.`
+    : ''
+  const baseBranch = input.fork?.branch ?? vcs?.baseBranch
+  const brief = await publish(tx, sender, 'brief', `@${input.name} ${input.brief}${forkNote}`)
+  const member: Member = {
+    name: input.name,
+    agentRef: input.agentRef,
+    provider: input.provider,
+    model: input.model,
+    workspaceMode,
+    workspaceClaim: workspaceClaim(key, input.name),
+    workspaceBinding: crypto.randomUUID(),
+    baseBranch,
+    branch: workspaceMode === 'inherit' ? baseBranch : landableBranch(key, input.name),
+    spawnedBy: sender,
+    forkedFrom: input.fork?.name,
+    briefSeq: brief.seq,
+    state: 'stopped',
+    stateSince: nowIso(),
+    attempt: 0,
+    seen: '0',
+    addressed: brief.seq,
+    unresolved: true,
+  }
+  tx.value.roster.members.push(member)
+  advanceMember(member, { type: 'assign', seq: brief.seq, ...reservation(brief.createdAt) })
+  return memberSnapshot(member)
+}
+
+export const initializeSwarm = async (store: SwarmStore, kube: Pick<KubernetesClient, 'get'>, swarm: Swarm) => {
+  const config = swarm.spec.coordination
+  await store.lock(
+    swarm.metadata,
+    async (tx) => {
+      if (tx.value.roster.members.length) return
+      const initial = [{ ...config.coordinator, name: 'coordinator', brief: config.brief }, ...config.workers]
+      const profiles = await Promise.all(
+        initial.map((member) => resolveProfile(kube, swarm.metadata, config, member.provider, member.model)),
+      )
+      for (const [i, member] of initial.entries()) {
+        await spawn(tx, swarm, { ...member, ...profiles[i]! }, member.name === 'coordinator' ? 'human' : 'coordinator')
+      }
+    },
+    config.title ?? swarm.metadata.name,
+  )
+}
+
+export const publish = async (
+  tx: BoardTransaction,
+  sender: string,
+  kind: BoardPost['kind'],
+  text: string,
+  steer = false,
+) => {
+  const post = await tx.append(sender, kind, text)
+  for (const member of tx.value.roster.members) {
+    advanceMember(member, { type: 'post', post, urgent: steer, nonce: crypto.randomUUID() })
+  }
+  return post
+}
+
+export const createSwarmOperations = (
+  store: SwarmStore,
+  signals: Pick<SwarmSignals, 'subscribe'>,
+  kube: Pick<KubernetesClient, 'get' | 'list'>,
+) => ({
+  async read(swarm: Swarm, actor: Actor, input: z.output<typeof boardRead>) {
+    const current = await store.snapshot(swarm.metadata)
+    requireMember(actor, current.roster)
+    if (input.status) return snapshot(current)
+    return { posts: await store.read(swarm.metadata.uid, input) }
+  },
+  post(swarm: Swarm, actor: Actor, input: z.output<typeof postInput>) {
+    return store.lock(swarm.metadata, async (tx) => {
+      requireMember(actor, tx.value.roster)
+      return {
+        post: await publish(
+          tx,
+          actor.name,
+          input.kind,
+          input.text,
+          input.urgent && swarm.spec.coordination.steerMentions,
+        ),
+      }
+    })
+  },
+  async action(swarm: Swarm, actor: Actor, input: SwarmAction) {
+    const key = swarm.metadata
+    const config = swarm.spec.coordination
+    if (input.action === 'status' || input.action === 'models') {
+      const current = await store.snapshot(key)
+      requireMember(actor, current.roster)
+      return input.action === 'status'
+        ? snapshot(current)
+        : { providers: await swarmModels(kube, swarm, input.all === true) }
+    }
+    return store.lock(key, async (tx) => {
+      const roster = tx.value.roster
+      const caller = requireMember(actor, roster)
+      if (input.action === 'title') {
+        if (actor.name !== 'coordinator' && actor.name !== 'human')
+          throw new SwarmError(403, 'Only the coordinator or an operator can change the title')
+        tx.value.title = redactBoardText(input.title)
+        return snapshot(tx.value)
+      }
+      if (input.action === 'add') {
+        const count = input.tasks?.length ?? input.n
+        const names =
+          count === undefined ? [input.name] : Array.from({ length: count }, (_, i) => `${input.name}-${i + 1}`)
+        if (names.some((name) => !workerName.safeParse(name).success))
+          throw new SwarmError(400, 'Generated worker names must fit the roster name limit')
+        if (roster.members.length + names.length > MAX_MEMBERS) throw new SwarmError(409, 'Swarm roster is full')
+        if (names.some((name) => roster.members.some((member) => member.name === name)))
+          throw new SwarmError(409, 'A swarm member already uses one of these names')
+        const fork = input.fork ? roster.members.find(({ name }) => name === input.fork) : undefined
+        if (input.fork && !fork) throw new SwarmError(404, 'Fork source not found')
+        const profile = await resolveProfile(
+          kube,
+          key,
+          config,
+          input.provider ?? caller?.provider ?? config.coordinator.provider,
+          input.model,
+        )
+        const members = []
+        for (const [i, name] of names.entries()) {
+          const slice = input.tasks?.[i]
+          members.push(
+            await spawn(
+              tx,
+              swarm,
+              {
+                name,
+                brief: slice ? `${input.brief}\n\nYour slice: ${slice}` : input.brief,
+                ...profile,
+                workspace: input.workspace,
+                fork,
+              },
+              actor.name,
+            ),
+          )
+        }
+        return { members }
+      }
+      const member = roster.members.find(({ name }) => name === (input.name ?? actor.name))
+      if (!member) throw new SwarmError(404, 'Swarm member not found')
+      if (!mayManage(actor, member))
+        throw new SwarmError(403, 'Only the coordinator, the member or its spawner can manage this member')
+      if (input.action === 'kill') {
+        if (input.cleanupWorkspace && actor.name !== 'human')
+          throw new SwarmError(403, 'Only a Kubernetes operator may delete a retained workspace')
+        advanceMember(member, { type: 'kill', cleanupWorkspace: input.cleanupWorkspace, at: nowIso() })
+        tx.notify()
+        return { member: memberSnapshot(member) }
+      }
+      if (!canReplaceMember(member, actor.name)) {
+        throw new SwarmError(409, 'Model changes require a waiting or stopped member, or the current caller')
+      }
+      const profile = await resolveProfile(kube, key, config, input.provider ?? member.provider, input.model)
+      if (profile.provider === member.provider && profile.model === member.model)
+        throw new SwarmError(409, 'The requested model and provider are already selected')
+      const notice = await tx.append(
+        actor.name,
+        'status',
+        `@${member.name} switching to ${profile.provider}${profile.model ? ` / ${profile.model}` : ''}: ${input.reason}`,
+      )
+      if (caller)
+        advanceMember(caller, {
+          type: 'post',
+          post: notice,
+          urgent: false,
+          nonce: crypto.randomUUID(),
+        })
+      advanceMember(member, {
+        type: 'replace',
+        by: actor.name,
+        seq: notice.seq,
+        profile,
+        ...reservation(notice.createdAt),
+      })
+      return { member: memberSnapshot(member) }
+    })
+  },
+  async wait(swarm: Swarm, actor: Actor, input: z.output<typeof waitInput>, signal: AbortSignal) {
+    if (!('run' in actor)) throw new SwarmError(403, 'Only an active runner can wait')
+    const key = swarm.metadata
+    const deadline = AbortSignal.timeout(MAX_WAIT_SECONDS * 1000)
+    const combined = AbortSignal.any([signal, deadline])
+    const id = crypto.randomUUID()
+    const subscription = await signals.subscribe(key.uid, combined)
+    try {
+      let begin = true
+      for (;;) {
+        combined.throwIfAborted()
+        const result = await store.lock(key, async (tx) => {
+          const member = requireMember(actor, tx.value.roster)!
+          if (begin) {
+            if (after(input.since, tx.value.head) || after(member.seen, input.since))
+              throw new SwarmError(
+                400,
+                'Wait cursor must be at or after the last acknowledged sequence and no later than the head',
+              )
+          } else if (member.wait?.id !== id) {
+            throw new SwarmError(409, 'Wait was replaced by another call')
+          }
+          const posts = await tx.sinceOnMatch(member.name, input.since, input.mentions_only)
+          advanceMember(member, {
+            type: 'wait',
+            wait: { id, since: input.since, mentionsOnly: input.mentions_only },
+            previousId: begin ? undefined : id,
+            runNonce: member.run!.nonce,
+            ready: posts !== null,
+            at: nowIso(),
+          })
+          return posts ? { posts } : null
+        })
+        if (result) return result
+        begin = false
+        await subscription.next()
+      }
+    } catch (error) {
+      if (deadline.aborted && !signal.aborted) return { posts: [], timedOut: true }
+      throw error
+    } finally {
+      subscription.close()
+    }
+  },
+})

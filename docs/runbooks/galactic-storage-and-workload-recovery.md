@@ -199,11 +199,10 @@ latency with scrub progress while retaining periodic integrity checks, recovery-
 
 A PG marked `scrubbing` can still wait for a replica reservation. Inspect `scrub_schedule` in `ceph pg dump pgs -f json`
 and `ceph tell osd.<id> dump_scrub_reservations -f json` to distinguish scans from reservation waits. After a concurrency
-change, require `osd_max_scrubs: 3` and `remote_scrub_reservations.max_allowed: 3` from every running OSD. This setting
+change, require `osd_max_scrubs: 2` and `remote_scrub_reservations.max_allowed: 2` from every running OSD. This setting
 updates at runtime and does not require OSD restarts.
 
-Roll out a reviewed, merged values change through the existing Rook Argo application. This option updates at runtime;
-do not restart OSDs or change the OSD rollout annotation for it. Check effective settings and reservation limits on every OSD:
+Roll out a reviewed, merged values change through the existing Rook Argo application. Check effective settings and reservation limits on every OSD:
 
 ```bash
 set -euo pipefail
@@ -214,10 +213,10 @@ for osd in 0 1 2 3 4 5; do
     | jq -e '.osd_scrub_during_recovery == "true"'
   kubectl --context galactic-lan -n rook-ceph exec deployment/rook-ceph-tools -c rook-ceph-tools -- \
     ceph tell "osd.$osd" config get osd_max_scrubs -f json \
-    | jq -e '.osd_max_scrubs == "3"'
+    | jq -e '.osd_max_scrubs == "2"'
   kubectl --context galactic-lan -n rook-ceph exec deployment/rook-ceph-tools -c rook-ceph-tools -- \
     ceph tell "osd.$osd" dump_scrub_reservations -f json \
-    | jq -e '.osd_max_scrubs == 3 and .remote_scrub_reservations.max_allowed == 3'
+    | jq -e '.osd_max_scrubs == 2 and .remote_scrub_reservations.max_allowed == 2'
 done
 ```
 

@@ -2,30 +2,40 @@ import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { pathToFileURL } from 'node:url'
 
 import {
-  AuthStorage,
   createAgentSession,
   createExtensionRuntime,
-  ModelRegistry,
+  ModelRuntime,
   type ResourceLoader,
   SessionManager,
   SettingsManager,
+  type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 
 import type { AnypiConfig } from './config'
 import { writeModelsFile } from './config'
+import { connectAutoOntology } from './auto-ontology'
+import { connectMcpGateway } from './mcp-gateway'
 import { buildSystemPrompt } from './prompt'
+import type { AnypiSteeringController, AnypiTelemetry } from './steering'
 
 export type PiRunResult = {
   text: string
   tools: string[]
   sessionFile?: string
+  interrupted?: boolean
 }
 
 export type PiRunOptions = {
   sessionLabel?: string
   systemPrompt?: string
+  steering?: AnypiSteeringController
+  telemetry?: AnypiTelemetry
+  turnId?: string
+  onTurnStart?: () => void
+  abortSignal?: AbortSignal
 }
 
 export const isBenignAssistantContinuationError = (error: unknown) =>
@@ -79,6 +89,7 @@ const formatKeyValue = (args: unknown, key: string) => {
 }
 
 export const formatToolExecutionSummary = (toolName: string, args: unknown) => {
+  if (toolName.startsWith('auto_ontology_') || toolName.startsWith('agents_memory_')) return ''
   if (!args || typeof args !== 'object') return ''
 
   if (toolName === 'bash') {
@@ -137,7 +148,9 @@ const createResourceLoader = async (worktree: string, systemPrompt: string): Pro
     getThemes: () => ({ themes: [], diagnostics: [] }),
     getAgentsFiles: () => ({ agentsFiles }),
     getSystemPrompt: () => systemPrompt,
+    getSystemPromptSource: () => undefined,
     getAppendSystemPrompt: () => [],
+    getAppendSystemPromptSources: () => [],
     extendResources: () => {},
     reload: async () => {},
   }
@@ -169,23 +182,75 @@ const runPromptWithTimeout = async (
   }
 }
 
+export const loadSwarmTools = async (path: string): Promise<ToolDefinition[]> => {
+  const bridge = (await import(pathToFileURL(path).href)) as {
+    tools: { name: string; description: string; inputSchema: ToolDefinition['parameters'] }[]
+    callSwarm: (name: string, params: unknown, signal?: AbortSignal) => ReturnType<ToolDefinition['execute']>
+  }
+  return bridge.tools.map(({ name, description, inputSchema }) => ({
+    name,
+    label: name,
+    description,
+    parameters: inputSchema,
+    execute: (_id, params, signal) => bridge.callSwarm(name, params, signal),
+  }))
+}
+
 export const runPiAgent = async (
   config: AnypiConfig,
   prompt: string,
   log: (message: string) => Promise<void>,
   options: PiRunOptions = {},
 ): Promise<PiRunResult> => {
+  const autoOntology = config.autoOntologyTokenPath
+    ? await connectAutoOntology(config.autoOntologyTokenPath)
+    : undefined
+  let memory: Awaited<ReturnType<typeof connectMcpGateway>> | undefined
+  try {
+    if (config.memoryMcp) {
+      try {
+        memory = await connectMcpGateway({
+          name: 'agents_memory',
+          tokenPath: config.memoryMcp.tokenPath,
+          url: new URL(config.memoryMcp.url),
+        })
+      } catch {
+        await log('AgentRun memory MCP is unavailable.')
+      }
+    }
+    const customTools = config.swarmBridge ? await loadSwarmTools(config.swarmBridge) : []
+    if (autoOntology) customTools.push(...autoOntology.tools)
+    if (memory) customTools.push(...memory.tools)
+    return await runPiSession(config, prompt, log, options, customTools)
+  } finally {
+    await Promise.all([autoOntology?.close(), memory?.close()])
+  }
+}
+
+const runPiSession = async (
+  config: AnypiConfig,
+  prompt: string,
+  log: (message: string) => Promise<void>,
+  options: PiRunOptions,
+  customTools: ToolDefinition[],
+): Promise<PiRunResult> => {
   await mkdir(config.agentDir, { recursive: true })
   await mkdir(config.sessionDir, { recursive: true })
   await mkdir(dirname(config.authPath), { recursive: true })
   if (!existsSync(config.authPath)) await writeFile(config.authPath, '{}\n', 'utf8')
   await writeModelsFile(config)
-  const attemptSessionDir = resolveAttemptSessionDir(config.sessionDir, options.sessionLabel)
+  const attemptSessionDir = config.swarmBridge
+    ? config.sessionDir
+    : resolveAttemptSessionDir(config.sessionDir, options.sessionLabel)
   await mkdir(attemptSessionDir, { recursive: true })
 
-  const authStorage = AuthStorage.create(config.authPath)
-  const modelRegistry = ModelRegistry.create(authStorage, config.modelsPath)
-  const model = modelRegistry.find(config.provider, config.model)
+  const modelRuntime = await ModelRuntime.create({
+    authPath: config.authPath,
+    modelsPath: config.modelsPath,
+    allowModelNetwork: false,
+    refreshOnCreate: false,
+  })
+  const model = modelRuntime.getModel(config.provider, config.model)
   if (!model) throw new Error(`Pi model not found: ${config.provider}/${config.model}`)
 
   const systemPrompt = resolveEffectiveSystemPrompt(config, options.systemPrompt)
@@ -200,13 +265,15 @@ export const runPiAgent = async (
   const { session, modelFallbackMessage } = await createAgentSession({
     cwd: config.worktree,
     agentDir: config.agentDir,
-    authStorage,
-    modelRegistry,
+    modelRuntime,
     model,
     thinkingLevel: config.thinkingLevel,
     resourceLoader,
-    tools: config.tools,
-    sessionManager: SessionManager.create(config.worktree, attemptSessionDir),
+    tools: [...config.tools, ...customTools.map((tool) => tool.name)],
+    sessionManager: config.swarmBridge
+      ? SessionManager.continueRecent(config.worktree, attemptSessionDir)
+      : SessionManager.create(config.worktree, attemptSessionDir),
+    customTools,
     settingsManager,
   })
 
@@ -216,34 +283,75 @@ export const runPiAgent = async (
   await log(`pi active tools: ${session.getActiveToolNames().join(', ')}`)
 
   let text = ''
+  const recordUsage = () => {
+    try {
+      options.telemetry?.recordUsage(session.getSessionStats().tokens)
+    } catch {
+      // Usage reporting is best-effort and must not disrupt the turn.
+    }
+  }
   const unsubscribe = session.subscribe((event) => {
-    if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
-      const delta = event.assistantMessageEvent.delta
-      text += delta
-      void log(delta)
+    if (event.type === 'message_update') {
+      if (event.assistantMessageEvent.type === 'text_delta') {
+        const delta = event.assistantMessageEvent.delta
+        text += delta
+        options.telemetry?.recordActivity()
+        void log(delta)
+      } else if (event.assistantMessageEvent.type === 'thinking_delta') {
+        options.telemetry?.recordReasoning(event.assistantMessageEvent.delta)
+      }
     }
     if (event.type === 'tool_execution_start') {
       const summary = formatToolExecutionSummary(event.toolName, event.args)
+      options.telemetry?.toolStarted({ id: event.toolCallId, toolName: event.toolName, summary })
       void log(`tool start: ${event.toolName}${summary ? ` ${summary}` : ''}`)
     }
     if (event.type === 'tool_execution_end') {
+      options.telemetry?.toolCompleted({ id: event.toolCallId, toolName: event.toolName, isError: event.isError })
       void log(`tool end: ${event.toolName} ${event.isError ? 'error' : 'ok'}`)
+    }
+    if (event.type === 'turn_end' || event.type === 'message_end') {
+      recordUsage()
     }
   })
 
+  options.telemetry?.turnStarted(session.sessionId, options.turnId ?? options.sessionLabel ?? 'turn')
+  options.onTurnStart?.()
+  const binding = options.steering?.bindSession(session)
+  const onAbort = () => {
+    void session.abort().catch(() => undefined)
+  }
+  options.abortSignal?.addEventListener('abort', onAbort, { once: true })
+  if (options.abortSignal?.aborted) onAbort()
+
   try {
     try {
-      await runPromptWithTimeout(session, prompt, config.piPromptTimeoutSeconds)
+      // The bridge manages its own long-poll deadlines and cancellation. An idle
+      // swarm member should not hit the execution-only prompt timeout.
+      if (config.swarmBridge) await session.prompt(prompt)
+      else await runPromptWithTimeout(session, prompt, config.piPromptTimeoutSeconds)
     } catch (error) {
-      if (!text.trim() || !isBenignAssistantContinuationError(error)) throw error
-      await log(`pi stopped after assistant final response: ${(error as Error).message}`)
+      if (binding?.wasInterrupted() && !options.abortSignal?.aborted) {
+        await log('pi turn interrupted by supervisor steering')
+      } else if (!text.trim() || !isBenignAssistantContinuationError(error)) {
+        throw error
+      } else {
+        await log(`pi stopped after assistant final response: ${(error as Error).message}`)
+      }
     }
+    options.abortSignal?.throwIfAborted()
+    recordUsage()
     return {
       text,
       tools: session.getActiveToolNames(),
       sessionFile: session.sessionFile,
+      interrupted: binding?.wasInterrupted() ?? false,
     }
   } finally {
+    options.abortSignal?.removeEventListener('abort', onAbort)
+    binding?.unbind()
+    recordUsage()
+    options.telemetry?.turnCompleted()
     unsubscribe()
     session.dispose()
   }

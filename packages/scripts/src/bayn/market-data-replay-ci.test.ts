@@ -87,6 +87,7 @@ const successful = {
   EXACT_REVISION: 'false',
   CHANGES_RESULT: 'success',
   FULL_RELEVANT: 'true',
+  LEDGER_RELEVANT: 'true',
   FAST_RELEVANT: 'false',
   FAST_RESULT: 'skipped',
   PR_CHECKS_RELEVANT: 'true',
@@ -97,6 +98,8 @@ const successful = {
   FORMAL_RESULT: 'success',
   GEPA_RELEVANT: 'true',
   GEPA_RESULT: 'success',
+  RESEARCH_RELEVANT: 'true',
+  RESEARCH_RESULT: 'success',
   UNIT_RESULT: 'success',
   ARCHIVE_RESULT: 'success',
   LEDGER_RESULT: 'success',
@@ -119,6 +122,7 @@ const skippedRuntime = Object.fromEntries(
 const noChecks = {
   ...skippedRuntime,
   FULL_RELEVANT: 'false',
+  LEDGER_RELEVANT: 'false',
   PR_CHECKS_RELEVANT: 'false',
   PR_CHECKS_RESULT: 'skipped',
   POSTGRES_RELEVANT: 'false',
@@ -127,6 +131,8 @@ const noChecks = {
   FORMAL_RESULT: 'skipped',
   GEPA_RELEVANT: 'false',
   GEPA_RESULT: 'skipped',
+  RESEARCH_RELEVANT: 'false',
+  RESEARCH_RESULT: 'skipped',
 }
 const run = async (overrides: Record<string, string>) => {
   const child = Bun.spawn(['bash', '-c', command], {
@@ -142,14 +148,14 @@ const run = async (overrides: Record<string, string>) => {
   return { exit, stdout, stderr }
 }
 
-test('exact-revision callers must select full validation and both specialty suites', async () => {
+test('exact-revision callers must select full validation and all specialty suites', async () => {
   expect(gate.env?.EXACT_REVISION).toBe("${{ github.event_name != 'pull_request' }}")
   expect((await run({ EXACT_REVISION: 'true' })).exit).toBe(0)
-  for (const flag of ['FULL_RELEVANT', 'FORMAL_RELEVANT', 'GEPA_RELEVANT']) {
+  for (const flag of ['FULL_RELEVANT', 'LEDGER_RELEVANT', 'FORMAL_RELEVANT', 'GEPA_RELEVANT', 'RESEARCH_RELEVANT']) {
     const failed = await run({ EXACT_REVISION: 'true', [flag]: 'false' })
     expect(failed.exit).toBe(1)
     expect(failed.stderr).toContain(
-      'Exact-revision validation requires the full Bayn tier, formal verification and GEPA.',
+      'Exact-revision validation requires the full Bayn tier, formal verification, GEPA and Python research.',
     )
   }
 })
@@ -172,6 +178,8 @@ test('the full tier must select every full check and cannot select the fast tier
         FORMAL_RESULT: 'skipped',
         GEPA_RELEVANT: 'false',
         GEPA_RESULT: 'skipped',
+        RESEARCH_RELEVANT: 'false',
+        RESEARCH_RESULT: 'skipped',
       })
     ).exit,
   ).toBe(0)
@@ -321,10 +329,11 @@ test('market-data fixture runs for Bayn changes and participates in the existing
   expect(replay['timeout-minutes']).toBeLessThanOrEqual(15)
   for (const [job, result, selector] of [
     ['gepa', 'GEPA_RESULT', 'gepa'],
+    ['research', 'RESEARCH_RESULT', 'research'],
     ['formal-verification', 'FORMAL_RESULT', 'formal'],
     ['unit-tests', 'UNIT_RESULT'],
     ['archive-integration', 'ARCHIVE_RESULT', 'archive'],
-    ['ledger-integration', 'LEDGER_RESULT'],
+    ['ledger-integration', 'LEDGER_RESULT', 'ledger'],
     ['postgres-integration', 'POSTGRES_RESULT', 'postgres'],
     ['market-data-replay', 'MARKET_DATA_REPLAY_RESULT'],
     ['replay-execution-observer', 'REPLAY_EXECUTION_RESULT'],
@@ -378,6 +387,7 @@ test.each([
   'MARKET_DATA_REPLAY_RESULT',
   'STREAMING_INTEGRATION_RESULT',
   'GEPA_RESULT',
+  'RESEARCH_RESULT',
   'UNIT_RESULT',
   'ARCHIVE_RESULT',
   'LEDGER_RESULT',
@@ -415,4 +425,20 @@ test('formal-only changes require a successful proof result independently of ser
     expect(result.exit).not.toBe(0)
     expect(result.stderr).toContain('FORMAL_RESULT must be success')
   }
+})
+
+test('research-only changes require a successful Python research result independently of service jobs', async () => {
+  const research = { ...noChecks, RESEARCH_RELEVANT: 'true' }
+  expect((await run({ ...research, RESEARCH_RESULT: 'success' })).exit).toBe(0)
+  for (const outcome of ['failure', 'cancelled', 'skipped', '']) {
+    const result = await run({ ...research, RESEARCH_RESULT: outcome })
+    expect(result.exit).not.toBe(0)
+    expect(result.stderr).toContain('RESEARCH_RESULT must be success')
+  }
+})
+
+test('shared image helper changes can skip ledger shards while requiring full runtime checks', async () => {
+  expect(gate.env?.LEDGER_RELEVANT).toBe('${{ needs.changes.outputs.ledger }}')
+  expect((await run({ LEDGER_RELEVANT: 'false', LEDGER_RESULT: 'skipped' })).exit).toBe(0)
+  expect((await run({ ...noChecks, LEDGER_RELEVANT: 'true', LEDGER_RESULT: 'success' })).exit).toBe(1)
 })

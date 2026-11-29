@@ -16,6 +16,14 @@ define executable behavior.
 
 ## Start here
 
+The [tools directory](tools/) groups commands with their tests. Use `reports/` for scorecards and audits,
+`operations/` for cutovers and maintenance, `market-data/` for history and feed checks, and `ontology/` for
+catalog publication. Strategy studies live under `research/` by subject. Each portfolio runner owns its CLI.
+Build and test drivers live in `ci/`, frozen-control tooling in `control/`, Jev tooling in `jev/`, and
+performance measurements in `benchmarks/`. Import Bayn modules from the service root, for example
+`@/src/hash` or `@/tools/research-lib/calendar`. Research files at the top level are inputs whose paths and contents
+are recorded in published experiment freezes.
+
 See the [Bayn documentation index](../../docs/bayn/README.md) for production runbooks, architecture, and retained evidence.
 
 | Task                                          | Reference                                                                                                                                       |
@@ -73,7 +81,7 @@ week and one portfolio receipt per observed execution session. The tool checks h
 stable account bindings (v3 QQQ/SMH, $10,000 F4, $10,000 O1), and rejects malformed or cross-wired inputs before output.
 
 ```sh
-bun services/bayn/tools/bayn-weekly-attribution-report.ts \
+bun services/bayn/tools/reports/weekly-attribution/bayn-weekly-attribution-report.ts \
   --audit /private/intraday-week.json \
   --sleeve-receipt /private/portfolio-monday.json \
   --sleeve-receipt /private/portfolio-tuesday.json \
@@ -287,16 +295,16 @@ Run it only in a separate research process; it is not part of the live service o
 The reconciliation owner retains the last verified accounting history in memory. For each fresh PostgreSQL row,
 it compares the complete transaction, broker fill, and prior inventory before reusing an immutable ledger plan.
 Changed inputs require reconstruction. Each reconciliation verifies current receipts and reads TigerBeetle to
-check the complete account. The [accounting-verification benchmark](tools/benchmark-accounting-verification.md)
+check the complete account. The [accounting-verification benchmark](tools/benchmarks/benchmark-accounting-verification.md)
 measures reconstruction and reuse on the same synthetic history.
 
-The [fee-validation benchmark](tools/benchmark-fee-validation.md) measures dated fee and entry-economics work.
+The [fee-validation benchmark](tools/benchmarks/benchmark-fee-validation.md) measures dated fee and entry-economics work.
 Schema predicates are reused and fill totals are accumulated in one pass; exact fee caps, rounding, and separate
 crypto cash and coin charges retain their existing behavior.
 
 Accounting-history reads combine posted inventory debits only when account, symbol, and the exact PostgreSQL
 effective timestamp match. Every history row still passes full accounting verification on each read. The
-[reconciliation-history measurements](tools/benchmark-reconciliation-history.md) record SQL timing and exact-result
+[reconciliation-history measurements](tools/benchmarks/benchmark-reconciliation-history.md) record SQL timing and exact-result
 comparisons, separately from complete reconciliation or trading performance.
 
 Internal functions use a single data-first calling convention. The execution worker uses the recovering native runtime
@@ -316,10 +324,10 @@ After a complete entry target has passed source verification, execution-document
 quotes in canonical event/topic/partition/offset order rather than replaying the entire observation again for each
 selected symbol. Current and retained protocols use the same projection. Changed source rows still fail full target
 verification, and funding, pricing, authority and deadline checks remain unchanged. The
-[native quote-projection benchmark](tools/benchmark-decision-quote-projection.md) records fixture measurements,
+[native quote-projection benchmark](tools/benchmarks/benchmark-decision-quote-projection.md) records fixture measurements,
 exact-output comparisons and their limits; it does not establish live latency or a complete report's runtime.
 
-The [intraday execution audit](tools/benchmark-intraday-pricing.md) measures quote-only reads and the PostgreSQL
+The [intraday execution audit](tools/benchmarks/benchmark-intraday-pricing.md) measures quote-only reads and the PostgreSQL
 submit-containment check. A retained signal and its execution pricing must bind the same feed and topics; a
 separately verified SIP cut cannot reprice an in-flight IEX signal.
 
@@ -551,7 +559,7 @@ See [Activity SSE ownership](../../docs/bayn/durable-broker-event-architecture.m
 
 For a bounded, read-only fill cohort, run `psql -X -At` against the owning account database with
 `-v source_revision=<verified-deployed-SHA> -v start_at=<UTC> -v end_at=<UTC>` and
-`-f services/bayn/tools/canonical-fill-latency.sql` from the repository root. The half-open window must be
+`-f services/bayn/tools/operations/canonical-fill-latency.sql` from the repository root. The half-open window must be
 completed and at most one hour; the report refuses to qualify more than 1,000 rows. It retains canonical event,
 fill, order, accounting transaction, receipt and transfer identities, source/first-observation clocks, median,
 p95 and accounting receipt delay. No fills, a missing account scope or truncation are **unmeasured**, not success.
@@ -1485,9 +1493,9 @@ rejected; `--allow-live-endpoint` permits GETs to the official live origin. Use 
 to intentionally omit both sleeve checks; incomplete credentials otherwise fail the isolation check.
 
 ```sh
-bun services/bayn/tools/verify-monday-cutover.ts --phase pre-open --format markdown --require-standby
-bun services/bayn/tools/verify-monday-cutover.ts --phase post-flatten --require-standby
-bun services/bayn/tools/verify-monday-cutover.ts --phase post-cutover --require-standby \
+bun services/bayn/tools/operations/cutover/verify-monday-cutover.ts --phase pre-open --format markdown --require-standby
+bun services/bayn/tools/operations/cutover/verify-monday-cutover.ts --phase post-flatten --require-standby
+bun services/bayn/tools/operations/cutover/verify-monday-cutover.ts --phase post-cutover --require-standby \
   --expected-policy-hash "$reviewed_v3_behavior_hash" --output monday-post-cutover.json
 ```
 
@@ -2575,17 +2583,17 @@ returns are valid measurements. Reconciled simulated results do not establish pr
 
 ### ETF Noise Area v4 research
 
-[The v4 walk-forward command](tools/research-noise-area-v4.ts) tests three fixed changes and their combinations
+[The v4 walk-forward command](tools/research/etf/research-noise-area-v4.ts) tests three fixed changes and their combinations
 against exact [Wave 6A B0](../../docs/bayn/evidence/2026-11-27-10yr-16etf-noise-area/README.md), not a new live
 default. It trades only QQQ and SMH in replay; XLK, SPY and IWM supply breadth. Use the existing read-only
 `agents-artifacts` credentials for the [pinned 5m SIP tape](../../docs/bayn/evidence/2026-11-27-10yr-qqq-smh-conditioning/protocol.md)
 and the [F4/O1 daily inputs](tools/vol-regime-carry-data.ts).
 
-1. At the committed research revision, run `bun services/bayn/tools/research-noise-area-v4.ts --develop`. Record the
+1. At the committed research revision, run `bun services/bayn/tools/research/etf/research-noise-area-v4.ts --develop`. Record the
    source SHA and development receipt before accessing Holdout. The annual forward folds (2019–23) choose on
    expanding prior history with 20 official sessions purged before each test. The 2024–26 arms are frozen to the
    final development choice with the same purge. Prior bars may warm features across the seam, never positions.
-2. From that same revision, run `bun services/bayn/tools/research-noise-area-v4.ts --score <receipt-sha256>`. The
+2. From that same revision, run `bun services/bayn/tools/research/etf/research-noise-area-v4.ts --score <receipt-sha256>`. The
    command checks the source, development replay and B0 parity before opening Holdout. It emits only a Markdown
    summary; no per-bar, per-trade, or per-day reports.
 
@@ -2616,7 +2624,7 @@ These results cannot authorize a switch from the frozen live v2/v3 configuration
 
 `bun run --filter @proompteng/bayn history --input job.json` is the single offline data tool. Its four operations
 prepare inputs for the same backtest command. It is excluded from the service build and image; deployed Bayn keeps
-read-only ClickHouse access. See `tools/history.ts` for the strict job schema.
+read-only ClickHouse access. See `tools/market-data/history.ts` for the strict job schema.
 
 1. **Acquire:** provide `operation: "acquire"`, `outputDirectory`, and `request` with
    `schemaVersion: "bayn.alpaca-backfill.v1"`, `startDate`, `endDate`, `symbols`, and `executionSessions`.
@@ -2668,6 +2676,23 @@ are useful retained history; they are insufficient for quote-based execution tes
 additional full execution windows are needed, preserving the earlier dataset version and results.
 
 ## Validation
+
+### Statechart model checks
+
+`bun test services/bayn/tools/{state-machines,submission}.model.test.ts` checks the pure XState v5 transitions used by
+Bayn. The tests enumerate each chart to a fixed point using finite representatives of its event payloads. They require
+every declared branch to run and every reachable state to reach a final decision or a safe resting state. Each chart also
+runs 1,024 seeded adversarial sequences. The submission model combines chart transitions with the production reservation
+and risk decisions, and checks the order emitted for an immutable client-order ID after timeouts, stale retries, and
+reconnects. These are finite models: recovery requires the broker or durable store to return usable evidence. They do not
+promise progress during an outage.
+
+The [reconciliation cache](src/execution/broker-state-cache.ts) consumes a broker cut at most once. Older cuts cannot
+replace it, including after invalidation. The [mutation permission chart](src/execution/mutations/decisions.ts) allows a
+bounded close only under ordinary execution or a recognized system recovery restriction. An operator hold blocks all
+submissions, even if the reservation already committed. The [transmission chart](src/execution/runtime-program.ts) is
+local to one Effect run: a fence failure becomes an unknown broker outcome only after that run attempted transmission.
+None of these charts replace the durable writer fence, capital grant, broker confirmation, or protection release proof.
 
 ### Property tests and structured fuzzing
 
