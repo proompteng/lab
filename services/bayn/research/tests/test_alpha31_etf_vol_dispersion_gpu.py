@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from io import BytesIO
 
@@ -15,6 +16,7 @@ from bayn_research.data.etf_regime import DEV_END, DEV_START, ETFS, INTRADAY, SE
 
 torch = pytest.importorskip("torch")
 
+from bayn_research.experiments import run_alpha31  # noqa: E402
 from bayn_research.experiments.alpha31_gpu import replay  # noqa: E402
 from bayn_research.experiments.run_alpha27 import pack_intraday  # noqa: E402
 from bayn_research.kernels.etf_vol_dispersion_ops import (  # noqa: E402
@@ -24,6 +26,7 @@ from bayn_research.kernels.etf_vol_dispersion_ops import (  # noqa: E402
     rth_variation,
 )
 from bayn_research.models.alpha31_etf_vol_dispersion import SECTOR_COLS, build_paths, regime  # noqa: E402
+from bayn_research.playground.colab_runner import MAX_CHUNK_BYTES, ColabFailure, Payload  # noqa: E402
 from bayn_research.validation.portfolio import OpeningReplay  # noqa: E402
 
 
@@ -193,3 +196,23 @@ def test_cpu_cuda_rth_macrobeta_and_target_parity():
     np.testing.assert_array_equal(cpu_paths.masks, gpu_paths.masks)
     np.testing.assert_allclose(cpu_paths.weights, gpu_paths.weights, rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(cpu_paths.ridge, gpu_paths.ridge, rtol=1e-9, atol=1e-11)
+
+
+def test_resource_exhaustion_after_session_open_never_switches_accelerators(tmp_path, monkeypatch):
+    payload = Payload(b"synthetic transport bytes", "test", DEV_END, 1, chunk_bytes=MAX_CHUNK_BYTES)
+    attempted = []
+    monkeypatch.setattr(run_alpha31, "make_payload", lambda _: (payload, "test"))
+
+    async def scoped(workload, *, accelerator, **_kwargs):
+        attempted.append(accelerator)
+
+        async def execute(_code):
+            raise ColabFailure("RESOURCE_EXHAUSTED")
+
+        return await workload(execute)
+
+    monkeypatch.setattr(run_alpha31, "run_workload_on_bridge", scoped)
+    with pytest.raises(ColabFailure, match="RESOURCE_EXHAUSTED"):
+        asyncio.run(run_alpha31.colab(tmp_path / "input.npz", tmp_path / "output.json.gz"))
+    assert attempted == ["L4"]
+    assert not (tmp_path / "output.json.gz").exists()

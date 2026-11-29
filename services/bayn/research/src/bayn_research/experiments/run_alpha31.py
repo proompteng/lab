@@ -120,8 +120,11 @@ async def colab(input_path: Path, output: Path) -> dict:
     if output.exists():
         raise ValueError("use a new GPU checkpoint path")
     payload, tensor_sha256 = make_payload(input_path)
+    workload_started = False
 
     async def workload(execute) -> dict:
+        nonlocal workload_started
+        workload_started = True
         for chunk in payload.chunks(chunk_bytes=MAX_CHUNK_BYTES):
             await execute(chunk)
         response = await execute(f"""
@@ -164,7 +167,11 @@ except Exception:
         result = await run_workload_on_bridge(workload, accelerator="L4", pace_opaque_execute_errors=True)
     except ColabFailure as failure:
         # The bridge verifies cleanup before it can relay an allocation rejection.
-        if failure.code not in {*ALLOCATION_REJECTIONS, "colab_capacity_rejected", "colab_accelerator_unavailable"}:
+        if workload_started or failure.code not in {
+            *ALLOCATION_REJECTIONS,
+            "colab_capacity_rejected",
+            "colab_accelerator_unavailable",
+        }:
             raise
         print(f"L4 allocation rejected: {failure.code}; requesting T4", file=sys.stderr, flush=True)
         result = await run_workload_on_bridge(workload, accelerator="T4", pace_opaque_execute_errors=True)
@@ -281,7 +288,7 @@ def score(source: Path, work: Path, checkpoint_path: Path) -> dict:
         for key, build in builders.items()
     }
     registration = subprocess.check_output(
-        ["git", "log", "-1", "--format=%H", "--", "experiments/reports/alpha31-preregistration.md"],
+        ["git", "log", "-1", "--diff-filter=A", "--format=%H", "--", "experiments/reports/alpha31-preregistration.md"],
         cwd=ROOT,
         text=True,
     ).strip()
