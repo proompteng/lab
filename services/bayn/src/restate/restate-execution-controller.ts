@@ -789,6 +789,7 @@ export const makeBaynExecutionController = (
         {
           ingressPrivate: true,
           idempotencyRetention: executionControllerActivationRetentionMs,
+          journalRetention: 0,
           retryPolicy: executionControllerCommandRetryPolicy,
         },
         async (ctx: restate.ObjectContext<ControllerObjectState>, candidate: unknown): Promise<void> => {
