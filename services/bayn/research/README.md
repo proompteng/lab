@@ -253,6 +253,61 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
   score .work/dev.npz .work/dev-receipt.json .work/models.json
 ```
 
+## Reproduce ALPHA-39 on Colab
+
+Read the [preregistration](experiments/reports/alpha39-preregistration.md) first. Use an authorized Colab bridge and
+the registered SIP development export and EDGAR collector. Do not use the generic multi-asset pack for this study:
+the stock-only input contains all 138 equity columns, no crypto rows, and two aligned incumbent return streams.
+The separate sealed tape is not an input. The initial [Colab conformance](experiments/reports/alpha39-colab-conformance.md)
+records input and encoder checks. The [development report](experiments/reports/alpha39-colab-development.md)
+records the complete L4 fallback sweep and the no-promotion decision.
+
+1. From the Bayn service directory run
+   `bun --no-install research/scripts/alpha14-inputs.ts alpha28 "$WORK/market.json.gz" "$WORK/rth.tsv"`.
+   The daily export includes the exact RTX gap. The exporter requires a dev RTH output path, but ALPHA-39 does not
+   read that output. Retain the registered SIP daily manifest and build the compact SEC cache as in the
+   [ALPHA-18 reproduction instructions](experiments/reports/alpha18-sec-nlp-lazy-prices-tnic.md#reproduce).
+2. Run the following in `services/bayn/research` using a private, fresh working directory:
+
+   ```sh
+   uv run python -m bayn_research.data.alpha39 \
+     "$WORK/market.json.gz" "$WORK/market-manifest.json" "$WORK/sec" "$WORK/study.zip"
+   uv run python -m bayn_research.experiments.run_alpha39 stage "$WORK"
+   uv run python -m bayn_research.experiments.alpha39_colab "$WORK"
+   uv run python -m bayn_research.experiments.run_alpha39 formal "$WORK"
+   uv run python -m bayn_research.experiments.run_alpha39 publish "$WORK"
+   ```
+
+The Colab command binds the source and input hashes, uses native CUDA BF16, and tears down the owned session and
+runtime even after an error. Allocation eligibility is not a precision guarantee: the hardware probe rejects
+devices without native BF16 before uploading inputs. Use no CPU scoring substitute. The stock-only adapter
+supplies verified data to the unmodified `bayn-playground evaluate` engine with quote deferral. The ordinary CLI pack contract requires crypto
+members and cannot directly load this equity-only archive. The GPU phase replay and canonical replay use the same
+next-open fee, borrow, and deferral policy and compare their selected paths. No run grants capital authority.
+
+## Reproduce ALPHA-43 on Colab
+
+Follow the [preregistration](experiments/reports/alpha43-preregistration.md). Use a private scratch directory
+`$WORK`, the registered SIP daily manifest as `$WORK/daily-manifest.json`, and the cutoff-checked
+[ALPHA-18 SEC collector](experiments/reports/alpha18-sec-nlp-lazy-prices-tnic.md#reproduce) with output `$WORK/sec`.
+The exporter authenticates the development SIP inputs and omits crypto, sealed and intraday data from its output.
+Keep the market, filing and weight artifacts out of Git.
+
+```sh
+bun --no-install services/bayn/research/scripts/alpha14-inputs.ts alpha43 "$WORK/alpha43-market.json.gz"
+baynpy() { uv run --directory services/bayn/research python "$@"; }
+baynpy -m bayn_research.data.alpha43 "$WORK" > "$WORK/inputs.json"
+baynpy -m bayn_research.experiments.run_alpha43 stage "$WORK"
+baynpy -m bayn_research.experiments.alpha43_colab "$WORK"
+baynpy -m bayn_research.experiments.run_alpha43 formal "$WORK"
+baynpy -m bayn_research.experiments.run_alpha43 publish "$WORK"
+```
+
+Run the commands with the existing archive, Colab and artifact identities. Inference, all arm and phase scoring,
+fresh CPCV fold paths and the stationary bootstrap require CUDA. The canonical evaluator independently replays
+the CUDA targets with `defer_unquoted=True`. The recursive discovery and shadow allocator receipts are
+retrospective, not capital authority. Do not open the sealed holdout.
+
 ## Local Validation
 
 Use `assert_strict_causality` with a time-major synthetic panel and a strategy callback that returns actual sized

@@ -149,6 +149,11 @@ class FittedPredictor:
     linear: Tensor
     hidden: tuple[Tensor, Tensor, Tensor] | None
 
+    def __post_init__(self) -> None:
+        # JSON restores these coefficients in row-major order. Keep the fitted path on
+        # the same GEMM layout so serialization does not change its rounding.
+        object.__setattr__(self, "linear", self.linear.contiguous())
+
     def predict(self, values: Tensor) -> Tensor:
         x = (values - self.mean) / self.scale
         pred = x @ self.linear + self.bias

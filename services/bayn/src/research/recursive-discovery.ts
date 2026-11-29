@@ -100,6 +100,18 @@ export const CandidateBirthManifestSchema = Schema.Union([
   }),
   Schema.Struct({
     ...birthManifestFields,
+    family: Schema.Literal('cross-firm-spillover'),
+    parameters: Schema.Struct({
+      signal: Schema.Literals(['leader_follower', 'sparse_cross_graph', 'combined']),
+      neutrality: Schema.Literals(['dollar_beta', 'sector_beta']),
+      refitEverySessions: Schema.Literals([10, 21]),
+      registrationSha256: Sha256Schema,
+      strategySourceSha256: Sha256Schema,
+      packSha256: Sha256Schema,
+    }),
+  }),
+  Schema.Struct({
+    ...birthManifestFields,
     family: Schema.Literal('equity-residual-pca'),
     parameters: Schema.Struct({
       lookbackSessions: Schema.Literals([60, 126]),
@@ -120,6 +132,33 @@ export const CandidateBirthManifestSchema = Schema.Union([
       diagonalVarianceShareCapBps: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(1200)),
       strategySourceSha256: Sha256Schema,
       canonicalPackSha256: Sha256Schema,
+    }),
+  }),
+  Schema.Struct({
+    ...birthManifestFields,
+    evaluationMode: Schema.Literal('retrospective-only'),
+    family: Schema.Literal('equity-sdf-gan-kelly'),
+    parameters: Schema.Struct({
+      objective: Schema.Literals(['sdf_gan_kelly', 'kelly_e2e_l1_only']),
+      trainFeeBps: Schema.Literals([5, 15, 25]),
+      rebalanceSessions: Schema.Literals([21, 63]),
+      seedCount: Schema.Literal(5),
+      strategySourceSha256: Sha256Schema,
+      packSha256: Sha256Schema,
+      tensorSha256: Sha256Schema,
+    }),
+  }),
+  Schema.Struct({
+    ...birthManifestFields,
+    family: Schema.Literal('equity-residual-pca-mpc'),
+    evaluationMode: Schema.Literal('retrospective-only'),
+    parameters: Schema.Struct({
+      pcaWindowSessions: Schema.Literal(252),
+      eigenfactorCount: Schema.Literals([3, 5]),
+      cadenceSessions: Schema.Literals([1, 5]),
+      controller: Schema.Literals(['l1_admm_kappa10bp', 'l1_admm_kappa20bp', 'gp_aim_deadband']),
+      strategySourceSha256: Sha256Schema,
+      packSha256: Sha256Schema,
     }),
   }),
 ])

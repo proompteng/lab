@@ -114,6 +114,36 @@ test('retrospective equity BAB manifest binds the preregistered signal and caden
   expect(() => parse({ ...input, parameters: { ...input.parameters, protocolSha256: 'unknown' } })).toThrow()
 })
 
+test('SDF-GAN Kelly manifests bind the study inputs and cannot opt into prospective evaluation', () => {
+  const { cohort } = makeSingletonSetup()
+  const parameters = {
+    objective: 'sdf_gan_kelly',
+    trainFeeBps: 15,
+    rebalanceSessions: 21,
+    seedCount: 5,
+    strategySourceSha256: '1'.repeat(64),
+    packSha256: '2'.repeat(64),
+    tensorSha256: '3'.repeat(64),
+  } as const
+  const input = {
+    ...makeManifest(cohort),
+    family: 'equity-sdf-gan-kelly',
+    evaluationMode: 'retrospective-only',
+    universe: ['AAPL', 'MSFT'],
+    parameters,
+  }
+  const decode = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  const manifest = decode(input)
+  expect(manifest.parameters).toEqual(parameters)
+  const withoutMode = { ...input, evaluationMode: undefined }
+  expect(() => decode(withoutMode)).toThrow()
+  expect(() => decode({ ...input, parameters: { ...parameters, trainFeeBps: 0 } })).toThrow()
+  const other = decode({ ...input, parameters: { ...parameters, tensorSha256: '4'.repeat(64) } })
+  expect(Result.getOrThrow(hashCandidateBirthManifest(manifest))).not.toBe(
+    Result.getOrThrow(hashCandidateBirthManifest(other)),
+  )
+})
+
 test('recursive discovery admits a bound intraday log-growth manifest without legacy tuning fields', () => {
   const { cohort } = makeSingletonSetup()
   const input = {
@@ -134,6 +164,57 @@ test('recursive discovery admits a bound intraday log-growth manifest without le
   expect(parse(input)).toEqual(input)
   expect(() => parse({ ...input, parameters: makeManifest(cohort).parameters })).toThrow()
   expect(() => parse({ ...input, parameters: { ...input.parameters, architecture: 'unregistered' } })).toThrow()
+})
+
+test('a spillover birth binds the frozen grid, source and development pack', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    family: 'cross-firm-spillover',
+    parameters: {
+      signal: 'combined',
+      neutrality: 'sector_beta',
+      refitEverySessions: 21,
+      registrationSha256: 'a'.repeat(64),
+      strategySourceSha256: 'b'.repeat(64),
+      packSha256: 'c'.repeat(64),
+    },
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, refitEverySessions: 5 } })).toThrow()
+  const { registrationSha256: _registrationSha256, ...unbound } = input.parameters
+  expect(() => parse({ ...input, parameters: unbound })).toThrow()
+  const digest = Result.getOrThrow(hashCandidateBirthManifest(input))
+  const changed = parse({ ...input, parameters: { ...input.parameters, registrationSha256: 'd'.repeat(64) } })
+  expect(Result.getOrThrow(hashCandidateBirthManifest(changed))).not.toBe(digest)
+})
+
+test('cost-aware residual PCA manifests bind the controller and are retrospective only', () => {
+  const cohort = { cohortId: 'alpha36-retrospective', memberIds: ['ALPHA-36'], alphaNumerator: 1, alphaDenominator: 40 }
+  const manifest = {
+    ...makeManifest(cohort),
+    family: 'equity-residual-pca-mpc',
+    evaluationMode: 'retrospective-only',
+    universe: ['AAPL', 'MSFT'],
+    parameters: {
+      pcaWindowSessions: 252,
+      eigenfactorCount: 3,
+      cadenceSessions: 5,
+      controller: 'l1_admm_kappa10bp',
+      strategySourceSha256: 'a'.repeat(64),
+      packSha256: 'b'.repeat(64),
+    },
+  }
+  const decode = Schema.decodeUnknownResult(CandidateBirthManifestSchema)
+  const registered = Result.getOrThrow(decode(manifest))
+  const changed = Result.getOrThrow(
+    decode({ ...manifest, parameters: { ...manifest.parameters, controller: 'l1_admm_kappa20bp' } }),
+  )
+  expect(Result.getOrThrow(hashCandidateBirthManifest(registered))).not.toBe(
+    Result.getOrThrow(hashCandidateBirthManifest(changed)),
+  )
+  expect(Result.isFailure(decode({ ...manifest, evaluationMode: undefined }))).toBe(true)
 })
 
 test('recursive discovery binds the residual-PCA design and input to its manifest hash', () => {
