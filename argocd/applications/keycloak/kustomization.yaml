@@ -34,3 +34,10 @@ configMapGenerator:
       - GeistSans.woff2=tengri/theme/login/resources/fonts/GeistSans.woff2
       - OFL.txt=tengri/theme/login/resources/fonts/OFL.txt
       - pictogrammers-LICENSE.txt=tengri/theme/login/resources/img/pictogrammers-LICENSE.txt
+  - name: keycloak-proompteng-login-theme
+    files:
+      - theme.properties=proompteng/theme/login/theme.properties
+      - template.ftl=proompteng/theme/login/template.ftl
+      - proompteng.css=proompteng/theme/login/resources/css/proompteng.css
+      - messages_en.properties=proompteng/theme/login/messages/messages_en.properties
+      - proompteng-mark.svg=proompteng/theme/login/resources/img/proompteng-mark.svg
