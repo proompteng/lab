@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 from datetime import date
@@ -25,6 +26,7 @@ REQUIRED_FIELDS = {
     "totalTrialsEvaluated",
 }
 PROSPECTIVE_FIELDS = {"prospectiveDates", "prospectiveReturnDiffsMicros"}
+TURNOVER_FIELDS = {"candidateDailyTurnover", "familyDailyTurnoverMatrix"}
 
 
 def _session_dates(values: object, label: str) -> list[str]:
@@ -46,7 +48,7 @@ def _aligned_rows(rows: list, dates: list[str], label: str) -> None:
 def _discovery_input(payload: object, records: list[dict]) -> dict:
     if not isinstance(payload, dict) or REQUIRED_FIELDS - payload.keys():
         raise ValueError("expected a formal-eval object with a manifest, developmentDates, and all daily return arrays")
-    if payload.keys() - REQUIRED_FIELDS - PROSPECTIVE_FIELDS:
+    if payload.keys() - REQUIRED_FIELDS - PROSPECTIVE_FIELDS - TURNOVER_FIELDS:
         raise ValueError("formal-eval does not accept extra fields, external e-values, or threshold overrides")
     manifest = payload["manifest"]
     if not isinstance(manifest, dict) or not isinstance(manifest.get("cohortId"), str):
@@ -70,6 +72,22 @@ def _discovery_input(payload: object, records: list[dict]) -> dict:
             "the family must include the selected candidate; trial count cannot be smaller than the family"
         )
 
+    turnover_fields = payload.keys() & TURNOVER_FIELDS
+    if turnover_fields:
+        if turnover_fields != TURNOVER_FIELDS:
+            raise ValueError("candidateDailyTurnover and familyDailyTurnoverMatrix must be provided together")
+        cand_turnover = payload["candidateDailyTurnover"]
+        family_turnover = payload["familyDailyTurnoverMatrix"]
+        if not isinstance(family_turnover, list) or len(family_turnover) != len(family):
+            raise ValueError("familyDailyTurnoverMatrix must have one row per family arm")
+        _aligned_rows([cand_turnover], dates, "candidate daily turnover")
+        _aligned_rows(family_turnover, dates, "family daily turnover")
+        for row in [cand_turnover, *family_turnover]:
+            if any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in row
+            ):
+                raise ValueError("daily turnover must contain finite non-negative traded NAV fractions")
+
     prospective_fields = payload.keys() & PROSPECTIVE_FIELDS
     if prospective_fields:
         if prospective_fields != PROSPECTIVE_FIELDS:
@@ -88,7 +106,7 @@ def _discovery_input(payload: object, records: list[dict]) -> dict:
 
     # TypeScript verifies the manifest, registry digest, birth time, and all returns, and owns the decision.
     return {
-        **{key: value for key, value in payload.items() if key not in {"developmentDates", "prospectiveDates"}},
+        **{key: value for key, value in payload.items() if key != "developmentDates"},
         "registeredCohort": matches[0],
     }
 
