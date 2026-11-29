@@ -1,0 +1,28 @@
+{
+  "changes": [
+    {
+      "description": "Fix the primary and the distinct signal and horizon controls before scoring. Compute PBO separately at each fee on both the canonical phase-zero books and the daily phase-pooled books. ALPHA-50 measured 0.050/0.050 phase-zero PBO and 0.000/0.000 pooled PBO at 5/10 bp. Use the split winner ranks to diagnose misses: only three of the eight pooled 5 bp misses in ALPHA-49 came from the three-signal family, so near twins were not the sole source of PBO.",
+      "key": "alpha50-structural-grid-pbo-at-each-fee",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/fb1007f85ac6fa081dde8de0ec82eefd859e5a3a/services/bayn/research/experiments/preregistrations/alpha50.json",
+        "https://github.com/proompteng/lab/blob/fb1007f85ac6fa081dde8de0ec82eefd859e5a3a/services/bayn/research/src/bayn_research/experiments/alpha50_formal.py"
+      ]
+    },
+    {
+      "description": "The squared-conviction three-signal K4 control traded 6.949 times NAV annually and contributed +9.218 bp/year in the matched MetaAllocator shadow. Keep shadow lift, capacity-adjusted recursive results and prospective e-BH qualification separate. Reused development dates do not provide prospective e-BH or capital authority.",
+      "key": "alpha50-same-phase-overlap-and-formal-separation",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/fb1007f85ac6fa081dde8de0ec82eefd859e5a3a/services/bayn/research/src/bayn_research/models/alpha50_structure.py",
+        "https://github.com/proompteng/lab/blob/fb1007f85ac6fa081dde8de0ec82eefd859e5a3a/services/bayn/research/src/bayn_research/experiments/alpha50_formal.py"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "fb1007f85ac6fa081dde8de0ec82eefd859e5a3a",
+  "verificationNote": "Tesla T4 scored the full 12-arm, 10-offset grid with 20 purged CPCV splits. Fixed res_tug_xbrl:K4 had +1.528/+1.422 phase-pooled Sharpe and 0.000/0.000 phase-pooled PBO at 5/10 bp. Canonical PBO: 0.050/0.050. Mean traded NAV/year: 6.949x. Shadow: +9.218 bp/year. All canonical gates passed. Recursive discovery: REJECT_CAPACITY; no prospective e-BH evidence. NO_PROMOTION, OBSERVE and zero sealed looks."
+}
