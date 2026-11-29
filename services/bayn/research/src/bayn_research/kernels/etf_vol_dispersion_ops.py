@@ -59,7 +59,10 @@ def sector_absorption(returns: torch.Tensor) -> torch.Tensor:
     scale = sd.unsqueeze(-1) * sd.unsqueeze(-2)
     valid = (n[..., 0, 0] >= 36) & (sd > 0).all(dim=-1)
     corr = gram / torch.where(scale > 0, scale, 1)
-    return torch.where(valid, torch.linalg.eigvalsh(corr)[..., -1] / returns.shape[-2], torch.nan)
+    # The Gram matrix is at most 6x6 per session. Use the exact CPU eigensolver
+    # rather than depending on the Colab image's Turing cuSOLVER kernels.
+    leading = torch.linalg.eigvalsh(corr.cpu())[..., -1].to(corr.device)
+    return torch.where(valid, leading / returns.shape[-2], torch.nan)
 
 
 def prior_sum(values: torch.Tensor, window: int) -> torch.Tensor:
@@ -67,6 +70,19 @@ def prior_sum(values: torch.Tensor, window: int) -> torch.Tensor:
     prefix = torch.cat((torch.zeros_like(values[:1]), values.cumsum(dim=0)), dim=0)
     end = torch.arange(len(values), device=values.device)
     return prefix[end] - prefix[(end - window).clamp(min=0)]
+
+
+def solve_ridge_cuda(matrix: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    """Batched elimination for small SPD systems on Turing without a vendor solver."""
+    n = matrix.shape[-1]
+    system = torch.cat((matrix, rhs[..., None]), dim=-1)
+    for k in range(n):
+        row = system[..., k : k + 1, :] / system[..., k : k + 1, k : k + 1]
+        column = system[..., :, k : k + 1].clone()
+        column[..., k, :] = 0
+        system.addcmul_(column, row, value=-1)
+        system[..., k : k + 1, :] = row
+    return system[..., -1]
 
 
 def rolling_macrobeta(
@@ -94,7 +110,9 @@ def rolling_macrobeta(
     # Penalize standardized slopes by one squared percentage point per 10 observations.
     penalty = torch.eye(design.shape[-1], dtype=design.dtype, device=design.device) * 0.1
     ridge = gram / denom[..., None, None] + penalty
-    ridge_beta = torch.linalg.solve(ridge, cross / denom[..., None])
+    # The ridge term makes the system positive definite, so no pivot selection is needed.
+    solve = solve_ridge_cuda if ridge.is_cuda else torch.linalg.solve
+    ridge_beta = solve(ridge, cross / denom[..., None])
     market_var = gram[..., 0, 0] / denom
     eligible = (count >= minimum) & (index[:, None, None] >= window) & (market_var > 1e-8)
     market_beta = torch.where(eligible, (cross[..., 0] / denom) / market_var * 100, torch.nan)

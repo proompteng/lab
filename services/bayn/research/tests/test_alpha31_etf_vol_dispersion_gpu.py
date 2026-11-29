@@ -17,16 +17,17 @@ from bayn_research.data.etf_regime import DEV_END, DEV_START, ETFS, INTRADAY, SE
 torch = pytest.importorskip("torch")
 
 from bayn_research.experiments import run_alpha31  # noqa: E402
-from bayn_research.experiments.alpha31_gpu import replay  # noqa: E402
+from bayn_research.experiments.alpha31_gpu import bootstrap_robustness, replay, stationary_indices  # noqa: E402
 from bayn_research.experiments.run_alpha27 import pack_intraday  # noqa: E402
 from bayn_research.kernels.etf_vol_dispersion_ops import (  # noqa: E402
     dollar_beta_neutral,
     fold_sharpes,
     rolling_macrobeta,
     rth_variation,
+    solve_ridge_cuda,
 )
-from bayn_research.models.alpha31_etf_vol_dispersion import SECTOR_COLS, build_paths, regime  # noqa: E402
-from bayn_research.playground.colab_runner import MAX_CHUNK_BYTES, ColabFailure, Payload  # noqa: E402
+from bayn_research.models.alpha31_etf_vol_dispersion import FEES, SECTOR_COLS, TRIALS, build_paths, regime  # noqa: E402
+from bayn_research.playground.colab_runner import ColabFailure, Payload  # noqa: E402
 from bayn_research.validation.portfolio import OpeningReplay  # noqa: E402
 
 
@@ -61,16 +62,17 @@ def test_adjacent_rth_returns_do_not_bridge_overnight_or_a_missing_slot(tmp_path
     pq.write_table(
         pa.table(
             {
-                "symbol": ["SPY"] * 5,
+                "symbol": ["SPY"] * 5 + ["SNOW"],
                 "timestamp": [
                     "2023-03-10T14:30:00Z",
                     "2023-03-10T14:35:00Z",
                     "2023-03-13T13:30:00Z",
                     "2023-03-13T13:40:00Z",
                     "2023-03-13T13:45:00Z",
+                    "2019-03-12T13:45:00Z",
                 ],
-                "open": [100.0, 101, 1_000, 1_025, 1_026],
-                "close": [101.0, 99, 1_020, 1_026, 1_030],
+                "open": [100.0, 101, 1_000, 1_025, 1_026, 100],
+                "close": [101.0, 99, 1_020, 1_026, 1_030, 10_000],
             }
         ),
         path,
@@ -199,7 +201,7 @@ def test_cpu_cuda_rth_macrobeta_and_target_parity():
 
 
 def test_resource_exhaustion_after_session_open_never_switches_accelerators(tmp_path, monkeypatch):
-    payload = Payload(b"synthetic transport bytes", "test", DEV_END, 1, chunk_bytes=MAX_CHUNK_BYTES)
+    payload = Payload(b"synthetic transport bytes", "test", DEV_END, 1, chunk_bytes=run_alpha31.UPLOAD_CHUNK_BYTES)
     attempted = []
     monkeypatch.setattr(run_alpha31, "make_payload", lambda _: (payload, "test"))
 
@@ -216,3 +218,33 @@ def test_resource_exhaustion_after_session_open_never_switches_accelerators(tmp_
         asyncio.run(run_alpha31.colab(tmp_path / "input.npz", tmp_path / "output.json.gz"))
     assert attempted == ["L4"]
     assert not (tmp_path / "output.json.gz").exists()
+
+
+def test_stationary_bootstrap_is_seeded_and_wraps_blocks():
+    a = stationary_indices(32, 10, 10**9, 31)
+    np.testing.assert_array_equal(a, stationary_indices(32, 10, 10**9, 31))
+    assert not np.array_equal(a, stationary_indices(32, 10, 10**9, 731))
+    np.testing.assert_array_equal((a[:, :-1] + 1) % 32, a[:, 1:])
+    independent = stationary_indices(32, 10, 1, 31)
+    assert np.any(independent[:, 1:] != (independent[:, :-1] + 1) % 32)
+
+
+def test_bootstrap_paired_growth_is_zero_for_identical_cash_and_incumbents():
+    returns = np.random.default_rng(31).normal(0, 0.01, size=32)
+    net = np.broadcast_to(returns, (len(TRIALS), len(FEES), len(returns))).copy()
+    result = bootstrap_robustness(net, np.column_stack((returns, returns)), returns, torch.device("cpu"))
+    assert result["trial_order"] == list(TRIALS)
+    assert result["fee_bps"] == list(FEES)
+    assert result["draws_per_config"] == 512
+    assert len({(config["seed"], config["mean_block_sessions"]) for config in result["configs"]}) == 6
+    for config in result["configs"]:
+        for label in ("annualized_log_growth_over_shy", "annualized_log_lift_vs_static_50_50"):
+            np.testing.assert_allclose(config[label]["q025_median_q975"], 0, rtol=0, atol=1e-14)
+
+
+def test_batched_elimination_matches_lapack_for_turing_ridge_systems():
+    g = torch.Generator().manual_seed(31)
+    features = torch.randn((7, 4, 5, 5), dtype=torch.float64, generator=g)
+    systems = features @ features.mT + 0.1 * torch.eye(5)
+    rhs = torch.randn((7, 4, 5), dtype=torch.float64, generator=g)
+    torch.testing.assert_close(solve_ridge_cuda(systems, rhs), torch.linalg.solve(systems, rhs), atol=1e-12, rtol=1e-12)
