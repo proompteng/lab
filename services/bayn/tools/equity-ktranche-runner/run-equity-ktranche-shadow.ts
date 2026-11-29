@@ -408,7 +408,7 @@ export const planEquityKTrancheShadow = (
 const parseJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))
 
 const PhaseStateLockSchema = Schema.Struct({
-  token: Schema.String,
+  token: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/)),
   pid: Schema.Finite,
   hostname: Schema.String,
   acquiredAtMs: Schema.Finite,
@@ -467,10 +467,43 @@ const acquirePhaseStateLock = (fs: FileSystem.FileSystem, stateFile: string) =>
               }
             }
             if (deadOwner || expired) {
-              const reclaimPath = `${lockPath}.reclaim.${randomUUID()}`
-              const reclaimed = yield* fs.rename(lockPath, reclaimPath).pipe(Effect.result)
-              if (Result.isSuccess(reclaimed)) {
-                yield* fs.remove(reclaimPath).pipe(Effect.ignore)
+              const staleToken = Result.isSuccess(parsedLock) ? parsedLock.success.token : null
+              const claimSuffix =
+                staleToken !== null
+                  ? staleToken.replaceAll(/[^A-Za-z0-9_-]/g, '')
+                  : `corrupt-${Math.trunc(now / STALE_PHASE_STATE_LOCK_MS)}`
+              const claimPath = `${lockPath}.reclaim.${claimSuffix}`
+              const claimed = yield* Effect.scoped(fs.open(claimPath, newPrivateFile).pipe(Effect.as(claimPath))).pipe(
+                Effect.result,
+              )
+              if (Result.isSuccess(claimed)) {
+                yield* Effect.ensuring(
+                  Effect.gen(function* () {
+                    const currentRaw = yield* fs.readFileString(lockPath).pipe(Effect.result)
+                    if (Result.isFailure(currentRaw)) return
+                    const currentParsed = yield* parseJson(currentRaw.success).pipe(
+                      Effect.flatMap((json) =>
+                        Effect.fromResult(Schema.decodeUnknownResult(PhaseStateLockSchema, strictParseOptions)(json)),
+                      ),
+                      Effect.result,
+                    )
+                    if (staleToken !== null) {
+                      if (Result.isSuccess(currentParsed) && currentParsed.success.token === staleToken) {
+                        yield* fs.remove(lockPath).pipe(Effect.ignore)
+                      }
+                    } else if (Result.isFailure(currentParsed)) {
+                      const info = yield* fs.stat(lockPath).pipe(Effect.result)
+                      if (
+                        Result.isSuccess(info) &&
+                        info.success.mtime._tag === 'Some' &&
+                        now - info.success.mtime.value.getTime() >= STALE_PHASE_STATE_LOCK_MS
+                      ) {
+                        yield* fs.remove(lockPath).pipe(Effect.ignore)
+                      }
+                    }
+                  }),
+                  fs.remove(claimPath).pipe(Effect.ignore),
+                )
                 continue
               }
             }

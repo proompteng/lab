@@ -429,7 +429,7 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       expect([Result.isSuccess(resA), Result.isSuccess(resB)].filter(Boolean).length).toBe(1)
       expect(existsSync(`${concState}.lock`)).toBe(false)
 
-      // Dead-PID stale lockfile from a crashed process is atomically reclaimed
+      // Dead-PID stale lockfile from a crashed process is reclaimed ABA-safely even under concurrent contenders
       const staleState = join(dir, 'stale-state.json')
       await Bun.write(
         `${staleState}.lock`,
@@ -440,12 +440,29 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
           acquiredAtMs: Date.now(),
         }),
       )
-      const staleOut = join(dir, 'stale-out.json')
-      const recovered = await runtime.runPromise(
-        runEquityKTrancheShadow(['--input', s1Input, '--output', staleOut, '--state-file', staleState]),
-      )
-      expect(recovered.trancheState).toBe('WARMUP')
-      expect(existsSync(staleOut)).toBe(true)
+      const [staleResA, staleResB] = await Promise.all([
+        runtime.runPromise(
+          runEquityKTrancheShadow([
+            '--input',
+            s1Input,
+            '--output',
+            join(dir, 'stale-out-a.json'),
+            '--state-file',
+            staleState,
+          ]).pipe(Effect.result),
+        ),
+        runtime.runPromise(
+          runEquityKTrancheShadow([
+            '--input',
+            s1Input,
+            '--output',
+            join(dir, 'stale-out-b.json'),
+            '--state-file',
+            staleState,
+          ]).pipe(Effect.result),
+        ),
+      ])
+      expect([Result.isSuccess(staleResA), Result.isSuccess(staleResB)].filter(Boolean).length).toBe(1)
       expect(existsSync(staleState)).toBe(true)
       expect(existsSync(`${staleState}.lock`)).toBe(false)
     } finally {
