@@ -224,14 +224,14 @@ def evaluate(pack, inputs, cuda, registry, output):
     gpu, canonical, panel, paths, turnover, positive = validate(pack, inputs, cuda)
     formal = formal_replays(
         panel,
-        paths,
+        paths[:, 0],
+        paths[PRIMARY_INDEX, COSTS.index(5)],
         registry,
         output,
         gpu["binding"],
         study=ALPHA51,
         cohort_id=COHORT,
         member_ids=MEMBERS,
-        primary_index=PRIMARY_INDEX,
         policy_parameters=[
             {
                 "architecture": "attention",
