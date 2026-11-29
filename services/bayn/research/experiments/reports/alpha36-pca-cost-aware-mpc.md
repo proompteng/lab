@@ -115,5 +115,7 @@ Use the already authorized Colab identity. Request high-memory A100 first, then 
 The launcher waits 180 seconds between allocation attempts.
 It sends the verified development payload in 180 KiB chunks and starts one detached CUDA worker in the
 single allocated runtime. Small status cells every 50 seconds avoid relying on one long notebook request.
+If kernel startup returns an opaque tool error, it retries the same session ID on the allocated GPU before
+releasing the lease.
 The launcher reads and verifies the worker's outputs before deleting the runtime. It does not fall back to CPU.
 Keep weights, checkpoints, and raw tool results out of Git.

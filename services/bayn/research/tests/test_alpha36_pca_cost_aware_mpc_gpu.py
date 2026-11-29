@@ -27,9 +27,15 @@ from bayn_research.experiments.alpha36_pca import (  # noqa: E402
     risk_inputs,
     solve_paths,
 )
-from bayn_research.experiments.run_alpha36 import _compute_study, _read, _wait_for_gpu, eligible_gpu_specs  # noqa: E402
+from bayn_research.experiments.run_alpha36 import (  # noqa: E402
+    _compute_study,
+    _read,
+    _retry_tool,
+    _wait_for_gpu,
+    eligible_gpu_specs,
+)
 from bayn_research.kernels.cost_aware_mpc import IMPACT, control  # noqa: E402
-from bayn_research.playground.colab_runner import ColabFailure  # noqa: E402
+from bayn_research.playground.colab_runner import ColabFailure, _run_attempt  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -67,6 +73,84 @@ def test_colab_retries_ranked_shapes_after_180_seconds_and_restarts_after_shared
     a100, l4 = {"accelerator": "A100"}, {"accelerator": "L4"}
     assert asyncio.run(_wait_for_gpu([a100, l4], attempt, sleep=sleep)) == ({"device_name": "A100"}, a100)
     assert trace == ["A100", 180, "L4", 180, "A100"]
+
+
+@pytest.mark.parametrize(
+    ("error", "recovers", "delays"),
+    [
+        ("colab_tool_error", True, [5]),
+        ("colab_tool_error", False, [5, 10, 20]),
+        ("PERMISSION_DENIED", False, []),
+    ],
+)
+def test_kernel_startup_retries_keep_same_runtime_and_session(error, recovers, delays):
+    calls = []
+    waits = []
+    runtime = ""
+    opened = []
+
+    async def call(tool, args):
+        nonlocal runtime
+        calls.append(tool)
+        if tool == "create_runtime":
+            runtime = f"runtimes/{args['runtimeId']}"
+            return {"name": runtime}
+        if tool == "create_session":
+            opened.append(dict(args))
+            if len(opened) == 1 or not recovers:
+                raise ColabFailure(error)
+            return {"name": f"{runtime}/sessions/bayn"}
+        if tool == "execute_code":
+            assert args["session"] == f"{runtime}/sessions/bayn"
+            return {"stdout": "ok"}
+        if tool == "delete_session":
+            assert args == {"name": f"{runtime}/sessions/bayn"}
+            return {}
+        if tool == "delete_runtime":
+            assert args == {"name": runtime, "allowMissing": True}
+            return {}
+        assert tool == "list_runtimes"
+        return {"runtimes": []}
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    async def retry(tool, args):
+        return await _retry_tool(call, tool, args, sleep=sleep)
+
+    async def workload(execute):
+        return await execute("study()")
+
+    attempt = _run_attempt(
+        workload, retry, {"accelerator": "L4"}, create=retry, lease_minutes=60, auto=True, sleep=sleep
+    )
+    if recovers:
+        assert asyncio.run(attempt) == {"stdout": "ok"}
+    else:
+        with pytest.raises(ColabFailure, match=error):
+            asyncio.run(attempt)
+    assert waits == delays
+    assert opened == [{"parent": runtime, "sessionId": "bayn"}] * (len(delays) + 1)
+    assert calls == [
+        "create_runtime",
+        *(["create_session"] * len(opened)),
+        *(["execute_code"] if recovers else []),
+        "delete_session",
+        "delete_runtime",
+        "list_runtimes",
+    ]
+
+
+@pytest.mark.parametrize("tool", ["create_runtime", "execute_code"])
+def test_unclassified_error_is_not_retried_outside_session_startup(tool):
+    async def call(name, args):
+        raise ColabFailure("colab_tool_error")
+
+    async def sleep(seconds):
+        pytest.fail("an opaque error outside owned session startup must not replay")
+
+    with pytest.raises(ColabFailure, match="colab_tool_error"):
+        asyncio.run(_retry_tool(call, tool, {}, sleep=sleep))
 
 
 @pytest.mark.parametrize("bad_panel", [False, True])

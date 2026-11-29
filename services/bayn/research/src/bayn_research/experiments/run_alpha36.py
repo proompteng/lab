@@ -30,6 +30,7 @@ from bayn_research.playground.colab_runner import (
     ColabFailure,
     Execute,
     Payload,
+    ToolCall,
     _colab_status,
     _list_names,
     _mcp_failure,
@@ -171,6 +172,35 @@ async def _wait_for_gpu(
                 break
             if receipt is not None:
                 return receipt, spec
+
+
+async def _retry_tool(call: ToolCall, name: str, args: dict, *, sleep: Callable[[float], Awaitable[None]]) -> dict:
+    uncertain_create = False
+    for attempt in range(4):
+        try:
+            return await call(name, args)
+        except ColabFailure as exc:
+            if name == "create_runtime" and exc.code in ALLOCATION_REJECTIONS and uncertain_create:
+                raise ColabFailure("colab_runtime_creation_unconfirmed") from exc
+            # The gateway can return an opaque tool error during kernel startup.
+            # create_session with the same ID reuses the opened session if its response was lost.
+            opening_session = name == "create_session"
+            retryable = exc.code in {
+                "RATE_LIMITED",
+                "UNAVAILABLE",
+                "DEADLINE_EXCEEDED",
+                "colab_upstream_timeout",
+                "colab_upstream_error",
+                "colab_runtime_creation_unconfirmed",
+            } or (opening_session and exc.code == "colab_tool_error")
+            if attempt == 3 or not retryable:
+                raise
+            uncertain_create = uncertain_create or (name == "create_runtime" and exc.code != "RATE_LIMITED")
+            delay = 15 if exc.code == "RATE_LIMITED" else 5 if opening_session else 1
+            if opening_session:
+                print(f"ALPHA-36 retrying the same session on the allocated GPU after {exc.code}", flush=True)
+            await sleep(delay * 2**attempt)
+    raise AssertionError("unreachable retry state")
 
 
 async def _compute_study(
@@ -346,26 +376,7 @@ async def colab(panel: Path, output: Path) -> dict:
                 raise failure from None
 
             async def retry(name: str, args: dict) -> dict:
-                uncertain_create = False
-                for attempt in range(4):
-                    try:
-                        return await call(name, args)
-                    except ColabFailure as exc:
-                        if name == "create_runtime" and exc.code in ALLOCATION_REJECTIONS and uncertain_create:
-                            raise ColabFailure("colab_runtime_creation_unconfirmed") from exc
-                        retryable = {
-                            "RATE_LIMITED",
-                            "UNAVAILABLE",
-                            "DEADLINE_EXCEEDED",
-                            "colab_upstream_timeout",
-                            "colab_upstream_error",
-                            "colab_runtime_creation_unconfirmed",
-                        }
-                        if attempt == 3 or exc.code not in retryable:
-                            raise
-                        uncertain_create = uncertain_create or (name == "create_runtime" and exc.code != "RATE_LIMITED")
-                        await jittered((15 if exc.code == "RATE_LIMITED" else 1) * 2**attempt)
-                raise AssertionError("unreachable retry state")
+                return await _retry_tool(call, name, args, sleep=jittered)
 
             if _list_names(await retry("list_runtimes", {})):
                 raise ColabFailure("colab_runtimes_active", "reconcile the owned runtime before a new allocation")
