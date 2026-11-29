@@ -140,7 +140,7 @@ spec:
                   keycloak) expected_reviewed_policy_hash=f684292a357941c6a41c29f41a8d8af5471dd7f47b08f729193c28a1d66a71d5 ;;
                   observability) expected_reviewed_policy_hash=bc98480fcfafda9fc71b8707689995fabf8aeecd02621d53cd4cb33c3dd4d38d ;;
                   ofz) expected_reviewed_policy_hash=4b4dd587be50f798059261d810285d0ab21701daf41d5fa611d9e688c7496fad ;;
-                  opencode) expected_reviewed_policy_hash=cc8671be21d2e10a2758a97729b76e5da7b8c9793a8500dfc2c7ae7870c06cbc ;;
+                  opencode) expected_reviewed_policy_hash=6860e71208d1a0df41aab4dfb1fec73225b4b5b8a2bdaf595753fe97da14a849 ;;
                   paperless) expected_reviewed_policy_hash=174d06c341da8f594d157ec41b3b2a3c66e98443f15243c29a73f3c54effca99 ;;
                   pelican) expected_reviewed_policy_hash=d67eb7e0bb254c9ce30e2338ca2ab4bbf6b2d802d0f56a54543b270c7b0bb959 ;;
                   proompteng) expected_reviewed_policy_hash=b869ee0dcb75f3071ce3bedeed428e281dd9cc1d49a469a62041ce395bf74e73 ;;
@@ -164,7 +164,9 @@ spec:
                     jq -e --arg namespace "$namespace" '
                       .spec.podSelector == (
                         if $namespace == "agents" then
-                          {"matchExpressions":[{"key":"app.kubernetes.io/name","operator":"NotIn","values":["auto-ontology-sync","agents-observability-query"]},{"key":"agents.proompteng.ai/provider","operator":"NotIn","values":["codex","google"]}]}
+                          {"matchExpressions":[{"key":"app.kubernetes.io/name","operator":"NotIn","values":["auto-ontology-sync","agents-observability-query","agents-memory-mcp-gateway"]},{"key":"agents.proompteng.ai/provider","operator":"NotIn","values":["codex","google"]},{"key":"agents.proompteng.ai/run-uid","operator":"DoesNotExist"}]}
+                        elif $namespace == "synthesis" then
+                          {"matchExpressions":[{"key":"agents.proompteng.ai/run-uid","operator":"DoesNotExist"}]}
                         else {} end
                       ) and
                       (.spec.policyTypes | sort) == ["Egress", "Ingress"] and

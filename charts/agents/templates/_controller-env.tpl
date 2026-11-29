@@ -29,6 +29,10 @@
 {{- if .Values.controller.enabled -}}
 - name: AGENTS_CONTROLLER_NAMESPACES
   value: {{ include "agents.controllerNamespaces" . | quote }}
+{{- if .Values.memoryMcpGateway.enabled }}
+- name: AGENTS_MEMORY_MCP_URL
+  value: {{ printf "http://%s.%s.svc.cluster.local:8080/mcp" (include "agents.memoryMcpName" .) (.Values.namespaceOverride | default .Release.Namespace) | quote }}
+{{- end }}
 - name: AGENTS_CONTROLLER_CONCURRENCY_NAMESPACE
   value: {{ .Values.controller.concurrency.perNamespace | default 10 | quote }}
 - name: AGENTS_CONTROLLER_CONCURRENCY_AGENT

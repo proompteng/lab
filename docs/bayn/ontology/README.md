@@ -5,6 +5,11 @@ catalog. Its links pin each definition and analysis to merged evidence. This cat
 it for execution, readiness, risk, reconciliation, or capital authority. A replay benchmark, catalog tag, or audit
 result cannot authorize an order.
 
+The Agents ontology CronJob does not publish this seed. For experiment history, use the reviewed
+[Git ledger](../../../services/bayn/research/experiments/ledger.jsonl). Bayn does not define a
+`public.research_experiments` relation. Do not schedule catalog publication against that name before a
+reviewed, SELECT-only standby projection is available. See the [AgentRun memory loop](../../agents/compounding-memory.md).
+
 ## Onboard the standby and mint a token
 
 1. After the [reviewed Bayn GitOps rollout](../../release-automation.md), verify the [cluster identity and context](../../runbooks/galactic-kubernetes-access.md).
