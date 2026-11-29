@@ -239,3 +239,26 @@ def test_rate_limited_requests_retry_the_same_id():
     assert asyncio.run(retry(call, "create_runtime", {"requestId": "same"}, sleep)) == {"ok": True}
     assert delays == [15, 30, 60]
     assert ids == ["same"] * 4
+
+
+def test_gat_inference_does_not_cross_the_refit_boundary(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from bayn_research.models.alpha39_sec_gat import REFIT, WARMUP, Features, Forecaster
+
+    n = WARMUP + REFIT + 8
+    bars = np.full((n, 4, 4), 100.0)
+    values = torch.arange(n, dtype=torch.float32)[:, None, None].expand(n, 4, 20).clone()
+    available = torch.ones((n, 4), dtype=torch.bool)
+    model = Forecaster(
+        Features(available, available, values, torch.ones((n, 4, 4)), torch.zeros((n, 4)), torch.arange(4))
+    )
+
+    class SeedProbe(torch.nn.Module):
+        def forward(self, inputs, _graph):
+            return inputs[..., 0]
+
+    monkeypatch.setattr(model, "_fit", lambda *_: (SeedProbe(),) * 5)
+    forecast, cuts, _ = model.predict(bars, np.ones(n, dtype=bool), 2)
+    assert list(cuts) == [WARMUP, WARMUP + REFIT]
+    assert forecast[:WARMUP].isnan().all()
+    torch.testing.assert_close(forecast[WARMUP:], values[WARMUP:, :, 0])

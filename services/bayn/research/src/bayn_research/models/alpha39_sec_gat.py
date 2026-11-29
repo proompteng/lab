@@ -376,7 +376,12 @@ class Forecaster:
                 if model == 2:
                     ensemble = torch.stack(
                         [
-                            torch.cat([m(cols[p : p + 16], self.prior[p : p + 16]) for p in range(cut, end, 16)])
+                            torch.cat(
+                                [
+                                    m(cols[p : min(p + 16, end)], self.prior[p : min(p + 16, end)])
+                                    for p in range(cut, end, 16)
+                                ]
+                            )
                             for m in live_models
                         ]
                     )

@@ -216,9 +216,9 @@ def _formal_packet(work: Path):
     if (
         not np.array_equal(arrays["dates"], panel.dates)
         or arrays["families"].tolist() != ids
-        or arrays["returns"].shape != (len(TRIALS), len(COSTS), len(panel.dates))
-        or not np.isfinite(arrays["returns"]).all()
-        or (arrays["returns"] <= -1).any()
+        or arrays["family_0bp"].shape != (len(TRIALS), len(panel.dates))
+        or arrays["primary_costs"].shape != (len(COSTS), len(panel.dates))
+        or any(not np.isfinite(arrays[k]).all() or (arrays[k] <= -1).any() for k in ("family_0bp", "primary_costs"))
     ):
         raise ValueError("unexpected GPU trial family or return paths")
     return panel, canonical, gpu, arrays, ids, registration
@@ -246,7 +246,7 @@ def formal(work: Path) -> dict:
         defer_unquoted=True,
         record_order_units=True,
     )
-    np.testing.assert_allclose(verified.returns, arrays["returns"][selected], rtol=1e-9, atol=2e-12)
+    np.testing.assert_allclose(verified.returns, arrays["primary_costs"], rtol=1e-9, atol=2e-12)
     for bp, returns in zip(COSTS, verified.returns, strict=True):
         stats = performance(returns, 252)
         for metric in ("sharpe", "cagr", "maxDrawdown"):
@@ -288,8 +288,8 @@ def formal(work: Path) -> dict:
             "bornAt": born.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         },
         "registeredCohort": record["cohort"],
-        "candidateReturns": arrays["returns"][selected, 0].tolist(),
-        "familyReturnMatrix": arrays["returns"][:, 0].tolist(),
+        "candidateReturns": arrays["family_0bp"][selected].tolist(),
+        "familyReturnMatrix": arrays["family_0bp"].tolist(),
         "incumbentSleeveReturns": panel.baseline.T.tolist(),
         "incumbentPortfolioReturns": panel.baseline.mean(1).tolist(),
         "totalTrialsEvaluated": len(TRIALS),
@@ -332,7 +332,7 @@ def publish(work: Path) -> dict:
         "gpu.json": upload_receipt(cuda / "gpu.json", EXPERIMENT),
     }
     for path in (
-        *(cuda / name for name in ("gpu.json", "transport.json", "checkpoint.npz", "family.npz")),
+        *(cuda / name for name in ("gpu.json", "transport.json", "encoding.json", "checkpoint.npz", "family.npz")),
         *(
             formal / name
             for name in ("recursive.json", "shadow-control.json", "shadow-with-alpha39.json", "diagnostics.json")

@@ -284,6 +284,11 @@ def _checkpoint(study: Study, train: np.ndarray) -> dict:
     }
 
 
+def _surface_sharpe(rows: torch.Tensor) -> list:
+    raw = (252**0.5 * rows.mean(dim=-1) / rows.std(dim=-1, correction=1)).cpu().numpy()
+    return [[float(value) if np.isfinite(value) else None for value in row] for row in raw]
+
+
 def _score(panel: Panel, device: torch.device, commit: str) -> None:
     from bayn_research.kernels.opening_batch import replay_cuda
 
@@ -319,6 +324,8 @@ def _score(panel: Panel, device: torch.device, commit: str) -> None:
             args = {"review": review, "targets": planned[review]}
         print("Finished", trial_id(trial), flush=True)
     phase_returns = torch.stack(averaged)
+    tape_returns = torch.stack(scored)
+    primary = TRIALS.index(PRIMARY)
     baseline = torch.as_tensor(panel.baseline.mean(axis=1), device=device)
     differential = (0.75 * baseline + 0.25 * phase_returns).log1p() - baseline.log1p()
     boot = bootstrap(differential)
@@ -328,8 +335,8 @@ def _score(panel: Panel, device: torch.device, commit: str) -> None:
         "family.npz",
         dates=panel.dates,
         families=np.asarray([trial_id(t) for t in TRIALS]),
-        returns=torch.stack(scored).cpu().numpy(),
-        phase_returns=phase_returns.cpu().numpy(),
+        family_0bp=tape_returns[:, 0].cpu().numpy(),
+        primary_costs=tape_returns[primary].cpu().numpy(),
         **args,
     )
     result = {
@@ -355,6 +362,11 @@ def _score(panel: Panel, device: torch.device, commit: str) -> None:
         "risk": risk,
         "phase_stale_holding_sessions": modeled_stale,
         "bootstrap": boot,
+        "trial_sharpe": {
+            "order": [trial_id(t) for t in TRIALS],
+            "base": _surface_sharpe(tape_returns),
+            "phase_42": _surface_sharpe(phase_returns),
+        },
         "primary_gpu_vs_opening_replay_parity": True,
     }
     json_file(Path("gpu.json"), result)
@@ -370,7 +382,7 @@ def _canonical(panel: Panel, device: torch.device, commit: str) -> None:
     symbols = tuple(panel.symbols.tolist())
     original = Study(panel.bars, forecast)
     with np.load("family.npz", allow_pickle=False) as d:
-        prior = {name: d[name] for name in ("review", "targets", "returns")}
+        prior = {name: d[name] for name in ("review", "targets")}
     start = time.monotonic()
     trial_hashes = {}
 

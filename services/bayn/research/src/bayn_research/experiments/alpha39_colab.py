@@ -54,7 +54,7 @@ async def retry(call: ToolCall, method: str, args: dict, sleep=asyncio.sleep) ->
         try:
             return await call(method, args)
         except ColabFailure as exc:
-            if exc.code == "RATE_LIMITED":
+            if exc.code == "RATE_LIMITED" or (method == "execute_code" and exc.code == "RESOURCE_EXHAUSTED"):
                 delay = next(rate_delays, None)
             elif exc.code in UNKNOWN_OUTCOME:
                 unknown_create |= method == "create_runtime"
@@ -320,34 +320,55 @@ async def launch(work: Path, *, wait_for_inputs: bool) -> dict:
             print(f"Uploading {local} ({(work / local).stat().st_size} bytes)", flush=True)
             await write_remote(execute, work / local, remote)
         print("Starting the full ALPHA-39 CUDA workload", flush=True)
-        for phase in ("encode", "score", "canonical"):
-            reply = await execute(
-                "from pathlib import Path\n"
-                "import zipfile\n"
-                "assert packages.wait(timeout=90) == 0, Path('/tmp/alpha39-packages.log').read_text()[-3000:]\n"
-                "root = Path('/tmp/alpha39')\n"
-                "if not root.exists():\n"
-                "    root.mkdir()\n"
-                "    with zipfile.ZipFile('worker.zip') as z: z.extractall(root)\n"
-                "os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'\n"
-                "os.environ['TOKENIZERS_PARALLELISM'] = 'false'\n"
-                "os.environ['PYTHONPATH'] = str(root / 'src') + ':/tmp/alpha39-deps'\n"
-                f"log = Path('alpha39-{phase}.log')\n"
-                "with log.open('w') as f:\n"
-                "    proc = subprocess.run([sys.executable, '-m', "
-                f"'bayn_research.experiments.alpha39_gpu', {phase!r}, {registration['input_sha256']!r}, "
-                f"{registration['commit']!r}], stdout=f, stderr=subprocess.STDOUT)\n"
-                "assert proc.returncode == 0, log.read_text()[-4000:]\n"
-                "print(log.read_text().splitlines()[-1])"
+        files = {}
+        for phase, names in (
+            ("encode", ("encoding.json",)),
+            ("score", ("gpu.json", "checkpoint.npz", "family.npz")),
+            ("canonical", ("canonical.json",)),
+        ):
+            reply = await execute(f"""
+import zipfile
+assert packages.wait(timeout=90) == 0, Path('/tmp/alpha39-packages.log').read_text()[-3000:]
+root = Path('/tmp/alpha39')
+if not root.exists():
+    root.mkdir()
+    with zipfile.ZipFile('worker.zip') as z:
+        z.extractall(root)
+os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
+os.environ['TOKENIZERS_PARALLELISM'] = 'false'
+os.environ['PYTHONPATH'] = str(root / 'src') + ':/tmp/alpha39-deps'
+log = Path('alpha39-{phase}.log')
+with log.open('w') as f:
+    job = subprocess.Popen(
+        [sys.executable, '-m', 'bayn_research.experiments.alpha39_gpu',
+         {phase!r}, {registration["input_sha256"]!r}, {registration["commit"]!r}],
+        stdout=f, stderr=subprocess.STDOUT)
+print(json.dumps({{'pid': job.pid}}))
+""")
+            pid = json.loads(reply["stdout"].strip())["pid"]
+            while True:
+                await asyncio.sleep(20)
+                reply = await execute(f"""
+assert job.pid == {pid!r}
+rc = job.poll()
+print(json.dumps({{'returncode': rc, 'log': log.read_text()[-4000:] if rc else ''}}))
+""")
+                status = json.loads(reply["stdout"].strip())
+                if status["returncode"] is not None:
+                    if status["returncode"] != 0:
+                        raise ColabFailure("alpha39_gpu_stage_failed", f"{phase}: {status['log']}")
+                    break
+            print(f"CUDA {phase} complete", flush=True)
+            index = await execute(
+                f"print(json.dumps({{name:[Path(name).stat().st_size, "
+                f"hashlib.sha256(Path(name).read_bytes()).hexdigest()] for name in {names!r}}}))"
             )
-            print(f"CUDA {phase}: {reply['stdout'].strip()}", flush=True)
-        names = ("gpu.json", "canonical.json", "checkpoint.npz", "family.npz")
-        reply = await execute(
-            f"print(json.dumps({{name:[Path(name).stat().st_size, "
-            f"hashlib.sha256(Path(name).read_bytes()).hexdigest()] for name in {names!r}}}))"
-        )
-        index = json.loads(reply["stdout"].strip())
-        files = {name: await read_remote(execute, out, name, index[name]) for name in names}
+            for name, meta in json.loads(index["stdout"].strip()).items():
+                if name not in names:
+                    raise ColabFailure("alpha39_bad_artifact_manifest", name)
+                files[name] = await read_remote(execute, out, name, meta)
+            if not set(names) <= files.keys():
+                raise ColabFailure("alpha39_bad_artifact_manifest", phase)
         return {
             **device,
             "input_sha256": registration["input_sha256"],
