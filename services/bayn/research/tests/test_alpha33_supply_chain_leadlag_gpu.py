@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
+import json
+import sys
+import zipfile
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from bayn_research.experiments import alpha33_supply_chain_leadlag_gpu as model
 from bayn_research.experiments import alpha33_workload as workload
+from bayn_research.experiments import run_alpha33
 from bayn_research.validation.portfolio import OpeningReplay
 
 
@@ -249,3 +257,89 @@ def test_stationary_bootstrap_pairs_each_candidate_draw_with_its_incumbent_sessi
         paired = run["paired_log_growth_lift_5bp"]
         assert max(abs(paired[key]) for key in ("p025", "median", "p975")) < 1e-15
         assert run["sharpe_5bp"]["median"] > run["sharpe_10bp"]["median"]
+
+
+@pytest.mark.parametrize(
+    ("device", "cuda_version"),
+    [
+        ("NVIDIA H100 80GB HBM3", "13.0"),
+        ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "13.0"),  # G4 is a Colab alias.
+        ("NVIDIA A100-SXM4-80GB", "13.0"),
+        ("NVIDIA L4", "13.0"),
+        ("Tesla T4", "13.0"),
+        (None, "13.0"),
+        ("AMD Instinct MI300X", None),
+    ],
+)
+def test_gpu_command_uses_auto_and_admits_real_cuda_without_a_model_name_match(
+    monkeypatch, tmp_path, device, cuda_version
+):
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as file:
+        file.writestr("equities.npz", b"test equities")
+    raw = archive.getvalue()
+    digest = hashlib.sha256(raw).hexdigest()
+    checkpoint = b"CUDA checkpoint"
+    monkeypatch.setattr(run_alpha33.Payload, "remote_path", str(tmp_path / "remote.zip"))
+    monkeypatch.setattr(
+        run_alpha33,
+        "payload_for",
+        lambda _path, *, chunk_bytes: run_alpha33.Payload(raw, digest, model.LAST, 1, chunk_bytes=chunk_bytes),
+    )
+    monkeypatch.setattr(sys, "argv", ["run_alpha33", "gpu", "unused-input.npz", str(tmp_path)])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: device is not None, get_device_name=lambda _: device),
+            version=SimpleNamespace(cuda=cuda_version),
+        ),
+    )
+
+    def print_receipt(source, _checkpoint, expected_accelerator, payload_sha256):
+        assert source.read() == b"test equities"
+        assert expected_accelerator in device.split()  # The digest-pinned workload's device check.
+        print(
+            json.dumps(
+                {
+                    "schema": "bayn.alpha33.cuda-receipt.v1",
+                    "payload_sha256": payload_sha256,
+                    "calendar": {"first": model.FIRST, "last": model.LAST, "sessions": model.SESSIONS},
+                    "scope": {
+                        "names": len(model.SYMBOLS),
+                        "gics_sectors": len(model.SECTORS),
+                        "crypto": 0,
+                        "sealed_looks": 0,
+                    },
+                    "gpu": device,
+                    "checkpoint": {"bytes": len(checkpoint), "sha256": hashlib.sha256(checkpoint).hexdigest()},
+                    "timing": {},
+                }
+            )
+        )
+
+    async def execute(code):
+        if code.startswith("from base64 import b64encode"):
+            return {"stdout": base64.b64encode(checkpoint).decode("ascii")}
+        with redirect_stdout(io.StringIO()) as stdout:
+            exec(code, {})  # The exact upload and launch snippets that the bridge sends to Colab.
+        return {"stdout": stdout.getvalue()}
+
+    async def run_bridge(run, *, accelerator, lease_minutes=30, pace_opaque_execute_errors):
+        assert (accelerator, lease_minutes, pace_opaque_execute_errors) == ("auto", 60, True)
+        return {**await run(execute), "runtimes_after_cleanup": []}
+
+    monkeypatch.setattr(workload, "print_receipt", print_receipt)
+    monkeypatch.setattr(run_alpha33, "run_workload_on_bridge", run_bridge)
+    if device is None or cuda_version is None:
+        with pytest.raises(ValueError, match="requires a CUDA GPU"):
+            run_alpha33.main()
+        assert not (tmp_path / "gpu-receipt.json").exists()
+    else:
+        run_alpha33.main()
+        receipt = json.loads((tmp_path / "gpu-receipt.json").read_text())
+        assert receipt["gpu"] == device
+        assert receipt["upload"]["chunk_bytes"] == 184_320
+        assert (tmp_path / "gpu-checkpoint.npz").read_bytes() == checkpoint

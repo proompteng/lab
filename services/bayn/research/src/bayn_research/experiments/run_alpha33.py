@@ -15,11 +15,7 @@ import numpy as np
 
 from bayn_research.experiments import alpha33_supply_chain_leadlag_gpu as model
 from bayn_research.experiments import alpha33_workload as workload
-from bayn_research.playground.colab_runner import (
-    ALLOCATION_REJECTIONS,
-    Payload,
-    run_workload_on_bridge,
-)
+from bayn_research.playground.colab_runner import Payload, run_workload_on_bridge
 from bayn_research.playground.dev_pack import open_pack, sha256_file
 
 RESEARCH = Path(__file__).resolve().parents[3]
@@ -122,7 +118,7 @@ def _stdout(result: dict) -> str:
     return value.strip()
 
 
-async def run_colab(equities: Path, output: Path, accelerator: str) -> dict:
+async def run_colab(equities: Path, output: Path) -> dict:
     payload = payload_for(equities, chunk_bytes=CHUNK_BYTES)
     checkpoint = f"/tmp/alpha33-{payload.sha256}.npz"
     local_checkpoint = output / "gpu-checkpoint.npz"
@@ -134,7 +130,7 @@ async def run_colab(equities: Path, output: Path, accelerator: str) -> dict:
             await execute(code)
             if index < payload.chunk_count and index % payload.chunk_pause_every == 0:
                 await asyncio.sleep(payload.chunk_pause_seconds)
-        print(f"Uploaded {payload.chunk_count} chunks; starting {accelerator} sweep.", flush=True)
+        print(f"Uploaded {payload.chunk_count} chunks; starting CUDA sweep.", flush=True)
         launch = f"""
 import hashlib, io, json, os, sys, traceback, zipfile
 from pathlib import Path
@@ -144,16 +140,23 @@ if hashlib.sha256(p.read_bytes()).hexdigest() != {payload.sha256!r}:
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 sys.path.insert(0, str(p))
 try:
+    import torch
     from bayn_research.experiments.alpha33_workload import print_receipt
+
+    if not torch.cuda.is_available() or torch.version.cuda is None:
+        raise ValueError("ALPHA-33 requires a CUDA GPU")
+    # The digest-pinned workload checks an observed name token. Allocation aliases like G4
+    # need not appear in the CUDA name, which the receipt records in full.
+    device_token = torch.cuda.get_device_name(0).split()[0]
     with zipfile.ZipFile(p) as archive:
         equity_input = io.BytesIO(archive.read("equities.npz"))
-        print_receipt(equity_input, Path({checkpoint!r}), {accelerator!r}, {payload.sha256!r})
+        print_receipt(equity_input, Path({checkpoint!r}), device_token, {payload.sha256!r})
 except Exception:
     print(json.dumps({{"runtime_error": traceback.format_exc(limit=8)}}))
 """
         reply = json.loads(_stdout(await execute(launch)).splitlines()[-1])
         if "runtime_error" in reply:
-            raise ValueError(f"Colab {accelerator} workload failed:\n{reply['runtime_error']}")
+            raise ValueError(f"Colab CUDA workload failed:\n{reply['runtime_error']}")
         if (
             reply["schema"] != "bayn.alpha33.cuda-receipt.v1"
             or reply["payload_sha256"] != payload.sha256
@@ -178,11 +181,11 @@ with open({checkpoint!r}, "rb") as f:
         return {**reply, "checkpoint_data": data}
 
     print(
-        f"Colab {accelerator}: {len(payload.packed)} bytes in {payload.chunk_count} equity-only upload calls.",
+        f"Colab: {len(payload.packed)} bytes in {payload.chunk_count} equity-only upload calls.",
         flush=True,
     )
     # This bridge owns the try/finally cleanup, handles SIGTERM, and fails unless list_runtimes is empty.
-    receipt = await run_workload_on_bridge(run, accelerator=accelerator, pace_opaque_execute_errors=True)
+    receipt = await run_workload_on_bridge(run, accelerator="auto", lease_minutes=60, pace_opaque_execute_errors=True)
     if receipt["runtimes_after_cleanup"] != []:
         raise ValueError("Colab runtime cleanup is unconfirmed")
     with local_checkpoint.open("xb") as handle:
@@ -208,7 +211,6 @@ def main() -> None:
     gpu = sub.add_parser("gpu")
     gpu.add_argument("equities", type=Path)
     gpu.add_argument("output", type=Path)
-    gpu.add_argument("--l4-allocation-rejection", choices=sorted(ALLOCATION_REJECTIONS))
     cpu = sub.add_parser("cpu-reference")
     cpu.add_argument("equities", type=Path)
     cpu.add_argument("output", type=Path)
@@ -222,8 +224,7 @@ def main() -> None:
         receipt["data"] = registration["data"]
         write_json(args.output, receipt)
     else:
-        accelerator = "T4" if args.l4_allocation_rejection else "L4"
-        receipt = asyncio.run(run_colab(args.equities, args.output, accelerator))
+        receipt = asyncio.run(run_colab(args.equities, args.output))
         print(json.dumps(receipt["timing"], indent=2))
 
 

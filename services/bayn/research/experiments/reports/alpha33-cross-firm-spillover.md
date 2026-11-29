@@ -185,4 +185,6 @@ uv run python -m "$run" gpu "$work/equities.npz" "$work"
 uv run python -m bayn_research.experiments.alpha33_publish "$work" "$work/s3-readbacks.json"
 ```
 
-For numerical reproducibility, fix CPU BLAS and Torch thread counts for both the canonical and formal replays. Use `--l4-allocation-rejection FAILED_PRECONDITION` only after a definite rejection at L4 allocation. Do not use that flag on an upload, timeout, or execution failure.
+For numerical reproducibility, fix CPU BLAS and Torch thread counts for both the canonical and formal replays.
+The GPU command now delegates allocation to the shared Colab runner in `auto` mode and requires a usable CUDA device.
+The timings above describe the original Tesla T4 run, not other accelerator models.
