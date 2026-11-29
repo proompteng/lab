@@ -7,6 +7,7 @@ import json
 import os
 import random
 import signal
+import sys
 import time
 import uuid
 from datetime import timedelta
@@ -105,7 +106,11 @@ async def run(workload: Workload, call: ToolCall, attempts: list[dict], *, lease
             except ColabFailure as exc:
                 if uncertain_create and exc.code in TERMINAL_ALLOCATION:
                     raise ColabFailure("colab_runtime_creation_unconfirmed") from exc
-                if exc.code == "RATE_LIMITED" or (tool == "execute_code" and exc.code == "RESOURCE_EXHAUSTED"):
+                if (
+                    exc.code == "RATE_LIMITED"
+                    or (tool == "create_runtime" and exc.code == "colab_runtime_limit_reached")
+                    or (tool == "execute_code" and exc.code in {"RESOURCE_EXHAUSTED", "colab_upstream_error"})
+                ):
                     delay = next(throttles, None)
                     if delay is None:
                         raise
@@ -132,7 +137,9 @@ async def run(workload: Workload, call: ToolCall, attempts: list[dict], *, lease
             await asyncio.sleep(3)
         rid = f"bayn-exp-{int(time.time()) + lease_minutes * 60}-{uuid.uuid4().hex[:16]}"
         create = {"runtime": {"runtimeSpec": spec}, "runtimeId": rid, "requestId": str(uuid.uuid4())}
+        state["requested_runtime_id"] = rid
         runtime, kernel = None, None
+        print(f"ALPHA-38 requesting {accelerator}/{shape} ({lease_minutes}m)", file=sys.stderr, flush=True)
 
         async def cleanup(runtime: str | None, kernel: str | None, rid: str, state: dict) -> None:
             session_error = None
@@ -165,6 +172,7 @@ async def run(workload: Workload, call: ToolCall, attempts: list[dict], *, lease
                 info = await retry("create_runtime", create)
             except ColabFailure as exc:
                 state["allocation_error"] = exc.code
+                print(f"ALPHA-38 {accelerator}/{shape}: {exc.code}", file=sys.stderr, flush=True)
                 if exc.code not in TERMINAL_ALLOCATION:
                     raise
                 continue

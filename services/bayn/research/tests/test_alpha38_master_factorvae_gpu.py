@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+
+import numpy as np
+import pytest
+
+from bayn_research.data.alpha38 import KEYS, N_STOCKS, Panel, check_dates, load_panel
+from bayn_research.data.etf_regime import ETFS, SECTORS
+from bayn_research.experiments import alpha38_colab as colab
+from bayn_research.playground.colab_runner import ColabFailure
+
+torch = pytest.importorskip("torch")
+
+from bayn_research.experiments.alpha38_gpu import (  # noqa: E402
+    EMBARGO,
+    PURGE,
+    SEEDS,
+    TRIALS,
+    checkpoint_parity,
+    generate_cpcv_splits,
+    make_path,
+    refits,
+    stationary_indices,
+    validate_path,
+)
+from bayn_research.models.alpha38_master_factorvae import Inputs, Master, target  # noqa: E402
+
+
+@pytest.fixture
+def sample() -> Panel:
+    rng = np.random.default_rng(38)
+    dates = (np.datetime64("2020-02-14") + np.arange(82)).astype(str)
+    symbols = (*[f"S{i}" for i in range(N_STOCKS - 1)], "RTX", *ETFS)
+    sectors = tuple(SECTORS[i % len(SECTORS)] for i in range(N_STOCKS))
+    o = 100 * np.exp(rng.normal(0, 0.02, (len(dates), len(symbols))).cumsum(axis=0))
+    c = o * np.exp(rng.normal(0, 0.005, o.shape))
+    bars = np.stack(
+        (o, 1.01 * np.maximum(o, c), 0.99 * np.minimum(o, c), c, rng.uniform(1e3, 1e7, o.shape), (o + c) / 2),
+        axis=-1,
+    )
+    bars[(dates >= "2020-03-31") & (dates <= "2020-04-03"), N_STOCKS - 1] = np.nan
+    accounting = rng.normal(0, 0.02, (len(dates), N_STOCKS, 7))
+    return Panel(dates, symbols, sectors, bars, rng.normal(0, 0.01, (len(dates), 2)), accounting)
+
+
+def test_cutoff_is_checked_before_untrusted_market_arrays():
+    check_dates(np.asarray(["2023-12-28", "2023-12-29"]), full=False)
+    raw = io.BytesIO()
+    members = dict.fromkeys(KEYS, np.asarray([object()], dtype=object))
+    members["dates"] = np.asarray(["2023-12-29", "2024-01-02"])
+    np.savez(raw, **members)
+    raw.seek(0)
+    with pytest.raises(ValueError, match="2023-12-29"):
+        load_panel(raw)
+
+
+def test_mask_excludes_rtx_from_temporal_keys_and_stock_attention(sample):
+    inputs = Inputs.build(sample, sample.bars, torch.device("cpu"))
+    gap = np.flatnonzero((sample.dates >= "2020-03-31") & (sample.dates <= "2020-04-03"))
+    end = gap[-1] + 1
+    x, market, valid, order, last = inputs.window(torch.tensor([gap[-1], end]))
+    assert not valid[0, -1] and valid[1, -1]
+    model = Master(x.shape[-1], market.shape[-1], factorvae=True).eval()
+    with torch.inference_mode():
+        before = model(x, market, valid, order, last)[0]
+        modified = x.clone()
+        modified[0, -1] = 10_000  # unavailable RTX query at the 2020 gap
+        masked_steps = order[1, -1, last[1, -1] + 1 :]
+        modified[1, -1, masked_steps] = 10_000  # unavailable keys in RTX's now-quoted history
+        after = model(modified, market, valid, order, last)[0]
+    assert before[0, -1].item() == 0
+    assert torch.equal(before, after)
+
+
+def test_training_posterior_labels_do_not_change_the_prior_or_eval(sample):
+    inputs = Inputs.build(sample, sample.bars, torch.device("cpu"))
+    args = inputs.window(torch.tensor([60]))
+    model = Master(inputs.stock.shape[-1], inputs.macro.shape[-1], factorvae=True).train()
+    outcome = torch.linspace(-1, 1, N_STOCKS)[None, :]
+    observed = torch.ones_like(outcome, dtype=torch.bool)
+    torch.manual_seed(11)
+    alpha, loss = model(*args, realized=outcome, label_valid=observed)
+    torch.manual_seed(11)
+    changed, changed_loss = model(*args, realized=outcome * -7, label_valid=observed)
+    assert torch.equal(changed, alpha)
+    assert changed_loss != loss
+    assert torch.equal(model.eval()(*args)[0], alpha)
+    with pytest.raises(ValueError, match="training posterior"):
+        model(*args, realized=outcome, label_valid=observed)
+
+
+def test_differentiable_projection_has_exact_neutrality_and_risk_cap(sample):
+    inputs = Inputs.build(sample, sample.bars, torch.device("cpu"))
+    torch.manual_seed(71)
+    alpha = (0.006 * torch.randn(len(sample.dates), N_STOCKS)).requires_grad_()
+    weights = target(
+        alpha, torch.zeros_like(inputs.variance[0]), inputs.variance, inputs.beta, inputs.valid, inputs.sector, 0.0005
+    )
+    constraints = validate_path(weights, inputs)
+    assert constraints["max_gross"] > 0.1
+    assert constraints["max_variance_share"] <= 0.1
+    assert constraints["max_invalid_weight"] == 0
+    assert max(constraints[key] for key in ("max_dollar", "max_sector", "max_beta")) < 1e-12
+    (weights * torch.randn_like(weights)).sum().backward()
+    assert alpha.grad is not None and torch.isfinite(alpha.grad).all() and alpha.grad.abs().sum() > 0
+
+
+def test_fresh_features_and_weights_have_bitwise_unchanged_prefix(sample):
+    pivot = 65
+    bumped = sample.bars.copy()
+    bumped[pivot:, ::2] *= 1.9
+    bumped[pivot:, 1::2] *= 0.6
+    device = torch.device("cpu")
+    days = torch.arange(len(sample.dates))
+    trial = TRIALS["master_factorvae-10bp-R5_deadband"]
+
+    def build(bars):
+        torch.manual_seed(73)
+        features = Inputs.build(sample, bars, device)
+        model = Master(features.stock.shape[-1], features.macro.shape[-1], factorvae=True).eval()
+        with torch.inference_mode():
+            alpha = torch.cat([model(*features.window(block))[0] for block in days.split(8)])
+            return make_path(alpha, features, 41, trial)
+
+    before, mask = build(sample.bars)
+    after, after_mask = build(bumped)
+    assert before[:pivot].numpy().tobytes() == after[:pivot].numpy().tobytes()
+    assert mask[:pivot].tobytes() == after_mask[:pivot].tobytes()
+    assert not torch.equal(before[pivot:], after[pivot:])
+
+
+def test_all_twenty_splits_have_train_only_episodes_and_terminal_labels():
+    dates = 2012
+    folds = generate_cpcv_splits(dates, k_test_groups=3, purge_sessions=PURGE, embargo_sessions=EMBARGO)
+    assert len(folds) == 20 and len(TRIALS) == 12 and len(SEEDS) == 5
+    for split in folds:
+        allowed = np.zeros(dates, dtype=bool)
+        allowed[split.train_indices] = True
+        for cadence in (5, 21, 63):
+            schedule = refits(allowed, cadence)
+            assert schedule
+            for fit in schedule:
+                for start in fit.starts:
+                    end = start + 3 * cadence + 1
+                    assert allowed[start : end + 1].all() and end <= fit.date - PURGE
+
+
+def test_stationary_resample_wraps_when_resets_are_rare():
+    generator = torch.Generator().manual_seed(38)
+    draws = stationary_indices(2, 9, 10_000_000, torch.device("cpu"), generator)
+    assert (draws[:, 1:] == (draws[:, :-1] + 1) % 9).all()
+    assert (draws >= 0).all() and (draws < 9).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device; production checkpoint checked on Colab")
+def test_five_gpu_checkpoint_states_reproduce_causal_predictions(sample, tmp_path):
+    device = torch.device("cuda")
+    data = Inputs.build(sample, sample.bars, device)
+
+    def load_model():
+        return Master(data.stock.shape[-1], data.macro.shape[-1], factorvae=True).to(device).eval()
+
+    models = []
+    for seed in SEEDS:
+        torch.manual_seed(seed)
+        models.append(load_model())
+    path = tmp_path / "checkpoints.pt"
+    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+    result = checkpoint_parity(models, load_model, data, dtype, path, torch.tensor([60, 61], device=device), 41)
+    assert path.stat().st_size == result["bytes"]
+    assert result["parity"] is True and result["prediction_count"] == 5 * 2 * N_STOCKS
+
+
+def test_colab_exact_fallback_order_and_cleanup_even_if_compute_fails(monkeypatch):
+    attempted, pauses, closed = [], [], []
+    active = []
+    expected = [("H100", "SHAPE_STANDARD"), ("G4", "SHAPE_STANDARD"), ("A100", "SHAPE_HIGHMEM")]
+    specs = [dict(accelerator=a, shape=s, variant="VARIANT_GPU") for a, s in expected]
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    async def call(name, args):
+        if name == "list_runtime_specs":
+            return {"runtimeSpecs": [{"key": spec, "eligible": True} for spec in specs]}
+        if name == "list_runtimes":
+            return {"runtimes": [{"name": owned} for owned in active]}
+        if name == "create_runtime":
+            spec = args["runtime"]["runtimeSpec"]
+            attempted.append((spec["accelerator"], spec["shape"]))
+            assert spec["variant"] == "VARIANT_GPU"
+            assert 3_598 <= int(args["runtimeId"].split("-")[2]) - int(colab.time.time()) <= 3_600
+            if len(attempted) < 3:
+                raise ColabFailure("FAILED_PRECONDITION")
+            active.append("runtimes/" + args["runtimeId"])
+            return {"name": active[0]}
+        if name == "create_session":
+            return {"name": active[0] + "/sessions/alpha38"}
+        if name == "execute_code":
+            return {"stdout": json.dumps("NVIDIA A100-SXM4-80GB")}
+        if name == "delete_runtime":
+            active.remove(args["name"])
+        closed.append(name)
+        return {}
+
+    async def work(_execute):
+        raise RuntimeError("compute failed")
+
+    monkeypatch.setattr(colab.asyncio, "sleep", sleep)
+    with pytest.raises(RuntimeError, match="compute failed"):
+        asyncio.run(colab.run(work, call, [], lease_minutes=60))
+    assert attempted == expected and pauses == [3, 3]
+    assert active == [] and closed == ["delete_session", "delete_runtime"]

@@ -23,6 +23,7 @@ from bayn_research.playground.colab_runner import ColabFailure, Payload
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
 REMOTE_SOURCES = (
+    "__init__.py",
     "data/alpha38.py",
     "data/dev_cube.py",
     "data/etf_regime.py",
@@ -169,7 +170,7 @@ bundle = Path({payload.remote_path!r}).read_bytes()
 if hashlib.sha256(bundle).hexdigest() != {payload.sha256!r}:
     raise ValueError("ALPHA-38 payload SHA-256 mismatch")
 temp = tempfile.TemporaryDirectory(prefix='alpha38-')
-work = Path(temp.name)
+work = Path(temp.name) / 'services' / 'bayn' / 'research'
 with zipfile.ZipFile(io.BytesIO(bundle)) as source:
     source.extractall(work)
 sys.path.insert(0, str(work / 'src'))

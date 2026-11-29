@@ -111,7 +111,7 @@ def episode_loss(model: Master, inputs: Inputs, labels: Outcomes, starts: Tensor
     days = starts[:, None] + torch.arange(REVIEWS, device=device) * cadence
     signal = days.flatten()
     opening = signal + 1
-    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
     with torch.autocast("cuda", dtype=dtype):
         if trial.factorvae:
             rv = labels.open_returns[opening].float()
@@ -193,7 +193,7 @@ class Study:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.set_num_threads(2)
         self.device = torch.device("cuda")
-        self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        self.dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
         self.panel = panel
         self.inputs = Inputs.build(panel, panel.bars, self.device)
         self.labels = Outcomes.build(panel, panel.bars, self.device)
@@ -447,7 +447,7 @@ def validate_path(weights: Tensor, inputs: Inputs) -> dict:
     energy = weights.square() * inputs.variance
     share = energy.amax(dim=1) / energy.sum(dim=1).clamp_min(1e-100)
     dollar, sector, beta, gross, risk, invalid = [
-        float(x)
+        float(x.detach())
         for x in (
             weights.sum(dim=1).abs().max(),
             (weights @ inputs.sector).abs().max(),
