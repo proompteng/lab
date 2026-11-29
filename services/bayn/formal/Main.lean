@@ -1134,6 +1134,19 @@ def evaluate (json : Json) : Except String Json := do
     return Json.mkObj [
       ("selectedCount", toJson (eBhSelectedCount initialWealth alphaNum alphaDenom wealths))
     ]
+  | "eBhSelectNormalized" =>
+    let alphaNum ← match json.getObjVal? "alphaNum" with
+      | .ok _ => readNatural json "alphaNum"
+      | .error _ => pure 1
+    let alphaDenom ← readNatural json "alphaDenom"
+    let values ← (← (← json.getObjVal? "values").getArr?).toList.mapM fun row => do
+      return {
+        wealth := ← readNatural row "wealth"
+        initialWealth := ← readNatural row "initialWealth"
+      : NormalizedEValue }
+    return Json.mkObj [
+      ("selectedCount", toJson (eBhSelectedCountNormalized alphaNum alphaDenom values))
+    ]
   | "compoundingKernel" =>
     let scale ← readNatural json "scale"
     let wealth ← readNatural json "wealth"
@@ -1191,6 +1204,17 @@ def evaluate (json : Json) : Except String Json := do
         (← readNatural json "maxCollarBps")
         (← readNatural json "atrMultipleBps")
       return Json.mkObj [("collarScaled", toJson (toString collar))]
+    | "noiseAreaQuantizedStopLimit" =>
+      let limit := noiseAreaQuantizedStopLimit
+        (← json.getObjValAs? Bool "long")
+        (← readNatural json "stopPriceMicros")
+        (← readNatural json "atr14Micros")
+        (← readNatural json "minCollarBps")
+        (← readNatural json "maxCollarBps")
+        (← readNatural json "atrMultipleBps")
+        (← readNatural json "bpsScale")
+        (← readNatural json "tickMicros")
+      return Json.mkObj [("stopLimitPriceMicros", toJson (toString limit))]
     | "noiseAreaShares" =>
       let shares := noiseAreaEntryShares
         (← readNatural json "budget")

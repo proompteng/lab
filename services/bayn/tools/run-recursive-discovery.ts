@@ -2,6 +2,12 @@ import { readFileSync } from 'node:fs'
 import { Result, Schema } from 'effect'
 
 import {
+  EBhCandidateSchema,
+  RegisteredCohortSchema,
+  unsafeBrandStoppedEValue,
+  type RegisteredCohort,
+} from '../src/system-assessment/sequential-confidence'
+import {
   CandidateBirthManifestSchema,
   evaluateRecursiveCandidate,
   type CandidateBirthManifest,
@@ -10,12 +16,14 @@ import {
 const DiscoveryCliInputSchema = Schema.fromJsonString(
   Schema.Struct({
     manifest: CandidateBirthManifestSchema,
+    registeredCohort: RegisteredCohortSchema,
     candidateReturns: Schema.Array(Schema.Finite),
     familyReturnMatrix: Schema.Array(Schema.Array(Schema.Finite)),
     incumbentSleeveReturns: Schema.Array(Schema.Array(Schema.Finite)),
     incumbentPortfolioReturns: Schema.Array(Schema.Finite),
     totalTrialsEvaluated: Schema.Int.check(Schema.isGreaterThan(0)),
     prospectiveReturnDiffsMicros: Schema.optional(Schema.Array(Schema.String)),
+    cohortPeerSelectorEValues: Schema.optional(Schema.Array(EBhCandidateSchema)),
   }),
 )
 
@@ -58,16 +66,23 @@ const runDemo = () => {
     cohortAlphaDenominator: 40,
     bornAt: '2026-10-01T13:30:00.000Z',
   }
+  const demoCohort: RegisteredCohort = {
+    cohortId: 'demo-cohort-1',
+    memberIds: ['demo-ortho-alpha', 'demo-overcap'],
+    alphaNumerator: 1,
+    alphaDenominator: 40,
+  }
   const results = [
     Result.getOrThrow(
       evaluateRecursiveCandidate({
         manifest: baseManifest,
+        registeredCohort: demoCohort,
         candidateReturns: ortho,
         familyReturnMatrix: [ortho, noise],
         incumbentSleeveReturns: [inc1, inc2],
         incumbentPortfolioReturns: incPort,
         totalTrialsEvaluated: 6,
-        prospectiveReturnDiffsMicros: Array.from({ length: 150 }, (_, i) => (i % 2 === 0 ? 7_500n : -1_500n)),
+        prospectiveReturnDiffsMicros: Array.from({ length: 180 }, (_, i) => (i % 2 === 0 ? 7_500n : -1_500n)),
       }),
     ),
     Result.getOrThrow(
@@ -78,6 +93,7 @@ const runDemo = () => {
           targetAumUsd: 50_000_000_000,
           referenceAdvUsd: 100_000_000,
         },
+        registeredCohort: demoCohort,
         candidateReturns: ortho,
         familyReturnMatrix: [ortho, noise],
         incumbentSleeveReturns: [inc1, inc2],
@@ -97,6 +113,7 @@ if (arg === '--demo' || arg === undefined) {
   const evaluation = Result.getOrThrow(
     evaluateRecursiveCandidate({
       manifest: decoded.manifest,
+      registeredCohort: decoded.registeredCohort,
       candidateReturns: decoded.candidateReturns,
       familyReturnMatrix: decoded.familyReturnMatrix,
       incumbentSleeveReturns: decoded.incumbentSleeveReturns,
@@ -105,6 +122,14 @@ if (arg === '--demo' || arg === undefined) {
       ...(decoded.prospectiveReturnDiffsMicros === undefined
         ? {}
         : { prospectiveReturnDiffsMicros: decoded.prospectiveReturnDiffsMicros.map(BigInt) }),
+      ...(decoded.cohortPeerSelectorEValues === undefined
+        ? {}
+        : {
+            cohortPeerSelectorEValues: decoded.cohortPeerSelectorEValues.map((peer) => ({
+              strategyId: peer.strategyId,
+              selectorEValue: unsafeBrandStoppedEValue(BigInt(peer.eValue.wealth), BigInt(peer.eValue.initialWealth)),
+            })),
+          }),
     }),
   )
   process.stdout.write(`${JSON.stringify(evaluation, null, 2)}\n`)

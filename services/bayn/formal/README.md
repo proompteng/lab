@@ -681,15 +681,17 @@ historical receipt replay. These proofs do not authenticate provider receipts; t
   global-filtration stopped e-value validity (`stopped_supermartingale_valid_e_value`), first-selection witness cumulative
   Wang–Ramdas e-BH FDR control (`e_bh_fdr_control`, `first_selection_witness_fdr`), recursive cohort alpha-budget FDR
   (`cohort_cumulative_fdp_le_sum`), convex e-value mixtures (`e_value_convex_mixture_valid`), Ramdas–Wang peak adjustment
-  (`adjusted_peak_squared_bound`), and heavy-tail rational Catoni e-factors (`catoni_rational_factor_condExp_le`).
-  Raw diagnostic peaks are separated by type from validated selector e-values; Page-CUSUM decay tracking provides an
-  e-detector ARL guarantee rather than a lifetime Type-I error bound.
+  (`adjusted_peak_squared_bound`), per-witness `W0` scale-invariant normalized e-BH (`e_bh_normalized_witness_scale_invariant`),
+  and heavy-tail rational Catoni e-factors (`catoni_rational_factor_condExp_le`).
+  Raw diagnostic peaks are separated by type from validated normalized `{ wealth, initialWealth }` selector e-values;
+  Page-CUSUM decay tracking provides an e-detector ARL guarantee rather than a lifetime Type-I error bound.
 - **Multiplicative compounding kernel and active strategy invariants** (`Bayn/CompoundingKernel.lean`,
   `Bayn/ActiveStrategies.lean`, `BaynProbability.lean`, `src/compounding/kernel.ts`, `conformance/compounding.test.ts`):
   Proves exact integer CPPI drawdown-barrier survival (`cppi_drawdown_barrier_guarantees_survival`,
   `cppi_net_cost_reserved_survival`), quadratic Kelly optimality / half-Kelly efficiency / overbetting destruction,
   certified cubic remainder log-growth bounds (`log_one_plus_quadratic_lower_bound`), capacity drag monotonicity,
-  marginal log-growth orthogonality, `etf-noise-area` breakout mutual exclusion / collar bounds / budget conservation,
+  marginal log-growth orthogonality, `etf-noise-area` breakout mutual exclusion / exact collar bounds / inward tick-quantized
+  stop-limit collar bounds (`noise_area_short_quantized_collar_bounds`) / budget conservation,
   `macro-etf-core` deadband and SHY residual carry, and `protection-close-basis` signed exposure reduction without sign flip.
 - **Two-tier water-filling meta-allocator** (`Bayn/MetaAllocator.lean`, `src/compounding/meta-allocator.ts`,
   `conformance/compounding.test.ts`):

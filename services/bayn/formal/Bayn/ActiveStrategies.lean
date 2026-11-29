@@ -23,6 +23,29 @@ def noiseAreaAdaptiveCollarBpsScaled
   let adaptive := atr14Micros * atrMultipleBps
   min cap (max floor adaptive)
 
+/-- Inward-rounded executable tick-quantized stop-limit price matching `planNoiseAreaProtection`:
+    longs round UP to the nearest tick (toward stop, keeping collar <= cap),
+    shorts round DOWN to the nearest tick (toward stop, keeping collar <= cap). -/
+def quantizeTickDown (price tick : Nat) : Nat :=
+  if tick = 0 then price else (price / tick) * tick
+
+def quantizeTickUp (price tick : Nat) : Nat :=
+  if tick = 0 then price else ((price + tick - 1) / tick) * tick
+
+def noiseAreaQuantizedStopLimit
+    (long : Bool) (stopPriceMicros atr14Micros minCollarBps maxCollarBps atrMultipleBps bpsScale tickMicros : Nat) : Nat :=
+  if bpsScale = 0 ∨ tickMicros = 0 then stopPriceMicros
+  else
+    let collar := noiseAreaAdaptiveCollarBpsScaled stopPriceMicros atr14Micros minCollarBps maxCollarBps atrMultipleBps
+    if long then
+      let rawLimit := stopPriceMicros * bpsScale - collar
+      let ceilLimit := (rawLimit + bpsScale - 1) / bpsScale
+      quantizeTickUp ceilLimit tickMicros
+    else
+      let rawLimit := stopPriceMicros * bpsScale + collar
+      let floorLimit := rawLimit / bpsScale
+      quantizeTickDown floorLimit tickMicros
+
 /-- Whole-share entry allocation matching `planNoiseAreaEntries`:
     `floor(min(floor(budget * weight / totalWeight), remaining) / reservePrice)`. -/
 def noiseAreaEntryShares (budget weight totalWeight remaining reservePrice : Nat) : Nat :=
@@ -135,9 +158,80 @@ theorem accepted_close_strictly_reduces_exposure_without_flip
     simp only [hneq, ↓reduceIte]
     refine ⟨by omega, fun hpos => by omega, fun _ => by omega⟩
 
+/-- **Exact Inward Tick-Quantized Collar Theorem**:
+    For a short exit where `stopPriceMicros` is already tick-aligned, inward quantization
+    (`quantizeTickDown`) guarantees the executable collar `limit - stop` NEVER exceeds `maxCollarBps`,
+    and is ALWAYS within one tick (`tickMicros`) of `minCollarBps`. -/
+theorem noise_area_short_quantized_collar_bounds
+    (stopPriceMicros atr14Micros minCollarBps maxCollarBps atrMultipleBps bpsScale tickMicros : Nat)
+    (hbounds : minCollarBps ≤ maxCollarBps) (hbps : 0 < bpsScale) (htick : 0 < tickMicros)
+    (haligned : stopPriceMicros % tickMicros = 0) :
+    let limit := noiseAreaQuantizedStopLimit false stopPriceMicros atr14Micros minCollarBps maxCollarBps atrMultipleBps bpsScale tickMicros
+    stopPriceMicros ≤ limit ∧
+    (limit - stopPriceMicros) * bpsScale ≤ stopPriceMicros * maxCollarBps ∧
+    stopPriceMicros * minCollarBps ≤ (limit - stopPriceMicros + tickMicros) * bpsScale := by
+  dsimp only
+  unfold noiseAreaQuantizedStopLimit quantizeTickDown
+  have hbne : bpsScale ≠ 0 := Nat.ne_of_gt hbps
+  have htne : tickMicros ≠ 0 := Nat.ne_of_gt htick
+  simp only [hbne, htne, or_self, ↓reduceIte, Bool.false_eq_true]
+  let collar := noiseAreaAdaptiveCollarBpsScaled stopPriceMicros atr14Micros minCollarBps maxCollarBps atrMultipleBps
+  have hcBounds := noise_area_collar_within_bounds stopPriceMicros atr14Micros minCollarBps maxCollarBps atrMultipleBps hbounds
+  let floorLimit := (stopPriceMicros * bpsScale + collar) / bpsScale
+  have hstopLeFloor : stopPriceMicros ≤ floorLimit := by
+    apply (Nat.le_div_iff_mul_le hbps).mpr
+    omega
+  have hstopDiv : (stopPriceMicros / tickMicros) * tickMicros = stopPriceMicros := by
+    have hmod := Nat.div_add_mod stopPriceMicros tickMicros
+    rw [haligned, Nat.add_zero, Nat.mul_comm] at hmod
+    exact hmod
+  have hqGeStop : stopPriceMicros ≤ (floorLimit / tickMicros) * tickMicros := by
+    rw [← hstopDiv]
+    exact Nat.mul_le_mul_right tickMicros (Nat.div_le_div_right hstopLeFloor)
+  have hqLeFloor : (floorLimit / tickMicros) * tickMicros ≤ floorLimit := by
+    rw [Nat.mul_comm]
+    exact Nat.mul_div_le floorLimit tickMicros
+  have hfloorMulLe : floorLimit * bpsScale ≤ stopPriceMicros * bpsScale + collar :=
+    Nat.div_mul_le_self _ _
+  have hfloorAddGt : stopPriceMicros * bpsScale + collar < (floorLimit + 1) * bpsScale := by
+    have hmod := Nat.div_add_mod (stopPriceMicros * bpsScale + collar) bpsScale
+    have hlt := Nat.mod_lt (stopPriceMicros * bpsScale + collar) hbps
+    rw [Nat.mul_comm] at hmod
+    have hadd : (floorLimit + 1) * bpsScale = floorLimit * bpsScale + bpsScale := Nat.succ_mul _ _
+    dsimp only [floorLimit] at hadd ⊢
+    omega
+  have hqPlusTick : floorLimit < (floorLimit / tickMicros) * tickMicros + tickMicros := by
+    have hmod := Nat.div_add_mod floorLimit tickMicros
+    have hlt := Nat.mod_lt floorLimit htick
+    rw [Nat.mul_comm] at hmod
+    omega
+  have hqLeCap : ((floorLimit / tickMicros) * tickMicros - stopPriceMicros) * bpsScale ≤ collar := by
+    have hmul : (floorLimit / tickMicros) * tickMicros * bpsScale ≤ stopPriceMicros * bpsScale + collar :=
+      Nat.le_trans (Nat.mul_le_mul_right bpsScale hqLeFloor) hfloorMulLe
+    have hsub : ((floorLimit / tickMicros) * tickMicros - stopPriceMicros) * bpsScale =
+        (floorLimit / tickMicros) * tickMicros * bpsScale - stopPriceMicros * bpsScale :=
+      Nat.sub_mul _ _ _
+    omega
+  have hqGeFloorMinusTick : collar ≤ ((floorLimit / tickMicros) * tickMicros - stopPriceMicros + tickMicros) * bpsScale := by
+    have h1 : floorLimit + 1 ≤ (floorLimit / tickMicros) * tickMicros + tickMicros := hqPlusTick
+    have h2 : (floorLimit + 1) * bpsScale ≤ ((floorLimit / tickMicros) * tickMicros + tickMicros) * bpsScale :=
+      Nat.mul_le_mul_right bpsScale h1
+    have h3 : ((floorLimit / tickMicros) * tickMicros - stopPriceMicros + tickMicros) * bpsScale + stopPriceMicros * bpsScale =
+        ((floorLimit / tickMicros) * tickMicros + tickMicros) * bpsScale := by
+      rw [← Nat.add_mul]
+      have : (floorLimit / tickMicros) * tickMicros - stopPriceMicros + tickMicros + stopPriceMicros =
+          (floorLimit / tickMicros) * tickMicros + tickMicros := by omega
+      rw [this]
+    omega
+  refine ⟨hqGeStop, Nat.le_trans hqLeCap hcBounds.2, Nat.le_trans hcBounds.1 hqGeFloorMinusTick⟩
+
 theorem reachable_short_protection_close_reduction :
     signedCloseReducesExposure (-5_000_000_000) "BUY" 5_000_000_000 = true ∧
     postCloseInventory (-5_000_000_000) "BUY" 5_000_000_000 = 0 := by
+  decide
+
+theorem reachable_oracle_qqq_stop_limit_tick_rounding :
+    noiseAreaQuantizedStopLimit true 101_990_000 1_000_000 50 150 2500 10000 10_000 = 101_490_000 := by
   decide
 
 end Bayn

@@ -198,6 +198,7 @@ const SelfImprovementGateState = Schema.Struct({
   live2: bool,
   symbolOwner: Schema.Literals(['NONE', 'S1', 'S2']),
   killEpoch: int,
+  globalKilled: bool,
   floorEpoch: int,
   marketAvailable: bool,
   totalReserved: int,
@@ -645,41 +646,51 @@ describe.skipIf(directory === undefined)('TLC reachable states conform to produc
     expect(cases.some((s) => s.state1 === 'Qualified' && !s.live1)).toBe(true)
     expect(cases.some((s) => s.state1 === 'CapitalAuthorized' && s.live1)).toBe(true)
     expect(cases.some((s) => s.state1 === 'Draining' && s.pending1 > 0 && s.symbolOwner === 'S1')).toBe(true)
-    expect(cases.some((s) => s.killEpoch === 1 && s.alloc1 === 0 && s.alloc2 === 0)).toBe(true)
+    expect(cases.some((s) => s.globalKilled && s.killEpoch === 1 && s.alloc1 === 0 && s.alloc2 === 0)).toBe(true)
+    expect(cases.some((s) => !s.globalKilled && s.killEpoch === 1)).toBe(true)
 
     for (const s of cases) {
       expect(s.totalReserved <= 2).toBe(true)
       expect(s.expReserved <= 1).toBe(true)
+      if (s.globalKilled) {
+        expect(s.alloc1).toBe(0)
+        expect(s.alloc2).toBe(0)
+        expect(s.live1).toBe(false)
+        expect(s.live2).toBe(false)
+      }
       const plan = Result.getOrThrow(
         allocateMetaPortfolio({
-          globalKill: false,
+          globalKill: s.globalKilled,
           totalCapMicros: '2000000',
           aggregateExperimentCapMicros: '1000000',
           shadowMicroCapMicros: '1000000',
           sleeves: [
             {
               sleeveId: 'S1',
-              scoreMicros: s.alloc1 > 0 ? String(s.alloc1 * 1_000_000) : '0',
-              promoted: s.live1,
-              decayed: s.state1 === 'Draining' || s.state1 === 'Retired',
+              scoreMicros: s.globalKilled ? '1000000' : s.alloc1 > 0 ? String(s.alloc1 * 1_000_000) : '0',
+              promoted: s.globalKilled ? true : s.live1,
+              decayed: s.globalKilled ? false : s.state1 === 'Draining' || s.state1 === 'Retired',
               killed: false,
               maxWeightMicros: '2000000',
               ownedSymbols: ['QQQ'],
             },
             {
               sleeveId: 'S2',
-              scoreMicros: s.alloc2 > 0 ? String(s.alloc2 * 1_000_000) : '0',
-              promoted: s.live2,
-              decayed: s.state2 === 'Draining' || s.state2 === 'Retired',
+              scoreMicros: s.globalKilled ? '1000000' : s.alloc2 > 0 ? String(s.alloc2 * 1_000_000) : '0',
+              promoted: s.globalKilled ? true : s.live2,
+              decayed: s.globalKilled ? false : s.state2 === 'Draining' || s.state2 === 'Retired',
               killed: false,
               maxWeightMicros: '2000000',
-              ownedSymbols: ['QQQ'],
+              ownedSymbols: [s.globalKilled ? 'SPY' : 'QQQ'],
             },
           ],
         }),
       )
       expect(BigInt(plan.allocatedMicros) <= 2_000_000n).toBe(true)
       expect(BigInt(plan.experimentAllocatedMicros) <= 1_000_000n).toBe(true)
+      if (s.globalKilled) {
+        expect(plan.allocatedMicros).toBe('0')
+      }
     }
 
     // Explicit production conformance controls for aggregate experiment cap & overlapping symbol writers

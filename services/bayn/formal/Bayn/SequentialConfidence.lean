@@ -104,7 +104,31 @@ def eProcessPromoted (initialWealth promotionMultiplier : Nat) (state : EProcess
 def eProcessDecayed (initialWealth decayMultiplier : Nat) (state : EProcessState) : Bool :=
   decide (0 < initialWealth ∧ 0 < decayMultiplier ∧ initialWealth * decayMultiplier ≤ state.peakDecayWealth)
 
-/-- Exact cross-multiplied Wang–Ramdas e-BH qualifying count for rational `alpha = alphaNum / alphaDenom`:
+/-- Normalized e-value witness pairing raw wealth with its explicit initial wealth `W0 > 0`,
+    preventing bookkeeping unit changes from creating fake statistical evidence. -/
+structure NormalizedEValue where
+  wealth : Nat
+  initialWealth : Nat
+deriving Repr, DecidableEq
+
+/-- Exact cross-multiplied Wang–Ramdas e-BH qualifying count over per-witness normalized e-values
+    `E_i = wealth_i / initialWealth_i` for rational `alpha = alphaNum / alphaDenom`:
+    `E_i >= m / (alpha * k)` iff `0 < initialWealth_i ∧ alphaDenom * m * initialWealth_i <= alphaNum * k * wealth_i`. -/
+def eBhQualifyingCountNormalized (alphaNum alphaDenom total : Nat) (values : List NormalizedEValue) (k : Nat) : Nat :=
+  (values.filter fun v => decide (0 < v.initialWealth ∧ total * alphaDenom * v.initialWealth ≤ alphaNum * k * v.wealth)).length
+
+def eBhSelectedAuxNormalized (alphaNum alphaDenom total : Nat) (values : List NormalizedEValue) : Nat → Nat
+  | 0 => 0
+  | k + 1 =>
+    if k + 1 ≤ eBhQualifyingCountNormalized alphaNum alphaDenom total values (k + 1) then k + 1
+    else eBhSelectedAuxNormalized alphaNum alphaDenom total values k
+
+/-- Largest `k <= m` such that at least `k` normalized witnesses satisfy `E_i >= m / (alpha * k)`. -/
+def eBhSelectedCountNormalized (alphaNum alphaDenom : Nat) (values : List NormalizedEValue) : Nat :=
+  if alphaNum = 0 ∨ alphaDenom = 0 then 0
+  else eBhSelectedAuxNormalized alphaNum alphaDenom values.length values values.length
+
+/-- Exact cross-multiplied Wang–Ramdas e-BH qualifying count for uniform `initialWealth` and rational `alpha = alphaNum / alphaDenom`:
     `E_i >= m / (alpha * k)` iff `alphaDenom * m * W0 <= alphaNum * k * e_i`.
     Caller MUST pass valid stopped or adjusted e-values, never raw retrospective `peakWealth`. -/
 def eBhQualifyingCount (initialWealth alphaNum alphaDenom total : Nat) (wealths : List Nat) (k : Nat) : Nat :=
@@ -423,8 +447,48 @@ theorem reachable_e_process_decay_demotion :
     eProcessDecayed 1_000_000_000 20 (runEProcess 1_000_000 1_000_000_000 20 steps) = true := by
   decide
 
+/-- Scaling a witness's `(wealth, initialWealth)` by any positive factor `c > 0` preserves e-BH eligibility identically,
+    proving bookkeeping unit changes cannot fabricate statistical evidence. -/
+theorem e_bh_normalized_witness_scale_invariant
+    (alphaNum alphaDenom total k c : Nat) (hc : 0 < c) (v : NormalizedEValue) :
+    decide (0 < c * v.initialWealth ∧ total * alphaDenom * (c * v.initialWealth) ≤ alphaNum * k * (c * v.wealth)) =
+      decide (0 < v.initialWealth ∧ total * alphaDenom * v.initialWealth ≤ alphaNum * k * v.wealth) := by
+  have h1 : (0 < c * v.initialWealth) ↔ (0 < v.initialWealth) := by
+    constructor
+    · intro h
+      cases hv : v.initialWealth with
+      | zero => simp [hv] at h
+      | succ _ => exact Nat.succ_pos _
+    · intro h
+      exact Nat.mul_pos hc h
+  have h2 : (total * alphaDenom * (c * v.initialWealth) ≤ alphaNum * k * (c * v.wealth)) ↔
+      (total * alphaDenom * v.initialWealth ≤ alphaNum * k * v.wealth) := by
+    have hl : total * alphaDenom * (c * v.initialWealth) = (total * alphaDenom * v.initialWealth) * c := by
+      rw [Nat.mul_left_comm (total * alphaDenom) c v.initialWealth, Nat.mul_comm c]
+    have hr : alphaNum * k * (c * v.wealth) = (alphaNum * k * v.wealth) * c := by
+      rw [Nat.mul_left_comm (alphaNum * k) c v.wealth, Nat.mul_comm c]
+    rw [hl, hr]
+    constructor
+    · exact fun h => Nat.le_of_mul_le_mul_right h hc
+    · exact fun h => Nat.mul_le_mul_right c h
+  by_cases hp : 0 < v.initialWealth ∧ total * alphaDenom * v.initialWealth ≤ alphaNum * k * v.wealth
+  · have hq : 0 < c * v.initialWealth ∧ total * alphaDenom * (c * v.initialWealth) ≤ alphaNum * k * (c * v.wealth) :=
+      ⟨h1.mpr hp.1, h2.mpr hp.2⟩
+    simp [hp, hq]
+  · have hnq : ¬ (0 < c * v.initialWealth ∧ total * alphaDenom * (c * v.initialWealth) ≤ alphaNum * k * (c * v.wealth)) := by
+      intro hq
+      exact hp ⟨h1.mp hq.1, h2.mp hq.2⟩
+    simp [hp, hnq]
+
 theorem reachable_e_bh_multi_strategy_selection :
     eBhSelectedCount 1_000_000_000 1 20 [45_000_000_000, 42_000_000_000, 5_000_000_000, 800_000_000] = 2 := by
+  decide
+
+theorem reachable_e_bh_normalized_rejects_rescaled_empty_peer :
+    eBhSelectedCountNormalized 1 20 [
+      { wealth := 22_008_051_519, initialWealth := 1_000_000_000 },
+      { wealth := 20_000_000_000, initialWealth := 20_000_000_000 }
+    ] = 0 := by
   decide
 
 end Bayn

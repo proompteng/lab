@@ -10,9 +10,14 @@ import {
 } from '../schemas'
 import { COMPOUNDING_SCALE, capacityAdjustedNetReturnMicros, hasPositiveMarginalLogGrowth } from '../compounding/kernel'
 import {
+  E_PROCESS_INITIAL_WEALTH,
   defaultSequentialEProcessConfig,
   evaluateBettingMixtureSeries,
+  runCohortSequentialEBh,
   selectEBhStrategies,
+  unsafeBrandStoppedEValue,
+  validateRegisteredCohort,
+  type RegisteredCohort,
   type SelectorEValue,
   type SequentialEProcessConfig,
 } from '../system-assessment/sequential-confidence'
@@ -407,12 +412,14 @@ export const computeCpcvPbo = (input: {
     const winnerOos = oosSharpes[bestIdx] ?? 0
     oosWinnerSharpes.push(winnerOos)
 
-    let worseOrEqualCount = 0
+    let strictlyBelow = 0
+    let equalCount = 0
     for (const sr of oosSharpes) {
-      if (sr < winnerOos) worseOrEqualCount += 1
+      if (sr < winnerOos) strictlyBelow += 1
+      else if (sr === winnerOos) equalCount += 1
     }
-    // Mid-rank relative position strictly inside (0, 1) to avoid infinite logit at boundary ranks
-    const relRank = (worseOrEqualCount + 0.5) / numCandidates
+    // Tie-aware mid-rank `(n_< + 0.5 * n_=) / N` strictly inside (0, 1); identical ties map to 0.5 (logit 0).
+    const relRank = (strictlyBelow + 0.5 * equalCount) / numCandidates
     const logit = Math.log(relRank / (1 - relRank))
     logits.push(logit)
     if (logit < 0) underperformedCount += 1
@@ -576,11 +583,15 @@ const solveLinearSystem = (matrix: readonly (readonly number[])[], rhs: readonly
 
 /**
  * Full second-moment matrix marginal log-growth & capacity-ceiling evaluator:
+ * - Deducts modeled per-period execution cost `c(A) = linearSlip + impactCoeff * sqrt(A / ADV)`
+ *   from candidate returns BEFORE evaluating geometric log-growth, marginal alpha, and orthogonality
+ *   so strategies that appear positive gross (or positive arithmetic net) but compound negatively
+ *   net of costs are rejected fail-closed.
  * - Uses discrete-time second-moment matrix `Q = E[X X^T] = Sigma + mu mu^T` with diagonal ridge shrinkage.
- * - Computes exact marginal alpha `a = mu_n - c^T Q^{-1} mu`, residual second moment `v = m_n - c^T Q^{-1} c`,
+ * - Computes exact net marginal alpha `a = mu_net - c^T Q^{-1} mu`, residual second moment `v = m_net - c^T Q^{-1} c`,
  *   and unconstrained log-growth gain `Delta g* = max(a, 0)^2 / (2 v)`.
- * - Directly evaluates exact incremental log-growth `E[log(1 + r_new) - log(1 + r_bench)]` to defeat
- *   arithmetic-positive / geometric-negative volatility drag traps (e.g. +5% / -4.9%).
+ * - Directly evaluates exact net incremental log-growth `E[log(1 + r_net) - log(1 + r_bench)]` to defeat
+ *   arithmetic-positive / geometric-negative volatility drag traps (e.g. +5% / -4.5% with 20 bps cost).
  * - Models square-root market impact `C(A) = linearSlip + impactCoeff * sqrt(A / ADV)` and finite capacity ceiling `A*`.
  */
 export const computeMatrixLogGrowthAndCapacity = (input: {
@@ -609,32 +620,60 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
       new RecursiveDiscoveryError({ message: 'Incumbent sleeve return rows must align with candidate' }),
     )
   }
+  if (
+    !Number.isFinite(input.oneWaySlippageBps) ||
+    input.oneWaySlippageBps < 0 ||
+    !Number.isFinite(input.impactCoeffBps) ||
+    input.impactCoeffBps < 0 ||
+    !Number.isFinite(input.targetAumUsd) ||
+    input.targetAumUsd < 0 ||
+    !Number.isFinite(input.referenceAdvUsd) ||
+    input.referenceAdvUsd <= 0
+  ) {
+    return Result.fail(
+      new RecursiveDiscoveryError({
+        message: 'Capacity and cost inputs require non-negative slippage/impact/AUM and positive referenceAdvUsd',
+      }),
+    )
+  }
 
-  // Exact incremental log-growth vs incumbent portfolio (defeats arithmetic > 0, geometric < 0 traps!)
+  // Per-period modeled cost at targetAumUsd: c(A) = linearSlip + impactCoeff * sqrt(A / ADV)
+  const linearSlip = input.oneWaySlippageBps / 10_000
+  const impactCoeff = input.impactCoeffBps / 10_000
+  const participationSqrt = Math.sqrt(Math.max(0, input.targetAumUsd / input.referenceAdvUsd))
+  const modeledPeriodCost = linearSlip + impactCoeff * participationSqrt
+
+  // Exact NET incremental log-growth vs incumbent portfolio (defeats gross/arithmetic-positive, net-geometric-negative traps!)
+  const netCandidateReturns: number[] = []
   let incLogSum = 0
   let incArithSum = 0
-  let candMean = 0
-  let candM2 = 0
+  let grossCandMean = 0
+  let candNetMean = 0
+  let candNetM2 = 0
   let portMean = 0
   for (let t = 0; t < n; t += 1) {
-    const rC = input.candidateReturns[t] ?? 0
+    const rGross = input.candidateReturns[t] ?? 0
     const rP = input.incumbentPortfolioReturns[t] ?? 0
-    if (rC <= -0.99 || rP <= -0.99) {
+    if (rGross <= -0.99 || rP <= -0.99) {
       return Result.fail(new RecursiveDiscoveryError({ message: 'Return series contains total-ruin bar (<= -99%)' }))
     }
-    incLogSum += Math.log(1 + rC) - Math.log(1 + rP)
-    incArithSum += rC - rP
-    candMean += rC
-    candM2 += rC * rC
+    const rNet = rGross - modeledPeriodCost
+    netCandidateReturns.push(rNet)
+    incLogSum += Math.log(1 + Math.max(-0.999999, rNet)) - Math.log(1 + rP)
+    incArithSum += rNet - rP
+    grossCandMean += rGross
+    candNetMean += rNet
+    candNetM2 += rNet * rNet
     portMean += rP
   }
   const incrementalLogGrowthMean = incLogSum / n
   const incrementalArithmeticMean = incArithSum / n
-  candMean /= n
-  candM2 /= n
+  grossCandMean /= n
+  candNetMean /= n
+  candNetM2 /= n
   portMean /= n
 
-  // Build second-moment matrix Q = E[X X^T] + ridge * I and cross-second-moment vector c = E[X * X_new]
+  // Build second-moment matrix Q = E[X X^T] + ridge * I and cross-second-moment vector c = E[X * X_net]
   const ridge = input.ridgeShrinkage ?? 1e-6
   const muInc: number[] = Array.from({ length: k }, () => 0)
   const cVec: number[] = Array.from({ length: k }, () => 0)
@@ -648,7 +687,7 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
     for (let t = 0; t < n; t += 1) {
       const xi = rowI[t] ?? 0
       sMu += xi
-      sC += xi * (input.candidateReturns[t] ?? 0)
+      sC += xi * (netCandidateReturns[t] ?? 0)
     }
     muInc[i] = sMu / n
     cVec[i] = sC / n
@@ -678,16 +717,16 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
     cDotQInvC += (cVec[i] ?? 0) * (qInvC[i] ?? 0)
   }
 
-  const marginalAlpha = candMean - cDotQInvMu
-  const residualSecondMoment = Math.max(1e-12, candM2 - cDotQInvC)
+  const marginalAlpha = candNetMean - cDotQInvMu
+  const residualSecondMoment = Math.max(1e-12, candNetM2 - cDotQInvC)
   const matrixDeltaLogGrowth = marginalAlpha > 0 ? (marginalAlpha * marginalAlpha) / (2 * residualSecondMoment) : 0
 
-  // Cross-check scalar orthogonality using exact integer Lean-conformant kernel helper
+  // Cross-check scalar orthogonality using exact integer Lean-conformant kernel helper on NET candidate returns
   let varC = 0
   let varP = 0
   let covCP = 0
   for (let t = 0; t < n; t += 1) {
-    const dc = (input.candidateReturns[t] ?? 0) - candMean
+    const dc = (netCandidateReturns[t] ?? 0) - candNetMean
     const dp = (input.incumbentPortfolioReturns[t] ?? 0) - portMean
     varC += dc * dc
     varP += dp * dp
@@ -698,18 +737,15 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
   const corr = Math.max(-1, Math.min(1, covCP / (n - 1) / (sdC * sdP)))
   const scalarOrthogonalityPassed = hasPositiveMarginalLogGrowth({
     scale: COMPOUNDING_SCALE,
-    newMeanMicros: BigInt(Math.round(candMean * Number(COMPOUNDING_SCALE))),
+    newMeanMicros: BigInt(Math.round(candNetMean * Number(COMPOUNDING_SCALE))),
     newVolMicros: BigInt(Math.max(1, Math.round(sdC * Number(COMPOUNDING_SCALE)))),
     portfolioMeanMicros: BigInt(Math.round(portMean * Number(COMPOUNDING_SCALE))),
     portfolioVolMicros: BigInt(Math.max(1, Math.round(sdP * Number(COMPOUNDING_SCALE)))),
     corrMicros: BigInt(Math.round(corr * Number(COMPOUNDING_SCALE))),
   })
 
-  // Capacity impact model: net(A) = (candMean - linearSlip) - impactCoeff * sqrt(A / ADV)
-  const linearSlip = input.oneWaySlippageBps / 10_000
-  const impactCoeff = input.impactCoeffBps / 10_000
-  const participationSqrt = Math.sqrt(Math.max(0, input.targetAumUsd / input.referenceAdvUsd))
-  const grossAfterLinear = candMean - linearSlip
+  // Capacity impact model: net(A) = (grossCandMean - linearSlip) - impactCoeff * sqrt(A / ADV)
+  const grossAfterLinear = grossCandMean - linearSlip
   const netExpectedReturnAtTargetAum = grossAfterLinear - impactCoeff * participationSqrt
   // Also cross-check via Lean-conformant integer capacity drag
   const leanNetMicros = capacityAdjustedNetReturnMicros(
@@ -749,6 +785,8 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
  */
 export const evaluateRecursiveCandidate = (input: {
   readonly manifest: CandidateBirthManifest
+  /** Immutable pre-registered cohort roster enforcing fixed e-BH denominator `m` across every evaluation. */
+  readonly registeredCohort: RegisteredCohort
   readonly candidateReturns: readonly number[]
   readonly familyReturnMatrix: readonly (readonly number[])[]
   readonly incumbentSleeveReturns: readonly (readonly number[])[]
@@ -756,7 +794,16 @@ export const evaluateRecursiveCandidate = (input: {
   readonly totalTrialsEvaluated: number
   /** Prospective post-birth excess log-returns in micro-units (strictly AFTER `manifest.bornAt`). */
   readonly prospectiveReturnDiffsMicros?: readonly bigint[]
-  /** Peer stopped e-values in the same immutable cohort for Wang–Ramdas e-BH family control. */
+  /**
+   * Optional simultaneous prospective post-birth series for peer cohort members, keyed by strategyId.
+   * When supplied, runs exact fixed-cohort simultaneous sequential e-BH (`runCohortSequentialEBh`)
+   * freezing each member only at its first actual e-BH selection time `tau_i`.
+   */
+  readonly cohortPeerProspectiveSeries?: Readonly<Record<string, readonly bigint[]>>
+  /**
+   * Peer stopped normalized e-values in the same immutable registered cohort when peer trajectories
+   * were audited externally. Missing registered members retain conservative zero-wealth denominator slots.
+   */
   readonly cohortPeerSelectorEValues?: readonly {
     readonly strategyId: string
     readonly selectorEValue: SelectorEValue
@@ -765,6 +812,79 @@ export const evaluateRecursiveCandidate = (input: {
 }): Result.Result<RecursiveCandidateEvaluation, RecursiveDiscoveryError> =>
   Result.gen(function* () {
     const thresholds = input.thresholds ?? defaultRecursiveGateThresholds
+    const cohort = yield* validateRegisteredCohort(input.registeredCohort).pipe(
+      Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })),
+    )
+    if (cohort.cohortId !== input.manifest.cohortId) {
+      return yield* Result.fail(
+        new RecursiveDiscoveryError({
+          message: `Registered cohort ${cohort.cohortId} does not match manifest cohort ${input.manifest.cohortId}`,
+        }),
+      )
+    }
+    const cohortMemberSet = new Set(cohort.memberIds)
+    if (!cohortMemberSet.has(input.manifest.candidateId)) {
+      return yield* Result.fail(
+        new RecursiveDiscoveryError({
+          message: `Candidate ${input.manifest.candidateId} is not registered in cohort ${cohort.cohortId}`,
+        }),
+      )
+    }
+    if (
+      cohort.alphaNumerator !== input.manifest.cohortAlphaNumerator ||
+      cohort.alphaDenominator !== input.manifest.cohortAlphaDenominator
+    ) {
+      return yield* Result.fail(
+        new RecursiveDiscoveryError({
+          message: `Registered cohort alpha ${cohort.alphaNumerator}/${cohort.alphaDenominator} does not match manifest alpha ${input.manifest.cohortAlphaNumerator}/${input.manifest.cohortAlphaDenominator}`,
+        }),
+      )
+    }
+    if (input.cohortPeerProspectiveSeries !== undefined && input.cohortPeerSelectorEValues !== undefined) {
+      return yield* Result.fail(
+        new RecursiveDiscoveryError({
+          message: 'Specify either cohortPeerProspectiveSeries or cohortPeerSelectorEValues, not both',
+        }),
+      )
+    }
+
+    const peerById = new Map<string, SelectorEValue>()
+    for (const peer of input.cohortPeerSelectorEValues ?? []) {
+      if (peer.strategyId === input.manifest.candidateId) {
+        return yield* Result.fail(
+          new RecursiveDiscoveryError({
+            message: `Candidate ${input.manifest.candidateId} cannot also appear in cohortPeerSelectorEValues`,
+          }),
+        )
+      }
+      if (!cohortMemberSet.has(peer.strategyId)) {
+        return yield* Result.fail(
+          new RecursiveDiscoveryError({
+            message: `Unregistered peer ${peer.strategyId} supplied for cohort ${cohort.cohortId}`,
+          }),
+        )
+      }
+      if (peerById.has(peer.strategyId)) {
+        return yield* Result.fail(
+          new RecursiveDiscoveryError({
+            message: `Duplicate peer ${peer.strategyId} supplied for cohort ${cohort.cohortId}`,
+          }),
+        )
+      }
+      peerById.set(peer.strategyId, peer.selectorEValue)
+    }
+    if (input.cohortPeerProspectiveSeries !== undefined) {
+      for (const peerId of Object.keys(input.cohortPeerProspectiveSeries)) {
+        if (peerId === input.manifest.candidateId || !cohortMemberSet.has(peerId)) {
+          return yield* Result.fail(
+            new RecursiveDiscoveryError({
+              message: `Invalid peer series key ${peerId} for cohort ${cohort.cohortId}`,
+            }),
+          )
+        }
+      }
+    }
+
     const manifestHash = yield* hashCandidateBirthManifest(input.manifest)
     const cpcvPbo = yield* computeCpcvPbo({ candidateReturnMatrix: input.familyReturnMatrix })
     const dsr = yield* computeDeflatedSharpeRatio({
@@ -831,33 +951,59 @@ export const evaluateRecursiveCandidate = (input: {
 
     const prospectiveSeries = input.prospectiveReturnDiffsMicros
     if (prospectiveSeries !== undefined && prospectiveSeries.length > 0) {
-      const cohortMinMultiplier =
-        (BigInt(input.manifest.cohortAlphaDenominator) + BigInt(input.manifest.cohortAlphaNumerator) - 1n) /
-        BigInt(input.manifest.cohortAlphaNumerator)
-      const basePromoMultiplier = BigInt(thresholds.eProcessConfig.promotionMultiplier)
-      const effectivePromoMultiplier =
-        cohortMinMultiplier > basePromoMultiplier ? cohortMinMultiplier : basePromoMultiplier
-      const cohortEConfig: SequentialEProcessConfig = {
-        ...thresholds.eProcessConfig,
-        promotionMultiplier: effectivePromoMultiplier.toString(),
-      }
-      const mixed = yield* evaluateBettingMixtureSeries(cohortEConfig, prospectiveSeries).pipe(
-        Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })),
-      )
-      prospectiveSelectorEValue = mixed.mixtureSelectorEValue
-      prospectiveDecayed = mixed.adaptiveOutcome.decayed
-      if (!prospectiveDecayed && mixed.mixturePromoted) {
-        const cohortCandidates = [
-          { strategyId: input.manifest.candidateId, selectorEValue: mixed.mixtureSelectorEValue },
-          ...(input.cohortPeerSelectorEValues ?? []),
-        ]
-        const ebh = yield* selectEBhStrategies(
-          cohortCandidates,
-          BigInt(input.manifest.cohortAlphaDenominator),
-          BigInt(thresholds.eProcessConfig.initialWealth),
-          BigInt(input.manifest.cohortAlphaNumerator),
-        ).pipe(Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })))
-        prospectivePromoted = ebh.selectedIds.includes(input.manifest.candidateId)
+      if (input.cohortPeerProspectiveSeries !== undefined) {
+        const cohortOutcome = yield* runCohortSequentialEBh({
+          cohort,
+          config: thresholds.eProcessConfig,
+          memberSeriesByStrategyId: {
+            ...input.cohortPeerProspectiveSeries,
+            [input.manifest.candidateId]: prospectiveSeries,
+          },
+        }).pipe(Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })))
+        const memberOutcome = cohortOutcome.members.find((m) => m.strategyId === input.manifest.candidateId)
+        if (memberOutcome === undefined) {
+          return yield* Result.fail(
+            new RecursiveDiscoveryError({
+              message: `Registered candidate ${input.manifest.candidateId} missing from sequential cohort outcome`,
+            }),
+          )
+        }
+        prospectiveSelectorEValue = memberOutcome.selectorEValue
+        prospectiveDecayed = memberOutcome.decayed
+        prospectivePromoted = !prospectiveDecayed && memberOutcome.qualified
+      } else {
+        // Decoupled single-candidate stopping: freeze only at full registered-cohort singleton threshold
+        // ceil(m * alphaDenominator / alphaNumerator) so sparse cohorts never freeze early at 1/alpha
+        // and the stopping time never peeks at peer outcomes.
+        const cohortSize = BigInt(cohort.memberIds.length)
+        const alphaNum = BigInt(cohort.alphaNumerator)
+        const alphaDenom = BigInt(cohort.alphaDenominator)
+        const cohortSingletonMultiplier = (cohortSize * alphaDenom + alphaNum - 1n) / alphaNum
+        const basePromoMultiplier = BigInt(thresholds.eProcessConfig.promotionMultiplier)
+        const effectivePromoMultiplier =
+          cohortSingletonMultiplier > basePromoMultiplier ? cohortSingletonMultiplier : basePromoMultiplier
+        const cohortEConfig: SequentialEProcessConfig = {
+          ...thresholds.eProcessConfig,
+          promotionMultiplier: effectivePromoMultiplier.toString(),
+        }
+        const mixed = yield* evaluateBettingMixtureSeries(cohortEConfig, prospectiveSeries).pipe(
+          Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })),
+        )
+        prospectiveSelectorEValue = mixed.mixtureSelectorEValue
+        prospectiveDecayed = mixed.adaptiveOutcome.decayed
+        if (!prospectiveDecayed) {
+          const zeroPeerWitness = unsafeBrandStoppedEValue(0n, E_PROCESS_INITIAL_WEALTH)
+          const fullCohortCandidates = cohort.memberIds.map((memberId) => {
+            if (memberId === input.manifest.candidateId) {
+              return { strategyId: memberId, selectorEValue: mixed.mixtureSelectorEValue }
+            }
+            return { strategyId: memberId, selectorEValue: peerById.get(memberId) ?? zeroPeerWitness }
+          })
+          const ebh = yield* selectEBhStrategies(fullCohortCandidates, alphaDenom, alphaNum).pipe(
+            Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })),
+          )
+          prospectivePromoted = ebh.selectedIds.includes(input.manifest.candidateId)
+        }
       }
     }
 

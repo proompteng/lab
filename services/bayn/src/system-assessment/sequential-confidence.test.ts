@@ -15,13 +15,14 @@ import {
   evaluateBettingMixtureSeries,
   floorDiv,
   maxSafeBetMicros,
+  runCohortSequentialEBh,
   runSequentialEProcess,
   selectEBhStrategies,
   stepEValue,
   unsafeBrandStoppedEValue,
 } from './sequential-confidence'
 
-describe('sequential betting e-process, directed quantization, and Wang-Ramdas e-BH', () => {
+describe('sequential betting e-process, normalized witnesses, directed quantization, and Wang-Ramdas e-BH', () => {
   test('promotes a Sharpe ~1.5 scale-invariant return stream and freezes stopped witness at first crossing', () => {
     const series: bigint[] = []
     for (let i = 0; i < 120; i += 1) {
@@ -31,8 +32,47 @@ describe('sequential betting e-process, directed quantization, and Wang-Ramdas e
     expect(outcome.promoted).toBe(true)
     expect(outcome.decayed).toBe(false)
     expect(outcome.status).toBe(SequentialEvidenceStatus.Promoted)
-    expect(BigInt(outcome.selectorEValue)).toBeGreaterThanOrEqual(E_PROCESS_INITIAL_WEALTH * 20n)
-    expect(BigInt(outcome.selectorEValue)).toBeLessThanOrEqual(BigInt(outcome.diagnosticPeakWealth))
+    expect(BigInt(outcome.selectorEValue.wealth)).toBeGreaterThanOrEqual(E_PROCESS_INITIAL_WEALTH * 20n)
+    expect(BigInt(outcome.selectorEValue.initialWealth)).toBe(E_PROCESS_INITIAL_WEALTH)
+    expect(BigInt(outcome.selectorEValue.wealth)).toBeLessThanOrEqual(BigInt(outcome.diagnosticPeakWealth))
+  })
+
+  test('Oracle Finding #1 regression: rescaling an empty-history peer W0 cannot manufacture e-BH qualification', () => {
+    // Candidate has E = 22.008051519 (W0 = 1e9). Peer has 0 observations (E = 1.0), represented with W0 = 20e9!
+    const selection = Result.getOrThrow(
+      selectEBhStrategies(
+        [
+          { strategyId: 'cand', selectorEValue: unsafeBrandStoppedEValue(22_008_051_519n, 1_000_000_000n) },
+          { strategyId: 'empty-peer', selectorEValue: unsafeBrandStoppedEValue(20_000_000_000n, 20_000_000_000n) },
+        ],
+        20n,
+      ),
+    )
+    expect(selection.selectedCount).toBe(0)
+    expect(selection.selectedIds).toEqual([])
+  })
+
+  test('Oracle Finding #5 regression: fixed-cohort simultaneous sequential e-BH qualifies a sparse discovery in a 100-strategy cohort', () => {
+    const memberIds = Array.from({ length: 100 }, (_, i) => `sleeve-${i}`)
+    const result = Result.getOrThrow(
+      runCohortSequentialEBh({
+        cohort: {
+          cohortId: 'sparse-100',
+          memberIds,
+          alphaNumerator: 1,
+          alphaDenominator: 20,
+        },
+        config: defaultSequentialEProcessConfig,
+        memberSeriesByStrategyId: {
+          'sleeve-0': Array.from({ length: 40 }, () => 50_000n),
+        },
+      }),
+    )
+    expect(result.registeredMemberCount).toBe(100)
+    expect(result.qualifiedIds).toEqual(['sleeve-0'])
+    const winner = result.members.find((m) => m.strategyId === 'sleeve-0')
+    expect(winner?.firstSelectionBatchSize).toBe(1)
+    expect(BigInt(winner?.selectorEValue.wealth ?? '0')).toBeGreaterThanOrEqual(2_000_000_000_000n)
   })
 
   test('rolling decay window detects post-promotion alpha decay even after long profitable history', () => {
@@ -49,16 +89,11 @@ describe('sequential betting e-process, directed quantization, and Wang-Ramdas e
   })
 
   test('directed floor/ceil quantization eliminates JS truncation-toward-zero null bias', () => {
-    // Oracle's exact counterexample: X = +1.9/S (p=1/3), -0.95/S (p=2/3) has exact mean 0,
-    // whereas JS truncation toward zero yields +1/S and 0 (mean +1/3 > 0).
-    // Realize via candEq = 100, candPnl = 190 vs -95 (scaled by 1 -> 1.9 vs -0.95).
     const pos = Result.getOrThrow(directedReturnDifferencesMicros(190n, 100n, 0n, 100n, 1n))
     const neg = Result.getOrThrow(directedReturnDifferencesMicros(-95n, 100n, 0n, 100n, 1n))
-    // Promotion floors: floor(1.9) = 1, floor(-0.95) = -1 -> expected value 1*(1/3) + (-1)*(2/3) = -1/3 <= 0!
     expect(pos.promotionDiffMicros).toBe(1n)
     expect(neg.promotionDiffMicros).toBe(-1n)
     expect(pos.promotionDiffMicros + 2n * neg.promotionDiffMicros).toBeLessThanOrEqual(0n)
-    // Decay ceils before negation: ceil(1.9) = 2, ceil(-0.95) = 0 -> negated expected value -2*(1/3) + 0*(2/3) = -2/3 <= 0!
     expect(pos.decayDiffMicros).toBe(2n)
     expect(neg.decayDiffMicros).toBe(0n)
     expect(-pos.decayDiffMicros + 2n * -neg.decayDiffMicros).toBeLessThanOrEqual(0n)
@@ -68,8 +103,6 @@ describe('sequential betting e-process, directed quantization, and Wang-Ramdas e
   })
 
   test('Oracle 4-event counterexample: raw peakWealth breaches e-BH FDR (0.25 > 0.20) while valid stopped e-values preserve FDR <= 0.20', () => {
-    // Two true nulls (m=2), alpha = 0.20 (alphaNum = 1, alphaDenom = 5).
-    // Events with probabilities: A (0.10), B (0.10), C (0.05), D (0.75).
     const W0 = E_PROCESS_INITIAL_WEALTH
     const scale = (x: number) => BigInt(Math.round(x * Number(W0)))
     const events = [
@@ -86,11 +119,10 @@ describe('sequential betting e-process, directed quantization, and Wang-Ramdas e
       const rawSel = Result.getOrThrow(
         selectEBhStrategies(
           [
-            { strategyId: 's1', selectorEValue: unsafeBrandStoppedEValue(scale(ev.rawPeak[0])) },
-            { strategyId: 's2', selectorEValue: unsafeBrandStoppedEValue(scale(ev.rawPeak[1])) },
+            { strategyId: 's1', selectorEValue: unsafeBrandStoppedEValue(scale(ev.rawPeak[0]), W0) },
+            { strategyId: 's2', selectorEValue: unsafeBrandStoppedEValue(scale(ev.rawPeak[1]), W0) },
           ],
           5n,
-          W0,
         ),
       )
       if (rawSel.selectedCount > 0) rawPeakFdr += ev.prob
@@ -98,11 +130,10 @@ describe('sequential betting e-process, directed quantization, and Wang-Ramdas e
       const validSel = Result.getOrThrow(
         selectEBhStrategies(
           [
-            { strategyId: 's1', selectorEValue: unsafeBrandStoppedEValue(scale(ev.t2[0])) },
-            { strategyId: 's2', selectorEValue: unsafeBrandStoppedEValue(scale(ev.t2[1])) },
+            { strategyId: 's1', selectorEValue: unsafeBrandStoppedEValue(scale(ev.t2[0]), W0) },
+            { strategyId: 's2', selectorEValue: unsafeBrandStoppedEValue(scale(ev.t2[1]), W0) },
           ],
           5n,
-          W0,
         ),
       )
       if (validSel.selectedCount > 0) validStoppedFdr += ev.prob
@@ -114,13 +145,11 @@ describe('sequential betting e-process, directed quantization, and Wang-Ramdas e
             { strategyId: 's2', selectorEValue: adjustPeakToValidEValue(W0, scale(ev.rawPeak[1])) },
           ],
           5n,
-          W0,
         ),
       )
       if (adjSel.selectedCount > 0) adjustedPeakFdr += ev.prob
     }
 
-    // Raw peaks violate alpha = 0.20 (FDR = 0.25); valid stopped and Ramdas-Wang adjusted e-values obey FDR <= 0.20!
     expect(rawPeakFdr).toBeCloseTo(0.25, 10)
     expect(validStoppedFdr).toBeLessThanOrEqual(0.2 + 1e-12)
     expect(adjustedPeakFdr).toBeLessThanOrEqual(0.2 + 1e-12)
@@ -131,7 +160,7 @@ describe('sequential betting e-process, directed quantization, and Wang-Ramdas e
     const mixed = Result.getOrThrow(evaluateBettingMixtureSeries(defaultSequentialEProcessConfig, series))
     expect(mixed.componentFinalWealths.length).toBe(5)
     expect(mixed.mixturePromoted).toBe(true)
-    expect(BigInt(mixed.mixtureSelectorEValue)).toBeGreaterThanOrEqual(E_PROCESS_INITIAL_WEALTH * 20n)
+    expect(BigInt(mixed.mixtureSelectorEValue.wealth)).toBeGreaterThanOrEqual(E_PROCESS_INITIAL_WEALTH * 20n)
   })
 
   test('empirical Monte Carlo Type-I error under zero-mean martingale null stays well below alpha = 0.05', () => {

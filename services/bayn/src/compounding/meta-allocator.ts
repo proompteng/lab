@@ -159,6 +159,7 @@ export const allocateMetaPortfolio = (
     return Result.fail(new MetaAllocatorError({ message: 'Capital caps must be non-negative' }))
   }
 
+  const globalKillActive = request.globalKill
   const seenSleeves = new Set<string>()
   const experimentItems: WaterfillItem[] = []
   const promotedItems: WaterfillItem[] = []
@@ -170,7 +171,7 @@ export const allocateMetaPortfolio = (
     seenSleeves.add(sleeve.sleeveId)
     const score = BigInt(sleeve.scoreMicros)
     const maxWeight = BigInt(sleeve.maxWeightMicros)
-    const stopped = request.globalKill || sleeve.killed || sleeve.decayed
+    const stopped = globalKillActive || sleeve.killed || sleeve.decayed
 
     const expCap = stopped || sleeve.promoted ? 0n : minBigInt(maxWeight, shadowCap)
     const promoCap = stopped || !sleeve.promoted ? 0n : maxWeight
@@ -178,12 +179,12 @@ export const allocateMetaPortfolio = (
     promotedItems.push({ cap: promoCap, score })
   }
 
-  const expBudget = request.globalKill ? 0n : minBigInt(totalCap, aggregateExperimentCap)
+  const expBudget = globalKillActive ? 0n : minBigInt(totalCap, aggregateExperimentCap)
   const expWeights = waterfillWeights(expBudget, experimentItems)
   let expAllocated = 0n
   for (const w of expWeights) expAllocated += w
 
-  const promoBudget = request.globalKill ? 0n : totalCap - expAllocated
+  const promoBudget = globalKillActive ? 0n : totalCap - expAllocated
   const promoWeights = waterfillWeights(promoBudget, promotedItems)
   let promoAllocated = 0n
   for (const w of promoWeights) promoAllocated += w

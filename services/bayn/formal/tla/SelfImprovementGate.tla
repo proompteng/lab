@@ -17,6 +17,7 @@ VARIABLES
   allocEpoch,
   symbolOwner,
   killEpoch,
+  globalKilled,
   liveAuthorized,
   floorEpoch,
   marketAvailable
@@ -31,6 +32,7 @@ vars == <<
   allocEpoch,
   symbolOwner,
   killEpoch,
+  globalKilled,
   liveAuthorized,
   floorEpoch,
   marketAvailable
@@ -53,6 +55,7 @@ TypeOK ==
   /\ allocEpoch \in [Sleeves -> 0..MaxEpoch]
   /\ symbolOwner \in ({"NONE"} \cup Sleeves)
   /\ killEpoch \in 0..MaxEpoch
+  /\ globalKilled \in BOOLEAN
   /\ liveAuthorized \in [Sleeves -> BOOLEAN]
   /\ floorEpoch \in 0..1
   /\ marketAvailable \in BOOLEAN
@@ -67,6 +70,7 @@ Init ==
   /\ allocEpoch = [s \in Sleeves |-> 0]
   /\ symbolOwner = "NONE"
   /\ killEpoch = 0
+  /\ globalKilled = FALSE
   /\ liveAuthorized = [s \in Sleeves |-> FALSE]
   /\ floorEpoch = 0
   /\ marketAvailable = TRUE
@@ -76,10 +80,11 @@ ApplyEvidence(s) ==
   /\ evidenceApplied[s] = FALSE
   /\ evidenceApplied' = [evidenceApplied EXCEPT ![s] = TRUE]
   /\ evidenceGen' = [evidenceGen EXCEPT ![s] = manifestGen[s]]
-  /\ UNCHANGED <<state, manifestGen, alloc, pendingExposure, allocEpoch, symbolOwner, killEpoch, liveAuthorized, floorEpoch, marketAvailable>>
+  /\ UNCHANGED <<state, manifestGen, alloc, pendingExposure, allocEpoch, symbolOwner, killEpoch, globalKilled, liveAuthorized, floorEpoch, marketAvailable>>
 
 AuthorizeMicroExperiment(s, targetWeight) ==
   /\ state[s] = "PaperShadow"
+  /\ globalKilled = FALSE
   /\ targetWeight \in 1..MaxTotalCap
   /\ symbolOwner \in {"NONE", s}
   /\ ExpReserved + targetWeight <= MaxExpBudget
@@ -88,7 +93,7 @@ AuthorizeMicroExperiment(s, targetWeight) ==
   /\ alloc' = [alloc EXCEPT ![s] = targetWeight]
   /\ allocEpoch' = [allocEpoch EXCEPT ![s] = killEpoch]
   /\ symbolOwner' = s
-  /\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, killEpoch, liveAuthorized, floorEpoch, marketAvailable>>
+  /\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, killEpoch, globalKilled, liveAuthorized, floorEpoch, marketAvailable>>
 
 QualifyPaper(s) ==
   /\ state[s] \in {"PaperShadow", "AuthorizedMicro"}
@@ -97,10 +102,11 @@ QualifyPaper(s) ==
   /\ state' = [state EXCEPT ![s] = "Qualified"]
   /\ alloc' = [alloc EXCEPT ![s] = 0]
   /\ symbolOwner' = IF pendingExposure[s] > 0 THEN s ELSE IF symbolOwner = s THEN "NONE" ELSE symbolOwner
-  /\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, allocEpoch, killEpoch, liveAuthorized, floorEpoch, marketAvailable>>
+  /\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, allocEpoch, killEpoch, globalKilled, liveAuthorized, floorEpoch, marketAvailable>>
 
 GrantLiveCapitalAuthority(s, reqEpoch, targetWeight) ==
   /\ state[s] = "Qualified"
+  /\ globalKilled = FALSE
   /\ reqEpoch = killEpoch
   /\ targetWeight \in 1..MaxTotalCap
   /\ evidenceApplied[s] = TRUE
@@ -112,13 +118,13 @@ GrantLiveCapitalAuthority(s, reqEpoch, targetWeight) ==
   /\ alloc' = [alloc EXCEPT ![s] = targetWeight]
   /\ allocEpoch' = [allocEpoch EXCEPT ![s] = reqEpoch]
   /\ symbolOwner' = s
-  /\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, killEpoch, floorEpoch, marketAvailable>>
+  /\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, killEpoch, globalKilled, floorEpoch, marketAvailable>>
 
 SubmitOrLateFill(s) ==
   /\ alloc[s] > 0
   /\ pendingExposure[s] < alloc[s]
   /\ pendingExposure' = [pendingExposure EXCEPT ![s] = alloc[s]]
-  /\ UNCHANGED <<state, manifestGen, evidenceGen, evidenceApplied, alloc, allocEpoch, symbolOwner, killEpoch, liveAuthorized, floorEpoch, marketAvailable>>
+  /\ UNCHANGED <<state, manifestGen, evidenceGen, evidenceApplied, alloc, allocEpoch, symbolOwner, killEpoch, globalKilled, liveAuthorized, floorEpoch, marketAvailable>>
 
 MutatePolicy(s) ==
   /\ manifestGen[s] = 0
@@ -128,7 +134,7 @@ MutatePolicy(s) ==
   /\ alloc' = [alloc EXCEPT ![s] = 0]
   /\ state' = [state EXCEPT ![s] = IF pendingExposure[s] > 0 THEN "Draining" ELSE "PaperShadow"]
   /\ symbolOwner' = IF pendingExposure[s] > 0 THEN s ELSE IF symbolOwner = s THEN "NONE" ELSE symbolOwner
-  /\ UNCHANGED <<evidenceGen, pendingExposure, allocEpoch, killEpoch, floorEpoch, marketAvailable>>
+  /\ UNCHANGED <<evidenceGen, pendingExposure, allocEpoch, killEpoch, globalKilled, floorEpoch, marketAvailable>>
 
 DecayDemote(s) ==
   /\ state[s] \in {"AuthorizedMicro", "Qualified", "CapitalAuthorized"}
@@ -136,10 +142,12 @@ DecayDemote(s) ==
   /\ alloc' = [alloc EXCEPT ![s] = 0]
   /\ state' = [state EXCEPT ![s] = IF pendingExposure[s] > 0 THEN "Draining" ELSE "Retired"]
   /\ symbolOwner' = IF pendingExposure[s] > 0 THEN s ELSE IF symbolOwner = s THEN "NONE" ELSE symbolOwner
-  /\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, allocEpoch, killEpoch, floorEpoch, marketAvailable>>
+  /\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, allocEpoch, killEpoch, globalKilled, floorEpoch, marketAvailable>>
 
 TriggerGlobalKill ==
+  /\ globalKilled = FALSE
   /\ killEpoch < MaxEpoch
+  /\ globalKilled' = TRUE
   /\ killEpoch' = killEpoch + 1
   /\ alloc' = [s \in Sleeves |-> 0]
   /\ liveAuthorized' = [s \in Sleeves |-> FALSE]
@@ -153,22 +161,29 @@ TriggerGlobalKill ==
        ELSE "NONE"
   /\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, allocEpoch, floorEpoch, marketAvailable>>
 
+ClearGlobalKill ==
+  /\ globalKilled = TRUE
+  /\ pendingExposure["S1"] = 0
+  /\ pendingExposure["S2"] = 0
+  /\ globalKilled' = FALSE
+  /\ UNCHANGED <<state, manifestGen, evidenceGen, evidenceApplied, alloc, pendingExposure, allocEpoch, symbolOwner, killEpoch, liveAuthorized, floorEpoch, marketAvailable>>
+
 DrainStep(s) ==
   /\ state[s] = "Draining"
   /\ marketAvailable = TRUE
   /\ pendingExposure' = [pendingExposure EXCEPT ![s] = 0]
   /\ state' = [state EXCEPT ![s] = "Retired"]
   /\ symbolOwner' = IF symbolOwner = s THEN "NONE" ELSE symbolOwner
-  /\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, alloc, allocEpoch, killEpoch, liveAuthorized, floorEpoch, marketAvailable>>
+  /\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, alloc, allocEpoch, killEpoch, globalKilled, liveAuthorized, floorEpoch, marketAvailable>>
 
 AdvanceFloorEpoch ==
   /\ floorEpoch = 0
   /\ floorEpoch' = 1
-  /\ UNCHANGED <<state, manifestGen, evidenceGen, evidenceApplied, alloc, pendingExposure, allocEpoch, symbolOwner, killEpoch, liveAuthorized, marketAvailable>>
+  /\ UNCHANGED <<state, manifestGen, evidenceGen, evidenceApplied, alloc, pendingExposure, allocEpoch, symbolOwner, killEpoch, globalKilled, liveAuthorized, marketAvailable>>
 
 ToggleMarket ==
   /\ marketAvailable' = ~marketAvailable
-  /\ UNCHANGED <<state, manifestGen, evidenceGen, evidenceApplied, alloc, pendingExposure, allocEpoch, symbolOwner, killEpoch, liveAuthorized, floorEpoch>>
+  /\ UNCHANGED <<state, manifestGen, evidenceGen, evidenceApplied, alloc, pendingExposure, allocEpoch, symbolOwner, killEpoch, globalKilled, liveAuthorized, floorEpoch>>
 
 Next ==
   \/ \E s \in Sleeves : ApplyEvidence(s)
@@ -179,6 +194,7 @@ Next ==
   \/ \E s \in Sleeves : MutatePolicy(s)
   \/ \E s \in Sleeves : DecayDemote(s)
   \/ TriggerGlobalKill
+  \/ ClearGlobalKill
   \/ \E s \in Sleeves : DrainStep(s)
   \/ AdvanceFloorEpoch
   \/ ToggleMarket
@@ -202,6 +218,7 @@ StateView == [
   live2 |-> liveAuthorized["S2"],
   symbolOwner |-> symbolOwner,
   killEpoch |-> killEpoch,
+  globalKilled |-> globalKilled,
   floorEpoch |-> floorEpoch,
   marketAvailable |-> marketAvailable,
   totalReserved |-> TotalReserved,
@@ -232,6 +249,9 @@ EvidenceMatchesCandidate ==
 RevocationFencesNewRisk ==
   \A s \in Sleeves :
     alloc[s] > 0 => allocEpoch[s] = killEpoch
+
+KillDominatesAllocation ==
+  globalKilled => \A s \in Sleeves : alloc[s] = 0 /\ liveAuthorized[s] = FALSE
 
 DrainingRetainsOwnership ==
   \A s \in Sleeves :

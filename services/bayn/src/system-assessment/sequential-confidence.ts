@@ -1,6 +1,12 @@
 import { Result, Schema } from 'effect'
 
-import { PositiveMicrosSchema, SignedMicrosSchema, StrictNonEmptyStringSchema, UnsignedMicrosSchema } from '../schemas'
+import {
+  PositiveIntegerSchema,
+  PositiveMicrosSchema,
+  SignedMicrosSchema,
+  StrictNonEmptyStringSchema,
+  UnsignedMicrosSchema,
+} from '../schemas'
 import { SystemAssessmentError } from './economics'
 
 export const E_PROCESS_SCALE = 1_000_000n
@@ -9,11 +15,30 @@ export const E_PROCESS_INITIAL_WEALTH = 1_000_000_000n
 declare const SelectorEValueBrand: unique symbol
 
 /**
- * Opaque branded valid e-value (`E_0[E] <= 1`) safe to submit to Wang–Ramdas e-BH.
- * Constructed strictly from a globally stopped e-process (`E_i(t ∧ τ_i)`), a convex mixture of
- * valid e-values, or an explicitly adjusted peak (`floor(sqrt(W0 * peak) / 2)`), NEVER raw `peakWealth`.
+ * Opaque normalized e-value witness (`E = wealth / initialWealth`, `E_0[E] <= 1`) safe for Wang–Ramdas e-BH.
+ * Carrying `initialWealth` alongside `wealth` prevents bookkeeping unit rescaling from fabricating evidence.
+ * Constructed strictly from a globally stopped e-process (`E_i(t ∧ τ_i)`), a normalized convex mixture,
+ * or an explicitly adjusted peak (`floor(sqrt(W0 * peak) / 2)`), NEVER raw `diagnosticPeakWealth`.
  */
-export type SelectorEValue = string & { readonly [SelectorEValueBrand]: 'SelectorEValue' }
+export interface SelectorEValue {
+  readonly wealth: string
+  readonly initialWealth: string
+  readonly [SelectorEValueBrand]: 'SelectorEValue'
+}
+
+const makeSelectorEValue = (wealth: bigint, initialWealth: bigint): SelectorEValue =>
+  ({
+    wealth: wealth.toString(),
+    initialWealth: initialWealth.toString(),
+  }) as SelectorEValue
+
+export const RegisteredCohortSchema = Schema.Struct({
+  cohortId: StrictNonEmptyStringSchema,
+  memberIds: Schema.Array(StrictNonEmptyStringSchema),
+  alphaNumerator: PositiveIntegerSchema,
+  alphaDenominator: PositiveIntegerSchema,
+})
+export type RegisteredCohort = typeof RegisteredCohortSchema.Type
 
 export const SequentialBetStepSchema = Schema.Struct({
   betMicros: UnsignedMicrosSchema,
@@ -42,9 +67,10 @@ export type SequentialEvidenceStatus = (typeof SequentialEvidenceStatus)[keyof t
 export interface SequentialEProcessOutcome {
   /** Current wealth `E_t * W0` (valid e-value at deterministic horizon `t`). */
   readonly wealth: string
+  readonly initialWealth: string
   /** Diagnostic running maximum `max_{s<=t} E_s * W0` (NOT valid as raw e-BH input). */
   readonly diagnosticPeakWealth: string
-  /** Globally stopped witness `E_i(t ∧ τ_i) * W0` frozen at first qualification — valid for e-BH. */
+  /** Globally stopped witness `E_i(t ∧ τ_i)` carrying its own `initialWealth` — valid for e-BH. */
   readonly selectorEValue: SelectorEValue
   /** Conservative Ramdas–Wang `q = 1/2` peak-adjusted e-value `floor(sqrt(W0 * peak) / 2)`. */
   readonly adjustedPeakEValue: SelectorEValue
@@ -90,6 +116,22 @@ export interface EBhSelectionOutcome {
   readonly totalCandidates: number
 }
 
+export interface CohortSequentialMemberOutcome {
+  readonly strategyId: string
+  readonly qualified: boolean
+  readonly firstSelectionStep: number | null
+  readonly firstSelectionBatchSize: number | null
+  readonly decayed: boolean
+  readonly selectorEValue: SelectorEValue
+}
+
+export interface CohortSequentialEBhOutcome {
+  readonly cohortId: string
+  readonly registeredMemberCount: number
+  readonly qualifiedIds: readonly string[]
+  readonly members: readonly CohortSequentialMemberOutcome[]
+}
+
 export const defaultSequentialEProcessConfig: SequentialEProcessConfig = {
   scale: E_PROCESS_SCALE.toString(),
   initialWealth: E_PROCESS_INITIAL_WEALTH.toString(),
@@ -125,36 +167,49 @@ export const integerSqrtFloor = (value: bigint): bigint => {
 }
 
 /**
- * Conservative Ramdas–Wang `q = 1/2` adjuster turning a diagnostic peak wealth into a valid e-value:
- * `floor(sqrt(initialWealth * peakWealth) / 2)`. Matches `Bayn.adjustPeakToValidEValue`.
+ * Conservative Ramdas–Wang `q = 1/2` adjuster turning a diagnostic peak wealth into a normalized valid e-value:
+ * `floor(sqrt(initialWealth * peakWealth) / 2) / initialWealth`. Matches `Bayn.adjustPeakToValidEValue`.
  */
 export const adjustPeakToValidEValue = (initialWealth: bigint, peakWealth: bigint): SelectorEValue => {
-  if (initialWealth <= 0n || peakWealth <= 0n) return '0' as SelectorEValue
-  return (integerSqrtFloor(initialWealth * peakWealth) / 2n).toString() as SelectorEValue
+  if (initialWealth <= 0n) return makeSelectorEValue(0n, E_PROCESS_INITIAL_WEALTH)
+  if (peakWealth <= 0n) return makeSelectorEValue(0n, initialWealth)
+  return makeSelectorEValue(integerSqrtFloor(initialWealth * peakWealth) / 2n, initialWealth)
 }
 
 /**
- * Constructs a valid `SelectorEValue` from an explicit convex mixture of valid `SelectorEValue`s
- * (`sum(weights) <= scale`), justified by `Bayn.e_value_convex_mixture_valid`.
+ * Constructs a valid normalized `SelectorEValue` from a convex mixture of valid `SelectorEValue`s
+ * (`sum(weights) <= scale`), normalizing each component conservatively by its own `initialWealth`
+ * so heterogeneous `W0` scales cannot distort the mixture (`Bayn.e_value_convex_mixture_valid`).
  */
 export const combineValidEValues = (
   components: readonly { readonly weightMicros: bigint; readonly selectorEValue: SelectorEValue }[],
   scale: bigint = E_PROCESS_SCALE,
+  targetInitialWealth: bigint = E_PROCESS_INITIAL_WEALTH,
 ): Result.Result<SelectorEValue, SystemAssessmentError> => {
-  if (scale <= 0n) return Result.fail(new SystemAssessmentError({ message: 'Mixture scale must be positive' }))
+  if (scale <= 0n || targetInitialWealth <= 0n) {
+    return Result.fail(new SystemAssessmentError({ message: 'Mixture scale and targetInitialWealth must be positive' }))
+  }
   let weightSum = 0n
-  let weightedSum = 0n
+  let normalizedSum = 0n
   for (const component of components) {
     if (component.weightMicros < 0n) {
       return Result.fail(new SystemAssessmentError({ message: 'E-value mixture weights must be non-negative' }))
     }
+    const w = BigInt(component.selectorEValue.wealth)
+    const w0 = BigInt(component.selectorEValue.initialWealth)
+    if (w < 0n || w0 <= 0n) {
+      return Result.fail(
+        new SystemAssessmentError({ message: 'Component e-value requires non-negative wealth and W0 > 0' }),
+      )
+    }
     weightSum += component.weightMicros
-    weightedSum += component.weightMicros * BigInt(component.selectorEValue)
+    // Conservative per-component floor normalization: floor((weight * wealth * W0_target) / (scale * W0_i))
+    normalizedSum += (component.weightMicros * w * targetInitialWealth) / (scale * w0)
   }
   if (weightSum > scale) {
     return Result.fail(new SystemAssessmentError({ message: 'E-value mixture weights must sum to at most scale' }))
   }
-  return Result.succeed((weightedSum / scale).toString() as SelectorEValue)
+  return Result.succeed(makeSelectorEValue(normalizedSum, targetInitialWealth))
 }
 
 /** Exact integer numerator `scale^2 + lam * diff` matching `Bayn.bettingMultiplierNumerator`. */
@@ -324,8 +379,9 @@ export const runSequentialEProcess = (
 
   return Result.succeed({
     wealth: wealth.toString(),
+    initialWealth: initialWealth.toString(),
     diagnosticPeakWealth: peakWealth.toString(),
-    selectorEValue: stoppedWitness.toString() as SelectorEValue,
+    selectorEValue: makeSelectorEValue(stoppedWitness, initialWealth),
     adjustedPeakEValue: adjustPeakToValidEValue(initialWealth, peakWealth),
     decayWealth: decayWealth.toString(),
     peakDecayWealth: peakDecayWealth.toString(),
@@ -339,8 +395,7 @@ export const runSequentialEProcess = (
 
 /**
  * Evaluates a sequence of directed return differences using strictly predictable empirical-Kelly
- * bets for promotion and a rolling-window predictable bet for the Page-CUSUM decay e-detector
- * (preventing stale cumulative history from blinding decay detection).
+ * bets for promotion and a rolling-window predictable bet for the Page-CUSUM decay e-detector.
  *
  * Statistical evidence only: a `PROMOTED` outcome never grants broker or live capital authority.
  */
@@ -406,9 +461,8 @@ export const evaluateAdaptiveReturnSeries = (
 /**
  * Equal-weight betting mixture e-process `E_t^{mix} = (1/J) * sum_j E_t^{(j)}` combining the
  * adaptive empirical-Kelly component with a fixed-bet grid (`{1x, 3x, 7x, 12x}`, clamped to `maxSafeBet`).
- * Components evolve continuously in parallel and the MIXTURE supermartingale freezes at its own
- * first qualification stopping time `τ_mix`, avoiding premature per-component capping and achieving
- * log-evidence within `log(J)` of the best component in hindsight (`Bayn.e_value_convex_mixture_valid`).
+ * Returns both the stopped witness (`mixtureSelectorEValue`, frozen at `config.promotionMultiplier`)
+ * AND the step-by-step trajectory (`stepMixtureWealths`) for simultaneous fixed-cohort e-BH stopping.
  */
 export const evaluateBettingMixtureSeries = (
   config: SequentialEProcessConfig,
@@ -420,6 +474,7 @@ export const evaluateBettingMixtureSeries = (
     readonly mixtureCurrentWealth: string
     readonly mixtureDiagnosticPeakWealth: string
     readonly mixturePromoted: boolean
+    readonly stepMixtureWealths: readonly bigint[]
     readonly adaptiveOutcome: SequentialEProcessOutcome
     readonly componentFinalWealths: readonly string[]
   },
@@ -441,6 +496,7 @@ export const evaluateBettingMixtureSeries = (
     let mixWealth = initialWealth
     let mixPeak = initialWealth
     let mixFrozen: bigint | undefined = undefined
+    const stepMixtureWealths: bigint[] = []
 
     for (const step of adaptiveOutcome.auditSteps) {
       const diff = BigInt(step.diffMicros)
@@ -459,6 +515,7 @@ export const evaluateBettingMixtureSeries = (
       let sum = 0n
       for (const w of componentWealths) sum += w
       mixWealth = sum / componentCount
+      stepMixtureWealths.push(mixWealth)
       if (mixWealth > mixPeak) mixPeak = mixWealth
       if (mixFrozen === undefined && mixWealth >= promoThreshold) {
         mixFrozen = mixWealth
@@ -467,10 +524,11 @@ export const evaluateBettingMixtureSeries = (
 
     const stoppedMix = mixFrozen ?? mixWealth
     return {
-      mixtureSelectorEValue: stoppedMix.toString() as SelectorEValue,
+      mixtureSelectorEValue: makeSelectorEValue(stoppedMix, initialWealth),
       mixtureCurrentWealth: mixWealth.toString(),
       mixtureDiagnosticPeakWealth: mixPeak.toString(),
       mixturePromoted: mixPeak >= promoThreshold,
+      stepMixtureWealths,
       adaptiveOutcome,
       componentFinalWealths: componentWealths.map((w) => w.toString()),
     }
@@ -478,28 +536,26 @@ export const evaluateBettingMixtureSeries = (
 
 /**
  * Exact cross-multiplied Wang–Ramdas e-BH multiple-testing selector under arbitrary dependence
- * for rational `alpha = alphaNumerator / alphaDenominator`:
+ * for rational `alpha = alphaNumerator / alphaDenominator` using each witness's own `initialWealth`:
  * selects the largest `k <= m` such that at least `k` candidates satisfy
- * `alphaNumerator * k * W_i >= alphaDenominator * m * W_0`.
+ * `alphaNumerator * k * wealth_i >= alphaDenominator * m * initialWealth_i`.
  *
- * Accepts ONLY validated `SelectorEValue`s (stopped `E_i(t ∧ τ_i)`, convex mixtures, or adjusted peaks),
- * NEVER raw retrospective `diagnosticPeakWealth`. Matches `Bayn.eBhSelectedCount` bit-for-bit.
+ * Matches `Bayn.eBhSelectedCountNormalized` bit-for-bit; changing `initialWealth` units cannot create evidence.
  */
 export const selectEBhStrategies = (
   candidates: readonly EBhCandidate[],
   alphaDenominator: bigint,
-  initialWealth: bigint = E_PROCESS_INITIAL_WEALTH,
   alphaNumerator: bigint = 1n,
 ): Result.Result<EBhSelectionOutcome, SystemAssessmentError> => {
-  if (initialWealth <= 0n || alphaNumerator <= 0n || alphaDenominator <= 0n || alphaNumerator > alphaDenominator) {
+  if (alphaNumerator <= 0n || alphaDenominator <= 0n || alphaNumerator > alphaDenominator) {
     return Result.fail(
       new SystemAssessmentError({
-        message: 'e-BH selection requires positive initialWealth and rational 0 < alphaNumerator <= alphaDenominator',
+        message: 'e-BH selection requires rational 0 < alphaNumerator <= alphaDenominator',
       }),
     )
   }
   const seen = new Set<string>()
-  const parsed: Array<{ readonly strategyId: string; readonly wealth: bigint }> = []
+  const parsed: Array<{ readonly strategyId: string; readonly wealth: bigint; readonly initialWealth: bigint }> = []
   for (const candidate of candidates) {
     if (candidate.strategyId.trim().length === 0 || seen.has(candidate.strategyId)) {
       return Result.fail(
@@ -509,21 +565,25 @@ export const selectEBhStrategies = (
       )
     }
     seen.add(candidate.strategyId)
-    const wealth = BigInt(candidate.selectorEValue)
-    if (wealth < 0n) {
-      return Result.fail(new SystemAssessmentError({ message: 'e-BH candidate wealths must be non-negative' }))
+    const wealth = BigInt(candidate.selectorEValue.wealth)
+    const initialWealth = BigInt(candidate.selectorEValue.initialWealth)
+    if (wealth < 0n || initialWealth <= 0n) {
+      return Result.fail(
+        new SystemAssessmentError({
+          message: 'e-BH candidate witnesses require non-negative wealth and strictly positive initialWealth',
+        }),
+      )
     }
-    parsed.push({ strategyId: candidate.strategyId, wealth })
+    parsed.push({ strategyId: candidate.strategyId, wealth, initialWealth })
   }
 
   const m = BigInt(parsed.length)
   let selectedCount = 0
   for (let k = parsed.length; k >= 1; k -= 1) {
     const kBig = BigInt(k)
-    const rhs = m * alphaDenominator * initialWealth
     let qualifying = 0
     for (const row of parsed) {
-      if (alphaNumerator * kBig * row.wealth >= rhs) qualifying += 1
+      if (alphaNumerator * kBig * row.wealth >= m * alphaDenominator * row.initialWealth) qualifying += 1
     }
     if (qualifying >= k) {
       selectedCount = k
@@ -531,8 +591,11 @@ export const selectEBhStrategies = (
     }
   }
 
+  // Exact rational descending order: wealth_a / initialWealth_a > wealth_b / initialWealth_b
   const sorted = [...parsed].sort((left, right) => {
-    if (left.wealth !== right.wealth) return left.wealth > right.wealth ? -1 : 1
+    const lhs = left.wealth * right.initialWealth
+    const rhs = right.wealth * left.initialWealth
+    if (lhs !== rhs) return lhs > rhs ? -1 : 1
     return left.strategyId.localeCompare(right.strategyId)
   })
   const selectedIds = sorted.slice(0, selectedCount).map((row) => row.strategyId)
@@ -548,22 +611,157 @@ export const selectEBhStrategies = (
   })
 }
 
-/** Explicit constructor for externally audited stopped e-values (e.g., unit tests or verified fixtures). */
-export const unsafeBrandStoppedEValue = (wealth: bigint): SelectorEValue => {
-  if (wealth < 0n) throw new Error('SelectorEValue must be non-negative')
-  return wealth.toString() as SelectorEValue
+/**
+ * Validates an immutable registered cohort roster (non-empty, unique member IDs, valid rational alpha).
+ */
+export const validateRegisteredCohort = (
+  cohort: RegisteredCohort,
+): Result.Result<RegisteredCohort, SystemAssessmentError> => {
+  if (
+    cohort.memberIds.length === 0 ||
+    cohort.alphaNumerator <= 0 ||
+    cohort.alphaDenominator <= 0 ||
+    cohort.alphaNumerator > cohort.alphaDenominator
+  ) {
+    return Result.fail(
+      new SystemAssessmentError({
+        message: 'Registered cohort requires non-empty memberIds and 0 < alphaNumerator <= alphaDenominator',
+      }),
+    )
+  }
+  const unique = new Set(cohort.memberIds)
+  if (unique.size !== cohort.memberIds.length) {
+    return Result.fail(new SystemAssessmentError({ message: 'Registered cohort memberIds must be unique' }))
+  }
+  return Result.succeed(cohort)
+}
+
+/**
+ * Exact fixed-cohort simultaneous sequential e-BH runner (`Bayn.first_selection_witness_fdr`):
+ * advances ALL registered cohort members together step-by-step and freezes each member's witness
+ * ONLY at its **first actual fixed-cohort e-BH selection time `τ_i`**, retaining the full cohort
+ * denominator `m` throughout (preventing premature freezing at `1/alpha` when `m > 1`).
+ */
+export const runCohortSequentialEBh = (input: {
+  readonly cohort: RegisteredCohort
+  readonly config: SequentialEProcessConfig
+  readonly memberSeriesByStrategyId: Readonly<Record<string, readonly (bigint | DirectedReturnDifference)[]>>
+}): Result.Result<CohortSequentialEBhOutcome, SystemAssessmentError> =>
+  Result.gen(function* () {
+    const cohort = yield* validateRegisteredCohort(input.cohort)
+    const initialWealth = BigInt(input.config.initialWealth)
+    const memberSet = new Set(cohort.memberIds)
+    for (const suppliedId of Object.keys(input.memberSeriesByStrategyId)) {
+      if (!memberSet.has(suppliedId)) {
+        return yield* Result.fail(
+          new SystemAssessmentError({
+            message: `Unregistered strategy ${suppliedId} supplied for cohort ${cohort.cohortId}`,
+          }),
+        )
+      }
+    }
+
+    const trajectories = new Map<string, { readonly steps: readonly bigint[]; readonly decayed: boolean }>()
+    let maxSteps = 0
+    for (const memberId of cohort.memberIds) {
+      const series = input.memberSeriesByStrategyId[memberId] ?? []
+      const evalResult = yield* evaluateBettingMixtureSeries(input.config, series)
+      trajectories.set(memberId, {
+        steps: evalResult.stepMixtureWealths,
+        decayed: evalResult.adaptiveOutcome.decayed,
+      })
+      if (evalResult.stepMixtureWealths.length > maxSteps) maxSteps = evalResult.stepMixtureWealths.length
+    }
+
+    const frozenByMember = new Map<
+      string,
+      { readonly step: number; readonly batchSize: number; readonly witness: SelectorEValue }
+    >()
+    const latestWealthByMember = new Map<string, bigint>()
+    for (const memberId of cohort.memberIds) latestWealthByMember.set(memberId, initialWealth)
+
+    for (let t = 0; t < maxSteps; t += 1) {
+      const candidates: EBhCandidate[] = cohort.memberIds.map((memberId) => {
+        const frozen = frozenByMember.get(memberId)
+        if (frozen !== undefined) {
+          return { strategyId: memberId, selectorEValue: frozen.witness }
+        }
+        const traj = trajectories.get(memberId)
+        const w =
+          traj !== undefined && t < traj.steps.length
+            ? (traj.steps[t] ?? initialWealth)
+            : (latestWealthByMember.get(memberId) ?? initialWealth)
+        latestWealthByMember.set(memberId, w)
+        return { strategyId: memberId, selectorEValue: makeSelectorEValue(w, initialWealth) }
+      })
+
+      const stepSelection = yield* selectEBhStrategies(
+        candidates,
+        BigInt(cohort.alphaDenominator),
+        BigInt(cohort.alphaNumerator),
+      )
+      if (stepSelection.selectedCount > 0) {
+        for (const selectedId of stepSelection.selectedIds) {
+          if (!frozenByMember.has(selectedId)) {
+            const w = latestWealthByMember.get(selectedId) ?? initialWealth
+            frozenByMember.set(selectedId, {
+              step: t + 1,
+              batchSize: stepSelection.selectedCount,
+              witness: makeSelectorEValue(w, initialWealth),
+            })
+          }
+        }
+      }
+    }
+
+    const members: CohortSequentialMemberOutcome[] = cohort.memberIds.map((memberId) => {
+      const frozen = frozenByMember.get(memberId)
+      const traj = trajectories.get(memberId)
+      const latest = latestWealthByMember.get(memberId) ?? initialWealth
+      return {
+        strategyId: memberId,
+        qualified: frozen !== undefined,
+        firstSelectionStep: frozen?.step ?? null,
+        firstSelectionBatchSize: frozen?.batchSize ?? null,
+        decayed: traj?.decayed ?? false,
+        selectorEValue: frozen?.witness ?? makeSelectorEValue(latest, initialWealth),
+      }
+    })
+
+    return {
+      cohortId: cohort.cohortId,
+      registeredMemberCount: cohort.memberIds.length,
+      qualifiedIds: members.filter((m) => m.qualified).map((m) => m.strategyId),
+      members,
+    }
+  })
+
+/** Explicit constructor for externally audited normalized stopped e-values (`wealth / initialWealth`). */
+export const unsafeBrandStoppedEValue = (
+  wealth: bigint,
+  initialWealth: bigint = E_PROCESS_INITIAL_WEALTH,
+): SelectorEValue => {
+  if (wealth < 0n || initialWealth <= 0n) {
+    throw new Error('SelectorEValue requires non-negative wealth and strictly positive initialWealth')
+  }
+  return makeSelectorEValue(wealth, initialWealth)
 }
 
 export const sequentialConfidenceAssumptions = [
   'Predictable betting fractions lam_t and decay fractions gamma_t depend strictly on the global filtration F_{t-1} and are bounded strictly below scale^2 / returnBound so 1 + lam_t * d_t > 0.',
   'Return quantization is conservatively directed: promotion uses floor(r_cand) - ceil(r_bench) and decay uses ceil(r_cand) - floor(r_bench), preventing rounding bias under the null.',
   'Under the global conditional mean null E[d_t | F^{global}_{t-1}] <= 0, Ville’s inequality guarantees P(sup_{t <= n} E_t >= 1/alpha) <= alpha under arbitrary optional stopping.',
-  'Wang–Ramdas e-BH requires valid stopped e-values E_i(t ∧ τ_i) or peak-adjusted e-values floor(sqrt(W0 * peak)/2) on an immutable registered family of size m — never raw retrospective peaks.',
+  'Every SelectorEValue carries its own initialWealth denominator W0 so unit changes cannot create evidence; Wang–Ramdas e-BH runs over an immutable registered cohort of size m with missing members retaining conservative zero-wealth denominator slots.',
   'Page-CUSUM decay tracking is an e-detector with Average Run Length guarantee E_inf[tau_h] >= h (and finite-horizon bound P_inf(tau_h <= T) <= T/h), not a lifetime Type-I error bound.',
   'Statistical promotion evidence is strictly distinct from broker authorization, risk envelopes, or live capital authority.',
 ] as const
 
+export const NormalizedEValueSchema = Schema.Struct({
+  wealth: UnsignedMicrosSchema,
+  initialWealth: PositiveMicrosSchema,
+})
+
 export const EBhCandidateSchema = Schema.Struct({
   strategyId: StrictNonEmptyStringSchema,
-  eWealth: UnsignedMicrosSchema,
+  eValue: NormalizedEValueSchema,
 })

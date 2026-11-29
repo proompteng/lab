@@ -4,7 +4,6 @@ import fc from 'fast-check'
 
 import { formalModelExecutable, runFormalModel } from '../../src/system-assessment/formal-model.test-support'
 import {
-  E_PROCESS_INITIAL_WEALTH,
   E_PROCESS_SCALE,
   defaultSequentialEProcessConfig,
   directedReturnDifferencesMicros,
@@ -17,7 +16,7 @@ import {
 
 const formal = formalModelExecutable === undefined ? describe.skip : describe
 
-formal('sequential betting e-process, directed return quantization, and e-BH conform to Lean', () => {
+formal('sequential betting e-process, directed return quantization, and normalized e-BH conform to Lean', () => {
   test('adaptive promotion, decay demotion, stopped witnesses, peak adjusters, and random trajectories match Bayn.SequentialConfidence', () => {
     const returnBound = BigInt(defaultSequentialEProcessConfig.returnBoundMicros)
     const maxBet = maxSafeBetMicros(E_PROCESS_SCALE, returnBound, 750_000n)
@@ -76,8 +75,8 @@ formal('sequential betting e-process, directed return quantization, and e-BH con
       allProduction.map((production) => ({
         wealth: production.wealth,
         peakWealth: production.diagnosticPeakWealth,
-        selectorEValue: production.selectorEValue,
-        adjustedPeakEValue: production.adjustedPeakEValue,
+        selectorEValue: production.selectorEValue.wealth,
+        adjustedPeakEValue: production.adjustedPeakEValue.wealth,
         decayWealth: production.decayWealth,
         peakDecayWealth: production.peakDecayWealth,
         steps: production.steps,
@@ -129,39 +128,46 @@ formal('sequential betting e-process, directed return quantization, and e-BH con
     )
   })
 
-  test('Wang-Ramdas e-BH rational alpha selection conforms to Bayn.eBhSelectedCount across random portfolios', () => {
+  test('normalized Wang-Ramdas e-BH with heterogeneous W0 scales conforms to Bayn.eBhSelectedCountNormalized', () => {
     const samples = fc.sample(
       fc
         .tuple(
           fc.bigInt({ min: 1n, max: 10n }),
           fc.bigInt({ min: 1n, max: 50n }),
-          fc.array(fc.bigInt({ min: 0n, max: 200_000_000_000n }), { minLength: 0, maxLength: 12 }),
+          fc.array(
+            fc.record({
+              wealth: fc.bigInt({ min: 0n, max: 200_000_000_000n }),
+              initialWealth: fc.bigInt({ min: 1_000_000n, max: 50_000_000_000n }),
+            }),
+            { minLength: 0, maxLength: 10 },
+          ),
         )
-        .map(([num, extra, wealths]) => [num, num + extra, wealths] as const),
+        .map(([num, extra, rows]) => [num, num + extra, rows] as const),
       { numRuns: 60, seed: 20261129 },
     )
 
-    const production = samples.map(([alphaNum, alphaDenom, wealths]) =>
+    const production = samples.map(([alphaNum, alphaDenom, rows]) =>
       Result.getOrThrow(
         selectEBhStrategies(
-          wealths.map((wealth, index) => ({
+          rows.map((row, index) => ({
             strategyId: `sleeve-${index}`,
-            selectorEValue: unsafeBrandStoppedEValue(wealth),
+            selectorEValue: unsafeBrandStoppedEValue(row.wealth, row.initialWealth),
           })),
           alphaDenom,
-          E_PROCESS_INITIAL_WEALTH,
           alphaNum,
         ),
       ),
     )
 
     const leaned = runFormalModel(
-      samples.map(([alphaNum, alphaDenom, wealths]) => ({
-        operation: 'eBhSelect',
-        initialWealth: E_PROCESS_INITIAL_WEALTH.toString(),
+      samples.map(([alphaNum, alphaDenom, rows]) => ({
+        operation: 'eBhSelectNormalized',
         alphaNum: alphaNum.toString(),
         alphaDenom: alphaDenom.toString(),
-        wealths: wealths.map(String),
+        values: rows.map((row) => ({
+          wealth: row.wealth.toString(),
+          initialWealth: row.initialWealth.toString(),
+        })),
       })),
     )
 

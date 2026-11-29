@@ -213,6 +213,20 @@ const faults = [
     violation: 'Temporal properties were violated.',
   },
   {
+    model: 'PositionExitLiveness',
+    name: 'skip-healthy-exit-until-expiry',
+    before: '        /\\ ~(now + 1 = LeaseEnd /\\ brokerCutReady /\\ closeAttempts <= now)\n',
+    after: '',
+    violation: 'Temporal properties were violated.',
+  },
+  {
+    model: 'PositionExitLiveness',
+    name: 'unfair-healthy-exit-attempt',
+    before: ' /\\ WF_vars(AttemptExit)',
+    after: '',
+    violation: 'Temporal properties were violated.',
+  },
+  {
     model: 'BrokerExecutionRaces',
     name: 'unguarded-close-only-under-kill',
     before: '  /\\ IF closeOnly THEN ReducesPosition ELSE ~killed',
@@ -290,7 +304,7 @@ const faults = [
   /\\ state' = [state EXCEPT ![s] = "Qualified"]
   /\\ alloc' = [alloc EXCEPT ![s] = 0]
   /\\ symbolOwner' = IF pendingExposure[s] > 0 THEN s ELSE IF symbolOwner = s THEN "NONE" ELSE symbolOwner
-  /\\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, allocEpoch, killEpoch, liveAuthorized, floorEpoch, marketAvailable>>`,
+  /\\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, allocEpoch, killEpoch, globalKilled, liveAuthorized, floorEpoch, marketAvailable>>`,
     after: `QualifyPaper(s) ==
   /\\ state[s] \\in {"PaperShadow", "AuthorizedMicro"}
   /\\ evidenceApplied[s] = TRUE
@@ -299,8 +313,18 @@ const faults = [
   /\\ alloc' = [alloc EXCEPT ![s] = 0]
   /\\ liveAuthorized' = [liveAuthorized EXCEPT ![s] = TRUE]
   /\\ symbolOwner' = IF pendingExposure[s] > 0 THEN s ELSE IF symbolOwner = s THEN "NONE" ELSE symbolOwner
-  /\\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, allocEpoch, killEpoch, floorEpoch, marketAvailable>>`,
+  /\\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, allocEpoch, killEpoch, globalKilled, floorEpoch, marketAvailable>>`,
     violation: 'Invariant PaperCannotMintLiveAuthority is violated.',
+  },
+  {
+    model: 'SelfImprovementGate',
+    name: 'allocate-while-global-killed',
+    before: `AuthorizeMicroExperiment(s, targetWeight) ==
+  /\\ state[s] = "PaperShadow"
+  /\\ globalKilled = FALSE`,
+    after: `AuthorizeMicroExperiment(s, targetWeight) ==
+  /\\ state[s] = "PaperShadow"`,
+    violation: 'Invariant KillDominatesAllocation is violated.',
   },
 ]
 for (const fault of faults) {
@@ -415,8 +439,15 @@ const productionFaults = [
   {
     name: 'bypass-aggregate-experiment-cap',
     file: 'src/compounding/meta-allocator.ts',
-    before: '  const expBudget = request.globalKill ? 0n : minBigInt(totalCap, aggregateExperimentCap)',
-    after: '  const expBudget = request.globalKill ? 0n : totalCap',
+    before: '  const expBudget = globalKillActive ? 0n : minBigInt(totalCap, aggregateExperimentCap)',
+    after: '  const expBudget = globalKillActive ? 0n : totalCap',
+    test: 'self-improvement gate enforces aggregate experiment budget, kill dominance and disjoint symbol ownership',
+  },
+  {
+    name: 'ignore-global-kill',
+    file: 'src/compounding/meta-allocator.ts',
+    before: '  const globalKillActive = request.globalKill',
+    after: '  const globalKillActive = false',
     test: 'self-improvement gate enforces aggregate experiment budget, kill dominance and disjoint symbol ownership',
   },
   {

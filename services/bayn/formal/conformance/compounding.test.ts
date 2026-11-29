@@ -235,6 +235,30 @@ formal('compounding kernel and active production strategies conform to Lean', ()
       },
       {
         operation: 'activeStrategyInvariants',
+        kind: 'noiseAreaQuantizedStopLimit',
+        long: true,
+        stopPriceMicros: stopMicros.toString(),
+        atr14Micros: entry.atr14Micros.toString(),
+        minCollarBps: minCollarBps.toString(),
+        maxCollarBps: maxCollarBps.toString(),
+        atrMultipleBps: atrMultipleBps.toString(),
+        bpsScale: '10000',
+        tickMicros: '10000',
+      },
+      {
+        operation: 'activeStrategyInvariants',
+        kind: 'noiseAreaQuantizedStopLimit',
+        long: true,
+        stopPriceMicros: '101990000',
+        atr14Micros: '1000000',
+        minCollarBps: '50',
+        maxCollarBps: '150',
+        atrMultipleBps: '2500',
+        bpsScale: '10000',
+        tickMicros: '10000',
+      },
+      {
+        operation: 'activeStrategyInvariants',
         kind: 'macroRebalanceDue',
         buyDrift: buyDrift.toString(),
         sellDrift: sellDrift.toString(),
@@ -262,14 +286,46 @@ formal('compounding kernel and active production strategies conform to Lean', ()
           ? entry.atr14Micros * atrMultipleBps
           : stopMicros * minCollarBps
 
+    // Oracle Finding #6 regression: Long QQQ fill $103.49, ATR $1 -> stop $101.99, inward tick limit $101.49 (within cap & 1 tick of floor)
+    const oraclePlans = Result.getOrThrow(
+      planNoiseAreaEntries({
+        policy,
+        signals: [
+          {
+            _tag: 'LongBreakout',
+            symbol: 'QQQ',
+            checkpointAt: '2026-04-06T14:00:00.000Z',
+            flattenAt: '2026-04-06T19:55:00.000Z',
+            referencePriceMicros: 103_490_000n,
+            sessionOpenPriceMicros: 103_000_000n,
+            atr14Micros: 1_000_000n,
+          },
+        ],
+        capitalBudgetMicros: 50_000_000_000n,
+        usedGrossMicros: 0n,
+      }),
+    )
+    const oracleEntry = oraclePlans[0]
+    if (oracleEntry === undefined) throw new Error('Expected QQQ entry plan')
+    const oracleProtection = Result.getOrThrow(planNoiseAreaProtection(policy, oracleEntry, 103_490_000n))
+    expect(oracleProtection.stopPriceMicros).toBe(101_990_000n)
+    expect(oracleProtection.stopLimitPriceMicros).toBe(101_490_000n)
+
     expect(leaned).toEqual([
       { collarScaled: expectedCollar.toString() },
+      { stopLimitPriceMicros: protection.stopLimitPriceMicros.toString() },
+      { stopLimitPriceMicros: oracleProtection.stopLimitPriceMicros.toString() },
       { due: productionRebalanceDue },
       ...closeExpected,
     ])
-    // Verify production protection limit respects Lean-verified collar ceiling and floor
+    // Verify BOTH ceiling cap AND 1-tick inward-rounding floor bound on quantized executable limit prices
+    const tickMicros = 10_000n
     const actualCollarMicros = stopMicros - protection.stopLimitPriceMicros
     expect(actualCollarMicros * 10_000n <= stopMicros * maxCollarBps).toBe(true)
+    expect((actualCollarMicros + tickMicros) * 10_000n >= stopMicros * minCollarBps).toBe(true)
+    const oracleCollar = oracleProtection.stopPriceMicros - oracleProtection.stopLimitPriceMicros
+    expect(oracleCollar * 10_000n <= oracleProtection.stopPriceMicros * maxCollarBps).toBe(true)
+    expect((oracleCollar + tickMicros) * 10_000n >= oracleProtection.stopPriceMicros * minCollarBps).toBe(true)
   })
 
   test('two-tier water-filling meta-allocator weights, residual carry, and log-gradient score updates conform to Bayn.MetaAllocator', () => {

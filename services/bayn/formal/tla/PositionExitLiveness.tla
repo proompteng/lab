@@ -39,6 +39,7 @@ IexFlap == /\ exitPhase \in {"HOLDING", "CLOSE_MARKET_DATA_UNAVAILABLE"}
 
 Tick == /\ now < LeaseEnd
         /\ exitPhase \in {"HOLDING", "CLOSE_MARKET_DATA_UNAVAILABLE"}
+        /\ ~(now + 1 = LeaseEnd /\ brokerCutReady /\ closeAttempts <= now)
         /\ now' = now + 1
         /\ UNCHANGED <<position, brokerCutReady, iexReady, exitPhase,
                        marketWakeSuppressed, marketWakeThrottled,
@@ -94,7 +95,7 @@ Terminal ==
 
 Next == BrokerFlap \/ IexFlap \/ Tick \/ AttemptExit \/ ExpireCloseWindow \/ Terminal
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Tick) /\ WF_vars(ExpireCloseWindow)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Tick) /\ WF_vars(AttemptExit) /\ WF_vars(ExpireCloseWindow)
 
 TypeOK == /\ now \in 0..LeaseEnd
           /\ position \in -2..2
@@ -113,6 +114,7 @@ FlatHasZeroPosition == (exitPhase = "FLAT") => position = 0
 NoUnboundedCloseRetries == closeAttempts <= LeaseEnd
 
 BoundedResolution == <>(exitPhase \in {"FLAT", "CLOSE_WINDOW_EXPIRED"})
+HealthyExitResolvesFlat == ([]brokerCutReady) => <>(exitPhase = "FLAT")
 
 ConformanceView == [
   now |-> now, position |-> position, brokerCutReady |-> brokerCutReady,
