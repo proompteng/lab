@@ -1,8 +1,9 @@
 # ALPHA-19: Cost-aware deep statistical arbitrage and return seasonalities
 
-**Status: `NO_PROMOTION`.** The required Colab L4 run is blocked at provisioning. The sealed
-holdout (`2024-01-02..2026-11-25`) has not been opened: **0 looks**, no holdout Sharpe or marginal
-lift, and no capital or deployment change. Local CPU evidence is diagnostic only.
+**Status: `NO_PROMOTION`.** The named Colab L4 allocated and was deleted. Without an approved
+file-transfer path, no GPU study ran. The sealed holdout (`2024-01-02..2026-11-25`) remains
+untouched: **0 looks**, no holdout Sharpe or marginal lift, and no capital or deployment change.
+Local CPU evidence is diagnostic only.
 
 ## Hypothesis and prior evidence
 
@@ -95,19 +96,19 @@ OU s-score, and OU with dynamic partial adjustment. All 28 paths use the same ev
 
 ## Development evidence
 
-Colab advertised a standard L4 as eligible but returned `Precondition check failed.` on allocation
-and retries spaced more than 45 seconds apart. The standard T4 fallback also returned that error.
-A same-name retry with a different request ID hit a gateway reservation, not a live runtime.
-The run-scoped L4 ID returned `Requested entity was not found.`; the final owned-runtime list did
-not contain the L4 or the T4 probe. No runtime or session was created, so there was nothing to
-delete. **No data was uploaded.** L4 Sharpe, seed stability, CUDA parity and timing are unmeasured.
-The provisioning unblocker is a successful standard L4 allocation for the same Colab identity;
-the API did not say whether quota or capacity prevented it. Before allocating, also confirm an
-approved file bridge for the owned session. The Agents gateway [redacts runtime connection
+Early standard L4 allocations and the standard T4 fallback returned `Precondition check failed.`
+After retries spaced more than 45 seconds apart, `create_runtime` succeeded for the owned
+`bayn-alpha19-l4` standard L4. The successful `get_runtime` response did not include file-transfer
+credentials. No session was opened or data transferred. `delete_runtime` succeeded on the owned
+runtime, and `list_runtimes` confirmed it was absent. The runtime spec was verified, but the CUDA
+and PyTorch build, GPU results and seed stability remain unmeasured.
+
+The remaining prerequisite is an approved upload and download path for the owned runtime.
+The Agents gateway [redacts runtime connection
 information](https://github.com/proompteng/lab/blob/e85d77a53062006a4dac6cd9a099cd6b5c409200/services/agents/src/colab-mcp/policy.ts#L307-L346)
 and [does not expose file-transfer RPCs](https://github.com/proompteng/lab/blob/e85d77a53062006a4dac6cd9a099cd6b5c409200/services/agents/src/colab-mcp/upstream.ts#L15-L25).
-No upload or download was attempted. Do not inline input bytes in a code cell or move the input
-to another destination to work around the gateway.
+Do not inline input bytes in a code cell or move the input to another destination to work around
+the gateway.
 
 ### Local CPU diagnostic, not a GPU result
 

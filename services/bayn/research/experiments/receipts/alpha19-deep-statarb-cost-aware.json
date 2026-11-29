@@ -1,6 +1,6 @@
 {
-  "artifact_sha256": "37d9839f1099b1af9e2665b36946f7b00e5abf0b592b209cd48deb94e18acc2c",
-  "compute_target": "galactic-cpu-diagnostic;colab-l4-gpu-not-allocated",
+  "artifact_sha256": "18b2ba62dadf734b5e10c8e96aa04428c810d9e88b284533440a3641f523a9e5",
+  "compute_target": "galactic-cpu-diagnostic;colab-l4-transfer-blocked",
   "corr_vs_b0": null,
   "corr_vs_macro_v3": null,
   "date": "2026-11-29",
@@ -1176,13 +1176,15 @@
       "sessions": 2012
     },
     "dev_l4": {
-      "allocation_error": "Precondition check failed.",
       "cpcv_splits": 0,
       "dsr_5bp": null,
+      "file_transfer": "approved path required; gateway omits runtime connection information",
       "owned_runtime_present_at_final_check": 0,
       "pbo_10bp": null,
       "pbo_5bp": null,
-      "runtime_allocated": 0,
+      "prior_allocation_error": "Precondition check failed.",
+      "runtime_allocated": 1,
+      "runtime_deleted": 1,
       "runtime_requested": "bayn-alpha19-l4",
       "seed_count": 0,
       "sharpe_10bp": null,
@@ -1190,7 +1192,8 @@
       "sharpe_25bp": null,
       "sharpe_2bp": null,
       "sharpe_5bp": null,
-      "status": "allocation_blocked",
+      "status": "transfer_blocked",
+      "torch_observed": null,
       "torch_requested": "2.14.1+cu130",
       "uploads": 0,
       "walk_forward_blocks": 0
@@ -1212,7 +1215,7 @@
     }
   },
   "hypothesis": "Cost-aware net Sharpe training and lagged return seasonalities on rolling PCA residual paths of 138 SP100 equities.",
-  "notes": "Colab standard L4 allocation and the T4 probe returned Precondition check failed. No runtime, uploads, or sealed look. CPU diagnostic only: 480 causal fits, 20 forward blocks, 20 CPCV splits. Registered K8/W126/seed 19: -0.435330/-0.905705 net Sharpe at 5/10 bp, 11.3320x TO, 5/20 and 2/20 positive splits. Ex-top-1: -0.518270/-1.062947; ex-top-3: -0.777728/-1.418343. CPU PBO 0 at both costs and DSR 0.0000184003 did not qualify the model. No checkpoint frozen.",
+  "notes": "The named standard Colab L4 allocated after earlier precondition failures. No approved file transfer was available. No session, uploads, GPU fits or sealed look. The owned runtime was deleted and verified absent. CPU diagnostic only: 480 causal fits, 20 forward blocks, 20 CPCV splits. Registered K8/W126/seed 19: -0.435330/-0.905705 net Sharpe at 5/10 bp, 11.3320x TO, 5/20 and 2/20 positive splits. Ex-top-1: -0.518270/-1.062947; ex-top-3: -0.777728/-1.418343. CPU PBO 0 at both costs and DSR 0.0000184003 did not qualify the model. No checkpoint frozen.",
   "universe": ["SP100_138_EQUITIES_11_GICS_SECTORS"],
   "verdict": "NO_PROMOTION"
 }
