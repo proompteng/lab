@@ -345,6 +345,39 @@ def align_factors(dates: Sequence[str], entities: Mapping[str, Sequence[XbrlFact
     return align_snapshots(dates, entities, len(FACTORS), _snapshot, first_reported=False)
 
 
+def _alpha37_snapshot(book: Book, end: dt.date) -> tuple[float, ...]:
+    ends = sorted(book["assets"])[-16:]
+    previous = {day: prior for prior, day in pairwise(ends) if 60 <= (day - prior).days <= 120}
+
+    def quarter(key, day):
+        return _quarter(book[key], day, previous.get(day)) if day is not None else MISSING
+
+    def assets(day):
+        return book["assets"].get(day, {}).get(None, (0, MISSING))[1]
+
+    roa = {day: _ratio(quarter("income", day), assets(day)) for day in ends}
+    seasonal = {day: value - roa.get(_year_ago(ends, day), MISSING) for day, value in roa.items()}
+    history = [seasonal[day] for day in ends if day < end and math.isfinite(seasonal[day])][-8:]
+    surprise = _ratio(seasonal[end], float(np.std(history, ddof=1))) if len(history) >= 4 else MISSING
+    growth = roa[end] - roa.get(previous.get(end), MISSING)
+    gross, accrual, day = 0.0, 0.0, end
+    for _ in range(4):
+        direct = quarter("gross", day)
+        gross += direct if math.isfinite(direct) else quarter("revenue", day) - quarter("cost", day)
+        accrual += quarter("income", day) - quarter("cash", day)
+        day = previous.get(day)
+    return (
+        surprise,
+        growth,
+        _ratio(gross, assets(end)),
+        _ratio(accrual, (assets(end) + assets(_year_ago(ends, end))) / 2),
+    )
+
+
+def align_alpha37_quality(dates: Sequence[str], entities: Mapping[str, Sequence[XbrlFact]]) -> np.ndarray:
+    return align_snapshots(dates, entities, 4, _alpha37_snapshot, first_reported=False)
+
+
 def align_snapshots(
     dates: Sequence[str],
     entities: Mapping[str, Sequence[XbrlFact]],
