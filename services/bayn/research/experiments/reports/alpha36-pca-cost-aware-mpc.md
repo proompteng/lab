@@ -120,6 +120,89 @@ empty runtime inventory. The partial transport receipt records the declared chec
 claiming a readback:
 `s3://agents-artifacts/bayn-research-experiments/alpha36/1010bc309bed614ecf3867312426d997a3ce11806cff1cf91f67fe136a222658.json`.
 
+### Live Colab CUDA
+
+One leased `SHAPE_STANDARD` Colab runtime ran the entire sweep on
+**NVIDIA L4** (PyTorch `2.14.1+cu130`, CUDA `13.0`). The single detached worker
+processed 2,012 sessions, 12 registered arms, 20 CPCV folds,
+and 11 independently rebuilt sector omissions before the
+20,000-draw bootstrap. Summed CUDA event intervals were **1378.004754 s**,
+including 0.883385 s for bootstrap inference.
+The 60-minute lease used six upload chunks of up to 184,320 bytes, a five-second pause, 50-second
+status polls, and five checkpoint reads of up to 144,000 bytes. The transport receipt records
+`runtimes_after_cleanup == []`, independently confirmed by a new runtime listing.
+
+The matched 640-session, 12-arm sample used 2 CPU threads:
+CPU 54.639319 s, CUDA 19.696151 s,
+**2.774111×** CPU/GPU. Maximum absolute weight and OU-gap differences were
+`2.36245944e-11` and `4.02633482e-12`.
+CPU/GPU event masks matched exactly. The full CUDA return paths at 5 and 10 bp matched the
+verified CPU formal inputs with maximum absolute daily-return difference
+`8.77080630e-11`. A fresh future-bar
+shock from 2018-05-30 left the prior CUDA targets and events bitwise identical.
+
+The CUDA walk included the registered primary warm-start sensitivity seeds 36037 and 36053 in
+every fold and computed finite K3, K5, and K10 PCA factors. Complete-family CUDA CPCV PBO was
+undefined at both 5 and 10 bp.
+
+| Registered arm            | Sharpe 0 bp |   2 bp |   5 bp |  10 bp |  15 bp | 5 bp turnover/yr | Sharpe/bp from 5 to 10 |
+| ------------------------- | ----------: | -----: | -----: | -----: | -----: | ---------------: | ---------------------: |
+| `k3-l1_admm_kappa10bp-r1` |      -0.052 | -0.357 | -0.813 | -1.569 | -2.320 |            74.30 |               -0.15130 |
+| `k3-l1_admm_kappa10bp-r5` |       0.090 | -0.082 | -0.340 | -0.766 | -1.185 |            40.76 |               -0.08529 |
+| `k3-l1_admm_kappa20bp-r1` |       0.166 | -0.034 | -0.333 | -0.831 | -1.327 |            45.88 |               -0.09958 |
+| `k3-l1_admm_kappa20bp-r5` |       0.175 |  0.018 | -0.218 | -0.610 | -0.995 |            36.43 |               -0.07828 |
+| `k3-gp_aim_deadband-r1`   |      -0.028 | -0.369 | -0.878 | -1.723 | -2.562 |            52.10 |               -0.16907 |
+| `k3-gp_aim_deadband-r5`   |       0.170 | -0.036 | -0.344 | -0.852 | -1.348 |            30.33 |               -0.10167 |
+| `k5-l1_admm_kappa10bp-r1` |       0.198 | -0.115 | -0.585 | -1.367 | -2.143 |            72.15 |               -0.15624 |
+| `k5-l1_admm_kappa10bp-r5` |       0.254 |  0.069 | -0.209 | -0.668 | -1.118 |            40.80 |               -0.09185 |
+| `k5-l1_admm_kappa20bp-r1` |       0.152 | -0.051 | -0.355 | -0.861 | -1.366 |            43.68 |               -0.10124 |
+| `k5-l1_admm_kappa20bp-r5` |       0.201 |  0.035 | -0.215 | -0.628 | -1.034 |            36.20 |               -0.08262 |
+| `k5-gp_aim_deadband-r1`   |       0.135 | -0.219 | -0.750 | -1.631 | -2.505 |            51.13 |               -0.17623 |
+| `k5-gp_aim_deadband-r5`   |       0.368 |  0.144 | -0.191 | -0.743 | -1.278 |            30.37 |               -0.11037 |
+
+The frontier above is descriptive; the primary was fixed before scoring. The full GPU receipt also
+contains turnover for every fee and arm, along with per-arm fit and solver diagnostics.
+
+| Sector omitted and model rebuilt | Primary Sharpe at 5 bp | At 10 bp |
+| -------------------------------- | ---------------------: | -------: |
+| XLB                              |                 -0.348 |   -0.775 |
+| XLC                              |                 -0.231 |   -0.655 |
+| XLE                              |                 -0.285 |   -0.718 |
+| XLF                              |                 -0.147 |   -0.565 |
+| XLI                              |                 -0.126 |   -0.528 |
+| XLK                              |                 -0.473 |   -0.867 |
+| XLP                              |                 -0.279 |   -0.697 |
+| XLRE                             |                 -0.137 |   -0.544 |
+| XLU                              |                 -0.009 |   -0.437 |
+| XLV                              |                 -0.074 |   -0.467 |
+| XLY                              |                 -0.251 |   -0.673 |
+
+Paired stationary bootstrap: mean block length 10 sessions,
+seed 36029. The return contrasts are in net log growth and are development-only.
+
+| Benchmark                     | White Reality Check p | Hansen consistent SPA p |
+| ----------------------------- | --------------------: | ----------------------: |
+| 5bp vs cash                   |              0.882806 |                1.000000 |
+| 10bp vs cash                  |              0.995250 |                1.000000 |
+| 5bp 25% funded vs incumbents  |              0.971451 |                1.000000 |
+| 10bp 25% funded vs incumbents |              0.997300 |                1.000000 |
+
+Across the main and CPCV target paths, the maximum absolute dollar, market-beta, and orthogonalized
+factor exposures were `1.01453568e-13`, `9.51530521e-14`, and `1.05948236e-14`, respectively.
+Maximum gross was `1.0000000000000004` and maximum per-name diagonal variance share was 9.986978%.
+The worst finite convex duality-gap bound across those paths was 69.36 bp. These are target
+constraints and solver diagnostics, not drifted exposures or proof of the original nonconvex optimum.
+
+| Live evidence               | Private S3 object                                                                                                               |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| GPU statistics and timing   | `s3://agents-artifacts/bayn-research-experiments/alpha36/9904fa87bad896c241137a307dd144c964fe0f914cbd03c9b5812f26a5c55638.json` |
+| GPU checkpoint              | `s3://agents-artifacts/bayn-research-experiments/alpha36/d0723a076675e255e6911daea874d3cc189d6dbb95b459741e621f690dfd5e8f.npz`  |
+| Colab transport and cleanup | `s3://agents-artifacts/bayn-research-experiments/alpha36/e0477f0e132ad9c4a8d964555a8f529e095da43d514847d932553f6c83b2ce0e.json` |
+| Formal CPU/CUDA binding     | `s3://agents-artifacts/bayn-research-experiments/alpha36/7792a25b8971298147a6fa3836fc1b467ffd3570d3b49d1f2566819323432f13.json` |
+| Readback evidence index     | `s3://agents-artifacts/bayn-research-results/ALPHA-36/6204e1cac8219da07a060f808a23a7b535b857310edb74c6aa8c714cf0c80aff.json`    |
+
+All live artifacts matched their SHA-256 keys on signed readback, and anonymous readback was denied.
+
 ### Reproduction
 
 Use the registered dev pack directory returned by `bayn-playground dev-pack`. From the checkout root:
