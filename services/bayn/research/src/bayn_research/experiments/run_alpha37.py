@@ -47,6 +47,12 @@ REMOTE_MODULES = (
     "validation/portfolio.py",
 )
 PROTOCOL = ROOT / "experiments/reports/alpha37-preregistration.md"
+LOCAL_MODULES = (
+    "experiments/alpha37_colab.py",
+    "experiments/run_alpha37.py",
+    "kernels/xbrl_factor_ops.py",
+    "models/sec_nlp_lazy_prices.py",
+)
 
 
 def _json(path: Path, value: dict) -> None:
@@ -137,13 +143,13 @@ def _binding(directory: Path) -> tuple[dict, dict[str, bytes]]:
     if not revision:
         raise ValueError("commit the ALPHA-37 preregistration before scoring")
     files, hashes = {}, {}
-    for path in (*[SOURCE / module for module in REMOTE_MODULES], PROTOCOL):
+    for path in (*[SOURCE / module for module in (*REMOTE_MODULES, *LOCAL_MODULES)], PROTOCOL):
         relative = path.relative_to(ROOT.parents[2]).as_posix()
         raw = _git("show", f"{commit}:{relative}")
         if raw != path.read_bytes():
             raise ValueError(f"worktree differs from committed ALPHA-37 source: {relative}")
         hashes[relative] = hashlib.sha256(raw).hexdigest()
-        if path != PROTOCOL:
+        if path != PROTOCOL and path.relative_to(SOURCE).as_posix() in REMOTE_MODULES:
             files[f"bayn_research/{path.relative_to(SOURCE).as_posix()}"] = raw
     metadata.update({"commit": commit, "preregistration_commit": revision, "source_sha256": hashes})
     return metadata, files

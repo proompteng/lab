@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from datetime import date
 from io import BytesIO
 
 import numpy as np
@@ -9,6 +10,7 @@ import pytest
 
 from bayn_research.data.alpha37 import MACROS, MEMBERS, Panel, load_panel
 from bayn_research.experiments.alpha37_colab import SPECS, run_workload
+from bayn_research.kernels.xbrl_factor_ops import XbrlFact, align_alpha37_quality
 from bayn_research.playground.colab_runner import ColabFailure
 from bayn_research.validation.portfolio import OpeningReplay
 
@@ -55,6 +57,35 @@ def test_cutoff_and_asset_classes_rejected_before_reading_price_arrays(extra):
         load_panel(stream)
 
 
+def test_restatement_waits_one_complete_session_and_never_rewrites_old_roa():
+    def fact(name, start, end, filed, value, serial):
+        return XbrlFact(
+            name,
+            date.fromisoformat(start) if start else None,
+            date.fromisoformat(end),
+            date.fromisoformat(filed),
+            f"0001234567-21-{serial:06d}",
+            0,
+            value,
+        )
+
+    q1, q2 = "2021-03-31", "2021-06-30"
+    initial = (
+        fact("assets", None, q1, "2021-05-05", 100.0, 1),
+        fact("income", "2021-01-01", q1, "2021-05-05", 4.0, 1),
+        fact("assets", None, q2, "2021-08-05", 100.0, 2),
+        fact("income", "2021-04-01", q2, "2021-08-05", 8.0, 2),
+    )
+    amended = fact("income", "2021-01-01", q1, "2021-08-11", 6.0, 3)
+    sessions = ["2021-08-05", "2021-08-06", "2021-08-09", "2021-08-10", "2021-08-11", "2021-08-12", "2021-08-13"]
+    before = align_alpha37_quality(sessions, {"0001234567": initial})
+    after = align_alpha37_quality(sessions, {"0001234567": (*initial, amended)})
+    assert np.isnan(after[:2, 1]).all()
+    assert before[:-1].tobytes() == after[:-1].tobytes()
+    assert after[2, 1] == pytest.approx(0.04)
+    assert after[-1, 1] == pytest.approx(0.02)
+
+
 def test_moment_and_exact_l1_log_wealth_gradients():
     torch = pytest.importorskip("torch")
     from bayn_research.models.alpha37_sdf_gan_kelly import net_returns, sdf_moment_loss
@@ -78,6 +109,20 @@ def test_moment_and_exact_l1_log_wealth_gradients():
     expected_w = -(ret - 0.0015 * sign + (w < 0) * (days[:, None] * (0.005 / 365)).double()) / (2 * (1 + net[:, None]))
     torch.testing.assert_close(grad_w, expected_w, rtol=1e-7, atol=1e-11)
     torch.testing.assert_close(grad_prev, -0.0015 * sign / (2 * (1 + net[:, None])))
+
+
+def test_stationary_blocks_wrap_and_share_the_same_dates_for_the_whole_family():
+    torch = pytest.importorskip("torch")
+    from bayn_research.kernels.alpha37_bootstrap import _test_family, stationary_indices
+
+    rng = torch.Generator().manual_seed(91)
+    blocks = stationary_indices(13, 12, 0.0, rng)
+    torch.testing.assert_close((blocks[:, 1:] - blocks[:, :-1]) % 13, torch.ones_like(blocks[:, 1:]))
+    observed = torch.tensor([0.3, -0.5], dtype=torch.float64)
+    estimates = torch.tensor([[0.2, -0.3], [0.5, -0.8], [0.8, -0.4], [0.4, -0.5]], dtype=torch.float64)
+    tests = _test_family(observed, estimates, 2012)
+    assert tests["white_p_value"] == pytest.approx(2 / 5)
+    assert 0 < tests["hansen_spa_p_value"] <= 1
 
 
 def test_projection_keeps_sector_dollar_beta_and_variance_limits():

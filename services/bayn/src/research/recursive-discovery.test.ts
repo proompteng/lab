@@ -91,6 +91,36 @@ const makeSingletonSetup = (
   return { cohort, registry, manifest }
 }
 
+test('SDF-GAN Kelly manifests bind the study inputs and cannot opt into prospective evaluation', () => {
+  const { cohort } = makeSingletonSetup()
+  const parameters = {
+    objective: 'sdf_gan_kelly',
+    trainFeeBps: 15,
+    rebalanceSessions: 21,
+    seedCount: 5,
+    strategySourceSha256: '1'.repeat(64),
+    packSha256: '2'.repeat(64),
+    tensorSha256: '3'.repeat(64),
+  }
+  const input = {
+    ...makeManifest(cohort),
+    family: 'equity-sdf-gan-kelly',
+    evaluationMode: 'retrospective-only',
+    universe: ['AAPL', 'MSFT'],
+    parameters,
+  }
+  const decode = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  const manifest = decode(input)
+  expect(manifest.parameters).toEqual(parameters)
+  const withoutMode = { ...input, evaluationMode: undefined }
+  expect(() => decode(withoutMode)).toThrow()
+  expect(() => decode({ ...input, parameters: { ...parameters, trainFeeBps: 0 } })).toThrow()
+  const other = decode({ ...input, parameters: { ...parameters, tensorSha256: '4'.repeat(64) } })
+  expect(Result.getOrThrow(hashCandidateBirthManifest(manifest))).not.toBe(
+    Result.getOrThrow(hashCandidateBirthManifest(other)),
+  )
+})
+
 test('recursive discovery admits a bound intraday log-growth manifest without legacy tuning fields', () => {
   const { cohort } = makeSingletonSetup()
   const input = {

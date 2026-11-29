@@ -113,7 +113,8 @@ class Study:
             risk = self.risk(ref[review])
             stock_ret, excess = self.returns[ref], self.excess[ref]
             days, base = self.borrow_days[ref], self.baseline[ref]
-            n = stock_ret.shape[1]
+            eligible = self.state.eligible[ref, :, None]
+            count = eligible.sum(1, keepdim=True).clamp_min(1)
             if self.timing is not None:
                 begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                 begin.record()
@@ -128,17 +129,17 @@ class Study:
                     test.train().requires_grad_(True)
                     dual.zero_grad(set_to_none=True)
                     source = condition.detach().requires_grad_(True)
-                    output = test(source)
+                    output = test(source) * eligible
                     signs = 1.0 - 2.0 * torch.randint(2, output.shape, device=dev)
                     gradient = torch.autograd.grad((output * signs).sum(), source, create_graph=True)[0]
                     gradient_penalty = gradient.square().sum(-1).mean()
                     dual_loss = GP_WEIGHT * gradient_penalty - MOMENT_WEIGHT * sdf_moment_loss(
-                        weights.detach(), excess, output / n
+                        weights.detach(), excess, output / count
                     )
                     dual_loss.backward()
                     dual.step()
                     test.eval().requires_grad_(False)
-                    loss = loss + MOMENT_WEIGHT * sdf_moment_loss(weights, excess, test(condition) / n)
+                    loss = loss + MOMENT_WEIGHT * sdf_moment_loss(weights, excess, test(condition) * eligible / count)
                 loss.backward()
                 opt.step()
             if self.timing is not None:
@@ -210,7 +211,7 @@ class Study:
         return targets, mask
 
     @torch.no_grad()
-    def checkpoint(self) -> tuple[bytes, dict]:
+    def checkpoint(self, path: torch.Tensor | None = None) -> tuple[bytes, dict]:
         if self.tail is None:
             raise ValueError("no ensemble to checkpoint")
         cut, models = self.tail
@@ -221,16 +222,17 @@ class Study:
         loaded = tuple(Generator(self.state.macro_windows.shape[-1]).to(self.device).eval() for _ in SEEDS)
         for model, state in zip(loaded, states["generator"], strict=True):
             model.load_state_dict(state, strict=True)
-        days = torch.arange(cut, len(self.panel.dates), device=self.device)
-        before, after = self.targets(models, days), self.targets(loaded, days)
-        if not torch.equal(before, after):
+        n = len(self.panel.dates)
+        days = torch.arange(cut, cut + REFIT, device=self.device).clamp_max(n - 1)
+        before, after = (self.targets(ensemble, days)[: n - cut] for ensemble in (models, loaded))
+        if not torch.equal(before, after) or (path is not None and not torch.equal(path[cut:], after)):
             raise ValueError("CUDA checkpoint changed model targets")
         return raw, {
             "sha256": hashlib.sha256(raw).hexdigest(),
             "refit_row": cut,
             "refit_session": str(self.panel.dates[cut]),
             "seeds": list(SEEDS),
-            "parity_rows": len(days),
+            "parity_rows": len(after),
             "bitwise_target_parity": True,
         }
 

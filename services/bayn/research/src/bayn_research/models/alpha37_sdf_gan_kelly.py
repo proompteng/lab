@@ -61,10 +61,11 @@ class Risk:
 
         beta = sector_residual(self.beta.to(raw.dtype))
         beta_ss = beta.square().sum(1, keepdim=True)
+        beta_ss = torch.where(beta_ss > 0, beta_ss, 1.0)
 
         def neutralize(x):
             x = sector_residual(x)
-            return x - beta * ((beta * x).sum(1, keepdim=True) / beta_ss.clamp_min(1e-12))
+            return x - beta * ((beta * x).sum(1, keepdim=True) / beta_ss)
 
         aim = neutralize(raw)
         vol = self.variance.to(raw.dtype).sqrt()

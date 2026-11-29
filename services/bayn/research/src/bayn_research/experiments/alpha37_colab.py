@@ -136,6 +136,8 @@ async def run_workload(workload: Workload, call: ToolCall, *, sleep=asyncio.slee
                 if not isinstance(candidate, str) or not owned(candidate):
                     raise ColabFailure("colab_runtime_response_invalid")
                 runtime = candidate
+                if assigned.get("runtimeSpec", spec) != spec:
+                    raise ColabFailure("colab_runtime_spec_mismatch")
                 session = runtime + "/sessions/alpha37"
                 opened = await retry("create_session", {"parent": runtime, "sessionId": "alpha37"})
                 if opened.get("name") != session:
@@ -303,7 +305,10 @@ with evidence.open('rb') as stream:
                     if response.isError:
                         raise ColabFailure(_colab_status(value)) from None
             if response.isError:
-                raise ColabFailure(_colab_status(str(data)))
+                message = str(data) if data is not None else str(response.content)
+                code = _colab_status(message)
+                reason = "upstream: Precondition check failed" if "precondition check failed" in message.lower() else ""
+                raise ColabFailure(code, reason)
             if not isinstance(data, dict):
                 raise ColabFailure("colab_tool_response_invalid")
             return data

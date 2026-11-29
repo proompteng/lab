@@ -131,7 +131,7 @@ def run(work: Path) -> None:
                 np.testing.assert_allclose(trial_returns.cpu().numpy(), host.returns, rtol=0, atol=5e-12)
                 if full:
                     full_returns[trial.label] = trial_returns
-                    checkpoints[trial.label] = active.checkpoint()
+                    checkpoints[trial.label] = active.checkpoint(targets)
                 else:
                     fold = fold_by_mask[train.tobytes()]
                     fold_stats.setdefault(trial.label, {})[fold.split_id] = {
@@ -251,7 +251,7 @@ def run(work: Path) -> None:
         "canonical_sha256": hashlib.sha256(canonical_path.read_bytes()).hexdigest(),
         "checkpoints": {key: info for key, (_, info) in checkpoints.items()},
     }
-    # Keep the exact canonical host paths for the local TypeScript formal CLIs.
+    # Preserve the CUDA paths that passed day-by-day canonical replay parity.
     np.savez_compressed(
         work / "formal-returns.npz",
         zero_fee=family[:, 0].cpu().numpy(),
