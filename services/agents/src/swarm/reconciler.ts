@@ -7,6 +7,7 @@ import { asString, readNested } from '../server/primitives'
 import { parseBooleanEnv, parsePositiveIntEnv } from '../server/runtime-env'
 import { createSteeringOperations } from '../server/v1/steering'
 import { requireSteerableRun } from '../steering/store'
+import { advanceMember, pendingSteering, reservation, stallCandidate } from './member-machine'
 import { initializeSwarm, publish, handoffGuide } from './operations'
 import { belongsTo, objects, parseSwarm, type Swarm } from './resources'
 import {
@@ -18,7 +19,7 @@ import {
   SwarmError,
   swarmMemberLabel,
 } from './schema'
-import { after, memberSnapshot, nowIso, schedule, transition, type Member } from './state'
+import { memberSnapshot, nowIso, type Member } from './state'
 import type { BoardTransaction, SwarmStore } from './store'
 
 const terminalPhases = new Set(['Succeeded', 'Failed', 'Cancelled', 'Canceled', 'Skipped'])
@@ -139,10 +140,9 @@ const steerId = (uid: string, seq: string) => {
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`
 }
 
-const sendSteering = async (kube: KubernetesClient, swarm: Swarm, member: Member, seq: string) => {
-  if (!member.run) return
+const sendSteering = async (kube: KubernetesClient, swarm: Swarm, member: Member, runName: string, seq: string) => {
   const steering = createSteeringOperations(kube)
-  const run = await steering.readRun({ name: member.run.name, namespace: swarm.metadata.namespace })
+  const run = await steering.readRun({ name: runName, namespace: swarm.metadata.namespace })
   requireSteerableRun(run)
   if (!belongsTo(run.raw, swarm.metadata, member)) throw new SwarmError(409, 'Swarm run changed before steering')
   await steering.store.enqueue(
@@ -159,71 +159,71 @@ const sendSteering = async (kube: KubernetesClient, swarm: Swarm, member: Member
 const reconcileMember = async (kube: KubernetesClient, swarm: Swarm, tx: BoardTransaction, member: Member) => {
   const key = swarm.metadata
   const current = member.run
-  const draining = member.state === 'killed' || member.replace
-  if (!current && !draining) return
-
   const run = current ? await kube.get(RESOURCE_MAP.AgentRun, current.name, key.namespace) : null
   if (run && !belongsTo(run, key, member))
     throw new SwarmError(409, 'AgentRun name collision with a different assignment')
   const uid = metadata(run, 'uid')
+  if (run && !uid) throw new SwarmError(502, 'Swarm AgentRun has no UID')
   const phase = status(run, 'phase') ?? 'Pending'
   const terminal = terminalPhases.has(phase) || !!status(run, 'finishedAt')
+  const observedRun = uid ? { uid, phase, terminal, deleting: !!metadata(run, 'deletionTimestamp') } : null
+  const plan = advanceMember(member, { type: 'reconcile', runNonce: current?.nonce, run: observedRun })
+  if (!plan) return
 
-  if (current && (terminal || draining || (!run && current.uid))) {
-    if (run && uid && draining) {
-      if (!metadata(run, 'deletionTimestamp')) {
-        if (member.replace && member.provider === current.provider && phase === 'Running') {
-          const steering = createSteeringOperations(kube)
-          const observed = await steering.readRun({
-            name: current.name,
-            namespace: key.namespace,
-          })
-          const snapshot = await steering.inspectSnapshot(observed)
-          recordSession(member, current.provider, snapshot.threadId)
-        }
-        await kube.delete(RESOURCE_MAP.AgentRun, current.name, key.namespace, { uid, foreground: true })
+  switch (plan.type) {
+    case 'deleteRun': {
+      if (plan.preserveSession) {
+        const steering = createSteeringOperations(kube)
+        const observed = await steering.readRun({ name: plan.run.name, namespace: key.namespace })
+        const snapshot = await steering.inspectSnapshot(observed)
+        advanceMember(member, {
+          type: 'savedSession',
+          runNonce: plan.run.nonce,
+          session: snapshot.threadId ?? undefined,
+        })
+      }
+      await kube.delete(RESOURCE_MAP.AgentRun, plan.run.name, key.namespace, { uid: plan.uid, foreground: true })
+      return
+    }
+    case 'checkDrain':
+      if (await hasActivePod(kube, swarm, member)) return
+      advanceMember(member, {
+        type: 'drained',
+        runNonce: plan.run.nonce,
+        observed: observedRun,
+        session: asString(readNested(run, ['status', 'runner', 'threadId'])) ?? undefined,
+        ...reservation(),
+      })
+      tx.notify()
+      return
+    case 'cleanupWorkspace': {
+      if (await hasActivePod(kube, swarm, member)) return
+      const claim = await kube.get('pvc', member.workspaceClaim, key.namespace)
+      if (claim) {
+        pvcMatches(claim, swarm, member)
+        const claimUid = metadata(claim, 'uid')
+        if (!claimUid) throw new SwarmError(502, 'Workspace PVC has no UID')
+        if (!metadata(claim, 'deletionTimestamp'))
+          await kube.delete('pvc', member.workspaceClaim, key.namespace, { uid: claimUid })
+      } else {
+        advanceMember(member, { type: 'workspaceDeleted' })
       }
       return
     }
-    if (await hasActivePod(kube, swarm, member)) return
-    recordSession(member, current.provider, readNested(run, ['status', 'runner', 'threadId']))
-    member.lastRunPhase = terminal ? phase : member.replace ? 'Replaced' : 'Stopped'
-    delete member.run
-    delete member.pendingSteer
-    if (member.state !== 'killed') {
-      transition(member, 'stopped')
-      if (
-        member.replace ||
-        (after(member.addressed, current.activatedThrough) && after(member.addressed, member.seen))
-      ) {
-        schedule(member, member.addressed)
-      }
-    }
-    tx.notify()
-    return
+    case 'createRun':
+      // A rolled-back creation can leave a Pod even if the unbound AgentRun no longer exists.
+      if (!(await hasActivePod(kube, swarm, member))) await createMemberRun(kube, swarm, tx, member, plan.run)
   }
-  if (member.state === 'killed') {
-    if (member.workspaceCleanup !== 'requested' || (await hasActivePod(kube, swarm, member))) return
-    const claim = await kube.get('pvc', member.workspaceClaim, key.namespace)
-    if (claim) {
-      pvcMatches(claim, swarm, member)
-      const claimUid = metadata(claim, 'uid')
-      if (!claimUid) throw new SwarmError(502, 'Workspace PVC has no UID')
-      if (!metadata(claim, 'deletionTimestamp'))
-        await kube.delete('pvc', member.workspaceClaim, key.namespace, { uid: claimUid })
-    } else {
-      member.workspaceCleanup = 'deleted'
-    }
-    return
-  }
-  if (!current) return
-  if (run) {
-    if (!uid) throw new SwarmError(502, 'Swarm AgentRun has no UID')
-    current.uid = uid
-    current.phase = phase
-    return
-  }
+}
 
+const createMemberRun = async (
+  kube: KubernetesClient,
+  swarm: Swarm,
+  tx: BoardTransaction,
+  member: Member,
+  current: NonNullable<Member['run']>,
+) => {
+  const key = swarm.metadata
   await ensureWorkspace(kube, swarm, member)
   const [brief, wake] = await Promise.all([
     tx.read({ seqs: [member.briefSeq] }),
@@ -257,11 +257,11 @@ const reconcileMember = async (kube: KubernetesClient, swarm: Swarm, tx: BoardTr
   if (!belongsTo(created, key, member)) throw new SwarmError(409, 'AgentRun creation did not confirm ownership')
   const createdUid = metadata(created, 'uid')
   if (!createdUid) throw new SwarmError(502, 'Swarm AgentRun has no UID')
-  current.uid = createdUid
-}
-
-const recordSession = (member: Member, provider: string, id: unknown) => {
-  if (typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) member.session = { id, provider }
+  advanceMember(member, {
+    type: 'reconcile',
+    runNonce: current.nonce,
+    run: { uid: createdUid, phase: 'Pending', terminal: false, deleting: false },
+  })
 }
 
 type Inspect = Pick<
@@ -275,22 +275,20 @@ export const findStall = async (
   now: number,
   inspect: (member: Member) => Promise<Inspect>,
 ) => {
-  const active = members.filter((member) => member.state !== 'killed')
-  const unresolved = active.filter((member) => member.unresolved)
-  if (
-    unresolved.length &&
-    active.every((member) => member.state === 'waiting' && now - Date.parse(member.stateSince) >= staleMs)
-  ) {
-    const target = active.find((member) => member.name === 'coordinator') ?? unresolved[0]!
+  const active = members
+    .map((member) => ({ member, candidate: stallCandidate(member, staleMs, now) }))
+    .filter(({ candidate }) => candidate !== 'excluded')
+  const unresolved = active.filter(({ member }) => member.unresolved)
+  if (unresolved.length && active.every(({ candidate }) => candidate === 'parked')) {
+    const { member: target } = active.find(({ member }) => member.name === 'coordinator') ?? unresolved[0]!
     return {
       name: target.name,
       reason: 'parked' as const,
       text: 'All active members are waiting with unresolved assignments. Check the board and give the next owner a concrete action.',
     }
   }
-  for (const member of active) {
-    if (member.state !== 'working' || member.run?.phase !== 'Running' || now - Date.parse(member.stateSince) < staleMs)
-      continue
+  for (const { member, candidate } of active) {
+    if (candidate !== 'inspect') continue
     const snapshot = await inspect(member)
     if (snapshot.phase !== 'Running' || snapshot.telemetryError || (snapshot.elapsedMs ?? 0) < staleMs) continue
     const activity = Math.max(
@@ -362,18 +360,21 @@ export const reconcileCoordinatedSwarm = async (
   for (const { name } of members) {
     if (signal.aborted) return
     try {
-      await store.lock(key, async (tx) => {
-        if (signal.aborted) return
+      const maySteer = await store.lock(key, async (tx) => {
+        if (signal.aborted) return false
         const member = tx.value.roster.members.find((entry) => entry.name === name)!
         await reconcileMember(kube, swarm, tx, member)
+        return Boolean(pendingSteering(member))
       })
-      const pending = (await store.snapshot(key)).roster.members.find((entry) => entry.name === name)
-      if (pending?.pendingSteer && pending.run?.phase === 'Running' && pending.state === 'working' && !signal.aborted) {
-        const seq = pending.pendingSteer
-        await sendSteering(kube, swarm, pending, seq)
+      if (maySteer && !signal.aborted) {
         await store.lock(key, async ({ value }) => {
-          const current = value.roster.members.find((entry) => entry.name === name)
-          if (current?.pendingSteer === seq) delete current.pendingSteer
+          if (signal.aborted) return
+          const member = value.roster.members.find((entry) => entry.name === name)!
+          const pending = pendingSteering(member)
+          if (!pending) return
+          const { run, seq } = pending
+          await sendSteering(kube, swarm, member, run.name, seq)
+          advanceMember(member, { type: 'steered', runNonce: run.nonce, seq })
         })
       }
     } catch (error) {

@@ -340,6 +340,66 @@ describe.skipIf(!url)('Swarm over PostgreSQL and the HTTP/MCP boundary', () => {
     expect(await kube.get('pvc', worker.workspaceClaim, 'agents')).not.toBeNull()
   })
 
+  it('serializes kill, urgent posts and competing reconciles during a replacement drain', async () => {
+    const { swarm, resource, kube, set } = fixture()
+    const reconcile = (dbStore = store!) => reconcileCoordinatedSwarm(kube, dbStore, resource, signal())
+    const operator = createSwarmOperations(peer!, signals!, kube)
+    const runner = createSwarmOperations(store!, signals!, kube)
+    const worker = async () =>
+      (await peer!.snapshot(swarm.metadata)).roster.members.find(({ name }) => name === 'worker_')!
+    await Promise.all([reconcile(), reconcile(peer)])
+    const original = await worker()
+    const actor = { name: original.name, run: { name: original.run!.name, uid: original.run!.uid! } }
+    await runner.action(swarm, actor, { action: 'model', provider: 'codex', model: 'astra', reason: 'Change provider' })
+    const labels = { [SWARM_LABEL]: swarm.metadata.uid, [SWARM_MEMBER]: swarmMemberLabel(actor.name) }
+    set('pods', { metadata: { name: 'unreaped', labels }, status: { phase: 'Running' } })
+    const urgent = () =>
+      operator.post(swarm, human, { text: '@worker_ late instruction', kind: 'message', urgent: true })
+    await Promise.all([reconcile(), reconcile(peer), urgent()])
+    expect(await worker()).toMatchObject({ attempt: original.attempt, replace: true, state: 'stopped' })
+    await operator.action(swarm, human, { action: 'kill', name: actor.name, cleanupWorkspace: false })
+    await expect(
+      runner.post(swarm, actor, { text: 'old runner', kind: 'handoff', urgent: false }),
+    ).rejects.toMatchObject({
+      status: 403,
+    })
+    set('pods', { metadata: { name: 'unreaped', labels }, status: { phase: 'Failed' } })
+    await Promise.all([reconcile(), urgent(), reconcile(peer)])
+    await reconcile()
+    const killed = await worker()
+    expect(killed).toMatchObject({ attempt: original.attempt, state: 'killed' })
+    expect(killed.run).toBeUndefined()
+    expect(killed.replace).toBeUndefined()
+    expect(killed.pendingSteer).toBeUndefined()
+  })
+
+  it('does not recreate an unbound assignment while its previous Pod is still using the workspace', async () => {
+    const { swarm, resource, kube, set, resources } = fixture()
+    const reconcile = () => reconcileCoordinatedSwarm(kube, store!, resource, signal())
+    await initializeSwarm(store!, kube, swarm)
+    const worker = async () =>
+      (await store!.snapshot(swarm.metadata)).roster.members.find(({ name }) => name === 'worker_')!
+    const original = (await worker()).run!
+    const create = vi.mocked(kube.createManifest).getMockImplementation()!
+    vi.mocked(kube.createManifest).mockImplementation(async (manifest, namespace) => {
+      const result = await create(manifest, namespace)
+      if (readNested(result, ['metadata', 'name']) === original.name) throw new Error('AgentRun creation response lost')
+      return result
+    })
+    await reconcile()
+    expect((await worker()).run?.uid).toBeUndefined()
+    expect(await kube.get(RESOURCE_MAP.AgentRun, original.name, 'agents')).not.toBeNull()
+    resources.delete(RESOURCE_MAP.AgentRun + '/' + original.name)
+    vi.mocked(kube.createManifest).mockImplementation(create)
+    const labels = { [SWARM_LABEL]: swarm.metadata.uid, [SWARM_MEMBER]: swarmMemberLabel('worker_') }
+    set('pods', { metadata: { name: 'orphan-writer', labels }, status: { phase: 'Running' } })
+    await reconcile()
+    expect(await kube.get(RESOURCE_MAP.AgentRun, original.name, 'agents')).toBeNull()
+    set('pods', { metadata: { name: 'orphan-writer', labels }, status: { phase: 'Failed' } })
+    await reconcile()
+    expect((await worker()).run).toMatchObject({ name: original.name, nonce: original.nonce, uid: expect.any(String) })
+  })
+
   it('posts one targeted monitor diagnostic and delivers it through the existing steering queue', async () => {
     const { swarm, resource, kube, set } = fixture()
     const monitored = {

@@ -10,8 +10,8 @@ authorization. The shared store is not a place for secrets, personal data, raw l
    Retrieval combines pgvector and lexical search and excludes retired notes. Use `memory_get` to inspect the note
    and follow its replacement chain. Confirm a relevant claim against the current source or evidence.
 2. **Check structured evidence in Auto Ontology and Git.** For Bayn, use the read-only `auto_ontology` tools for the
-   catalog glossary, saved rules and analyses. Use `public.research_experiments` only once an approved, standby-only
-   projection is registered. Until then, use the [commit-pinned Bayn experiment ledger](../../services/bayn/research/experiments/ledger.jsonl)
+   catalog glossary, saved rules and analyses. Use the experiment analysis only through a verified read-only
+   standby connection. Otherwise use the [commit-pinned Bayn experiment ledger](../../services/bayn/research/experiments/ledger.jsonl)
    and [reviewed catalog seed](../bayn/ontology/README.md). New canonical catalog entries come from reviewed Git
    changes, not memory writes. Neither catalog nor memory controls Bayn orders, readiness, reconciliation, or
    capital authority.
@@ -55,12 +55,14 @@ controller-bound AgentRun must return 403. Verify that runner Pods cannot reach 
 If memory is unavailable, report the gap instead of claiming that retrieval or a save succeeded. To roll back,
 revert the coordinated GitOps and image change together, retaining the scoped egress for all other traffic.
 
+The five memory tools require no Bayn connection. The optional research write tool uses the same AgentRun
+authentication. See [Bayn research setup](../../services/bayn/research/README.md#3-record-experiment-outcome-in-postgresql-publicresearch_experiments)
+for the credential boundary and retry behavior.
+
 ## Bayn catalog publication
 
 The current `auto-ontology-sync` CronJob mounts only `agents-knowledge.json`. The Bayn seed sync remains the
 [separately validated operator workflow](../bayn/ontology/README.md). Do not add it to the Agents CronJob or reuse
 an agent's read token for publication. Before scheduling Bayn publication, approve a SELECT-only experiment
-projection on `bayn-db-ro`, onboard and verify it from the catalog, and use a dedicated catalog publisher identity.
-The reviewed Git ledger is the available experiment source; there is no `public.research_experiments` migration
-or checked-in analysis for that relation. No publication step should change the primary database, execution permissions,
-or any frozen receipt.
+connection to `bayn-db-ro`, verify the registered relations and analyses, and use a dedicated catalog publisher
+identity. No publication step should change the primary database, execution permissions, or any frozen receipt.

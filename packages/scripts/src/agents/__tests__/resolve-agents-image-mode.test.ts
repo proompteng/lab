@@ -101,6 +101,9 @@ describe('classifyAgentsImageMode', () => {
   it('rebuilds the runner when its toolchain or acceptance command changes', () => {
     for (const path of [
       'nix/images/agentrun-tools.nix',
+      'nix/images/agentrun-bayn-uv.sh',
+      'services/bayn/research/pyproject.toml',
+      'services/bayn/research/uv.lock',
       'nix/images/antigravity-cli.nix',
       'services/agents/scripts/runner-acceptance.sh',
     ]) {

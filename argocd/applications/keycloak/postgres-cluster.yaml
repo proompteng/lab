@@ -55,6 +55,10 @@ spec:
     parameters:
       archive_timeout: 60s
       wal_buffers: 16MB
+      wal_compression: lz4
+      max_wal_size: 2GB
+      checkpoint_timeout: 15min
+      checkpoint_completion_target: "0.9"
       max_connections: "100"
       max_slot_wal_keep_size: 4096MB
       password_encryption: scram-sha-256

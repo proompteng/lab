@@ -69,8 +69,10 @@ const deferred = <T = void>() => {
 
 const NORMALIZED_PROMPT = 'run the normalized Codex adapter contract'
 const runnerEnvKeys = [
+  'AGENT_RUN_NAME',
   'AGENT_RUN_UID', // Unit tests must not write telemetry to the enclosing AgentRun's object.
   'AGENTS_FAKE_CODEX_APP_SERVER_ARTIFACT',
+  'AGENTS_RUNNER_DISK_SCRATCH', // Do not scan the enclosing AgentRun's scratch volumes.
   'CODEX_AUTH',
   'CODEX_SYSTEM_PROMPT_PATH',
   'CODEX_SYSTEM_PROMPT_EXPECTED_HASH',
@@ -79,6 +81,7 @@ const runnerEnvKeys = [
   'GITHUB_TOKEN',
   'GIT_ASKPASS',
   'GIT_TERMINAL_PROMPT',
+  'OTEL_EXPORTER_OTLP_ENDPOINT', // Never export synthetic runs to the enclosing AgentRun's collector.
   'VCS_TOKEN',
 ]
 const originalRunnerEnv = Object.fromEntries(runnerEnvKeys.map((key) => [key, process.env[key]]))
@@ -355,6 +358,33 @@ describe('codex app-server runner adapter', () => {
     expect(kube.logs).toHaveBeenCalledWith(
       expect.objectContaining({ pod: 'pod', namespace: 'agents', container: 'agent-runner', limitBytes: 1_048_576 }),
     )
+  })
+
+  it('does not turn a transient steering poll failure into an execution error', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'runner-steering-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const logPath = join(dir, 'runner.log')
+    const statusPath = join(dir, 'status.json')
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'task' } }))
+    const list = vi.fn(async () => []).mockRejectedValueOnce(new Error('transient queue timeout'))
+    await expect(
+      runCodexAppServerAdapter(
+        { provider: 'codex', payloads: { eventFilePath: runPath }, artifacts: { logPath, statusPath } },
+        { prompt: 'task' },
+        {
+          steeringTransport: { list, ack: vi.fn() },
+          createClient: () => ({
+            runTurnStream: async () => ({ threadId: 'thread', turnId: 'turn', stream: makeStream() }),
+          }),
+        },
+      ),
+    ).resolves.toBe(0)
+    expect(list).toHaveBeenCalledTimes(2)
+    const { telemetry } = JSON.parse(await readFile(statusPath, 'utf8'))
+    expect(telemetry).toMatchObject({ state: 'finished', errors: 0 })
+    expect(telemetry).not.toHaveProperty('lastError')
+    expect(await readFile(logPath, 'utf8')).not.toMatch(/Steering queue temporarily unavailable|steering_unavailable/)
   })
 
   it('uses an absolute Codex binary path by default for Bun child-process spawning', () => {
