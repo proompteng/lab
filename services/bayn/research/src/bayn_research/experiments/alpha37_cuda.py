@@ -22,7 +22,7 @@ from bayn_research.kernels.alpha37_opening_replay import opening_replay
 from bayn_research.models.alpha37_sdf_gan_kelly import BORROW, EMBARGO, GRID, HYPOTHESIS, PRIMARY, PURGE, SEEDS
 from bayn_research.playground import cli, evaluate
 from bayn_research.playground.dev_pack import DevPack
-from bayn_research.validation.cpcv import generate_cpcv_splits
+from bayn_research.validation.cpcv import annualized_sharpe, generate_cpcv_splits
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
 FEES = (0, 2, 5, 10, 15)
@@ -34,6 +34,14 @@ def _sharpe(series: torch.Tensor) -> list[float | None]:
     std = series.std(dim=-1, correction=1)
     sr = (series.mean(dim=-1) / std) * (252**0.5)
     return [float(x) if np.isfinite(x) else None for x in sr.tolist()]
+
+
+def _assert_sharpe(actual, expected, context: str) -> None:
+    gpu, host = (np.asarray(value, dtype=float) for value in (actual, expected))
+    if not np.allclose(gpu, host, rtol=1e-7, atol=5e-10, equal_nan=True):
+        drift = np.abs(gpu - host)
+        largest = float(np.max(drift[np.isfinite(drift)], initial=0))
+        raise ValueError(f"{context}: CUDA/canonical Sharpe mismatch; maximum finite absolute delta {largest:.3g}")
 
 
 def _budget(study: Study, masks: list[np.ndarray]) -> dict:
@@ -147,9 +155,15 @@ def run(work: Path) -> None:
                     checkpoints[trial.label] = active.checkpoint(targets)
                 else:
                     fold = fold_by_mask[train.tobytes()]
+                    test_sharpe = _sharpe(trial_returns[:, fold.test_indices])
+                    _assert_sharpe(
+                        test_sharpe,
+                        [annualized_sharpe(returns[fold.test_indices]) for returns in host.returns],
+                        f"{trial.label} fold {fold.split_id}",
+                    )
                     fold_stats.setdefault(trial.label, {})[fold.split_id] = {
                         "train_sharpe": _sharpe(trial_returns[:, fold.train_indices]),
-                        "test_sharpe": _sharpe(trial_returns[:, fold.test_indices]),
+                        "test_sharpe": test_sharpe,
                         "active_test_sessions": int((trial_returns[0, fold.test_indices] != 0).sum().item()),
                     }
                 replays += 1
@@ -219,7 +233,7 @@ def run(work: Path) -> None:
     for index, fee in enumerate(FOLD_FEES):
         gpu = [result["test_sharpe"][index] for result in fold_stats[PRIMARY.label].values()]
         cpu = canonical["cpcv"][str(fee)]["selected_test_sharpe"]
-        np.testing.assert_allclose(np.array(gpu, dtype=float), np.array(cpu, dtype=float), atol=5e-10, equal_nan=True)
+        _assert_sharpe(gpu, cpu, f"canonical primary {fee} bp fold summary")
 
     before, after = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     before.record()

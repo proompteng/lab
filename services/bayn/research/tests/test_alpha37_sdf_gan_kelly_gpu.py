@@ -217,6 +217,39 @@ def test_rtx_unquoted_defers_the_entire_pending_book():
     assert path.turnover[0, 2] == 0.5
 
 
+def test_triton_borrow_replay_matches_canonical_on_a_nearly_flat_book():
+    pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import numpy as np
+import torch
+from bayn_research.kernels.alpha37_opening_replay import _borrow_fractions, _replay
+from bayn_research.validation.portfolio import OpeningReplay
+
+days = np.arange("2023-01-01", "2023-12-29", dtype="datetime64[D]")
+dates = days[np.is_busday(days)].astype(str)
+n = len(dates)
+tape = OpeningReplay(dates, np.full((n, 2, 4), 100.0))
+targets = np.tile([0.5, -0.5], (n, 1))
+events = np.arange(n) % 21 == 0
+host = tape.run(targets, (0,), annual_borrow=0.005, long_only=None,
+                rebalance_mask=events, defer_unquoted=True)
+out = torch.empty((1, n), dtype=torch.float64)
+arrays = (targets, events, tape.overnight, tape.intraday, tape.quoted)
+_replay[(1,)](*(torch.as_tensor(x) for x in arrays), _borrow_fractions(torch.as_tensor(tape.days), 0.005),
+              torch.zeros(1, dtype=torch.float64), out, n, 2, 4)
+np.testing.assert_allclose(out.numpy(), host.returns, rtol=0, atol=2e-14)
+""",
+        ],
+        env={**os.environ, "TRITON_INTERPRET": "1"},
+        check=True,
+    )
+
+
 def test_cuda_checkpoint_and_rtx_replay_parity():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

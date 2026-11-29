@@ -14,13 +14,12 @@ def _replay(
     overnight,
     intraday,
     quoted,
-    days,
+    borrow_fractions,
     fees,
     result,
     periods: tl.constexpr,
     assets: tl.constexpr,
     block: tl.constexpr,
-    annual_borrow: tl.constexpr,
 ):
     f = tl.program_id(0)
     fee = tl.load(fees + f)
@@ -34,8 +33,8 @@ def _replay(
     for t in tl.range(1, periods):
         at = t * assets + a
         can_quote = tl.load(quoted + at, a < assets, other=True)
-        borrow_days = tl.load(days + t - 1)
-        cash -= tl.sum(tl.maximum(-holding, 0.0), 0) * (annual_borrow * borrow_days / 365)
+        borrow_fraction = tl.load(borrow_fractions + t - 1)
+        cash -= tl.sum(tl.maximum(-holding, 0.0), 0) * borrow_fraction
         open_value = holding * tl.load(overnight + at, a < assets, other=1.0)
         open_nav = cash + tl.sum(open_value, 0)
         if tl.load(events + t - 1):
@@ -52,6 +51,12 @@ def _replay(
         ret = tl.where((next_nav > 0.0) & (open_nav > 0.0), next_nav / nav - 1.0, float("nan"))
         tl.store(result + f * periods + t, ret)
         nav = next_nav
+
+
+def _borrow_fractions(days, annual_borrow):
+    # A Triton scalar literal times an integer day count is lowered to float32.
+    # Size the calendar-day charge in float64 before it enters the replay.
+    return days.to(torch.float64) * annual_borrow / 365
 
 
 def opening_replay(targets, mask, tape, fees, annual_borrow):
@@ -71,12 +76,11 @@ def opening_replay(targets, mask, tape, fees, annual_borrow):
         overnight,
         intraday,
         quoted,
-        days,
+        _borrow_fractions(days, annual_borrow),
         fee,
         result,
         *targets.shape,
         triton.next_power_of_2(targets.shape[1]),
-        annual_borrow,
         num_warps=4,
         enable_fp_fusion=False,
     )
