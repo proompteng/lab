@@ -7,6 +7,7 @@ import auditReaderGrants from '../../migrations/0226_audit_reader_grants'
 import auditReaderViewGrant from '../../migrations/0227_audit_reader_view_grant'
 import executionQualityBenchmarkNotional from '../../migrations/0231_execution_quality_benchmark_notional'
 import executionDecisionReferenceTargets from '../../migrations/0232_execution_decision_reference_targets'
+import researchExperiments from '../../migrations/0233_research_experiments'
 import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import { Broker, OrderSide, OrderStatus } from '../execution/contracts'
@@ -189,13 +190,14 @@ integration('Bayn audit reader grants', () => {
         const sql = yield* PgClient.PgClient
         yield* postgresMigrations
         expect(
-          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230, 231, 232) ORDER BY migration_id`,
+          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230, 231, 232, 233) ORDER BY migration_id`,
         ).toEqual([
           { migration_id: 226, name: 'audit_reader_grants' },
           { migration_id: 227, name: 'audit_reader_view_grant' },
           { migration_id: 230, name: 'execution_quality_audit_views' },
           { migration_id: 231, name: 'execution_quality_benchmark_notional' },
           { migration_id: 232, name: 'execution_decision_reference_targets' },
+          { migration_id: 233, name: 'research_experiments' },
         ])
         expect(yield* sql`SELECT rolname FROM pg_roles WHERE rolname = 'bayn_audit_ro'`).toEqual([])
 
@@ -213,6 +215,8 @@ integration('Bayn audit reader grants', () => {
               yield* executionQualityBenchmarkNotional
               yield* executionDecisionReferenceTargets
               yield* executionDecisionReferenceTargets
+              yield* researchExperiments
+              yield* researchExperiments
               yield* sql`SET LOCAL ROLE bayn_audit_ro`
               expect(
                 yield* sql`
@@ -243,6 +247,22 @@ integration('Bayn audit reader grants', () => {
               ).toEqual([])
               expect(yield* sql`SELECT 1 FROM public.orders LIMIT 0`).toEqual([])
               expect(yield* sql`SELECT 1 FROM public.broker_fee_accounting_evidence LIMIT 0`).toEqual([])
+              const ledgerAnalysis = seed.analyses.find(
+                (item) => item.name === 'Bayn: Alpha research experiment ledger',
+              )
+              if (ledgerAnalysis === undefined) throw new Error('Missing Alpha research experiment ledger analysis')
+              const allExperiments = yield* sql.unsafe<Record<string, unknown>>(ledgerAnalysis.sql, [
+                'ALL',
+                '2026-11-27T00:00:00Z',
+                '2026-11-29T00:00:00Z',
+              ])
+              expect(allExperiments).toHaveLength(13)
+              const promotedExperiments = yield* sql.unsafe<Record<string, unknown>>(ledgerAnalysis.sql, [
+                'PROMOTED',
+                '2026-11-27T00:00:00Z',
+                '2026-11-29T00:00:00Z',
+              ])
+              expect(promotedExperiments.map((row) => row['experiment_id'])).toEqual(['ALPHA-5A', 'ALPHA-5B'])
               for (const analysis of seed.analyses) {
                 const rows = yield* sql.unsafe(analysis.sql, [
                   'fixture-account',
@@ -274,6 +294,87 @@ integration('Bayn audit reader grants', () => {
               })
               const write = yield* sql.withTransaction(sql`DELETE FROM public.orders WHERE false`).pipe(Effect.result)
               expect(write).toMatchObject({ _tag: 'Failure', failure: { reason: { cause: { code: '42501' } } } })
+              const deniedUpsert = yield* sql
+                .withTransaction(
+                  sql`SELECT public.upsert_research_experiment(
+                    'ALPHA-DENIED', '2026-11-28'::date, 'denied', ARRAY['SPY'], 'cpu',
+                    NULL, NULL, NULL, NULL, 'NO_PROMOTION', '{}'::jsonb, NULL,
+                    ${'a'.repeat(64)}, '52c89ae', NULL
+                  )`,
+                )
+                .pipe(Effect.result)
+              expect(deniedUpsert).toMatchObject({
+                _tag: 'Failure',
+                failure: { reason: { cause: { code: '42501' } } },
+              })
+              return yield* Effect.fail(rollback)
+            }),
+          )
+          .pipe(Effect.flip)
+        expect(result).toBe(rollback)
+      }).pipe(Effect.provide(auditLayer())),
+    )
+  }, 30_000)
+
+  test('upsert_research_experiment pairs artifact_s3_uri with artifact_sha256 and accepts 7-char commits', async () => {
+    const rollback = Symbol('discard experiment upsert fixture')
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* postgresMigrations
+        const result = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const shaA = 'a'.repeat(64)
+              const shaB = 'b'.repeat(64)
+              const shaC = 'c'.repeat(64)
+              const uriA = 's3://bayn-research/experiments/alpha-test/a.json'
+              const uriC = 's3://bayn-research/experiments/alpha-test/c.json'
+
+              // 1. Initial insert with 7-char git_commit + paired S3 URI and checksum
+              yield* sql`SELECT public.upsert_research_experiment(
+                'ALPHA-UPSERT-TEST', '2026-11-28'::date, 'initial hypothesis', ARRAY['SPY', 'QQQ'], 'colab-l4-gpu',
+                0.15, 0.88, 0.02, -0.01, 'NO_PROMOTION', '{"5bp":{"sharpe":1.1}}'::jsonb,
+                ${uriA}, ${shaA}, '52c89ae', 'v1'
+              )`
+              expect(
+                yield* sql`SELECT artifact_s3_uri, artifact_sha256, git_commit, notes
+                  FROM public.research_experiments WHERE experiment_id = 'ALPHA-UPSERT-TEST'`,
+              ).toEqual([{ artifact_s3_uri: uriA, artifact_sha256: shaA, git_commit: '52c89ae', notes: 'v1' }])
+
+              // 2. Same checksum without URI preserves existing verified S3 URI
+              yield* sql`SELECT public.upsert_research_experiment(
+                'ALPHA-UPSERT-TEST', '2026-11-28'::date, 'initial hypothesis', ARRAY['SPY', 'QQQ'], 'colab-l4-gpu',
+                0.15, 0.88, 0.02, -0.01, 'NO_PROMOTION', '{"5bp":{"sharpe":1.1}}'::jsonb,
+                NULL, ${shaA}, '52c89ae', 'v1-note-update'
+              )`
+              expect(
+                yield* sql`SELECT artifact_s3_uri, artifact_sha256, notes
+                  FROM public.research_experiments WHERE experiment_id = 'ALPHA-UPSERT-TEST'`,
+              ).toEqual([{ artifact_s3_uri: uriA, artifact_sha256: shaA, notes: 'v1-note-update' }])
+
+              // 3. Changed checksum without replacement URI clears stale S3 URI to NULL
+              yield* sql`SELECT public.upsert_research_experiment(
+                'ALPHA-UPSERT-TEST', '2026-11-28'::date, 'revised hypothesis', ARRAY['SPY', 'QQQ'], 'colab-l4-gpu',
+                0.12, 0.91, 0.01, 0.0, 'NO_PROMOTION', '{"5bp":{"sharpe":1.2}}'::jsonb,
+                NULL, ${shaB}, '52c89ae', 'v2-new-sha-no-uri'
+              )`
+              expect(
+                yield* sql`SELECT artifact_s3_uri, artifact_sha256, notes
+                  FROM public.research_experiments WHERE experiment_id = 'ALPHA-UPSERT-TEST'`,
+              ).toEqual([{ artifact_s3_uri: null, artifact_sha256: shaB, notes: 'v2-new-sha-no-uri' }])
+
+              // 4. Changed checksum WITH replacement URI updates both atomically
+              yield* sql`SELECT public.upsert_research_experiment(
+                'ALPHA-UPSERT-TEST', '2026-11-28'::date, 'final hypothesis', ARRAY['SPY', 'QQQ'], 'colab-l4-gpu',
+                0.10, 0.95, 0.01, 0.0, 'PROMOTED', '{"5bp":{"sharpe":1.35}}'::jsonb,
+                ${uriC}, ${shaC}, ${'d'.repeat(40)}, 'v3-paired'
+              )`
+              expect(
+                yield* sql`SELECT artifact_s3_uri, artifact_sha256, verdict, notes
+                  FROM public.research_experiments WHERE experiment_id = 'ALPHA-UPSERT-TEST'`,
+              ).toEqual([{ artifact_s3_uri: uriC, artifact_sha256: shaC, verdict: 'PROMOTED', notes: 'v3-paired' }])
+
               return yield* Effect.fail(rollback)
             }),
           )

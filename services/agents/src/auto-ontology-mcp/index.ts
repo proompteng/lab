@@ -15,6 +15,7 @@ const server = Bun.serve({
       serviceAccountsByProvider: {
         codex: config.expectedServiceAccount,
         google: 'google-triage-runner',
+        anypi: 'anypi-auto-ontology-runner',
       },
     }),
     upstream: createAutoOntologyUpstream(config.upstream),
