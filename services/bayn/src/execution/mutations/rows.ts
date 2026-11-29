@@ -102,7 +102,6 @@ const OutcomeIntentRows = Schema.Array(
     terminal_outcome: Schema.NullOr(Schema.Enum(TerminalOutcome)),
   }),
 )
-const AcknowledgedRows = Schema.Array(Schema.Struct({ acknowledged: Schema.Boolean }))
 
 const decodeStoredEventRows = Schema.decodeUnknownResult(StoredEventRows, strictParseOptions)
 const decodeAuthorityRows = Schema.decodeUnknownResult(AuthorityRows, strictParseOptions)
@@ -112,7 +111,6 @@ const decodeUnresolvedRows = Schema.decodeUnknownResult(UnresolvedRows, strictPa
 const decodeEventIdRows = Schema.decodeUnknownResult(EventIdRows, strictParseOptions)
 const decodeIntentIdRows = Schema.decodeUnknownResult(IntentIdRows, strictParseOptions)
 const decodeOutcomeIntentRows = Schema.decodeUnknownResult(OutcomeIntentRows, strictParseOptions)
-const decodeAcknowledgedRows = Schema.decodeUnknownResult(AcknowledgedRows, strictParseOptions)
 const decodeIntentIdResult = Schema.decodeUnknownResult(Sha256)
 
 const toEvent = (row: (typeof StoredEventRows.Type)[number]): MutationEvent => ({
@@ -294,20 +292,4 @@ export const decodeOutcomeIntentSnapshot = (
             terminalOutcome: intent.terminal_outcome,
           }
     },
-  )
-
-export const decodeAcknowledged = (
-  operation: OutcomeStoreOperation,
-  rows: unknown,
-): Result.Result<boolean | undefined, MutationStoreError> =>
-  Result.map(
-    Result.mapError(decodeAcknowledgedRows(rows), (cause) =>
-      storeError({
-        operation,
-        failure: 'decode',
-        message: 'acknowledged submit recovery result failed decoding',
-        cause,
-      }),
-    ),
-    (decoded) => decoded[0]?.acknowledged,
   )

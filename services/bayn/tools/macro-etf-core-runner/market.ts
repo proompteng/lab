@@ -1,11 +1,11 @@
 import { Clock, Effect } from 'effect'
 
-import { canonicalHashV1Result } from '../../src/hash'
-import { parameters, universe, type Etf } from '../../src/strategy/macro-etf-core/policy'
-import { closeSnapshotSchema } from '../../src/strategy/macro-etf-core/signals'
-import { BarAdjustment, type Alpaca } from '../macro-canary-runner/alpaca'
-import { nyTime, readBars, readWindow } from '../macro-canary-runner/market'
-import { failure } from './contract'
+import { canonicalHashV1Result } from '@/src/hash'
+import { parameters, universe, type Etf } from '@/src/strategy/macro-etf-core/policy'
+import { closeSnapshotSchema } from '@/src/strategy/macro-etf-core/signals'
+import { BarAdjustment, type Alpaca } from '@/tools/macro-canary-runner/alpaca'
+import { nyTime, readBars, readWindow } from '@/tools/macro-canary-runner/market'
+import { failure } from '@/tools/macro-etf-core-runner/contract'
 
 const optional = new Set<Etf>(parameters.optionalCandidates)
 

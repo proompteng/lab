@@ -40,7 +40,7 @@ These are handoff steps, not actions performed or scheduled by this change. A bl
 2. **Verify flat on that same PAPER account.** Follow the [read-only auditor runbook](live-profitability-audit-runbook.md)
    ([#16392](https://github.com/proompteng/lab/pull/16392)) with its approved SELECT-only standby credentials and the
    verified PAPER account ID. Run
-   `bun services/bayn/tools/audit-bayn-live-profitability.ts --session 2026-11-30 --format markdown`.
+   `bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts --session 2026-11-30 --format markdown`.
    Check latest broker and ledger quantities, exact reconciliation after the last mutation, terminal orders and
    intents, accounted fills and costs, and no unresolved claims. Retain the opening carry separately from the latest flat
    cut. An early audit is not a settlement certificate; independently verify the broker/accounting cut.
@@ -58,9 +58,9 @@ These are handoff steps, not actions performed or scheduled by this change. A bl
    Use approved PAPER/SIP read credentials; keep each runner's private artifacts separate.
 
    ```sh
-   bun services/bayn/tools/run-macro-etf-core-rebalance.ts --profile F4 --exclude-symbols QQQ,SMH \
+   bun services/bayn/tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts --profile F4 --exclude-symbols QQQ,SMH \
      --output "$EVIDENCE/macro-core/$SESSION.json"
-   bun services/bayn/tools/run-macro-canary-etf-rebalance.ts --exclude-symbols QQQ,SMH \
+   bun services/bayn/tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts --exclude-symbols QQQ,SMH \
      --output "$EVIDENCE/macro-canary/$SESSION.json"
    ```
 
@@ -78,7 +78,7 @@ These are handoff steps, not actions performed or scheduled by this change. A bl
    [Bayn roster and provenance](../../services/bayn/src/market-data/sip/universe.ts) ([#16390](https://github.com/proompteng/lab/pull/16390)).
    Use a separate reviewed rollout with the entitled SIP owner and distinct Kafka routes; preserve IEX. When the
    verifier [#16399](https://github.com/proompteng/lab/pull/16399) lands, run
-   `bun services/bayn/tools/verify-sip-vs-iex-shadow.ts --session "$SESSION" --format json` against the read-only
+   `bun services/bayn/tools/market-data/verify-sip-vs-iex-shadow.ts --session "$SESSION" --format json` against the read-only
    archive and retain the report even when the parity gate fails. Verify five consecutive complete sessions per
    its runbook. The three merged layers do not by themselves deploy the lane or prove coverage. If #16399 is not
    available, report parity as incomplete; matched minute drift from the auditor is only diagnostic.
@@ -90,7 +90,7 @@ These are handoff steps, not actions performed or scheduled by this change. A bl
 ## Daily scorecard and the promotion boundary
 
 ```sh
-bun services/bayn/tools/bayn-daily-scorecard.ts \
+bun services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts \
   --intraday-dir "$EVIDENCE/intraday" --macro-core-dir "$EVIDENCE/macro-core" \
   --macro-canary-dir "$EVIDENCE/macro-canary" --sip-dir "$EVIDENCE/sip" \
   --qualification-file "$EVIDENCE/qualification.json" --format markdown \

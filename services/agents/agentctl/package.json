@@ -37,7 +37,8 @@
     "build:release": "bun run --filter @proompteng/codex build && bun run sync:proto && bun run scripts/build-release.ts",
     "homebrew:generate": "bun run scripts/generate-homebrew.ts",
     "lint": "bunx oxfmt --check src scripts",
-    "test": "bun test",
+    "test": "bun run --filter @proompteng/codex build && bun test",
+    "typecheck": "tsc --noEmit",
     "validate:metadata": "bun run scripts/validate-npm-metadata.ts",
     "validate:bin": "bun run scripts/validate-binary.ts",
     "prepack": "bun run build && bun run build:bins"
@@ -53,6 +54,7 @@
     "yaml": "^2.8.4"
   },
   "devDependencies": {
+    "@proompteng/agents": "workspace:*",
     "@types/node": "^25.6.0",
     "bun-types": "1.4.2"
   },

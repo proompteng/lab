@@ -10,6 +10,7 @@ metadata:
     app.kubernetes.io/part-of: lab
 spec:
   replicas: 1
+  revisionHistoryLimit: 2
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -73,7 +74,7 @@ spec:
             - name: TEMPORAL_TASK_QUEUE
               value: bumba
             - name: TEMPORAL_WORKER_BUILD_ID
-              value: bumba@ca108b3bc2ce32d1992c664026333a870d95022e
+              value: bumba@1814e87725b108fc424e0fe5a8b247e894a8ff78
             - name: TEMPORAL_WORKFLOW_CONCURRENCY
               value: "12"
             - name: TEMPORAL_ACTIVITY_CONCURRENCY

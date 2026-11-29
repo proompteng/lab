@@ -23,10 +23,11 @@ let
     "src/native-arrival-export-command.ts"
     "src/jev-study-export-command.ts"
     "src/webull-research-command.ts"
-    "tools/equity-edge-screen.ts"
-    "tools/run-macro-etf-core-rebalance.ts"
-    "tools/run-macro-canary-etf-rebalance.ts"
-    "tools/bayn-daily-scorecard.ts"
+    "tools/research/equities/equity-edge-screen.ts"
+    "tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts"
+    "tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts"
+    "tools/multi-account-daily-sleeves/run-macro-v3-rebalance.ts"
+    "tools/reports/scorecard/bayn-daily-scorecard.ts"
   ] else [
     "src/decision-construction-worker.ts"
     "src/index.ts"
@@ -61,21 +62,22 @@ let
     "equity-edge-screen"
     "run-macro-etf-core-rebalance"
     "run-macro-canary-etf-rebalance"
+    "run-macro-v3-rebalance"
     "bayn-daily-scorecard"
     "webull-research-command"
     "control-opening-command"
     "valkey-command"
   ];
-  # SHA-256 identity for bayn.intraday-alpha.behavior.v3, verified by the production executable.
-  strategyBehaviorHash = "d04cc79fb733975def34d2f2ced4f0d647bc76ed17fa2506e677d4dc73ba28de";
-  # Canonical hash of the compiled bayn.intraday-alpha-policy.v2 document.
-  strategyParameterHash = "f632170473534577a59a98c800bca69917b710c3857a68d0c52ec776ebcdd509";
+  # SHA-256 identity for bayn.intraday-alpha.behavior.v4, verified by the production executable.
+  strategyBehaviorHash = "35534271edfc916e5a2801b31cfb3fc4b3d2640209666fc22c831401040fb58b";
+  # Canonical hash of the compiled bayn.intraday-alpha-policy.v3 document.
+  strategyParameterHash = "40d0643d63c368dd207d0f6a55b3feadb673dbd74b7c8b82bd7ee8d52e256eb5";
   strategyName = "jev";
   # Canonical bayn.strategy-protocol.v1 identity: name, behavior, parameters, and parameter schema.
-  strategyProtocolHash = "5863a919110021b7bf7f27872aafe0bed44092cf832f8d0e3a6fdb66fb73ff2d";
-  # Canonical multi-sleeve sandbox policy (bayn.execution-risk-policy.v6) for the build-contract sentinel.
+  strategyProtocolHash = "91fab8597a5a70b8aed72c5d709040a775f4718905293bc2f438ec5124a4d100";
+  # Canonical pure ETF sandbox policy (bayn.execution-risk-policy.v6) for the build-contract sentinel.
   # This records availability; runtime separately selects and verifies the account-bound activation policy.
-  executionRiskPolicyHash = "4574f3305fab64856562c5dfbb9a2faaafb21593559188e9dbe80f270ddf5f70";
+  executionRiskPolicyHash = "c2aba157b7956d1f5a739928c7d6b8de3973de6868a25760fbc528d7aa1a8b1c";
   forwardPerformanceCommand = pkgs.writeShellScriptBin "bayn-forward-performance" ''
     set -eu
     root="''${BAYN_IMAGE_ROOT:-}"
@@ -186,9 +188,9 @@ let
     # Retained request hashes include PNG deflate bytes. Verify them with the exact production Node/zlib build.
     "PATH=${nodejs}/bin:$PATH bun --cwd=services/bayn run test:production-runtime"
     "bun --cwd=services/bayn build ${lib.concatStringsSep " " bundledEntrypoints} --target=node --external tigerbeetle-node --external @platformatic/kafka --entry-naming '[name].js' --outdir=dist ${buildDefines}"
-    "bun services/bayn/tools/record-jev-compiler-dependencies.ts --output services/bayn/dist/backtest-command.js --source ${lib.escapeShellArg repoRevision} ${buildDefines}"
+    "bun services/bayn/tools/jev/record-jev-compiler-dependencies.ts --output services/bayn/dist/backtest-command.js --source ${lib.escapeShellArg repoRevision} ${buildDefines}"
   ] ++ lib.optionals research [
-    "bun services/bayn/tools/compile-frozen-control.ts --frozen-source ${frozenControl.source}/services/bayn --dependencies ${frozenControl.dependencies}/services/bayn --revision ${lib.escapeShellArg repoRevision} --output services/bayn/dist/frozen-control-command.js"
+    "bun services/bayn/tools/control/compile-frozen-control.ts --frozen-source ${frozenControl.source}/services/bayn --dependencies ${frozenControl.dependencies}/services/bayn --revision ${lib.escapeShellArg repoRevision} --output services/bayn/dist/frozen-control-command.js"
   ] ++ [
     "node services/bayn/dist/verify-build-contract.js"
     "node --check services/bayn/dist/forward-performance-verification-worker.js"
