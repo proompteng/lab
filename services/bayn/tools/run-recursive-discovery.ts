@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs'
 import { Result, Schema } from 'effect'
 
 import {
@@ -133,6 +134,62 @@ const runDemo = () => {
   process.stdout.write(`${JSON.stringify(results, null, 2)}\n`)
 }
 
+const sleepMs = (ms: number) => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+const withRegistryFileLock = <T>(registryPath: string, fn: () => T): T => {
+  const lockPath = `${registryPath}.lock`
+  const deadline = Date.now() + 5_000
+  let lockFd: number | undefined
+  while (lockFd === undefined) {
+    try {
+      lockFd = openSync(lockPath, 'wx', 0o600)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'EEXIST' || Date.now() >= deadline) {
+        throw new Error(`Could not acquire exclusive cohort registry lock ${lockPath}: ${String(error)}`)
+      }
+      sleepMs(10)
+    }
+  }
+  try {
+    return fn()
+  } finally {
+    try {
+      closeSync(lockFd)
+    } finally {
+      try {
+        unlinkSync(lockPath)
+      } catch {
+        // Best-effort unlock cleanup
+      }
+    }
+  }
+}
+
+const writeRegistryAtomically = (registryPath: string, payload: string) => {
+  const tmpPath = `${registryPath}.tmp.${process.pid}.${randomUUID()}`
+  const fd = openSync(tmpPath, 'wx', 0o600)
+  try {
+    writeSync(fd, payload, undefined, 'utf8')
+    fsyncSync(fd)
+  } catch (error) {
+    try {
+      closeSync(fd)
+    } finally {
+      try {
+        unlinkSync(tmpPath)
+      } catch {
+        // Best-effort temp cleanup
+      }
+    }
+    throw error
+  }
+  closeSync(fd)
+  renameSync(tmpPath, registryPath)
+}
+
 const arg = process.argv[2]
 if (arg === '--demo' || arg === undefined) {
   runDemo()
@@ -142,12 +199,15 @@ if (arg === '--demo' || arg === undefined) {
   if (cohortFile === undefined || registryPath === undefined) {
     throw new Error('Usage: run-recursive-discovery.ts --register-cohort <cohort.json> <registry.json>')
   }
-  const existing = existsSync(registryPath) ? loadRegistry(registryPath) : Result.getOrThrow(createCohortRegistry())
   const decoded = Result.getOrThrow(
     Schema.decodeUnknownResult(RegisterCohortCliInputSchema)(readFileSync(cohortFile, 'utf8')),
   )
-  const record = Result.getOrThrow(existing.register(decoded.cohort, decoded.committedAt))
-  writeFileSync(registryPath, `${JSON.stringify(existing.snapshot(), null, 2)}\n`)
+  const record = withRegistryFileLock(registryPath, () => {
+    const existing = existsSync(registryPath) ? loadRegistry(registryPath) : Result.getOrThrow(createCohortRegistry())
+    const committed = Result.getOrThrow(existing.register(decoded.cohort, decoded.committedAt))
+    writeRegistryAtomically(registryPath, `${JSON.stringify(existing.snapshot(), null, 2)}\n`)
+    return committed
+  })
   process.stdout.write(`${JSON.stringify(record, null, 2)}\n`)
 } else {
   const registryFlag = process.argv[3]

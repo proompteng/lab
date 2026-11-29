@@ -320,7 +320,15 @@ describe('programmatic recursive discovery funnel', () => {
 
     // Cohort committed AFTER candidate bornAt MUST fail closed!
     const lateRegistry = Result.getOrThrow(createCohortRegistry())
-    Result.getOrThrow(lateRegistry.register(m2Cohort, '2026-10-01T14:00:00.000Z'))
+    const lateRecord = Result.getOrThrow(lateRegistry.register(m2Cohort, '2026-10-01T14:00:00.000Z'))
+    // Returned records and snapshots must be deeply frozen defensive clones (no internal state aliasing)
+    expect(Object.isFrozen(lateRecord)).toBe(true)
+    expect(Object.isFrozen(lateRecord.cohort)).toBe(true)
+    expect(Object.isFrozen(lateRecord.cohort.memberIds)).toBe(true)
+    expect(lateRegistry.get(m2Cohort.cohortId)).not.toBe(lateRecord)
+    expect(Object.isFrozen(lateRegistry.snapshot().records)).toBe(true)
+    // Malformed candidateBornAt must fail closed instead of silently bypassing NaN comparison
+    expect(Result.isFailure(lateRegistry.verifyCommitted(m2Cohort, m2Digest, 'not-a-timestamp'))).toBe(true)
     expect(
       Result.isFailure(
         evaluateRecursiveCandidate({

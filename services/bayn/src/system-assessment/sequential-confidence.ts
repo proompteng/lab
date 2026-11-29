@@ -693,6 +693,20 @@ export interface CohortRegistry {
   snapshot(): CohortRegistrySnapshot
 }
 
+const cloneFrozenCohortRecord = (record: CommittedCohortRecord): CommittedCohortRecord =>
+  Object.freeze({
+    schemaVersion: record.schemaVersion,
+    cohortId: record.cohortId,
+    cohortDigest: record.cohortDigest,
+    committedAt: record.committedAt,
+    cohort: Object.freeze({
+      cohortId: record.cohort.cohortId,
+      memberIds: Object.freeze([...record.cohort.memberIds]),
+      alphaNumerator: record.cohort.alphaNumerator,
+      alphaDenominator: record.cohort.alphaDenominator,
+    }),
+  })
+
 export const createCohortRegistry = (
   initialRecords: readonly CommittedCohortRecord[] = [],
 ): Result.Result<CohortRegistry, SystemAssessmentError> =>
@@ -729,7 +743,7 @@ export const createCohortRegistry = (
         )
       }
       if (existing === undefined) {
-        records.set(record.cohortId, record)
+        records.set(record.cohortId, cloneFrozenCohortRecord(record))
       }
     }
 
@@ -752,20 +766,22 @@ export const createCohortRegistry = (
                 }),
               )
             }
-            return existing
+            return cloneFrozenCohortRecord(existing)
           }
-          const created: CommittedCohortRecord = {
+          const created = cloneFrozenCohortRecord({
             schemaVersion: 'bayn.committed-cohort-record.v1',
             cohortId: validCohort.cohortId,
             cohortDigest,
             committedAt: validTimestamp,
             cohort: {
-              ...validCohort,
+              cohortId: validCohort.cohortId,
               memberIds: [...validCohort.memberIds],
+              alphaNumerator: validCohort.alphaNumerator,
+              alphaDenominator: validCohort.alphaDenominator,
             },
-          }
+          })
           records.set(validCohort.cohortId, created)
-          return created
+          return cloneFrozenCohortRecord(created)
         })
       },
       verifyCommitted(cohort, expectedCohortDigest, candidateBornAt) {
@@ -794,24 +810,34 @@ export const createCohortRegistry = (
               }),
             )
           }
-          if (candidateBornAt !== undefined && Date.parse(committed.committedAt) > Date.parse(candidateBornAt)) {
-            return yield* Result.fail(
-              new SystemAssessmentError({
-                message: `Cohort ${validCohort.cohortId} was committed at ${committed.committedAt} after candidate birth ${candidateBornAt}`,
-              }),
+          if (candidateBornAt !== undefined) {
+            const validBornAt = yield* Schema.decodeUnknownResult(UtcInstantSchema)(candidateBornAt).pipe(
+              Result.mapError(
+                (error) => new SystemAssessmentError({ message: `Invalid candidateBornAt instant: ${String(error)}` }),
+              ),
             )
+            const committedMs = Date.parse(committed.committedAt)
+            const bornAtMs = Date.parse(validBornAt)
+            if (!Number.isFinite(committedMs) || !Number.isFinite(bornAtMs) || committedMs > bornAtMs) {
+              return yield* Result.fail(
+                new SystemAssessmentError({
+                  message: `Cohort ${validCohort.cohortId} was committed at ${committed.committedAt} after candidate birth ${validBornAt}`,
+                }),
+              )
+            }
           }
-          return committed
+          return cloneFrozenCohortRecord(committed)
         })
       },
       get(cohortId) {
-        return records.get(cohortId)
+        const record = records.get(cohortId)
+        return record === undefined ? undefined : cloneFrozenCohortRecord(record)
       },
       snapshot() {
-        return {
-          schemaVersion: 'bayn.cohort-registry.v1',
-          records: [...records.values()],
-        }
+        return Object.freeze({
+          schemaVersion: 'bayn.cohort-registry.v1' as const,
+          records: Object.freeze([...records.values()].map(cloneFrozenCohortRecord)),
+        })
       },
     }
   })
