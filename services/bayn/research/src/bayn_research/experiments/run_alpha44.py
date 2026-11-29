@@ -366,7 +366,9 @@ def accept_manual(emitted: Path, result: Path, transport: Path, output: Path, *,
 
 
 def main(study=ALPHA44) -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=f"Prepare dev-only {study.experiment} inputs and run one detached Colab CUDA workload."
+    )
     subs = parser.add_subparsers(dest="command", required=True)
     commands = {
         "fetch-facts": (("directory",), fetch_facts),

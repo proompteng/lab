@@ -203,6 +203,20 @@ def validate(pack_path, inputs, cuda):
     return transport, gpu, receipt, panel, family, pooled
 
 
+def classify_discovery_failure(result: subprocess.CompletedProcess, *, cash: bool) -> dict:
+    """Retain an actual DSR rejection of a cash arm without declaring it scored."""
+    reason = "DSR undefined for zero-variance return series"
+    message = (result.stdout + result.stderr).decode("utf-8", errors="replace")
+    if result.returncode != 1 or not cash or reason not in message:
+        raise RuntimeError(f"recursive discovery exited {result.returncode}: {message}")
+    return {
+        "status": "cli_rejected",
+        "reason": reason,
+        "exit_code": result.returncode,
+        "diagnostic": message,
+    }
+
+
 def formal_replays(
     panel, family, registered, directory, binding, *, study, cohort_id, member_ids, policy_parameters, primary_index
 ):
@@ -260,15 +274,25 @@ def formal_replays(
                 "cpcvDesign": {"testGroups": TEST_GROUPS, "purgeBars": PURGE, "embargoBars": EMBARGO},
             },
         )
-        raw = bun(DISCOVERY, path, "--registry", registry)
-        result = json.loads(raw)
+        attempt = subprocess.run(
+            ["bun", "--no-install", DISCOVERY, str(path), "--registry", str(registry)],
+            cwd=ROOT.parent,
+            capture_output=True,
+            check=False,
+        )
+        if attempt.returncode:
+            failure = classify_discovery_failure(attempt, cash=not any(zero_fee[i]))
+            write_json(directory / f"{candidate}.json", failure)
+            discovery[label] = {key: value for key, value in failure.items() if key != "diagnostic"}
+            continue
+        result = json.loads(attempt.stdout)
         if (
             result["grantsLiveCapitalAuthority"] is not False
             or result["prospectiveSelectorEValue"] is not None
             or result["prospectivePromoted"]
         ):
             raise ValueError("retrospective tape cannot yield prospective selector or capital authority")
-        (directory / f"{candidate}.json").write_bytes(raw)
+        (directory / f"{candidate}.json").write_bytes(attempt.stdout)
         discovery[label] = {
             k: result[k] for k in ("verdict", "rejectionReasons", "prospectiveSelectorEValue", "prospectivePromoted")
         }
@@ -349,7 +373,7 @@ def run_formal(pack, inputs, cuda, registered, directory):
         ),
         "realized_volatility_target": VOL_RANGE[0] <= volatility <= VOL_RANGE[1],
         "positive_shadow_marginal_log_growth": formal["shadow"]["marginal_log_growth"] > 0,
-        "prospective_e_bh": formal["recursive"][PRIMARY.label]["prospectivePromoted"],
+        "prospective_e_bh": formal["recursive"][PRIMARY.label].get("prospectivePromoted") is True,
     }
     summary = {
         "schema": "bayn.research.alpha44.formal.v1",

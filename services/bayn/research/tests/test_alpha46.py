@@ -208,3 +208,21 @@ def test_filing_shock_keeps_price_only_arms_and_unobservable_prefix():
     assert receipt["bitwise_prefix"] and receipt["price_only_unchanged"]
     assert receipt["ensemble_phases_changed"] == len(XBRL_BOOKS)
     assert receipt["seed_phases_changed"] == len(XBRL_BOOKS) * len(SEEDS)
+
+
+def test_formal_dsr_rejection_remains_a_failure_and_keeps_the_evidence():
+    from bayn_research.experiments.alpha44_formal import classify_discovery_failure
+
+    reason = "DSR undefined for zero-variance return series"
+    failed = subprocess.CompletedProcess(["bun"], 1, reason.encode(), b"")
+    assert classify_discovery_failure(failed, cash=True) == {
+        "status": "cli_rejected",
+        "reason": reason,
+        "exit_code": 1,
+        "diagnostic": reason,
+    }
+    with pytest.raises(RuntimeError, match=reason):
+        classify_discovery_failure(failed, cash=False)
+    unrelated = subprocess.CompletedProcess(["bun"], 1, b"", b"cohort digest mismatch")
+    with pytest.raises(RuntimeError, match="cohort digest mismatch"):
+        classify_discovery_failure(unrelated, cash=True)

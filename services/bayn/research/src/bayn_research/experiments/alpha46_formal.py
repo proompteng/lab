@@ -277,7 +277,7 @@ def evaluate(pack, inputs, cuda, registered, output):
             and len(phases["phase_sharpes_5bp"]) == phases["phases"] == ARMS[PRIMARY_INDEX].regime.cadence
         ),
         "positive_shadow_marginal_log_growth": shadow_lift > 0,
-        "prospective_e_bh": study["recursive"][PRIMARY]["prospectivePromoted"],
+        "prospective_e_bh": study["recursive"][PRIMARY].get("prospectivePromoted") is True,
     }
     summary = {
         "schema": "bayn.research.alpha46.formal.v1",
