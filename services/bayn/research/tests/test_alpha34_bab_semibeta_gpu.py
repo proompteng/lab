@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import io
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -159,7 +161,10 @@ def test_fallback_only_after_definite_l4_rejection(monkeypatch, tmp_path, failur
         assert seen_payload.chunk_bytes == MAX_CHUNK_BYTES
         if accelerator == "L4":
             raise ColabFailure(failure)
-        return {"report": {"device": "Tesla T4", "timing": {}, "parity": {}}, "checkpoint": b"checkpoint"}
+        return {
+            "report": {"device": "Tesla T4", "upload_chunks": 1, "timing": {}, "parity": {}},
+            "checkpoint": b"checkpoint",
+        }
 
     async def bridge(workload, *, accelerator, **_):
         calls.append(accelerator)
@@ -177,3 +182,22 @@ def test_fallback_only_after_definite_l4_rejection(monkeypatch, tmp_path, failur
         with pytest.raises(ColabFailure, match=failure):
             asyncio.run(run_alpha34.colab(panel, output))
         assert calls == ["L4"] and not output.exists()
+
+
+def test_max_chunk_error_shards_once_in_the_same_execution_session(monkeypatch, tmp_path):
+    monkeypatch.setattr(Payload, "remote_path", property(lambda p: str(tmp_path / p.sha256)))
+    raw = np.random.default_rng(27).bytes(900_000)
+    payload = Payload(raw, hashlib.sha256(raw).hexdigest(), "2023-12-29", 1, chunk_bytes=MAX_CHUNK_BYTES)
+    codes = []
+
+    async def execute(code):
+        codes.append(len(code))
+        if len(codes) == 1:
+            raise ColabFailure("colab_tool_error")
+        exec(code, {})  # The scope's Python cells write the exact decoded bytes.
+        return {}
+
+    files, calls, error = asyncio.run(run_alpha34._upload(execute, payload))
+    assert len(files) == 3 and calls == len(codes) == 4
+    assert error == "colab_tool_error"
+    assert b"".join(Path(file).read_bytes() for file in files) == raw

@@ -81,15 +81,38 @@ def _payload(panel: Path) -> Payload:
     return Payload(packed, hashlib.sha256(packed).hexdigest(), DEV_END, 1, chunk_bytes=MAX_CHUNK_BYTES)
 
 
+async def _upload(execute: Execute, payload: Payload) -> tuple[tuple[str, ...], int, str | None]:
+    calls = 0
+    try:
+        for code in payload.chunks(chunk_bytes=MAX_CHUNK_BYTES):
+            calls += 1
+            await execute(code)
+    except ColabFailure as error:
+        if error.code not in {"colab_tool_error", "UNAVAILABLE"} or len(payload.packed) < 768 * 1024:
+            raise
+        # The upstream rejected a gateway-sized write. Shard this input within the same owned
+        # session; separate digest paths cannot race an unconfirmed write to the parent archive.
+        width = (len(payload.packed) + 2) // 3
+        parts = []
+        for offset in range(0, len(payload.packed), width):
+            raw = payload.packed[offset : offset + width]
+            part = Payload(raw, hashlib.sha256(raw).hexdigest(), DEV_END, 1, chunk_bytes=MAX_CHUNK_BYTES)
+            for code in part.chunks(chunk_bytes=MAX_CHUNK_BYTES):
+                calls += 1
+                await execute(code)
+            parts.append(part.remote_path)
+        return tuple(parts), calls, error.code
+    return (payload.remote_path,), calls, None
+
+
 async def _run_remote(execute: Execute, payload: Payload, accelerator: str) -> dict:
-    for chunk in payload.chunks(chunk_bytes=MAX_CHUNK_BYTES):
-        await execute(chunk)
+    parts, upload_calls, transport_error = await _upload(execute, payload)
 
     reply = await execute(f"""
 import base64, hashlib, io, json, sys, tempfile, traceback, zipfile
 from pathlib import Path
 try:
-    raw = Path({payload.remote_path!r}).read_bytes()
+    raw = b"".join(Path(name).read_bytes() for name in {parts!r})
     if hashlib.sha256(raw).hexdigest() != {payload.sha256!r}:
         raise ValueError("ALPHA-34 transfer SHA-256 mismatch")
     with tempfile.TemporaryDirectory() as directory:
@@ -128,7 +151,10 @@ except Exception:
     with zipfile.ZipFile(io.BytesIO(returned)) as bundle:
         if bundle.namelist() != [CHECKPOINT, REPORT]:
             raise ColabFailure("alpha34_checkpoint_members")
-        return {"checkpoint": bundle.read(CHECKPOINT), "report": json.loads(bundle.read(REPORT))}
+        report = json.loads(bundle.read(REPORT))
+        report.update(upload_chunks=len(parts) if transport_error else upload_calls, upload_calls=upload_calls)
+        report["max_chunk_attempt_error"] = transport_error
+        return {"checkpoint": bundle.read(CHECKPOINT), "report": report}
 
 
 async def colab(panel: Path, output: Path) -> dict:
@@ -164,7 +190,6 @@ async def colab(panel: Path, output: Path) -> dict:
         payload_sha256=payload.sha256,
         checkpoint_sha256=hashlib.sha256(raw).hexdigest(),
         chunk_bytes=MAX_CHUNK_BYTES,
-        upload_chunks=payload.chunk_count,
         upload_bytes=len(payload.packed),
     )
     output.mkdir()
