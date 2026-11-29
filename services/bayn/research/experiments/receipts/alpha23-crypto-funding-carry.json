@@ -1,0 +1,21 @@
+{
+  "experiment_id": "ALPHA-23",
+  "date": "2026-11-29",
+  "git_commit": "5b3ef5280537772c41fc128ff7be801269779546",
+  "compute_target": "local-cpu-diagnostic",
+  "hypothesis": "Completed-day perpetual funding, volatility management, and deadband momentum can improve long-only spot returns after costs on both public and exact Alpaca marks.",
+  "universe": ["BTC", "ETH", "SOL", "AVAX", "LINK", "LTC", "BCH", "UNI", "DOGE", "AAVE", "XRP"],
+  "dev_cpcv_pbo": 0.65,
+  "dev_dsr": 0.9621420765380407,
+  "holdout_cost_surface": {
+    "sealed_holdout": {
+      "status": "untouched",
+      "looks_consumed": 0
+    }
+  },
+  "corr_vs_b0": -0.04843268468202619,
+  "corr_vs_macro_v3": 0.021361620110750604,
+  "verdict": "NO_PROMOTION",
+  "artifact_sha256": "abae3325e54a99eeaf5f56c4d11c5600076d6b237add4553de28dc3b37c276d8",
+  "notes": "CPU diagnostic only: Colab L4 provisioning failed. Sixteen rules on three tapes (48 evaluations). Headline fields are extended Binance c-28d-risk10-band15: SR +1.574476/+1.519231 at 15/25 bp, 19/20 positive, 16/20 floor splits. Exact Alpaca peaked at +0.547074/+0.485967, PBO 0.70. No finalist; zero holdout looks. Hash binds the formatted report."
+}
