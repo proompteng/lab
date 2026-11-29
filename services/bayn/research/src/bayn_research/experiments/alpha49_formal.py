@@ -54,7 +54,7 @@ COHORT = "alpha49-dev-retrospective"
 MEMBER_IDS = tuple(f"{EXPERIMENT}-{i:02d}" for i in range(1, len(ARMS) + 1))
 
 
-def verify_audit(row, sessions, *, limits=None):
+def verify_audit(row, sessions, *, limits=None, warmup=WARMUP, label_sessions=CADENCE + 1):
     limits = (
         limits
         if limits is not None
@@ -74,7 +74,7 @@ def verify_audit(row, sessions, *, limits=None):
     tau = np.asarray(fit["final_tau_bp"])
     if (
         fit["warmup_decisions"] <= 0
-        or fit["last_warmup_decision_index"] + CADENCE + 1 >= WARMUP - PURGE
+        or fit["last_warmup_decision_index"] + label_sessions >= warmup - PURGE
         or fit["refits_with_new_labels"] <= 0
         or tau.shape != (len(EXPERTS), len(SEEDS))
         or not (np.isfinite(tau) & (tau > 0)).all()
