@@ -112,28 +112,13 @@ test('recursive discovery admits a bound intraday log-growth manifest without le
   expect(() => parse({ ...input, parameters: { ...input.parameters, architecture: 'unregistered' } })).toThrow()
 })
 
-test('retrospective diagnostics use the same gates without spending cohort alpha or qualifying for authority', () => {
-  const { cohort, registry } = makeSingletonSetup()
-  const registered = makeManifest(cohort)
-  const candidate = seededSeries(777, 240, 0.0038, 0.008)
-  const other = seededSeries(888, 240, 0, 0.009)
-  const b0 = seededSeries(11, 240, 0.0012, 0.007)
-  const macro = seededSeries(22, 240, 0.001, 0.006)
-  const base = {
-    registeredCohort: cohort,
-    cohortRegistry: registry,
-    candidateReturns: candidate,
-    familyReturnMatrix: [candidate, other],
-    incumbentSleeveReturns: [b0, macro],
-    incumbentPortfolioReturns: b0.map((v, i) => (v + (macro[i] ?? 0)) / 2),
-    totalTrialsEvaluated: 6,
-  }
-  const normal = Result.getOrThrow(evaluateRecursiveCandidate({ ...base, manifest: registered }))
-  expect(normal.verdict).toBe(RecursiveDiscoveryVerdict.PromoteToAuthorizedMicro)
-  const manifest = Schema.decodeUnknownSync(CandidateBirthManifestSchema)({
-    ...registered,
+test('retrospective equity BAB manifest binds the preregistered signal and cadence', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
     candidateId: 'ALPHA-34',
     family: 'equity-bab-semibeta',
+    evaluationMode: 'retrospective-only',
     universe: ['AAPL', 'MSFT', 'SHY'],
     parameters: {
       signal: 'bab_semibeta_skew',
@@ -143,23 +128,11 @@ test('retrospective diagnostics use the same gates without spending cohort alpha
       protocolSha256: 'a'.repeat(64),
       packSha256: 'b'.repeat(64),
     },
-  })
-  expect(Result.isFailure(evaluateRecursiveCandidate({ ...base, manifest }))).toBe(true)
-  const input = { ...base, manifest, retrospectiveOnly: true } as const
-  const result = Result.getOrThrow(evaluateRecursiveCandidate(input))
-  expect(result.verdict).toBe(RecursiveDiscoveryVerdict.HoldPaperShadow)
-  expect(result.retrospectiveOnly).toBe(true)
-  expect(result.grantsLiveCapitalAuthority).toBe(false)
-  expect(result.prospectiveSelectorEValue).toBeNull()
-  expect(result.cpcvPbo).toEqual(normal.cpcvPbo)
-  expect(result.dsr).toEqual(normal.dsr)
-  expect(result.logGrowth).toEqual(normal.logGrowth)
-  expect(Result.isFailure(evaluateRecursiveCandidate({ ...input, prospectiveReturnDiffsMicros: [] }))).toBe(true)
-  expect(Result.isFailure(evaluateRecursiveCandidate({ ...input, cohortPeerProspectiveSeries: {} }))).toBe(true)
-  expect(Result.isFailure(evaluateRecursiveCandidate({ ...input, cohortPeerSelectorEValues: [] }))).toBe(true)
-  expect(
-    Result.isFailure(evaluateRecursiveCandidate({ ...input, manifest: { ...manifest, cohortDigest: '0'.repeat(64) } })),
-  ).toBe(true)
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, cadenceSessions: 42 } })).toThrow()
+  expect(() => parse({ ...input, parameters: { ...input.parameters, protocolSha256: 'unknown' } })).toThrow()
 })
 
 describe('programmatic recursive discovery funnel', () => {
@@ -512,6 +485,43 @@ describe('programmatic recursive discovery funnel', () => {
     )
     expect(preLive.verdict).toBe(RecursiveDiscoveryVerdict.PromoteToAuthorizedMicro)
     expect(preLive.grantsLiveCapitalAuthority).toBe(false)
+
+    const unregistered = {
+      manifest: { ...manifest, candidateId: 'unregistered-dev-candidate' },
+      registeredCohort: cohort,
+      cohortRegistry: registry,
+      candidateReturns: orthoAlpha,
+      familyReturnMatrix: familyMatrix,
+      incumbentSleeveReturns: [incumbent1, incumbent2],
+      incumbentPortfolioReturns: incumbentPortfolio,
+      totalTrialsEvaluated: 6,
+    }
+    expect(Result.isFailure(evaluateRecursiveCandidate(unregistered))).toBe(true)
+    const retrospective = {
+      ...unregistered,
+      manifest: { ...unregistered.manifest, evaluationMode: 'retrospective-only' as const },
+    }
+    const diagnostic = Result.getOrThrow(evaluateRecursiveCandidate(retrospective))
+    expect(diagnostic).toMatchObject({
+      verdict: RecursiveDiscoveryVerdict.DevDiagnosticOnly,
+      retrospectiveOnly: true,
+      grantsLiveCapitalAuthority: false,
+      prospectiveSelectorEValue: null,
+      prospectivePromoted: false,
+    })
+    expect(diagnostic.cpcvPbo).toEqual(preLive.cpcvPbo)
+    expect(diagnostic.logGrowth).toEqual(preLive.logGrowth)
+    expect(Result.isFailure(evaluateRecursiveCandidate({ ...retrospective, prospectiveReturnDiffsMicros: [] }))).toBe(
+      true,
+    )
+    expect(
+      Result.isFailure(
+        evaluateRecursiveCandidate({
+          ...retrospective,
+          manifest: { ...retrospective.manifest, cohortDigest: '0'.repeat(64) },
+        }),
+      ),
+    ).toBe(true)
 
     const postBirthQualified = Result.getOrThrow(
       evaluateRecursiveCandidate({

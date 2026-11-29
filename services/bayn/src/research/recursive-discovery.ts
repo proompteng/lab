@@ -63,6 +63,7 @@ const birthManifestFields = {
   cohortAlphaNumerator: PositiveIntegerSchema,
   cohortAlphaDenominator: PositiveIntegerSchema,
   bornAt: UtcInstantSchema,
+  evaluationMode: Schema.optional(Schema.Literal('retrospective-only')),
 }
 
 export const CandidateBirthManifestSchema = Schema.Union([
@@ -109,6 +110,7 @@ export const RecursiveDiscoveryVerdict = {
   RejectRedundant: 'REJECT_REDUNDANT',
   RejectCapacity: 'REJECT_CAPACITY',
   RejectNegativeLogGrowth: 'REJECT_NEGATIVE_LOG_GROWTH',
+  DevDiagnosticOnly: 'DEV_DIAGNOSTIC_ONLY',
 } as const
 export type RecursiveDiscoveryVerdict = (typeof RecursiveDiscoveryVerdict)[keyof typeof RecursiveDiscoveryVerdict]
 
@@ -146,7 +148,6 @@ export interface MatrixLogGrowthDiagnostics {
 }
 
 export interface RecursiveCandidateEvaluation {
-  readonly retrospectiveOnly?: true
   readonly candidateId: string
   readonly manifestHash: string
   readonly cohortId: string
@@ -155,6 +156,7 @@ export interface RecursiveCandidateEvaluation {
   readonly verdict: RecursiveDiscoveryVerdict
   /** Strictly advisory research/qualification evidence; never grants broker or live capital authority. */
   readonly grantsLiveCapitalAuthority: false
+  readonly retrospectiveOnly?: true
   readonly cpcvPbo: CpcvPboDiagnostics
   readonly dsr: DsrDiagnostics
   readonly logGrowth: MatrixLogGrowthDiagnostics
@@ -854,8 +856,6 @@ export const evaluateRecursiveCandidate = (input: {
   readonly registeredCohort: RegisteredCohort
   /** Single-assignment pre-registration registry binding `cohortId -> cohortDigest` before `manifest.bornAt`. */
   readonly cohortRegistry: CohortRegistry
-  /** Development-only diagnostics do not add a cohort member or spend prospective alpha. */
-  readonly retrospectiveOnly?: true
   readonly candidateReturns: readonly number[]
   readonly familyReturnMatrix: readonly (readonly number[])[]
   readonly incumbentSleeveReturns: readonly (readonly number[])[]
@@ -891,7 +891,6 @@ export const evaluateRecursiveCandidate = (input: {
 }): Result.Result<RecursiveCandidateEvaluation, RecursiveDiscoveryError> =>
   Result.gen(function* () {
     const thresholds = input.thresholds ?? defaultRecursiveGateThresholds
-    const retrospectiveOnly = input.retrospectiveOnly === true
     const cohort = yield* validateRegisteredCohort(input.registeredCohort).pipe(
       Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })),
     )
@@ -903,6 +902,7 @@ export const evaluateRecursiveCandidate = (input: {
       )
     }
     const cohortMemberSet = new Set(cohort.memberIds)
+    const retrospectiveOnly = input.manifest.evaluationMode === 'retrospective-only'
     if (!retrospectiveOnly && !cohortMemberSet.has(input.manifest.candidateId)) {
       return yield* Result.fail(
         new RecursiveDiscoveryError({
@@ -930,7 +930,7 @@ export const evaluateRecursiveCandidate = (input: {
         input.cohortPeerSelectorEValues !== undefined)
     ) {
       return yield* Result.fail(
-        new RecursiveDiscoveryError({ message: 'Retrospective diagnostics cannot use prospective evidence' }),
+        new RecursiveDiscoveryError({ message: 'Retrospective-only inputs cannot use prospective evidence' }),
       )
     }
     if (input.cohortPeerProspectiveSeries !== undefined && input.cohortPeerSelectorEValues !== undefined) {
@@ -1127,7 +1127,7 @@ export const evaluateRecursiveCandidate = (input: {
     } else if (redundantRejected) {
       verdict = RecursiveDiscoveryVerdict.RejectRedundant
     } else if (retrospectiveOnly) {
-      verdict = RecursiveDiscoveryVerdict.HoldPaperShadow
+      verdict = RecursiveDiscoveryVerdict.DevDiagnosticOnly
     } else if (prospectiveSeries === undefined || prospectiveSeries.length === 0) {
       verdict = RecursiveDiscoveryVerdict.PromoteToAuthorizedMicro
     } else if (prospectivePromoted) {
@@ -1137,7 +1137,6 @@ export const evaluateRecursiveCandidate = (input: {
     }
 
     return {
-      ...(retrospectiveOnly ? { retrospectiveOnly: true as const } : {}),
       candidateId: input.manifest.candidateId,
       manifestHash,
       cohortId: input.manifest.cohortId,
@@ -1145,6 +1144,7 @@ export const evaluateRecursiveCandidate = (input: {
       generation: input.manifest.generation,
       verdict,
       grantsLiveCapitalAuthority: false,
+      ...(retrospectiveOnly ? { retrospectiveOnly: true } : {}),
       cpcvPbo,
       dsr,
       logGrowth,

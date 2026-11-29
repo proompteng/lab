@@ -287,6 +287,7 @@ def evaluate(pack_path: Path, panel_path: Path, canonical_path: Path, cuda: Path
             "cohortDigest": record["cohortDigest"],
             "generation": 1,
             "family": "equity-bab-semibeta",
+            "evaluationMode": "retrospective-only",
             "universe": [*STOCKS, "SHY"],
             "parameters": {
                 "signal": signal,
@@ -305,7 +306,6 @@ def evaluate(pack_path: Path, panel_path: Path, canonical_path: Path, cuda: Path
             "bornAt": born.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         },
         "registeredCohort": cohort,
-        "retrospectiveOnly": True,
         "candidateReturns": primary.returns[0].tolist(),
         "familyReturnMatrix": [path.returns[0].tolist() for path in paths.values()],
         "incumbentSleeveReturns": panel.baseline.T.tolist(),

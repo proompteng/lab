@@ -121,7 +121,7 @@ def test_extra_npz_near_64_mib_fits_gateway_requests_and_rejects_larger_files(tm
                 },
             },
         }
-        assert len(json.dumps(request).encode()) < 4 * 1024 * 1024
+        assert len(json.dumps(request).encode()) < 256 * 1024
         exec(code, {})
     assert sha256_file(remote) == payload.sha256
     with extra.open("rb+") as handle:
@@ -325,7 +325,7 @@ def test_default_and_max_chunks_fit_a_four_mib_request():
     raw = bytes(MAX_CHUNK_BYTES + 1)
     payload = Payload(raw, hashlib.sha256(raw).hexdigest(), "2023-12-29", 1)
     large = replace(payload, chunk_bytes=MAX_CHUNK_BYTES)
-    assert payload.chunk_count == large.chunk_count == 2
+    assert payload.chunk_count > large.chunk_count == 2
     for candidate in (payload, large):
         for code in candidate.chunks():
             # The remaining JSON-RPC envelope contains only small fixed-size identifiers.
