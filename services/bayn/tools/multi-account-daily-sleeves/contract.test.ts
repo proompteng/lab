@@ -2,10 +2,16 @@ import { expect, test } from 'bun:test'
 
 import { Result } from 'effect'
 
-import { canonicalHashV1Result } from '../../src/hash'
-import { universe } from '../../src/strategy/macro-etf-core/policy'
-import { RunnerProfile } from '../macro-etf-core-runner/contract'
-import { CanaryProfile, decodeManifest, makePortfolioReceipt, SleeveMode, Strategy } from './contract'
+import { canonicalHashV1Result } from '@/src/hash'
+import { universe } from '@/src/strategy/macro-etf-core/policy'
+import { RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
+import {
+  CanaryProfile,
+  decodeManifest,
+  makePortfolioReceipt,
+  SleeveMode,
+  Strategy,
+} from '@/tools/multi-account-daily-sleeves/contract'
 
 const accountId = '11111111-1234-4234-8123-000000000001'
 const secondAccountId = '22222222-1234-4234-8123-000000000002'

@@ -7,6 +7,7 @@ account, and reconciliation state before operating. Runbooks and research eviden
 ## Active Production Runbooks
 
 - [Profitability master playbook](profitability-master-playbook.md) — PAPER qualification, comparisons, and stops.
+- [November 30 cutover dossier](monday-2026-11-30-cutover-playbook.md) — read-only opening settlement and F4/O1 shadow evidence.
 - [Live profitability audit](live-profitability-audit-runbook.md) — read-only execution and cost checks.
 - [Cycle operations](../runbooks/bayn-cycle-operations.md) — diagnose execution and recovery.
 - [Consolidated SIP shadow rollout](consolidated-sip-shadow-rollout.md) — parked capture, parity, and rollback; IEX stays primary.
@@ -25,11 +26,13 @@ account, and reconciliation state before operating. Runbooks and research eviden
   see [streaming operations](../../services/bayn/src/market-data/streaming/README.md) for the configured runtime.
 - [Market-data archive](market-data-archive.md) — research storage and the separation from trading.
 - [Macro ETF core](macro-etf-core-architecture.md) — pure planning module, not a registered strategy.
+- [Coordinated macro portfolio v2](macro-portfolio-v2.md) — opt-in F4/O1 sizing, risk controls, and replay protocol.
 - [Test-suite audit](test-suite-audit-2026-11-27.md) — skip inventory and the fast and full CI tiers.
 
 ## Research Evidence
 
-- [Retained evidence bundles](evidence/) — replay inputs, manifests, and results; preserve their paths and contents.
+- [Retained evidence bundles](evidence/) — study reports, frozen receipts, and active replay inputs. Large trial
+  outputs and one-off runners pruned from rejected studies remain available at the historical revisions linked in the reports.
 - [Prospective registrations](prospective/) and [read-only SQL](sql/) — declared controls and audit queries.
 - [Jev study export](study-evidence-export.md) and [migration validation](jev-migration-validation.md) — retained decision
   evidence and qualification rules.

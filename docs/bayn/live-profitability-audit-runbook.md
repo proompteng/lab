@@ -11,8 +11,9 @@ identity using the [cluster access runbook](../runbooks/galactic-kubernetes-acce
 Use the CNPG-managed `bayn_audit_ro` login, not the application writer or `bayn_research`. Before rollout, provision
 `bayn/bayn-audit-ro-db` through the approved secret-sync path as a `kubernetes.io/basic-auth` Secret with username
 `bayn_audit_ro`, its dedicated password, and label `cnpg.io/reload: "true"`. Confirm that CNPG reconciles the role
-before Bayn runs [migration 0226](../../services/bayn/migrations/0226_audit_reader_grants.ts). If the
-migration was recorded before the role existed, have the database owner apply that migration's guarded SQL block on
+before Bayn runs [migration 0226](../../services/bayn/migrations/0226_audit_reader_grants.ts) and
+[migration 0227](../../services/bayn/migrations/0227_audit_reader_view_grant.ts). If either
+migration was recorded before the role existed, have the database owner apply its guarded SQL block on
 the primary through the approved administration path. Do not edit migration history. Verify the role can read
 `public.orders` but has no write privileges on Bayn tables, and wait for the standby to catch up before running the audit.
 
@@ -49,7 +50,7 @@ SELECT-only grants.
 Shortly after 09:30 ET, after the first Monday reconciliation and before interpreting any new entries:
 
 ```sh
-bun services/bayn/tools/audit-bayn-live-profitability.ts --session 2026-11-30 --format markdown
+bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts --session 2026-11-30 --format markdown
 ```
 
 - Compare Monday's **opening ledger quantity** (start of the New York date) and latest ledger/broker quantities for
@@ -59,7 +60,7 @@ bun services/bayn/tools/audit-bayn-live-profitability.ts --session 2026-11-30 --
   order/fill evidence invalidates it. The scorecard includes the reconciliation timestamp, working orders, and
   unresolved fill counts. A verified zero broker position count means there are no equity positions in that snapshot. An early or missing cut normally yields `INSUFFICIENT_EVIDENCE`, not an EOD failure.
 - Rerun Friday independently to check for late fee posting or retained evidence before closing the incident:
-  `bun services/bayn/tools/audit-bayn-live-profitability.ts --session 2026-11-27 --format markdown`.
+  `bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts --session 2026-11-27 --format markdown`.
   Friday's regular close was 13:00 ET (18:00Z). Check for `NON_FLAT_EOD`, `REGULAR_CLOSE_BREACH`, the GOOGL
   $275.31 stop / $275.58 limit, and the controller counts. The
   [recorded Black Friday incident](incidents/2026-11-27-black-friday-googl-unclosed-exit.md) occurred on Alpaca Paper.
@@ -75,7 +76,7 @@ Wait for a post-close exact reconciliation covering that day's fills and order e
 Set `SESSION` to the New York session date (not the invoking machine's UTC date):
 
 ```sh
-bun services/bayn/tools/audit-bayn-live-profitability.ts --session "${SESSION:?set YYYY-MM-DD}" --format markdown
+bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts --session "${SESSION:?set YYYY-MM-DD}" --format markdown
 ```
 
 Use `--from 2026-11-27 --to 2026-11-30 --format json` for per-date machine-readable results (inclusive, up to 31
@@ -104,11 +105,11 @@ broker trigger, cash settlement event, or code path without retained receipts wa
 ## Offline replay and optional market data
 
 ```sh
-bun services/bayn/tools/audit-bayn-live-profitability.ts --session 2026-11-27 --format json --fixture /secure/session-evidence.json
+bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts --session 2026-11-27 --format json --fixture /secure/session-evidence.json
 ```
 
 The input schema is `bayn.live-profitability-evidence.v1` in
-[`live-profitability-audit-core.ts`](../../services/bayn/tools/live-profitability-audit-core.ts). Supply normalized
+[`live-profitability-audit-core.ts`](../../services/bayn/tools/reports/live-profitability/live-profitability-audit-core.ts). Supply normalized
 per-date session rows with fixed `asOf` cut times, canonical UTC timestamps, decimal integer strings for price,
 quantity, and dollars, and explicit nulls for unknowns. Quantity/price atoms have nine decimals; money and
 reference-price micros have six. The auditor never connects to Postgres in fixture mode. The report schema is

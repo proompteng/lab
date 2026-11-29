@@ -402,6 +402,35 @@
         "apiUrl": { "type": "string", "minLength": 1 },
         "runnerServiceAccountName": { "type": "string", "minLength": 1 },
         "tokenAudience": { "type": "string", "minLength": 1 },
+        "podDisruptionBudget": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "minAvailable": { "type": ["integer", "string"] },
+            "maxUnavailable": { "type": ["integer", "string"] },
+            "annotations": { "type": "object", "additionalProperties": { "type": "string" } }
+          },
+          "additionalProperties": false
+        },
+        "tolerations": { "type": "array", "items": { "type": "object" } },
+        "topologySpreadConstraints": { "type": "array", "items": { "type": "object" } },
+        "resources": {
+          "type": "object",
+          "properties": {
+            "requests": { "type": "object", "additionalProperties": { "type": "string" } },
+            "limits": { "type": "object", "additionalProperties": { "type": "string" } }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "colabMcpGateway": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "quotaProject": { "type": "string", "minLength": 1 },
+        "maxConcurrentRuntimes": { "type": "integer", "minimum": 1 },
         "resources": {
           "type": "object",
           "properties": {
@@ -657,6 +686,25 @@
         "enabled": {
           "type": "boolean",
           "description": "Enable Swarm domain primitive watches, status reconciliation, summary/stream exposure, and controller RBAC. The Swarm CRD remains installed when this is false."
+        },
+        "coordination": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "replicaCount": { "type": "integer", "minimum": 1 },
+            "runnerEgress": { "type": "boolean" },
+            "monitor": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "staleAfterSeconds": { "type": "integer", "minimum": 10, "maximum": 86400 },
+                "checkIntervalSeconds": { "type": "integer", "minimum": 5, "maximum": 3600 },
+                "steer": { "type": "boolean" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false

@@ -947,6 +947,58 @@ describe('CodexAppServerClient v2 notifications', () => {
     await drainStream(stream as unknown as AsyncGenerator<unknown, unknown, void>)
   })
 
+  it('targets an expected turn for steering and keeps the stream open through an interrupt', async () => {
+    const { child, client } = setupClient()
+    await respondToInitialize(child)
+    await client.ensureReady()
+    const run = client.runTurnStream('task')
+    await respondToThreadStart(child, 'thread-1')
+    await respondToTurnStart(child, 'turn-1')
+    const { stream } = await run
+
+    const unsupported = client.steerTurn('thread-1', 'turn-1', 'correct it')
+    const request = await nextRequest(child)
+    expect(request).toMatchObject({
+      method: 'turn/steer',
+      params: {
+        threadId: 'thread-1',
+        expectedTurnId: 'turn-1',
+        input: [{ type: 'text', text: 'correct it', text_elements: [] }],
+      },
+    })
+    writeLine(child, { id: request.id, error: { code: -32601, message: 'Method not found' } })
+    expect(await unsupported).toBe('unsupported')
+
+    const legacy = client.steerTurn('thread-1', 'turn-1', 'correct it')
+    const legacyRequest = await nextRequest(child)
+    writeLine(child, {
+      id: legacyRequest.id,
+      error: { code: -32600, message: 'Invalid request: unknown variant `turn/steer`' },
+    })
+    expect(await legacy).toBe('unsupported')
+
+    const inactive = client.steerTurn('thread-1', 'turn-1', 'queue this')
+    const inactiveRequest = await nextRequest(child)
+    writeLine(child, { id: inactiveRequest.id, error: { code: -32600, message: 'no active turn to steer' } })
+    expect(await inactive).toBe('inactive')
+
+    const steer = client.steerTurn('thread-1', 'turn-1', 'try this')
+    const steerRequest = await nextRequest(child)
+    writeLine(child, { id: steerRequest.id, result: { turnId: 'turn-1' } })
+    expect(await steer).toBe('applied')
+
+    const stop = client.interruptTurn('turn-1', 'thread-1', { keepStream: true })
+    const interrupt = await nextRequest(child)
+    expect(interrupt).toMatchObject({ method: 'turn/interrupt', params: { threadId: 'thread-1', turnId: 'turn-1' } })
+    writeLine(child, { id: interrupt.id, result: {} })
+    await stop
+    writeLine(child, {
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'interrupted', items: [], error: null } },
+    })
+    expect(await stream.next()).toMatchObject({ done: true, value: { status: 'interrupted' } })
+  })
+
   it('sets a thread goal before starting a turn when a goal is provided', async () => {
     const { child, client } = setupClient()
     await respondToInitialize(child)

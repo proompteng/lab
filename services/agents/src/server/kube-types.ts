@@ -22,7 +22,7 @@ export type KubernetesClient = {
     resource: string,
     name: string,
     namespace: string,
-    options?: { wait?: boolean; timeoutSeconds?: number; uid?: string },
+    options?: { wait?: boolean; timeoutSeconds?: number; uid?: string; foreground?: boolean },
   ) => Promise<Record<string, unknown> | null>
   patch: (
     resource: string,
@@ -128,6 +128,11 @@ const isNotFound = (error: unknown) => {
   }
   const message = normalizeKubeErrorMessage(error).toLowerCase()
   return message.includes('not found') || message.includes('notfound')
+}
+
+export const isKubeConflict = (error: unknown) => {
+  const response = asRecord(error)
+  return response?.code === 409 || response?.statusCode === 409
 }
 
 const parseJson = (raw: string, context: string) => {
@@ -454,6 +459,10 @@ const applyStatusResource = async (clients: KubeClients, resource: Record<string
 
   let resourceVersion = asString(asRecord(resource.metadata)?.resourceVersion)
   if (!resourceVersion) {
+    if (target.kind === 'AgentRun') {
+      // A fresh version cannot make status computed from a stale observation safe to write.
+      throw new Error('AgentRun status patches require the reconciled resourceVersion')
+    }
     const current = customTarget
       ? await readCustomObject(clients.customObjects, resourceKey, target.name, target.namespace ?? 'default')
       : await readObject(clients.objects, resourceKey, target.name, target.namespace ?? 'default')
@@ -545,7 +554,7 @@ export const createKubernetesClient = (): KubernetesClient => ({
         {
           apiVersion: 'v1',
           kind: 'DeleteOptions',
-          propagationPolicy: 'Background',
+          propagationPolicy: options?.foreground ? 'Foreground' : 'Background',
           ...(options?.uid ? { preconditions: { uid: options.uid } } : {}),
           ...(gracePeriodSeconds === undefined ? {} : { gracePeriodSeconds }),
         },
@@ -586,6 +595,7 @@ export const createKubernetesClient = (): KubernetesClient => ({
         PatchStrategy.MergePatch,
       )) as Record<string, unknown>
     } catch (error) {
+      if (isKubeConflict(error)) throw error
       throw new Error(`kubernetes patch failed: ${normalizeKubeErrorMessage(error)}`)
     }
   },

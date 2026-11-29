@@ -20,20 +20,34 @@ explicit target configuration; the research service's scoped database identity i
 
 ## Daily shadow sleeves and scorecard
 
-`bayn-macro-daily-sleeves` runs weekdays at 20:20 New York time, after the SIP embargo. Its two containers each
-verify the account ID from their own paper Secret and run only in shadow, capped at $10,000 per sleeve. F4 keeps its
-full allocation because it does not share the intraday account. Only the plan hash, mode and hypothetical order count
-are logged. The private receipts volume retains the latest complete JSON per sleeve; each writer publishes its file
-atomically.
+`bayn-macro-daily-sleeves` runs weekdays at 20:20 New York time, after the SIP embargo. F4 and Macro V3 verify the
+Macro Core Paper account, and O1 verifies the separate Macro Canary Paper account. All three run only in shadow with
+a $10,000 budget per runner. F4 keeps its full allocation because it does not share the intraday account. The private
+receipts volume retains the latest complete JSON per runner; each writer publishes its file atomically.
 
-`bayn-daily-scorecard` is scheduled for 20:35 New York time. It reads the current PAPER intraday audit from the
-TLS-verified PostgreSQL standby and the latest same-day shadow receipts from a read-only mount. Delayed or missing
-sleeve runs are reported as missing evidence, not filled in with stale receipts. This scorecard cannot qualify the
-shared-account strategy or submit orders. The CronJob is suspended until the approved SELECT-only audit identity is
-bound to `bayn-scorecard-db-ro` (keys `username`, `password`, and the verified intraday `account-id`); do not substitute the
-execution database credentials or broker Secret. Both jobs use the research image digest selected by the Bayn Kargo Stage.
-On promotion, Argo reconciles the receipts claim and network policies before the jobs. To stop either schedule,
-suspend that CronJob through GitOps; leave the claim in place so recovery does not discard the last receipts.
+`bayn-daily-scorecard` runs weekdays at 20:35 New York time. It selects
+[Paper Account #1](../../../docs/bayn/multi-account-sleeve-architecture.md#account-layout) with the non-secret
+`BAYN_AUDIT_ACCOUNT_ID` and reads its intraday audit from the TLS-verified PostgreSQL standby. It uses the
+SELECT-only `bayn_audit_ro` login from `bayn-audit-ro-db` (keys `username` and `password`). Do not substitute
+execution database or broker credentials. The scorecard reads same-day shadow receipts from a read-only mount
+and reports missing evidence rather than reusing stale receipts. It cannot qualify the shared-account strategy
+or submit orders. At most three successful and three failed Jobs are kept, and finished Jobs expire after one hour.
+
+Both CronJobs use the research image digest selected by the Bayn Kargo Stage. Argo reconciles the receipts claim and
+network policies before the CronJobs. The jobs share `bayn-macro-daily-sleeves-receipts-rbd`
+(`rook-ceph-block`, `ReadWriteOncePod`): the three writers run in one Pod, and the separate scorecard Pod mounts
+the same claim read-only. The access mode prevents simultaneous mounts if the jobs overlap; the scheduler can
+still place successive jobs on either 100G node. Start both on schedule: a scorecard that runs before the writer
+cannot certify that the new receipts were produced.
+
+The old `bayn-macro-daily-sleeves-receipts` claim stays intact and is not mounted by either job. Its bound CephFS
+claim cannot be converted in place, and prior `latest.json` files are not inputs to a new daily run. Do not copy
+stale receipts forward or delete either claim. For rollout, reconcile both job templates on the same revision
+before the next writer starts. Confirm both claims are bound, then prove that a non-root writer on the new claim
+can atomically publish a file and a subsequent read-only mount can read it, including a handoff between 100G
+nodes. Verify all three receipts and the scorecard on the same New York date. If the handoff fails, retain both
+claims and pause the schedules through GitOps while repairing it. Argo reports suspended CronJobs as
+`Suspended`, which can block Kargo readiness.
 
 ## Streaming broker delivery
 
@@ -103,7 +117,7 @@ reconciliation and deadline timers retain their specific purpose.
 
 The feed can reach only DNS, the existing egress proxy and Restate ingress 8080. Restate can reach the registered Bayn
 execution endpoint through its existing policy. HMAC authentication remains necessary even inside those network
-boundaries. Torghut's collector, account, credentials, topics and consumer groups are independent.
+boundaries. The shared market-data collector uses the primary provider entitlement through the market-data-only proxy listener. Its Kafka producer identity, topics and consumer groups stay independent of the private broker feed.
 
 The feed is the third member of Bayn's atomic image cohort. The main-only workflow tests and publishes
 `lab/bayn`, `lab/bayn-research` and `lab/bayn-broker-feed` under the same successful source/run receipt, withholding
@@ -138,7 +152,7 @@ source and account key, then proves each old call's source from its retained jou
 Run from `services/bayn`, using the exact deployed source and prior source revisions recorded before rollout:
 
 ```sh
-bun tools/retire-broker-polls.ts \
+bun tools/operations/retire-broker-polls.ts \
   --admin-url <approved-restate-admin-url> \
   --controller-key <configured-broker-identity-sha256> \
   --source-revision <current-deployed-git-sha> \
@@ -674,7 +688,7 @@ trace at Tempo and inspect accepted, failed and sent span counters. Do not resta
 The standalone regression uses the same configuration with only local endpoints and a deliberately rejecting sink:
 
 ```sh
-python3 services/bayn/tools/verify-telemetry-relay.py --binary /path/to/pinned/alloy \
+python3 services/bayn/tools/operations/verify-telemetry-relay.py --binary /path/to/pinned/alloy \
   --config argocd/applications/bayn/telemetry.alloy
 ```
 

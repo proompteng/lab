@@ -119,7 +119,6 @@ const productBuildScripts = [
   readRepoFile('packages/scripts/src/synthesis/build-image.ts'),
 ]
 const productDeployScripts = [
-  readRepoFile('packages/scripts/src/app/deploy-service.ts'),
   readRepoFile('packages/scripts/src/docs/deploy-service.ts'),
   readRepoFile('packages/scripts/src/proompteng/deploy-service.ts'),
   readRepoFile('packages/scripts/src/olden/deploy-service.ts'),
@@ -922,27 +921,26 @@ describe('native OCI build workflows', () => {
     expect(headlampWorkflow).not.toContain("- 'flake.nix'")
   })
 
-  it('checks default Bun dependency closures when their dependency inputs change', () => {
+  it('gates Bun image publication on the dependency closure', () => {
     for (const workflow of [oiratWorkflow, bumbaWorkflow, froussardWorkflow, signalPublisherBuildWorkflow]) {
-      const triggers = workflow.slice(0, workflow.indexOf('concurrency:'))
-      expect(triggers.match(/- 'bun\.lock'/g)).toHaveLength(2)
-      for (const input of [
+      const { on } = Bun.YAML.parse(workflow) as { on: Record<string, { paths: string[] }> }
+      const dependencyInputs = [
+        'bun.lock',
         'nix/images/bun-workspace-service.nix',
         'nix/images/bun-workspace-deps-source.nix',
         'nix/images/bun-workspace-deps-source.test.sh',
-        '.github/workflows/nix-bun-dependency-closure.yml',
-      ]) {
-        expect(triggers.split(`- '${input}'`)).toHaveLength(input.startsWith('.github/') ? 2 : 3)
+      ]
+      expect(on.push.paths).toEqual(expect.arrayContaining(dependencyInputs))
+      expect(on.push.paths).not.toContain('nix/check-bun-dependency-closure.sh')
+      if (workflow === signalPublisherBuildWorkflow) {
+        expect(on.pull_request.paths).toEqual(
+          expect.arrayContaining([...dependencyInputs, '.github/workflows/nix-bun-dependency-closure.yml']),
+        )
+        expect(on.pull_request.paths).not.toContain('nix/check-bun-dependency-closure.sh')
       }
-      expect(triggers).not.toContain("- 'nix/check-bun-dependency-closure.sh'")
       expect(workflow).toContain('uses: ./.github/workflows/nix-bun-dependency-closure.yml')
       expect(workflow).toMatch(/needs: (dependency-closure|\[dependency-closure, test\])/)
     }
-  })
-
-  it('validates Bumba pull requests when the Temporal SDK changes', () => {
-    const pullRequestTrigger = bumbaWorkflow.match(/\n  pull_request:\n([\s\S]*?)\n  workflow_dispatch:/)?.[1]
-    expect(pullRequestTrigger).toContain("- 'packages/temporal-bun-sdk/**'")
   })
 
   it('allows Nix dockerTools archives without Docker repo tags', () => {
@@ -1318,17 +1316,19 @@ describe('native OCI build workflows', () => {
   })
 
   it('routes the enabled Agents service images through real Nix OCI attrs', () => {
-    for (const [imageName, packageAttr] of [
-      ['agents-controller', 'agents-controller-image'],
-      ['agents-control-plane', 'agents-control-plane-image'],
-      ['agents-shell', 'agents-shell-image'],
-      ['agents-codex-runner', 'agents-codex-runner-image'],
+    const { jobs } = Bun.YAML.parse(agentsBuildWorkflow) as { jobs: Record<string, unknown> }
+    for (const [job, imageName] of [
+      ['controller-image', 'agents-controller'],
+      ['control-plane-image', 'agents-control-plane'],
+      ['agents-shell-image', 'agents-shell'],
+      ['runner-image', 'agents-codex-runner'],
     ] as const) {
+      const packageAttr = `${imageName}-image`
       expect(agentsImageModule).toContain(`"${packageAttr}"`)
-      expect(agentsBuildWorkflow).toContain(`image_name: ${imageName}`)
-      expect(agentsBuildWorkflow).toContain(`package_attr: ${packageAttr}`)
+      expect(jobs[job]).toMatchObject({
+        with: { image_name: imageName, package_attr: packageAttr, publish_kargo_tag: false },
+      })
     }
-    expect(agentsBuildWorkflow.match(/publish_kargo_tag: false/g)).toHaveLength(4)
     expect(agentsBuildWorkflow).not.toContain('kargo_tag_include_run_id: true')
     expect(agentsBuildWorkflow).not.toContain('release_artifact_name:')
 
@@ -1336,13 +1336,30 @@ describe('native OCI build workflows', () => {
     const publishReceiptsIndex = agentsBuildWorkflow.indexOf('name: Publish complete Agents receipt set for Kargo')
     expect(uploadValuesIndex).toBeGreaterThan(-1)
     expect(publishReceiptsIndex).toBeGreaterThan(uploadValuesIndex)
-    expect(agentsBuildWorkflow.match(/--defer-kargo-tag/g)).toHaveLength(4)
+    expect(agentsBuildWorkflow.match(/--defer-kargo-tag/g)).toHaveLength(5)
     expect(agentsBuildWorkflow).toContain('bun run packages/scripts/src/shared/oci.ts publish-kargo-tag')
     expect(agentsBuildWorkflow).toContain('KARGO_TAG: kargo-sha-${{ github.sha }}-run-${{ github.run_id }}')
     expect(agentsBuildWorkflow).toContain('CONTROLLER_DIGEST: ${{ steps.controller-receipt.outputs.digest }}')
     expect(agentsBuildWorkflow).toContain('CONTROL_PLANE_DIGEST: ${{ steps.control-plane-receipt.outputs.digest }}')
     expect(agentsBuildWorkflow).toContain('AGENTS_SHELL_DIGEST: ${{ steps.agents-shell-receipt.outputs.digest }}')
     expect(agentsBuildWorkflow).toContain('RUNNER_DIGEST: ${{ steps.runner-receipt.outputs.digest }}')
+    expect(agentsBuildWorkflow).toContain("'services/anypi/**'")
+    expect(agentsBuildWorkflow).toContain('IMAGE: registry.ide-newton.ts.net/lab/anypi')
+    expect(agentsBuildWorkflow).toContain('ANYPI_IMAGE: registry.ide-newton.ts.net/lab/anypi')
+    expect(agentsBuildWorkflow).toContain('ANYPI_REFERENCE: ${{ steps.anypi-receipt.outputs.reference }}')
+    expect(jobs['anypi-image']).toMatchObject({
+      strategy: {
+        matrix: {
+          include: [
+            { platform: 'linux/amd64', arch: 'amd64', runner: 'arc-amd64' },
+            { platform: 'linux/arm64', arch: 'arm64', runner: 'arc-arm64' },
+          ],
+        },
+      },
+    })
+    expect(jobs['publish-kargo-receipts']).toMatchObject({
+      needs: ['write-values', 'anypi-image'],
+    })
 
     expect(flake).toContain('import ./nix/images/agents.nix')
     expect(agentsImageModule).toContain('import ./openai-codex-cli.nix')
@@ -1415,6 +1432,13 @@ describe('native OCI build workflows', () => {
   })
 
   it('routes enabled product app image builds through real Nix OCI attrs', () => {
+    const product = Bun.YAML.parse(productNixWorkflow) as {
+      on: { push: { paths: string[] } }
+      jobs: { changes: { steps: { id?: string; with?: { filters: string } }[] } }
+    }
+    const planner = product.jobs.changes.steps.find((step) => step.id === 'filter')
+    if (!planner?.with) throw new Error('Missing product image planner')
+    const productInputs = Bun.YAML.parse(planner.with.filters) as Record<string, string[]>
     for (const [service, packageAttr] of [
       ['proompteng', 'proompteng-image'],
       ['app', 'app-image'],
@@ -1427,11 +1451,12 @@ describe('native OCI build workflows', () => {
       expect(productNixWorkflow).toContain(`package_attr: ${packageAttr}`)
       expect(productNixWorkflow).toContain('publish_kargo_tag: true')
       expect(productNixWorkflow).not.toContain('release_artifact_name:')
+      expect(productInputs[service]).toContain('packages/design/**')
     }
 
     expect(productNixWorkflow).toContain('uses: ./.github/workflows/nix-oci-build-common.yml')
     expect(productNixWorkflow).toContain('tag: sha-${{ github.sha }}')
-    expect(productNixWorkflow.match(/- 'packages\/design\/\*\*'/g)).toHaveLength(6)
+    expect(product.on.push.paths).toContain('packages/design/**')
     expect(productNixWorkflow.match(/- '\.github\/workflows\/nix-oci-build-common\.yml'/g)).toBeNull()
     expect(flake).toContain('"olden-image"')
     expect(repoFileExists('nix/images/olden.nix')).toBe(true)

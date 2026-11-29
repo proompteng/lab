@@ -9,7 +9,7 @@ harness against the self-hosted Flamingo model.
 - Agent: `anypi-agent`
 - Binary: `/usr/local/bin/anypi-runner`
 - Runtime type: `job`
-- Default provider workload image: `registry.ide-newton.ts.net/lab/anypi:a5796fc2b@sha256:4e4e7ac9f646c061baaa7478ae42bf3acefc2ab46b2640ffa52b677cb8ed86ca`
+- Default provider workload image: promoted by Kargo into `argocd/applications/agents/anypi-agentprovider.yaml` (`spec.workload.image`, baseline `registry.ide-newton.ts.net/lab/anypi:a5796fc2b@sha256:4e4e7ac9f646c061baaa7478ae42bf3acefc2ab46b2640ffa52b677cb8ed86ca`)
 - Default model endpoint: `http://flamingo.flamingo.svc.cluster.local/v1`
 - Default model: `qwen38-flamingo`
 - Supported workload image platforms: `linux/amd64`, `linux/arm64`
@@ -29,6 +29,9 @@ Anypi embeds `@earendil-works/pi-coding-agent` with `createAgentSession()`.
 
 - `ANYPI_TOOLS=all` enables the full built-in coding tool set: `read`, `bash`,
   `edit`, `write`, `grep`, `find`, `ls`.
+- AgentRuns also expose the read-only `auto_ontology_*` tools through the
+  [Agents MCP gateway](auto-ontology-mcp.md). AnyPi reads the projected
+  workload token for each gateway request.
 - `ANYPI_REQUIRED_TOOLS` is checked before clone/model work. The default image
   contract includes `bash`, `bun`, `git`, `gh`, `jq`, `node`, `python3`, `rg`,
   `uv`, `mise`, `helm`, and `kustomize`.
@@ -73,6 +76,76 @@ Status evidence is written to `/workspace/.agent/status.json`: model,
 providerModel, thinkingLevel, contextWindow, maxTokens, promptVariant,
 promptHash, requiredTools, validations, CI result, session files, commit, and
 pull request.
+
+## Live Steering and Supervision Contract
+
+Anypi supports live `AgentRun` supervision (`agentctl inspect`, `agentctl steer`,
+and Agents HTTP/MCP supervision endpoints) using the provider-agnostic HTTP
+steering protocol documented in
+[Live AgentRun supervision](agentrun-supervision.md).
+
+When the controller launches any `AgentProvider` Job or workflow step with
+`AGENTS_STEERING_RUNNER_URL` configured, it projects a Pod-bound read-only
+service account token (audience `agents-steering`, 600s TTL) at
+`/var/run/secrets/agents-steering/token` and injects:
+
+- `AGENT_RUN_NAME`
+- `AGENT_RUN_NAMESPACE`
+- `AGENT_RUN_UID`
+- `AGENT_RUN_POD_NAME`
+- `AGENTS_STEERING_RUNNER_URL`
+- `AGENTS_STEERING_TOKEN_PATH`
+
+Any custom runner or provider can integrate by polling and acknowledging against
+the internal runner listener with `Authorization: Bearer <token>` (read fresh
+from `AGENTS_STEERING_TOKEN_PATH` on each request, redirects disabled) and
+`x-agent-run-uid: <AGENT_RUN_UID>`:
+
+- `GET /v1/agent-runs/<name>/steering?namespace=<ns>&runner=true&after=<seq>`
+- `POST /v1/agent-runs/<name>/steering/<directive-id>/ack?namespace=<ns>` with
+  `{ "status": "delivered" | "applied" | "rejected", "note"?: "..." }`
+
+In Anypi:
+
+- **`steer`**: Calls Pi SDK's native `session.steer()` mid-turn while streaming;
+  if received between turns, runs a follow-up Pi turn in the same worktree before
+  validation/commit.
+- **`interrupt`**: Calls `session.abort()` on the active Pi turn and immediately
+  runs the directive as the next prompt turn in the same worktree.
+- **`pause` / `resume`**: Holds at the next turn boundary (between Pi turns,
+  validation, commit/push, and repair loops) while continuing to poll and emit
+  paused heartbeat telemetry.
+- **Supervision telemetry**: Emits structured JSONL `heartbeat`, `tool`,
+  `steering_directive`, and path-only `workspace_diff` events to stdout so
+  `agentctl inspect` surfaces model, effort, token usage, active tools, pause
+  state, and workspace diff. Steering is strictly opt-in via env vars; local CLI
+  runs without steering env vars behave identically with zero overhead.
+
+## Release Automation
+
+`registry.ide-newton.ts.net/lab/anypi` is enrolled in Galactic's committed CI/CD
+and Kargo automatic promotion pipeline as the fifth synchronized image in the
+`agents` release set:
+
+1. Merges to `main` touching `services/anypi/**` (or other `agents` runtime inputs)
+   trigger `.github/workflows/agents-build-push.yml`.
+2. The `anypi-image` job builds `services/anypi/Dockerfile` from a Turbo-pruned
+   context natively on `arc-amd64` (`linux/amd64`) and `arc-arm64` (`linux/arm64`)
+   using BuildKit (`buildctl`), pushing non-discoverable preparation tags
+   (`prepare-sha-<sha>-run-<run-id>-<arch>`) stamped with
+   `org.opencontainers.image.{source,revision,created}` labels.
+3. The terminal `publish-kargo-receipts` job runs only after both `write-values`
+   (the four Nix Agents images plus `agents-values` artifact upload) and
+   `anypi-image` succeed. It assembles and verifies the multi-architecture
+   `lab/anypi` receipt index with `ai.proompteng.github-actions-run-id` and
+   `ai.proompteng.github-actions-build-conclusion=success`, then exposes the
+   synchronized immutable `kargo-sha-<40>-run-<run-id>` alias across all five
+   images together.
+4. `Warehouse/agents` in `agents-release` discovers the complete five-image
+   receipt cohort and creates Freight; `Stage/agents` validates matching tags,
+   updates `argocd/applications/agents/anypi-agentprovider.yaml`
+   (`spec.workload.image`) alongside `values.yaml` on the `kargo/agents` branch,
+   and reconciles the `agents` Argo CD Application.
 
 ## AgentRun Example
 
