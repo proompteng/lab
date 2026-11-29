@@ -138,7 +138,7 @@ import {
 } from '../../src/observe-composition/recovery-driver'
 import { cachedBrokerStateFixture, nativeBrokerStateFixture } from '../../src/execution/broker-state-cache.fixture'
 import { AccountStatus as BrokerAccountStatus } from '../../src/broker/alpaca/model'
-import { isCycleStateTransitionAllowed } from '../../src/cycle/transitions'
+import { cycleMachine } from '../../src/cycle/transitions'
 import {
   decideActivation,
   decideCompletion,
@@ -2106,8 +2106,13 @@ formal('pinned Lean executable conformance', () => {
     const transitionCases = Object.values(CycleState).flatMap((from) =>
       Object.values(CycleState).map((to) => ({ from, to })),
     )
+    const hasDistinctCycleEdge = (from: CycleState, to: CycleState): boolean =>
+      from !== to &&
+      [...cycleMachine.states[from].transitions.values()].some((defs) =>
+        defs.some((def) => def.target?.some((target) => target.key === to) ?? false),
+      )
     expect(model(transitionCases.map((c) => ({ operation: 'cycleTransition', ...c })))).toEqual(
-      transitionCases.map((c) => isCycleStateTransitionAllowed(c.from, c.to)),
+      transitionCases.map((c) => hasDistinctCycleEdge(c.from, c.to)),
     )
     const lifecycleCases: { cycle: AutonomousCycle; now: number; completed: boolean }[] = []
     for (const createdAt of [

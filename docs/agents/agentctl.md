@@ -67,6 +67,8 @@ TLS is supported on the client side. Use `--tls` and set:
 - `AGENTCTL_CLIENT_CERT` / `AGENTCTL_CLIENT_KEY` (optional mTLS)
   The Agents service does not terminate TLS; use a gateway/mesh if you need TLS in production.
 
+For `inspect` and `steer`, see [live AgentRun supervision](agentrun-supervision.md). These commands also accept an HTTP(S) server URL with an operator Kubernetes bearer token.
+
 ## Usage
 
 ```bash

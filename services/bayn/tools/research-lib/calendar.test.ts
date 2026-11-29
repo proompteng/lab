@@ -6,7 +6,7 @@ import {
   requireAlignedSessions,
   requireCalendarCoverage,
   sliceFold,
-} from './calendar'
+} from '@/tools/research-lib/calendar'
 
 const winter = { date: '2024-03-08', open: '09:30', close: '16:00' }
 const summer = { date: '2024-03-11', open: '09:30', close: '16:00' }

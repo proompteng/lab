@@ -17,8 +17,20 @@
       "pattern": "^runner-image(?: \\(.*\\))?(?: /.*)?$"
     },
     {
+      "id": "smoke-runner-image",
+      "pattern": "^smoke-runner-image(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
+      "id": "anypi-image",
+      "pattern": "^anypi-image(?: \\(.*\\))?$"
+    },
+    {
       "id": "write-values",
       "pattern": "^write-values(?: \\(.*\\))?$"
+    },
+    {
+      "id": "publish-kargo-receipts",
+      "pattern": "^publish-kargo-receipts(?: \\(.*\\))?$"
     }
   ],
   "arc-placement-acceptance.yml": [
@@ -103,6 +115,10 @@
     {
       "id": "gepa",
       "pattern": "^gepa(?: \\(.*\\))?$"
+    },
+    {
+      "id": "research",
+      "pattern": "^research(?: \\(.*\\))?$"
     },
     {
       "id": "unit-tests",
@@ -315,6 +331,10 @@
   ],
   "ofz.yaml": [
     {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
+    {
       "id": "validate",
       "pattern": "^validate(?: \\(.*\\))?$"
     },
@@ -342,6 +362,10 @@
     }
   ],
   "opencode-build-push.yml": [
+    {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
     {
       "id": "image",
       "pattern": "^image(?: \\(.*\\))?(?: /.*)?$"
@@ -539,6 +563,10 @@
   ],
   "tengri-images.yml": [
     {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
+    {
       "id": "validate",
       "pattern": "^Validate Tengri and Nanoagent(?: \\(.*\\))?(?: /.*)?$"
     },
@@ -553,6 +581,10 @@
   ],
   "torghut-build-push.yaml": [
     {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
+    {
       "id": "nix-image",
       "pattern": "^nix-image(?: \\(.*\\))?(?: /.*)?$"
     }
@@ -565,11 +597,19 @@
   ],
   "torghut-notebook-build-push.yaml": [
     {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
+    {
       "id": "nix-image",
       "pattern": "^nix-image(?: \\(.*\\))?(?: /.*)?$"
     }
   ],
   "torghut-ta-build-push.yaml": [
+    {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
     {
       "id": "nix-image",
       "pattern": "^nix-image(?: \\(.*\\))?(?: /.*)?$"
@@ -582,6 +622,10 @@
     }
   ],
   "torghut-ws-build-push.yaml": [
+    {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
     {
       "id": "nix-image",
       "pattern": "^nix-image(?: \\(.*\\))?(?: /.*)?$"

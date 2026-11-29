@@ -208,6 +208,12 @@ The Jobs collector uses the chart's read-only Job list/watch grant; Alloy forwar
 two name prefixes and the rules verify owner references. `AutoOntologyDeploymentUnavailable` warns after five
 minutes below the desired replica count. It is advisory (no email route) and is not a trading-readiness check.
 
+The Agents catalog sync has separate platform warnings for zero available MCP gateway replicas for five minutes,
+terminal failures of Jobs owned by `auto-ontology-sync`, and no successful run in 36 hours. Alloy forwards Job
+metrics only for the scheduled sync Job name prefix and the failure rule checks the actual controller owner.
+See the [sync runbook](../../../docs/agents/ontology/README.md#nightly-sync-and-alerts) and
+[promtool scenarios](tests/agents-auto-ontology-alerts.yaml).
+
 Run the [multi-sleeve scenarios](tests/bayn-multi-sleeve-alerts.yaml) against the loaded Mimir rule file:
 
 ```sh
@@ -233,8 +239,8 @@ Alertmanager sends warnings carrying `notify="email"` to the existing email rece
 interval and fifteen-minute group updates. Critical group updates use five minutes. This includes the existing
 Bayn input, execution and replica warnings and Restate metadata lag. Warnings
 without that opt-in remain quiet. Mimir ingester telemetry detects live series capacity, rejected samples and
-incomplete ingestion. The shared tenant has a bounded 300,000-series runtime allowance; CI timing histograms were
-removed to reduce recurring cardinality. See the [alert delivery RCA](../../../docs/incidents/2026-10-26-alert-delivery-and-bayn-projection.md).
+incomplete ingestion. See [metric admission failures](../../../docs/runbooks/mimir-email-alerting.md#metric-admission-failures)
+for the shared tenant budget and cardinality controls.
 Apply a fallback configuration update before a separately
 reviewed Alertmanager revision bump, as described in the [email runbook](../../../docs/runbooks/mimir-email-alerting.md).
 
@@ -314,6 +320,30 @@ curl -fsS -G -H 'X-Scope-OrgID: anonymous' \
   --data-urlencode 'query=topk(10, ceph_storage:rbd_pod_write_bytes_per_second:rate5m)' \
   http://127.0.0.1:19090/prometheus/api/v1/query
 ```
+
+## Agents and Auto Ontology HTTP probes
+
+Cluster-metrics Alloy checks these internal Services every 30 seconds without credentials. The probe requires a
+direct HTTP 2xx response; it does not follow redirects.
+
+| Service | Health URL |
+| --- | --- |
+| Agents Auto Ontology MCP gateway | `http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/healthz` |
+| Agents Shell | `http://agents-shell.agents.svc.cluster.local:80/healthz` |
+| Auto Ontology frontend | `http://frontend.auto-ontology.svc.cluster.local:3000/api/health` |
+| Auto Ontology backend | `http://auto-ontology.auto-ontology.svc.cluster.local:3001/api/health` |
+
+`AgentsServiceHealthProbeFailed` sends a platform warning for a Service after five minutes of probe failures.
+In Mimir, query `probe_http_status_code{job=~"integrations/blackbox/agents-health/.+"}` to distinguish a non-2xx
+response from no HTTP response (status 0). If there is no ready endpoint, inspect pod readiness and events:
+
+```sh
+kubectl -n <namespace> get endpointslice -l kubernetes.io/service-name=<service>
+```
+
+The gateway can lose all endpoints when its pod `/readyz` stalls, even though `/healthz` still answers on the pod.
+If endpoints are ready but the Service is unreachable, check DNS and the scoped `agents-health-probes` ingress
+allowance for cluster-metrics Alloy. Missing probe samples are a telemetry issue, not a confirmed Service failure.
 
 ## Bayn research model
 

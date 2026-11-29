@@ -671,6 +671,9 @@ spec:
       imageFrom('registry.ide-newton.ts.net/lab/agents-codex-runner').Annotations['ai.proompteng.github-actions-run-id'] ==
       imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Annotations['ai.proompteng.github-actions-run-id'] &&
       imageFrom('registry.ide-newton.ts.net/lab/agents-codex-runner').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
+      imageFrom('registry.ide-newton.ts.net/lab/anypi').Annotations['ai.proompteng.github-actions-run-id'] ==
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Annotations['ai.proompteng.github-actions-run-id'] &&
+      imageFrom('registry.ide-newton.ts.net/lab/anypi').Annotations['ai.proompteng.github-actions-build-conclusion'] == 'success' &&
       imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Tag == 'kargo-sha-' +
       commitFrom('git@github.com:proompteng/lab.git').ID + '-run-' +
       imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Annotations['ai.proompteng.github-actions-run-id'] &&
@@ -679,6 +682,8 @@ spec:
       imageFrom('registry.ide-newton.ts.net/lab/agents-shell').Tag ==
       imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Tag &&
       imageFrom('registry.ide-newton.ts.net/lab/agents-codex-runner').Tag ==
+      imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Tag &&
+      imageFrom('registry.ide-newton.ts.net/lab/anypi').Tag ==
       imageFrom('registry.ide-newton.ts.net/lab/agents-control-plane').Tag
   subscriptions:
     - git:
@@ -692,15 +697,21 @@ spec:
           - packages/codex
           - packages/cx-tools
           - packages/otel
+          - packages/scripts/src/agents/ontology-bundle-sql.ts
           - packages/scripts/src/agents/update-values.ts
+          - packages/scripts/src/agents/sync-auto-ontology-bundle.ts
+          - packages/scripts/src/agents/sync-auto-ontology-bundle-core.ts
           - packages/temporal-bun-sdk
           - services/agents
+          - services/anypi
           - charts/agents/crds
           - nix/images/agents.nix
           - patches/effect@4.1.4.patch
+          - nix/images/antigravity-cli.nix
           - nix/images/openai-codex-cli.nix
           - nix/images/agentrun-tools.nix
           - argocd/applications/agents
+          - docs/agents/ontology
           - charts/agents
         excludePaths:
           - services/agents/agentctl
@@ -743,6 +754,15 @@ spec:
         cacheByTag: true
     - image:
         repoURL: registry.ide-newton.ts.net/lab/agents-codex-runner
+        imageSelectionStrategy: NewestBuild
+        discoveryLimit: 20
+        strictSemvers: true
+        allowTagsRegexes:
+          - '^kargo-sha-[0-9a-f]{40}-run-[1-9][0-9]*$'
+        platform: linux/amd64
+        cacheByTag: true
+    - image:
+        repoURL: registry.ide-newton.ts.net/lab/anypi
         imageSelectionStrategy: NewestBuild
         discoveryLimit: 20
         strictSemvers: true

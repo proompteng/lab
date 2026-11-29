@@ -13,7 +13,10 @@ import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
-import { armedNativeProtectionRequiresStopCancellation } from './position-protection-interpreter'
+import {
+  armedNativeProtectionRequiresStopCancellation,
+  decidePositionProtection,
+} from '../execution/position-protection'
 
 describe('armed native protection IEX stop confirmation', () => {
   const buildLongStopTarget = (
@@ -241,13 +244,36 @@ describe('armed native protection IEX stop confirmation', () => {
     }
   })
 
-  test('fails safe and cancels armed protection when opposite IEX size is zero', () => {
+  test('zero opposite IEX size cannot authorize removing healthy native protection', () => {
     const { plan, target } = buildLongStopTarget((_bid, stopPrice) => ({
       bidPrice: stopPrice - 0.1,
       askPrice: stopPrice + 0.15,
       askSize: 0,
     }))
-    expect(armedNativeProtectionRequiresStopCancellation(target, plan)).toBe(true)
+    expect(armedNativeProtectionRequiresStopCancellation(target, plan)).toBe(false)
+    const quantityAtoms = BigInt(plan.maximumQuantityAtoms)
+    const facts = {
+      plan,
+      entry: { _tag: 'Settled' as const },
+      protection: {
+        _tag: 'Armed' as const,
+        intentId: 'native-stop',
+        method: 'BRACKET' as const,
+        quantityAtoms,
+        stopPriceMicros: BigInt(plan.levels.stopPriceMicros),
+        stopLimitPriceMicros: BigInt(plan.levels.stopLimitPriceMicros),
+        profitLimitPriceMicros: BigInt(plan.levels.profitLimitPriceMicros),
+      },
+      quantityAtoms,
+      exitDue: false,
+      exitTarget: target,
+      observedAt: target.observedAt,
+    }
+    expect(decidePositionProtection(facts)).toEqual({ _tag: 'Wait', reason: 'IEX_STOP_UNCONFIRMED' })
+    expect(decidePositionProtection({ ...facts, exitDue: true })).toEqual({
+      _tag: 'CancelProtection',
+      intentId: 'native-stop',
+    })
   })
 
   test('defers canceling armed short protection for wide single-sided IEX ask spikes while bid stays below stop', () => {

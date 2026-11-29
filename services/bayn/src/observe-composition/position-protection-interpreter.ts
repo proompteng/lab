@@ -1,5 +1,12 @@
-import { isBrokerManagedAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
-import { Effect, Option, Result } from 'effect'
+import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
+import { pureEtfCheckpointMinutes } from '../market-data/intraday/trailing-baseline'
+import { resolveAlphaRegularSession } from '../strategy/intraday-alpha/signals'
+import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
+import { persistIntradayRecordRows } from '../market-data/intraday/verification'
+import { loadIntradaySnapshot } from './intraday-market-data'
+import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
+import { Effect, Option } from 'effect'
 
 import { BrokerMutationError, MutationOperation } from '../broker/alpaca-mutations/model'
 import type { AutonomousCycle } from '../cycle/model'
@@ -17,21 +24,29 @@ import {
 } from '../execution/contracts'
 import { IntentStore, planExecutionIntent } from '../execution/intents/domain'
 import { MutationStore } from '../execution/mutations/model'
-import { decidePositionProtection, type ProtectionOrderState } from '../execution/position-protection'
+import {
+  decidePositionProtection,
+  protectionLookupAllowed,
+  type ProtectionOrderState,
+} from '../execution/position-protection'
 import { canonicalHashV1Result } from '../hash'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
-import { evaluateJevPositionManagement } from '../jev/runtime'
-import { JevExitReason, jevMaximumHoldDueAt, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
-import { decodeIntradayQuoteRows } from '../market-data/intraday/rows'
+import { evaluateJevPositionManagement, jevPricingQuery, JevAwaitingEvidence } from '../jev/runtime'
+import {
+  decideJevExit,
+  oppositeAlphaBandCrossed,
+  JevExitReason,
+  jevMaximumHoldDueAt,
+  type JevExitTarget,
+} from '../jev/exit'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import type { ReconciliationPassResult } from '../reconciler'
 import { BrokerMode, evaluate, type Policy, type State } from '../risk'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { currentUtcInstant } from '../time'
 import { quantityScale } from '../quantity'
-import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
-import { isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
+import { isIntradayAlphaExitPlan, isShortExitPlan } from '../strategy/funded-exit-plan'
 import type { CycleWaitReason } from '../cycle/runner/readiness'
 import { CycleRunnerError } from '../cycle/runner/model'
 import {
@@ -49,36 +64,6 @@ type ProtectionAdvance =
   | { readonly _tag: 'Ready'; readonly exitTarget?: JevExitTarget }
   | { readonly _tag: 'Step'; readonly step: PreparedMutationCycleStep }
   | PostMutationReconciliation
-
-/**
- * Single-exchange IEX quotes frequently widen one side past stop while Alpaca's already-armed consolidated
- * STOP_LIMIT/OCO/BRACKET remains valid. Only cancel healthy native broker protection for ProtectiveStop when
- * non-IEX evidence or the opposite side of the quote also crosses stop (indicating a genuine market break/gap).
- */
-export const armedNativeProtectionRequiresStopCancellation = (
-  target: JevExitTarget,
-  plan: FundedEntryExitPlan,
-): boolean => {
-  if (target.reason !== JevExitReason.ProtectiveStop) return true
-  const trigger = target.evidence.trigger
-  if (trigger.reason !== JevExitReason.ProtectiveStop) return true
-  if (trigger.manifest['feed'] !== 'iex') return true
-  const decodedQuotes = decodeIntradayQuoteRows(trigger.rows.quotes)
-  if (Result.isFailure(decodedQuotes)) return true
-  const quotes = decodedQuotes.success.filter((row) => row.symbol === plan.levels.symbol)
-  if (quotes.length === 0 || quotes.some((row) => row.feed !== 'iex')) return true
-  let latest = quotes[0]
-  if (latest === undefined) return true
-  for (const row of quotes) {
-    if (compareIntradayInstants(row.event_at, latest.event_at) >= 0) latest = row
-  }
-  const short = isShortExitPlan(plan)
-  const oppositeSize = Number(short ? latest.bid_size : latest.ask_size)
-  if (!Number.isFinite(oppositeSize) || oppositeSize <= 0) return true
-  const oppositePrice = Number(short ? latest.bid_price : latest.ask_price)
-  const oppositeMicros = priceNumberToMicros(oppositePrice, short ? 'bid' : 'ask', short ? 'DOWN' : 'UP')
-  return Result.isSuccess(oppositeMicros) ? jevProtectiveStopCrossed(oppositeMicros.success, plan.levels) : true
-}
 
 /** One account writer owns entry settlement, native coverage, cancellation and residual liquidation. */
 export const advancePositionProtection = (request: {
@@ -133,7 +118,10 @@ export const advancePositionProtection = (request: {
       const cancel = yield* mutations.latest(record.intent.intentId, MutationOperation.Cancel)
       const recovery = yield* Effect.fromResult(decidePreparedMutationRecovery(record.intent, submit, cancel))
       if (recovery._tag === 'Recover')
-        return mutationRecoveryIsDue(recovery.event, observedAt)
+        return protectionLookupAllowed(
+          recovery.operation === MutationOperation.Cancel ? 'Canceling' : 'Unknown',
+          mutationRecoveryIsDue(recovery.event, observedAt),
+        )
           ? execute(
               record.intent.intentId,
               recovery.operation === MutationOperation.Submit ? 'RECOVER_SUBMIT' : 'RECOVER_CANCEL',
@@ -202,6 +190,89 @@ export const advancePositionProtection = (request: {
           symbol,
         })
       }
+      const fillAnchored = isIntradayAlphaExitPlan(plan) && plan.levels.fillAnchored !== undefined
+      let prices = plan.levels
+      if (fillAnchored && quantityAtoms !== 0n && !request.closeDue) {
+        const portfolio = yield* JevPositionStore.pipe(
+          Effect.flatMap((store) =>
+            store.read({
+              cycleId: cycle.identity.cycleId,
+              entryDecisionHash: document.contentHash,
+              brokerState: state,
+              managedSymbol: symbol,
+            }),
+          ),
+        )
+        const anchored = yield* Effect.fromResult(actualAlphaProtectionPrices(plan, portfolio.entryFills))
+        prices = { ...plan.levels, ...anchored }
+        const evidence = {
+          cycleId: cycle.identity.cycleId,
+          sessionDate: cycle.identity.executionSessionDate,
+          protocol,
+          portfolio,
+          observedAt,
+          symbol,
+        }
+        if (portfolio.exitRequestedAt !== null) {
+          management = {
+            _tag: 'Exit',
+            target: yield* Effect.fromResult(
+              decideJevExit({
+                ...evidence,
+                trigger: { reason: JevExitReason.ProtectionReleased },
+              }),
+            ),
+          }
+        } else if (input.intradayMarketData !== undefined && document.executionSession !== undefined) {
+          const calendar = document.executionSession.calendar
+          const regular = yield* Effect.fromResult(resolveAlphaRegularSession(calendar, evidence.sessionDate))
+          const now = Date.parse(observedAt)
+          const minuteEnd = Math.floor(now / 60_000) * 60_000
+          const checkpoint = (minuteEnd - regular.openMs) / 60_000
+          if (
+            pureEtfCheckpointMinutes.some((minute) => minute === checkpoint) &&
+            minuteEnd > Date.parse(plan.levels.sourceEndAt) &&
+            minuteEnd <= regular.closeMs - 30 * 60_000 &&
+            now >= minuteEnd + protocol.decisionDelaySeconds * 1000
+          ) {
+            const marketData = input.intradayMarketData
+            const snapshot = yield* Effect.gen(function* () {
+              const query = yield* Effect.fromResult(
+                jevPricingQuery(
+                  cycle,
+                  protocol,
+                  calendar,
+                  observedAt,
+                  [symbol],
+                  IntradaySnapshotPurpose.PositionCheckpoint,
+                ),
+              )
+              return yield* loadIntradaySnapshot(marketData, query)
+            }).pipe(
+              Effect.catch((cause) =>
+                cause instanceof JevAwaitingEvidence || ('cause' in cause && isIntradaySnapshotPending(cause.cause))
+                  ? Effect.void
+                  : Effect.fail(cause),
+              ),
+            )
+            if (snapshot !== undefined && (yield* Effect.fromResult(oppositeAlphaBandCrossed(snapshot, plan)))) {
+              management = {
+                _tag: 'Exit',
+                target: yield* Effect.fromResult(
+                  decideJevExit({
+                    ...evidence,
+                    trigger: {
+                      reason: JevExitReason.OppositeBandExit,
+                      manifest: snapshot.manifest,
+                      rows: yield* Effect.fromResult(persistIntradayRecordRows(snapshot)),
+                    },
+                  }),
+                ),
+              }
+            }
+          }
+        }
+      }
       let protection: ProtectionOrderState = { _tag: 'Absent' }
       const stop = open.find((order) => order.orderType === OrderType.StopLimit)
       if (stop !== undefined && stop.intentId !== undefined) {
@@ -226,22 +297,30 @@ export const advancePositionProtection = (request: {
                 ),
           }
       }
-      const nativeStatus = decidePositionProtection({
+      if (new Set(open.map(({ intentId }) => intentId)).size > 1) {
+        protection = { _tag: 'Overlapping' }
+      } else if (protection._tag === 'Absent' && open.length > 0) {
+        const orphan = open[0]
+        if (orphan?.intentId === undefined) return wait('PROTECTION_CANCEL_PENDING')
+        const owner = protective.find(({ intent }) => intent.intentId === orphan.intentId)
+        protection = {
+          _tag: 'Orphaned',
+          intentId: orphan.intentId,
+          bracketOwner: isBracketProtection(owner?.intent.protection),
+        }
+      }
+      const action = decidePositionProtection({
         plan,
+        prices,
         entry: { _tag: 'Settled' },
         quantityAtoms,
         protection,
-        exitDue: false,
+        exitDue: request.closeDue,
+        ...(management._tag === 'Exit' ? { exitTarget: management.target } : {}),
+        fillAnchored,
         observedAt,
       })
-      if (
-        !request.closeDue &&
-        management._tag === 'Exit' &&
-        management.target.reason === JevExitReason.ProtectiveStop &&
-        nativeStatus._tag === 'Wait' &&
-        nativeStatus.reason === 'PROTECTED' &&
-        !armedNativeProtectionRequiresStopCancellation(management.target, plan)
-      ) {
+      if (action._tag === 'Wait' && action.reason === 'IEX_STOP_UNCONFIRMED' && management._tag === 'Exit') {
         const targetPortfolio = management.target.evidence.portfolio
         const firstFill =
           targetPortfolio.purpose === JevPurpose.Manage
@@ -277,21 +356,10 @@ export const advancePositionProtection = (request: {
           },
         }
       }
-      const action = decidePositionProtection({
-        plan,
-        entry: { _tag: 'Settled' },
-        quantityAtoms,
-        protection,
-        exitDue: request.closeDue || management._tag === 'Exit',
-        observedAt,
-      })
-      // Even a terminal parent can leave children pending. The durable cancel command latches the exit;
-      // a fresh, exact account observation must show every protective order settled before close can proceed.
-      if (
-        action._tag === 'CancelProtection' ||
-        (open.length > 0 && (action._tag === 'Complete' || protection._tag === 'Absent'))
-      ) {
-        const order = open[0]
+      // Even a terminal parent can leave children pending. Liquidation requires a new observation
+      // proving no working protective child or a verified standalone residual release.
+      if (action._tag === 'CancelProtection' || action._tag === 'ReanchorProtection') {
+        const order = open.find((candidate) => candidate.intentId === action.intentId)
         if (order?.intentId === undefined || capability._tag === 'RecoveryOnly')
           return wait('PROTECTION_CANCEL_PENDING')
         const advanced = yield* capability.executionProgram
@@ -299,6 +367,7 @@ export const advancePositionProtection = (request: {
             order.intentId,
             order.brokerOrderId,
             management._tag === 'Exit' ? management.target : undefined,
+            action._tag === 'ReanchorProtection',
           )
           .pipe(
             Effect.catch((cause) => {
@@ -358,19 +427,17 @@ export const advancePositionProtection = (request: {
             message: 'Protection is missing its entry-bound risk and session facts',
             failure: 'contract',
           })
-        const limit = BigInt(
-          action.method === 'OCO' ? plan.levels.profitLimitPriceMicros : plan.levels.stopLimitPriceMicros,
-        )
+        const limit = BigInt(action.method === 'OCO' ? prices.profitLimitPriceMicros : prices.stopLimitPriceMicros)
         const conditional =
           action.method === 'OCO'
             ? {
                 _tag: short ? ('EquityShortOco' as const) : ('Oco' as const),
-                ...plan.levels,
+                ...prices,
                 entryDecisionHash: document.contentHash,
               }
             : {
                 _tag: short ? ('EquityShortStopLimit' as const) : ('StopLimit' as const),
-                stopPriceMicros: plan.levels.stopPriceMicros,
+                stopPriceMicros: prices.stopPriceMicros,
                 entryDecisionHash: document.contentHash,
               }
         const protectionTerms = isOcoProtection(conditional)
@@ -414,7 +481,7 @@ export const advancePositionProtection = (request: {
           executionMarketDataHash: generation,
           marketDataObservedAt: state.positionsObservedAt,
           // A conditional sell is priced against its sealed trigger, rather than the present spot price.
-          referencePriceMicros: action.method === 'OCO' ? limit.toString() : plan.levels.stopPriceMicros,
+          referencePriceMicros: action.method === 'OCO' || fillAnchored ? limit.toString() : prices.stopPriceMicros,
           expectedExecutionPriceMicros: limit.toString(),
           marketDataSymbol: plan.levels.symbol,
           reservedBuyingPowerMicros: '0',
@@ -485,7 +552,7 @@ export const advancePositionProtection = (request: {
 
     const planSymbols = new Set(planEntries.map(([symbol]) => symbol))
     const allowedUniverse = new Set(protocol.universe)
-    const isConcurrentAlphaTarget = target.schemaVersion === 'bayn.intraday-alpha-target.v2'
+    const isConcurrentAlphaTarget = isIntradayAlphaTarget(target)
     if (
       state.positions.some(
         (position) =>

@@ -1,0 +1,144 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agents-trajectories-dashboard
+  namespace: observability
+data:
+  agents-trajectories.json: |
+    {
+      "uid": "agents-trajectories",
+      "title": "Agents Trajectories & Harness Health",
+      "description": "Controller outcomes, Codex tool activity, and runner storage pressure. Details for an active trace are linked by trace_id in its heartbeat log.",
+      "schemaVersion": 39,
+      "version": 1,
+      "editable": true,
+      "tags": ["agents", "codex"],
+      "refresh": "30s",
+      "time": { "from": "now-6h", "to": "now" },
+      "panels": [
+        {
+          "id": 1,
+          "title": "Active AgentRuns by provider and phase",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prom" },
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+          "targets": [
+            { "expr": "sum by (provider, phase) (max by (namespace, provider, phase) (agents_agentrun_active{job=\"agents\",service=\"agents-controllers\"}))", "legendFormat": "{{provider}} / {{phase}}", "refId": "A" }
+          ]
+        },
+        {
+          "id": 2,
+          "title": "Completed AgentRuns by provider and phase",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prom" },
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+          "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+          "targets": [
+            { "expr": "sum by (provider, outcome) (rate(agents_agent_run_outcomes_total{job=\"agents\",service=\"agents-controllers\",provider!=\"\"}[$__rate_interval]))", "legendFormat": "{{provider}} / {{outcome}}", "refId": "A" }
+          ]
+        },
+        {
+          "id": 3,
+          "title": "Completed runner token burn",
+          "description": "Input and output tokens only. Cached input and reasoning are subsets, not extra tokens.",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prom" },
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+          "fieldConfig": { "defaults": { "unit": "suffix: tokens/s" }, "overrides": [] },
+          "targets": [
+            { "expr": "sum by (provider, direction) (rate(agents_runner_tokens_total{job=\"agents\",service=\"agents-controllers\",direction=~\"input|output\",provider!=\"\"}[$__rate_interval]))", "legendFormat": "{{provider}} / {{direction}}", "refId": "A" }
+          ]
+        },
+        {
+          "id": 4,
+          "title": "Prompt cache hit percentage",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prom" },
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+          "fieldConfig": { "defaults": { "unit": "percent" }, "overrides": [] },
+          "targets": [
+            { "expr": "100 * sum by (provider) (rate(agents_runner_tokens_total{job=\"agents\",service=\"agents-controllers\",direction=\"cached_input\",provider!=\"\"}[$__rate_interval])) / (sum by (provider) (rate(agents_runner_tokens_total{job=\"agents\",service=\"agents-controllers\",direction=\"input\",provider!=\"\"}[$__rate_interval])) > 0)", "legendFormat": "{{provider}}", "refId": "A" }
+          ]
+        },
+        {
+          "id": 5,
+          "title": "commandExecution failure percentage",
+          "description": "Failed commands divided by completed commands in terminal runner receipts.",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prom" },
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+          "fieldConfig": { "defaults": { "unit": "percent" }, "overrides": [] },
+          "targets": [
+            { "expr": "100 * sum by (provider) (rate(agents_runner_tool_calls_total{job=\"agents\",service=\"agents-controllers\",kind=\"commandExecution\",result=\"failed\"}[$__rate_interval])) / (sum by (provider) (rate(agents_runner_tool_calls_total{job=\"agents\",service=\"agents-controllers\",kind=\"commandExecution\"}[$__rate_interval])) > 0)", "legendFormat": "{{provider}}", "refId": "A" }
+          ]
+        },
+        {
+          "id": 6,
+          "title": "AgentRun p95 duration",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prom" },
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+          "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+          "targets": [
+            { "expr": "histogram_quantile(0.95, sum by (provider, outcome, le) (rate(agents_agentrun_duration_seconds_bucket{job=\"agents\",service=\"agents-controllers\"}[$__rate_interval])))", "legendFormat": "{{provider}} / {{outcome}}", "refId": "A" }
+          ]
+        },
+        {
+          "id": 7,
+          "title": "MCP call p95 latency",
+          "type": "timeseries",
+          "datasource": { "type": "loki", "uid": "loki" },
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+          "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+          "targets": [
+            { "expr": "quantile_over_time(0.95, {namespace=\"agents\",container=\"agent-runner\"} |= \"mcpToolCall\" | json kind=\"event.kind\", state=\"event.status\", server=\"event.server\", elapsed=\"event.durationMs\" | kind=\"mcpToolCall\" | state=\"completed\" | server=~\"auto_ontology|colab|agents_memory\" | unwrap elapsed | __error__=\"\" [$__interval]) by (server)", "legendFormat": "{{server}}", "refId": "A" }
+          ]
+        },
+        {
+          "id": 8,
+          "title": "MCP call and error rates",
+          "description": "Completed calls and failed calls per second. Servers without calls are absent.",
+          "type": "timeseries",
+          "datasource": { "type": "loki", "uid": "loki" },
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+          "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+          "targets": [
+            { "expr": "sum by (server) (rate({namespace=\"agents\",container=\"agent-runner\"} |= \"mcpToolCall\" | json kind=\"event.kind\", state=\"event.status\", server=\"event.server\" | __error__=\"\" | kind=\"mcpToolCall\" | state=\"completed\" | server=~\"auto_ontology|colab|agents_memory\" [$__interval]))", "legendFormat": "{{server}} calls", "refId": "A" },
+            { "expr": "sum by (server) (rate({namespace=\"agents\",container=\"agent-runner\"} |= \"mcpToolCall\" | json kind=\"event.kind\", state=\"event.status\", server=\"event.server\", failed=\"event.failed\" | __error__=\"\" | kind=\"mcpToolCall\" | state=\"completed\" | failed=\"true\" | server=~\"auto_ontology|colab|agents_memory\" [$__interval]))", "legendFormat": "{{server}} errors", "refId": "B" }
+          ]
+        },
+        {
+          "id": 9,
+          "title": "Runner telemetry_error count",
+          "type": "timeseries",
+          "datasource": { "type": "loki", "uid": "loki" },
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
+          "targets": [
+            { "expr": "sum(count_over_time({namespace=\"agents\",container=\"agent-runner\"} |= \"telemetry_error\" | json event_type=\"event.type\" | __error__=\"\" | event_type=\"telemetry_error\" [$__interval]))", "legendFormat": "telemetry errors", "refId": "A" }
+          ]
+        },
+        {
+          "id": 10,
+          "title": "Runner ephemeral-storage by pod",
+          "description": "Allocated bytes in managed disk-backed scratch volumes and the configured pod runner storage limit. It excludes tmpfs, container logs, writable layers, and external volumes.",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prom" },
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
+          "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+          "targets": [
+            { "expr": "max by (pod) (agents_runner_disk_used_bytes{job=\"agents\",service=\"agents-alloy\"})", "legendFormat": "{{pod}} scratch", "refId": "A" },
+            { "expr": "max by (pod) (agents_runner_disk_limit_bytes{job=\"agents\",service=\"agents-alloy\"})", "legendFormat": "{{pod}} limit", "refId": "B" }
+          ]
+        },
+        {
+          "id": 11,
+          "title": "AgentRun pod evictions and OOM kills",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prom" },
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
+          "targets": [
+            { "expr": "sum by (provider, reason) (increase(agents_agentrun_pod_failures_total{job=\"agents\",service=\"agents-controllers\"}[$__rate_interval]))", "legendFormat": "{{provider}} / {{reason}}", "refId": "A" }
+          ]
+        }
+      ]
+    }

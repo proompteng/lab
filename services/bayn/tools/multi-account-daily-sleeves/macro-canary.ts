@@ -2,25 +2,36 @@ import { join } from 'node:path'
 
 import { Clock, Effect, FileSystem, Result, Schema, type PlatformError } from 'effect'
 
-import { OrderSide } from '../../src/execution/contracts'
-import { IsoDateSchema, Sha256Schema } from '../../src/schemas'
-import { defaultMacroCanaryEtfPolicy, macroCanaryEtfs } from '../../src/strategy/macro-canary-etf/policy'
-import { planMacroCanaryEtfRebalance } from '../../src/strategy/macro-canary-etf/rebalance-planner'
-import { compileMacroCanaryEtfSignal, macroCanaryEtfReviewOffset } from '../../src/strategy/macro-canary-etf/signals'
-import { utcInstantFromEpochMillis } from '../../src/time'
-import { AccountId, BarAdjustment, Side, type Alpaca, type OrderRequest } from '../macro-canary-runner/alpaca'
-import { TimeInForce } from '../macro-canary-runner/contract'
-import { nyTime, readBars, readWindow } from '../macro-canary-runner/market'
+import { OrderSide } from '@/src/execution/contracts'
+import { IsoDateSchema, Sha256Schema } from '@/src/schemas'
+import { defaultMacroCanaryEtfPolicy, macroCanaryEtfs } from '@/src/strategy/macro-canary-etf/policy'
+import { planMacroCanaryEtfRebalance } from '@/src/strategy/macro-canary-etf/rebalance-planner'
+import { compileMacroCanaryEtfSignal, macroCanaryEtfReviewOffset } from '@/src/strategy/macro-canary-etf/signals'
+import { utcInstantFromEpochMillis } from '@/src/time'
+import { AccountId, BarAdjustment, Side, type Alpaca, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
+import { TimeInForce } from '@/tools/macro-canary-runner/contract'
+import { nyTime, readBars, readWindow } from '@/tools/macro-canary-runner/market'
 import {
   hashEvidence,
   newPrivateFile,
   readSnapshot,
   submissionJournalPath,
   writeRecord,
-} from '../macro-canary-runner/paper-rebalance'
-import { cents, microsPerCent, orderPrefix, overnightCapCents, type Snapshot } from '../macro-canary-runner/planner'
-import { orderPrefix as journalPrefix } from '../macro-etf-core-runner/planner'
-import { DailySleeveFailure, SleeveMode, type DailySleeve, type VerifiedCanaryEvidenceInput } from './contract'
+} from '@/tools/macro-canary-runner/paper-rebalance'
+import {
+  cents,
+  microsPerCent,
+  orderPrefix,
+  overnightCapCents,
+  type Snapshot,
+} from '@/tools/macro-canary-runner/planner'
+import { orderPrefix as journalPrefix } from '@/tools/macro-etf-core-runner/planner'
+import {
+  DailySleeveFailure,
+  SleeveMode,
+  type DailySleeve,
+  type VerifiedCanaryEvidenceInput,
+} from '@/tools/multi-account-daily-sleeves/contract'
 
 const { policy } = defaultMacroCanaryEtfPolicy
 const minimumSessions = Math.max(...policy.features.horizons) + 1

@@ -51,6 +51,14 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: agents-shell
 {{- end -}}
 
+{{- define "agents.podDisruptionBudgetAvailability" -}}
+{{- if and (hasKey . "maxUnavailable") (ne (toString .maxUnavailable) "") -}}
+maxUnavailable: {{ .maxUnavailable | toJson }}
+{{- else -}}
+minAvailable: {{ dig "minAvailable" 1 . | toJson }}
+{{- end -}}
+{{- end -}}
+
 {{- define "agents.rolloutChecksumAnnotations" -}}
 {{- if not .Values.rolloutChecksums.enabled -}}
 {{- else -}}
@@ -184,4 +192,17 @@ url
 {{- $namespaces = list (.Values.namespaceOverride | default .Release.Namespace) -}}
 {{- end -}}
 {{- join "," $namespaces -}}
+{{- end -}}
+
+{{- define "agents.swarmName" -}}
+{{- printf "%s-swarm" (include "agents.fullname" . | trunc 57 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "agents.swarmSelectorLabels" -}}
+app.kubernetes.io/name: agents-swarm
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{- define "agents.memoryMcpName" -}}
+{{- printf "%s-memory-mcp-gateway" (include "agents.fullname" . | trunc 30 | trimSuffix "-") -}}
 {{- end -}}
