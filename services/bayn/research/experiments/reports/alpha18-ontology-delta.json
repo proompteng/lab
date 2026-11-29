@@ -2,7 +2,7 @@
   "schemaVersion": "bayn.ontology.knowledge-delta.v1",
   "sourceCommit": "5e8c4fea94f99e86d84f2df06ab659a9e0f1d3aa",
   "referencedTables": [],
-  "verificationNote": "Galactic verified the 138-stock dev panel, 5,955 SEC filings, and 113,803 Company Facts rows. Real filing/XBRL prefix and a scoped CPU FinBERT/TNIC diagnostic passed. Colab L4 did not run, no ALPHA-18 performance was measured, and the holdout remained untouched. NO_PROMOTION. No catalog writes.",
+  "verificationNote": "Galactic verified the 138-stock dev panel, 5,955 SEC filings, and 113,803 Company Facts rows. Real filing/XBRL prefix and CPU TNIC checks passed. The pinned FP16 FinBERT encoder passed a two-filing L4 prefix smoke test. The full dev packet was not transferred, no ALPHA-18 strategy performance was measured, and the sealed holdout remained untouched. NO_PROMOTION. No catalog writes.",
   "changes": [
     {
       "kind": "acronym",

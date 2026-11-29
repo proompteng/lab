@@ -1,6 +1,6 @@
 {
-  "artifact_sha256": "47a0d718950ec498a331b40deeaf396f75ea437fc297f0207e6ded31a2372c22",
-  "compute_target": "colab-l4-gpu-unavailable",
+  "artifact_sha256": "58e87c742b3fe4aa8cc77e1a7a914c71314d3afea25312f406042e62cd2ea5fa",
+  "compute_target": "colab-l4-gpu-smoke-only",
   "corr_vs_b0": null,
   "corr_vs_macro_v3": null,
   "date": "2026-11-29",
@@ -35,7 +35,7 @@
     }
   },
   "hypothesis": "Causal periodic filing changes, cross-sector text-network peer momentum, and filed-date accounting quality may add a low-turnover stock-versus-stock sleeve.",
-  "notes": "Verified 138-stock Galactic SIP dev panel, 5,955 filings and 113,803 dated facts. Filing/XBRL bitwise prefixes and six-stock CPU FinBERT/TNIC smoke passed. Colab L4 provisioning failed before compute, so ALPHA-18 is unscored and neither a finalist nor a GPU metric exists. Sealed holdout untouched (0 looks).",
+  "notes": "Verified 138-stock Galactic SIP dev panel, 5,955 filings and 113,803 dated facts. Filing/XBRL prefix and CPU TNIC checks passed. NVIDIA L4 FP16 FinBERT passed a two-filing bitwise-prefix smoke test; the owned runtime was deleted and absent on list. Full dev evaluation remains blocked: the gateway omits the HTTP transfer connection and the verified packet was not transferred. No candidate metrics or finalist. Sealed holdout untouched (0 looks).",
   "universe": [
     "AAPL",
     "ABBV",
