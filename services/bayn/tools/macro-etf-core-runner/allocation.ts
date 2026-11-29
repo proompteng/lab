@@ -1,6 +1,6 @@
 import { Result } from 'effect'
 
-import { withShyCarry } from '../../src/strategy/macro-etf-core/planner'
+import { withShyCarry } from '@/src/strategy/macro-etf-core/planner'
 import {
   asset,
   decodeMacroEtfCorePolicy,
@@ -9,10 +9,10 @@ import {
   Profile,
   universe,
   type Etf,
-} from '../../src/strategy/macro-etf-core/policy'
-import { computeMacroEtfCoreSignal } from '../../src/strategy/macro-etf-core/signals'
-import { failure, RunnerProfile } from './contract'
-import type { Market } from './market'
+} from '@/src/strategy/macro-etf-core/policy'
+import { computeMacroEtfCoreSignal } from '@/src/strategy/macro-etf-core/signals'
+import { failure, RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
+import type { Market } from '@/tools/macro-etf-core-runner/market'
 
 export const coexistenceWeights = (
   baselineWeights: readonly number[],

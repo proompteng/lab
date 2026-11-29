@@ -1,6 +1,6 @@
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { describe, expect, it } from 'bun:test'
 import YAML from 'yaml'
@@ -65,6 +65,26 @@ describe('Agents workspace cache', () => {
       '/var/lib/agents-workspace-cache',
     )
     expect(values.controllers.env.vars.AGENTS_DB_POOL_MAX).toBe('24')
+    const productApplicationSet = YAML.parse(readFileSync(join(app, '../../applicationsets/product.yaml'), 'utf8')) as {
+      spec: {
+        generators: Array<{
+          matrix: {
+            generators: Array<{
+              list?: {
+                elements?: Array<{
+                  name?: string
+                  managedNamespaceMetadata?: { labels?: Record<string, string> }
+                }>
+              }
+            }>
+          }
+        }>
+      }
+    }
+    const agentsApp = productApplicationSet.spec.generators[0]?.matrix.generators[1]?.list?.elements?.find(
+      (element) => element.name === 'agents',
+    )
+    expect(agentsApp?.managedNamespaceMetadata?.labels?.['pod-security.kubernetes.io/enforce']).toBe('privileged')
   })
 
   it('publishes fetched and pruned refs, and keeps the previous snapshots on refresh failures', () => {
@@ -132,13 +152,17 @@ describe('Agents workspace cache', () => {
         'https://github.com/proompteng/lab.git',
       )
       expect(readFileSync(join(mirror, 'config'), 'utf8')).not.toContain('extraHeader')
-      expect(ok(['git', '--git-dir', mirror, 'rev-parse', 'refs/heads/retired'])).toBe(ok(['git', 'rev-parse', 'HEAD']))
+      const retired = ok(['git', 'rev-parse', 'HEAD'])
+      expect(ok(['git', '--git-dir', mirror, 'rev-parse', 'refs/heads/retired'])).toBe(retired)
 
       ok(['git', 'branch', '-D', 'retired'])
       ok(refresh)
       const secondMirror = readlinkSync(mirror)
       expect(secondMirror).not.toBe(firstMirror)
       expect(run(['git', '--git-dir', mirror, 'rev-parse', '--verify', 'refs/heads/retired']).exitCode).not.toBe(0)
+      expect(ok(['git', '--git-dir', join(dirname(mirror), firstMirror), 'rev-parse', 'refs/heads/retired'])).toBe(
+        retired,
+      )
       expect(readlinkSync(cache)).toBe(firstCache)
 
       routeTo(join(dir, 'missing-upstream'))
@@ -154,6 +178,7 @@ describe('Agents workspace cache', () => {
       const secondCache = readlinkSync(cache)
       expect(secondCache).not.toBe(firstCache)
       expect(readFileSync(join(cache, '.key'), 'utf8')).not.toBe(firstKey)
+      expect(readFileSync(join(root, firstCache, '.key'), 'utf8')).toBe(firstKey)
       expect(ok(['git', '--git-dir', mirror, 'rev-parse', 'refs/heads/main'])).toBe(ok(['git', 'rev-parse', 'HEAD']))
 
       writeFileSync(join(upstream, 'bun.lock'), 'invalid lockfile')

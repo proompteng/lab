@@ -3,7 +3,6 @@ import { Effect, Option, Result } from 'effect'
 import type { SqlError } from 'effect/sql/SqlError'
 
 import { MutationOperation } from '../../../broker/alpaca-mutations/model'
-import { IntentState } from '../../contracts'
 import {
   decideMutationAuthority,
   decideMutationContainment,
@@ -19,6 +18,7 @@ import {
 import type {
   ExpiredEntryCancellationAdmission,
   MutationStartInput,
+  MutationIntentWrite,
   MutationStoreError,
   ProtectionCloseCommit,
   StartReceipt,
@@ -59,22 +59,21 @@ export const makeMutationStartPostgres = (
   fence: WriterFenceService,
   events: MutationEventPostgres,
 ): MutationStartPostgres => {
+  // All events for a mutation belong to one intent. Discard terminal intents before ranking
+  // their history, but apply the outcome predicate only to the newest event of each mutation.
   const otherUnresolved = (intentId: string) => sql`
       EXISTS (
         SELECT 1
         FROM (
           SELECT DISTINCT ON (events.mutation_id)
-            events.intent_id,
             events.operation,
-            events.event_type,
-            intents.state
+            events.event_type
           FROM mutation_events AS events
           JOIN intents ON intents.intent_id = events.intent_id
+          WHERE intents.intent_id <> ${intentId} AND intents.state <> 'TERMINAL'
           ORDER BY events.mutation_id, events.sequence DESC
         ) AS latest
-        WHERE latest.intent_id <> ${intentId}
-          AND latest.state <> 'TERMINAL'
-          AND (
+        WHERE (
             latest.event_type IN (
               'SUBMIT_STARTED',
               'SUBMIT_UNKNOWN',
@@ -173,11 +172,11 @@ export const makeMutationStartPostgres = (
       FOR UPDATE OF intent
     `.pipe(Effect.flatMap((rows) => fromDecision(() => decodeIntentSnapshot(operation, rows))))
 
-  const transitionSubmitStart = (input: MutationStartInput) =>
+  const transitionSubmitStart = (input: MutationStartInput, write: MutationIntentWrite) =>
     sql<{ intent_id: string }>`
       UPDATE intents
-      SET state = ${IntentState.IoStarted}, state_version = state_version + 1, updated_at = ${input.occurredAt}
-      WHERE intent_id = ${input.intentId} AND state = ${IntentState.Approved}
+      SET state = ${write.to}, state_version = state_version + 1, updated_at = ${input.occurredAt}
+      WHERE intent_id = ${input.intentId} AND state = ${write.from}
       RETURNING intent_id
     `.pipe(
       Effect.flatMap((rows) =>
@@ -294,7 +293,7 @@ export const makeMutationStartPostgres = (
         decision.event,
         operation === MutationOperation.Submit,
       )
-      if (decision.intentTransition === 'ApprovedToIoStarted') yield* transitionSubmitStart(input)
+      if (decision.intentTransition !== undefined) yield* transitionSubmitStart(input, decision.intentTransition)
       return { event: decision.event, started: true } satisfies StartReceipt
     })
 

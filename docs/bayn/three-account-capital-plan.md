@@ -56,6 +56,9 @@ positive delta can occur when rounding changes exposures, turnover, or the deadb
 At 5 bp with B0, the daily sleeves contribute most of the tracking error. They also have high positive
 correlation; separate ledgers protect ownership, not diversification.
 
+The [coordinated F4/O1 v2 proposal](macro-portfolio-v2.md) targets those two daily books, with a separate
+walk-forward comparison. It does not change this plan, the three-account results, or the Paper decision.
+
 | Total | Tracking error #1 / #2 / #3 (bp/yr) | Corr. #1–#2 | Corr. #1–#3 | Corr. #2–#3 | Phase 2 combined CAGR, 2 / 5 / 10 bp |
 | ----: | ----------------------------------: | ----------: | ----------: | ----------: | -----------------------------------: |
 |  $30k |             18.16 / 145.68 / 131.78 |       0.201 |       0.257 |       0.737 |                5.60% / 4.84% / 3.78% |
@@ -106,9 +109,10 @@ do not apply the cash result to an unverified margin account or use it to infer 
 
 1. **Identity and isolation.** Reuse the approved Paper UUIDs and maintain separate account writers, ledgers,
    balances and order journals per the [multi-account runbook](multi-account-sleeve-architecture.md). Verify
-   complete adjusted signal evidence and raw whole-share planning evidence for next-open trades. Before proposing
-   a live split, obtain broker confirmation of three approved isolated live books, each account's actual margin or
-   settled-cash rules, and handling of overlapping QQQ orders under its
+   complete adjusted signal evidence and raw whole-share planning evidence for next-open trades. Use the
+   [read-only corporate-action verifier](corporate-action-hygiene.md) to check these price bases and B0's gap and
+   short-borrow evidence. Before proposing a live split, obtain broker confirmation of three approved isolated live
+   books, each account's actual margin or settled-cash rules, and handling of overlapping QQQ orders under its
    [order protections](https://docs.alpaca.markets/us/docs/user-protection). Hold in Paper if that topology is
    unsupported; don't combine sleeves or change credential identities to approximate it.
 2. **Prospective Paper evidence.** Pin the protocol and register the eligible sessions, limits, comparator
@@ -133,7 +137,7 @@ do not apply the cash result to an unverified margin account or use it to infer 
 From the repository root on a runner with the existing read-only Rook-Ceph `agents-artifacts` identity:
 
 ```sh
-bun services/bayn/tools/research-3account-capital-allocation.ts --output /tmp/bayn-three-account-capital.json
+bun services/bayn/tools/research/sizing/research-3account-capital-allocation.ts --output /tmp/bayn-three-account-capital.json
 ```
 
 Use a fresh path for every run. The tool only reads pinned market data and creates a new JSON report; it does

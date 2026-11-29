@@ -8,13 +8,14 @@ metadata:
     app.kubernetes.io/component: cluster-metrics
 spec:
   replicas: 1
+  revisionHistoryLimit: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: observability-cluster-metrics-alloy
   template:
     metadata:
       annotations:
-        observability.proompteng.ai/config-sha256: 54775208067d1a43bfd651a9dac3a5f2b0a9f952801ddc5c6bb08eac3ba8d7e0
+        observability.proompteng.ai/config-sha256: d0e65c6710c2b100294eb4d178e754eddd6eadd03807cc4d011a1b5efc09d737
       labels:
         app.kubernetes.io/name: observability-cluster-metrics-alloy
         app.kubernetes.io/component: cluster-metrics

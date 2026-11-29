@@ -7,6 +7,7 @@ import {
   makeConfigCommand,
   makeDiagnoseCommand,
   makeExamplesCommand,
+  makeFleetCommand,
   makeHelpCommand,
   makeQuickstartCommand,
   makeStatusCommand,
@@ -15,6 +16,8 @@ import {
 import { makeCreateCommand } from './commands/create'
 import { makeInitCommand } from './commands/init'
 import { makeRunCommand } from './commands/run'
+import { makeInspectCommand, makeSteerCommand } from './commands/steering'
+import { makeSwarmCommand } from './commands/swarm'
 import {
   makeApplyCommand,
   makeDeleteCommand,
@@ -24,6 +27,7 @@ import {
   makeListCommand,
   makeWatchCommand,
 } from './commands/verbs'
+import { globalOptions } from './global-flags'
 import { renderShortHelp } from './help'
 
 export const makeApp = () => {
@@ -53,6 +57,8 @@ export const makeApp = () => {
       console.log(renderShortHelp(getVersion()))
     }),
   ).pipe(
+    Command.withGlobalFlags(globalOptions),
+    Command.withDescription('Operate Agents resources and AgentRuns from Kubernetes or gRPC.'),
     Command.withSubcommands([
       help,
       examples,
@@ -63,6 +69,7 @@ export const makeApp = () => {
       completion,
       status,
       diagnose,
+      makeFleetCommand(),
       get,
       describe,
       list,
@@ -73,6 +80,9 @@ export const makeApp = () => {
       create,
       init,
       run,
+      makeInspectCommand(),
+      makeSteerCommand(),
+      makeSwarmCommand(),
     ]),
   )
 

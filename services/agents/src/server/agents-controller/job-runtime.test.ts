@@ -1,8 +1,13 @@
+import { readFileSync } from 'node:fs'
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { parse } from 'yaml'
 
 import {
+  AGENT_RUN_SPEC_HASH_ANNOTATION,
   buildRunSpecContext,
   buildRunSpec,
+  getJobAcceptanceSpecHash,
   getMountedConfigMapNames,
   makeName,
   normalizeLabelValue,
@@ -10,6 +15,8 @@ import {
   submitJobRun,
   verifyJobConfigMaps,
 } from '~/server/agents-controller/job-runtime'
+import { hashAgentRunImmutableSpec } from '~/server/agents-controller/immutable-spec'
+import * as swarmResources from '~/swarm/resources'
 
 const readJobPodSpec = (job: Record<string, unknown> | undefined) => {
   const jobSpec = (job?.spec as Record<string, unknown> | undefined) ?? {}
@@ -33,7 +40,9 @@ describe('agents controller job-runtime module', () => {
       AGENTS_AGENT_RUNNER_RESOURCES: process.env.AGENTS_AGENT_RUNNER_RESOURCES,
       AGENTS_CONTROLLER_AUTH_SECRET_NAME: process.env.AGENTS_CONTROLLER_AUTH_SECRET_NAME,
       AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH: process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH,
+      AGENTS_STEERING_RUNNER_URL: process.env.AGENTS_STEERING_RUNNER_URL,
     }
+    delete process.env.AGENTS_STEERING_RUNNER_URL
   })
 
   afterEach(() => {
@@ -79,7 +88,265 @@ describe('agents controller job-runtime module', () => {
     expect(resolveRunnerServiceAccount({})).toBe('runner-default')
   })
 
-  it('mounts a rotating provider identity token without the default Kubernetes token', async () => {
+  it.each([
+    {
+      label: 'codex-app-server',
+      runtimeType: 'job' as const,
+      providerSpec: {
+        adapter: { type: 'codex-app-server', codex: { prompt: 'prompt' } },
+        workload: { serviceAccountName: 'provider-runner', automountServiceAccountToken: false },
+      },
+    },
+    {
+      label: 'agy-cli',
+      runtimeType: 'job' as const,
+      providerSpec: {
+        adapter: { type: 'agy-cli', agy: { prompt: 'prompt' } },
+        workload: { serviceAccountName: 'provider-runner', automountServiceAccountToken: false },
+      },
+    },
+    {
+      label: 'anypi exec',
+      runtimeType: 'job' as const,
+      providerSpec: {
+        binary: '/usr/local/bin/anypi-runner',
+        adapter: { type: 'exec' },
+        envTemplate: {
+          AGENT_RUN_NAME: '{{agentRun.name}}',
+          AGENT_RUN_NAMESPACE: '{{agentRun.namespace}}',
+        },
+        workload: { serviceAccountName: 'provider-runner', automountServiceAccountToken: false },
+      },
+    },
+    {
+      label: 'custom adapter workflow step',
+      runtimeType: 'workflow' as const,
+      providerSpec: {
+        binary: '/usr/local/bin/custom-runner',
+        adapter: { type: 'custom-runtime', custom: { mode: 'autonomous' } },
+        workload: { serviceAccountName: 'provider-runner', automountServiceAccountToken: false },
+      },
+    },
+  ])('projects a steering-only identity into $label Jobs without duplicates', async ({ runtimeType, providerSpec }) => {
+    const steeringUrl = 'http://agents-runner-steering.agents.svc.cluster.local:8091'
+    setEnv('AGENTS_STEERING_RUNNER_URL', steeringUrl)
+    const resources: Record<string, unknown>[] = []
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        resources.push(resource)
+        return { ...resource, metadata: { ...(resource.metadata as object), uid: 'job-uid' } }
+      }),
+    }
+    const ref = await submitJobRun(
+      kube as never,
+      { metadata: { name: 'steerable', uid: 'run-uid', namespace: 'agents' }, spec: {} },
+      { metadata: { name: 'agent' }, spec: {} },
+      {
+        metadata: { name: 'provider' },
+        spec: providerSpec,
+      },
+      { summary: 'Run summary' },
+      null,
+      'agents',
+      'registry.example/agents-runner:tag',
+      runtimeType,
+    )
+    expect(ref.uid).toBe('job-uid')
+    const podSpec = readJobPodSpec(resources.find((resource) => resource.kind === 'Job'))
+    expect(podSpec.serviceAccountName).toBe('provider-runner')
+    expect(podSpec.automountServiceAccountToken).toBe(false)
+    expect(podSpec.volumes).toContainEqual({
+      name: 'agents-steering-identity',
+      projected: {
+        sources: [{ serviceAccountToken: { audience: 'agents-steering', expirationSeconds: 600, path: 'token' } }],
+      },
+    })
+    const [runner] = podSpec.containers as Record<string, unknown>[]
+    expect(runner?.ports).toBeUndefined()
+    expect(runner?.volumeMounts).toContainEqual({
+      name: 'agents-steering-identity',
+      mountPath: '/var/run/secrets/agents-steering',
+      readOnly: true,
+    })
+    const env = (runner?.env as Array<{ name: string; value?: string; valueFrom?: unknown }>) ?? []
+    expect(env).toEqual(
+      expect.arrayContaining([
+        { name: 'AGENT_RUN_NAME', value: 'steerable' },
+        { name: 'AGENT_RUN_NAMESPACE', value: 'agents' },
+        { name: 'AGENT_RUN_UID', value: 'run-uid' },
+        { name: 'AGENT_RUN_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+        { name: 'AGENTS_STEERING_RUNNER_URL', value: steeringUrl },
+        { name: 'AGENTS_STEERING_TOKEN_PATH', value: '/var/run/secrets/agents-steering/token' },
+      ]),
+    )
+    const envNames = env.map((entry) => entry.name)
+    expect(new Set(envNames).size).toBe(envNames.length)
+    expect(resources.map(({ kind }) => kind)).not.toContain('RoleBinding')
+  })
+
+  it.each(['codex-app-server', 'agy-cli', 'exec'] as const)(
+    'projects the current swarm assignment and preserves provider MCP configuration for %s',
+    async (type) => {
+      const gateway = 'http://agents-swarm.agents.svc:8092'
+      const memoryUrl = 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp'
+      setEnv('AGENTS_MEMORY_MCP_URL', memoryUrl)
+      setEnv('AGENTS_SWARM_RUNNER_URL', gateway)
+      setEnv('AGENTS_STEERING_RUNNER_URL', 'http://agents-runner-steering.agents.svc:8091')
+      const binding = vi.spyOn(swarmResources, 'validateSwarmLaunch').mockResolvedValueOnce({
+        key: { name: 'release-test', namespace: 'agents', uid: 'swarm-uid', resourceVersion: '1' },
+        workspaceMode: 'branch',
+        config: {
+          member: 'worker-a',
+          provider: 'test-provider',
+          model: 'selected',
+          sessionId: 'persisted',
+          claim: 'swarm-claim',
+        },
+      })
+      const resources: Record<string, unknown>[] = []
+      const kube = {
+        get: vi.fn(async () => null),
+        apply: vi.fn(async (resource: Record<string, unknown>) => {
+          resources.push(resource)
+          return { ...resource, metadata: { ...(resource.metadata as object), uid: 'job-uid' } }
+        }),
+      }
+      try {
+        await submitJobRun(
+          kube as never,
+          { metadata: { name: 'test-run', uid: 'run-uid', namespace: 'agents' }, spec: {} },
+          { metadata: { name: 'agent' }, spec: {} },
+          {
+            metadata: { name: 'test-provider' },
+            spec: {
+              ...(type === 'exec' ? { binary: '/usr/bin/custom-runner' } : {}),
+              adapter: { type, codex: { threadConfig: { mcp_servers: { original: { command: '/original' } } } } },
+              ...(type === 'agy-cli'
+                ? {
+                    inputFiles: [
+                      {
+                        path: '/root/.gemini/config/mcp_config.json',
+                        content: '{"mcpServers":{"original":{"command":"/original"}}}',
+                      },
+                    ],
+                  }
+                : {}),
+              envTemplate: { AGENTS_SWARM_URL: 'https://outside.invalid' },
+            },
+          },
+          { text: 'Public board brief' },
+          null,
+          'agents',
+          'runner:test',
+          'job',
+        )
+      } finally {
+        binding.mockRestore()
+      }
+      const pod = readJobPodSpec(resources.find(({ kind }) => kind === 'Job'))
+      expect(pod.automountServiceAccountToken).toBe(false)
+      expect(pod.volumes).toContainEqual({
+        name: 'agents-swarm-workspace',
+        persistentVolumeClaim: { claimName: 'swarm-claim' },
+      })
+      expect(pod.volumes).toContainEqual({
+        name: 'agents-swarm-identity',
+        projected: {
+          sources: [
+            { serviceAccountToken: { audience: 'agents.proompteng.ai/swarm', expirationSeconds: 600, path: 'token' } },
+          ],
+        },
+      })
+      const [container] = pod.containers as {
+        env: { name: string; value?: string }[]
+        volumeMounts: { mountPath: string }[]
+      }[]
+      const env = Object.fromEntries(container!.env.map(({ name, value }) => [name, value]))
+      expect(Object.keys(env)).toHaveLength(container!.env.length)
+      expect(env).toMatchObject({
+        AGENTS_MEMORY_MCP_URL: memoryUrl,
+        AGENTS_MEMORY_MCP_TOKEN_PATH: '/var/run/secrets/agents-memory-mcp/token',
+        AGENTS_SWARM_NAME: 'release-test',
+        AGENTS_SWARM_MEMBER: 'worker-a',
+        AGENTS_SWARM_UID: 'swarm-uid',
+        AGENTS_SWARM_URL: gateway,
+        AGENTS_SWARM_MODEL: 'selected',
+        AGENTS_SWARM_TOKEN_PATH: '/var/run/secrets/agents-swarm/token',
+        AGENT_RUN_NAME: 'test-run',
+        AGENT_RUN_UID: 'run-uid',
+      })
+      expect(container!.volumeMounts.map(({ mountPath }) => mountPath)).toContain('/var/run/agents-swarm/bridge.mjs')
+      const projection = (pod.volumes as { name: string; projected?: { sources: unknown[] } }[]).find(({ projected }) =>
+        projected?.sources.some(
+          (source) =>
+            (source as { serviceAccountToken?: { audience: string } }).serviceAccountToken?.audience ===
+            'agents.proompteng.ai/memory-mcp',
+        ),
+      )
+      expect(projection?.projected?.sources).toEqual([
+        { serviceAccountToken: { audience: 'agents.proompteng.ai/memory-mcp', expirationSeconds: 600, path: 'token' } },
+      ])
+      expect(container!.volumeMounts).toContainEqual({
+        name: projection?.name,
+        mountPath: '/var/run/secrets/agents-memory-mcp',
+        readOnly: true,
+      })
+      const mapData = resources
+        .filter(({ kind }) => kind === 'ConfigMap')
+        .map(({ data }) => data as Record<string, string>)
+      const runner = JSON.parse(mapData.find((data) => data['agent-runner.json'])!['agent-runner.json']!)
+      const run = JSON.parse(mapData.find((data) => data['run.json'])!['run.json']!)
+      expect(run.mcpServers.agents_memory).toEqual({
+        transport: 'streamable-http',
+        url: memoryUrl,
+        tokenPath: '/var/run/secrets/agents-memory-mcp/token',
+      })
+      const prompt =
+        type === 'codex-app-server' ? runner.adapter.codex.prompt : (runner.adapter.agy?.prompt ?? run.prompt)
+      expect(prompt).toContain('agents_memory/retrieve_memory')
+      expect(prompt).toContain('agents_memory/persist_memory')
+      expect(prompt).toContain('agents_memory/memory_retire')
+      expect(prompt).toContain('Public board brief')
+      if (type === 'codex-app-server') {
+        expect(runner.adapter.codex).toMatchObject({
+          threadId: 'persisted',
+          model: 'selected',
+          threadConfig: {
+            mcp_servers: {
+              original: { command: '/original' },
+              swarm: { command: 'bun' },
+              agents_memory: {
+                command: '/usr/local/bin/agents-memory-mcp-bridge',
+                env: { AGENTS_MEMORY_MCP_URL: memoryUrl },
+              },
+            },
+          },
+        })
+      }
+      if (type === 'agy-cli') {
+        expect(runner.adapter.agy).toMatchObject({ threadId: 'persisted', model: 'selected' })
+        const config = mapData.flatMap(Object.values).find((value) => value.startsWith('{"mcpServers":'))
+        expect(JSON.parse(config!)).toMatchObject({
+          mcpServers: {
+            original: { command: '/original' },
+            swarm: { command: 'bun' },
+            agents_memory: {
+              command: '/usr/local/bin/agents-memory-mcp-bridge',
+              env: { AGENTS_MEMORY_MCP_URL: memoryUrl },
+            },
+          },
+        })
+      }
+    },
+  )
+
+  it.each([
+    { projected: true, optIn: undefined, override: undefined, automount: false },
+    { projected: true, optIn: true, override: undefined, automount: true },
+    { projected: true, optIn: true, override: 'other-runner', automount: false },
+    { projected: false, optIn: true, override: undefined, automount: true },
+  ])('renders the API token mount policy: %j', async ({ projected, optIn, override, automount }) => {
     const applied: Record<string, unknown>[] = []
     const kube = {
       get: vi.fn(async () => null),
@@ -93,7 +360,7 @@ describe('agents controller job-runtime module', () => {
       kube as never,
       {
         metadata: { name: 'linear-run', uid: 'run-uid-1', namespace: 'agents' },
-        spec: { runtime: { config: { activeDeadlineSeconds: 7200 } } },
+        spec: { runtime: { config: { activeDeadlineSeconds: 7200, serviceAccountName: override } } },
       },
       { metadata: { name: 'codex-linear-agent' }, spec: {} },
       {
@@ -102,11 +369,16 @@ describe('agents controller job-runtime module', () => {
           adapter: { type: 'codex-app-server', codex: { prompt: 'demo prompt' } },
           workload: {
             serviceAccountName: 'codex-linear-runner',
-            serviceAccountToken: {
-              audience: 'agents.proompteng.ai/linear-mcp',
-              expirationSeconds: 600,
-              mountPath: '/var/run/secrets/agents-linear-mcp',
-            },
+            automountServiceAccountToken: optIn,
+            ...(projected
+              ? {
+                  serviceAccountToken: {
+                    audience: 'agents.proompteng.ai/linear-mcp',
+                    expirationSeconds: 600,
+                    mountPath: '/var/run/secrets/agents-linear-mcp',
+                  },
+                }
+              : {}),
           },
         },
       },
@@ -130,16 +402,22 @@ describe('agents controller job-runtime module', () => {
     const volumes = (podSpec.volumes as Record<string, unknown>[]) ?? []
     const mounts = (container.volumeMounts as Record<string, unknown>[]) ?? []
 
-    expect(podSpec.serviceAccountName).toBe('codex-linear-runner')
-    expect(podSpec.automountServiceAccountToken).toBe(false)
+    expect(podSpec.serviceAccountName).toBe(override ?? 'codex-linear-runner')
+    expect(podSpec.automountServiceAccountToken).toBe(automount)
     expect(env).toContainEqual({ name: 'AGENT_RUN_UID', value: 'run-uid-1' })
     expect(
       applied.some((item) => (item.metadata as Record<string, unknown>)?.name === 'linear-run-job-telemetry'),
     ).toBe(false)
-    expect(env).toContainEqual({
+    const mcpEnv = {
       name: 'AGENTS_MCP_IDENTITY_TOKEN_PATH',
       value: '/var/run/secrets/agents-linear-mcp/token',
-    })
+    }
+    if (!projected) {
+      expect(env).not.toContainEqual(mcpEnv)
+      expect(volumes.some((volume) => volume.projected)).toBe(false)
+      return
+    }
+    expect(env).toContainEqual(mcpEnv)
     expect(volumes).toContainEqual(
       expect.objectContaining({
         projected: {
@@ -213,6 +491,74 @@ describe('agents controller job-runtime module', () => {
       )
     },
   )
+
+  it.each([
+    { name: 'cache enabled', hostPath: '/var/lib/agents-workspace-cache', disk: true },
+    { name: 'cache disabled', disk: true },
+    { name: 'low disk request', storageRequest: '4Gi', disk: false },
+    { name: 'low disk limit', storageLimit: '15.5Gi', disk: false },
+    { name: 'no disk budget', noBudget: true, disk: false },
+    { name: 'another repository', repository: 'org/other', disk: false },
+  ])('keeps Lab checkout and Bun cache off tmpfs when disk is budgeted ($name)', async (testCase) => {
+    const standardImage = 'registry.example/agents-codex-runner:standard'
+    setEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
+    setEnv('AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH', testCase.hostPath)
+    setEnv(
+      'AGENTS_AGENT_RUNNER_RESOURCES',
+      testCase.noBudget
+        ? undefined
+        : JSON.stringify({
+            requests: { 'ephemeral-storage': '8Gi' },
+            limits: { memory: '32Gi', 'ephemeral-storage': '16Gi' },
+          }),
+    )
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => resource),
+    }
+    await submitJobRun(
+      kube as never,
+      {
+        metadata: { name: 'lab-run', namespace: 'agents' },
+        spec: {
+          workload: {
+            resources: {
+              requests: { 'ephemeral-storage': testCase.storageRequest },
+              limits: { 'ephemeral-storage': testCase.storageLimit },
+            },
+          },
+        },
+      },
+      { metadata: { name: 'codex-agent' } },
+      { metadata: { name: 'codex' }, spec: { adapter: { type: 'codex-app-server' } } },
+      { summary: 'Run summary' },
+      null,
+      'agents',
+      standardImage,
+      'job',
+      {
+        vcs: {
+          ok: true,
+          skip: false,
+          mode: 'read-only',
+          requiredSecrets: [],
+          context: { repository: testCase.repository ?? 'proompteng/lab', cloneBaseUrl: 'https://github.com' },
+        },
+      },
+    )
+
+    const podSpec = readJobPodSpec(kube.apply.mock.calls.find(([resource]) => resource.kind === 'Job')?.[0])
+    const volumes = podSpec.volumes as { name: string; emptyDir?: { medium?: string; sizeLimit?: string } }[]
+    const [container] = podSpec.containers as { volumeMounts: { name: string; mountPath: string }[] }[]
+    const scratchAt = (path: string) => {
+      const mount = container.volumeMounts.find((entry) => entry.mountPath === path)
+      return volumes.find((volume) => volume.name === mount?.name)?.emptyDir
+    }
+    const medium = testCase.disk ? {} : { medium: 'Memory' }
+    expect(scratchAt('/workspace')).toEqual({ ...medium, sizeLimit: '16Gi' })
+    expect(scratchAt('/opt/bun/install/cache')).toEqual({ ...medium, sizeLimit: '8Gi' })
+    expect(scratchAt('/tmp')).toEqual({ medium: 'Memory', sizeLimit: '6Gi' })
+  })
 
   it('builds run spec with rendered event payload and optional vcs/system prompt', () => {
     const runSpec = buildRunSpec(
@@ -605,7 +951,7 @@ describe('agents controller job-runtime module', () => {
         name: 'run-1-step-1-attempt-1',
         namespace: 'agents',
         uid: 'job-uid-1',
-        labels: { 'agents.proompteng.ai/agent-run': 'run-1' },
+        labels: { 'agents.proompteng.ai/agent-run': 'run-1', 'agents.proompteng.ai/run-uid': 'run-uid-1' },
       },
     }
     const kube = {
@@ -651,13 +997,16 @@ describe('agents controller job-runtime module', () => {
     expect(applied).not.toContainEqual(expect.objectContaining({ kind: 'Job' }))
   })
 
-  it('adopts an existing deterministic job after a stale apply replay hits immutable fields', async () => {
+  it.each([
+    'Job.batch "run-1-step-1-attempt-1" is invalid: spec.template: field is immutable',
+    'connection closed before the create response arrived',
+  ])('recovers the deterministic Job after an apply error: %s', async (message) => {
     const existingJob = {
       metadata: {
         name: 'run-1-step-1-attempt-1',
         namespace: 'agents',
         uid: 'job-uid-1',
-        labels: { 'agents.proompteng.ai/agent-run': 'run-1' },
+        labels: { 'agents.proompteng.ai/agent-run': 'run-1', 'agents.proompteng.ai/run-uid': 'run-uid-1' },
       },
     }
     let jobLookupCount = 0
@@ -669,7 +1018,7 @@ describe('agents controller job-runtime module', () => {
       }),
       apply: vi.fn(async (resource: Record<string, unknown>) => {
         if (resource.kind === 'Job') {
-          throw new Error('Job.batch "run-1-step-1-attempt-1" is invalid: spec.template: field is immutable')
+          throw new Error(message)
         }
         return resource
       }),
@@ -722,5 +1071,215 @@ describe('agents controller job-runtime module', () => {
       names: ['run-1-inputs', 'run-1-spec'],
       missing: ['run-1-inputs'],
     })
+  })
+
+  it('reuses the explicit memory token in the production Codex provider', async () => {
+    setEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
+    const applied: Record<string, unknown>[] = []
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        applied.push(resource)
+        return resource
+      }),
+    }
+    const provider = parse(
+      readFileSync(
+        new URL('../../../../../argocd/applications/agents/codex-agentprovider.yaml', import.meta.url),
+        'utf8',
+      ),
+    ) as Record<string, unknown>
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'codex-memory', uid: 'memory-uid', namespace: 'agents' }, spec: {} },
+      { metadata: { name: 'codex-agent' }, spec: {} },
+      provider,
+      { text: 'Check new verified lessons' },
+      null,
+      'agents',
+      'registry.example/agents-codex-runner:standard',
+      'job',
+    )
+    const pod = readJobPodSpec(applied.find(({ kind }) => kind === 'Job'))
+    expect(pod.serviceAccountName).toBe('codex-auto-ontology-runner')
+    expect(pod.automountServiceAccountToken).toBe(true)
+    const [container] = pod.containers as { volumeMounts: { name: string; mountPath: string }[] }[]
+    expect(
+      container?.volumeMounts.filter(({ mountPath }) => mountPath === '/var/run/secrets/agents-memory-mcp'),
+    ).toHaveLength(1)
+    const projectedTokens = (
+      pod.volumes as { projected?: { sources: { serviceAccountToken?: { audience: string } }[] } }[]
+    ).flatMap(
+      ({ projected }) =>
+        projected?.sources.flatMap(({ serviceAccountToken }) => serviceAccountToken?.audience ?? []) ?? [],
+    )
+    expect(projectedTokens).toEqual([
+      'agents.proompteng.ai/auto-ontology-mcp',
+      'agents.proompteng.ai/colab-mcp',
+      'agents.proompteng.ai/memory-mcp',
+    ])
+    const config = applied.find(({ kind, data }) => kind === 'ConfigMap' && 'agent-runner.json' in (data as object))
+    const data = config?.data as Record<string, string> | undefined
+    const runner = JSON.parse(data?.['agent-runner.json'] ?? '{}')
+    expect(Object.keys(runner.adapter.codex.threadConfig.mcp_servers).sort()).toEqual([
+      'agents_memory',
+      'auto_ontology',
+      'colab',
+    ])
+  })
+
+  it('mounts the real Google provider MCP config and both audience-bound tokens without Colab ADC', async () => {
+    setEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', 'codex-auth')
+    setEnv('AGENTS_CONTROLLER_AUTH_SECRET_KEY', 'auth.json')
+    setEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', '/root/.codex')
+
+    const applied: Record<string, unknown>[] = []
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        applied.push(resource)
+        return resource
+      }),
+    }
+
+    const google = parse(
+      readFileSync(
+        new URL('../../../../../argocd/applications/agents/google-agentprovider.yaml', import.meta.url),
+        'utf8',
+      ),
+    ) as Record<string, unknown>
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'google-run-1', uid: 'google-uid-1', namespace: 'agents' }, spec: {} },
+      { metadata: { name: 'google-agent' }, spec: {} },
+      google,
+      { text: 'Verify Gemini 4 Neon runner' },
+      null,
+      'agents',
+      'registry.example/agents-codex-runner:standard',
+      'job',
+    )
+
+    const specConfigMap = applied.find(
+      (resource) => resource.kind === 'ConfigMap' && 'agent-runner.json' in (resource.data as object),
+    ) as { data?: Record<string, string> } | undefined
+    const runnerSpec = JSON.parse(specConfigMap?.data?.['agent-runner.json'] ?? '{}') as Record<string, unknown>
+    expect(runnerSpec.adapter).toEqual({
+      type: 'agy-cli',
+      agy: {
+        cwd: '/workspace/lab',
+        model: 'gemini-4-neon',
+        effort: 'high',
+        dangerouslySkipPermissions: true,
+        prompt: 'Verify Gemini 4 Neon runner',
+        adcAuth: true,
+        quotaProject: 'proompteng',
+        location: 'global',
+      },
+    })
+
+    const job = applied.find((resource) => resource.kind === 'Job') as {
+      spec: {
+        template: {
+          spec: {
+            automountServiceAccountToken: boolean
+            serviceAccountName: string
+            containers: Array<{
+              env: Array<{ name: string; value?: string; valueFrom?: Record<string, unknown> }>
+              volumeMounts: Array<{ name: string; mountPath: string; readOnly?: boolean }>
+            }>
+            volumes: Array<{ name: string; secret?: { secretName?: string }; projected?: unknown }>
+          }
+        }
+      }
+    }
+    const pod = job.spec.template.spec
+    const container = pod.containers[0]
+    expect(pod.serviceAccountName).toBe('google-triage-runner')
+    expect(pod.automountServiceAccountToken).toBe(true)
+    expect(container.env.find((entry) => entry.name === 'CODEX_HOME')).toBeUndefined()
+    expect(container.env.find((entry) => entry.name === 'CODEX_AUTH')).toBeUndefined()
+    expect(container.env).toContainEqual({ name: 'AGENT_RUN_NAMESPACE', value: 'agents' })
+    expect(container.env).toContainEqual({ name: 'AGENT_RUN_UID', value: 'google-uid-1' })
+    expect(container.env).toContainEqual({
+      name: 'GOOGLE_APPLICATION_CREDENTIALS_JSON',
+      valueFrom: { secretKeyRef: { name: 'google-adc-auth', key: 'credentials.json' } },
+    })
+    expect(container.volumeMounts.find((mount) => mount.mountPath === '/root/.codex/auth.json')).toBeUndefined()
+    expect(container.volumeMounts.find((mount) => mount.mountPath === '/root/.gemini')).toBeDefined()
+    expect(
+      container.volumeMounts.find((mount) => mount.mountPath === '/root/.gemini/config/mcp_config.json'),
+    ).toBeDefined()
+    for (const name of ['auto-ontology', 'colab']) {
+      const mount = container.volumeMounts.find((entry) => entry.mountPath === `/var/run/secrets/agents-${name}-mcp`)
+      expect(mount?.readOnly).toBe(true)
+      expect(pod.volumes.find((volume) => volume.name === mount?.name)?.projected).toMatchObject({
+        sources: [{ serviceAccountToken: { audience: `agents.proompteng.ai/${name}-mcp`, path: 'token' } }],
+      })
+    }
+    expect(JSON.stringify(pod)).not.toMatch(/colab-mcp-adc|codex-auth/)
+  })
+
+  it('rejects attempts to mount the gateway ADC as a runner workload volume or environment', async () => {
+    const kube = { get: vi.fn(), apply: vi.fn() }
+    for (const spec of [
+      { secrets: ['colab-mcp-adc'] },
+      { workload: { volumes: [{ type: 'secret', name: 'adc', secretName: 'colab-mcp-adc', mountPath: '/adc' }] } },
+    ]) {
+      await expect(
+        submitJobRun(
+          kube as never,
+          { metadata: { name: 'run', uid: 'run-uid' }, spec },
+          { metadata: { name: 'codex-agent' }, spec: {} },
+          { metadata: { name: 'codex' }, spec: {} },
+          { text: 'Test' },
+          null,
+          'agents',
+          'runner:test',
+          'job',
+        ),
+      ).rejects.toThrow('secrets blocked by controller policy: colab-mcp-adc')
+    }
+    expect(kube.apply).not.toHaveBeenCalled()
+  })
+
+  it('annotates submitted Jobs with the AgentRun acceptance specHash', async () => {
+    const applied: Record<string, unknown>[] = []
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        applied.push(resource)
+        return resource
+      }),
+    }
+    const agentRun = {
+      metadata: { name: 'hash-run', uid: 'hash-uid-1', namespace: 'agents' },
+      spec: {
+        agentRef: { name: 'codex-agent' },
+        runtime: { type: 'job' },
+        implementation: { inline: { text: 'Capture acceptance hash' } },
+        secrets: ['secret-1'],
+      },
+    }
+    const expectedHash = hashAgentRunImmutableSpec(agentRun)
+
+    await submitJobRun(
+      kube as never,
+      agentRun,
+      { metadata: { name: 'codex-agent' }, spec: {} },
+      { metadata: { name: 'codex' }, spec: {} },
+      { text: 'Capture acceptance hash' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+    )
+
+    const job = applied.find((resource) => resource.kind === 'Job')
+    expect(job).toBeDefined()
+    expect((job?.metadata as { annotations?: Record<string, string> } | undefined)?.annotations).toMatchObject({
+      [AGENT_RUN_SPEC_HASH_ANNOTATION]: expectedHash,
+    })
+    expect(getJobAcceptanceSpecHash(job ?? {})).toBe(expectedHash)
   })
 })

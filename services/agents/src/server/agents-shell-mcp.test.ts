@@ -376,6 +376,8 @@ describe('agents-shell MCP tools', () => {
         'cancel_agent_run',
         'get_agent_run',
         'get_agent_run_logs',
+        'inspect_agent_run',
+        'steer_agent_run',
       ].sort(),
     )
 

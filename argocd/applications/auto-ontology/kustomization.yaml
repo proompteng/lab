@@ -4,7 +4,17 @@ namespace: auto-ontology
 resources:
   - sealedsecret.yaml
   - mcp.yaml
+  - oauth-discovery.yaml
   - tailscale-ingress.yaml
+configMapGenerator:
+  - name: auto-ontology-sql-routing
+    files:
+      - sql-routing.patch
+      - non-reasoning-thinking.patch
+      - entity-coverage-non-reasoning.patch
+  - name: auto-ontology-oauth-discovery
+    files:
+      - haproxy.cfg=oauth-discovery.cfg
 helmCharts:
   - name: auto-ontology
     releaseName: auto-ontology
@@ -13,6 +23,16 @@ helmCharts:
     repo: https://helm.ngc.nvidia.com/nvidia
     valuesFile: values.yaml
 patches:
+  - path: ingestion-timeout.patch.yaml
+  - path: sql-routing-deployment.patch.yaml
+  # Helm emits this Deployment without a namespace. Match the generated ConfigMap for hash rewriting.
+  - target:
+      kind: Deployment
+      name: auto-ontology
+    patch: |-
+      - op: add
+        path: /metadata/namespace
+        value: auto-ontology
   - target:
       kind: Service
       name: frontend
@@ -32,6 +52,7 @@ patches:
           spec:
             containers:
               - name: postgres
+                args: ["-c", "synchronous_commit=off"]
                 env:
                   - name: PGDATA
                     $patch: delete
@@ -40,3 +61,25 @@ patches:
                     $patch: delete
                   - name: data
                     mountPath: /var/lib/postgresql
+
+replacements:
+  - source:
+      kind: Deployment
+      name: ingestion
+      fieldPath: spec.template.spec.containers.[name=ingestion].image
+    targets:
+      - select:
+          kind: Deployment
+          name: ingestion
+        fieldPaths:
+          - spec.template.spec.initContainers.[name=configure-nvidia-timeout].image
+  - source:
+      kind: Deployment
+      name: auto-ontology
+      fieldPath: spec.template.spec.containers.[name=backend].image
+    targets:
+      - select:
+          kind: Deployment
+          name: auto-ontology
+        fieldPaths:
+          - spec.template.spec.initContainers.[name=copy-sql-runtime].image

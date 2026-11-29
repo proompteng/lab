@@ -17,8 +17,20 @@
       "pattern": "^runner-image(?: \\(.*\\))?(?: /.*)?$"
     },
     {
+      "id": "smoke-runner-image",
+      "pattern": "^smoke-runner-image(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
+      "id": "anypi-image",
+      "pattern": "^anypi-image(?: \\(.*\\))?$"
+    },
+    {
       "id": "write-values",
       "pattern": "^write-values(?: \\(.*\\))?$"
+    },
+    {
+      "id": "publish-kargo-receipts",
+      "pattern": "^publish-kargo-receipts(?: \\(.*\\))?$"
     }
   ],
   "arc-placement-acceptance.yml": [
@@ -89,6 +101,10 @@
       "pattern": "^changes(?: \\(.*\\))?$"
     },
     {
+      "id": "fast-checks",
+      "pattern": "^fast-checks(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
       "id": "formal-verification",
       "pattern": "^formal-verification(?: \\(.*\\))?(?: /.*)?$"
     },
@@ -99,6 +115,10 @@
     {
       "id": "gepa",
       "pattern": "^gepa(?: \\(.*\\))?$"
+    },
+    {
+      "id": "research",
+      "pattern": "^research(?: \\(.*\\))?$"
     },
     {
       "id": "unit-tests",
@@ -311,6 +331,10 @@
   ],
   "ofz.yaml": [
     {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
+    {
       "id": "validate",
       "pattern": "^validate(?: \\(.*\\))?$"
     },
@@ -338,6 +362,10 @@
     }
   ],
   "opencode-build-push.yml": [
+    {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
     {
       "id": "image",
       "pattern": "^image(?: \\(.*\\))?(?: /.*)?$"
@@ -399,6 +427,30 @@
     {
       "id": "agents-full",
       "pattern": "^Agents full CI(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
+      "id": "jangar",
+      "pattern": "^Jangar CI(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
+      "id": "bumba",
+      "pattern": "^Bumba CI(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
+      "id": "froussard",
+      "pattern": "^Froussard CI(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
+      "id": "oirat",
+      "pattern": "^Oirat CI(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
+      "id": "signal-publisher",
+      "pattern": "^Signal publisher CI(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
+      "id": "ofz-pr",
+      "pattern": "^Ofz PR authorization(?: \\(.*\\))?(?: /.*)?$"
     },
     {
       "id": "bayn",
@@ -511,6 +563,10 @@
   ],
   "tengri-images.yml": [
     {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
+    {
       "id": "validate",
       "pattern": "^Validate Tengri and Nanoagent(?: \\(.*\\))?(?: /.*)?$"
     },
@@ -525,6 +581,10 @@
   ],
   "torghut-build-push.yaml": [
     {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
+    {
       "id": "nix-image",
       "pattern": "^nix-image(?: \\(.*\\))?(?: /.*)?$"
     }
@@ -537,11 +597,19 @@
   ],
   "torghut-notebook-build-push.yaml": [
     {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
+    {
       "id": "nix-image",
       "pattern": "^nix-image(?: \\(.*\\))?(?: /.*)?$"
     }
   ],
   "torghut-ta-build-push.yaml": [
+    {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
     {
       "id": "nix-image",
       "pattern": "^nix-image(?: \\(.*\\))?(?: /.*)?$"
@@ -554,6 +622,10 @@
     }
   ],
   "torghut-ws-build-push.yaml": [
+    {
+      "id": "changes",
+      "pattern": "^changes(?: \\(.*\\))?$"
+    },
     {
       "id": "nix-image",
       "pattern": "^nix-image(?: \\(.*\\))?(?: /.*)?$"
