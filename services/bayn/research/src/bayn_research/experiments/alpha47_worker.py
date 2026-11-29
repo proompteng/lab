@@ -37,7 +37,7 @@ from bayn_research.experiments.alpha47_protocol import (
 from bayn_research.models.alpha42_features import BLOCK_LENGTH, BOOTSTRAP_DRAWS, CADENCE, EMBARGO, PURGE, SEEDS, WARMUP
 from bayn_research.models.alpha47_cuda import Experts, blend
 from bayn_research.playground import cli
-from bayn_research.playground.dev_pack import ROOT, sha256_file
+from bayn_research.playground.dev_pack import ROOT, SCHEMA, sha256_file
 from bayn_research.validation.cpcv import compute_pbo, deflated_sharpe_ratio, generate_cpcv_splits
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
@@ -79,19 +79,24 @@ def canonical_trials():
     return {label: partial(_builders.build, i) for i, label in enumerate(LABELS)}
 
 
-def canonical(root, panel, binding, builders):
-    global _builders
+def canonical_pack(root, panel, binding):
     view = calendar_view(panel, root / "review", binding["pack_sha256"], experiment="alpha47")
     witness = root / "calendar.parquet"
     if sha256_file(witness) != binding["calendar_sha256"]:
         raise ValueError("archive calendar witness digest mismatch")
     shutil.copyfile(witness, view.path / "intraday.parquet")
+    view.manifest["schema"] = SCHEMA
     view.manifest["files"]["intraday.parquet"] = binding["calendar_sha256"]
     manifest = view.path / "manifest.json"
     write_json(manifest, view.manifest)
     pack = root / sha256_file(manifest)
     view.path.rename(pack)
+    return pack
 
+
+def canonical(root, panel, binding, builders):
+    global _builders
+    pack = canonical_pack(root, panel, binding)
     # The CLI's revision check must see the actual committed Git object in the isolated ZIP checkout.
     if root not in ROOT.parents:
         raise ValueError("canonical CLI must run from the isolated worker")
