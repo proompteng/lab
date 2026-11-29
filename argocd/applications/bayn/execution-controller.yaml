@@ -59,7 +59,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: execution-controller
-          image: registry.ide-newton.ts.net/lab/bayn@sha256:4a4c874d23d28478adc50d860e84194f84f632307d46a644f2c239e4780a12a8
+          image: registry.ide-newton.ts.net/lab/bayn@sha256:1a88485e9783b61f64c5bdf842b1860e3858f73db1bb58219d06e05b5ad032b9
           imagePullPolicy: IfNotPresent
           command:
             - node
@@ -75,7 +75,7 @@ spec:
             - name: BAYN_REPORTING_ALLOWED
               value: "false"
             - name: BAYN_CODE_REVISION
-              value: 1cac37a7aa1dc58afc9ffaa5a601dad830712a5f
+              value: 01558f8917ebe91b2c727b0f6b3336293ff8818c
             - name: BAYN_GLITCHTIP_DSN
               valueFrom:
                 configMapKeyRef:
@@ -84,7 +84,7 @@ spec:
             - name: BAYN_IMAGE_REPOSITORY
               value: registry.ide-newton.ts.net/lab/bayn
             - name: BAYN_IMAGE_DIGEST
-              value: sha256:4a4c874d23d28478adc50d860e84194f84f632307d46a644f2c239e4780a12a8
+              value: sha256:1a88485e9783b61f64c5bdf842b1860e3858f73db1bb58219d06e05b5ad032b9
             # Bind the replacement to the exact immutable execution generation
             # currently owned by the active controller. The deployment stays
             # read-only; only the sealed, validated research mandate can
