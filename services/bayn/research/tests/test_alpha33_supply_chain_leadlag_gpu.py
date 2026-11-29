@@ -116,6 +116,19 @@ def test_strict_rolling_lag_and_purged_labels_survive_fresh_future_shock(equity_
     assert np.any(weights[pivot + 1 :] != new_weights[pivot + 1 :])
 
 
+def test_stock_projection_is_bitwise_invariant_to_pack_column_layout(equity_panel):
+    pytest.importorskip("torch")
+    dates, symbols, bars = equity_panel
+    # The canonical pack selects stock columns with NumPy advanced indexing and keeps VWAP.
+    mixed = np.concatenate([bars, bars[..., :1]], axis=-1)
+    strided = mixed[:, list(range(len(symbols)))]
+    assert not strided.flags.c_contiguous
+    contiguous = compute(equity_panel)
+    projected = compute((dates, symbols, strided))
+    assert contiguous[3].tobytes() == projected[3].tobytes()
+    assert contiguous[4].tobytes() == projected[4].tobytes()
+
+
 @pytest.mark.parametrize("neutrality", ["dollar_beta", "sector_beta"])
 def test_target_neutrality_and_variance_cap_after_turnover_deadband(equity_panel, neutrality):
     pytest.importorskip("torch")
@@ -138,6 +151,22 @@ def test_target_neutrality_and_variance_cap_after_turnover_deadband(equity_panel
         np.array([[1.0, -1.0]]), np.ones((1, 2)), np.ones((1, 2)), mask, (np.array([0, 1]),), full_gross=True
     )
     np.testing.assert_array_equal(out, [[0.0, 0.0]])
+
+
+def test_variance_cap_iterations_cannot_change_an_already_feasible_prefix():
+    small = np.sqrt(8.1 / 20)
+    signals = np.array([[1.0, -1.0, *([small, -small] * 10)], [1.0, -1.0] * 11])
+    sigma = np.ones_like(signals)
+    beta = np.zeros_like(signals)
+    eligible = np.ones_like(signals, dtype=bool)
+    group = (np.arange(signals.shape[1]),)
+    before = model.risk_weights(signals, sigma, beta, eligible, group, full_gross=True)
+    shock = signals.copy()
+    shock[1, 2:] = 0
+    after = model.risk_weights(shock, sigma, beta, eligible, group, full_gross=True)
+    assert after[1].sum() == 0 and not after[1].any()
+    np.testing.assert_array_equal(before[0], after[0])
+    assert before[0].tobytes() == after[0].tobytes()
 
 
 @pytest.mark.parametrize("held_before_gap", [False, True])
@@ -165,6 +194,20 @@ def test_rtx_unquoted_neither_trades_an_old_holding_nor_partially_admits_a_new_b
     assert result.stale_holding_days[0, 2:4].all() == held_before_gap
     assert np.all(result.order_units[0, 4] != 0)
     np.testing.assert_allclose(result.order_units[0, 4].sum(), 0, atol=1e-12)
+    shock = bars.copy()
+    shock[4, :, 3] *= [1.3, 0.9]
+    alternative = OpeningReplay(dates, shock).run(
+        aims,
+        (5,),
+        annual_borrow=0.005,
+        long_only=None,
+        rebalance_mask=mask,
+        defer_unquoted=True,
+        record_order_units=True,
+    )
+    assert alternative.order_units is not None
+    assert alternative.order_units[0, :5].tobytes() == result.order_units[0, :5].tobytes()
+    assert alternative.returns[0, 4] != result.returns[0, 4]
 
 
 def test_cuda_matches_cpu_for_full_ridge_targets_and_next_open_returns(equity_panel, monkeypatch):

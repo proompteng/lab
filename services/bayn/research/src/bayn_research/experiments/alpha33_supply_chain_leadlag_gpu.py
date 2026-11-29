@@ -124,7 +124,8 @@ def sector_columns(symbols: tuple[str, ...]) -> dict[str, np.ndarray]:
 
 
 def features(bars: np.ndarray, groups: dict[str, np.ndarray]) -> Panel:
-    opened, high, low, close, volume = bars[..., :5].transpose(2, 0, 1)
+    # Mixed-column pack slices must give reductions the same layout as the CUDA input.
+    opened, high, low, close, volume = np.ascontiguousarray(bars[..., :5]).transpose(2, 0, 1)
     returns = np.diff(np.log(close), axis=0, prepend=np.full_like(close[:1], np.nan))
     momentum = _sum_window(returns, MOMENTUM)
     known = np.isfinite(returns)
@@ -287,9 +288,11 @@ def risk_weights(
     z = neutral(signal)
     for _ in range(24):
         cap = max_risk(z)
-        if not (np.abs(z) > cap).any():
+        violating = (np.abs(z) > cap).any(axis=1)
+        if not violating.any():
             break
-        z = neutral(np.clip(z, -0.98 * cap, 0.98 * cap))
+        # Do not reproject a feasible row because a later session needs another pass.
+        z[violating] = neutral(np.clip(z, -0.98 * cap, 0.98 * cap))[violating]
     bad = (np.abs(z) > max_risk(z)).any(axis=1)
     z[bad] = 0  # A book with no feasible result does not get a looser cap.
     weights = z * inv

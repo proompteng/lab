@@ -17,8 +17,8 @@
     "crypto": 0,
     "sealed_looks": 0
   },
-  "strategy_sha256": "9222c7ac5e464526c074f92a0556780914d7399dcde25f80ac28dc8718359399",
-  "workload_sha256": "32a20a8829acdacfeb6b68a4cd03ab5e9d2d74ed2a1aa301475caed7e299a484",
+  "strategy_sha256": "cdb17ae106fd091b7b982a125164a94841e77ad59b61ef719b94f23f429913ad",
+  "workload_sha256": "adc6d22ebbdeb355c09a1056f01327216cc2f1cd89e6f3997f1b59bbf5e20a6e",
   "trial_ids": [
     "combined-R10-dollar_beta",
     "combined-R10-sector_beta",
@@ -108,5 +108,9 @@
     "decay_return_bound_micros": 250000,
     "decay_bet_micros": 1000000,
     "decay_threshold_multiplier": 2
+  },
+  "amendment": {
+    "initial_registration_commit": "fe62da695fbdc82366a9c76d2540f161a71a3ccb",
+    "reason": "The initial result failed the bitwise prefix gate and did not reproduce across mixed-pack and equity-only array layouts. Freeze feasible risk rows before another date is clipped and canonicalize OHLCV layout. No grid, primary, parameter, cost or gate changed; the first run is excluded."
   }
 }

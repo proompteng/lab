@@ -40,6 +40,7 @@ PRIMARY_INDEX = TRIAL_IDS.index(PRIMARY)
 class Replay(NamedTuple):
     returns: np.ndarray
     selected: tuple[np.ndarray, np.ndarray]
+    target_audits: dict[str, dict]
 
 
 class Sweep(NamedTuple):
@@ -68,13 +69,18 @@ def family(
     groups: dict[str, np.ndarray],
     graphs: dict[int, Graph],
     fees: tuple[int, ...] = FEES,
+    *,
+    audit: bool = False,
 ) -> Replay:
     scorers = {cadence: graph_scores(panel.momentum, graph) for cadence, graph in graphs.items()}
     values = []
     selected = None
+    audits = {}
     for label in TRIAL_IDS:
         signal, cadence, neutrality = GRID[label]
         aims, mask = positions(panel, scorers[cadence], groups, signal, cadence, neutrality)
+        if audit:
+            audits[label] = target_audit(aims, panel, groups, sector_neutral=neutrality == "sector_beta")
         values.append(
             tape.run(aims, fees, annual_borrow=BORROW, long_only=None, rebalance_mask=mask, defer_unquoted=True).returns
         )
@@ -82,12 +88,12 @@ def family(
             selected = (aims, mask)
     if selected is None:
         raise ValueError("selected trial missing from the preregistered family")
-    return Replay(np.stack(values, axis=1), selected)
+    return Replay(np.stack(values, axis=1), selected, audits)
 
 
 def study(dates, symbols, bars, panel, groups, graphs, device: str) -> Sweep:
     tape = OpeningReplay(dates, bars[..., :4])
-    full = family(tape, panel, groups, graphs)
+    full = family(tape, panel, groups, graphs, audit=True)
     folds = generate_cpcv_splits(len(dates), k_test_groups=TEST_GROUPS, purge_sessions=PURGE, embargo_sessions=EMBARGO)
     train_sr = np.empty((len(FEES), len(folds), len(TRIAL_IDS)))
     test_sr = np.empty_like(train_sr)
@@ -119,7 +125,7 @@ def study(dates, symbols, bars, panel, groups, graphs, device: str) -> Sweep:
     return Sweep(full, train_sr, test_sr, omitted)
 
 
-def target_audit(weights: np.ndarray, panel: Panel, groups: dict[str, np.ndarray]) -> dict:
+def target_audit(weights: np.ndarray, panel: Panel, groups: dict[str, np.ndarray], *, sector_neutral: bool) -> dict:
     risk = (np.nan_to_num(panel.sigma) * weights) ** 2
     total = risk.sum(axis=1, keepdims=True)
     shares = np.divide(risk, total, out=np.zeros_like(risk), where=total > 0)
@@ -132,11 +138,12 @@ def target_audit(weights: np.ndarray, panel: Panel, groups: dict[str, np.ndarray
         "names_with_nonzero_target": int(np.any(weights != 0, axis=0).sum()),
     }
     if (
-        max(result[key] for key in ("max_dollar_residual", "max_beta_residual", "max_sector_residual")) > 1e-10
+        max(result["max_dollar_residual"], result["max_beta_residual"]) > 1e-10
+        or (sector_neutral and result["max_sector_residual"] > 1e-10)
         or result["max_diagonal_variance_share"] > VARIANCE_CAP + 1e-12
         or result["max_gross"] > 1 + 1e-12
     ):
-        raise ValueError("selected GPU targets violate preregistered risk constraints")
+        raise ValueError("targets violate preregistered risk constraints")
     return result
 
 
@@ -172,11 +179,42 @@ def _cpcv_receipt(sweep: Sweep) -> dict:
         results[str(fee)] = {
             "pbo": result.pbo if complete else None,
             "complete_folds": complete,
+            "undefined_training_sharpes": int((~np.isfinite(before)).sum()),
+            "undefined_test_sharpes": int((~np.isfinite(after)).sum()),
             "oos_sharpes_by_trial": {
                 label: [float(x) if np.isfinite(x) else None for x in after[:, i]] for i, label in enumerate(TRIAL_IDS)
             },
         }
     return results
+
+
+def summary(sweep: Sweep, baseline: np.ndarray) -> dict:
+    selected_net = sweep.full.returns[0, PRIMARY_INDEX]
+    incumbent = baseline.mean(axis=1)
+    marginal = np.log1p(0.75 * incumbent + 0.25 * selected_net) - np.log1p(incumbent)
+    return {
+        "targets": sweep.full.target_audits,
+        "cpcv": _cpcv_receipt(sweep),
+        "full_trial_sharpes": {
+            label: {str(fee): annualized_sharpe(sweep.full.returns[i, j]) for i, fee in enumerate(FEES)}
+            for j, label in enumerate(TRIAL_IDS)
+        },
+        "leave_one_sector_out": {
+            sector: {str(fee): performance(r[i], 252) for i, fee in enumerate(FEES)}
+            for sector, r in sweep.omitted.items()
+        },
+        "fixed_25pct_marginal_log_growth_5bp": float(marginal.sum()),
+    }
+
+
+def cpu_reference(source) -> dict:
+    dates, symbols, bars, baseline = read_equities(source)
+    groups = sector_columns(symbols)
+    panel = features(bars, groups)
+    train = np.ones(len(dates), dtype=bool)
+    graphs = {cadence: fit_graph(panel, train, cadence, "cpu") for cadence in (10, 21)}
+    result = study(dates, symbols, bars, panel, groups, graphs, "cpu")
+    return {"schema": "bayn.alpha33.cpu-reference.v1", **summary(result, baseline)}
 
 
 def run_remote(source, checkpoint: Path, expected_accelerator: str, payload_sha256: str) -> dict:
@@ -236,7 +274,6 @@ def run_remote(source, checkpoint: Path, expected_accelerator: str, payload_sha2
             raise ValueError(f"CPU/CUDA parity failure: {parity}")
 
         selected, mask = gpu.full.selected
-        audit = target_audit(selected, panel, groups)
         pivot = len(dates) // 2
         shocked = bars.copy()
         rng = np.random.default_rng(1933)
@@ -275,8 +312,6 @@ def run_remote(source, checkpoint: Path, expected_accelerator: str, payload_sha2
         test_sharpe=gpu.test_sr,
         **arrays,
     )
-    selected_net = gpu.full.returns[0, PRIMARY_INDEX]
-    marginal = np.log1p(0.75 * baseline.mean(axis=1) + 0.25 * selected_net) - np.log1p(baseline.mean(axis=1))
     return {
         "schema": "bayn.alpha33.cuda-receipt.v1",
         "payload_sha256": payload_sha256,
@@ -295,19 +330,9 @@ def run_remote(source, checkpoint: Path, expected_accelerator: str, payload_sha2
             "sweep_speedup": cpu_seconds / cuda_seconds,
         },
         "parity": parity,
-        "targets": audit,
         "weights_sha256": hashlib.sha256(selected.tobytes() + mask.tobytes()).hexdigest(),
         "cuda_prefix_probe": {"first_shocked_bar": str(dates[pivot]), "bitwise_through_shocked_bar": True},
-        "cpcv": _cpcv_receipt(gpu),
-        "full_trial_sharpes": {
-            label: {str(fee): annualized_sharpe(gpu.full.returns[i, j]) for i, fee in enumerate(FEES)}
-            for j, label in enumerate(TRIAL_IDS)
-        },
-        "leave_one_sector_out": {
-            sector: {str(fee): performance(r[i], 252) for i, fee in enumerate(FEES)}
-            for sector, r in gpu.omitted.items()
-        },
-        "fixed_25pct_marginal_log_growth_5bp": float(marginal.sum()),
+        **summary(gpu, baseline),
         "checkpoint": {
             "bytes": checkpoint.stat().st_size,
             "sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),

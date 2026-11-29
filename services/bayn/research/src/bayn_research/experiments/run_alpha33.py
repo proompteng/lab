@@ -188,9 +188,18 @@ def main() -> None:
     gpu.add_argument("equities", type=Path)
     gpu.add_argument("output", type=Path)
     gpu.add_argument("--l4-allocation-rejection", choices=sorted(ALLOCATION_REJECTIONS))
+    cpu = sub.add_parser("cpu-reference")
+    cpu.add_argument("equities", type=Path)
+    cpu.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.command == "prepare":
         print(json.dumps(prepare(args.pack, args.sector_manifest, args.equities)))
+    elif args.command == "cpu-reference":
+        registration = read_registration(args.equities)
+        receipt = workload.cpu_reference(args.equities)
+        receipt["registration_sha256"] = sha256_file(REGISTRATION)
+        receipt["data"] = registration["data"]
+        write_json(args.output, receipt)
     else:
         accelerator = "T4" if args.l4_allocation_rejection else "L4"
         receipt = asyncio.run(run_colab(args.equities, args.output, accelerator))
