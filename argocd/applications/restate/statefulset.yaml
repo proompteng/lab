@@ -25,6 +25,7 @@ spec:
         app: restate
       annotations:
         kubectl.kubernetes.io/default-container: restate
+        restate.proompteng.ai/node-config-sha256: "2942be8c19876149e74ecf1d4a980434cf48ad1d9409a9a92301fb43d56cd7e4"
     spec:
       serviceAccountName: restate
       tolerations:
