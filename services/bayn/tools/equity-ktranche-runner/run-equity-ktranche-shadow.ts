@@ -200,6 +200,7 @@ export const planEquityKTrancheShadow = (
   rawInput: unknown,
   options: Pick<ShadowOptions, 'profile' | 'capitalBudgetCents'> & {
     readonly requireSteadyK4?: boolean
+    readonly stateFileOwned?: boolean
     readonly persistedPhaseState?: EquityKTranchePhaseStateFile
   },
   timestamp: string,
@@ -217,6 +218,14 @@ export const planEquityKTrancheShadow = (
     const policy = yield* resolvePolicy(options.profile)
 
     let priorSamePhaseTranches: readonly (readonly number[])[]
+    if (options.stateFileOwned === true && decoded.priorSamePhaseTranches !== undefined) {
+      return yield* Result.fail(
+        failure(
+          'state',
+          'Cannot supply both --state-file and input.priorSamePhaseTranches; keep one phase-state owner',
+        ),
+      )
+    }
     if (options.persistedPhaseState !== undefined) {
       if (decoded.priorSamePhaseTranches !== undefined) {
         return yield* Result.fail(
@@ -386,6 +395,26 @@ export const planEquityKTrancheShadow = (
 
 const parseJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))
 
+const acquirePhaseStateLock = (fs: FileSystem.FileSystem, stateFile: string) =>
+  Effect.acquireRelease(
+    Effect.gen(function* () {
+      const lockPath = `${stateFile}.lock`
+      const deadline = (yield* Clock.currentTimeMillis) + 5_000
+      for (;;) {
+        const created = yield* Effect.scoped(fs.open(lockPath, newPrivateFile).pipe(Effect.as(lockPath))).pipe(
+          Effect.result,
+        )
+        if (Result.isSuccess(created)) return created.success
+        const err = created.failure
+        if (err.reason._tag !== 'AlreadyExists' || (yield* Clock.currentTimeMillis) >= deadline) {
+          return yield* failure('state', `Cannot acquire exclusive phase-state lock: ${lockPath}`, err)
+        }
+        yield* Effect.sleep('25 millis')
+      }
+    }),
+    (lockPath) => fs.remove(lockPath).pipe(Effect.ignore),
+  )
+
 export const runEquityKTrancheShadow = (args: readonly string[]) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -397,6 +426,10 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
       const parsed = yield* parseJson(rawText).pipe(
         Effect.mapError((cause) => failure('input', `Input file is not valid JSON: ${options.input}`, cause)),
       )
+
+      if (options.stateFile !== undefined) {
+        yield* acquirePhaseStateLock(fs, options.stateFile)
+      }
 
       let persistedPhaseState: EquityKTranchePhaseStateFile | undefined
       if (options.stateFile !== undefined) {
@@ -429,25 +462,14 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
             profile: options.profile,
             capitalBudgetCents: options.capitalBudgetCents,
             requireSteadyK4: options.requireSteadyK4,
+            stateFileOwned: options.stateFile !== undefined,
             ...(persistedPhaseState === undefined ? {} : { persistedPhaseState }),
           },
           timestamp,
         ),
       )
 
-      const receiptFile = yield* fs
-        .open(options.output, newPrivateFile)
-        .pipe(
-          Effect.mapError((cause) => failure('receipt', `Cannot create new receipt file: ${options.output}`, cause)),
-        )
-      yield* writeRecord(receiptFile, receipt).pipe(
-        Effect.mapError((cause) => failure('receipt', 'Failed writing equity K-tranche shadow receipt', cause)),
-      )
-      yield* fs.open(dirname(options.output), { flag: 'r' }).pipe(
-        Effect.flatMap((dir) => dir.sync),
-        Effect.ignore,
-      )
-
+      let tmpStatePath: string | undefined
       if (options.stateFile !== undefined) {
         const policy = yield* Effect.fromResult(resolvePolicy(options.profile))
         const prior = persistedPhaseState?.recentSamePhaseTranches ?? []
@@ -462,21 +484,57 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
           lastSessionDate: receipt.sessionDate,
           recentSamePhaseTranches: nextTranches,
         }
-        const tmpStatePath = `${options.stateFile}.tmp.${process.pid}.${randomUUID()}`
-        const tmpFile = yield* fs
-          .open(tmpStatePath, newPrivateFile)
-          .pipe(
-            Effect.mapError((cause) => failure('state', `Cannot create temporary state file: ${tmpStatePath}`, cause)),
+        tmpStatePath = `${options.stateFile}.tmp.${process.pid}.${randomUUID()}`
+        const stagedPath = tmpStatePath
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const tmpFile = yield* fs
+              .open(stagedPath, newPrivateFile)
+              .pipe(
+                Effect.mapError((cause) =>
+                  failure('state', `Cannot create temporary state file: ${stagedPath}`, cause),
+                ),
+              )
+            yield* writeRecord(tmpFile, nextState).pipe(
+              Effect.mapError((cause) => failure('state', `Failed writing phase state: ${stagedPath}`, cause)),
+            )
+          }),
+        ).pipe(Effect.tapError(() => fs.remove(stagedPath).pipe(Effect.ignore)))
+      }
+
+      const cleanupStagedState = () =>
+        tmpStatePath === undefined ? Effect.void : fs.remove(tmpStatePath).pipe(Effect.ignore)
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const receiptFile = yield* fs
+            .open(options.output, newPrivateFile)
+            .pipe(
+              Effect.mapError((cause) =>
+                failure('receipt', `Cannot create new receipt file: ${options.output}`, cause),
+              ),
+            )
+          yield* writeRecord(receiptFile, receipt).pipe(
+            Effect.mapError((cause) => failure('receipt', 'Failed writing equity K-tranche shadow receipt', cause)),
           )
-        yield* writeRecord(tmpFile, nextState).pipe(
-          Effect.mapError((cause) => failure('state', `Failed writing phase state: ${tmpStatePath}`, cause)),
-          Effect.tapError(() => fs.remove(tmpStatePath).pipe(Effect.ignore)),
+        }),
+      ).pipe(Effect.tapError(cleanupStagedState))
+
+      yield* fs.open(dirname(options.output), { flag: 'r' }).pipe(
+        Effect.flatMap((dir) => dir.sync),
+        Effect.ignore,
+      )
+
+      if (options.stateFile !== undefined && tmpStatePath !== undefined) {
+        const stateFile = options.stateFile
+        const stagedPath = tmpStatePath
+        yield* fs.rename(stagedPath, stateFile).pipe(
+          Effect.mapError((cause) => failure('state', `Failed committing phase state: ${stateFile}`, cause)),
+          Effect.tapError(() =>
+            Effect.all([fs.remove(stagedPath).pipe(Effect.ignore), fs.remove(options.output).pipe(Effect.ignore)]),
+          ),
         )
-        yield* fs.rename(tmpStatePath, options.stateFile).pipe(
-          Effect.mapError((cause) => failure('state', `Failed committing phase state: ${options.stateFile}`, cause)),
-          Effect.tapError(() => fs.remove(tmpStatePath).pipe(Effect.ignore)),
-        )
-        yield* fs.open(dirname(options.stateFile), { flag: 'r' }).pipe(
+        yield* fs.open(dirname(stateFile), { flag: 'r' }).pipe(
           Effect.flatMap((dir) => dir.sync),
           Effect.ignore,
         )

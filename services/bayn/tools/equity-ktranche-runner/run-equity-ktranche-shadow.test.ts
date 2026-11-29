@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -333,6 +333,82 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
         ]).pipe(Effect.result),
       )
       expect(Result.isFailure(driftResult)).toBe(true)
+      expect(existsSync(`${statePath}.lock`)).toBe(false)
+
+      // Mixed tranche owners rejected even on initial nonexistent --state-file
+      const freshStatePath = join(dir, 'fresh-state.json')
+      const mixedInput = join(dir, 'mixed.json')
+      const zeroTranche = Array.from({ length: equityKTrancheUniverse.length }, () => 0)
+      await Bun.write(
+        mixedInput,
+        JSON.stringify({
+          ...makeShadowInput(777, { includeMacroBeta: true }),
+          sessionDate: '2023-08-01',
+          priorSamePhaseTranches: [zeroTranche],
+        }),
+      )
+      const mixedOut = join(dir, 'mixed-out.json')
+      const mixedResult = await runtime.runPromise(
+        runEquityKTrancheShadow(['--input', mixedInput, '--output', mixedOut, '--state-file', freshStatePath]).pipe(
+          Effect.result,
+        ),
+      )
+      expect(Result.isFailure(mixedResult)).toBe(true)
+      expect(existsSync(mixedOut)).toBe(false)
+      expect(existsSync(freshStatePath)).toBe(false)
+
+      // Missing/unwritable state directory fails BEFORE creating receipt so retries succeed cleanly
+      const missingStatePath = join(dir, 'missing-subdir', 'phase-state.json')
+      const orphanGuardOut = join(dir, 'orphan-guard.json')
+      const missingDirResult = await runtime.runPromise(
+        runEquityKTrancheShadow([
+          '--input',
+          s1Input,
+          '--output',
+          orphanGuardOut,
+          '--state-file',
+          missingStatePath,
+        ]).pipe(Effect.result),
+      )
+      expect(Result.isFailure(missingDirResult)).toBe(true)
+      expect(existsSync(orphanGuardOut)).toBe(false)
+
+      // Concurrent invocations sharing a state file serialize cleanly without clobbering tranche history
+      const concState = join(dir, 'concurrent-state.json')
+      const concInA = join(dir, 'conc-a.json')
+      const concInB = join(dir, 'conc-b.json')
+      await Bun.write(
+        concInA,
+        JSON.stringify({ ...makeShadowInput(201, { includeMacroBeta: true }), sessionDate: '2023-08-01' }),
+      )
+      await Bun.write(
+        concInB,
+        JSON.stringify({ ...makeShadowInput(202, { includeMacroBeta: true }), sessionDate: '2023-08-01' }),
+      )
+      const [resA, resB] = await Promise.all([
+        runtime.runPromise(
+          runEquityKTrancheShadow([
+            '--input',
+            concInA,
+            '--output',
+            join(dir, 'conc-out-a.json'),
+            '--state-file',
+            concState,
+          ]).pipe(Effect.result),
+        ),
+        runtime.runPromise(
+          runEquityKTrancheShadow([
+            '--input',
+            concInB,
+            '--output',
+            join(dir, 'conc-out-b.json'),
+            '--state-file',
+            concState,
+          ]).pipe(Effect.result),
+        ),
+      ])
+      expect([Result.isSuccess(resA), Result.isSuccess(resB)].filter(Boolean).length).toBe(1)
+      expect(existsSync(`${concState}.lock`)).toBe(false)
     } finally {
       await runtime.dispose()
       rmSync(dir, { recursive: true, force: true })
