@@ -1,0 +1,168 @@
+{
+  "arms": [
+    {
+      "extra_cost_penalty": 1,
+      "initial_tau_bp": 25,
+      "macro": true,
+      "name": "full",
+      "residual": true,
+      "tug": true
+    },
+    {
+      "extra_cost_penalty": 1,
+      "initial_tau_bp": 25,
+      "macro": true,
+      "name": "no_tug",
+      "residual": true,
+      "tug": false
+    },
+    {
+      "extra_cost_penalty": 1,
+      "initial_tau_bp": 25,
+      "macro": true,
+      "name": "no_residual",
+      "residual": false,
+      "tug": true
+    },
+    {
+      "extra_cost_penalty": 1,
+      "initial_tau_bp": 25,
+      "macro": false,
+      "name": "no_macro",
+      "residual": true,
+      "tug": true
+    },
+    {
+      "extra_cost_penalty": 1,
+      "initial_tau_bp": 25,
+      "macro": false,
+      "name": "tug_only",
+      "residual": false,
+      "tug": true
+    },
+    {
+      "extra_cost_penalty": 1,
+      "initial_tau_bp": 25,
+      "macro": false,
+      "name": "residual_only",
+      "residual": true,
+      "tug": false
+    },
+    {
+      "extra_cost_penalty": 1,
+      "initial_tau_bp": 25,
+      "macro": true,
+      "name": "macro_only",
+      "residual": false,
+      "tug": false
+    },
+    {
+      "extra_cost_penalty": 1,
+      "initial_tau_bp": 25,
+      "macro": false,
+      "name": "risk_only",
+      "residual": false,
+      "tug": false
+    },
+    {
+      "extra_cost_penalty": 1,
+      "initial_tau_bp": 10,
+      "macro": true,
+      "name": "full_narrow",
+      "residual": true,
+      "tug": true
+    },
+    {
+      "extra_cost_penalty": 1,
+      "initial_tau_bp": 50,
+      "macro": true,
+      "name": "full_wide",
+      "residual": true,
+      "tug": true
+    },
+    {
+      "extra_cost_penalty": 0,
+      "initial_tau_bp": 25,
+      "macro": true,
+      "name": "full_light",
+      "residual": true,
+      "tug": true
+    },
+    {
+      "extra_cost_penalty": 3,
+      "initial_tau_bp": 25,
+      "macro": true,
+      "name": "full_heavy",
+      "residual": true,
+      "tug": true
+    }
+  ],
+  "authority_state": "OBSERVE",
+  "cpcv": {
+    "embargo_sessions": 5,
+    "first_training_feature_session_index": 252,
+    "groups": 6,
+    "purge_sessions": 20,
+    "splits": 20,
+    "test_groups": 3,
+    "warmup_sessions": 555
+  },
+  "experiment": "ALPHA-42",
+  "features": {
+    "macro_per_etf": ["return_5", "return_21", "vol_21"],
+    "residual": "lagged rolling OLS on SPY and leave-one-out GICS sector returns, skip latest 5 sessions",
+    "residual_lookback": 126,
+    "risk": ["close_vwap", "garman_klass_21", "rogers_satchell_21", "skew_63", "downside_63", "amihud_21"],
+    "session_horizons": [5, 21, 63, 126, 252]
+  },
+  "gates": {
+    "absolute_correlation_below": 0.2,
+    "canonical_stricter_gates_are_retained": true,
+    "dsr_min": 0.95,
+    "pbo_max": 0.25,
+    "require_all_phases": true,
+    "require_bitwise_prefix": true,
+    "require_canonical_and_formal": true,
+    "require_positive_log_growth": true,
+    "sharpe_10bp_min": 0.9,
+    "sharpe_5bp_min": 1.1
+  },
+  "hypothesis": "Session tug-of-war and volatility-managed residual momentum can add orthogonal net log-growth when trained directly through neutral, cost-aware stock allocations.",
+  "multiple_testing": "12 fixed five-seed ensembles; seeds cannot be selected",
+  "policy": {
+    "annual_short_borrow": 0.005,
+    "cadence": 10,
+    "fees_bp": [5, 10],
+    "fit_history": 504,
+    "gross_limit": 1.0,
+    "hidden_width": 12,
+    "learning_rate": 0.005,
+    "loss": "negative mean log wealth increment minus 0.01 * daily Sharpe, plus extra turnover penalty",
+    "max_diagonal_risk_share": 0.1,
+    "quote_gap_policy": "defer the entire rebalance in the canonical next-open replay",
+    "refit_epochs": 2,
+    "refit_every": 100,
+    "target_annual_traded_notional": [2, 8],
+    "trajectory_decisions": 5,
+    "volatility_target": 0.1,
+    "volatility_window": 63,
+    "warmup_initial_epochs": 6,
+    "weight_decay": 0.001
+  },
+  "primary": "full",
+  "reuse": {
+    "benchmark": "25% sleeve plus 75% equal-weight B0 and Macro V3 vs benchmark alone",
+    "draws": 20000,
+    "mean_block": 20,
+    "seed": 4259
+  },
+  "schema": "bayn.research.alpha42.preregistration.v1",
+  "seeds_per_arm": [42, 217, 441, 809, 1301],
+  "source": {
+    "assets": "138 registered SP100 stocks; all 30 ETFs are conditioning only",
+    "crypto": 0,
+    "dev": ["2016-01-04", "2023-12-29"],
+    "sealed_looks": 0,
+    "sector_manifest_sha256": "ffaa9d30d69d38307f69ec77f07c12cdd82c7407131a110bc3b88421b0f1676e"
+  }
+}
