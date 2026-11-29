@@ -41,6 +41,7 @@ COHORT = "alpha42-dev-retrospective"
 MEMBER_IDS = tuple(f"ALPHA-42-{i:02d}" for i in range(1, len(LABELS) + 1))
 DISCOVERY = "tools/run-recursive-discovery.ts"
 SHADOW = "tools/run-meta-allocator-shadow.ts"
+ADV_SESSIONS = 63
 
 
 def now():
@@ -69,6 +70,18 @@ def register(directory: Path):
         raise ValueError("Candidate birth must follow formal cohort registration")
     (directory / "registration.json").write_bytes(record)
     (directory / "born-at.txt").write_text(born + "\n", encoding="ascii")
+
+
+def reference_adv(trailing: np.ndarray) -> tuple[float, int]:
+    # A later-listed name has no pre-review liquidity to include, not zero trading volume.
+    dollars = trailing[..., 3] * trailing[..., 4]
+    observed = np.isfinite(dollars).any(axis=0)
+    if np.isinf(dollars).any() or not observed.any():
+        raise ValueError("missing finite trailing ADV observations")
+    adv = float(np.quantile(np.nanmedian(dollars[:, observed], axis=0), 0.1))
+    if not np.isfinite(adv) or adv <= 0:
+        raise ValueError("missing positive trailing ADV reference")
+    return adv, int(observed.sum())
 
 
 def validate_results(pack_path: Path, cuda: Path):
@@ -148,11 +161,10 @@ def validate_results(pack_path: Path, cuda: Path):
                 raise ValueError(f"Read-back returns contradict canonical {bp} bp {key}")
     shy = bars[WARMUP:, symbols.index("SHY"), 3]
     carry = np.r_[0, shy[1:] / shy[:-1] - 1]
-    trailing = bars[WARMUP - 63 : WARMUP, stock_mask]
-    adv = float(np.quantile(np.nanmedian(trailing[..., 3] * trailing[..., 4], axis=0), 0.1))
-    if not np.isfinite(carry).all() or not np.isfinite(adv) or adv <= 0:
-        raise ValueError("missing admitted SHY carry or trailing ADV")
-    return canonical, gpu, dates, baseline, carry, family, adv
+    if not np.isfinite(carry).all():
+        raise ValueError("missing admitted SHY carry")
+    adv, adv_stock_count = reference_adv(bars[WARMUP - ADV_SESSIONS : WARMUP, stock_mask])
+    return canonical, gpu, dates, baseline, carry, family, adv, adv_stock_count
 
 
 def shadow_input(dates, basis, carry, extra=None):
@@ -227,7 +239,7 @@ def shadow_input(dates, basis, carry, extra=None):
 
 
 def formal(pack: Path, cuda: Path, registry: Path, output: Path):
-    canonical, gpu, dates, baseline, carry, family, adv = validate_results(pack, cuda)
+    canonical, gpu, dates, baseline, carry, family, adv, adv_stock_count = validate_results(pack, cuda)
     lookup = registry / "registry.json"
     (record,) = json.loads(lookup.read_bytes())["records"]
     born = (registry / "born-at.txt").read_text().strip()
@@ -308,6 +320,7 @@ def formal(pack: Path, cuda: Path, registry: Path, output: Path):
         "canonical_sha256": sha256_file(cuda / "canonical.json"),
         "registry_sha256": sha256_file(lookup),
         "cohort_digest": record["cohortDigest"],
+        "capacity_reference": {"adv_usd": adv, "trailing_sessions": ADV_SESSIONS, "stock_count": adv_stock_count},
         "recursive": results,
         "shadow": {
             "control_terminal_wealth_micros": str(control),

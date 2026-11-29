@@ -13,7 +13,7 @@ import pytest
 
 from bayn_research.data.alpha34_equities import SECTOR_COLUMNS, STOCKS
 from bayn_research.experiments.alpha42_eval import calendar_view, stationary_distribution
-from bayn_research.experiments.alpha42_formal import shadow_input
+from bayn_research.experiments.alpha42_formal import reference_adv, shadow_input
 from bayn_research.experiments.run_alpha42 import (
     GPU_ORDER,
     OUTPUTS,
@@ -221,6 +221,21 @@ def test_shadow_inputs_have_identical_benchmarks_and_no_capital_grant():
     assert treatment["sessions"][1]["actions"] == [
         {"_tag": "AuthorizeMicroExperiment", "sleeveId": "ALPHA-42", "killEpoch": 0}
     ]
+
+
+def test_capacity_reference_excludes_only_names_without_trailing_quotes():
+    marks = np.full((3, 3, 6), np.nan)
+    marks[:, 0, 3:5] = [[10, 0], [10, 4], [10, 6]]
+    marks[1:, 2, 3:5] = [[10, 8], [10, 12]]
+    adv, count = reference_adv(marks)
+    assert count == 2
+    assert adv == pytest.approx(46)  # Interpolates between observed per-name medians of 40 and 100.
+
+    with pytest.raises(ValueError, match="finite trailing ADV observations"):
+        reference_adv(marks[:, 1:2])
+    marks[:, 0, 4] = 0
+    with pytest.raises(ValueError, match="positive trailing ADV reference"):
+        reference_adv(marks[:, :2])
 
 
 def test_differentiable_interval_charges_calendar_borrow_and_full_drift_turnover():
