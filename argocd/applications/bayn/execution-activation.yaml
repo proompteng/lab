@@ -1,11 +1,11 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: bayn-execution-activate-136aa64a741d
+  name: bayn-execution-activate-21f8781b65c6
   labels:
     app.kubernetes.io/name: bayn-execution-activate
     app.kubernetes.io/part-of: bayn
-    app.kubernetes.io/version: sha-136aa64a741d
+    app.kubernetes.io/version: sha-21f8781b65c6
   annotations:
     argocd.argoproj.io/hook: Sync
     argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
@@ -19,7 +19,7 @@ spec:
       labels:
         app.kubernetes.io/name: bayn-execution-activate
         app.kubernetes.io/part-of: bayn
-        app.kubernetes.io/version: sha-136aa64a741d
+        app.kubernetes.io/version: sha-21f8781b65c6
     spec:
       nodeSelector:
         network.proompteng.ai/100g: "true"
@@ -35,16 +35,16 @@ spec:
           type: RuntimeDefault
       containers:
         - name: activate
-          image: registry.ide-newton.ts.net/lab/bayn@sha256:913ce2841a0b139a3afa3a5318601c1ca58fbe221d152343a6b3307e8c38ee4d
+          image: registry.ide-newton.ts.net/lab/bayn@sha256:22c81e1985bf4845524512673b9411620313160996d9746b03baf5f2c9c77f76
           imagePullPolicy: IfNotPresent
           command:
             - node
             - dist/restate-execution-activate.js
           env:
             - name: BAYN_EXECUTION_ACTIVATION_GENERATION
-              value: 913ce2841a0b139a3afa3a5318601c1ca58fbe221d152343a6b3307e8c38ee4d
+              value: 22c81e1985bf4845524512673b9411620313160996d9746b03baf5f2c9c77f76
             - name: BAYN_CODE_REVISION
-              value: 136aa64a741ddae58c67ca5b44cfd6f633dc658b
+              value: 21f8781b65c6c577659aaf6ba5c0f14dec10c0c4
             - name: BAYN_GLITCHTIP_DSN
               valueFrom:
                 configMapKeyRef:
@@ -53,7 +53,7 @@ spec:
             - name: BAYN_IMAGE_REPOSITORY
               value: registry.ide-newton.ts.net/lab/bayn
             - name: BAYN_IMAGE_DIGEST
-              value: sha256:913ce2841a0b139a3afa3a5318601c1ca58fbe221d152343a6b3307e8c38ee4d
+              value: sha256:22c81e1985bf4845524512673b9411620313160996d9746b03baf5f2c9c77f76
             - name: BAYN_STRATEGY_BEHAVIOR_HASH
               value: "35534271edfc916e5a2801b31cfb3fc4b3d2640209666fc22c831401040fb58b"
             - name: BAYN_STRATEGY_PARAMETER_HASH
