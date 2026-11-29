@@ -31,8 +31,6 @@ from bayn_research.playground.colab_runner import (
 )
 
 PREFERENCES = (
-    ("H100", "SHAPE_STANDARD"),
-    ("G4", "SHAPE_STANDARD"),
     ("A100", "SHAPE_HIGHMEM"),
     ("A100", "SHAPE_STANDARD"),
     ("L4", "SHAPE_STANDARD"),
@@ -53,8 +51,7 @@ CAPACITY_WAIT = {"RATE_LIMITED", "colab_runtime_limit_reached"}
 
 
 def device_matches(accelerator: str, device: str) -> bool:
-    expected = ("RTX PRO 6000", "BLACKWELL") if accelerator == "G4" else (accelerator,)
-    return all(label in device.upper() for label in expected)
+    return accelerator in device.upper()
 
 
 async def bridge(workload: Workload, attempts: list[dict]) -> dict:

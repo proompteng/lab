@@ -55,8 +55,10 @@ The fixed primary is `master_factorvae-10bp-R21_monthly`. No development result 
   fixed primary alongside B0 + Macro V3; retain the complete trial family and the exact integer
   terminal wealth for incumbent-only and augmented replays. Explicitly check actual roster ownership;
   disjoint inventory labels are a returns-only counterfactual if real rosters overlap.
-- Use a single scoped 60-minute Colab CUDA lease, preferring H100, G4, A100 HIGHMEM, A100 STANDARD,
-  L4, T4 HIGHMEM, then T4 STANDARD, only after definitive allocation rejection. Use BF16 CUDA
+- Use a single scoped 60-minute Colab CUDA lease. For the coordinated regional rerun, skip the
+  unavailable H100 and G4 tiers; request A100 HIGHMEM first, followed by A100 STANDARD, L4,
+  T4 HIGHMEM, then T4 STANDARD, only after definitive allocation rejection. Keep at least one
+  minute between requests and wait two minutes between unsuccessful rounds. Use BF16 CUDA
   FlashAttention for the causal dense attention when supported, and CUDA SDPA with the explicit
   validity mask across stocks. T4 runs FP16 CUDA SDPA, not a CPU fallback. Save and reload the
   five final primary seed states, and require bitwise prediction parity and SHA-256 readback.

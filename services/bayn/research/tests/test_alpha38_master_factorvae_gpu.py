@@ -198,7 +198,7 @@ def test_colab_exact_fallback_order_and_cleanup_even_if_compute_fails(monkeypatc
     attempted, pauses, closed = [], [], []
     active = []
     now = 0.0
-    expected = [("H100", "SHAPE_STANDARD"), ("G4", "SHAPE_STANDARD"), ("A100", "SHAPE_HIGHMEM")]
+    expected = [("A100", "SHAPE_HIGHMEM"), ("A100", "SHAPE_STANDARD"), ("L4", "SHAPE_STANDARD")]
     specs = [dict(accelerator=a, shape=s, variant="VARIANT_GPU") for a, s in expected]
 
     async def sleep(seconds):
@@ -223,7 +223,7 @@ def test_colab_exact_fallback_order_and_cleanup_even_if_compute_fails(monkeypatc
         if name == "create_session":
             return {"name": active[0] + "/sessions/alpha38"}
         if name == "execute_code":
-            return {"stdout": json.dumps("NVIDIA A100-SXM4-80GB")}
+            return {"stdout": json.dumps("NVIDIA L4")}
         if name == "delete_runtime":
             active.remove(args["name"])
         closed.append(name)
@@ -259,8 +259,8 @@ def test_colab_waits_then_retries_highest_and_reattaches_to_one_execution(monkey
         if name == "list_runtimes":
             return {"runtimes": [{"name": runtime} for runtime in active]}
         if name == "create_runtime":
-            accelerator = args["runtime"]["runtimeSpec"]["accelerator"]
-            creates.append((accelerator, now))
+            spec = args["runtime"]["runtimeSpec"]
+            creates.append((spec["accelerator"], spec["shape"], now))
             if len(creates) <= (2 if admission_error == "FAILED_PRECONDITION" else 1):
                 raise ColabFailure(admission_error)
             active.append("runtimes/" + args["runtimeId"])
@@ -269,7 +269,7 @@ def test_colab_waits_then_retries_highest_and_reattaches_to_one_execution(monkey
             return {"name": active[0] + "/sessions/alpha38"}
         if name == "execute_code":
             if args["code"] != "full CUDA cell":
-                return {"stdout": json.dumps("NVIDIA H100 80GB HBM3")}
+                return {"stdout": json.dumps("NVIDIA A100-SXM4-80GB")}
             executions.append(args)
             if len(executions) == 1:
                 raise ColabFailure("DEADLINE_EXCEEDED")
@@ -286,9 +286,13 @@ def test_colab_waits_then_retries_highest_and_reattaches_to_one_execution(monkey
     attempts = []
     receipt = asyncio.run(colab.run(work, call, attempts, lease_minutes=60))
     if admission_error == "FAILED_PRECONDITION":
-        assert creates == [("H100", 0), ("G4", 60), ("H100", 180)]
+        assert creates == [
+            ("A100", "SHAPE_HIGHMEM", 0),
+            ("A100", "SHAPE_STANDARD", 60),
+            ("A100", "SHAPE_HIGHMEM", 180),
+        ]
     else:
-        assert creates == [("H100", 0), ("H100", 120)]
+        assert creates == [("A100", "SHAPE_HIGHMEM", 0), ("A100", "SHAPE_HIGHMEM", 120)]
     assert len(executions) == 2
     assert executions[0] == executions[1]
     assert attempts[-1]["round"] == 2
