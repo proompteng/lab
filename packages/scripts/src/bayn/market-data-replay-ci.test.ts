@@ -87,6 +87,7 @@ const successful = {
   EXACT_REVISION: 'false',
   CHANGES_RESULT: 'success',
   FULL_RELEVANT: 'true',
+  LEDGER_RELEVANT: 'true',
   FAST_RELEVANT: 'false',
   FAST_RESULT: 'skipped',
   PR_CHECKS_RELEVANT: 'true',
@@ -121,6 +122,7 @@ const skippedRuntime = Object.fromEntries(
 const noChecks = {
   ...skippedRuntime,
   FULL_RELEVANT: 'false',
+  LEDGER_RELEVANT: 'false',
   PR_CHECKS_RELEVANT: 'false',
   PR_CHECKS_RESULT: 'skipped',
   POSTGRES_RELEVANT: 'false',
@@ -149,7 +151,7 @@ const run = async (overrides: Record<string, string>) => {
 test('exact-revision callers must select full validation and all specialty suites', async () => {
   expect(gate.env?.EXACT_REVISION).toBe("${{ github.event_name != 'pull_request' }}")
   expect((await run({ EXACT_REVISION: 'true' })).exit).toBe(0)
-  for (const flag of ['FULL_RELEVANT', 'FORMAL_RELEVANT', 'GEPA_RELEVANT', 'RESEARCH_RELEVANT']) {
+  for (const flag of ['FULL_RELEVANT', 'LEDGER_RELEVANT', 'FORMAL_RELEVANT', 'GEPA_RELEVANT', 'RESEARCH_RELEVANT']) {
     const failed = await run({ EXACT_REVISION: 'true', [flag]: 'false' })
     expect(failed.exit).toBe(1)
     expect(failed.stderr).toContain(
@@ -331,7 +333,7 @@ test('market-data fixture runs for Bayn changes and participates in the existing
     ['formal-verification', 'FORMAL_RESULT', 'formal'],
     ['unit-tests', 'UNIT_RESULT'],
     ['archive-integration', 'ARCHIVE_RESULT', 'archive'],
-    ['ledger-integration', 'LEDGER_RESULT'],
+    ['ledger-integration', 'LEDGER_RESULT', 'ledger'],
     ['postgres-integration', 'POSTGRES_RESULT', 'postgres'],
     ['market-data-replay', 'MARKET_DATA_REPLAY_RESULT'],
     ['replay-execution-observer', 'REPLAY_EXECUTION_RESULT'],
@@ -433,4 +435,10 @@ test('research-only changes require a successful Python research result independ
     expect(result.exit).not.toBe(0)
     expect(result.stderr).toContain('RESEARCH_RESULT must be success')
   }
+})
+
+test('shared image helper changes can skip ledger shards while requiring full runtime checks', async () => {
+  expect(gate.env?.LEDGER_RELEVANT).toBe('${{ needs.changes.outputs.ledger }}')
+  expect((await run({ LEDGER_RELEVANT: 'false', LEDGER_RESULT: 'skipped' })).exit).toBe(0)
+  expect((await run({ ...noChecks, LEDGER_RELEVANT: 'true', LEDGER_RESULT: 'success' })).exit).toBe(1)
 })

@@ -764,7 +764,7 @@ describe('scheduled AgentRun templates', () => {
     expect(objectAt(requests, 'memory')).toBe('4Gi')
     expect(objectAt(requests, 'ephemeral-storage')).toBe('8Gi')
     expect(objectAt(limits, 'memory')).toBe('32Gi')
-    expect(objectAt(limits, 'ephemeral-storage')).toBe('16Gi')
+    expect(objectAt(limits, 'ephemeral-storage')).toBe('48Gi')
     expect(objectAt(defaultWorkload, 'affinity')).toEqual({
       nodeAffinity: {
         requiredDuringSchedulingIgnoredDuringExecution: {

@@ -20,19 +20,29 @@ AgentRun, Agent, and AgentProvider before forwarding requests to the
 `colab_credentials_unavailable` on a tool call. `/readyz` returns 503 until it can parse the mounted
 ADC file; it does not exchange a token on each probe. The optional volume allows 1Password provisioning
 and rotation without a gateway restart. The audit record contains the verified run identity, tool,
-status, and duration, not requests, results, or credentials.
+status, duration, and an allowlisted `errorCode`, not requests, results, or credentials. The gateway
+exposes the same tool outcomes on `/metrics` as `agents_colab_mcp_tool_calls_total`. In Grafana's
+**Agents Trajectories & Harness Health** dashboard, **Top MCP error codes** separates upstream
+preconditions such as accelerator stockouts from deadlines, authentication failures, and quota or rate
+limits. `GATEWAY_RUNTIME_LIMIT` means the gateway's concurrency cap; `UPSTREAM_ERROR` means the
+gateway did not recognize a more specific cause.
 
 ## Runtime cap, isolation, and network scope
 
 Use `list_runtimes` before creating a runtime. Use separate sessions for isolated kernels and clean up
 unused sessions and runtimes. The gateway deterministically prefixes created `runtimeId` values with
-`run-<sha256(namespace/agentRun)[0:12]>-`, rejects runtime and session tool calls targeting resources
+`run-<sha256(namespace/agentRun/agentRunUid)[0:12]>-`, rejects runtime and session tool calls targeting resources
 outside the verified AgentRun's prefix, filters `list_runtimes` to the caller's own runtimes, and strips
 `connectionInfo` and proxy token fields from runtime responses. The five-runtime limit applies to the
 shared Colab identity across all callers, not to each AgentRun. The gateway counts listed runtimes and
 creations not yet visible to Colab's list endpoint. If creation is unconfirmed, check `list_runtimes`
 before retrying. A reservation is released after the runtime is observed, a deletion is confirmed, or
 Google definitively rejects the create.
+
+The gateway also checks explicit runtime leases at startup and once a minute. It reclaims only gateway-owned runtimes
+whose client IDs follow `bayn-exp-<unix-expiration-seconds>-<16 lowercase hex digits>` and whose lease has expired.
+An incomplete runtime listing never triggers deletion. A lease bounds the lifetime of a runtime whose client was
+killed; it does not replace explicit `delete_runtime` and empty-list verification by a finishing client.
 
 Run one replica with the `Recreate` strategy. Reservations are in memory; reconcile outstanding
 creations with Colab after an unclean restart. Do not share the gateway's Google identity with other

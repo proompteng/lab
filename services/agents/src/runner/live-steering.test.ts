@@ -167,6 +167,20 @@ describe('live Codex steering', () => {
     expect(log).not.toContain('Use plan B.')
   })
 
+  it('does not replay a steer when the turn ends before an ambiguous native response', async () => {
+    const f = await codexFixture(true)
+    f.steerTurn.mockImplementationOnce(async () => {
+      f.finishFirst('completed')
+      await delay(20)
+      throw new Error('RPC response was lost')
+    })
+    const directive = f.enqueue({ mode: 'steer', message: 'An already-sent correction' })
+    await f.execution
+    expect(directive.status).toBe('rejected')
+    expect(f.steerTurn).toHaveBeenCalledTimes(1)
+    expect(f.starts).toHaveLength(1)
+  })
+
   it('defers an unsupported turn/steer to a follow-up on the same thread', async () => {
     const f = await codexFixture(false)
     const directive = f.enqueue({ mode: 'steer', message: 'Switch approaches.' })

@@ -8,10 +8,14 @@ import { runnerQuotaSchema, runnerUsageSchema, runnerTelemetryKey, type RunnerTe
 import { redactCredentials, redactInspectionText, runnerErrorMessage, stringifyRunnerOutput } from '../runner-redact'
 import { waitWithSignal } from './shutdown'
 import { isRecord } from './spec'
+import type { SteeringTransport } from './steering'
+import { cacheHitRatio, startTrajectoryTrace, type TrajectoryRun } from './trajectory-tracing'
 
 const HEARTBEAT_INTERVAL_MS = 30_000
 const TELEMETRY_PUT_TIMEOUT_MS = 8_000
 const MAX_DELTA_CHARS = 65_536
+const STEERING_POLL_FAILURES = 3
+const STEERING_WARNING_INTERVAL_MS = 5 * 60_000
 
 type Notification = { method: string; params?: unknown; inferredTurn?: boolean }
 type Tool = RunnerTelemetry['activeTools'][number]
@@ -29,7 +33,8 @@ type Options = {
     readDisk: (signal?: AbortSignal) => Promise<number | null>
     diskLimitBytes: number | null
   }
-  trace?: { tracer: Tracer; run: string; namespace?: string; uid?: string }
+  run?: TrajectoryRun
+  tracer?: Tracer
   write: (line: string) => void
 }
 
@@ -56,16 +61,10 @@ export const createRunnerTelemetry = (options: Options) => {
   const toolSpans = new Map<string, Span>()
   const completedTools = new Set<string>()
   const inferredTurns = new Set<string>()
-  const rootSpan = options.trace?.tracer.startSpan('agents.agentrun', {
-    startTime: Date.parse(startedAt),
-    attributes: {
-      'agent.run': options.trace.run,
-      ...(options.trace.namespace ? { 'k8s.namespace.name': options.trace.namespace } : {}),
-      ...(options.trace.uid ? { 'agent.run.uid': options.trace.uid } : {}),
-    },
-  })
-  const traceId = rootSpan?.spanContext().traceId
-  let turnSpan: Span | undefined
+  const runTrace =
+    options.tracer && options.run && startTrajectoryTrace(options.tracer, options.run, Date.parse(startedAt))
+  const traceId = runTrace?.traceId
+  let turnTrace: ReturnType<ReturnType<typeof startTrajectoryTrace>['startTurn']> | undefined
   const mcp = new Map<string, NonNullable<RunnerTelemetry['mcpTools']>[number]>()
   const recent: NonNullable<RunnerTelemetry['recentEvents']> = []
   const streamedOutput = new Set<string>()
@@ -114,8 +113,11 @@ export const createRunnerTelemetry = (options: Options) => {
     ...(trajectory ? { trajectory: { ...trajectory } } : {}),
     ...(traceId ? { traceId } : {}),
   })
-  const emit = (event: Record<string, unknown>) =>
-    options.write(`${stringifyRunnerOutput({ ts: now().toISOString(), event })}\n`)
+  const runLabels = options.run ? { agent_run: options.run.name, provider: options.run.provider } : {}
+  const emit = (
+    event: Record<string, unknown>,
+    { ts = now().toISOString(), ...fields }: { ts?: string; trace_id?: string; level?: 'warn' } = {},
+  ) => options.write(`${stringifyRunnerOutput({ ts, ...runLabels, ...fields, event })}\n`)
   const remember = (type: 'reasoning' | 'tool', value: string) => {
     recent.push({ type, text: redactInspectionText(value).slice(0, 400), at: now().toISOString() })
     if (recent.length > 5) recent.shift()
@@ -183,13 +185,7 @@ export const createRunnerTelemetry = (options: Options) => {
   const emitHeartbeat = () => {
     current.heartbeatAt = now().toISOString()
     const value = snapshot()
-    options.write(
-      `${stringifyRunnerOutput({
-        ts: current.heartbeatAt,
-        ...(traceId ? { trace_id: traceId } : {}),
-        event: { type: 'heartbeat', telemetry: value },
-      })}\n`,
-    )
+    emit({ type: 'heartbeat', telemetry: value }, { ts: current.heartbeatAt, trace_id: traceId })
     return value
   }
   const refreshDisk = (signal?: AbortSignal) => {
@@ -230,12 +226,10 @@ export const createRunnerTelemetry = (options: Options) => {
       span.end(at)
     }
     toolSpans.clear()
-    if (turnSpan) {
-      turnSpan.setAttribute('turn.outcome', outcome)
-      if (outcome === 'failed') turnSpan.setStatus({ code: SpanStatusCode.ERROR })
-      turnSpan.end(at)
-      turnSpan = undefined
-    }
+    const completed = turnTrace
+    turnTrace = undefined
+    completed?.finish(at, outcome)
+    return completed?.traceId
   }
   const observe = ({ method, params: raw, inferredTurn }: Notification) => {
     if (completion) return
@@ -255,32 +249,33 @@ export const createRunnerTelemetry = (options: Options) => {
         current.paused = false
         flushDeltas()
         finishTurn(Date.parse(at), 'incomplete')
-        if (rootSpan && options.trace) {
-          turnSpan = options.trace.tracer.startSpan('codex.turn', {
-            parentSpan: rootSpan,
-            startTime: Date.parse(at),
-            attributes: { 'turn.id': turn },
-          })
-        }
+        turnTrace = runTrace?.startTurn(turn, Date.parse(at), current.usage)
         active.clear()
         completedTools.clear()
         streamedOutput.clear()
         current.state = 'running'
         current.lastActivityAt = at
-        emit({ type: 'turn_started', threadId: current.threadId, turnId: current.turnId })
+        emit(
+          { type: 'turn_started', threadId: current.threadId, turnId: current.turnId },
+          { trace_id: turnTrace?.traceId },
+        )
         break
-      case 'turn/completed':
+      case 'turn/completed': {
         flushDeltas()
-        finishTurn(Date.parse(at), text(record(params.turn).status) || 'unknown')
+        const completedTraceId = finishTurn(Date.parse(at), text(record(params.turn).status) || 'unknown')
         active.clear()
         current.lastActivityAt = at
-        emit({
-          type: 'turn_completed',
-          threadId: current.threadId,
-          turnId: current.turnId,
-          status: record(params.turn).status,
-        })
+        emit(
+          {
+            type: 'turn_completed',
+            threadId: current.threadId,
+            turnId: current.turnId,
+            status: record(params.turn).status,
+          },
+          { trace_id: completedTraceId },
+        )
         break
+      }
       case 'item/started':
       case 'item/completed': {
         const item = record(params.item)
@@ -288,7 +283,7 @@ export const createRunnerTelemetry = (options: Options) => {
         if (!id) return
         if (method === 'item/completed') flushDeltas(id)
         const kind = toolKind(item.type)
-        if (!kind) return
+        if (!kind || completedTools.has(id)) return
         const server = kind === 'mcpToolCall' ? text(item.server, 96) || 'unknown' : ''
         const title = text(item.command) || text(item.tool) || kind
         const failed =
@@ -311,9 +306,10 @@ export const createRunnerTelemetry = (options: Options) => {
         const display = text(item.tool) || kind
         const label = server ? `${server}/${display}` : display
         const spanAt = (startTime: number) =>
-          turnSpan &&
-          options.trace?.tracer.startSpan(server ? 'codex.mcp.call' : 'codex.tool', {
-            parentSpan: turnSpan,
+          turnTrace &&
+          (!turn || turnTrace.turnId === turn) &&
+          options.tracer?.startSpan(server ? 'codex.mcp.call' : 'codex.tool', {
+            parentSpan: turnTrace.root,
             startTime,
             attributes: {
               'tool.kind': kind,
@@ -333,14 +329,14 @@ export const createRunnerTelemetry = (options: Options) => {
           if (span) toolSpans.set(id, span)
         } else {
           active.delete(id)
+          completedTools.add(id)
           if (server && !previous) countMcp(server)
           if (failed) {
             if (server) countMcp(server, true)
             current.errors = (current.errors ?? 0) + 1
+            if (!turn || turnTrace?.turnId === turn) turnTrace?.recordFailure(kind)
           }
-          const firstCompletion = !completedTools.has(id)
-          if (firstCompletion) completedTools.add(id)
-          if (trajectory && firstCompletion) {
+          if (trajectory) {
             if (kind === 'commandExecution') {
               trajectory.commandTotal++
               if (failed) trajectory.commandFailed++
@@ -352,7 +348,7 @@ export const createRunnerTelemetry = (options: Options) => {
           }
           const span =
             toolSpans.get(id) ??
-            (firstCompletion && measuredDurationMs !== undefined
+            (measuredDurationMs !== undefined
               ? spanAt(Math.max(Date.parse(startedAt), Date.parse(at) - measuredDurationMs))
               : undefined)
           if (span) {
@@ -407,14 +403,9 @@ export const createRunnerTelemetry = (options: Options) => {
           return
         }
         current.usage = parsed.data
-        if (trajectory) {
-          const { inputTokens, cachedInputTokens } = parsed.data
-          trajectory.tokenCacheHitRatio = inputTokens > 0 ? Math.min(1, cachedInputTokens / inputTokens) : null
-          if (trajectory.tokenCacheHitRatio !== null) {
-            rootSpan?.setAttribute('tokens.cache_hit_ratio', trajectory.tokenCacheHitRatio)
-            turnSpan?.setAttribute('tokens.cache_hit_ratio', trajectory.tokenCacheHitRatio)
-          }
-        }
+        if (!turn || turnTrace?.turnId === turn) turnTrace?.recordUsage(parsed.data)
+        const { inputTokens, cachedInputTokens } = parsed.data
+        if (trajectory) trajectory.tokenCacheHitRatio = cacheHitRatio(inputTokens, cachedInputTokens)
         current.lastActivityAt = at
         emit({ type: 'usage', usage: current.usage })
         break
@@ -461,21 +452,72 @@ export const createRunnerTelemetry = (options: Options) => {
     }
     return snapshot()
   }
+  const setPaused = (paused: boolean) => {
+    current.paused = paused
+    void flush()
+  }
+  const steeringEvent = ({ id, seq, mode }: AgentRunSteeringDirective, status: AgentRunSteeringDirective['status']) =>
+    emit({ type: 'steering_directive', id, seq, mode, status })
+  const forSteering = (transport: SteeringTransport) => {
+    let failedPolls = 0
+    let pollReported = false
+    const lastWarning = { poll: -Infinity, ack: -Infinity }
+    const warn = (operation: keyof typeof lastWarning, httpStatus?: number) => {
+      const at = now().getTime()
+      if (at - lastWarning[operation] < STEERING_WARNING_INTERVAL_MS) return false
+      lastWarning[operation] = at
+      emit({ type: 'steering_unavailable', operation, httpStatus }, { level: 'warn' })
+      return true
+    }
+    const httpStatusOf = (error: unknown) =>
+      isRecord(error) && typeof error.status === 'number' && error.status >= 400 && error.status <= 599
+        ? error.status
+        : undefined
+    const monitoredTransport: SteeringTransport = {
+      list: async (after, signal) => {
+        try {
+          const directives = await transport.list(after, signal)
+          failedPolls = 0
+          pollReported = false
+          return directives
+        } catch (error) {
+          if (!completion && !signal.aborted && ++failedPolls >= STEERING_POLL_FAILURES && !pollReported) {
+            pollReported = warn('poll', httpStatusOf(error))
+          }
+          throw error
+        }
+      },
+      ack: async (id, ack, signal) => {
+        try {
+          return await transport.ack(id, ack, signal)
+        } catch (error) {
+          const httpStatus = httpStatusOf(error)
+          // A terminal acknowledgement can race with eviction of the settled directive.
+          if (!completion && !signal.aborted && (ack.status === 'delivered' || httpStatus !== 404)) {
+            warn('ack', httpStatus)
+          }
+          throw error
+        }
+      },
+    }
+    return {
+      transport: monitoredTransport,
+      telemetry: {
+        // The poller's generic notification reports transport failures, not app-server execution errors.
+        observe() {},
+        steeringEvent,
+        setPaused,
+      },
+    }
+  }
   return {
     observe,
     refreshDiff,
     refreshDisk,
-    finishTrace: (outcome: string) => {
-      rootSpan?.setAttribute('agent.run.outcome', outcome)
-      if (outcome === 'failed') rootSpan?.setStatus({ code: SpanStatusCode.ERROR })
-      rootSpan?.end(now().getTime())
-    },
-    setPaused: (paused: boolean) => {
-      current.paused = paused
-      void flush()
-    },
-    steeringEvent: ({ id, seq, mode }: AgentRunSteeringDirective, status: AgentRunSteeringDirective['status']) =>
-      emit({ type: 'steering_directive', id, seq, mode, status }),
+    finishTrace: (outcome: string) => runTrace?.finish(now().getTime(), outcome, current.usage),
+    forSteering,
+    setPaused,
+    steeringEvent,
     snapshot,
     flush,
     start: () => {
