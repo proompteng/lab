@@ -207,7 +207,7 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
   })
   expect(clusterValues.monitoring).toEqual({ enabled: false, createPrometheusRules: false })
   expect(clusterValues.cephClusterSpec.upgradeOSDRequiresHealthyPGs).toBe(true)
-  expect(clusterValues.cephClusterSpec.csi.cephfs.kernelMountOptions).toBe('ms_mode=crc')
+  expect(clusterValues.cephClusterSpec.csi.cephfs.kernelMountOptions).toBe('ms_mode=crc,read_from_replica=balance')
   expect(driverValues.operatorConfig.driverSpecDefaults).toMatchObject({
     clusterName: 'rook-ceph',
     cephFsClientType: 'autodetect',
@@ -237,11 +237,13 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
   expect(driverValues.drivers.rbd).toMatchObject({
     name: 'rook-ceph.rbd.csi.ceph.com',
     snapshotPolicy: 'volumeSnapshot',
+    deployCsiAddons: true,
   })
   expect(driverValues.drivers.rbd.nodePlugin.resources.plugin.limits.memory).toBe('1Gi')
   expect(driverValues.drivers.cephfs).toMatchObject({
     name: 'rook-ceph.cephfs.csi.ceph.com',
     snapshotPolicy: 'volumeGroupSnapshot',
+    deployCsiAddons: false,
   })
   expect(driverValues.drivers.cephfs.nodePlugin.resources.plugin.limits.memory).toBe('4Gi')
   expect(driverValues.drivers.nfs.enabled).toBe(false)

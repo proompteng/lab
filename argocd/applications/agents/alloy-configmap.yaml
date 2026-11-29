@@ -75,6 +75,8 @@ data:
             agent_run        = "agent_run || runName",
             trace_id         = "trace_id",
             tmpfs_used_bytes = "event.workspaceTmpfsUsedBytes",
+            disk_used_bytes  = "event.telemetry.trajectory.diskUsedBytes",
+            disk_limit_bytes = "event.telemetry.trajectory.diskLimitBytes",
           }
         }
 
@@ -127,11 +129,58 @@ data:
             action            = "set"
             max_idle_duration = "2m"
           }
+          metric.gauge {
+            name              = "disk_used_bytes"
+            description       = "Allocated bytes in the runner's managed disk-backed emptyDirs."
+            prefix            = "agents_runner_"
+            source            = "disk_used_bytes"
+            action            = "set"
+            max_idle_duration = "2m"
+          }
+          metric.gauge {
+            name              = "disk_limit_bytes"
+            description       = "Configured ephemeral-storage limit of the runner container."
+            prefix            = "agents_runner_"
+            source            = "disk_limit_bytes"
+            action            = "set"
+            max_idle_duration = "2m"
+          }
         }
 
         // Pod identity is needed for the resource metric, but not as a Loki stream label.
         stage.label_drop {
           values = ["pod"]
+        }
+
+        stage.metrics {
+          metric.counter {
+            name              = "telemetry_errors_total"
+            description       = "Structured telemetry_error events emitted by AgentRun runners."
+            prefix            = "agents_runner_"
+            source            = "event_type"
+            value             = "telemetry_error"
+            action            = "inc"
+            max_idle_duration = "1h"
+          }
+        }
+      }
+
+      stage.match {
+        selector = `{container="gateway",pod=~"agents-auto-ontology-mcp-gateway-.+"} |= "\"auto_ontology_mcp_call\""`
+
+        stage.json {
+          expressions = { outcome = "event.outcome" }
+        }
+        stage.metrics {
+          metric.counter {
+            name              = "mcp_timeouts_total"
+            description       = "Auto Ontology question calls that exceeded the upstream deadline."
+            prefix            = "agents_auto_ontology_"
+            source            = "outcome"
+            value             = "timeout"
+            action            = "inc"
+            max_idle_duration = "1h"
+          }
         }
       }
 

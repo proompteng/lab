@@ -40,6 +40,13 @@
   },
   "mcp": {
     "servers": {
+      "auto-ontology": {
+        "type": "remote",
+        "url": "https://auto-ontology-mcp.ide-newton.ts.net/mcp",
+        "timeout": {
+          "execution": 120000
+        }
+      },
       "relay": {
         "type": "local",
         "command": [

@@ -18,6 +18,7 @@ import {
   type ReadEvidence,
   type ReadResult,
 } from '../broker/alpaca/model'
+import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import {
   BrokerMutationError,
@@ -1228,7 +1229,7 @@ describe('same-code execution program composition', () => {
     expect(posts).toBe(1)
   })
 
-  test('keeps a post-transmit transaction failure unknown for broker recovery', async () => {
+  test('a post-transmit fence failure is unknown only for that run, not a later pre-transmit failure', async () => {
     const sandboxIdentity = identity(BrokerEnvironment.Sandbox)
     const authority = mutationAuthorityFixture(sandboxIdentity, grantedCapitalAuthority(authorityGenerationHash))
     const intentId = '7'.repeat(64)
@@ -1271,24 +1272,26 @@ describe('same-code execution program composition', () => {
       } as unknown as ExecutionProgramDependencies['mutationStore'],
       writerFence: {
         check: Effect.void,
-        transaction: (effect) => effect.pipe(Effect.andThen(Effect.fail(commitFailure))),
+        transaction: (effect) =>
+          Effect.suspend(() =>
+            posts === 0 ? effect.pipe(Effect.andThen(Effect.fail(commitFailure))) : Effect.fail(commitFailure),
+          ),
       },
       currentUtcInstant: Effect.succeed(observedAt),
     }
 
-    const failure = await Effect.runPromise(
+    const authorize = authorizeFinalBrokerSubmit(
+      authority,
+      intent,
+      Effect.sync(() => {
+        posts += 1
+      }),
+      testDependencies,
+    ).pipe(Effect.flip)
+    const [failure, preflightFailure] = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(observedAt))
-        return yield* Effect.flip(
-          authorizeFinalBrokerSubmit(
-            authority,
-            intent,
-            Effect.sync(() => {
-              posts += 1
-            }),
-            testDependencies,
-          ),
-        )
+        return yield* Effect.all([authorize, authorize])
       }).pipe(Effect.provide(TestClock.layer())),
     )
 
@@ -1298,6 +1301,7 @@ describe('same-code execution program composition', () => {
       failure: MutationFailure.Unknown,
       outcome: MutationOutcome.Unknown,
     })
+    expect(preflightFailure).toBe(commitFailure)
   })
 })
 
@@ -1707,6 +1711,30 @@ describe('execution with the native reconciliation cache', () => {
     )
     expect(posts).toBe(0)
     expect(Exit.isFailure(await Effect.runPromiseExit(cache.take(observedAt, 1000)))).toBe(true)
+  })
+  test('a disconnect after exact reconciliation cannot reach the submit adapter', async () => {
+    const { fixture, cache, deps } = setup()
+    await Effect.runPromise(cache.record(nativeBrokerStateFixture(cachedBrokerStateFixture(brokerAccount()))))
+    const disconnected = new BrokerReadError({
+      operation: 'asset-by-symbol',
+      kind: BrokerReadErrorKind.Transport,
+      retryable: true,
+      message: 'broker disconnected after reconciliation',
+    })
+    let posts = 0
+    const exit = await Effect.runPromiseExit(
+      authorizeCachedFinalBrokerSubmit(
+        fixture.authority,
+        fixture.intent,
+        Effect.sync(() => {
+          posts += 1
+        }),
+        { ...deps, brokerRead: { ...deps.brokerRead, assetBySymbol: () => Effect.fail(disconnected) } },
+      ),
+    )
+    expect(finalAuthorizationFailureTag(exit)).toBe('BrokerReadError')
+    expect(posts).toBe(0)
+    expect(Exit.isFailure(await Effect.runPromiseExit(cache.take(observedAt, 1_000)))).toBe(true)
   })
   test('normal final submission never calls the direct broker reader', async () => {
     const { fixture, cache, deps } = setup()

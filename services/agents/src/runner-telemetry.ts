@@ -30,6 +30,36 @@ export const runnerQuotaSchema = z.object({
   secondary: quotaWindow.nullable(),
 })
 
+export const recentRunnerEventSchema = z.object({
+  at: timestamp,
+  type: z.enum(['reasoning', 'tool']),
+  text: z.string().max(400),
+})
+
+export const runnerDiffSchema = z.object({
+  at: timestamp,
+  files: z.array(z.object({ path: z.string().max(240), change: z.string().max(16) })).max(24),
+  truncated: z.boolean(),
+})
+
+export const mcpToolCountSchema = z.object({
+  server: identifier,
+  calls: count,
+  errors: count,
+})
+
+const trajectorySchema = z.object({
+  diskUsedBytes: count.nullable(),
+  diskLimitBytes: count.nullable(),
+  diskWarnAt75Pct: z.boolean().nullable(),
+  commandTotal: count,
+  commandFailed: count,
+  mcpCallErrors: count,
+  slowestToolMs: count.nullable(),
+  tokenCacheHitRatio: z.number().min(0).max(1).nullable(),
+  inferredTurns: count,
+})
+
 export const runnerTelemetrySchema = z.object({
   version: z.literal(1),
   state: z.enum(['starting', 'running', 'finished']),
@@ -55,6 +85,17 @@ export const runnerTelemetrySchema = z.object({
   usage: runnerUsageSchema.nullable(),
   quota: runnerQuotaSchema.nullable(),
   publishErrors: count,
+  paused: z.boolean().optional(),
+  recentEvents: z.array(recentRunnerEventSchema).max(5).optional(),
+  mcpTools: z.array(mcpToolCountSchema).max(32).optional(),
+  errors: count.optional(),
+  lastError: z.string().max(400).optional(),
+  diff: runnerDiffSchema.nullable().optional(),
+  trajectory: trajectorySchema.optional(),
+  traceId: z
+    .string()
+    .regex(/^[a-f0-9]{32}$/)
+    .optional(),
 })
 
 export type RunnerTelemetry = z.infer<typeof runnerTelemetrySchema>
@@ -63,3 +104,30 @@ export const parseRunnerTelemetry = (value: unknown): RunnerTelemetry | null => 
   const parsed = runnerTelemetrySchema.safeParse(value)
   return parsed.success ? parsed.data : null
 }
+
+export const runSupervisionSchema = z.object({
+  name: identifier,
+  namespace: identifier,
+  uid: identifier,
+  phase: identifier,
+  elapsedMs: count.nullable(),
+  telemetrySource: z.enum(['status', 'pod', 'unavailable']),
+  telemetryError: z.string().nullable(),
+  heartbeatAt: timestamp.nullable(),
+  paused: z.boolean().nullable(),
+  model: identifier.nullable(),
+  effort: identifier.nullable(),
+  activeTools: runnerTelemetrySchema.shape.activeTools.element
+    .omit({ id: true })
+    .extend({ ageMs: count.nullable(), stalled: z.boolean() })
+    .array()
+    .max(8),
+  usage: runnerUsageSchema.nullable(),
+  quota: runnerQuotaSchema.nullable(),
+  recentEvents: recentRunnerEventSchema.array().max(5),
+  mcpTools: mcpToolCountSchema.array().max(32).nullable(),
+  errors: count.nullable(),
+  lastError: z.string().max(400).nullable(),
+  diff: runnerDiffSchema.nullable(),
+})
+export type RunSupervision = z.infer<typeof runSupervisionSchema>
