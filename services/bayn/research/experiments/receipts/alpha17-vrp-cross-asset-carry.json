@@ -1,0 +1,64 @@
+{
+  "experiment_id": "ALPHA-17",
+  "date": "2026-11-29",
+  "git_commit": "18aad714f4d579c1f01980f99b2c0949e8fbc57b",
+  "compute_target": "galactic-cpu-diagnostic",
+  "hypothesis": "Earn a standalone VRP/calendar premium with a strict backwardation flip and an ex-ante SPY/Macro V3-neutral volatility-managed cross-asset overlay, at no more than 8x one-way turnover.",
+  "universe": [
+    "VIXM",
+    "VIXY",
+    "SVXY",
+    "SHY",
+    "IEF",
+    "TLT",
+    "TIP",
+    "HYG",
+    "LQD",
+    "GLD",
+    "SLV",
+    "DBC",
+    "USO",
+    "UUP",
+    "FXE",
+    "FXY",
+    "SPY",
+    "QQQ",
+    "IWM",
+    "EFA",
+    "EEM",
+    "VNQ"
+  ],
+  "dev_cpcv_pbo": 0.1,
+  "dev_dsr": 0.2963891485493158,
+  "holdout_cost_surface": {
+    "sealed_holdout": {
+      "status": "untouched",
+      "looks_consumed": 0
+    },
+    "2bp": {
+      "sharpe": null,
+      "marginal_sharpe": null
+    },
+    "5bp": {
+      "sharpe": null,
+      "marginal_sharpe": null
+    },
+    "10bp": {
+      "sharpe": null,
+      "marginal_sharpe": null
+    },
+    "15bp": {
+      "sharpe": null,
+      "marginal_sharpe": null
+    },
+    "25bp": {
+      "sharpe": null,
+      "marginal_sharpe": null
+    }
+  },
+  "corr_vs_b0": -0.0556637351151976,
+  "corr_vs_macro_v3": 0.04425243364705294,
+  "verdict": "NO_PROMOTION",
+  "artifact_sha256": "92d0366aca02278e69747b42d0fada71ab72fb3525489202cbf691ff7e250e58",
+  "notes": "0/60 matched all dev gates; 0 holdout looks. Best calendar at 200 bp borrow: SR 0.755952/0.706628 at 5/10 bp, 6/20 splits, 0.924374x/yr one-way. At 500 bp + 1 day lag: 0.440082/0.392949. Zero-borrow top variant SR 0.510893 at 5 bp. CPU diagnostic only: L4 allocation failed. VXZ Series B was audited, not traded. artifact_sha256 binds the checked-in Markdown report."
+}

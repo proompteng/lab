@@ -320,13 +320,20 @@ test('warnings require explicit email opt-in and use the existing receiver with 
   ])
 })
 
-test('Mimir tenant limits use the Helm chart runtime configuration rather than ignored server values', () => {
+test('Mimir applies tenant limits and the CI histogram bucket filter through the Helm runtime configuration', () => {
   const values = YAML.parse(readRepoFile('argocd/applications/observability/mimir-values.yaml'))
   expect(values.mimir.runtimeConfig).toBeUndefined()
   expect(values.runtimeConfig.overrides.anonymous).toEqual({
     ingestion_rate: 20_000,
     ingestion_burst_size: 400_000,
-    max_global_series_per_user: 300_000,
+    max_global_series_per_user: 600_000,
+    metric_relabel_configs: [
+      {
+        source_labels: ['job', '__name__'],
+        regex: 'ci-observability;ci_job_collection_delay_seconds_bucket',
+        action: 'drop',
+      },
+    ],
   })
   const config = readRepoFile('argocd/applications/observability/cluster-metrics-alloy-config.river')
   const allow = metricAllowlist(config, 'mimir_ingester_metrics')
@@ -401,7 +408,7 @@ test('alert email uses Brevo SMTP credentials from the existing secret store', (
   expect(externalSecret.spec.dataFrom).toEqual([{ extract: { key: 'brevo' } }])
 })
 
-test('Ceph catch-up scrubs retain calibrated capacity without ineffective scrub or recovery overrides', () => {
+test('Ceph scrubs retain calibrated capacity without ineffective scrub or recovery overrides', () => {
   const values = YAML.parse(readRepoFile('argocd/applications/rook-ceph/cluster-values.yaml'))
   const config = values.cephClusterSpec.cephConfig
   for (const key of [
@@ -415,7 +422,10 @@ test('Ceph catch-up scrubs retain calibrated capacity without ineffective scrub 
   expect(config.osd.osd_mclock_profile).toBe('high_client_ops')
   expect(config.osd.osd_scrub_begin_hour).toBe('0')
   expect(config.osd.osd_scrub_end_hour).toBe('0')
-  expect(config.osd.osd_max_scrubs).toBe('3')
+  expect(config.osd.osd_max_scrubs).toBe('2')
+  expect(config.osd.osd_memory_target).toBe('51539607552')
+  expect(config.rgw.rgw_enable_usage_log).toBe('false')
+  expect(config.global.rbd_default_map_options).toBe('ms_mode=prefer-crc,read_from_replica=balance')
   expect([0, 1, 2, 3, 4, 5].map((id) => config[`osd.${id}`].osd_mclock_max_capacity_iops_hdd)).toEqual([
     '210',
     '250',

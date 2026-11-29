@@ -238,7 +238,7 @@
         "type": "workload_identity",
         "federation": {
           "spiffe_id": "spiffe://proompteng.ai/ns/relay/sa/relay",
-          "audience": "//iam.googleapis.com/projects/952507162578/locations/global/workloadIdentityPools/proompteng-ai/providers/spire",
+          "audience": "//iam.googleapis.com/projects/37320590868/locations/global/workloadIdentityPools/proompteng-ai/providers/spire",
           "token_endpoint": "https://sts.googleapis.com/v1/token",
           "scopes": [
             "https://www.googleapis.com/auth/cloud-platform.read-only"
@@ -249,13 +249,13 @@
         {
           "operation": {
             "name": "read",
-            "description": "Read the federation test project's metadata",
+            "description": "Read metadata for the proompteng Google Cloud project",
             "action": "google.project.read",
             "read_only": true,
             "target": {
-              "name": "proompteng-ai",
+              "name": "proompteng",
               "kind": "google.project",
-              "id": "952507162578"
+              "id": "37320590868"
             },
             "input_schema": {
               "type": "object",
@@ -264,7 +264,7 @@
             }
           },
           "method": "GET",
-          "path": "/v3/projects/952507162578"
+          "path": "/v3/projects/37320590868"
         }
       ]
     }

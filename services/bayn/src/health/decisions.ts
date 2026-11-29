@@ -9,11 +9,12 @@ import {
   type CycleOperationsStatus,
   unknownCycleOperationsStatus,
 } from '../cycle/observability'
+import { projectBrokerConnection } from '../broker/connection'
+import { projectRuntimeHealth } from '../runtime-state'
 import { Authority } from '../execution/contracts'
 import { executionControllerStatusHasCompletion } from '../execution/controller-status'
 import type {
   AutonomousCycleLoopStatus,
-  BrokerConfiguration,
   BrokerStatus,
   DependencyHealth,
   ExecutionControllerRuntimeStatus,
@@ -22,7 +23,6 @@ import type {
 } from '../runtime-state'
 import type {
   AutonomousCycleFiberObservation,
-  BrokerHealthObservation,
   HealthDependencyName,
   HealthFailureSummary,
   HealthLogDecision,
@@ -192,43 +192,12 @@ const deriveAutonomousCycleLoop = (
     : { ...current, lastPass: null }
 }
 
-const deriveBrokerStatus = (
-  current: BrokerStatus | null,
-  broker: BrokerConfiguration | undefined,
-  result: ProbeResult<BrokerHealthObservation> | null,
-  checkedAt: string | null,
-): BrokerStatus | null => {
-  if (broker === undefined) return current
-  const observed = result ?? { _tag: 'Unavailable', error: 'broker probe did not run' }
-  const accountId = observed._tag === 'Available' ? observed.value.accountId : null
-  const accountBound = observed._tag === 'Available' && accountId === broker.expectedAccountId
-  const bindingError =
-    observed._tag === 'Unavailable'
-      ? observed.error
-      : accountBound
-        ? observed.value.permissionError
-        : 'Alpaca account identity drift detected'
-  return {
-    configured: true,
-    expectedAccountId: broker.expectedAccountId,
-    accountId,
-    accountBound,
-    readAvailable: observed._tag === 'Available' && observed.value.permissionError === null,
-    checkedAt,
-    error: bindingError,
-    ...(observed._tag === 'Unavailable' && observed.observationFailure !== undefined
-      ? { observationFailure: observed.observationFailure }
-      : {}),
-    executionEligible: broker.executionEligible,
-    executionDisabledReason: broker.executionDisabledReason,
-  }
-}
-
 const deriveCycleStatus = (
   result: ProbeResult<CycleOperationsProjection>,
   config: RuntimeConfig,
   runtime: RuntimeState,
   clock: HealthProbeClock,
+  awaitingCashFees: boolean,
 ): CycleOperationsStatus => {
   const clockError =
     clock._tag === 'Unavailable'
@@ -246,6 +215,7 @@ const deriveCycleStatus = (
         clock.checkedAtMs,
         runtime.capitalActivation?._tag === 'Realized' ? Authority.Execution : Authority.Observe,
         config,
+        awaitingCashFees,
       ),
       {
         onFailure: (failure) => ({
@@ -329,15 +299,7 @@ const deriveNextRuntimeState = (
     executionController === undefined
       ? { ...current, health, cycle, broker }
       : { ...current, health, cycle, broker, executionController }
-  if (current.status === 'FAILED') return projected
-  if (failures.messages.length === 0) {
-    return { ...projected, status: 'READY', error: null }
-  }
-  return {
-    ...projected,
-    status: 'DEGRADED',
-    error: failures.messages.join('; '),
-  }
+  return projectRuntimeHealth(projected, failures.messages)
 }
 
 export const deriveHealthTransition = (current: RuntimeState, input: HealthTransitionInput): HealthTransition => {
@@ -373,9 +335,32 @@ export const deriveHealthTransition = (current: RuntimeState, input: HealthTrans
     executionController === undefined
       ? { ...current, autonomousCycleLoop }
       : { ...current, autonomousCycleLoop, executionController }
-  const cycle = deriveCycleStatus(cycleObservation, input.config, projectedCurrent, input.clock)
-  const broker = deriveBrokerStatus(current.broker, input.broker, input.results.broker, checkedAt)
+  const broker =
+    input.broker === undefined
+      ? current.broker
+      : projectBrokerConnection(
+          current.broker,
+          current.broker === null ||
+            current.capitalActivation === undefined ||
+            current.capitalActivation._tag === 'NotConfigured'
+            ? input.broker
+            : {
+                ...input.broker,
+                executionEligible: current.broker.executionEligible,
+                executionDisabledReason: current.broker.executionDisabledReason,
+              },
+          input.results.broker,
+          checkedAt,
+        )
   const health = deriveRuntimeHealth(current, { ...input.results, cycle: cycleObservation }, cycleRunner, checkedAt)
+  // Only classify healthy peers with a current cash fee wait as expected; don't mask another outage.
+  const awaitingCashFees =
+    input.results.broker?._tag === 'Unavailable' &&
+    input.results.broker.observationFailure === 'CASH_FEES_PENDING' &&
+    current.status !== 'FAILED' &&
+    current.capitalActivation?._tag !== 'Pending' &&
+    Object.values(health.dependencies).every(({ status }) => status === 'AVAILABLE')
+  const cycle = deriveCycleStatus(cycleObservation, input.config, projectedCurrent, input.clock, awaitingCashFees)
   const failures = summarizeHealthFailures(health, broker, cycle, clockError)
   const next = deriveNextRuntimeState(projectedCurrent, health, cycle, broker, executionController, failures)
   return {

@@ -125,6 +125,43 @@ autoOntologyMcpGateway:
   apiUrl: http://frontend.auto-ontology.svc.cluster.local:3000
   runnerServiceAccountName: codex-auto-ontology-runner
   tokenAudience: agents.proompteng.ai/auto-ontology-mcp
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: 1
+    # When set, maxUnavailable is used instead of minAvailable.
+    maxUnavailable: ''
+    annotations: {}
+  tolerations: []
+  topologySpreadConstraints: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: '1'
+      memory: 512Mi
+
+# Requires the memory gateway and bridge in the promoted controller and runner images.
+memoryMcpGateway:
+  enabled: false
+  replicaCount: 2
+  # Restrict gateway egress to the database, embeddings, DNS and Kubernetes API.
+  egress: []
+  # The chart allows the gateway and DNS. Add only the runner traffic your deployment needs.
+  runnerEgress: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: '1'
+      memory: 512Mi
+
+# One writer per Colab identity. The gateway enforces the runtime cap in process.
+colabMcpGateway:
+  enabled: false
+  quotaProject: proompteng
+  maxConcurrentRuntimes: 5
   resources:
     requests:
       cpu: 100m
@@ -285,6 +322,17 @@ grpc:
 
 swarm:
   enabled: false
+  coordination:
+    # Enable after the coordination-capable controller and runner images are available.
+    enabled: false
+    replicaCount: 1
+    # Set only for namespaces that already restrict runner egress.
+    runnerEgress: false
+    monitor:
+      enabled: false
+      staleAfterSeconds: 300
+      checkIntervalSeconds: 30
+      steer: false
 
 validation:
   reservedEnvKeysEnforced: true
@@ -326,6 +374,7 @@ metrics:
 telemetry:
   # Optional OTLP/HTTP protobuf base URL (the runtime appends /v1/traces).
   otlpEndpoint: ''
+  runnerTracingEnabled: false
 
 cors:
   allowedOrigins: []
@@ -495,7 +544,6 @@ controller:
     max: 50
     strict: false
   logRetentionSeconds: 604800
-  jobTtlSeconds: 600
   jobTtlSecondsAfterFinished: 600
   runtimeDebrisCleanup:
     mode: disabled

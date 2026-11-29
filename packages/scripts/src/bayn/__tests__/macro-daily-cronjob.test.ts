@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { parse } from 'yaml'
+import { parse, parseAllDocuments } from 'yaml'
 
 type SecretRef = { name: string; key: string }
 type Container = {
@@ -10,7 +10,7 @@ type Container = {
   command: string[]
   args: string[]
   envFrom?: unknown[]
-  env: { name: string; valueFrom?: { secretKeyRef?: SecretRef } }[]
+  env: { name: string; value?: string; valueFrom?: { secretKeyRef?: SecretRef } }[]
   volumeMounts: { name: string; mountPath: string; readOnly?: boolean }[]
 }
 type PodSpec = {
@@ -39,8 +39,9 @@ type CronJob = {
   }
 }
 
-const read = (filename: string) =>
-  parse(readFileSync(resolve(import.meta.dir, '../../../../../argocd/applications/bayn', filename), 'utf8'))
+const readManifest = (filename: string) =>
+  readFileSync(resolve(import.meta.dir, '../../../../../argocd/applications/bayn', filename), 'utf8')
+const read = (filename: string) => parse(readManifest(filename))
 const macroFile = 'macro-daily-sleeves-cronjob.yaml'
 const scorecardFile = 'daily-scorecard-cronjob.yaml'
 const macro = read(macroFile) as CronJob
@@ -71,6 +72,7 @@ test('Bayn jobs are registered, weekday after the SIP embargo, and use the resea
       expect(container.envFrom ?? []).toEqual([])
     }
     expect(JSON.stringify(job)).not.toContain('bayn-alpaca-auth')
+    expect(JSON.stringify(job)).not.toContain('bayn-db-app')
   }
 })
 
@@ -82,14 +84,15 @@ test('each macro sleeve can only run in shadow and receives only its own account
     jobTemplate: { spec: { backoffLimit: 1, activeDeadlineSeconds: 600 } },
   })
   const { containers, volumes } = pod(macro)
-  expect(containers.map(({ name }) => name)).toEqual(['macro-core', 'macro-canary'])
+  expect(containers.map(({ name }) => name)).toEqual(['macro-core', 'macro-canary', 'macro-v3'])
   expect(volumes.filter(({ secret }) => secret !== undefined)).toEqual([])
-  for (const [container, sleeve, entrypoint] of [
-    [containers[0], 'core', 'run-macro-etf-core-rebalance'],
-    [containers[1], 'canary', 'run-macro-canary-etf-rebalance'],
+  for (const [container, sleeve, secretSleeve, entrypoint] of [
+    [containers[0], 'core', 'core', 'run-macro-etf-core-rebalance'],
+    [containers[1], 'canary', 'canary', 'run-macro-canary-etf-rebalance'],
+    [containers[2], 'macro-v3', 'core', 'run-macro-v3-rebalance'],
   ] as const) {
-    const name = `bayn-alpaca-macro-${sleeve}-auth`
-    const prefix = `BAYN_MACRO_${sleeve.toUpperCase()}_ALPACA`
+    const name = `bayn-alpaca-macro-${secretSleeve}-auth`
+    const prefix = `BAYN_MACRO_${secretSleeve.toUpperCase()}_ALPACA`
     expect(secretRefs(container)).toEqual({
       [`${prefix}_ACCOUNT_ID`]: { name, key: 'account-id' },
       [`${prefix}_KEY_ID`]: { name, key: 'key-id' },
@@ -101,21 +104,76 @@ test('each macro sleeve can only run in shadow and receives only its own account
     expect([...invocation.matchAll(/--mode(?:\s+|=)(\S+)/g)].map((match) => match[1])).toEqual(['shadow'])
     expect(invocation).not.toMatch(/\b(paper-submit|live)\b/)
     if (sleeve === 'core') expect(invocation).toContain('--profile F4')
-    if (sleeve === 'core') expect(invocation).toContain('--exclude-symbols ""')
+    if (sleeve === 'core' || sleeve === 'macro-v3') expect(invocation).toContain('--exclude-symbols ""')
+    expect(invocation).toContain(`dir=/tmp/bayn-macro-sleeves/${sleeve}`)
     expect(invocation).toContain('--capital-budget-usd 10000')
   }
 })
 
-test('scorecard has only the audit login, TLS trust, and a read-only receipt mount', () => {
+test('scorecard is enabled with bounded job retention', () => {
+  expect(scorecard.spec).toMatchObject({
+    suspend: false,
+    successfulJobsHistoryLimit: 3,
+    failedJobsHistoryLimit: 3,
+    jobTemplate: { spec: { ttlSecondsAfterFinished: 3600 } },
+  })
+})
+
+test('one RBD claim hands receipts from the macro Pod to the read-only scorecard without replacing the old claim', () => {
+  const claimFile = 'macro-daily-sleeves-receipts.yaml'
+  const legacyClaim = 'bayn-macro-daily-sleeves-receipts'
+  const rbdClaim = 'bayn-macro-daily-sleeves-receipts-rbd'
+  const retain = { 'argocd.argoproj.io/sync-options': 'Prune=false,Delete=false' }
+  expect(kustomization.resources).toContain(claimFile)
+  expect(parseAllDocuments(readManifest(claimFile)).map((document) => document.toJSON())).toMatchObject([
+    {
+      kind: 'PersistentVolumeClaim',
+      metadata: { name: legacyClaim, annotations: retain },
+      spec: {
+        storageClassName: 'rook-cephfs',
+        accessModes: ['ReadWriteMany'],
+        resources: { requests: { storage: '1Gi' } },
+      },
+    },
+    {
+      kind: 'PersistentVolumeClaim',
+      metadata: { name: rbdClaim, annotations: retain },
+      spec: { storageClassName: 'rook-ceph-block', accessModes: ['ReadWriteOncePod'] },
+    },
+  ])
+  expect(pod(macro).volumes).toEqual([{ name: 'receipts', persistentVolumeClaim: { claimName: rbdClaim } }])
+  for (const container of pod(macro).containers)
+    expect(container.volumeMounts).toEqual([{ name: 'receipts', mountPath: '/tmp/bayn-macro-sleeves' }])
+  expect(pod(scorecard).volumes.find(({ name }) => name === 'receipts')?.persistentVolumeClaim).toEqual({
+    claimName: rbdClaim,
+    readOnly: true,
+  })
+  for (const job of [macro, scorecard]) {
+    expect(pod(job)).toMatchObject({
+      nodeSelector: { 'network.proompteng.ai/100g': 'true' },
+      securityContext: { runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532 },
+    })
+  }
+})
+
+test('scorecard has only the audit login, Paper account ID, TLS trust, and a read-only receipt mount', () => {
   expect(pod(scorecard).containers).toHaveLength(1)
   const [container] = pod(scorecard).containers
   expect(container.command).toEqual(['node', 'dist/bayn-daily-scorecard.js'])
   expect(container.args).toContain('--postgres')
-  expect(secretRefs(container)).toEqual({
-    BAYN_SCORECARD_POSTGRES_USERNAME: { name: 'bayn-scorecard-db-ro', key: 'username' },
-    BAYN_SCORECARD_POSTGRES_PASSWORD: { name: 'bayn-scorecard-db-ro', key: 'password' },
-    BAYN_AUDIT_ACCOUNT_ID: { name: 'bayn-scorecard-db-ro', key: 'account-id' },
-  })
+  expect(container.args).toContain('--macro-v3-dir')
+  expect(container.args).toContain('/tmp/bayn-macro-sleeves/macro-v3')
+  expect(container.env).toEqual([
+    {
+      name: 'BAYN_SCORECARD_POSTGRES_USERNAME',
+      valueFrom: { secretKeyRef: { name: 'bayn-audit-ro-db', key: 'username' } },
+    },
+    {
+      name: 'BAYN_SCORECARD_POSTGRES_PASSWORD',
+      valueFrom: { secretKeyRef: { name: 'bayn-audit-ro-db', key: 'password' } },
+    },
+    { name: 'BAYN_AUDIT_ACCOUNT_ID', value: 'c0111180-21b2-4d7e-aef0-48e7abb9ad6d' },
+  ])
   expect(container.volumeMounts).toContainEqual({
     name: 'postgres-ca',
     mountPath: '/var/run/secrets/bayn/postgres',
@@ -129,9 +187,5 @@ test('scorecard has only the audit login, TLS trust, and a read-only receipt mou
   expect(pod(scorecard).volumes.find(({ name }) => name === 'postgres-ca')?.secret).toMatchObject({
     secretName: 'bayn-db-ca',
     items: [{ key: 'ca.crt', path: 'ca.crt' }],
-  })
-  expect(pod(scorecard).volumes.find(({ name }) => name === 'receipts')?.persistentVolumeClaim).toEqual({
-    claimName: 'bayn-macro-daily-sleeves-receipts',
-    readOnly: true,
   })
 })
