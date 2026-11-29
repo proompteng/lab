@@ -1,0 +1,41 @@
+# ALPHA-43: Development inputs and Colab allocation
+
+**Unscored. No promotion.** Colab did not provide a usable GPU in the registered order. The study did not run. No CPU scoring substituted for CUDA, and zero sealed looks were consumed. Bayn authority remained `OBSERVE`.
+
+[Preregistration](alpha43-preregistration.md) · [Bound receipt](../receipts/alpha43-allocation.json) · [Ontology delta](alpha43-allocation-ontology-delta.json)
+
+## Allocation evidence
+
+The authorized Colab bridge requested a 60-minute lease on each of the following GPU shapes. It waited 150 seconds between the three complete cycles. The final scoped `list_runtimes` returned `[]`.
+
+| Accelerator | Shape            | Cycle 1               | Cycle 2               | Cycle 3               |
+| ----------- | ---------------- | --------------------- | --------------------- | --------------------- |
+| A100        | `SHAPE_HIGHMEM`  | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` |
+| A100        | `SHAPE_STANDARD` | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` |
+| L4          | `SHAPE_STANDARD` | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` |
+| T4          | `SHAPE_HIGHMEM`  | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` |
+| T4          | `SHAPE_STANDARD` | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` |
+
+The gateway reports the provider status code, not the reason for the rejection. The smallest unblocker is one native-BF16 A100 or L4 lease on the existing Colab identity. Do not substitute a CPU lease or change the preregistered precision.
+
+No model embeddings, phase returns, CPCV/PBO, DSR, SPA, canonical stress scores or formal allocator comparison were produced. This is allocation and input evidence, not a failed empirical promotion test.
+
+## Verified inputs
+
+- Commit: `a59b787f02501e057c5920f56a36582ae460e441`.
+- Combined development pack SHA-256: `6c20b0332be85973beaba1957f2adcfdf4984d2af503aa1e2ca8ef5f894d97e1`.
+- 138 registered SP100 US equity lines; 2,012 sessions spanning 2016-01-04 through 2023-12-29; 5,955 original periodic SEC filings and 113,803 admitted filed-date facts. The daily roster does not contain SNOW, and the RTX quote gap is retained.
+- Public-float-scaled payout observations: 54,879. Cash-flow yield observations: 271,702. The loader does not treat an undisclosed payout leg as zero or use adjusted prices with historical share counts.
+- [Private allocation receipt](s3://agents-artifacts/bayn-research-results/ALPHA-43/e1373d4e23361ce145bd3a69ec718066f47432f57a559f546e41fddf6eb90682.json).
+
+## Resume with the exact staged inputs
+
+The staged objects passed authenticated byte-length and SHA-256 readback and returned HTTP 403 on unsigned GETs. Recover them into a fresh private directory with the file names below, verify the hashes in `launch.json`, then run the Colab launcher at `a59b787f02501e057c5920f56a36582ae460e441`. Use the [README replay and publication steps](../../README.md#reproduce-alpha-43-on-colab) after the detached worker succeeds.
+
+- [`alpha43.npz`](s3://agents-artifacts/bayn-research-experiments/alpha43/staged/32303eec04d9896f5b537f464110b3fc0c6001cf326c7343d13b8d10c1f363b1.fundamentals.npz)
+- [`inputs.json`](s3://agents-artifacts/bayn-research-experiments/alpha43/staged/9f07aa296e09b04c12dcdc64c56c04f6602d87cb1181701ea87e4037d0886bdf.admission.json)
+- [`launch.json`](s3://agents-artifacts/bayn-research-experiments/alpha43/staged/449a51167258d17029ca140a6a5d0bb4fc1e69767a472f6bab3c70865f4eb5ee.launch.json)
+- [`study.zip`](s3://agents-artifacts/bayn-research-experiments/alpha43/staged/57df950d4f4eb1bd81c982d9fec3cdd485a9c3d4ef07e32a820e0dc32a9da82e.study.zip)
+- [`worker.zip`](s3://agents-artifacts/bayn-research-experiments/alpha43/staged/c8fdd40f376463b9a2071cfdd9fda3d0317b5c4e5c8fb4b486095bd282fd9cd5.worker.zip)
+
+The Auto Ontology delta carries verified input-admission rules only. It is a proposal, not a live catalog or audit database write.
