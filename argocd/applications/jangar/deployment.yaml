@@ -124,7 +124,7 @@ spec:
             - name: JANGAR_WHITEPAPER_OUTPUT_FETCH_DELAY_MS
               value: '5000'
             - name: JANGAR_MODELS
-              value: gpt-6.2-sol,qwen38-flamingo
+              value: gpt-6.2-sol,qwen38-flash-next-flamingo
             - name: JANGAR_DEFAULT_MODEL
               value: gpt-6.2-sol
             - name: JANGAR_GIT_LOCK_RETRY_ATTEMPTS
@@ -362,7 +362,7 @@ spec:
             - name: JANGAR_SERVING_IMAGE_DIGEST
               value: sha256:37a1de689f56a3614b4051063c1d14c797dc1c4552c73d7711dd25ebda517bfa
             - name: JANGAR_FLAMINGO_MODEL
-              value: qwen38-flamingo
+              value: qwen38-flash-next-flamingo
             - name: JANGAR_FLAMINGO_REASONING_EFFORT
               value: xhigh
           ports:

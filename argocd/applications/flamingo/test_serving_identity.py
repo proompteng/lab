@@ -13,14 +13,14 @@ class ServingIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.revision = "a" * 40
         self.image = "sha256:" + "b" * 64
         self.model = SimpleNamespace(
-            model="nvidia/Qwen3.8-27B-NVFP4",
-            tokenizer="nvidia/Qwen3.8-27B-NVFP4",
+            model="nvidia/Qwen3.8-Flash-Next-NVFP4",
+            tokenizer="nvidia/Qwen3.8-Flash-Next-NVFP4",
             revision=self.revision,
             tokenizer_revision=self.revision,
             hf_config_path=None,
         )
         self.args = SimpleNamespace(
-            served_model_name=["qwen38-flamingo"],
+            served_model_name=["qwen38-flash-next-flamingo"],
             revision=self.revision,
             chat_template=None,
             trust_request_chat_template=False,
@@ -64,7 +64,7 @@ class ServingIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             json.loads(headers[0][1]),
             {
-                "model": "qwen38-flamingo",
+                "model": "qwen38-flash-next-flamingo",
                 "checkpoint": self.revision,
                 "servingImage": self.image,
                 "tokenizerRevision": self.revision,

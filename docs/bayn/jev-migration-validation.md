@@ -80,8 +80,8 @@ the evaluator never clips it, drops it or substitutes zero. A new attempt preser
 The old numerical checker is for retained bootstrap research only:
 
 ```sh
-bun tools/jev-acceptance.ts --protocol
-bun tools/jev-acceptance.ts --retained-input /absolute/path/to/session-summaries.json
+bun tools/jev/jev-acceptance.ts --protocol
+bun tools/jev/jev-acceptance.ts --retained-input /absolute/path/to/session-summaries.json
 ```
 
 It prints the retained v5 research identity and `bayn.jev-acceptance-input.v1` diagnostics. Its numerical success

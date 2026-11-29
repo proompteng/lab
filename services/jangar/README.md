@@ -22,7 +22,6 @@ Operational build/release contract: `docs/jangar/build-contract.md`.
 Runtime boot is now explicit: `src/server/app.ts` only builds the HTTP surface, while `src/server/index.ts` and
 `src/server/dev.ts` opt into startup behavior through `src/server/runtime-profile.ts`. The tech-debt program source of
 truth is the current source map in `docs/jangar/application-architecture.md`.
-The generated architecture inventory lives in `docs/jangar/architecture-inventory.md`.
 
 ```mermaid
 flowchart TD
@@ -759,7 +758,7 @@ To use Flamingo for completions and the self-hosted embeddings model on `saigak`
 
 ```bash
 export OPENAI_API_BASE_URL='http://flamingo.flamingo.svc.cluster.local/v1'
-export JANGAR_FLAMINGO_MODEL='qwen38-flamingo'
+export JANGAR_FLAMINGO_MODEL='qwen38-flash-next-flamingo'
 export JANGAR_FLAMINGO_REASONING_EFFORT='xhigh'
 export OPENAI_EMBEDDING_API_BASE_URL='http://saigak.saigak.svc.cluster.local:11434/v1'
 export OPENAI_EMBEDDING_MODEL='qwen3-embedding-saigak:8b'

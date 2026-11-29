@@ -3,7 +3,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { describe, expect, it, vi } from 'vitest'
 
-import { AutoOntologyIdentityError } from './identity'
+import { McpRunIdentityError } from '../server/mcp-run-identity'
 import { createAutoOntologyGatewayHandler } from './server'
 import { createAutoOntologyUpstream } from './upstream'
 
@@ -33,6 +33,9 @@ const fixture = (overrides: Partial<Parameters<typeof createAutoOntologyUpstream
     if (url.pathname === '/api/health') return Response.json({ status: 'ok', postgres: { status: 'ok' } })
     if (url.pathname === '/api/semantic-compilation/status') return Response.json({ calculated: true })
     if (url.pathname === '/api/datasources/dbs') return Response.json({ data: [{ id: 'db-1', name: 'warehouse' }] })
+    if (url.pathname === '/api/terms/revenue-v1') {
+      return Response.json({ data: { id: 'revenue-v1', name: 'Net Revenue', description: 'Revenue less refunds.' } })
+    }
     if (url.pathname === '/api/chat/completions') {
       expect(headers.get('accept')).toBe('text/event-stream')
       return new Response(
@@ -45,7 +48,7 @@ const fixture = (overrides: Partial<Parameters<typeof createAutoOntologyUpstream
     return Response.json({ data: [], count: 0 })
   })
   const verify = vi.fn(async (token: string) => {
-    if (token !== 'runner-token') throw new AutoOntologyIdentityError(403, 'identity_denied')
+    if (token !== 'runner-token') throw new McpRunIdentityError(403, 'identity_denied')
   })
   const upstream = createAutoOntologyUpstream({
     url: apiUrl,
@@ -56,13 +59,14 @@ const fixture = (overrides: Partial<Parameters<typeof createAutoOntologyUpstream
     fetch,
     ...overrides,
   })
-  const handler = createAutoOntologyGatewayHandler({ verify, upstream, maxRequestBytes: 1024 })
+  const observeQuestionCall = vi.fn()
+  const handler = createAutoOntologyGatewayHandler({ verify, upstream, maxRequestBytes: 1024, observeQuestionCall })
   const client = new Client({ name: 'fixture', version: '1' })
   const transport = new StreamableHTTPClientTransport(gatewayUrl, {
     fetch: (input, init) => handler(new Request(input, init)),
     requestInit: { headers: { authorization: 'Bearer runner-token' } },
   })
-  return { calls, fetch, verify, handler, client, transport, upstream }
+  return { calls, fetch, verify, handler, client, transport, upstream, observeQuestionCall }
 }
 
 const mcpRequest = (body: string | ReadableStream<Uint8Array>, overrides: HeadersInit = {}) => {
@@ -92,6 +96,56 @@ const exposedTools = [
 ]
 
 describe('Auto Ontology Streamable HTTP gateway', () => {
+  it('answers exact glossary definitions with one authenticated GET per call and no model request', async () => {
+    const { client, transport, calls, observeQuestionCall } = fixture()
+    await client.connect(transport)
+    try {
+      const call = (name: string, args: Record<string, unknown>) =>
+        client.callTool({ name, arguments: args }, CallToolResultSchema)
+      expect((await call('check_answerable', { term_id: 'revenue-v1' })).structuredContent).toMatchObject({
+        answerable: true,
+        source: 'catalog',
+        term: { id: 'revenue-v1' },
+      })
+      expect((await call('ask_question', { term_id: 'revenue-v1' })).structuredContent).toMatchObject({
+        answer: 'Revenue less refunds.',
+        sql: '',
+        rows: [],
+        source: 'catalog',
+      })
+      await expect(call('ask_question', { term_id: 'revenue-v1', question: 'ambiguous' })).resolves.toMatchObject({
+        isError: true,
+        structuredContent: { error: 'argument_denied' },
+      })
+      expect(calls).toEqual(Array(2).fill({ method: 'GET', path: '/api/terms/revenue-v1' }))
+      expect(observeQuestionCall.mock.calls.map(([event]) => event.outcome)).toEqual(['success', 'success'])
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('emits one timeout observation without retaining the question or token', async () => {
+    const { client, transport, observeQuestionCall } = fixture({
+      chatTimeoutMs: 20,
+      fetch: async () => new Response(new ReadableStream(), { headers: { 'content-type': 'text/event-stream' } }),
+    })
+    await client.connect(transport)
+    try {
+      const result = await client.callTool(
+        { name: 'ask_question', arguments: { question: 'private question' } },
+        CallToolResultSchema,
+      )
+      expect(result).toMatchObject({ isError: true, structuredContent: { error: 'upstream_timeout' } })
+      expect(observeQuestionCall).toHaveBeenCalledExactlyOnceWith({
+        tool: 'ask_question',
+        outcome: 'timeout',
+        durationMs: expect.any(Number),
+      })
+    } finally {
+      await client.close()
+    }
+  })
+
   it('advertises only curated read-only tools and uses the pinned REST paths and argument shapes', async () => {
     const { client, transport, calls, verify } = fixture()
     await client.connect(transport)

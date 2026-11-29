@@ -127,6 +127,37 @@
         "https://github.com/proompteng/lab/blob/1894542123c9254e1703c8ee3b082f2c91415f49/argocd/applications/bayn/README.md",
         "https://github.com/proompteng/lab/pull/16389"
       ]
+    },
+    {
+      "name": "MacroV3",
+      "description": "Macro V3 is the cash-only F4 and O1 portfolio. Its research replay preserves F4 review dates, reviews O1 every 42 sessions, discounts positive variance overlap, uses a 7% volatility target and a 12 percentage point drift band, and parks residual capital in SHY. Historical results do not confer live authority.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/tools/multi-account-daily-sleeves/cash-v3-targets.ts",
+        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/tools/multi-account-daily-sleeves/walk-forward-v3.ts"
+      ]
+    },
+    {
+      "name": "PassiveNBBO",
+      "description": "PASSIVE_NBBO is stepped passive execution at the national best bid and offer. It uses depth-weighted microprice, spread guards, minimum dwell, and marketable escalation before the close deadline. Replay fill savings are not observed live slippage.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/src/strategy/execution-model/passive-entry.ts",
+        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/docs/bayn/etf-noise-area-activation.md"
+      ]
+    },
+    {
+      "name": "PEAD",
+      "description": "Post-Earnings Announcement Drift: multi-session residual return continuation following an earnings shock. In Bayn offline research (ALPHA-12 and ALPHA-15) across S&P 100 equities, PEAD must be constructed as a survivor-neutral stock-vs-stock long/short book. SEC EDGAR 8-K Item 2.02 and 10-Q/10-K verification cleanly separates earnings shocks from non-earnings noise on 2016-2023 dev, but daily-close execution with unconditional L1 no-trade bands failed the 2024-2026 sealed holdout gate (NO_PROMOTION).",
+      "sources": ["https://github.com/proompteng/lab/pull/16612"]
+    },
+    {
+      "name": "EAP",
+      "description": "Earnings Announcement Premium (Frazzini-Lamont): pre-announcement drift ahead of scheduled quarterly earnings estimated strictly causally from prior-year same-quarter EDGAR filings or rolling quarterly cadence with zero future-date leakage. In ALPHA-15 dev tests (2016-2023), survivor-neutral sector-hedged EAP reached +1.065 Sharpe at 2 bp per side but suffered 39.9x annual one-way turnover (-0.370 Sharpe at 10 bp) and multi-year regime concentration.",
+      "sources": ["https://github.com/proompteng/lab/pull/16612"]
+    },
+    {
+      "name": "ResearchExperiment",
+      "description": "Structured Bayn alpha research record persisted in PostgreSQL public.research_experiments rather than a Git-contended JSONL file. Stores experiment identity, hypothesis, universe, compute target, CPCV PBO, DSR, correlations vs B0 and Macro V3, verdict (PROMOTED, NO_PROMOTION, or RUNNING), cost surface JSONB, git commit, and content-addressed S3 artifact URI and SHA-256.",
+      "sources": ["https://github.com/proompteng/lab/pull/16613"]
     }
   ],
   "rules": [
@@ -186,6 +217,58 @@
       "description": "For eligible uniquely attributed flat-to-flat QQQ/SMH B0 legs, sum signed adverse entry and exit basis points against their own precommitted references. Both unrounded mean and median must be strictly below 2.5 bp; missing benchmarks cannot pass.",
       "searchTerm": "intraday_alpha_baseline_preparations",
       "sources": ["https://github.com/proompteng/lab/pull/16392", "https://github.com/proompteng/lab/pull/16406"]
+    },
+    {
+      "key": "benchmark-notional-rollup",
+      "description": "For grouped slippage after migrations 0230 and 0231, compute 10000 times the sum of reference_slippage_micros divided by the sum of reference_benchmark_notional_micros for one account and bounded New York dates. Do not average grouped bps or weight by all executed notional. A zero denominator is unknown.",
+      "searchTerm": "execution_fill_slippage_daily",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/migrations/0230_execution_quality_audit_views.ts",
+        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/migrations/0231_execution_quality_benchmark_notional.ts"
+      ]
+    },
+    {
+      "key": "cancel-is-not-replace",
+      "description": "Count cancellation separately from order replacement. The 0230 daily order view groups each broker order at its latest retained status by its first update date; it has no replacement counter. Do not substitute cancels or orders per filled intent for observed replacements.",
+      "searchTerm": "execution_order_churn_daily",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/migrations/0230_execution_quality_audit_views.ts"
+      ]
+    },
+    {
+      "key": "comparable-stock-legs",
+      "description": "When testing a retrospective stock roster, form both sides from the same eligible stock universe. Treat ETF sleeves as separate comparisons; never infer a stock premium from survivor stocks against ETFs. Stock-versus-stock reduces the cross-universe confound but does not restore historical delistings.",
+      "searchTerm": "survivorship",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/docs/bayn/evidence/2026-11-27-10yr-sp100-clean-factors/README.md",
+        "https://github.com/proompteng/lab/blob/8166466c0e2e4fdf2cd5ec1e584d541bcca36378/services/bayn/research/experiments/reports/alpha14-codex-ml-ontology.md"
+      ]
+    },
+    {
+      "key": "alpha14-development-decision",
+      "description": "ALPHA-14 is NO_PROMOTION. Both fixed Galactic CPU dev grids had PBO 8 of 15. The best crypto trial had DSR 0.357 at 25 bp; no equity or ETF trial was positive at 10 bp plus borrow. No Colab sweep, live cost calibration or sealed evaluation occurred.",
+      "searchTerm": "execution_fill_slippage_daily",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/8166466c0e2e4fdf2cd5ec1e584d541bcca36378/services/bayn/research/experiments/reports/alpha14-codex-ml-ontology.md"
+      ]
+    },
+    {
+      "key": "survivor-neutral-equity-ls",
+      "description": "Offline single-stock S&P 100 research strategies must use survivor-neutral stock-vs-stock dollar-neutral long/short books rather than long-only vs sector ETFs, which suffer severe survivorship bias. On sparse event books, force full exits when target weight returns to zero instead of applying unconditional L1 no-trade bands that accumulate stale dust positions.",
+      "searchTerm": "survivor_neutral_ls",
+      "sources": ["https://github.com/proompteng/lab/pull/16612"]
+    },
+    {
+      "key": "causal-edgar-event-alignment",
+      "description": "Align SEC EDGAR 8-K Item 2.02 and 10-Q/10-K filings using acceptanceDateTime converted to America/New_York; filings accepted at or after the session close cutoff (13:00 ET on NYSE early-close half-days, 16:00 ET on regular sessions) or on non-trading days map strictly to the next trading session. Never transmit post-2023-12-29 rows to external Colab GPUs and resolve ticker renames and predecessor CIK reorganizations before event studies.",
+      "searchTerm": "edgar_event_alignment",
+      "sources": ["https://github.com/proompteng/lab/pull/16612"]
+    },
+    {
+      "key": "research-experiment-storage",
+      "description": "Persist structured alpha research facts in PostgreSQL public.research_experiments so concurrent agents query them via Auto Ontology without Git merge conflicts. Store heavy backtest receipts, curves, and tensors in S3 object storage referenced by artifact_s3_uri and artifact_sha256, and store cross-run semantic lessons in Agents pgvector memory.",
+      "searchTerm": "research_experiments",
+      "sources": ["https://github.com/proompteng/lab/pull/16613"]
     }
   ],
   "analyses": [
@@ -261,20 +344,22 @@
     },
     {
       "name": "Bayn: Daily execution order churn",
-      "description": "Use New York midnight bounds. Counts each broker order once by first retained update date, then classifies its latest status. Includes protective child orders. The partial fill rate includes terminal orders that executed only in part. Null strategy indicates no bound intent.",
+      "description": "Use New York midnight bounds. Counts each broker order once by first retained update date, then classifies its latest status. Includes protective child orders. The partial fill rate includes terminal orders that executed only in part. Null strategy indicates no bound intent. Does not count order replacements.",
       "sql": "SELECT session_date, symbol, strategy_name, strategy_parameter_schema_version, order_count,\n  new_orders, pending_orders, partially_filled_orders, filled_orders, canceled_orders, expired_orders,\n  rejected_orders, partially_executed_orders, intent_order_count, filled_intents, cancel_ratio,\n  partial_fill_rate, orders_per_filled_intent\nFROM public.execution_order_churn_daily\nWHERE account_id = $1::text\n  AND session_date >= ($2::timestamptz AT TIME ZONE 'America/New_York')::date\n  AND session_date < ($3::timestamptz AT TIME ZONE 'America/New_York')::date\nORDER BY session_date, strategy_name, strategy_parameter_schema_version, symbol",
       "referencedTables": ["public.execution_order_churn_daily"],
       "sources": [
-        "https://github.com/proompteng/lab/blob/73e477dce9d8f9827cb5ff6c9943f87142524edb/services/bayn/migrations/0206_durable_broker_source_events.ts",
-        "https://github.com/proompteng/lab/pull/16392"
+        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/migrations/0230_execution_quality_audit_views.ts"
       ]
     },
     {
       "name": "Bayn: Daily execution fill slippage",
-      "description": "Use New York midnight bounds. Fill counts and USD-micro notional include all fills. Each price metric weights only the fills with its benchmark by benchmark notional. Positive limit improvement is favorable; positive decision-reference slippage is adverse. Coverage counts show which fills contribute; no benchmark yields null.",
-      "sql": "SELECT session_date, symbol, side, strategy_name, strategy_parameter_schema_version, fill_count,\n  total_notional_micros, limit_benchmark_fill_count, limit_price_improvement_bps,\n  reference_benchmark_fill_count, reference_slippage_bps, total_fill_fee_micros, fill_fee_bps\nFROM public.execution_fill_slippage_daily\nWHERE account_id = $1::text\n  AND session_date >= ($2::timestamptz AT TIME ZONE 'America/New_York')::date\n  AND session_date < ($3::timestamptz AT TIME ZONE 'America/New_York')::date\nORDER BY session_date, strategy_name, strategy_parameter_schema_version, symbol, side",
+      "description": "Use New York midnight bounds. Fill counts and USD-micro notional include all fills. Each price metric weights only the fills with its benchmark by benchmark notional. Positive limit improvement is favorable; positive decision-reference slippage is adverse. Coverage counts show which fills contribute; no benchmark yields null. Use the returned signed numerators and benchmark notionals for exact multi-row rollups.",
+      "sql": "SELECT session_date, symbol, side, strategy_name, strategy_parameter_schema_version, fill_count,\n  total_notional_micros, limit_benchmark_fill_count, limit_price_improvement_bps,\n  reference_benchmark_fill_count, reference_slippage_bps, total_fill_fee_micros, fill_fee_bps,\n  limit_price_improvement_micros, limit_benchmark_notional_micros,\n  reference_slippage_micros, reference_benchmark_notional_micros\nFROM public.execution_fill_slippage_daily\nWHERE account_id = $1::text\n  AND session_date >= ($2::timestamptz AT TIME ZONE 'America/New_York')::date\n  AND session_date < ($3::timestamptz AT TIME ZONE 'America/New_York')::date\nORDER BY session_date, strategy_name, strategy_parameter_schema_version, symbol, side",
       "referencedTables": ["public.execution_fill_slippage_daily"],
-      "sources": ["https://github.com/proompteng/lab/pull/16392"]
+      "sources": [
+        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/migrations/0230_execution_quality_audit_views.ts",
+        "https://github.com/proompteng/lab/blob/8bd2a8471ab7cf82bf51a0fa8311bf1c9b5335b1/services/bayn/migrations/0231_execution_quality_benchmark_notional.ts"
+      ]
     },
     {
       "name": "Bayn: Session fill fee drag",
@@ -285,6 +370,13 @@
         "https://github.com/proompteng/lab/blob/ee59e457aea8fac882d97807307cf252be4a07e2/services/bayn/migrations/0105_crypto_cash_fee_settlement.ts",
         "https://github.com/proompteng/lab/pull/16392"
       ]
+    },
+    {
+      "name": "Bayn: Alpha research experiment ledger",
+      "description": "Query verified alpha research experiments from public.research_experiments. Bind $1 to ALL, PROMOTED, NO_PROMOTION, or RUNNING, and $2/$3 to the inclusive start and exclusive end recorded_at UTC bounds. Heavy receipts live in S3 object storage referenced by artifact_s3_uri and artifact_sha256; PROMOTED research rows do not grant live capital authority.",
+      "sql": "SELECT experiment_id, experiment_date, verdict, compute_target, dev_cpcv_pbo, dev_dsr,\n  corr_vs_b0, corr_vs_macro_v3, artifact_s3_uri, artifact_sha256, git_commit,\n  hypothesis, holdout_cost_surface, notes\nFROM public.research_experiments\nWHERE ($1::text = 'ALL' OR verdict = $1::text)\n  AND recorded_at >= $2::timestamptz\n  AND recorded_at < $3::timestamptz\nORDER BY experiment_date DESC, experiment_id",
+      "referencedTables": ["public.research_experiments"],
+      "sources": ["https://github.com/proompteng/lab/pull/16613"]
     }
   ]
 }

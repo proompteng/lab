@@ -17,8 +17,8 @@ export class ResearchError extends Data.TaggedError('ResearchError')<{
   readonly message: string
   readonly cause?: unknown
 }> {}
-export const editorModel = 'qwen38-flamingo'
-export const editorCheckpoint = '482ca0f3832238542f8f5295dde86b5f22711d80'
+export const editorModel = 'qwen38-flash-next-flamingo'
+export const editorCheckpoint = 'fc694b54fb0174e0913e6adf86691ef85a4ead47'
 export const maximumResearchStreamBytes = 2 * 1024 * 1024
 export const maximumResearchReceiptBytes = 5 * 1024 * 1024
 const Text = StrictNonEmptyStringSchema.check(Schema.isMaxLength(100_000))
@@ -92,6 +92,10 @@ const RetainedResearchRunSchema = Schema.Struct({
   ...ResearchRunSchema.fields,
   policy: Schema.Union([
     ResearchPolicySchema,
+    Schema.Struct({
+      ...RetainedFlamingoResearchPolicySchema.fields,
+      servingImage: Schema.Literal('sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1'),
+    }),
     RetainedFlamingoResearchPolicySchema,
     Schema.Struct({
       ...RetainedFlamingoResearchPolicySchema.fields,

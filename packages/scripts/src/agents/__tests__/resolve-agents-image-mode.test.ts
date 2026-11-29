@@ -101,6 +101,9 @@ describe('classifyAgentsImageMode', () => {
   it('rebuilds the runner when its toolchain or acceptance command changes', () => {
     for (const path of [
       'nix/images/agentrun-tools.nix',
+      'nix/images/agentrun-bayn-uv.sh',
+      'services/bayn/research/pyproject.toml',
+      'services/bayn/research/uv.lock',
       'nix/images/antigravity-cli.nix',
       'services/agents/scripts/runner-acceptance.sh',
     ]) {
@@ -108,8 +111,10 @@ describe('classifyAgentsImageMode', () => {
     }
   })
 
-  it('rebuilds every image that embeds the shared Linear MCP bridge contract', () => {
+  it('rebuilds every image that embeds shared MCP bridge sources', () => {
     for (const path of [
+      'services/agents/src/colab-mcp/bridge.ts',
+      'services/agents/src/colab-mcp/config.ts',
       'services/agents/src/linear-mcp/bridge-auth.ts',
       'services/agents/src/linear-mcp/config.ts',
       'services/agents/src/linear-mcp/contract.ts',

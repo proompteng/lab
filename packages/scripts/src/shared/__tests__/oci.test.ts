@@ -1,4 +1,6 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'bun:test'
 
@@ -36,6 +38,11 @@ const manualDockerWorkflow = readRepoFile('.github/workflows/manual-docker-build
 const productNixWorkflow = readRepoFile('.github/workflows/product-nix-images.yml')
 const bunWorkspaceServiceModule = readRepoFile('nix/images/bun-workspace-service.nix')
 const agentsBuildWorkflow = readRepoFile('.github/workflows/agents-build-push.yml')
+const agentsBuildJobs = (
+  Bun.YAML.parse(agentsBuildWorkflow) as {
+    jobs: Record<string, { steps?: { id?: string; run?: string }[] }>
+  }
+).jobs
 const agentsCiWorkflow = readRepoFile('.github/workflows/agents-ci.yml')
 const arcRunnerBuildWorkflow = readRepoFile('.github/workflows/arc-runner-build-push.yml')
 const jangarBuildWorkflow = readRepoFile('.github/workflows/jangar-build-push.yaml')
@@ -1316,7 +1323,6 @@ describe('native OCI build workflows', () => {
   })
 
   it('routes the enabled Agents service images through real Nix OCI attrs', () => {
-    const { jobs } = Bun.YAML.parse(agentsBuildWorkflow) as { jobs: Record<string, unknown> }
     for (const [job, imageName] of [
       ['controller-image', 'agents-controller'],
       ['control-plane-image', 'agents-control-plane'],
@@ -1325,8 +1331,14 @@ describe('native OCI build workflows', () => {
     ] as const) {
       const packageAttr = `${imageName}-image`
       expect(agentsImageModule).toContain(`"${packageAttr}"`)
-      expect(jobs[job]).toMatchObject({
-        with: { image_name: imageName, package_attr: packageAttr, publish_kargo_tag: false },
+      expect(agentsBuildJobs[job]).toMatchObject({
+        with: {
+          image_name: imageName,
+          package_attr: packageAttr,
+          tag: 'prepare-sha-${{ github.sha }}-run-${{ github.run_id }}',
+          publish_index: false,
+          publish_kargo_tag: false,
+        },
       })
     }
     expect(agentsBuildWorkflow).not.toContain('kargo_tag_include_run_id: true')
@@ -1336,13 +1348,33 @@ describe('native OCI build workflows', () => {
     const publishReceiptsIndex = agentsBuildWorkflow.indexOf('name: Publish complete Agents receipt set for Kargo')
     expect(uploadValuesIndex).toBeGreaterThan(-1)
     expect(publishReceiptsIndex).toBeGreaterThan(uploadValuesIndex)
-    expect(agentsBuildWorkflow.match(/--defer-kargo-tag/g)).toHaveLength(4)
+    expect(agentsBuildWorkflow.match(/--defer-kargo-tag/g)).toHaveLength(2)
     expect(agentsBuildWorkflow).toContain('bun run packages/scripts/src/shared/oci.ts publish-kargo-tag')
     expect(agentsBuildWorkflow).toContain('KARGO_TAG: kargo-sha-${{ github.sha }}-run-${{ github.run_id }}')
-    expect(agentsBuildWorkflow).toContain('CONTROLLER_DIGEST: ${{ steps.controller-receipt.outputs.digest }}')
-    expect(agentsBuildWorkflow).toContain('CONTROL_PLANE_DIGEST: ${{ steps.control-plane-receipt.outputs.digest }}')
-    expect(agentsBuildWorkflow).toContain('AGENTS_SHELL_DIGEST: ${{ steps.agents-shell-receipt.outputs.digest }}')
-    expect(agentsBuildWorkflow).toContain('RUNNER_DIGEST: ${{ steps.runner-receipt.outputs.digest }}')
+    expect(agentsBuildWorkflow).not.toContain('outputs.platform_digest_')
+    expect(agentsBuildWorkflow).toContain('CONTROLLER_DIGEST: ${{ steps.receipts.outputs.controller_digest }}')
+    expect(agentsBuildWorkflow).toContain('CONTROL_PLANE_DIGEST: ${{ steps.receipts.outputs.control_plane_digest }}')
+    expect(agentsBuildWorkflow).toContain('AGENTS_SHELL_DIGEST: ${{ steps.receipts.outputs.agents_shell_digest }}')
+    expect(agentsBuildWorkflow).toContain('RUNNER_DIGEST: ${{ steps.receipts.outputs.runner_digest }}')
+    expect(agentsBuildWorkflow).toContain("'services/anypi/**'")
+    expect(agentsBuildWorkflow).toContain('IMAGE: registry.ide-newton.ts.net/lab/anypi')
+    expect(agentsBuildWorkflow).toContain('ANYPI_IMAGE: registry.ide-newton.ts.net/lab/anypi')
+    expect(agentsBuildWorkflow).toContain('ANYPI_REFERENCE: ${{ steps.anypi-receipt.outputs.reference }}')
+    expect(agentsBuildJobs['anypi-image']).toMatchObject({
+      'runs-on':
+        "${{ (github.event_name != 'workflow_dispatch' || inputs.tmpfs) && format('{0}-tmpfs', matrix.runner) || matrix.runner }}",
+      strategy: {
+        matrix: {
+          include: [
+            { platform: 'linux/amd64', arch: 'amd64', runner: 'arc-amd64' },
+            { platform: 'linux/arm64', arch: 'arm64', runner: 'arc-arm64' },
+          ],
+        },
+      },
+    })
+    expect(agentsBuildJobs['publish-kargo-receipts']).toMatchObject({
+      needs: ['write-values', 'anypi-image'],
+    })
 
     expect(flake).toContain('import ./nix/images/agents.nix')
     expect(agentsImageModule).toContain('import ./openai-codex-cli.nix')
@@ -1398,6 +1430,126 @@ describe('native OCI build workflows', () => {
     expect(agentsImageModule).toContain('#!${pkgs.bash}/bin/bash')
     expect(agentsImageModule).not.toContain('#!/usr/bin/env bash')
   })
+
+  it.each(['', 'agents-shell', 'tampered-provenance'])(
+    'binds Agents Nix receipts strictly to builder-emitted immutable digests (case %j)',
+    (scenario) => {
+      const prepare = agentsBuildJobs['write-values'].steps?.find((step) => step.id === 'receipts')?.run
+      if (!prepare) throw new Error('Missing Agents index preparation script')
+      const directory = mkdtempSync(join(tmpdir(), 'agents-receipt-preparation-'))
+      try {
+        const sha = 'a'.repeat(40)
+        const runId = '1234'
+        const createdAt = '2026-11-29T06:00:00Z'
+        const indexDigest = `sha256:${'b'.repeat(64)}`
+        const logsRoot = join(directory, 'logs')
+        const output = join(directory, 'github-output')
+        const memberDefs = [
+          ['controller', 'agents-controller', '1', '2'],
+          ['control_plane', 'agents-control-plane', '3', '4'],
+          ['agents_shell', 'agents-shell', '5', '6'],
+          ['runner', 'agents-codex-runner', '7', '8'],
+        ] as const
+        for (const [, member, amdHex, armHex] of memberDefs) {
+          const image = `registry.ide-newton.ts.net/lab/${member}`
+          for (const [arch, hex] of [
+            ['amd64', amdHex],
+            ['arm64', armHex],
+          ] as const) {
+            const logDir = join(logsRoot, `nix-oci-logs-${member}-${arch}`)
+            mkdirSync(logDir, { recursive: true })
+            writeFileSync(
+              join(logDir, `oci-push-${arch}.log`),
+              `Pushed ${image}:prepare-sha-${sha}-run-${runId}-${arch}@sha256:${hex.repeat(64)}.\n`,
+            )
+          }
+        }
+        const result = Bun.spawnSync(
+          [
+            'bash',
+            '-c',
+            `git() {
+  [[ "$1 $2 $3" = "show -s --format=%cI" ]] || return 42
+  printf '%s\\n' "$CREATED_AT"
+}
+crane() {
+  [[ "$1" = "config" ]] || return 42
+  local ref="$2"
+  local digest="\${ref#*@}"
+  local arch="amd64"
+  case "$digest" in
+    sha256:2*|sha256:4*|sha256:6*|sha256:8*) arch="arm64" ;;
+  esac
+  local rev="$GITHUB_SHA"
+  if [[ "$SCENARIO" = "tampered-provenance" && "$ref" = *"agents-controller@"* ]]; then
+    rev="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+  fi
+  printf '{"os":"linux","architecture":"%s","config":{"Labels":{"org.opencontainers.image.revision":"%s","org.opencontainers.image.created":"%s"}}}\\n' "$arch" "$rev" "$CREATED_AT"
+}
+bun() {
+  [[ "$1 $2 $3 $4" = "run packages/scripts/src/shared/oci.ts create-index --image" ]] || return 42
+  local image="$5" member="\${5##*/}"
+  printf '%s\\n' "$@" > "$FIXTURE/$member"
+  [[ "$member" != "$SCENARIO" ]] || return 42
+  printf 'digest=%s\\nreference=%s@%s\\n' "$DIGEST" "$image" "$DIGEST" > "$GITHUB_OUTPUT"
+}
+${prepare}`,
+          ],
+          {
+            env: {
+              ...process.env,
+              FIXTURE: directory,
+              NIX_OCI_LOGS_ROOT: logsRoot,
+              SCENARIO: scenario,
+              CREATED_AT: createdAt,
+              DIGEST: indexDigest,
+              GITHUB_SHA: sha,
+              GITHUB_REPOSITORY: 'proompteng/lab',
+              GITHUB_RUN_ID: runId,
+              GITHUB_OUTPUT: output,
+            },
+          },
+        )
+        expect(result.exitCode).toBe(scenario ? 1 : 0)
+        if (scenario) {
+          expect(existsSync(output)).toBe(false)
+          return
+        }
+        const outputs = []
+        for (const [key, member, amdHex, armHex] of memberDefs) {
+          const image = `registry.ide-newton.ts.net/lab/${member}`
+          expect(readFileSync(join(directory, member), 'utf8').trim().split('\n')).toEqual([
+            'run',
+            'packages/scripts/src/shared/oci.ts',
+            'create-index',
+            '--image',
+            image,
+            '--tag',
+            `receipt-kargo-sha-${sha}-run-${runId}`,
+            '--arch-tag',
+            `linux/amd64=${image}@sha256:${amdHex.repeat(64)}`,
+            '--arch-tag',
+            `linux/arm64=${image}@sha256:${armHex.repeat(64)}`,
+            '--annotation',
+            'org.opencontainers.image.source=https://github.com/proompteng/lab',
+            '--annotation',
+            `org.opencontainers.image.revision=${sha}`,
+            '--annotation',
+            `ai.proompteng.github-actions-run-id=${runId}`,
+            '--annotation',
+            'ai.proompteng.github-actions-build-conclusion=success',
+            '--kargo-tag',
+            `kargo-sha-${sha}-run-${runId}`,
+            '--defer-kargo-tag',
+          ])
+          outputs.push(`${key}_digest=${indexDigest}`, `${key}_reference=${image}@${indexDigest}`)
+        }
+        expect(readFileSync(output, 'utf8').trim().split('\n')).toEqual(outputs)
+      } finally {
+        rmSync(directory, { recursive: true, force: true })
+      }
+    },
+  )
 
   it('preserves isolated Bun workspace runtime dependencies in Agents images', () => {
     expect(agentsImageModule).toContain('copyWorkspaceNodeModules()')
