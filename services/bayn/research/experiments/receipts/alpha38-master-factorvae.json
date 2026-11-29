@@ -1,8 +1,8 @@
 {
   "experiment_id": "ALPHA-38",
   "date": "2026-11-29",
-  "git_commit": "8d32348b5d12c3d4f4c4c9c111a56b2cfd2d65e3",
-  "compute_target": "colab-gpu-allocation-blocked",
+  "git_commit": "93c7ba05093b8c4ee9fa03ec87efc54bac345c74",
+  "compute_target": "colab-cuda-t4-highmem",
   "hypothesis": "An ETF-guided stock transformer with a causal FactorVAE prior adds net-of-cost Kelly log growth to B0 and Macro V3 under a dollar-, sector- and beta-neutral equity mandate.",
   "universe": [
     "AAPL",
@@ -174,17 +174,17 @@
     "XLV",
     "XLY"
   ],
-  "dev_cpcv_pbo": null,
-  "dev_dsr": null,
+  "dev_cpcv_pbo": 0.4,
+  "dev_dsr": 0.021260024644581987,
   "holdout_cost_surface": {
     "sealed_holdout": {
       "status": "untouched",
       "looks_consumed": 0
     }
   },
-  "corr_vs_b0": null,
-  "corr_vs_macro_v3": null,
+  "corr_vs_b0": 0.015562592697683314,
+  "corr_vs_macro_v3": 0.02484697373986031,
   "verdict": "NO_PROMOTION",
-  "artifact_sha256": "202aefd6d4a984689cb9dc9b7e8fa45e5a1388fc03aab02dfe1bbb399354ec1d",
-  "notes": "The artifact SHA-256 binds the checked-in report. Every eligible GPU returned FAILED_PRECONDITION on the completed attempt. No GPU training, canonical performance, formal candidate result, or checkpoint was measured; no CPU fallback or sealed opening occurred."
+  "artifact_sha256": "316f9d6a6bcbb8177df75fe772189665812cb71354e7648c2e037a5821f7f623",
+  "notes": "The artifact SHA-256 binds the checked-in report. The report indexes verified canonical, CUDA, formal, and checkpoint receipts in private S3. The scored development suffix excludes the 566-session causal fit warmup. No sealed opening or capital authority."
 }
