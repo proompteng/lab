@@ -48,6 +48,14 @@ envVarsExtra:
     value: "True"
 
 extraVolumes:
+  - name: pgadmin-oidc-config
+    configMap:
+      name: pgadmin-oidc-config
+      defaultMode: 292
+  - name: pgadmin-oidc
+    secret:
+      secretName: pgadmin-oidc
+      defaultMode: 288
   - name: pgadmin-servers
     emptyDir: {}
   - name: cnpg-app-secrets
@@ -135,6 +143,13 @@ extraVolumes:
                 path: torghut-db-app/password
 
 extraVolumeMounts:
+  - name: pgadmin-oidc-config
+    mountPath: /pgadmin4/config_local.py
+    subPath: config_local.py
+    readOnly: true
+  - name: pgadmin-oidc
+    mountPath: /etc/pgadmin/oidc
+    readOnly: true
   - name: pgadmin-servers
     mountPath: /var/lib/pgadmin/servers
   - name: cnpg-app-secrets

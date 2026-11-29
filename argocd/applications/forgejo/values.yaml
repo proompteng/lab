@@ -65,9 +65,24 @@ gitea:
       SSL_MODE: disable
     service:
       DISABLE_REGISTRATION: true
+    session:
+      SESSION_LIFE_TIME: "2592000"
+    oauth2_client:
+      ENABLE_AUTO_REGISTRATION: true
+      ACCOUNT_LINKING: auto
+      USERNAME: nickname
+      UPDATE_AVATAR: true
     actions:
       ENABLED: true
       DEFAULT_ACTIONS_URL: https://code.proompteng.ai
+  oauth:
+    - name: Proompteng
+      provider: openidConnect
+      existingSecret: forgejo-oidc
+      autoDiscoverUrl: https://auth.proompteng.ai/realms/platform/.well-known/openid-configuration
+      scopes: openid email profile
+      groupClaimName: groups
+      adminGroup: platform-admins
   additionalConfigFromEnvs:
     - name: FORGEJO__DATABASE__PASSWD
       valueFrom:

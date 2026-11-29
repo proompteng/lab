@@ -1,0 +1,170 @@
+{
+  "realm": "platform",
+  "enabled": true,
+  "displayName": "Proompteng",
+  "displayNameHtml": "Proompteng",
+  "loginTheme": "proompteng",
+  "sslRequired": "all",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "registrationEmailAsUsername": false,
+  "duplicateEmailsAllowed": false,
+  "editUsernameAllowed": false,
+  "resetPasswordAllowed": false,
+  "rememberMe": true,
+  "verifyEmail": false,
+  "bruteForceProtected": true,
+  "permanentLockout": false,
+  "maxFailureWaitSeconds": 900,
+  "failureFactor": 8,
+  "accessTokenLifespan": 900,
+  "ssoSessionIdleTimeout": 604800,
+  "ssoSessionMaxLifespan": 2592000,
+  "ssoSessionIdleTimeoutRememberMe": 2592000,
+  "ssoSessionMaxLifespanRememberMe": 7776000,
+  "clientSessionIdleTimeout": 604800,
+  "clientSessionMaxLifespan": 2592000,
+  "offlineSessionIdleTimeout": 2592000,
+  "accessCodeLifespan": 60,
+  "accessCodeLifespanLogin": 600,
+  "revokeRefreshToken": false,
+  "defaultSignatureAlgorithm": "RS256",
+  "browserFlow": "platform-browser",
+  "webAuthnPolicyRpEntityName": "Proompteng",
+  "webAuthnPolicyRpId": "auth.proompteng.ai",
+  "webAuthnPolicySignatureAlgorithms": [
+    "ES256",
+    "RS256"
+  ],
+  "webAuthnPolicyAttestationConveyancePreference": "none",
+  "webAuthnPolicyAuthenticatorAttachment": "not specified",
+  "webAuthnPolicyRequireResidentKey": "No",
+  "webAuthnPolicyResidentKey": "discouraged",
+  "webAuthnPolicyUserVerificationRequirement": "discouraged",
+  "webAuthnPolicyCreateTimeout": 60,
+  "webAuthnPolicyAvoidSameAuthenticatorRegister": true,
+  "webAuthnPolicyPasswordlessRpEntityName": "Proompteng",
+  "webAuthnPolicyPasswordlessRpId": "auth.proompteng.ai",
+  "webAuthnPolicyPasswordlessSignatureAlgorithms": [
+    "ES256",
+    "RS256"
+  ],
+  "webAuthnPolicyPasswordlessAttestationConveyancePreference": "none",
+  "webAuthnPolicyPasswordlessAuthenticatorAttachment": "not specified",
+  "webAuthnPolicyPasswordlessRequireResidentKey": "not specified",
+  "webAuthnPolicyPasswordlessResidentKey": "preferred",
+  "webAuthnPolicyPasswordlessUserVerificationRequirement": "discouraged",
+  "webAuthnPolicyPasswordlessCreateTimeout": 60,
+  "webAuthnPolicyPasswordlessAvoidSameAuthenticatorRegister": true,
+  "webAuthnPolicyPasswordlessPasskeysEnabled": true,
+  "webAuthnPolicyPasswordlessMediation": "conditional",
+  "eventsEnabled": true,
+  "eventsExpiration": 2592000,
+  "adminEventsEnabled": true,
+  "adminEventsDetailsEnabled": false,
+  "clients": [
+    {
+      "clientId": "coder",
+      "name": "Coder",
+      "description": "Proompteng cloud workspaces",
+      "secretEnv": "CODER_OIDC_CLIENT_SECRET",
+      "redirectUris": [
+        "https://coder.proompteng.ai/api/v2/users/oidc/callback",
+        "https://coder.k8s.proompteng.ai/api/v2/users/oidc/callback"
+      ],
+      "webOrigins": [
+        "https://coder.proompteng.ai",
+        "https://coder.k8s.proompteng.ai"
+      ],
+      "pkceRequired": false
+    },
+    {
+      "clientId": "forgejo",
+      "name": "Forgejo",
+      "description": "Proompteng Git hosting",
+      "secretEnv": "FORGEJO_OIDC_CLIENT_SECRET",
+      "redirectUris": [
+        "https://code.proompteng.ai/user/oauth2/Proompteng/callback",
+        "https://forgejo.k8s.proompteng.ai/user/oauth2/Proompteng/callback"
+      ],
+      "webOrigins": [
+        "https://code.proompteng.ai",
+        "https://forgejo.k8s.proompteng.ai"
+      ],
+      "pkceRequired": false
+    },
+    {
+      "clientId": "grafana",
+      "name": "Grafana",
+      "description": "Proompteng observability dashboards",
+      "secretEnv": "GRAFANA_OIDC_CLIENT_SECRET",
+      "redirectUris": [
+        "https://grafana.ide-newton.ts.net/login/generic_oauth",
+        "https://grafana.k8s.proompteng.ai/login/generic_oauth"
+      ],
+      "webOrigins": [
+        "https://grafana.ide-newton.ts.net",
+        "https://grafana.k8s.proompteng.ai"
+      ],
+      "pkceRequired": true
+    },
+    {
+      "clientId": "glitchtip",
+      "name": "GlitchTip",
+      "description": "Proompteng error tracking",
+      "secretEnv": "GLITCHTIP_OIDC_CLIENT_SECRET",
+      "redirectUris": [
+        "https://glitchtip.ide-newton.ts.net/accounts/oidc/proompteng/login/callback/"
+      ],
+      "webOrigins": [
+        "https://glitchtip.ide-newton.ts.net"
+      ],
+      "pkceRequired": true
+    },
+    {
+      "clientId": "paperless",
+      "name": "Paperless",
+      "description": "Proompteng document management",
+      "secretEnv": "PAPERLESS_OIDC_CLIENT_SECRET",
+      "redirectUris": [
+        "https://paperless.ide-newton.ts.net/accounts/oidc/proompteng/login/callback/"
+      ],
+      "webOrigins": [
+        "https://paperless.ide-newton.ts.net"
+      ],
+      "pkceRequired": true
+    },
+    {
+      "clientId": "penpot",
+      "name": "Penpot",
+      "description": "Proompteng design workspace",
+      "secretEnv": "PENPOT_OIDC_CLIENT_SECRET",
+      "redirectUris": [
+        "https://penpot.ide-newton.ts.net/api/auth/oidc/callback"
+      ],
+      "webOrigins": [
+        "https://penpot.ide-newton.ts.net"
+      ],
+      "pkceRequired": false
+    },
+    {
+      "clientId": "pgadmin",
+      "name": "pgAdmin",
+      "description": "Proompteng PostgreSQL administration",
+      "secretEnv": "PGADMIN_OIDC_CLIENT_SECRET",
+      "redirectUris": [
+        "https://pgadmin.ide-newton.ts.net/oauth2/authorize",
+        "https://pgadmin.k8s.proompteng.ai/oauth2/authorize"
+      ],
+      "postLogoutRedirectUris": [
+        "https://pgadmin.ide-newton.ts.net/",
+        "https://pgadmin.k8s.proompteng.ai/"
+      ],
+      "webOrigins": [
+        "https://pgadmin.ide-newton.ts.net",
+        "https://pgadmin.k8s.proompteng.ai"
+      ],
+      "pkceRequired": false
+    }
+  ]
+}
