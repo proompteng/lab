@@ -201,7 +201,7 @@ spec:
             matchExpressions:
               - key: agents.proompteng.ai/provider
                 operator: In
-                values: [codex, google]
+                values: [codex, google, anypi]
       ports:
         - port: 8080
           protocol: TCP
