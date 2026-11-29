@@ -218,7 +218,7 @@ def classify_discovery_failure(result: subprocess.CompletedProcess, *, cash: boo
 
 
 def formal_replays(
-    panel, family, registered, directory, binding, *, study, cohort_id, member_ids, policy_parameters, primary_index
+    panel, zero_fee, primary_5bp, registered, directory, binding, *, study, cohort_id, member_ids, policy_parameters
 ):
     registry = registered / "registry.json"
     (record,) = read_json(registry)["records"]
@@ -235,7 +235,7 @@ def formal_replays(
     shy = panel.shy[study.warmup :, 3]
     carry = np.r_[0, shy[1:] / shy[:-1] - 1]
     adv, stocks = reference_adv(panel.stocks[study.warmup - ADV_SESSIONS : study.warmup])
-    zero_fee = family[:, 0].tolist()  # Still charges borrow; the formal CLI adds its own execution model.
+    zero_fee = zero_fee.tolist()  # Still charges borrow; the formal CLI adds its own execution model.
     discovery = {}
     for i, (label, candidate, parameters) in enumerate(zip(study.labels, member_ids, policy_parameters, strict=True)):
         path = directory / f"{candidate}.input.json"
@@ -298,7 +298,7 @@ def formal_replays(
         }
 
     shadows = {}
-    for mode, extra in (("control", None), ("treatment", family[primary_index, COSTS.index(5)])):
+    for mode, extra in (("control", None), ("treatment", primary_5bp)):
         path = directory / f"shadow-{mode}.input.json"
         write_json(path, shadow_input(dates, reference, carry, extra, experiment=study.experiment))
         raw = bun(SHADOW, "--input", path)
@@ -330,14 +330,14 @@ def run_formal(pack, inputs, cuda, registered, directory):
     _, gpu, receipt, panel, family, pooled = validate(pack, inputs, cuda)
     formal = formal_replays(
         panel,
-        family,
+        family[:, 0],
+        family[PRIMARY_INDEX, COSTS.index(5)],
         registered,
         directory,
         gpu["binding"],
         study=ALPHA44,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
-        primary_index=PRIMARY_INDEX,
         policy_parameters=[
             {
                 "architecture": "linear",

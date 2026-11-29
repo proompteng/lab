@@ -50,8 +50,9 @@ _builders = None
 
 
 class Builders:
-    def __init__(self, panel, device):
+    def __init__(self, panel, device, make_experts=Experts, build_targets=targets):
         self.panel, self.device = panel, device
+        self.make_experts, self.build_targets = make_experts, build_targets
         self.cache = {}
         self.reference = None
         self.phase_zero = native_reviews(len(panel.dates) - WARMUP, device)[0].cpu().numpy()
@@ -67,9 +68,9 @@ class Builders:
             daily = self.cache[fit.tobytes()]
         else:
             altered = replace(self.panel, stocks=np.concatenate((self.panel.stocks[:WARMUP], bars)))
-            experts = Experts(altered, self.device)
+            experts = self.make_experts(altered, self.device)
             price, _ = experts.price(fit)
-            daily = targets(price, experts.quality(altered.quality), experts.risk).cpu().numpy()
+            daily = self.build_targets(price, experts.quality(altered.quality), experts.risk).cpu().numpy()
         return daily[:, index], self.phase_zero
 
 
@@ -101,7 +102,11 @@ def bootstrap_paths(net, pooled, baseline, sessions):
     )
 
 
-def score(panel, builders, device):
+def full_review_paths(net, pooled):
+    return {"family": net[:, 0].cpu().numpy(), "phase_pooled_family": pooled.cpu().numpy()}
+
+
+def score(panel, builders, device, *, experiment=EXPERIMENT, audit=constraint_audit, review_paths=full_review_paths):
     from bayn_research.kernels.opening_batch import replay_cuda
 
     dates = panel.dates[WARMUP:]
@@ -109,7 +114,9 @@ def score(panel, builders, device):
     replay = opening_inputs(tape, device)
     baseline = torch.as_tensor(panel.baseline[WARMUP:], device=device)
     pivot = filing_pivot(len(panel.dates), warmup=WARMUP)
-    original, shocked = Experts(panel, device), Experts(price_shock(panel, pivot), device)
+    original = builders.make_experts(panel, device)
+    shocked = builders.make_experts(price_shock(panel, pivot), device)
+    build_targets = builders.build_targets
     quality = original.quality(panel.quality)
     shocked_filings = original.quality(panel.shocked_quality)
     quality_under_price_shock = shocked.quality(panel.quality)
@@ -122,7 +129,7 @@ def score(panel, builders, device):
         if split is not None:
             fit[split.train_indices] = True
         price, fitting = original.price(fit)
-        daily = targets(price, quality, original.risk)
+        daily = build_targets(price, quality, original.risk)
         daily_cpu = builders.cache[fit.tobytes()] = daily.cpu().numpy()
         if split is None:
             checkpoint = {name: p.detach().cpu().numpy() for name, p in original.bank.model.named_parameters()}
@@ -130,13 +137,13 @@ def score(panel, builders, device):
         relative_pivot = pivot - WARMUP
         provenance = {
             "fitting": fitting,
-            "constraints": constraint_audit(daily, original.risk),
+            "constraints": audit(daily, original.risk),
             "causality": {
                 "future_prices_and_spy": prefix_evidence(
-                    daily, targets(shocked_price, quality_under_price_shock, shocked.risk), relative_pivot
+                    daily, build_targets(shocked_price, quality_under_price_shock, shocked.risk), relative_pivot
                 ),
                 "future_original_filings": prefix_evidence(
-                    daily, targets(price, shocked_filings, original.risk), relative_pivot + 2
+                    daily, build_targets(price, shocked_filings, original.risk), relative_pivot + 2
                 ),
             },
         }
@@ -162,9 +169,8 @@ def score(panel, builders, device):
                     net[:, :, fee_indices], pooled[:, fee_indices], baseline, np.arange(len(dates))
                 ),
             }
+            arrays.update(review_paths(net, pooled))
             arrays.update(
-                family=net[:, 0].cpu().numpy(),
-                phase_pooled_family=pooled.cpu().numpy(),
                 phase_full_sharpe=sharpe(net).cpu().numpy(),
                 phase_full_fills=(turn > 0).sum(dim=-1).cpu().numpy(),
                 phase_full_turnover=(252 * turn.mean(dim=-1)).cpu().numpy(),
@@ -179,7 +185,7 @@ def score(panel, builders, device):
             train.append(sharpe(pooled[..., split.train_indices]).T.cpu().numpy())
             test.append(sharpe(pooled[..., ix]).T.cpu().numpy())
         where = "full review" if split is None else f"split {split.split_id + 1}/{len(splits)}"
-        print(f"{EXPERIMENT} {where}: scored {len(LABELS)} arms x {CADENCE} native phases", flush=True)
+        print(f"{experiment} {where}: scored {len(LABELS)} arms x {CADENCE} native phases", flush=True)
     arrays.update(phase_pooled_train_sharpe=np.stack(train), phase_pooled_test_sharpe=np.stack(test))
     return (
         arrays,
@@ -196,22 +202,36 @@ def score(panel, builders, device):
     )
 
 
-def run(root: Path, binding: dict):
+def run_study(
+    root: Path,
+    binding: dict,
+    *,
+    experiment,
+    hypothesis,
+    schema,
+    protocol,
+    make_experts,
+    build_targets,
+    audit,
+    review_paths,
+):
     global _builders
     if not torch.cuda.is_available() or not torch.version.cuda or torch.version.hip:
-        raise RuntimeError("ALPHA-50 requires NVIDIA CUDA; no CPU or ROCm fallback")
-    if json.loads((root / "preregistration.json").read_bytes()) != registration():
-        raise ValueError("ALPHA-50 worker preregistration mismatch")
+        raise RuntimeError(f"{experiment} requires NVIDIA CUDA; no CPU or ROCm fallback")
+    if json.loads((root / "preregistration.json").read_bytes()) != protocol():
+        raise ValueError(f"{experiment} worker preregistration mismatch")
     torch.use_deterministic_algorithms(True)
     torch.backends.cuda.matmul.allow_tf32 = False
     device = torch.device("cuda:0")
     panel = load_panel(root / "panel.npz", binding["panel_sha256"], warmup=WARMUP)
     started = monotonic()
-    print(f"{EXPERIMENT} on {torch.cuda.get_device_name(0)}: admitted {len(panel.dates)} dev sessions", flush=True)
-    _builders = Builders(panel, device)
+    print(f"{experiment} on {torch.cuda.get_device_name(0)}: admitted {len(panel.dates)} dev sessions", flush=True)
+    _builders = Builders(panel, device, make_experts, build_targets)
     try:
-        arrays, checkpoint, study = score(panel, _builders, device)
-        print(f"{EXPERIMENT} running unchanged bayn-playground evaluate --defer-unquoted", flush=True)
+        arrays, checkpoint, study = score(
+            panel, _builders, device, experiment=experiment, audit=audit, review_paths=review_paths
+        )
+        print(f"{experiment} running unchanged bayn-playground evaluate --defer-unquoted", flush=True)
         canonical_cli(
             root,
             panel,
@@ -219,8 +239,8 @@ def run(root: Path, binding: dict):
             warmup=WARMUP,
             strategy_source=STRATEGY,
             selected=PRIMARY,
-            experiment=EXPERIMENT,
-            hypothesis=HYPOTHESIS,
+            experiment=experiment,
+            hypothesis=hypothesis,
             cadence=CADENCE,
         )
     finally:
@@ -232,9 +252,10 @@ def run(root: Path, binding: dict):
         root / "gpu.json",
         study
         | {
-            "schema": CUDA_SCHEMA,
+            "schema": schema,
             "binding": binding,
             "device": torch.cuda.get_device_name(0),
+            "vram_bytes": torch.cuda.get_device_properties(0).total_memory,
             "capability": torch.cuda.get_device_capability(0),
             "cuda": torch.version.cuda,
             "torch": torch.__version__,
@@ -247,4 +268,19 @@ def run(root: Path, binding: dict):
             "sealed_looks": 0,
             "authority_state": "OBSERVE",
         },
+    )
+
+
+def run(root: Path, binding: dict):
+    run_study(
+        root,
+        binding,
+        experiment=EXPERIMENT,
+        hypothesis=HYPOTHESIS,
+        schema=CUDA_SCHEMA,
+        protocol=registration,
+        make_experts=Experts,
+        build_targets=targets,
+        audit=constraint_audit,
+        review_paths=full_review_paths,
     )

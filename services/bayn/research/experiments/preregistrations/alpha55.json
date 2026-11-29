@@ -1,0 +1,183 @@
+{
+  "arms": [
+    "res_only:K1",
+    "res_only:K4",
+    "tug_only:K1",
+    "tug_only:K4",
+    "xbrl_only:K1",
+    "xbrl_only:K4",
+    "res_tug:K1",
+    "res_tug:K4",
+    "res_xbrl:K1",
+    "res_xbrl:K4",
+    "res_tug_xbrl:K1",
+    "res_tug_xbrl:K4"
+  ],
+  "authority_state": "OBSERVE",
+  "book": {
+    "alternating_projection_max_iterations": 48,
+    "annual_short_borrow": 0.005,
+    "annualized_forecast_vol_cap": 0.1,
+    "concentration_repair": {
+      "inner_share": 0.098,
+      "max_iterations": 32,
+      "method": "ALPHA-35 projection in diagonal risk units, then sector repair and dollar/beta projection",
+      "nonconvergence": "cash when the final hard-constraint audit fails"
+    },
+    "conviction": "z-score the expert blend, then sign(z) * abs(z)^p",
+    "conviction_exponent": 2.0,
+    "diagonal_share_cap": 0.1,
+    "execution": "R10 next-open decisions; defer whole rebalances across gaps; no execution deadband",
+    "gross_cap": 1.0,
+    "mixes_residual_tug_xbrl": {
+      "res_only": [1.0, 0.0, 0.0],
+      "res_tug": [0.6, 0.4, 0.0],
+      "res_tug_xbrl": [0.45, 0.25, 0.3],
+      "res_xbrl": [0.6, 0.0, 0.4],
+      "tug_only": [0.0, 1.0, 0.0],
+      "xbrl_only": [0.0, 0.0, 1.0]
+    },
+    "native_phases": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    "neutrality_tolerance": 1e-10,
+    "overlap": "average up to K available tranches 10 sessions apart, then reproject and resize",
+    "projection": "float64 dollar and causal SPY beta on available stocks, with capped GICS sector nets",
+    "replay_fees_bp": [0, 2, 5, 10, 15],
+    "sector_inner_gross_fraction": 0.148,
+    "sector_net_cap": 0.15,
+    "sizing": "project, repair risk concentration if needed, then size to minimum of unit gross and vol cap",
+    "standardization": "population z-score per eligible seed, then average and z-score per expert",
+    "tranche_depths": [1, 4]
+  },
+  "bootstrap": {
+    "benchmark": "25% sleeve plus 75% equal-weight B0 and Macro V3 vs benchmark alone, daily log growth",
+    "draws": 20000,
+    "mean_block": 20,
+    "method": "synchronized CUDA stationary White RC and consistent Hansen SPA at 5 and 10 bp",
+    "scope": "phase-pooled arms and all native phases on the full review and in every test split",
+    "seed": 4421
+  },
+  "comparisons": {
+    "alpha50_index_sha256": "9461e15087d986ddaab7843d9dfc063961ac5903bb088b5d67145108fd870bd2",
+    "alpha50_registered_shadow_bp_per_year": 9.218,
+    "full_traded_nav_per_year_target": [2, 8],
+    "realized_volatility_target": [0.045, 0.065],
+    "shadow_lift_target_bp_per_year": [15, 25]
+  },
+  "compute": {
+    "allocation": "all eligible NVIDIA GPU tiers, highest first",
+    "chunk_kib": 180,
+    "cpu_fallback": false,
+    "lease_minutes": 60,
+    "lease_wait_minutes": 60,
+    "poll_seconds": 60,
+    "result_zip_exclusive_max_bytes": 450000,
+    "slot_wait_seconds": 75,
+    "target": "Google Colab NVIDIA CUDA"
+  },
+  "cpcv": {
+    "embargo_sessions": 5,
+    "first_training_feature_session_index": 252,
+    "groups": 6,
+    "purge_sessions": 20,
+    "splits": 20,
+    "test_groups": 3,
+    "warmup_sessions": 555
+  },
+  "experiment": "ALPHA-55",
+  "extends": "ALPHA-50",
+  "gates": {
+    "absolute_correlation_below": 0.2,
+    "canonical_10bp_min": 1.0,
+    "canonical_and_formal_gates_unchanged": true,
+    "canonical_pbo_strictly_below": 0.25,
+    "dsr_min": 0.95,
+    "pbo_max": 0.25,
+    "positive_test_fraction_min": 0.8,
+    "require_all_native_folds_and_phases": true,
+    "require_bitwise_price_and_filing_prefix": true,
+    "require_positive_shadow_log_growth": true,
+    "sharpe_10bp_min": 0.9,
+    "sharpe_5bp_min": 1.1,
+    "stresses": ["ex_top_1", "inverse_vol_20", "one_day_execution_lag", "phase_average"]
+  },
+  "hypothesis": "Replacing exact GICS sector neutrality with capped sector net weights while retaining dollar and causal SPY-beta neutrality can increase realized volatility and marginal shadow log growth at the same gross ceiling.",
+  "primary": "res_tug_xbrl:K4",
+  "primary_aggregation": "equal average of independently replayed daily net returns over all 10 native offsets",
+  "schema": "bayn.research.alpha55.preregistration.v1",
+  "source": {
+    "crypto": 0,
+    "daily_sha256": "a332cf6c5e61e4c46a5a675b63380a9f3679c8ac44bcf3e78af12dee5f05195b",
+    "dev": ["2016-01-04", "2023-12-29"],
+    "equity_accounting_panel_sha256": "d1955c9bbd3ebe90206b15ed99c5915a3eb68f76b5dabfce8e37a908c6dda958",
+    "etf_references": ["SPY", "SHY"],
+    "sealed_looks": 0,
+    "sector_manifest_sha256": "ffaa9d30d69d38307f69ec77f07c12cdd82c7407131a110bc3b88421b0f1676e",
+    "stocks": 138
+  },
+  "training": {
+    "cadence_sessions": 10,
+    "experts": {
+      "residual": {
+        "extra_cost_penalty": 0,
+        "features": [
+          "close_vwap",
+          "garman_klass_21",
+          "rogers_satchell_21",
+          "skew_63",
+          "downside_63",
+          "amihud_21",
+          "residual_momentum_5",
+          "residual_momentum_21",
+          "residual_momentum_63",
+          "residual_momentum_126",
+          "residual_momentum_252"
+        ],
+        "macro_mask": false,
+        "tau0_bp": 15
+      },
+      "tug": {
+        "extra_cost_penalty": 0,
+        "features": [
+          "close_vwap",
+          "garman_klass_21",
+          "rogers_satchell_21",
+          "skew_63",
+          "downside_63",
+          "amihud_21",
+          "overnight_5",
+          "intraday_5",
+          "tug_5",
+          "overnight_21",
+          "intraday_21",
+          "tug_21",
+          "overnight_63",
+          "intraday_63",
+          "tug_63",
+          "overnight_126",
+          "intraday_126",
+          "tug_126",
+          "overnight_252",
+          "intraday_252",
+          "tug_252"
+        ],
+        "macro_mask": false,
+        "tau0_bp": 15
+      }
+    },
+    "fees_bp": [5, 10],
+    "fit_history_sessions": 504,
+    "hidden_width": 12,
+    "include_risk": true,
+    "objective": "ALPHA-42 net-of-fees and borrow differentiable log growth plus the registered Sharpe term",
+    "policies_per_fit": 10,
+    "refit_every_sessions": 100,
+    "seeds": [42, 217, 441, 809, 1301],
+    "unchanged_from": "merged ALPHA-50"
+  },
+  "xbrl": {
+    "admission": "ALPHA-44 original CIK, accession, filed date and period; wait one full session",
+    "factors": ["gross_profit_assets", "roa", "ocf_assets", "negative_sloan_accruals", "seasonal_sue_roa"],
+    "parameters": 0,
+    "score": "ALPHA-18B component midranks, minimum two metrics; missing composite is neutral after scaling"
+  }
+}

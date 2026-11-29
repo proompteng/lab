@@ -270,6 +270,7 @@ class Features:
     basis: np.ndarray
     risk_history: np.ndarray
     diagonal_vol: np.ndarray
+    spy_beta: np.ndarray
 
 
 def features(
@@ -345,7 +346,7 @@ def features(
     padded = np.pad(risk, ((VOL_WINDOW - 1, 0), (0, 0)))
     history = np.lib.stride_tricks.sliding_window_view(padded, VOL_WINDOW, axis=0).transpose(0, 2, 1)
     diag = np.nan_to_num(rolling_vol(close_return, VOL_WINDOW), nan=0.08).clip(0.002, 0.35).astype(np.float32)
-    return Features(x, macro, available, basis.astype(basis_dtype, copy=False), history, diag)
+    return Features(x, macro, available, basis.astype(basis_dtype, copy=False), history, diag, beta)
 
 
 def training_trajectories(stocks, available, fit_mask, refit_day, *, cadence=CADENCE) -> list[list[int]]:

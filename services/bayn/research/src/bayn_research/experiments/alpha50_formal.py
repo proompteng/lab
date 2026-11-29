@@ -20,7 +20,6 @@ from bayn_research.experiments.alpha50_protocol import (
     ARMS,
     CUDA_SCHEMA,
     EXPERIMENT,
-    HYPOTHESIS,
     LABELS,
     MIN_POSITIVE_FRACTION,
     PRICE_ONLY_INDICES,
@@ -49,7 +48,7 @@ COHORT = "alpha50-dev-retrospective"
 MEMBER_IDS = tuple(f"{EXPERIMENT}-{i:02d}" for i in range(1, len(ARMS) + 1))
 
 
-def verify_admission(pack_path, inputs, cuda):
+def verify_admission(pack_path, inputs, cuda, *, study=ALPHA50, schema=CUDA_SCHEMA):
     transport = read_json(cuda / "transport.json")
     gpu, canonical = (read_json(cuda / name) for name in ("gpu.json", "canonical.json"))
     spec, binding, prereg = transport["runtime_spec"], gpu["binding"], canonical["preregistration"]
@@ -58,14 +57,14 @@ def verify_admission(pack_path, inputs, cuda):
         transport["lease_minutes"] != LEASE_MINUTES
         or transport["chunk_bytes"] != CHUNK_BYTES
         or transport["runtimes_after_cleanup"] != []
-        or set(transport["files"]) != set(ALPHA50.outputs)
+        or set(transport["files"]) != set(study.outputs)
         or any(sha256_file(cuda / name) != digest for name, digest in transport["files"].items())
         or spec["variant"] != "VARIANT_GPU"
         or spec["accelerator"] not in AUTO_ACCELERATORS
         or spec["shape"] not in AUTO_SHAPES
         or not _matches_accelerator(spec["accelerator"], gpu["device"])
         or not gpu["cuda"]
-        or gpu["schema"] != CUDA_SCHEMA
+        or gpu["schema"] != schema
         or gpu["primary"] != PRIMARY
         or gpu["arms"] != list(LABELS)
         or gpu["phases"] != list(PHASES)
@@ -76,8 +75,8 @@ def verify_admission(pack_path, inputs, cuda):
         or gpu["canonical_sha256"] != transport["files"]["canonical.json"]
         or set(parity) != {"returns", "turnover", "short_borrow"}
         or any(not 0 <= value <= 1e-12 for value in parity.values())
-        or canonical["experiment_id"] != EXPERIMENT
-        or canonical["hypothesis"] != HYPOTHESIS
+        or canonical["experiment_id"] != study.experiment
+        or canonical["hypothesis"] != study.protocol()["hypothesis"]
         or canonical["pack_kind"] != "archive"
         or canonical["universe"] != list(STOCKS)
         or canonical["max_date"] != DEV_END
@@ -91,21 +90,21 @@ def verify_admission(pack_path, inputs, cuda):
         or prereg.get("missing_quote_policy") != "defer the whole rebalance to the next fully quoted open"
         or set(prereg["trial_path_sha256"]) != set(LABELS)
     ):
-        raise ValueError("ALPHA-50 provenance, replay, or sealed/lease invariants did not match")
-    verify_source(binding, study=ALPHA50)
+        raise ValueError(f"{study.experiment} provenance, replay, or sealed/lease invariants did not match")
+    verify_source(binding, study=study)
     pack = open_pack(pack_path, binding["pack_sha256"])
     if (
         pack.manifest["kind"] != "archive"
         or pack.manifest["files"]["daily.npz"] != binding["daily_sha256"]
         or any(binding[key] != value for key, value in read_json(inputs / "inputs.json").items())
     ):
-        raise ValueError("ALPHA-50 did not bind the admitted archive and accounting panel")
+        raise ValueError(f"{study.experiment} did not bind the admitted archive and accounting panel")
     with np.load(cuda / "checkpoint.npz", allow_pickle=False) as checkpoint:
         if set(checkpoint.files) != {"embed", "attention", "gate", "residual", "score", "log_tau"} or any(
             checkpoint[key].shape[0] != len(EXPERTS) * len(SEEDS) or not np.isfinite(checkpoint[key]).all()
             for key in checkpoint.files
         ):
-            raise ValueError("ALPHA-50 requires a finite checkpoint from all ten policies")
+            raise ValueError(f"{study.experiment} requires a finite checkpoint from all ten policies")
     panel = load_panel(inputs / "panel.npz", binding["panel_sha256"], warmup=WARMUP)
     dates = panel.dates[WARMUP:]
     pivot = panel.dates[filing_pivot(len(panel.dates), warmup=WARMUP)]
@@ -114,7 +113,7 @@ def verify_admission(pack_path, inputs, cuda):
         or gpu["causal_pivot"] != pivot
         or binding["filing_shock_first_filed"] != pivot
     ):
-        raise ValueError("ALPHA-50 review dates or causal pivot do not match the admitted panel")
+        raise ValueError(f"{study.experiment} review dates or causal pivot do not match the admitted panel")
     return gpu, canonical, panel
 
 
@@ -129,20 +128,22 @@ def cpcv_cost(train, test):
     }
 
 
-def verify_phase_evidence(paths, dates, gpu, canonical):
-    zero, pooled = paths["family"], paths["phase_pooled_family"]
+def verify_phase_totals(paths, dates):
     full_shape = (len(ARMS), CADENCE, len(COSTS))
     sr, fills, turnover = (paths[f"phase_full_{key}"] for key in ("sharpe", "fills", "turnover"))
     if (
         not np.array_equal(paths["dates"], dates)
         or paths["arms"].tolist() != list(LABELS)
         or paths["costs"].tolist() != list(COSTS)
-        or any(a.shape != (len(ARMS), len(COSTS), len(dates)) or not np.isfinite(a).all() for a in (zero, pooled))
         or any(a.shape != full_shape for a in (sr, fills, turnover))
         or (fills < 0).any()
         or not (np.isfinite(turnover) & (turnover >= 0)).all()
     ):
         raise ValueError("CUDA result does not cover every registered phase, cost, and date")
+    return turnover[:, :, COSTS.index(5)].mean(axis=1), bool(np.isfinite(sr).all() and (fills > 0).all())
+
+
+def verify_folds(paths, dates, gpu, canonical, *, audit=verify_audit):
     splits = generate_cpcv_splits(len(dates), GROUPS, TEST_GROUPS, PURGE, EMBARGO)
     if len(canonical["causality"]) != len(splits) + 3:
         raise ValueError("canonical evidence is missing full-review or CPCV causality probes")
@@ -165,10 +166,10 @@ def verify_phase_evidence(paths, dates, gpu, canonical):
             zero_folds[mode].append(score[:, 0].T)
         if active != row["complete"]:
             raise ValueError("native fold completeness disagrees with the observed paths")
-        verify_audit(row, len(split.test_indices))
+        audit(row, len(split.test_indices))
     if gpu["complete_folds"] != all(row["complete"] for row in gpu["folds"]):
         raise ValueError("native fold summary disagrees with the split receipts")
-    verify_audit(gpu, len(dates))
+    audit(gpu, len(dates))
     ztrain, ztest = (np.stack(zero_folds[mode]) for mode in zero_folds)
     train, test = (paths[f"phase_pooled_{mode}_sharpe"] for mode in zero_folds)
     if train.shape != (len(splits), len(FOLD_COSTS), len(ARMS)) or test.shape != train.shape:
@@ -185,21 +186,34 @@ def verify_phase_evidence(paths, dates, gpu, canonical):
         ):
             raise ValueError(f"CUDA phase-zero CPCV disagrees with the canonical evaluator at {bp} bp")
         cpcv[str(bp)] = cpcv_cost(train[:, i], test[:, i])
+    return cpcv
+
+
+def verify_cost_surface(zero, pooled, canonical):
+    phase_stress = canonical["stress"]["phase_average"]
+    for net, surface in ((zero, canonical["cost_surface"]), (pooled, phase_stress.get("cost_surface", {}))):
+        for bp, row in surface.items():
+            for key, value in performance(net[COSTS.index(int(bp))], 252).items():
+                if value != row[key] and (
+                    value is None or row[key] is None or not math.isclose(value, row[key], abs_tol=1e-11)
+                ):
+                    raise ValueError(f"CUDA primary cost surface disagrees with the canonical {bp} bp {key}")
+
+
+def verify_phase_evidence(paths, dates, gpu, canonical):
+    zero, pooled = paths["family"], paths["phase_pooled_family"]
+    if any(a.shape != (len(ARMS), len(COSTS), len(dates)) or not np.isfinite(a).all() for a in (zero, pooled)):
+        raise ValueError("CUDA result does not cover every registered arm, cost, and date")
+    turnover, active = verify_phase_totals(paths, dates)
+    cpcv = verify_folds(paths, dates, gpu, canonical)
+    for bp in FOLD_COSTS:
         net = pooled[:, COSTS.index(bp)]
         sd = net.std(axis=-1, ddof=1)
         cpcv[str(bp)]["dsr"], _ = deflated_sharpe_ratio(
             net[PRIMARY_INDEX], len(ARMS), float((net.mean(axis=-1) / sd).std(ddof=1)) if (sd > 0).all() else 0.0
         )
-    phase_stress = canonical["stress"]["phase_average"]
-    for net, surface in ((zero, canonical["cost_surface"]), (pooled, phase_stress.get("cost_surface", {}))):
-        for bp, row in surface.items():
-            for key, value in performance(net[PRIMARY_INDEX, COSTS.index(int(bp))], 252).items():
-                if value != row[key] and (
-                    value is None or row[key] is None or not math.isclose(value, row[key], abs_tol=1e-11)
-                ):
-                    raise ValueError(f"CUDA primary cost surface disagrees with the canonical {bp} bp {key}")
-    all_phases_active = bool(np.isfinite(sr).all() and (fills > 0).all())
-    return pooled, turnover[:, :, COSTS.index(5)].mean(axis=1), cpcv, all_phases_active
+    verify_cost_surface(zero[PRIMARY_INDEX], pooled[PRIMARY_INDEX], canonical)
+    return pooled, turnover, cpcv, active
 
 
 def native_prefix_passes(rows):
@@ -217,36 +231,7 @@ def native_prefix_passes(rows):
     return True
 
 
-def evaluate(pack, inputs, cuda, registry, output):
-    gpu, canonical, panel = verify_admission(pack, inputs, cuda)
-    with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
-        pooled, turnover, cpcv, active = verify_phase_evidence(paths, panel.dates[WARMUP:], gpu, canonical)
-    formal = formal_replays(
-        panel,
-        pooled,
-        registry,
-        output,
-        gpu["binding"],
-        study=ALPHA50,
-        cohort_id=COHORT,
-        member_ids=MEMBER_IDS,
-        primary_index=PRIMARY_INDEX,
-        policy_parameters=[
-            {
-                "architecture": "attention",
-                "track": "B",
-                "holdingsSessions": CADENCE * depth,
-                "rollingFitSessions": FIT_HISTORY,
-                "refitEverySessions": REFIT_EVERY,
-                "varianceShareCapBps": round(MAX_DIAGONAL_SHARE * 10_000),
-            }
-            for _, depth in ARMS
-        ],
-    )
-    metrics = {
-        label: {str(bp): performance(net, 252) for bp, net in zip(COSTS, series, strict=True)}
-        for label, series in zip(LABELS, pooled, strict=True)
-    }
+def development_gates(gpu, canonical, metrics, cpcv, formal, *, active, distinct):
     phase = canonical["stress"]["phase_average"]
     gates = canonical["dev_gates"] | {
         f"phase_pooled_sharpe_{bp}bp": (sr := metrics[PRIMARY][str(bp)]["sharpe"]) is not None and sr >= floor
@@ -261,13 +246,51 @@ def evaluate(pack, inputs, cuda, registry, output):
         phase_pooled_orthogonal=all(
             (rho := phase.get(key)) is not None and abs(rho) < MAX_CORRELATION for key in ("rho_B0", "rho_MacroV3")
         ),
-        distinct_phase_pooled_paths=np.unique(pooled[:, COSTS.index(5)], axis=0).shape[0] == len(ARMS),
+        distinct_phase_pooled_paths=distinct,
         native_complete_folds=gpu["complete_folds"],
         native_bitwise_price_and_filing_prefix=native_prefix_passes((gpu, *gpu["folds"])),
         all_phases_executable=active and len(phase.get("phase_sharpes_5bp", [])) == phase["phases"] == CADENCE,
         positive_shadow_marginal_log_growth=formal["shadow"]["marginal_log_growth"] > 0,
         prospective_e_bh=formal["recursive"][PRIMARY].get("prospectivePromoted") is True,
     )
+    return gates
+
+
+def policy_parameters():
+    return [
+        {
+            "architecture": "attention",
+            "track": "B",
+            "holdingsSessions": CADENCE * depth,
+            "rollingFitSessions": FIT_HISTORY,
+            "refitEverySessions": REFIT_EVERY,
+            "varianceShareCapBps": round(MAX_DIAGONAL_SHARE * 10_000),
+        }
+        for _, depth in ARMS
+    ]
+
+
+def evaluate(pack, inputs, cuda, registry, output):
+    gpu, canonical, panel = verify_admission(pack, inputs, cuda)
+    with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
+        pooled, turnover, cpcv, active = verify_phase_evidence(paths, panel.dates[WARMUP:], gpu, canonical)
+    formal = formal_replays(
+        panel,
+        pooled[:, 0],
+        pooled[PRIMARY_INDEX, COSTS.index(5)],
+        registry,
+        output,
+        gpu["binding"],
+        study=ALPHA50,
+        cohort_id=COHORT,
+        member_ids=MEMBER_IDS,
+        policy_parameters=policy_parameters(),
+    )
+    metrics = {
+        label: {str(bp): performance(net, 252) for bp, net in zip(COSTS, series, strict=True)}
+        for label, series in zip(LABELS, pooled, strict=True)
+    }
+    distinct = np.unique(pooled[:, COSTS.index(5)], axis=0).shape[0] == len(ARMS)
     summary = {
         "schema": "bayn.research.alpha50.formal.v1",
         "authority_state": "OBSERVE",
@@ -280,7 +303,7 @@ def evaluate(pack, inputs, cuda, registry, output):
         "annualized_mean_phase_turnover_5bp": turnover.tolist(),
         "phase_pooled_development": metrics,
         "phase_pooled_cpcv": cpcv,
-        "gates": gates,
+        "gates": development_gates(gpu, canonical, metrics, cpcv, formal, active=active, distinct=distinct),
     }
     write_json(output / "formal.json", summary)
     return summary

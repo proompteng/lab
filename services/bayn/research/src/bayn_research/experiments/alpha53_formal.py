@@ -272,14 +272,14 @@ def evaluate(pack, inputs, cuda, registry, output):
         pooled, turnover, cpcv, active = verify_phase_evidence(paths, panel.dates[WARMUP:], gpu, canonical)
     formal = formal_replays(
         panel,
-        pooled,
+        pooled[:, 0],
+        pooled[PRIMARY_INDEX, COSTS.index(5)],
         registry,
         output,
         gpu["binding"],
         study=ALPHA53,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
-        primary_index=PRIMARY_INDEX,
         policy_parameters=[
             {
                 "architecture": "attention",

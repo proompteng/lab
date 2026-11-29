@@ -45,6 +45,7 @@ class Experts:
             raise ValueError("ALPHA-49 policy training requires CUDA")
         data = features(panel.stocks, panel.spy[:, None], ("SPY",), include_macro=False, basis_dtype=np.float64)
         self.bank = CudaFitter(data, panel.stocks, panel.dates, device, arms=EXPERTS, cadence=CADENCE)
+        self.spy_beta = data.spy_beta[WARMUP:]
         self.risk = Risk(
             self.bank.available[WARMUP:],
             torch.as_tensor(data.basis[WARMUP:], device=device),
