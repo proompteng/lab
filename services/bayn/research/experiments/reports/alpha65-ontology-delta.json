@@ -1,0 +1,18 @@
+{
+  "changes": [
+    {
+      "description": "A K=4 tranche replay needs four preceding decisions to reconstruct the opening trade, even though the current target averages only the current and three previous tranches. Include admitted unscored context beyond a rolling fit crop, and verify per-decision returns and traded NAV against a continuous independent accounting path.",
+      "key": "alpha65-k4-opening-turnover-context",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/98f80849912b4065dace78eac9cbdf0aa7f44813/services/bayn/research/src/bayn_research/models/alpha65_holding.py",
+        "https://github.com/proompteng/lab/blob/98f80849912b4065dace78eac9cbdf0aa7f44813/services/bayn/research/tests/test_alpha65.py"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "98f80849912b4065dace78eac9cbdf0aa7f44813",
+  "verificationNote": "The ALPHA-65 float64 and float32 partition tests reproduce a continuous cash-and-share oracle. The original development inputs passed signed digest readback. This records the accounting method, not a scored study or a live allocation verdict."
+}
