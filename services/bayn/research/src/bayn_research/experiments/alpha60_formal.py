@@ -56,6 +56,7 @@ from bayn_research.experiments.alpha60_protocol import (
     REFIT,
     REPORT_COSTS,
     RESULT_BYTES,
+    SAFETY_MINUTES,
     SEEDS,
     TEST_GROUPS,
     WARMUP,
@@ -87,6 +88,8 @@ def verify_admission(market, inputs, cuda):
         transport["lease_minutes"] != LEASE_MINUTES
         or transport["chunk_bytes"] != CHUNK_BYTES
         or transport["poll_seconds"] != POLL_SECONDS
+        or transport["lease_seconds_left_after_readback"] < SAFETY_MINUTES * 60
+        or gpu["workload_seconds"] > transport["worker_budget_seconds"]
         or transport["runtimes_after_cleanup"] != []
         or transport["result_bytes"] != result.stat().st_size
         or not 0 < transport["result_bytes"] <= RESULT_BYTES
@@ -395,6 +398,7 @@ def evaluate(market, inputs, cuda, registry, output):
             "seconds": gpu["workload_seconds"],
             "result_bytes": transport["result_bytes"],
             "download_seconds": transport["download_seconds"],
+            "lease_seconds_left_after_readback": transport["lease_seconds_left_after_readback"],
         },
         "causality": causality,
         "constraints": gpu["constraints"],

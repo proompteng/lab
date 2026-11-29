@@ -14,6 +14,7 @@ from bayn_research.experiments.alpha60_protocol import (
     MACRO_BETA,
     MOMENTUM,
     PRICE_CHANNELS,
+    STRIDE,
     WINDOW,
 )
 from bayn_research.models.alpha42_features import lag, leave_one_out, loadings, rolling_mean, rolling_vol
@@ -119,10 +120,20 @@ def trailing_graph(returns: Tensor):
     return (normalized.mT.contiguous() @ normalized.contiguous()).clamp(-1, 1), safe
 
 
+def right_aligned_pairs(values: Tensor, quoted: Tensor):
+    previous = torch.nn.functional.pad(values[:-1], (0, 0, 0, 0, 1, 0))
+    previous_quote = torch.nn.functional.pad(quoted[:-1], (0, 0, 1, 0))
+    count = quoted.to(values.dtype) + previous_quote
+    total = values * quoted[..., None] + previous * previous_quote[..., None]
+    return total / count[..., None].clamp_min(1), count > 0
+
+
 @dataclass
 class Inputs:
     stock: Tensor
     quoted: Tensor
+    paired_stock: Tensor
+    paired_quoted: Tensor
     correlation: Tensor
     sectors: Tensor
     macro: Tensor
@@ -134,12 +145,15 @@ class Inputs:
     label_quoted: np.ndarray
     borrow: Tensor
 
-    def inputs(self, days):
-        time = days[:, None] + torch.arange(1 - WINDOW, 1, device=days.device)
-        stock = self.stock[time].transpose(1, 2)
+    def inputs(self, days, *, temporal=True):
+        if temporal:
+            time = days[:, None] + torch.arange(STRIDE - WINDOW, 1, STRIDE, device=days.device)
+            stock, quoted = self.paired_stock[time].transpose(1, 2), self.paired_quoted[time].transpose(1, 2)
+        else:
+            stock, quoted = self.stock[days].unsqueeze(-2), self.quoted[days].unsqueeze(-1)
         return (
             stock,
-            self.quoted[time].transpose(1, 2),
+            quoted,
             self.correlation[days],
             self.sectors,
             self.macro[days],
@@ -173,9 +187,13 @@ def build(panel, device):
     label = np.divide(closing, opening, out=np.ones_like(closing), where=known) - 1.0
     dates = panel.dates.astype("datetime64[D]").astype(int)
     borrow = (dates[CADENCE:] - dates[1 : 1 - CADENCE] + 1) / 365.0
+    stock, quoted = to(x), to(available)
+    pair, pair_quoted = right_aligned_pairs(stock, quoted)
     return Inputs(
-        to(x),
-        to(available),
+        stock,
+        quoted,
+        pair,
+        pair_quoted,
         corr,
         (groups @ groups.mT).bool(),
         to(macro),

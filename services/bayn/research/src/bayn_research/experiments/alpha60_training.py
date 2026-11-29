@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from time import monotonic
@@ -11,7 +12,6 @@ import torch
 
 from bayn_research.experiments.alpha60_features import Inputs
 from bayn_research.experiments.alpha60_protocol import (
-    BATCH,
     BORROW,
     CADENCE,
     CLIP,
@@ -30,7 +30,6 @@ from bayn_research.experiments.alpha60_protocol import (
     WARMUP,
     WEIGHT_DECAY,
     WINDOW,
-    WORKER_SECONDS,
 )
 from bayn_research.models.alpha49_tranches import standardize
 from bayn_research.models.alpha60_st_transformer import FactorGraphTransformer, training_size
@@ -110,12 +109,12 @@ class Trainer:
             parameters,
         )
 
-    def step(self, data, days):
+    def step(self, inputs, days, risk, labels, borrow):
         self.optimizer.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=self.dtype):
-            score = self.network(*data.inputs(days))
-        target = training_tranches(score, days, data.risk.rows(days))
-        loss = holding_loss(target, days, data.labels[days], data.borrow[days])
+            score = self.network(*inputs)
+        target = training_tranches(score, days, risk)
+        loss = holding_loss(target, days, labels, borrow)
         l2 = torch.stack([p.square().sum() for p in self.network.parameters()]).sum() / self.parameters
         loss = loss + L2 * l2
         self.scaler.scale(loss).backward()
@@ -127,13 +126,23 @@ class Trainer:
 
     def fit(self, data, batches, start_epoch, count, total_epochs, seed):
         self.network.train()
+        prepared = [
+            (
+                data.inputs(days, temporal=self.network.temporal),
+                days,
+                data.risk.rows(days),
+                data.labels[days],
+                data.borrow[days],
+            )
+            for days in batches
+        ]
         events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
         events[0].record()
         for epoch in range(start_epoch, start_epoch + count):
             torch.manual_seed(seed + 10_000 * (1 + epoch))
             self.optimizer.param_groups[0]["lr"] = LR * (1 + math.cos(math.pi * epoch / total_epochs)) / 2
-            for days in batches:
-                loss = self.step(data, days)
+            for batch in prepared:
+                loss = self.step(*batch)
         events[1].record()
         events[1].synchronize()
         value = loss.item()
@@ -149,12 +158,10 @@ class Trainer:
             for left in range(start, min(end, stop), INFERENCE_BATCH):
                 right = min(left + INFERENCE_BATCH, stop)
                 days = torch.arange(left, right, device="cuda")
-                predictions.append(self.network(*data.inputs(days))[: max(0, min(right, end) - left)])
+                predictions.append(
+                    self.network(*data.inputs(days, temporal=self.network.temporal))[: max(0, min(right, end) - left)]
+                )
         return torch.cat(predictions)
-
-
-def batches(days):
-    return tuple(torch.as_tensor(days[i : i + BATCH], device="cuda") for i in range(0, len(days), BATCH))
 
 
 @dataclass(frozen=True)
@@ -169,7 +176,17 @@ class Probe:
         # A shared checkpoint is legal only when every tensor consumed by its causal prefix matches.
         pairs = [
             (getattr(base, name)[: self.pivot], getattr(self.data, name)[: self.pivot])
-            for name in ("stock", "quoted", "correlation", "macro", "context", "macro_present", "quality")
+            for name in (
+                "stock",
+                "quoted",
+                "paired_stock",
+                "paired_quoted",
+                "correlation",
+                "macro",
+                "context",
+                "macro_present",
+                "quality",
+            )
         ]
         pairs.extend(
             (getattr(base.risk, name)[: self.pivot], getattr(self.data.risk, name)[: self.pivot])
@@ -186,43 +203,6 @@ class Probe:
             base.label_quoted[:maturity], self.data.label_quoted[:maturity]
         ):
             raise ValueError(f"{self.name} altered an input in the unperturbed training or inference prefix")
-
-
-def calibrate(data, mask, dtype, started, *, splits):
-    """Calibrate the 35-45 epoch budget on the admitted CUDA graph, without selecting on outcomes."""
-    settings = []
-    for structure in MODELS:
-        trainer = Trainer.open(structure, SEEDS[0], dtype)
-        indices = label_plan(mask, data.label_quoted)(refits(len(mask))[len(refits(len(mask))) // 2])
-        subset = batches(indices)[0:1]
-        trainer.fit(data, subset, 0, 2, EPOCH_TARGET, SEEDS[0])
-        elapsed, _ = trainer.fit(data, subset, 0, 4, EPOCH_TARGET, SEEDS[0])
-        torch.cuda.synchronize()
-        start = monotonic()
-        trainer.predict(data, WARMUP, WARMUP + 2 * INFERENCE_BATCH, len(mask))
-        torch.cuda.synchronize()
-        settings.append(
-            {
-                "model": structure,
-                "parameters": trainer.parameters,
-                "training_batch_seconds": elapsed / 4,
-                "inference_batch_seconds": (monotonic() - start) / 2,
-            }
-        )
-    step = sum(row["training_batch_seconds"] for row in settings)
-    predict = sum(row["inference_batch_seconds"] for row in settings)
-    # Detailed probes execute only crossing/suffix batches. The stock-only canonical probe
-    # continues a changed model to the end, so allow extra time for that fit and for replay.
-    fits = splits * len(SEEDS)
-    inference = math.ceil((len(mask) - WARMUP) / INFERENCE_BATCH) * predict * fits
-    count = fits * math.ceil(FIT_DECISIONS / BATCH)
-    projected = {epoch: inference * 1.4 + count * step * epoch * 1.3 for epoch in range(EPOCH_MIN, EPOCH_MAX + 1)}
-    remaining = WORKER_SECONDS - (monotonic() - started) - 120
-    # Aim for the nominal schedule; lengthen to the maximum when there is time.
-    safe = [epoch for epoch, seconds in projected.items() if seconds <= remaining]
-    epochs = max(safe, default=EPOCH_MIN)
-    print(f"CUDA calibration: {settings}; {epochs} epochs, estimated {projected[epochs]:.1f}s", flush=True)
-    return epochs, settings
 
 
 def digest_state(model):
@@ -246,91 +226,185 @@ def stats_gpu():
     return dict(gpu_util_pct=used, vram_mib=vram, vram_total_mib=total)
 
 
-def fit_paths(data, mask, probes, *, epochs, dtype, label, started):
-    """Only diverge from a bitwise-checked checkpoint once a changed label has matured."""
-    for probe in probes:
-        probe.check_prefix(data)
-    starts = refits(len(mask))
-    stops = np.r_[starts[1:], len(mask)]
-    schedule = epoch_schedule(epochs, len(starts))
-    plans = {
-        "base": label_plan(mask, data.label_quoted),
-        **{probe.name: label_plan(mask, probe.data.label_quoted) for probe in probes},
-    }
-    indices = {name: [f(begin) for begin in starts] for name, f in plans.items()}
-    if any(len(i) < 2 for i in indices["base"]):
-        raise ValueError(f"{label} has no mature quote-complete training trajectory")
-    paths = {"base": {}}
-    paths.update({probe.name: {} for probe in probes})
-    states, training_seconds, alternate_seconds, steps = [], 0.0, 0.0, 0
-    last_telemetry = 0.0
-    telemetry = []
+@dataclass(frozen=True)
+class Path:
+    # A variant is one byte-identified perturbed input, not a fold or a logical fit.
+    variant: str
+    data: Inputs
+    pivot: int
+    end: int
+    models: tuple[str, ...]
+    reviews: tuple[tuple[int, ...], ...]
+
+    @classmethod
+    def plan(cls, variant, data, pivot, end, models, mask):
+        ready = label_plan(mask, data.label_quoted)
+        reviews = tuple(tuple(map(int, ready(day))) for day in refits(len(mask)))
+        if any(len(r) < 2 for r in reviews):
+            raise ValueError(f"{variant} has no mature quote-complete review path")
+        return cls(variant, data, pivot, end, models, reviews)
+
+
+@dataclass
+class Stage:
+    begin: int
+    stop: int
+    # Parent, training input identity and exact calendar are the complete update key.
+    children: dict[tuple, list[tuple[int, str]]]
+
+
+def shared_stages(paths, model, length):
+    parents = dict.fromkeys(paths, None)
+    starts = refits(length)
+    for stage, (begin, stop) in enumerate(zip(starts, np.r_[starts[1:], length], strict=True)):
+        children = defaultdict(list)
+        for ident, path in paths.items():
+            if begin >= path.end or model not in path.models:
+                continue
+            days = path.reviews[stage]
+            information = path.variant if days[-1] + CADENCE >= path.pivot else "base"
+            children[(parents[ident], information, days)].append(ident)
+        for index, cases in enumerate(children.values()):
+            for ident in cases:
+                parents[ident] = index
+        yield Stage(int(begin), int(stop), dict(children))
+
+
+def inference_groups(paths, cases, stage):
+    variants = defaultdict(list)
+    for ident in cases:
+        path = paths[ident]
+        variants[path.variant if stage.stop > path.pivot else "base"].append(ident)
+    return variants
+
+
+def calibrate(paths, data, length, dtype, started, budget):
+    settings = []
+    stages = {model: list(shared_stages(paths, model, length)) for model in MODELS}
     for structure in MODELS:
-        applicable = [p for p in probes if structure in p.models]
-        means = {name: [] for name in ("base", *(p.name for p in applicable))}
-        for seed in SEEDS:
-            trainer = Trainer.open(structure, seed, dtype)
-            alternatives = {}
-            streamed = {name: [] for name in means}
-            epoch = 0
-            for j, (begin, stop, count) in enumerate(zip(starts, stops, schedule, strict=True)):
-                if monotonic() - started > WORKER_SECONDS:
-                    raise TimeoutError("ALPHA-60 worker reached the reserved live lease margin")
-                reviews = indices["base"][j]
-                for probe in applicable:
-                    if begin < probe.end and probe.name not in alternatives:
-                        changed = indices[probe.name][j]
-                        if (
-                            not np.array_equal(reviews, changed)
-                            or max(reviews.max(), changed.max()) + CADENCE >= probe.pivot
-                        ):
-                            alternatives[probe.name] = deepcopy(trainer)
-                base_batches = batches(reviews)
-                seconds, loss = trainer.fit(data, base_batches, epoch, count, epochs, seed)
-                training_seconds += seconds
-                steps += len(base_batches) * count
-                current = trainer.predict(data, begin, stop, len(mask))
-                streamed["base"].append(current)
-                for probe in applicable:
-                    if begin >= probe.end:
-                        continue
-                    if stop <= probe.pivot:
-                        streamed[probe.name].append(current)
-                        continue
-                    handle = alternatives.get(probe.name, trainer)
-                    if handle is not trainer:
-                        probe_batches = batches(indices[probe.name][j])
-                        if not probe_batches:
-                            raise ValueError(f"{probe.name} eliminated every quote-complete training decision")
-                        time, _ = handle.fit(probe.data, probe_batches, epoch, count, epochs, seed)
-                        alternate_seconds += time
-                    streamed[probe.name].append(handle.predict(probe.data, begin, stop, probe.end))
-                epoch += count
-                if monotonic() - last_telemetry >= 30:
-                    last_telemetry = monotonic()
-                    sample = stats_gpu() | {"worker_seconds": round(last_telemetry - started, 2)}
-                    telemetry.append(sample)
-                    print(
-                        f"{label} {structure} seed={seed} epoch={epoch}/{epochs} loss={loss:.6f} "
-                        f"train_s={training_seconds:.1f} {sample}",
-                        flush=True,
+        trainer = Trainer.open(structure, SEEDS[0], dtype)
+        fit_days = torch.tensor(paths[(0, "base")].reviews[-1], device="cuda")
+        batch = (fit_days,)
+        trainer.fit(data, batch, 0, 2, EPOCH_TARGET, SEEDS[0])
+        elapsed, _ = trainer.fit(data, batch, 0, 4, EPOCH_TARGET, SEEDS[0])
+        trainer.predict(data, WARMUP, WARMUP + INFERENCE_BATCH, length)
+        torch.cuda.synchronize()
+        start = monotonic()
+        trainer.predict(data, WARMUP, WARMUP + 4 * INFERENCE_BATCH, length)
+        torch.cuda.synchronize()
+        prediction = (monotonic() - start) / 4
+        settings.append(
+            {
+                "model": structure,
+                "parameters": trainer.parameters,
+                "training_batch_seconds": elapsed / 4,
+                "inference_batch_seconds": prediction,
+            }
+        )
+    projected = {}
+    for epochs in range(EPOCH_MIN, EPOCH_MAX + 1):
+        durations = [0.0, 0.0]
+        for setting in settings:
+            plan = stages[setting["model"]]
+            for stage, count in zip(plan, epoch_schedule(epochs, len(plan)), strict=True):
+                for (_parent, _variant, days), cases in stage.children.items():
+                    durations[0] += (
+                        count * setting["training_batch_seconds"] * (0.30 + 0.70 * len(days) / FIT_DECISIONS)
                     )
-            for name, pieces in streamed.items():
-                value = torch.cat(pieces)
-                bank = data if name == "base" else next(p.data for p in applicable if p.name == name)
-                means[name].append(standardize(value, bank.risk.available[WARMUP : WARMUP + len(value)]))
-            states.append(digest_state(trainer.network))
-        for name, scores in means.items():
-            paths[name][structure] = torch.stack(scores).mean(dim=0)
-    return paths, {
-        "fit_count": len(states),
-        "checkpoint_sha256": hashlib.sha256("".join(states).encode()).hexdigest(),
-        "training_cuda_seconds": round(training_seconds, 3),
-        "causality_fit_cuda_seconds": round(alternate_seconds, 3),
-        "training_steps": int(steps),
-        "telemetry": telemetry,
-        "epochs_per_seed_model": epochs,
-        "first_training_review": int(indices["base"][0][0]),
-        "last_training_review": int(indices["base"][-1][-1]),
-        "training_review_counts": [len(i) for i in indices["base"]],
+                    for subcases in inference_groups(paths, cases, stage).values():
+                        end = min(stage.stop, max(paths[case].end for case in subcases))
+                        durations[1] += (
+                            math.ceil((end - stage.begin) / INFERENCE_BATCH) * setting["inference_batch_seconds"]
+                        )
+        projected[epochs] = sum(durations) * len(SEEDS)
+    remaining = budget - (monotonic() - started) - 110
+    safe = [epoch for epoch, seconds in projected.items() if seconds <= remaining]
+    print(f"CUDA calibration: {settings}; modeled {projected}; available {remaining:.1f}s", flush=True)
+    if not safe:
+        raise TimeoutError(
+            f"35 registered epochs require about {projected[EPOCH_MIN]:.0f}s; {remaining:.0f}s available"
+        )
+    return max(safe), settings, stages
+
+
+def fit_paths(paths, sources, length, *, dtype, started, budget):
+    epochs, calibration, stages = calibrate(paths, sources["base"], length, dtype, started, budget)
+    output = {key: {} for key in paths}
+    baselines = [key for key in paths if key[1] == "base"]
+    evidence = {
+        key: {
+            "training_cuda_seconds": 0.0,
+            "causality_fit_cuda_seconds": 0.0,
+            "training_steps": 0,
+            "epochs_per_seed_model": epochs,
+            "telemetry": [],
+            "checkpoints": [],
+            "training_review_counts": [len(days) for days in paths[key].reviews],
+            "first_training_review": paths[key].reviews[0][0],
+            "last_training_review": paths[key].reviews[-1][-1],
+        }
+        for key in baselines
     }
+    last_telemetry = 0.0
+    for mode in MODELS:
+        seeds = {case: [] for case, path in paths.items() if mode in path.models}
+        for seed in SEEDS:
+            models = {None: Trainer.open(mode, seed, dtype)}
+            forecasts = {case: [] for case in seeds}
+            stage_list = stages[mode]
+            epoch = 0
+            for stage, count in zip(stage_list, epoch_schedule(epochs, len(stage_list)), strict=True):
+                pending = Counter(parent for parent, _, _ in stage.children)
+                successors = {}
+                for index, ((parent, variant, days), cases) in enumerate(stage.children.items()):
+                    if monotonic() - started > budget:
+                        raise TimeoutError("ALPHA-60 worker reached the reserved lease margin")
+                    # Always clone before a sibling has mutated the shared parent.
+                    state = deepcopy(models[parent]) if pending[parent] > 1 else models.pop(parent)
+                    pending[parent] -= 1
+                    choices = (torch.as_tensor(days, device="cuda"),)
+                    seconds, loss = state.fit(sources[variant], choices, epoch, count, epochs, seed)
+                    successors[index] = state
+                    original = [case for case in cases if case[1] == "base"]
+                    owner = original[0] if original else (cases[0][0], "base")
+                    metric = "training_cuda_seconds" if original else "causality_fit_cuda_seconds"
+                    evidence[owner][metric] += seconds
+                    for case in original:
+                        evidence[case]["training_steps"] += int(count)
+                    for variant, siblings in inference_groups(paths, cases, stage).items():
+                        end = max(paths[case].end for case in siblings)
+                        inference = state.predict(sources[variant], stage.begin, stage.stop, end)
+                        for case in siblings:
+                            forecasts[case].append(inference[: paths[case].end - stage.begin])
+                    if monotonic() - last_telemetry >= 25:
+                        last_telemetry = monotonic()
+                        sample = stats_gpu() | {"worker_seconds": round(last_telemetry - started, 2)}
+                        evidence[owner]["telemetry"].append(sample)
+                        print(
+                            f"fold {owner[0]}/20 {mode} seed={seed} epoch={epoch + count}/{epochs} "
+                            f"loss={loss:.6f} {sample}",
+                            flush=True,
+                        )
+                models = successors
+                epoch += count
+            final_cases = {
+                case: index for index, cases in enumerate(stage_list[-1].children.values()) for case in cases
+            }
+            final_hashes = {final_cases[case]: digest_state(models[final_cases[case]].network) for case in baselines}
+            for case in baselines:
+                evidence[case]["checkpoints"].append(final_hashes[final_cases[case]])
+            for case, fragments in forecasts.items():
+                score = torch.cat(fragments)
+                scoped = paths[case].data.risk.available[WARMUP : WARMUP + len(score)]
+                seeds[case].append(standardize(score, scoped))
+        for case, runs in seeds.items():
+            output[case][mode] = torch.stack(runs).mean(dim=0)
+    for row in evidence.values():
+        states = row.pop("checkpoints")
+        row.update(
+            fit_count=len(states),
+            checkpoint_sha256=hashlib.sha256("".join(states).encode()).hexdigest(),
+            training_cuda_seconds=round(row["training_cuda_seconds"], 3),
+            causality_fit_cuda_seconds=round(row["causality_fit_cuda_seconds"], 3),
+        )
+    return output, evidence, epochs, calibration

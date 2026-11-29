@@ -4,6 +4,7 @@ import datetime as dt
 import gzip
 import json
 import re
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -68,6 +69,14 @@ def load_study(root, binding):
     return StudyPanel(market.dates, market.stocks, market.etf_symbols, market.etfs, market.baseline, quality), shocks
 
 
+def write_input_panel(path, **members):
+    """Keep standard NPY members; contiguous per-series storage makes LZMA effective."""
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_LZMA) as archive:
+        for name, array in members.items():
+            with archive.open(f"{name}.npy", "w") as stream:
+                np.lib.format.write_array(stream, np.asfortranarray(array), allow_pickle=False)
+
+
 def prepare(market, facts, output):
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -95,7 +104,7 @@ def prepare(market, facts, output):
     )
     output.mkdir(mode=0o700)
     panel_path = output / "panel.npz"
-    np.savez_compressed(
+    write_input_panel(
         panel_path,
         equity_dates=dates,
         equity_symbols=symbols,
@@ -124,7 +133,7 @@ def prepare(market, facts, output):
 
     filing_path = output / "filings.npz"
     quality = np.stack(quality, axis=1)
-    np.savez_compressed(
+    write_input_panel(
         filing_path, quality=quality, **{str(day): np.stack(rows, axis=1) for day, rows in shocks.items()}
     )
     binding = {

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -46,9 +47,11 @@ from bayn_research.experiments.alpha60_protocol import (
     SEEDS,
     TEST_GROUPS,
     WARMUP,
+    WORKER_SECONDS,
     registration,
 )
-from bayn_research.experiments.alpha60_training import Probe, calibrate, fit_mask, fit_paths
+from bayn_research.experiments.alpha60_training import Path as FitPath
+from bayn_research.experiments.alpha60_training import Probe, fit_mask, fit_paths
 from bayn_research.models.alpha49_tranches import overlap, standardize
 from bayn_research.models.alpha56_sleeve5 import price_etf_shock
 from bayn_research.playground.dev_pack import sha256_file
@@ -134,25 +137,46 @@ def canonical_trials():
     return {label: partial(_builders.build, index) for index, label in enumerate(LABELS)}
 
 
-def fold_probes(panel, filing, mask, pivots, device):
+def fit_routes(panel, filing, device, splits, data):
     n = len(panel.dates)
-    canonical = prefix_canonical(panel.dates[WARMUP:], panel.stocks[WARMUP:], mask, tuple(i - WARMUP for i in pivots))
-    for day, bars in zip(pivots, canonical, strict=True):
-        digest = hashlib.sha256(bars.tobytes()).digest()
-        stock_only = replace(panel, stocks=np.concatenate((panel.stocks[:WARMUP], bars)))
-        yield digest, Probe(f"canonical/{day}", build(stock_only, device), day, n, ("st_full",))
-        yield None, Probe(f"price_etf/{day}", build(joint_shock(panel, day), device), day, min(day + 40, n), MODELS)
-        filing_day = day if day in filing else probe_days(n)[1]
-        yield (
-            None,
-            Probe(
-                f"filing/{day}",
-                build(replace(panel, quality=filing[filing_day]), device),
-                filing_day + 2,
-                min(filing_day + 66, n),
-                MODELS,
-            ),
-        )
+    span = n - WARMUP
+    pivots = probe_days(n)
+    sources, paths, canonical_ids, audit_ids, fit_masks = {"base": data}, {}, {}, {}, {}
+
+    def add(ident, variant, changed, pivot, end, models, mask):
+        if variant not in sources:
+            sources[variant] = build(changed, device)
+            Probe(variant, sources[variant], pivot, end, models).check_prefix(data)
+        paths[ident] = FitPath.plan(variant, sources[variant], pivot, end, models, mask)
+
+    for fold, split in enumerate((None, *splits)):
+        review = np.ones(span, dtype=bool) if split is None else np.isin(np.arange(span), split.train_indices)
+        fit_masks[fold] = review
+        mask = fit_mask(review, extends_purge=split is not None and 0 in split.test_groups)
+        paths[(fold, "base")] = FitPath.plan("base", data, n, n, MODELS, mask)
+        days = pivots if split is None else (WARMUP + int(split.test_indices[len(split.test_indices) // 2]),)
+        canon = prefix_canonical(panel.dates[WARMUP:], panel.stocks[WARMUP:], review, tuple(i - WARMUP for i in days))
+        for day, bars in zip(days, canon, strict=True):
+            digest = hashlib.sha256(bars.tobytes()).digest()
+            tag = f"canonical:{day}:{digest.hex()}"
+            key = (fold, tag)
+            canonical_ids[key] = digest
+            stock_only = replace(panel, stocks=np.concatenate((panel.stocks[:WARMUP], bars)))
+            add(key, tag, stock_only, day, n, ("st_full",), mask)
+
+            key = (fold, f"price_etf/{day}")
+            tag = f"price_etf:{day}"
+            audit_ids[key] = "price_etf"
+            altered = joint_shock(panel, day) if tag not in sources else None
+            add(key, tag, altered, day, min(day + 40, n), MODELS, mask)
+
+            key = (fold, f"filing/{day}")
+            filing_day = day if day in filing else pivots[1]
+            tag = f"filing:{filing_day}"
+            audit_ids[key] = "filing"
+            altered = replace(panel, quality=filing[filing_day]) if tag not in sources else None
+            add(key, tag, altered, filing_day + 2, min(filing_day + 66, n), MODELS, mask)
+    return paths, sources, canonical_ids, audit_ids, fit_masks
 
 
 def reuse_bootstrap(net, pooled, baseline, dates):
@@ -199,7 +223,7 @@ def read_returns(paths):
     }
 
 
-def score(panel, filing, root, dtype, started):
+def score(panel, filing, root, dtype, started, budget):
     from bayn_research.kernels.opening_batch import replay_cuda
 
     device = torch.device("cuda:0")
@@ -210,51 +234,36 @@ def score(panel, filing, root, dtype, started):
     baseline = torch.as_tensor(panel.baseline[WARMUP:], device=device)
     reviews = native_reviews(len(dates), device).repeat(len(LABELS), 1)
     splits = generate_cpcv_splits(len(dates), GROUPS, TEST_GROUPS, PURGE, EMBARGO)
-    full_fit = np.ones(len(dates), dtype=bool)
-    epochs, calibration = calibrate(
-        data, fit_mask(full_fit, extends_purge=False), dtype, started, splits=len(splits) + 1
+    paths, sources, canonical_ids, audit_ids, fit_masks = fit_routes(panel, filing, device, splits, data)
+    scores, fitting, epochs, calibration = fit_paths(
+        paths, sources, len(panel.dates), dtype=dtype, started=started, budget=budget
     )
     fee_indices = [COSTS.index(bp) for bp in FOLD_FEES]
-
     arrays, fold_rows, train, test, probes = {}, [], [], [], []
-    for split in (None, *splits):
-        fit = full_fit if split is None else np.isin(np.arange(len(dates)), split.train_indices)
-        withdraw = split is not None and split.test_groups[0] == 0
-        scope = "review" if split is None else f"fold {split.split_id + 1}/{len(splits)}"
-        pivots = (
-            probe_days(len(panel.dates))
-            if split is None
-            else (WARMUP + split.test_indices[len(split.test_indices) // 2],)
-        )
-        plan = list(fold_probes(panel, filing, fit, pivots, device))
-        scores, fitting = fit_paths(
-            data,
-            fit_mask(fit, extends_purge=withdraw),
-            [p for _, p in plan],
-            epochs=epochs,
-            dtype=dtype,
-            label=scope,
-            started=started,
-        )
-        daily = books(data, scores["base"])
+    for fold, split in enumerate((None, *splits)):
+        fit = fit_masks[fold]
+        scope = "review" if split is None else f"fold {fold}/{len(splits)}"
+        daily = books(data, scores[(fold, "base")])
         _builders.cache[fit.tobytes()] = daily.cpu().numpy()
         constraints = data.risk.rows(slice(WARMUP, None)).audit(daily)
-        for digest, probe in plan:
-            changed = books(probe.data, scores[probe.name], primary_only=digest is not None)
-            end = probe.pivot - WARMUP
+        for case, path in paths.items():
+            if case[0] != fold or case[1] == "base":
+                continue
+            digest = canonical_ids.get(case)
+            changed = books(path.data, scores[case], primary_only=digest is not None)
+            end = path.pivot - WARMUP
             if digest is not None:
                 _builders.shocks[(fit.tobytes(), digest)] = changed.cpu().numpy()
                 continue
             evidence = prefix_evidence(daily[: len(changed)], changed, end, price_only=PRICE_ONLY)
             probes.append(
                 {
-                    "name": probe.name.split("/", 1)[0],
+                    "name": audit_ids[case],
                     "fold": None if split is None else split.split_id,
-                    "first_perturbed": str(panel.dates[probe.pivot]),
+                    "first_perturbed": str(panel.dates[path.pivot]),
                     **evidence,
                 }
             )
-        del plan, scores
 
         costs = COSTS if split is None else FOLD_FEES
         weights = daily.movedim(1, 0).repeat_interleave(CADENCE, 0)
@@ -262,7 +271,7 @@ def score(panel, filing, root, dtype, started):
         del weights
         net, turn, borrow, stale = (x.unflatten(0, (len(LABELS), CADENCE)) for x in values)
         pooled = net.mean(dim=1)
-        detail = {"fitting": fitting, "constraints": constraints}
+        detail = {"fitting": fitting[(fold, "base")], "constraints": constraints}
         if split is None:
             parity = [
                 replay_match(
@@ -327,10 +336,13 @@ def run(root: Path, binding: dict):
     torch.backends.cuda.matmul.allow_tf32 = False
     panel, filing = load_study(root, binding)
     started = monotonic()
+    worker_limit = float(os.environ.get("ALPHA60_WORKER_SECONDS", WORKER_SECONDS))
+    if not 0 < worker_limit <= WORKER_SECONDS:
+        raise ValueError("invalid ALPHA-60 reserved worker budget")
     print(f"{EXPERIMENT} {torch.cuda.get_device_name(0)} {dtype}: {len(panel.dates)} dev sessions", flush=True)
     _builders = CanonicalBuilders(panel, "cuda")
     try:
-        result = score(panel, filing, root, dtype, started)
+        result = score(panel, filing, root, dtype, started, worker_limit)
         print(f"{EXPERIMENT} running unchanged bayn-playground evaluate --defer-unquoted", flush=True)
         canonical_cli(
             root,

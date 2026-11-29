@@ -34,7 +34,7 @@ CORRELATION, MACRO_BETA, REFIT = 63, 126, 220
 WIDTH, HEADS, LAYERS, HIDDEN = 128, 8, 4, 256
 DROPOUT, DROP_PATH = 0.15, 0.10
 EPOCH_MIN, EPOCH_TARGET, EPOCH_MAX = 35, 40, 45
-FIT_DECISIONS, BATCH = 24, 8
+FIT_DECISIONS = 24
 LR, WEIGHT_DECAY, L2, CLIP, FEE = 3e-4, 1e-2, 1e-4, 1.0, 5e-4
 SECTOR_CAP, NEUTRALITY_TOL = 0.15, 1e-10
 LEASE_MINUTES, SAFETY_MINUTES, POLL_SECONDS, RETRY_SECONDS = 60, 10, 60, 75
@@ -128,8 +128,9 @@ def registration():
             "epochs_per_fold_seed_model": [EPOCH_MIN, EPOCH_TARGET, EPOCH_MAX],
             "refit_sessions": REFIT,
             "cadence_sessions": CADENCE,
-            "batch": BATCH,
+            "batch": FIT_DECISIONS,
             "recent_decisions_per_epoch": FIT_DECISIONS,
+            "equivalent_fit_states": "share only identical seeds, optimizer ancestry and mature training inputs",
             "optimizer": "AdamW, cosine learning rate and clipped gradient norm",
             "lr": LR,
             "weight_decay": WEIGHT_DECAY,

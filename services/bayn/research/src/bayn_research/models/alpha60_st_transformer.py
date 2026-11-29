@@ -149,14 +149,9 @@ class FactorGraphTransformer(nn.Module):
         self.logvar = nn.Linear(WIDTH, 1)
 
     def forward(self, stock, quoted, correlation, sectors, macro, context, macro_present, available):
+        x = self.input(stock[..., : self.channels])
         if self.temporal:
-            stock = stock[..., : self.channels].unflatten(-2, (WINDOW // STRIDE, STRIDE))
-            pair_quotes = quoted.unflatten(-1, (WINDOW // STRIDE, STRIDE))
-            x = (stock * pair_quotes[..., None]).sum(dim=-2) / pair_quotes.sum(dim=-1, keepdim=True).clamp_min(1)
-            x = self.input(x)
-            x = (x + self.positions.to(x.dtype)) * pair_quotes.any(dim=-1)[..., None]
-        else:
-            x = self.input(stock[..., -1:, : self.channels])
+            x = (x + self.positions.to(x.dtype)) * quoted[..., None]
         regime = self.macro(macro, context, macro_present) if self.macro is not None else None
         graph = {"correlation": correlation, "sectors": sectors, "available": available}
         for block in self.blocks:

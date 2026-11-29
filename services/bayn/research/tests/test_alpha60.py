@@ -348,3 +348,53 @@ def test_detached_worker_imports_from_transferred_source_only(tmp_path):
         check=False,
     )
     assert checked.returncode == 0, checked.stderr
+
+
+def test_next_open_objective_backpropagates_to_both_heads_and_graph(synthetic):
+    from bayn_research.experiments.alpha60_training import training_tranches
+
+    torch.manual_seed(61)
+    data = build(synthetic, "cpu")
+    t = torch.arange(WARMUP, WARMUP + 20, CADENCE)
+    network = FactorGraphTransformer().eval()
+    score = network(*data.inputs(t))
+    target = training_tranches(score, t, data.risk.rows(t))
+    net_loss = holding_loss(target, t, data.labels[t], data.borrow[t])
+    graph = network.blocks[0].graph
+    assert graph is not None
+    edges = graph.attention.edges
+    assert edges is not None
+    for gradient in torch.autograd.grad(net_loss, (network.alpha.weight, network.logvar.weight, edges)):
+        assert gradient.isfinite().all()
+        assert gradient.abs().sum().item() > 0
+
+
+def test_fit_state_sharing_respects_ancestry_training_dates_and_shock_maturity():
+    from bayn_research.experiments.alpha60_training import Path, shared_stages
+
+    length = WARMUP + 440
+    model = ("st_full",)
+    common = ((WARMUP - 40, WARMUP - 30), (WARMUP + 30, WARMUP + 40))
+    other = ((WARMUP - 60, WARMUP - 50), common[1])
+    cases = {
+        (0, "base"): Path("base", None, length, length, model, common),
+        (1, "base"): Path("base", None, length, length, model, common),
+        (2, "base"): Path("base", None, length, length, model, other),
+        (0, "shock"): Path("shock", None, WARMUP + 40, length, model, common),
+    }
+    first, second = shared_stages(cases, "st_full", length)
+    assert list(first.children.values()) == [[(0, "base"), (1, "base"), (0, "shock")], [(2, "base")]]
+    assert list(second.children.values()) == [[(0, "base"), (1, "base")], [(2, "base")], [(0, "shock")]]
+    assert list(second.children)[-1][1] == "shock"
+
+
+def test_input_archive_reorders_storage_without_changing_values(tmp_path):
+    from bayn_research.experiments.alpha60_inputs import write_input_panel
+
+    values = np.arange(138 * 3 * 5, dtype=np.float64).reshape(5, 138, 3)
+    values[1, 2, :] = [np.nan, -0.0, 0.0]
+    f = tmp_path / "panel.npz"
+    write_input_panel(f, prices=values, dates=np.arange(len(values)).astype("U"))
+    with np.load(f, allow_pickle=False) as read:
+        assert read["prices"].tobytes() == values.tobytes()
+        assert read["prices"].flags.f_contiguous
