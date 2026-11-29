@@ -27,6 +27,7 @@ from bayn_research.models.alpha42_features import (
     WARMUP,
     WEIGHT_DECAY,
     WIDTH,
+    Arm,
     Features,
     training_trajectories,
 )
@@ -85,7 +86,7 @@ def trades(weights, previous):
 
 
 class PolicyBank(nn.Module):
-    def __init__(self, n_macro: int, device: torch.device):
+    def __init__(self, n_macro: int, device: torch.device, *, arms: tuple[Arm, ...] = ARMS, include_risk: bool = True):
         super().__init__()
         if device.type != "cuda":
             raise ValueError("ALPHA-42 policy initialization and training require CUDA")
@@ -93,15 +94,14 @@ class PolicyBank(nn.Module):
         generators = [torch.Generator(device=device).manual_seed(seed) for seed in SEEDS]
 
         def layer(fan_in: int, fan_out: int):
+            radius = 1 / math.sqrt(max(1, fan_in))
             bank = torch.stack(
                 [
-                    torch.empty(fan_in, fan_out, device=device).uniform_(
-                        -1 / math.sqrt(fan_in), 1 / math.sqrt(fan_in), generator=generator
-                    )
+                    torch.empty(fan_in, fan_out, device=device).uniform_(-radius, radius, generator=generator)
                     for generator in generators
                 ]
             )
-            return nn.Parameter(bank.repeat(len(ARMS), 1, 1))
+            return nn.Parameter(bank.repeat(len(arms), 1, 1))
 
         self.embed = layer(n_in, WIDTH)
         self.attention = layer(WIDTH, 1)
@@ -109,24 +109,24 @@ class PolicyBank(nn.Module):
         self.gate = layer(WIDTH, WIDTH)
         self.residual = layer(WIDTH, WIDTH)
         self.score = layer(WIDTH, 1)
-        self.log_tau = nn.Parameter(torch.zeros(N_POLICIES, device=device))
+        self.log_tau = nn.Parameter(torch.zeros(len(arms) * len(SEEDS), device=device))
         self.register_buffer(
             "feature_mask",
             torch.tensor(
                 [
-                    [True] * len(RISK_NAMES) + [arm.tug] * len(TUG_NAMES) + [arm.residual] * len(RESIDUAL_NAMES)
-                    for arm in ARMS
+                    [include_risk] * len(RISK_NAMES) + [arm.tug] * len(TUG_NAMES) + [arm.residual] * len(RESIDUAL_NAMES)
+                    for arm in arms
                     for _ in SEEDS
                 ],
                 device=device,
             ),
         )
-        self.register_buffer("macro_mask", torch.tensor([arm.macro for arm in ARMS for _ in SEEDS], device=device))
+        self.register_buffer("macro_mask", torch.tensor([arm.macro for arm in arms for _ in SEEDS], device=device))
         self.register_buffer(
-            "tau0", torch.tensor([arm.initial_tau_bp / 10_000 for arm in ARMS for _ in SEEDS], device=device)
+            "tau0", torch.tensor([arm.initial_tau_bp / 10_000 for arm in arms for _ in SEEDS], device=device)
         )
         self.register_buffer(
-            "penalty", torch.tensor([arm.extra_cost_penalty for arm in ARMS for _ in SEEDS], device=device)
+            "penalty", torch.tensor([arm.extra_cost_penalty for arm in arms for _ in SEEDS], device=device)
         )
 
     def tau(self):
@@ -134,12 +134,13 @@ class PolicyBank(nn.Module):
 
     def forward(self, stock, macro, available):
         steps, assets, _ = stock.shape
+        n_policies = len(self.embed)
         # Grouped linear layers compute the bank in parallel; no mixing between arm/seed states.
         embed = self.embed * self.feature_mask[..., None]
-        h = (stock.flatten(0, 1) @ embed).reshape(N_POLICIES, steps, assets, WIDTH).tanh()
+        h = (stock.flatten(0, 1) @ embed).reshape(n_policies, steps, assets, WIDTH).tanh()
 
         def across_asset(x, param):
-            return (x.flatten(1, 2) @ param).reshape(N_POLICIES, steps, assets, -1)
+            return (x.flatten(1, 2) @ param).reshape(n_policies, steps, assets, -1)
 
         logits = across_asset(h, self.attention).masked_fill(~available[None, :, :, None], -1e4)
         context = (h * logits.softmax(dim=2)).sum(dim=2, keepdim=True)
