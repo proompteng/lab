@@ -185,24 +185,25 @@ data:
       primary: true
       target_databases: [bayn]
       query: |
-        SELECT stats.relname AS table_name,
-               pg_catalog.pg_total_relation_size(stats.relid) AS total_bytes,
+        SELECT expected.table_name,
+               COALESCE(pg_catalog.pg_total_relation_size(stats.relid), 0) AS total_bytes,
                COALESCE(stats.n_live_tup, 0) AS live_tuples,
                COALESCE(stats.n_dead_tup, 0) AS dead_tuples,
                COALESCE(stats.n_mod_since_analyze, 0) AS mod_since_analyze,
                COALESCE(stats.seq_scan, 0) AS seq_scans_total,
                COALESCE(stats.idx_scan, 0) AS idx_scans_total
-        FROM pg_catalog.pg_stat_user_tables AS stats
-        WHERE stats.schemaname = 'public'
-          AND stats.relname IN (
-            'execution_controller_observations',
-            'autonomous_cycle_shadow_decisions',
-            'intraday_candidate_observations',
-            'streaming_snapshot_references',
-            'broker_events',
-            'jev_evaluation_requests'
-          )
-        ORDER BY stats.relname
+        FROM (
+          VALUES
+            ('autonomous_cycle_shadow_decisions'),
+            ('broker_events'),
+            ('execution_controller_observations'),
+            ('intraday_candidate_observations'),
+            ('jev_evaluation_requests'),
+            ('streaming_snapshot_references')
+        ) AS expected(table_name)
+        LEFT JOIN pg_catalog.pg_stat_user_tables AS stats
+          ON stats.schemaname = 'public' AND stats.relname = expected.table_name
+        ORDER BY expected.table_name
       metrics:
         - table_name:
             usage: LABEL
