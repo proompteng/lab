@@ -47,10 +47,11 @@ export const classifyColabUpstreamError = (status: string | null, message?: stri
   const text = message?.slice(0, 4096) ?? ''
   const explicit = codePattern.exec(text)?.[1]
   if (explicit) return explicit as ColabErrorCode
-  if (/\b(?:cannot assign|no available (?:gpu|tpu|backend|runtime))\b/i.test(text)) return 'FAILED_PRECONDITION'
+  if (/\b(?:rate limit(?:ed| exceeded)?|too many requests|requests per minute)\b/i.test(text)) return 'RATE_LIMITED'
+  if (/\b(?:precondition check failed|cannot assign|no available (?:gpu|tpu|backend|runtime))\b/i.test(text))
+    return 'FAILED_PRECONDITION'
   if (/\b(?:quota exceeded|insufficient compute units|usage limit)\b/i.test(text)) return 'RESOURCE_EXHAUSTED'
   if (/\b(?:deadline exceeded|timed out)\b/i.test(text)) return 'DEADLINE_EXCEEDED'
-  if (/\b(?:rate limit(?:ed| exceeded)?|too many requests)\b/i.test(text)) return 'RATE_LIMITED'
   return undefined
 }
 

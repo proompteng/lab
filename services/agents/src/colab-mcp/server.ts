@@ -22,7 +22,7 @@ import {
   colabToolErrorCodes,
   type ColabToolCallStatus,
 } from './errors'
-import { createColabRuntimePolicy } from './policy'
+import { createColabRuntimePolicy, type ColabRateLimitOptions } from './policy'
 import { COLAB_TOOLS, colabToolErrorCode, type ColabUpstream } from './upstream'
 
 export const COLAB_MAX_REQUEST_BYTES = 4 * 1024 * 1024
@@ -58,9 +58,14 @@ export const createColabGatewayHandler = (options: {
   upstream: ColabUpstream
   credentialsReady: () => Promise<boolean>
   maxConcurrentRuntimes: number
+  rateLimits?: ColabRateLimitOptions
   audit?: (event: AuditEvent) => void
 }) => {
-  const callTool = createColabRuntimePolicy(options.upstream, options.maxConcurrentRuntimes)
+  const callTool = createColabRuntimePolicy(
+    options.upstream,
+    options.maxConcurrentRuntimes,
+    options.rateLimits ? { rateLimits: options.rateLimits } : undefined,
+  )
   // Seed only the fixed labels so Prometheus can measure the first occurrence of each failure.
   recordColabMcpToolCall('tools/call', 'invalid_params', 'INVALID_ARGUMENT', 0)
   for (const tool of COLAB_TOOLS) {

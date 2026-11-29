@@ -70,9 +70,69 @@ type Reservation = {
   updatedAt: number
 }
 
+export type ColabRateLimitOptions = {
+  createRuntimePerMinute?: number
+  executeCodePerMinute?: number
+  windowMs?: number
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+}
+
 export type ColabRuntimePolicyOptions = {
   unobservedTtlMs?: number
   now?: () => number
+  rateLimits?: ColabRateLimitOptions
+}
+
+const DEFAULT_RATE_WINDOW_MS = 62_000
+
+const abortableSleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+
+const createSlidingWindowLimiter = (
+  limit: number | undefined,
+  windowMs: number,
+  now: () => number,
+  sleep: (ms: number, signal: AbortSignal) => Promise<void>,
+) => {
+  if (!limit || limit <= 0) return async (_signal: AbortSignal) => undefined
+  const timestamps: number[] = []
+  let queue = Promise.resolve()
+  return async (signal: AbortSignal) => {
+    const turn = queue.then(async () => {
+      for (;;) {
+        signal.throwIfAborted()
+        const current = now()
+        while (timestamps.length > 0 && current - timestamps[0]! >= windowMs) {
+          timestamps.shift()
+        }
+        if (timestamps.length < limit) {
+          timestamps.push(current)
+          return
+        }
+        const waitMs = Math.max(1, timestamps[0]! + windowMs - current)
+        await sleep(waitMs, signal)
+      }
+    })
+    queue = turn.then(
+      () => undefined,
+      () => undefined,
+    )
+    await turn
+  }
 }
 
 const forbidden = () =>
@@ -390,6 +450,20 @@ export const createColabRuntimePolicy = (
 ) => {
   const unobservedTtlMs = options.unobservedTtlMs ?? DEFAULT_UNOBSERVED_RESERVATION_TTL_MS
   const now = options.now ?? Date.now
+  const rateWindowMs = options.rateLimits?.windowMs ?? DEFAULT_RATE_WINDOW_MS
+  const rateSleep = options.rateLimits?.sleep ?? abortableSleep
+  const createLimiter = createSlidingWindowLimiter(
+    options.rateLimits?.createRuntimePerMinute,
+    rateWindowMs,
+    now,
+    rateSleep,
+  )
+  const executeLimiter = createSlidingWindowLimiter(
+    options.rateLimits?.executeCodePerMinute,
+    rateWindowMs,
+    now,
+    rateSleep,
+  )
   // Keep reservations after the call returns until Google lists the runtime, confirms a rejection, or the
   // unobserved grace window expires without the runtime ever appearing in a non-paginated list_runtimes check.
   const reservations = new Map<string, Reservation>()
@@ -498,6 +572,9 @@ export const createColabRuntimePolicy = (
 
     if (name === 'delete_session' || name === 'execute_code') {
       validateSessionToolArgs(args, normalizedCaller, { requireSession: name === 'delete_session' })
+      if (name === 'execute_code') {
+        await executeLimiter(context.signal)
+      }
       const token = await upstream.getToken()
       return upstream.callTool(name, args, token, context)
     }
@@ -585,9 +662,13 @@ export const createColabRuntimePolicy = (
     await check
 
     let rejected = false
+    let upstreamInvoked = false
     let result: CallToolResult
     try {
-      result = await upstream.callTool(name, { ...parsed.data, requestId, runtimeId: id }, token, context)
+      await createLimiter(context.signal)
+      const createToken = await upstream.getToken()
+      upstreamInvoked = true
+      result = await upstream.callTool(name, { ...parsed.data, requestId, runtimeId: id }, createToken, context)
       // A retry rejection (e.g. HTTP 429/401 or error) does not cancel an original in-flight creation at Google;
       // retain the uncertain reservation so the concurrency cap cannot be exceeded.
       rejected = !isRetry && creationRejectedResult(result)
@@ -606,6 +687,10 @@ export const createColabRuntimePolicy = (
         }
       }
     } catch (error) {
+      if (!upstreamInvoked) {
+        rejected = !isRetry
+        throw error
+      }
       if (error instanceof ColabError && error.creationRejected) {
         rejected = !isRetry
         throw error

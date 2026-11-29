@@ -701,4 +701,92 @@ describe('createColabRuntimePolicy security isolation', () => {
     releaseList()
     await expectColabError(createB, 'colab_runtime_limit_reached')
   })
+
+  it('releases reservations immediately on plain-text Precondition check failed and per-minute quota errors', async () => {
+    const errors = [
+      'L4 create_runtime: Precondition check failed.',
+      "Quota exceeded for quota metric 'Create Runtime requests' and limit 'Create Runtime requests per minute per user' of service 'colaboratory.googleapis.com'.",
+    ]
+    let attempt = 0
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes')
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      if (name === 'create_runtime') {
+        attempt += 1
+        if (attempt <= errors.length) {
+          return { isError: true, content: [{ type: 'text', text: errors[attempt - 1]! }] }
+        }
+        const payload = { name: `runtimes/${String(args.runtimeId)}` }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 1)
+
+    const precond = await call(
+      'create_runtime',
+      { runtime: { accelerator: 'H100' }, runtimeId: 'rt1' },
+      context(),
+      runA,
+    )
+    expect(precond.isError).toBe(true)
+    const quota = await call('create_runtime', { runtime: { accelerator: 'G4' }, runtimeId: 'rt2' }, context(), runA)
+    expect(quota.isError).toBe(true)
+    const ok = await call('create_runtime', { runtime: { accelerator: 'L4' }, runtimeId: 'rt3' }, context(), runA)
+    expect(ok.isError).toBeUndefined()
+    expect(ok.structuredContent).toEqual({ name: `runtimes/${prefixA}rt3` })
+  })
+
+  it('paces create_runtime and execute_code inside sliding windows and releases reservations if aborted while queued', async () => {
+    let clock = 10_000
+    const sleeps: number[] = []
+    const created: string[] = []
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes')
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      if (name === 'create_runtime') {
+        created.push(String(args.runtimeId))
+        return { isError: true, content: [{ type: 'text', text: 'Precondition check failed.' }] }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 4, {
+      now: () => clock,
+      rateLimits: {
+        createRuntimePerMinute: 2,
+        executeCodePerMinute: 2,
+        windowMs: 62_000,
+        sleep: async (ms, signal) => {
+          signal.throwIfAborted()
+          sleeps.push(ms)
+          clock += ms
+        },
+      },
+    })
+
+    await call('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    clock += 1_000
+    await call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runA)
+    clock += 1_000
+    await call('create_runtime', { runtime: {}, runtimeId: 'rt3' }, context(), runA)
+    expect(sleeps).toEqual([60_000])
+    expect(created).toHaveLength(3)
+
+    const session = `runtimes/${prefixA}rt1/sessions/s1`
+    await call('execute_code', { session, code: '1' }, context(), runA)
+    await call('execute_code', { session, code: '2' }, context(), runA)
+    await call('execute_code', { session, code: '3' }, context(), runA)
+    expect(sleeps).toEqual([60_000, 62_000])
+
+    // Aborted waiter must release its reservation without hitting upstream create_runtime.
+    const abortController = new AbortController()
+    abortController.abort(new DOMException('cancelled', 'AbortError'))
+    await expect(
+      call('create_runtime', { runtime: {}, runtimeId: 'rt4' }, { signal: abortController.signal }, runA),
+    ).rejects.toThrow()
+    expect(created).toHaveLength(3)
+    const recovered = await call('create_runtime', { runtime: {}, runtimeId: 'rt4' }, context(), runA)
+    expect(recovered.isError).toBe(true)
+    expect(created).toHaveLength(4)
+  })
 })

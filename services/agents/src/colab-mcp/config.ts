@@ -15,6 +15,8 @@ const gatewayEnv = z.object({
   COLAB_MCP_ADC_PATH: z.string().startsWith('/').default('/var/run/secrets/colab-mcp-adc/credentials.json'),
   COLAB_QUOTA_PROJECT: z.string().trim().min(1).default('proompteng'),
   COLAB_MAX_CONCURRENT_RUNTIMES: positiveInteger(5, Number.MAX_SAFE_INTEGER),
+  COLAB_CREATE_RUNTIME_PER_MINUTE: positiveInteger(2, 1_000),
+  COLAB_EXECUTE_CODE_PER_MINUTE: positiveInteger(6, 10_000),
 })
 
 export const resolveColabGatewayConfig = (env: NodeJS.ProcessEnv = process.env) => {
@@ -29,6 +31,8 @@ export const resolveColabGatewayConfig = (env: NodeJS.ProcessEnv = process.env) 
     adcPath: config.COLAB_MCP_ADC_PATH,
     quotaProject: config.COLAB_QUOTA_PROJECT,
     maxConcurrentRuntimes: config.COLAB_MAX_CONCURRENT_RUNTIMES,
+    createRuntimePerMinute: config.COLAB_CREATE_RUNTIME_PER_MINUTE,
+    executeCodePerMinute: config.COLAB_EXECUTE_CODE_PER_MINUTE,
   }
 }
 
