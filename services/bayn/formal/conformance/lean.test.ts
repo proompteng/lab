@@ -65,6 +65,10 @@ import { replayRateCardFixture } from '../../src/testing/inference-rate-card.tes
 import { validateSystemRegistration } from '../../src/system-assessment/policy'
 import { frozenQuantityAtoms } from '../../src/system-assessment/frozen-control-report'
 import { makeExecutionRiskPolicy } from '../../src/execution/risk-policy'
+import {
+  isExecutionMandateRecoveryRestriction,
+  strategyProtocolCutoverRestrictionReason,
+} from '../../src/execution/mandate'
 import { SafetyViolationKind } from '../../src/system-assessment/assessment'
 import { indexCashHistory, projectSessionCash } from '../../src/system-assessment/cash-history'
 import { CashAdjustmentKind, cashFlowTotals } from '../../src/system-assessment/cash-flows'
@@ -2699,21 +2703,34 @@ formal('pinned Lean executable conformance', () => {
             for (const killState of Object.values(KillState))
               for (const generationMaximum of [null, ...Object.values(Authority)])
                 for (const generationAccountId of [null, 'account'])
-                  cases.push({
-                    mutationOperation,
-                    closeOnly,
-                    authority: {
-                      maximum,
-                      effective,
-                      killState,
-                      generationMaximum,
-                      generationAccountId,
-                      generationHash: testHash('immutable generation'),
-                    },
-                  })
+                  for (const reason of ['operator hold', strategyProtocolCutoverRestrictionReason])
+                    cases.push({
+                      mutationOperation,
+                      closeOnly,
+                      authority: {
+                        maximum,
+                        effective,
+                        killState,
+                        generationMaximum,
+                        generationAccountId,
+                        generationHash: testHash('immutable generation'),
+                        reason,
+                      },
+                    })
       }
-    expect(cases).toHaveLength(196)
-    expect(model(cases.map((c) => ({ operation: 'mutationAuthority', ...c })))).toEqual(
+    expect(cases).toHaveLength(388)
+    expect(
+      model(
+        cases.map((c) => ({
+          operation: 'mutationAuthority',
+          ...c,
+          authority:
+            c.authority === null
+              ? null
+              : { ...c.authority, systemRecovery: isExecutionMandateRecoveryRestriction(c.authority.reason) },
+        })),
+      ),
+    ).toEqual(
       cases.map((c) => {
         const result = decideMutationAuthority(c.mutationOperation, c.authority ?? undefined, c.closeOnly)
         return Result.isSuccess(result) ? result.success : null

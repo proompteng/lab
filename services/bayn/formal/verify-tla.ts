@@ -269,8 +269,15 @@ const productionFaults = [
   {
     name: 'unauthorized-dispatch',
     file: 'src/execution/mutations/decisions.ts',
-    before: '  if (authority.maximum !== Authority.Execution) {',
-    after: '  if (false) {',
+    before: '    observeCeiling: ({ event }) => event.authority.maximum !== Authority.Execution,',
+    after: '    observeCeiling: () => false,',
+    test: 'mutation authority, immutable start replay and every reachable outcome agree with production',
+  },
+  {
+    name: 'operator-hold-close',
+    file: 'src/execution/mutations/decisions.ts',
+    before: '      isExecutionMandateRecoveryRestriction(event.authority.reason),',
+    after: '      true,',
     test: 'mutation authority, immutable start replay and every reachable outcome agree with production',
   },
   {
