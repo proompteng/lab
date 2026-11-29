@@ -16,6 +16,7 @@ import {
 
 import type { AnypiConfig } from './config'
 import { writeModelsFile } from './config'
+import { connectAutoOntology } from './auto-ontology'
 import { buildSystemPrompt } from './prompt'
 import type { AnypiSteeringController, AnypiTelemetry } from './steering'
 
@@ -87,6 +88,7 @@ const formatKeyValue = (args: unknown, key: string) => {
 }
 
 export const formatToolExecutionSummary = (toolName: string, args: unknown) => {
+  if (toolName.startsWith('auto_ontology_')) return ''
   if (!args || typeof args !== 'object') return ''
 
   if (toolName === 'bash') {
@@ -199,6 +201,25 @@ export const runPiAgent = async (
   log: (message: string) => Promise<void>,
   options: PiRunOptions = {},
 ): Promise<PiRunResult> => {
+  const autoOntology = config.autoOntologyTokenPath
+    ? await connectAutoOntology(config.autoOntologyTokenPath)
+    : undefined
+  try {
+    const customTools = config.swarmBridge ? await loadSwarmTools(config.swarmBridge) : []
+    if (autoOntology) customTools.push(...autoOntology.tools)
+    return await runPiSession(config, prompt, log, options, customTools)
+  } finally {
+    await autoOntology?.close()
+  }
+}
+
+const runPiSession = async (
+  config: AnypiConfig,
+  prompt: string,
+  log: (message: string) => Promise<void>,
+  options: PiRunOptions,
+  customTools: ToolDefinition[],
+): Promise<PiRunResult> => {
   await mkdir(config.agentDir, { recursive: true })
   await mkdir(config.sessionDir, { recursive: true })
   await mkdir(dirname(config.authPath), { recursive: true })
@@ -238,7 +259,7 @@ export const runPiAgent = async (
     sessionManager: config.swarmBridge
       ? SessionManager.continueRecent(config.worktree, attemptSessionDir)
       : SessionManager.create(config.worktree, attemptSessionDir),
-    ...(config.swarmBridge ? { customTools: await loadSwarmTools(config.swarmBridge) } : {}),
+    customTools,
     settingsManager,
   })
 

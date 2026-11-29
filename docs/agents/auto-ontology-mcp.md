@@ -1,10 +1,10 @@
 # Auto Ontology MCP for AgentRuns
 
-The optional Agents gateway exposes 12 read-only tools over Streamable HTTP. The Codex and Google runners start
-`/usr/local/bin/auto-ontology-mcp-bridge` over stdio. The bridge sends a rotating projected Kubernetes
-token; the gateway checks the token's audience, service account, Pod/Job/AgentRun ownership and
-active phase, and the Agent's `codex` or `google` provider. Other providers and namespaces are not
-authorized. The runner never receives the Auto Ontology API key.
+The Agents gateway exposes 12 read-only tools over Streamable HTTP. Codex and Google use
+`/usr/local/bin/auto-ontology-mcp-bridge` over stdio. AnyPi discovers the same catalog directly through MCP
+and registers the tools in Pi with the `auto_ontology_` prefix. Each runner sends a rotating projected
+Kubernetes token. The gateway checks the token's audience, provider-specific service account, Pod/Job/AgentRun
+ownership, and active phase. The runner never receives the Auto Ontology API key.
 
 ## API boundary
 
@@ -100,6 +100,8 @@ gateway API key with them. Bayn execution policy and identities are unchanged.
    The [Google AgentProvider](../../argocd/applications/agents/google-agentprovider.yaml) uses
    `google-triage-runner` and mounts the equivalent stdio configuration at
    `/root/.gemini/config/mcp_config.json`.
+   The [AnyPi AgentProvider](../../argocd/applications/agents/anypi-agentprovider.yaml) uses
+   `anypi-auto-ontology-runner` and points the Pi client at the projected token file.
 
 ## Verify and roll back
 
@@ -110,6 +112,6 @@ for one known fixture when the catalog is ready. Confirm the expected answer and
 conversation. The HTTP gateway must reject anonymous requests and requests with a different token
 audience. Preserve the MCP gateway egress rules when updating the separate AgentRun triage policy.
 
-To roll back, first remove the Auto Ontology bridge from both providers so new runs do not start it. Then
+To roll back, first remove the Auto Ontology configuration from the enabled providers. Then
 disable the Helm gateway. Rotate a compromised API token at the issuer and recreate the SealedSecret;
 the gateway reads the Secret at startup, so roll the Deployment through GitOps after rotation.

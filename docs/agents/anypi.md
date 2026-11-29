@@ -29,6 +29,9 @@ Anypi embeds `@earendil-works/pi-coding-agent` with `createAgentSession()`.
 
 - `ANYPI_TOOLS=all` enables the full built-in coding tool set: `read`, `bash`,
   `edit`, `write`, `grep`, `find`, `ls`.
+- AgentRuns also expose the read-only `auto_ontology_*` tools through the
+  [Agents MCP gateway](auto-ontology-mcp.md). AnyPi reads the projected
+  workload token for each gateway request.
 - `ANYPI_REQUIRED_TOOLS` is checked before clone/model work. The default image
   contract includes `bash`, `bun`, `git`, `gh`, `jq`, `node`, `python3`, `rg`,
   `uv`, `mise`, `helm`, and `kustomize`.
