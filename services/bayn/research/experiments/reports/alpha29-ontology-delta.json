@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "99eb4e2d83c336c035b3e189215287211e57a50e",
+  "referencedTables": [],
+  "verificationNote": "Verified across 2,012 development sessions and all 138 registered US stocks. Live T4 matched CPU at atol 1e-9/rtol 1e-7 and passed the bitwise future-shock prefix probe; all 23 canonical prefix probes passed. The primary missed cost gates and the formal shadow replay lost 41.81 log basis points. Canonical and formal artifacts and the GPU checkpoint matched private S3 readbacks. The sealed holdout stayed unopened.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha29-lagged-residual-ou-score",
+      "description": "Fit residual PCA and discrete OU only on complete trailing windows that end before the decision session. Use the equilibrium variance implied by the AR(1) transition, reject slow or nonstationary spreads, and check both the fitted score and the actual allocation prefix after a future price shock.",
+      "searchTerm": "residual_pca",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/99eb4e2d83c336c035b3e189215287211e57a50e/services/bayn/research/src/bayn_research/kernels/residual_pca_ops.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha29-neutral-sleeve-net-cost-veto",
+      "description": "Low incumbent correlation and positive zero-fee Sharpe are not sufficient for a neutral sleeve. Include mandatory neutrality exits in realized turnover, retain all-cash arms in multiplicity, and compare the same formal shadow allocator with and without candidate admission.",
+      "searchTerm": "shadow_compounding",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/99eb4e2d83c336c035b3e189215287211e57a50e/services/bayn/research/experiments/reports/alpha29-preregistration.md"
+      ]
+    }
+  ]
+}
