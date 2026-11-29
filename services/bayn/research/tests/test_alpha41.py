@@ -200,6 +200,7 @@ def test_colab_retries_all_shapes_and_proves_owned_delete_before_return():
     clock, waits, creates, same_id = [0.0], [], [], []
     runtimes = {}
     events = []
+    session_requests = []
 
     async def sleep(seconds):
         waits.append(seconds)
@@ -225,6 +226,9 @@ def test_colab_retries_all_shapes_and_proves_owned_delete_before_return():
             runtimes[value["name"]] = value
             return value
         if name == "create_session":
+            session_requests.append(payload.copy())
+            if len(session_requests) == 1:
+                raise ColabFailure("colab_tool_error")
             return {"name": payload["parent"] + "/sessions/" + payload["sessionId"]}
         if name == "execute_code":
             same_id.append(payload["executionId"])
@@ -244,5 +248,6 @@ def test_colab_retries_all_shapes_and_proves_owned_delete_before_return():
     result = asyncio.run(allocate(work, call, sleep=sleep, now=lambda: clock[0]))
     assert creates == list(ACCELERATORS) * 2
     assert 150 in waits and same_id[0] == same_id[1]
+    assert session_requests[0] == session_requests[1]
     assert result["stdout"] == "confirmed" and result["runtimes_after_cleanup"] == []
     assert result["lease_minutes"] == 60 and events[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]

@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import zipfile
@@ -129,6 +130,11 @@ async def allocate(workload, call, *, sleep=asyncio.sleep, now=None) -> dict:
     async def retry(name, args):
         throttled = iter((15, 30, 60))
         uncertain = iter((5, 15, 30, 60))
+        kernel_start = iter((15, 30, 60))
+        if name == "create_session":
+            # Observe our new lease before opening its kernel. This lets the
+            # gateway reconcile the reservation when a failed kernel is deleted.
+            await retry("list_runtimes", {})
         while True:
             wait = allowed.get(name, 0) - clock()
             if wait > 0:
@@ -138,7 +144,22 @@ async def allocate(workload, call, *, sleep=asyncio.sleep, now=None) -> dict:
             try:
                 return await call(name, args)
             except ColabFailure as exc:
-                if exc.code == "RATE_LIMITED":
+                if name == "create_runtime" and exc.code == "colab_runtime_limit_reached":
+                    raise ColabFailure("RESOURCE_EXHAUSTED", "scoped gateway runtime slots occupied") from exc
+                if name == "create_session" and exc.code in {
+                    "NOT_FOUND",
+                    "colab_tool_error",
+                    "colab_upstream_error",
+                    "DEADLINE_EXCEEDED",
+                    "UNAVAILABLE",
+                }:
+                    delay = next(kernel_start, None)
+                    if delay is None:
+                        raise ColabFailure("colab_session_provisioning_failed", str(exc)) from exc
+                    print(
+                        f"Colab session not ready ({exc.code}); retrying the same session id after {delay}s", flush=True
+                    )
+                elif exc.code == "RATE_LIMITED":
                     delay = next(throttled, None)
                 elif name != "create_runtime" and exc.code in {
                     "DEADLINE_EXCEEDED",
@@ -162,9 +183,16 @@ async def allocate(workload, call, *, sleep=asyncio.sleep, now=None) -> dict:
             raise ColabFailure("colab_no_eligible_gpu_specs", "none of the five registered CUDA shapes are eligible")
         for spec in eligible:
             print(f"Colab create: {spec['accelerator']}/{spec['shape']}", flush=True)
-            result = await _run_attempt(
-                workload, retry, spec, create=retry, lease_minutes=LEASE, auto=True, sleep=sleep
-            )
+            try:
+                result = await _run_attempt(
+                    workload, retry, spec, create=retry, lease_minutes=LEASE, auto=True, sleep=sleep
+                )
+            except ColabFailure as exc:
+                if exc.code != "colab_session_provisioning_failed":
+                    raise
+                # _run_attempt proved deletion and emptiness before it raised.
+                print(f"Colab could not open an owned kernel: {exc}; trying the next registered GPU", flush=True)
+                continue
             if result is not None:
                 return result | {"runtime_spec": spec, "lease_minutes": LEASE, "runtimes_after_cleanup": []}
             print(f"Colab definitely rejected {spec['accelerator']}/{spec['shape']}; owned inventory empty", flush=True)
@@ -189,6 +217,9 @@ async def through_bridge(workload) -> dict:
                     result = json.loads(raw)
                 except ValueError:
                     if response.isError:
+                        if name == "create_session":
+                            detail = re.sub(r"(?:https?://|Bearer\s+)[^\s,;]+", "[redacted]", raw, flags=re.I)
+                            print(f"Colab create_session rejected: {' '.join(detail.split())[:500]}", flush=True)
                         raise ColabFailure(_colab_status(raw)) from None
             if response.isError:
                 code = result.get("error", result) if isinstance(result, dict) else result
