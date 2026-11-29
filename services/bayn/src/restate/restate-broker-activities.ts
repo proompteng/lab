@@ -145,7 +145,7 @@ export const makeBaynBrokerActivities = (
         },
       ),
       heartbeat: restate.handlers.object.exclusive(
-        { ingressPrivate: false, idempotencyRetention: { days: 7 } },
+        { ingressPrivate: false, idempotencyRetention: { days: 7 }, journalRetention: 0 },
         async (ctx: restate.ObjectContext, candidate: unknown) => {
           verifyKey(ctx)
           const activity = await verify(ctx, candidate)
