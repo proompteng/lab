@@ -427,10 +427,13 @@ def evaluate(market, inputs, cuda, registry, output):
     return result
 
 
-def publish(inputs, cuda, registry, formal, output):
+def publish(inputs, cuda, registry, formal, worker_log, output):
     artifacts = publish_artifacts(cuda, registry, formal, output, study=ALPHA60)
     transport = read_json(cuda / "transport.json")
+    if not 0 < worker_log.stat().st_size <= 1024 * 1024:
+        raise ValueError("missing or oversized detached run trace")
     additional = {
+        "progress.log": (worker_log, "text/plain"),
         "result.zip": (cuda / "result.zip", "application/zip"),
         "inputs.json": (inputs / "inputs.json", "application/json"),
     }
@@ -530,7 +533,7 @@ def main():
     commands = {
         "register": (("registry",), partial(register, cohort_id=COHORT, member_ids=MEMBER_IDS)),
         "evaluate": (("market", "inputs", "cuda", "registry", "output"), evaluate),
-        "publish": (("inputs", "cuda", "registry", "formal", "output"), publish),
+        "publish": (("inputs", "cuda", "registry", "formal", "worker_log", "output"), publish),
         "bind-review": (("formal", "index"), append_review_receipts),
     }
     for name, (fields, _) in commands.items():

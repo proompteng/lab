@@ -398,3 +398,53 @@ def test_input_archive_reorders_storage_without_changing_values(tmp_path):
     with np.load(f, allow_pickle=False) as read:
         assert read["prices"].tobytes() == values.tobytes()
         assert read["prices"].flags.f_contiguous
+
+
+def test_opaque_observation_is_reattached_without_reallocating_or_cleaning_early():
+    from bayn_research.experiments.run_alpha60 import tool_failure
+    from bayn_research.playground.colab_runner import ColabFailure
+
+    state = {}
+    executions, events = [], []
+
+    async def call(name, args):
+        events.append(name)
+        if name == "list_runtimes":
+            return {"runtimes": [{"name": state["runtime"]}] if "runtime" in state else []}
+        if name == "list_runtime_specs":
+            return {
+                "runtimeSpecs": [
+                    {
+                        "eligible": True,
+                        "key": {"accelerator": "A100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"},
+                    }
+                ]
+            }
+        if name == "create_runtime":
+            state["runtime"] = "runtimes/" + args["runtimeId"]
+            return {"name": state["runtime"]}
+        if name == "create_session":
+            return {"name": args["parent"] + "/sessions/" + args["sessionId"]}
+        if name == "execute_code":
+            executions.append(args["executionId"])
+            if len(executions) <= 2:
+                failure = "colab_tool_error" if len(executions) == 1 else "RATE_LIMITED"
+                raise tool_failure(name, ColabFailure(failure))
+            return {"stdout": "verified"}
+        if name == "delete_runtime":
+            del state["runtime"]
+        return {}
+
+    async def sleep(_):
+        return None
+
+    async def work(execute):
+        assert (await execute("poll owned worker"))["stdout"] == "verified"
+        return {}
+
+    receipt = asyncio.run(allocate(work, call, sleep=sleep, courtesy_seconds=75, max_wait_seconds=60))
+    assert events.count("create_runtime") == 1
+    assert len(executions) == 3 and len(set(executions)) == 1
+    assert events[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]
+    assert receipt["runtimes_after_cleanup"] == []
+    assert tool_failure("create_runtime", ColabFailure("colab_tool_error")).code == "colab_tool_error"

@@ -87,10 +87,53 @@ ALPHA60 = replace(
 )
 
 
+_RETRYABLE_OWNED_CALLS = {"execute_code", "list_runtimes", "list_runtime_specs", "delete_session", "delete_runtime"}
+
+
+def tool_failure(name, failure):
+    if failure.code == "colab_tool_error" and name in _RETRYABLE_OWNED_CALLS:
+        # Every execute has a stable ID and an idempotent cell. A broken observation does not stop the worker.
+        return ColabFailure("colab_upstream_error", str(name))
+    return failure
+
+
+async def bridge_request(server, name, args):
+    failure, reply = None, None
+    try:
+        async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as session:
+            try:
+                await session.initialize()
+                reply = await session.call_tool(name, args, read_timeout_seconds=timedelta(seconds=665))
+            except McpError as exc:
+                failure = _mcp_failure(exc)
+            except (EOFError, OSError, TimeoutError):
+                failure = ColabFailure("colab_upstream_error", str(name))
+    except* (EOFError, OSError, TimeoutError):
+        failure = ColabFailure("colab_upstream_error", str(name))
+    if failure:
+        raise tool_failure(name, failure)
+    if reply is None:
+        raise ColabFailure("colab_tool_response_invalid")
+    if reply.isError:
+        raise tool_failure(name, ColabFailure(_colab_status(str(reply.structuredContent or reply.content))))
+    data = reply.structuredContent
+    if data is None and len(reply.content) == 1 and reply.content[0].type == "text":
+        data = json.loads(reply.content[0].text)
+    if not isinstance(data, dict):
+        raise ColabFailure("colab_tool_response_invalid")
+    if name == "execute_code" and (execution := data.get("executionError")):
+        raise ColabFailure("colab_execution_failed", f"{execution['name']}: {execution['value']}")
+    if name == "execute_code" and data.get("outputTruncated"):
+        raise ColabFailure("colab_output_truncated")
+    return data
+
+
 async def launch(inputs, output):
-    if output.exists():
-        raise ValueError("ALPHA-60 output already exists")
+    spool = output.with_name(output.name + ".verified-readback")
+    if output.exists() or spool.exists():
+        raise ValueError("existing ALPHA-60 output or verified readback; reconcile before launching another study")
     payload, binding, members = bundle(inputs, study=ALPHA60)
+    manifest = {"binding": binding, "payload_sha256": payload.sha256}
     result = bytearray()
     expiry = None
 
@@ -151,7 +194,7 @@ async def launch(inputs, output):
                     result.extend(chunk)
                 if hashlib.sha256(result).hexdigest() != status["sha256"]:
                     raise ColabFailure("colab_receipt_invalid", "result ZIP SHA-256")
-                return {
+                verified = {
                     "payload_sha256": payload.sha256,
                     "result_sha256": status["sha256"],
                     "result_bytes": size,
@@ -162,50 +205,41 @@ async def launch(inputs, output):
                     "lease_seconds_left_after_readback": round(expiry - time(), 3),
                     "download_seconds": round(monotonic() - started, 3),
                 }
+                # Retain verified bytes if cleanup fails after readback; do not admit them until it is verified.
+                spool.mkdir(mode=0o700)
+                (spool / "result.zip").write_bytes(result)
+                (spool / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                (spool / "readback.json").write_text(json.dumps(verified), encoding="utf-8")
+                return verified
         except TimeoutError as exc:
             raise ColabFailure("alpha60_lease_budget", "reserved lease margin reached") from exc
 
-    error = None
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
-    async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as session:
 
-        async def call(name, args):
-            nonlocal expiry
-            if name == "create_runtime":
-                expiry = int(args["runtimeId"].split("-")[2])
-            try:
-                reply = await session.call_tool(name, args, read_timeout_seconds=timedelta(seconds=665))
-            except McpError as exc:
-                raise _mcp_failure(exc) from None
-            if reply.isError:
-                raise ColabFailure(_colab_status(str(reply.structuredContent or reply.content)))
-            data = reply.structuredContent
-            if data is None and len(reply.content) == 1 and reply.content[0].type == "text":
-                data = json.loads(reply.content[0].text)
-            if not isinstance(data, dict):
-                raise ColabFailure("colab_tool_response_invalid")
-            if name == "execute_code" and (failure := data.get("executionError")):
-                raise ColabFailure("colab_execution_failed", f"{failure['name']}: {failure['value']}")
-            if name == "execute_code" and data.get("outputTruncated"):
-                raise ColabFailure("colab_output_truncated")
-            return data
+    async def call(name, args):
+        nonlocal expiry
+        if name == "create_runtime":
+            expiry = int(args["runtimeId"].split("-")[2])
+        # A fresh bridge can observe and finalize a long-running owned session after a transport interruption.
+        return await bridge_request(server, name, args)
 
-        loop, task = asyncio.get_running_loop(), asyncio.current_task()
-        loop.add_signal_handler(signal.SIGTERM, task.cancel)
-        try:
-            await session.initialize()
-            receipt = await allocate(
-                work, call, courtesy_seconds=ALPHA60.slot_wait_seconds, max_wait_seconds=ALPHA60.max_wait_seconds
-            )
-        except ColabFailure as exc:
-            error = exc
-        finally:
-            loop.remove_signal_handler(signal.SIGTERM)
-    if error is not None:
-        raise error
-    return accept_readback(
-        result, {"binding": binding, "payload_sha256": payload.sha256}, receipt, output, study=ALPHA60
-    )
+    loop, task = asyncio.get_running_loop(), asyncio.current_task()
+    if task is None:
+        raise RuntimeError("ALPHA-60 does not have an owning task")
+    loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        receipt = await allocate(
+            work, call, courtesy_seconds=ALPHA60.slot_wait_seconds, max_wait_seconds=ALPHA60.max_wait_seconds
+        )
+    except asyncio.CancelledError:
+        raise ColabFailure("colab_interrupted") from None
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+    admitted = accept_readback(result, manifest, receipt, output, study=ALPHA60)
+    for name in ("result.zip", "manifest.json", "readback.json"):
+        (spool / name).unlink()
+    spool.rmdir()
+    return admitted
 
 
 def main():
