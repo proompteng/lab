@@ -190,7 +190,7 @@ def eligible_specs(raw):
     return sorted(eligible, key=lambda key: (_accelerator_rank(key["accelerator"]), _shape_rank(key["shape"])))
 
 
-async def allocate(workload, call, *, sleep=asyncio.sleep, courtesy_seconds=None):
+async def allocate(workload, call, *, sleep=asyncio.sleep, courtesy_seconds=None, allowed_specs=None):
     due: dict[str, float] = {}
     interval = {"create_runtime": 31.0, "execute_code": 10.25}
 
@@ -250,6 +250,8 @@ async def allocate(workload, call, *, sleep=asyncio.sleep, courtesy_seconds=None
         if await check_slot():
             raise ColabFailure("colab_runtimes_active", "refusing to overwrite an existing lease")
         specs = eligible_specs(await retry("list_runtime_specs", {}))
+        if allowed_specs is not None:
+            specs = [spec for spec in specs if (spec["accelerator"], spec["shape"]) in allowed_specs]
         if not specs:
             raise ColabFailure("colab_accelerator_unavailable", "no requested spec is eligible")
         for spec in specs:

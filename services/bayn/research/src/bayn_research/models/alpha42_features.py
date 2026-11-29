@@ -272,7 +272,14 @@ class Features:
     diagonal_vol: np.ndarray
 
 
-def features(stocks: np.ndarray, etfs: np.ndarray, etf_symbols: tuple[str, ...], *, include_macro=True) -> Features:
+def features(
+    stocks: np.ndarray,
+    etfs: np.ndarray,
+    etf_symbols: tuple[str, ...],
+    *,
+    include_macro=True,
+    basis_dtype=np.float32,
+) -> Features:
     open_, high, low, close, volume, vwap = np.moveaxis(stocks, 2, 0)
     log_open, log_high, log_low, log_close = np.log([open_, high, low, close])
     overnight, intraday = log_open - lag(log_close), log_close - log_open
@@ -338,18 +345,18 @@ def features(stocks: np.ndarray, etfs: np.ndarray, etf_symbols: tuple[str, ...],
     padded = np.pad(risk, ((VOL_WINDOW - 1, 0), (0, 0)))
     history = np.lib.stride_tricks.sliding_window_view(padded, VOL_WINDOW, axis=0).transpose(0, 2, 1)
     diag = np.nan_to_num(rolling_vol(close_return, VOL_WINDOW), nan=0.08).clip(0.002, 0.35).astype(np.float32)
-    return Features(x, macro, available, basis.astype(np.float32), history, diag)
+    return Features(x, macro, available, basis.astype(basis_dtype, copy=False), history, diag)
 
 
-def training_trajectories(stocks, available, fit_mask, refit_day) -> list[list[int]]:
+def training_trajectories(stocks, available, fit_mask, refit_day, *, cadence=CADENCE) -> list[list[int]]:
     """Decision labels end at the next rebalance open; never cross an unmarked date or quote gap."""
     quote = np.isfinite(stocks[..., 0])
     earliest = max(FEATURE_START, refit_day - FIT_HISTORY)
-    candidates = range(WARMUP % CADENCE, refit_day - CADENCE, CADENCE)
+    candidates = range(WARMUP % cadence, refit_day - cadence, cadence)
     groups: list[list[int]] = []
     current: list[int] = []
     for decision in candidates:
-        end = decision + CADENCE + 1
+        end = decision + cadence + 1
         held = available[decision]
         next_decision_known = end <= refit_day
         if (
