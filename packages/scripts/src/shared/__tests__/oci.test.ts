@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -1431,82 +1431,125 @@ describe('native OCI build workflows', () => {
     expect(agentsImageModule).not.toContain('#!/usr/bin/env bash')
   })
 
-  it.each(['', 'agents-shell'])('collects only a complete batch of Agents Nix receipts (failed image %j)', (failed) => {
-    const prepare = agentsBuildJobs['write-values'].steps?.find((step) => step.id === 'receipts')?.run
-    if (!prepare) throw new Error('Missing Agents index preparation script')
-    const directory = mkdtempSync(join(tmpdir(), 'agents-receipt-preparation-'))
-    try {
-      const sha = 'a'.repeat(40)
-      const runId = '1234'
-      const digest = `sha256:${'b'.repeat(64)}`
-      const output = join(directory, 'github-output')
-      const result = Bun.spawnSync(
-        [
-          'bash',
-          '-c',
-          `bun() {
+  it.each(['', 'agents-shell', 'tampered-provenance'])(
+    'binds Agents Nix receipts strictly to builder-emitted immutable digests (case %j)',
+    (scenario) => {
+      const prepare = agentsBuildJobs['write-values'].steps?.find((step) => step.id === 'receipts')?.run
+      if (!prepare) throw new Error('Missing Agents index preparation script')
+      const directory = mkdtempSync(join(tmpdir(), 'agents-receipt-preparation-'))
+      try {
+        const sha = 'a'.repeat(40)
+        const runId = '1234'
+        const createdAt = '2026-11-29T06:00:00Z'
+        const indexDigest = `sha256:${'b'.repeat(64)}`
+        const logsRoot = join(directory, 'logs')
+        const output = join(directory, 'github-output')
+        const memberDefs = [
+          ['controller', 'agents-controller', '1', '2'],
+          ['control_plane', 'agents-control-plane', '3', '4'],
+          ['agents_shell', 'agents-shell', '5', '6'],
+          ['runner', 'agents-codex-runner', '7', '8'],
+        ] as const
+        for (const [, member, amdHex, armHex] of memberDefs) {
+          const image = `registry.ide-newton.ts.net/lab/${member}`
+          for (const [arch, hex] of [
+            ['amd64', amdHex],
+            ['arm64', armHex],
+          ] as const) {
+            const logDir = join(logsRoot, `nix-oci-logs-${member}-${arch}`)
+            mkdirSync(logDir, { recursive: true })
+            writeFileSync(
+              join(logDir, `oci-push-${arch}.log`),
+              `Pushed ${image}:prepare-sha-${sha}-run-${runId}-${arch}@sha256:${hex.repeat(64)}.\n`,
+            )
+          }
+        }
+        const result = Bun.spawnSync(
+          [
+            'bash',
+            '-c',
+            `git() {
+  [[ "$1 $2 $3" = "show -s --format=%cI" ]] || return 42
+  printf '%s\\n' "$CREATED_AT"
+}
+crane() {
+  [[ "$1" = "config" ]] || return 42
+  local ref="$2"
+  local digest="\${ref#*@}"
+  local arch="amd64"
+  case "$digest" in
+    sha256:2*|sha256:4*|sha256:6*|sha256:8*) arch="arm64" ;;
+  esac
+  local rev="$GITHUB_SHA"
+  if [[ "$SCENARIO" = "tampered-provenance" && "$ref" = *"agents-controller@"* ]]; then
+    rev="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+  fi
+  printf '{"os":"linux","architecture":"%s","config":{"Labels":{"org.opencontainers.image.revision":"%s","org.opencontainers.image.created":"%s"}}}\\n' "$arch" "$rev" "$CREATED_AT"
+}
+bun() {
   [[ "$1 $2 $3 $4" = "run packages/scripts/src/shared/oci.ts create-index --image" ]] || return 42
   local image="$5" member="\${5##*/}"
   printf '%s\\n' "$@" > "$FIXTURE/$member"
-  [[ "$member" != "$FAILED" ]] || return 42
+  [[ "$member" != "$SCENARIO" ]] || return 42
   printf 'digest=%s\\nreference=%s@%s\\n' "$DIGEST" "$image" "$DIGEST" > "$GITHUB_OUTPUT"
 }
 ${prepare}`,
-        ],
-        {
-          env: {
-            ...process.env,
-            FIXTURE: directory,
-            FAILED: failed,
-            DIGEST: digest,
-            GITHUB_SHA: sha,
-            GITHUB_REPOSITORY: 'proompteng/lab',
-            GITHUB_RUN_ID: runId,
-            GITHUB_OUTPUT: output,
+          ],
+          {
+            env: {
+              ...process.env,
+              FIXTURE: directory,
+              NIX_OCI_LOGS_ROOT: logsRoot,
+              SCENARIO: scenario,
+              CREATED_AT: createdAt,
+              DIGEST: indexDigest,
+              GITHUB_SHA: sha,
+              GITHUB_REPOSITORY: 'proompteng/lab',
+              GITHUB_RUN_ID: runId,
+              GITHUB_OUTPUT: output,
+            },
           },
-        },
-      )
-      expect(result.exitCode).toBe(failed ? 1 : 0)
-      const outputs = []
-      for (const [key, member] of [
-        ['controller', 'agents-controller'],
-        ['control_plane', 'agents-control-plane'],
-        ['agents_shell', 'agents-shell'],
-        ['runner', 'agents-codex-runner'],
-      ]) {
-        const image = `registry.ide-newton.ts.net/lab/${member}`
-        expect(readFileSync(join(directory, member), 'utf8').trim().split('\n')).toEqual([
-          'run',
-          'packages/scripts/src/shared/oci.ts',
-          'create-index',
-          '--image',
-          image,
-          '--tag',
-          `receipt-kargo-sha-${sha}-run-${runId}`,
-          '--arch-tag',
-          `linux/amd64=prepare-sha-${sha}-run-${runId}-amd64`,
-          '--arch-tag',
-          `linux/arm64=prepare-sha-${sha}-run-${runId}-arm64`,
-          '--annotation',
-          'org.opencontainers.image.source=https://github.com/proompteng/lab',
-          '--annotation',
-          `org.opencontainers.image.revision=${sha}`,
-          '--annotation',
-          `ai.proompteng.github-actions-run-id=${runId}`,
-          '--annotation',
-          'ai.proompteng.github-actions-build-conclusion=success',
-          '--kargo-tag',
-          `kargo-sha-${sha}-run-${runId}`,
-          '--defer-kargo-tag',
-        ])
-        outputs.push(`${key}_digest=${digest}`, `${key}_reference=${image}@${digest}`)
+        )
+        expect(result.exitCode).toBe(scenario ? 1 : 0)
+        if (scenario) {
+          expect(existsSync(output)).toBe(false)
+          return
+        }
+        const outputs = []
+        for (const [key, member, amdHex, armHex] of memberDefs) {
+          const image = `registry.ide-newton.ts.net/lab/${member}`
+          expect(readFileSync(join(directory, member), 'utf8').trim().split('\n')).toEqual([
+            'run',
+            'packages/scripts/src/shared/oci.ts',
+            'create-index',
+            '--image',
+            image,
+            '--tag',
+            `receipt-kargo-sha-${sha}-run-${runId}`,
+            '--arch-tag',
+            `linux/amd64=${image}@sha256:${amdHex.repeat(64)}`,
+            '--arch-tag',
+            `linux/arm64=${image}@sha256:${armHex.repeat(64)}`,
+            '--annotation',
+            'org.opencontainers.image.source=https://github.com/proompteng/lab',
+            '--annotation',
+            `org.opencontainers.image.revision=${sha}`,
+            '--annotation',
+            `ai.proompteng.github-actions-run-id=${runId}`,
+            '--annotation',
+            'ai.proompteng.github-actions-build-conclusion=success',
+            '--kargo-tag',
+            `kargo-sha-${sha}-run-${runId}`,
+            '--defer-kargo-tag',
+          ])
+          outputs.push(`${key}_digest=${indexDigest}`, `${key}_reference=${image}@${indexDigest}`)
+        }
+        expect(readFileSync(output, 'utf8').trim().split('\n')).toEqual(outputs)
+      } finally {
+        rmSync(directory, { recursive: true, force: true })
       }
-      if (failed) expect(existsSync(output)).toBe(false)
-      else expect(readFileSync(output, 'utf8').trim().split('\n')).toEqual(outputs)
-    } finally {
-      rmSync(directory, { recursive: true, force: true })
-    }
-  })
+    },
+  )
 
   it('preserves isolated Bun workspace runtime dependencies in Agents images', () => {
     expect(agentsImageModule).toContain('copyWorkspaceNodeModules()')
