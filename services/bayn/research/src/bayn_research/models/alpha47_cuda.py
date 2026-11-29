@@ -9,7 +9,7 @@ from torch import Tensor
 from bayn_research.data.alpha44 import Panel
 from bayn_research.experiments.alpha47_protocol import EXPERTS, LABELS, MIXES, SPEEDS, TRIALS
 from bayn_research.models.alpha42_cuda import (
-    CudaBook,
+    CudaFitter,
     aim,
     forecast_vol,
     gross_cap,
@@ -79,17 +79,17 @@ class Experts:
         # PolicyBank draws the (masked) regime layer before gate, residual and score.
         # Zero features of the original width preserve the ALPHA-42 seed streams.
         data = replace(data, macro=np.zeros((len(panel.dates), 30 * len(ETF_STATES)), dtype=np.float32))
-        self.book = CudaBook(data, panel.stocks, panel.dates, device, arms=EXPERTS)
+        self.book = CudaFitter(data, panel.stocks, panel.dates, device, arms=EXPERTS, cadence=CADENCE)
         self.rate = self.book.stock.new_tensor([SPEEDS[TRIALS[i][1]] for i in LINEAR]).repeat_interleave(len(SEEDS))
 
     def fit(self, mask):
         price, bands, counts = [], [], []
-        for rows, count in self.book.evaluation_segments(mask):
+        for day, end, count in self.book.evaluation_segments(mask):
             with torch.no_grad():
-                price.append(self.book.desired(rows).unflatten(1, (len(EXPERTS), len(SEEDS))))
+                price.append(self.book.desired(slice(day, end)).unflatten(1, (len(EXPERTS), len(SEEDS))))
                 tau = self.book.model.tau().unflatten(1, (len(EXPERTS), len(SEEDS)))
-                bands.append(tau.expand(rows.stop - rows.start, -1, -1, -1))
-            if count is not None:
+                bands.append(tau.expand(end - day, -1, -1, -1))
+            if day > WARMUP:
                 counts.append(count)
         return (
             torch.cat(price),

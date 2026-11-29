@@ -1,0 +1,162 @@
+{
+  "arms": [
+    "res_only:R10_tau35_pen2",
+    "res_tug:R10_tau35_pen2",
+    "res_tug_xbrl:R10_tau35_pen2",
+    "res_only:R10_tau60_pen3",
+    "res_tug:R10_tau60_pen3",
+    "res_tug_xbrl:R10_tau60_pen3",
+    "res_only:R10_tau90_pen4",
+    "res_tug:R10_tau90_pen4",
+    "res_tug_xbrl:R10_tau90_pen4",
+    "res_only:R15_tau50_pen3",
+    "res_tug:R15_tau50_pen3",
+    "res_tug_xbrl:R15_tau50_pen3"
+  ],
+  "authority_state": "OBSERVE",
+  "bootstrap": {
+    "benchmark": "25% sleeve plus 75% equal-weight B0 and Macro V3 vs benchmark alone",
+    "draws": 20000,
+    "mean_block": 20,
+    "method": "synchronized CUDA stationary White RC and consistent Hansen SPA, paired 5 and 10 bp log growth",
+    "scope": "full review and each held-out split; phase-pooled arms, all native phases and seed-phase sensitivity",
+    "seed": 4621
+  },
+  "cpcv": {
+    "embargo_sessions": 5,
+    "first_training_feature_session_index": 252,
+    "groups": 6,
+    "purge_sessions": 20,
+    "splits": 20,
+    "test_groups": 3,
+    "warmup_sessions": 555
+  },
+  "execution_regimes": {
+    "R10_tau35_pen2": {
+      "cadence": 10,
+      "penalty": 2.0,
+      "tau_bp": 35
+    },
+    "R10_tau60_pen3": {
+      "cadence": 10,
+      "penalty": 3.0,
+      "tau_bp": 60
+    },
+    "R10_tau90_pen4": {
+      "cadence": 10,
+      "penalty": 4.0,
+      "tau_bp": 90
+    },
+    "R15_tau50_pen3": {
+      "cadence": 15,
+      "penalty": 3.0,
+      "tau_bp": 50
+    }
+  },
+  "experiment": "ALPHA-46",
+  "experts": {
+    "macro_mask": false,
+    "residual": [
+      "close_vwap",
+      "garman_klass_21",
+      "rogers_satchell_21",
+      "skew_63",
+      "downside_63",
+      "amihud_21",
+      "residual_momentum_5",
+      "residual_momentum_21",
+      "residual_momentum_63",
+      "residual_momentum_126",
+      "residual_momentum_252"
+    ],
+    "tug": [
+      "close_vwap",
+      "garman_klass_21",
+      "rogers_satchell_21",
+      "skew_63",
+      "downside_63",
+      "amihud_21",
+      "overnight_5",
+      "intraday_5",
+      "tug_5",
+      "overnight_21",
+      "intraday_21",
+      "tug_21",
+      "overnight_63",
+      "intraday_63",
+      "tug_63",
+      "overnight_126",
+      "intraday_126",
+      "tug_126",
+      "overnight_252",
+      "intraday_252",
+      "tug_252"
+    ],
+    "xbrl": {
+      "admission": "original 10-Q/10-K CIK, accession, filed date and period; wait one full session",
+      "factors": ["gross_profit_assets", "roa", "ocf_assets", "negative_sloan_accruals", "seasonal_sue_roa"],
+      "parameters": 0,
+      "rank": "centered midrank of the available component midranks; require at least two metrics"
+    }
+  },
+  "gates": {
+    "absolute_correlation_below": 0.2,
+    "canonical_10bp_min": 1.0,
+    "canonical_stricter_gates_are_retained": true,
+    "dsr_min": 0.95,
+    "pbo_max": 0.25,
+    "require_active_native_folds": true,
+    "require_all_phases": true,
+    "require_bitwise_prefix": true,
+    "require_canonical_and_formal": true,
+    "require_filing_prefix": true,
+    "require_positive_log_growth": true,
+    "sharpe_10bp_min": 0.9,
+    "sharpe_5bp_min": 1.1
+  },
+  "hypothesis": "Independently trained R10/R15 residual and session-spread Kelly experts can retain short-horizon alpha with wide proximal bands, stronger cost penalties and pre-trade netting with original-vintage quality.",
+  "mixes_residual_tug_xbrl": {
+    "res_only": [1.0, 0.0, 0.0],
+    "res_tug": [0.6, 0.4, 0.0],
+    "res_tug_xbrl": [0.45, 0.25, 0.3]
+  },
+  "policy": {
+    "annual_short_borrow": 0.005,
+    "ensemble": "as in ALPHA-42, average the five constrained seed target proposals before one fill; retain and score every individual seed path",
+    "fees_bp": [5, 10],
+    "fill_cost_bps": [0, 2, 5, 10, 15],
+    "fit_clock": "review-phase-zero labels; independent masked refits; same models scored at every native phase",
+    "fit_history": 504,
+    "gross_limit": 1.0,
+    "hidden_width": 12,
+    "learning_rate": 0.005,
+    "loss": "negative mean log wealth increment minus 0.01 * daily Sharpe, plus extra turnover penalty",
+    "max_diagonal_risk_share": 0.1,
+    "netting": "convex blend of projected, vol-scaled aims before a single proximal update",
+    "neutrality": "all 11 GICS sector indicators and trailing SPY beta on eligible names; continuous 138 columns",
+    "phases": "start in cash; independent next-open portfolios on offsets 0 through cadence minus one",
+    "position_anchor": "previous requested target, as in ALPHA-42; replay retains old holdings while unquoted",
+    "quote_gap_policy": "defer the entire rebalance in the canonical next-open replay",
+    "refit_epochs": 2,
+    "refit_every": 100,
+    "target_annual_traded_notional": [2.5, 5.0],
+    "tau": "price-mix-weighted mean of learned residual/tug bands, renormalized over price experts only",
+    "training": "two independent PolicyBanks per regime; ALPHA-42 drift-aware Kelly + daily Sharpe",
+    "trajectory_decisions": 5,
+    "volatility_target": 0.1,
+    "volatility_window": 63,
+    "warmup_initial_epochs": 6,
+    "weight_decay": 0.001
+  },
+  "primary": "res_tug_xbrl:R10_tau60_pen3",
+  "schema": "bayn.research.alpha46.preregistration.v1",
+  "seeds": [42, 217, 441, 809, 1301],
+  "source": {
+    "benchmarks": ["SPY beta", "B0", "Macro V3", "SHY carry (shadow only)"],
+    "crypto": 0,
+    "dev": ["2016-01-04", "2023-12-29"],
+    "sealed_looks": 0,
+    "sector_manifest_sha256": "ffaa9d30d69d38307f69ec77f07c12cdd82c7407131a110bc3b88421b0f1676e",
+    "stock_count": 138
+  }
+}

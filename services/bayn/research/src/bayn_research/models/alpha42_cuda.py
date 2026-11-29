@@ -32,6 +32,8 @@ from bayn_research.models.alpha42_features import (
     training_trajectories,
 )
 
+N_POLICIES = len(ARMS) * len(SEEDS)
+
 
 def soft_threshold(delta, tau):
     return delta.sign() * (delta.abs() - tau).relu()
@@ -84,10 +86,13 @@ def trades(weights, previous):
 
 
 class PolicyBank(nn.Module):
-    def __init__(self, n_macro: int, device: torch.device, *, arms: tuple[Arm, ...] = ARMS, include_risk: bool = True):
+    def __init__(
+        self, n_macro: int | None, device: torch.device, *, arms: tuple[Arm, ...] = ARMS, include_risk: bool = True
+    ):
         super().__init__()
         if device.type != "cuda":
             raise ValueError("ALPHA-42 policy initialization and training require CUDA")
+        self.n_policies = len(arms) * len(SEEDS)
         n_in = len(RISK_NAMES) + len(TUG_NAMES) + len(RESIDUAL_NAMES)
         generators = [torch.Generator(device=device).manual_seed(seed) for seed in SEEDS]
 
@@ -103,11 +108,12 @@ class PolicyBank(nn.Module):
 
         self.embed = layer(n_in, WIDTH)
         self.attention = layer(WIDTH, 1)
-        self.regime = layer(n_macro, WIDTH)
+        # ALPHA-45 keeps its zero-width parameter; ALPHA-46 omits it from checkpoints.
+        self.regime = layer(n_macro, WIDTH) if n_macro is not None else None
         self.gate = layer(WIDTH, WIDTH)
         self.residual = layer(WIDTH, WIDTH)
         self.score = layer(WIDTH, 1)
-        self.log_tau = nn.Parameter(torch.zeros(len(arms) * len(SEEDS), device=device))
+        self.log_tau = nn.Parameter(torch.zeros(self.n_policies, device=device))
         self.register_buffer(
             "feature_mask",
             torch.tensor(
@@ -132,43 +138,38 @@ class PolicyBank(nn.Module):
 
     def forward(self, stock, macro, available):
         steps, assets, _ = stock.shape
-        n_policies = len(self.embed)
         # Grouped linear layers compute the bank in parallel; no mixing between arm/seed states.
         embed = self.embed * self.feature_mask[..., None]
-        h = (stock.flatten(0, 1) @ embed).reshape(n_policies, steps, assets, WIDTH).tanh()
+        h = (stock.flatten(0, 1) @ embed).reshape(self.n_policies, steps, assets, WIDTH).tanh()
 
         def across_asset(x, param):
-            return (x.flatten(1, 2) @ param).reshape(n_policies, steps, assets, -1)
+            return (x.flatten(1, 2) @ param).reshape(self.n_policies, steps, assets, -1)
 
         logits = across_asset(h, self.attention).masked_fill(~available[None, :, :, None], -1e4)
         context = (h * logits.softmax(dim=2)).sum(dim=2, keepdim=True)
-        regime = (macro @ self.regime) * self.macro_mask[:, None, None]
-        u = h + context + regime[:, :, None, :]
+        u = h + context
+        if self.regime is not None:
+            regime = (macro @ self.regime) * self.macro_mask[:, None, None]
+            u = u + regime[:, :, None, :]
         h = h + across_asset(u, self.gate).sigmoid() * across_asset(u, self.residual).tanh()
         return across_asset(h, self.score).squeeze(-1).transpose(0, 1).contiguous()
 
 
-class CudaBook:
+class CudaFitter:
     def __init__(
-        self,
-        data: Features,
-        stocks: np.ndarray,
-        dates: np.ndarray,
-        device: torch.device,
-        *,
-        arms: tuple[Arm, ...] = ARMS,
+        self, data: Features, stocks: np.ndarray, dates: np.ndarray, device: torch.device, *, arms=ARMS, cadence=CADENCE
     ):
+        self.cadence = cadence
         self.device = device
-        self.arms = arms
         self.dates, self.stocks, self.host_available = dates, stocks, data.available
         self.stock = torch.as_tensor(data.stocks, device=device)
         self.macro = torch.as_tensor(data.macro, device=device)
         self.available = torch.as_tensor(data.available, device=device)
-        self.basis = torch.as_tensor(data.basis, device=device)
+        self.basis = torch.as_tensor(data.basis, dtype=torch.float32, device=device)
         self.history = torch.as_tensor(np.ascontiguousarray(data.risk_history), device=device)
         self.diagonal = torch.as_tensor(data.diagonal_vol, device=device)
         self.fees = torch.tensor(COSTS, device=device, dtype=torch.float32) / 10_000
-        self.model = PolicyBank(self.macro.shape[1], device, arms=arms)
+        self.model = PolicyBank(self.macro.shape[1] or None, device, arms=arms)
         self.optimizer = self.new_optimizer()
         self.initial_state = None
         self.last_initial_count = 0
@@ -183,7 +184,7 @@ class CudaBook:
         return aim(scores / self.diagonal[index][:, None, :], available, self.basis[index], self.history[index])
 
     def fit(self, fits, day, epochs, after=None):
-        groups = training_trajectories(self.stocks, self.host_available, fits, day)
+        groups = training_trajectories(self.stocks, self.host_available, fits, day, cadence=self.cadence)
         if not groups or (after is not None and groups[-1][-1] <= after):
             return 0, after
         valid = np.array([[i < len(group) for i in range(TRAJECTORY)] for group in groups])
@@ -193,7 +194,7 @@ class CudaBook:
         active = torch.as_tensor(valid.T.copy(), device=self.device)
         rel, closers, gap = self.outcomes(flat)
         # All padded spans start on a genuine admitted interval but contribute no loss.
-        count = int(valid.sum()) * CADENCE
+        count = int(valid.sum()) * self.cadence
         for _ in range(epochs):
             self.optimizer.zero_grad(set_to_none=True)
             raw = self.desired(flat)
@@ -227,7 +228,7 @@ class CudaBook:
             loss = (-average - 0.01 * mean_return / vol).mean(dim=-1) + self.model.penalty * friction
             loss.sum().backward()
             gradients = [p.grad for p in self.model.parameters()]
-            norm = sum(g.reshape(len(self.model.log_tau), -1).square().sum(dim=-1) for g in gradients).sqrt()
+            norm = sum(g.reshape(self.model.n_policies, -1).square().sum(dim=-1) for g in gradients).sqrt()
             if not norm.isfinite().all():
                 raise ValueError("Nonfinite CUDA portfolio objective gradient")
             for gradient in gradients:
@@ -237,7 +238,7 @@ class CudaBook:
 
     def outcomes(self, selected):
         """Mature full-notional, drift-aware open-to-open objective labels for fully quoted trajectories."""
-        index = selected[:, None] + np.arange(1, CADENCE + 2)
+        index = selected[:, None] + np.arange(1, self.cadence + 2)
         prices = self.stocks[index]
         first = prices[:, :1, :, 0]
         close = prices[:, :-1, :, 3]
@@ -251,8 +252,7 @@ class CudaBook:
         gaps = np.diff(self.dates[index].astype("datetime64[D]"), axis=1).astype(np.float32)
         return tuple(torch.as_tensor(x, device=self.device) for x in (ratios(openings), ratios(close), gaps))
 
-    def evaluation_segments(self, review_mask):
-        """Refit the bank at the ALPHA-42 clock before exposing each causal review segment."""
+    def reset_warmup(self, review_mask):
         fits = np.r_[np.ones(WARMUP - PURGE, dtype=bool), np.zeros(PURGE, dtype=bool), review_mask]
         if self.initial_state is None:
             self.last_initial_count, self.last_warmup_decision = self.fit(fits, WARMUP, INITIAL_EPOCHS)
@@ -263,22 +263,26 @@ class CudaBook:
             self.model.load_state_dict(self.initial_state)
         # Each fold starts from the same deterministic warmup. No optimizer or outcomes cross folds.
         self.optimizer = self.new_optimizer()
-        last = self.last_warmup_decision
+        return fits, self.last_warmup_decision
+
+    def evaluation_segments(self, review_mask):
+        fits, last = self.reset_warmup(review_mask)
         for day in range(WARMUP, len(self.dates), REFIT_EVERY):
-            count = None
+            count = 0
             if day > WARMUP:
                 count, last = self.fit(fits, day, REFIT_EPOCHS, after=last)
-            yield slice(day, min(day + REFIT_EVERY, len(self.dates))), count
+            yield day, min(day + REFIT_EVERY, len(self.dates)), count
 
+
+class CudaBook(CudaFitter):
     def path(self, review_mask, *, detail=False):
-        shape = (len(review_mask), len(self.model.log_tau), self.stock.shape[1])
-        aims = torch.empty(shape, dtype=torch.float32, device=self.device)
-        rebalance = torch.zeros(shape[:2], dtype=torch.bool, device=self.device)
+        n = len(self.dates)
+        aims = torch.empty((n - WARMUP, N_POLICIES, self.stock.shape[1]), dtype=torch.float32, device=self.device)
+        rebalance = torch.zeros((n - WARMUP, N_POLICIES), dtype=torch.bool, device=self.device)
         previous = torch.zeros_like(aims[:1])
         refits = []
-        for segment, count in self.evaluation_segments(review_mask):
-            day, end = segment.start, segment.stop
-            if count is not None:
+        for day, end, count in self.evaluation_segments(review_mask):
+            if day > WARMUP:
                 refits.append(count)
             with torch.no_grad():
                 raw = self.desired(slice(day, end))
@@ -301,10 +305,10 @@ class CudaBook:
                     aims[out] = w
                     rebalance[out.start] = execute
         with torch.no_grad():
-            grouped = aims.reshape(len(aims), len(self.arms), len(SEEDS), self.stock.shape[1])
+            grouped = aims.reshape(len(aims), len(ARMS), len(SEEDS), self.stock.shape[1])
             ensemble = risk_gate(grouped.mean(dim=2), self.diagonal[WARMUP:])
             # Ensembles also honor the physical no-retrade rule after averaging policy proposals.
-            mask = torch.zeros_like(rebalance.reshape(len(aims), len(self.arms), len(SEEDS))[:, :, 0])
+            mask = torch.zeros_like(rebalance.reshape(len(aims), len(ARMS), len(SEEDS))[:, :, 0])
             held = torch.zeros_like(ensemble[0])
             for i in range(0, len(ensemble), CADENCE):
                 change = trades(ensemble[i], held)

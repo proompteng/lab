@@ -23,7 +23,15 @@ from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha47_protocol import COHORT, LABELS, MEMBERS, PRIMARY, STUDY_SCHEMA, registration
 from bayn_research.experiments.run_alpha42 import LEASE_MINUTES, PAGE_BYTES, STATUS_CELL, allocate, source_commit
 from bayn_research.experiments.run_alpha44 import PACKAGE, SOURCES, SRC
-from bayn_research.playground.colab_runner import CHUNK_BYTES, ColabFailure, Payload, _colab_status, _mcp_failure
+from bayn_research.playground.colab_runner import (
+    AUTO_ACCELERATORS,
+    AUTO_SHAPES,
+    CHUNK_BYTES,
+    ColabFailure,
+    Payload,
+    _colab_status,
+    _mcp_failure,
+)
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 
 REGISTRATION = ROOT / "experiments" / "preregistrations" / "alpha47.json"
@@ -245,7 +253,12 @@ async def run_colab(inputs, registry, output):
         loop.add_signal_handler(signal.SIGTERM, owner.cancel)
         try:
             await client.initialize()
-            transport = await allocate(workload, call, courtesy_seconds=150)
+            transport = await allocate(
+                workload,
+                call,
+                courtesy_seconds=150,
+                allowed_specs={(gpu, shape) for gpu in AUTO_ACCELERATORS for shape in AUTO_SHAPES},
+            )
         except (ColabFailure, ValueError, TimeoutError) as error:
             failure = error
         except asyncio.CancelledError:
