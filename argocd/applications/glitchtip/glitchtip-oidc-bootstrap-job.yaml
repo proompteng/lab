@@ -6,7 +6,7 @@ metadata:
   annotations:
     argocd.argoproj.io/hook: PostSync
     argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
-    argocd.argoproj.io/sync-wave: "2"
+    argocd.argoproj.io/sync-wave: "-1"
 spec:
   ttlSecondsAfterFinished: 3600
   activeDeadlineSeconds: 300
@@ -82,7 +82,7 @@ spec:
               SELECT set_config('glitchtip.oidc_client_id', :'oidc_client_id', false) IS NOT NULL AS client_id_loaded;
               SELECT set_config('glitchtip.oidc_client_secret', :'oidc_client_secret', false) IS NOT NULL AS client_secret_loaded;
 
-              DO $$
+              DO $oidc$
               DECLARE
                 v_client_id text := current_setting('glitchtip.oidc_client_id');
                 v_client_secret text := current_setting('glitchtip.oidc_client_secret');
@@ -93,7 +93,7 @@ spec:
                 END IF;
 
                 UPDATE public.socialaccount_socialapp
-                SET name = 'Proompteng',
+                SET name = 'proompteng',
                     client_id = v_client_id,
                     secret = v_client_secret,
                     key = '',
@@ -113,7 +113,7 @@ spec:
                   ) VALUES (
                     'openid_connect',
                     'proompteng',
-                    'Proompteng',
+                    'proompteng',
                     v_client_id,
                     v_client_secret,
                     '',
@@ -121,7 +121,7 @@ spec:
                   );
                 END IF;
               END;
-              $$;
+              $oidc$;
               SQL
       volumes:
         - name: postgres-ca

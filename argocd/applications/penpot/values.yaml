@@ -41,7 +41,7 @@ ingress:
 backend:
   extraEnvs:
     - name: PENPOT_OIDC_BASE_URI
-      value: "https://auth.proompteng.ai/realms/platform"
+      value: "https://auth.proompteng.ai/realms/platform/"
     - name: PENPOT_OIDC_CLIENT_ID
       valueFrom:
         secretKeyRef:
@@ -54,8 +54,6 @@ backend:
           key: client-secret
     - name: PENPOT_OIDC_SCOPES
       value: "openid profile email"
-    - name: PENPOT_OIDC_ROLES
-      value: ""
     - name: PENPOT_OIDC_EMAIL_ATTR
       value: "email"
     - name: PENPOT_OIDC_NAME_ATTR
