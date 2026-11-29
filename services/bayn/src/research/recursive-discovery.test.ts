@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
 import {
   E_PROCESS_INITIAL_WEALTH,
@@ -10,6 +10,7 @@ import {
   type RegisteredCohort,
 } from '../system-assessment/sequential-confidence'
 import {
+  CandidateBirthManifestSchema,
   RecursiveDiscoveryVerdict,
   computeCpcvPbo,
   computeDeflatedSharpeRatio,
@@ -43,8 +44,8 @@ const commitCohort = (
 
 const makeManifest = (
   cohort: RegisteredCohort,
-  overrides: Partial<CandidateBirthManifest> = {},
-): CandidateBirthManifest => ({
+  overrides: Partial<Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }>> = {},
+): Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }> => ({
   schemaVersion: 'bayn.recursive-candidate-manifest.v1',
   candidateId: cohort.memberIds[0] ?? 'cand-ortho-1',
   cohortId: cohort.cohortId,
@@ -73,7 +74,7 @@ const makeManifest = (
 
 const makeSingletonSetup = (
   candidateId = 'cand-ortho-1',
-  overrides: Partial<CandidateBirthManifest> = {},
+  overrides: Partial<Exclude<CandidateBirthManifest, { family: 'intraday-loggrowth' }>> = {},
 ): {
   readonly cohort: RegisteredCohort
   readonly registry: CohortRegistry
@@ -89,6 +90,28 @@ const makeSingletonSetup = (
   const manifest = makeManifest(cohort, { candidateId, ...overrides })
   return { cohort, registry, manifest }
 }
+
+test('recursive discovery admits a bound intraday log-growth manifest without legacy tuning fields', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    family: 'intraday-loggrowth',
+    parameters: {
+      architecture: 'attention',
+      track: 'B',
+      holdingsSessions: 1,
+      rollingFitSessions: 756,
+      refitEverySessions: 126,
+      varianceShareCapBps: 2000,
+      strategySourceSha256: 'a'.repeat(64),
+      packSha256: 'b'.repeat(64),
+    },
+  }
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: makeManifest(cohort).parameters })).toThrow()
+  expect(() => parse({ ...input, parameters: { ...input.parameters, architecture: 'unregistered' } })).toThrow()
+})
 
 describe('programmatic recursive discovery funnel', () => {
   test('cohort alpha budgeting enforces sum(alpha_g) <= lifetime alpha across generations', () => {

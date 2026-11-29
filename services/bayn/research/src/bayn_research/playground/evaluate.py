@@ -212,6 +212,7 @@ def evaluate(
     expected: tuple[np.ndarray, np.ndarray] | None = None,
     symbols: tuple[str, ...] | None = None,
     phase_period: int | None = None,
+    cpcv_test_groups: int = 2,
 ) -> dict:
     if selected not in trials or not EXPERIMENT_ID.fullmatch(experiment_id) or not hypothesis.strip():
         raise ValueError("select a registered trial and provide an experiment ID and hypothesis")
@@ -232,7 +233,11 @@ def evaluate(
     fits = np.ones(len(dates), dtype=bool)
     fits.flags.writeable = False
     trial_ids = sorted(trials)
-    windows = generate_cpcv_splits(len(dates), purge_sessions=PURGE, embargo_sessions=EMBARGO)
+    if cpcv_test_groups not in (2, 3):
+        raise ValueError("canonical evaluation supports two or three of six CPCV test groups")
+    windows = generate_cpcv_splits(
+        len(dates), k_test_groups=cpcv_test_groups, purge_sessions=PURGE, embargo_sessions=EMBARGO
+    )
     if min(min(len(fold.train_indices), len(fold.test_indices)) for fold in windows) < 2:
         raise ValueError("insufficient history for every purged and embargoed CPCV fold")
     reference = _weights(trials[selected], dates, symbols, bars, fits)
@@ -357,7 +362,7 @@ def evaluate(
         "purge_sessions": PURGE,
         "embargo_sessions": EMBARGO,
         "cpcv_groups": 6,
-        "cpcv_test_groups": 2,
+        "cpcv_test_groups": cpcv_test_groups,
         "gates": {**PROMOTION_GATES, **ANTI_OVERFIT},
         "holdout": [CANONICAL_HOLDOUT_START, HOLDOUT_END],
         "holdout_location": "Galactic only",
@@ -386,6 +391,13 @@ def evaluate(
         "corr_vs_macro_v3": primary["rho_MacroV3"],
         **primary,
         "cpcv": cpcv,
+        "trial_sharpe": {
+            trial: {
+                str(bp): (float(full_sr[c, i] * np.sqrt(ANNUAL_SESSIONS)) if np.isfinite(full_sr[c, i]) else None)
+                for c, bp in enumerate(FOLD_COSTS)
+            }
+            for i, trial in enumerate(trial_ids)
+        },
         "stress": stress,
         "causality": causality,
         "marginal_5bp": {"candidate_weight": STRATEGY_SHARE, "baseline": b, "combined": m, "lift": marginal},
