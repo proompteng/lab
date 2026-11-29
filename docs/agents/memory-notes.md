@@ -61,7 +61,7 @@ For recent changes, list by creation time instead of using a semantic query:
 
 ```sh
 bun run --cwd services/memories retrieve-memory --latest \
-  --repository proompteng/lab --model qwen38-flamingo --after 2026-11-01 --limit 5 --json
+  --repository proompteng/lab --model qwen38-flash-next-flamingo --after 2026-11-01 --limit 5 --json
 ```
 
 `--after` is inclusive and `--before` is exclusive. Both accept ISO dates or timestamps with a time zone.

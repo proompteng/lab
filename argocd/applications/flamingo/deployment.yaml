@@ -45,13 +45,13 @@ spec:
             - --port
             - "8000"
             - --model
-            - nvidia/Qwen3.8-27B-NVFP4
+            - nvidia/Qwen3.8-Flash-Next-NVFP4
             - --revision
-            - 482ca0f3832238542f8f5295dde86b5f22711d80
+            - fc694b54fb0174e0913e6adf86691ef85a4ead47
             - --tokenizer-revision
-            - 482ca0f3832238542f8f5295dde86b5f22711d80
+            - fc694b54fb0174e0913e6adf86691ef85a4ead47
             - --served-model-name
-            - qwen38-flamingo
+            - qwen38-flash-next-flamingo
             - --trust-remote-code
             - --dtype
             - bfloat16
@@ -61,6 +61,12 @@ spec:
             - "0.90"
             - --kv-cache-dtype
             - fp8
+            - --attention-config.indexer_kv_dtype
+            - fp8
+            - --moe-backend
+            - marlin
+            - --engram-config
+            - '{"cpu_offload":true}'
             - --max-num-seqs
             - "8"
             - --max-num-batched-tokens
@@ -114,11 +120,11 @@ spec:
           resources:
             requests:
               cpu: "4"
-              memory: 40Gi
+              memory: 96Gi
               nvidia.com/gpu: "1"
             limits:
               cpu: "8"
-              memory: 48Gi
+              memory: 144Gi
               nvidia.com/gpu: "1"
           securityContext:
             allowPrivilegeEscalation: false

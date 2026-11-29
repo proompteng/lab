@@ -342,7 +342,7 @@ def _snapshot(book: Book, end: dt.date) -> tuple[float, ...]:
 
 
 def align_factors(dates: Sequence[str], entities: Mapping[str, Sequence[XbrlFact]]) -> np.ndarray:
-    return _align_snapshots(dates, entities, _snapshot, len(FACTORS))
+    return align_snapshots(dates, entities, len(FACTORS), _snapshot, first_reported=False)
 
 
 def _alpha37_snapshot(book: Book, end: dt.date) -> tuple[float, ...]:
@@ -375,14 +375,16 @@ def _alpha37_snapshot(book: Book, end: dt.date) -> tuple[float, ...]:
 
 
 def align_alpha37_quality(dates: Sequence[str], entities: Mapping[str, Sequence[XbrlFact]]) -> np.ndarray:
-    return _align_snapshots(dates, entities, _alpha37_snapshot, 4)
+    return align_snapshots(dates, entities, 4, _alpha37_snapshot, first_reported=False)
 
 
-def _align_snapshots(
+def align_snapshots(
     dates: Sequence[str],
     entities: Mapping[str, Sequence[XbrlFact]],
-    measure: Callable[[Book, dt.date], tuple[float, ...]],
-    columns: int,
+    width: int,
+    evaluate: Callable[[Book, dt.date], tuple[float, ...]],
+    *,
+    first_reported: bool,
 ) -> np.ndarray:
     """A Filed date plus one *complete* following session must elapse before a vintage is usable."""
     sessions = np.array([iso(day) for day in dates], dtype="datetime64[D]")
@@ -393,7 +395,7 @@ def _align_snapshots(
     for cik, facts in entities.items():
         for fact in facts:
             events[fact.filed][(cik, fact.concept, fact.end, fact.start)].append(fact)
-    result = np.full((len(sessions), columns), MISSING)
+    result = np.full((len(sessions), width), MISSING)
     previous_row = 0
     snapshot = None
 
@@ -410,9 +412,12 @@ def _align_snapshots(
         if active > previous_row:
             carry(active)
         for (cik, concept, end, start), group in batch.items():
+            period = books[cik][concept][end]
+            if first_reported and start in period:
+                continue
             first = min(f.priority for f in group)
             values = {f.value for f in group if f.priority == first}
-            books[cik][concept][end][start] = first, next(iter(values)) if len(values) == 1 else MISSING
+            period[start] = first, next(iter(values)) if len(values) == 1 else MISSING
         # Keep legal entities separate. Use the newest balance period, breaking ties with the mapped CIK.
         # Events on a weekend can all activate on one session; only its last snapshot is visible.
         candidates = [
@@ -424,7 +429,7 @@ def _align_snapshots(
         if candidates:
             end, _, book = max(candidates, key=lambda item: item[:2])
             if book["assets"][end][None][1] > 0:
-                snapshot = (end, measure(book, end))
+                snapshot = (end, evaluate(book, end))
         previous_row = active
     carry(len(sessions))
     return result
