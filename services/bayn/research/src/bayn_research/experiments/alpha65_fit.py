@@ -22,6 +22,7 @@ from bayn_research.experiments.alpha65_protocol import (
 )
 from bayn_research.models.alpha42_features import (
     CADENCE,
+    FIT_HISTORY,
     PURGE,
     REFIT_EVERY,
     SEEDS,
@@ -161,7 +162,11 @@ class Probe:
 
 def history(data, mask, origin):
     return [
-        day for group in training_trajectories(data.panel.stocks, data.tape.available, mask, origin) for day in group
+        day
+        for group in training_trajectories(
+            data.panel.stocks, data.tape.available, mask, origin, history_sessions=FIT_HISTORY + TRAIN_WARMUP * CADENCE
+        )
+        for day in group
     ]
 
 
@@ -170,26 +175,28 @@ def plans(data, fit, probes):
     last = None
     result = []
     for day in range(WARMUP, len(mask), REFIT_EVERY):
-        days = history(data, mask, day)
+        eligible = history(data, mask, day)
         for probe in probes:
             if day >= probe.pivot:
                 continue
             # The verified raw prefix includes every input through the last
             # realization consumed by this refit, including next-open drift.
-            if days != history(probe.inputs, mask, day) or (days and days[-1] + CADENCE + 1 >= probe.pivot):
+            if eligible != history(probe.inputs, mask, day) or (eligible and eligible[-1] + CADENCE + 1 >= probe.pivot):
                 raise ValueError(f"{probe.key}: prefix checkpoints do not share an identical causal fit")
+        context = [date for date in eligible if date < day - FIT_HISTORY]
+        days = eligible[len(context) :]
         updates = days if days and (last is None or days[-1] > last) else []
         if updates:
             last = days[-1]
-        result.append((day, min(day + REFIT_EVERY, len(mask)), updates))
+        result.append((day, min(day + REFIT_EVERY, len(mask)), updates, context if updates else []))
     if not result[0][2]:
         raise ValueError("ALPHA-65 has no eligible initial fit")
     return result
 
 
 class TrainWindow:
-    def __init__(self, data, days):
-        rows, active = core_windows(days)
+    def __init__(self, data, days, context):
+        rows, active = core_windows(days, context)
         self.indices = rows.ravel()
         _, self.width = rows.shape
         device = data.stock.device
@@ -248,8 +255,8 @@ def neural_paths(data, fit, probes, initial, *, diagnostic=False):
     schedule = plans(data, fit, probes)
     models = [[Trainer(data, arm, seed) for seed in SEEDS] for arm in range(3)]
     evidence, base, variants = [], [], {id(p): [] for p in probes}
-    for step, (start, end, days) in enumerate(schedule):
-        window = TrainWindow(data, days) if days and (step or initial is None) else None
+    for step, (start, end, days, context) in enumerate(schedule):
+        window = TrainWindow(data, days, context) if days and (step or initial is None) else None
         epoch_count = INITIAL_EPOCHS if step == 0 else REFIT_EPOCHS
         losses, scores = [], [base, *(variants[id(p)] for p in probes if start < p.end)]
         consumers = [data, *(p.inputs for p in probes if start < p.end)]
@@ -278,6 +285,7 @@ def neural_paths(data, fit, probes, initial, *, diagnostic=False):
             {
                 "origin": str(data.panel.dates[start]),
                 "labels": len(days),
+                "admissible_rolling_context": len(context),
                 "last_label": days[-1] if days else None,
                 "optimizer_steps": epoch_count if (days and (step or window is not None)) else 0,
                 "mean_final_loss": float(np.mean(losses)) if losses else None,

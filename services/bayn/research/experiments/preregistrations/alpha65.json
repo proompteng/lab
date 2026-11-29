@@ -31,7 +31,7 @@
     "seeds": [42, 217, 441, 809, 1301],
     "warmup_decisions": 4,
     "core_decisions": 16,
-    "warmup_gradient": "detached; cash padding only at true admissible trajectory starts",
+    "warmup_gradient": "detached; pre-roll outside the rolling fit crop; reset only at a true gap",
     "tail": "mask beyond the last admitted label; no trade or loss for padded core slots",
     "fit_history_sessions": 504,
     "refit_every_sessions": 100,

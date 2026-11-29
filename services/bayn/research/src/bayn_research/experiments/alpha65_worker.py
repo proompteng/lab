@@ -34,7 +34,6 @@ from bayn_research.experiments.alpha65_protocol import (
     TEST_GROUPS,
     registration,
 )
-from bayn_research.kernels.opening_batch import replay_cuda
 from bayn_research.models.alpha42_features import CADENCE, EMBARGO, PURGE, SEEDS, WARMUP
 from bayn_research.models.alpha58_macro_orthogonal import MacroOrthogonalExperts, MacroOrthogonalRisk
 from bayn_research.models.alpha65_holding import continuous_holding
@@ -119,6 +118,8 @@ def prefix(path, altered, probe):
 
 
 def legacy_parity(panel, targets_, expected):
+    from bayn_research.kernels.opening_batch import replay_cuda
+
     dates = panel.dates[WARMUP:]
     tape = OpeningReplay(dates, panel.stocks[WARMUP:])
     reviews = native_reviews(len(dates), targets_.device)

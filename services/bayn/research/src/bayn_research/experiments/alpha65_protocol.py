@@ -84,7 +84,7 @@ def registration():
             "seeds": list(SEEDS),
             "warmup_decisions": TRAIN_WARMUP,
             "core_decisions": CORE,
-            "warmup_gradient": "detached; cash padding only at true admissible trajectory starts",
+            "warmup_gradient": "detached; pre-roll outside the rolling fit crop; reset only at a true gap",
             "tail": "mask beyond the last admitted label; no trade or loss for padded core slots",
             "fit_history_sessions": FIT_HISTORY,
             "refit_every_sessions": REFIT_EVERY,

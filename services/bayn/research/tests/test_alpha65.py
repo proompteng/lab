@@ -101,6 +101,14 @@ def test_windows_only_reset_at_real_boundaries():
     np.testing.assert_array_equal(matrix[:, TRAIN_WARMUP:][active[:, TRAIN_WARMUP:]], days)
 
 
+def test_rolling_crop_uses_only_contiguous_admissible_history():
+    days = [*range(100, 300, 10)]
+    matrix, active = core_windows(days, [20, 30, 70, 90])
+    assert active[0, :TRAIN_WARMUP].sum() == 1
+    assert matrix[0, TRAIN_WARMUP - 1] == 90
+    np.testing.assert_array_equal(matrix[:, TRAIN_WARMUP:][active[:, TRAIN_WARMUP:]], days)
+
+
 def test_whole_book_defers_both_a_stale_hold_and_pending_target():
     dates, bars, _ = fixture(3)
     bars[11:14, 0] = np.nan
@@ -152,3 +160,77 @@ def test_alpha58_projection_gradients_with_concentrated_and_cash_books():
     assert values.grad[0].abs().max() > 0
     assert values.grad[1].abs().max() > 0
     assert (values.grad[2] == 0).all()
+
+
+def test_colab_respects_slots_and_only_allocates_the_registered_cuda_ladder():
+    import asyncio
+
+    from bayn_research.experiments.alpha65_protocol import GPU_SPECS
+    from bayn_research.experiments.run_alpha42 import allocate
+    from bayn_research.playground.colab_runner import ColabFailure
+
+    allocations, trace, pauses = [], [], []
+    leased = None
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    async def call(name, args):
+        nonlocal leased
+        previous = trace[-1] if trace else None
+        trace.append(name)
+        if name == "list_runtimes":
+            names = ["runtimes/occupied-one", "runtimes/occupied-two"] if len(trace) == 1 else []
+            return {"runtimes": [{"name": name} for name in names or ([leased] if leased else [])]}
+        if name == "list_runtime_specs":
+            return {
+                "runtimeSpecs": [
+                    {"eligible": True, "key": {"accelerator": a, "shape": s, "variant": "VARIANT_GPU"}}
+                    for a, s in reversed((*GPU_SPECS, ("T4", "SHAPE_STANDARD")))
+                ]
+            }
+        if name == "create_runtime":
+            assert previous == "list_runtimes"
+            spec = args["runtime"]["runtimeSpec"]
+            pair = (spec["accelerator"], spec["shape"])
+            allocations.append(pair)
+            if pair != GPU_SPECS[-1]:
+                raise ColabFailure("FAILED_PRECONDITION")
+            leased = "runtimes/" + args["runtimeId"]
+            return {"name": leased}
+        if name == "create_session":
+            return {"name": leased + "/sessions/bayn"}
+        if name == "delete_session":
+            return {}
+        if name == "delete_runtime":
+            assert args["name"] == leased
+            leased = None
+            return {}
+        raise AssertionError(name)
+
+    async def work(_):
+        assert leased is not None
+        return {"executed": True}
+
+    receipt = asyncio.run(
+        allocate(
+            work,
+            call,
+            sleep=sleep,
+            courtesy_seconds=90,
+            fallback_pause_seconds=15,
+            allowed_specs=set(GPU_SPECS),
+            max_wait_seconds=600,
+        )
+    )
+    assert allocations == list(GPU_SPECS)
+    assert pauses.count(90) == 1 and pauses.count(15) == 4
+    assert trace[-1] == "list_runtimes" and leased is None and receipt["runtimes_after_cleanup"] == []
+
+
+def test_worker_refuses_to_train_without_cuda(monkeypatch):
+    from bayn_research.experiments.alpha65_worker import require_cuda
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="no CPU or ROCm training fallback"):
+        require_cuda()

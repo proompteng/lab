@@ -306,10 +306,16 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
             try:
                 response = await client.call_tool(name, args, read_timeout_seconds=timedelta(seconds=665))
             except McpError as error:
-                raise _mcp_failure(error) from None
+                failure_ = _mcp_failure(error)
+                if name == "create_runtime" and study.allowed_specs:
+                    print(f"Colab create_runtime: {failure_.code}", flush=True)
+                raise failure_ from None
             data = response.structuredContent
             if response.isError:
-                raise ColabFailure(_colab_status(str(data or response.content)))
+                error = ColabFailure(_colab_status(str(data or response.content)))
+                if name == "create_runtime" and study.allowed_specs:
+                    print(f"Colab create_runtime: {error.code}", flush=True)
+                raise error
             if data is None and len(response.content) == 1 and response.content[0].type == "text":
                 data = json.loads(response.content[0].text)
             if not isinstance(data, dict):

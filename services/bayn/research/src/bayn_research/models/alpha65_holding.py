@@ -10,11 +10,18 @@ from bayn_research.experiments.alpha65_protocol import CORE, IMPACT, TRAIN_WARMU
 from bayn_research.models.alpha42_features import BORROW, CADENCE
 
 
-def core_windows(days: list[int]) -> tuple[np.ndarray, np.ndarray]:
-    """Restore context across minibatches, but not across a disallowed training interval."""
+def core_windows(days: list[int], context=()) -> tuple[np.ndarray, np.ndarray]:
+    """Restore context across minibatches and the rolling crop, not across disallowed dates."""
     rows, active = [], []
-    for segment in np.split(np.asarray(days, dtype=int), np.flatnonzero(np.diff(days) != CADENCE) + 1):
-        for start in range(0, len(segment), CORE):
+    for i, segment in enumerate(np.split(np.asarray(days, dtype=int), np.flatnonzero(np.diff(days) != CADENCE) + 1)):
+        first = 0
+        if i == 0 and len(segment) and context:
+            prefix = np.asarray(context[-TRAIN_WARMUP:], dtype=int)
+            breaks = np.flatnonzero(np.diff(np.r_[prefix, segment[0]]) != CADENCE) + 1
+            prefix = prefix[breaks[-1] :] if len(breaks) else prefix
+            first = len(prefix)
+            segment = np.r_[prefix, segment]
+        for start in range(first, len(segment), CORE):
             offsets = np.arange(start - TRAIN_WARMUP, start + CORE)
             rows.append(segment[offsets.clip(0, len(segment) - 1)])
             active.append((offsets >= 0) & (offsets < len(segment)))
