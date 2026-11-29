@@ -360,6 +360,28 @@ describe('Anypi prompt contract', () => {
     expect(() => resolveValidationPlan({ implementation: { text: 'Change generic docs.' } }, [], 'append')).toThrow(
       /service-aware validation/,
     )
+
+    const protocolWrappedPrompt = `AgentRun memory protocol:
+- Before starting, call agents_memory/retrieve_memory (agents_memory_retrieve_memory in AnyPi) with a short query.
+
+Task:
+Calculate Bayn daily drawdown metrics.`
+    expect(
+      inferValidationCommands({
+        prompt: protocolWrappedPrompt,
+        implementation: { text: 'Calculate Bayn daily drawdown metrics.' },
+      }),
+    ).toEqual(['git diff --check'])
+    expect(() =>
+      resolveValidationPlan(
+        {
+          prompt: protocolWrappedPrompt,
+          implementation: { text: 'Calculate Bayn daily drawdown metrics.' },
+        },
+        [],
+        'append',
+      ),
+    ).toThrow(/service-aware validation/)
   })
 
   test('records validation sources and appends run commands (env appended, no inferred)', () => {

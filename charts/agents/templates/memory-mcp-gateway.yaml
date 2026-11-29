@@ -127,10 +127,21 @@ spec:
                 secretKeyRef:
                   name: {{ include "agents.databaseSecretName" . }}
                   key: {{ include "agents.databaseSecretKey" . }}
-            {{- range $key, $value := .Values.env.vars }}
-            {{- if hasPrefix "OPENAI_EMBEDDING_" $key }}
+            {{- $embeddingSecretNames := dict }}
+            {{- range .Values.env.secrets }}
+            {{- if or (eq .name "OPENAI_API_KEY") (eq .name "OPENAI_API_BASE_URL") (eq .name "OPENAI_API_BASE") (hasPrefix "OPENAI_EMBEDDING_" .name) }}
+            {{- $_ := set $embeddingSecretNames .name true }}
+            - name: {{ .name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName }}
+                  key: {{ .key | default "value" }}
+            {{- end }}
+            {{- end }}
+            {{- range $key := sortAlpha (keys (.Values.env.vars | default dict)) }}
+            {{- if and (not (hasKey $embeddingSecretNames $key)) (or (hasPrefix "OPENAI_EMBEDDING_" $key) (eq $key "OPENAI_API_BASE_URL") (eq $key "OPENAI_API_BASE") (eq $key "OPENAI_API_KEY") (eq $key "AGENTS_MEMORIES_IVFFLAT_PROBES") (eq $key "MEMORIES_IVFFLAT_PROBES")) }}
             - name: {{ $key }}
-              value: {{ $value | quote }}
+              value: {{ index $.Values.env.vars $key | quote }}
             {{- end }}
             {{- end }}
           resources:

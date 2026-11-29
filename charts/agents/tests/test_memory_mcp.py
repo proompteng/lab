@@ -124,6 +124,57 @@ class MemoryMcpRenderTest(unittest.TestCase):
                                 rule["ports"], [{"port": 8091, "protocol": "TCP"}]
                             )
 
+    def test_hosted_embedding_credentials_projected_without_unrelated_secrets(self):
+        rendered = subprocess.check_output(
+            [
+                "helm",
+                "template",
+                "agents",
+                str(ROOT / "charts/agents"),
+                "--namespace",
+                "agents",
+                "--set",
+                "memoryMcpGateway.enabled=true",
+                "--set",
+                "env.vars.OPENAI_API_BASE_URL=https://api.openai.com/v1",
+                "--set",
+                "env.secrets[0].name=OPENAI_API_KEY",
+                "--set",
+                "env.secrets[0].secretName=openai-embeddings",
+                "--set",
+                "env.secrets[0].key=api-key",
+                "--set",
+                "env.secrets[1].name=GITHUB_TOKEN",
+                "--set",
+                "env.secrets[1].secretName=github-token",
+                "--set",
+                "env.secrets[1].key=token",
+            ],
+            text=True,
+        )
+        docs = {
+            (
+                doc["kind"],
+                doc["metadata"].get("namespace"),
+                doc["metadata"]["name"],
+            ): doc
+            for doc in yaml.safe_load_all(rendered)
+            if doc
+        }
+        (container,) = docs["Deployment", "agents", GATEWAY]["spec"]["template"][
+            "spec"
+        ]["containers"]
+        env = {item["name"]: item for item in container["env"]}
+        self.assertEqual(
+            env["OPENAI_API_KEY"]["valueFrom"]["secretKeyRef"],
+            {"name": "openai-embeddings", "key": "api-key"},
+        )
+        self.assertEqual(
+            env["OPENAI_API_BASE_URL"]["value"],
+            "https://api.openai.com/v1",
+        )
+        self.assertNotIn("GITHUB_TOKEN", env)
+
 
 if __name__ == "__main__":
     unittest.main()
