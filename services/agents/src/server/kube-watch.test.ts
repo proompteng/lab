@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Effect } from 'effect'
 
 const watchMock = vi.hoisted(() => vi.fn())
 const buildWatchPathMock = vi.hoisted(() =>
@@ -23,11 +22,7 @@ vi.mock('./kubernetes-watch-client', () => ({
   ) => watchMock(path, query, callback, done),
 }))
 
-import {
-  createResourceWatchStarter,
-  makeResourceWatchService,
-  resetKubectlWatchCompatibilityCacheForTests,
-} from './kube-watch'
+import { createResourceWatchStarter, resetKubectlWatchCompatibilityCacheForTests } from './kube-watch'
 import { clearWatchReliabilityState, getWatchReliabilitySummary } from './control-plane-watch-reliability'
 
 type WatchCall = {
@@ -114,6 +109,8 @@ describe('kube-watch', () => {
 
     await flush()
     const watchCall = getWatchCall()
+    expect(watchCall.path).toBe('/apis/agents.proompteng.ai/v1alpha1/namespaces/agents/agentruns')
+    expect(watchCall.query).toEqual({ allowWatchBookmarks: true })
     watchCall.callback('ADDED', { kind: 'AgentRun' })
     watchCall.callback('BOOKMARK', { kind: 'AgentRun' })
 
@@ -436,30 +433,6 @@ describe('kube-watch', () => {
     vi.advanceTimersByTime(2000)
     await flush()
     expect(getWatchCall(1).query.resourceVersion).toBeUndefined()
-  })
-
-  it('exposes watch startup as an Effect service operation', async () => {
-    const service = makeResourceWatchService({
-      buildWatchPath: buildWatchPathMock,
-      getKubeConfig: () => ({}) as never,
-      startKubernetesWatch: (_kubeConfig, path, query, callback, done) => watchMock(path, query, callback, done),
-    })
-
-    watchHandle = await Effect.runPromise(
-      service.start({
-        resource: 'agentruns',
-        namespace: 'agents',
-        onEvent: vi.fn(),
-      }),
-    )
-    await flush()
-
-    expect(watchMock).toHaveBeenCalledWith(
-      '/apis/agents.proompteng.ai/v1alpha1/namespaces/agents/agentruns',
-      { allowWatchBookmarks: true },
-      expect.any(Function),
-      expect.any(Function),
-    )
   })
 
   it('restarts from the latest observed resource version after a watch error', async () => {

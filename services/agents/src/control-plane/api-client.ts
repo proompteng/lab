@@ -1,11 +1,3 @@
-import type { ControlPlanePrimitiveRegistryEntry } from './primitive-registry.generated'
-
-export type PrimitiveListResponse = {
-  ok: true
-  total: number
-  items: ControlPlanePrimitiveRegistryEntry[]
-}
-
 export type PrimitiveResourceSummary = {
   apiVersion: string | null
   kind: string | null

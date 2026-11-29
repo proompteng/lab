@@ -19,4 +19,4 @@ helmCharts:
 images:
 - name: code.forgejo.org/forgejo/forgejo
   newName: registry.ide-newton.ts.net/lab/forgejo
-  digest: sha256:882c812ebc98568671d82acacdca13b6e440345c42060acd9b94f3555c4625e9
+  digest: sha256:f039cef147a0a1c358c519cd0159dc0c08024e8f7caa5ceac9220efce1378bdf
