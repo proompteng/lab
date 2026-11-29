@@ -202,14 +202,14 @@ def test_colab_retries_same_request_and_always_deletes_owned_runtime(tmp_path, f
     assert runtime is None
     assert calls[-2:] == ["delete_runtime", "list_runtimes"] or calls[-1] == "list_runtimes"
     assert "delete_runtime" in calls
-    assert delays[0] == (0.5 if fail == "create_unconfirmed" else 15)
+    assert delays[0] == 0.5
     if fail == "create_unconfirmed":
         assert len(creates) == 5 and all(row == creates[0] for row in creates)
     else:
         assert executions[0] == executions[1]
 
 
-def test_colab_paces_uploads_and_reattaches_rate_limited_calls():
+def test_colab_run_workload_reattaches_rate_limited_calls():
     spec = {"accelerator": "A100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
     runtime = None
     commands, delays, calls = [], [], []
@@ -244,8 +244,8 @@ def test_colab_paces_uploads_and_reattaches_rate_limited_calls():
         delays.append(seconds)
 
     result = asyncio.run(run_workload(workload, call, accelerator="A100", sleep=sleep))
-    assert result == {"complete": True, "runtimes_after_cleanup": []}
-    assert delays == [12, 15, 30, 60]
+    assert result == {"complete": True, "accelerator": "A100", "lease_minutes": 30, "runtimes_after_cleanup": []}
+    assert delays == [15.0, 30.0, 60.0]
     assert commands[6] == commands[7] == commands[8] == commands[9]
     assert calls[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]
 

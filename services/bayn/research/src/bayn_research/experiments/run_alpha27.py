@@ -191,6 +191,8 @@ except Exception:
                 "colab_capacity_rejected",
                 "colab_accelerator_unavailable",
                 "colab_runtime_limit_reached",
+                "FAILED_PRECONDITION",
+                "RESOURCE_EXHAUSTED",
             }:
                 raise
             attempts.setdefault(gpu, []).append(str(failure))
