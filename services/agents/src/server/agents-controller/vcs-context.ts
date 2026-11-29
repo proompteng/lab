@@ -186,7 +186,7 @@ export const clearGithubAppTokenCache = () => {
   githubAppTokenCache.clear()
 }
 
-export const resolveVcsPrRateLimits = () => {
+const resolveVcsPrRateLimits = () => {
   const parsed = parseJsonEnv('AGENTS_CONTROLLER_VCS_PR_RATE_LIMITS')
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
   const record = parsed as Record<string, unknown>
