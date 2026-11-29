@@ -132,6 +132,25 @@
       ],
       "title": "SSE Connections",
       "type": "timeseries"
+    },
+    {
+      "datasource": "prom",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "sum by (reason) (increase(agents_swarm_monitor_diagnostics_total[5m]))",
+          "legendFormat": "{{reason}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Swarm monitor diagnostics (5m)",
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",

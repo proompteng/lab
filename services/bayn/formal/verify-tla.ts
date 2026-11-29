@@ -234,13 +234,8 @@ const productionFaults = [
   {
     name: 'stale-completion',
     file: 'src/execution/controller.ts',
-    before: `  if (
-    !state.active ||
-    tick.epoch !== state.epoch ||
-    tick.sequence !== state.nextSequence ||
-    state.sourceRevision !== workerSourceRevision
-  ) {`,
-    after: '  if (false) {',
+    before: "        COMPLETE: { guard: 'ownsCompletion', target: 'Active' },",
+    after: "        COMPLETE: 'Active',",
     test: 'controller delivery and completion guards reject stale epochs, sequences and worker sources',
   },
   {

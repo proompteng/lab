@@ -13,6 +13,7 @@ import { AGENT_RUNNER_SCHEMA_VERSION } from './spec'
 
 const image = () => readFileSync(new URL('../../../../nix/images/agents.nix', import.meta.url), 'utf8')
 const tools = () => readFileSync(new URL('../../../../nix/images/agentrun-tools.nix', import.meta.url), 'utf8')
+const acceptance = () => readFileSync(new URL('../../scripts/runner-acceptance.sh', import.meta.url), 'utf8')
 const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url))
 const execFileAsync = promisify(execFile)
 
@@ -28,6 +29,24 @@ describe('Agents Codex runner image layout', () => {
     expect(tools()).toContain('rustc cargo rustfmt clippy')
     expect(tools()).toContain('autoPatchelfHook')
     expect(tools()).toContain('doInstallCheck = true')
+  })
+
+  it('packages the memory bridge under the controller-projected executable path', () => {
+    const content = image()
+    expect(content).toContain('bun build services/agents/scripts/codex/memory-mcp-bridge.ts --target bun')
+    expect(content).toContain('$out/usr/local/bin/agents-memory-mcp-bridge')
+    expect(content).toContain('/app/services/agents/scripts/codex/memory-mcp-bridge.js')
+  })
+
+  it('provides Python wheel runtime libraries and the standard tool PATH in the Codex OCI config', () => {
+    const content = image()
+    expect(content).toContain('runtimePathPrefix = [ "/usr/local/bin" ];')
+    expect(content).toContain('runnerInterpreterCompat')
+    expect(content).toContain('pkgs.stdenv.cc.bintools.dynamicLinker')
+    expect(content).toContain('LD_LIBRARY_PATH=${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ]}')
+    expect(acceptance()).toContain('python3 uv git gh jq rg')
+    expect(acceptance()).toContain("CDLL('libstdc++.so.6')")
+    expect(acceptance()).toContain("CDLL('libz.so.1')")
   })
 
   it('includes the pinned pstack bundle in the runner outside the mounted Codex home', () => {
@@ -123,4 +142,75 @@ describe('Agents Codex runner image layout', () => {
       await rm(outDir, { recursive: true, force: true })
     }
   })
+})
+
+describe('Agents lifecycle smoke runner image', () => {
+  it('runs the two bundles without workspace dependencies or a toolchain on PATH', async () => {
+    const outDir = await mkdtemp(join(tmpdir(), 'agents-smoke-runner-'))
+    try {
+      await execFileAsync(
+        'bun',
+        [
+          'build',
+          '--target',
+          'bun',
+          '--outdir',
+          outDir,
+          'services/agents/scripts/codex/agent-runner.ts',
+          'services/agents/scripts/codex/fake-app-server.ts',
+        ],
+        { cwd: repoRoot },
+      )
+      const { stdout } = await execFileAsync('bun', ['-p', 'process.execPath'])
+      const bun = stdout.trim()
+      const fakeServer = join(outDir, 'agents-fake-codex-app-server')
+      await writeFile(fakeServer, `#!/bin/sh\nexec "${bun}" "${join(outDir, 'fake-app-server.js')}" "$@"\n`, {
+        mode: 0o755,
+      })
+
+      const runPath = join(outDir, 'run.json')
+      const specPath = join(outDir, 'agent-runner.json')
+      const statusPath = join(outDir, 'status.json')
+      const logPath = join(outDir, 'runner.log')
+      const artifactPath = join(outDir, 'result.md')
+      const prompt = `Write \`${artifactPath}\` and respond OK.`
+      await writeFile(runPath, JSON.stringify({ implementation: { text: prompt } }))
+      await writeFile(
+        specPath,
+        JSON.stringify({
+          schemaVersion: AGENT_RUNNER_SCHEMA_VERSION,
+          provider: 'smoke-runner',
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, logPath },
+          providerSpec: { outputArtifacts: [{ name: 'smoke-result', path: artifactPath }] },
+          adapter: {
+            type: 'codex-app-server',
+            codex: {
+              binaryPath: fakeServer,
+              model: 'agents-fake-codex-app-server',
+              effort: 'low',
+              sandbox: 'danger-full-access',
+              approval: 'never',
+              prompt,
+            },
+          },
+        }),
+      )
+
+      await execFileAsync(bun, [join(outDir, 'agent-runner.js'), specPath], {
+        cwd: outDir,
+        env: { PATH: '', HOME: outDir },
+        timeout: 10_000,
+      })
+      expect(JSON.parse(await readFile(statusPath, 'utf8'))).toMatchObject({
+        status: 'succeeded',
+        turnStatus: 'completed',
+        artifacts: { outputArtifacts: [{ name: 'smoke-result', path: artifactPath }] },
+      })
+      expect(await readFile(logPath, 'utf8')).toContain('"delta":"OK\\n"')
+      expect(await readFile(artifactPath, 'utf8')).toContain('startup status: ok')
+    } finally {
+      await rm(outDir, { recursive: true, force: true })
+    }
+  }, 15_000)
 })

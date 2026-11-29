@@ -17,8 +17,20 @@
       "pattern": "^runner-image(?: \\(.*\\))?(?: /.*)?$"
     },
     {
+      "id": "smoke-runner-image",
+      "pattern": "^smoke-runner-image(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
+      "id": "anypi-image",
+      "pattern": "^anypi-image(?: \\(.*\\))?$"
+    },
+    {
       "id": "write-values",
       "pattern": "^write-values(?: \\(.*\\))?$"
+    },
+    {
+      "id": "publish-kargo-receipts",
+      "pattern": "^publish-kargo-receipts(?: \\(.*\\))?$"
     }
   ],
   "arc-placement-acceptance.yml": [
@@ -103,6 +115,10 @@
     {
       "id": "gepa",
       "pattern": "^gepa(?: \\(.*\\))?$"
+    },
+    {
+      "id": "research",
+      "pattern": "^research(?: \\(.*\\))?$"
     },
     {
       "id": "unit-tests",

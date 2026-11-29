@@ -79,11 +79,11 @@ test('rejects a safety policy that can deny traffic', async () => {
   )
 })
 
-test('rejects a safety policy that overrides the catalog sync allowlist', async () => {
+test('rejects a safety policy that overrides the catalog sync and AgentRun triage allowlists', async () => {
   const files = copy(await loadProductionFiles())
   files.safetyPolicies = files.safetyPolicies.replace(
-    /  podSelector:\n    matchExpressions:\n      - key: app.kubernetes.io\/name\n        operator: NotIn\n        values: \[auto-ontology-sync\]/,
-    '  podSelector: {}',
+    /  podSelector:\n    matchExpressions:[\s\S]*?\n  policyTypes:/,
+    '  podSelector: {}\n  policyTypes:',
   )
   expect(validateProductionContent(files)).toContain(
     `${productionPaths.safetyPolicies}: agents is not a retained traffic-neutral safety policy`,
@@ -333,8 +333,7 @@ test('rejects a policy metrics probe that can fail from SIGPIPE under pipefail',
 for (const [namespace, sources] of Object.entries(reviewedPolicySources)) {
   test(`rejects ${namespace} source drift without a new reviewed contract`, async () => {
     const files = copy(await loadProductionFiles())
-    files[sources[0]] =
-      (files[sources[0]] ?? '') +
+    files[sources[0]] +=
       `\n---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: unreviewed\nspec:\n  podSelector: {}\n  policyTypes: [Ingress]\n  ingress: []\n`
     expect(validateProductionContent(files)).toContainEqual(
       expect.stringContaining(`${namespace}) expected_reviewed_policy_hash=`),

@@ -57,6 +57,7 @@ git -C "${ROOT_DIR}" diff --exit-code -- "${CHART_DIR}/crds" \
   "${ROOT_DIR}/services/agents/api"
 
 run_with_helm3 helm lint --kube-version "${KUBE_VERSION_FOR_HELM}" "${CHART_DIR}"
+run_with_helm3 python3 -m unittest discover -s "${CHART_DIR}/tests"
 
 for identity_mode in default override; do
   identity_name='Greg Konush'
@@ -396,6 +397,10 @@ fi
 
 run_with_helm3 helm template agents "${CHART_DIR}" --namespace agents --kube-version "${KUBE_VERSION_FOR_HELM}" \
   --set autoOntologyMcpGateway.enabled=true --show-only templates/auto-ontology-mcp-gateway.yaml |
+  kubeconform --strict --summary
+
+run_with_helm3 helm template agents "${CHART_DIR}" --namespace agents --kube-version "${KUBE_VERSION_FOR_HELM}" \
+  --values "${ARGOCD_AGENTS_DIR}/values.yaml" --show-only templates/memory-mcp-gateway.yaml |
   kubeconform --strict --summary
 
 CRD_SCHEMA_VERSION="${KUBECONFORM_K8S_VERSION:-1.27.0}"

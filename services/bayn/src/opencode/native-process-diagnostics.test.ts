@@ -19,7 +19,7 @@ import {
   parseNativeProcessStatus,
   parseNativeProcessSyscall,
   parseNativeProcessWaitChannel,
-} from '../../tools/test-native-process-diagnostics'
+} from '@/tools/ci/test-native-process-diagnostics'
 
 const pid = ChildProcessSpawner.ProcessId(process.pid + 10000)
 const child = { pid, isRunning: Effect.succeed(true) }
@@ -108,7 +108,7 @@ test.each(['available', 'fingerprinted', 'invalid'] as const)(
     const program = `
       import { Effect, Exit, FileSystem, Stream } from 'effect'
       import { ChildProcessSpawner } from 'effect/process'
-      import { observeNativeStartupFailure } from ${JSON.stringify(new URL('../../tools/test-native-process-diagnostics.ts', import.meta.url).href)}
+      import { observeNativeStartupFailure } from ${JSON.stringify(new URL('../../tools/ci/test-native-process-diagnostics.ts', import.meta.url).href)}
       const pid = ChildProcessSpawner.ProcessId(process.pid + 10000)
       const files = ${JSON.stringify(files)}
       files.stat = files.stat.replace(/^0 /, pid + ' ').replace(') S 0 ', ') S ' + process.pid + ' ')

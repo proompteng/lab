@@ -2,7 +2,15 @@
 let
   relay = import ../packages/relay.nix { inherit pkgs lib repoRoot; };
   validation = import ./opencode-validation-tools.nix { inherit pkgs; };
-  cli = import ./opencode-cli.nix { inherit pkgs lib; };
+  developmentCli = import ./opencode-cli.nix {
+    inherit pkgs lib;
+    version = "2.4.2";
+  };
+  researchCli = import ./opencode-cli.nix {
+    inherit pkgs lib;
+    version = "2.1.3";
+  };
+  antigravityCli = import ./antigravity-cli.nix { inherit pkgs; };
   dependencySource = import ./bun-workspace-deps-source.nix { inherit lib repoRoot; };
   depsHash = import ./bayn-deps-hash.nix;
   researchRoot = import ./bayn-runtime-root.nix {
@@ -14,7 +22,7 @@ let
         if [ -w /dev/shm ]; then
           opencode_test_tmpdir=/dev/shm
         fi
-        TMPDIR="$opencode_test_tmpdir" BAYN_TEST_OPENCODE_BINARY=${cli}/bin/opencode \
+        TMPDIR="$opencode_test_tmpdir" BAYN_TEST_OPENCODE_BINARY=${researchCli}/bin/opencode \
           bun test services/bayn/src/opencode/server.integration.test.ts
       ''
       "bun build services/bayn/src/opencode-command.ts --target=node --format=esm --packages=bundle --outfile=research.js"
@@ -22,13 +30,14 @@ let
     runtimeInstallPhase = ''
       mkdir -p "$out/app/opencode" "$out/usr/bin"
       ln -s ${pkgs.coreutils}/bin/env "$out/usr/bin/env"
+      ln -s ${researchCli}/bin/opencode "$out/app/opencode/opencode"
       cp "$TMPDIR/work/research.js" "$out/app/opencode/research.js"
       printf '{"type":"module"}\n' > "$out/app/opencode/package.json"
     '';
   };
   tools = pkgs.buildEnv {
     name = "opencode-development-tools";
-    paths = [ relay ciToolchain cli nodejs bun pkgs.bashInteractive pkgs.openssh pkgs.gnutar pkgs.gzip pkgs.unzip pkgs.sqlite pkgs.tini pkgs.stdenv.cc pkgs.cmake pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.ruff pkgs.lua5_4 pkgs.protobuf validation.promtool validation.alloy ];
+    paths = [ relay ciToolchain developmentCli antigravityCli nodejs bun pkgs.bashInteractive pkgs.openssh pkgs.gnutar pkgs.gzip pkgs.unzip pkgs.sqlite pkgs.tini pkgs.stdenv.cc pkgs.cmake pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.ruff pkgs.lua5_4 pkgs.protobuf validation.promtool validation.alloy ];
     pathsToLink = [ "/bin" ];
     ignoreCollisions = true;
   };

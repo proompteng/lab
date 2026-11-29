@@ -36,7 +36,7 @@ hub:
         - '3333333333333333333333333333333333333333333333333333333333333333'
   extraEnv:
     TORGHUT_NOTEBOOK_IMAGE:
-      value: registry.ide-newton.ts.net/lab/torghut-notebook@sha256:e87eefea6d3143d018745e3738bc610ac37a67307ba91e01a15a57e4596d9b00
+      value: registry.ide-newton.ts.net/lab/torghut-notebook@sha256:5019a40f635dd0a3704872361033ba944ae2210ed886c859a7972fa83fc2792c
     TORGHUT_HUB_COOKIE_SECRET:
       valueFrom:
         secretKeyRef:

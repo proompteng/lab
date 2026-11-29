@@ -3,13 +3,13 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { createAutoOntologyUpstream } from './upstream'
 
-const upstreamWith = (fetch: FetchLike) =>
+const upstreamWith = (fetch: FetchLike, chatTimeoutMs = 25, timeoutMs = 10_000) =>
   createAutoOntologyUpstream({
     url: new URL('http://localhost:3000'),
     token: 'auto_ontology_test',
     maxResponseBytes: 1024,
-    timeoutMs: 1000,
-    chatTimeoutMs: 25,
+    timeoutMs,
+    chatTimeoutMs,
     fetch,
   })
 const signal = new AbortController().signal
@@ -17,6 +17,36 @@ const ask = (response: Response) => upstreamWith(async () => response).askQuesti
 const sse = (body: string) => new Response(body, { headers: { 'content-type': 'text/event-stream' } })
 
 describe('Auto Ontology upstream limits', () => {
+  it('fails answerability at the shorter deadline when the frontend never sends headers', async () => {
+    const fetch = vi.fn<FetchLike>(async (_, init) => {
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      })
+    })
+    await expect(
+      upstreamWith(fetch, 250, 25).checkAnswerable({ question: 'Count rows' }, signal),
+    ).rejects.toMatchObject({
+      code: 'upstream_timeout',
+      message: expect.stringContaining('waiting for headers (25ms)'),
+    })
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(new Headers(fetch.mock.calls[0]?.[1]?.headers).get('accept')).toBe('application/json')
+  })
+
+  it('returns a split terminal result without waiting for stream EOF or DONE', async () => {
+    const cancel = vi.fn()
+    const data = new TextEncoder().encode(': ping\r\n\r\ndata: {"type":"result","answer":{"response":"café"}}\r\n\r\n')
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let offset = 0; offset < data.byteLength; offset++) controller.enqueue(data.slice(offset, offset + 1))
+      },
+      cancel,
+    })
+    const response = new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+    await expect(ask(response)).resolves.toMatchObject({ answer: 'café', rows: [] })
+    expect(cancel).toHaveBeenCalledOnce()
+  })
+
   it('cancels a stalled chat body within its deadline, even after headers arrive', async () => {
     const cancel = vi.fn()
     const stream = new ReadableStream<Uint8Array>({ cancel })
@@ -65,5 +95,40 @@ describe('Auto Ontology upstream limits', () => {
         }),
       ),
     ).rejects.toMatchObject({ code: 'upstream_invalid_response' })
+  })
+
+  it('probes /api/health without x-api-key and fails closed when status is not ok', async () => {
+    const seenHeaders: Headers[] = []
+    const okUpstream = upstreamWith(async (input, init) => {
+      expect(new URL(String(input)).pathname).toBe('/api/health')
+      seenHeaders.push(new Headers(init?.headers))
+      return Response.json({ status: 'ok', postgres: { status: 'ok' } })
+    })
+    await expect(okUpstream.checkHealth(signal)).resolves.toMatchObject({ status: 'ok' })
+    expect(seenHeaders[0]?.has('x-api-key')).toBe(false)
+
+    const degradedUpstream = upstreamWith(async () => Response.json({ status: 'degraded' }))
+    await expect(degradedUpstream.checkHealth(signal)).rejects.toMatchObject({ code: 'upstream_unhealthy' })
+  })
+
+  it('runs checkReadiness upstream calls sequentially to avoid API-key row-lock contention', async () => {
+    let inFlight = 0
+    let maxInFlight = 0
+    const upstream = upstreamWith(async (input) => {
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await Promise.resolve()
+      const path = new URL(String(input)).pathname
+      inFlight -= 1
+      if (path === '/api/semantic-compilation/status') return Response.json({ calculated: true })
+      return Response.json({ data: [{ id: 'db-1', name: 'agents' }] })
+    })
+    await expect(upstream.checkReadiness(signal)).resolves.toEqual({
+      ready: true,
+      semantic_layer_built: true,
+      catalog_present: true,
+      databases: ['agents'],
+    })
+    expect(maxInFlight).toBe(1)
   })
 })

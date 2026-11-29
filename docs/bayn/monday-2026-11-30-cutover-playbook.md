@@ -6,7 +6,7 @@ existing owner recover the [Friday GOOGL −103 carry](incidents/2026-11-27-blac
 the 09:30 ET Monday open. Do not submit a manual/test order, cancel protection, change authority, or touch the
 proposed [#16395 QQQ+SMH v3 cutover](https://github.com/proompteng/lab/pull/16395) to make the check pass.
 
-The [dossier CLI](../../services/bayn/tools/monday-cutover-dossier.ts) reads one private evidence file. It does not
+The [dossier CLI](../../services/bayn/tools/operations/cutover/monday-cutover-dossier.ts) reads one private evidence file. It does not
 connect to Alpaca or Postgres, run the controller, or call GitHub. Use only evidence captured by the approved read
 paths below. It checks structure, relationships, hashes and time bounds; it cannot attest who collected the files,
 whether the standby has caught up, or whether the account changed after the cut.
@@ -33,7 +33,7 @@ stamp() { bun -e 'process.stdout.write(new Date().toISOString())'; }
    Monday's plan if either sleeve misses the window. See [$10k sizing and operations](small-account-10k-operations.md).
 
    ```sh
-   bun services/bayn/tools/run-multi-account-daily-sleeves.ts \
+   bun services/bayn/tools/multi-account-daily-sleeves/run-multi-account-daily-sleeves.ts \
      --manifest "${SLEEVE_MANIFEST:?set the private F4/O1 Shadow manifest}" \
      --canary-evidence "${CANARY_EVIDENCE:?set the verified O1 evidence}" \
      --output "$evidence/shadow.json"
@@ -46,7 +46,7 @@ stamp() { bun -e 'process.stdout.write(new Date().toISOString())'; }
    `--skip-macro-accounts` or `--allow-live-endpoint`.
 
    ```sh
-   bun services/bayn/tools/verify-monday-cutover.ts --phase pre-open --require-standby \
+   bun services/bayn/tools/operations/cutover/verify-monday-cutover.ts --phase pre-open --require-standby \
      --output "$evidence/pre-open.json" && stamp > "$evidence/pre-open-at"
    ```
 
@@ -144,7 +144,7 @@ COMMIT;
 SQL
 
 stamp > "$evidence/post-flatten-at"
-bun services/bayn/tools/verify-monday-cutover.ts --phase post-flatten --require-standby \
+bun services/bayn/tools/operations/cutover/verify-monday-cutover.ts --phase post-flatten --require-standby \
   --output "$evidence/post-flatten.json"
 ```
 
@@ -173,7 +173,7 @@ jq -n \
     preOpen:{accountId:$intraday,completedAt:$preTime,report:$pre[0]},
     postFlatten:{accounts:{intraday:$intraday,core:$core,canary:$canary},startedAt:$postTime,report:$post[0]},
     settlement:$settlement[0],shadowReadiness:$shadow[0]}' > "$evidence/dossier-input.json"
-bun services/bayn/tools/monday-cutover-dossier.ts --evidence "$evidence/dossier-input.json"
+bun services/bayn/tools/operations/cutover/monday-cutover-dossier.ts --evidence "$evidence/dossier-input.json"
 ```
 
 - **`HOLD_PR_16395` (nonzero)** or no trustworthy report: keep the PR held and leave the incumbent recovery owner in place. Review

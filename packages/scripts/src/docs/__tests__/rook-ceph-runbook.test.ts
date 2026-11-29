@@ -51,7 +51,7 @@ it('targets Galactic consistently throughout the recovery rollback', () => {
   }
 })
 
-it('retains the completed scrub profile rollout annotation during runtime reservation changes', () => {
+it('retains the OSD memory and scrub profile rollout annotation', () => {
   const values = readFileSync(join(repoRoot, 'argocd/applications/rook-ceph/cluster-values.yaml'), 'utf8')
   const kustomization = readFileSync(join(repoRoot, 'argocd/applications/rook-ceph/kustomization.yaml'), 'utf8')
   const rolloutPatch = readFileSync(
@@ -61,12 +61,13 @@ it('retains the completed scrub profile rollout annotation during runtime reserv
 
   expect(values).toContain('osd_scrub_auto_repair: "true"')
   expect(values).toContain('osd_scrub_auto_repair_num_errors: "5"')
-  expect(values).toContain('osd_max_scrubs: "3"')
+  expect(values).toContain('osd_max_scrubs: "2"')
+  expect(values).toContain('osd_memory_target: "51539607552"')
   expect(kustomization).toContain('path: cephcluster-osd-config-rollout.yaml')
   expect(kustomization).toContain('kind: CephCluster')
   expect(kustomization).toContain('name: rook-ceph')
   expect(rolloutPatch).toContain('spec:\n  annotations:\n    osd:')
-  expect(rolloutPatch).toContain('ops.proompteng.ai/osd-config-revision: scrub-catchup-v1')
+  expect(rolloutPatch).toContain('ops.proompteng.ai/osd-config-revision: osd-ram-48g-scrub2-v1')
   expect(YAML.parse(rolloutPatch)).not.toHaveProperty([
     'metadata',
     'annotations',
@@ -81,7 +82,10 @@ it('protects clients while allowing all-day scrub progress without overcommittin
   expect(osd.osd_mclock_profile).toBe('high_client_ops')
   expect(osd.osd_scrub_begin_hour).toBe('0')
   expect(osd.osd_scrub_end_hour).toBe('0')
-  expect(osd.osd_max_scrubs).toBe('3')
+  expect(osd.osd_max_scrubs).toBe('2')
+  expect(osd.osd_memory_target).toBe('51539607552')
+  expect(osd.rocksdb_pin_l0_filter_and_index_blocks_in_cache).toBe('true')
+  expect(osd.rocksdb_cache_index_and_filter_blocks_with_high_priority).toBe('true')
   expect(osd.osd_scrub_chunk_min).toBe('5')
   expect(osd.osd_scrub_chunk_max).toBe('5')
   expect(osd.osd_deep_scrub_stride).toBe('4194304')
