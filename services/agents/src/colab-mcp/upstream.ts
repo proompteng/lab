@@ -50,7 +50,7 @@ const rejectedStatuses = new Set([
 
 const REJECTED_TEXT_PATTERNS = [
   /\b(?:INVALID_ARGUMENT|UNAUTHENTICATED|PERMISSION_DENIED|FAILED_PRECONDITION|RESOURCE_EXHAUSTED|ALREADY_EXISTS|UNIMPLEMENTED|NOT_FOUND)\b/,
-  /\b(?:cannot assign|no available (?:gpu|tpu|backend|runtime)|quota exceeded|insufficient compute units|usage limit)\b/i,
+  /\b(?:precondition check failed|cannot assign|no available (?:gpu|tpu|backend|runtime)|quota exceeded|insufficient compute units|usage limit|rate limit(?:ed| exceeded)?|too many requests)\b/i,
 ]
 
 export const upstreamErrorStatus = (result: unknown) =>
