@@ -218,3 +218,22 @@ def load_panel(path: Path, digest: str, *, warmup=WARMUP) -> Panel:
     ):
         raise ValueError("future filing shock must change the suffix only after a full session")
     return Panel(dates, bars[:, :-2], bars[:, -2], bars[:, -1], baseline, quality, changed)
+
+
+def load_filing_probes(path, digest, panel, pivots):
+    if sha256_file(path) != digest:
+        raise ValueError("filing probe digest mismatch")
+    with np.load(path, allow_pickle=False) as archive:
+        if archive.files != [str(pivot) for pivot in pivots]:
+            raise ValueError("unexpected filing probes")
+        probes = tuple((pivot, archive[str(pivot)]) for pivot in pivots)
+    for pivot, values in probes:
+        if (
+            values.shape != panel.quality.shape
+            or values.dtype != np.float64
+            or np.isinf(values).any()
+            or values[: pivot + 2].tobytes() != panel.quality[: pivot + 2].tobytes()
+            or np.array_equal(values, panel.quality, equal_nan=True)
+        ):
+            raise ValueError("filing probe changed the admitted prefix or left the suffix unchanged")
+    return probes

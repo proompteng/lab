@@ -59,27 +59,33 @@ class Grid:
     price_only: tuple[int, ...] = PRICE_ONLY_INDICES
     experts: Callable = Experts
     targets: Callable = targets
+    warmup: int = WARMUP
+    comparison_start: int | None = None
+
+
+DEFAULT_GRID = Grid()
 
 
 class Builders:
-    def __init__(self, panel, device, grid=Grid()):
+    def __init__(self, panel, device, grid=DEFAULT_GRID):
         self.panel, self.device = panel, device
         self.grid = grid
         self.cache = {}
         self.reference = None
-        self.phase_zero = native_reviews(len(panel.dates) - WARMUP, device)[0].cpu().numpy()
+        self.phase_zero = native_reviews(len(panel.dates) - grid.warmup, device)[0].cpu().numpy()
 
     def build(self, index, dates, symbols, bars, fit):
-        if symbols != STOCKS or not np.array_equal(dates, self.panel.dates[WARMUP:]):
+        warmup = self.grid.warmup
+        if symbols != STOCKS or not np.array_equal(dates, self.panel.dates[warmup:]):
             raise ValueError(f"canonical review calendar or roster differs from {self.grid.experiment} admission")
         if self.reference is None:
-            if self.panel.stocks[WARMUP:].tobytes() != bars.tobytes():
+            if self.panel.stocks[warmup:].tobytes() != bars.tobytes():
                 raise ValueError(f"canonical bars differ from the admitted {self.grid.experiment} panel")
             self.reference = bars
         if bars is self.reference:
             daily = self.cache[fit.tobytes()]
         else:
-            altered = replace(self.panel, stocks=np.concatenate((self.panel.stocks[:WARMUP], bars)))
+            altered = replace(self.panel, stocks=np.concatenate((self.panel.stocks[:warmup], bars)))
             experts = self.grid.experts(altered, self.device)
             price, _ = experts.price(fit)
             daily = self.grid.targets(price, experts.quality(altered.quality), experts.risk).cpu().numpy()
@@ -105,7 +111,7 @@ def prefix_evidence(reference, changed, pivot, *, price_only=PRICE_ONLY_INDICES)
     }
 
 
-def bootstrap_paths(net, pooled, baseline, sessions, grid=Grid()):
+def bootstrap_paths(net, pooled, baseline, sessions, grid=DEFAULT_GRID):
     family = torch.cat((pooled, net.flatten(0, 1)))
     return bootstrap(
         paired_growth(family, baseline),
@@ -123,13 +129,14 @@ def score(panel, builders, device, *, extra_filings=()):
     from bayn_research.kernels.opening_batch import replay_cuda
 
     grid = builders.grid
+    warmup = grid.warmup
     count = len(grid.labels)
     build_targets = grid.targets
-    dates = panel.dates[WARMUP:]
-    tape = OpeningReplay(dates, panel.stocks[WARMUP:])
+    dates = panel.dates[warmup:]
+    tape = OpeningReplay(dates, panel.stocks[warmup:])
     replay = opening_inputs(tape, device)
-    baseline = torch.as_tensor(panel.baseline[WARMUP:], device=device)
-    pivot = filing_pivot(len(panel.dates), warmup=WARMUP)
+    baseline = torch.as_tensor(panel.baseline[warmup:], device=device)
+    pivot = filing_pivot(len(panel.dates), warmup=warmup)
     original, shocked = grid.experts(panel, device), grid.experts(price_shock(panel, pivot), device)
     quality = original.quality(panel.quality)
     shocked_filings = original.quality(panel.shocked_quality)
@@ -148,7 +155,7 @@ def score(panel, builders, device, *, extra_filings=()):
         if split is None:
             checkpoint = {name: p.detach().cpu().numpy() for name, p in original.bank.model.named_parameters()}
         shocked_price, _ = shocked.price(fit)
-        relative_pivot = pivot - WARMUP
+        relative_pivot = pivot - warmup
         provenance = {
             "fitting": fitting,
             "constraints": constraint_audit(daily, original.risk),
@@ -178,7 +185,7 @@ def score(panel, builders, device, *, extra_filings=()):
             for extra_pivot, extra_quality in extra_filings:
                 altered = grid.experts(price_shock(panel, extra_pivot), device)
                 alternate_price, _ = altered.price(fit)
-                relative = extra_pivot - WARMUP
+                relative = extra_pivot - warmup
                 extra_causality.append(
                     {
                         "pivot": str(panel.dates[extra_pivot]),
@@ -221,6 +228,9 @@ def score(panel, builders, device, *, extra_filings=()):
                 phase_full_fills=(turn > 0).sum(dim=-1).cpu().numpy(),
                 phase_full_turnover=(252 * turn.mean(dim=-1)).cpu().numpy(),
             )
+            if grid.comparison_start is not None:
+                matched = turn[grid.primary_index, :, :, grid.comparison_start - warmup :]
+                arrays["matched_primary_turnover"] = (252 * matched.mean(dim=-1)).cpu().numpy()
         else:
             ix = split.test_indices
             folds.append(
@@ -240,7 +250,7 @@ def score(panel, builders, device, *, extra_filings=()):
         | {
             "phases": PHASES,
             "review": [str(dates[0]), str(dates[-1])],
-            "warmup": [str(panel.dates[0]), str(panel.dates[WARMUP - 1])],
+            "warmup": [str(panel.dates[0]), str(panel.dates[warmup - 1])],
             "causal_pivot": str(panel.dates[pivot]),
             "folds": folds,
             "complete_folds": all(row["complete"] for row in folds),

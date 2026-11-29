@@ -91,6 +91,7 @@ class Study:
     max_wait_seconds: int | None = None
     rank_all_gpu_specs: bool = False
     extra_inputs: tuple[tuple[str, str], ...] = ()
+    result_compression: int = zipfile.ZIP_DEFLATED
 
 
 ALPHA44 = Study(
@@ -196,7 +197,7 @@ os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 sys.path.insert(0, str(root / {SRC!r}))
 from {study.worker_module} import run
 run(root, {binding!r})
-with zipfile.ZipFile(root / "result.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
+with zipfile.ZipFile(root / "result.zip", "w", compression={study.result_compression}) as archive:
     for name in {study.outputs!r}:
         archive.write(root / name, name)
 if (root / "result.zip").stat().st_size >= {study.max_result_bytes}:
@@ -290,6 +291,8 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
             "result_bytes": size,
             "download_seconds": round(monotonic() - started, 3),
             "chunk_bytes": CHUNK_BYTES,
+            "worker_pid": pid,
+            "poll_seconds": 60,
         }
 
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
