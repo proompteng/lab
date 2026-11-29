@@ -276,3 +276,75 @@ def test_worker_refuses_cpu_training(monkeypatch, tmp_path):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(RuntimeError, match="no CPU or ROCm fallback"):
         run(tmp_path, {})
+
+
+def test_market_admission_rejects_sealed_calendar(tmp_path):
+    from bayn_research.experiments.alpha60_inputs import load_market
+    from bayn_research.playground.dev_pack import sha256_file
+
+    market = tmp_path / "market.npz"
+    np.savez(
+        market,
+        equity_dates=np.array(["2023-12-29", "2024-01-02"]),
+        equity_symbols=np.empty(0),
+        equity_bars=np.empty(0),
+        stock_mask=np.empty(0),
+        baseline=np.empty(0),
+    )
+    with pytest.raises(ValueError, match=r"session|calendar|development"):
+        load_market(market, sha256_file(market))
+
+
+def test_causality_receipt_requires_every_probe_and_a_real_suffix_shock():
+    from bayn_research.experiments.alpha60_formal import count_causality
+
+    folds = [None] * 3 + list(range(20))
+    digests = ["a" * 64] * 2
+    canonical = {"causality": [{"fold": fold, "bitwise_equal_prefix": True} for fold in folds]}
+    gpu = {
+        "causality": [
+            {
+                "name": name,
+                "fold": fold,
+                "bitwise_prefix": True,
+                "prefix_sha256": digests,
+                "native_paths_changed": 10,
+                "price_only_unchanged": True,
+            }
+            for name in ("price_etf", "filing")
+            for fold in folds
+        ]
+    }
+    assert count_causality(gpu, canonical) == {"canonical": 23, "price_etf": 23, "filing": 23}
+    gpu["causality"][-1]["native_paths_changed"] = 0
+    assert count_causality(gpu, canonical)["filing"] == 22
+    gpu["causality"].pop()
+    with pytest.raises(ValueError, match="missing ALPHA-60 filing probes"):
+        count_causality(gpu, canonical)
+
+
+def test_detached_worker_imports_from_transferred_source_only(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from bayn_research.experiments.run_alpha44 import PACKAGE
+
+    for source in ALPHA60.sources:
+        path = tmp_path / "bayn_research" / source
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(PACKAGE / source, path)
+    torch_site = Path(torch.__file__).resolve().parents[1]
+    code = "from bayn_research.experiments.alpha60_worker import run; assert callable(run)"
+    checked = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=os.environ | {"PYTHONPATH": os.pathsep.join((str(tmp_path), str(torch_site)))},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert checked.returncode == 0, checked.stderr

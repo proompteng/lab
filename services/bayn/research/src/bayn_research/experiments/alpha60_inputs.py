@@ -11,7 +11,6 @@ import numpy as np
 
 from bayn_research.data.alpha34_equities import DEV_END, STOCKS, check_sessions
 from bayn_research.data.alpha44 import snapshots
-from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha60_protocol import ETFS, FACTORS, WARMUP
 from bayn_research.kernels.xbrl_factor_ops import load_company_facts
 from bayn_research.models.alpha42_features import Panel, read_panel
@@ -72,6 +71,8 @@ def load_study(root, binding):
 def prepare(market, facts, output):
     import pyarrow as pa
     import pyarrow.parquet as pq
+
+    from bayn_research.experiments.alpha42_eval import write_json
 
     digest = sha256_file(market)
     with gzip.open(market, "rt", encoding="utf-8") as stream:
