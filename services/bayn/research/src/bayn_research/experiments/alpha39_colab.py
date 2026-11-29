@@ -70,7 +70,7 @@ async def retry(call: ToolCall, method: str, args: dict, sleep=asyncio.sleep) ->
             else:
                 delay = None
             if delay is None:
-                if unknown_create and exc.code in ALLOCATION_REJECTED:
+                if unknown_create and exc.code in ALLOCATION_REJECTED | UNKNOWN_OUTCOME:
                     raise ColabFailure("colab_runtime_creation_unconfirmed") from exc
                 raise
             await sleep(delay)
@@ -155,11 +155,24 @@ async def run(
                 req = {"runtime": {"runtimeSpec": spec}, "runtimeId": identifier, "requestId": str(uuid.uuid4())}
                 row = await invoke("create_runtime", req)
             except ColabFailure as exc:
-                if exc.code not in ALLOCATION_REJECTED:
+                if exc.code == "colab_runtime_creation_unconfirmed" and capacity_retry_seconds is not None:
+                    # Reattachment with the same request ID failed. Allow the gateway's unobserved
+                    # reservation to settle, then reconcile this runtime before requesting another.
+                    progress(f"Rechecking unconfirmed {accelerator}/{shape} allocation in {capacity_retry_seconds}s")
+                    await sleep(capacity_retry_seconds)
+                    matches = [name for name in _list_names(await invoke("list_runtimes", {})) if owns(name)]
+                    if len(matches) > 1:
+                        raise ColabFailure("colab_runtime_response_invalid") from exc
+                    if not matches:
+                        failures.append([accelerator, shape, exc.code])
+                        continue
+                    row = {"name": matches[0]}
+                elif exc.code in ALLOCATION_REJECTED:
+                    progress(f"allocation rejected {accelerator}/{shape}: {exc.code}")
+                    failures.append([accelerator, shape, exc.code])
+                    continue
+                else:
                     raise
-                progress(f"allocation rejected {accelerator}/{shape}: {exc.code}")
-                failures.append([accelerator, shape, exc.code])
-                continue
             name = row.get("name")
             if not isinstance(name, str) or not owns(name):
                 raise ColabFailure("colab_runtime_response_invalid")

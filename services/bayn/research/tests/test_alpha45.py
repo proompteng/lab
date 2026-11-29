@@ -277,3 +277,84 @@ def test_colab_waits_for_slots_then_uses_standard_t4_and_cleans_up():
     assert result["worked"] and result["lease_minutes"] == 60
     assert result["session_deleted"] and result["runtime_deleted"] and result["runtimes_after_cleanup"] == []
     assert calls[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]
+
+
+def test_allocation_has_no_cycle_cap_and_preserves_noncapacity_errors(monkeypatch):
+    import asyncio
+
+    from bayn_research.experiments import run_alpha45
+    from bayn_research.playground.colab_runner import ColabFailure
+
+    sleeps, attempts = [], []
+
+    async def bridge(_work, **kwargs):
+        attempts.append(kwargs)
+        if len(attempts) <= 4:
+            raise ColabFailure("alpha39_no_gpu_allocated")
+        if len(attempts) == 5:
+            return {"assigned": "T4"}
+        raise ColabFailure("colab_cleanup_unconfirmed")
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(run_alpha45, "bridge", bridge)
+    result = asyncio.run(run_alpha45.allocate(None, sleep=sleep))
+    assert result == {"assigned": "T4", "previous_allocation_cycles": 4}
+    assert sleeps == [150] * 4
+    assert all(args["spec_order"] == gpu_order() for args in attempts)
+    with pytest.raises(ColabFailure, match="colab_cleanup_unconfirmed"):
+        asyncio.run(run_alpha45.allocate(None, sleep=sleep))
+
+
+def test_colab_uses_late_allocation_instead_of_creating_a_second_runtime():
+    import asyncio
+
+    from bayn_research.experiments.alpha39_colab import run
+    from bayn_research.playground.colab_runner import ColabFailure
+
+    spec = {"accelerator": "H100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
+    creates, waits = [], []
+    visible = False
+
+    async def call(tool, args):
+        nonlocal visible
+        if tool == "list_runtimes":
+            return {"runtimes": [{"name": "runtimes/" + creates[0]["runtimeId"]}] if visible else []}
+        if tool == "list_runtime_specs":
+            return {"runtimeSpecs": [{"key": spec, "eligible": True}]}
+        if tool == "create_runtime":
+            creates.append(args)
+            raise ColabFailure("UNAVAILABLE" if len(creates) == 1 else "FAILED_PRECONDITION")
+        if tool == "create_session":
+            return {"name": args["parent"] + "/sessions/" + args["sessionId"]}
+        if tool == "delete_runtime":
+            assert visible and args["name"] == "runtimes/" + creates[0]["runtimeId"]
+            visible = False
+        else:
+            assert tool == "delete_session"
+        return {}
+
+    async def sleep(seconds):
+        nonlocal visible
+        waits.append(seconds)
+        if seconds == 150:
+            visible = True
+
+    async def work(_execute, picked):
+        assert picked == spec and visible
+        return {"ok": True}
+
+    result = asyncio.run(
+        run(
+            call,
+            work,
+            spec_order=(("H100", "SHAPE_STANDARD"),),
+            sleep=sleep,
+            capacity_retry_seconds=150,
+            progress=lambda _: None,
+        )
+    )
+    assert len(creates) == 2 and creates[0] == creates[1]
+    assert waits == [1, 150]
+    assert result["ok"] and result["runtimes_after_cleanup"] == [] and not visible

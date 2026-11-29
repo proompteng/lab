@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 
 from bayn_research.data.alpha45 import fetch_accounting, prepare, read_panel
-from bayn_research.experiments.alpha39_colab import bridge, read_remote, write_remote
+from bayn_research.experiments.alpha39_colab import UNKNOWN_OUTCOME, bridge, read_remote, write_remote
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import _matches_accelerator
 from bayn_research.experiments.alpha45_protocol import LABELS, registration
@@ -52,7 +52,14 @@ def worker_source() -> bytes:
 def stage(inputs: Path, registry: Path, output: Path) -> dict:
     if json.loads(REGISTRATION.read_bytes()) != json.loads(json.dumps(registration())):
         raise ValueError("ALPHA-45 preregistration must match the executable experiment")
-    commit = source_commit([Path(__file__), REGISTRATION, *(PACKAGE / name for name in WORKER_SOURCES)])
+    commit = source_commit(
+        [
+            Path(__file__),
+            REGISTRATION,
+            PACKAGE / "experiments/alpha39_colab.py",
+            *(PACKAGE / name for name in WORKER_SOURCES),
+        ]
+    )
     data = json.loads((inputs / "inputs.json").read_bytes())
     panel = inputs / "panel.npz"
     read_panel(panel, data["panel_sha256"])
@@ -116,6 +123,22 @@ def gpu_order() -> tuple[tuple[str, str], ...]:
     )
 
 
+async def allocate(workload, *, sleep=asyncio.sleep):
+    rejected = 0
+    while True:
+        try:
+            transport = await bridge(
+                workload, spec_order=gpu_order(), session_id="alpha45", capacity_retry_seconds=CAPACITY_WAIT_SECONDS
+            )
+            return transport | {"previous_allocation_cycles": rejected}
+        except ColabFailure as error:
+            if error.code not in {"alpha39_no_gpu_allocated", "colab_runtime_limit_reached"}:
+                raise
+            rejected += 1
+            print(f"{error.code}; retrying the eligible ladder in {CAPACITY_WAIT_SECONDS}s", flush=True)
+            await sleep(CAPACITY_WAIT_SECONDS)
+
+
 async def run_colab(inputs: Path, registry: Path, output: Path):
     output.mkdir(mode=0o700)
     binding = stage(inputs, registry, output)
@@ -156,7 +179,13 @@ print(json.dumps(dict(name=torch.cuda.get_device_name() if torch.cuda.is_availab
         tail = None
         while True:
             await asyncio.sleep(POLL_SECONDS)
-            status = await ask(STATUS)
+            try:
+                status = await ask(STATUS)
+            except ColabFailure as error:
+                if error.code not in UNKNOWN_OUTCOME | {"RATE_LIMITED", "RESOURCE_EXHAUSTED"}:
+                    raise
+                print(f"Observation failed ({error.code}); continuing to observe detached PID {pid}", flush=True)
+                continue
             if status["tail"] and status["tail"] != tail:
                 tail = status["tail"]
                 print(tail.strip(), flush=True)
@@ -177,19 +206,7 @@ print(json.dumps(dict(name=torch.cuda.get_device_name() if torch.cuda.is_availab
             "result": result,
         }
 
-    rejected = []
-    for attempt in range(3):
-        try:
-            transport = await bridge(
-                workload, spec_order=gpu_order(), session_id="alpha45", capacity_retry_seconds=CAPACITY_WAIT_SECONDS
-            )
-            break
-        except ColabFailure as error:
-            if error.code not in {"alpha39_no_gpu_allocated", "colab_runtime_limit_reached"} or attempt == 2:
-                raise
-            rejected.append(str(error))
-            print(f"{error.code}; retrying the eligible ladder in {CAPACITY_WAIT_SECONDS}s", flush=True)
-            await asyncio.sleep(CAPACITY_WAIT_SECONDS)
+    transport = await allocate(workload)
     with zipfile.ZipFile(output / "result.zip") as bundle:
         if sorted(bundle.namelist()) != sorted(FILES):
             raise ValueError("unexpected ALPHA-45 result members")
@@ -206,12 +223,7 @@ print(json.dumps(dict(name=torch.cuda.get_device_name() if torch.cuda.is_availab
         or any(gpu[k] != 0 for k in ("sealed_looks", "crypto_observations", "macro_inputs", "risk_feature_inputs"))
     ):
         raise ValueError("Colab readback does not bind the preregistered study")
-    transport.update(
-        {
-            "previous_allocation_cycles": rejected,
-            "files": {name: sha256_file(output / name) for name in FILES},
-        }
-    )
+    transport["files"] = {name: sha256_file(output / name) for name in FILES}
     write_json(output / "transport.json", transport)
     print(f"Verified complete CUDA results from {gpu['device']} and empty runtime inventory", flush=True)
 
