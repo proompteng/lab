@@ -34,6 +34,7 @@ export const StrategyFamilySchema = Schema.Literals([
   'macro-etf-core',
   'cross-sectional-carry',
   'volatility-managed-trend',
+  'fundamental-xbrl',
 ])
 export type StrategyFamily = typeof StrategyFamilySchema.Type
 
