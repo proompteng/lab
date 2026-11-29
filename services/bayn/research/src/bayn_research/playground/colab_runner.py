@@ -40,6 +40,8 @@ MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 MAX_EXTRA_BYTES = 64 * 1024 * 1024
 MAX_PROGRAM_BYTES = 128 * 1024
 ToolCall = Callable[[str, dict], Awaitable[dict]]
+Execute = Callable[[str], Awaitable[dict]]
+Workload = Callable[[Execute], Awaitable[dict]]
 RUNTIME = re.compile(r"runtimes/[a-z0-9][a-z0-9-]{0,62}")
 SMOKE_PROGRAM = """\
 def run(daily, device):
@@ -88,8 +90,10 @@ class Payload:
         size = self.chunk_bytes or CHUNK_BYTES
         return (len(self.packed) + size - 1) // size
 
-    def chunks(self) -> Iterator[str]:
-        size = self.chunk_bytes or CHUNK_BYTES
+    def chunks(self, *, chunk_bytes: int | None = None) -> Iterator[str]:
+        size = self.chunk_bytes or CHUNK_BYTES if chunk_bytes is None else chunk_bytes
+        if type(size) is not int or not 1 <= size <= MAX_CHUNK_BYTES:
+            raise ValueError(f"Colab chunk size must be 1..{MAX_CHUNK_BYTES} bytes")
         for start in range(0, len(self.packed), size):
             chunk = base64.b64encode(self.packed[start : start + size]).decode("ascii")
             # Absolute writes make a repeated execution safe even after a lost response.
@@ -340,8 +344,41 @@ def _list_names(result: dict) -> list[str]:
     return [row["name"] for row in rows]
 
 
-async def run_payload(
-    payload: Payload,
+def _payload_workload(payload: Payload, *, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> Workload:
+    async def run(execute: Execute) -> dict:
+        chunk_count = payload.chunk_count
+        result: dict = {}
+        for index, code in enumerate(chain(payload.chunks(), (payload.launcher(),)), start=1):
+            result = await execute(code)
+            if (
+                payload.chunk_pause_seconds
+                and payload.chunk_pause_every < chunk_count
+                and index <= chunk_count
+                and index % payload.chunk_pause_every == 0
+            ):
+                await sleep(payload.chunk_pause_seconds)
+        out = result.get("stdout")
+        if not isinstance(out, str) or not out.strip():
+            raise ColabFailure("colab_receipt_missing")
+        try:
+            receipt = json.loads(out.strip().splitlines()[-1])
+        except ValueError:
+            raise ColabFailure("colab_receipt_invalid") from None
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("schema") != "bayn.playground.colab-receipt.v1"
+            or receipt.get("payload_sha256") != payload.sha256
+            or receipt.get("max_date") != payload.max_date
+            or receipt.get("parity_pass") is not True
+        ):
+            raise ColabFailure("colab_receipt_invalid")
+        return receipt
+
+    return run
+
+
+async def run_workload(
+    workload: Workload,
     call: ToolCall,
     *,
     accelerator: str = "L4",
@@ -392,15 +429,32 @@ async def run_payload(
             continue
         create = call if auto and target == "A100" else retry
         receipt = await _run_attempt(
-            payload, retry, spec, create=create, lease_minutes=lease_minutes, auto=auto, sleep=sleep
+            workload, retry, spec, create=create, lease_minutes=lease_minutes, auto=auto, sleep=sleep
         )
         if receipt is not None:
             return {**receipt, "accelerator": target, "lease_minutes": lease_minutes, "runtimes_after_cleanup": []}
     raise ColabFailure("colab_accelerator_unavailable", ", ".join(preferences))
 
 
-async def _run_attempt(
+async def run_payload(
     payload: Payload,
+    call: ToolCall,
+    *,
+    accelerator: str = "L4",
+    lease_minutes: int = DEFAULT_LEASE_MINUTES,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> dict:
+    return await run_workload(
+        _payload_workload(payload, sleep=sleep),
+        call,
+        accelerator=accelerator,
+        lease_minutes=lease_minutes,
+        sleep=sleep,
+    )
+
+
+async def _run_attempt(
+    workload: Workload,
     retry: ToolCall,
     spec: dict,
     *,
@@ -455,39 +509,16 @@ async def _run_attempt(
         if opened.get("name") != session:
             raise ColabFailure("colab_session_response_invalid")
 
-        def execute(code: str) -> Awaitable[dict]:
-            return retry("execute_code", {"session": session, "executionId": str(uuid.uuid4()), "code": code})
-
-        chunk_count = payload.chunk_count
-        for index, code in enumerate(chain(payload.chunks(), (payload.launcher(),)), start=1):
-            result = await execute(code)
+        async def execute(code: str) -> dict:
+            result = await retry("execute_code", {"session": session, "executionId": str(uuid.uuid4()), "code": code})
             error = result.get("executionError")
             if error or result.get("outputTruncated"):
                 raise ColabFailure(
                     "colab_execution_failed", str(error.get("name", "")) if isinstance(error, dict) else ""
                 )
-            if (
-                payload.chunk_pause_seconds
-                and payload.chunk_pause_every < chunk_count
-                and index <= chunk_count
-                and index % payload.chunk_pause_every == 0
-            ):
-                await sleep(payload.chunk_pause_seconds)
-        out = result.get("stdout")
-        if not isinstance(out, str) or not out.strip():
-            raise ColabFailure("colab_receipt_missing")
-        try:
-            receipt = json.loads(out.strip().splitlines()[-1])
-        except ValueError:
-            raise ColabFailure("colab_receipt_invalid") from None
-        if (
-            not isinstance(receipt, dict)
-            or receipt.get("schema") != "bayn.playground.colab-receipt.v1"
-            or receipt.get("payload_sha256") != payload.sha256
-            or receipt.get("max_date") != payload.max_date
-            or receipt.get("parity_pass") is not True
-        ):
-            raise ColabFailure("colab_receipt_invalid")
+            return result
+
+        receipt = await workload(execute)
     finally:
         cleanup_task = asyncio.create_task(cleanup())
         try:
@@ -500,8 +531,8 @@ async def _run_attempt(
     return receipt
 
 
-async def run_on_bridge(
-    payload: Payload, *, accelerator: str = "L4", lease_minutes: int = DEFAULT_LEASE_MINUTES
+async def run_workload_on_bridge(
+    workload: Workload, *, accelerator: str = "L4", lease_minutes: int = DEFAULT_LEASE_MINUTES
 ) -> dict:
     # The existing stdio bridge refreshes the projected identity; no tokens enter Colab.
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
@@ -535,7 +566,7 @@ async def run_on_bridge(
         loop.add_signal_handler(signal.SIGTERM, task.cancel)
         try:
             await session.initialize()
-            receipt = await run_payload(payload, call, accelerator=accelerator, lease_minutes=lease_minutes)
+            receipt = await run_workload(workload, call, accelerator=accelerator, lease_minutes=lease_minutes)
         except asyncio.CancelledError:
             failure = ColabFailure("colab_interrupted")
         except ColabFailure as exc:
@@ -550,3 +581,11 @@ async def run_on_bridge(
     if receipt is None:
         raise ColabFailure("colab_receipt_missing")
     return receipt
+
+
+async def run_on_bridge(
+    payload: Payload, *, accelerator: str = "L4", lease_minutes: int = DEFAULT_LEASE_MINUTES
+) -> dict:
+    return await run_workload_on_bridge(
+        _payload_workload(payload), accelerator=accelerator, lease_minutes=lease_minutes
+    )

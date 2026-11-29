@@ -14,7 +14,14 @@ from psycopg import OperationalError
 from bayn_research.data.dev_cube import HoldoutLeakageError
 from bayn_research.experiments.ledger import DEFAULT_LEDGER_PATH, load_ledger
 from bayn_research.playground import context, demo
-from bayn_research.playground.colab_runner import ColabFailure, Payload, _colab_status, payload_for, run_payload
+from bayn_research.playground.colab_runner import (
+    ColabFailure,
+    Payload,
+    _colab_status,
+    payload_for,
+    run_payload,
+    run_workload,
+)
 from bayn_research.playground.dev_pack import build_pack, load_daily, open_pack, sha256_file, validate_daily
 from bayn_research.playground.evaluate import _economic_gates, evaluate
 from bayn_research.playground.store import EVALUATION_SCHEMA, store_receipt
@@ -101,8 +108,7 @@ def test_chunk_retry_cannot_duplicate_bytes_and_launcher_stays_small(tmp_path, m
         assert archive.read("daily.npz") == (pack.path / "daily.npz").read_bytes()
     remote = tmp_path / "remote"
     monkeypatch.setattr(Payload, "remote_path", property(lambda _: str(remote)))
-    monkeypatch.setattr("bayn_research.playground.colab_runner.CHUNK_BYTES", 4096)
-    chunks = list(payload.chunks())
+    chunks = list(payload.chunks(chunk_bytes=4096))
     assert len(chunks) > 2
     for code in chunks:
         exec(code, {})
@@ -115,6 +121,7 @@ def test_chunk_retry_cannot_duplicate_bytes_and_launcher_stays_small(tmp_path, m
     ("output", "status"),
     [
         ("colab_upstream_error: network failed", "colab_upstream_error"),
+        ("Colab returned HTTP 429.", "RATE_LIMITED"),
         ("colab_runtime_limit_reached: too many runtimes", "colab_runtime_limit_reached"),
         ("Google cannot assign a GPU", "FAILED_PRECONDITION"),
         ("Precondition check failed.", "FAILED_PRECONDITION"),
@@ -200,6 +207,47 @@ def test_colab_retries_same_request_and_always_deletes_owned_runtime(tmp_path, f
         assert len(creates) == 5 and all(row == creates[0] for row in creates)
     else:
         assert executions[0] == executions[1]
+
+
+def test_colab_run_workload_reattaches_rate_limited_calls():
+    spec = {"accelerator": "A100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
+    runtime = None
+    commands, delays, calls = [], [], []
+
+    async def call(name, args):
+        nonlocal runtime
+        calls.append(name)
+        if name == "list_runtimes":
+            return {"runtimes": [{"name": runtime}] if runtime else []}
+        if name == "list_runtime_specs":
+            return {"runtimeSpecs": [{"eligible": True, "key": spec}]}
+        if name == "create_runtime":
+            runtime = f"runtimes/{args['runtimeId']}"
+            return {"name": runtime}
+        if name == "create_session":
+            return {"name": runtime + "/sessions/bayn"}
+        if name == "execute_code":
+            commands.append(args)
+            if 7 <= len(commands) <= 9:
+                raise ColabFailure("RATE_LIMITED")
+            return {}
+        if name == "delete_runtime":
+            runtime = None
+        return {}
+
+    async def workload(execute):
+        for i in range(7):
+            await execute(str(i))
+        return {"complete": True}
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    result = asyncio.run(run_workload(workload, call, accelerator="A100", sleep=sleep))
+    assert result == {"complete": True, "accelerator": "A100", "lease_minutes": 30, "runtimes_after_cleanup": []}
+    assert delays == [15.0, 30.0, 60.0]
+    assert commands[6] == commands[7] == commands[8] == commands[9]
+    assert calls[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]
 
 
 def test_next_open_fee_and_weekend_borrow_have_exact_accounting():
