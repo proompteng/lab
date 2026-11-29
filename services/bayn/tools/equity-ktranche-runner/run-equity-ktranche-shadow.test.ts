@@ -109,6 +109,25 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
     expect(withState.stateFile).toBe('/tmp/state.json')
     expect(withState.requireSteadyK4).toBe(true)
 
+    // Overlapping --output and --state-file (including equivalent relative/dotted spellings) must fail closed
+    expect(
+      Result.isFailure(
+        parseOptions(['--input', '/tmp/in.json', '--output', 'state.json', '--state-file', './state.json']),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        parseOptions([
+          '--input',
+          '/tmp/in.json',
+          '--output',
+          '/tmp/state.json.lock',
+          '--state-file',
+          '/tmp/state.json',
+        ]),
+      ),
+    ).toBe(true)
+
     expect(
       Result.isFailure(
         parseOptions(['--mode', 'paper-submit', '--input', '/tmp/in.json', '--output', '/tmp/out.json']),
@@ -409,6 +428,26 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       ])
       expect([Result.isSuccess(resA), Result.isSuccess(resB)].filter(Boolean).length).toBe(1)
       expect(existsSync(`${concState}.lock`)).toBe(false)
+
+      // Dead-PID stale lockfile from a crashed process is atomically reclaimed
+      const staleState = join(dir, 'stale-state.json')
+      await Bun.write(
+        `${staleState}.lock`,
+        JSON.stringify({
+          token: 'crashed-owner-token',
+          pid: 999_999_999,
+          hostname: (await import('node:os')).hostname(),
+          acquiredAtMs: Date.now(),
+        }),
+      )
+      const staleOut = join(dir, 'stale-out.json')
+      const recovered = await runtime.runPromise(
+        runEquityKTrancheShadow(['--input', s1Input, '--output', staleOut, '--state-file', staleState]),
+      )
+      expect(recovered.trancheState).toBe('WARMUP')
+      expect(existsSync(staleOut)).toBe(true)
+      expect(existsSync(staleState)).toBe(true)
+      expect(existsSync(`${staleState}.lock`)).toBe(false)
     } finally {
       await runtime.dispose()
       rmSync(dir, { recursive: true, force: true })

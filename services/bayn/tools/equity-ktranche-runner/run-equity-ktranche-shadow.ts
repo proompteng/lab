@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { dirname } from 'node:path'
+import { hostname } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
@@ -133,6 +134,17 @@ export const parseOptions = (args: readonly string[]) =>
       (budget !== undefined && !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,2})?$/.test(budget))
     ) {
       return yield* Result.fail(failure('config', usage))
+    }
+
+    if (stateFile !== undefined) {
+      const resolvedOutput = resolve(output)
+      const resolvedState = resolve(stateFile)
+      const resolvedLock = resolve(`${stateFile}.lock`)
+      if (resolvedOutput === resolvedState || resolvedOutput === resolvedLock) {
+        return yield* Result.fail(
+          failure('config', '--output and --state-file (or its .lock file) must refer to distinct paths'),
+        )
+      }
     }
 
     const capitalBudgetCents = budget === undefined ? defaultBudgetCents : cents(budget)
@@ -395,24 +407,97 @@ export const planEquityKTrancheShadow = (
 
 const parseJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))
 
+const PhaseStateLockSchema = Schema.Struct({
+  token: Schema.String,
+  pid: Schema.Finite,
+  hostname: Schema.String,
+  acquiredAtMs: Schema.Finite,
+})
+
+const STALE_PHASE_STATE_LOCK_MS = 5 * 60_000
+
+const isLocalProcessDead = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 0) return true
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH'
+  }
+}
+
 const acquirePhaseStateLock = (fs: FileSystem.FileSystem, stateFile: string) =>
   Effect.acquireRelease(
     Effect.gen(function* () {
       const lockPath = `${stateFile}.lock`
+      const token = randomUUID()
+      const localHost = hostname()
       const deadline = (yield* Clock.currentTimeMillis) + 5_000
       for (;;) {
-        const created = yield* Effect.scoped(fs.open(lockPath, newPrivateFile).pipe(Effect.as(lockPath))).pipe(
-          Effect.result,
-        )
+        const now = yield* Clock.currentTimeMillis
+        const payload = { token, pid: process.pid, hostname: localHost, acquiredAtMs: now }
+        const created = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const file = yield* fs.open(lockPath, newPrivateFile)
+            yield* writeRecord(file, payload)
+            return { lockPath, token }
+          }),
+        ).pipe(Effect.result)
         if (Result.isSuccess(created)) return created.success
         const err = created.failure
-        if (err.reason._tag !== 'AlreadyExists' || (yield* Clock.currentTimeMillis) >= deadline) {
-          return yield* failure('state', `Cannot acquire exclusive phase-state lock: ${lockPath}`, err)
+        if (err._tag === 'PlatformError' && err.reason._tag === 'AlreadyExists') {
+          const existingRaw = yield* fs.readFileString(lockPath).pipe(Effect.result)
+          if (Result.isSuccess(existingRaw)) {
+            const parsedLock = yield* parseJson(existingRaw.success).pipe(
+              Effect.flatMap((json) =>
+                Effect.fromResult(Schema.decodeUnknownResult(PhaseStateLockSchema, strictParseOptions)(json)),
+              ),
+              Effect.result,
+            )
+            let deadOwner = false
+            let expired = false
+            if (Result.isSuccess(parsedLock)) {
+              deadOwner = parsedLock.success.hostname === localHost && isLocalProcessDead(parsedLock.success.pid)
+              expired = now - parsedLock.success.acquiredAtMs >= STALE_PHASE_STATE_LOCK_MS
+            } else {
+              // Do not reclaim a brand-new lockfile whose creator is mid-write; require mtime age >= stale threshold.
+              const info = yield* fs.stat(lockPath).pipe(Effect.result)
+              if (Result.isSuccess(info) && info.success.mtime._tag === 'Some') {
+                expired = now - info.success.mtime.value.getTime() >= STALE_PHASE_STATE_LOCK_MS
+              }
+            }
+            if (deadOwner || expired) {
+              const reclaimPath = `${lockPath}.reclaim.${randomUUID()}`
+              const reclaimed = yield* fs.rename(lockPath, reclaimPath).pipe(Effect.result)
+              if (Result.isSuccess(reclaimed)) {
+                yield* fs.remove(reclaimPath).pipe(Effect.ignore)
+                continue
+              }
+            }
+          }
+          if (now < deadline) {
+            yield* Effect.sleep('25 millis')
+            continue
+          }
         }
-        yield* Effect.sleep('25 millis')
+        return yield* failure('state', `Cannot acquire exclusive phase-state lock: ${lockPath}`, err)
       }
     }),
-    (lockPath) => fs.remove(lockPath).pipe(Effect.ignore),
+    ({ lockPath, token }) =>
+      fs.readFileString(lockPath).pipe(
+        Effect.flatMap(parseJson),
+        Effect.flatMap((json) =>
+          Effect.fromResult(Schema.decodeUnknownResult(PhaseStateLockSchema, strictParseOptions)(json)),
+        ),
+        Effect.flatMap((owner) => (owner.token === token ? fs.remove(lockPath) : Effect.void)),
+        Effect.ignore,
+      ),
+  )
+
+const canonicalTargetPath = (fs: FileSystem.FileSystem, filePath: string) =>
+  fs.realPath(dirname(resolve(filePath))).pipe(
+    Effect.map((realDir) => join(realDir, basename(resolve(filePath)))),
+    Effect.orElseSucceed(() => resolve(filePath)),
   )
 
 export const runEquityKTrancheShadow = (args: readonly string[]) =>
@@ -420,6 +505,16 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
     Effect.gen(function* () {
       const options = yield* Effect.fromResult(parseOptions(args))
       const fs = yield* FileSystem.FileSystem
+      if (options.stateFile !== undefined) {
+        const [canonicalOut, canonicalState, canonicalLock] = yield* Effect.all([
+          canonicalTargetPath(fs, options.output),
+          canonicalTargetPath(fs, options.stateFile),
+          canonicalTargetPath(fs, `${options.stateFile}.lock`),
+        ])
+        if (canonicalOut === canonicalState || canonicalOut === canonicalLock) {
+          return yield* failure('config', '--output and --state-file (or its .lock file) must refer to distinct paths')
+        }
+      }
       const rawText = yield* fs
         .readFileString(options.input)
         .pipe(Effect.mapError((cause) => failure('input', `Cannot read input file: ${options.input}`, cause)))
