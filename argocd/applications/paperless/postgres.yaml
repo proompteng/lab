@@ -18,6 +18,12 @@ spec:
   storage:
     storageClass: rook-ceph-block
     size: 10Gi
+  postgresql:
+    parameters:
+      wal_compression: lz4
+      max_wal_size: 1GB
+      checkpoint_timeout: 15min
+      checkpoint_completion_target: "0.9"
   resources:
     requests:
       cpu: 250m

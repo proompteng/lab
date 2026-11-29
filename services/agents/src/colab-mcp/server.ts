@@ -25,7 +25,7 @@ import {
 import { createColabRuntimePolicy } from './policy'
 import { COLAB_TOOLS, colabToolErrorCode, type ColabUpstream } from './upstream'
 
-export const COLAB_MAX_REQUEST_BYTES = 256 * 1024
+export const COLAB_MAX_REQUEST_BYTES = 4 * 1024 * 1024
 
 type AuditEvent = McpRunIdentity & {
   tool: string
@@ -40,8 +40,18 @@ const json = (body: unknown, status = 200, headers?: Record<string, string>) =>
     headers: { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers },
   })
 
-const rpcError = (id: RequestId | null, code: number, message: string, reason?: string) =>
-  json({ jsonrpc: '2.0', id, error: { code, message, ...(reason ? { data: { code: reason } } : {}) } })
+const rpcError = (id: RequestId | null, code: number, message: string, reason?: string, errorCode?: ColabErrorCode) =>
+  json({
+    jsonrpc: '2.0',
+    id,
+    error: {
+      code,
+      message,
+      ...(reason || errorCode
+        ? { data: { ...(reason ? { code: reason } : {}), ...(errorCode ? { errorCode } : {}) } }
+        : {}),
+    },
+  })
 
 export const createColabGatewayHandler = (options: {
   verify: (token: string) => Promise<McpRunIdentity>
@@ -90,7 +100,7 @@ export const createColabGatewayHandler = (options: {
     }
 
     let body: unknown
-    const deadline = AbortSignal.timeout(5000)
+    const deadline = AbortSignal.timeout(15_000)
     try {
       body = JSON.parse(
         await readBoundedText(request, COLAB_MAX_REQUEST_BYTES, AbortSignal.any([request.signal, deadline])),
@@ -185,7 +195,7 @@ export const createColabGatewayHandler = (options: {
       status = 'rpc_error'
       if (error instanceof ColabError) {
         errorCode = error.errorCode
-        return rpcError(id, -32000, error.message, error.code)
+        return rpcError(id, -32000, error.message, error.code, error.errorCode)
       }
       errorCode = context.signal.aborted
         ? context.signal.reason?.name === 'TimeoutError'

@@ -24,8 +24,7 @@ from bayn_research.playground.colab_runner import (
     MAX_ARCHIVE_BYTES,
     ColabFailure,
     Payload,
-    run_scoped_job,
-    with_mcp_bridge,
+    run_workload_on_bridge,
 )
 from bayn_research.playground.dev_pack import ROOT, load_daily, open_pack, sha256_file
 
@@ -282,7 +281,7 @@ async def run_colab(packet: Path, digest: str, result: Path) -> dict:
             calls += 1
             return await execute(code)
 
-        for code in payload.chunks(UPLOAD_CHUNK):
+        for code in payload.chunks(chunk_bytes=UPLOAD_CHUNK):
             await paced(code)
         descriptor = json.loads((await paced(launcher))["stdout"].strip().splitlines()[-1])
         size = descriptor["bytes"]
@@ -316,23 +315,28 @@ async def run_colab(packet: Path, digest: str, result: Path) -> dict:
             raise ColabFailure("colab_receipt_invalid", "ALPHA-26 proof does not match request")
         return value
 
-    async def select(call):
-        # A failed A100 provision can reserve a shared gateway slot without returning a runtime.
-        # Use L4 directly on this gateway and retry the same tier if admission is temporarily full.
-        for accelerator in ("L4", "T4"):
-            for attempt in range(2):
-                try:
-                    return await run_scoped_job(call, job, accelerator=accelerator, execute_backoff=(15, 30, 60))
-                except ColabFailure as exc:
-                    if exc.code == "colab_runtime_limit_reached" and attempt == 0:
-                        await asyncio.sleep(65)
-                    elif accelerator == "L4" and exc.code in {"colab_accelerator_unavailable", "FAILED_PRECONDITION"}:
-                        break
-                    else:
-                        raise
+    value = None
+    # Use L4 directly on this gateway and retry the same tier if admission is temporarily full.
+    for accelerator in ("L4", "T4"):
+        for attempt in range(2):
+            try:
+                value = await run_workload_on_bridge(job, accelerator=accelerator)
+                break
+            except ColabFailure as exc:
+                if exc.code == "colab_runtime_limit_reached" and attempt == 0:
+                    await asyncio.sleep(65)
+                elif accelerator == "L4" and exc.code in {
+                    "colab_accelerator_unavailable",
+                    "FAILED_PRECONDITION",
+                    "RESOURCE_EXHAUSTED",
+                }:
+                    break
+                else:
+                    raise
+        if value is not None:
+            break
+    if value is None:
         raise AssertionError("accelerator selection did not terminate")
-
-    value = await with_mcp_bridge(select)
     value["evaluation"]["runtimes_after_cleanup"] = value.pop("runtimes_after_cleanup")
     with result.open("xb") as stream:
         stream.write(gzip.compress(json_bytes(value), mtime=0))

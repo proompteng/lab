@@ -60,6 +60,10 @@ patches:
         postgresql:
           parameters:
             wal_buffers: 16MB
+            wal_compression: lz4
+            max_wal_size: 2GB
+            checkpoint_timeout: 15min
+            checkpoint_completion_target: "0.9"
   - target:
       kind: Job
       name: glitchtip-migrate

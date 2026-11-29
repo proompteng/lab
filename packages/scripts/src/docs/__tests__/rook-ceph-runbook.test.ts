@@ -67,7 +67,7 @@ it('retains the OSD memory and scrub profile rollout annotation', () => {
   expect(kustomization).toContain('kind: CephCluster')
   expect(kustomization).toContain('name: rook-ceph')
   expect(rolloutPatch).toContain('spec:\n  annotations:\n    osd:')
-  expect(rolloutPatch).toContain('ops.proompteng.ai/osd-config-revision: osd-ram-48g-scrub2-v1')
+  expect(rolloutPatch).toContain('ops.proompteng.ai/osd-config-revision: osd-shards5-onode10-v1')
   expect(YAML.parse(rolloutPatch)).not.toHaveProperty([
     'metadata',
     'annotations',
@@ -78,18 +78,26 @@ it('retains the OSD memory and scrub profile rollout annotation', () => {
 it('protects clients while allowing all-day scrub progress without overcommitting mClock', () => {
   const values = YAML.parse(readFileSync(join(repoRoot, 'argocd/applications/rook-ceph/cluster-values.yaml'), 'utf8'))
   const osd: Record<string, string> = values.cephClusterSpec.cephConfig.osd
+  const rgw: Record<string, string> = values.cephClusterSpec.cephConfig.rgw
 
   expect(osd.osd_mclock_profile).toBe('high_client_ops')
   expect(osd.osd_scrub_begin_hour).toBe('0')
   expect(osd.osd_scrub_end_hour).toBe('0')
   expect(osd.osd_max_scrubs).toBe('2')
   expect(osd.osd_memory_target).toBe('51539607552')
+  expect(osd.bluestore_cache_kv_onode_ratio).toBe('0.10')
+  expect(osd.osd_op_num_shards_hdd).toBe('5')
+  expect(osd.osd_op_num_threads_per_shard_hdd).toBe('2')
+  expect(osd.ms_async_op_threads).toBe('5')
   expect(osd.rocksdb_pin_l0_filter_and_index_blocks_in_cache).toBe('true')
   expect(osd.rocksdb_cache_index_and_filter_blocks_with_high_priority).toBe('true')
   expect(osd.osd_scrub_chunk_min).toBe('5')
   expect(osd.osd_scrub_chunk_max).toBe('5')
   expect(osd.osd_deep_scrub_stride).toBe('4194304')
   expect(osd).not.toHaveProperty('osd_scrub_sleep')
+  expect(rgw.rgw_cache_lru_size).toBe('200000')
+  expect(rgw.rgw_thread_pool_size).toBe('256')
+  expect(rgw.rgw_log_nonexistent_bucket).toBe('false')
   // The built-in profile owns all scheduler shares; retained custom overrides prevent the migration.
   expect(Object.keys(osd).filter((key) => key.startsWith('osd_mclock_scheduler_'))).toEqual([])
 })

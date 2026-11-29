@@ -25,7 +25,7 @@ from bayn_research.models.xbrl_multifactor_gpu import (
     Multifactor,
     calibration_schedule,
 )
-from bayn_research.playground.colab_runner import ColabFailure, run_scoped_job
+from bayn_research.playground.colab_runner import ColabFailure, run_workload
 from bayn_research.playground.dev_pack import sha256_file
 from bayn_research.validation.cpcv import generate_cpcv_splits
 from bayn_research.validation.portfolio import OpeningReplay
@@ -193,7 +193,7 @@ def test_colab_retries_a_throttled_execute_with_the_same_id_then_cleans_up():
         if method == "execute_code":
             executions.append(args)
             if len(executions) <= 3:
-                raise ColabFailure("colab_upstream_error")
+                raise ColabFailure("RATE_LIMITED")
             return {"stdout": "complete"}
         if method == "delete_runtime":
             names.clear()
@@ -205,11 +205,13 @@ def test_colab_retries_a_throttled_execute_with_the_same_id_then_cleans_up():
     async def work(execute):
         return await execute("print('complete')")
 
-    assert asyncio.run(run_scoped_job(call, work, sleep=sleep, execute_backoff=(15, 30, 60))) == {
+    assert asyncio.run(run_workload(work, call, sleep=sleep)) == {
         "stdout": "complete",
+        "accelerator": "L4",
+        "lease_minutes": 30,
         "runtimes_after_cleanup": [],
     }
-    assert delays == [15, 30, 60]
+    assert delays == [15.0, 30.0, 60.0]
     assert len({execution["executionId"] for execution in executions}) == 1
     assert calls[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]
 
