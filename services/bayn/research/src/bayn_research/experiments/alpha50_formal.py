@@ -216,10 +216,10 @@ def verify_primary_surfaces(zero, pooled, canonical):
                     raise ValueError(f"CUDA primary cost surface disagrees with the canonical {bp} bp {key}")
 
 
-def native_prefix_passes(rows, *, labels=LABELS, price_only=PRICE_ONLY_INDICES):
+def native_prefix_passes(rows, *, labels=LABELS, price_only=PRICE_ONLY_INDICES, price_probe="future_prices_and_spy"):
     for row in rows:
         probes = row["causality"]
-        price, filing = (probes[key] for key in ("future_prices_and_spy", "future_original_filings"))
+        price, filing = (probes[key] for key in (price_probe, "future_original_filings"))
         if not (
             price["bitwise_prefix"]
             and 0 < price["native_paths_changed"] <= len(labels) * CADENCE
