@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "e85d77a53062006a4dac6cd9a099cd6b5c409200",
+  "referencedTables": [],
+  "verificationNote": "ALPHA-19 retained a dev-only CPU diagnostic of 480 neural fits and 20 purged CPCV partitions. The pre-registered candidate failed both Sharpe floors and the turnover limit on CPU. The required Colab L4 evaluation was not admitted. The sealed holdout stayed untouched with zero looks. The proposed rules describe research controls, not a production strategy or a broker or capital grant.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha19-net-sharpe-residual-allocator",
+      "description": "Train the stock-only PCA residual allocator on next-open P&L net of L1 traded notional from drifted holdings and calendar-day borrow. Use inverse GK20 and enforce dollar and PCA neutrality before scoring. Run ex-top-1 and ex-top-3 by removing the largest ex-ante risk exposures and projecting again. Report chronological refits separately from CPCV strategy ranks.",
+      "searchTerm": "alpha19_net_sharpe",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/e85d77a53062006a4dac6cd9a099cd6b5c409200/services/bayn/research/src/bayn_research/models/deep_statarb_cost_aware.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha19-causal-anniversary-holdout",
+      "description": "Use residual returns from completed months at exact annual lags and keep missing stock-months unavailable. Freeze only the one registered configuration after admissible L4 evidence clears the development gates. CPU diagnostics and low CPCV PBO alone cannot authorize a sealed look or promotion.",
+      "searchTerm": "alpha19_residual_seasonality",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/e85d77a53062006a4dac6cd9a099cd6b5c409200/services/bayn/research/src/bayn_research/models/deep_statarb_cost_aware.py"
+      ]
+    }
+  ]
+}
