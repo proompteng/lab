@@ -91,6 +91,8 @@ describe('ALPHA-50 equity-ktranche production shadow sleeve', () => {
     expect(first.parameters.sealedHoldoutLooks).toBe(0)
     expect(first.parameters.cadenceSessions).toBe(10)
     expect(first.parameters.trancheDepth).toBe(4)
+    expect(first.parameters.repairLimit).toBe(0.098)
+    expect(first.parameters.repairSteps).toBe(32)
 
     // Strict schema rejects unknown properties or unrecognized profiles.
     expect(
@@ -173,11 +175,46 @@ describe('ALPHA-50 equity-ktranche production shadow sleeve', () => {
     const cone = projectDiagonalConcentration(
       [10, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
       Array<boolean>(12).fill(true),
-      0.099,
+      0.098,
     )
-    expect(diagonalRiskShare(cone, Array<number>(12).fill(1))).toBeLessThanOrEqual(0.099 + 1e-12)
+    expect(diagonalRiskShare(cone, Array<number>(12).fill(1))).toBeLessThanOrEqual(0.098 + 1e-12)
     expect(standardizeCrossSection([1, 2, 3], [true, true, true]).reduce((a, b) => a + b, 0)).toBeCloseTo(0, 12)
     expect(buildNeutralBasis(market.risk.available, market.risk.spyBeta).length).toBe(12)
+  })
+
+  test('excluded NaN risk estimates cannot poison diagonal risk checks and match registered ALPHA-50 repair parity', () => {
+    const policy = Result.getOrThrow(defaultEquityKTranchePolicy())
+    const strategy = makeEquityKTrancheStrategy(policy)
+    const base = makeSyntheticMarket(42, { spikeIndex: 0, missingIndex: 99 })
+    const diagonalVol = [...base.risk.diagonalVol]
+    const spyBeta = [...base.risk.spyBeta]
+    diagonalVol[99] = Number.NaN
+    spyBeta[99] = Number.NaN
+
+    const decision = Result.getOrThrow(
+      strategy.decide({
+        market: {
+          ...base,
+          risk: {
+            ...base.risk,
+            diagonalVol,
+            spyBeta,
+          },
+        },
+      }),
+    )
+
+    expect(decision.weights[99]).toBe(0)
+    expect(decision.audit.maxDiagonalShare).toBeLessThanOrEqual(0.1 + 1e-9)
+    expect(diagonalRiskShare(decision.weights, diagonalVol, base.risk.available)).toBeLessThanOrEqual(0.1 + 1e-9)
+    // Exact float64 parity (< 1e-12) against Python ALPHA-50 (inner_share=0.098, max_iterations=32).
+    expect(decision.weights[0]).toBeCloseTo(0.05917922729956836, 12)
+    expect(decision.weights[1]).toBeCloseTo(0.015559665726418087, 12)
+    expect(decision.audit.maxDiagonalShare).toBeCloseTo(0.09880616218108934, 12)
+
+    // Non-finite volatility on a non-zero weight must fail closed as Infinity rather than zero.
+    expect(diagonalRiskShare([0.5, -0.5], [Number.NaN, 0.2], [true, true])).toBe(Number.POSITIVE_INFINITY)
+    expect(diagonalRiskShare([0.5, -0.5], [0, 0.2], [true, true])).toBe(Number.POSITIVE_INFINITY)
   })
 
   test('fails closed on crypto/foreign symbol injection, bad seed counts, or non-finite risk inputs', () => {

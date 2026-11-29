@@ -179,8 +179,8 @@ export const equityKTrancheParameters = Object.freeze({
   grossLimit: 1.0,
   volTarget: 0.1,
   maxDiagonalShare: 0.1,
-  repairLimit: 0.099,
-  repairSteps: 20,
+  repairLimit: 0.098,
+  repairSteps: 32,
   annualSessions: 252,
 })
 

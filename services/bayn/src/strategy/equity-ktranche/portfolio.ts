@@ -170,15 +170,27 @@ const unitGross = (w: readonly number[]): readonly number[] => {
   return w.map((v) => v / gross)
 }
 
-export const diagonalRiskShare = (weights: readonly number[], diagonalVol: readonly number[]): number => {
+export const diagonalRiskShare = (
+  weights: readonly number[],
+  diagonalVol: readonly number[],
+  available?: readonly boolean[],
+): number => {
   let maxVar = 0
   let totalVar = 0
   for (let i = 0; i < weights.length; i += 1) {
-    const term = (weights[i] ?? 0) * (diagonalVol[i] ?? 0)
+    if (available !== undefined && available[i] !== true) continue
+    const weight = weights[i] ?? 0
+    if (weight === 0) continue
+    const vol = diagonalVol[i]
+    if (!Number.isFinite(weight) || vol === undefined || !Number.isFinite(vol) || vol <= 0) {
+      return Number.POSITIVE_INFINITY
+    }
+    const term = weight * vol
     const v = term * term
     totalVar += v
     if (v > maxVar) maxVar = v
   }
+  if (!Number.isFinite(totalVar) || !Number.isFinite(maxVar)) return Number.POSITIVE_INFINITY
   return totalVar > 1e-20 ? maxVar / totalVar : 0
 }
 
@@ -321,8 +333,8 @@ export const sizeNeutralBook = (
   const hadSignal = w.some((v) => v !== 0)
 
   for (let step = 0; step < repairSteps; step += 1) {
-    if (diagonalRiskShare(w, risk.diagonalVol) <= maxDiagonalShare) break
-    const riskUnits = w.map((v, i) => v * (risk.diagonalVol[i] ?? 0))
+    if (diagonalRiskShare(w, risk.diagonalVol, risk.available) <= maxDiagonalShare) break
+    const riskUnits = w.map((v, i) => (risk.available[i] === true && v !== 0 ? v * (risk.diagonalVol[i] ?? 0) : 0))
     const cone = projectDiagonalConcentration(riskUnits, risk.available, repairLimit)
     const back = cone.map((v, i) => {
       const dv = risk.diagonalVol[i] ?? 0
@@ -331,15 +343,18 @@ export const sizeNeutralBook = (
     w = unitGross(projectNullspace(back, basis, risk.available))
   }
 
-  const finalShare = diagonalRiskShare(w, risk.diagonalVol)
+  const finalShare = diagonalRiskShare(w, risk.diagonalVol, risk.available)
   const collapsed = hadSignal && w.every((v) => v === 0)
-  if (finalShare > maxDiagonalShare + AUDIT_TOL || collapsed) {
+  if (!Number.isFinite(finalShare) || finalShare > maxDiagonalShare + AUDIT_TOL || collapsed) {
     return equityKTrancheFailure(
       `Diagonal concentration repair failed to converge (share=${finalShare.toFixed(6)}, collapsed=${String(collapsed)})`,
     )
   }
 
   const vol = forecastAnnualizedVol(w, risk.returnHistory, annualSessions)
+  if (!Number.isFinite(vol)) {
+    return equityKTrancheFailure('Forecast volatility estimate is non-finite')
+  }
   const scale = Math.min(grossLimit, volTarget / Math.max(vol, NORM_EPS))
   return Result.succeed(w.map((v) => v * scale))
 }
@@ -372,10 +387,15 @@ const auditNeutralBook = (
     sectorBetaResidual = Math.max(sectorBetaResidual, Math.abs(dot))
   }
   const forecastVol = forecastAnnualizedVol(weights, risk.returnHistory, annualSessions)
-  const maxShare = diagonalRiskShare(weights, risk.diagonalVol)
+  const maxShare = diagonalRiskShare(weights, risk.diagonalVol, risk.available)
   const dollarResidual = Math.abs(dollarSum)
 
   if (
+    !Number.isFinite(gross) ||
+    !Number.isFinite(forecastVol) ||
+    !Number.isFinite(maxShare) ||
+    !Number.isFinite(dollarResidual) ||
+    !Number.isFinite(sectorBetaResidual) ||
     gross > grossLimit + AUDIT_TOL ||
     forecastVol > volTarget + AUDIT_TOL ||
     maxShare > maxDiagonalShare + AUDIT_TOL ||
