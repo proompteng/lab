@@ -1,0 +1,21 @@
+{
+  "experiment_id": "ALPHA-21",
+  "date": "2026-11-29",
+  "git_commit": "a6e3ea024ca4f789b47765bb0d2ecfe512e1d2c6",
+  "compute_target": "colab-nvidia-l4",
+  "hypothesis": "A causal, low-turnover cash-or-long crypto factor sleeve can deliver orthogonal net alpha at spot execution costs.",
+  "universe": ["BTC", "ETH", "SOL", "AVAX", "LINK", "LTC", "BCH", "UNI", "DOGE", "AAVE", "XRP"],
+  "dev_cpcv_pbo": 0.35,
+  "dev_dsr": 0.33382277270266003,
+  "holdout_cost_surface": {
+    "sealed_holdout": {
+      "status": "untouched",
+      "looks_consumed": 0
+    }
+  },
+  "corr_vs_b0": -0.042564595584889564,
+  "corr_vs_macro_v3": -0.0006718109199079073,
+  "verdict": "NO_PROMOTION",
+  "artifact_sha256": "ea827d1635ac0d265903d1a3a3973a5f47bd9174462444038fc0f7fcd02dd51d",
+  "notes": "L4 55 trials, 20 folds per tape. Headline fields are cmom-28-cash-10-equal on extended Binance. SR at 15/25bp +1.251552/+1.194892, 13/20 folds. Best exact Alpaca lead_breakout-28-cash-10-equal SR +0.432021/+0.377919, PBO 0.75. Low correlation did not clear the gate. Zero holdout looks. Artifact hash binds the experiment report."
+}
