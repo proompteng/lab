@@ -190,7 +190,7 @@ def eligible_specs(raw):
     return sorted(eligible, key=lambda key: (_accelerator_rank(key["accelerator"]), _shape_rank(key["shape"])))
 
 
-async def allocate(workload, call, *, sleep=asyncio.sleep):
+async def allocate(workload, call, *, sleep=asyncio.sleep, courtesy_seconds=None):
     due: dict[str, float] = {}
     interval = {"create_runtime": 31.0, "execute_code": 10.25}
 
@@ -225,8 +225,29 @@ async def allocate(workload, call, *, sleep=asyncio.sleep):
                 # In particular, keep the original executionId if a long call is still running.
                 await sleep(delay)
 
+    async def check_slot():
+        active = _list_names(await retry("list_runtimes", {}))
+        while courtesy_seconds is not None and len(active) >= 2:
+            await sleep(courtesy_seconds)
+            active = _list_names(await retry("list_runtimes", {}))
+        return active
+
+    async def create(name, args):
+        if courtesy_seconds is not None and await check_slot():
+            raise ColabFailure("colab_runtimes_active", "refusing to overwrite an existing lease")
+        while True:
+            try:
+                return await retry(name, args)
+            except ColabFailure as error:
+                if courtesy_seconds is None or error.code != "colab_runtime_limit_reached":
+                    raise
+                # The bridge only lists this run's leases. A shared-account rejection is authoritative too.
+                await sleep(courtesy_seconds)
+                if await check_slot():
+                    raise ColabFailure("colab_runtimes_active", "refusing to overwrite an existing lease") from error
+
     while True:
-        if _list_names(await retry("list_runtimes", {})):
+        if await check_slot():
             raise ColabFailure("colab_runtimes_active", "refusing to overwrite an existing lease")
         specs = eligible_specs(await retry("list_runtime_specs", {}))
         if not specs:
@@ -234,7 +255,7 @@ async def allocate(workload, call, *, sleep=asyncio.sleep):
         for spec in specs:
             print(f"Requesting Colab {spec['accelerator']} {spec['shape']}", flush=True)
             receipt = await _run_attempt(
-                workload, retry, spec, create=retry, lease_minutes=LEASE_MINUTES, auto=True, sleep=sleep
+                workload, retry, spec, create=create, lease_minutes=LEASE_MINUTES, auto=True, sleep=sleep
             )
             if receipt is not None:
                 return receipt | {"runtime_spec": spec, "lease_minutes": LEASE_MINUTES, "runtimes_after_cleanup": []}

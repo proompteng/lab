@@ -52,13 +52,13 @@ def bun(*args):
     return subprocess.check_output(["bun", "--no-install", *map(str, args)], cwd=ROOT.parent)
 
 
-def register(directory: Path):
+def register(directory: Path, *, cohort_id=COHORT, member_ids=MEMBER_IDS):
     directory.mkdir(mode=0o700)
     request = directory / "cohort.json"
     write_json(
         request,
         {
-            "cohort": {"cohortId": COHORT, "memberIds": MEMBER_IDS, "alphaNumerator": 1, "alphaDenominator": 40},
+            "cohort": {"cohortId": cohort_id, "memberIds": member_ids, "alphaNumerator": 1, "alphaDenominator": 40},
             "committedAt": now(),
             "lifetimeAlphaNumerator": 1,
             "lifetimeAlphaDenominator": 40,
@@ -177,14 +177,14 @@ def validate_results(pack_path: Path, cuda: Path):
     return canonical, gpu, dates, baseline, carry, family, adv, adv_stock_count
 
 
-def shadow_input(dates, basis, carry, extra=None):
-    names = ("B0", "Macro V3") if extra is None else ("B0", "Macro V3", EXPERIMENT)
+def shadow_input(dates, basis, carry, extra=None, *, experiment=EXPERIMENT):
+    names = ("B0", "Macro V3") if extra is None else ("B0", "Macro V3", experiment)
     # Ownership labels identify mathematical sleeves, not actual broker holdings or grants.
     sleeves = [
         dict(sleeveId=name, ownedSymbols=[symbol], initialScoreMicros=score, maxWeightMicros=cap, manifestGen=0)
         for name, symbol, score, cap in zip(
             names,
-            ("B0-INDEX", "MACRO-V3-INDEX", "ALPHA42-INDEX"),
+            ("B0-INDEX", "MACRO-V3-INDEX", experiment.replace("-", "") + "-INDEX"),
             ("2000000", "1000000", "1000000"),
             ("250000", "650000", "25000"),
             strict=False,
@@ -208,7 +208,7 @@ def shadow_input(dates, basis, carry, extra=None):
     for i, (date, daily, short_rate) in enumerate(zip(dates, returns, carry, strict=True)):
         actions = incumbents if i == 0 else []
         if extra is not None and i == 1:
-            actions = [{"_tag": "AuthorizeMicroExperiment", "sleeveId": EXPERIMENT, "killEpoch": 0}]
+            actions = [{"_tag": "AuthorizeMicroExperiment", "sleeveId": experiment, "killEpoch": 0}]
         sessions.append(
             {
                 "sessionDate": str(date),
