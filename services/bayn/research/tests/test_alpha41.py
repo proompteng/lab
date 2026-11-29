@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,7 +22,7 @@ from bayn_research.experiments.alpha41_spec import (
     registration_bytes,
     training_origins,
 )
-from bayn_research.experiments.run_alpha41 import ACCELERATORS, allocate, gpu_specs
+from bayn_research.experiments.run_alpha41 import ACCELERATORS, PACKAGE, REMOTE_SRC, SOURCES, allocate, gpu_specs
 from bayn_research.kernels.xbrl_factor_ops import XbrlFact
 from bayn_research.models.alpha41_edgar import Filing, Trade, opportunistic, parse_ownership, submission_rows
 from bayn_research.models.alpha41_panel import decision_row, event_features, insider_features, original_quality
@@ -194,6 +197,28 @@ def test_preregistration_and_gpu_selection_are_exact():
         for gpu, shape in [*reversed(ACCELERATORS), ("H100", "SHAPE_HIGHMEM"), ("G4", "SHAPE_STANDARD")]
     ]
     assert [(row["accelerator"], row["shape"]) for row in gpu_specs({"runtimeSpecs": specs})] == list(ACCELERATORS)
+
+
+def test_detached_colab_package_imports_the_unmodified_canonical_evaluator(tmp_path):
+    # Match the detached launcher's cwd and import path, not the editable local installation.
+    root = tmp_path / "lease"
+    package = root / REMOTE_SRC / "bayn_research"
+    for relative in SOURCES:
+        path = package / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((PACKAGE / relative).read_bytes())
+    command = (
+        "import sys; from pathlib import Path; from bayn_research.playground import evaluate; "
+        "from bayn_research.experiments.ontology_bridge import DEFAULT_SCHEMA; "
+        "assert Path(evaluate.__file__).is_relative_to(sys.argv[1]); assert callable(evaluate.evaluate); "
+        "assert DEFAULT_SCHEMA == Path(sys.argv[1]) / 'docs/bayn/ontology/knowledge-delta.schema.json'"
+    )
+    subprocess.run(
+        [sys.executable, "-c", command, str(root)],
+        cwd=root,
+        env=dict(os.environ, PYTHONPATH=str(root / REMOTE_SRC)),
+        check=True,
+    )
 
 
 def test_risk_repair_reapplies_dollar_gross_after_redistribution():

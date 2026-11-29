@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib
 import json
 import math
 import time
@@ -33,6 +32,7 @@ from bayn_research.experiments.alpha41_spec import (
 from bayn_research.kernels import alpha35_cuda as stats
 from bayn_research.kernels.alpha41_cuda import Arm, Market, build_market, require_cuda, target_weights
 from bayn_research.models.alpha41_panel import read_panel
+from bayn_research.playground import evaluate as evaluator
 from bayn_research.playground.dev_pack import DevPack
 from bayn_research.validation.portfolio import OpeningReplay
 
@@ -122,7 +122,6 @@ def _cpcv(net, traded, design: Design) -> dict:
 
 def _canonical(panel, manifest, design, weight_bank, masks):
     """Call the unchanged playground evaluator on the checked equity-only post-warmup view."""
-    evaluator = importlib.import_module("bayn_research.playground.evaluate")
     candidate = LABELS.index(PRIMARY)
     view = {
         "equity_dates": panel["dates"][WARMUP:],

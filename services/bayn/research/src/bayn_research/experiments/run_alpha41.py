@@ -33,6 +33,7 @@ from bayn_research.playground.colab_runner import (
 )
 
 PACKAGE = Path(__file__).resolve().parents[1]
+REMOTE_SRC = "services/bayn/research/src"
 ACCELERATORS = (
     ("A100", "SHAPE_HIGHMEM"),
     ("A100", "SHAPE_STANDARD"),
@@ -44,6 +45,7 @@ LEASE = 60
 PAGE_BYTES = 24 * 1024
 OUTPUTS = ("sweep.json", "canonical.json", "paths.npz")
 SOURCES = (
+    "__init__.py",
     "data/dev_cube.py",
     "experiments/alpha35_eval.py",
     "experiments/alpha41_spec.py",
@@ -93,7 +95,7 @@ def bundle(inputs: Path, registration: Path):
         "panel.npz": (inputs / "panel.npz").read_bytes(),
         "preregistration.json": reg,
         "manifest.json": json.dumps(manifest, sort_keys=True).encode(),
-        **{f"bayn_research/{name}": raw for name, raw in sources.items()},
+        **{f"{REMOTE_SRC}/bayn_research/{name}": raw for name, raw in sources.items()},
     }
     handle = io.BytesIO()
     with zipfile.ZipFile(handle, "w") as zip_file:
@@ -290,7 +292,8 @@ with (alpha41_root / "worker.log").open("wb") as log:
     alpha41_worker = subprocess.Popen(
         [sys.executable, "-u", str(alpha41_root / "worker.py")],
         cwd=alpha41_root, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-        env=dict(os.environ, PYTHONPATH=str(alpha41_root), OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1",
+        env=dict(os.environ, PYTHONPATH=str(alpha41_root / {REMOTE_SRC!r}),
+                 OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1",
                  CUBLAS_WORKSPACE_CONFIG=":4096:8"),
     )
 print(json.dumps({{"worker_pid": alpha41_worker.pid, "started": True}}))
