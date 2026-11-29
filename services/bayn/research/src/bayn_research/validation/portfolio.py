@@ -16,6 +16,7 @@ class PortfolioPath:
     turnover: np.ndarray  # total notional traded / pre-cost NAV (all legs; no division by two)
     borrow: np.ndarray  # fraction of prior close NAV
     stale_holding_days: np.ndarray  # one per cost scenario, aggregated at report time
+    gross_contributions: np.ndarray | None = None  # (session, asset), for a selected fee tier
 
 
 class OpeningReplay:
@@ -56,8 +57,10 @@ class OpeningReplay:
         fees_bps: tuple[int, ...],
         *,
         annual_borrow: float,
-        long_only: bool,
+        long_only: bool | None,
         annual_turnover_limit: float | None = None,
+        rebalance_mask: np.ndarray | None = None,
+        contribution_fee: int | None = None,
     ) -> PortfolioPath:
         if (
             aims.shape != self.quoted.shape
@@ -68,7 +71,13 @@ class OpeningReplay:
             or (annual_turnover_limit is not None and not 0 < annual_turnover_limit <= 365)
             or np.any(np.abs(aims).sum(axis=1) > 1 + 1e-12)
             or (long_only and (np.any(aims < 0) or annual_borrow != 0))
-            or (not long_only and np.any(np.abs(aims.sum(axis=1)) > 1e-12))
+            or (long_only is False and np.any(np.abs(aims.sum(axis=1)) > 1e-12))
+            or (long_only is None and rebalance_mask is None)
+            or (
+                rebalance_mask is not None
+                and (rebalance_mask.shape != (len(aims),) or rebalance_mask.dtype != np.bool_)
+            )
+            or (contribution_fee is not None and contribution_fee not in fees_bps)
         ):
             raise ValueError("invalid fees, limits or portfolio aims")
 
@@ -80,6 +89,8 @@ class OpeningReplay:
         turnover, borrow, stale = np.zeros_like(net), np.zeros_like(net), np.zeros_like(net, dtype=bool)
         applied_target = np.zeros((len(fees), aims.shape[1]))
         applied_any = np.zeros(len(fees), dtype=bool)
+        contribution_index = None if contribution_fee is None else fees_bps.index(contribution_fee)
+        contributions = None if contribution_index is None else np.zeros_like(aims)
         for t, days in enumerate(self.days, start=1):
             borrow_usd = -np.minimum(qty_value, 0).sum(axis=1) * (annual_borrow * days / 365)
             cash -= borrow_usd
@@ -89,11 +100,15 @@ class OpeningReplay:
                 raise ValueError("non-positive opening NAV")
             held_stale = np.any((open_value != 0) & ~self.quoted[t], axis=1)
             stale[:, t] = held_stale
+            if contributions is not None:
+                contributions[t] = (open_value[contribution_index] - qty_value[contribution_index]) / nav[
+                    contribution_index
+                ]
             # Compute today's quote-filtered target first; stock books trade whenever it differs from
             # the last applied target (retrying both held-stale deferrals and quote-filtered entries
             # without drift-rebalancing while quotes remain unchanged). Crypto allows daily partial fills.
             target = np.where(self.quoted[t], aims[t - 1], 0)
-            if not long_only:
+            if long_only is False:
                 longs, shorts = target.clip(min=0), -target.clip(max=0)
                 matched = min(longs.sum(), shorts.sum())
                 target = (
@@ -103,6 +118,11 @@ class OpeningReplay:
                 )
             target_pending = (~applied_any) | np.any(applied_target != target[None, :], axis=1)
             should_trade = np.ones(len(fees), dtype=bool) if long_only else (target_pending & ~held_stale)
+            if rebalance_mask is not None:
+                event = bool(rebalance_mask[t - 1])
+                if held_stale.any() or (event and np.any((aims[t - 1] != 0) & ~self.quoted[t])):
+                    raise ValueError(f"held or targeted asset has no quote at execution row {t}")
+                should_trade = np.full(len(fees), event)
             if np.any(should_trade):
                 delta = np.where((should_trade & ~held_stale)[:, None], open_nav[:, None] * target - open_value, 0.0)
                 traded = np.abs(delta).sum(axis=1)
@@ -110,7 +130,7 @@ class OpeningReplay:
                     # Daily caps imply the 365-day cap without peeking at future NAV or blocking a full year.
                     cap = open_nav * (annual_turnover_limit / 365)
                     delta *= (cap / np.maximum(traded, cap))[:, None]
-                if long_only:
+                if long_only or (long_only is None and np.all(target >= 0) and np.all(open_value >= 0)):
                     # Buying power includes simultaneous sales but must reserve every fee.
                     buys = delta.clip(min=0).sum(axis=1)
                     sells = (-delta.clip(max=0)).sum(axis=1)
@@ -126,13 +146,17 @@ class OpeningReplay:
                 applied_any |= executed
 
             qty_value = open_value * self.intraday[t]
+            if contributions is not None:
+                contributions[t] += (qty_value[contribution_index] - open_value[contribution_index]) / nav[
+                    contribution_index
+                ]
             nav_next = cash + qty_value.sum(axis=1)
             if np.any(~np.isfinite(nav_next) | (nav_next <= 0)):
                 raise ValueError("non-positive or invalid closing NAV")
             net[:, t] = nav_next / nav - 1
             borrow[:, t] = borrow_usd / nav
             nav = nav_next
-        return PortfolioPath(net, turnover, borrow, stale)
+        return PortfolioPath(net, turnover, borrow, stale, contributions)
 
 
 def performance(returns: np.ndarray, sessions_per_year: int) -> dict[str, float | None]:

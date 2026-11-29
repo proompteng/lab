@@ -26,13 +26,18 @@ status, and duration, not requests, results, or credentials.
 
 Use `list_runtimes` before creating a runtime. Use separate sessions for isolated kernels and clean up
 unused sessions and runtimes. The gateway deterministically prefixes created `runtimeId` values with
-`run-<sha256(namespace/agentRun)[0:12]>-`, rejects runtime and session tool calls targeting resources
+`run-<sha256(namespace/agentRun/agentRunUid)[0:12]>-`, rejects runtime and session tool calls targeting resources
 outside the verified AgentRun's prefix, filters `list_runtimes` to the caller's own runtimes, and strips
 `connectionInfo` and proxy token fields from runtime responses. The five-runtime limit applies to the
 shared Colab identity across all callers, not to each AgentRun. The gateway counts listed runtimes and
 creations not yet visible to Colab's list endpoint. If creation is unconfirmed, check `list_runtimes`
 before retrying. A reservation is released after the runtime is observed, a deletion is confirmed, or
 Google definitively rejects the create.
+
+The gateway also checks explicit runtime leases at startup and once a minute. It reclaims only gateway-owned runtimes
+whose client IDs follow `bayn-exp-<unix-expiration-seconds>-<16 lowercase hex digits>` and whose lease has expired.
+An incomplete runtime listing never triggers deletion. A lease bounds the lifetime of a runtime whose client was
+killed; it does not replace explicit `delete_runtime` and empty-list verification by a finishing client.
 
 Run one replica with the `Recreate` strategy. Reservations are in memory; reconcile outstanding
 creations with Colab after an unclean restart. Do not share the gateway's Google identity with other
