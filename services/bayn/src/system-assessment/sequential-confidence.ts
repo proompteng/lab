@@ -298,6 +298,86 @@ export const computePredictableKellyBetMicros = (
   return kelly <= maxBetMicros ? kelly : maxBetMicros
 }
 
+export interface EProcessState {
+  readonly wealth: bigint
+  readonly peakWealth: bigint
+  readonly frozenQualificationWealth: bigint | undefined
+  readonly decayWealth: bigint
+  readonly peakDecayWealth: bigint
+  readonly steps: number
+}
+
+export const initialEProcessState = (initialWealth: bigint): EProcessState => ({
+  wealth: initialWealth,
+  peakWealth: initialWealth,
+  frozenQualificationWealth: undefined,
+  decayWealth: initialWealth,
+  peakDecayWealth: initialWealth,
+  steps: 0,
+})
+
+/** Exact transition from `Bayn.advanceEProcessState`, with the registered support and bet checks. */
+export const advanceEProcessState = (
+  config: {
+    readonly scale: bigint
+    readonly initialWealth: bigint
+    readonly promotionMultiplier: bigint
+    readonly returnBoundMicros: bigint
+  },
+  state: EProcessState,
+  step: SequentialBetStep,
+): Result.Result<EProcessState, SystemAssessmentError> => {
+  const { scale, initialWealth, promotionMultiplier, returnBoundMicros } = config
+  const bet = BigInt(step.betMicros)
+  const decayBet = BigInt(step.decayBetMicros)
+  const diff = BigInt(step.diffMicros)
+  const decayDiff = BigInt(step.decayDiffMicros)
+  if (bet < 0n || decayBet < 0n) {
+    return Result.fail(new SystemAssessmentError({ message: 'Sequential betting fractions must be non-negative' }))
+  }
+  if (diff > decayDiff) {
+    return Result.fail(
+      new SystemAssessmentError({
+        message: 'Conservative directed bounds require promotion diffMicros <= decayDiffMicros',
+      }),
+    )
+  }
+  if (diff < -returnBoundMicros || decayDiff > returnBoundMicros) {
+    return Result.fail(
+      new SystemAssessmentError({
+        message: `Observed return difference exceeds registered support bound ${returnBoundMicros.toString()} — contract invalidated`,
+      }),
+    )
+  }
+  const limit = scale * scale
+  if (bet * returnBoundMicros >= limit || decayBet * returnBoundMicros >= limit) {
+    return Result.fail(
+      new SystemAssessmentError({
+        message: 'Predictable bet exceeds strict positivity boundary for the registered return support',
+      }),
+    )
+  }
+
+  const wealth = stepEValue(scale, state.wealth, bet, diff)
+  const rawDecay = stepEValue(scale, state.decayWealth, decayBet, -decayDiff)
+  const decayWealth = rawDecay > initialWealth ? rawDecay : initialWealth
+  return Result.succeed({
+    wealth,
+    peakWealth: wealth > state.peakWealth ? wealth : state.peakWealth,
+    frozenQualificationWealth:
+      state.frozenQualificationWealth ??
+      (initialWealth > 0n && promotionMultiplier > 0n && wealth >= initialWealth * promotionMultiplier
+        ? wealth
+        : undefined),
+    decayWealth,
+    peakDecayWealth: decayWealth > state.peakDecayWealth ? decayWealth : state.peakDecayWealth,
+    steps: state.steps + 1,
+  })
+}
+
+export const eProcessDecayed = (initialWealth: bigint, decayMultiplier: bigint, state: EProcessState): boolean =>
+  initialWealth > 0n && decayMultiplier > 0n && state.peakDecayWealth >= initialWealth * decayMultiplier
+
 /**
  * Runs the exact Lean-verified sequential betting e-process and Page-CUSUM decay e-detector
  * on an explicit sequence of predictable steps.
@@ -311,8 +391,14 @@ export const runSequentialEProcess = (
   const initialWealth = BigInt(config.initialWealth)
   const promotionMultiplier = BigInt(config.promotionMultiplier)
   const decayMultiplier = BigInt(config.decayMultiplier)
-  const returnBound = BigInt(config.returnBoundMicros)
-  if (scale <= 0n || initialWealth <= 0n || promotionMultiplier <= 0n || decayMultiplier <= 0n || returnBound <= 0n) {
+  const returnBoundMicros = BigInt(config.returnBoundMicros)
+  if (
+    scale <= 0n ||
+    initialWealth <= 0n ||
+    promotionMultiplier <= 0n ||
+    decayMultiplier <= 0n ||
+    returnBoundMicros <= 0n
+  ) {
     return Result.fail(
       new SystemAssessmentError({
         message: 'Sequential e-process config requires strictly positive scale, wealth, thresholds, and return bound',
@@ -320,59 +406,17 @@ export const runSequentialEProcess = (
     )
   }
 
-  let wealth = initialWealth
-  let peakWealth = initialWealth
-  let frozenQualificationWealth: bigint | undefined = undefined
-  let decayWealth = initialWealth
-  let peakDecayWealth = initialWealth
-  const limit = scale * scale
-  const promoThreshold = initialWealth * promotionMultiplier
-
+  const terms = { scale, initialWealth, promotionMultiplier, returnBoundMicros }
+  let state = initialEProcessState(initialWealth)
   for (const step of steps) {
-    const bet = BigInt(step.betMicros)
-    const decayBet = BigInt(step.decayBetMicros)
-    const diff = BigInt(step.diffMicros)
-    const decayDiff = BigInt(step.decayDiffMicros)
-    if (bet < 0n || decayBet < 0n) {
-      return Result.fail(new SystemAssessmentError({ message: 'Sequential betting fractions must be non-negative' }))
-    }
-    if (diff > decayDiff) {
-      return Result.fail(
-        new SystemAssessmentError({
-          message: 'Conservative directed bounds require promotion diffMicros <= decayDiffMicros',
-        }),
-      )
-    }
-    const absDiff = diff < 0n ? -diff : diff
-    const absDecayDiff = decayDiff < 0n ? -decayDiff : decayDiff
-    if (absDiff > returnBound || absDecayDiff > returnBound) {
-      return Result.fail(
-        new SystemAssessmentError({
-          message: `Observed return difference exceeds registered support bound ${returnBound.toString()} — contract invalidated`,
-        }),
-      )
-    }
-    if (bet * returnBound >= limit || decayBet * returnBound >= limit) {
-      return Result.fail(
-        new SystemAssessmentError({
-          message: 'Predictable bet exceeds strict positivity boundary for the registered return support',
-        }),
-      )
-    }
-
-    wealth = stepEValue(scale, wealth, bet, diff)
-    if (wealth > peakWealth) peakWealth = wealth
-    if (frozenQualificationWealth === undefined && wealth >= promoThreshold) {
-      frozenQualificationWealth = wealth
-    }
-
-    const rawDecay = stepEValue(scale, decayWealth, decayBet, -decayDiff)
-    decayWealth = rawDecay > initialWealth ? rawDecay : initialWealth
-    if (decayWealth > peakDecayWealth) peakDecayWealth = decayWealth
+    const next = advanceEProcessState(terms, state, step)
+    if (Result.isFailure(next)) return Result.fail(next.failure)
+    state = next.success
   }
 
-  const promoted = peakWealth >= promoThreshold
-  const decayed = peakDecayWealth >= initialWealth * decayMultiplier
+  const { wealth, peakWealth, frozenQualificationWealth, decayWealth, peakDecayWealth } = state
+  const promoted = peakWealth >= initialWealth * promotionMultiplier
+  const decayed = eProcessDecayed(initialWealth, decayMultiplier, state)
   const status: SequentialEvidenceStatus = decayed
     ? SequentialEvidenceStatus.Decayed
     : promoted

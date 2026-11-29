@@ -1,26 +1,37 @@
 {
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "52417c9c6425239280c2da66480774796169f51c",
+  "referencedTables": [],
+  "verificationNote": "ALPHA-18B completed 13 Galactic CPU trials on 138 stocks, 5,955 periodic filings and 113,803 filed-date facts. C R126 led with Sharpe +0.640 at 5 bp and +0.567 at 10 bp. Both market shocks left pre-close shares unchanged. No promotion or sealed look. The canonical next-open replay did not qualify C R126 for sealed scoring. Of the required phase offsets, 39 could not execute through an unquoted session. The formal daily cost model returned REJECT_CAPACITY; no post-birth returns were supplied. The formal run used the original fixed-share paths before execution fees and the unrounded archive baselines. Zero sealed looks; proposal only.",
   "changes": [
     {
+      "kind": "rule",
       "description": "Size signed auction orders at prior-close marks and gross equity. Use the current close only for fills, costs, and marks. Check both a future-bar shock and a same-bar close shock at a nonzero order date.",
       "key": "alpha18b-fixed-preclose-share-orders",
-      "kind": "rule",
       "searchTerm": "preclose_fixed_share_orders",
       "sources": [
         "https://github.com/proompteng/lab/blob/c776c6c9dca5c4868e30f91155cc745a7d88b2a4/services/bayn/research/src/bayn_research/models/sec_nlp_full_eval.py"
       ]
     },
     {
+      "kind": "rule",
       "description": "Fit lexical IDF to the currently accepted 10-K Item 1 cross-section. Retain reciprocal positive-cosine edges across GICS sectors; exclude unavailable descriptions and peer returns. Do not use future filings to set active IDF.",
       "key": "alpha18b-point-in-time-lexical-tnic",
-      "kind": "rule",
       "searchTerm": "point_in_time_lexical_tnic",
       "sources": [
         "https://github.com/proompteng/lab/blob/c776c6c9dca5c4868e30f91155cc745a7d88b2a4/services/bayn/research/src/bayn_research/models/sec_nlp_lazy_prices.py"
       ]
+    },
+    {
+      "kind": "rule",
+      "key": "recursive-formal-net-log-growth",
+      "searchTerm": "recursive_formal_net_log_growth",
+      "description": "Do not substitute correlations to individual sleeves or rounded historical Sharpe for paired daily portfolio evidence. Evaluate the full trial family against the committed cohort with the unchanged modeled costs. Only actual post-birth returns can provide a stopped selector e-value.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/52417c9c6425239280c2da66480774796169f51c/services/bayn/research/src/bayn_research/playground/formal_gate.py",
+        "https://github.com/proompteng/lab/blob/52417c9c6425239280c2da66480774796169f51c/services/bayn/src/research/recursive-discovery.ts",
+        "https://github.com/proompteng/lab/pull/16637"
+      ]
     }
-  ],
-  "referencedTables": [],
-  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
-  "sourceCommit": "c776c6c9dca5c4868e30f91155cc745a7d88b2a4",
-  "verificationNote": "ALPHA-18B completed 13 Galactic CPU trials on 138 stocks, 5,955 periodic filings and 113,803 filed-date facts. C R126 led with Sharpe +0.640 at 5 bp and +0.567 at 10 bp. Both market shocks left pre-close shares unchanged. No promotion or sealed look. This is a proposal; no live catalog writes."
+  ]
 }

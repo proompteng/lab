@@ -10,11 +10,3 @@ export const errorResult = (message: string, challenge?: string): CallToolResult
   content: [{ type: 'text', text: message }],
   ...(challenge ? { _meta: { 'mcp/www_authenticate': [challenge] } } : {}),
 })
-
-export const parseJsonOrNull = (value: string) => {
-  try {
-    return value.trim() ? (JSON.parse(value) as unknown) : null
-  } catch {
-    return null
-  }
-}

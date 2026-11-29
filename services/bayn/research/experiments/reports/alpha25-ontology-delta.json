@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "1b79147172e5103a77c34f14125222b5408e38be",
+  "referencedTables": [],
+  "verificationNote": "Galactic CPU scored 18 development-only candidates on 20 masks; the native finalists had a 0.0 pre-close unit delta under both price shocks and all 18 candidates failed the formal capacity stress. Colab did not complete CUDA training. No holdout was opened. This proposal does not write to the live ontology.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha25-preclose-five-minute-orders",
+      "searchTerm": "preclose_five_minute_orders",
+      "description": "Size fixed shares with the last completed bar and pre-fill equity. Execute at the later observed bar close; never feed that price into share sizing. Compare both future-bar and execution-close shocks on nonzero orders.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/1b79147172e5103a77c34f14125222b5408e38be/services/bayn/research/src/bayn_research/experiments/alpha25_replay.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha25-ensemble-diagonal-variance-cap",
+      "searchTerm": "ensemble_diagonal_variance_cap",
+      "description": "Recheck individual diagonal-variance contribution after averaging independently capped portfolios. Cancellation can raise a surviving name share, so the cap is not inherited from ensemble members or a claim about full covariance.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/1b79147172e5103a77c34f14125222b5408e38be/services/bayn/research/src/bayn_research/models/intraday_deep_loggrowth.py"
+      ]
+    }
+  ]
+}

@@ -170,7 +170,6 @@ const Outcome = Schema.Struct({
     Schema.Struct({ stage: Text, code: Text, cause: Schema.optionalKey(Schema.Record(Schema.String, Schema.Json)) }),
   ),
 })
-export type PortfolioOutcome = typeof Outcome.Type
 
 export const PortfolioReceipt = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.multi-account-daily-sleeves-receipt.v1'),
