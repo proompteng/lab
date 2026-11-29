@@ -278,7 +278,7 @@ def test_canonical_builder_rebuilds_features_and_fits_on_perturbed_bars_and_mask
     intraday_steps = np.exp(np.cumsum(rng.normal(0.0, 0.0015, (n, m, SLOTS)), axis=-1))
     close_5m = (daily_close[..., None] * intraday_steps / intraday_steps[..., -1:]).astype(np.float32)
     vwap_5m = (close_5m * rng.uniform(0.999, 1.001, (n, m, SLOTS))).astype(np.float32)
-    vol_5m = rng.uniform(1e3, 1e4, (n, m, SLOTS)).astype(np.float32)
+    vol_5m = rng.integers(1_000, 10_000, size=(n, m, SLOTS), dtype=np.int32)
     data = {
         "dates": dates,
         "symbols": np.asarray(roster),

@@ -77,8 +77,9 @@ def _overlay_evaluator_bars(
 
     if cols > 4:
         vol_scale = _scale_ratio(bars[rows, :, 4], ref_daily[rows, :, 4]).astype(np.float32)
-        volume = data["volume"].copy()
-        volume[np.ix_(rows, intraday_cols)] *= vol_scale[..., None]
+        volume = data["volume"].astype(np.float32, copy=True)
+        sub_vol = volume[np.ix_(rows, intraday_cols)]
+        volume[np.ix_(rows, intraday_cols)] = np.where(sub_vol >= 0, sub_vol * vol_scale[..., None], sub_vol)
         perturbed["volume"] = volume
 
     perturbed_high = high.copy()
