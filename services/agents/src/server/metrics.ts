@@ -77,6 +77,19 @@ const METRICS = {
     name: 'agents_agent_run_outcomes_total',
     help: 'Count of AgentRun terminal outcomes by phase.',
   },
+  agentRunActive: {
+    name: 'agents_agentrun_active',
+    help: 'Snapshot of nonterminal AgentRuns by provider and phase.',
+  },
+  agentRunDuration: {
+    name: 'agents_agentrun_duration_seconds',
+    help: 'Elapsed duration from scheduling to terminal AgentRun status.',
+    buckets: [10, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200],
+  },
+  agentRunPodFailures: {
+    name: 'agents_agentrun_pod_failures_total',
+    help: 'Evictions and OOM kills observed on the terminal AgentRun Job pod.',
+  },
   agentRunRetentionDeletes: {
     name: 'agents_agentrun_retention_deletes_total',
     help: 'Count of terminal AgentRuns deleted by retention cleanup.',
@@ -146,6 +159,10 @@ const METRICS = {
   runnerTelemetryPublishErrors: {
     name: 'agents_runner_telemetry_publish_errors_total',
     help: 'Telemetry publish errors reported by completed runners.',
+  },
+  runnerToolCalls: {
+    name: 'agents_runner_tool_calls_total',
+    help: 'Command completions and MCP calls reported by terminal runners, partitioned by failure.',
   },
   sseConnections: {
     name: 'agents_sse_connections_total',
@@ -285,6 +302,39 @@ export const recordAgentRunOutcome = (outcome: string, attributes?: MetricsAttri
   externalMetricsSink.recordAgentRunOutcome?.(outcome, attributes)
 }
 
+export const recordAgentRunPhaseSnapshot = (
+  namespace: string,
+  runs: { provider: string | null | undefined; phase: 'Pending' | 'Queued' | 'Running' }[],
+) => {
+  for (const [key, entry] of gauges) {
+    if (key.startsWith(`${METRICS.agentRunActive.name}:`) && entry.labels.namespace === namespace) entry.value = 0
+  }
+  for (const run of runs) {
+    const labels = { namespace, provider: providerLabel(run.provider), phase: run.phase }
+    const key = metricKey(METRICS.agentRunActive, labels)
+    recordGauge(METRICS.agentRunActive, (gauges.get(key)?.value ?? 0) + 1, labels)
+  }
+}
+
+export const recordAgentRunTerminalMetrics = (input: {
+  namespace: string
+  provider?: string | null
+  runtime: string
+  outcome: 'Succeeded' | 'Failed' | 'Cancelled'
+  durationSeconds?: number
+  reason?: unknown
+}) => {
+  const { namespace, runtime, outcome, durationSeconds, reason } = input
+  const provider = providerLabel(input.provider)
+  recordAgentRunOutcome(outcome, { namespace, provider, runtime })
+  if (durationSeconds !== undefined && Number.isFinite(durationSeconds) && durationSeconds >= 0) {
+    recordHistogram(METRICS.agentRunDuration, durationSeconds, { namespace, provider, outcome })
+  }
+  if (reason === 'Evicted' || reason === 'OOMKilled') {
+    recordCounter(METRICS.agentRunPodFailures, 1, { namespace, provider, reason })
+  }
+}
+
 export const recordAgentRunRetentionDeletes = (count: number, attributes?: MetricsAttributes) => {
   if (count <= 0) return
   recordCounter(METRICS.agentRunRetentionDeletes, count, attributes)
@@ -361,6 +411,9 @@ const boundedLabel = (value: string | null | undefined, seen: Set<string>, limit
   return value
 }
 
+const runnerProviders = new Set<string>()
+const providerLabel = (provider: string | null | undefined) => boundedLabel(provider, runnerProviders, 32)
+
 const recordRunnerWeeklyQuota = (telemetry: RunnerTelemetry, nowMs: number) => {
   const { quota } = telemetry
   if (!quota) return
@@ -385,6 +438,7 @@ export const recordRunnerCompletion = (
   input: {
     outcome: 'Succeeded' | 'Failed' | 'Cancelled'
     agent?: string | null
+    provider?: string | null
     durationSeconds?: number
     model?: string | null
     effort?: string | null
@@ -395,12 +449,22 @@ export const recordRunnerCompletion = (
   const { telemetry, durationSeconds } = input
   const model = boundedLabel(telemetry?.model ?? input.model, runnerModels, 16)
   const effort = (telemetry?.effort ?? input.effort)?.trim().toLowerCase()
+  const provider = providerLabel(input.provider)
   const labels = { model, effort: !effort ? 'unknown' : runnerEfforts.has(effort) ? effort : 'other' }
 
   if (durationSeconds !== undefined && Number.isFinite(durationSeconds) && durationSeconds >= 0) {
     recordHistogram(METRICS.runnerRunDurationSeconds, durationSeconds, { ...labels, outcome: input.outcome })
   }
   if (!telemetry) return
+  if (telemetry.trajectory) {
+    const { commandTotal, commandFailed, mcpCallErrors } = telemetry.trajectory
+    const recordToolCalls = (kind: string, calls: number, failed: number) => {
+      recordCounter(METRICS.runnerToolCalls, Math.max(0, calls - failed), { provider, kind, result: 'ok' })
+      recordCounter(METRICS.runnerToolCalls, failed, { provider, kind, result: 'failed' })
+    }
+    recordToolCalls('commandExecution', commandTotal, commandFailed)
+    recordToolCalls('mcpToolCall', telemetry.mcpTools?.reduce((sum, mcp) => sum + mcp.calls, 0) ?? 0, mcpCallErrors)
+  }
   if (telemetry.usage) {
     const { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens } = telemetry.usage
     for (const [direction, tokens] of Object.entries({
@@ -409,7 +473,7 @@ export const recordRunnerCompletion = (
       output: outputTokens,
       reasoning: reasoningOutputTokens,
     })) {
-      recordCounter(METRICS.runnerTokens, tokens, { ...labels, direction })
+      recordCounter(METRICS.runnerTokens, tokens, { ...labels, provider, direction })
     }
   }
   recordCounter(METRICS.runnerTelemetryPublishErrors, telemetry.publishErrors, {
@@ -518,6 +582,7 @@ const resetMetricsForTest = () => {
   histograms.clear()
   runnerModels.clear()
   runnerAgents.clear()
+  runnerProviders.clear()
   runnerLimitIds.clear()
   for (const key of Object.keys(externalMetricsSink) as Array<keyof AgentsMetricsSink>) {
     delete externalMetricsSink[key]

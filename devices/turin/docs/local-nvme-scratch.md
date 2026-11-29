@@ -39,7 +39,7 @@ before preparing any change.
 | New general `local-path` allocations  | `/var/local-path-provisioner`   | Local-path provisioner, on the large system NVMe                                                                     |
 | New `local-path-ci-amd64` allocations | `/var/lib/kubelet/ci-amd64`     | CI scratch directory, on the same system filesystem                                                                  |
 | Explicit retained Intel workloads     | `/var/mnt/turin-nvme-intel`     | Existing bound paths, including `bayn/data-ledger-0`; dedicated Bayn WAL allocation uses its `bayn-wal` subdirectory |
-| Explicit retained Transcend workloads | `/var/mnt/turin-nvme-transcend` | Existing workload-owned paths and static volumes                                                                     |
+| Explicit retained Transcend workloads | `/var/mnt/turin-nvme-transcend` | Existing workload-owned paths and static volumes, including `kafka/data-kafka-pool-b-5` and `restate/storage-restate-0` (`restate/` subdirectory, retained `local-path` PV) |
 | Retained `bayn/data-ledger-1`         | `/var/mnt/tigerbeetle`          | Static PV and Omni `UserVolumeConfig/tigerbeetle`, with `volumeType: directory`                                      |
 
 The large system NVMe's persistent XFS `EPHEMERAL` volume is mounted at `/var`; its observed

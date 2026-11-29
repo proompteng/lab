@@ -12,7 +12,7 @@ The chart is published on Artifact Hub:
 
 - Artifact Hub: <https://artifacthub.io/packages/helm/agents/agents>
 - OCI chart: `oci://ghcr.io/proompteng/charts/agents`
-- Current chart version: `0.11.0`
+- Current chart version: `0.11.1`
 
 ## AgentRun memory
 
@@ -145,7 +145,7 @@ Install:
 
 ```bash
 helm upgrade --install agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.11.0 \
+  --version 0.11.1 \
   --namespace agents \
   --values agents-values.yaml \
   --wait
@@ -169,7 +169,7 @@ same HTTP port.
 Run the chart smoke examples from the published package:
 
 ```bash
-helm pull oci://ghcr.io/proompteng/charts/agents --version 0.11.0 --untar
+helm pull oci://ghcr.io/proompteng/charts/agents --version 0.11.1 --untar
 
 kubectl -n agents apply -f agents/examples/agentprovider-smoke.yaml
 kubectl -n agents apply -f agents/examples/agent-smoke.yaml
@@ -223,7 +223,7 @@ That is deliberate. The chart should be safe to install into a namespace and the
 
 ```bash
 helm template agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.11.0 \
+  --version 0.11.1 \
   --namespace agents \
   --values agents-values.yaml
 ```
@@ -234,7 +234,7 @@ The chart includes an opt-in test Pod that curls the in-cluster health endpoint 
 
 ```bash
 helm upgrade --install agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.11.0 \
+  --version 0.11.1 \
   --namespace agents \
   --values agents-values.yaml \
   --set tests.enabled=true \
@@ -419,6 +419,11 @@ metrics:
 
 The ServiceMonitor scrapes the control-plane metrics Service. With `controllers.enabled: true`, it also scrapes a
 separate controller-only ClusterIP Service so the dashboard receives controller metrics such as queue snapshots.
+
+Set `telemetry.otlpEndpoint` to export controller lifecycle spans over OTLP/HTTP. Set
+`telemetry.runnerTracingEnabled: true` to pass that endpoint to standard Codex Job runners as well.
+Allow egress from those Job pods only to the chosen trace receiver. The runner batches tool and turn spans
+and continues even if the receiver is unavailable.
 
 ### Network Policy
 

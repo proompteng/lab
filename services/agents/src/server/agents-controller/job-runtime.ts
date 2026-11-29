@@ -1089,6 +1089,7 @@ export const submitJobRun = async (
 
   const configVolumeMounts = [] as Record<string, unknown>[]
   const volumes = [...volumeSpecs]
+  const diskScratch: string[] = []
 
   if (usesStandardRunner) {
     const declaredMounts = [...volumeMounts, ...(vcsRuntime?.volumeMounts ?? [])]
@@ -1107,7 +1108,9 @@ export const submitJobRun = async (
       ) {
         continue
       }
-      const emptyDir = useDiskScratch && mountPath !== '/tmp' ? { sizeLimit: `${sizeGiB}Gi` } : tmpfs(sizeGiB)
+      const diskBacked = useDiskScratch && mountPath !== '/tmp'
+      const emptyDir = diskBacked ? { sizeLimit: `${sizeGiB}Gi` } : tmpfs(sizeGiB)
+      if (diskBacked) diskScratch.push(mountPath)
       volumes.push({ name, spec: { emptyDir } })
       volumeMounts.push({ name, mountPath })
     }
@@ -1376,6 +1379,7 @@ export const submitJobRun = async (
     ? (
         [
           { name: 'AGENT_RUN_NAMESPACE', value: namespace },
+          { name: 'AGENT_RUN_NAME', value: runName },
           { name: 'AGENT_RUN_UID', value: runUid },
           { name: 'AGENT_RUN_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
         ] satisfies EnvVar[]
@@ -1384,12 +1388,25 @@ export const submitJobRun = async (
   const steeringEnv: EnvVar[] = steeringUrl
     ? (
         [
-          { name: 'AGENT_RUN_NAME', value: runName },
           { name: 'AGENTS_STEERING_RUNNER_URL', value: steeringUrl },
           { name: 'AGENTS_STEERING_TOKEN_PATH', value: STEERING_TOKEN_PATH },
         ] satisfies EnvVar[]
       ).filter((entry) => !providerEnvNames.has(entry.name))
     : []
+  const ephemeralLimit = resourceQuantityBytes(resources.limits?.['ephemeral-storage'])
+  const otlpEndpoint = process.env.AGENTS_CODEX_RUNNER_OTLP_ENDPOINT?.trim()
+  const trajectoryEnv: EnvVar[] =
+    runnerAdapterType === 'codex-app-server'
+      ? (
+          [
+            ...(usesStandardRunner && otlpEndpoint
+              ? [{ name: 'OTEL_EXPORTER_OTLP_ENDPOINT', value: otlpEndpoint }]
+              : []),
+            ...(diskScratch.length ? [{ name: 'AGENTS_RUNNER_DISK_SCRATCH', value: diskScratch.join(',') }] : []),
+            ...(ephemeralLimit > 0 ? [{ name: 'AGENTS_RUNNER_DISK_LIMIT_BYTES', value: String(ephemeralLimit) }] : []),
+          ] satisfies EnvVar[]
+        ).filter((entry) => !providerEnvNames.has(entry.name))
+      : []
 
   const jobPodSpec: Record<string, unknown> = {
     serviceAccountName: serviceAccount,
@@ -1406,6 +1423,7 @@ export const submitJobRun = async (
           { name: 'AGENT_RUNNER_SPEC_PATH', value: '/workspace/agent-runner.json' },
           ...(usesControllerAuthSecret ? [{ name: 'CODEX_HOME', value: codexHomePath }] : []),
           ...runIdentityEnv,
+          ...trajectoryEnv,
           ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
           ...env,
           ...steeringEnv,
