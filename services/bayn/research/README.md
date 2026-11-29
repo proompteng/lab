@@ -259,7 +259,8 @@ Read the [preregistration](experiments/reports/alpha39-preregistration.md) first
 the registered SIP development export and EDGAR collector. Do not use the generic multi-asset pack for this study:
 the stock-only input contains all 138 equity columns, no crypto rows, and two aligned incumbent return streams.
 The separate sealed tape is not an input. The initial [Colab conformance](experiments/reports/alpha39-colab-conformance.md)
-records input and encoder checks, not a portfolio result.
+records input and encoder checks. The [development report](experiments/reports/alpha39-colab-development.md)
+records the complete L4 fallback sweep and the no-promotion decision.
 
 1. From the Bayn service directory run
    `bun --no-install research/scripts/alpha14-inputs.ts alpha28 "$WORK/market.json.gz" "$WORK/rth.tsv"`.
@@ -278,8 +279,9 @@ records input and encoder checks, not a portfolio result.
    ```
 
 The Colab command binds the source and input hashes, uses native CUDA BF16, and tears down the owned session and
-runtime even after an error. Use no CPU scoring substitute. The stock-only adapter supplies verified data to the
-unmodified `bayn-playground evaluate` engine with quote deferral. The ordinary CLI pack contract requires crypto
+runtime even after an error. Allocation eligibility is not a precision guarantee: the hardware probe rejects
+devices without native BF16 before uploading inputs. Use no CPU scoring substitute. The stock-only adapter
+supplies verified data to the unmodified `bayn-playground evaluate` engine with quote deferral. The ordinary CLI pack contract requires crypto
 members and cannot directly load this equity-only archive. The GPU phase replay and canonical replay use the same
 next-open fee, borrow, and deferral policy and compare their selected paths. No run grants capital authority.
 
