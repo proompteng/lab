@@ -181,6 +181,19 @@ def test_canonical_review_pack_admits_only_equity_prices(tmp_path):
     assert pq.read_schema(path / "intraday.parquet").names == ["timestamp"]
 
 
+def test_canonical_strategy_loads_the_entire_trial_family(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    from bayn_research.experiments import alpha47_worker
+    from bayn_research.playground.cli import _load_strategy
+
+    monkeypatch.setattr(alpha47_worker, "_builders", SimpleNamespace(build=lambda index, *_: index))
+    strategy = tmp_path / "strategy.py"
+    strategy.write_text(alpha47_worker.STRATEGY, encoding="ascii")
+    trials, _ = _load_strategy(strategy)
+    assert tuple(trials) == LABELS
+    assert [build(None, None, None, None) for build in trials.values()] == list(range(len(LABELS)))
+
+
 def test_formal_workload_validation_rejects_missing_draws_or_lookahead():
     from bayn_research.experiments.alpha47_formal import verify_run_row
 

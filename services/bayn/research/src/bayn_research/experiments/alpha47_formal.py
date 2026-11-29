@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import math
+import re
 import subprocess
 from functools import partial
 from pathlib import Path
@@ -71,7 +72,10 @@ def read_json(path):
 
 def verify_source(binding):
     commit = binding["source_commit"]
-    subprocess.run(["git", "merge-base", "--is-ancestor", commit, "HEAD"], cwd=ROOT, check=True)
+    if not re.fullmatch(r"[a-f0-9]{40}", commit):
+        raise ValueError("expected the complete scored Git commit")
+    # A squash merge need not preserve ancestry. Read and hash the scored Git object itself.
+    subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=ROOT, check=True)
 
     def git_file(path):
         return subprocess.check_output(["git", "show", f"{commit}:{path}"], cwd=ROOT)
@@ -322,8 +326,8 @@ def evaluate(pack, inputs, cuda, registry, output):
         raw = bun(DISCOVERY, request, "--registry", lookup)
         result = json.loads(raw)
         if (
-            result["grantsLiveCapitalAuthority"]
-            or result["prospectivePromoted"]
+            result["grantsLiveCapitalAuthority"] is not False
+            or result["prospectivePromoted"] is not False
             or result["prospectiveSelectorEValue"] is not None
         ):
             raise ValueError("retrospective evidence cannot confer authority or supply prospective e-BH")
@@ -414,10 +418,13 @@ def evaluate(pack, inputs, cuda, registry, output):
 
 def publish(cuda, registry, output, index):
     transport, formal = read_json(cuda / "transport.json"), read_json(output / "formal.json")
+    preregistration = REGISTRATION.read_bytes()
     if (
         formal["canonical_sha256"] != sha256_file(cuda / "canonical.json")
         or formal["registry_sha256"] != sha256_file(registry / "registry.json")
         or any(sha256_file(cuda / name) != digest for name, digest in transport["files"].items())
+        or hashlib.sha256(preregistration).hexdigest()
+        != read_json(cuda / "gpu.json")["binding"]["preregistration_sha256"]
     ):
         raise ValueError("cannot publish changed evidence")
     prefix = f"bayn-research-results/{EXPERIMENT}"
@@ -437,7 +444,7 @@ def publish(cuda, registry, output, index):
     files["born_at"] = (registry / "born-at.txt").read_text().strip()
     data = gzip.compress(json.dumps(files, sort_keys=True, allow_nan=False).encode(), mtime=0)
     artifacts["formal"] = upload(data, prefix, "formal.json.gz", "application/gzip")
-    artifacts["preregistration"] = upload(REGISTRATION.read_bytes(), prefix, "preregistration.json", "application/json")
+    artifacts["preregistration"] = upload(preregistration, prefix, "preregistration.json", "application/json")
     write_json(index, artifacts)
     return artifacts
 

@@ -43,9 +43,7 @@ from bayn_research.validation.portfolio import OpeningReplay, performance
 
 PRIMARY_INDEX = LABELS.index(PRIMARY)
 XBRL_ARMS = [i for i, label in enumerate(LABELS) if label.startswith("res_tug_xbrl/")]
-STRATEGY = """+from bayn_research.experiments.alpha47_worker import canonical_trials
-TRIALS = canonical_trials()
-"""
+STRATEGY = "from bayn_research.experiments.alpha47_worker import canonical_trials\nTRIALS = canonical_trials()\n"
 _builders = None
 
 
@@ -345,6 +343,7 @@ def run(root: Path, binding: dict):
     torch.backends.cuda.matmul.allow_tf32 = False
     if json.loads((root / "preregistration.json").read_bytes()) != registration():
         raise ValueError("ALPHA-47 worker preregistration mismatch")
+    compile(STRATEGY, "strategy.py", "exec")
     panel = load_panel(root / "panel.npz", binding["panel_sha256"])
     started = time.monotonic()
     device = torch.device("cuda:0")

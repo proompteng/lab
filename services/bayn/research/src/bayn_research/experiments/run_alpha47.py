@@ -38,6 +38,7 @@ WORKER_SOURCES = (
 OUTPUTS = ("canonical.json", "gpu.json", "phases.npz", "checkpoint.npz", "progress.log")
 MAX_RESULT = 4 * 1024**2
 STATUS = STATUS_CELL.replace("alpha42_worker", "alpha47_worker")
+UPLOAD_CHUNKS_PER_CELL = 3  # 3 x 180 KiB base64-encoded plus write statements stays below 786 KiB.
 
 
 def bundle(inputs, registry):
@@ -166,8 +167,11 @@ async def run_colab(inputs, registry, output):
     async def workload(execute):
         # Leave room for the scoped bridge's session and runtime finalizers.
         async with asyncio.timeout((LEASE_MINUTES - 2) * 60):
-            for i, chunk in enumerate(payload.chunks(), start=1):
-                await execute(chunk)
+            chunks = tuple(payload.chunks())
+            for start in range(0, len(chunks), UPLOAD_CHUNKS_PER_CELL):
+                end = min(start + UPLOAD_CHUNKS_PER_CELL, len(chunks))
+                await execute("".join(chunks[start:end]))
+                i = end
                 if i % 6 == 0 or i == payload.chunk_count:
                     print(f"ALPHA-47 uploaded {i}/{payload.chunk_count} dev chunks", flush=True)
             pid = json.loads((await execute(launcher(payload, binding, members)))["stdout"])["pid"]
