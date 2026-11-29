@@ -789,4 +789,75 @@ describe('createColabRuntimePolicy security isolation', () => {
     expect(recovered.isError).toBe(true)
     expect(created).toHaveLength(4)
   })
+
+  it('aborts a queued waiter behind a sleeping predecessor immediately and frees its concurrency slot', async () => {
+    let clock = 10_000
+    const created: string[] = []
+    let releaseFirstSleep!: () => void
+    let notifyFirstSleepStarted!: () => void
+    const firstSleepStarted = new Promise<void>((resolve) => {
+      notifyFirstSleepStarted = resolve
+    })
+    const firstSleepGate = new Promise<void>((resolve) => {
+      releaseFirstSleep = resolve
+    })
+    let sleepCount = 0
+
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes')
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      if (name === 'create_runtime') {
+        created.push(String(args.runtimeId))
+        return { isError: true, content: [{ type: 'text', text: 'Precondition check failed.' }] }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+
+    const call = createColabRuntimePolicy(upstream, 2, {
+      now: () => clock,
+      rateLimits: {
+        createRuntimePerMinute: 1,
+        windowMs: 62_000,
+        sleep: async (ms, signal) => {
+          signal.throwIfAborted()
+          sleepCount += 1
+          if (sleepCount === 1) {
+            notifyFirstSleepStarted()
+            await firstSleepGate
+            signal.throwIfAborted()
+          }
+          clock += ms
+        },
+      },
+    })
+
+    // Consume the 1/min slot.
+    await call('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    expect(created).toEqual([`${prefixA}rt1`])
+
+    // rt2 takes concurrency slot 1/2 and blocks inside sleep.
+    const rt2Promise = call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runA)
+    await firstSleepStarted
+
+    // rt3 takes concurrency slot 2/2 and queues behind rt2 in the limiter.
+    const rt3Abort = new AbortController()
+    const rt3Promise = call('create_runtime', { runtime: {}, runtimeId: 'rt3' }, { signal: rt3Abort.signal }, runB)
+    // Allow rt3's admission check to complete so it sits queued in the rate limiter.
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Abort rt3 while rt2 is still blocked in sleep: rt3 must reject immediately and free slot 2/2.
+    rt3Abort.abort(new DOMException('client cancelled', 'AbortError'))
+    await expect(rt3Promise).rejects.toThrow()
+
+    // rt4 can now claim slot 2/2 immediately instead of hitting colab_runtime_limit_reached.
+    const rt4Promise = call('create_runtime', { runtime: {}, runtimeId: 'rt4' }, context(), runB)
+
+    // Unblock rt2 so both rt2 and rt4 finish in order without rt3 ever calling upstream.
+    releaseFirstSleep()
+    const [rt2Result, rt4Result] = await Promise.all([rt2Promise, rt4Promise])
+    expect(rt2Result.isError).toBe(true)
+    expect(rt4Result.isError).toBe(true)
+    expect(created).toEqual([`${prefixA}rt1`, `${prefixA}rt2`, `${prefixB}rt4`])
+  })
 })

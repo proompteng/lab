@@ -102,6 +102,13 @@ const abortableSleep = (ms: number, signal: AbortSignal) =>
     signal.addEventListener('abort', onAbort, { once: true })
   })
 
+type LimiterWaiter = {
+  signal: AbortSignal
+  resolve: () => void
+  reject: (reason: unknown) => void
+  onAbort: () => void
+}
+
 const createSlidingWindowLimiter = (
   limit: number | undefined,
   windowMs: number,
@@ -110,29 +117,66 @@ const createSlidingWindowLimiter = (
 ) => {
   if (!limit || limit <= 0) return async (_signal: AbortSignal) => undefined
   const timestamps: number[] = []
-  let queue = Promise.resolve()
-  return async (signal: AbortSignal) => {
-    const turn = queue.then(async () => {
-      for (;;) {
-        signal.throwIfAborted()
-        const current = now()
-        while (timestamps.length > 0 && current - timestamps[0]! >= windowMs) {
-          timestamps.shift()
-        }
-        if (timestamps.length < limit) {
-          timestamps.push(current)
-          return
-        }
-        const waitMs = Math.max(1, timestamps[0]! + windowMs - current)
-        await sleep(waitMs, signal)
+  const waiters: LimiterWaiter[] = []
+  let active = false
+
+  const drain = () => {
+    while (!active && waiters.length > 0) {
+      const next = waiters.shift()!
+      next.signal.removeEventListener('abort', next.onAbort)
+      if (next.signal.aborted) {
+        next.reject(next.signal.reason)
+        continue
       }
-    })
-    queue = turn.then(
-      () => undefined,
-      () => undefined,
-    )
-    await turn
+      active = true
+      void (async () => {
+        try {
+          for (;;) {
+            next.signal.throwIfAborted()
+            const current = now()
+            while (timestamps.length > 0 && current - timestamps[0]! >= windowMs) {
+              timestamps.shift()
+            }
+            if (timestamps.length < limit) {
+              timestamps.push(current)
+              next.resolve()
+              return
+            }
+            const waitMs = Math.max(1, timestamps[0]! + windowMs - current)
+            await sleep(waitMs, next.signal)
+          }
+        } catch (error) {
+          next.reject(error)
+        } finally {
+          active = false
+          drain()
+        }
+      })()
+    }
   }
+
+  return (signal: AbortSignal) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason)
+        return
+      }
+      const waiter: LimiterWaiter = {
+        signal,
+        resolve,
+        reject,
+        onAbort: () => {
+          const index = waiters.indexOf(waiter)
+          if (index !== -1) {
+            waiters.splice(index, 1)
+            reject(signal.reason)
+          }
+        },
+      }
+      signal.addEventListener('abort', waiter.onAbort, { once: true })
+      waiters.push(waiter)
+      drain()
+    })
 }
 
 const forbidden = () =>
