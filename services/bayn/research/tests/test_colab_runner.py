@@ -9,8 +9,18 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from mcp.shared.exceptions import McpError
+from mcp.types import ErrorData
 
-from bayn_research.playground.colab_runner import MAX_EXTRA_BYTES, ColabFailure, Payload, payload_for, run_payload
+from bayn_research.playground.colab_runner import (
+    MAX_CHUNK_BYTES,
+    MAX_EXTRA_BYTES,
+    ColabFailure,
+    Payload,
+    _mcp_failure,
+    payload_for,
+    run_payload,
+)
 from bayn_research.playground.dev_pack import build_pack, sha256_file
 
 DATES = np.array(["2023-12-28", "2023-12-29"])
@@ -190,6 +200,7 @@ async def _no_delay(_):
     [
         ("auto", ("T4", "L4", "A100"), (), ["A100"]),
         ("auto", ("T4", "L4", "A100"), ("FAILED_PRECONDITION",), ["A100", "L4"]),
+        ("auto", ("T4", "L4", "A100"), ("RESOURCE_EXHAUSTED",), ["A100", "L4"]),
         ("auto", ("T4",), (), ["T4"]),
         ("L4", ("A100", "L4"), (), ["L4"]),
         ("A100", ("A100", "L4"), (), ["A100"]),
@@ -227,7 +238,7 @@ def test_eligible_gpu_choice_and_owned_runtime_cleanup(tmp_path, monkeypatch, re
             False,
             False,
             "colab_runtime_creation_unconfirmed",
-            ["A100", "A100"],
+            ["A100"],
         ),
         ("auto", ("A100", "L4"), (), True, False, "colab_execution_failed", ["A100"]),
     ],
@@ -254,3 +265,69 @@ def test_invalid_leases_never_reach_colab(tmp_path, minutes):
     with pytest.raises(ValueError, match=r"1\.\.60 minutes"):
         asyncio.run(run_payload(payload, fake.call, lease_minutes=minutes))
     assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("local", "upstream", "message", "expected"),
+    [
+        ("colab_upstream_error", "RATE_LIMITED", "upstream", "RATE_LIMITED"),
+        ("colab_upstream_error", None, "Colab returned HTTP 429.", "RATE_LIMITED"),
+        ("colab_upstream_error", "FAILED_PRECONDITION", "upstream", "FAILED_PRECONDITION"),
+        ("colab_runtime_creation_unconfirmed", "FAILED_PRECONDITION", "upstream", "colab_runtime_creation_unconfirmed"),
+    ],
+)
+def test_structured_rpc_status_preserves_rate_limits_and_creation_uncertainty(local, upstream, message, expected):
+    error = McpError(ErrorData(code=-32000, message=message, data={"code": local, "errorCode": upstream}))
+    assert _mcp_failure(error).code == expected
+
+
+def test_rate_limited_chunk_retries_with_same_execution_id_and_long_backoff(tmp_path):
+    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    fake = FakeColab(payload, ("L4",))
+    attempted = []
+    delays = []
+
+    async def call(name, args):
+        if name == "execute_code":
+            attempted.append(args)
+            if len(attempted) <= 3:
+                raise ColabFailure("RATE_LIMITED")
+        return await fake.call(name, args)
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    assert asyncio.run(run_payload(payload, call, sleep=sleep))["runtimes_after_cleanup"] == []
+    assert delays == [15, 30, 60]
+    assert attempted[:4] == [attempted[0]] * 4
+    assert attempted[4]["executionId"] != attempted[0]["executionId"]
+
+
+@pytest.mark.parametrize(
+    ("chunks", "interval", "seconds", "pause_after"), [(6, 6, 10, []), (13, 6, 10, [6, 12]), (8, 3, 5, [3, 6])]
+)
+def test_long_transfers_pause_at_chunk_boundaries(tmp_path, chunks, interval, seconds, pause_after):
+    base = payload_for(build_pack(tmp_path, synthetic=True))
+    raw = bytes(chunks * 1024)
+    payload = replace(base, packed=raw, chunk_bytes=1024, chunk_pause_every=interval, chunk_pause_seconds=seconds)
+    fake = FakeColab(payload, ("L4",))
+    delays = []
+
+    async def sleep(delay):
+        delays.append((delay, sum(name == "execute_code" for name, _ in fake.calls)))
+
+    assert payload.chunk_count == chunks
+    assert asyncio.run(run_payload(payload, fake.call, sleep=sleep))["runtimes_after_cleanup"] == []
+    assert delays == [(seconds, at) for at in pause_after]
+
+
+def test_large_chunks_are_opt_in_and_still_fit_a_four_mib_request():
+    raw = bytes(MAX_CHUNK_BYTES + 1)
+    payload = Payload(raw, hashlib.sha256(raw).hexdigest(), "2023-12-29", 1)
+    large = replace(payload, chunk_bytes=MAX_CHUNK_BYTES)
+    assert payload.chunk_count > large.chunk_count == 2
+    for code in large.chunks():
+        # The remaining JSON-RPC envelope contains only small fixed-size identifiers.
+        assert len(json.dumps({"code": code}).encode()) + 2048 < 4 * 1024 * 1024
+    with pytest.raises(ValueError, match="chunk size"):
+        replace(payload, chunk_bytes=MAX_CHUNK_BYTES + 1)

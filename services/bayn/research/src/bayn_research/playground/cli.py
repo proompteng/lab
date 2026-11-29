@@ -70,6 +70,13 @@ def main() -> None:
     colab.add_argument("--accelerator", default="L4", help="exact device, or auto for eligible A100, L4, then T4")
     colab.add_argument("--lease-minutes", type=int, help="runtime lease, 1..60 minutes (default 30)")
     colab.add_argument(
+        "--chunk-bytes", type=int, help="raw bytes per chunk (default 180 KiB; larger needs a 4 MiB gateway)"
+    )
+    colab.add_argument(
+        "--chunk-pause-every", type=int, help="pause after this many chunks in long transfers (default 6)"
+    )
+    colab.add_argument("--chunk-pause-seconds", type=int, help="seconds per pause, 0 disables pacing (default 10)")
+    colab.add_argument(
         "--extra-npz",
         type=Path,
         help="dev-only NPZ, up to 64 MiB: ISO dates and session-major numeric tensors exposed as daily['extra']",
@@ -128,7 +135,12 @@ def _run(args: argparse.Namespace) -> None:
 
         pack = _pack(args)
         program = args.program.read_text(encoding="utf-8") if args.program is not None else None
-        payload = payload_for(pack, program, repetitions=args.repetitions, extra_npz=args.extra_npz)
+        transfer = {
+            name: value
+            for name in ("chunk_bytes", "chunk_pause_every", "chunk_pause_seconds")
+            if (value := getattr(args, name)) is not None
+        }
+        payload = payload_for(pack, program, repetitions=args.repetitions, extra_npz=args.extra_npz, **transfer)
         if args.emit:
             _write_json(emit_payload(payload, args.emit), args.output)
         else:

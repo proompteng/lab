@@ -29,9 +29,13 @@ from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF
 from bayn_research.playground.dev_pack import DAILY_KEYS, DevPack, load_daily
 
 CHUNK_BYTES = 180 * 1024  # 240 KiB Base64 leaves space for JSON under the 256 KiB gateway ceiling.
+MAX_CHUNK_BYTES = (4 * 1024 * 1024 - 16 * 1024) * 3 // 4  # Opt in only on a 4 MiB gateway.
+CHUNK_PAUSE_EVERY = 6
+CHUNK_PAUSE_SECONDS = 10
 DEFAULT_LEASE_MINUTES = 30
 MAX_LEASE_MINUTES = 60
 AUTO_ACCELERATORS = ("A100", "L4", "T4")
+ALLOCATION_REJECTIONS = {"FAILED_PRECONDITION", "RESOURCE_EXHAUSTED"}
 MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 MAX_EXTRA_BYTES = 64 * 1024 * 1024
 MAX_PROGRAM_BYTES = 128 * 1024
@@ -61,14 +65,33 @@ class Payload:
     max_date: str
     repetitions: int
     has_extra: bool = False
+    chunk_bytes: int | None = None
+    chunk_pause_every: int = CHUNK_PAUSE_EVERY
+    chunk_pause_seconds: int = CHUNK_PAUSE_SECONDS
+
+    def __post_init__(self) -> None:
+        if self.chunk_bytes is not None and (
+            type(self.chunk_bytes) is not int or not 1 <= self.chunk_bytes <= MAX_CHUNK_BYTES
+        ):
+            raise ValueError(f"Colab chunk size must be 1..{MAX_CHUNK_BYTES} bytes")
+        if type(self.chunk_pause_every) is not int or self.chunk_pause_every < 1:
+            raise ValueError("Colab chunk pause interval must be a positive chunk count")
+        if type(self.chunk_pause_seconds) is not int or not 0 <= self.chunk_pause_seconds <= 60:
+            raise ValueError("Colab chunk pause must be 0..60 seconds")
 
     @property
     def remote_path(self) -> str:
         return f"/tmp/bayn-{self.sha256}.zip"
 
+    @property
+    def chunk_count(self) -> int:
+        size = self.chunk_bytes or CHUNK_BYTES
+        return (len(self.packed) + size - 1) // size
+
     def chunks(self) -> Iterator[str]:
-        for start in range(0, len(self.packed), CHUNK_BYTES):
-            chunk = base64.b64encode(self.packed[start : start + CHUNK_BYTES]).decode("ascii")
+        size = self.chunk_bytes or CHUNK_BYTES
+        for start in range(0, len(self.packed), size):
+            chunk = base64.b64encode(self.packed[start : start + size]).decode("ascii")
             # Absolute writes make a repeated execution safe even after a lost response.
             mode = "w+b" if start == 0 else "r+b"
             yield (
@@ -196,7 +219,14 @@ def _load_extra(raw: bytes, cutoff: str, max_bytes: int) -> dict:
 
 
 def payload_for(
-    pack: DevPack, program: str | None = None, *, repetitions: int = 3, extra_npz: Path | None = None
+    pack: DevPack,
+    program: str | None = None,
+    *,
+    repetitions: int = 3,
+    extra_npz: Path | None = None,
+    chunk_bytes: int | None = None,
+    chunk_pause_every: int = CHUNK_PAUSE_EVERY,
+    chunk_pause_seconds: int = CHUNK_PAUSE_SECONDS,
 ) -> Payload:
     source = (pack.path / "daily.npz").read_bytes()
     daily = load_daily(pack, payload=source)
@@ -230,7 +260,16 @@ def payload_for(
         with zipfile.ZipFile(packed, "a") as bundle:
             bundle.writestr(zipfile.ZipInfo("extra.npz"), extra)
     raw = packed.getvalue()
-    return Payload(raw, hashlib.sha256(raw).hexdigest(), max_date, repetitions, has_extra=extra is not None)
+    return Payload(
+        raw,
+        hashlib.sha256(raw).hexdigest(),
+        max_date,
+        repetitions,
+        has_extra=extra is not None,
+        chunk_bytes=chunk_bytes,
+        chunk_pause_every=chunk_pause_every,
+        chunk_pause_seconds=chunk_pause_seconds,
+    )
 
 
 def _colab_status(text: str) -> str:
@@ -241,13 +280,29 @@ def _colab_status(text: str) -> str:
     )
     if status:
         return status[0]
-    if re.search(
-        r"precondition check failed|quota exceeded|usage limit|cannot assign|no available (?:gpu|runtime|backend)",
-        text,
-        re.I,
-    ):
+    if re.search(r"HTTP 429|too many requests|rate limit(?:ed| exceeded)", text, re.I):
+        return "RATE_LIMITED"
+    if re.search(r"quota exceeded|usage limit|insufficient compute units", text, re.I):
+        return "RESOURCE_EXHAUSTED"
+    if re.search(r"precondition check failed|cannot assign|no available (?:gpu|runtime|backend)", text, re.I):
         return "FAILED_PRECONDITION"
     return "colab_tool_error"
+
+
+def _mcp_failure(exc: McpError) -> ColabFailure:
+    data = exc.error.data
+    if isinstance(data, dict):
+        code = _colab_status(str(data.get("code")))
+        if code == "colab_runtime_creation_unconfirmed":
+            return ColabFailure(code)
+        upstream = _colab_status(str(data.get("errorCode")))
+        if upstream != "colab_tool_error":
+            return ColabFailure(upstream)
+        if code != "colab_tool_error":
+            if code == "colab_upstream_error" and _colab_status(exc.error.message) == "RATE_LIMITED":
+                return ColabFailure("RATE_LIMITED")
+            return ColabFailure(code)
+    return ColabFailure(_colab_status(exc.error.message))
 
 
 def emit_payload(payload: Payload, directory: Path) -> dict:
@@ -265,6 +320,8 @@ def emit_payload(payload: Payload, directory: Path) -> dict:
         "launcher": "launcher.py",
         "launcher_bytes": len(launcher.encode()),
         "chunks": transfers,
+        "chunk_pause_every": payload.chunk_pause_every,
+        "chunk_pause_seconds": payload.chunk_pause_seconds,
     }
     (directory / "manifest.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="ascii")
     return receipt
@@ -295,29 +352,32 @@ async def run_payload(
         raise ValueError("Colab lease must be 1..60 minutes")
 
     async def retry(name: str, args: dict) -> dict:
-        for attempt in range(5):
+        short_delays = iter((0.5, 1.0, 2.0, 4.0))
+        rate_limit_delays = iter((15.0, 30.0, 60.0))
+        retried = False
+        while True:
             try:
                 return await call(name, args)
             except ColabFailure as exc:
-                if name == "create_runtime" and attempt > 0 and exc.code == "FAILED_PRECONDITION":
+                if name == "create_runtime" and retried and exc.code in ALLOCATION_REJECTIONS:
                     # A definite rejection of a retry says nothing about an earlier unconfirmed creation.
                     raise ColabFailure("colab_runtime_creation_unconfirmed") from exc
-                if (
-                    exc.code
-                    not in {
-                        "colab_upstream_error",
-                        "colab_upstream_timeout",
-                        "colab_runtime_creation_unconfirmed",
-                        "DEADLINE_EXCEEDED",
-                        "UNAVAILABLE",
-                        "RESOURCE_EXHAUSTED",
-                        "RATE_LIMITED",
-                    }
-                    or attempt == 4
-                ):
+                if exc.code == "RATE_LIMITED":
+                    delay = next(rate_limit_delays, None)
+                elif exc.code in {
+                    "colab_upstream_error",
+                    "colab_upstream_timeout",
+                    "colab_runtime_creation_unconfirmed",
+                    "DEADLINE_EXCEEDED",
+                    "UNAVAILABLE",
+                }:
+                    delay = next(short_delays, None)
+                else:
                     raise
-                await sleep(0.5 * 2**attempt)
-        raise RuntimeError("unreachable retry state")
+                if delay is None:
+                    raise
+                retried = True
+                await sleep(delay)
 
     if _list_names(await retry("list_runtimes", {})):
         raise ColabFailure("colab_runtimes_active", "delete this AgentRun's earlier runtimes before starting another")
@@ -330,7 +390,10 @@ async def run_payload(
         spec = {"accelerator": target, "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
         if not any(row.get("eligible") is True and row.get("key") == spec for row in specs):
             continue
-        receipt = await _run_attempt(payload, retry, spec, lease_minutes=lease_minutes, auto=auto, sleep=sleep)
+        create = call if auto and target == "A100" else retry
+        receipt = await _run_attempt(
+            payload, retry, spec, create=create, lease_minutes=lease_minutes, auto=auto, sleep=sleep
+        )
         if receipt is not None:
             return {**receipt, "accelerator": target, "lease_minutes": lease_minutes, "runtimes_after_cleanup": []}
     raise ColabFailure("colab_accelerator_unavailable", ", ".join(preferences))
@@ -341,6 +404,7 @@ async def _run_attempt(
     retry: ToolCall,
     spec: dict,
     *,
+    create: ToolCall,
     lease_minutes: int,
     auto: bool,
     sleep: Callable[[float], Awaitable[None]],
@@ -372,9 +436,9 @@ async def _run_attempt(
 
     try:
         try:
-            created = await retry("create_runtime", request)
+            created = await create("create_runtime", request)
         except ColabFailure as exc:
-            if auto and exc.code == "FAILED_PRECONDITION":
+            if auto and exc.code in ALLOCATION_REJECTIONS:
                 # Only a definite allocation rejection can fall back, and only after cleanup verification.
                 return None
             raise
@@ -394,13 +458,21 @@ async def _run_attempt(
         def execute(code: str) -> Awaitable[dict]:
             return retry("execute_code", {"session": session, "executionId": str(uuid.uuid4()), "code": code})
 
-        for code in chain(payload.chunks(), (payload.launcher(),)):
+        chunk_count = payload.chunk_count
+        for index, code in enumerate(chain(payload.chunks(), (payload.launcher(),)), start=1):
             result = await execute(code)
             error = result.get("executionError")
             if error or result.get("outputTruncated"):
                 raise ColabFailure(
                     "colab_execution_failed", str(error.get("name", "")) if isinstance(error, dict) else ""
                 )
+            if (
+                payload.chunk_pause_seconds
+                and payload.chunk_pause_every < chunk_count
+                and index <= chunk_count
+                and index % payload.chunk_pause_every == 0
+            ):
+                await sleep(payload.chunk_pause_seconds)
         out = result.get("stdout")
         if not isinstance(out, str) or not out.strip():
             raise ColabFailure("colab_receipt_missing")
@@ -441,9 +513,7 @@ async def run_on_bridge(
             try:
                 result = await session.call_tool(name, args, read_timeout_seconds=timedelta(seconds=665))
             except McpError as exc:
-                data = exc.error.data
-                code = data.get("code") if isinstance(data, dict) else None
-                raise ColabFailure(str(code or "colab_mcp_error")) from None
+                raise _mcp_failure(exc) from None
             data = result.structuredContent
             if data is None and len(result.content) == 1 and result.content[0].type == "text":
                 try:
