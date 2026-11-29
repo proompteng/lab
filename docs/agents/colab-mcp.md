@@ -20,7 +20,12 @@ AgentRun, Agent, and AgentProvider before forwarding requests to the
 `colab_credentials_unavailable` on a tool call. `/readyz` returns 503 until it can parse the mounted
 ADC file; it does not exchange a token on each probe. The optional volume allows 1Password provisioning
 and rotation without a gateway restart. The audit record contains the verified run identity, tool,
-status, and duration, not requests, results, or credentials.
+status, duration, and an allowlisted `errorCode`, not requests, results, or credentials. The gateway
+exposes the same tool outcomes on `/metrics` as `agents_colab_mcp_tool_calls_total`. In Grafana's
+**Agents Trajectories & Harness Health** dashboard, **Top MCP error codes** separates upstream
+preconditions such as accelerator stockouts from deadlines, authentication failures, and quota or rate
+limits. `GATEWAY_RUNTIME_LIMIT` means the gateway's concurrency cap; `UPSTREAM_ERROR` means the
+gateway did not recognize a more specific cause.
 
 ## Runtime cap, isolation, and network scope
 
