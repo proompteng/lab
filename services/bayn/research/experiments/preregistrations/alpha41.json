@@ -1,0 +1,232 @@
+{
+  "authority": "OBSERVE",
+  "controls": {
+    "aim_change_annual_traded_notional_budget": 4.5,
+    "diagonal_risk_share_limit": 0.1,
+    "gross_limit": 1.0,
+    "neutrality": ["dollar", "sector", "SPY beta"],
+    "realized_target_annual_traded_notional": [2.0, 6.0],
+    "realized_target_annual_vol": [0.08, 0.12]
+  },
+  "development": ["2016-01-04", "2023-12-29"],
+  "experiment_id": "ALPHA-41",
+  "fit": {
+    "mlp": {
+      "hidden": 12,
+      "objective": "Net-of-5bp L1 trade and 50bp/year calendar-day short borrow + matched next-open returns; log-growth",
+      "sampled_three_review_windows": 8,
+      "updates": 12
+    },
+    "ridge": "Seeded positive day reweights and fixed shrinkage 0.025",
+    "seeds": [41, 410, 4100]
+  },
+  "hypothesis": "Causally disclosed opportunistic insider clusters add low-turnover, volatility-targeted equity residual alpha when fused with 8-K risk events and first-reported XBRL quality.",
+  "primary": "form4-8k-xbrl:kelly-mlp:R21",
+  "promotion_gates": {
+    "bitwise_causal_prefix": true,
+    "complete_folds": true,
+    "max_abs_baseline_correlation_exclusive": 0.2,
+    "max_pbo": 0.25,
+    "min_dsr": 0.95,
+    "positive_allocator_log_growth": true,
+    "sharpe_at_10bp": 0.9,
+    "sharpe_at_5bp": 1.1,
+    "stresses": ["ex_top_1", "inverse_vol_20", "one_day_execution_lag", "all_phases"]
+  },
+  "schema": "bayn.alpha41.preregistration.v1",
+  "scope": "138 registered U.S. SP100 equities; SPY risk and SHY cash references; no crypto",
+  "sealed_looks_allowed": 0,
+  "signals": {
+    "8k": {
+      "intensity_half_life": 20,
+      "items": ["2.02", "1.01", "5.02", "4.02", "7.01", "8.01"],
+      "restatement_risk_gate_sessions": 20
+    },
+    "form4": {
+      "clusters": "5/20/60 trading-session distinct C-suite/director buyers; zero below two",
+      "exclusions": "As-filed amendments, indicated/mentioned plans, joint or ambiguous owners, non-officer/director, unpriced or swap trades",
+      "flow": "Signed rank-weighted dollars / trailing 20d dollar volume at release; 60d/126d half lives",
+      "history": "Issuer/owner open-market non-derivative P/S disclosed before each year; all three prior trade years required",
+      "interactions": ["distance from trailing 252d high", "trailing market-residual volatility"],
+      "rank_weights": {
+        "ceo_or_cfo": 2,
+        "director": 1,
+        "other_c_suite": 1.5,
+        "other_officer": 0.5
+      },
+      "routine": "Any common calendar month across the three prior years; classify anew each January",
+      "source": "SEC XML bulk extracts for routine history; original XML for every scoring accession and submissions originals missing from the bulk"
+    },
+    "xbrl": {
+      "availability": "Exact original 10-K/10-Q period and accession; full next session before use",
+      "features": [
+        "ttm_gp_a",
+        "ttm_roa",
+        "quarterly_seasonal_sue_roa",
+        "negative_ttm_operating_accruals",
+        "yoy_asset_growth"
+      ],
+      "missing": "Cross-sectional neutral value, not a fabricated Company Fact"
+    }
+  },
+  "timing": {
+    "fills": "Next open; defer whole pending book for a missing held or targeted quote",
+    "label": "Next-open to next-open, horizon equals the arm's review interval; every covered session in training mask",
+    "label_observable": "Exit open strictly before refit session",
+    "minimum_risk_sessions": 252,
+    "refit_sessions": 126,
+    "signals": "ET close, early-close aware; after-close signals wait for next eligible close",
+    "training_warmup_sessions": 546
+  },
+  "trials": [
+    {
+      "control": {
+        "annual_vol": 0.08,
+        "cadence": 10,
+        "deadband": 0.0006,
+        "speed": 0.45
+      },
+      "mix": "form4",
+      "model": "ridge",
+      "name": "form4:ridge:R10"
+    },
+    {
+      "control": {
+        "annual_vol": 0.12,
+        "cadence": 21,
+        "deadband": 0.0016,
+        "speed": 0.72
+      },
+      "mix": "form4",
+      "model": "ridge",
+      "name": "form4:ridge:R21"
+    },
+    {
+      "control": {
+        "annual_vol": 0.08,
+        "cadence": 10,
+        "deadband": 0.0006,
+        "speed": 0.45
+      },
+      "mix": "form4",
+      "model": "kelly-mlp",
+      "name": "form4:kelly-mlp:R10"
+    },
+    {
+      "control": {
+        "annual_vol": 0.12,
+        "cadence": 21,
+        "deadband": 0.0016,
+        "speed": 0.72
+      },
+      "mix": "form4",
+      "model": "kelly-mlp",
+      "name": "form4:kelly-mlp:R21"
+    },
+    {
+      "control": {
+        "annual_vol": 0.08,
+        "cadence": 10,
+        "deadband": 0.0006,
+        "speed": 0.45
+      },
+      "mix": "form4-8k",
+      "model": "ridge",
+      "name": "form4-8k:ridge:R10"
+    },
+    {
+      "control": {
+        "annual_vol": 0.12,
+        "cadence": 21,
+        "deadband": 0.0016,
+        "speed": 0.72
+      },
+      "mix": "form4-8k",
+      "model": "ridge",
+      "name": "form4-8k:ridge:R21"
+    },
+    {
+      "control": {
+        "annual_vol": 0.08,
+        "cadence": 10,
+        "deadband": 0.0006,
+        "speed": 0.45
+      },
+      "mix": "form4-8k",
+      "model": "kelly-mlp",
+      "name": "form4-8k:kelly-mlp:R10"
+    },
+    {
+      "control": {
+        "annual_vol": 0.12,
+        "cadence": 21,
+        "deadband": 0.0016,
+        "speed": 0.72
+      },
+      "mix": "form4-8k",
+      "model": "kelly-mlp",
+      "name": "form4-8k:kelly-mlp:R21"
+    },
+    {
+      "control": {
+        "annual_vol": 0.08,
+        "cadence": 10,
+        "deadband": 0.0006,
+        "speed": 0.45
+      },
+      "mix": "form4-8k-xbrl",
+      "model": "ridge",
+      "name": "form4-8k-xbrl:ridge:R10"
+    },
+    {
+      "control": {
+        "annual_vol": 0.12,
+        "cadence": 21,
+        "deadband": 0.0016,
+        "speed": 0.72
+      },
+      "mix": "form4-8k-xbrl",
+      "model": "ridge",
+      "name": "form4-8k-xbrl:ridge:R21"
+    },
+    {
+      "control": {
+        "annual_vol": 0.08,
+        "cadence": 10,
+        "deadband": 0.0006,
+        "speed": 0.45
+      },
+      "mix": "form4-8k-xbrl",
+      "model": "kelly-mlp",
+      "name": "form4-8k-xbrl:kelly-mlp:R10"
+    },
+    {
+      "control": {
+        "annual_vol": 0.12,
+        "cadence": 21,
+        "deadband": 0.0016,
+        "speed": 0.72
+      },
+      "mix": "form4-8k-xbrl",
+      "model": "kelly-mlp",
+      "name": "form4-8k-xbrl:kelly-mlp:R21"
+    }
+  ],
+  "validation": {
+    "bootstrap": {
+      "draws_per_cost": 20000,
+      "mean_block_sessions": 21,
+      "seed": 41
+    },
+    "borrow_annual": 0.005,
+    "colab": {
+      "chunk_kib": 180,
+      "lease_minutes": 60
+    },
+    "cost_bps": [0, 2, 5, 10, 15],
+    "cpcv": [6, 3, 20, 5],
+    "cuda_only": true,
+    "cutoff_prefix": "Bitwise causal weight and schedule rebuilds",
+    "formal": ["recursive-discovery e-BH", "MetaAllocator marginal log-growth"]
+  }
+}
