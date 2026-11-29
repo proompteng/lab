@@ -231,7 +231,11 @@ async def _bridge(workload) -> dict:
                 except ColabFailure as exc:
                     if exc.code == "RATE_LIMITED" or (name == "execute_code" and exc.code == "colab_upstream_error"):
                         delay = next(backoff, None)
-                    elif exc.code in {"DEADLINE_EXCEEDED", "UNAVAILABLE", "colab_upstream_timeout"}:
+                    elif name != "create_runtime" and exc.code in {
+                        "DEADLINE_EXCEEDED",
+                        "UNAVAILABLE",
+                        "colab_upstream_timeout",
+                    }:
                         delay = next(reattach, None)
                     else:
                         raise
@@ -251,7 +255,7 @@ async def _bridge(workload) -> dict:
             for spec in gpu_preferences(specs):
                 print(f"Requesting Colab {spec['accelerator']} {spec['shape']}", flush=True)
                 receipt = await _run_attempt(
-                    workload, retry, spec, create=call, lease_minutes=60, auto=True, sleep=jitter
+                    workload, retry, spec, create=retry, lease_minutes=60, auto=True, sleep=jitter
                 )
                 if receipt is not None:
                     return receipt | {"runtime_spec": spec, "lease_minutes": 60, "runtimes_after_cleanup": []}
