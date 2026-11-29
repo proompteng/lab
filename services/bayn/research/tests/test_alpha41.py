@@ -2,27 +2,40 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from zipfile import ZipFile
 
 import numpy as np
 import pytest
 
 from bayn_research.experiments.alpha41_spec import (
+    DRAWS,
     LABELS,
     PRIMARY,
     RISK_MINIMUM,
+    SEEDS,
     WARMUP,
     fit_mask,
     folds,
     registration_bytes,
     training_origins,
 )
-from bayn_research.experiments.run_alpha41 import ACCELERATORS, PACKAGE, REMOTE_SRC, SOURCES, allocate, gpu_specs
+from bayn_research.experiments.run_alpha41 import (
+    ACCELERATORS,
+    PACKAGE,
+    REMOTE_SRC,
+    SOURCES,
+    accept_readback,
+    allocate,
+    gpu_specs,
+)
 from bayn_research.kernels.xbrl_factor_ops import XbrlFact
 from bayn_research.models.alpha41_edgar import Filing, Trade, opportunistic, parse_ownership, submission_rows
 from bayn_research.models.alpha41_panel import decision_row, event_features, insider_features, original_quality
@@ -219,6 +232,57 @@ def test_detached_colab_package_imports_the_unmodified_canonical_evaluator(tmp_p
         env=dict(os.environ, PYTHONPATH=str(root / REMOTE_SRC)),
         check=True,
     )
+
+
+def test_digest_bound_causality_failure_retains_diagnostics_and_still_fails_closed(tmp_path):
+    manifest = {"pack_sha256": "a" * 64}
+    sweep = {
+        "input_manifest": manifest,
+        "arms": LABELS,
+        "primary": PRIMARY,
+        "seeds": SEEDS,
+        "sessions": 2012,
+        "warmup_sessions": WARMUP,
+        "split_membership": list(range(20)),
+        "sealed_looks": 0,
+        "authority": "OBSERVE",
+        "stationary_bootstrap": {"draws_per_cost": DRAWS},
+        "cpcv": {"5": {"complete_folds": True}, "10": {"complete_folds": True}},
+        "compute": {"cuda": "13.0", "device": "Tesla T4", "cpu_training_or_sweep_fallback": False},
+        "causality": {
+            "by_arm": {
+                label: {
+                    "bitwise_equal_prefix": label != PRIMARY,
+                    "signed_share_prefix_equal": True,
+                    "changed_tail": True,
+                }
+                for label in LABELS
+            }
+        },
+    }
+    canonical = {
+        "preregistration": manifest,
+        "eligible_to_request_sealed": False,
+        "causality": [{"bitwise_equal_prefix": True}],
+    }
+    packet = io.BytesIO()
+    with ZipFile(packet, "w") as out:
+        out.writestr("sweep.json", json.dumps(sweep))
+        out.writestr("canonical.json", json.dumps(canonical))
+        out.writestr("paths.npz", b"synthetic checkpoint")
+    raw = packet.getvalue()
+    transport = {
+        "result_sha256": hashlib.sha256(raw).hexdigest(),
+        "runtimes_after_cleanup": [],
+        "runtime_spec": {"accelerator": "T4"},
+    }
+    directory = tmp_path / "failed"
+    with pytest.raises(ColabFailure, match="colab_causality_failed"):
+        accept_readback(raw, manifest, transport, directory)
+    saved = json.loads((directory / "sweep.json").read_bytes())
+    assert saved["transport"] == transport
+    assert not saved["causality"]["by_arm"][PRIMARY]["bitwise_equal_prefix"]
+    assert (directory / "paths.npz").read_bytes() == b"synthetic checkpoint"
 
 
 def test_risk_repair_reapplies_dollar_gross_after_redistribution():

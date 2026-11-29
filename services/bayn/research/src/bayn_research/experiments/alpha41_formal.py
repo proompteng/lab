@@ -196,6 +196,7 @@ def evaluate(inputs: Path, gpu: Path, registration: Path, output: Path) -> dict:
             "cohortAlphaNumerator": cohort["alphaNumerator"],
             "cohortAlphaDenominator": cohort["alphaDenominator"],
             "bornAt": born,
+            "evaluationMode": "retrospective-only",
         }
         request = output / f"{candidate_id}.input.json"
         save(
@@ -232,6 +233,7 @@ def evaluate(inputs: Path, gpu: Path, registration: Path, output: Path) -> dict:
     summary = {
         "schema": "bayn.alpha41.formal-evidence.v1",
         "source_commit": manifest["source_commit"],
+        "formal_adapter_sha256": sha256_file(Path(__file__)),
         "checkpoint_sha256": digest,
         "registry_sha256": sha256_file(registry),
         "cohort_digest": record["cohortDigest"],
