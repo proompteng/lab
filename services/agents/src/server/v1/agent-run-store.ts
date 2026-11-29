@@ -175,11 +175,6 @@ export const closeAgentRunsStoreEffect = (store: AgentRunsApiStore) =>
 export const waitForAgentRunsStoreReadyEffect = (store: AgentRunsApiStore) =>
   storeEffect('store-ready', () => Promise.resolve(store.ready).then(() => undefined))
 
-export const listAgentRunsWithStoreEffect = (store: AgentRunsApiStore, input: AgentRunListInput) =>
-  waitForAgentRunsStoreReadyEffect(store).pipe(
-    Effect.andThen(storeEffect('list-runs', () => store.listAgentRuns(input))),
-  )
-
 export const listAgentRunsWithServicesEffect = (
   input: AgentRunListInput,
 ): Effect.Effect<unknown[], AgentRunStorageError, AgentRunStoreService> =>

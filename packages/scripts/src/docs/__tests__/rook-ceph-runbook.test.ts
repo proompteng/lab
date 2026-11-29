@@ -98,6 +98,15 @@ it('protects clients while allowing all-day scrub progress without overcommittin
   expect(rgw.rgw_cache_lru_size).toBe('200000')
   expect(rgw.rgw_thread_pool_size).toBe('256')
   expect(rgw.rgw_log_nonexistent_bucket).toBe('false')
+  expect(rgw.rgw_override_bucket_index_max_shards).toBe('32')
+  expect(values.cephObjectStores[0].spec.metadataPool.parameters).toMatchObject({ pg_num_min: '16' })
+  expect(values.cephObjectStores[0].spec.dataPool.parameters).toMatchObject({
+    bulk: 'true',
+    pg_num_min: '128',
+    compression_mode: 'aggressive',
+    compression_algorithm: 'lz4',
+  })
+  expect(values.cephObjectStores[0].spec.gateway.rgwConfig.rgw_override_bucket_index_max_shards).toBe('32')
   // The built-in profile owns all scheduler shares; retained custom overrides prevent the migration.
   expect(Object.keys(osd).filter((key) => key.startsWith('osd_mclock_scheduler_'))).toEqual([])
 })
