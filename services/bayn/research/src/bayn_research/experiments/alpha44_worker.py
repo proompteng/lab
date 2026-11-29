@@ -67,10 +67,19 @@ def sharpe(net):
     return math.sqrt(252) * net.mean(dim=-1) / net.std(dim=-1, correction=1)
 
 
-def bootstrap(paired, sessions, *, draws=BOOTSTRAP_DRAWS) -> dict:
+def bootstrap(
+    paired, sessions, *, draws=BOOTSTRAP_DRAWS, seed=BOOTSTRAP_SEED, primary=PRIMARY_INDEX, families=None
+) -> dict:
     """Joint CUDA stationary blocks for WRC and consistent, studentized Hansen SPA."""
-    if not paired.is_cuda or paired.shape != (len(sessions), 2, len(ARMS) + NATIVE_BOOKS):
-        raise ValueError("ALPHA-44 bootstrap requires all arms and both paired cost panels on CUDA")
+    if families is None:
+        if paired.shape[-1] != len(ARMS) + NATIVE_BOOKS:
+            raise ValueError("ALPHA-44 bootstrap requires all registered phase paths")
+        families = {
+            "phase_pooled_arms": slice(0, len(ARMS)),
+            "all_native_phases": slice(len(ARMS), None),
+        }
+    if not paired.is_cuda or paired.shape[:2] != (len(sessions), 2):
+        raise ValueError("stationary bootstrap requires both paired cost panels on CUDA")
     n = len(sessions)
     start = np.r_[0, np.flatnonzero(np.diff(sessions) != 1) + 1]
     end = np.r_[start[1:], n]
@@ -78,7 +87,7 @@ def bootstrap(paired, sessions, *, draws=BOOTSTRAP_DRAWS) -> dict:
     width = torch.tensor(np.repeat(end - start, end - start), device=paired.device)
     position = torch.arange(n, device=paired.device)
     starts = torch.tensor(start, device=paired.device)
-    generator = torch.Generator(device=paired.device).manual_seed(BOOTSTRAP_SEED)
+    generator = torch.Generator(device=paired.device).manual_seed(seed)
     samples = []
     numeric = paired.flatten(start_dim=1).float()
     for low in range(0, draws, 256):
@@ -111,16 +120,13 @@ def bootstrap(paired, sessions, *, draws=BOOTSTRAP_DRAWS) -> dict:
             "hansen_spa_p_5_10": ((spa.sum(dim=0).double() + 1) / (draws + 1)).tolist(),
         }
 
-    arms = slice(None, len(ARMS))
-    phases = slice(len(ARMS), None)
     return {
         "sessions": n,
         "draws": draws,
         "mean_block": BLOCK_LENGTH,
-        "seed": BOOTSTRAP_SEED,
-        "phase_pooled_arms": pvalues(observed[:, arms], se[:, arms], means[..., arms]),
-        "all_native_phases": pvalues(observed[:, phases], se[:, phases], means[..., phases]),
-        "primary_phase_pooled_annual_log_lift_ci_5_10": (means[..., PRIMARY_INDEX] * 252)
+        "seed": seed,
+        **{name: pvalues(observed[:, cols], se[:, cols], means[..., cols]) for name, cols in families.items()},
+        "primary_phase_pooled_annual_log_lift_ci_5_10": (means[..., primary] * 252)
         .quantile(paired.new_tensor([0.025, 0.975]), dim=0)
         .T.tolist(),
     }
@@ -132,18 +138,18 @@ def paired_growth(family, baseline):
     return (0.75 * reference + 0.25 * candidate).log1p() - reference.log1p()
 
 
-def panel_view(root: Path, panel: Panel, binding: dict) -> Path:
+def panel_view(root: Path, panel: Panel, binding: dict, *, warmup=WARMUP) -> Path:
     """Build a verified review slice for the stock-only CLI, without a crypto or intraday price."""
     scratch = root / "review"
     scratch.mkdir()
-    dates = panel.dates[WARMUP:]
+    dates = panel.dates[warmup:]
     np.savez_compressed(
         scratch / "daily.npz",
         equity_dates=dates,
         equity_symbols=STOCKS,
-        equity_bars=panel.stocks[WARMUP:],
+        equity_bars=panel.stocks[warmup:],
         stock_mask=np.ones(len(STOCKS), dtype=bool),
-        baseline=panel.baseline[WARMUP:],
+        baseline=panel.baseline[warmup:],
         max_date=dates[-1],
         crypto_dates=dates[-1:],
         crypto_symbols=["EXCLUDED"],
@@ -162,7 +168,7 @@ def panel_view(root: Path, panel: Panel, binding: dict) -> Path:
             "min_date": str(dates[0]),
             "max_date": str(dates[-1]),
             "source_pack_sha256": binding["pack_sha256"],
-            "warmup_sessions_excluded": WARMUP,
+            "warmup_sessions_excluded": warmup,
             "coverage": {"stock_count": len(STOCKS), "intraday_prices": 0, "crypto_prices": 0},
             "files": {name: sha256_file(scratch / name) for name in ("daily.npz", "intraday.parquet")},
         },
@@ -219,9 +225,8 @@ def canonical_trials():
     return {label: partial(_builders.build, i) for i, label in enumerate(LABELS)}
 
 
-def canonical(root, panel, device, binding):
-    global _builders
-    path = panel_view(root, panel, binding)
+def canonical_cli(root, panel, binding, *, warmup, strategy_source, selected, experiment, hypothesis, cadence):
+    path = panel_view(root, panel, binding, warmup=warmup)
     # Supply the actual committed object to the CLI's existing git provenance check.
     subprocess.run(["git", "init", "--quiet", str(root)], check=True)
     sha = subprocess.check_output(
@@ -235,37 +240,52 @@ def canonical(root, panel, device, binding):
         raise ValueError("canonical CLI root must be located inside the isolated worker")
 
     strategy = root / "strategy.py"
-    strategy.write_text(STRATEGY, encoding="ascii")
+    strategy.write_text(strategy_source, encoding="ascii")
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "bayn-playground",
+            "evaluate",
+            "--pack",
+            str(path),
+            "--strategy",
+            str(strategy),
+            "--selected",
+            selected,
+            "--experiment-id",
+            experiment,
+            "--hypothesis",
+            hypothesis,
+            "--cpcv-test-groups",
+            str(TEST_GROUPS),
+            "--phase-period",
+            str(cadence),
+            "--defer-unquoted",
+            "--output",
+            str(root / "canonical.json"),
+            "--symbols",
+            *STOCKS,
+        ],
+    ):
+        cli.main()
+
+
+def canonical(root, panel, device, binding):
+    global _builders
     _builders = Builders(panel, device)
     try:
-        with patch.object(
-            sys,
-            "argv",
-            [
-                "bayn-playground",
-                "evaluate",
-                "--pack",
-                str(path),
-                "--strategy",
-                str(strategy),
-                "--selected",
-                PRIMARY.label,
-                "--experiment-id",
-                EXPERIMENT,
-                "--hypothesis",
-                HYPOTHESIS,
-                "--cpcv-test-groups",
-                str(TEST_GROUPS),
-                "--phase-period",
-                str(PRIMARY.cadence),
-                "--defer-unquoted",
-                "--output",
-                str(root / "canonical.json"),
-                "--symbols",
-                *STOCKS,
-            ],
-        ):
-            cli.main()
+        canonical_cli(
+            root,
+            panel,
+            binding,
+            warmup=WARMUP,
+            strategy_source=STRATEGY,
+            selected=PRIMARY.label,
+            experiment=EXPERIMENT,
+            hypothesis=HYPOTHESIS,
+            cadence=PRIMARY.cadence,
+        )
         full = np.ones(len(panel.dates) - WARMUP, dtype=bool).tobytes()
         weights, reviews = _builders.cache[full]
         return weights[PRIMARY_INDEX], reviews[PRIMARY_INDEX]

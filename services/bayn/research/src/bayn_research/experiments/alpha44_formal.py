@@ -46,7 +46,7 @@ from bayn_research.experiments.alpha44_protocol import (
     WARMUP,
 )
 from bayn_research.experiments.run_alpha42 import LEASE_MINUTES
-from bayn_research.experiments.run_alpha44 import OUTPUTS, REGISTRATION, SOURCES, SRC
+from bayn_research.experiments.run_alpha44 import ALPHA44, OUTPUTS, SRC
 from bayn_research.playground.colab_runner import AUTO_ACCELERATORS, AUTO_SHAPES, CHUNK_BYTES
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 from bayn_research.validation.cpcv import generate_cpcv_splits
@@ -80,21 +80,21 @@ def verify_bootstrap(bootstrap, sessions):
                 raise ValueError(f"invalid CUDA bootstrap p-values: {family}/{test}")
 
 
-def verify_source(binding):
+def verify_source(binding, *, study=ALPHA44):
     commit = binding["source_commit"]
     subprocess.run(["git", "merge-base", "--is-ancestor", commit, "HEAD"], check=True, cwd=ROOT)
     digest = hashlib.sha256()
-    for module in SOURCES:
+    for module in study.sources:
         name = f"{SRC}/bayn_research/{module}"
         raw = subprocess.check_output(["git", "show", f"{commit}:{name}"], cwd=ROOT)
         digest.update(name.encode() + b"\0" + hashlib.sha256(raw).digest())
     reg = subprocess.check_output(
-        ["git", "show", f"{commit}:{REGISTRATION.relative_to(ROOT.parents[2]).as_posix()}"], cwd=ROOT
+        ["git", "show", f"{commit}:{study.registration_path.relative_to(ROOT.parents[2]).as_posix()}"], cwd=ROOT
     )
     if (
         digest.hexdigest() != binding["source_bundle_sha256"]
         or hashlib.sha256(reg).hexdigest() != binding["preregistration_sha256"]
-        or reg != REGISTRATION.read_bytes()
+        or reg != study.registration_path.read_bytes()
     ):
         raise ValueError("CUDA source or protocol differs from the preregistered Git commit")
 
@@ -203,45 +203,54 @@ def validate(pack_path, inputs, cuda):
     return transport, gpu, receipt, panel, family, pooled
 
 
-def run_formal(pack, inputs, cuda, registered, directory):
-    _, gpu, receipt, panel, family, pooled = validate(pack, inputs, cuda)
+def classify_discovery_failure(result: subprocess.CompletedProcess, *, cash: bool) -> dict:
+    """Retain an actual DSR rejection of a cash arm without declaring it scored."""
+    reason = "DSR undefined for zero-variance return series"
+    message = (result.stdout + result.stderr).decode("utf-8", errors="replace")
+    if result.returncode != 1 or not cash or reason not in message:
+        raise RuntimeError(f"recursive discovery exited {result.returncode}: {message}")
+    return {
+        "status": "cli_rejected",
+        "reason": reason,
+        "exit_code": result.returncode,
+        "diagnostic": message,
+    }
+
+
+def formal_replays(
+    panel, family, registered, directory, binding, *, study, cohort_id, member_ids, policy_parameters, primary_index
+):
     registry = registered / "registry.json"
     (record,) = read_json(registry)["records"]
     born = (registered / "born-at.txt").read_text().strip()
     cohort = record["cohort"]
     if (
-        tuple(cohort["memberIds"]) != MEMBER_IDS
-        or cohort["cohortId"] != COHORT
+        tuple(cohort["memberIds"]) != member_ids
+        or cohort["cohortId"] != cohort_id
         or not datetime.fromisoformat(record["committedAt"]) < datetime.fromisoformat(born)
     ):
         raise ValueError("formal evidence must bind the complete cohort and its candidate birth")
     directory.mkdir(mode=0o700)
-    dates, reference = panel.dates[WARMUP:], panel.baseline[WARMUP:]
-    shy = panel.shy[WARMUP:, 3]
+    dates, reference = panel.dates[study.warmup :], panel.baseline[study.warmup :]
+    shy = panel.shy[study.warmup :, 3]
     carry = np.r_[0, shy[1:] / shy[:-1] - 1]
-    adv, stocks = reference_adv(panel.stocks[WARMUP - ADV_SESSIONS : WARMUP])
+    adv, stocks = reference_adv(panel.stocks[study.warmup - ADV_SESSIONS : study.warmup])
     zero_fee = family[:, 0].tolist()  # Still charges borrow; the formal CLI adds its own execution model.
     discovery = {}
-    for i, (arm, candidate) in enumerate(zip(ARMS, MEMBER_IDS, strict=True)):
+    for i, (label, candidate, parameters) in enumerate(zip(study.labels, member_ids, policy_parameters, strict=True)):
         path = directory / f"{candidate}.input.json"
         manifest = {
             "schemaVersion": "bayn.recursive-candidate-manifest.v1",
             "candidateId": candidate,
-            "cohortId": COHORT,
+            "cohortId": cohort_id,
             "cohortDigest": record["cohortDigest"],
             "generation": 1,
             "family": "intraday-loggrowth",
             "universe": STOCKS,
             "parameters": {
-                "architecture": "linear",
-                "track": "B",
-                "holdingsSessions": arm.cadence,
-                "rollingFitSessions": PILLAR_HISTORY,
-                "refitEverySessions": 1,
-                # The manifest requires this field. ALPHA-44 caps dollars, not diagonal variance.
-                "varianceShareCapBps": 10_000,
-                "strategySourceSha256": gpu["binding"]["source_bundle_sha256"],
-                "packSha256": gpu["binding"]["pack_sha256"],
+                **parameters,
+                "strategySourceSha256": binding["source_bundle_sha256"],
+                "packSha256": binding["pack_sha256"],
             },
             "oneWaySlippageBps": 5,
             "impactCoeffBps": 10,
@@ -261,27 +270,37 @@ def run_formal(pack, inputs, cuda, registered, directory):
                 "familyReturnMatrix": zero_fee,
                 "incumbentSleeveReturns": reference.T.tolist(),
                 "incumbentPortfolioReturns": reference.mean(axis=1).tolist(),
-                "totalTrialsEvaluated": len(ARMS),
+                "totalTrialsEvaluated": len(study.labels),
                 "cpcvDesign": {"testGroups": TEST_GROUPS, "purgeBars": PURGE, "embargoBars": EMBARGO},
             },
         )
-        raw = bun(DISCOVERY, path, "--registry", registry)
-        result = json.loads(raw)
+        attempt = subprocess.run(
+            ["bun", "--no-install", DISCOVERY, str(path), "--registry", str(registry)],
+            cwd=ROOT.parent,
+            capture_output=True,
+            check=False,
+        )
+        if attempt.returncode:
+            failure = classify_discovery_failure(attempt, cash=not any(zero_fee[i]))
+            write_json(directory / f"{candidate}.json", failure)
+            discovery[label] = {key: value for key, value in failure.items() if key != "diagnostic"}
+            continue
+        result = json.loads(attempt.stdout)
         if (
             result["grantsLiveCapitalAuthority"] is not False
             or result["prospectiveSelectorEValue"] is not None
             or result["prospectivePromoted"]
         ):
             raise ValueError("retrospective tape cannot yield prospective selector or capital authority")
-        (directory / f"{candidate}.json").write_bytes(raw)
-        discovery[arm.label] = {
+        (directory / f"{candidate}.json").write_bytes(attempt.stdout)
+        discovery[label] = {
             k: result[k] for k in ("verdict", "rejectionReasons", "prospectiveSelectorEValue", "prospectivePromoted")
         }
 
     shadows = {}
-    for mode, extra in (("control", None), ("treatment", family[PRIMARY_INDEX, COSTS.index(5)])):
+    for mode, extra in (("control", None), ("treatment", family[primary_index, COSTS.index(5)])):
         path = directory / f"shadow-{mode}.input.json"
-        write_json(path, shadow_input(dates, reference, carry, extra, experiment=EXPERIMENT))
+        write_json(path, shadow_input(dates, reference, carry, extra, experiment=study.experiment))
         raw = bun(SHADOW, "--input", path)
         result = json.loads(raw)
         if result["grantsLiveCapitalAuthority"] is not False or len(result["snapshots"]) != len(dates):
@@ -290,6 +309,48 @@ def run_formal(pack, inputs, cuda, registered, directory):
         shadows[mode] = result["snapshots"]
     control, treatment = (int(shadows[mode][-1]["closingWealthMicros"]) for mode in ("control", "treatment"))
     lift = math.log(treatment / control)
+    return {
+        "registry_sha256": sha256_file(registry),
+        "cohort_digest": record["cohortDigest"],
+        "capacity_reference": {"adv_usd": adv, "trailing_sessions": ADV_SESSIONS, "stock_count": stocks},
+        "recursive": discovery,
+        "shadow": {
+            "control_terminal_wealth_micros": str(control),
+            "treatment_terminal_wealth_micros": str(treatment),
+            "marginal_log_growth": lift,
+            "annualized_marginal_log_growth_bp": lift * 252 / len(dates) * 10_000,
+            "candidate_allocated_sessions": sum(
+                int(session["openingPlan"]["experimentWeightMicros"]) > 0 for session in shadows["treatment"]
+            ),
+        },
+    }
+
+
+def run_formal(pack, inputs, cuda, registered, directory):
+    _, gpu, receipt, panel, family, pooled = validate(pack, inputs, cuda)
+    formal = formal_replays(
+        panel,
+        family,
+        registered,
+        directory,
+        gpu["binding"],
+        study=ALPHA44,
+        cohort_id=COHORT,
+        member_ids=MEMBER_IDS,
+        primary_index=PRIMARY_INDEX,
+        policy_parameters=[
+            {
+                "architecture": "linear",
+                "track": "B",
+                "holdingsSessions": arm.cadence,
+                "rollingFitSessions": PILLAR_HISTORY,
+                "refitEverySessions": 1,
+                # The manifest requires this field. ALPHA-44 caps dollars, not diagonal variance.
+                "varianceShareCapBps": 10_000,
+            }
+            for arm in ARMS
+        ],
+    )
     volatility = float(family[PRIMARY_INDEX, COSTS.index(5)].std(ddof=1) * math.sqrt(252))
     causal = [gpu["causality"], *(row["causality"] for row in gpu["folds"])]
     bitwise = all(
@@ -311,8 +372,8 @@ def run_formal(pack, inputs, cuda, registered, directory):
             canonical_stress["phases"] == PRIMARY.cadence and "cost_surface" in canonical_stress
         ),
         "realized_volatility_target": VOL_RANGE[0] <= volatility <= VOL_RANGE[1],
-        "positive_shadow_marginal_log_growth": lift > 0,
-        "prospective_e_bh": discovery[PRIMARY.label]["prospectivePromoted"],
+        "positive_shadow_marginal_log_growth": formal["shadow"]["marginal_log_growth"] > 0,
+        "prospective_e_bh": formal["recursive"][PRIMARY.label].get("prospectivePromoted") is True,
     }
     summary = {
         "schema": "bayn.research.alpha44.formal.v1",
@@ -321,20 +382,8 @@ def run_formal(pack, inputs, cuda, registered, directory):
         "verdict": "NO_PROMOTION",
         "source_commit": gpu["binding"]["source_commit"],
         "canonical_sha256": sha256_file(cuda / "canonical.json"),
-        "registry_sha256": sha256_file(registry),
-        "cohort_digest": record["cohortDigest"],
-        "capacity_reference": {"adv_usd": adv, "trailing_sessions": ADV_SESSIONS, "stock_count": stocks},
+        **formal,
         "annualized_volatility_5bp": volatility,
-        "recursive": discovery,
-        "shadow": {
-            "control_terminal_wealth_micros": str(control),
-            "treatment_terminal_wealth_micros": str(treatment),
-            "marginal_log_growth": lift,
-            "annualized_marginal_log_growth_bp": lift * 252 / len(dates) * 10_000,
-            "candidate_allocated_sessions": sum(
-                int(session["openingPlan"]["experimentWeightMicros"]) > 0 for session in shadows["treatment"]
-            ),
-        },
         "phase_zero_development": {
             label: {str(bp): performance(path, 252) for bp, path in zip(COSTS, paths, strict=True)}
             for label, paths in zip(LABELS, family, strict=True)
@@ -349,7 +398,7 @@ def run_formal(pack, inputs, cuda, registered, directory):
     return summary
 
 
-def publish(cuda, registry, formal, output):
+def publish(cuda, registry, formal, output, *, study=ALPHA44):
     transport, summary = read_json(cuda / "transport.json"), read_json(formal / "formal.json")
     if (
         summary["canonical_sha256"] != sha256_file(cuda / "canonical.json")
@@ -357,9 +406,9 @@ def publish(cuda, registry, formal, output):
         or any(sha256_file(cuda / name) != digest for name, digest in transport["files"].items())
     ):
         raise ValueError("cannot publish changed or unbound study results")
-    prefix = f"bayn-research-results/{EXPERIMENT}"
+    prefix = f"bayn-research-results/{study.experiment}"
     artifacts = {}
-    for name in (*OUTPUTS, "transport.json"):
+    for name in (*study.outputs, "transport.json"):
         content_type = "application/json" if name.endswith(".json") else "application/octet-stream"
         artifacts[name] = upload((cuda / name).read_bytes(), prefix, name, content_type)
     formal_archive = {
@@ -369,7 +418,9 @@ def publish(cuda, registry, formal, output):
     formal_archive["born_at"] = (registry / "born-at.txt").read_text().strip()
     data = gzip.compress(json.dumps(formal_archive, sort_keys=True, allow_nan=False).encode(), mtime=0)
     artifacts["formal"] = upload(data, prefix, "formal.json.gz", "application/gzip")
-    artifacts["preregistration"] = upload(REGISTRATION.read_bytes(), prefix, "preregistration.json", "application/json")
+    artifacts["preregistration"] = upload(
+        study.registration_path.read_bytes(), prefix, "preregistration.json", "application/json"
+    )
     write_json(output, artifacts)
     return artifacts
 
