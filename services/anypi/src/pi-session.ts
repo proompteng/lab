@@ -255,7 +255,7 @@ const runPiSession = async (
     model,
     thinkingLevel: config.thinkingLevel,
     resourceLoader,
-    tools: config.tools,
+    tools: [...config.tools, ...customTools.map((tool) => tool.name)],
     sessionManager: config.swarmBridge
       ? SessionManager.continueRecent(config.worktree, attemptSessionDir)
       : SessionManager.create(config.worktree, attemptSessionDir),
