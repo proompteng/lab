@@ -68,7 +68,7 @@ spec:
                 name: bayn-valkey-connection
           env:
             - name: BAYN_CODE_REVISION
-              value: b77698d2fa4fc0d200cf39c279b184c78d31aaa8
+              value: 9a3078ff17aa67af361a8656baee12ac3ac3f2fc
             - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
               value: http://bayn-telemetry.bayn.svc.cluster.local:4318/v1/traces
             - name: RESTATE_INGRESS_ORIGIN
@@ -90,7 +90,7 @@ spec:
             - name: BAYN_IMAGE_REPOSITORY
               value: registry.ide-newton.ts.net/lab/bayn
             - name: BAYN_IMAGE_DIGEST
-              value: sha256:8b0d37438f988b152b8fb15b428d517a14e1e7918d1fc342bc221c0eb09dc0cb
+              value: sha256:d41029a320aa485a84b8369e5002d8af2e193f4a4b83fe8a4c65372ef406337d
             - name: BAYN_STRATEGY_BEHAVIOR_HASH
               value: "35534271edfc916e5a2801b31cfb3fc4b3d2640209666fc22c831401040fb58b"
             - name: BAYN_STRATEGY_PARAMETER_HASH
@@ -171,6 +171,7 @@ spec:
               path: /livez
               port: http
             periodSeconds: 2
+            timeoutSeconds: 3
             failureThreshold: 30
           readinessProbe:
             httpGet:
