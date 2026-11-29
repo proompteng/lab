@@ -200,7 +200,11 @@ def prepare(work: Path) -> dict:
             spy_close=np.asarray(market["spyClose"]),
             carry=np.asarray(market["carry"]),
         )
-    load(pack, panel.digest, path_out, file_sha(path_out))
+    try:
+        load(pack, panel.digest, path_out, file_sha(path_out))
+    except (OSError, ValueError):
+        path_out.unlink()
+        raise
     return {
         "market_sha256": file_sha(path),
         "study_sha256": panel.digest,
@@ -234,7 +238,7 @@ def load(pack: Path, pack_sha: str, supplement: Path, supplement_sha: str) -> In
     ):
         raise ValueError("invalid fundamental or benchmark observations")
     bars = panel.bars.copy()
-    bars[panel.dates < SNOW_FIRST_TRADE, panel.symbols == "SNOW", :] = np.nan
+    bars[np.ix_(panel.dates < SNOW_FIRST_TRADE, panel.symbols == "SNOW")] = np.nan
     return Inputs(replace(panel, bars=bars), accounting, spy, carry)
 
 

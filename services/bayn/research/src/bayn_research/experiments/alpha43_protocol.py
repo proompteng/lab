@@ -7,7 +7,8 @@ from dataclasses import dataclass
 EXPERIMENT = "ALPHA-43"
 HYPOTHESIS = "Concentration and netting of four distinct equity signal pillars improve net risk-adjusted returns."
 FIT_START = 252
-EVAL_START = 504
+# 252 eligible warmup signal sessions, two sessions to mature the last label, then the purge.
+EVAL_START = 526
 PURGE = 20
 EMBARGO = 5
 COSTS = (0, 2, 5, 10, 15)

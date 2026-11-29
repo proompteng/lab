@@ -12,8 +12,9 @@ higher Sharpe or diversification.
   The full panel is 2016-01-04 through 2023-12-29. Crypto is not an input. Remove SNOW bars before its first
   trading date (2020-09-16). Preserve the registered RTX gap and defer a complete rebalance if an opening mark
   for a held or targeted name is unavailable.
-- Fit from session index 252; evaluate from index 504. The first 504 sessions are observable feature and calibration
-  history, never performance observations. Exclude the last 20 warmup sessions from blend fitting. The 6-group,
+- Fit from session index 252; evaluate from index 526. The first 526 sessions are observable feature and calibration
+  history, never performance observations. Reserve 252 signal opportunities and two label-maturity sessions
+  before excluding the final 20 warmup sessions from blend fitting. The 6-group,
   3-test-group CPCV uses 20-session purge and 5-session embargo over the **evaluated** calendar. All arm/split
   train and test returns must be finite, have nonzero volatility, and have actual trade sessions.
 - SEC: all 5,955 registered original 10-K/10-Q filings. No amendment or later comparative overwrite.

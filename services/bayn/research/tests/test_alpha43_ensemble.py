@@ -4,6 +4,9 @@ from collections import Counter
 import numpy as np
 import pytest
 
+from bayn_research.data import alpha43
+from bayn_research.data.alpha28 import file_sha
+from bayn_research.data.alpha39 import Panel
 from bayn_research.data.alpha43 import align_yields, annual_yields, original_quality
 from bayn_research.experiments.alpha39_colab import run
 from bayn_research.experiments.alpha43_colab import SPEC_ORDER
@@ -67,6 +70,25 @@ def test_registered_grid_exercises_every_cadence_concentration_and_weighting():
     assert Counter(a.k for a in TRIALS) == {15: 4, 20: 4, 25: 4}
     assert Counter(a.weighting for a in TRIALS) == {"precision": 6, "ridge": 6}
     assert PRIMARY in TRIALS
+
+
+@pytest.mark.parametrize("second", ["SNOW", "MSFT"])
+def test_dev_loader_preserves_roster_and_filters_only_pre_ipo_snow(second, tmp_path, monkeypatch):
+    dates = np.asarray(["2020-09-15", "2020-09-16"])
+    symbols = np.asarray(["AAPL", second])
+    bars = np.ones((2, 2, 6))
+    panel = Panel(dates, symbols, np.asarray(["XLK", "XLK"]), bars, np.zeros((2, 2)), np.zeros((2, 2, 3)), (), "")
+    monkeypatch.setattr(alpha43, "read_pack", lambda *_: panel)
+    supply = tmp_path / "alpha43.npz"
+    np.savez(
+        supply, dates=dates, symbols=symbols, accounting=np.ones((2, 2, 8)), spy_close=[200.0, 205.0], carry=[0.0, 0.0]
+    )
+    inputs = alpha43.load(tmp_path / "study.zip", "", supply, file_sha(supply))
+    expected = bars.copy()
+    if second == "SNOW":
+        expected[0, 1] = np.nan
+    np.testing.assert_array_equal(inputs.panel.bars, expected)
+    np.testing.assert_array_equal(inputs.panel.symbols, symbols)
 
 
 def test_colab_attempts_both_t4_shapes_and_cleans_up_rejected_precision():
