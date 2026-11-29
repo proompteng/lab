@@ -14,6 +14,7 @@ from bayn_research.kernels import (
 from bayn_research.models import (
     build_tug_of_war_weights,
     decompose_overnight_intraday_attribution,
+    scores_to_neutral_weights,
     walk_forward_rff_ridge,
 )
 
@@ -247,11 +248,12 @@ def test_all_alpha16_kernels_and_models_are_bitwise_causal_under_future_perturba
     assert np.array_equal(w_a[: cut + 1], w_b[: cut + 1])
     assert np.array_equal(rm_a[: cut + 1], rm_b[: cut + 1])
     assert np.array_equal(s_a[: cut + 1], s_b[: cut + 1], equal_nan=True)
-    # Dollar-neutral on every active day
+    # Dollar-neutral, position-capped, and <= gross_leverage on every active day
     active_rows = np.sum(np.abs(w_a), axis=1) > 1e-8
     assert np.any(active_rows)
     assert np.allclose(np.sum(w_a[active_rows], axis=1), 0.0, atol=1e-10)
-    assert np.allclose(np.sum(np.abs(w_a[active_rows]), axis=1), 1.0, atol=1e-10)
+    assert np.all(np.sum(np.abs(w_a[active_rows]), axis=1) <= 1.0 + 1e-10)
+    assert np.all(np.max(np.abs(w_a[active_rows]), axis=1) <= 0.15 + 1e-10)
 
     # Attribution check
     attr = decompose_overnight_intraday_attribution(
@@ -331,3 +333,101 @@ def test_ledger_contains_verified_alpha16_record() -> None:
     assert rec.holdout_cost_surface["sealed_holdout"]["status"] == "untouched"
     assert rec.holdout_cost_surface["sealed_holdout"]["looks_consumed"] == 0
     assert rec.notes is not None and len(rec.notes) <= 900
+
+
+def test_scores_to_neutral_weights_preserves_position_cap_jointly_with_neutrality() -> None:
+    """Concentrated scores must respect max_single_weight AND exact dollar/factor neutrality."""
+    scores = np.array([[7.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]], dtype=np.float64)
+    w, _ = scores_to_neutral_weights(
+        scores,
+        rebalance_every=1,
+        gross_leverage=1.0,
+        max_single_weight=0.15,
+        min_valid_assets=6,
+    )
+    assert abs(float(np.sum(w[0]))) < 1e-12
+    assert float(np.max(np.abs(w[0]))) <= 0.15 + 1e-12
+    assert float(np.sum(np.abs(w[0]))) == pytest.approx(0.30, abs=1e-9)
+
+    rng = np.random.default_rng(1610)
+    loadings = rng.normal(size=(8, 2))
+    w_fac, _ = scores_to_neutral_weights(
+        scores,
+        factor_loadings=loadings,
+        rebalance_every=1,
+        gross_leverage=1.0,
+        max_single_weight=0.15,
+        min_valid_assets=6,
+    )
+    assert abs(float(np.sum(w_fac[0]))) < 1e-11
+    assert np.allclose(loadings.T @ w_fac[0], 0.0, atol=1e-11)
+    assert float(np.max(np.abs(w_fac[0]))) <= 0.15 + 1e-12
+    assert float(np.sum(np.abs(w_fac[0]))) <= 1.0 + 1e-12
+
+
+def test_gp_re_neutralization_preserves_partial_adjustment_and_state() -> None:
+    """re_neutralize_after_gp must not rescale away GP partial adjustment or desync GP state."""
+    base = np.array([1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0], dtype=np.float64)
+    scores = np.stack([base, -base, base], axis=0)
+    w, _ = scores_to_neutral_weights(
+        scores,
+        rebalance_every=1,
+        gross_leverage=1.0,
+        gp_risk_aversion=1.0,
+        gp_impact_cost=100.0,
+        gp_no_trade_band=0.0,
+        max_single_weight=0.50,
+        min_valid_assets=6,
+        re_neutralize_after_gp=True,
+    )
+    q = 0.5 * (-1.0 + np.sqrt(1.0 + 400.0))
+    rate = q / 100.0
+    assert float(np.sum(np.abs(w[0]))) == pytest.approx(rate, rel=1e-9)
+    assert abs(float(np.sum(w[0]))) < 1e-12
+    # Opposite target on step 1 moves by rate * (-aim - w[0]) -> tiny reversal, NOT full flip
+    expected_l1_step1 = abs(rate * (1.0 - rate) - rate)
+    assert float(np.sum(np.abs(w[1]))) == pytest.approx(expected_l1_step1, rel=1e-9)
+    assert float(np.sum(np.abs(w[1] - w[0]))) < 0.25
+
+
+def test_overnight_intraday_attribution_reconciles_drift_and_rejects_missing_held_returns() -> None:
+    """Intraday leg includes overnight notional drift (`p_on + p_id == p_cc`) and fails on NaN held returns."""
+    w = np.array([[0.5, -0.5], [0.5, -0.5]], dtype=np.float64)
+    r_on = np.array([[0.0, 0.0], [0.10, -0.05]], dtype=np.float64)
+    r_id = np.array([[0.0, 0.0], [0.10, 0.04]], dtype=np.float64)
+    r_cc = (1.0 + r_on) * (1.0 + r_id) - 1.0
+
+    attr = decompose_overnight_intraday_attribution(w, r_on, r_id, r_cc)
+    assert attr.overnight_returns[1] == pytest.approx(0.5 * 0.10 - 0.5 * (-0.05), abs=1e-12)
+    assert attr.intraday_returns[1] == pytest.approx(0.5 * 1.10 * 0.10 - 0.5 * 0.95 * 0.04, abs=1e-12)
+    assert attr.overnight_returns[1] + attr.intraday_returns[1] == pytest.approx(
+        attr.close_to_close_returns[1], abs=1e-12
+    )
+
+    r_id_bad = r_id.copy()
+    r_id_bad[1, 0] = np.nan
+    with pytest.raises(ValueError, match="Non-finite intraday_returns"):
+        decompose_overnight_intraday_attribution(w, r_on, r_id_bad, r_cc)
+
+
+def test_rough_volatility_fast_step_gt_1_preserves_brownian_hurst_scaling() -> None:
+    """fast_step > 1 divides rv_fast by fast_step consistently with rv_mid / mid_step."""
+    rng = np.random.default_rng(1611)
+    t_len, a_len, s_len = 80, 12, 120
+    log_rets = rng.normal(0.0, 0.002, size=(t_len, a_len, s_len - 1))
+    closes = np.empty((t_len, a_len, s_len), dtype=np.float64)
+    closes[:, :, 0] = 100.0
+    closes[:, :, 1:] = 100.0 * np.exp(np.cumsum(log_rets, axis=2))
+
+    rough = rough_volatility_scaling(closes, window=20, fast_step=2, mid_step=6)
+    mean_h = float(np.nanmean(rough.hurst_return_proxy[-1]))
+    assert 0.42 < mean_h < 0.58
+
+
+def test_levy_area_ignores_infinite_volume_bars() -> None:
+    """Infinite volume on one bar must be skipped rather than poisoning Lévy areas."""
+    cube = _synthetic_5m_cube(t_len=3, a_len=2, s_len=16, seed=1612)
+    cube["volumes"][1, 0, 5] = np.inf
+    sig = path_signature_levy_area(cube["closes"], cube["volumes"], cube["vwaps"], zscore_window=2, min_valid_slots=12)
+    assert np.isfinite(sig.levy_area_pv[1, 0])
+    assert np.isfinite(sig.levy_area_pv_norm[1, 0])

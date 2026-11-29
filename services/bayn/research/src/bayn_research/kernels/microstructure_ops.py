@@ -84,7 +84,15 @@ if triton is not None and tl is not None:  # pragma: no cover - CUDA/Triton GPU 
 
         c = tl.load(closes_ptr + row_offset + offs, mask=in_sess, other=0.0).to(tl.float64)
         v = tl.load(volumes_ptr + row_offset + offs, mask=in_sess, other=0.0).to(tl.float64)
-        valid = in_sess & (c == c) & (v == v) & (c > 0.0) & (v >= 0.0) & (tl.abs(c) < float("inf"))
+        valid = (
+            in_sess
+            & (c == c)
+            & (v == v)
+            & (c > 0.0)
+            & (v >= 0.0)
+            & (tl.abs(c) < float("inf"))
+            & (tl.abs(v) < float("inf"))
+        )
 
         if has_vwap == 1:
             vw = tl.load(vwaps_ptr + row_offset + offs, mask=in_sess, other=0.0).to(tl.float64)
@@ -116,7 +124,15 @@ if triton is not None and tl is not None:  # pragma: no cover - CUDA/Triton GPU 
             in_b = (s < n_slots) & (s < sess_slots)
             c_s = tl.load(closes_ptr + row_offset + s, mask=in_b, other=0.0).to(tl.float64)
             v_s = tl.load(volumes_ptr + row_offset + s, mask=in_b, other=0.0).to(tl.float64)
-            is_ok = in_b & (c_s == c_s) & (v_s == v_s) & (c_s > 0.0) & (v_s >= 0.0) & (tl.abs(c_s) < float("inf"))
+            is_ok = (
+                in_b
+                & (c_s == c_s)
+                & (v_s == v_s)
+                & (c_s > 0.0)
+                & (v_s >= 0.0)
+                & (tl.abs(c_s) < float("inf"))
+                & (tl.abs(v_s) < float("inf"))
+            )
             if has_vwap == 1:
                 vw_s = tl.load(vwaps_ptr + row_offset + s, mask=in_b, other=0.0).to(tl.float64)
                 is_ok = is_ok & (vw_s == vw_s) & (vw_s > 0.0) & (tl.abs(vw_s) < float("inf"))
@@ -186,8 +202,9 @@ if triton is not None and tl is not None:  # pragma: no cover - CUDA/Triton GPU 
         c_f = tl.load(closes_ptr + row_offset + offs_f, mask=in_f, other=0.0).to(tl.float64)
         ok_f = valid & in_f & (c_f == c_f) & (c_f > 0.0) & (tl.abs(c_f) < float("inf"))
         lr_f = tl.log(tl.where(ok_f, c_f, 1.0) / tl.where(ok_f, c, 1.0))
-        rv_fast = tl.sum(tl.where(ok_f, lr_f * lr_f, 0.0), axis=0)
+        rv_fast_acc = tl.sum(tl.where(ok_f, lr_f * lr_f, 0.0), axis=0)
         n_fast = tl.sum(tl.where(ok_f, 1, 0), axis=0)
+        rv_fast = rv_fast_acc / tl.maximum(fast_step.to(tl.float64), 1.0)
 
         offs_m = offs + mid_step
         in_m = in_sess & (offs_m < n_slots) & (offs_m < sess_slots)
@@ -305,7 +322,8 @@ def extract_rth_open_close_returns(
         raise ValueError("All 5m OHLCV+VWAP inputs must share 3D shape (T, A, S)")
 
     t_len, a_len, s_len = c_np.shape
-    slots = _normalize_session_slots_np(session_slots, t_len, s_len)
+    slots_in = session_slots.detach().cpu().numpy() if _is_torch_tensor(session_slots) else session_slots
+    slots = _normalize_session_slots_np(slots_in, t_len, s_len)
     t_idx = np.arange(t_len, dtype=np.int64)
     last_slot = slots - 1
 
@@ -834,7 +852,11 @@ def rough_volatility_scaling(
                 lr_f = torch.where(
                     v_f, log_c[:, :, fast_step:] - log_c[:, :, :-fast_step], torch.zeros_like(log_c[:, :, fast_step:])
                 )
-                rv_fast = torch.where(has_enough & (torch.sum(v_f, dim=2) > 0), torch.sum(lr_f * lr_f, dim=2), nan_mat)
+                rv_fast = torch.where(
+                    has_enough & (torch.sum(v_f, dim=2) > 0),
+                    torch.sum(lr_f * lr_f, dim=2) / float(fast_step),
+                    nan_mat,
+                )
             else:
                 rv_fast = nan_mat.clone()
 
@@ -921,7 +943,11 @@ def rough_volatility_scaling(
     if s_len > fast_step:
         v_f = valid[:, :, fast_step:] & valid[:, :, :-fast_step]
         lr_f = np.where(v_f, log_c[:, :, fast_step:] - log_c[:, :, :-fast_step], 0.0)
-        rv_fast = np.where(has_enough & (np.sum(v_f, axis=2) > 0), np.sum(lr_f * lr_f, axis=2), np.nan)
+        rv_fast = np.where(
+            has_enough & (np.sum(v_f, axis=2) > 0),
+            np.sum(lr_f * lr_f, axis=2) / float(fast_step),
+            np.nan,
+        )
     else:
         rv_fast = np.full((t_len, a_len), np.nan, dtype=np.float64)
 

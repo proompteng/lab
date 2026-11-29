@@ -22,7 +22,6 @@ from bayn_research.kernels.gpu_ops import (
     ANNUAL_SESSIONS,
     _is_torch_tensor,
     garleanu_pedersen_rebalance,
-    neutralize_weights,
     rolling_pca_residuals,
 )
 
@@ -132,6 +131,87 @@ def cross_sectional_standardize(
     return out
 
 
+def _project_neutral_capped_row(
+    values: np.ndarray,
+    *,
+    valid_mask: np.ndarray,
+    factor_loadings_row: np.ndarray | None,
+    dollar_neutral: bool = True,
+    gross_leverage: float = 1.0,
+    max_single_weight: float | None = None,
+    rescale_to_gross: bool = True,
+    tol: float = 1e-10,
+    max_iters: int = 250,
+) -> np.ndarray:
+    """Project one cross-section onto the neutral subspace and optional `[-cap, +cap]` box.
+
+    When `rescale_to_gross=True`, targets L1 gross exposure `gross_leverage` before enforcing
+    `max_single_weight` jointly with dollar/factor neutrality via Dykstra's alternating projection,
+    allowing lower gross exposure whenever the position cap binds. When `rescale_to_gross=False`,
+    preserves partial-adjustment magnitudes and only scales down if a bound is exceeded.
+    """
+    a_len = values.shape[0]
+    out = np.zeros(a_len, dtype=np.float64)
+    valid = valid_mask & np.isfinite(values)
+    if factor_loadings_row is not None:
+        valid = valid & np.all(np.isfinite(factor_loadings_row), axis=1)
+    idx = np.flatnonzero(valid)
+    if len(idx) == 0:
+        return out
+
+    blocks: list[np.ndarray] = []
+    if dollar_neutral:
+        blocks.append(np.ones((len(idx), 1), dtype=np.float64))
+    if factor_loadings_row is not None:
+        blocks.append(factor_loadings_row[idx])
+    if blocks:
+        c_mat = np.concatenate(blocks, axis=1)
+        u, s, _ = np.linalg.svd(c_mat, full_matrices=False)
+        if s.size > 0 and float(s[0]) > tol:
+            rank = int(np.sum(s > tol * float(s[0])))
+            u_r = u[:, :rank]
+        else:
+            u_r = np.empty((len(idx), 0), dtype=np.float64)
+    else:
+        u_r = np.empty((len(idx), 0), dtype=np.float64)
+
+    def _proj_subspace(v: np.ndarray) -> np.ndarray:
+        return v - u_r @ (u_r.T @ v) if u_r.shape[1] > 0 else v.copy()
+
+    x = _proj_subspace(values[idx])
+    l1 = float(np.sum(np.abs(x)))
+    if l1 <= tol:
+        return out
+    if rescale_to_gross:
+        x = x * (gross_leverage / l1)
+
+    cap = float(max_single_weight) if (max_single_weight is not None and max_single_weight > 0.0) else None
+    if cap is not None and float(np.max(np.abs(x))) > cap + 1e-12:
+        p = np.zeros_like(x)
+        q = np.zeros_like(x)
+        for _ in range(max_iters):
+            y_box = x + p
+            z = np.clip(y_box, -cap, cap)
+            p = y_box - z
+            y_sub = z + q
+            x = _proj_subspace(y_sub)
+            q = y_sub - x
+            if float(np.max(np.abs(x))) <= cap + 1e-11 and float(np.max(np.abs(x - z))) <= 1e-11:
+                break
+        max_abs = float(np.max(np.abs(x)))
+        if max_abs > cap:
+            x = x * (cap / max_abs)
+
+    l1_after = float(np.sum(np.abs(x)))
+    if l1_after <= tol:
+        return out
+    if l1_after > gross_leverage:
+        x = x * (gross_leverage / l1_after)
+
+    out[idx] = x
+    return out
+
+
 def scores_to_neutral_weights(
     scores: np.ndarray,
     *,
@@ -156,83 +236,85 @@ def scores_to_neutral_weights(
         raise ValueError(f"scores must have shape (T, A), got {sc.shape}")
     if rebalance_every < 1:
         raise ValueError(f"rebalance_every must be >= 1, got {rebalance_every}")
+    if not math.isfinite(gross_leverage) or gross_leverage <= 0.0:
+        raise ValueError(f"gross_leverage must be positive and finite, got {gross_leverage}")
     t_len, a_len = sc.shape
 
     tradable = np.ones((t_len, a_len), dtype=bool) if tradable_mask is None else np.asarray(tradable_mask, dtype=bool)
     if tradable.shape != (t_len, a_len):
         raise ValueError(f"tradable_mask shape {tradable.shape} does not match {(t_len, a_len)}")
 
+    fl_np: np.ndarray | None = None
+    if factor_loadings is not None:
+        fl_np = np.asarray(factor_loadings, dtype=np.float64)
+        if fl_np.ndim == 2:
+            if fl_np.shape[0] != a_len:
+                raise ValueError(f"2D factor_loadings must have shape ({a_len}, K), got {fl_np.shape}")
+        elif fl_np.ndim == 3:
+            if fl_np.shape[0] != t_len or fl_np.shape[1] != a_len:
+                raise ValueError(f"3D factor_loadings must have shape ({t_len}, {a_len}, K), got {fl_np.shape}")
+        else:
+            raise ValueError(f"factor_loadings must be 2D or 3D, got {fl_np.ndim}D")
+
     # Mask scores on untradable assets before cross-sectional neutralization
     masked = np.where(tradable & np.isfinite(sc), sc, np.nan)
     valid_counts = np.sum(np.isfinite(masked), axis=1)
     masked = np.where(valid_counts[:, None] >= min_valid_assets, masked, np.nan)
 
-    aim = neutralize_weights(
-        masked,
-        factor_loadings=factor_loadings,
-        dollar_neutral=True,
-        gross_leverage=gross_leverage,
-    )
-    aim = np.where(np.isfinite(aim) & tradable, aim, 0.0)
-
-    if max_single_weight is not None and max_single_weight > 0.0:
-        clipped = np.clip(aim, -max_single_weight, max_single_weight)
-        # Re-neutralize after position cap to preserve exact dollar & PCA neutrality
-        has_pos = np.sum(np.abs(clipped), axis=1) > 1e-10
-        clipped_masked = np.where(has_pos[:, None] & tradable, clipped, np.nan)
-        aim = neutralize_weights(
-            clipped_masked,
-            factor_loadings=factor_loadings,
+    aim = np.zeros((t_len, a_len), dtype=np.float64)
+    for t in range(t_len):
+        if not np.any(np.isfinite(masked[t])):
+            continue
+        fl_row = None if fl_np is None else (fl_np if fl_np.ndim == 2 else fl_np[t])
+        aim[t] = _project_neutral_capped_row(
+            masked[t],
+            valid_mask=tradable[t],
+            factor_loadings_row=fl_row,
             dollar_neutral=True,
             gross_leverage=gross_leverage,
+            max_single_weight=max_single_weight,
+            rescale_to_gross=True,
         )
-        aim = np.where(np.isfinite(aim) & tradable, aim, 0.0)
 
     # Periodic rebalance schedule
     reb_mask = np.zeros(t_len, dtype=bool)
-    first_active = (
-        int(np.argmax(np.sum(np.abs(aim), axis=1) > 1e-10)) if np.any(np.sum(np.abs(aim), axis=1) > 1e-10) else t_len
-    )
+    active_aim = np.sum(np.abs(aim), axis=1) > 1e-10
+    first_active = int(np.argmax(active_aim)) if np.any(active_aim) else t_len
     if first_active < t_len:
         reb_mask[first_active::rebalance_every] = True
 
     if gp_impact_cost > 0.0 or gp_no_trade_band > 0.0:
-        # Apply Garleanu-Pedersen partial adjustment strictly on rebalance steps
-        reb_indices = np.flatnonzero(reb_mask)
-        if len(reb_indices) > 0:
-            aim_reb = aim[reb_indices]
-            gp_reb = garleanu_pedersen_rebalance(
-                aim_reb,
-                risk_aversion=gp_risk_aversion,
-                impact_cost=gp_impact_cost,
-                no_trade_band=gp_no_trade_band,
-            )
-            if re_neutralize_after_gp:
-                fl_reb = (
-                    factor_loadings[reb_indices]
-                    if (factor_loadings is not None and factor_loadings.ndim == 3)
-                    else factor_loadings
+        # Apply Garleanu-Pedersen partial adjustment strictly on rebalance steps,
+        # projecting within the recurrence without rescaling away partial adjustment.
+        out_w = np.zeros_like(aim)
+        w_prev = np.zeros(a_len, dtype=np.float64)
+        for t in range(t_len):
+            if reb_mask[t]:
+                w_step = garleanu_pedersen_rebalance(
+                    aim[t],
+                    initial_weights=w_prev,
+                    risk_aversion=gp_risk_aversion,
+                    impact_cost=gp_impact_cost,
+                    no_trade_band=gp_no_trade_band,
                 )
-                tr_reb = tradable[reb_indices]
-                has_gp = np.sum(np.abs(gp_reb), axis=1) > 1e-10
-                gp_masked = np.where(has_gp[:, None] & tr_reb, gp_reb, np.nan)
-                gp_reb = neutralize_weights(
-                    gp_masked,
-                    factor_loadings=fl_reb,
-                    dollar_neutral=True,
-                    gross_leverage=gross_leverage,
-                )
-                gp_reb = np.where(np.isfinite(gp_reb) & tr_reb, gp_reb, 0.0)
-            out_w = np.zeros_like(aim)
-            out_w[reb_indices] = gp_reb
-            # Forward-fill target weights on non-rebalance dates for diagnostics (simulator uses reb_mask)
-            last_w = np.zeros(a_len, dtype=np.float64)
-            for t in range(t_len):
-                if reb_mask[t]:
-                    last_w = out_w[t]
-                else:
-                    out_w[t] = last_w
-            return out_w, reb_mask
+                if re_neutralize_after_gp:
+                    w_step = np.where(tradable[t], w_step, 0.0)
+                    if float(np.sum(np.abs(w_step))) > 1e-10:
+                        fl_row = None if fl_np is None else (fl_np if fl_np.ndim == 2 else fl_np[t])
+                        w_step = _project_neutral_capped_row(
+                            w_step,
+                            valid_mask=tradable[t],
+                            factor_loadings_row=fl_row,
+                            dollar_neutral=True,
+                            gross_leverage=gross_leverage,
+                            max_single_weight=max_single_weight,
+                            rescale_to_gross=False,
+                        )
+                    else:
+                        w_step = np.zeros(a_len, dtype=np.float64)
+                w_prev = w_step
+            out_w[t] = w_prev
+        return out_w, reb_mask
 
     # Forward-fill target weights between periodic rebalance dates
     out_w = np.zeros_like(aim)
@@ -330,7 +412,9 @@ def decompose_overnight_intraday_attribution(
     """Measure exact overnight-leg vs intraday-leg gross Sharpe and cross-sectional IC.
 
     Follows strict causal timing: `weights[t - 1]` set at close of `t - 1` earns
-    `overnight_returns[t]` (`close_{t-1} -> open_t`) and `intraday_returns[t]` (`open_t -> close_t`).
+    `overnight_returns[t]` (`close_{t-1} -> open_t`) and `intraday_returns[t]`
+    (`open_t -> close_t`) on its overnight-drifted notional `w_held * (1 + r_on)`,
+    so `p_on + p_id == p_cc` whenever `(1 + r_on) * (1 + r_id) - 1 == r_cc`.
     """
     w = np.asarray(weights, dtype=np.float64)
     r_on = np.asarray(overnight_returns, dtype=np.float64)
@@ -338,14 +422,34 @@ def decompose_overnight_intraday_attribution(
     r_cc = np.asarray(close_returns, dtype=np.float64)
     if not (w.ndim == 2 and w.shape == r_on.shape == r_id.shape == r_cc.shape):
         raise ValueError("weights and return arrays must share 2D shape (T, A)")
+    if not np.all(np.isfinite(w)):
+        raise ValueError("weights contains non-finite values")
     t_len, _a_len = w.shape
     w_held = np.zeros_like(w)
     if t_len > 1:
         w_held[1:] = w[:-1]
 
-    p_on = np.sum(w_held * np.where(np.isfinite(r_on), r_on, 0.0), axis=1)
-    p_id = np.sum(w_held * np.where(np.isfinite(r_id), r_id, 0.0), axis=1)
-    p_cc = np.sum(w_held * np.where(np.isfinite(r_cc), r_cc, 0.0), axis=1)
+    held_mask = np.abs(w_held) > 1e-12
+    for label, arr in (
+        ("overnight_returns", r_on),
+        ("intraday_returns", r_id),
+        ("close_returns", r_cc),
+    ):
+        missing = held_mask & ~np.isfinite(arr)
+        if np.any(missing):
+            t_bad, a_bad = np.argwhere(missing)[0]
+            w_bad = w_held[t_bad, a_bad]
+            raise ValueError(
+                f"Non-finite {label} at held position (t={int(t_bad)}, asset={int(a_bad)}, weight={w_bad:.6g})"
+            )
+
+    safe_on = np.where(held_mask, r_on, 0.0)
+    safe_id = np.where(held_mask, r_id, 0.0)
+    safe_cc = np.where(held_mask, r_cc, 0.0)
+
+    p_on = np.sum(w_held * safe_on, axis=1)
+    p_id = np.sum(w_held * (1.0 + safe_on) * safe_id, axis=1)
+    p_cc = np.sum(w_held * safe_cc, axis=1)
 
     def _sr(series: np.ndarray) -> float | None:
         active = series[1:]
