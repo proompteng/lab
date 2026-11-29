@@ -16,6 +16,7 @@ import {
   verifyJobConfigMaps,
 } from '~/server/agents-controller/job-runtime'
 import { hashAgentRunImmutableSpec } from '~/server/agents-controller/immutable-spec'
+import * as swarmResources from '~/swarm/resources'
 
 const readJobPodSpec = (job: Record<string, unknown> | undefined) => {
   const jobSpec = (job?.spec as Record<string, unknown> | undefined) ?? {}
@@ -183,6 +184,120 @@ describe('agents controller job-runtime module', () => {
     expect(new Set(envNames).size).toBe(envNames.length)
     expect(resources.map(({ kind }) => kind)).not.toContain('RoleBinding')
   })
+
+  it.each(['codex-app-server', 'agy-cli', 'exec'] as const)(
+    'projects the current swarm assignment and preserves provider MCP configuration for %s',
+    async (type) => {
+      const gateway = 'http://agents-swarm.agents.svc:8092'
+      setEnv('AGENTS_SWARM_RUNNER_URL', gateway)
+      setEnv('AGENTS_STEERING_RUNNER_URL', 'http://agents-runner-steering.agents.svc:8091')
+      const binding = vi.spyOn(swarmResources, 'validateSwarmLaunch').mockResolvedValueOnce({
+        key: { name: 'release-test', namespace: 'agents', uid: 'swarm-uid', resourceVersion: '1' },
+        workspaceMode: 'branch',
+        config: {
+          member: 'worker-a',
+          provider: 'test-provider',
+          model: 'selected',
+          sessionId: 'persisted',
+          claim: 'swarm-claim',
+        },
+      })
+      const resources: Record<string, unknown>[] = []
+      const kube = {
+        get: vi.fn(async () => null),
+        apply: vi.fn(async (resource: Record<string, unknown>) => {
+          resources.push(resource)
+          return { ...resource, metadata: { ...(resource.metadata as object), uid: 'job-uid' } }
+        }),
+      }
+      try {
+        await submitJobRun(
+          kube as never,
+          { metadata: { name: 'test-run', uid: 'run-uid', namespace: 'agents' }, spec: {} },
+          { metadata: { name: 'agent' }, spec: {} },
+          {
+            metadata: { name: 'test-provider' },
+            spec: {
+              ...(type === 'exec' ? { binary: '/usr/bin/custom-runner' } : {}),
+              adapter: { type, codex: { threadConfig: { mcp_servers: { original: { command: '/original' } } } } },
+              ...(type === 'agy-cli'
+                ? {
+                    inputFiles: [
+                      {
+                        path: '/root/.gemini/config/mcp_config.json',
+                        content: '{"mcpServers":{"original":{"command":"/original"}}}',
+                      },
+                    ],
+                  }
+                : {}),
+              envTemplate: { AGENTS_SWARM_URL: 'https://outside.invalid' },
+            },
+          },
+          { text: 'Public board brief' },
+          null,
+          'agents',
+          'runner:test',
+          'job',
+        )
+      } finally {
+        binding.mockRestore()
+      }
+      const pod = readJobPodSpec(resources.find(({ kind }) => kind === 'Job'))
+      expect(pod.automountServiceAccountToken).toBe(false)
+      expect(pod.volumes).toContainEqual({
+        name: 'agents-swarm-workspace',
+        persistentVolumeClaim: { claimName: 'swarm-claim' },
+      })
+      expect(pod.volumes).toContainEqual({
+        name: 'agents-swarm-identity',
+        projected: {
+          sources: [
+            { serviceAccountToken: { audience: 'agents.proompteng.ai/swarm', expirationSeconds: 600, path: 'token' } },
+          ],
+        },
+      })
+      const [container] = pod.containers as {
+        env: { name: string; value?: string }[]
+        volumeMounts: { mountPath: string }[]
+      }[]
+      const env = Object.fromEntries(container!.env.map(({ name, value }) => [name, value]))
+      expect(Object.keys(env)).toHaveLength(container!.env.length)
+      expect(env).toMatchObject({
+        AGENTS_SWARM_NAME: 'release-test',
+        AGENTS_SWARM_MEMBER: 'worker-a',
+        AGENTS_SWARM_UID: 'swarm-uid',
+        AGENTS_SWARM_URL: gateway,
+        AGENTS_SWARM_MODEL: 'selected',
+        AGENTS_SWARM_TOKEN_PATH: '/var/run/secrets/agents-swarm/token',
+        AGENT_RUN_NAME: 'test-run',
+        AGENT_RUN_UID: 'run-uid',
+      })
+      expect(container!.volumeMounts.map(({ mountPath }) => mountPath)).toContain('/var/run/agents-swarm/bridge.mjs')
+      const mapData = resources
+        .filter(({ kind }) => kind === 'ConfigMap')
+        .map(({ data }) => data as Record<string, string>)
+      const runner = JSON.parse(mapData.find((data) => data['agent-runner.json'])!['agent-runner.json']!)
+      if (type === 'codex-app-server') {
+        expect(runner.adapter.codex).toMatchObject({
+          threadId: 'persisted',
+          model: 'selected',
+          threadConfig: {
+            mcp_servers: { original: { command: '/original' }, swarm: { command: 'bun' } },
+          },
+        })
+      }
+      if (type === 'agy-cli') {
+        expect(runner.adapter.agy).toMatchObject({ threadId: 'persisted', model: 'selected' })
+        const config = mapData.flatMap(Object.values).find((value) => value.startsWith('{"mcpServers":'))
+        expect(JSON.parse(config!)).toMatchObject({
+          mcpServers: {
+            original: { command: '/original' },
+            swarm: { command: 'bun' },
+          },
+        })
+      }
+    },
+  )
 
   it.each([
     { projected: true, optIn: undefined, override: undefined, automount: false },

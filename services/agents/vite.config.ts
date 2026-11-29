@@ -22,6 +22,6 @@ export default defineConfig({
       },
     }),
     viteReact(),
-    nitro(),
+    nitro({ plugins: ['./src/server/combined-swarm-plugin.ts'] }),
   ],
 })

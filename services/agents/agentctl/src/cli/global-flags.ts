@@ -18,7 +18,7 @@ const options: readonly GlobalOption[] = [
     name: 'server',
     alias: 'address',
     key: 'address',
-    description: 'Set the gRPC endpoint (with --grpc) or HTTP(S) URL for inspect and steer.',
+    description: 'Set the gRPC endpoint (with --grpc) or HTTP(S) URL for inspect, steer, or swarm.',
   },
   { name: 'token', key: 'token', description: 'Set the server bearer token.' },
   { name: 'tls', key: 'tls', value: true, description: 'Enable gRPC TLS.' },

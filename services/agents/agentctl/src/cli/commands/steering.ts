@@ -28,7 +28,7 @@ import {
 } from '../../../../src/steering/store'
 import { inspectRun } from '../../../../src/steering/supervision'
 
-import { usesSteeringHttp } from '../../config'
+import { usesAgentsHttp } from '../../config'
 import { runKubectl, runKubectlOptionalJson } from '../../kube/kubectl'
 import { AgentctlContext, type AgentctlContextValue } from '../context'
 import { asAgentctlError, validationError } from '../errors'
@@ -177,7 +177,7 @@ const makeClient = (name: string, context: AgentctlContextValue) => {
     throw validationError('Invalid AgentRun name or namespace')
   }
   const target = { name, namespace: resolved.namespace }
-  if (usesSteeringHttp(flags, resolved.address)) {
+  if (usesAgentsHttp(flags, resolved.address)) {
     const url = new URL(resolved.address)
     if (
       url.username ||

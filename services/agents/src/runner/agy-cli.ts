@@ -730,7 +730,7 @@ export const runAgyCliAdapter = async (
 
 ${steeringPrompt(directives)}`
       : effectivePrompt
-    let resume: string | undefined
+    let resume = nonEmptyString(adapter.threadId) ?? undefined
     for (let turnNumber = 1; ; turnNumber++) {
       options.abortSignal?.throwIfAborted()
       const result = await runTurn(turnNumber, nextPrompt, resume, directives).catch((error: unknown) => {

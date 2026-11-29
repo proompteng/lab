@@ -1,4 +1,4 @@
-import { AuthorizationV1Api } from '@kubernetes/client-node'
+import { AuthorizationV1Api, type V1ResourceAttributes } from '@kubernetes/client-node'
 
 import { STEERING_AUDIENCE } from '../../steering/schema'
 import { createKubernetesTokenReviewer, type TokenReviewIdentity } from '../../linear-mcp/identity'
@@ -29,9 +29,10 @@ export const verifySteeringRunner = async (
   kube: Pick<KubernetesClient, 'get'>,
   run: Run,
   expectedUid: string | null,
+  audience = STEERING_AUDIENCE,
 ) => {
   const username = requireReview(review)
-  if (!review.audiences.includes(STEERING_AUDIENCE)) throw new SteeringError(401, 'Invalid runner token audience')
+  if (!review.audiences.includes(audience)) throw new SteeringError(401, 'Invalid runner token audience')
   const denied = () => new SteeringError(403, 'Runner identity does not match this AgentRun')
   const { name, namespace, uid } = run.identity
   const ref = run.status?.runtimeRef
@@ -130,24 +131,33 @@ export const createSteeringAuthenticator = () => {
   const { kubeConfig } = getNativeKubeClients()
   let reviewer: ReturnType<typeof createKubernetesTokenReviewer> | undefined
   let api: AuthorizationV1Api | undefined
+  const checkResource = async (review: TokenReviewIdentity, resourceAttributes: V1ResourceAttributes) => {
+    api ??= shouldUseBunKubernetesTransport()
+      ? makeApiClientWithTransport(kubeConfig, AuthorizationV1Api)
+      : kubeConfig.makeApiClient(AuthorizationV1Api)
+    const result = await api.createSubjectAccessReview({
+      body: {
+        spec: {
+          user: review.username ?? undefined,
+          groups: review.groups,
+          extra: review.extra,
+          resourceAttributes,
+        },
+      },
+    })
+    return result.status?.allowed === true && result.status.denied !== true && !result.status.evaluationError
+  }
   return {
     review: (token: string, audience?: string) =>
       (reviewer ??= createKubernetesTokenReviewer({ kubeConfig }))(token, audience),
-    checkAccess: (async (review, { name, namespace }, verb) => {
-      api ??= shouldUseBunKubernetesTransport()
-        ? makeApiClientWithTransport(kubeConfig, AuthorizationV1Api)
-        : kubeConfig.makeApiClient(AuthorizationV1Api)
-      const result = await api.createSubjectAccessReview({
-        body: {
-          spec: {
-            user: review.username ?? undefined,
-            groups: review.groups,
-            extra: review.extra,
-            resourceAttributes: { namespace, name, verb, group: 'agents.proompteng.ai', resource: 'agentruns' },
-          },
-        },
-      })
-      return result.status?.allowed === true && result.status.denied !== true && !result.status.evaluationError
-    }) satisfies ReviewAccess,
+    checkResource,
+    checkAccess: ((review, { name, namespace }, verb) =>
+      checkResource(review, {
+        namespace,
+        name,
+        verb,
+        group: 'agents.proompteng.ai',
+        resource: 'agentruns',
+      })) satisfies ReviewAccess,
   }
 }
