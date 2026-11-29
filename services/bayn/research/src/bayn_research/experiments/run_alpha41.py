@@ -26,15 +26,21 @@ from bayn_research.playground.colab_runner import (
     CHUNK_BYTES,
     ColabFailure,
     Payload,
+    _accelerator_rank,
     _colab_status,
     _list_names,
     _mcp_failure,
     _run_attempt,
+    _shape_rank,
 )
 
 PACKAGE = Path(__file__).resolve().parents[1]
 REMOTE_SRC = "services/bayn/research/src"
 ACCELERATORS = (
+    ("H100", "SHAPE_HIGHMEM"),
+    ("H100", "SHAPE_STANDARD"),
+    ("G4", "SHAPE_HIGHMEM"),
+    ("G4", "SHAPE_STANDARD"),
     ("A100", "SHAPE_HIGHMEM"),
     ("A100", "SHAPE_STANDARD"),
     ("L4", "SHAPE_STANDARD"),
@@ -109,18 +115,33 @@ def bundle(inputs: Path, registration: Path):
     return packet, manifest, tuple(members)
 
 
+def _matches_accelerator(accelerator: str, device: str) -> bool:
+    if accelerator == "G4":
+        return "Blackwell" in device or "G4" in device
+    return accelerator in device
+
+
 def gpu_specs(value: dict) -> list[dict]:
     rows = value.get("runtimeSpecs")
     if not isinstance(rows, list) or not all(
         isinstance(row, dict) and isinstance(row.get("key"), dict) for row in rows
     ):
         raise ColabFailure("colab_runtime_specs_invalid")
-    keys = [row["key"] for row in rows if row.get("eligible") is True and row["key"].get("variant") == "VARIANT_GPU"]
-    return [
-        spec
-        for accelerator, shape in ACCELERATORS
-        if (spec := {"accelerator": accelerator, "shape": shape, "variant": "VARIANT_GPU"}) in keys
-    ]
+    eligible = []
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        key = row["key"]
+        if (
+            row.get("eligible") is True
+            and key.get("variant") == "VARIANT_GPU"
+            and isinstance(key.get("accelerator"), str)
+            and isinstance(key.get("shape"), str)
+        ):
+            pair = (key["accelerator"], key["shape"])
+            if pair not in seen:
+                seen.add(pair)
+                eligible.append({"accelerator": pair[0], "shape": pair[1], "variant": "VARIANT_GPU"})
+    return sorted(eligible, key=lambda spec: (_accelerator_rank(spec["accelerator"]), _shape_rank(spec["shape"])))
 
 
 async def allocate(workload, call, *, sleep=asyncio.sleep, now=None) -> dict:
@@ -182,7 +203,7 @@ async def allocate(workload, call, *, sleep=asyncio.sleep, now=None) -> dict:
     while True:
         eligible = gpu_specs(await retry("list_runtime_specs", {}))
         if not eligible:
-            raise ColabFailure("colab_no_eligible_gpu_specs", "none of the five registered CUDA shapes are eligible")
+            raise ColabFailure("colab_no_eligible_gpu_specs", "no eligible CUDA GPU shapes reported")
         for spec in eligible:
             print(f"Colab create: {spec['accelerator']}/{spec['shape']}", flush=True)
             try:
@@ -344,7 +365,7 @@ def accept_readback(raw: bytes, manifest: dict, transport: dict, directory: Path
         "bootstrap_draws": info["stationary_bootstrap"]["draws_per_cost"] == DRAWS,
         "complete_folds": all(entry["complete_folds"] for entry in info["cpcv"].values()),
         "cuda_without_fallback": bool(actual["cuda"]) and not actual["cpu_training_or_sweep_fallback"],
-        "actual_accelerator": transport["runtime_spec"]["accelerator"] in actual["device"],
+        "actual_accelerator": _matches_accelerator(transport["runtime_spec"]["accelerator"], actual["device"]),
         "canonical_pack": canonical["preregistration"]["pack_sha256"] == manifest["pack_sha256"],
         "canonical_sealed": not canonical["eligible_to_request_sealed"],
     }

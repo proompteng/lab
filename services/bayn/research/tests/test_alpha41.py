@@ -218,9 +218,20 @@ def test_preregistration_and_gpu_selection_are_exact():
     assert json.loads(file.read_bytes()) == json.loads(registration_bytes())
     specs = [
         {"eligible": True, "key": {"accelerator": gpu, "shape": shape, "variant": "VARIANT_GPU"}}
-        for gpu, shape in [*reversed(ACCELERATORS), ("H100", "SHAPE_HIGHMEM"), ("G4", "SHAPE_STANDARD")]
+        for gpu, shape in reversed(ACCELERATORS)
+    ] + [
+        {"eligible": True, "key": {"accelerator": "NONE", "shape": "SHAPE_STANDARD", "variant": "VARIANT_CPU"}},
+        {"eligible": False, "key": {"accelerator": "B200", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
     ]
     assert [(row["accelerator"], row["shape"]) for row in gpu_specs({"runtimeSpecs": specs})] == list(ACCELERATORS)
+    premium_only = [
+        {"eligible": True, "key": {"accelerator": "G4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "H100", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+    ]
+    assert [(row["accelerator"], row["shape"]) for row in gpu_specs({"runtimeSpecs": premium_only})] == [
+        ("H100", "SHAPE_HIGHMEM"),
+        ("G4", "SHAPE_STANDARD"),
+    ]
 
 
 def test_detached_colab_package_imports_the_unmodified_canonical_evaluator(tmp_path):
@@ -362,7 +373,7 @@ def test_colab_retries_all_shapes_and_proves_owned_delete_before_return():
         if name == "create_runtime":
             key = payload["runtime"]["runtimeSpec"]
             creates.append((key["accelerator"], key["shape"]))
-            if len(creates) < 10:
+            if len(creates) < 2 * len(ACCELERATORS):
                 raise ColabFailure("FAILED_PRECONDITION")
             value = {"name": "runtimes/" + payload["runtimeId"]}
             runtimes[value["name"]] = value
