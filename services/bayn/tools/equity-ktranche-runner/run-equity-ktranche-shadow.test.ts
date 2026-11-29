@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -95,38 +95,19 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       requireSteadyK4: false,
     })
 
-    const withState = Result.getOrThrow(
+    const withReceiptsDir = Result.getOrThrow(
       parseOptions([
         '--input',
         '/tmp/in.json',
         '--output',
         '/tmp/out.json',
-        '--state-file',
-        '/tmp/state.json',
+        '--prior-receipts-dir',
+        '/tmp/receipts',
         '--require-steady-k4',
       ]),
     )
-    expect(withState.stateFile).toBe('/tmp/state.json')
-    expect(withState.requireSteadyK4).toBe(true)
-
-    // Overlapping --output and --state-file (including equivalent relative/dotted spellings) must fail closed
-    expect(
-      Result.isFailure(
-        parseOptions(['--input', '/tmp/in.json', '--output', 'state.json', '--state-file', './state.json']),
-      ),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        parseOptions([
-          '--input',
-          '/tmp/in.json',
-          '--output',
-          '/tmp/state.json.lock',
-          '--state-file',
-          '/tmp/state.json',
-        ]),
-      ),
-    ).toBe(true)
+    expect(withReceiptsDir.priorReceiptsDir).toBe('/tmp/receipts')
+    expect(withReceiptsDir.requireSteadyK4).toBe(true)
 
     expect(
       Result.isFailure(
@@ -165,6 +146,9 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
     expect(alpha58.sealedHoldoutLooks).toBe(0)
     expect(alpha58.experimentId).toBe('ALPHA-58')
     expect(alpha58.profile).toBe(EquityKTrancheProfile.ResTugXbrlMacroOrthogonalK4)
+    expect(alpha58.trancheState).toBe('WARMUP')
+    expect(alpha58.priorTrancheCount).toBe(0)
+    expect(alpha58.targetTrancheCount).toBe(4)
     expect(alpha58.longCount).toBeGreaterThan(20)
     expect(alpha58.shortCount).toBeGreaterThan(20)
     expect(BigInt(alpha58.grossNotionalMicros)).toBeGreaterThan(2_490_000_000n)
@@ -173,11 +157,9 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
     expect(alpha58.audit.macroBetaResidual).toBeLessThan(1e-10)
     expect(alpha58.targets.every((leg) => leg.markUsd !== undefined && leg.targetShares !== undefined)).toBe(true)
 
-    // Verify planSha256 reproduces canonically without the envelope timestamp/mode fields.
     const { planSha256, mode: _mode, timestamp: _ts, ...material } = alpha58
     expect(Result.getOrThrow(canonicalHashV1Result(material))).toBe(planSha256)
 
-    // Verify ALPHA-50 works cleanly even without macroBeta.
     const alpha50Input = makeShadowInput(42, { includeMacroBeta: false, includeMarks: false })
     const alpha50 = Result.getOrThrow(
       planEquityKTrancheShadow(
@@ -258,7 +240,6 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
       const persisted = JSON.parse(readFileSync(outputPath, 'utf8')) as { readonly planSha256: string }
       expect(persisted.planSha256).toBe(receipt.planSha256)
 
-      // Refuses overwrite (wx).
       const second = await runtime.runPromise(
         runEquityKTrancheShadow(['--input', inputPath, '--output', outputPath]).pipe(Effect.result),
       )
@@ -269,41 +250,84 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
     }
   })
 
-  test('tracks WARMUP -> STEADY_K4 across 4 persisted phase-state sessions and enforces --require-steady-k4', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'bayn-ktranche-state-'))
+  test('chains immutable SHA-256 receipts from WARMUP -> STEADY_K4 and fails closed on tampering, drift, or replay', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bayn-ktranche-chain-'))
+    const receiptsDir = join(dir, 'receipts')
+    mkdirSync(receiptsDir, { mode: 0o700 })
     const runtime = ManagedRuntime.make(NodeFileSystem.layer)
     try {
-      const statePath = join(dir, 'phase-state.json')
       const dates = ['2023-08-01', '2023-09-01', '2023-10-02', '2023-11-01', '2023-12-01']
 
-      // Session 1 with --require-steady-k4 fails closed during warmup
+      // Session 1 fails closed if --require-steady-k4 is enabled during warmup
       const s1Input = join(dir, 's1.json')
       await Bun.write(
         s1Input,
         JSON.stringify({ ...makeShadowInput(10, { includeMacroBeta: true }), sessionDate: dates[0] }),
       )
+      const blockedOut = join(receiptsDir, `${dates[0]}.json`)
       const blockedWarmup = await runtime.runPromise(
         runEquityKTrancheShadow([
           '--input',
           s1Input,
           '--output',
-          join(dir, 'blocked.json'),
-          '--state-file',
-          statePath,
+          blockedOut,
+          '--prior-receipts-dir',
+          receiptsDir,
           '--require-steady-k4',
         ]).pipe(Effect.result),
       )
       expect(Result.isFailure(blockedWarmup)).toBe(true)
+      expect(existsSync(blockedOut)).toBe(false)
 
-      // Sessions 1..3 warm up (trancheCount 1, 2, 3), Session 4 reaches STEADY_K4 (4), Session 5 keeps sliding window of 3 prior tranches
+      // Mixed owners rejected even when --prior-receipts-dir is initially empty
+      const mixedInput = join(dir, 'mixed.json')
+      const zeroTranche = Array.from({ length: equityKTrancheUniverse.length }, () => 0)
+      await Bun.write(
+        mixedInput,
+        JSON.stringify({
+          ...makeShadowInput(777, { includeMacroBeta: true }),
+          sessionDate: dates[0],
+          priorSamePhaseTranches: [zeroTranche],
+        }),
+      )
+      const mixedOut = join(dir, 'mixed-out.json')
+      const mixedResult = await runtime.runPromise(
+        runEquityKTrancheShadow([
+          '--input',
+          mixedInput,
+          '--output',
+          mixedOut,
+          '--prior-receipts-dir',
+          receiptsDir,
+        ]).pipe(Effect.result),
+      )
+      expect(Result.isFailure(mixedResult)).toBe(true)
+      expect(existsSync(mixedOut)).toBe(false)
+
+      // Missing --prior-receipts-dir fails closed instead of silently resetting to K1
+      const missingDirOut = join(dir, 'missing-dir-out.json')
+      const missingDirResult = await runtime.runPromise(
+        runEquityKTrancheShadow([
+          '--input',
+          s1Input,
+          '--output',
+          missingDirOut,
+          '--prior-receipts-dir',
+          join(dir, 'does-not-exist'),
+        ]).pipe(Effect.result),
+      )
+      expect(Result.isFailure(missingDirResult)).toBe(true)
+      expect(existsSync(missingDirOut)).toBe(false)
+
+      // Sessions 1..3 warm up (1, 2, 3 active tranches), Session 4 reaches STEADY_K4 (4), Session 5 slides last 3 prior
       for (let idx = 0; idx < dates.length; idx += 1) {
         const inputPath = join(dir, `in-${idx}.json`)
-        const outputPath = join(dir, `out-${idx}.json`)
+        const outputPath = join(receiptsDir, `${dates[idx]}.json`)
         await Bun.write(
           inputPath,
           JSON.stringify({ ...makeShadowInput(100 + idx, { includeMacroBeta: true }), sessionDate: dates[idx] }),
         )
-        const args = ['--input', inputPath, '--output', outputPath, '--state-file', statePath]
+        const args = ['--input', inputPath, '--output', outputPath, '--prior-receipts-dir', receiptsDir]
         if (idx >= 3) args.push('--require-steady-k4')
         const receipt = await runtime.runPromise(runEquityKTrancheShadow(args))
         const expectedPrior = Math.min(idx, 3)
@@ -311,11 +335,10 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
         expect(receipt.audit.trancheCount).toBe(expectedPrior + 1)
         expect(receipt.targetTrancheCount).toBe(4)
         expect(receipt.trancheState).toBe(idx >= 3 ? 'STEADY_K4' : 'WARMUP')
+        expect(statSync(outputPath).mode & 0o777).toBe(0o600)
       }
 
-      expect(statSync(statePath).mode & 0o777).toBe(0o600)
-
-      // Duplicate/out-of-order sessionDate against state-file fails closed
+      // Duplicate / non-monotonic sessionDate fails closed
       const replayInput = join(dir, 'replay.json')
       await Bun.write(
         replayInput,
@@ -327,13 +350,13 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
           replayInput,
           '--output',
           join(dir, 'replay-out.json'),
-          '--state-file',
-          statePath,
+          '--prior-receipts-dir',
+          receiptsDir,
         ]).pipe(Effect.result),
       )
       expect(Result.isFailure(replayResult)).toBe(true)
 
-      // Profile drift against ALPHA-58 state-file fails closed
+      // Profile drift against ALPHA-58 prior receipts fails closed
       const driftInput = join(dir, 'drift.json')
       await Bun.write(
         driftInput,
@@ -347,124 +370,28 @@ describe('equity-ktranche OBSERVE-only shadow planner CLI', () => {
           driftInput,
           '--output',
           join(dir, 'drift-out.json'),
-          '--state-file',
-          statePath,
+          '--prior-receipts-dir',
+          receiptsDir,
         ]).pipe(Effect.result),
       )
       expect(Result.isFailure(driftResult)).toBe(true)
-      expect(existsSync(`${statePath}.lock`)).toBe(false)
 
-      // Mixed tranche owners rejected even on initial nonexistent --state-file
-      const freshStatePath = join(dir, 'fresh-state.json')
-      const mixedInput = join(dir, 'mixed.json')
-      const zeroTranche = Array.from({ length: equityKTrancheUniverse.length }, () => 0)
-      await Bun.write(
-        mixedInput,
-        JSON.stringify({
-          ...makeShadowInput(777, { includeMacroBeta: true }),
-          sessionDate: '2023-08-01',
-          priorSamePhaseTranches: [zeroTranche],
-        }),
-      )
-      const mixedOut = join(dir, 'mixed-out.json')
-      const mixedResult = await runtime.runPromise(
-        runEquityKTrancheShadow(['--input', mixedInput, '--output', mixedOut, '--state-file', freshStatePath]).pipe(
-          Effect.result,
-        ),
-      )
-      expect(Result.isFailure(mixedResult)).toBe(true)
-      expect(existsSync(mixedOut)).toBe(false)
-      expect(existsSync(freshStatePath)).toBe(false)
-
-      // Missing/unwritable state directory fails BEFORE creating receipt so retries succeed cleanly
-      const missingStatePath = join(dir, 'missing-subdir', 'phase-state.json')
-      const orphanGuardOut = join(dir, 'orphan-guard.json')
-      const missingDirResult = await runtime.runPromise(
+      // Tampering with a prior receipt breaks canonical planSha256 verification and fails closed
+      const tamperedPath = join(receiptsDir, `${dates[4]}.json`)
+      const original = JSON.parse(readFileSync(tamperedPath, 'utf8')) as { currentTranche: number[] }
+      original.currentTranche[0] = (original.currentTranche[0] ?? 0) + 0.01
+      await Bun.write(tamperedPath, JSON.stringify(original))
+      const tamperResult = await runtime.runPromise(
         runEquityKTrancheShadow([
           '--input',
-          s1Input,
+          driftInput,
           '--output',
-          orphanGuardOut,
-          '--state-file',
-          missingStatePath,
+          join(dir, 'tamper-out.json'),
+          '--prior-receipts-dir',
+          receiptsDir,
         ]).pipe(Effect.result),
       )
-      expect(Result.isFailure(missingDirResult)).toBe(true)
-      expect(existsSync(orphanGuardOut)).toBe(false)
-
-      // Concurrent invocations sharing a state file serialize cleanly without clobbering tranche history
-      const concState = join(dir, 'concurrent-state.json')
-      const concInA = join(dir, 'conc-a.json')
-      const concInB = join(dir, 'conc-b.json')
-      await Bun.write(
-        concInA,
-        JSON.stringify({ ...makeShadowInput(201, { includeMacroBeta: true }), sessionDate: '2023-08-01' }),
-      )
-      await Bun.write(
-        concInB,
-        JSON.stringify({ ...makeShadowInput(202, { includeMacroBeta: true }), sessionDate: '2023-08-01' }),
-      )
-      const [resA, resB] = await Promise.all([
-        runtime.runPromise(
-          runEquityKTrancheShadow([
-            '--input',
-            concInA,
-            '--output',
-            join(dir, 'conc-out-a.json'),
-            '--state-file',
-            concState,
-          ]).pipe(Effect.result),
-        ),
-        runtime.runPromise(
-          runEquityKTrancheShadow([
-            '--input',
-            concInB,
-            '--output',
-            join(dir, 'conc-out-b.json'),
-            '--state-file',
-            concState,
-          ]).pipe(Effect.result),
-        ),
-      ])
-      expect([Result.isSuccess(resA), Result.isSuccess(resB)].filter(Boolean).length).toBe(1)
-      expect(existsSync(`${concState}.lock`)).toBe(false)
-
-      // Dead-PID stale lockfile from a crashed process is reclaimed ABA-safely even under concurrent contenders
-      const staleState = join(dir, 'stale-state.json')
-      await Bun.write(
-        `${staleState}.lock`,
-        JSON.stringify({
-          token: 'crashed-owner-token',
-          pid: 999_999_999,
-          hostname: (await import('node:os')).hostname(),
-          acquiredAtMs: Date.now(),
-        }),
-      )
-      const [staleResA, staleResB] = await Promise.all([
-        runtime.runPromise(
-          runEquityKTrancheShadow([
-            '--input',
-            s1Input,
-            '--output',
-            join(dir, 'stale-out-a.json'),
-            '--state-file',
-            staleState,
-          ]).pipe(Effect.result),
-        ),
-        runtime.runPromise(
-          runEquityKTrancheShadow([
-            '--input',
-            s1Input,
-            '--output',
-            join(dir, 'stale-out-b.json'),
-            '--state-file',
-            staleState,
-          ]).pipe(Effect.result),
-        ),
-      ])
-      expect([Result.isSuccess(staleResA), Result.isSuccess(staleResB)].filter(Boolean).length).toBe(1)
-      expect(existsSync(staleState)).toBe(true)
-      expect(existsSync(`${staleState}.lock`)).toBe(false)
+      expect(Result.isFailure(tamperResult)).toBe(true)
     } finally {
       await runtime.dispose()
       rmSync(dir, { recursive: true, force: true })

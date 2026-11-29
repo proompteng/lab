@@ -1,13 +1,11 @@
-import { randomUUID } from 'node:crypto'
-import { hostname } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import { Clock, Console, Data, Effect, FileSystem, Layer, Logger, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '@/src/hash'
-import { strictParseOptions } from '@/src/schemas'
+import { Sha256Schema, strictParseOptions } from '@/src/schemas'
 import {
   EquityKTrancheProfile,
   alpha58EquityKTranchePolicy,
@@ -39,7 +37,6 @@ export enum ShadowProfileFlag {
 }
 
 export const equityKTrancheShadowReceiptSchemaVersion = 'bayn.equity-ktranche-shadow-receipt.v1' as const
-export const equityKTranchePhaseStateSchemaVersion = 'bayn.equity-ktranche-phase-state.v1' as const
 
 export type EquityKTranchePhaseState = 'WARMUP' | 'STEADY_K4'
 
@@ -49,18 +46,55 @@ const isProfileFlag = Schema.is(Schema.Enum(ShadowProfileFlag))
 
 const NullableFinite = Schema.NullOr(Schema.Finite)
 const SessionDateSchema = Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/))
+const PhaseStateSchema = Schema.Literals(['WARMUP', 'STEADY_K4'])
 
-const PhaseStateFileSchema = Schema.Struct({
-  schemaVersion: Schema.Literal(equityKTranchePhaseStateSchemaVersion),
-  experimentId: Schema.String,
-  profile: Schema.Enum(EquityKTrancheProfile),
-  policyHash: Schema.String,
-  symbols: Schema.Array(Schema.String),
-  lastSessionDate: SessionDateSchema,
-  recentSamePhaseTranches: Schema.Array(Schema.Array(Schema.Finite)),
+const TargetLegSchema = Schema.Struct({
+  symbol: Schema.String,
+  side: Schema.Literals(['LONG', 'SHORT']),
+  weight: Schema.Finite,
+  targetNotionalMicros: Schema.String,
+  markUsd: Schema.optionalKey(Schema.Finite),
+  targetShares: Schema.optionalKey(Schema.Finite),
 })
 
-export type EquityKTranchePhaseStateFile = typeof PhaseStateFileSchema.Type
+const AuditSchema = Schema.Struct({
+  gross: Schema.Finite,
+  forecastVol: Schema.Finite,
+  maxDiagonalShare: Schema.Finite,
+  dollarResidual: Schema.Finite,
+  sectorBetaResidual: Schema.Finite,
+  maxSectorNet: Schema.Finite,
+  spyBetaResidual: Schema.Finite,
+  macroBetaResidual: Schema.Finite,
+  activeNames: Schema.Finite,
+  trancheCount: Schema.Finite,
+})
+
+export const EquityKTrancheShadowReceiptSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(equityKTrancheShadowReceiptSchemaVersion),
+  mode: Schema.Literal(Mode.Shadow),
+  authority: Schema.Literal('OBSERVE'),
+  zeroCrypto: Schema.Literal(true),
+  sealedHoldoutLooks: Schema.Literal(0),
+  timestamp: Schema.String,
+  experimentId: Schema.String,
+  profile: Schema.Enum(EquityKTrancheProfile),
+  policyHash: Sha256Schema,
+  inputSha256: Sha256Schema,
+  planSha256: Sha256Schema,
+  sessionDate: SessionDateSchema,
+  trancheState: PhaseStateSchema,
+  priorTrancheCount: Schema.Finite,
+  targetTrancheCount: Schema.Finite,
+  capitalBudgetCents: Schema.Finite,
+  grossNotionalMicros: Schema.String,
+  netNotionalMicros: Schema.String,
+  longCount: Schema.Finite,
+  shortCount: Schema.Finite,
+  audit: AuditSchema,
+  currentTranche: Schema.Array(Schema.Finite),
+  targets: Schema.Array(TargetLegSchema),
+})
 
 const ShadowInputSchema = Schema.Struct({
   sessionDate: SessionDateSchema,
@@ -85,7 +119,7 @@ export const usage = [
   'Usage: bun services/bayn/tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts',
   '  --input <context.json> --output <new-receipt.json>',
   '  [--mode shadow] [--profile ALPHA-58|ALPHA-50] [--capital-budget-usd 2500]',
-  '  [--state-file <phase-state.json>] [--require-steady-k4]',
+  '  [--prior-receipts-dir <immutable-receipts-dir>] [--require-steady-k4]',
   '  Equity K-tranche is OBSERVE/shadow-only and never submits broker orders.',
 ].join('\n')
 
@@ -101,7 +135,7 @@ export const parseOptions = (args: readonly string[]) =>
             input: { type: 'string' },
             output: { type: 'string' },
             'capital-budget-usd': { type: 'string' },
-            'state-file': { type: 'string' },
+            'prior-receipts-dir': { type: 'string' },
             'require-steady-k4': { type: 'boolean', default: false },
           },
           tokens: true,
@@ -114,7 +148,7 @@ export const parseOptions = (args: readonly string[]) =>
       input,
       output,
       'capital-budget-usd': budget,
-      'state-file': stateFile,
+      'prior-receipts-dir': priorReceiptsDir,
       'require-steady-k4': requireSteadyK4,
     } = values
     if (mode !== Mode.Shadow) {
@@ -130,21 +164,10 @@ export const parseOptions = (args: readonly string[]) =>
       input.trim().length === 0 ||
       output === undefined ||
       output.trim().length === 0 ||
-      (stateFile !== undefined && stateFile.trim().length === 0) ||
+      (priorReceiptsDir !== undefined && priorReceiptsDir.trim().length === 0) ||
       (budget !== undefined && !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,2})?$/.test(budget))
     ) {
       return yield* Result.fail(failure('config', usage))
-    }
-
-    if (stateFile !== undefined) {
-      const resolvedOutput = resolve(output)
-      const resolvedState = resolve(stateFile)
-      const resolvedLock = resolve(`${stateFile}.lock`)
-      if (resolvedOutput === resolvedState || resolvedOutput === resolvedLock) {
-        return yield* Result.fail(
-          failure('config', '--output and --state-file (or its .lock file) must refer to distinct paths'),
-        )
-      }
     }
 
     const capitalBudgetCents = budget === undefined ? defaultBudgetCents : cents(budget)
@@ -158,7 +181,7 @@ export const parseOptions = (args: readonly string[]) =>
       input,
       output,
       capitalBudgetCents,
-      ...(stateFile === undefined ? {} : { stateFile }),
+      ...(priorReceiptsDir === undefined ? {} : { priorReceiptsDir }),
       requireSteadyK4,
     }
   })
@@ -208,12 +231,76 @@ const resolvePolicy = (profile: ShadowProfileFlag) =>
     Result.mapError((cause) => failure('policy', cause.message, cause)),
   )
 
+export const verifyEquityKTrancheShadowReceipt = (
+  raw: unknown,
+  label = 'prior receipt',
+): Result.Result<EquityKTrancheShadowReceipt, EquityKTrancheShadowError> =>
+  Result.gen(function* () {
+    const decoded = yield* Schema.decodeUnknownResult(
+      EquityKTrancheShadowReceiptSchema,
+      strictParseOptions,
+    )(raw).pipe(Result.mapError((cause) => failure('state', `Invalid ${label} schema`, cause)))
+    const { planSha256, mode: _mode, timestamp: _ts, ...material } = decoded
+    const expectedHash = yield* canonicalHashV1Result(material).pipe(
+      Result.mapError((cause) => failure('state', `Cannot hash ${label} material`, cause)),
+    )
+    if (expectedHash !== planSha256) {
+      return yield* Result.fail(failure('state', `Tampered ${label}: planSha256 mismatch for ${decoded.sessionDate}`))
+    }
+    return decoded
+  })
+
+const derivePriorTranchesFromReceipts = (
+  priorReceipts: readonly EquityKTrancheShadowReceipt[],
+  policy: EquityKTranchePolicy,
+  sessionDate: string,
+): Result.Result<readonly (readonly number[])[], EquityKTrancheShadowError> =>
+  Result.gen(function* () {
+    const seenDates = new Set<string>()
+    for (const prior of priorReceipts) {
+      if (
+        prior.profile !== policy.profile ||
+        prior.policyHash !== policy.hash ||
+        prior.experimentId !== policy.parameters.experimentId
+      ) {
+        return yield* Result.fail(
+          failure(
+            'state',
+            `Prior receipt ${prior.sessionDate} (${prior.experimentId}) does not match ${policy.parameters.experimentId}`,
+          ),
+        )
+      }
+      if (prior.currentTranche.length !== policy.universe.length) {
+        return yield* Result.fail(
+          failure('state', `Prior receipt ${prior.sessionDate} tranche length does not match policy universe`),
+        )
+      }
+      if (seenDates.has(prior.sessionDate)) {
+        return yield* Result.fail(failure('state', `Duplicate prior receipt sessionDate: ${prior.sessionDate}`))
+      }
+      if (prior.sessionDate >= sessionDate) {
+        return yield* Result.fail(
+          failure(
+            'state',
+            `Session date ${sessionDate} must be strictly after prior receipt session ${prior.sessionDate}`,
+          ),
+        )
+      }
+      seenDates.add(prior.sessionDate)
+    }
+    const maxPrior = Math.max(0, policy.parameters.trancheDepth - 1)
+    if (maxPrior === 0) return []
+    return [...priorReceipts]
+      .toSorted((a, b) => a.sessionDate.localeCompare(b.sessionDate))
+      .slice(-maxPrior)
+      .map((row) => row.currentTranche)
+  })
+
 export const planEquityKTrancheShadow = (
   rawInput: unknown,
   options: Pick<ShadowOptions, 'profile' | 'capitalBudgetCents'> & {
     readonly requireSteadyK4?: boolean
-    readonly stateFileOwned?: boolean
-    readonly persistedPhaseState?: EquityKTranchePhaseStateFile
+    readonly priorReceipts?: readonly EquityKTrancheShadowReceipt[]
   },
   timestamp: string,
 ): Result.Result<EquityKTrancheShadowReceipt, EquityKTrancheShadowError> =>
@@ -230,56 +317,20 @@ export const planEquityKTrancheShadow = (
     const policy = yield* resolvePolicy(options.profile)
 
     let priorSamePhaseTranches: readonly (readonly number[])[]
-    if (options.stateFileOwned === true && decoded.priorSamePhaseTranches !== undefined) {
-      return yield* Result.fail(
-        failure(
-          'state',
-          'Cannot supply both --state-file and input.priorSamePhaseTranches; keep one phase-state owner',
-        ),
-      )
-    }
-    if (options.persistedPhaseState !== undefined) {
+    if (options.priorReceipts !== undefined) {
       if (decoded.priorSamePhaseTranches !== undefined) {
         return yield* Result.fail(
           failure(
             'state',
-            'Cannot supply both --state-file and input.priorSamePhaseTranches; keep one phase-state owner',
+            'Cannot supply both --prior-receipts-dir and input.priorSamePhaseTranches; keep one phase-state owner',
           ),
         )
       }
-      const state = options.persistedPhaseState
-      if (
-        state.profile !== policy.profile ||
-        state.policyHash !== policy.hash ||
-        state.experimentId !== policy.parameters.experimentId
-      ) {
-        return yield* Result.fail(
-          failure(
-            'state',
-            `Phase state profile/hash (${state.experimentId}) does not match ${policy.parameters.experimentId}`,
-          ),
-        )
-      }
-      if (
-        state.symbols.length !== policy.universe.length ||
-        state.symbols.some((symbol, idx) => symbol !== policy.universe[idx])
-      ) {
-        return yield* Result.fail(failure('state', 'Phase state symbols do not match the canonical policy universe'))
-      }
-      if (decoded.sessionDate <= state.lastSessionDate) {
-        return yield* Result.fail(
-          failure(
-            'state',
-            `Session date ${decoded.sessionDate} must be strictly after persisted lastSessionDate ${state.lastSessionDate}`,
-          ),
-        )
-      }
-      if (state.recentSamePhaseTranches.length > policy.parameters.trancheDepth - 1) {
-        return yield* Result.fail(
-          failure('state', `Phase state has too many prior tranches (${state.recentSamePhaseTranches.length})`),
-        )
-      }
-      priorSamePhaseTranches = state.recentSamePhaseTranches
+      priorSamePhaseTranches = yield* derivePriorTranchesFromReceipts(
+        options.priorReceipts,
+        policy,
+        decoded.sessionDate,
+      )
     } else {
       priorSamePhaseTranches = decoded.priorSamePhaseTranches ?? []
     }
@@ -407,147 +458,31 @@ export const planEquityKTrancheShadow = (
 
 const parseJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))
 
-const PhaseStateLockSchema = Schema.Struct({
-  token: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/)),
-  pid: Schema.Finite,
-  hostname: Schema.String,
-  acquiredAtMs: Schema.Finite,
-})
-
-const STALE_PHASE_STATE_LOCK_MS = 5 * 60_000
-
-const isLocalProcessDead = (pid: number): boolean => {
-  if (!Number.isInteger(pid) || pid <= 0) return true
-  try {
-    process.kill(pid, 0)
-    return false
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ESRCH'
-  }
-}
-
-const acquirePhaseStateLock = (fs: FileSystem.FileSystem, stateFile: string) =>
-  Effect.acquireRelease(
-    Effect.gen(function* () {
-      const lockPath = `${stateFile}.lock`
-      const token = randomUUID()
-      const localHost = hostname()
-      const deadline = (yield* Clock.currentTimeMillis) + 5_000
-      for (;;) {
-        const now = yield* Clock.currentTimeMillis
-        const payload = { token, pid: process.pid, hostname: localHost, acquiredAtMs: now }
-        const created = yield* Effect.scoped(
-          Effect.gen(function* () {
-            const file = yield* fs.open(lockPath, newPrivateFile)
-            yield* writeRecord(file, payload)
-            return { lockPath, token }
-          }),
-        ).pipe(Effect.result)
-        if (Result.isSuccess(created)) return created.success
-        const err = created.failure
-        if (err._tag === 'PlatformError' && err.reason._tag === 'AlreadyExists') {
-          const existingRaw = yield* fs.readFileString(lockPath).pipe(Effect.result)
-          if (Result.isSuccess(existingRaw)) {
-            const parsedLock = yield* parseJson(existingRaw.success).pipe(
-              Effect.flatMap((json) =>
-                Effect.fromResult(Schema.decodeUnknownResult(PhaseStateLockSchema, strictParseOptions)(json)),
-              ),
-              Effect.result,
-            )
-            let deadOwner = false
-            let expired = false
-            if (Result.isSuccess(parsedLock)) {
-              deadOwner = parsedLock.success.hostname === localHost && isLocalProcessDead(parsedLock.success.pid)
-              expired = now - parsedLock.success.acquiredAtMs >= STALE_PHASE_STATE_LOCK_MS
-            } else {
-              // Do not reclaim a brand-new lockfile whose creator is mid-write; require mtime age >= stale threshold.
-              const info = yield* fs.stat(lockPath).pipe(Effect.result)
-              if (Result.isSuccess(info) && info.success.mtime._tag === 'Some') {
-                expired = now - info.success.mtime.value.getTime() >= STALE_PHASE_STATE_LOCK_MS
-              }
-            }
-            if (deadOwner || expired) {
-              const staleToken = Result.isSuccess(parsedLock) ? parsedLock.success.token : null
-              const claimSuffix =
-                staleToken !== null
-                  ? staleToken.replaceAll(/[^A-Za-z0-9_-]/g, '')
-                  : `corrupt-${Math.trunc(now / STALE_PHASE_STATE_LOCK_MS)}`
-              const claimPath = `${lockPath}.reclaim.${claimSuffix}`
-              const claimed = yield* Effect.scoped(fs.open(claimPath, newPrivateFile).pipe(Effect.as(claimPath))).pipe(
-                Effect.result,
-              )
-              if (Result.isSuccess(claimed)) {
-                yield* Effect.ensuring(
-                  Effect.gen(function* () {
-                    const currentRaw = yield* fs.readFileString(lockPath).pipe(Effect.result)
-                    if (Result.isFailure(currentRaw)) return
-                    const currentParsed = yield* parseJson(currentRaw.success).pipe(
-                      Effect.flatMap((json) =>
-                        Effect.fromResult(Schema.decodeUnknownResult(PhaseStateLockSchema, strictParseOptions)(json)),
-                      ),
-                      Effect.result,
-                    )
-                    if (staleToken !== null) {
-                      if (Result.isSuccess(currentParsed) && currentParsed.success.token === staleToken) {
-                        yield* fs.remove(lockPath).pipe(Effect.ignore)
-                      }
-                    } else if (Result.isFailure(currentParsed)) {
-                      const info = yield* fs.stat(lockPath).pipe(Effect.result)
-                      if (
-                        Result.isSuccess(info) &&
-                        info.success.mtime._tag === 'Some' &&
-                        now - info.success.mtime.value.getTime() >= STALE_PHASE_STATE_LOCK_MS
-                      ) {
-                        yield* fs.remove(lockPath).pipe(Effect.ignore)
-                      }
-                    }
-                  }),
-                  fs.remove(claimPath).pipe(Effect.ignore),
-                )
-                continue
-              }
-            }
-          }
-          if (now < deadline) {
-            yield* Effect.sleep('25 millis')
-            continue
-          }
-        }
-        return yield* failure('state', `Cannot acquire exclusive phase-state lock: ${lockPath}`, err)
-      }
-    }),
-    ({ lockPath, token }) =>
-      fs.readFileString(lockPath).pipe(
-        Effect.flatMap(parseJson),
-        Effect.flatMap((json) =>
-          Effect.fromResult(Schema.decodeUnknownResult(PhaseStateLockSchema, strictParseOptions)(json)),
-        ),
-        Effect.flatMap((owner) => (owner.token === token ? fs.remove(lockPath) : Effect.void)),
-        Effect.ignore,
-      ),
-  )
-
-const canonicalTargetPath = (fs: FileSystem.FileSystem, filePath: string) =>
-  fs.realPath(dirname(resolve(filePath))).pipe(
-    Effect.map((realDir) => join(realDir, basename(resolve(filePath)))),
-    Effect.orElseSucceed(() => resolve(filePath)),
-  )
+const loadPriorReceiptsFromDir = (fs: FileSystem.FileSystem, directory: string) =>
+  Effect.gen(function* () {
+    const entries = yield* fs
+      .readDirectory(directory)
+      .pipe(Effect.mapError((cause) => failure('state', `Cannot read prior receipts directory: ${directory}`, cause)))
+    const jsonFiles = entries.filter((name) => name.endsWith('.json')).toSorted()
+    return yield* Effect.forEach(jsonFiles, (file) =>
+      Effect.gen(function* () {
+        const fullPath = join(directory, file)
+        const text = yield* fs
+          .readFileString(fullPath)
+          .pipe(Effect.mapError((cause) => failure('state', `Cannot read prior receipt file: ${fullPath}`, cause)))
+        const json = yield* parseJson(text).pipe(
+          Effect.mapError((cause) => failure('state', `Prior receipt is not valid JSON: ${fullPath}`, cause)),
+        )
+        return yield* Effect.fromResult(verifyEquityKTrancheShadowReceipt(json, fullPath))
+      }),
+    )
+  })
 
 export const runEquityKTrancheShadow = (args: readonly string[]) =>
   Effect.scoped(
     Effect.gen(function* () {
       const options = yield* Effect.fromResult(parseOptions(args))
       const fs = yield* FileSystem.FileSystem
-      if (options.stateFile !== undefined) {
-        const [canonicalOut, canonicalState, canonicalLock] = yield* Effect.all([
-          canonicalTargetPath(fs, options.output),
-          canonicalTargetPath(fs, options.stateFile),
-          canonicalTargetPath(fs, `${options.stateFile}.lock`),
-        ])
-        if (canonicalOut === canonicalState || canonicalOut === canonicalLock) {
-          return yield* failure('config', '--output and --state-file (or its .lock file) must refer to distinct paths')
-        }
-      }
       const rawText = yield* fs
         .readFileString(options.input)
         .pipe(Effect.mapError((cause) => failure('input', `Cannot read input file: ${options.input}`, cause)))
@@ -555,32 +490,10 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
         Effect.mapError((cause) => failure('input', `Input file is not valid JSON: ${options.input}`, cause)),
       )
 
-      if (options.stateFile !== undefined) {
-        yield* acquirePhaseStateLock(fs, options.stateFile)
-      }
-
-      let persistedPhaseState: EquityKTranchePhaseStateFile | undefined
-      if (options.stateFile !== undefined) {
-        const exists = yield* fs
-          .exists(options.stateFile)
-          .pipe(Effect.mapError((cause) => failure('state', `Cannot inspect state file: ${options.stateFile}`, cause)))
-        if (exists) {
-          const stateRaw = yield* fs
-            .readFileString(options.stateFile)
-            .pipe(Effect.mapError((cause) => failure('state', `Cannot read state file: ${options.stateFile}`, cause)))
-          const stateJson = yield* parseJson(stateRaw).pipe(
-            Effect.mapError((cause) => failure('state', `State file is not valid JSON: ${options.stateFile}`, cause)),
-          )
-          persistedPhaseState = yield* Effect.fromResult(
-            Schema.decodeUnknownResult(
-              PhaseStateFileSchema,
-              strictParseOptions,
-            )(stateJson).pipe(
-              Result.mapError((cause) => failure('state', `Invalid phase state file: ${options.stateFile}`, cause)),
-            ),
-          )
-        }
-      }
+      const priorReceipts =
+        options.priorReceiptsDir === undefined
+          ? undefined
+          : yield* loadPriorReceiptsFromDir(fs, options.priorReceiptsDir)
 
       const timestamp = utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
       const receipt = yield* Effect.fromResult(
@@ -590,48 +503,11 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
             profile: options.profile,
             capitalBudgetCents: options.capitalBudgetCents,
             requireSteadyK4: options.requireSteadyK4,
-            stateFileOwned: options.stateFile !== undefined,
-            ...(persistedPhaseState === undefined ? {} : { persistedPhaseState }),
+            ...(priorReceipts === undefined ? {} : { priorReceipts }),
           },
           timestamp,
         ),
       )
-
-      let tmpStatePath: string | undefined
-      if (options.stateFile !== undefined) {
-        const policy = yield* Effect.fromResult(resolvePolicy(options.profile))
-        const prior = persistedPhaseState?.recentSamePhaseTranches ?? []
-        const maxPrior = Math.max(0, policy.parameters.trancheDepth - 1)
-        const nextTranches = maxPrior === 0 ? [] : [...prior, receipt.currentTranche].slice(-maxPrior)
-        const nextState: EquityKTranchePhaseStateFile = {
-          schemaVersion: equityKTranchePhaseStateSchemaVersion,
-          experimentId: receipt.experimentId,
-          profile: receipt.profile,
-          policyHash: receipt.policyHash,
-          symbols: [...policy.universe],
-          lastSessionDate: receipt.sessionDate,
-          recentSamePhaseTranches: nextTranches,
-        }
-        tmpStatePath = `${options.stateFile}.tmp.${process.pid}.${randomUUID()}`
-        const stagedPath = tmpStatePath
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const tmpFile = yield* fs
-              .open(stagedPath, newPrivateFile)
-              .pipe(
-                Effect.mapError((cause) =>
-                  failure('state', `Cannot create temporary state file: ${stagedPath}`, cause),
-                ),
-              )
-            yield* writeRecord(tmpFile, nextState).pipe(
-              Effect.mapError((cause) => failure('state', `Failed writing phase state: ${stagedPath}`, cause)),
-            )
-          }),
-        ).pipe(Effect.tapError(() => fs.remove(stagedPath).pipe(Effect.ignore)))
-      }
-
-      const cleanupStagedState = () =>
-        tmpStatePath === undefined ? Effect.void : fs.remove(tmpStatePath).pipe(Effect.ignore)
 
       yield* Effect.scoped(
         Effect.gen(function* () {
@@ -644,29 +520,14 @@ export const runEquityKTrancheShadow = (args: readonly string[]) =>
             )
           yield* writeRecord(receiptFile, receipt).pipe(
             Effect.mapError((cause) => failure('receipt', 'Failed writing equity K-tranche shadow receipt', cause)),
+            Effect.tapError(() => fs.remove(options.output).pipe(Effect.ignore)),
           )
         }),
-      ).pipe(Effect.tapError(cleanupStagedState))
-
+      )
       yield* fs.open(dirname(options.output), { flag: 'r' }).pipe(
         Effect.flatMap((dir) => dir.sync),
         Effect.ignore,
       )
-
-      if (options.stateFile !== undefined && tmpStatePath !== undefined) {
-        const stateFile = options.stateFile
-        const stagedPath = tmpStatePath
-        yield* fs.rename(stagedPath, stateFile).pipe(
-          Effect.mapError((cause) => failure('state', `Failed committing phase state: ${stateFile}`, cause)),
-          Effect.tapError(() =>
-            Effect.all([fs.remove(stagedPath).pipe(Effect.ignore), fs.remove(options.output).pipe(Effect.ignore)]),
-          ),
-        )
-        yield* fs.open(dirname(stateFile), { flag: 'r' }).pipe(
-          Effect.flatMap((dir) => dir.sync),
-          Effect.ignore,
-        )
-      }
 
       return receipt
     }),
