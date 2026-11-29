@@ -14,7 +14,7 @@ import numpy as np
 from bayn_research.data.alpha34_equities import STOCKS
 from bayn_research.experiments.alpha33_publish import upload
 from bayn_research.experiments.alpha42_eval import write_json
-from bayn_research.experiments.run_alpha42 import GPU_ORDER, LEASE_MINUTES, OUTPUTS, REGISTRATION
+from bayn_research.experiments.run_alpha42 import LEASE_MINUTES, OUTPUTS, REGISTRATION
 from bayn_research.models.alpha42_features import (
     BLOCK_LENGTH,
     BOOTSTRAP_DRAWS,
@@ -84,6 +84,12 @@ def reference_adv(trailing: np.ndarray) -> tuple[float, int]:
     return adv, int(observed.sum())
 
 
+def _matches_accelerator(accelerator: str, device: str) -> bool:
+    if accelerator == "G4":
+        return "Blackwell" in device or "G4" in device
+    return accelerator in device
+
+
 def validate_results(pack_path: Path, cuda: Path):
     transport = json.loads((cuda / "transport.json").read_bytes())
     if (
@@ -102,8 +108,12 @@ def validate_results(pack_path: Path, cuda: Path):
     binding = gpu["binding"]
     if (
         spec["variant"] != "VARIANT_GPU"
-        or (spec["accelerator"], spec["shape"]) not in GPU_ORDER
-        or spec["accelerator"] not in gpu["device"]
+        or not isinstance(spec.get("accelerator"), str)
+        or not spec["accelerator"]
+        or not isinstance(spec.get("shape"), str)
+        or not spec["shape"]
+        or not isinstance(gpu.get("device"), str)
+        or not _matches_accelerator(spec["accelerator"], gpu["device"])
         or not gpu["cuda"]
         or gpu["sealed_looks"] != 0
         or gpu["crypto_observations"] != 0

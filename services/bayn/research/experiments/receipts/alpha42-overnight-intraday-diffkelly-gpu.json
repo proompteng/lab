@@ -1,5 +1,5 @@
 {
-  "artifact_sha256": "074bbae68bd151f283b7a3141ebc56b30ec9cdf7fbfcd022a6e5cffea5611ff2",
+  "artifact_sha256": "4c932e50b9dfae472396b7fc073a37a5fd61644f07890685355832185a5ccbed",
   "compute_target": "google-colab-cuda: Tesla T4",
   "corr_vs_b0": -0.044432993343582146,
   "corr_vs_macro_v3": 0.016771308320386237,

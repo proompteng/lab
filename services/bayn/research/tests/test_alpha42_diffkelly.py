@@ -159,10 +159,24 @@ def specs():
         for model, shape in reversed(GPU_ORDER)
     ]
     other = [
-        {"eligible": True, "key": dict(accelerator=model, shape="SHAPE_STANDARD", variant=variant)}
-        for model, variant in (("NONE", "VARIANT_CPU"), ("H100", "VARIANT_GPU"), ("G4", "VARIANT_GPU"))
+        {"eligible": True, "key": dict(accelerator="NONE", shape="SHAPE_STANDARD", variant="VARIANT_CPU")},
+        {"eligible": False, "key": dict(accelerator="B200", shape="SHAPE_HIGHMEM", variant="VARIANT_GPU")},
     ]
     return {"runtimeSpecs": other + requested}
+
+
+def test_eligible_specs_ranks_h100_and_g4_first():
+    only_premium = {
+        "runtimeSpecs": [
+            {"eligible": True, "key": {"accelerator": "G4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+            {"eligible": True, "key": {"accelerator": "H100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+            {"eligible": True, "key": {"accelerator": "NONE", "shape": "SHAPE_STANDARD", "variant": "VARIANT_CPU"}},
+        ]
+    }
+    assert [(s["accelerator"], s["shape"]) for s in eligible_specs(only_premium)] == [
+        ("H100", "SHAPE_STANDARD"),
+        ("G4", "SHAPE_STANDARD"),
+    ]
 
 
 def test_colab_retries_a_contended_round_and_releases_only_owned_cuda():
@@ -329,7 +343,10 @@ def test_colab_bundle_imports_canonical_evaluator_from_worker_layout(tmp_path):
             sys.executable,
             "-I",
             "-c",
-            f"import sys; sys.path.insert(0, {str(source)!r}); "
+            "import sys; from pathlib import Path; "
+            f"excluded = Path({str(original.parent.resolve())!r}); "
+            "sys.path[:] = [p for p in sys.path if Path(p).resolve() != excluded]; "
+            f"sys.path.insert(0, {str(source)!r}); "
             "from bayn_research.experiments.alpha42_eval import run; "
             "from bayn_research.experiments.ontology_bridge import ONTOLOGY_DIR; "
             f"assert str(ONTOLOGY_DIR) == {str(tmp_path / 'docs/bayn/ontology')!r}",

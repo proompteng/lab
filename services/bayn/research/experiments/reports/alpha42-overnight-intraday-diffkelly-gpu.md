@@ -152,7 +152,6 @@ local formal tools perform their ordinary CPU bookkeeping; neither is a CPU trai
 - [Preregistration](../preregistrations/alpha42.json): `f7281e7327c87610013384cba797f02aa27bf18bdc84dede7a9882c7edd556a8`.
 - Formal cohort digest: `e52400fa5883a252f2b94b1c701a6f6a6113c680a560e43408dcd971e1d4da8b`.
 - The exact objects below were uploaded privately and the SHA-256 of each was verified on readback:
-
   - canonical: `s3://agents-artifacts/bayn-research-results/ALPHA-42/092f120fb903a4fcac41c3888552a8a5919c1f69686a6835874532e477f3f441.json` (`092f120fb903a4fcac41c3888552a8a5919c1f69686a6835874532e477f3f441`).
   - checkpoint.npz: `s3://agents-artifacts/bayn-research-results/ALPHA-42/071302664b872498aa1de26ee08e8379a17c33bf21d05e05dae2bbda279ea753.checkpoint.npz` (`071302664b872498aa1de26ee08e8379a17c33bf21d05e05dae2bbda279ea753`).
   - formal: `s3://agents-artifacts/bayn-research-results/ALPHA-42/1c3a767d78ba9fd1e965f814fd8b179f7647de47393c6c1043a1cf12639536cc.formal.json.gz` (`1c3a767d78ba9fd1e965f814fd8b179f7647de47393c6c1043a1cf12639536cc`).

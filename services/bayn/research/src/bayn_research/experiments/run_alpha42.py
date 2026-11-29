@@ -26,10 +26,12 @@ from bayn_research.playground.colab_runner import (
     CHUNK_BYTES,
     ColabFailure,
     Payload,
+    _accelerator_rank,
     _colab_status,
     _list_names,
     _mcp_failure,
     _run_attempt,
+    _shape_rank,
 )
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
@@ -54,6 +56,10 @@ SOURCES = (
 )
 OUTPUTS = ("canonical.json", "gpu.json", "checkpoint.npz", "returns.npz")
 GPU_ORDER = (
+    ("H100", "SHAPE_HIGHMEM"),
+    ("H100", "SHAPE_STANDARD"),
+    ("G4", "SHAPE_HIGHMEM"),
+    ("G4", "SHAPE_STANDARD"),
     ("A100", "SHAPE_HIGHMEM"),
     ("A100", "SHAPE_STANDARD"),
     ("L4", "SHAPE_STANDARD"),
@@ -167,11 +173,21 @@ def eligible_specs(raw):
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ColabFailure("colab_runtime_specs_invalid")
     eligible = []
-    for accelerator, shape in GPU_ORDER:
-        key = {"accelerator": accelerator, "shape": shape, "variant": "VARIANT_GPU"}
-        if any(row.get("eligible") is True and row.get("key") == key for row in rows):
-            eligible.append(key)
-    return eligible
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        key = row.get("key")
+        if (
+            row.get("eligible") is True
+            and isinstance(key, dict)
+            and key.get("variant") == "VARIANT_GPU"
+            and isinstance(key.get("accelerator"), str)
+            and isinstance(key.get("shape"), str)
+        ):
+            pair = (key["accelerator"], key["shape"])
+            if pair not in seen:
+                seen.add(pair)
+                eligible.append({"accelerator": pair[0], "shape": pair[1], "variant": "VARIANT_GPU"})
+    return sorted(eligible, key=lambda key: (_accelerator_rank(key["accelerator"]), _shape_rank(key["shape"])))
 
 
 async def allocate(workload, call, *, sleep=asyncio.sleep):
