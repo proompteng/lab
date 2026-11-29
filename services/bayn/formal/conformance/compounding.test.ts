@@ -223,6 +223,54 @@ formal('compounding kernel and active production strategies conform to Lean', ()
       return { reduces, postInventory: postInventory.toString() }
     })
 
+    const shortCrossingPlans = Result.getOrThrow(
+      planNoiseAreaEntries({
+        policy,
+        signals: [
+          {
+            _tag: 'ShortBreakout',
+            symbol: 'QQQ',
+            checkpointAt: '2026-04-06T14:00:00.000Z',
+            flattenAt: '2026-04-06T19:55:00.000Z',
+            referencePriceMicros: 999_750n,
+            sessionOpenPriceMicros: 1_005_000n,
+            atr14Micros: 100n,
+          },
+        ],
+        capitalBudgetMicros: 50_000_000_000n,
+        usedGrossMicros: 0n,
+      }),
+    )
+    const shortCrossingEntry = shortCrossingPlans[0]
+    if (shortCrossingEntry === undefined) throw new Error('Expected sub-dollar short QQQ entry plan')
+    const shortCrossingProtection = Result.getOrThrow(planNoiseAreaProtection(policy, shortCrossingEntry, 999_750n))
+    expect(shortCrossingProtection.stopPriceMicros).toBe(999_900n)
+    expect(shortCrossingProtection.stopLimitPriceMicros).toBe(1_000_000n)
+
+    const longCrossingPlans = Result.getOrThrow(
+      planNoiseAreaEntries({
+        policy,
+        signals: [
+          {
+            _tag: 'LongBreakout',
+            symbol: 'QQQ',
+            checkpointAt: '2026-04-06T14:00:00.000Z',
+            flattenAt: '2026-04-06T19:55:00.000Z',
+            referencePriceMicros: 1_010_000n,
+            sessionOpenPriceMicros: 1_000_000n,
+            atr14Micros: 10_000n,
+          },
+        ],
+        capitalBudgetMicros: 50_000_000_000n,
+        usedGrossMicros: 0n,
+      }),
+    )
+    const longCrossingEntry = longCrossingPlans[0]
+    if (longCrossingEntry === undefined) throw new Error('Expected $1-crossing long QQQ entry plan')
+    const longCrossingProtection = Result.getOrThrow(planNoiseAreaProtection(policy, longCrossingEntry, 1_015_000n))
+    expect(longCrossingProtection.stopPriceMicros).toBe(1_000_000n)
+    expect(longCrossingProtection.stopLimitPriceMicros).toBe(995_000n)
+
     const leaned = runFormalModel([
       {
         operation: 'activeStrategyInvariants',
@@ -235,7 +283,7 @@ formal('compounding kernel and active production strategies conform to Lean', ()
       },
       {
         operation: 'activeStrategyInvariants',
-        kind: 'noiseAreaQuantizedStopLimit',
+        kind: 'noiseAreaAlpacaStopLimit',
         long: true,
         stopPriceMicros: stopMicros.toString(),
         atr14Micros: entry.atr14Micros.toString(),
@@ -243,11 +291,10 @@ formal('compounding kernel and active production strategies conform to Lean', ()
         maxCollarBps: maxCollarBps.toString(),
         atrMultipleBps: atrMultipleBps.toString(),
         bpsScale: '10000',
-        tickMicros: '10000',
       },
       {
         operation: 'activeStrategyInvariants',
-        kind: 'noiseAreaQuantizedStopLimit',
+        kind: 'noiseAreaAlpacaStopLimit',
         long: true,
         stopPriceMicros: '101990000',
         atr14Micros: '1000000',
@@ -255,7 +302,28 @@ formal('compounding kernel and active production strategies conform to Lean', ()
         maxCollarBps: '150',
         atrMultipleBps: '2500',
         bpsScale: '10000',
-        tickMicros: '10000',
+      },
+      {
+        operation: 'activeStrategyInvariants',
+        kind: 'noiseAreaAlpacaStopLimit',
+        long: false,
+        stopPriceMicros: shortCrossingProtection.stopPriceMicros.toString(),
+        atr14Micros: '100',
+        minCollarBps: '50',
+        maxCollarBps: '150',
+        atrMultipleBps: '2500',
+        bpsScale: '10000',
+      },
+      {
+        operation: 'activeStrategyInvariants',
+        kind: 'noiseAreaAlpacaStopLimit',
+        long: true,
+        stopPriceMicros: longCrossingProtection.stopPriceMicros.toString(),
+        atr14Micros: '10000',
+        minCollarBps: '50',
+        maxCollarBps: '150',
+        atrMultipleBps: '2500',
+        bpsScale: '10000',
       },
       {
         operation: 'activeStrategyInvariants',
@@ -286,7 +354,7 @@ formal('compounding kernel and active production strategies conform to Lean', ()
           ? entry.atr14Micros * atrMultipleBps
           : stopMicros * minCollarBps
 
-    // Oracle Finding #6 regression: Long QQQ fill $103.49, ATR $1 -> stop $101.99, inward tick limit $101.49 (within cap & 1 tick of floor)
+    // Oracle Finding #6 regression: Long QQQ fill $103.49, ATR $1 -> stop $101.99, inward tick limit $101.49 (49.0244 bps, within cap & <1 tick of 50 bps floor)
     const oraclePlans = Result.getOrThrow(
       planNoiseAreaEntries({
         policy,
@@ -315,6 +383,8 @@ formal('compounding kernel and active production strategies conform to Lean', ()
       { collarScaled: expectedCollar.toString() },
       { stopLimitPriceMicros: protection.stopLimitPriceMicros.toString() },
       { stopLimitPriceMicros: oracleProtection.stopLimitPriceMicros.toString() },
+      { stopLimitPriceMicros: shortCrossingProtection.stopLimitPriceMicros.toString() },
+      { stopLimitPriceMicros: longCrossingProtection.stopLimitPriceMicros.toString() },
       { due: productionRebalanceDue },
       ...closeExpected,
     ])

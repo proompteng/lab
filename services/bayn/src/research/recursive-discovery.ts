@@ -4,6 +4,7 @@ import { canonicalHashV1Result } from '../hash'
 import {
   PositiveFiniteSchema,
   PositiveIntegerSchema,
+  Sha256Schema,
   StrictNonEmptyStringSchema,
   SymbolSchema,
   UtcInstantSchema,
@@ -13,10 +14,12 @@ import {
   E_PROCESS_INITIAL_WEALTH,
   defaultSequentialEProcessConfig,
   evaluateBettingMixtureSeries,
+  hashRegisteredCohort,
   runCohortSequentialEBh,
   selectEBhStrategies,
   unsafeBrandStoppedEValue,
   validateRegisteredCohort,
+  type CohortRegistry,
   type RegisteredCohort,
   type SelectorEValue,
   type SequentialEProcessConfig,
@@ -49,6 +52,8 @@ export const CandidateBirthManifestSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.recursive-candidate-manifest.v1'),
   candidateId: StrictNonEmptyStringSchema,
   cohortId: StrictNonEmptyStringSchema,
+  /** Canonical SHA-256 commitment to the full registered cohort roster (`memberIds` + `cohortId` + `alpha`). */
+  cohortDigest: Sha256Schema,
   generation: PositiveIntegerSchema,
   family: StrategyFamilySchema,
   universe: Schema.Array(SymbolSchema),
@@ -112,6 +117,7 @@ export interface RecursiveCandidateEvaluation {
   readonly candidateId: string
   readonly manifestHash: string
   readonly cohortId: string
+  readonly cohortDigest: string
   readonly generation: number
   readonly verdict: RecursiveDiscoveryVerdict
   /** Strictly advisory research/qualification evidence; never grants broker or live capital authority. */
@@ -252,40 +258,60 @@ export const generateHypothesisGrid = (input: {
   readonly cohortAlphaNumerator: number
   readonly cohortAlphaDenominator: number
 }): readonly CandidateBirthManifest[] => {
-  const manifests: CandidateBirthManifest[] = []
+  const combinationsGrid: Array<{
+    readonly candidateId: string
+    readonly lookbackSessions: number
+    readonly bandMultiplierBps: number
+    readonly volTargetBps: number
+  }> = []
   let idx = 0
   for (const lookbackSessions of input.lookbackGrid) {
     for (const bandMultiplierBps of input.bandMultiplierBpsGrid) {
       for (const volTargetBps of input.volTargetBpsGrid) {
         idx += 1
-        manifests.push({
-          schemaVersion: 'bayn.recursive-candidate-manifest.v1',
+        combinationsGrid.push({
           candidateId: `${input.cohortId}-g${input.generation}-c${idx}`,
-          cohortId: input.cohortId,
-          generation: input.generation,
-          family: input.family,
-          universe: input.universe,
-          parameters: {
-            lookbackSessions,
-            bandMultiplierBps,
-            rebalanceDeadbandBps: 500,
-            stopAtrMultipleBps: 15_000,
-            collarFloorBps: 50,
-            collarCapBps: 150,
-            volTargetBps,
-          },
-          oneWaySlippageBps: 5,
-          impactCoeffBps: 15,
-          targetAumUsd: input.targetAumUsd,
-          referenceAdvUsd: input.referenceAdvUsd,
-          cohortAlphaNumerator: input.cohortAlphaNumerator,
-          cohortAlphaDenominator: input.cohortAlphaDenominator,
-          bornAt: input.bornAt,
+          lookbackSessions,
+          bandMultiplierBps,
+          volTargetBps,
         })
       }
     }
   }
-  return manifests
+  if (combinationsGrid.length === 0) return []
+  const cohortDigest = Result.getOrThrow(
+    hashRegisteredCohort({
+      cohortId: input.cohortId,
+      memberIds: combinationsGrid.map((entry) => entry.candidateId),
+      alphaNumerator: input.cohortAlphaNumerator,
+      alphaDenominator: input.cohortAlphaDenominator,
+    }),
+  )
+  return combinationsGrid.map((entry) => ({
+    schemaVersion: 'bayn.recursive-candidate-manifest.v1',
+    candidateId: entry.candidateId,
+    cohortId: input.cohortId,
+    cohortDigest,
+    generation: input.generation,
+    family: input.family,
+    universe: input.universe,
+    parameters: {
+      lookbackSessions: entry.lookbackSessions,
+      bandMultiplierBps: entry.bandMultiplierBps,
+      rebalanceDeadbandBps: 500,
+      stopAtrMultipleBps: 15_000,
+      collarFloorBps: 50,
+      collarCapBps: 150,
+      volTargetBps: entry.volTargetBps,
+    },
+    oneWaySlippageBps: 5,
+    impactCoeffBps: 15,
+    targetAumUsd: input.targetAumUsd,
+    referenceAdvUsd: input.referenceAdvUsd,
+    cohortAlphaNumerator: input.cohortAlphaNumerator,
+    cohortAlphaDenominator: input.cohortAlphaDenominator,
+    bornAt: input.bornAt,
+  }))
 }
 
 const sampleSharpeRatio = (returns: readonly number[]): number => {
@@ -654,12 +680,21 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
   for (let t = 0; t < n; t += 1) {
     const rGross = input.candidateReturns[t] ?? 0
     const rP = input.incumbentPortfolioReturns[t] ?? 0
-    if (rGross <= -0.99 || rP <= -0.99) {
-      return Result.fail(new RecursiveDiscoveryError({ message: 'Return series contains total-ruin bar (<= -99%)' }))
+    if (!Number.isFinite(rGross) || !Number.isFinite(rP) || rGross <= -0.99 || rP <= -0.99) {
+      return Result.fail(
+        new RecursiveDiscoveryError({ message: 'Return series contains non-finite or total-ruin bar (<= -99%)' }),
+      )
     }
     const rNet = rGross - modeledPeriodCost
+    if (!Number.isFinite(rNet) || rNet <= -0.99) {
+      return Result.fail(
+        new RecursiveDiscoveryError({
+          message: `Net return bar after modeled costs (${rNet.toFixed(6)}) breaches total-ruin margin (<= -99%)`,
+        }),
+      )
+    }
     netCandidateReturns.push(rNet)
-    incLogSum += Math.log(1 + Math.max(-0.999999, rNet)) - Math.log(1 + rP)
+    incLogSum += Math.log1p(rNet) - Math.log1p(rP)
     incArithSum += rNet - rP
     grossCandMean += rGross
     candNetMean += rNet
@@ -787,6 +822,8 @@ export const evaluateRecursiveCandidate = (input: {
   readonly manifest: CandidateBirthManifest
   /** Immutable pre-registered cohort roster enforcing fixed e-BH denominator `m` across every evaluation. */
   readonly registeredCohort: RegisteredCohort
+  /** Single-assignment pre-registration registry binding `cohortId -> cohortDigest` before `manifest.bornAt`. */
+  readonly cohortRegistry: CohortRegistry
   readonly candidateReturns: readonly number[]
   readonly familyReturnMatrix: readonly (readonly number[])[]
   readonly incumbentSleeveReturns: readonly (readonly number[])[]
@@ -840,6 +877,9 @@ export const evaluateRecursiveCandidate = (input: {
         }),
       )
     }
+    const committedCohort = yield* input.cohortRegistry
+      .verifyCommitted(cohort, input.manifest.cohortDigest, input.manifest.bornAt)
+      .pipe(Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })))
     if (input.cohortPeerProspectiveSeries !== undefined && input.cohortPeerSelectorEValues !== undefined) {
       return yield* Result.fail(
         new RecursiveDiscoveryError({
@@ -1030,6 +1070,7 @@ export const evaluateRecursiveCandidate = (input: {
       candidateId: input.manifest.candidateId,
       manifestHash,
       cohortId: input.manifest.cohortId,
+      cohortDigest: committedCohort.cohortDigest,
       generation: input.manifest.generation,
       verdict,
       grantsLiveCapitalAuthority: false,

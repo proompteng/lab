@@ -1,11 +1,14 @@
 import { Result, Schema } from 'effect'
 
+import { canonicalHashV1Result } from '../hash'
 import {
   PositiveIntegerSchema,
   PositiveMicrosSchema,
+  Sha256Schema,
   SignedMicrosSchema,
   StrictNonEmptyStringSchema,
   UnsignedMicrosSchema,
+  UtcInstantSchema,
 } from '../schemas'
 import { SystemAssessmentError } from './economics'
 
@@ -635,6 +638,183 @@ export const validateRegisteredCohort = (
   }
   return Result.succeed(cohort)
 }
+
+/**
+ * Canonical SHA-256 digest committing to the immutable cohort roster (`cohortId`, sorted `memberIds`,
+ * and rational `alpha = alphaNumerator / alphaDenominator`).
+ */
+export const hashRegisteredCohort = (cohort: RegisteredCohort): Result.Result<string, SystemAssessmentError> =>
+  Result.gen(function* () {
+    const valid = yield* validateRegisteredCohort(cohort)
+    const sortedMemberIds = [...valid.memberIds].sort()
+    return yield* canonicalHashV1Result({
+      schemaVersion: 'bayn.registered-cohort.v1',
+      cohortId: valid.cohortId,
+      memberIds: sortedMemberIds,
+      alphaNumerator: valid.alphaNumerator,
+      alphaDenominator: valid.alphaDenominator,
+    }).pipe(
+      Result.mapError(
+        (error) =>
+          new SystemAssessmentError({
+            message: `Failed to hash registered cohort ${valid.cohortId}: ${String(error)}`,
+          }),
+      ),
+    )
+  })
+
+export const CommittedCohortRecordSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.committed-cohort-record.v1'),
+  cohortId: StrictNonEmptyStringSchema,
+  cohortDigest: Sha256Schema,
+  committedAt: UtcInstantSchema,
+  cohort: RegisteredCohortSchema,
+})
+export type CommittedCohortRecord = typeof CommittedCohortRecordSchema.Type
+
+export const CohortRegistrySnapshotSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.cohort-registry.v1'),
+  records: Schema.Array(CommittedCohortRecordSchema),
+})
+export type CohortRegistrySnapshot = typeof CohortRegistrySnapshotSchema.Type
+
+/**
+ * Single-assignment registry enforcing `cohortId -> cohortDigest` immutability across evaluations.
+ * Rejects rebinding an existing `cohortId` to a different member roster or alpha budget after commitment.
+ */
+export interface CohortRegistry {
+  register(cohort: RegisteredCohort, committedAt: string): Result.Result<CommittedCohortRecord, SystemAssessmentError>
+  verifyCommitted(
+    cohort: RegisteredCohort,
+    expectedCohortDigest: string,
+    candidateBornAt?: string,
+  ): Result.Result<CommittedCohortRecord, SystemAssessmentError>
+  get(cohortId: string): CommittedCohortRecord | undefined
+  snapshot(): CohortRegistrySnapshot
+}
+
+export const createCohortRegistry = (
+  initialRecords: readonly CommittedCohortRecord[] = [],
+): Result.Result<CohortRegistry, SystemAssessmentError> =>
+  Result.gen(function* () {
+    const records = new Map<string, CommittedCohortRecord>()
+
+    for (const raw of initialRecords) {
+      const record = yield* Schema.decodeUnknownResult(CommittedCohortRecordSchema)(raw).pipe(
+        Result.mapError(
+          (error) => new SystemAssessmentError({ message: `Invalid committed cohort record: ${String(error)}` }),
+        ),
+      )
+      if (record.cohort.cohortId !== record.cohortId) {
+        return yield* Result.fail(
+          new SystemAssessmentError({
+            message: `Committed record cohortId ${record.cohortId} disagrees with cohort payload ${record.cohort.cohortId}`,
+          }),
+        )
+      }
+      const actualDigest = yield* hashRegisteredCohort(record.cohort)
+      if (actualDigest !== record.cohortDigest) {
+        return yield* Result.fail(
+          new SystemAssessmentError({
+            message: `Committed cohort record ${record.cohortId} failed digest verification`,
+          }),
+        )
+      }
+      const existing = records.get(record.cohortId)
+      if (existing !== undefined && existing.cohortDigest !== record.cohortDigest) {
+        return yield* Result.fail(
+          new SystemAssessmentError({
+            message: `Conflicting committed cohort digests for cohortId ${record.cohortId}`,
+          }),
+        )
+      }
+      if (existing === undefined) {
+        records.set(record.cohortId, record)
+      }
+    }
+
+    return {
+      register(cohort, committedAt) {
+        return Result.gen(function* () {
+          const validTimestamp = yield* Schema.decodeUnknownResult(UtcInstantSchema)(committedAt).pipe(
+            Result.mapError(
+              (error) => new SystemAssessmentError({ message: `Invalid cohort committedAt instant: ${String(error)}` }),
+            ),
+          )
+          const validCohort = yield* validateRegisteredCohort(cohort)
+          const cohortDigest = yield* hashRegisteredCohort(validCohort)
+          const existing = records.get(validCohort.cohortId)
+          if (existing !== undefined) {
+            if (existing.cohortDigest !== cohortDigest) {
+              return yield* Result.fail(
+                new SystemAssessmentError({
+                  message: `Cohort ${validCohort.cohortId} is already committed with digest ${existing.cohortDigest}; replacing roster (${cohortDigest}) is forbidden`,
+                }),
+              )
+            }
+            return existing
+          }
+          const created: CommittedCohortRecord = {
+            schemaVersion: 'bayn.committed-cohort-record.v1',
+            cohortId: validCohort.cohortId,
+            cohortDigest,
+            committedAt: validTimestamp,
+            cohort: {
+              ...validCohort,
+              memberIds: [...validCohort.memberIds],
+            },
+          }
+          records.set(validCohort.cohortId, created)
+          return created
+        })
+      },
+      verifyCommitted(cohort, expectedCohortDigest, candidateBornAt) {
+        return Result.gen(function* () {
+          const validCohort = yield* validateRegisteredCohort(cohort)
+          const actualDigest = yield* hashRegisteredCohort(validCohort)
+          if (actualDigest !== expectedCohortDigest) {
+            return yield* Result.fail(
+              new SystemAssessmentError({
+                message: `Supplied cohort ${validCohort.cohortId} digest ${actualDigest} does not match manifest cohortDigest ${expectedCohortDigest}`,
+              }),
+            )
+          }
+          const committed = records.get(validCohort.cohortId)
+          if (committed === undefined) {
+            return yield* Result.fail(
+              new SystemAssessmentError({
+                message: `Cohort ${validCohort.cohortId} is not pre-registered in the committed cohort registry`,
+              }),
+            )
+          }
+          if (committed.cohortDigest !== expectedCohortDigest) {
+            return yield* Result.fail(
+              new SystemAssessmentError({
+                message: `Cohort ${validCohort.cohortId} was committed with digest ${committed.cohortDigest}, rejecting mismatched digest ${expectedCohortDigest}`,
+              }),
+            )
+          }
+          if (candidateBornAt !== undefined && Date.parse(committed.committedAt) > Date.parse(candidateBornAt)) {
+            return yield* Result.fail(
+              new SystemAssessmentError({
+                message: `Cohort ${validCohort.cohortId} was committed at ${committed.committedAt} after candidate birth ${candidateBornAt}`,
+              }),
+            )
+          }
+          return committed
+        })
+      },
+      get(cohortId) {
+        return records.get(cohortId)
+      },
+      snapshot() {
+        return {
+          schemaVersion: 'bayn.cohort-registry.v1',
+          records: [...records.values()],
+        }
+      },
+    }
+  })
 
 /**
  * Exact fixed-cohort simultaneous sequential e-BH runner (`Bayn.first_selection_witness_fdr`):

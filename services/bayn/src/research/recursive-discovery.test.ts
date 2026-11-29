@@ -3,7 +3,10 @@ import { Result } from 'effect'
 
 import {
   E_PROCESS_INITIAL_WEALTH,
+  createCohortRegistry,
+  hashRegisteredCohort,
   unsafeBrandStoppedEValue,
+  type CohortRegistry,
   type RegisteredCohort,
 } from '../system-assessment/sequential-confidence'
 import {
@@ -13,6 +16,7 @@ import {
   computeMatrixLogGrowthAndCapacity,
   evaluateRecursiveCandidate,
   generateHypothesisGrid,
+  hashCandidateBirthManifest,
   validateCohortAlphaBudget,
   type CandidateBirthManifest,
 } from './recursive-discovery'
@@ -28,10 +32,23 @@ const seededSeries = (seed: number, length: number, mean: number, amplitude: num
   return out
 }
 
-const makeManifest = (overrides: Partial<CandidateBirthManifest> = {}): CandidateBirthManifest => ({
+const commitCohort = (
+  cohort: RegisteredCohort,
+  committedAt = '2026-10-01T13:00:00.000Z',
+): { readonly registry: CohortRegistry; readonly cohortDigest: string } => {
+  const registry = Result.getOrThrow(createCohortRegistry())
+  const record = Result.getOrThrow(registry.register(cohort, committedAt))
+  return { registry, cohortDigest: record.cohortDigest }
+}
+
+const makeManifest = (
+  cohort: RegisteredCohort,
+  overrides: Partial<CandidateBirthManifest> = {},
+): CandidateBirthManifest => ({
   schemaVersion: 'bayn.recursive-candidate-manifest.v1',
-  candidateId: 'cand-ortho-1',
-  cohortId: 'cohort-2026-q4',
+  candidateId: cohort.memberIds[0] ?? 'cand-ortho-1',
+  cohortId: cohort.cohortId,
+  cohortDigest: Result.getOrThrow(hashRegisteredCohort(cohort)),
   generation: 1,
   family: 'etf-noise-area',
   universe: ['QQQ', 'SMH'],
@@ -48,18 +65,30 @@ const makeManifest = (overrides: Partial<CandidateBirthManifest> = {}): Candidat
   impactCoeffBps: 10,
   targetAumUsd: 250_000,
   referenceAdvUsd: 500_000_000,
-  cohortAlphaNumerator: 1,
-  cohortAlphaDenominator: 40,
+  cohortAlphaNumerator: cohort.alphaNumerator,
+  cohortAlphaDenominator: cohort.alphaDenominator,
   bornAt: '2026-10-01T13:30:00.000Z',
   ...overrides,
 })
 
-const singletonCohortFor = (manifest: CandidateBirthManifest): RegisteredCohort => ({
-  cohortId: manifest.cohortId,
-  memberIds: [manifest.candidateId],
-  alphaNumerator: manifest.cohortAlphaNumerator,
-  alphaDenominator: manifest.cohortAlphaDenominator,
-})
+const makeSingletonSetup = (
+  candidateId = 'cand-ortho-1',
+  overrides: Partial<CandidateBirthManifest> = {},
+): {
+  readonly cohort: RegisteredCohort
+  readonly registry: CohortRegistry
+  readonly manifest: CandidateBirthManifest
+} => {
+  const cohort: RegisteredCohort = {
+    cohortId: overrides.cohortId ?? 'cohort-2026-q4',
+    memberIds: [candidateId],
+    alphaNumerator: overrides.cohortAlphaNumerator ?? 1,
+    alphaDenominator: overrides.cohortAlphaDenominator ?? 40,
+  }
+  const { registry } = commitCohort(cohort)
+  const manifest = makeManifest(cohort, { candidateId, ...overrides })
+  return { cohort, registry, manifest }
+}
 
 describe('programmatic recursive discovery funnel', () => {
   test('cohort alpha budgeting enforces sum(alpha_g) <= lifetime alpha across generations', () => {
@@ -121,15 +150,14 @@ describe('programmatic recursive discovery funnel', () => {
     expect(dsrAr1.hacSharpeSe).toBeGreaterThan(0)
   })
 
-  test('Oracle Finding #3 regression: rejects positive gross log-growth / positive arithmetic net that turns negative in NET log-growth after costs', () => {
+  test('Oracle Finding #3 regressions: rejects net-negative log-growth trap AND fails closed on net -100% ruin without clipping', () => {
     // Alternating +5% and -4.5% with zero incumbent, slippage 10 bps, impact 10 bps, A = ADV -> c = 0.002
     // Gross log growth = +0.001373, arithmetic net = +0.0005, NET log growth = -0.000628 < 0!
     // Use 2400 bars so CPCV/PBO, DSR/HAC, and arithmetic capacity all pass and ONLY net log-growth stops it.
     const grossSeries = Array.from({ length: 2400 }, (_, i) => (i % 2 === 0 ? 0.05 : -0.045))
     const worseFamilyMember = grossSeries.map((r) => r - 0.001)
     const zeroIncumbent = Array.from({ length: 2400 }, () => 0)
-    const manifest = makeManifest({
-      candidateId: 'cand-net-log-trap',
+    const { cohort, registry, manifest } = makeSingletonSetup('cand-net-log-trap', {
       oneWaySlippageBps: 10,
       impactCoeffBps: 10,
       targetAumUsd: 100_000_000,
@@ -155,7 +183,8 @@ describe('programmatic recursive discovery funnel', () => {
     const evalResult = Result.getOrThrow(
       evaluateRecursiveCandidate({
         manifest,
-        registeredCohort: singletonCohortFor(manifest),
+        registeredCohort: cohort,
+        cohortRegistry: registry,
         candidateReturns: grossSeries,
         familyReturnMatrix: [grossSeries, worseFamilyMember],
         incumbentSleeveReturns: [zeroIncumbent],
@@ -164,9 +193,31 @@ describe('programmatic recursive discovery funnel', () => {
       }),
     )
     expect(evalResult.verdict).toBe(RecursiveDiscoveryVerdict.RejectNegativeLogGrowth)
+
+    // Oracle exact ruin-clipping counterexample: bar 0 is -0.98 gross, cost is 0.02 -> rNet = -1.00 (total ruin, log(0) = -inf).
+    // Must fail closed instead of clipping rNet to -0.999999 and returning PROMOTE_TO_AUTHORIZED_MICRO!
+    const ruinSeries = Array.from({ length: 1000 }, (_, i) => (i === 0 ? -0.98 : i % 2 === 0 ? 0.048 : 0.052))
+    const zeroInc1000 = Array.from({ length: 1000 }, () => 0)
+    const ruinSetup = makeSingletonSetup('cand-net-ruin', {
+      oneWaySlippageBps: 100,
+      impactCoeffBps: 100,
+      targetAumUsd: 1_000_000,
+      referenceAdvUsd: 1_000_000,
+    })
+    const ruinEval = evaluateRecursiveCandidate({
+      manifest: ruinSetup.manifest,
+      registeredCohort: ruinSetup.cohort,
+      cohortRegistry: ruinSetup.registry,
+      candidateReturns: ruinSeries,
+      familyReturnMatrix: [ruinSeries, ruinSeries.map((r) => r - 0.001)],
+      incumbentSleeveReturns: [zeroInc1000],
+      incumbentPortfolioReturns: zeroInc1000,
+      totalTrialsEvaluated: 2,
+    })
+    expect(Result.isFailure(ruinEval)).toBe(true)
   })
 
-  test('Oracle Findings #1, #2, #5 regressions: immutable cohort denominator, W0-invariant peer checks, and sparse 100-member cohort qualification', () => {
+  test('Oracle Findings #1, #2, #5 regressions: committed cohort digest, single-assignment registry, W0-invariant peers, and sparse 100-member cohort', () => {
     const T = 240
     const inc1 = seededSeries(11, T, 0.0012, 0.007)
     const inc2 = seededSeries(22, T, 0.001, 0.006)
@@ -177,18 +228,22 @@ describe('programmatic recursive discovery funnel', () => {
 
     // Finding #1 & #2: Cohort of m=2 at alpha = 1/20. Candidate achieves E ~ 22; empty peer has E = 1 (with W0 = 20e9!).
     // Must stay HOLD_PAPER_SHADOW (needs 40 for singleton discovery in m=2) whether peer is missing OR rescaled!
-    const m2Manifest = makeManifest({ cohortAlphaNumerator: 1, cohortAlphaDenominator: 20 })
     const m2Cohort: RegisteredCohort = {
-      cohortId: m2Manifest.cohortId,
-      memberIds: [m2Manifest.candidateId, 'empty-peer'],
+      cohortId: 'cohort-m2-2026-q4',
+      memberIds: ['cand-ortho-1', 'empty-peer'],
       alphaNumerator: 1,
       alphaDenominator: 20,
     }
+    const { registry: m2Registry, cohortDigest: m2Digest } = commitCohort(m2Cohort)
+    const m2Manifest = makeManifest(m2Cohort)
+    const m2ManifestHash = Result.getOrThrow(hashCandidateBirthManifest(m2Manifest))
+
     const shortPositiveSeries = Array.from({ length: 120 }, (_, i) => (i % 2 === 0 ? 6_500n : -1_500n))
     const rescaledPeerEval = Result.getOrThrow(
       evaluateRecursiveCandidate({
         manifest: m2Manifest,
         registeredCohort: m2Cohort,
+        cohortRegistry: m2Registry,
         candidateReturns: ortho,
         familyReturnMatrix: family,
         incumbentSleeveReturns: [inc1, inc2],
@@ -201,11 +256,13 @@ describe('programmatic recursive discovery funnel', () => {
       }),
     )
     expect(rescaledPeerEval.verdict).toBe(RecursiveDiscoveryVerdict.HoldPaperShadow)
+    expect(rescaledPeerEval.cohortDigest).toBe(m2Digest)
 
     const missingPeerEval = Result.getOrThrow(
       evaluateRecursiveCandidate({
         manifest: m2Manifest,
         registeredCohort: m2Cohort,
+        cohortRegistry: m2Registry,
         candidateReturns: ortho,
         familyReturnMatrix: family,
         incumbentSleeveReturns: [inc1, inc2],
@@ -216,18 +273,84 @@ describe('programmatic recursive discovery funnel', () => {
     )
     expect(missingPeerEval.verdict).toBe(RecursiveDiscoveryVerdict.HoldPaperShadow)
 
+    // Oracle Finding #2 exact cohort-rebind counterexample:
+    // Keeping the exact same candidate manifest + cohortId + alpha + 8x +50000n observations while shrinking
+    // registeredCohort.memberIds from ['cand-ortho-1', 'empty-peer'] to ['cand-ortho-1'] MUST fail closed!
+    const shrunkCohort: RegisteredCohort = {
+      cohortId: m2Cohort.cohortId,
+      memberIds: ['cand-ortho-1'],
+      alphaNumerator: 1,
+      alphaDenominator: 20,
+    }
+    const eightStrong = Array.from({ length: 8 }, () => 50_000n)
+    const shrunkAttemptSameManifest = evaluateRecursiveCandidate({
+      manifest: m2Manifest,
+      registeredCohort: shrunkCohort,
+      cohortRegistry: m2Registry,
+      candidateReturns: ortho,
+      familyReturnMatrix: family,
+      incumbentSleeveReturns: [inc1, inc2],
+      incumbentPortfolioReturns: incPort,
+      totalTrialsEvaluated: 4,
+      prospectiveReturnDiffsMicros: eightStrong,
+    })
+    expect(Result.isFailure(shrunkAttemptSameManifest)).toBe(true)
+
+    // Attempting to re-register the same cohortId with the shrunk roster in the single-assignment registry MUST fail!
+    expect(Result.isFailure(m2Registry.register(shrunkCohort, '2026-10-01T13:05:00.000Z'))).toBe(true)
+
+    // Forging a new manifest with the shrunk cohortDigest changes manifestHash AND still fails against m2Registry!
+    const shrunkManifest = makeManifest(shrunkCohort)
+    expect(Result.getOrThrow(hashCandidateBirthManifest(shrunkManifest))).not.toBe(m2ManifestHash)
+    expect(
+      Result.isFailure(
+        evaluateRecursiveCandidate({
+          manifest: shrunkManifest,
+          registeredCohort: shrunkCohort,
+          cohortRegistry: m2Registry,
+          candidateReturns: ortho,
+          familyReturnMatrix: family,
+          incumbentSleeveReturns: [inc1, inc2],
+          incumbentPortfolioReturns: incPort,
+          totalTrialsEvaluated: 4,
+          prospectiveReturnDiffsMicros: eightStrong,
+        }),
+      ),
+    ).toBe(true)
+
+    // Cohort committed AFTER candidate bornAt MUST fail closed!
+    const lateRegistry = Result.getOrThrow(createCohortRegistry())
+    Result.getOrThrow(lateRegistry.register(m2Cohort, '2026-10-01T14:00:00.000Z'))
+    expect(
+      Result.isFailure(
+        evaluateRecursiveCandidate({
+          manifest: m2Manifest,
+          registeredCohort: m2Cohort,
+          cohortRegistry: lateRegistry,
+          candidateReturns: ortho,
+          familyReturnMatrix: family,
+          incumbentSleeveReturns: [inc1, inc2],
+          incumbentPortfolioReturns: incPort,
+          totalTrialsEvaluated: 4,
+        }),
+      ),
+    ).toBe(true)
+
     // Finding #5: Sparse discovery in m=100 cohort with 99 empty peers and strong signal does NOT freeze early at 1/alpha!
-    const m100Members = [m2Manifest.candidateId, ...Array.from({ length: 99 }, (_, i) => `peer-${i}`)]
+    const m100Members = ['cand-ortho-1', ...Array.from({ length: 99 }, (_, i) => `peer-${i}`)]
     const m100Cohort: RegisteredCohort = {
-      cohortId: m2Manifest.cohortId,
+      cohortId: 'cohort-m100-2026-q4',
       memberIds: m100Members,
       alphaNumerator: 1,
       alphaDenominator: 20,
     }
+    const { registry: m100Registry } = commitCohort(m100Cohort)
+    const m100Manifest = makeManifest(m100Cohort)
     const sparse100Eval = Result.getOrThrow(
       evaluateRecursiveCandidate({
-        manifest: m2Manifest,
+        manifest: m100Manifest,
         registeredCohort: m100Cohort,
+        cohortRegistry: m100Registry,
         candidateReturns: ortho,
         familyReturnMatrix: family,
         incumbentSleeveReturns: [inc1, inc2],
@@ -249,6 +372,7 @@ describe('programmatic recursive discovery funnel', () => {
       evaluateRecursiveCandidate({
         manifest: m2Manifest,
         registeredCohort: m2Cohort,
+        cohortRegistry: m2Registry,
         candidateReturns: ortho,
         familyReturnMatrix: family,
         incumbentSleeveReturns: [inc1, inc2],
@@ -268,6 +392,7 @@ describe('programmatic recursive discovery funnel', () => {
         evaluateRecursiveCandidate({
           manifest: m2Manifest,
           registeredCohort: m2Cohort,
+          cohortRegistry: m2Registry,
           candidateReturns: ortho,
           familyReturnMatrix: family,
           incumbentSleeveReturns: [inc1, inc2],
@@ -291,13 +416,13 @@ describe('programmatic recursive discovery funnel', () => {
     const weakNoise = seededSeries(888, T, 0.0, 0.009)
     const familyMatrix = [orthoAlpha, weakNoise, seededSeries(999, T, -0.0005, 0.008)]
 
-    const manifest = makeManifest()
-    const cohort = singletonCohortFor(manifest)
+    const { cohort, registry, manifest } = makeSingletonSetup()
 
     const preLive = Result.getOrThrow(
       evaluateRecursiveCandidate({
         manifest,
         registeredCohort: cohort,
+        cohortRegistry: registry,
         candidateReturns: orthoAlpha,
         familyReturnMatrix: familyMatrix,
         incumbentSleeveReturns: [incumbent1, incumbent2],
@@ -312,6 +437,7 @@ describe('programmatic recursive discovery funnel', () => {
       evaluateRecursiveCandidate({
         manifest,
         registeredCohort: cohort,
+        cohortRegistry: registry,
         candidateReturns: orthoAlpha,
         familyReturnMatrix: familyMatrix,
         incumbentSleeveReturns: [incumbent1, incumbent2],
@@ -328,6 +454,7 @@ describe('programmatic recursive discovery funnel', () => {
       evaluateRecursiveCandidate({
         manifest,
         registeredCohort: cohort,
+        cohortRegistry: registry,
         candidateReturns: orthoAlpha,
         familyReturnMatrix: familyMatrix,
         incumbentSleeveReturns: [incumbent1, incumbent2],
@@ -342,12 +469,13 @@ describe('programmatic recursive discovery funnel', () => {
     expect(postBirthDecayed.verdict).toBe(RecursiveDiscoveryVerdict.DemoteDecay)
     expect(postBirthDecayed.prospectiveDecayed).toBe(true)
 
-    const cloneManifest = makeManifest({ candidateId: 'cand-clone' })
+    const cloneSetup = makeSingletonSetup('cand-clone')
     const correlatedClone = incumbentPortfolio.map((r, i) => 0.92 * r + 0.0001 + (i % 2 === 0 ? 0.0005 : -0.0005))
     const cloneEval = Result.getOrThrow(
       evaluateRecursiveCandidate({
-        manifest: cloneManifest,
-        registeredCohort: singletonCohortFor(cloneManifest),
+        manifest: cloneSetup.manifest,
+        registeredCohort: cloneSetup.cohort,
+        cohortRegistry: cloneSetup.registry,
         candidateReturns: correlatedClone,
         familyReturnMatrix: [correlatedClone, weakNoise],
         incumbentSleeveReturns: [incumbent1, incumbent2],
@@ -358,15 +486,15 @@ describe('programmatic recursive discovery funnel', () => {
     expect(cloneEval.verdict).not.toBe(RecursiveDiscoveryVerdict.PromoteToAuthorizedMicro)
     expect(cloneEval.verdict).not.toBe(RecursiveDiscoveryVerdict.QualifiedForAuthorityReview)
 
-    const overCapManifest = makeManifest({
-      candidateId: 'cand-overcap',
+    const overCapSetup = makeSingletonSetup('cand-overcap', {
       targetAumUsd: 50_000_000_000,
       referenceAdvUsd: 100_000_000,
     })
     const overCapacity = Result.getOrThrow(
       evaluateRecursiveCandidate({
-        manifest: overCapManifest,
-        registeredCohort: singletonCohortFor(overCapManifest),
+        manifest: overCapSetup.manifest,
+        registeredCohort: overCapSetup.cohort,
+        cohortRegistry: overCapSetup.registry,
         candidateReturns: orthoAlpha,
         familyReturnMatrix: familyMatrix,
         incumbentSleeveReturns: [incumbent1, incumbent2],
@@ -394,5 +522,6 @@ describe('programmatic recursive discovery funnel', () => {
       cohortAlphaDenominator: 40,
     })
     expect(grid.length).toBe(8)
+    expect(new Set(grid.map((m) => m.cohortDigest)).size).toBe(1)
   })
 })

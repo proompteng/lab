@@ -690,8 +690,11 @@ historical receipt replay. These proofs do not authenticate provider receipts; t
   Proves exact integer CPPI drawdown-barrier survival (`cppi_drawdown_barrier_guarantees_survival`,
   `cppi_net_cost_reserved_survival`), quadratic Kelly optimality / half-Kelly efficiency / overbetting destruction,
   certified cubic remainder log-growth bounds (`log_one_plus_quadratic_lower_bound`), capacity drag monotonicity,
-  marginal log-growth orthogonality, `etf-noise-area` breakout mutual exclusion / exact collar bounds / inward tick-quantized
-  stop-limit collar bounds (`noise_area_short_quantized_collar_bounds`) / budget conservation,
+  marginal log-growth orthogonality, `etf-noise-area` breakout mutual exclusion / exact collar bounds / price-dependent
+  inward Alpaca tick-quantized stop-limit collar bounds across both sides of `$1.00`
+  (`noise_area_short_alpaca_quantized_collar_bounds`, `noise_area_long_alpaca_quantized_collar_bounds` — explicitly
+  recording that production inward tick rounding strictly enforces `maxCollarBps` while permitting `< 1` actual limit
+  tick underrun below `minCollarBps`, e.g., `49.0244 bps` on the `$103.49 / $1 ATR` fill) / budget conservation,
   `macro-etf-core` deadband and SHY residual carry, and `protection-close-basis` signed exposure reduction without sign flip.
 - **Two-tier water-filling meta-allocator** (`Bayn/MetaAllocator.lean`, `src/compounding/meta-allocator.ts`,
   `conformance/compounding.test.ts`):

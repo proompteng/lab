@@ -1215,6 +1215,16 @@ def evaluate (json : Json) : Except String Json := do
         (← readNatural json "bpsScale")
         (← readNatural json "tickMicros")
       return Json.mkObj [("stopLimitPriceMicros", toJson (toString limit))]
+    | "noiseAreaAlpacaStopLimit" =>
+      let limit := noiseAreaAlpacaStopLimit
+        (← json.getObjValAs? Bool "long")
+        (← readNatural json "stopPriceMicros")
+        (← readNatural json "atr14Micros")
+        (← readNatural json "minCollarBps")
+        (← readNatural json "maxCollarBps")
+        (← readNatural json "atrMultipleBps")
+        (← readNatural json "bpsScale")
+      return Json.mkObj [("stopLimitPriceMicros", toJson (toString limit))]
     | "noiseAreaShares" =>
       let shares := noiseAreaEntryShares
         (← readNatural json "budget")
