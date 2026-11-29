@@ -130,7 +130,7 @@ and Kargo automatic promotion pipeline as the fifth synchronized image in the
 1. Merges to `main` touching `services/anypi/**` (or other `agents` runtime inputs)
    trigger `.github/workflows/agents-build-push.yml`.
 2. The `anypi-image` job builds `services/anypi/Dockerfile` from a Turbo-pruned
-   context natively on `arc-amd64` (`linux/amd64`) and `arc-arm64` (`linux/arm64`)
+   context natively on `arc-amd64-tmpfs` (`linux/amd64`) and `arc-arm64-tmpfs` (`linux/arm64`)
    using BuildKit (`buildctl`), pushing non-discoverable preparation tags
    (`prepare-sha-<sha>-run-<run-id>-<arch>`) stamped with
    `org.opencontainers.image.{source,revision,created}` labels.
