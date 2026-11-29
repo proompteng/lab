@@ -1,0 +1,248 @@
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from bayn_research.experiments.alpha41_spec import (
+    LABELS,
+    PRIMARY,
+    RISK_MINIMUM,
+    WARMUP,
+    fit_mask,
+    folds,
+    registration_bytes,
+    training_origins,
+)
+from bayn_research.experiments.run_alpha41 import ACCELERATORS, allocate, gpu_specs
+from bayn_research.kernels.xbrl_factor_ops import XbrlFact
+from bayn_research.models.alpha41_edgar import Filing, Trade, opportunistic, parse_ownership, submission_rows
+from bayn_research.models.alpha41_panel import decision_row, event_features, insider_features, original_quality
+from bayn_research.playground.colab_runner import ColabFailure
+
+CIK = "0000320193"
+A, B, C = "0000000001", "0000000002", "0000000003"
+
+
+def filing(day, row, *, form="4", hour="16:00:00", period="", items=()):
+    return Filing(CIK, f"{CIK}-{day[2:4]}-{row:06}", form, day, f"{day}T{hour}Z", period, "owner.xml", items)
+
+
+def ownership(checkbox, footnote="", owner=A):
+    return f"""
+    <ownershipDocument>
+      <documentType>4</documentType><issuer><issuerCik>{CIK}</issuerCik></issuer>
+      <aff10b5One>{checkbox}</aff10b5One>
+      <reportingOwner>
+        <reportingOwnerId><rptOwnerCik>{owner}</rptOwnerCik></reportingOwnerId>
+        <reportingOwnerRelationship>
+          <isOfficer>1</isOfficer><officerTitle>SVP and CFO</officerTitle>
+        </reportingOwnerRelationship>
+      </reportingOwner>
+      <nonDerivativeTable>
+        <nonDerivativeTransaction>
+           <transactionDate><value>2023-07-03-04:00</value></transactionDate>
+           <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+           <transactionAmounts>
+             <transactionShares><value>125</value></transactionShares>
+             <transactionPricePerShare><value>81.2</value></transactionPricePerShare>
+             <transactionAcquiredDisposedCode><value>D</value></transactionAcquiredDisposedCode>
+           </transactionAmounts>
+        </nonDerivativeTransaction>
+        <nonDerivativeTransaction><transactionCoding><transactionCode>F</transactionCode></transactionCoding></nonDerivativeTransaction>
+      </nonDerivativeTable>
+      <footnotes><footnote id="F1">{footnote}</footnote></footnotes>
+    </ownershipDocument>
+    """.encode()
+
+
+def test_form_4_uses_priced_market_trades_only_and_excludes_both_plan_disclosures():
+    record = filing("2023-07-03", 1)
+    assert parse_ownership(ownership("0"), record) == ("eligible", (Trade(A, "2023-07-03", -10_150.0, 2),))
+    assert parse_ownership(ownership("true"), record) == ("plan", ())
+    assert parse_ownership(ownership("", "Pursuant to Rule 10b5\u20131"), record) == ("plan", ())
+    wrong_issuer = replace(record, cik="0000000042")
+    assert parse_ownership(ownership("0"), wrong_issuer) == ("reporter_not_issuer", ())
+
+
+def test_opportunistic_history_uses_three_completed_visible_calendar_years():
+    rows = []
+    i = 0
+
+    def disclose(owner, trade_day, day=None):
+        nonlocal i
+        i += 1
+        rows.append((filing(day or trade_day, i), (Trade(owner, trade_day, 100.0, 1.5),)))
+
+    for year, varied in zip((2013, 2014, 2015), ("01-05", "05-05", "03-05"), strict=True):
+        disclose(A, f"{year}-{varied}")
+        disclose(B, f"{year}-01-05")  # Always January: routine in 2016.
+    disclose(C, "2013-04-05")
+    disclose(C, "2014-05-05")
+    disclose(C, "2015-06-05", "2016-01-08")  # Accepted after the January classification freeze.
+    disclose(A, "2016-03-10")
+    disclose(B, "2016-03-10")
+    disclose(C, "2016-03-10")
+    observed = opportunistic(rows)
+    assert len(observed) == 1 and next(iter(observed.values()))[0].owner == A
+    disclose(A, "2015-01-11", "2016-09-01")
+    appended = opportunistic(rows)
+    assert {key: appended[key] for key in observed} == observed
+
+
+def test_submission_items_obey_exact_cutoff_and_early_close():
+    dates = np.asarray(["2023-07-03", "2023-07-05", "2023-07-06"])
+    first = filing("2023-07-03", 3, form="8-K", hour="16:59:59", items=("2.02", "8.01"))
+    at_close = filing("2023-07-03", 4, form="8-K", hour="17:00:00", items=("4.02",))
+    assert decision_row(dates, first) == 0
+    assert decision_row(dates, at_close) == 1
+    np.testing.assert_array_equal(
+        event_features(dates, [first, first, at_close]),
+        [
+            [1, 0, 0, 0, 0, 1],
+            [0, 0, 0, 1, 0, 0],
+            [0, 0, 0, 0, 0, 0],
+        ],
+    )
+    page = {
+        "form": ["8-K", "8-K"],
+        "accessionNumber": [first.accession, at_close.accession],
+        "filingDate": ["2023-12-29"] * 2,
+        "acceptanceDateTime": ["2023-12-30T01:59:59.000Z", "2023-12-30T05:00:00.000Z"],
+        "reportDate": [""] * 2,
+        "primaryDocument": ["doc.htm"] * 2,
+        "items": ["2.02,5.02,9.01", "1.01"],
+    }
+    (accepted,) = submission_rows(CIK, page)
+    assert accepted.items == ("2.02", "5.02")
+    with pytest.raises(ValueError, match="exact time and offset"):
+        list(submission_rows(CIK, page | {"acceptanceDateTime": ["2023-12-29", "2023-12-29"]}))
+
+
+def test_clusters_count_distinct_ceos_and_directors_and_keep_signed_flow():
+    dates = np.arange(np.datetime64("2023-01-04"), np.datetime64("2023-01-12")).astype("U10")
+    rows = [
+        (filing(dates[0], 1), [Trade(A, dates[0], 100.0, 2.0)]),
+        (filing(dates[1], 2), [Trade(A, dates[1], 100.0, 2.0), Trade(C, dates[1], 100.0, 0.5)]),
+        (filing(dates[2], 3), [Trade(B, dates[2], 100.0, 1.0), Trade(C, dates[2], -80.0, 0.5)]),
+    ]
+    result = insider_features(dates, rows)
+    np.testing.assert_array_equal(result[:3, 0], [0, 0, 2])
+    np.testing.assert_array_equal(result[:3, -1], [200, 250, 60])
+    assert result[6, 0] == 0 and result[6, 1] == 2
+    changed = [*rows, (filing(dates[-1], 4), [Trade(C, dates[-1], 1_000.0, 1.0)])]
+    assert result[:-1].tobytes() == insider_features(dates, changed)[:-1].tobytes()
+
+
+def test_xbrl_original_accession_and_full_next_session_before_activation():
+    dates = np.asarray(["2021-11-03", "2021-11-04", "2021-11-05", "2021-11-08", "2021-11-09", "2021-11-10"])
+    first = filing("2020-11-04", 1, form="10-Q", period="2020-09-30")
+    second = filing("2021-11-04", 2, form="10-Q", period="2021-09-30")
+    amended = filing("2021-11-05", 3, form="10-Q/A", period="2021-09-30")
+    comparative = filing("2021-11-04", 4, form="10-Q", period="2021-09-30")
+
+    def assets(value, source, period=None):
+        return XbrlFact(
+            "assets",
+            None,
+            dt.date.fromisoformat(period or source.period),
+            dt.date.fromisoformat(source.filed),
+            source.accession,
+            0,
+            value,
+        )
+
+    originals = [assets(100, first), assets(120, second)]
+    later = [*originals, assets(220, amended), assets(70, comparative, period="2020-09-30")]
+    underlying = original_quality(dates, {CIK: originals}, [first, second])
+    with_revisions = original_quality(dates, {CIK: later}, [first, second, amended, comparative])
+    assert underlying.tobytes() == with_revisions.tobytes()
+    assert np.isnan(underlying[:3, -1]).all()
+    np.testing.assert_allclose(underlying[3:, -1], 0.2)
+
+
+def test_cpcv_has_fixed_training_warmup_and_excludes_every_unmatured_or_cut_label():
+    design = folds(2012)
+    assert len(design) == 20 and len(LABELS) == 12 and len(set(LABELS)) == 12 and PRIMARY in LABELS
+    for fold in design:
+        tail = np.zeros(2012 - WARMUP, dtype=bool)
+        tail[fold.train_indices] = True
+        mask = fit_mask(tail)
+        assert WARMUP >= 252 and mask[:WARMUP].all()
+        assert not mask[WARMUP + fold.test_indices].any()
+        initial = training_origins(mask, WARMUP, 21)
+        assert len(initial) >= 252
+        assert initial[0] == RISK_MINIMUM and initial[-1] + 22 < WARMUP
+        for row in training_origins(mask, 1500, 21, periods=3):
+            assert row + 64 < 1500 and mask[row : row + 65].all()
+        # Appending a different future membership cannot change past label admission.
+        changed = mask.copy()
+        changed[1500:] = ~changed[1500:]
+        assert training_origins(mask, 1500, 21).tobytes() == training_origins(changed, 1500, 21).tobytes()
+
+
+def test_preregistration_and_gpu_selection_are_exact():
+    file = Path(__file__).parents[1] / "experiments/preregistrations/alpha41.json"
+    assert json.loads(file.read_bytes()) == json.loads(registration_bytes())
+    specs = [
+        {"eligible": True, "key": {"accelerator": gpu, "shape": shape, "variant": "VARIANT_GPU"}}
+        for gpu, shape in [*reversed(ACCELERATORS), ("H100", "SHAPE_HIGHMEM"), ("G4", "SHAPE_STANDARD")]
+    ]
+    assert [(row["accelerator"], row["shape"]) for row in gpu_specs({"runtimeSpecs": specs})] == list(ACCELERATORS)
+
+
+def test_colab_retries_all_shapes_and_proves_owned_delete_before_return():
+    clock, waits, creates, same_id = [0.0], [], [], []
+    runtimes = {}
+    events = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    async def call(name, payload):
+        events.append(name)
+        if name == "list_runtimes":
+            return {"runtimes": list(runtimes.values())}
+        if name == "list_runtime_specs":
+            return {
+                "runtimeSpecs": [
+                    {"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": a, "shape": s}}
+                    for a, s in ACCELERATORS
+                ]
+            }
+        if name == "create_runtime":
+            key = payload["runtime"]["runtimeSpec"]
+            creates.append((key["accelerator"], key["shape"]))
+            if len(creates) < 10:
+                raise ColabFailure("FAILED_PRECONDITION")
+            value = {"name": "runtimes/" + payload["runtimeId"]}
+            runtimes[value["name"]] = value
+            return value
+        if name == "create_session":
+            return {"name": payload["parent"] + "/sessions/" + payload["sessionId"]}
+        if name == "execute_code":
+            same_id.append(payload["executionId"])
+            if len(same_id) == 1:
+                raise ColabFailure("DEADLINE_EXCEEDED")
+            return {"stdout": "confirmed"}
+        if name == "delete_session":
+            return {}
+        if name == "delete_runtime":
+            del runtimes[payload["name"]]
+            return {}
+        raise AssertionError(name)
+
+    async def work(execute):
+        return await execute("print('confirmed')")
+
+    result = asyncio.run(allocate(work, call, sleep=sleep, now=lambda: clock[0]))
+    assert creates == list(ACCELERATORS) * 2
+    assert 150 in waits and same_id[0] == same_id[1]
+    assert result["stdout"] == "confirmed" and result["runtimes_after_cleanup"] == []
+    assert result["lease_minutes"] == 60 and events[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]
