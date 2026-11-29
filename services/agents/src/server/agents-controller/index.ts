@@ -1182,7 +1182,7 @@ const resyncAgentRunsForNamespace = async (
   let oldestUntouchedAgeSeconds: number | null = null
   let activeRuns = 0
   let queuedRuns = 0
-  const activePhases: { agent: string | null; phase: 'Pending' | 'Queued' | 'Running' }[] = []
+  const activePhases: { agent: string | null; phase: 'Pending' | 'Queued' | 'Running'; startedAtMs?: number }[] = []
 
   for (const [name, run] of refreshedRuns) {
     const phase = readNested(run, ['status', 'phase'])
@@ -1193,6 +1193,7 @@ const resyncAgentRunsForNamespace = async (
       activePhases.push({
         agent: asString(readNested(run, ['spec', 'agentRef', 'name'])),
         phase: phase === 'Running' || phase === 'Queued' ? phase : 'Pending',
+        startedAtMs: parseTimestampMs(readNested(run, ['status', 'startedAt'])) ?? undefined,
       })
     }
     const reasons = getAgentRunUntouchedReasons(run)
@@ -1283,10 +1284,12 @@ const resyncAgentRunsForNamespace = async (
   const agents = ensureNamespaceState(state, namespace).agents
   recordAgentRunPhaseSnapshot(
     namespace,
-    activePhases.map(({ agent, phase }) => ({
+    activePhases.map(({ agent, phase, startedAtMs }) => ({
       phase,
+      startedAtMs,
       provider: agent ? asString(readNested(agents.get(agent), ['spec', 'providerRef', 'name'])) : null,
     })),
+    now,
   )
   recordAgentConcurrencyLimit(concurrency.perNamespace, { scope: 'namespace', namespace })
   recordAgentConcurrencyLimit(concurrency.cluster, { scope: 'cluster' })

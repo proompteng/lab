@@ -12,15 +12,27 @@ import {
 } from '@modelcontextprotocol/sdk/types.js'
 
 import { BodyTooLargeError, readBoundedText } from '../auto-ontology-mcp/body'
+import { recordColabMcpToolCall, renderAgentsPrometheusMetrics } from '../server/metrics'
 import { McpRunIdentityError, type McpRunIdentity } from '../server/mcp-run-identity'
 import { COLAB_GATEWAY_NAME, COLAB_TOOL_TIMEOUT_MS } from './config'
-import { ColabError } from './errors'
+import {
+  ColabError,
+  type ColabErrorCode,
+  colabRpcErrorCodes,
+  colabToolErrorCodes,
+  type ColabToolCallStatus,
+} from './errors'
 import { createColabRuntimePolicy } from './policy'
-import { COLAB_TOOLS, type ColabUpstream } from './upstream'
+import { COLAB_TOOLS, colabToolErrorCode, type ColabUpstream } from './upstream'
 
-export const COLAB_MAX_REQUEST_BYTES = 256 * 1024
+export const COLAB_MAX_REQUEST_BYTES = 4 * 1024 * 1024
 
-type AuditEvent = McpRunIdentity & { tool: string; status: string; durationMs: number }
+type AuditEvent = McpRunIdentity & {
+  tool: string
+  status: ColabToolCallStatus
+  errorCode: ColabErrorCode | 'NONE'
+  durationMs: number
+}
 
 const json = (body: unknown, status = 200, headers?: Record<string, string>) =>
   Response.json(body, {
@@ -28,8 +40,18 @@ const json = (body: unknown, status = 200, headers?: Record<string, string>) =>
     headers: { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers },
   })
 
-const rpcError = (id: RequestId | null, code: number, message: string, reason?: string) =>
-  json({ jsonrpc: '2.0', id, error: { code, message, ...(reason ? { data: { code: reason } } : {}) } })
+const rpcError = (id: RequestId | null, code: number, message: string, reason?: string, errorCode?: ColabErrorCode) =>
+  json({
+    jsonrpc: '2.0',
+    id,
+    error: {
+      code,
+      message,
+      ...(reason || errorCode
+        ? { data: { ...(reason ? { code: reason } : {}), ...(errorCode ? { errorCode } : {}) } }
+        : {}),
+    },
+  })
 
 export const createColabGatewayHandler = (options: {
   verify: (token: string) => Promise<McpRunIdentity>
@@ -39,11 +61,22 @@ export const createColabGatewayHandler = (options: {
   audit?: (event: AuditEvent) => void
 }) => {
   const callTool = createColabRuntimePolicy(options.upstream, options.maxConcurrentRuntimes)
-  const audit = options.audit ?? ((event) => console.info(JSON.stringify({ component: COLAB_GATEWAY_NAME, ...event })))
+  // Seed only the fixed labels so Prometheus can measure the first occurrence of each failure.
+  recordColabMcpToolCall('tools/call', 'invalid_params', 'INVALID_ARGUMENT', 0)
+  for (const tool of COLAB_TOOLS) {
+    recordColabMcpToolCall(tool, 'ok', 'NONE', 0)
+    for (const code of colabToolErrorCodes) recordColabMcpToolCall(tool, 'tool_error', code, 0)
+    for (const code of colabRpcErrorCodes) recordColabMcpToolCall(tool, 'rpc_error', code, 0)
+  }
   const authenticate = { 'www-authenticate': `Bearer realm="${COLAB_GATEWAY_NAME}"` }
   return async (request: Request) => {
     const path = new URL(request.url).pathname
     if (request.method === 'GET' && path === '/healthz') return json({ status: 'ok' })
+    if (request.method === 'GET' && path === '/metrics') {
+      return new Response(renderAgentsPrometheusMetrics(), {
+        headers: { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' },
+      })
+    }
     if (request.method === 'GET' && path === '/readyz') {
       const credentialsReady = await options.credentialsReady()
       return json({ credentialsReady }, credentialsReady ? 200 : 503)
@@ -67,7 +100,7 @@ export const createColabGatewayHandler = (options: {
     }
 
     let body: unknown
-    const deadline = AbortSignal.timeout(5000)
+    const deadline = AbortSignal.timeout(15_000)
     try {
       body = JSON.parse(
         await readBoundedText(request, COLAB_MAX_REQUEST_BYTES, AbortSignal.any([request.signal, deadline])),
@@ -105,13 +138,15 @@ export const createColabGatewayHandler = (options: {
     }
 
     let tool: string = method
-    let status = 'ok'
+    let status: ColabToolCallStatus = 'ok'
+    let errorCode: AuditEvent['errorCode'] = 'NONE'
     const started = performance.now()
     try {
       if (method === 'initialize') {
         const input = InitializeRequestSchema.safeParse(rpc.data)
         if (!input.success) {
           status = 'invalid_params'
+          errorCode = 'INVALID_ARGUMENT'
           return rpcError(id, ErrorCode.InvalidParams, 'Invalid initialize parameters')
         }
         const result = InitializeResultSchema.parse(
@@ -130,6 +165,7 @@ export const createColabGatewayHandler = (options: {
         const input = ListToolsRequestSchema.safeParse(rpc.data)
         if (!input.success) {
           status = 'invalid_params'
+          errorCode = 'INVALID_ARGUMENT'
           return rpcError(id, ErrorCode.InvalidParams, 'Invalid tools/list parameters')
         }
         const result = ListToolsResultSchema.parse(
@@ -141,6 +177,7 @@ export const createColabGatewayHandler = (options: {
       const input = CallToolRequestSchema.safeParse(rpc.data)
       if (!input.success || input.data.params.task || !COLAB_TOOLS.has(input.data.params.name)) {
         status = 'invalid_params'
+        errorCode = 'INVALID_ARGUMENT'
         return rpcError(id, ErrorCode.InvalidParams, 'Tool or parameters are not exposed by the Colab gateway')
       }
       tool = input.data.params.name
@@ -149,17 +186,26 @@ export const createColabGatewayHandler = (options: {
       const callerUid = identity.agentRunUid.trim()
       const caller = callerNamespace && callerRun && callerUid ? `${callerNamespace}/${callerRun}/${callerUid}` : ''
       const result = await callTool(tool, input.data.params.arguments ?? {}, context, caller)
-      if (result.isError) status = 'tool_error'
+      if (result.isError) {
+        status = 'tool_error'
+        errorCode = colabToolErrorCode(result)
+      }
       return reply(result)
     } catch (error) {
+      status = 'rpc_error'
       if (error instanceof ColabError) {
-        status = error.code
-        return rpcError(id, -32000, error.message, error.code)
+        errorCode = error.errorCode
+        return rpcError(id, -32000, error.message, error.code, error.errorCode)
       }
-      status = 'colab_request_failed'
-      return rpcError(id, -32000, 'Colab MCP request failed.', status)
+      errorCode = context.signal.aborted
+        ? context.signal.reason?.name === 'TimeoutError'
+          ? 'DEADLINE_EXCEEDED'
+          : 'CANCELLED'
+        : 'UPSTREAM_ERROR'
+      return rpcError(id, -32000, 'Colab MCP request failed.', 'colab_request_failed')
     } finally {
-      audit({ ...identity, tool, status, durationMs: Math.round(performance.now() - started) })
+      if (method === 'tools/call') recordColabMcpToolCall(tool, status, errorCode)
+      options.audit?.({ ...identity, tool, status, errorCode, durationMs: Math.round(performance.now() - started) })
     }
   }
 }

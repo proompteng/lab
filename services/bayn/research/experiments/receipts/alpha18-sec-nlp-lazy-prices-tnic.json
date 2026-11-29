@@ -1,5 +1,5 @@
 {
-  "artifact_sha256": "47a0d718950ec498a331b40deeaf396f75ea437fc297f0207e6ded31a2372c22",
+  "artifact_sha256": "6bae8911b176b4dfe7f319498c07f13e75188cdf91def310cb1cb9dc335802b3",
   "compute_target": "colab-l4-gpu-unavailable",
   "corr_vs_b0": null,
   "corr_vs_macro_v3": null,
@@ -35,7 +35,7 @@
     }
   },
   "hypothesis": "Causal periodic filing changes, cross-sector text-network peer momentum, and filed-date accounting quality may add a low-turnover stock-versus-stock sleeve.",
-  "notes": "Verified 138-stock Galactic SIP dev panel, 5,955 filings and 113,803 dated facts. Filing/XBRL bitwise prefixes and six-stock CPU FinBERT/TNIC smoke passed. Colab L4 provisioning failed before compute, so ALPHA-18 is unscored and neither a finalist nor a GPU metric exists. Sealed holdout untouched (0 looks).",
+  "notes": "Verified 138-stock Galactic SIP dev panel, 5,955 filings and 113,803 dated facts. Filing/XBRL bitwise prefixes and six-stock CPU FinBERT/TNIC smoke passed. Colab L4 provisioning failed before compute, so ALPHA-18 is unscored and neither a finalist nor a GPU metric exists. Sealed holdout untouched (0 looks). artifact_sha256 binds the checked-in Markdown report.",
   "universe": [
     "AAPL",
     "ABBV",

@@ -2677,6 +2677,23 @@ additional full execution windows are needed, preserving the earlier dataset ver
 
 ## Validation
 
+### Statechart model checks
+
+`bun test services/bayn/tools/{state-machines,submission}.model.test.ts` checks the pure XState v5 transitions used by
+Bayn. The tests enumerate each chart to a fixed point using finite representatives of its event payloads. They require
+every declared branch to run and every reachable state to reach a final decision or a safe resting state. Each chart also
+runs 1,024 seeded adversarial sequences. The submission model combines chart transitions with the production reservation
+and risk decisions, and checks the order emitted for an immutable client-order ID after timeouts, stale retries, and
+reconnects. These are finite models: recovery requires the broker or durable store to return usable evidence. They do not
+promise progress during an outage.
+
+The [reconciliation cache](src/execution/broker-state-cache.ts) consumes a broker cut at most once. Older cuts cannot
+replace it, including after invalidation. The [mutation permission chart](src/execution/mutations/decisions.ts) allows a
+bounded close only under ordinary execution or a recognized system recovery restriction. An operator hold blocks all
+submissions, even if the reservation already committed. The [transmission chart](src/execution/runtime-program.ts) is
+local to one Effect run: a fence failure becomes an unknown broker outcome only after that run attempted transmission.
+None of these charts replace the durable writer fence, capital grant, broker confirmation, or protection release proof.
+
 ### Property tests and structured fuzzing
 
 `bun run --cwd services/bayn test:property` runs the fixed seed `20261003` with 100 generated cases per property

@@ -8,6 +8,7 @@ import timings from '@/tools/ci/ci-postgres-timings.json'
 const files = [
   'tools/ontology/auto-ontology-postgres.integration.test.ts',
   'src/db/audit-reader-grants.integration.test.ts',
+  'src/db/research-writer-role.integration.test.ts',
   'src/db/visual-non-dispatch-migration.integration.test.ts',
   'src/db/equity-short-accounting.integration.test.ts',
   'src/db/candidate-cutover-diagnostics.integration.test.ts',

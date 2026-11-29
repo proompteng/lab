@@ -1361,6 +1361,24 @@ export const submitJobRun = async (
   }
 
   const sharedCacheHostPath = runnerDefaultsConfig.sharedCacheHostPath
+  const cacheEnv: EnvVar[] = []
+  const packageCache = '/var/cache/agents-runner'
+  if (
+    usesStandardRunner &&
+    resourceQuantityBytes(resources.requests?.['ephemeral-storage']) >= 8 * GIB_BYTES &&
+    resourceQuantityBytes(resources.limits?.['ephemeral-storage']) >= 48 * GIB_BYTES &&
+    !hasVolumeMountAtPath([...volumeMounts, ...configVolumeMounts], packageCache)
+  ) {
+    const name = makeName(runName, 'package-cache')
+    volumes.push({ name, spec: { emptyDir: { sizeLimit: '8Gi' } } })
+    volumeMounts.push({ name, mountPath: packageCache })
+    cacheEnv.push(
+      { name: 'UV_CACHE_DIR', value: `${packageCache}/uv` },
+      { name: 'PIP_CACHE_DIR', value: `${packageCache}/pip` },
+      { name: 'HF_HOME', value: `${packageCache}/hf` },
+      { name: 'BAYN_RESEARCH_CACHE_DIR', value: `${packageCache}/bayn` },
+    )
+  }
   if (sharedCacheHostPath && usesStandardLabRunner) {
     const name = makeName(runName, 'shared-workspace-cache')
     if (
@@ -1371,6 +1389,7 @@ export const submitJobRun = async (
       // On nodes without the refresher, kubelet can mount an empty cache instead of blocking the Job.
       volumes.push({ name, spec: { hostPath: { path: sharedCacheHostPath, type: 'DirectoryOrCreate' } } })
       volumeMounts.push({ name, mountPath: SHARED_WORKSPACE_CACHE_MOUNT_PATH, readOnly: true })
+      cacheEnv.push({ name: 'BAYN_RESEARCH_SHARED_CACHE_DIR', value: `${SHARED_WORKSPACE_CACHE_MOUNT_PATH}/bayn` })
     }
   }
 
@@ -1425,6 +1444,7 @@ export const submitJobRun = async (
           ...runIdentityEnv,
           ...trajectoryEnv,
           ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
+          ...cacheEnv.filter((entry) => !providerEnvNames.has(entry.name)),
           ...env,
           ...steeringEnv,
           ...swarmEnv,
