@@ -240,8 +240,10 @@ let
       ps.pyarrow
       ps.pydantic
       ps.tenacity
-    ]
+    ] ++ runnerTools.baynResearchPackages ps
   );
+
+  runnerUv = runnerTools.baynUv { inherit repoRoot; python = runnerPython; };
 
   natsCliVersion = "0.4.0";
   natsCliArch =
@@ -552,7 +554,7 @@ let
     pkgs.git
     pkgs.jq
     pkgs.openssh
-    pkgs.uv
+    runnerUv
     runnerPython
   ];
 
@@ -857,6 +859,7 @@ in
   };
 
   "agents-codex-runner-image" = mkRunnerImage;
+  "agentrun-bayn-uv" = runnerUv;
   "agents-smoke-runner-image" = mkSmokeRunnerImage;
   "ofz-fixture-tools" = import ./ofz-fixture-tools.nix { inherit pkgs lib runnerTools; };
 }
