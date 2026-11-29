@@ -265,13 +265,19 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
         started = monotonic()
         page_bytes = study.result_page_bytes
         while (position := len(raw)) < size:
-            reply = await execute(
-                "from base64 import b64encode\n"
-                "with (study_root / 'result.zip').open('rb') as f:\n"
-                f"    _ = f.seek({position})\n"
-                f"    page = b64encode(f.read({page_bytes})).decode('ascii')\n"
-                "    for i in range(0, len(page), 16384): print(page[i:i+16384])\n"
-            )
+            try:
+                reply = await execute(
+                    "from base64 import b64encode\n"
+                    "with (study_root / 'result.zip').open('rb') as f:\n"
+                    f"    _ = f.seek({position})\n"
+                    f"    page = b64encode(f.read({page_bytes})).decode('ascii')\n"
+                    "    for i in range(0, len(page), 16384): print(page[i:i+16384])\n"
+                )
+            except ColabFailure as error:
+                if error.code != "colab_output_truncated" or page_bytes <= PAGE_BYTES:
+                    raise
+                page_bytes = max(PAGE_BYTES, page_bytes * 3 // 5)
+                continue
             page = base64.b64decode("".join(reply["stdout"].splitlines()), validate=True)
             if len(page) != min(page_bytes, size - position):
                 raise ColabFailure("colab_receipt_invalid", "readback page length")
@@ -304,6 +310,8 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
                 raise ColabFailure("colab_tool_response_invalid")
             if name == "execute_code" and (error := data.get("executionError")):
                 raise ColabFailure("colab_execution_failed", f"{error.get('name')}: {error.get('value')}")
+            if name == "execute_code" and data.get("outputTruncated"):
+                raise ColabFailure("colab_output_truncated")
             return data
 
         loop, task = asyncio.get_running_loop(), asyncio.current_task()

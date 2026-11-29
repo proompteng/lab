@@ -13,7 +13,6 @@ from bayn_research.experiments.alpha44_protocol import COSTS
 from bayn_research.experiments.alpha44_worker import canonical_cli, write_json
 from bayn_research.experiments.alpha50_worker import Builders, Grid, score
 from bayn_research.experiments.alpha54_protocol import (
-    COMPACT_COSTS,
     CUDA_SCHEMA,
     EXPERIMENT,
     HYPOTHESIS,
@@ -25,9 +24,9 @@ from bayn_research.experiments.alpha54_protocol import (
     SEEDS,
     TAU_BP,
     WIDTH,
-    compact_arrays,
     extra_pivots,
     registration,
+    write_phases,
 )
 from bayn_research.models.alpha42_cuda import CudaFitter, PolicyBank
 from bayn_research.models.alpha42_features import CADENCE, WARMUP, Arm
@@ -159,9 +158,7 @@ def run(root: Path, binding: dict):
     finally:
         _builders = None
     torch.cuda.synchronize()
-    np.savez_compressed(
-        root / "phases.npz", dates=panel.dates[WARMUP:], arms=LABELS, costs=COMPACT_COSTS, **compact_arrays(arrays)
-    )
+    write_phases(root / "phases.npz", panel.dates[WARMUP:], arrays)
     np.savez_compressed(root / "checkpoint.npz", **checkpoint)
     write_json(
         root / "gpu.json",

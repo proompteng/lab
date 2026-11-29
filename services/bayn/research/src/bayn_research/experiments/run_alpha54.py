@@ -29,7 +29,7 @@ from bayn_research.experiments.run_alpha44 import run_colab
 from bayn_research.experiments.run_alpha50 import ALPHA50
 from bayn_research.models.alpha42_features import WARMUP, read_panel
 from bayn_research.models.alpha54_sleeve4 import DELTA_NAMES, quarterly_deltas
-from bayn_research.playground.colab_runner import ColabFailure
+from bayn_research.playground.colab_runner import CHUNK_BYTES, ColabFailure
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 
 ALPHA54 = replace(
@@ -54,7 +54,7 @@ ALPHA54 = replace(
     worker_module="bayn_research.experiments.alpha54_worker",
     outputs=tuple(name for name in ALPHA50.outputs if name != "progress.log"),
     max_result_bytes=RESULT_BYTES,
-    result_page_bytes=108 * 1024,
+    result_page_bytes=CHUNK_BYTES,
     slot_wait_seconds=WAIT_SECONDS,
     max_wait_seconds=MAX_WAIT_SECONDS,
     rank_all_gpu_specs=True,

@@ -1,6 +1,9 @@
 """Fixed Sleeve #4 features, CUDA execution and matched compounding comparisons."""
 
+import zipfile
 from itertools import product
+
+import numpy as np
 
 from bayn_research.experiments.alpha44_protocol import COSTS
 from bayn_research.experiments.alpha50_protocol import DEPTHS
@@ -63,6 +66,7 @@ RESULT_BYTES = 500_000
 ALPHA50_INDEX_SHA256 = "9461e15087d986ddaab7843d9dfc063961ac5903bb088b5d67145108fd870bd2"
 ALPHA50_PREFIX = "bayn-research-results/ALPHA-50"
 COMPACT_COSTS = (0, 5)
+RETURN_MEMBERS = ("phase_pooled_family", "primary_phase_zero", "primary_pooled_extra")
 
 
 def extra_pivots(length):
@@ -130,3 +134,23 @@ def compact_arrays(arrays):
         "primary_phase_zero": arrays["family"][PRIMARY_INDEX],
         "primary_pooled_extra": pooled[PRIMARY_INDEX, [i for i in range(len(COSTS)) if i not in compact]],
     }
+
+
+def write_phases(destination, dates, arrays):
+    """Keep exact float64 bits; group byte lanes so LZMA can compress repeated signs and exponents."""
+    members = {"dates": dates, "arms": np.asarray(LABELS), "costs": np.asarray(COMPACT_COSTS)} | compact_arrays(arrays)
+    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_LZMA) as archive:
+        for name, values in members.items():
+            if name in RETURN_MEMBERS:
+                floats = np.ascontiguousarray(values, dtype="<f8")
+                values = np.ascontiguousarray(floats.view("u1").reshape(*floats.shape, 8).swapaxes(-1, -2))
+            with archive.open(f"{name}.npy", "w") as stream:
+                np.lib.format.write_array(stream, values, allow_pickle=False)
+
+
+def read_phase_returns(paths):
+    for name in RETURN_MEMBERS:
+        lanes = paths[name]
+        if lanes.ndim < 2 or lanes.shape[-2] != 8 or lanes.dtype != np.uint8:
+            raise ValueError(f"invalid float64 byte lanes: {name}")
+        yield np.ascontiguousarray(lanes.swapaxes(-1, -2)).view("<f8")[..., 0]

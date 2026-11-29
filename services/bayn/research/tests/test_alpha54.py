@@ -17,8 +17,11 @@ from bayn_research.experiments.alpha54_protocol import (
     LABELS,
     PRIMARY_INDEX,
     RESULT_BYTES,
+    RETURN_MEMBERS,
     compact_arrays,
+    read_phase_returns,
     registration,
+    write_phases,
 )
 from bayn_research.experiments.run_alpha42 import allocate, eligible_specs
 from bayn_research.experiments.run_alpha54 import ALPHA54
@@ -197,7 +200,11 @@ def test_compact_archive_keeps_return_vectors_and_fold_matrices_not_positions():
         "family": sample,
         "phase_pooled_family": rng.normal(0, 0.01, size=sample.shape),
         "phase_full_sharpe": rng.normal(size=(a, phases, len(COSTS))),
+        "phase_full_turnover": rng.uniform(size=(a, phases, len(COSTS))),
+        "phase_full_fills": np.full((a, phases, len(COSTS)), 145),
     }
+    for side in ("train", "test"):
+        matrices[f"phase_pooled_{side}_sharpe"] = rng.normal(size=(20, 2, a))
     for i in range(20):
         for side in ("train", "test"):
             matrices[f"fold_{i}_{side}"] = rng.normal(size=(a, phases, 2))
@@ -209,11 +216,17 @@ def test_compact_archive_keeps_return_vectors_and_fold_matrices_not_positions():
     )
     assert "family" not in compact and len(compact) == len(matrices) + 1
     arrays, result = BytesIO(), BytesIO()
-    np.savez_compressed(arrays, **compact)
+    write_phases(arrays, np.arange(t).astype(str), matrices)
+    arrays.seek(0)
+    with np.load(arrays, allow_pickle=False) as readback:
+        decoded = dict(zip(RETURN_MEMBERS, read_phase_returns(readback), strict=True))
+        for key, values in compact.items():
+            actual = decoded[key] if key in decoded else readback[key]
+            assert actual.tobytes() == values.tobytes()
     with zipfile.ZipFile(result, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("phases.npz", arrays.getvalue())
-        archive.writestr("gpu.json", b"{}")
-        archive.writestr("canonical.json", b"{}")
+        archive.writestr("gpu.json", rng.bytes(20_000))
+        archive.writestr("canonical.json", rng.bytes(8_000))
         archive.writestr("checkpoint.npz", rng.bytes(40_000))
     assert 0 < len(result.getvalue()) < RESULT_BYTES == ALPHA54.max_result_bytes
 

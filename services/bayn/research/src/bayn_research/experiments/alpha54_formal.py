@@ -39,6 +39,7 @@ from bayn_research.experiments.alpha54_protocol import (
     SEEDS,
     WIDTH,
     extra_pivots,
+    read_phase_returns,
 )
 from bayn_research.experiments.run_alpha42 import LEASE_MINUTES
 from bayn_research.experiments.run_alpha54 import ALPHA54
@@ -181,7 +182,9 @@ def verify_admission(market, inputs, cuda):
         or canonical["universe"] != list(STOCKS)
         or canonical["max_date"] != DEV_END
         or canonical["git_commit"] != binding["source_commit"]
-        or canonical["source_archive_manifest_sha256"] != binding["pack_sha256"]
+        or prereg["commit"] != binding["source_commit"]
+        or prereg["symbols"] != list(STOCKS)
+        or not re.fullmatch(r"[0-9a-f]{64}", prereg["pack_sha256"])
         or prereg["selected"] != PRIMARY
         or prereg["phase_period"] != CADENCE
         or prereg["cpcv_groups"] != GROUPS
@@ -228,7 +231,7 @@ def verify_admission(market, inputs, cuda):
 
 
 def verify_phases(paths, dates, gpu, canonical):
-    family, zero, extra = (paths[key] for key in ("phase_pooled_family", "primary_phase_zero", "primary_pooled_extra"))
+    family, zero, extra = read_phase_returns(paths)
     sr, fills, turnover = (paths[f"phase_full_{key}"] for key in ("sharpe", "fills", "turnover"))
     if (
         not np.array_equal(paths["dates"], dates)
