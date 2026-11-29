@@ -42,6 +42,9 @@ SPECS = (
 LEASE_MINUTES = 60
 CAPACITY_ROUND_PAUSE = 150
 MAX_WORKER_SECONDS = 50 * 60
+# The deployed transport can lose an observation after about five minutes,
+# before Colab's own 600-second observation ceiling.
+MIN_LONG_OBSERVATION_SECONDS = 240
 COLAB_SOURCE_ROOT = "services/bayn/research/src"
 UPLOAD_CHUNK, CHUNK_PAUSE_EVERY, CHUNK_PAUSE_SECONDS = 184320, 6, 5
 RATE_LIMIT_DELAYS = (15, 30, 60)
@@ -54,7 +57,7 @@ UNCERTAIN = {
     "UNAVAILABLE",
     "colab_tool_error",
 }
-READBACK_CHUNK = 9_000
+READBACK_CHUNK = 24 * 1024
 RESULT_LIMIT = 8 * 1024 * 1024
 
 
@@ -85,7 +88,7 @@ async def run_workload(
                 if (
                     reattach_until is not None
                     and code in UNCERTAIN
-                    and monotonic() - sent_at >= 480
+                    and monotonic() - sent_at >= MIN_LONG_OBSERVATION_SECONDS
                     and monotonic() < reattach_until
                 ):
                     # The MCP observation expired. The upstream execution ID is
@@ -182,9 +185,14 @@ async def run_workload(
                 if assigned.get("runtimeSpec", spec) != spec:
                     raise ColabFailure("colab_runtime_spec_mismatch")
                 session = runtime + "/sessions/alpha37"
-                opened = await retry("create_session", {"parent": runtime, "sessionId": "alpha37"})
-                if opened.get("name") != session:
-                    raise ColabFailure("colab_session_response_invalid")
+                if existing is None:
+                    opened = await retry("create_session", {"parent": runtime, "sessionId": "alpha37"})
+                    if opened.get("name") != session:
+                        raise ColabFailure("colab_session_response_invalid")
+                else:
+                    opened = (await retry("list_sessions", {"parent": runtime})).get("sessions", [])
+                    if opened != [{"name": session}]:
+                        raise ColabFailure("colab_resume_session_mismatch")
 
                 async def execute(code: str, *, long_running: bool = False) -> dict:
                     response = await retry(
@@ -197,8 +205,10 @@ async def run_workload(
                         reattach_until=reattach_until if long_running else None,
                     )
                     error = response.get("executionError")
-                    if error or response.get("outputTruncated"):
-                        msg = error.get("name", "") if isinstance(error, dict) else "truncated output"
+                    if response.get("outputTruncated"):
+                        raise ColabFailure("colab_output_truncated")
+                    if error:
+                        msg = error.get("name", "") if isinstance(error, dict) else ""
                         raise ColabFailure("colab_execution_failed", msg)
                     return response
 
@@ -267,11 +277,14 @@ async def run_bridge(
     specs=SPECS,
     resume_runtime: str | None = None,
     uploaded: int = 0,
+    recover_result: bool = False,
 ) -> dict:
     if not 0 <= uploaded < payload.chunk_count or (uploaded and resume_runtime is None):
         raise ValueError("provide the number of acknowledged slices for the exact owned lease")
+    if recover_result and (not resume_runtime or uploaded):
+        raise ValueError("result recovery requires the exact owned lease and does not use upload slices")
 
-    async def workload(execute: Execute) -> dict:
+    async def launch(execute: Execute) -> dict:
         if uploaded:
             size = uploaded * UPLOAD_CHUNK
             prefix = hashlib.sha256(payload.packed[:size]).hexdigest()
@@ -338,7 +351,24 @@ print(json.dumps(worker_result))
 """,
             long_running=True,
         )
-        metadata = json.loads(response["stdout"])
+        return json.loads(response["stdout"])
+
+    async def workload(execute: Execute) -> dict:
+        if recover_result:
+            response = await execute(
+                """
+import json
+from base64 import b64encode
+if 'worker_result' not in globals():
+    raise ValueError('no CUDA result in this kernel; do not start another execution')
+evidence = base / 'evidence.zip'
+print(json.dumps({**worker_result, 'bundle_sha256': bundle.stem.removeprefix('bayn-')}))
+""",
+                long_running=True,
+            )
+            metadata = json.loads(response["stdout"])
+        else:
+            metadata = await launch(execute)
         if metadata["exit_code"] != 0:
             raise ColabFailure("colab_alpha37_execution_failed", "\n".join(metadata["lines"]))
         size, expected = metadata["bytes"], metadata["sha256"]
@@ -347,18 +377,27 @@ print(json.dumps(worker_result))
         partial = output.with_suffix(".partial")
         digest = hashlib.sha256()
         with partial.open("xb") as stream:
-            for i, offset in enumerate(range(0, size, READBACK_CHUNK), start=1):
-                part = await execute(f"""
+            i, offset, read_size = 0, 0, READBACK_CHUNK
+            while offset < size:
+                try:
+                    part = await execute(f"""
 with evidence.open('rb') as stream:
     stream.seek({offset})
-    print(b64encode(stream.read({READBACK_CHUNK})).decode('ascii'))
+    print(b64encode(stream.read({read_size})).decode('ascii'))
 """)
+                except ColabFailure as error:
+                    if error.code != "colab_output_truncated" or read_size == 9_000:
+                        raise
+                    read_size = 9_000
+                    continue
                 raw = base64.b64decode(part["stdout"].strip(), validate=True)
-                if len(raw) != min(size - offset, READBACK_CHUNK):
+                if len(raw) != min(size - offset, read_size):
                     raise ColabFailure("colab_alpha37_readback_length_mismatch")
                 digest.update(raw)
                 stream.write(raw)
-                if i % CHUNK_PAUSE_EVERY == 0 and offset + len(raw) < size:
+                i += 1
+                offset += len(raw)
+                if i % CHUNK_PAUSE_EVERY == 0 and offset < size:
                     await asyncio.sleep(CHUNK_PAUSE_SECONDS)
         if digest.hexdigest() != expected:
             raise ColabFailure("colab_alpha37_readback_sha256_mismatch")
@@ -366,11 +405,12 @@ with evidence.open('rb') as stream:
         return {
             "evidence_sha256": expected,
             "evidence_bytes": size,
-            "bundle_sha256": payload.sha256,
+            "bundle_sha256": metadata["bundle_sha256"] if recover_result else payload.sha256,
             "chunk_bytes": UPLOAD_CHUNK,
             "chunk_pause_every": CHUNK_PAUSE_EVERY,
             "chunk_pause_seconds": CHUNK_PAUSE_SECONDS,
             "upload_chunks": payload.chunk_count,
+            "recovered_result": recover_result,
         }
 
     if output.exists() or output.with_suffix(".partial").exists():

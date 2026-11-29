@@ -305,9 +305,9 @@ def test_long_cuda_execution_reattaches_instead_of_restart_after_multiple_observ
                 return {"name": owned[0] + "/sessions/alpha37"}
             case "execute_code":
                 requests.append(args)
-                if len(requests) <= 5:
-                    clock += 600
-                    raise ColabFailure("DEADLINE_EXCEEDED")
+                if len(requests) <= 8:
+                    clock += 300
+                    raise ColabFailure("colab_upstream_error")
                 return {"stdout": "one CUDA receipt"}
             case "delete_session":
                 return {}
@@ -320,8 +320,8 @@ def test_long_cuda_execution_reattaches_instead_of_restart_after_multiple_observ
         return await execute("full GPU sweep", long_running=True)
 
     result = asyncio.run(run_workload(workload, call, monotonic=lambda: clock))
-    assert len(requests) == 6
-    assert requests == [requests[0]] * 6
+    assert len(requests) == 9
+    assert requests == [requests[0]] * 9
     assert result["stdout"] == "one CUDA receipt"
     assert result["runtimes_after_cleanup"] == []
 
@@ -367,9 +367,9 @@ def test_resume_only_reattaches_to_the_exact_owned_runtime_and_never_allocates()
             case "get_runtime":
                 assert args["name"] == name
                 return {"name": name, "runtimeSpec": spec}
-            case "create_session":
+            case "list_sessions":
                 assert args["parent"] == name
-                return {"name": name + "/sessions/alpha37"}
+                return {"sessions": [{"name": name + "/sessions/alpha37"}]}
             case "execute_code":
                 return {"value": args["code"]}
             case "delete_session":
@@ -388,7 +388,7 @@ def test_resume_only_reattaches_to_the_exact_owned_runtime_and_never_allocates()
     assert actions == [
         "list_runtimes",
         "get_runtime",
-        "create_session",
+        "list_sessions",
         "execute_code",
         "delete_session",
         "delete_runtime",

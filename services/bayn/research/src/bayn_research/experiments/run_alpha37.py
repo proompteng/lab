@@ -158,7 +158,14 @@ def _binding(directory: Path) -> tuple[dict, dict[str, bytes]]:
     return metadata, files
 
 
-def _gpu(directory: Path, *, a100_first: bool = False, resume_runtime: str | None = None, uploaded: int = 0) -> dict:
+def _gpu(
+    directory: Path,
+    *,
+    a100_first: bool = False,
+    resume_runtime: str | None = None,
+    uploaded: int = 0,
+    recover_result: bool = False,
+) -> dict:
     packet = directory / "panel.npz"
     load_panel(packet)
     binding, files = _binding(directory)
@@ -180,7 +187,16 @@ def _gpu(directory: Path, *, a100_first: bool = False, resume_runtime: str | Non
         chunk_pause_seconds=CHUNK_PAUSE_SECONDS,
     )
     specs = SPECS[2:] if a100_first else SPECS
-    result = asyncio.run(run_bridge(payload, output, specs=specs, resume_runtime=resume_runtime, uploaded=uploaded))
+    result = asyncio.run(
+        run_bridge(
+            payload,
+            output,
+            specs=specs,
+            resume_runtime=resume_runtime,
+            uploaded=uploaded,
+            recover_result=recover_result,
+        )
+    )
     _json(directory / "transport.json", result)
     return result
 
@@ -198,12 +214,19 @@ def main() -> None:
     gpu.add_argument("--a100-first", action="store_true", help="skip H100 and G4 during a regional capacity dip")
     gpu.add_argument("--resume-runtime", help="resume an existing ALPHA-37 run before worker submission")
     gpu.add_argument("--uploaded", type=int, default=0, help="first confirmed upload slices in that runtime")
+    gpu.add_argument("--recover-result", action="store_true", help="read a lost result from the same owned kernel")
     args = parser.parse_args()
     directory = args.directory.resolve()
     result = (
         prepare(args.pack, args.sectors, args.facts, directory)
         if args.command == "prepare"
-        else _gpu(directory, a100_first=args.a100_first, resume_runtime=args.resume_runtime, uploaded=args.uploaded)
+        else _gpu(
+            directory,
+            a100_first=args.a100_first,
+            resume_runtime=args.resume_runtime,
+            uploaded=args.uploaded,
+            recover_result=args.recover_result,
+        )
     )
     print(json.dumps(result, indent=2, allow_nan=False))
 
