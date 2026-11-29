@@ -23,8 +23,8 @@ from bayn_research.playground.store import _UPLOAD_RECEIPT, upload_receipt
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
 REPO = ROOT.parents[2]
-REGISTRY = ROOT / "experiments" / "alpha39-retrospective-cohort.json"
-PREREGISTRATION = ROOT / "experiments" / "reports" / "alpha39-preregistration.md"
+REGISTRY = ROOT / "experiments" / "studies" / "alpha39" / "cohort.json"
+PREREGISTRATION = ROOT / "experiments" / "studies" / "alpha39" / "preregistration.md"
 INCUMBENTS = ("B0", "Macro V3")
 
 

@@ -48,7 +48,7 @@ REMOTE_MODULES = (
     "validation/cpcv.py",
     "validation/portfolio.py",
 )
-PROTOCOL = ROOT / "experiments/reports/alpha37-preregistration.md"
+PROTOCOL = ROOT / "experiments/studies/alpha37/preregistration.md"
 LOCAL_MODULES = (
     "experiments/alpha37_colab.py",
     "experiments/run_alpha37.py",

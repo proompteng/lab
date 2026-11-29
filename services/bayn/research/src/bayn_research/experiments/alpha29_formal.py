@@ -33,7 +33,7 @@ from bayn_research.playground.evaluate import BORROW, COSTS, EMBARGO, PURGE
 from bayn_research.validation.cpcv import ANNUAL_SESSIONS
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
-REGISTRY = ROOT / "experiments" / "alpha29-retrospective-cohort.json"
+REGISTRY = ROOT / "experiments" / "studies" / "alpha29" / "cohort.json"
 INCUMBENTS = ("B0", "Macro V3")
 SCALE = 1_000_000
 

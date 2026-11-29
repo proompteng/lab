@@ -300,7 +300,7 @@ def score(source: Path, work: Path, checkpoint_path: Path) -> dict:
         for key, build in builders.items()
     }
     registration = subprocess.check_output(
-        ["git", "log", "-1", "--diff-filter=A", "--format=%H", "--", "experiments/reports/alpha31-preregistration.md"],
+        ["git", "log", "-1", "--diff-filter=A", "--format=%H", "--", "experiments/studies/alpha31/preregistration.md"],
         cwd=ROOT,
         text=True,
     ).strip()

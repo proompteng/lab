@@ -40,7 +40,7 @@ from bayn_research.playground.colab_runner import (
 )
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
-PREREGISTRATION = ROOT / "experiments/reports/alpha36-preregistration.md"
+PREREGISTRATION = ROOT / "experiments/studies/alpha36/preregistration.md"
 SOURCES = (
     "experiments/alpha36_gpu.py",
     "experiments/alpha36_pca.py",

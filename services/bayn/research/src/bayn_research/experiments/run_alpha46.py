@@ -14,7 +14,7 @@ ALPHA46 = Study(
     labels=LABELS,
     warmup=WARMUP,
     protocol=registration,
-    registration_path=ROOT / "experiments" / "preregistrations" / "alpha46.json",
+    registration_path=ROOT / "experiments" / "studies" / "alpha46" / "preregistration.json",
     runner_path=Path(__file__),
     sources=tuple(
         sorted(

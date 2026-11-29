@@ -27,7 +27,7 @@ from bayn_research.playground.colab_runner import (
 )
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 
-REGISTRATION = ROOT / "experiments" / "preregistrations" / "alpha45.json"
+REGISTRATION = ROOT / "experiments" / "studies" / "alpha45" / "preregistration.json"
 WORKER_SOURCES = (
     *SOURCES,
     "data/alpha45.py",

@@ -33,7 +33,7 @@ from bayn_research.playground.dev_pack import ROOT, sha256_file
 from bayn_research.validation.cpcv import compute_pbo
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
-REGISTRY = ROOT / "experiments/alpha36-retrospective-cohort.json"
+REGISTRY = ROOT / "experiments/studies/alpha36/cohort.json"
 IDS = ("B0", "Macro V3", "ALPHA-36")
 ADMISSION = PCA_WINDOW + 1 + 43
 MICROS = 1_000_000

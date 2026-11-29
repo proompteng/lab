@@ -32,7 +32,7 @@ from bayn_research.validation.portfolio import OpeningReplay
 
 REPO = ROOT.parents[2]
 REGISTRY = ROOT / "experiments" / "cohort-registry.json"
-PROTOCOL = ROOT / "experiments" / "reports" / "alpha34-protocol.md"
+PROTOCOL = ROOT / "experiments" / "studies" / "alpha34" / "protocol.md"
 INCUMBENTS = ("B0", "Macro V3")
 SLEEVES = (*INCUMBENTS, "ALPHA-34")
 

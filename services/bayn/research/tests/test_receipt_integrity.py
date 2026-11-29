@@ -3,43 +3,64 @@ from pathlib import Path
 
 import pytest
 
+from bayn_research.experiments.layout import (
+    cohort_path,
+    ontology_delta_path,
+    preregistration_path,
+    receipt_path,
+    report_path,
+    study_slug,
+)
 from bayn_research.experiments.ledger import ExperimentRecord
-from bayn_research.receipt_integrity import EXPERIMENTS, check_report_binding, read_receipt, receipt_paths
+from bayn_research.receipt_integrity import (
+    EXPERIMENTS,
+    check_report_binding,
+    read_receipt,
+    receipt_paths,
+    report_path_for_receipt,
+    validate_experiments_layout,
+)
 
 # ALPHA-14 predates the ExperimentRecord receipt layout. These are published auxiliary
 # artifacts, not ledger entries. Pin the exceptions by name and bytes, never by a schema hint
 # that would let a new malformed experiment receipt bypass validation.
 ALPHA14_AUXILIARIES = {
-    "alpha14-development-cpu.json": "e16dcd84abfa05ead0c0e606e41c78c992859eaa24187babd0ed0e3aa7bb1961",
-    "alpha14-models-cpu.json": "1584025fb87972a5655daaab1f811446934e05c0b2c00de2984f3933ab6d3ceb",
-    "alpha14-knowledge-delta.json": "646a671b07bce4d340f57984045bda78d9d0668c71d958cdeb58c69460d1064e",
+    "development-cpu.json": "e16dcd84abfa05ead0c0e606e41c78c992859eaa24187babd0ed0e3aa7bb1961",
+    "models-cpu.json": "1584025fb87972a5655daaab1f811446934e05c0b2c00de2984f3933ab6d3ceb",
+    "knowledge-delta.json": "646a671b07bce4d340f57984045bda78d9d0668c71d958cdeb58c69460d1064e",
 }
 RECEIPTS = receipt_paths()
 
 
 def test_required_receipts_are_present():
-    assert ALPHA14_AUXILIARIES.keys() <= {path.name for path in RECEIPTS}
-    assert any(path.name not in ALPHA14_AUXILIARIES for path in RECEIPTS)
+    alpha14_names = {path.name for path in RECEIPTS if path.parent.name == "alpha14"}
+    assert ALPHA14_AUXILIARIES.keys() <= alpha14_names
+    assert any(path.parent.name != "alpha14" for path in RECEIPTS)
 
 
-@pytest.mark.parametrize("receipt", RECEIPTS, ids=lambda path: path.name)
+@pytest.mark.parametrize(
+    "receipt",
+    RECEIPTS,
+    ids=lambda path: f"{path.parent.name}/{path.name}",
+)
 def test_receipt_integrity(receipt: Path):
     raw = receipt.read_bytes()
     payload = read_receipt(raw)
-    if receipt.name in ALPHA14_AUXILIARIES:
+    if receipt.parent.name == "alpha14" and receipt.name in ALPHA14_AUXILIARIES:
         assert hashlib.sha256(raw).hexdigest() == ALPHA14_AUXILIARIES[receipt.name]
         return
 
     ExperimentRecord.from_dict(payload)
-    check_report_binding(payload, EXPERIMENTS / "reports" / f"{receipt.stem}.md")
+    check_report_binding(payload, report_path_for_receipt(receipt))
 
 
 def test_report_binding_checks_exact_bytes_and_fails_if_report_is_missing(tmp_path):
-    report = tmp_path / "experiment.md"
+    report = tmp_path / "report.md"
     report.write_bytes(b"# Results\n")
+    sample = EXPERIMENTS / "studies" / "alpha17" / "receipt.json"
     record = ExperimentRecord.from_dict(
         {
-            **read_receipt((EXPERIMENTS / "receipts" / "alpha17-vrp-cross-asset-carry.json").read_bytes()),
+            **read_receipt(sample.read_bytes()),
             "artifact_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
         }
     )
@@ -50,3 +71,55 @@ def test_report_binding_checks_exact_bytes_and_fails_if_report_is_missing(tmp_pa
     report.unlink()
     with pytest.raises(ValueError, match="missing report"):
         check_report_binding(record.to_dict(), report)
+
+
+def test_layout_guard_rejects_stray_root_files_and_unstructured_study_artifacts(tmp_path: Path):
+    experiments = tmp_path / "experiments"
+    study = experiments / "studies" / "alpha99"
+    study.mkdir(parents=True)
+    (experiments / "ledger.jsonl").write_text("", encoding="utf-8")
+    (experiments / "cohort-registry.json").write_text("{}\n", encoding="utf-8")
+    (study / "report.md").write_text("# ALPHA-99\n", encoding="utf-8")
+    assert validate_experiments_layout(experiments) == [study]
+
+    # Stray file at experiments root fails closed
+    stray_root = experiments / "alpha99-retrospective-cohort.json"
+    stray_root.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unexpected entries"):
+        validate_experiments_layout(experiments)
+    stray_root.unlink()
+
+    # Legacy flat directory fails closed
+    legacy_dir = experiments / "reports"
+    legacy_dir.mkdir()
+    with pytest.raises(ValueError, match="Unexpected entries"):
+        validate_experiments_layout(experiments)
+    legacy_dir.rmdir()
+
+    # Stray artifact inside a study directory fails closed
+    stray_file = study / "scratch.log"
+    stray_file.write_text("noise\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unexpected file"):
+        validate_experiments_layout(experiments)
+    stray_file.unlink()
+
+    # Bad study directory name fails closed
+    bad_dir = experiments / "studies" / "misc-experiment"
+    bad_dir.mkdir()
+    (bad_dir / "report.md").write_text("# bad\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid study directory name"):
+        validate_experiments_layout(experiments)
+
+
+def test_layout_helpers_match_checked_in_study_paths():
+    assert study_slug("ALPHA-58") == "alpha58"
+    assert study_slug("alpha18b") == "alpha18b"
+    assert preregistration_path("ALPHA-58").is_file()
+    assert receipt_path("ALPHA-58").is_file()
+    assert report_path("ALPHA-58").is_file()
+    assert ontology_delta_path("ALPHA-58").is_file()
+    assert cohort_path("ALPHA-39").is_file()
+    assert receipt_path("ALPHA-39", phase="colab-development").is_file()
+    assert report_path("ALPHA-39", phase="colab-development").is_file()
+    with pytest.raises(ValueError, match="Invalid Bayn study identifier"):
+        study_slug("../escape")
