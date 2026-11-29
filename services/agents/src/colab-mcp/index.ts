@@ -13,6 +13,10 @@ const handle = createColabGatewayHandler({
   upstream,
   credentialsReady: tokens.credentialsReady,
   maxConcurrentRuntimes: config.maxConcurrentRuntimes,
+  rateLimits: {
+    createRuntimePerMinute: config.createRuntimePerMinute,
+    executeCodePerMinute: config.executeCodePerMinute,
+  },
   audit: (event) => console.info(JSON.stringify({ component: COLAB_GATEWAY_NAME, ...event })),
 })
 const server = Bun.serve({
