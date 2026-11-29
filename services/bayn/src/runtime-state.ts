@@ -1,3 +1,5 @@
+import { getNextSnapshot, initialTransition, setup } from 'xstate'
+
 import type { ExecutionControllerStatus } from './execution/controller-status'
 import type { BrokerReadError } from './broker/alpaca/failures'
 import {
@@ -99,7 +101,7 @@ export interface InitialRuntimeStateInput {
 }
 
 export const initialState = (input: InitialRuntimeStateInput): RuntimeState => ({
-  status: 'STARTING',
+  status: initialTransition(runtimeHealthMachine)[0].value,
   health: {
     sequence: 0,
     checkedAt: null,
@@ -149,8 +151,7 @@ export const initialState = (input: InitialRuntimeStateInput): RuntimeState => (
   error: null,
 })
 
-export const isReady = (state: RuntimeState): boolean =>
-  state.status === 'READY' &&
+const holdsReadinessEvidence = (state: RuntimeState): boolean =>
   state.capitalActivation?._tag !== 'Pending' &&
   state.cycle.condition !== CycleOperationsCondition.Unknown &&
   state.cycle.condition !== CycleOperationsCondition.Stalled &&
@@ -158,3 +159,84 @@ export const isReady = (state: RuntimeState): boolean =>
   state.autonomousCycleLoop.lastPass?.result !== 'FAILURE' &&
   (state.broker === null || (state.broker.accountBound === true && state.broker.readAvailable === true)) &&
   Object.values(state.health.dependencies).every((dependency) => dependency.status === 'AVAILABLE')
+
+type HealthEvent =
+  | { readonly type: 'PROBE'; readonly failures: readonly string[] }
+  | { readonly type: 'SERVE_READY'; readonly runtime: RuntimeState }
+
+const runtimeProbeTransitions = [{ guard: 'noProbeFailures', target: 'READY' }, { target: 'DEGRADED' }] as const
+
+export const runtimeHealthMachine = setup({
+  types: { events: {} as HealthEvent },
+  guards: {
+    noProbeFailures: ({ event }) => event.type === 'PROBE' && event.failures.length === 0,
+    readinessEvidence: ({ event }) => event.type === 'SERVE_READY' && holdsReadinessEvidence(event.runtime),
+  },
+}).createMachine({
+  id: 'runtimeHealth',
+  initial: 'STARTING',
+  states: {
+    STARTING: { on: { PROBE: runtimeProbeTransitions } },
+    READY: {
+      on: {
+        PROBE: runtimeProbeTransitions,
+        SERVE_READY: { guard: 'readinessEvidence', target: 'READY' },
+      },
+    },
+    DEGRADED: { on: { PROBE: runtimeProbeTransitions } },
+    FAILED: { type: 'final' },
+  },
+})
+
+export const projectRuntimeHealth = (projected: RuntimeState, failures: readonly string[]): RuntimeState => {
+  const current = runtimeHealthMachine.resolveState({ value: projected.status })
+  const next = getNextSnapshot(runtimeHealthMachine, current, { type: 'PROBE', failures })
+  const status = next.value
+  return next.status === 'done'
+    ? projected // Diagnostics can still be collected, but cannot restore failed runtime readiness.
+    : { ...projected, status, error: status === 'READY' ? null : failures.join('; ') }
+}
+
+export const isReady = (state: RuntimeState): boolean =>
+  runtimeHealthMachine.resolveState({ value: state.status }).can({ type: 'SERVE_READY', runtime: state })
+
+type CapitalProjectionEvent =
+  | {
+      readonly type: 'UNAVAILABLE'
+      readonly observation: Extract<CapitalActivationRuntimeState, { readonly _tag: 'Pending' }>
+    }
+  | {
+      readonly type: 'VERIFIED'
+      readonly observation: Extract<CapitalActivationRuntimeState, { readonly _tag: 'Realized' }>
+    }
+
+const readbackTransitions = { UNAVAILABLE: 'Pending', VERIFIED: 'Realized' } as const
+
+export const capitalProjectionMachine = setup({ types: { events: {} as CapitalProjectionEvent } }).createMachine({
+  id: 'capitalProjection',
+  initial: 'NotConfigured',
+  states: {
+    NotConfigured: { on: readbackTransitions },
+    Pending: { on: readbackTransitions },
+    Realized: { on: readbackTransitions },
+  },
+})
+
+export const projectCapitalReadback = (runtime: RuntimeState, event: CapitalProjectionEvent): RuntimeState => {
+  const current = capitalProjectionMachine.resolveState({ value: runtime.capitalActivation?._tag ?? 'NotConfigured' })
+  const next = getNextSnapshot(capitalProjectionMachine, current, event)
+  const eligible = next.matches('Realized')
+  return {
+    ...runtime,
+    capitalActivation: event.observation,
+    broker:
+      runtime.broker === null
+        ? null
+        : {
+            ...runtime.broker,
+            executionEligible: eligible,
+            executionDisabledReason: eligible ? null : 'CAPITAL_ACTIVATION_NOT_PREPARED',
+          },
+    error: null,
+  }
+}

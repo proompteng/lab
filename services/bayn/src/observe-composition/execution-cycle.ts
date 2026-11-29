@@ -7,7 +7,7 @@ import { Effect, Option, Result } from 'effect'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../cycle/model'
 import { runAutonomousCyclePass } from '../cycle/runner/program'
 import { CycleRunnerError, type CycleRunContext, type CycleRunResult } from '../cycle/runner/model'
-import { selectCyclePassContinuation, type CyclePassProgress } from '../cycle/runner/pass-continuation'
+import { advanceCyclePass, startCyclePass } from '../cycle/runner/pass-continuation'
 import { CycleStore } from '../cycle/store/model'
 import { hasExpiredUnusedEntryAdmission } from '../cycle/entry-admission'
 import { cycleDecisionStoreEvidence } from '../cycle/store/decision-contract'
@@ -1736,7 +1736,7 @@ export const runRecoveryFirstCyclePass = (
     }
 
     let cycle = unboundCycles[0]
-    const completedProgress = new Set<CyclePassProgress>()
+    let pass = startCyclePass()
     while (true) {
       if (cycle !== undefined && mutationBound(cycle)) {
         return yield* recoverBoundMutationCycle(input, policy, cycle, context, reconciliation, capability)
@@ -1767,7 +1767,7 @@ export const runRecoveryFirstCyclePass = (
         cycle,
         concurrentMode ? { allowConcurrentAdmission: true } : undefined,
       )
-      const continuation = selectCyclePassContinuation(result)
+      const continuation = advanceCyclePass(pass, result)
       if (continuation._tag === 'RETURN') {
         if (earliestHeld === undefined) return result
         if (
@@ -1793,13 +1793,13 @@ export const runRecoveryFirstCyclePass = (
         }
         return result
       }
-      if (completedProgress.has(continuation.progress))
+      if (continuation._tag === 'INVALID_PROGRESS')
         return yield* mutationRunnerError({
           operation: 'recover-cycle',
-          message: `autonomous cycle pass repeated ${continuation.progress} without advancing to execution`,
+          message: `autonomous cycle pass reported ${continuation.progress} without advancing to execution`,
           failure: 'contract',
         })
-      completedProgress.add(continuation.progress)
+      pass = continuation.snapshot
       cycle = continuation.cycle
     }
   }).pipe(withPassMarketCalendarRead)

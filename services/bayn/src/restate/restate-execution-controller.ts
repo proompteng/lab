@@ -4,6 +4,7 @@ import { timingSafeEqual } from 'node:crypto'
 import * as restate from '@restatedev/restate-sdk'
 import { Clock, Result, Schema } from 'effect'
 
+import { checkWakeEligibility, inspectWakeHint } from '../execution/controller-wake'
 import { maximumConsistencyDelayMs } from '../execution/mutations/model'
 import {
   completeExecutionControllerTick,
@@ -841,23 +842,17 @@ export const makeBaynExecutionController = (
           if (nextState !== state) ctx.set(stateKey, nextState)
           // A closed owner has no quote-dependent work. Canonical broker snapshots and source events still recheck
           // its authority and calendar; source recovery and inference completion remain immediate.
-          if (
-            event._tag === 'MarketChanged' &&
-            event.reason === MarketChangeReason.Data &&
-            state.marketDataWakeSuppressed === true
+          let scheduling = inspectWakeHint(
+            state,
+            event._tag === 'MarketChanged' && event.reason === MarketChangeReason.Data,
           )
-            return
           let eligibilityCheckedAt: number | undefined
-          if (
-            event._tag === 'MarketChanged' &&
-            event.reason === MarketChangeReason.Data &&
-            state.marketEligibleAt !== undefined
-          ) {
+          if (scheduling.matches('CheckEligibility')) {
             eligibilityCheckedAt = await ctx.date.now()
             // The durable frontier already retains these hints; quote bursts need no per-hint log delivery.
-            if (eligibilityCheckedAt < Date.parse(state.marketEligibleAt)) return
+            scheduling = checkWakeEligibility(scheduling, state, eligibilityCheckedAt)
           }
-          if (state.wakeScheduledSequence === state.nextSequence) return
+          if (!scheduling.matches('Schedule')) return
           // The event only accelerates the serialized owner. Every account, quote, authority and deadline check
           // remains inside the native financial pass; a market or broker hint never grants mutation authority.
           ctx.set(stateKey, {
