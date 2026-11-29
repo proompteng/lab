@@ -272,6 +272,7 @@ class Features:
     basis: np.ndarray
     risk_history: np.ndarray
     diagonal_vol: np.ndarray
+    spy_beta: np.ndarray
 
 
 def features(
@@ -281,6 +282,7 @@ def features(
     *,
     include_macro=True,
     basis_dtype=np.float32,
+    feature_start=FEATURE_START,
 ) -> Features:
     open_, high, low, close, volume, vwap = np.moveaxis(stocks, 2, 0)
     log_open, log_high, log_low, log_close = np.log([open_, high, low, close])
@@ -292,7 +294,7 @@ def features(
     spy = etf_return[:, etf_symbols.index("SPY"), None]
     residual, beta = loadings(close_return, spy, sector)
     available = np.isfinite(close_return) & np.isfinite(beta)
-    available[:FEATURE_START] = False
+    available[:feature_start] = False
     gk = 0.5 * (log_high - log_low) ** 2 - (2 * np.log(2) - 1) * intraday**2
     rs = (log_high - log_open) * (log_high - log_close) + (log_low - log_open) * (log_low - log_close)
     mean = rolling_mean(close_return, 63)
@@ -352,7 +354,7 @@ def build_features(raw, macro, available, beta, close_return, *, basis_dtype) ->
     padded = np.pad(risk, ((VOL_WINDOW - 1, 0), (0, 0)))
     history = np.lib.stride_tricks.sliding_window_view(padded, VOL_WINDOW, axis=0).transpose(0, 2, 1)
     diag = np.nan_to_num(rolling_vol(close_return, VOL_WINDOW), nan=0.08).clip(0.002, 0.35).astype(np.float32)
-    return Features(x, macro, available, basis.astype(basis_dtype, copy=False), history, diag)
+    return Features(x, macro, available, basis.astype(basis_dtype, copy=False), history, diag, beta)
 
 
 def training_trajectories(stocks, available, fit_mask, refit_day, *, cadence=CADENCE) -> list[list[int]]:

@@ -155,14 +155,14 @@ def evaluate(pack, inputs, cuda, registry, output):
         concentration = concentration_evidence(paths["concentration"], len(dates), len(gpu["folds"]))
     formal = formal_replays(
         panel,
-        pooled,
+        pooled[:, 0],
+        pooled[PRIMARY_INDEX, COSTS.index(5)],
         registry,
         output,
         gpu["binding"],
         study=ALPHA52,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
-        primary_index=PRIMARY_INDEX,
         policy_parameters=[
             {
                 "architecture": "attention",

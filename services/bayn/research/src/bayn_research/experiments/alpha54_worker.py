@@ -8,7 +8,7 @@ from time import monotonic
 import numpy as np
 import torch
 
-from bayn_research.data.alpha44 import load_panel
+from bayn_research.data.alpha44 import load_filing_probes, load_panel
 from bayn_research.experiments.alpha44_protocol import COSTS
 from bayn_research.experiments.alpha44_worker import canonical_cli, write_json
 from bayn_research.experiments.alpha50_worker import Builders, Grid, score
@@ -106,24 +106,9 @@ def canonical_trials():
 
 
 def read_filing_probes(root, binding, panel):
-    source = root / "filing-probes.npz"
-    pivots = extra_pivots(len(panel.dates))
-    if sha256_file(source) != binding["filing_probes_sha256"]:
-        raise ValueError("ALPHA-54 filing probe digest mismatch")
-    with np.load(source, allow_pickle=False) as archive:
-        if archive.files != [str(pivot) for pivot in pivots]:
-            raise ValueError("unexpected ALPHA-54 filing probes")
-        probes = tuple((pivot, archive[str(pivot)]) for pivot in pivots)
-    for pivot, values in probes:
-        if (
-            values.shape != panel.quality.shape
-            or values.dtype != np.float64
-            or np.isinf(values).any()
-            or values[: pivot + 2].tobytes() != panel.quality[: pivot + 2].tobytes()
-            or np.array_equal(values, panel.quality, equal_nan=True)
-        ):
-            raise ValueError("ALPHA-54 filing probe changed the admitted prefix or left the suffix unchanged")
-    return probes
+    return load_filing_probes(
+        root / "filing-probes.npz", binding["filing_probes_sha256"], panel, extra_pivots(len(panel.dates))
+    )
 
 
 def run(root: Path, binding: dict):

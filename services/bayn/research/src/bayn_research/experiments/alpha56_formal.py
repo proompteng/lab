@@ -315,17 +315,15 @@ def evaluate(market, inputs, cuda, registry, output):
     }
     formal = formal_replays(
         panel,
-        family[:, None],
+        family,
+        primary,
         registry,
         output,
         gpu["binding"],
         study=ALPHA56,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
-        primary_index=PRIMARY_INDEX,
         policy_parameters=CAPACITY_PARAMETERS,
-        family_fees=(0,),
-        shadow_returns=primary,
     )
     joint = joint_shadow(panel, primary, peer, output, formal["shadow"])
     native = tuple(prefix_passes(row) for row in (gpu, *gpu["extra_causality"], *gpu["folds"]))

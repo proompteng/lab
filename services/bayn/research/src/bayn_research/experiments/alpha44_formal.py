@@ -219,7 +219,8 @@ def classify_discovery_failure(result: subprocess.CompletedProcess, *, cash: boo
 
 def formal_replays(
     panel,
-    family,
+    zero_fee,
+    primary_5bp,
     registered,
     directory,
     binding,
@@ -228,9 +229,6 @@ def formal_replays(
     cohort_id,
     member_ids,
     policy_parameters,
-    primary_index,
-    family_fees=COSTS,
-    shadow_returns=None,
 ):
     registry = registered / "registry.json"
     (record,) = read_json(registry)["records"]
@@ -247,7 +245,7 @@ def formal_replays(
     shy = panel.shy[study.warmup :, 3]
     carry = np.r_[0, shy[1:] / shy[:-1] - 1]
     adv, stocks = reference_adv(panel.stocks[study.warmup - ADV_SESSIONS : study.warmup])
-    zero_fee = family[:, family_fees.index(0)].tolist()  # Still charges borrow.
+    zero_fee = zero_fee.tolist()  # Still charges borrow; the formal CLI adds its own execution model.
     discovery = {}
     for i, (label, candidate, parameters) in enumerate(zip(study.labels, member_ids, policy_parameters, strict=True)):
         path = directory / f"{candidate}.input.json"
@@ -310,8 +308,7 @@ def formal_replays(
         }
 
     shadows = {}
-    treatment_returns = family[primary_index, family_fees.index(5)] if shadow_returns is None else shadow_returns
-    for mode, extra in (("control", None), ("treatment", treatment_returns)):
+    for mode, extra in (("control", None), ("treatment", primary_5bp)):
         shadows[mode] = run_shadow(
             directory, mode, shadow_input(dates, reference, carry, extra, experiment=study.experiment)
         )
@@ -353,14 +350,14 @@ def run_formal(pack, inputs, cuda, registered, directory):
     _, gpu, receipt, panel, family, pooled = validate(pack, inputs, cuda)
     formal = formal_replays(
         panel,
-        family,
+        family[:, 0],
+        family[PRIMARY_INDEX, COSTS.index(5)],
         registered,
         directory,
         gpu["binding"],
         study=ALPHA44,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
-        primary_index=PRIMARY_INDEX,
         policy_parameters=[
             {
                 "architecture": "linear",

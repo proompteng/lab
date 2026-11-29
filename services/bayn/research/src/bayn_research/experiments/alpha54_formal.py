@@ -30,13 +30,10 @@ from bayn_research.experiments.alpha54_protocol import (
     CUDA_SCHEMA,
     ETFS,
     EXPERIMENT,
-    HYPOTHESIS,
     LABELS,
     PRICE_ONLY,
     PRIMARY,
     PRIMARY_INDEX,
-    RESULT_BYTES,
-    SEEDS,
     WIDTH,
     extra_pivots,
     read_phase_returns,
@@ -59,6 +56,7 @@ from bayn_research.playground.dev_pack import sha256_file
 from bayn_research.validation.cpcv import deflated_sharpe_ratio
 from bayn_research.validation.portfolio import performance
 
+FEATURE_COUNT = len(TAIL_NAMES) + len(ANCHOR_NAMES)
 COHORT = "alpha54-dev-retrospective"
 MEMBER_IDS = tuple(f"{EXPERIMENT}-{i:02d}" for i in range(1, len(ARMS) + 1))
 CAPACITY_PARAMETERS = [
@@ -114,6 +112,11 @@ def read_object(key, digest, limit):
 
 
 def registered_alpha50(dates):
+    net, _, evidence = registered_alpha50_surface(dates)
+    return net[COSTS.index(5)], evidence
+
+
+def registered_alpha50_surface(dates):
     index = json.loads(
         read_object(f"{ALPHA50_PREFIX}/{ALPHA50_INDEX_SHA256}.artifact-index.json", ALPHA50_INDEX_SHA256, 16_384)
     )
@@ -142,13 +145,29 @@ def registered_alpha50(dates):
             or pooled.shape != (len(PEERS), len(COSTS), len(dates))
         ):
             raise ValueError("ALPHA-50 phase archive differs from the preregistered review dates, arms or costs")
-        peer = pooled[PEER_PRIMARY, COSTS.index(5)]
-    if not np.isfinite(peer).all() or (peer <= -1).any() or peer.std() == 0:
+        peer = pooled[PEER_PRIMARY]
+        turnover = archive["phase_full_turnover"]
+        if turnover.shape != (len(PEERS), CADENCE, len(COSTS)) or not (np.isfinite(turnover) & (turnover >= 0)).all():
+            raise ValueError("invalid ALPHA-50 phase turnover evidence")
+        mean_turnover = turnover[PEER_PRIMARY].mean(axis=0)
+    if not np.isfinite(peer).all() or (peer <= -1).any() or (peer.std(axis=1) == 0).any():
         raise ValueError("ALPHA-50 registered return vector is undefined")
-    return peer, row
+    return peer, mean_turnover, row
 
 
-def verify_admission(market, inputs, cuda):
+def verify_admission(
+    market,
+    inputs,
+    cuda,
+    *,
+    study=ALPHA54,
+    schema=CUDA_SCHEMA,
+    width=WIDTH,
+    feature_count=FEATURE_COUNT,
+    filing_pivots=extra_pivots,
+):
+    registration = study.protocol()
+    seeds = registration["training"]["seeds"]
     transport = read_json(cuda / "transport.json")
     gpu, canonical = (read_json(cuda / name) for name in ("gpu.json", "canonical.json"))
     spec, binding, prereg = transport["runtime_spec"], gpu["binding"], canonical["preregistration"]
@@ -158,26 +177,26 @@ def verify_admission(market, inputs, cuda):
         transport["lease_minutes"] != LEASE_MINUTES
         or transport["chunk_bytes"] != CHUNK_BYTES
         or transport["runtimes_after_cleanup"] != []
-        or not 0 < result.stat().st_size == transport["result_bytes"] < RESULT_BYTES
+        or not 0 < result.stat().st_size == transport["result_bytes"] < study.max_result_bytes
         or sha256_file(result) != transport["result_sha256"]
-        or set(transport["files"]) != set(ALPHA54.outputs)
+        or set(transport["files"]) != set(study.outputs)
         or any(sha256_file(cuda / name) != digest for name, digest in transport["files"].items())
         or spec["variant"] != "VARIANT_GPU"
         or not _matches_accelerator(spec["accelerator"], gpu["device"])
         or not gpu["cuda"]
-        or gpu["schema"] != CUDA_SCHEMA
-        or gpu["primary"] != PRIMARY
-        or gpu["arms"] != list(LABELS)
+        or gpu["schema"] != schema
+        or gpu["primary"] != study.primary
+        or gpu["arms"] != list(study.labels)
         or gpu["phases"] != list(PHASES)
-        or gpu["seeds"] != list(SEEDS)
+        or gpu["seeds"] != seeds
         or gpu["authority_state"] != "OBSERVE"
         or gpu["crypto_observations"] != 0
         or gpu["sealed_looks"] != 0
         or gpu["canonical_sha256"] != transport["files"]["canonical.json"]
         or set(parity) != {"returns", "turnover", "short_borrow"}
         or any(not 0 <= value <= 1e-12 for value in parity.values())
-        or canonical["experiment_id"] != EXPERIMENT
-        or canonical["hypothesis"] != HYPOTHESIS
+        or canonical["experiment_id"] != study.experiment
+        or canonical["hypothesis"] != registration["hypothesis"]
         or canonical["pack_kind"] != "archive"
         or canonical["universe"] != list(STOCKS)
         or canonical["max_date"] != DEV_END
@@ -185,17 +204,17 @@ def verify_admission(market, inputs, cuda):
         or prereg["commit"] != binding["source_commit"]
         or prereg["symbols"] != list(STOCKS)
         or not re.fullmatch(r"[0-9a-f]{64}", prereg["pack_sha256"])
-        or prereg["selected"] != PRIMARY
+        or prereg["selected"] != study.primary
         or prereg["phase_period"] != CADENCE
         or prereg["cpcv_groups"] != GROUPS
         or prereg["cpcv_test_groups"] != TEST_GROUPS
         or prereg["purge_sessions"] != PURGE
         or prereg["embargo_sessions"] != EMBARGO
         or prereg.get("missing_quote_policy") != "defer the whole rebalance to the next fully quoted open"
-        or set(prereg["trial_path_sha256"]) != set(LABELS)
+        or set(prereg["trial_path_sha256"]) != set(study.labels)
     ):
-        raise ValueError("ALPHA-54 provenance, replay, or sealed/lease invariants did not match")
-    verify_source(binding, study=ALPHA54)
+        raise ValueError(f"{study.experiment} provenance, replay, or sealed/lease invariants did not match")
+    verify_source(binding, study=study)
     if (
         binding["etfs"] != list(ETFS)
         or sha256_file(market) != binding["pack_sha256"]
@@ -203,30 +222,30 @@ def verify_admission(market, inputs, cuda):
         or sha256_file(inputs / "calendar.parquet") != binding["calendar_sha256"]
         or any(binding[key] != value for key, value in read_json(inputs / "inputs.json").items())
     ):
-        raise ValueError("ALPHA-54 did not bind the admitted archive and original-vintage deltas")
+        raise ValueError(f"{study.experiment} did not bind the admitted archive and original-vintage inputs")
     with np.load(cuda / "checkpoint.npz", allow_pickle=False) as checkpoint:
         expected = {
-            "embed": (2 * len(SEEDS), len(TAIL_NAMES) + len(ANCHOR_NAMES), WIDTH),
-            "attention": (2 * len(SEEDS), WIDTH, 1),
-            "gate": (2 * len(SEEDS), WIDTH, WIDTH),
-            "residual": (2 * len(SEEDS), WIDTH, WIDTH),
-            "score": (2 * len(SEEDS), WIDTH, 1),
-            "log_tau": (2 * len(SEEDS),),
+            "embed": (2 * len(seeds), feature_count, width),
+            "attention": (2 * len(seeds), width, 1),
+            "gate": (2 * len(seeds), width, width),
+            "residual": (2 * len(seeds), width, width),
+            "score": (2 * len(seeds), width, 1),
+            "log_tau": (2 * len(seeds),),
         }
         if set(checkpoint.files) != expected.keys() or any(
             checkpoint[key].shape != shape or not np.isfinite(checkpoint[key]).all() for key, shape in expected.items()
         ):
-            raise ValueError("ALPHA-54 requires a finite checkpoint from both five-seed MLP banks")
-    panel = load_panel(inputs / "panel.npz", binding["panel_sha256"], warmup=WARMUP)
-    dates = panel.dates[WARMUP:]
-    pivot = panel.dates[filing_pivot(len(panel.dates), warmup=WARMUP)]
+            raise ValueError(f"{study.experiment} requires a finite checkpoint from both five-seed MLP banks")
+    panel = load_panel(inputs / "panel.npz", binding["panel_sha256"], warmup=study.warmup)
+    dates = panel.dates[study.warmup :]
+    pivot = panel.dates[filing_pivot(len(panel.dates), warmup=study.warmup)]
     if (
         gpu["review"] != [dates[0], dates[-1]]
         or gpu["causal_pivot"] != pivot
         or binding["filing_shock_first_filed"] != pivot
-        or [row["pivot"] for row in gpu["extra_causality"]] != [panel.dates[i] for i in extra_pivots(len(panel.dates))]
+        or [row["pivot"] for row in gpu["extra_causality"]] != [panel.dates[i] for i in filing_pivots(len(panel.dates))]
     ):
-        raise ValueError("ALPHA-54 review or causal pivot differs from the admitted panel")
+        raise ValueError(f"{study.experiment} review or causal pivot differs from the admitted panel")
     return gpu, canonical, panel
 
 
@@ -322,16 +341,15 @@ def evaluate(market, inputs, cuda, registry, output):
     )
     formal = formal_replays(
         panel,
-        family,
+        family[:, COMPACT_COSTS.index(0)],
+        primary,
         registry,
         output,
         gpu["binding"],
         study=ALPHA54,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
-        primary_index=PRIMARY_INDEX,
         policy_parameters=CAPACITY_PARAMETERS,
-        family_fees=COMPACT_COSTS,
     )
     joint = joint_shadow(panel, primary, peer, output, formal["shadow"])
     rows = (gpu, *gpu["extra_causality"], *gpu["folds"])
@@ -378,17 +396,17 @@ def evaluate(market, inputs, cuda, registry, output):
     return summary
 
 
-def publish_index(inputs, cuda, registry, formal, output):
+def publish_index(inputs, cuda, registry, formal, output, *, study=ALPHA54):
     summary = read_json(formal / "formal.json")
     transport = read_json(cuda / "transport.json")
     if (
         summary["cuda_sha256"] != sha256_file(cuda / "gpu.json")
         or transport["result_sha256"] != sha256_file(cuda / "result.zip")
-        or (cuda / "result.zip").stat().st_size >= RESULT_BYTES
+        or (cuda / "result.zip").stat().st_size >= study.max_result_bytes
     ):
-        raise ValueError("ALPHA-54 compressed result is unbound")
-    entries = publish(cuda, registry, formal, output, study=ALPHA54)
-    prefix = f"bayn-research-results/{EXPERIMENT}"
+        raise ValueError(f"{study.experiment} compressed result is unbound")
+    entries = publish(cuda, registry, formal, output, study=study)
+    prefix = f"bayn-research-results/{study.experiment}"
     entries["inputs.json"] = upload((inputs / "inputs.json").read_bytes(), prefix, "inputs.json", "application/json")
     entries["result.zip"] = upload((cuda / "result.zip").read_bytes(), prefix, "result.zip", "application/zip")
     raw = json.dumps(entries, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()

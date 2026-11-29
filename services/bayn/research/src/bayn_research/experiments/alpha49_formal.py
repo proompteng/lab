@@ -54,23 +54,27 @@ COHORT = "alpha49-dev-retrospective"
 MEMBER_IDS = tuple(f"{EXPERIMENT}-{i:02d}" for i in range(1, len(ARMS) + 1))
 
 
-def verify_audit(row, sessions):
-    limits = {
-        "max_gross": GROSS_LIMIT + 1e-12,
-        "max_forecast_vol": VOL_TARGET + 1e-12,
-        "max_diagonal_share": MAX_DIAGONAL_SHARE + 1e-12,
-        "max_dollar_error": 1e-12,
-        "max_sector_beta_basis_error": 1e-12,
-        "max_unavailable_weight": 0,
-        "max_feasible_gross_error": 1e-12,
-    }
+def verify_audit(row, sessions, *, limits=None, warmup=WARMUP, label_sessions=CADENCE + 1):
+    limits = (
+        limits
+        if limits is not None
+        else {
+            "max_gross": GROSS_LIMIT + 1e-12,
+            "max_forecast_vol": VOL_TARGET + 1e-12,
+            "max_diagonal_share": MAX_DIAGONAL_SHARE + 1e-12,
+            "max_dollar_error": 1e-12,
+            "max_sector_beta_basis_error": 1e-12,
+            "max_unavailable_weight": 0,
+            "max_feasible_gross_error": 1e-12,
+        }
+    )
     if any(not 0 <= row["constraints"][key] <= limit for key, limit in limits.items()):
         raise ValueError("CUDA target constraint evidence is invalid")
     fit = row["fitting"]
     tau = np.asarray(fit["final_tau_bp"])
     if (
         fit["warmup_decisions"] <= 0
-        or fit["last_warmup_decision_index"] + CADENCE + 1 >= WARMUP - PURGE
+        or fit["last_warmup_decision_index"] + label_sessions >= warmup - PURGE
         or fit["refits_with_new_labels"] <= 0
         or tau.shape != (len(EXPERTS), len(SEEDS))
         or not (np.isfinite(tau) & (tau > 0)).all()
@@ -202,14 +206,14 @@ def evaluate(pack, inputs, cuda, registered, output):
     gpu, canonical, panel, pooled, turnover, all_phases_active = validate(pack, inputs, cuda)
     formal = formal_replays(
         panel,
-        pooled,
+        pooled[:, 0],
+        pooled[PRIMARY_INDEX, COSTS.index(5)],
         registered,
         output,
         gpu["binding"],
         study=ALPHA49,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
-        primary_index=PRIMARY_INDEX,
         policy_parameters=[
             {
                 "architecture": "attention",
