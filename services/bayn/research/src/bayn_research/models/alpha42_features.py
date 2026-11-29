@@ -272,7 +272,7 @@ class Features:
     diagonal_vol: np.ndarray
 
 
-def features(stocks: np.ndarray, etfs: np.ndarray, etf_symbols: tuple[str, ...]) -> Features:
+def features(stocks: np.ndarray, etfs: np.ndarray, etf_symbols: tuple[str, ...], *, include_macro=True) -> Features:
     open_, high, low, close, volume, vwap = np.moveaxis(stocks, 2, 0)
     log_open, log_high, log_low, log_close = np.log([open_, high, low, close])
     overnight, intraday = log_open - lag(log_close), log_close - log_open
@@ -315,11 +315,13 @@ def features(stocks: np.ndarray, etfs: np.ndarray, etf_symbols: tuple[str, ...])
     x = np.clip(centered / scale, -5, 5).astype(np.float32)
 
     # Fixed scales, no cross-calendar scaler. The available ETFs may include late starts.
-    macro = np.stack(
-        (50 * rolling_mean(etf_return, 5), 100 * rolling_mean(etf_return, 21), 20 * rolling_vol(etf_return, 21)),
-        axis=-1,
-    ).reshape(len(stocks), -1)
-    macro = np.nan_to_num(macro).clip(-5, 5).astype(np.float32)
+    macro = np.empty((len(stocks), 0), dtype=np.float32)
+    if include_macro:
+        macro = np.stack(
+            (50 * rolling_mean(etf_return, 5), 100 * rolling_mean(etf_return, 21), 20 * rolling_vol(etf_return, 21)),
+            axis=-1,
+        ).reshape(len(stocks), -1)
+        macro = np.nan_to_num(macro).clip(-5, 5).astype(np.float32)
 
     # Orthonormal rows: one for each disjoint sector, then market beta orthogonal to all sectors.
     basis = np.zeros((len(stocks), len(SECTOR_COLUMNS) + 1, len(STOCKS)))
