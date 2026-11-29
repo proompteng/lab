@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
 import hashlib
 import json
 import zipfile
 from pathlib import Path
 
 from bayn_research.data.alpha32_sip import digest, load_tape
-from bayn_research.experiments.alpha25_colab import download
-from bayn_research.playground.colab_runner import MAX_CHUNK_BYTES, ColabFailure, Execute, run_workload_on_bridge
+from bayn_research.experiments.alpha25_colab import download, upload
+from bayn_research.playground.colab_runner import CHUNK_BYTES, ColabFailure, Execute, run_workload_on_bridge
 
 PACKAGE = Path(__file__).resolve().parents[1]
 MODULES = (
@@ -21,6 +20,7 @@ MODULES = (
     "experiments/alpha32_strategy.py",
     "experiments/alpha32_canonical.py",
     "experiments/alpha32_replay.py",
+    "experiments/alpha32_robustness.py",
     "experiments/alpha32_native.py",
     "kernels/alpha32_liquidity.py",
     "kernels/alpha32_triton.py",
@@ -52,21 +52,9 @@ def source_sha256() -> str:
     return hash_.hexdigest()
 
 
-def chunk_code(block: bytes, offset: int) -> str:
-    # Base85 retains the 3 MiB raw chunks without crossing a decimal 4 MB code envelope.
-    packed = base64.b85encode(block).decode("ascii")
-    lines = "\n".join(f"        {packed[i : i + 65536]!r}" for i in range(0, len(packed), 65536))
-    mode = "wb" if offset == 0 else "r+b"
-    return (
-        f"with open('colab-input.zip', {mode!r}) as stream:\n"
-        f"    _ = stream.seek({offset})\n"
-        f"    _ = stream.write(base64.b85decode(\n{lines}\n    ))\n"
-    )
-
-
-async def run_colab(work: Path, *, chunk_bytes: int) -> dict:
-    if chunk_bytes != MAX_CHUNK_BYTES:
-        raise ValueError("ALPHA-32 requires the 4 MiB gateway transport")
+async def run_colab(work: Path, *, chunk_bytes: int, chunk_pause_every: int, chunk_pause_seconds: int) -> dict:
+    if (chunk_bytes, chunk_pause_every, chunk_pause_seconds) != (CHUNK_BYTES, 6, 5):
+        raise ValueError("ALPHA-32 requires paced 180 KiB Colab chunks")
     if any((work / name).exists() for name in ("native.json", "checkpoint.npz", "colab.json", "result.zip")):
         raise ValueError("ALPHA-32 will not replace existing Colab outputs")
     source = bundle(work)
@@ -90,13 +78,21 @@ async def run_colab(work: Path, *, chunk_bytes: int) -> dict:
         if ready["stdout"].strip() != "ALPHA32_READY":
             raise ColabFailure("alpha32_worker_not_ready")
 
+        transfers = 0
+
         async def upload_request(code: str) -> dict:
+            nonlocal transfers
+            if transfers and transfers % chunk_pause_every == 0:
+                print(f"ALPHA-32 accepted upload requests: {transfers}", flush=True)
+                await asyncio.sleep(chunk_pause_seconds)
             # The bridge can flatten a transient Google tool error into colab_tool_error.
             # Uploads overwrite fixed offsets and can be retried. Never retry scoring this way.
             delays = iter((5, 15))
             while True:
                 try:
-                    return await send(code)
+                    result = await send(code)
+                    transfers += 1
+                    return result
                 except ColabFailure as exc:
                     delay = next(delays, None)
                     if exc.code != "colab_tool_error" or delay is None:
@@ -105,14 +101,9 @@ async def run_colab(work: Path, *, chunk_bytes: int) -> dict:
 
         print(f"ALPHA-32 transfer: {(source.stat().st_size + chunk_bytes - 1) // chunk_bytes} chunks", flush=True)
         with source.open("rb") as handle:
-            offset = 0
-            while block := handle.read(chunk_bytes):
-                await upload_request(chunk_code(block, offset))
-                offset += len(block)
+            await upload(upload_request, handle, "colab-input.zip", sha, chunk_bytes=chunk_bytes)
         status = await send(
             "from pathlib import Path\n"
-            "with open('colab-input.zip', 'rb') as stream:\n"
-            f"    assert hashlib.file_digest(stream, 'sha256').hexdigest() == {sha!r}\n"
             "with zipfile.ZipFile('colab-input.zip') as archive:\n"
             "    archive.extractall('alpha32-worker')\n"
             "sys.path.insert(0, 'alpha32-worker')\n"
@@ -147,7 +138,8 @@ async def run_colab(work: Path, *, chunk_bytes: int) -> dict:
             "result_zip_sha256": fetched,
             "outputs": receipts,
             "chunk_bytes": chunk_bytes,
-            "encoding": "base85",
+            "chunk_pause_every": chunk_pause_every,
+            "chunk_pause_seconds": chunk_pause_seconds,
             "upload_chunks": (source.stat().st_size + chunk_bytes - 1) // chunk_bytes,
             "successful_execute_calls": calls,
         }
@@ -167,7 +159,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
     args = parser.parse_args()
-    receipt = asyncio.run(run_colab(args.work, chunk_bytes=MAX_CHUNK_BYTES))
+    receipt = asyncio.run(run_colab(args.work, chunk_bytes=184320, chunk_pause_every=6, chunk_pause_seconds=5))
     if receipt["runtimes_after_cleanup"] != []:
         raise ColabFailure("colab_cleanup_unconfirmed")
     (args.work / "colab.json").write_text(json.dumps(receipt, indent=2) + "\n")

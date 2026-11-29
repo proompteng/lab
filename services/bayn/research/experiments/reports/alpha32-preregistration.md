@@ -68,3 +68,13 @@ and [Vertiv's first post-combination trading date, 2020-02-10](https://www.sec.g
 as the earliest admissible RTH sessions for those issuers. Neither exception waives the 60-session rule.
 A carry book can exit or refresh before its ordinary hold window if its prior target loses eligibility or exceeds
 the current causal diagonal-variance limit.
+
+## Supervisor-requested robustness supplement
+
+The six primary trials and selection rule stay fixed. The live runs add 512 circular stationary-bootstrap
+replicates per seed at mean block lengths 5 and 20 sessions. Seeds are 32, 132, 232 and 332. Draw paired session
+indices across all six native strategies and report 2.5%, median and 97.5% quantiles for net Sharpe and cumulative
+log-growth at 5 and 10 bp. The same four seeds perturb the shrinkage solver's initial logits by uniform
+noise in [-0.05, 0.05] without changing the original equal-start fit. These stress results cannot select a winner.
+The upload follows #16665 and the supervisor override: 184,320 raw bytes per chunk, a five-second pause every six
+chunks, and exponential backoff on HTTP 429.

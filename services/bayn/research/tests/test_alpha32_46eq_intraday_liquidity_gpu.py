@@ -1,4 +1,7 @@
+import asyncio
 import base64
+import hashlib
+import io
 from dataclasses import replace
 from pathlib import Path
 
@@ -18,8 +21,9 @@ from bayn_research.data.alpha32_sip import (
 )
 from bayn_research.experiments import alpha32_canonical
 from bayn_research.experiments import alpha32_protocol as protocol
-from bayn_research.experiments.alpha32_colab import chunk_code
+from bayn_research.experiments.alpha25_colab import upload
 from bayn_research.experiments.alpha32_replay import replay
+from bayn_research.experiments.alpha32_robustness import stationary_indices
 from bayn_research.experiments.alpha32_strategy import (
     Plan,
     build_plan,
@@ -40,7 +44,7 @@ from bayn_research.kernels.alpha32_liquidity import (
     tensor_inputs,
 )
 from bayn_research.playground.cli import _load_strategy
-from bayn_research.playground.colab_runner import MAX_CHUNK_BYTES
+from bayn_research.playground.colab_runner import CHUNK_BYTES
 
 
 def development_days(n):
@@ -83,14 +87,35 @@ def test_development_cutoff_is_checked_before_tensor_fields(tmp_path):
     assert not set(protocol.STOCKS) & protocol.ETFS
 
 
-def test_maximum_upload_chunk_is_lossless_and_replay_safe(tmp_path, monkeypatch):
+def test_paced_wire_chunk_is_lossless_and_replay_safe(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    raw = np.random.default_rng(99).bytes(MAX_CHUNK_BYTES)
-    head, tail = chunk_code(raw, 0), chunk_code(b"final bytes", len(raw))
-    assert len(head.encode()) < 4_000_000
-    for code in (head, tail, tail):
-        exec(code, {"base64": base64})
-    assert (tmp_path / "colab-input.zip").read_bytes() == raw + b"final bytes"
+    assert CHUNK_BYTES == 184320
+    raw = np.random.default_rng(99).bytes(CHUNK_BYTES) + b"final bytes"
+    calls = []
+
+    async def execute(code):
+        assert len(code.encode()) < 256 * 1024
+        calls.append(code)
+        for _ in range(2):
+            exec(code, {"base64": base64, "hashlib": hashlib})
+        return {}
+
+    asyncio.run(
+        upload(execute, io.BytesIO(raw), "transport.zip", hashlib.sha256(raw).hexdigest(), chunk_bytes=CHUNK_BYTES)
+    )
+    assert len(calls) == 3  # Two chunks and one digest check.
+    assert (tmp_path / "transport.zip").read_bytes() == raw
+
+
+def test_stationary_block_sampling_uses_circular_successors_and_fixed_seeds():
+    torch = pytest.importorskip("torch")
+    idx = stationary_indices(256, 64, 20, 32, "cpu")
+    same = stationary_indices(256, 64, 20, 32, "cpu")
+    other = stationary_indices(256, 64, 20, 132, "cpu")
+    assert torch.equal(idx, same)
+    assert not torch.equal(idx, other)
+    continuation = ((idx[:, 1:] - idx[:, :-1]) % 256 == 1).double().mean().item()
+    assert 0.94 < continuation < 0.96
 
 
 def test_active_listing_uses_only_sixty_consecutive_completed_sessions():

@@ -14,6 +14,7 @@ import numpy as np
 from bayn_research.data.alpha32_sip import FINAL, LAST_PRINT, OPEN, Tape, load_tape
 from bayn_research.experiments import alpha32_protocol as protocol
 from bayn_research.experiments.alpha32_replay import Replay, replay
+from bayn_research.experiments.alpha32_robustness import SEEDS, stationary_bootstrap
 from bayn_research.experiments.alpha32_strategy import build_plan, listing_mask, native_signals, variance_share
 from bayn_research.kernels.alpha32_liquidity import features, tensor_inputs
 from bayn_research.validation.cpcv import (
@@ -251,11 +252,25 @@ def study(tape: Tape, values: np.ndarray, device: str) -> tuple[dict, dict[str, 
             "folds": len(windows),
             "positive_selected_fraction": float(np.mean(test_sr[c, :, chosen] > 0)),
         }
+    seeded_fits = []
+    shrink = next(trial for trial in protocol.TRIALS.values() if trial.signal == "shrink")
+    for seed in SEEDS:
+        plan = build_plan(shrink, signals, train, device, seed=seed)
+        sample = replay(tape, shrink, plan, signals.sigma, costs=FOLD_COSTS).returns
+        seeded_fits.append(
+            {
+                "seed": seed,
+                "max_coefficient_delta": float(np.max(np.abs(plan.coefficients - coefficients))),
+                "sharpe": {str(bp): annualized_sharpe(r) for bp, r in zip(FOLD_COSTS, sample, strict=True)},
+            }
+        )
     history = listing_mask(tape.last_slot >= 0)
     pair = signals.pillars.reshape(-1, 3)
     pair = pair[np.isfinite(pair).all(axis=1)]
     output = {
         "selected": selected,
+        "stationary_bootstrap": stationary_bootstrap(scores, tuple(paths), FOLD_COSTS, device),
+        "seeded_shrinkage_fits": seeded_fits,
         "trials": stats,
         "native_cpcv": cpcv,
         "sealed_looks": 0,

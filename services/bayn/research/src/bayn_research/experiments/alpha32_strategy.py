@@ -158,7 +158,7 @@ def _training_books(signals: Signals, train: np.ndarray) -> tuple[np.ndarray, np
     return outcomes, good
 
 
-def fit_blend(signals: Signals, train: np.ndarray, device: str) -> np.ndarray:
+def fit_blend(signals: Signals, train: np.ndarray, device: str, *, seed: int | None = None) -> np.ndarray:
     """Fit trailing simplex log-growth with a fixed equal-blend shrinkage penalty."""
     import torch
 
@@ -175,6 +175,10 @@ def fit_blend(signals: Signals, train: np.ndarray, device: str) -> np.ndarray:
     samples = torch.as_tensor(np.where(valid[..., None], outcomes[use], 0), device=device)
     count = torch.as_tensor(valid.sum(axis=1, keepdims=True).clip(min=1), device=device)
     coeff = torch.full((len(cuts), 3), 1 / 3, dtype=samples.dtype, device=device)
+    if seed is not None:
+        generator = torch.Generator(device=device).manual_seed(seed)
+        noise = torch.rand(coeff.shape, generator=generator, device=device, dtype=coeff.dtype) - 0.5
+        coeff = torch.softmax(0.1 * noise, dim=-1)
     for _ in range(12):
         growth = 1 + (samples * coeff[:, None, :]).sum(-1, keepdim=True)
         gradient = (samples / growth).sum(1) / count - 0.01 * (coeff - 1 / 3)
@@ -201,11 +205,15 @@ def _schedule(weights: np.ndarray, sigma: np.ndarray, eligible: np.ndarray) -> n
     return changed
 
 
-def build_plan(trial: Trial, signals: Signals, train: np.ndarray, device: str = "cpu") -> Plan:
+def build_plan(
+    trial: Trial, signals: Signals, train: np.ndarray, device: str = "cpu", *, seed: int | None = None
+) -> Plan:
     coefficients = None
     if trial.signal in ("erc", "shrink"):
         coefficients = (
-            fit_blend(signals, train, device) if trial.signal == "shrink" else np.full((len(train), 3), 1 / 3)
+            fit_blend(signals, train, device, seed=seed)
+            if trial.signal == "shrink"
+            else np.full((len(train), 3), 1 / 3)
         )
         score = (signals.pillars * coefficients[:, None, :]).sum(-1)
     else:
