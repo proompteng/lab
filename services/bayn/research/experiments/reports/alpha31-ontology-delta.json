@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "791891cf621bbde9136c1ddfa025c5440663acdf",
+  "referencedTables": [],
+  "verificationNote": "Two canonical dev evaluations used the same six preregistered ETF trials and passed all 23 causality probes each. Neither primary cleared Macro V3 decorrelation or the four stresses. The exact formal shadow comparison used independent inventory labels after the actual-roster CLI rejected overlap. All six recursive verdicts rejected capacity. The sealed holdout was not used.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha31-variance-and-sector-neutrality",
+      "description": "Compute BPV only from adjacent within-session returns and fit macro betas on strictly prior labeled rows. Dollar and market-beta target neutrality does not imply low realized correlation with a macro sleeve. Test the funded carry, fees and omission paths.",
+      "searchTerm": "intraday_alpha_baseline_preparations",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/791891cf621bbde9136c1ddfa025c5440663acdf/services/bayn/research/src/bayn_research/kernels/etf_vol_dispersion_ops.py",
+        "https://github.com/proompteng/lab/blob/791891cf621bbde9136c1ddfa025c5440663acdf/services/bayn/research/src/bayn_research/models/alpha31_etf_vol_dispersion.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha31-shadow-inventory-counterfactual",
+      "description": "Use the same formal incumbent allocator with and without the candidate to measure marginal log growth. Independently test actual symbol ownership. Returns-only attribution using independent inventory labels can measure a counterfactual but cannot authorize a shared book or identify active hedge alpha over carry.",
+      "searchTerm": "intraday_alpha_baseline_preparations",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/791891cf621bbde9136c1ddfa025c5440663acdf/services/bayn/research/src/bayn_research/experiments/alpha31_formal.py"
+      ]
+    }
+  ]
+}
