@@ -38,14 +38,14 @@ track learns a mixture over the ETF universe.
   If SPY is omitted, use QQQ for market beta and drawdown. Disable a macro factor if a required
   leg is removed. If SHY is omitted, the margin is cash. Do not score a substituted price.
 
-| Trial | Frozen role |
-| --- | --- |
-| `31a-sip` | Track A primary: macro betas and SIP defensive scaling |
-| `31a-macro-only` | Same book without SIP scale |
-| `31b-marginal` | Track B primary: causal marginal-log choice during credit or SIP crisis |
-| `31b-duration` | Fixed duration/gold recipe during the same crisis |
-| `31b-real-assets` | Fixed real-asset recipe during the same crisis |
-| `31b-credit-only` | Adaptive choice with credit/drawdown trigger only |
+| Trial             | Frozen role                                                             |
+| ----------------- | ----------------------------------------------------------------------- |
+| `31a-sip`         | Track A primary: macro betas and SIP defensive scaling                  |
+| `31a-macro-only`  | Same book without SIP scale                                             |
+| `31b-marginal`    | Track B primary: causal marginal-log choice during credit or SIP crisis |
+| `31b-duration`    | Fixed duration/gold recipe during the same crisis                       |
+| `31b-real-assets` | Fixed real-asset recipe during the same crisis                          |
+| `31b-credit-only` | Adaptive choice with credit/drawdown trigger only                       |
 
 Run the full six-trial family through the canonical evaluator for each primary (phase counts 42 and 5).
 Keep PBO, DSR, ex-top-one, inverse-vol, phase average, lag-one and bitwise prefix results. Measure A
