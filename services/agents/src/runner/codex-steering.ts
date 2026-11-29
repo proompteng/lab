@@ -4,11 +4,8 @@ import { type createRunnerSteering, steeringPrompt } from './steering'
 import { asString, isRecord } from './spec'
 
 export const createCodexSteering = (steering: ReturnType<typeof createRunnerSteering>) => {
-  let active: { threadId: string; turnId: string } | undefined
-  let lastCompleted: string | undefined
-  let suspendedThread: string | undefined
-  let interruptRequestedFor: string | undefined
-  let nativeSteerSupported = true
+  const { machine } = steering
+  const snapshot = () => machine.getSnapshot()
 
   return {
     observe: ({ method, params }: { method: string; params?: unknown }) => {
@@ -17,72 +14,92 @@ export const createCodexSteering = (steering: ReturnType<typeof createRunnerStee
       const threadId = asString(params.threadId)
       const turnId = asString(params.turn.id)
       if (!threadId || !turnId) return
-      if (method === 'turn/started') active = { threadId, turnId }
-      else {
-        lastCompleted = turnId
-        if (active?.turnId === turnId && active.threadId === threadId) active = undefined
-      }
+      machine.send(
+        method === 'turn/started'
+          ? { type: 'turnStarted', source: 'notification', threadId, turnId }
+          : { type: 'turnEnded', threadId, turnId },
+      )
     },
     turnStarted: (threadId: string, turnId: string) => {
-      if (!active && lastCompleted !== turnId) active = { threadId, turnId }
+      machine.send({ type: 'turnStarted', source: 'response', threadId, turnId })
     },
-    turnCompleted: (turnId: string) => {
-      if (active?.turnId === turnId) active = undefined
+    turnCompleted: (threadId: string, turnId: string) => {
+      machine.send({ type: 'turnEnded', threadId, turnId })
     },
     bind: (client: CodexAppServerRunnerClient, goalEnabled: boolean, getThread: () => string | undefined) => {
-      const suspendGoal = async (signal: AbortSignal) => {
-        const threadId = getThread()
-        if (!goalEnabled || !threadId || suspendedThread || !client.getThreadGoal || !client.setThreadGoal) return
-        const goal = await waitWithSignal(client.getThreadGoal(threadId), signal)
-        if (goal?.status !== 'active') return
-        await waitWithSignal(client.setThreadGoal(threadId, { status: 'paused' }), signal)
-        suspendedThread = threadId
+      let goalWork: Promise<unknown> = Promise.resolve()
+      const withGoal = <T>(work: () => Promise<T>) => {
+        const next = goalWork.then(work)
+        goalWork = next.catch(() => undefined)
+        return next
       }
-      steering.setGateHandler((paused, signal) => (paused ? suspendGoal(signal) : Promise.resolve()))
+
+      const suspendGoal = (signal: AbortSignal) =>
+        withGoal(async () => {
+          signal.throwIfAborted()
+          const threadId = getThread()
+          if (
+            !goalEnabled ||
+            !threadId ||
+            snapshot().context.suspendedGoal ||
+            !client.getThreadGoal ||
+            !client.setThreadGoal
+          )
+            return
+          const goal = await waitWithSignal(client.getThreadGoal(threadId), signal)
+          if (goal?.status !== 'active') return
+          // A timed-out set can still reach Codex, so the boundary must reconcile the goal.
+          machine.send({ type: 'goalSuspending', threadId })
+          await waitWithSignal(client.setThreadGoal(threadId, { status: 'paused' }), signal)
+        })
+      steering.setPauseHandler(suspendGoal)
       steering.setActive(async (directive, signal) => {
-        const target = active
+        const { turn: target, steerSupport } = snapshot().context
         if (
           directive.mode === 'steer' &&
-          target &&
-          interruptRequestedFor !== target.turnId &&
-          nativeSteerSupported &&
+          target?.stage === 'active' &&
+          steerSupport !== 'unsupported' &&
           client.steerTurn
         ) {
-          try {
-            const result = await waitWithSignal(
-              client.steerTurn(target.threadId, target.turnId, steeringPrompt([directive])),
-              signal,
-            )
-            if (result === 'applied') return result
-            if (result === 'unsupported') nativeSteerSupported = false
-          } catch (error) {
-            // A racing completion can make the expected turn stale. Do not replay ambiguous RPC timeouts.
-            if (signal.aborted || active === target) throw error
-          }
+          const result = await waitWithSignal(
+            client.steerTurn(target.threadId, target.turnId, steeringPrompt([directive])),
+            signal,
+          )
+          if (result === 'applied') return result
+          if (result === 'unsupported') machine.send({ type: 'steerUnsupported' })
+          // Only an explicit inactive/unsupported response allows replay as a follow-up.
         }
         await suspendGoal(signal)
-        if (directive.mode === 'interrupt' && target && active === target && interruptRequestedFor !== target.turnId) {
+        const current = snapshot().context.turn
+        if (
+          directive.mode === 'interrupt' &&
+          current?.stage === 'active' &&
+          target?.turnId === current.turnId &&
+          target.threadId === current.threadId
+        ) {
           if (!client.interruptTurn) throw new Error('Codex app-server cannot interrupt this turn')
-          try {
-            await waitWithSignal(client.interruptTurn(target.turnId, target.threadId, { keepStream: true }), signal)
-            interruptRequestedFor = target.turnId
-          } catch (error) {
-            if (signal.aborted || active === target) throw error
-          }
+          signal.throwIfAborted()
+          // Claim the interrupt before sending it; a lost response does not make it safe to retry.
+          machine.send({ type: 'interrupting', threadId: current.threadId, turnId: current.turnId })
+          await waitWithSignal(client.interruptTurn(current.turnId, current.threadId, { keepStream: true }), signal)
         }
         return 'follow-up'
       })
-      return async (signal?: AbortSignal) => {
-        if (!suspendedThread || steering.isPauseRequested() || !client.getThreadGoal || !client.setThreadGoal)
-          return false
+      return (signal?: AbortSignal) => {
         const deadline = AbortSignal.timeout(8_000)
         const boundSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
-        const goal = await waitWithSignal(client.getThreadGoal(suspendedThread), boundSignal)
-        if (goal?.status === 'paused') {
-          await waitWithSignal(client.setThreadGoal(suspendedThread, { status: 'active' }), boundSignal)
-        }
-        suspendedThread = undefined
-        return goal?.status === 'paused'
+        return withGoal(async () => {
+          boundSignal.throwIfAborted()
+          const state = snapshot()
+          const threadId = state.context.suspendedGoal
+          if (!threadId || state.hasTag('holding') || !client.getThreadGoal || !client.setThreadGoal) return false
+          const goal = await waitWithSignal(client.getThreadGoal(threadId), boundSignal)
+          if (goal?.status === 'paused') {
+            await waitWithSignal(client.setThreadGoal(threadId, { status: 'active' }), boundSignal)
+          }
+          machine.send({ type: 'goalResumed' })
+          return goal?.status === 'paused'
+        })
       }
     },
   }

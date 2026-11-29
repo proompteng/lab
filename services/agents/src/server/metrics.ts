@@ -1,3 +1,4 @@
+import type { ColabErrorCode, ColabToolCallStatus } from '../colab-mcp/errors'
 import type { RunnerTelemetry } from '../runner-telemetry'
 
 type MetricsAttributes = Record<string, string>
@@ -84,7 +85,11 @@ const METRICS = {
   agentRunDuration: {
     name: 'agents_agentrun_duration_seconds',
     help: 'Elapsed duration from scheduling to terminal AgentRun status.',
-    buckets: [10, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200],
+    buckets: [10, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400, 28800, 86400],
+  },
+  agentRunActiveAgeBucket: {
+    name: 'agents_agentrun_active_age_distribution',
+    help: 'Cumulative count of running AgentRuns by age bucket in seconds at the latest controller snapshot.',
   },
   agentRunPodFailures: {
     name: 'agents_agentrun_pod_failures_total',
@@ -163,6 +168,10 @@ const METRICS = {
   runnerToolCalls: {
     name: 'agents_runner_tool_calls_total',
     help: 'Command completions and MCP calls reported by terminal runners, partitioned by failure.',
+  },
+  colabMcpToolCalls: {
+    name: 'agents_colab_mcp_tool_calls_total',
+    help: 'Colab MCP tools/call requests by tool, outcome and sanitized error code.',
   },
   sseConnections: {
     name: 'agents_sse_connections_total',
@@ -304,15 +313,37 @@ export const recordAgentRunOutcome = (outcome: string, attributes?: MetricsAttri
 
 export const recordAgentRunPhaseSnapshot = (
   namespace: string,
-  runs: { provider: string | null | undefined; phase: 'Pending' | 'Queued' | 'Running' }[],
+  runs: { provider: string | null | undefined; phase: 'Pending' | 'Queued' | 'Running'; startedAtMs?: number }[],
+  nowMs = Date.now(),
 ) => {
   for (const [key, entry] of gauges) {
-    if (key.startsWith(`${METRICS.agentRunActive.name}:`) && entry.labels.namespace === namespace) entry.value = 0
+    if (entry.labels.namespace !== namespace) continue
+    if (key.startsWith(`${METRICS.agentRunActive.name}:`)) entry.value = 0
+    if (key.startsWith(`${METRICS.agentRunActiveAgeBucket.name}:`)) gauges.delete(key)
   }
+  const bounds = [...METRICS.agentRunDuration.buckets, Infinity]
+  const activeAgeBuckets = new Map<string, number[]>()
   for (const run of runs) {
     const labels = { namespace, provider: providerLabel(run.provider), phase: run.phase }
     const key = metricKey(METRICS.agentRunActive, labels)
     recordGauge(METRICS.agentRunActive, (gauges.get(key)?.value ?? 0) + 1, labels)
+    if (run.phase !== 'Running' || run.startedAtMs === undefined) continue
+    const age = (nowMs - run.startedAtMs) / 1000
+    if (!Number.isFinite(age) || age < 0) continue
+    const buckets = activeAgeBuckets.get(labels.provider) ?? bounds.map(() => 0)
+    for (const [index, bound] of bounds.entries()) {
+      if (age <= bound) buckets[index]!++
+    }
+    activeAgeBuckets.set(labels.provider, buckets)
+  }
+  for (const [provider, buckets] of activeAgeBuckets) {
+    for (const [index, bound] of bounds.entries()) {
+      recordGauge(METRICS.agentRunActiveAgeBucket, buckets[index]!, {
+        namespace,
+        provider,
+        upper_bound: formatPrometheusNumber(bound),
+      })
+    }
   }
 }
 
@@ -486,6 +517,13 @@ export const recordSseConnection = (stream: string, state: string, attributes?: 
   recordCounter(METRICS.sseConnections, 1, { stream, state, ...attributes })
   externalMetricsSink.recordSseConnection?.(stream, state, attributes)
 }
+
+export const recordColabMcpToolCall = (
+  tool: string,
+  status: ColabToolCallStatus,
+  errorCode: ColabErrorCode | 'NONE',
+  count = 1,
+) => recordCounter(METRICS.colabMcpToolCalls, count, { tool, status, error_code: errorCode })
 
 export const recordSseError = (stream: string, phase: string, attributes?: MetricsAttributes) => {
   recordCounter(METRICS.sseErrors, 1, { stream, phase, ...attributes })

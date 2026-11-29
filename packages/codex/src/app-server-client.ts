@@ -108,16 +108,22 @@ type ToolPayload = Omit<Extract<StreamDelta, { type: 'tool' }>, 'type'>
 
 type TurnStream = {
   threadId: string
+  binding?: { id: string; source: 'response' | 'started' }
+  items: Set<string>
   push: (delta: StreamDelta) => void
   complete: (turn: Turn | null) => void
   fail: (error: unknown) => void
   isClosed: () => boolean
   iterator: AsyncGenerator<StreamDelta, Turn | null, void>
-  lastReasoningDelta: string | null
-  lastMessageDelta: string | null
+  lastReasoningDelta: DeltaIdentity | null
+  lastMessageDelta: DeltaIdentity | null
   embeddedReasoningState: EmbeddedReasoningState
   commandReasoningStates: Map<string, EmbeddedReasoningState>
 }
+
+type DeltaIdentity = { itemId: string | null; delta: string }
+const sameDelta = (previous: DeltaIdentity | null, { itemId, delta }: DeltaIdentity) =>
+  previous?.itemId === itemId && previous.delta === delta
 
 type EmbeddedReasoningState = {
   carry: string
@@ -317,11 +323,10 @@ const streamErrorToError = (payload: unknown): Error => {
   return jsonRpcErrorToError(payload)
 }
 
-const createTurnStream = (threadId: string): TurnStream => {
+const createTurnStream = (threadId: string, release: () => void): TurnStream => {
   const queue: Array<StreamDelta | { done: true; turn: Turn | null } | { failed: true; error: unknown }> = []
   let resolver: (() => void) | null = null
   let closed = false
-  let stream: TurnStream
 
   const wake = () => {
     if (resolver) {
@@ -332,7 +337,6 @@ const createTurnStream = (threadId: string): TurnStream => {
 
   const push = (delta: StreamDelta) => {
     if (closed) return
-    if (delta.type === 'message') stream.lastMessageDelta = delta.delta
     queue.push(delta)
     wake()
   }
@@ -352,30 +356,35 @@ const createTurnStream = (threadId: string): TurnStream => {
   }
 
   const iterator = (async function* iterate(): AsyncGenerator<StreamDelta, Turn | null, void> {
-    while (true) {
-      if (!queue.length) {
-        await new Promise<void>((resolve) => {
-          resolver = resolve
-        })
+    try {
+      while (true) {
+        if (!queue.length) {
+          await new Promise<void>((resolve) => {
+            resolver = resolve
+          })
+        }
+
+        const next = queue.shift()
+        if (!next) continue
+
+        if ('failed' in next) {
+          throw next.error
+        }
+
+        if ('done' in next) {
+          return next.turn
+        }
+
+        yield next
       }
-
-      const next = queue.shift()
-      if (!next) continue
-
-      if ('failed' in next) {
-        throw next.error
-      }
-
-      if ('done' in next) {
-        return next.turn
-      }
-
-      yield next
+    } finally {
+      release()
     }
   })()
 
-  stream = {
+  const stream: TurnStream = {
     threadId,
+    items: new Set(),
     push,
     complete,
     fail,
@@ -385,6 +394,16 @@ const createTurnStream = (threadId: string): TurnStream => {
     lastMessageDelta: null,
     embeddedReasoningState: { carry: '', insideDetails: false, insideSummary: false },
     commandReasoningStates: new Map(),
+  }
+  // A generator returned before its first next() does not enter its finally block.
+  const returnIterator = iterator.return.bind(iterator)
+  iterator.return = (value) => {
+    if (!closed) {
+      queue.length = 0
+      complete(null)
+    }
+    release()
+    return returnIterator(value)
   }
   return stream
 }
@@ -480,7 +499,7 @@ const splitEmbeddedReasoningDelta = (
 
 export class CodexAppServerClient {
   private child: ChildProcessWithoutNullStreams
-  private fatalErrorHandled = false
+  private closed?: { reason: unknown }
   private send = (payload: unknown) => {
     this.writeToChild(payload)
   }
@@ -488,13 +507,13 @@ export class CodexAppServerClient {
   // Active turn streams keyed by Codex turn_id. Notifications without turn_id are only inferred when exactly
   // one active stream exists to preserve the per-conversation “one live turn at a time” invariant enforced upstream.
   private turnStreams = new Map<string, TurnStream>()
-  private pendingTurnStreams = new Map<string, TurnStream>()
-  private turnItems = new Map<string, Set<string>>()
-  private itemTurnMap = new Map<string, string>()
+  private pendingTurnStreams = new Map<string, { stream: TurnStream; notifications: JsonRpcNotification[] }>()
+  private itemTurnMap = new Map<string, TurnStream>()
+  private retiredTurns = new Set<string>()
+  private retiredItems = new Set<string>()
   private threadStatuses = new Map<string, ThreadStatus>()
   private threadLastTurns = new Map<string, Turn>()
   private threadStatusWaiters = new Set<() => void>()
-  private lastActiveTurnId: string | null = null
   private readyPromise: Promise<void>
   private resolveReady: (() => void) | null = null
   private rejectReady: ((reason: unknown) => void) | null = null
@@ -601,6 +620,11 @@ export class CodexAppServerClient {
   }
 
   stop(): void {
+    if (this.readySettled) this.handleFatalError(new Error('codex app-server stopped'))
+    else this.terminateChild()
+  }
+
+  private terminateChild(): void {
     if (this.bootstrapTimeout) {
       clearTimeout(this.bootstrapTimeout)
       this.bootstrapTimeout = null
@@ -637,8 +661,8 @@ export class CodexAppServerClient {
   }
 
   private handleFatalError(error: unknown): void {
-    if (this.fatalErrorHandled) return
-    this.fatalErrorHandled = true
+    if (this.closed) return
+    this.closed = { reason: error }
 
     if (!this.readySettled) {
       this.readySettled = true
@@ -647,8 +671,11 @@ export class CodexAppServerClient {
 
     this.rejectAllPending(error)
     this.failAllStreams(error)
+    this.threadStatuses.clear()
+    this.threadLastTurns.clear()
+    this.notifyThreadStatusWaiters()
 
-    this.stop()
+    this.terminateChild()
   }
 
   async runTurn(
@@ -674,25 +701,18 @@ export class CodexAppServerClient {
     if (personality !== undefined) runOpts.personality = personality
     if (goal !== undefined) runOpts.goal = goal
 
-    const { stream, turnId: activeTurnId, threadId: activeThreadId } = await this.runTurnStream(prompt, runOpts)
+    const { stream, threadId: activeThreadId } = await this.runTurnStream(prompt, runOpts)
     let text = ''
     let turn: Turn | null = null
 
     const iterator = stream[Symbol.asyncIterator]()
-    try {
-      while (true) {
-        const { value, done } = await iterator.next()
-        if (done) {
-          turn = value ?? null
-          break
-        }
-        if ((value as StreamDelta).type === 'message') {
-          const msg = value as { type: 'message'; delta: string }
-          text += msg.delta
-        }
+    while (true) {
+      const { value, done } = await iterator.next()
+      if (done) {
+        turn = value ?? null
+        break
       }
-    } finally {
-      this.clearTurn(activeTurnId)
+      if (value.type === 'message') text += value.delta
     }
 
     return { text, turn, threadId: activeThreadId }
@@ -786,34 +806,45 @@ export class CodexAppServerClient {
       collaborationMode: null,
     }
 
-    const stream = createTurnStream(activeThreadId)
-    this.pendingTurnStreams.set(activeThreadId, stream)
+    if (
+      this.pendingTurnStreams.has(activeThreadId) ||
+      [...this.turnStreams.values()].some((s) => s.threadId === activeThreadId)
+    ) {
+      throw new Error('codex app-server already has an active turn for this thread')
+    }
+    const stream: TurnStream = createTurnStream(activeThreadId, () => this.releaseTurn(stream))
+    const pending = { stream, notifications: new Array<JsonRpcNotification>() }
+    this.pendingTurnStreams.set(activeThreadId, pending)
 
-    let turnResp: TurnStartResponse
     try {
-      turnResp = (await this.request<TurnStartResponse>('turn/start', turnParams)) as TurnStartResponse
+      // Bind synchronously with the response, before the next JSON-RPC message in the same chunk.
+      await this.request<TurnStartResponse>('turn/start', turnParams, ({ turn }) => {
+        this.pendingTurnStreams.delete(stream.threadId)
+        this.bindTurn(stream, turn.id, 'response')
+        // Some servers report a provisional response id. Prefer exact identity evidence before using
+        // the first start notification to canonicalize it.
+        const streamEvents = pending.notifications.filter(
+          (event) => this.findThreadId(event.params) === stream.threadId,
+        )
+        if (streamEvents.some((event) => this.findTurnId(event.params) === turn.id)) {
+          this.confirmTurnStart(turn.id, stream.threadId)
+        } else {
+          for (const notification of streamEvents) {
+            if (notification.method !== 'turn/started') continue
+            const id = this.findTurnId(notification.params)
+            if (id && this.confirmTurnStart(id, stream.threadId)) break
+          }
+        }
+        for (const notification of pending.notifications) this.handleNotification(notification)
+      })
     } catch (error) {
-      if (this.pendingTurnStreams.get(activeThreadId) === stream) {
-        this.pendingTurnStreams.delete(activeThreadId)
-      }
+      if (this.pendingTurnStreams.get(activeThreadId) === pending) this.pendingTurnStreams.delete(activeThreadId)
+      this.releaseTurn(stream)
       stream.fail(error)
       throw error
     }
 
-    const turnId = this.findTurnIdForStream(stream) ?? turnResp.turn.id
-    if (this.pendingTurnStreams.get(activeThreadId) === stream) {
-      this.pendingTurnStreams.delete(activeThreadId)
-    }
-    if (!stream.isClosed() && !this.turnStreams.has(turnId)) {
-      this.turnStreams.set(turnId, stream)
-    }
-    if (!stream.isClosed() && !this.turnItems.has(turnId)) {
-      this.turnItems.set(turnId, new Set())
-    }
-    if (!stream.isClosed()) {
-      this.lastActiveTurnId = turnId
-    }
-    return { stream: stream.iterator, turnId, threadId: activeThreadId }
+    return { stream: stream.iterator, turnId: stream.binding!.id, threadId: activeThreadId }
   }
 
   async setThreadGoal(threadId: string, goal: CodexAppServerGoalOptions): Promise<ThreadGoal> {
@@ -894,6 +925,11 @@ export class CodexAppServerClient {
         timer = setTimeout(check, Math.max(0, delayMs))
       }
       const check = () => {
+        if (this.closed) {
+          cleanup()
+          reject(this.closed.reason)
+          return
+        }
         if (signal?.aborted) {
           onAbort()
           return
@@ -957,7 +993,11 @@ export class CodexAppServerClient {
       throw error
     } finally {
       // Steering keeps the stream open until turn/completed reports the interruption.
-      if (!keepStream) this.clearTurn(turnId)
+      const stream = this.turnStreams.get(turnId)
+      if (!keepStream && stream?.threadId === threadId) {
+        stream.complete(null)
+        this.releaseTurn(stream)
+      }
     }
   }
 
@@ -983,7 +1023,7 @@ export class CodexAppServerClient {
   }
 
   private handleLine(raw: string): void {
-    if (!raw.trim()) return
+    if (this.closed || !raw.trim()) return
     let msg: Record<string, unknown>
     try {
       msg = JSON.parse(raw) as Record<string, unknown>
@@ -1110,20 +1150,45 @@ export class CodexAppServerClient {
 
   private handleNotification(raw: JsonRpcNotification): void {
     const { method } = raw
+    if (this.closed) return
+    const threadId = this.findThreadId(raw.params)
+    const binding = this.resolveTurnStream(raw.params)
+    const pending = threadId
+      ? this.pendingTurnStreams.get(threadId)
+      : !binding && !this.turnStreams.size && this.pendingTurnStreams.size === 1
+        ? this.pendingTurnStreams.values().next().value
+        : undefined
+    if (pending) {
+      // A late notification can precede the next turn/start response. It must not claim that stream.
+      pending.notifications.push(raw)
+      return
+    }
+
     let notification: JsonRpcNotification & { inferredTurn?: boolean } = raw
+    const explicit = this.findTurnId(raw.params)
+    if (binding && explicit === binding.turnId) this.confirmTurnStart(explicit, binding.stream.threadId)
     if (
       raw.params &&
       typeof raw.params === 'object' &&
-      (method.startsWith('item/') || method === 'thread/tokenUsage/updated') &&
-      !('turnId' in raw.params && typeof raw.params.turnId === 'string')
+      (method.startsWith('item/') || method === 'thread/tokenUsage/updated')
     ) {
-      const explicit = this.findTurnId(raw.params)
-      const binding = explicit ? undefined : this.resolveTurnStream(raw.params)
-      const turnId = explicit ?? (binding?.turnId.startsWith('pending:') ? undefined : binding?.turnId)
-      if (turnId) {
+      const itemId = this.findItemId(raw.params)
+      if (itemId && method.startsWith('item/')) {
+        if (binding) {
+          binding.stream.items.add(itemId)
+          this.itemTurnMap.set(itemId, binding.stream)
+        } else if (explicit && this.retiredTurns.has(explicit)) {
+          // An item seen for the first time after completion is still owned by the retired turn.
+          this.retiredItems.add(itemId)
+        }
+      }
+      const turnId = explicit ?? binding?.turnId
+      if (binding?.inferred)
+        this.log('debug', 'inferring turn for notification without turnId', { inferredTurnId: turnId })
+      if (turnId && !('turnId' in raw.params && typeof raw.params.turnId === 'string')) {
         notification = {
           ...raw,
-          params: { ...raw.params, threadId: this.findThreadId(raw.params) ?? binding?.stream.threadId, turnId },
+          params: { ...raw.params, threadId: threadId ?? binding?.stream.threadId, turnId },
           ...(binding?.inferred ? { inferredTurn: true } : {}),
         }
       }
@@ -1131,125 +1196,82 @@ export class CodexAppServerClient {
     this.onNotification?.(notification)
     const params = notification.params
 
-    const routeToStream = (
-      targetParams: unknown,
-      handler: (stream: TurnStream, turnId: string) => void,
-      { trackItem }: { trackItem?: boolean } = {},
-    ): boolean => {
-      if (trackItem) this.trackItemFromParams(targetParams)
-      const resolved = this.resolveTurnStream(targetParams)
-      if (!resolved) {
-        const activeTurnIds = Array.from(this.turnStreams.keys())
-        const turnId = this.findTurnId(targetParams)
+    const routeToStream = (handler: (stream: TurnStream) => void) => {
+      if (binding) handler(binding.stream)
+      else
         this.log('debug', 'dropping notification for inactive turn stream', {
           method,
-          turnId,
-          activeTurnIds,
+          turnId: explicit,
+          activeTurnIds: [...this.turnStreams.keys()],
         })
-        return false
-      }
-      handler(resolved.stream, resolved.turnId)
-      return true
     }
 
-    const pushReasoning = (delta: string | null | undefined) => {
-      if (!delta) return
-      routeToStream(params, (stream) => {
-        if (stream.lastReasoningDelta === delta) {
-          this.log('debug', 'skipping duplicate reasoning delta', { deltaBytes: delta.length })
-          return
-        }
-        stream.lastReasoningDelta = delta
+    const pushReasoning = (delta: string) => {
+      routeToStream((stream) => {
+        const identity = { itemId: this.findItemId(params), delta }
+        if (sameDelta(stream.lastReasoningDelta, identity)) return
+        stream.lastReasoningDelta = identity
         stream.push({ type: 'reasoning', delta })
       })
     }
 
-    const pushMessage = (targetParams: unknown, delta: string, { trackItem }: { trackItem?: boolean } = {}) => {
-      routeToStream(
-        targetParams,
-        (stream) => {
-          if (stream.lastMessageDelta === delta) {
-            this.log('debug', 'skipping duplicate agent message delta', {
-              method,
-              deltaBytes: delta.length,
-            })
-            return
-          }
+    const pushMessage = (delta: string) => {
+      routeToStream((stream) => {
+        const identity = { itemId: this.findItemId(params), delta }
+        if (sameDelta(stream.lastMessageDelta, identity)) return
+        stream.lastMessageDelta = identity
 
-          const pieces = splitEmbeddedReasoningDelta(delta, stream.embeddedReasoningState)
-          for (const piece of pieces) {
-            if (piece.type === 'message') {
-              if (stream.lastMessageDelta === piece.delta) {
-                this.log('debug', 'skipping duplicate split agent message delta', {
-                  method,
-                  deltaBytes: piece.delta.length,
-                })
-                continue
-              }
-              stream.lastMessageDelta = piece.delta
-              stream.push(piece)
-              continue
-            }
-
-            if (stream.lastReasoningDelta === piece.delta) {
-              this.log('debug', 'skipping duplicate split reasoning delta', {
-                method,
-                deltaBytes: piece.delta.length,
-              })
-              continue
-            }
-            stream.lastReasoningDelta = piece.delta
-            stream.push(piece)
+        for (const piece of splitEmbeddedReasoningDelta(delta, stream.embeddedReasoningState)) {
+          if (piece.type === 'reasoning') {
+            const reasoning = { itemId: identity.itemId, delta: piece.delta }
+            if (sameDelta(stream.lastReasoningDelta, reasoning)) continue
+            stream.lastReasoningDelta = reasoning
           }
-        },
-        { trackItem },
-      )
+          stream.push(piece)
+        }
+      })
     }
 
-    const pushTool = (targetParams: unknown, payload: ToolPayload, { trackItem }: { trackItem?: boolean } = {}) => {
-      routeToStream(
-        targetParams,
-        (stream) => {
-          if (payload.toolKind === 'command') {
-            const itemId = this.findItemId(targetParams) ?? payload.id
-            let state = stream.commandReasoningStates.get(itemId)
-            if (!state) {
-              state = createEmbeddedReasoningState()
-              stream.commandReasoningStates.set(itemId, state)
-            }
-
-            const sanitizeCommandText = (value: string | undefined, parserState: EmbeddedReasoningState) => {
-              if (typeof value !== 'string') return value
-              return splitEmbeddedReasoningDelta(value, parserState)
-                .filter((piece) => piece.type === 'message')
-                .map((piece) => piece.delta)
-                .join('')
-            }
-
-            if (typeof payload.detail === 'string') {
-              payload = { ...payload, detail: sanitizeCommandText(payload.detail, state) }
-            }
-
-            const aggregatedOutput = payload.data?.aggregatedOutput
-            if (typeof aggregatedOutput === 'string') {
-              payload = {
-                ...payload,
-                data: {
-                  ...payload.data,
-                  aggregatedOutput: sanitizeCommandText(aggregatedOutput, createEmbeddedReasoningState()),
-                },
-              }
-            }
+    const pushTool = (payload: ToolPayload) => {
+      routeToStream((stream) => {
+        if (payload.toolKind === 'command') {
+          const itemId = this.findItemId(params) ?? payload.id
+          let state = stream.commandReasoningStates.get(itemId)
+          if (!state) {
+            state = createEmbeddedReasoningState()
+            stream.commandReasoningStates.set(itemId, state)
           }
 
-          stream.push({ type: 'tool', ...payload })
-        },
-        { trackItem },
-      )
+          const sanitizeCommandText = (value: string | undefined, parserState: EmbeddedReasoningState) => {
+            if (typeof value !== 'string') return value
+            return splitEmbeddedReasoningDelta(value, parserState)
+              .filter((piece) => piece.type === 'message')
+              .map((piece) => piece.delta)
+              .join('')
+          }
+
+          if (typeof payload.detail === 'string') {
+            payload = { ...payload, detail: sanitizeCommandText(payload.detail, state) }
+          }
+
+          const aggregatedOutput = payload.data?.aggregatedOutput
+          if (typeof aggregatedOutput === 'string') {
+            payload = {
+              ...payload,
+              data: {
+                ...payload.data,
+                aggregatedOutput: sanitizeCommandText(aggregatedOutput, createEmbeddedReasoningState()),
+              },
+            }
+          }
+        }
+
+        stream.push({ type: 'tool', ...payload })
+      })
     }
 
     const pushUsage = (usage: unknown) => {
-      routeToStream(params, (stream) => {
+      routeToStream((stream) => {
         stream.push({ type: 'usage', usage })
       })
     }
@@ -1525,7 +1547,7 @@ export class CodexAppServerClient {
     switch (method) {
       case 'item/agentMessage/delta': {
         const params = notification.params as AgentMessageDeltaNotification
-        pushMessage(params, params.delta, { trackItem: true })
+        pushMessage(params.delta)
         this.log('debug', 'agent message delta', { deltaBytes: params.delta.length })
         break
       }
@@ -1542,19 +1564,20 @@ export class CodexAppServerClient {
       }
       case 'turn/completed': {
         const params = notification.params as TurnCompletedNotification
-        this.threadLastTurns.set(params.threadId, params.turn)
-        this.notifyThreadStatusWaiters()
-        const turnId = this.findTurnId(params) ?? params.turn.id
-        this.reconcileActiveTurnId(turnId, params.threadId)
-        const resolved = this.resolveTurnStream(params) ?? { stream: this.turnStreams.get(turnId), turnId }
-        if (resolved.stream) {
-          if (params.turn.status === 'failed') {
-            resolved.stream.fail(streamErrorToError(params.turn.error ?? params.turn))
-          } else {
-            resolved.stream.complete(params.turn)
-          }
+        const turnId = params.turn.id
+        if (!this.retiredTurns.has(turnId)) {
+          this.threadLastTurns.set(params.threadId, params.turn)
+          this.retiredTurns.add(turnId)
+          this.notifyThreadStatusWaiters()
         }
-        this.clearTurn(resolved.turnId)
+        if (binding) {
+          if (params.turn.status === 'failed') {
+            binding.stream.fail(streamErrorToError(params.turn.error ?? params.turn))
+          } else {
+            binding.stream.complete(params.turn)
+          }
+          this.releaseTurn(binding.stream)
+        }
         this.log(params.turn.status === 'failed' ? 'error' : 'info', 'turn completed', {
           turnId,
           status: params.turn.status,
@@ -1570,13 +1593,13 @@ export class CodexAppServerClient {
       }
       case 'turn/started': {
         const params = notification.params as { turn: Turn; threadId: string }
-        if (!this.pendingTurnStreams.has(params.threadId)) this.reconcileActiveTurnId(params.turn.id, params.threadId)
+        this.confirmTurnStart(params.turn.id, params.threadId)
         this.log('info', 'turn started', { turnId: params.turn.id })
         break
       }
       case 'turn/diff/updated': {
         const params = notification.params as TurnDiffUpdatedNotification
-        pushTool(params, {
+        pushTool({
           toolKind: 'file',
           id: `${params.turnId}:diff`,
           status: 'delta',
@@ -1587,7 +1610,7 @@ export class CodexAppServerClient {
       }
       case 'turn/plan/updated': {
         const planUpdate = notification.params as TurnPlanUpdatedNotification
-        routeToStream(planUpdate, (stream) => {
+        routeToStream((stream) => {
           stream.push({
             type: 'plan',
             explanation: planUpdate.explanation,
@@ -1604,22 +1627,19 @@ export class CodexAppServerClient {
       }
       case 'item/started': {
         const params = notification.params as ItemStartedNotification
-        this.trackItemFromParams(params)
         const toolDelta = toToolDeltaFromItem(params.item, 'started')
-        if (toolDelta) pushTool(params, toolDelta)
+        if (toolDelta) pushTool(toolDelta)
         break
       }
       case 'item/completed': {
         const params = notification.params as ItemCompletedNotification
-        this.trackItemFromParams(params)
         const toolDelta = toToolDeltaFromItem(params.item, 'completed')
-        if (toolDelta) pushTool(params, toolDelta)
+        if (toolDelta) pushTool(toolDelta)
         break
       }
       case 'item/commandExecution/outputDelta': {
         const params = notification.params as CommandExecutionOutputDeltaNotification
-        this.trackItemFromParams(params)
-        pushTool(params, {
+        pushTool({
           toolKind: 'command',
           id: params.itemId,
           status: 'delta',
@@ -1630,8 +1650,7 @@ export class CodexAppServerClient {
       }
       case 'item/fileChange/outputDelta': {
         const params = notification.params as FileChangeOutputDeltaNotification
-        this.trackItemFromParams(params)
-        pushTool(params, {
+        pushTool({
           toolKind: 'file',
           id: params.itemId,
           status: 'delta',
@@ -1642,8 +1661,7 @@ export class CodexAppServerClient {
       }
       case 'item/commandExecution/terminalInteraction': {
         const params = notification.params as TerminalInteractionNotification
-        this.trackItemFromParams(params)
-        pushTool(params, {
+        pushTool({
           toolKind: 'command',
           id: params.itemId,
           status: 'delta',
@@ -1655,8 +1673,7 @@ export class CodexAppServerClient {
       }
       case 'item/mcpToolCall/progress': {
         const params = notification.params as McpToolCallProgressNotification
-        this.trackItemFromParams(params)
-        pushTool(params, {
+        pushTool({
           toolKind: 'mcp',
           id: params.itemId,
           status: 'delta',
@@ -1693,13 +1710,11 @@ export class CodexAppServerClient {
           typeof notification.params === 'object' &&
           notification.params !== null &&
           (notification.params as { willRetry?: unknown }).willRetry === true
-        const notificationTurnId = this.findTurnId(notification.params)
-        if (notificationTurnId) this.reconcileActiveTurnId(notificationTurnId, this.findThreadId(notification.params))
-        const resolved = this.resolveTurnStream(notification.params)
-        if (resolved) {
-          resolved.stream.push({ type: 'error', error: errorPayload })
+        if (binding) {
+          binding.stream.push({ type: 'error', error: errorPayload })
           if (!willRetry) {
-            this.failTurnStream(resolved.turnId, streamErrorToError(errorPayload))
+            binding.stream.fail(streamErrorToError(errorPayload))
+            this.releaseTurn(binding.stream)
           }
         } else {
           this.log('info', 'stream error without matching active turn (dropped)', {
@@ -1765,13 +1780,6 @@ export class CodexAppServerClient {
     return null
   }
 
-  private findTurnIdForStream(stream: TurnStream): string | null {
-    for (const [turnId, candidate] of this.turnStreams) {
-      if (candidate === stream) return turnId
-    }
-    return null
-  }
-
   private findItemId(params: unknown): string | null {
     if (!params || typeof params !== 'object') return null
     const obj = params as { [key: string]: unknown }
@@ -1795,115 +1803,68 @@ export class CodexAppServerClient {
   }
 
   private resolveTurnStream(params: unknown): { stream: TurnStream; turnId: string; inferred?: boolean } | null {
-    const turnIdFromParams = this.findTurnId(params)
-    const itemIdFromParams = this.findItemId(params)
-    const turnId = turnIdFromParams ?? (itemIdFromParams ? (this.itemTurnMap.get(itemIdFromParams) ?? null) : null)
+    const turnId = this.findTurnId(params)
     const threadId = this.findThreadId(params)
-
     if (turnId) {
       const stream = this.turnStreams.get(turnId)
-      if (stream && (!threadId || stream.threadId === threadId)) return { stream, turnId }
+      return stream && (!threadId || stream.threadId === threadId) ? { stream, turnId } : null
     }
-
-    if (threadId) {
-      const pendingStream = this.pendingTurnStreams.get(threadId)
-      if (pendingStream && turnId) {
-        this.pendingTurnStreams.delete(threadId)
-        this.turnStreams.set(turnId, pendingStream)
-        if (!this.turnItems.has(turnId)) {
-          this.turnItems.set(turnId, new Set())
-        }
-        this.lastActiveTurnId = turnId
-        return { stream: pendingStream, turnId }
+    const itemId = this.findItemId(params)
+    if (itemId) {
+      const stream = this.itemTurnMap.get(itemId)
+      if (stream) {
+        return !threadId || stream.threadId === threadId ? { stream, turnId: stream.binding!.id } : null
       }
-      if (pendingStream) {
-        return { stream: pendingStream, turnId: `pending:${threadId}` }
-      }
+      if (this.retiredItems.has(itemId)) return null
     }
-
-    if (turnId) return null
     const candidates = [...this.turnStreams].filter(([, stream]) => !threadId || stream.threadId === threadId)
     if (candidates.length !== 1 || (!threadId && this.pendingTurnStreams.size > 0)) return null
     const [boundTurnId, stream] = candidates[0]!
     if (threadId) return { stream, turnId: boundTurnId }
-    this.log('debug', 'inferring turn for notification without turnId', { inferredTurnId: boundTurnId })
     return { stream, turnId: boundTurnId, inferred: true }
   }
 
-  private reconcileActiveTurnId(turnId: string, threadId: string | null): void {
-    if (this.turnStreams.has(turnId)) return
-    const activeTurnIds = [...this.turnStreams]
-      .filter(([, stream]) => !threadId || stream.threadId === threadId)
-      .map(([id]) => id)
-    if (activeTurnIds.length !== 1) return
-    const [previousTurnId] = activeTurnIds
-    if (!previousTurnId || previousTurnId === turnId) return
-
-    const stream = this.turnStreams.get(previousTurnId)
-    if (!stream) return
-
-    this.turnStreams.delete(previousTurnId)
-    this.turnStreams.set(turnId, stream)
-
-    const items = this.turnItems.get(previousTurnId)
-    this.turnItems.delete(previousTurnId)
-    if (items) {
-      this.turnItems.set(turnId, items)
-      for (const itemId of items) {
-        this.itemTurnMap.set(itemId, turnId)
-      }
+  private bindTurn(stream: TurnStream, id: string, source: 'response' | 'started'): void {
+    if (this.turnStreams.has(id) || this.retiredTurns.has(id)) {
+      throw new Error('codex app-server reused a turn id')
     }
-
-    if (this.lastActiveTurnId === previousTurnId) {
-      this.lastActiveTurnId = turnId
-    }
-
-    this.log('info', 'reconciled app-server turn id', { previousTurnId, turnId })
+    stream.binding = { id, source }
+    this.turnStreams.set(id, stream)
   }
 
-  private trackItemFromParams(params: unknown): void {
-    const turnId = this.findTurnId(params)
-    const itemId = this.findItemId(params)
-    if (
-      turnId &&
-      itemId &&
-      (this.turnStreams.has(turnId) || this.pendingTurnStreams.has(this.findThreadId(params) ?? ''))
-    ) {
-      this.trackItemForTurn(turnId, itemId)
+  private confirmTurnStart(turnId: string, threadId: string): boolean {
+    if (this.retiredTurns.has(turnId)) return false
+    const bound = this.turnStreams.get(turnId)
+    if (bound) {
+      if (bound.threadId !== threadId) return false
+      if (bound.binding?.source === 'response') bound.binding = { id: turnId, source: 'started' }
+      return true
     }
+    const provisional = [...this.turnStreams.values()].find(
+      (stream) => stream.threadId === threadId && stream.binding?.source === 'response',
+    )
+    if (!provisional) return false
+    const previous = provisional.binding!.id
+    this.turnStreams.delete(previous)
+    this.retiredTurns.add(previous)
+    this.bindTurn(provisional, turnId, 'started')
+    return true
   }
 
-  private trackItemForTurn(turnId: string, itemId: string): void {
-    this.itemTurnMap.set(itemId, turnId)
-    const existing = this.turnItems.get(turnId)
-    if (existing) {
-      existing.add(itemId)
-      return
+  private releaseTurn(stream: TurnStream): void {
+    const id = stream.binding?.id
+    if (!id || this.turnStreams.get(id) !== stream) return
+    this.turnStreams.delete(id)
+    this.retiredTurns.add(id)
+    for (const itemId of stream.items) {
+      if (this.itemTurnMap.get(itemId) === stream) this.itemTurnMap.delete(itemId)
+      this.retiredItems.add(itemId)
     }
-    this.turnItems.set(turnId, new Set([itemId]))
-  }
-
-  private clearTurn(turnId: string): void {
-    const items = this.turnItems.get(turnId)
-    if (items) {
-      for (const itemId of items) this.itemTurnMap.delete(itemId)
-      this.turnItems.delete(turnId)
-    }
-    this.turnStreams.delete(turnId)
-    if (this.lastActiveTurnId === turnId) {
-      const remaining = Array.from(this.turnStreams.keys())
-      this.lastActiveTurnId = remaining.length ? (remaining.at(-1) ?? null) : null
-    }
+    stream.items.clear()
   }
 
   private notifyThreadStatusWaiters(): void {
     for (const waiter of this.threadStatusWaiters) waiter()
-  }
-
-  private failTurnStream(turnId: string, error: unknown): void {
-    const stream = this.turnStreams.get(turnId)
-    if (stream) stream.fail(error)
-    this.clearTurn(turnId)
   }
 
   private rejectAllPending(error: unknown): void {
@@ -1914,22 +1875,34 @@ export class CodexAppServerClient {
   }
 
   private failAllStreams(error: unknown): void {
-    const turnIds = Array.from(this.turnStreams.keys())
-    for (const turnId of turnIds) {
-      this.failTurnStream(turnId, error)
-    }
-    for (const [, stream] of this.pendingTurnStreams) {
+    for (const stream of this.turnStreams.values()) {
       stream.fail(error)
+      this.releaseTurn(stream)
     }
+    for (const { stream } of this.pendingTurnStreams.values()) stream.fail(error)
     this.pendingTurnStreams.clear()
+    this.retiredTurns.clear()
+    this.retiredItems.clear()
   }
 
-  private request<T = unknown>(method: JsonRpcRequestMethod, params: unknown): Promise<T> {
+  private request<T = unknown>(
+    method: JsonRpcRequestMethod,
+    params: unknown,
+    onResponse?: (value: T) => void,
+  ): Promise<T> {
+    if (this.closed) return Promise.reject(this.closed.reason)
     const id: RequestId = newId()
     const payload: JsonRpcRequest = { id, method, params }
 
     const promise = new Promise<T>((resolve, reject) => {
-      const wrappedResolve = (value: unknown) => resolve(value as T)
+      const wrappedResolve = (value: unknown) => {
+        try {
+          onResponse?.(value as T)
+          resolve(value as T)
+        } catch (error) {
+          reject(error)
+        }
+      }
       this.pending.set(id, { resolve: wrappedResolve, reject, method, startedAt: Date.now() })
     })
 

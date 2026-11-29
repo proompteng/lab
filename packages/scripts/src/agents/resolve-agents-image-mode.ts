@@ -84,6 +84,9 @@ const RUNNER_IMAGE_EXACT_PATHS = new Set([
   'nix/images/antigravity-cli.nix',
   'nix/images/openai-codex-cli.nix',
   'nix/images/agentrun-tools.nix',
+  'nix/images/agentrun-bayn-uv.sh',
+  'services/bayn/research/pyproject.toml',
+  'services/bayn/research/uv.lock',
   'services/agents/scripts/runner-acceptance.sh',
 ])
 

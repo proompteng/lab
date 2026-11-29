@@ -54,6 +54,7 @@ const AuthorityRows = Schema.Array(
     generation_account_id: Schema.NullOr(NonEmptyString),
     generation_maximum: Schema.NullOr(Schema.Enum(Authority)),
     kill_state: Schema.Enum(KillState),
+    reason: Schema.NullOr(Schema.String),
     maximum: Schema.Enum(Authority),
   }),
 )
@@ -166,6 +167,7 @@ export const decodeAuthoritySnapshot = (
             maximum: authority.maximum,
             effective: authority.effective,
             killState: authority.kill_state,
+            ...(authority.reason === null ? {} : { reason: authority.reason }),
             generationHash: authority.generation_hash,
             generationMaximum: authority.generation_maximum,
             generationAccountId: authority.generation_account_id,
