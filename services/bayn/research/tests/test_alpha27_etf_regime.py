@@ -281,3 +281,59 @@ def test_study_vetoes_boundary_correlation_and_requires_every_leave_out(torch_li
     del sweep["leave_one_etf_out"]["GLD"]
     with pytest.raises(ValueError, match="missing leave-one-out"):
         research_gates(sweep, canonical, recursive)
+
+
+def test_checkpoint_trials_refits_learned_mixtures_on_perturbed_bars(tmp_path, monkeypatch, torch_lib):
+    import gzip
+    import json
+
+    from bayn_research.data.etf_regime import INTRADAY, DevTensor
+    from bayn_research.experiments import run_alpha27
+    from bayn_research.models import etf_regime_loggrowth_gpu as m
+    from bayn_research.playground.dev_pack import sha256_file
+
+    torch = torch_lib
+    n = 320
+    dates, bars = _bars(n)
+    baseline = np.zeros((n, 2), dtype=np.float64)
+    intraday = np.zeros((n, len(INTRADAY), 78), dtype=np.float64)
+    tensor_path = tmp_path / "dev.npz"
+    np.savez_compressed(
+        tensor_path,
+        dates=dates,
+        bars=bars,
+        symbols=np.asarray(ETFS),
+        baseline=baseline,
+        intraday=intraday,
+        intraday_symbols=np.asarray(INTRADAY),
+    )
+    fits, starts = m.training_worlds(n)
+    arms = m.signal_arms(
+        torch.from_numpy(bars[..., 3].copy()), m.intraday_controls(torch.from_numpy(intraday), fused=False)
+    )
+    tape = m.weekly_tape(dates, bars, "cpu")
+    shy = bars[:, ETFS.index("SHY"), 3]
+    labels = torch.from_numpy(np.column_stack((np.r_[0.0, shy[1:] / shy[:-1] - 1], baseline)))
+    checkpoints = {mode: m.fit_mixtures(tape, arms, labels, fits, starts, mode, steps=2).tolist() for mode in m.LEARNED}
+    ckpt_path = tmp_path / "sweep.json.gz"
+    with gzip.open(ckpt_path, "wt", encoding="utf-8") as stream:
+        json.dump({"tensor_sha256": sha256_file(tensor_path), "checkpoints": checkpoints}, stream)
+
+    fit_calls = []
+    real_fit = m.fit_mixtures
+
+    def spy_fit(t, a, lbl, f, s, mode=m.SELECTED, *, steps=m.ALLOC_STEPS):
+        fit_calls.append(mode)
+        return real_fit(t, a, lbl, f, s, mode, steps=2)
+
+    monkeypatch.setattr(run_alpha27, "load_tensor", lambda _path: DevTensor(dates, bars, baseline, intraday))
+    monkeypatch.setattr(m, "fit_mixtures", spy_fit)
+    trials = run_alpha27.checkpoint_trials(tensor_path, ckpt_path)
+    full_mask = fits[0]
+    base_weights, _ = trials[m.SELECTED](dates, ETFS, bars, full_mask)
+    shocked = bars.copy()
+    shocked[100:, :, 3] *= 1.15
+    shocked_weights, _ = trials[m.SELECTED](dates, ETFS, shocked, full_mask)
+    assert len(fit_calls) == 2
+    assert np.array_equal(base_weights[:100], shocked_weights[:100])
+    assert not np.array_equal(base_weights[100:], shocked_weights[100:])

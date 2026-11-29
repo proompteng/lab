@@ -220,7 +220,7 @@ except Exception:
 
 
 def checkpoint_trials(input_path: Path, checkpoint_path: Path) -> dict:
-    """Bind the canonical evaluator to frozen Colab fits, not precomputed target rows."""
+    """Rebuild learned mixtures deterministically per evaluation input and verify unperturbed checkpoint parity."""
     data = load_tensor(input_path)
     with gzip.open(checkpoint_path, "rt", encoding="utf-8") as stream:
         receipt = json.load(stream)
@@ -239,22 +239,39 @@ def checkpoint_trials(input_path: Path, checkpoint_path: Path) -> dict:
         ):
             raise ValueError(f"invalid {key} checkpoint")
     controls = model.intraday_controls(torch.from_numpy(data.intraday), fused=False)
+    unperturbed_bars = data.bars.tobytes()
 
     @lru_cache(maxsize=2)
     def build_arms(close_bytes):
         close = np.frombuffer(close_bytes, np.float64).reshape(data.bars.shape[:2]).copy()
         return model.signal_arms(torch.from_numpy(close), controls)
 
+    @lru_cache(maxsize=4)
+    def rebuild_mix(key: str, bars_bytes: bytes, train_bytes: bytes) -> torch.Tensor:
+        arr = np.frombuffer(bars_bytes, np.float64).reshape(data.bars.shape).copy()
+        mask = np.frombuffer(train_bytes, dtype=bool).reshape((len(data.dates),)).copy()
+        arms = build_arms(arr[..., 3].tobytes())
+        tape = model.weekly_tape(data.dates, arr, "cpu")
+        shy = arr[:, ETFS.index("SHY"), 3]
+        labels = torch.from_numpy(np.column_stack((np.r_[0.0, shy[1:] / shy[:-1] - 1], data.baseline)))
+        rebuilt = model.fit_mixtures(tape, arms, labels, mask[None, :], starts, key)[0]
+        if bars_bytes == unperturbed_bars and not torch.allclose(
+            rebuilt, fit_weights[key][world[train_bytes]], rtol=1e-6, atol=1e-6
+        ):
+            raise ValueError(f"unperturbed {key} rebuild diverged from saved checkpoint")
+        return rebuilt
+
     def builder(key):
         def build(dates, symbols, bars, train):
             if tuple(symbols) != ETFS or not np.array_equal(dates, data.dates) or train.tobytes() not in world:
                 raise ValueError("unregistered ALPHA-27 evaluation calendar, universe or training mask")
-            arms = build_arms(bars[..., 3].tobytes())
-            weights = (
-                arms[:, model.ARMS.index(key)]
-                if key in model.ARMS
-                else model.targets(arms, fit_weights[key][world[train.tobytes()]])
-            )
+            bars_f64 = np.ascontiguousarray(bars, dtype=np.float64)
+            arms = build_arms(bars_f64[..., 3].tobytes())
+            if key in model.ARMS:
+                weights = arms[:, model.ARMS.index(key)]
+            else:
+                mix = rebuild_mix(key, bars_f64.tobytes(), np.ascontiguousarray(train, dtype=bool).tobytes())
+                weights = model.targets(arms, mix)
             return weights.numpy(), model.review_mask(len(dates))
 
         return build

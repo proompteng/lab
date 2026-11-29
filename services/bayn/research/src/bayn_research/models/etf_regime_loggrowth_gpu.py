@@ -362,6 +362,8 @@ def _score_paths(tape, cpu, paths, labels, fit_sets):
 def _causal_audit(data, arms, mixes, device):
     n = len(data.dates)
     pivots = [1 + (n * p // 4 - 1) // REVIEW * REVIEW for p in (1, 2, 3)]
+    fit_sets, starts = training_worlds(n)
+    full_fit = fit_sets[:1]
     reference = {key: arms[:, ARMS.index(key)] if key in ARMS else targets(arms, mixes[key][0]) for key in TRIAL_IDS}
     evidence = []
     for pivot in pivots:
@@ -383,6 +385,15 @@ def _causal_audit(data, arms, mixes, device):
                 torch.from_numpy(bars[..., 3]).to(device),
                 intraday_controls(torch.from_numpy(intra).to(device), fused=device.type == "cuda"),
             )
+            changed_tape = weekly_tape(data.dates, bars, device)
+            changed_shy = bars[:, ETFS.index("SHY"), 3]
+            changed_labels = torch.from_numpy(
+                np.column_stack((np.r_[0.0, changed_shy[1:] / changed_shy[:-1] - 1], data.baseline))
+            ).to(device)
+            changed_mixes = {
+                mode: fit_mixtures(changed_tape, changed_arms, changed_labels, full_fit, starts, mode)[0]
+                for mode in LEARNED
+            }
             original_replay = OpeningReplay(data.dates[: pivot + 1], data.bars[: pivot + 1])
             altered_replay = OpeningReplay(data.dates[: pivot + 1], bars[: pivot + 1])
             kwargs = dict(
@@ -391,7 +402,7 @@ def _causal_audit(data, arms, mixes, device):
             max_delta = 0.0
             changed_marks = False
             for key, before in reference.items():
-                after = changed_arms[:, ARMS.index(key)] if key in ARMS else targets(changed_arms, mixes[key][0])
+                after = changed_arms[:, ARMS.index(key)] if key in ARMS else targets(changed_arms, changed_mixes[key])
                 if before[:prefix].cpu().numpy().tobytes() != after[:prefix].cpu().numpy().tobytes():
                     raise ValueError(f"{kind} shock changed {key} target prefix at row {pivot}")
                 original = original_replay.run(before[: pivot + 1].cpu().numpy(), (5, 10), **kwargs)
