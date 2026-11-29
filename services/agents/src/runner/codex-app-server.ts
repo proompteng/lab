@@ -1379,7 +1379,7 @@ ${steeringPrompt(directives)}`
           threadId: response.threadId,
           turnId: response.turnId,
         })
-        codexSteering?.turnCompleted(response.turnId)
+        codexSteering?.turnCompleted(response.threadId, response.turnId)
         state.finalTurn = completion.turn
         state.responseText = completion.responseText
         state.responseTruncated = completion.responseTruncated

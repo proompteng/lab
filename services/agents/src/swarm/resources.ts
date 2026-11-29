@@ -4,6 +4,7 @@ import { getDb } from '../server/db'
 import { ensureMigrations } from '../server/kysely-migrations'
 import { RESOURCE_MAP, type KubernetesClient } from '../server/kube-types'
 import { asRecord, asString, readNested } from '../server/primitives'
+import { isAssigned } from './member-machine'
 import {
   coordinationSchema,
   monitorSchema,
@@ -95,7 +96,7 @@ export const validateSwarmLaunch = async (kube: Pick<KubernetesClient, 'get'>, r
   const member = (await store.snapshot(swarm.metadata)).roster.members.find(
     ({ name }) => swarmMemberLabel(name) === memberLabel,
   )
-  if (!member || member.state === 'killed' || member.replace || !belongsTo(run, swarm.metadata, member))
+  if (!member || !isAssigned(member) || !belongsTo(run, swarm.metadata, member))
     throw new SwarmError(403, 'AgentRun is not the active swarm assignment')
   return {
     key: swarm.metadata,
