@@ -143,7 +143,9 @@ async def run_colab(
             **fetched,
         }
 
-    return await run_workload_on_bridge(study, accelerator="auto", lease_minutes=lease_minutes)
+    return await run_workload_on_bridge(
+        study, accelerator="auto", lease_minutes=lease_minutes, pace_opaque_execute_errors=True
+    )
 
 
 def main() -> None:

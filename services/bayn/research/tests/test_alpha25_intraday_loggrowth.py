@@ -111,7 +111,7 @@ def test_colab_retry_keeps_execution_identity_and_always_cleans_scope():
         raise ValueError("study failed after transfer")
 
     with pytest.raises(ValueError, match="study failed"):
-        asyncio.run(run_workload(work, call, accelerator="auto", sleep=sleep))
+        asyncio.run(run_workload(work, call, accelerator="auto", pace_opaque_execute_errors=True, sleep=sleep))
     attempts = [args for name, args in calls if name == "execute_code"]
     assert len(attempts) == 4 and all(attempt == attempts[0] for attempt in attempts)
     uuid.UUID(attempts[0]["executionId"])
