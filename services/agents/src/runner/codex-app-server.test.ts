@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -34,6 +35,11 @@ import {
   type RunCodexAppServerAdapterOptions,
 } from './codex-app-server'
 
+vi.mock('node:timers/promises', async (importOriginal) => {
+  const timers = await importOriginal<typeof import('node:timers/promises')>()
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) }
+})
+
 it('omits tmpfs usage when the workspace mount is unavailable', async () => {
   expect(await readRunnerWorkspaceTmpfsBytes('/dev/null/not-a-workspace')).toBeUndefined()
 })
@@ -65,6 +71,12 @@ const deferred = <T = void>() => {
     reject = innerReject
   })
   return { promise, resolve, reject }
+}
+
+const makeRunFiles = async (prefix = 'agents-codex-runner-') => {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  onTestFinished(() => rm(dir, { recursive: true, force: true }))
+  return { dir, runPath: join(dir, 'run.json'), statusPath: join(dir, 'status.json'), logPath: join(dir, 'runner.log') }
 }
 
 const NORMALIZED_PROMPT = 'run the normalized Codex adapter contract'
@@ -115,10 +127,7 @@ describe('codex app-server runner adapter', () => {
     },
     { name: 'workspace is a file', cwd: 'run.json', message: 'is not a directory' },
   ])('fails $name before starting a client or running Git', async ({ vcs, cwd, message }) => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-preflight-'))
-    onTestFinished(() => rm(dir, { recursive: true, force: true }))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { dir, runPath, statusPath } = await makeRunFiles('agents-preflight-')
     const createClient = vi.fn()
     const runCommand = vi.fn()
     await writeFile(runPath, JSON.stringify({ vcs }))
@@ -137,10 +146,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('fails with an actionable error for a checkout with no origin', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-preflight-origin-'))
-    onTestFinished(() => rm(dir, { recursive: true, force: true }))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { dir, runPath, statusPath } = await makeRunFiles('agents-preflight-origin-')
     expect(spawnSync('git', ['init', dir]).status).toBe(0)
     await writeFile(runPath, JSON.stringify({ vcs: { repository: 'example/repo' } }))
     const createClient = vi.fn()
@@ -159,11 +165,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('does not fall back to base on head fetch auth failures and redacts Git diagnostics', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-preflight-remote-'))
-    onTestFinished(() => rm(dir, { recursive: true, force: true }))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
-    const logPath = join(dir, 'runner.log')
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles('agents-preflight-remote-')
     await mkdir(join(dir, '.git'))
     await writeFile(runPath, JSON.stringify({ vcs: { repository: 'example/repo', headBranch: 'feature' } }))
     const controller = new AbortController()
@@ -207,9 +209,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('checks executable and mounted Codex auth before app-server spawn', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-preflight-codex-'))
-    onTestFinished(() => rm(dir, { recursive: true, force: true }))
-    const runPath = join(dir, 'run.json')
+    const { dir, runPath } = await makeRunFiles('agents-preflight-codex-')
     await writeFile(runPath, '{}')
     const spec = { provider: 'codex', payloads: { eventFilePath: runPath } }
     await expect(
@@ -231,14 +231,10 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('retains a completed structured log and telemetry when workspace preparation fails', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'runner-failed-log-'))
-    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles('runner-failed-log-')
     const authPath = join(dir, 'auth.json')
     await writeFile(authPath, JSON.stringify({ tokens: { access_token: 'fixture' } }))
     process.env.CODEX_AUTH = authPath
-    const runPath = join(dir, 'run.json')
-    const logPath = join(dir, 'runner.log')
-    const statusPath = join(dir, 'status.json')
     await writeFile(
       runPath,
       JSON.stringify({ implementation: { text: 'task' }, parameters: { repository: 'proompteng/lab', base: 'main' } }),
@@ -294,12 +290,8 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('keeps long artifact references and Unicode previews within the termination byte limit', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'runner-status-budget-'))
-    onTestFinished(() => rm(dir, { recursive: true, force: true }))
-    const runPath = join(dir, 'run.json')
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles('runner-status-budget-')
     await writeFile(runPath, JSON.stringify({ implementation: { text: 'task' } }))
-    const statusPath = join(dir, 'status.json')
-    const logPath = join(dir, 'runner.log')
     const stdout = vi.spyOn(process.stdout, 'write')
     onTestFinished(() => stdout.mockRestore())
     await runCodexAppServerAdapter(
@@ -361,11 +353,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('does not turn a transient steering poll failure into an execution error', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'runner-steering-'))
-    onTestFinished(() => rm(dir, { recursive: true, force: true }))
-    const runPath = join(dir, 'run.json')
-    const logPath = join(dir, 'runner.log')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath, logPath } = await makeRunFiles('runner-steering-')
     await writeFile(runPath, JSON.stringify({ implementation: { text: 'task' } }))
     const list = vi.fn(async () => []).mockRejectedValueOnce(new Error('transient queue timeout'))
     await expect(
@@ -399,9 +387,8 @@ describe('codex app-server runner adapter', () => {
   describe('app-server bootstrap', () => {
     let runPath: string
     beforeEach(async () => {
-      const dir = await mkdtemp(join(tmpdir(), 'agents-codex-bootstrap-'))
-      onTestFinished(() => rm(dir, { recursive: true, force: true }))
-      runPath = join(dir, 'run.json')
+      const files = await makeRunFiles()
+      runPath = files.runPath
       await writeFile(runPath, '{}')
     })
 
@@ -412,7 +399,23 @@ describe('codex app-server runner adapter', () => {
         options,
       )
 
+    const holdRetryBackoff = () => {
+      const started = deferred<number | undefined>()
+      const elapsed = deferred()
+      vi.mocked(delay).mockImplementationOnce(async (ms, value) => {
+        started.resolve(ms)
+        await elapsed.promise
+        return value
+      })
+      onTestFinished(() => {
+        elapsed.resolve()
+        vi.mocked(delay).mockReset()
+      })
+      return { started: started.promise, release: elapsed.resolve }
+    }
+
     it('stops the timed-out child before creating a replacement and starts exactly one turn', async () => {
+      const backoff = holdRetryBackoff()
       const stopStarted = deferred()
       const shutdown = deferred()
       const runUnreadyTurn = vi.fn()
@@ -438,6 +441,9 @@ describe('codex app-server runner adapter', () => {
       expect(createClient).toHaveBeenCalledTimes(1)
       expect(createClient).toHaveBeenCalledWith(expect.objectContaining({ bootstrapTimeoutMs: 123 }))
       shutdown.resolve()
+      expect(await Promise.race([backoff.started, result])).toBe(2_000)
+      expect(createClient).toHaveBeenCalledTimes(1)
+      backoff.release()
 
       await expect(result).resolves.toBe(0)
       expect(createClient).toHaveBeenCalledTimes(2)
@@ -451,6 +457,7 @@ describe('codex app-server runner adapter', () => {
       { description: 'two initialize timeouts', cause: new CodexAppServerBootstrapTimeoutError(123), attempts: 2 },
       { description: 'a non-timeout initialize failure', cause: new Error('initialize request rejected'), attempts: 1 },
     ])('fails after $description without starting a turn', async ({ cause, attempts }) => {
+      const backoff = attempts === 2 ? holdRetryBackoff() : null
       const stop = vi.fn()
       const runTurnStream = vi.fn()
       const createClient = vi.fn(() => ({
@@ -461,7 +468,12 @@ describe('codex app-server runner adapter', () => {
         stop,
       }))
 
-      await expect(run({ createClient })).rejects.toMatchObject({ operation: 'create-client', cause })
+      const result = expect(run({ createClient })).rejects.toMatchObject({ operation: 'create-client', cause })
+      if (backoff) {
+        expect(await Promise.race([backoff.started, result])).toBe(2_000)
+        backoff.release()
+      }
+      await result
       expect(createClient).toHaveBeenCalledTimes(attempts)
       expect(stop).toHaveBeenCalledTimes(attempts)
       expect(runTurnStream).not.toHaveBeenCalled()
@@ -525,10 +537,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('maps run.json and runner adapter config into a Codex app-server turn', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
-    const logPath = join(dir, 'runner.log')
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles()
     const cwd = join(dir, 'lab')
     await writeFile(
       runPath,
@@ -662,9 +671,7 @@ describe('codex app-server runner adapter', () => {
   it.each(['full', 'notLoaded'] as const)(
     'retains the settled continuation result with %s items',
     async (itemsView) => {
-      const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-      const runPath = join(dir, 'run.json')
-      const statusPath = join(dir, 'status.json')
+      const { dir, runPath, statusPath } = await makeRunFiles()
       await writeFile(
         runPath,
         `${JSON.stringify({
@@ -761,9 +768,7 @@ describe('codex app-server runner adapter', () => {
   )
 
   it('fails when an automatic app-server continuation fails before the thread settles', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(
       runPath,
       `${JSON.stringify({
@@ -820,8 +825,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('renders threadConfig string templates from runtime environment before creating the Codex client', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
+    const { runPath } = await makeRunFiles()
     await writeFile(
       runPath,
       `${JSON.stringify({
@@ -906,10 +910,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('runs the deterministic fake app-server binary through the real Codex client protocol', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
-    const logPath = join(dir, 'runner.log')
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles()
     const artifactPath = join(dir, 'smoke', 'result.md')
     await writeFile(
       runPath,
@@ -961,10 +962,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('keeps credentials split across reasoning notifications out of retained logs and stdout', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    onTestFinished(() => rm(dir, { recursive: true, force: true }))
-    const runPath = join(dir, 'run.json')
-    const logPath = join(dir, 'runner.log')
+    const { runPath, logPath } = await makeRunFiles()
     await writeFile(runPath, '{}')
     const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
     onTestFinished(() => stdout.mockRestore())
@@ -1005,8 +1003,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('requires the versioned payload eventFilePath contract', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const statusPath = join(dir, 'status.json')
+    const { statusPath } = await makeRunFiles()
 
     await expect(
       runCodexAppServerAdapter(
@@ -1033,9 +1030,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('requires a normalized Codex prompt in the runner contract', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'legacy prompt' } })}\n`, 'utf8')
 
     await expect(
@@ -1060,8 +1055,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('reads and hash-checks mounted system prompts from the runner contract', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
+    const { dir, runPath } = await makeRunFiles()
     const systemPromptPath = join(dir, 'system-prompt.txt')
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'run' } })}\n`, 'utf8')
     await writeFile(systemPromptPath, 'mounted system prompt', 'utf8')
@@ -1095,8 +1089,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('preserves inline system prompt bytes before validating the controller hash', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
+    const { runPath } = await makeRunFiles()
     const baseInstructions = 'system instructions with newline\n'
     await writeFile(
       runPath,
@@ -1133,9 +1126,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('rejects unsupported app-server approval modes before starting Codex', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'run' } })}\n`, 'utf8')
 
     const createClient = vi.fn(() => ({
@@ -1163,8 +1154,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('creates a non-VCS cwd before starting Codex app-server', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
+    const { dir, runPath } = await makeRunFiles()
     const cwd = join(dir, 'workspace')
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'check startup' } })}\n`, 'utf8')
 
@@ -1222,9 +1212,7 @@ describe('codex app-server runner adapter', () => {
   it.each(['missing', 'stale', 'invalid', 'escaped', 'current', 'clone failure'] as const)(
     'checks out VCS-backed runs with a %s shared mirror before starting Codex',
     async (mirrorState) => {
-      const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-      onTestFinished(() => rm(dir, { recursive: true, force: true }))
-      const runPath = join(dir, 'run.json')
+      const { dir, runPath } = await makeRunFiles()
       const cwd = join(dir, 'lab')
       const cacheRoot = join(dir, 'shared-cache')
       const mirror = join(cacheRoot, 'git/proompteng/lab.git')
@@ -1340,8 +1328,7 @@ describe('codex app-server runner adapter', () => {
   ])('uses authoritative Git refs and an independent checkout when $name', async (testCase) => {
     const { warm, head, reused, readOnly, fetches } = testCase
     if (!readOnly) process.env.GIT_ASKPASS = process.execPath
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-git-'))
-    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const { dir, runPath } = await makeRunFiles('agents-codex-git-')
     const upstream = join(dir, 'upstream')
     const cwd = join(dir, 'lab')
     const cacheRoot = join(dir, 'shared')
@@ -1380,7 +1367,6 @@ describe('codex app-server runner adapter', () => {
     ok(['switch', '-c', 'codex/existing'], upstream)
     const existing = await commit('existing head')
 
-    const runPath = join(dir, 'run.json')
     await writeFile(
       runPath,
       JSON.stringify({ vcs: { repository: 'proompteng/lab', headBranch: head, writeEnabled: !readOnly } }),
@@ -1420,11 +1406,8 @@ describe('codex app-server runner adapter', () => {
   it.each(['hit', 'miss', 'cold', 'timeout', 'already installed'] as const)(
     'bootstraps the memories workspace before turn one on a Bun cache %s',
     async (cacheState) => {
-      const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-      onTestFinished(() => rm(dir, { recursive: true, force: true }))
+      const { dir, runPath, logPath } = await makeRunFiles()
       const cwd = join(dir, 'lab')
-      const runPath = join(dir, 'run.json')
-      const logPath = join(dir, 'runner.log')
       const cacheRoot = join(dir, 'shared')
       const bunCache = join(cacheRoot, 'bun-cache')
       await mkdir(cacheState === 'cold' ? cacheRoot : bunCache, { recursive: true })
@@ -1532,9 +1515,7 @@ describe('codex app-server runner adapter', () => {
   )
 
   it('writes failed status and throws a typed input error when run payload JSON is invalid', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, '{bad-json', 'utf8')
 
     await expect(
@@ -1565,9 +1546,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('categorizes client construction failures and writes failed status', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'start client' } })}\n`, 'utf8')
 
     await expect(
@@ -1596,9 +1575,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('categorizes stream failures and still stops the app-server client', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'fail during stream' } })}\n`, 'utf8')
 
     const stop = vi.fn()
@@ -1641,9 +1618,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('fails the runner when the app-server stream returns a failed final turn', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'final turn fails' } })}\n`, 'utf8')
 
     const stream = async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
@@ -1689,9 +1664,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('classifies artifact upload failures after a successful app-server turn', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'upload artifact' } })}\n`, 'utf8')
 
     const stream = async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
@@ -1738,9 +1711,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('marks app-server interrupted final turns as cancelled without sending a second interrupt', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'server interrupts' } })}\n`, 'utf8')
 
     const interruptTurn = vi.fn().mockResolvedValue(undefined)
@@ -1783,9 +1754,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('interrupts the app-server turn and writes cancelled status when the runner is terminated', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'cancel me' } })}\n`, 'utf8')
 
     const abortController = new AbortController()
@@ -1837,9 +1806,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('honors cancellation before starting the app-server client', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'do not start' } })}\n`, 'utf8')
 
     const abortController = new AbortController()

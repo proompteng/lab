@@ -18,6 +18,18 @@ import {
 import { hashAgentRunImmutableSpec } from '~/server/agents-controller/immutable-spec'
 import * as swarmResources from '~/swarm/resources'
 
+const captureJobManifests = () => {
+  const applied: Record<string, unknown>[] = []
+  const kube = {
+    get: vi.fn(async () => null),
+    apply: vi.fn(async (resource: Record<string, unknown>) => {
+      applied.push(resource)
+      return resource
+    }),
+  }
+  return { kube, applied }
+}
+
 const readJobPodSpec = (job: Record<string, unknown> | undefined) => {
   const jobSpec = (job?.spec as Record<string, unknown> | undefined) ?? {}
   const template = (jobSpec.template as Record<string, unknown> | undefined) ?? {}
@@ -25,37 +37,13 @@ const readJobPodSpec = (job: Record<string, unknown> | undefined) => {
 }
 
 describe('agents controller job-runtime module', () => {
-  let previousEnv: Record<string, string | undefined>
-  const savedEnv = new Map<string, string | undefined>()
-  const setEnv = (key: string, value: string | undefined) => {
-    if (!savedEnv.has(key)) savedEnv.set(key, process.env[key])
-    if (value === undefined) delete process.env[key]
-    else process.env[key] = value
-  }
-
   beforeEach(() => {
-    previousEnv = {
-      AGENTS_AGENT_RUNNER_SERVICE_ACCOUNT: process.env.AGENTS_AGENT_RUNNER_SERVICE_ACCOUNT,
-      AGENTS_AGENT_RUNNER_IMAGE: process.env.AGENTS_AGENT_RUNNER_IMAGE,
-      AGENTS_AGENT_RUNNER_RESOURCES: process.env.AGENTS_AGENT_RUNNER_RESOURCES,
-      AGENTS_CONTROLLER_AUTH_SECRET_NAME: process.env.AGENTS_CONTROLLER_AUTH_SECRET_NAME,
-      AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH: process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH,
-      AGENTS_STEERING_RUNNER_URL: process.env.AGENTS_STEERING_RUNNER_URL,
-    }
-    delete process.env.AGENTS_STEERING_RUNNER_URL
+    vi.stubEnv('AGENTS_STEERING_RUNNER_URL', undefined)
+    vi.stubEnv('AGENTS_MEMORY_MCP_URL', undefined)
+    vi.stubEnv('AGENTS_SWARM_RUNNER_URL', undefined)
   })
 
-  afterEach(() => {
-    for (const [key, value] of savedEnv) {
-      if (value === undefined) delete process.env[key]
-      else process.env[key] = value
-    }
-    savedEnv.clear()
-    for (const [name, value] of Object.entries(previousEnv)) {
-      if (value === undefined) delete process.env[name]
-      else process.env[name] = value
-    }
-  })
+  afterEach(() => vi.unstubAllEnvs())
 
   it('creates DNS-safe names and appends stable hash when needed', () => {
     const short = makeName('Run_One', 'job')
@@ -73,7 +61,7 @@ describe('agents controller job-runtime module', () => {
   })
 
   it('resolves runner service account from runtime, provider, then env default', () => {
-    setEnv('AGENTS_AGENT_RUNNER_SERVICE_ACCOUNT', 'runner-default')
+    vi.stubEnv('AGENTS_AGENT_RUNNER_SERVICE_ACCOUNT', 'runner-default')
     expect(resolveRunnerServiceAccount({ serviceAccount: 'runtime-sa' })).toBe('runtime-sa')
     expect(resolveRunnerServiceAccount({ serviceAccountName: 'runtime-sa-name' })).toBe('runtime-sa-name')
     expect(resolveRunnerServiceAccount({}, { spec: { workload: { serviceAccountName: 'provider-sa' } } })).toBe(
@@ -129,7 +117,7 @@ describe('agents controller job-runtime module', () => {
     },
   ])('projects a steering-only identity into $label Jobs without duplicates', async ({ runtimeType, providerSpec }) => {
     const steeringUrl = 'http://agents-runner-steering.agents.svc.cluster.local:8091'
-    setEnv('AGENTS_STEERING_RUNNER_URL', steeringUrl)
+    vi.stubEnv('AGENTS_STEERING_RUNNER_URL', steeringUrl)
     const resources: Record<string, unknown>[] = []
     const kube = {
       get: vi.fn(async () => null),
@@ -190,9 +178,9 @@ describe('agents controller job-runtime module', () => {
     async (type) => {
       const gateway = 'http://agents-swarm.agents.svc:8092'
       const memoryUrl = 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp'
-      setEnv('AGENTS_MEMORY_MCP_URL', memoryUrl)
-      setEnv('AGENTS_SWARM_RUNNER_URL', gateway)
-      setEnv('AGENTS_STEERING_RUNNER_URL', 'http://agents-runner-steering.agents.svc:8091')
+      vi.stubEnv('AGENTS_MEMORY_MCP_URL', memoryUrl)
+      vi.stubEnv('AGENTS_SWARM_RUNNER_URL', gateway)
+      vi.stubEnv('AGENTS_STEERING_RUNNER_URL', 'http://agents-runner-steering.agents.svc:8091')
       const binding = vi.spyOn(swarmResources, 'validateSwarmLaunch').mockResolvedValueOnce({
         key: { name: 'release-test', namespace: 'agents', uid: 'swarm-uid', resourceVersion: '1' },
         workspaceMode: 'branch',
@@ -347,14 +335,7 @@ describe('agents controller job-runtime module', () => {
     { projected: true, optIn: true, override: 'other-runner', automount: false },
     { projected: false, optIn: true, override: undefined, automount: true },
   ])('renders the API token mount policy: %j', async ({ projected, optIn, override, automount }) => {
-    const applied: Record<string, unknown>[] = []
-    const kube = {
-      get: vi.fn(async () => null),
-      apply: vi.fn(async (resource: Record<string, unknown>) => {
-        applied.push(resource)
-        return resource
-      }),
-    }
+    const { kube, applied } = captureJobManifests()
 
     await submitJobRun(
       kube as never,
@@ -452,12 +433,9 @@ describe('agents controller job-runtime module', () => {
     'mounts the host workspace cache only for opted-in standard lab runs ($enabled, $hostPath, $standard, $repository)',
     async ({ enabled, hostPath, standard, repository }) => {
       const standardImage = 'registry.example/agents-codex-runner:standard'
-      setEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
-      setEnv('AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH', hostPath)
-      const kube = {
-        get: vi.fn(async () => null),
-        apply: vi.fn(async (resource: Record<string, unknown>) => resource),
-      }
+      vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
+      vi.stubEnv('AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH', hostPath)
+      const { kube } = captureJobManifests()
       await submitJobRun(
         kube as never,
         { metadata: { name: 'cache-run', namespace: 'agents' } },
@@ -502,11 +480,11 @@ describe('agents controller job-runtime module', () => {
     { name: 'another repository', repository: 'org/other', disk: false, packages: true },
   ])('keeps Lab checkout and Bun cache off tmpfs when disk is budgeted ($name)', async (testCase) => {
     const standardImage = 'registry.example/agents-codex-runner:standard'
-    setEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
-    setEnv('AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH', testCase.hostPath)
+    vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
+    vi.stubEnv('AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH', testCase.hostPath)
     const endpoint = testCase.disk ? 'http://tempo.example:4318' : undefined
-    setEnv('AGENTS_CODEX_RUNNER_OTLP_ENDPOINT', endpoint)
-    setEnv(
+    vi.stubEnv('AGENTS_CODEX_RUNNER_OTLP_ENDPOINT', endpoint)
+    vi.stubEnv(
       'AGENTS_AGENT_RUNNER_RESOURCES',
       testCase.noBudget
         ? undefined
@@ -515,10 +493,7 @@ describe('agents controller job-runtime module', () => {
             limits: { memory: '32Gi', 'ephemeral-storage': '48Gi' },
           }),
     )
-    const kube = {
-      get: vi.fn(async () => null),
-      apply: vi.fn(async (resource: Record<string, unknown>) => resource),
-    }
+    const { kube } = captureJobManifests()
     await submitJobRun(
       kube as never,
       {
@@ -627,14 +602,7 @@ describe('agents controller job-runtime module', () => {
   })
 
   it('emits provider output artifact declarations into codex app-server runner specs', async () => {
-    const applied: Record<string, unknown>[] = []
-    const kube = {
-      get: vi.fn(async () => null),
-      apply: vi.fn(async (resource: Record<string, unknown>) => {
-        applied.push(resource)
-        return resource
-      }),
-    }
+    const { kube, applied } = captureJobManifests()
 
     await submitJobRun(
       kube as never,
@@ -682,12 +650,8 @@ describe('agents controller job-runtime module', () => {
     const runSpec = JSON.parse(data?.['run.json'] ?? '{}') as Record<string, unknown>
     const runnerSpec = JSON.parse(data?.['agent-runner.json'] ?? '{}') as Record<string, unknown>
     const job = applied.find((resource) => resource.kind === 'Job')
-    const env = (
-      ((job?.spec as Record<string, unknown>)?.template as Record<string, unknown>)?.spec as Record<string, unknown>
-    )?.containers
-    const agentRunnerEnv = (((env as Record<string, unknown>[] | undefined)?.[0] as Record<string, unknown>)?.env ??
-      []) as Record<string, unknown>[]
-    const agentRunnerContainer = (env as Record<string, unknown>[] | undefined)?.[0] as Record<string, unknown>
+    const [agentRunnerContainer] = readJobPodSpec(job).containers as Record<string, unknown>[]
+    const agentRunnerEnv = (agentRunnerContainer.env ?? []) as Record<string, unknown>[]
 
     expect(agentRunnerEnv).toContainEqual({ name: 'AGENT_RUN_UID', value: 'run-uid-1' })
     expect(applied.some((item) => (item.metadata as Record<string, unknown>)?.name === 'run-1-job-telemetry')).toBe(
@@ -764,14 +728,11 @@ describe('agents controller job-runtime module', () => {
   ])('bounds the generated tmpfs volumes for $name', async (testCase) => {
     const { customImage, persistentWorkspace, memoryLimit, sizeLimits } = testCase
     const standardImage = 'registry.example/agents-codex-runner:standard'
-    setEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
-    setEnv('AGENTS_AGENT_RUNNER_RESOURCES', JSON.stringify({ limits: { memory: '32Gi' } }))
-    setEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', 'codex-auth')
-    setEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', '/root/.codex')
-    const kube = {
-      get: vi.fn(async () => null),
-      apply: vi.fn(async (resource: Record<string, unknown>) => resource),
-    }
+    vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
+    vi.stubEnv('AGENTS_AGENT_RUNNER_RESOURCES', JSON.stringify({ limits: { memory: '32Gi' } }))
+    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', 'codex-auth')
+    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', '/root/.codex')
+    const { kube } = captureJobManifests()
     const workload: Record<string, unknown> = {}
     if (memoryLimit) workload.resources = { limits: { memory: memoryLimit } }
     if (persistentWorkspace) {
@@ -820,155 +781,91 @@ describe('agents controller job-runtime module', () => {
   })
 
   it('preserves the image-baked Codex home when no auth secret is configured', async () => {
-    const previousName = process.env.AGENTS_CONTROLLER_AUTH_SECRET_NAME
-    const previousKey = process.env.AGENTS_CONTROLLER_AUTH_SECRET_KEY
-    const previousMountPath = process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH
-    delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_NAME
-    delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_KEY
-    delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH
+    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', undefined)
+    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_KEY', undefined)
+    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', undefined)
+    const { kube, applied } = captureJobManifests()
 
-    try {
-      const applied: Record<string, unknown>[] = []
-      const kube = {
-        get: vi.fn(async () => null),
-        apply: vi.fn(async (resource: Record<string, unknown>) => {
-          applied.push(resource)
-          return resource
-        }),
-      }
-
-      await submitJobRun(
-        kube as never,
-        { metadata: { name: 'run-1', uid: 'run-uid-1', namespace: 'agents' }, spec: {} },
-        { metadata: { name: 'agent-a' }, spec: {} },
-        {
-          metadata: { name: 'codex' },
-          spec: {
-            binary: '/usr/local/bin/agent-runner',
-            adapter: { type: 'codex-app-server', codex: { prompt: 'demo prompt' } },
-          },
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'run-1', uid: 'run-uid-1', namespace: 'agents' }, spec: {} },
+      { metadata: { name: 'agent-a' }, spec: {} },
+      {
+        metadata: { name: 'codex' },
+        spec: {
+          binary: '/usr/local/bin/agent-runner',
+          adapter: { type: 'codex-app-server', codex: { prompt: 'demo prompt' } },
         },
-        { metadata: { name: 'impl-a' }, source: { provider: 'github' }, summary: 'Run summary' },
-        null,
-        'agents',
-        'registry.example/agents-codex-runner:tag',
-        'job',
-      )
+      },
+      { metadata: { name: 'impl-a' }, source: { provider: 'github' }, summary: 'Run summary' },
+      null,
+      'agents',
+      'registry.example/agents-codex-runner:tag',
+      'job',
+    )
 
-      const job = applied.find((resource) => resource.kind === 'Job')
-      const podSpec = (job?.spec as Record<string, unknown> | undefined)?.template as
-        | Record<string, unknown>
-        | undefined
-      const podSpecSpec = (podSpec?.spec as Record<string, unknown> | undefined) ?? {}
-      const containers = (podSpecSpec.containers as Record<string, unknown>[] | undefined) ?? []
-      const container = containers[0] ?? {}
-      const env = (container.env as Record<string, unknown>[] | undefined) ?? []
-      const volumes = (podSpecSpec.volumes as Record<string, unknown>[] | undefined) ?? []
-      const volumeMounts = (container.volumeMounts as Record<string, unknown>[] | undefined) ?? []
+    const job = applied.find((resource) => resource.kind === 'Job')
+    const podSpec = readJobPodSpec(job)
+    const containers = (podSpec.containers as Record<string, unknown>[] | undefined) ?? []
+    const container = containers[0] ?? {}
+    const env = (container.env as Record<string, unknown>[] | undefined) ?? []
+    const volumes = (podSpec.volumes as Record<string, unknown>[] | undefined) ?? []
+    const volumeMounts = (container.volumeMounts as Record<string, unknown>[] | undefined) ?? []
 
-      expect(env).toContainEqual({ name: 'CODEX_HOME', value: '/root/.codex' })
-      expect(env.find((entry) => entry.name === 'CODEX_AUTH')).toBeUndefined()
-      expect(volumes.find((volume) => volume.name === 'run-1-codex-home')).toBeUndefined()
-      expect(volumeMounts.find((mount) => mount.mountPath === '/root/.codex')).toBeUndefined()
-    } finally {
-      if (previousName === undefined) {
-        delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_NAME
-      } else {
-        process.env.AGENTS_CONTROLLER_AUTH_SECRET_NAME = previousName
-      }
-      if (previousKey === undefined) {
-        delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_KEY
-      } else {
-        process.env.AGENTS_CONTROLLER_AUTH_SECRET_KEY = previousKey
-      }
-      if (previousMountPath === undefined) {
-        delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH
-      } else {
-        process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH = previousMountPath
-      }
-    }
+    expect(env).toContainEqual({ name: 'CODEX_HOME', value: '/root/.codex' })
+    expect(env.find((entry) => entry.name === 'CODEX_AUTH')).toBeUndefined()
+    expect(volumes.find((volume) => volume.name === 'run-1-codex-home')).toBeUndefined()
+    expect(volumeMounts.find((mount) => mount.mountPath === '/root/.codex')).toBeUndefined()
   })
 
   it('does not add a duplicate default Codex home mount when workload already mounts it', async () => {
-    const previousName = process.env.AGENTS_CONTROLLER_AUTH_SECRET_NAME
-    const previousKey = process.env.AGENTS_CONTROLLER_AUTH_SECRET_KEY
-    const previousMountPath = process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH
-    delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_NAME
-    delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_KEY
-    delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH
+    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', undefined)
+    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_KEY', undefined)
+    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', undefined)
+    const { kube, applied } = captureJobManifests()
 
-    try {
-      const applied: Record<string, unknown>[] = []
-      const kube = {
-        get: vi.fn(async () => null),
-        apply: vi.fn(async (resource: Record<string, unknown>) => {
-          applied.push(resource)
-          return resource
-        }),
-      }
-
-      await submitJobRun(
-        kube as never,
-        {
-          metadata: { name: 'run-1', uid: 'run-uid-1', namespace: 'agents' },
-          spec: {
-            workload: {
-              volumes: [
-                {
-                  type: 'emptyDir',
-                  name: 'custom-codex-home',
-                  mountPath: '/root/.codex',
-                },
-              ],
-            },
+    await submitJobRun(
+      kube as never,
+      {
+        metadata: { name: 'run-1', uid: 'run-uid-1', namespace: 'agents' },
+        spec: {
+          workload: {
+            volumes: [
+              {
+                type: 'emptyDir',
+                name: 'custom-codex-home',
+                mountPath: '/root/.codex',
+              },
+            ],
           },
         },
-        { metadata: { name: 'agent-a' }, spec: {} },
-        {
-          metadata: { name: 'codex' },
-          spec: {
-            binary: '/usr/local/bin/agent-runner',
-            adapter: { type: 'codex-app-server', codex: { prompt: 'demo prompt' } },
-          },
+      },
+      { metadata: { name: 'agent-a' }, spec: {} },
+      {
+        metadata: { name: 'codex' },
+        spec: {
+          binary: '/usr/local/bin/agent-runner',
+          adapter: { type: 'codex-app-server', codex: { prompt: 'demo prompt' } },
         },
-        { metadata: { name: 'impl-a' }, source: { provider: 'github' }, summary: 'Run summary' },
-        null,
-        'agents',
-        'registry.example/agents-codex-runner:tag',
-        'job',
-      )
+      },
+      { metadata: { name: 'impl-a' }, source: { provider: 'github' }, summary: 'Run summary' },
+      null,
+      'agents',
+      'registry.example/agents-codex-runner:tag',
+      'job',
+    )
 
-      const job = applied.find((resource) => resource.kind === 'Job')
-      const podSpec = (job?.spec as Record<string, unknown> | undefined)?.template as
-        | Record<string, unknown>
-        | undefined
-      const podSpecSpec = (podSpec?.spec as Record<string, unknown> | undefined) ?? {}
-      const containers = (podSpecSpec.containers as Record<string, unknown>[] | undefined) ?? []
-      const container = containers[0] ?? {}
-      const env = (container.env as Record<string, unknown>[] | undefined) ?? []
-      const volumeMounts = (container.volumeMounts as Record<string, unknown>[] | undefined) ?? []
+    const job = applied.find((resource) => resource.kind === 'Job')
+    const podSpec = readJobPodSpec(job)
+    const containers = (podSpec.containers as Record<string, unknown>[] | undefined) ?? []
+    const container = containers[0] ?? {}
+    const env = (container.env as Record<string, unknown>[] | undefined) ?? []
+    const volumeMounts = (container.volumeMounts as Record<string, unknown>[] | undefined) ?? []
 
-      expect(env).toContainEqual({ name: 'CODEX_HOME', value: '/root/.codex' })
-      expect(volumeMounts.filter((mount) => mount.mountPath === '/root/.codex')).toEqual([
-        { name: 'custom-codex-home', mountPath: '/root/.codex', readOnly: false },
-      ])
-    } finally {
-      if (previousName === undefined) {
-        delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_NAME
-      } else {
-        process.env.AGENTS_CONTROLLER_AUTH_SECRET_NAME = previousName
-      }
-      if (previousKey === undefined) {
-        delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_KEY
-      } else {
-        process.env.AGENTS_CONTROLLER_AUTH_SECRET_KEY = previousKey
-      }
-      if (previousMountPath === undefined) {
-        delete process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH
-      } else {
-        process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH = previousMountPath
-      }
-    }
+    expect(env).toContainEqual({ name: 'CODEX_HOME', value: '/root/.codex' })
+    expect(volumeMounts.filter((mount) => mount.mountPath === '/root/.codex')).toEqual([
+      { name: 'custom-codex-home', mountPath: '/root/.codex', readOnly: false },
+    ])
   })
 
   it('returns an existing deterministic job for the same AgentRun', async () => {
@@ -1101,15 +998,8 @@ describe('agents controller job-runtime module', () => {
   })
 
   it('reuses the explicit memory token in the production Codex provider', async () => {
-    setEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
-    const applied: Record<string, unknown>[] = []
-    const kube = {
-      get: vi.fn(async () => null),
-      apply: vi.fn(async (resource: Record<string, unknown>) => {
-        applied.push(resource)
-        return resource
-      }),
-    }
+    vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
+    const { kube, applied } = captureJobManifests()
     const provider = parse(
       readFileSync(
         new URL('../../../../../argocd/applications/agents/codex-agentprovider.yaml', import.meta.url),
@@ -1156,18 +1046,11 @@ describe('agents controller job-runtime module', () => {
   })
 
   it('mounts the real Google provider MCP config and both audience-bound tokens without Colab ADC', async () => {
-    setEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', 'codex-auth')
-    setEnv('AGENTS_CONTROLLER_AUTH_SECRET_KEY', 'auth.json')
-    setEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', '/root/.codex')
+    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', 'codex-auth')
+    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_KEY', 'auth.json')
+    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', '/root/.codex')
 
-    const applied: Record<string, unknown>[] = []
-    const kube = {
-      get: vi.fn(async () => null),
-      apply: vi.fn(async (resource: Record<string, unknown>) => {
-        applied.push(resource)
-        return resource
-      }),
-    }
+    const { kube, applied } = captureJobManifests()
 
     const google = parse(
       readFileSync(
@@ -1271,14 +1154,7 @@ describe('agents controller job-runtime module', () => {
   })
 
   it('annotates submitted Jobs with the AgentRun acceptance specHash', async () => {
-    const applied: Record<string, unknown>[] = []
-    const kube = {
-      get: vi.fn(async () => null),
-      apply: vi.fn(async (resource: Record<string, unknown>) => {
-        applied.push(resource)
-        return resource
-      }),
-    }
+    const { kube, applied } = captureJobManifests()
     const agentRun = {
       metadata: { name: 'hash-run', uid: 'hash-uid-1', namespace: 'agents' },
       spec: {

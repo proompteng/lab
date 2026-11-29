@@ -25,8 +25,6 @@ export type MemoryQueryResult = {
   metadata: Record<string, unknown>
 }
 
-type EnvSource = Record<string, string | undefined>
-
 const DEFAULT_MEMORY_DATABASE_POOL_MAX = 2
 const DEFAULT_MEMORY_IVFFLAT_PROBES = 10
 
@@ -85,8 +83,6 @@ const generateFallbackEmbedding = (text: string, dimension: number) => {
   return vector
 }
 
-export const loadEmbeddingConfig = (env: EnvSource = process.env) => resolveEmbeddingConfig(env)
-
 const getPoolCache = () => {
   if (!globalState.__agentsMemoryProviderPools) {
     globalState.__agentsMemoryProviderPools = new Map<string, Pool>()
@@ -136,14 +132,6 @@ const ensureProviderSchemaReady = async (connection: MemoryConnection, pool: Mem
     cache.delete(key)
     throw error
   }
-}
-
-export const closeMemoryProviderPools = async () => {
-  const pools = getPoolCache()
-  const activePools = [...pools.values()]
-  pools.clear()
-  globalState.__agentsMemoryProviderSchemaReady?.clear()
-  await Promise.all(activePools.map((pool) => pool.end()))
 }
 
 const embedText = async (text: string, dimension: number) => {

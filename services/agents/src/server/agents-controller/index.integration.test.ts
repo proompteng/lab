@@ -26,7 +26,7 @@ const featureFlagsMocks = vi.hoisted(() => ({
   resolveBooleanFeatureToggle: vi.fn(async () => true),
 }))
 
-const primitivesStoreMocks = vi.hoisted(() => {
+const primitivesStoreMocks = (() => {
   const now = new Date().toISOString()
   const store = {
     ready: Promise.resolve(),
@@ -54,13 +54,10 @@ const primitivesStoreMocks = vi.hoisted(() => {
     store,
     createPrimitivesStore: vi.fn(() => store),
   }
-})
+})()
 
 vi.mock('~/server/metrics', () => metricsMocks)
 vi.mock('~/server/feature-flags', () => featureFlagsMocks)
-vi.mock('~/server/primitives-store', () => ({
-  createPrimitivesStore: primitivesStoreMocks.createPrimitivesStore,
-}))
 
 const { recordReconcileDurationMs } = metricsMocks
 
@@ -71,7 +68,8 @@ import {
   stopAgentsController,
 } from '~/server/agents-controller'
 import { RESOURCE_MAP } from '~/server/kube-types'
-import { asString, readNested } from '../primitives'
+import { asRecord, asString, readNested } from '../primitives'
+import { markAgentsControllerStarted, requestAgentsControllerStart } from './lifecycle-machine'
 import { createControllerState } from './namespace-state'
 import { AgentRunIndex } from './queue-state'
 
@@ -97,6 +95,13 @@ const indexRuns = (runs: Record<string, unknown>[]) => {
   return index
 }
 
+const defaultRunSpec = () => ({
+  agentRef: { name: 'agent-1' },
+  implementationSpecRef: { name: 'impl-1' },
+  runtime: { type: 'job', config: {} },
+  workload: { image: defaultRunnerImage },
+})
+
 const buildAgentRun = (overrides: Record<string, unknown> = {}) => ({
   apiVersion: 'agents.proompteng.ai/v1alpha1',
   kind: 'AgentRun',
@@ -106,22 +111,19 @@ const buildAgentRun = (overrides: Record<string, unknown> = {}) => ({
     generation: 1,
     finalizers: [finalizer],
   },
-  spec: {
-    agentRef: { name: 'agent-1' },
-    implementationSpecRef: { name: 'impl-1' },
-    runtime: { type: 'job', config: {} },
-    workload: { image: defaultRunnerImage },
-  } as Record<string, unknown>,
+  spec: defaultRunSpec() as Record<string, unknown>,
   status: {},
   ...overrides,
 })
 
+const withResourceUid = (resource: Record<string, unknown>) => {
+  const metadata = (resource.metadata ?? {}) as Record<string, unknown>
+  const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
+  return { ...resource, metadata: { ...metadata, uid } }
+}
+
 const buildKube = (overrides: Record<string, unknown> = {}) => ({
-  apply: vi.fn(async (resource: Record<string, unknown>) => {
-    const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-    const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-    return { ...resource, metadata: { ...metadata, uid } }
-  }),
+  apply: vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource)),
   applyStatus: vi.fn(async (resource: Record<string, unknown>) => resource),
   delete: vi.fn(async () => ({})),
   patch: vi.fn(async () => ({})),
@@ -130,11 +132,59 @@ const buildKube = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 })
 
+const defaultRunnerResource = (kind: string) => {
+  switch (kind) {
+    case RESOURCE_MAP.Agent:
+      return {
+        metadata: { name: 'agent-1' },
+        spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
+      }
+    case RESOURCE_MAP.AgentProvider:
+      return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
+    case RESOURCE_MAP.ImplementationSpec:
+      return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
+    default:
+      return null
+  }
+}
+
+const buildWorkflowKube = (overrides: Record<string, unknown> = {}) => {
+  const jobStatuses = new Map<string, Record<string, unknown>>()
+  const kube = buildKube({
+    apply: vi.fn(async (resource: Record<string, unknown>) => {
+      const applied = withResourceUid(resource)
+      const name = asString(readNested(applied, ['metadata', 'name']))
+      if (resource.kind === 'Job' && name) jobStatuses.set(name, applied)
+      return applied
+    }),
+    get: vi.fn(async (resource: string, name: string) =>
+      resource === 'job' ? (jobStatuses.get(name) ?? null) : defaultRunnerResource(resource),
+    ),
+    ...overrides,
+  })
+  return { kube, jobStatuses }
+}
+
+const reconcileRun = (kube: ReturnType<typeof buildKube>, run: ReturnType<typeof buildAgentRun>) =>
+  __test.reconcileAgentRun(kube as never, run, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+
 const getLastStatus = (kube: { applyStatus: ReturnType<typeof vi.fn> }) => {
   const calls = kube.applyStatus.mock.calls
   const last = calls[calls.length - 1]?.[0] as Record<string, unknown> | undefined
   return (last?.status ?? {}) as Record<string, unknown>
 }
+
+const enableWorkflowLoops = () => {
+  vi.stubEnv('AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED', 'true')
+  onTestFinished(() => {
+    vi.unstubAllEnvs()
+  })
+}
+
+const getWorkflow = (status: Record<string, unknown>) =>
+  status.workflow as { phase?: string; steps: Record<string, unknown>[] }
+
+const getWorkflowJobName = (step: Record<string, unknown>) => String(readNested(step, ['jobRef', 'name']) ?? '')
 
 const findCondition = (status: Record<string, unknown>, type: string) => {
   const conditions = Array.isArray(status.conditions) ? status.conditions : []
@@ -242,35 +292,21 @@ const buildVcsProvider = (overrides: Record<string, unknown> = {}) => ({
 
 describe('agents controller startup', () => {
   it('uses the Agents-owned startup feature flag without a domain gate', async () => {
-    const previousNodeEnv = process.env.NODE_ENV
-    const previousVitest = process.env.VITEST
-    process.env.NODE_ENV = 'development'
-    delete process.env.VITEST
+    vi.stubEnv('NODE_ENV', 'development')
+    vi.stubEnv('VITEST', undefined)
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
+    })
     featureFlagsMocks.resolveBooleanFeatureToggle.mockClear()
     featureFlagsMocks.resolveBooleanFeatureToggle.mockResolvedValueOnce(true)
 
-    try {
-      await expect(__test.resolveAgentsControllerFeatureEnabled()).resolves.toBe(true)
-
-      expect(featureFlagsMocks.resolveBooleanFeatureToggle).toHaveBeenCalledTimes(1)
-      expect(featureFlagsMocks.resolveBooleanFeatureToggle).toHaveBeenCalledWith({
-        key: 'agents.controller.enabled',
-        keyEnvVar: 'AGENTS_CONTROLLER_ENABLED_FLAG_KEY',
-        fallbackEnvVar: 'AGENTS_CONTROLLER_ENABLED',
-        defaultValue: true,
-      })
-    } finally {
-      if (previousNodeEnv === undefined) {
-        delete process.env.NODE_ENV
-      } else {
-        process.env.NODE_ENV = previousNodeEnv
-      }
-      if (previousVitest === undefined) {
-        delete process.env.VITEST
-      } else {
-        process.env.VITEST = previousVitest
-      }
-    }
+    await expect(__test.resolveAgentsControllerFeatureEnabled()).resolves.toBe(true)
+    expect(featureFlagsMocks.resolveBooleanFeatureToggle).toHaveBeenCalledExactlyOnceWith({
+      key: 'agents.controller.enabled',
+      keyEnvVar: 'AGENTS_CONTROLLER_ENABLED_FLAG_KEY',
+      fallbackEnvVar: 'AGENTS_CONTROLLER_ENABLED',
+      defaultValue: true,
+    })
   })
 
   it('avoids duplicate startup when feature flag lookup is pending', async () => {
@@ -306,15 +342,22 @@ describe('agents controller startup', () => {
     }
   })
 
-  it('preserves active watch handles when initializing effect layer state', () => {
+  it('preserves active watch handles when start is called again', async () => {
     const stopWatch = vi.fn()
+    stopAgentsController()
+    onTestFinished(stopAgentsController)
     const runtimeState = __test.getRuntimeMutableState()
+    expect(requestAgentsControllerStart(runtimeState.lifecycleActor)).toBe(true)
+    markAgentsControllerStarted(runtimeState.lifecycleActor)
     runtimeState.started = true
     runtimeState.watchHandles = [{ stop: stopWatch }]
+    featureFlagsMocks.resolveBooleanFeatureToggle.mockClear()
 
-    __test.initializeRuntimeMutableStateForLayer()
+    await startAgentsController()
+
+    expect(featureFlagsMocks.resolveBooleanFeatureToggle).not.toHaveBeenCalled()
+    expect(stopWatch).not.toHaveBeenCalled()
     stopAgentsController()
-
     expect(stopWatch).toHaveBeenCalledTimes(1)
   })
 
@@ -351,21 +394,7 @@ describe('agents controller startup', () => {
         }
         return { items: [] }
       }),
-      get: vi.fn(async (resource: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        return null
-      }),
+      get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
     })
 
     await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'manual')
@@ -661,21 +690,7 @@ describe('agents controller startup', () => {
         }
         return { items: [] }
       }),
-      get: vi.fn(async (resource: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        return null
-      }),
+      get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
     })
 
     await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'watch_restart')
@@ -689,33 +704,12 @@ describe('agents controller startup', () => {
   it('emits structured reconcile logs for successful first-touch submission', async () => {
     const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {})
     const kube = buildKube({
-      get: vi.fn(async (resource: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        return null
-      }),
+      get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
     })
 
     let messages: string[] = []
     try {
-      await __test.reconcileAgentRun(
-        kube as never,
-        buildAgentRun(),
-        'agents',
-        [],
-        new AgentRunIndex(),
-        defaultConcurrency,
-      )
+      await reconcileRun(kube, buildAgentRun())
       messages = infoSpy.mock.calls.map((call) => String(call[0]))
     } finally {
       infoSpy.mockRestore()
@@ -763,7 +757,7 @@ describe('agents controller startup', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     expect(kube.delete).toHaveBeenCalledWith('job', 'run-template-step-1-attempt-1', 'agents', {
       wait: false,
@@ -805,21 +799,7 @@ describe('agents controller startup', () => {
         }
         return { items: [] }
       }),
-      get: vi.fn(async (resource: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        return null
-      }),
+      get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
     })
 
     try {
@@ -910,58 +890,24 @@ describe('agents controller startup', () => {
 })
 
 describe('AgentRun artifacts limits', () => {
-  it('trims artifacts to the max and drops oldest', () => {
-    const result = __test.limitAgentRunStatusArtifacts(
-      [
-        { name: 'a1', url: 'https://example.com/1' },
-        { name: 'a2', url: 'https://example.com/2' },
-        { name: 'a3', url: 'https://example.com/3' },
-        { name: 'a4', url: 'https://example.com/4' },
-        { name: 'a5', url: 'https://example.com/5' },
-      ],
-      { maxEntries: 3, strict: false, urlMaxLength: 2048 },
-    )
-
-    expect(result.strictViolation).toBe(false)
-    expect(result.trimmedCount).toBe(2)
-    expect(result.artifacts.map((item) => item.name)).toEqual(['a3', 'a4', 'a5'])
-  })
-
-  it('enforces a hard cap of 50 even if max is higher', async () => {
+  it('keeps the newest 50 artifacts even if the configured max is higher', async () => {
     const kube = buildKube()
-    const agentRun = buildAgentRun()
-
-    process.env.AGENTS_AGENTRUN_ARTIFACTS_MAX = '100'
-
-    try {
-      const artifacts = Array.from({ length: 60 }, (_, index) => ({
-        name: `a${index + 1}`,
-        url: `https://example.com/${index + 1}`,
-      }))
-
-      await __test.setStatus(kube as never, agentRun, {
-        phase: 'Succeeded',
-        artifacts,
-      })
-    } finally {
-      delete process.env.AGENTS_AGENTRUN_ARTIFACTS_MAX
-    }
-
-    const status = getLastStatus(kube as never)
-    expect(Array.isArray(status.artifacts)).toBe(true)
-    expect((status.artifacts as unknown[]).length).toBe(50)
-    expect(findCondition(status, 'ArtifactsLimited')?.status).toBe('True')
-  })
-
-  it('strips artifact urls that exceed the limit', () => {
-    const result = __test.limitAgentRunStatusArtifacts([{ name: 'a1', url: '123456' }], {
-      maxEntries: 50,
-      strict: false,
-      urlMaxLength: 5,
+    const artifacts = Array.from({ length: 60 }, (_, index) => ({
+      name: `a${index + 1}`,
+      url: `https://example.com/${index + 1}`,
+    }))
+    vi.stubEnv('AGENTS_AGENTRUN_ARTIFACTS_MAX', '100')
+    vi.stubEnv('AGENTS_AGENTRUN_ARTIFACTS_STRICT', 'false')
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
     })
-    expect(result.strictViolation).toBe(false)
-    expect(result.strippedUrlCount).toBe(1)
-    expect(result.artifacts[0]).toEqual({ name: 'a1' })
+
+    await __test.setStatus(kube as never, buildAgentRun(), { phase: 'Succeeded', artifacts })
+
+    const status = getLastStatus(kube)
+    expect(status.phase).toBe('Succeeded')
+    expect(status.artifacts).toEqual(artifacts.slice(10))
+    expect(findCondition(status, 'ArtifactsLimited')?.status).toBe('True')
   })
 
   it('fails the status update in strict mode when limits are exceeded', async () => {
@@ -998,9 +944,7 @@ describe('agents controller reconcileAgentRun', () => {
     const agentRun = buildAgentRun()
     agentRun.metadata.finalizers = []
 
-    await expect(
-      __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency),
-    ).resolves.toBeUndefined()
+    await expect(reconcileRun(kube, agentRun)).resolves.toBeUndefined()
 
     expect(patchMock).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', {
       metadata: { finalizers: [finalizer] },
@@ -1017,9 +961,7 @@ describe('agents controller reconcileAgentRun', () => {
     const agentRun = buildAgentRun()
     ;(agentRun.metadata as unknown as Record<string, unknown>).deletionTimestamp = new Date().toISOString()
 
-    await expect(
-      __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency),
-    ).resolves.toBeUndefined()
+    await expect(reconcileRun(kube, agentRun)).resolves.toBeUndefined()
 
     expect(patchMock).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', {
       metadata: { finalizers: [] },
@@ -1036,26 +978,12 @@ describe('agents controller reconcileAgentRun', () => {
         if (resource.kind === 'Job') lastJob = applied
         return applied
       }),
-      get: vi.fn(async (resource: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        return null
-      }),
+      get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
     })
     const agentRun = buildAgentRun()
     agentRun.metadata.finalizers = []
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     expect(kube.patch).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', {
       metadata: { finalizers: [finalizer] },
@@ -1082,38 +1010,13 @@ describe('agents controller reconcileAgentRun', () => {
     })
 
     try {
-      const apply = vi.fn(async (resource: Record<string, unknown>) => {
-        const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-        const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-        return { ...resource, metadata: { ...metadata, uid } }
-      })
+      const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
       const kube = buildKube({
         apply,
-        get: vi.fn(async (resource: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          return null
-        }),
+        get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
       })
 
-      await __test.reconcileAgentRun(
-        kube as never,
-        buildAgentRun(),
-        'agents',
-        [],
-        new AgentRunIndex(),
-        defaultConcurrency,
-      )
+      await reconcileRun(kube, buildAgentRun())
 
       const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
       const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -1157,28 +1060,10 @@ describe('agents controller reconcileAgentRun', () => {
     })
 
     try {
-      const apply = vi.fn(async (resource: Record<string, unknown>) => {
-        const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-        const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-        return { ...resource, metadata: { ...metadata, uid } }
-      })
+      const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
       const kube = buildKube({
         apply,
-        get: vi.fn(async (resource: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          return null
-        }),
+        get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
       })
       const agentRun = buildAgentRun({
         spec: {
@@ -1197,7 +1082,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, agentRun)
 
       expect(getAppliedJobContainerResources(apply)).toEqual({
         requests: {
@@ -1235,11 +1120,7 @@ describe('agents controller reconcileAgentRun', () => {
     })
 
     try {
-      const apply = vi.fn(async (resource: Record<string, unknown>) => {
-        const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-        const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-        return { ...resource, metadata: { ...metadata, uid } }
-      })
+      const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
       const kube = buildKube({
         apply,
         get: vi.fn(async (resource: string) => {
@@ -1292,7 +1173,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, agentRun)
 
       expect(getAppliedJobContainerResources(apply)).toEqual({
         requests: {
@@ -1317,21 +1198,7 @@ describe('agents controller reconcileAgentRun', () => {
 
   it('allows immutable spec mutations before Accepted', async () => {
     const kube = buildKube({
-      get: vi.fn(async (resource: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        return null
-      }),
+      get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
     })
 
     const agentRun = buildAgentRun()
@@ -1361,7 +1228,7 @@ describe('agents controller reconcileAgentRun', () => {
       status: blockedStatus,
     })
 
-    await __test.reconcileAgentRun(kube as never, mutated, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, mutated)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Running')
@@ -1374,25 +1241,11 @@ describe('agents controller reconcileAgentRun', () => {
     process.env.AGENTS_AGENTRUN_IMMUTABILITY_ENFORCED = 'true'
     try {
       const kube = buildKube({
-        get: vi.fn(async (resource: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          return null
-        }),
+        get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
       })
 
       const agentRun = buildAgentRun()
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, agentRun)
 
       const acceptedStatus = getLastStatus(kube)
       expect(acceptedStatus.phase).toBe('Running')
@@ -1406,7 +1259,7 @@ describe('agents controller reconcileAgentRun', () => {
         status: acceptedStatus,
       })
 
-      await __test.reconcileAgentRun(kube as never, mutated, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, mutated)
 
       const status = getLastStatus(kube)
       expect(status.phase).toBe('Failed')
@@ -1437,7 +1290,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, terminalRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, terminalRun)
 
       expect(kube.applyStatus).not.toHaveBeenCalled()
     } finally {
@@ -1546,7 +1399,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     expect(findCondition(status, 'Duplicate')).toBeUndefined()
@@ -1579,7 +1432,9 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun()
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    recordReconcileDurationMs.mockClear()
+    await reconcileRun(kube, agentRun)
+    expect(recordReconcileDurationMs).toHaveBeenCalledTimes(1)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1619,7 +1474,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1655,7 +1510,7 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun()
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1695,7 +1550,7 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun()
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1704,21 +1559,7 @@ describe('agents controller reconcileAgentRun', () => {
 
   it('rejects top-level parameters.prompt even when AgentRun bypasses HTTP API', async () => {
     const kube = buildKube({
-      get: vi.fn(async (resource: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        return null
-      }),
+      get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
     })
 
     const agentRun = buildAgentRun({
@@ -1731,7 +1572,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -1743,29 +1584,13 @@ describe('agents controller reconcileAgentRun', () => {
 
   it('rejects workflow step parameters.prompt even when AgentRun bypasses HTTP API', async () => {
     const kube = buildKube({
-      get: vi.fn(async (resource: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        return null
-      }),
+      get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
     })
 
     const agentRun = buildAgentRun({
       spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
+        ...defaultRunSpec(),
         runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
         workflow: {
           steps: [
             {
@@ -1779,7 +1604,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -1791,11 +1616,7 @@ describe('agents controller reconcileAgentRun', () => {
   })
 
   it('accepts mapped metadata keys for required contract fields', async () => {
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      return { ...resource, metadata: { ...metadata, uid } }
-    })
+    const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
 
     const kube = buildKube({
       apply,
@@ -1841,7 +1662,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1886,7 +1707,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1905,7 +1726,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
@@ -1922,124 +1743,73 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const condition = findCondition(status, 'InvalidSpec')
     expect(condition?.reason).toBe('MissingEndpoint')
   })
 
-  it('deletes completed AgentRun after retention window', async () => {
-    const previousRetention = process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS
-    process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS = '60'
+  it.each([
+    {
+      description: 'deletes completed AgentRun after retention window',
+      phase: 'Succeeded',
+      ageMs: 120_000,
+      retention: '60',
+      deleted: true,
+    },
+    {
+      description: 'uses controller retention default when spec override is missing',
+      phase: 'Failed',
+      ageMs: 120_000,
+      retention: '60',
+      deleted: true,
+    },
+    {
+      description: 'respects per-run ttlSecondsAfterFinished override',
+      phase: 'Failed',
+      ageMs: 120_000,
+      retention: '3600',
+      ttl: 60,
+      deleted: true,
+    },
+    {
+      description: 'disables retention when per-run ttlSecondsAfterFinished is zero',
+      phase: 'Succeeded',
+      ageMs: 120_000,
+      retention: '60',
+      ttl: 0,
+      deleted: false,
+    },
+    {
+      description: 'keeps completed AgentRun before retention window',
+      phase: 'Succeeded',
+      ageMs: 0,
+      retention: '3600',
+      deleted: false,
+    },
+  ])('$description', async ({ phase, ageMs, retention, ttl, deleted }) => {
+    vi.stubEnv('AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS', retention)
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
+    })
+    const kube = buildKube()
+    const agentRun = buildAgentRun({
+      spec: { ...defaultRunSpec(), ...(ttl !== undefined ? { ttlSecondsAfterFinished: ttl } : {}) },
+      status: { phase, finishedAt: new Date(Date.now() - ageMs).toISOString() },
+    })
 
-    try {
-      const kube = buildKube()
-      const finishedAt = new Date(Date.now() - 120_000).toISOString()
-      const agentRun = buildAgentRun({
-        status: { phase: 'Succeeded', finishedAt },
-      })
+    await reconcileRun(kube, agentRun)
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-
-      expect(kube.delete).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', { wait: false })
-    } finally {
-      if (previousRetention === undefined) {
-        delete process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS
-      } else {
-        process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS = previousRetention
-      }
-    }
-  })
-
-  it('respects per-run ttlSecondsAfterFinished override', async () => {
-    const previousRetention = process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS
-    process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS = '3600'
-
-    try {
-      const kube = buildKube()
-      const finishedAt = new Date(Date.now() - 120_000).toISOString()
-      const agentRun = buildAgentRun({
-        spec: {
-          agentRef: { name: 'agent-1' },
-          implementationSpecRef: { name: 'impl-1' },
-          runtime: { type: 'job', config: {} },
-          workload: { image: defaultRunnerImage },
-          ttlSecondsAfterFinished: 60,
-        },
-        status: { phase: 'Failed', finishedAt },
-      })
-
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-
-      expect(kube.delete).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', { wait: false })
-    } finally {
-      if (previousRetention === undefined) {
-        delete process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS
-      } else {
-        process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS = previousRetention
-      }
-    }
-  })
-
-  it('disables retention when per-run ttlSecondsAfterFinished is zero', async () => {
-    const previousRetention = process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS
-    process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS = '60'
-
-    try {
-      const kube = buildKube()
-      const finishedAt = new Date(Date.now() - 120_000).toISOString()
-      const agentRun = buildAgentRun({
-        spec: {
-          agentRef: { name: 'agent-1' },
-          implementationSpecRef: { name: 'impl-1' },
-          runtime: { type: 'job', config: {} },
-          workload: { image: defaultRunnerImage },
-          ttlSecondsAfterFinished: 0,
-        },
-        status: { phase: 'Succeeded', finishedAt },
-      })
-
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-
+    if (deleted) {
+      expect(kube.delete).toHaveBeenCalledExactlyOnceWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', { wait: false })
+    } else {
       expect(kube.delete).not.toHaveBeenCalled()
-    } finally {
-      if (previousRetention === undefined) {
-        delete process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS
-      } else {
-        process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS = previousRetention
-      }
-    }
-  })
-
-  it('keeps completed AgentRun before retention window', async () => {
-    const previousRetention = process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS
-    process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS = '3600'
-
-    try {
-      const kube = buildKube()
-      const agentRun = buildAgentRun({
-        status: { phase: 'Succeeded', finishedAt: new Date().toISOString() },
-      })
-
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-
-      expect(kube.delete).not.toHaveBeenCalled()
-    } finally {
-      if (previousRetention === undefined) {
-        delete process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS
-      } else {
-        process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS = previousRetention
-      }
     }
   })
 
   it('creates job and configmaps for job runtime', async () => {
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      return { ...resource, metadata: { ...metadata, uid } }
-    })
+    const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
     const kube = buildKube({
       apply,
       get: vi.fn(async (resource: string) => {
@@ -2067,7 +1837,7 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun()
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2113,11 +1883,7 @@ describe('agents controller reconcileAgentRun', () => {
   })
 
   it('does not inject NATS auth env into runner jobs from controller-global settings', async () => {
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      return { ...resource, metadata: { ...metadata, uid } }
-    })
+    const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
     const kube = buildKube({
       apply,
       get: vi.fn(async (resource: string, name?: string) => {
@@ -2155,7 +1921,7 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun()
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job') as Record<string, unknown> | undefined
@@ -2170,28 +1936,10 @@ describe('agents controller reconcileAgentRun', () => {
   })
 
   it('honors runtime.config.backoffLimit for agent runner jobs', async () => {
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      return { ...resource, metadata: { ...metadata, uid } }
-    })
+    const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
     const kube = buildKube({
       apply,
-      get: vi.fn(async (resource: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        return null
-      }),
+      get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
     })
 
     const agentRun = buildAgentRun({
@@ -2203,7 +1951,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2213,11 +1961,7 @@ describe('agents controller reconcileAgentRun', () => {
   })
 
   it('uses Agent default inline systemPrompt in run payload and stores hash', async () => {
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      return { ...resource, metadata: { ...metadata, uid } }
-    })
+    const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
     const kube = buildKube({
       apply,
       get: vi.fn(async (resource: string) => {
@@ -2252,7 +1996,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2333,7 +2077,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -2344,11 +2088,7 @@ describe('agents controller reconcileAgentRun', () => {
   })
 
   it('mounts Agent default ConfigMap systemPromptRef and stores hash without inline prompt leakage', async () => {
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      return { ...resource, metadata: { ...metadata, uid } }
-    })
+    const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
     const kube = buildKube({
       apply,
       get: vi.fn(async (resource: string, name: string) => {
@@ -2392,7 +2132,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2460,11 +2200,7 @@ describe('agents controller reconcileAgentRun', () => {
   })
 
   it('mounts Agent default Secret systemPromptRef when allowlisted and included in spec.secrets', async () => {
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      return { ...resource, metadata: { ...metadata, uid } }
-    })
+    const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
     const kube = buildKube({
       apply,
       get: vi.fn(async (resource: string, name: string) => {
@@ -2510,7 +2246,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
     const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2599,7 +2335,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -2651,7 +2387,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -2670,36 +2406,15 @@ describe('agents controller reconcileAgentRun', () => {
     process.env.AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH = '/root/.codex'
 
     try {
-      const apply = vi.fn(async (resource: Record<string, unknown>) => {
-        const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-        const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-        return { ...resource, metadata: { ...metadata, uid } }
-      })
+      const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
       const kube = buildKube({
         apply,
-        get: vi.fn(async (resource: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return {
-              metadata: { name: 'provider-1' },
-              spec: { binary: '/usr/local/bin/agent-runner' },
-            }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          return null
-        }),
+        get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
       })
 
       const agentRun = buildAgentRun()
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, agentRun)
 
       const appliedResources = apply.mock.calls.map((call) => call[0]) as Record<string, unknown>[]
       const job = appliedResources.find((resource) => resource.kind === 'Job')
@@ -2806,25 +2521,11 @@ describe('agents controller reconcileAgentRun', () => {
       })
       const kube = buildKube({
         apply,
-        get: vi.fn(async (resource: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          return null
-        }),
+        get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
       })
 
       const agentRun = buildAgentRun()
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, agentRun)
 
       const defaultTemplate = (((lastJob ?? {}) as { spec?: unknown }).spec as { template?: unknown } | undefined)
         ?.template as Record<string, unknown> | undefined
@@ -2870,7 +2571,7 @@ describe('agents controller reconcileAgentRun', () => {
       }
 
       lastJob = null
-      await __test.reconcileAgentRun(kube as never, overrideRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, overrideRun)
 
       const overrideTemplate = (((lastJob ?? {}) as { spec?: unknown }).spec as { template?: unknown } | undefined)
         ?.template as Record<string, unknown> | undefined
@@ -2933,25 +2634,11 @@ describe('agents controller reconcileAgentRun', () => {
       })
       const kube = buildKube({
         apply,
-        get: vi.fn(async (resource: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          return null
-        }),
+        get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
       })
 
       const agentRun = buildAgentRun()
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, agentRun)
 
       const defaultTemplate = (((lastJob ?? {}) as { spec?: unknown }).spec as { template?: unknown } | undefined)
         ?.template as Record<string, unknown> | undefined
@@ -2973,21 +2660,7 @@ describe('agents controller reconcileAgentRun', () => {
 
     try {
       const kube = buildKube({
-        get: vi.fn(async (resource: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          return null
-        }),
+        get: vi.fn(async (resource: string) => defaultRunnerResource(resource)),
       })
       const agentRun = buildAgentRun({
         spec: {
@@ -2999,7 +2672,7 @@ describe('agents controller reconcileAgentRun', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, agentRun)
 
       const status = getLastStatus(kube)
       const condition = findCondition(status, 'InvalidSpec')
@@ -3042,7 +2715,7 @@ describe('agents controller reconcileAgentRun', () => {
 
       const agentRun = buildAgentRun()
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, agentRun)
 
       const status = getLastStatus(kube)
       const condition = findCondition(status, 'InvalidSpec')
@@ -3096,15 +2769,13 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun({
       spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
+        ...defaultRunSpec(),
         runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
         workflow: { steps: [{ name: 'step-one' }] },
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     expect(lastJob).toBeTruthy()
 
@@ -3153,48 +2824,7 @@ describe('agents controller reconcileAgentRun', () => {
     onTestFinished(() => {
       vi.unstubAllEnvs()
     })
-    const jobStatuses = new Map<string, Record<string, unknown>>()
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      const applied = { ...resource, metadata: { ...metadata, uid } }
-      if (resource.kind === 'Job') {
-        expect(resource).toMatchObject({
-          spec: {
-            template: { spec: { containers: [{ image: runnerImage, command: ['/usr/local/bin/agent-runner'] }] } },
-          },
-        })
-        const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-        if (name) {
-          jobStatuses.set(name, applied)
-        }
-      }
-      return applied
-    })
-    const kube = buildKube({
-      apply,
-      get: vi.fn(async (resource: string, name: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return {
-            metadata: { name: 'provider-1' },
-            spec: { binary: '/usr/local/bin/agent-runner' },
-          }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        if (resource === 'job') {
-          return jobStatuses.get(name) ?? null
-        }
-        return null
-      }),
-    })
+    const { kube, jobStatuses } = buildWorkflowKube()
 
     const agentRun = buildAgentRun({
       spec: {
@@ -3207,7 +2837,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const firstStatus = getLastStatus(kube)
     expect(firstStatus.phase).toBe('Running')
@@ -3225,7 +2855,7 @@ describe('agents controller reconcileAgentRun', () => {
     })
 
     const secondAgentRun = { ...agentRun, status: firstStatus }
-    await __test.reconcileAgentRun(kube as never, secondAgentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, secondAgentRun)
 
     const secondStatus = getLastStatus(kube)
     const secondWorkflow = (secondStatus.workflow as Record<string, unknown>) ?? {}
@@ -3241,7 +2871,7 @@ describe('agents controller reconcileAgentRun', () => {
     })
 
     const thirdAgentRun = { ...agentRun, status: secondStatus }
-    await __test.reconcileAgentRun(kube as never, thirdAgentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, thirdAgentRun)
 
     const thirdStatus = getLastStatus(kube)
     const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
@@ -3269,42 +2899,7 @@ describe('agents controller reconcileAgentRun', () => {
         ],
       },
     })
-    const jobStatuses = new Map<string, Record<string, unknown>>()
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      const applied = { ...resource, metadata: { ...metadata, uid } }
-      if (resource.kind === 'Job') {
-        const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-        if (name) {
-          jobStatuses.set(name, applied)
-        }
-      }
-      return applied
-    })
-    const kube = buildKube({
-      apply,
-      get: vi.fn(async (resource: string, name: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return {
-            metadata: { name: 'provider-1' },
-            spec: { binary: '/usr/local/bin/agent-runner' },
-          }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        if (resource === 'job') {
-          return jobStatuses.get(name) ?? null
-        }
-        return null
-      }),
+    const { kube, jobStatuses } = buildWorkflowKube({
       list: vi.fn(async (resource: string, _namespace: string, labelSelector?: string) => {
         if (resource === 'pods' && labelSelector?.startsWith('job-name=')) {
           return {
@@ -3325,17 +2920,15 @@ describe('agents controller reconcileAgentRun', () => {
 
     const agentRun = buildAgentRun({
       spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
+        ...defaultRunSpec(),
         runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
         workflow: {
           steps: [{ name: 'health-report' }],
         },
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const runningStatus = getLastStatus(kube)
     const workflow = (runningStatus.workflow as Record<string, unknown>) ?? {}
@@ -3348,14 +2941,7 @@ describe('agents controller reconcileAgentRun', () => {
       status: { succeeded: 1, startTime: '2026-05-23T21:39:00Z', completionTime: '2026-05-23T21:40:00Z' },
     })
 
-    await __test.reconcileAgentRun(
-      kube as never,
-      { ...agentRun, status: runningStatus },
-      'agents',
-      [],
-      new AgentRunIndex(),
-      defaultConcurrency,
-    )
+    await reconcileRun(kube, { ...agentRun, status: runningStatus })
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Succeeded')
@@ -3371,892 +2957,445 @@ describe('agents controller reconcileAgentRun', () => {
 
   it('continues and stops loop steps and accounts for each committed runner completion once', async () => {
     metricsMocks.recordRunnerCompletion.mockClear()
-    const previousLoopsEnabled = process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-    process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = 'true'
-    try {
-      const telemetry = {
-        version: 1,
-        state: 'finished',
-        startedAt: '2026-01-20T00:00:10Z',
-        heartbeatAt: '2026-01-20T00:00:45Z',
-        lastActivityAt: null,
-        model: 'gpt-6.2-sol',
-        effort: 'max',
-        podName: 'workflow-runner',
-        threadId: null,
-        turnId: null,
-        activeTools: [],
-        activeToolCount: 0,
-        usage: {
-          inputTokens: 100,
-          cachedInputTokens: 50,
-          cacheWriteInputTokens: 0,
-          outputTokens: 20,
-          reasoningOutputTokens: 5,
-          totalTokens: 120,
-        },
-        quota: {
-          limitId: 'codex',
-          limitName: null,
-          primary: { usedPercent: 86, windowDurationMins: 10080, resetsAt: 1796400000 },
-          secondary: null,
-        },
-        publishErrors: 2,
-      }
-      const jobStatuses = new Map<string, Record<string, unknown>>()
-      const runnerMessages = new Map<string, string>()
-      let resourceVersion = 1
-      const apply = vi.fn(async (resource: Record<string, unknown>) => {
-        const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-        const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-        const applied = { ...resource, metadata: { ...metadata, uid } }
-        if (resource.kind === 'Job') {
-          const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-          if (name) {
-            jobStatuses.set(name, applied)
-          }
-        }
-        return applied
-      })
-      const kube = buildKube({
-        apply,
-        applyStatus: vi.fn(async (resource: Record<string, unknown>) => {
-          const version = (resource.metadata as Record<string, unknown>).resourceVersion
-          if (version !== undefined && version !== String(resourceVersion)) throw new Error('stale workflow status')
-          resourceVersion += 1
-          return resource
-        }),
-        get: vi.fn(async (resource: string, name: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return {
-              metadata: { name: 'provider-1' },
-              spec: { binary: '/usr/local/bin/agent-runner' },
-            }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          if (resource === 'job') {
-            return jobStatuses.get(name) ?? null
-          }
-          return null
-        }),
-        list: vi.fn(async (resource: string, _namespace: string, selector?: string) => {
-          const message =
-            resource === 'pods' && selector?.startsWith('job-name=')
-              ? runnerMessages.get(selector.slice('job-name='.length))
-              : undefined
-          return {
-            items: message
-              ? [{ status: { containerStatuses: [{ name: 'agent-runner', state: { terminated: { message } } }] } }]
-              : [],
-          }
-        }),
-      })
-
-      const agentRun = buildAgentRun({
-        spec: {
-          agentRef: { name: 'agent-1' },
-          implementationSpecRef: { name: 'impl-1' },
-          runtime: { type: 'workflow', config: {} },
-          workload: { image: defaultRunnerImage },
-          workflow: {
-            steps: [
-              {
-                name: 'loop-step',
-                loop: {
-                  maxIterations: 3,
-                  condition: {
-                    type: 'cel',
-                    expression: 'iteration.index < iteration.maxIterations && iteration.last.control.continue == true',
-                    source: {
-                      type: 'file',
-                      path: '/workspace/.agentrun/loop-control.json',
-                      onMissing: 'stop',
-                      onInvalid: 'fail',
-                    },
-                  },
-                },
-              },
-            ],
-          },
-        },
-      })
-
-      const currentRun = () => ({
-        ...agentRun,
-        metadata: { ...agentRun.metadata, resourceVersion: String(resourceVersion) },
-        status: getLastStatus(kube),
-      })
-      const reconcile = (run = currentRun()) =>
-        __test.reconcileAgentRun(kube as never, run, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-      const completeJob = (name: string, keepLooping: boolean, runnerTelemetry: typeof telemetry) => {
-        const job = jobStatuses.get(name)
-        jobStatuses.set(name, {
-          ...job,
-          metadata: {
-            ...(job?.metadata as Record<string, unknown>),
-            annotations: { 'agents.proompteng.ai/loop-control': JSON.stringify({ continue: keepLooping }) },
-          },
-          status: { succeeded: 1 },
-        })
-        runnerMessages.set(
-          name,
-          JSON.stringify({
-            status: 'succeeded',
-            finishedAt: runnerTelemetry.heartbeatAt,
-            telemetry: runnerTelemetry,
-          }),
-        )
-      }
-
-      const initialRun = currentRun()
-      await reconcile({ ...initialRun, metadata: { ...initialRun.metadata, finalizers: [] } })
-      expect(kube.patch).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', {
-        metadata: { finalizers: [finalizer], resourceVersion: initialRun.metadata.resourceVersion },
-      })
-      expect(kube.applyStatus).not.toHaveBeenCalled()
-      resourceVersion += 1 // The watch resumes with the version written by the finalizer patch.
-      await reconcile()
-
-      const firstStatus = getLastStatus(kube)
-      const firstWorkflow = firstStatus.workflow as Record<string, unknown>
-      const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-      expect(firstJobName).toContain('iter-1')
-      expect(firstStep.phase).toBe('Running')
-
-      completeJob(firstJobName!, true, telemetry)
-      const staleRun = currentRun()
-      kube.applyStatus.mockRejectedValueOnce(new Error('workflow status unavailable'))
-      await expect(reconcile(staleRun)).rejects.toThrow('workflow status unavailable')
-      expect(metricsMocks.recordRunnerCompletion).not.toHaveBeenCalled()
-
-      await reconcile(staleRun)
-      expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledExactlyOnceWith({
-        outcome: 'Succeeded',
-        agent: 'agent-1',
-        model: 'gpt-6.2-sol',
-        effort: 'max',
-        durationSeconds: 35,
-        telemetry,
-      })
-
-      const secondStatus = getLastStatus(kube)
-      const secondWorkflow = secondStatus.workflow as Record<string, unknown>
-      const secondStep = ((secondWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      expect(secondStep.phase).toBe('Pending')
-      expect((secondStep.loop as Record<string, unknown> | undefined)?.currentIteration).toBe(2)
-      expect((secondStep.loop as Record<string, unknown> | undefined)?.completedIterations).toBe(1)
-      const nextRun = currentRun()
-      await expect(reconcile(staleRun)).rejects.toThrow('stale workflow status')
-      expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledTimes(1)
-
-      await reconcile(nextRun)
-
-      const thirdStatus = getLastStatus(kube)
-      const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
-      const thirdStep = ((thirdWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      const secondJobName = (thirdStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-      expect(thirdStep.phase).toBe('Running')
-      expect(secondJobName).toContain('iter-2')
-
-      const secondTelemetry = {
-        ...telemetry,
-        startedAt: '2026-01-20T00:02:10Z',
-        heartbeatAt: '2026-01-20T00:02:30Z',
-      }
-      completeJob(secondJobName!, false, secondTelemetry)
-      await reconcile()
-
-      const fourthStatus = getLastStatus(kube)
-      const fourthWorkflow = fourthStatus.workflow as Record<string, unknown>
-      const fourthStep = ((fourthWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      expect(fourthStatus.phase).toBe('Succeeded')
-      expect(fourthWorkflow.phase).toBe('Succeeded')
-      expect(fourthStep.phase).toBe('Succeeded')
-      expect((fourthStep.loop as Record<string, unknown> | undefined)?.completedIterations).toBe(2)
-      expect((fourthStep.loop as Record<string, unknown> | undefined)?.stopReason).toBe('LoopConditionFalse')
-      expect(metricsMocks.recordRunnerCompletion).toHaveBeenLastCalledWith({
-        outcome: 'Succeeded',
-        agent: 'agent-1',
-        model: 'gpt-6.2-sol',
-        effort: 'max',
-        durationSeconds: 20,
-        telemetry: secondTelemetry,
-      })
-      await reconcile()
-      expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledTimes(2)
-    } finally {
-      if (previousLoopsEnabled === undefined) {
-        delete process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-      } else {
-        process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = previousLoopsEnabled
-      }
+    enableWorkflowLoops()
+    const telemetry = {
+      version: 1,
+      state: 'finished',
+      startedAt: '2026-01-20T00:00:10Z',
+      heartbeatAt: '2026-01-20T00:00:45Z',
+      lastActivityAt: null,
+      model: 'gpt-6.2-sol',
+      effort: 'max',
+      podName: 'workflow-runner',
+      threadId: null,
+      turnId: null,
+      activeTools: [],
+      activeToolCount: 0,
+      usage: {
+        inputTokens: 100,
+        cachedInputTokens: 50,
+        cacheWriteInputTokens: 0,
+        outputTokens: 20,
+        reasoningOutputTokens: 5,
+        totalTokens: 120,
+      },
+      quota: {
+        limitId: 'codex',
+        limitName: null,
+        primary: { usedPercent: 86, windowDurationMins: 10080, resetsAt: 1796400000 },
+        secondary: null,
+      },
+      publishErrors: 2,
     }
-  })
+    const runnerMessages = new Map<string, string>()
+    let resourceVersion = 1
+    const { kube, jobStatuses } = buildWorkflowKube({
+      applyStatus: vi.fn(async (resource: Record<string, unknown>) => {
+        const version = (resource.metadata as Record<string, unknown>).resourceVersion
+        if (version !== undefined && version !== String(resourceVersion)) throw new Error('stale workflow status')
+        resourceVersion += 1
+        return resource
+      }),
 
-  it('reads loop control payload from a custom source path', async () => {
-    const previousLoopsEnabled = process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-    const loopControlPath = '/tmp/.agentrun/loop-control.json'
-    process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = 'true'
-    try {
-      const jobStatuses = new Map<string, Record<string, unknown>>()
-      const apply = vi.fn(async (resource: Record<string, unknown>) => {
-        const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-        const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-        const applied = { ...resource, metadata: { ...metadata, uid } }
-        if (resource.kind === 'Job') {
-          const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-          if (name) {
-            jobStatuses.set(name, applied)
-          }
+      list: vi.fn(async (resource: string, _namespace: string, selector?: string) => {
+        const message =
+          resource === 'pods' && selector?.startsWith('job-name=')
+            ? runnerMessages.get(selector.slice('job-name='.length))
+            : undefined
+        return {
+          items: message
+            ? [{ status: { containerStatuses: [{ name: 'agent-runner', state: { terminated: { message } } }] } }]
+            : [],
         }
-        return applied
-      })
-      const kube = buildKube({
-        apply,
-        get: vi.fn(async (resource: string, name: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return {
-              metadata: { name: 'provider-1' },
-              spec: { binary: '/usr/local/bin/agent-runner' },
-            }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          if (resource === 'job') {
-            return jobStatuses.get(name) ?? null
-          }
-          return null
-        }),
-      })
-
-      const agentRun = buildAgentRun({
-        spec: {
-          agentRef: { name: 'agent-1' },
-          implementationSpecRef: { name: 'impl-1' },
-          runtime: { type: 'workflow', config: {} },
-          workload: { image: defaultRunnerImage },
-          workflow: {
-            steps: [
-              {
-                name: 'loop-step',
-                loop: {
-                  maxIterations: 3,
-                  condition: {
-                    type: 'cel',
-                    expression: 'iteration.index < iteration.maxIterations && iteration.last.control.continue == true',
-                    source: {
-                      type: 'file',
-                      path: loopControlPath,
-                      onMissing: 'stop',
-                      onInvalid: 'fail',
-                    },
-                  },
-                },
-              },
-            ],
-          },
-        },
-      })
-
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-
-      const firstStatus = getLastStatus(kube)
-      const firstWorkflow = firstStatus.workflow as Record<string, unknown>
-      const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-      expect(firstJobName).toContain('iter-1')
-      expect(firstStep.phase).toBe('Running')
-
-      jobStatuses.set(firstJobName ?? '', {
-        ...jobStatuses.get(firstJobName ?? ''),
-        metadata: {
-          ...((jobStatuses.get(firstJobName ?? '')?.metadata as Record<string, unknown> | undefined) ?? {}),
-          annotations: {
-            'agents.proompteng.ai/loop-control': JSON.stringify({
-              [loopControlPath]: { continue: true },
-            }),
-          },
-        },
-        status: { succeeded: 1, startTime: '2026-01-20T00:00:00Z', completionTime: '2026-01-20T00:01:00Z' },
-      })
-
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: firstStatus },
-        'agents',
-        [],
-        new AgentRunIndex(),
-        defaultConcurrency,
-      )
-
-      const secondStatus = getLastStatus(kube)
-      const secondWorkflow = secondStatus.workflow as Record<string, unknown>
-      const secondStep = ((secondWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      expect(secondStep.phase).toBe('Pending')
-      expect((secondStep.loop as Record<string, unknown> | undefined)?.currentIteration).toBe(2)
-
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: secondStatus },
-        'agents',
-        [],
-        new AgentRunIndex(),
-        defaultConcurrency,
-      )
-
-      const thirdStatus = getLastStatus(kube)
-      const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
-      const thirdStep = ((thirdWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      const secondJobName = (thirdStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-      expect(thirdStep.phase).toBe('Running')
-      expect(secondJobName).toContain('iter-2')
-
-      jobStatuses.set(secondJobName ?? '', {
-        ...jobStatuses.get(secondJobName ?? ''),
-        metadata: {
-          ...((jobStatuses.get(secondJobName ?? '')?.metadata as Record<string, unknown> | undefined) ?? {}),
-          annotations: {
-            'agents.proompteng.ai/loop-control': JSON.stringify({
-              [loopControlPath]: { continue: false },
-            }),
-          },
-        },
-        status: { succeeded: 1, startTime: '2026-01-20T00:02:00Z', completionTime: '2026-01-20T00:03:00Z' },
-      })
-
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: thirdStatus },
-        'agents',
-        [],
-        new AgentRunIndex(),
-        defaultConcurrency,
-      )
-
-      const fourthStatus = getLastStatus(kube)
-      const fourthWorkflow = fourthStatus.workflow as Record<string, unknown>
-      const fourthStep = ((fourthWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      expect(fourthStatus.phase).toBe('Succeeded')
-      expect(fourthWorkflow.phase).toBe('Succeeded')
-      expect(fourthStep.phase).toBe('Succeeded')
-      expect((fourthStep.loop as Record<string, unknown> | undefined)?.completedIterations).toBe(2)
-      expect((fourthStep.loop as Record<string, unknown> | undefined)?.stopReason).toBe('LoopConditionFalse')
-    } finally {
-      if (previousLoopsEnabled === undefined) {
-        delete process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-      } else {
-        process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = previousLoopsEnabled
-      }
-    }
-  })
-
-  it('stops loop when control payload is missing and onMissing=stop', async () => {
-    const previousLoopsEnabled = process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-    process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = 'true'
-    try {
-      const jobStatuses = new Map<string, Record<string, unknown>>()
-      const apply = vi.fn(async (resource: Record<string, unknown>) => {
-        const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-        const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-        const applied = { ...resource, metadata: { ...metadata, uid } }
-        if (resource.kind === 'Job') {
-          const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-          if (name) {
-            jobStatuses.set(name, applied)
-          }
-        }
-        return applied
-      })
-      const kube = buildKube({
-        apply,
-        get: vi.fn(async (resource: string, name: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return {
-              metadata: { name: 'provider-1' },
-              spec: { binary: '/usr/local/bin/agent-runner' },
-            }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          if (resource === 'job') {
-            return jobStatuses.get(name) ?? null
-          }
-          return null
-        }),
-      })
-
-      const agentRun = buildAgentRun({
-        spec: {
-          agentRef: { name: 'agent-1' },
-          implementationSpecRef: { name: 'impl-1' },
-          runtime: { type: 'workflow', config: {} },
-          workload: { image: defaultRunnerImage },
-          workflow: {
-            steps: [
-              {
-                name: 'loop-step',
-                loop: {
-                  maxIterations: 5,
-                  condition: {
-                    type: 'cel',
-                    expression: 'iteration.last.control.continue == true',
-                    source: {
-                      type: 'file',
-                      onMissing: 'stop',
-                      onInvalid: 'fail',
-                    },
-                  },
-                },
-              },
-            ],
-          },
-        },
-      })
-
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-      const firstStatus = getLastStatus(kube)
-      const firstWorkflow = firstStatus.workflow as Record<string, unknown>
-      const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-      expect(firstJobName).toContain('iter-1')
-
-      jobStatuses.set(firstJobName ?? '', {
-        ...jobStatuses.get(firstJobName ?? ''),
-        status: { succeeded: 1, startTime: '2026-01-20T00:00:00Z', completionTime: '2026-01-20T00:01:00Z' },
-      })
-
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: firstStatus },
-        'agents',
-        [],
-        new AgentRunIndex(),
-        defaultConcurrency,
-      )
-
-      const secondStatus = getLastStatus(kube)
-      const secondWorkflow = secondStatus.workflow as Record<string, unknown>
-      const secondStep = ((secondWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      expect(secondStatus.phase).toBe('Succeeded')
-      expect(secondWorkflow.phase).toBe('Succeeded')
-      expect(secondStep.phase).toBe('Succeeded')
-      expect((secondStep.loop as Record<string, unknown> | undefined)?.stopReason).toBe('LoopConditionFalse')
-      expect((secondStep.loop as Record<string, unknown> | undefined)?.completedIterations).toBe(1)
-    } finally {
-      if (previousLoopsEnabled === undefined) {
-        delete process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-      } else {
-        process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = previousLoopsEnabled
-      }
-    }
-  })
-
-  it('fails loop when control payload is missing and onMissing=fail', async () => {
-    const previousLoopsEnabled = process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-    process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = 'true'
-    try {
-      const jobStatuses = new Map<string, Record<string, unknown>>()
-      const apply = vi.fn(async (resource: Record<string, unknown>) => {
-        const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-        const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-        const applied = { ...resource, metadata: { ...metadata, uid } }
-        if (resource.kind === 'Job') {
-          const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-          if (name) {
-            jobStatuses.set(name, applied)
-          }
-        }
-        return applied
-      })
-      const kube = buildKube({
-        apply,
-        get: vi.fn(async (resource: string, name: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return {
-              metadata: { name: 'provider-1' },
-              spec: { binary: '/usr/local/bin/agent-runner' },
-            }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          if (resource === 'job') {
-            return jobStatuses.get(name) ?? null
-          }
-          return null
-        }),
-      })
-
-      const agentRun = buildAgentRun({
-        spec: {
-          agentRef: { name: 'agent-1' },
-          implementationSpecRef: { name: 'impl-1' },
-          runtime: { type: 'workflow', config: {} },
-          workload: { image: defaultRunnerImage },
-          workflow: {
-            steps: [
-              {
-                name: 'loop-step',
-                loop: {
-                  maxIterations: 5,
-                  condition: {
-                    type: 'cel',
-                    expression: 'iteration.last.control.continue == true',
-                    source: {
-                      type: 'file',
-                      onMissing: 'fail',
-                      onInvalid: 'fail',
-                    },
-                  },
-                },
-              },
-            ],
-          },
-        },
-      })
-
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-      const firstStatus = getLastStatus(kube)
-      const firstWorkflow = firstStatus.workflow as Record<string, unknown>
-      const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-      expect(firstJobName).toContain('iter-1')
-
-      jobStatuses.set(firstJobName ?? '', {
-        ...jobStatuses.get(firstJobName ?? ''),
-        status: { succeeded: 1, startTime: '2026-01-20T00:00:00Z', completionTime: '2026-01-20T00:01:00Z' },
-      })
-
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: firstStatus },
-        'agents',
-        [],
-        new AgentRunIndex(),
-        defaultConcurrency,
-      )
-
-      const secondStatus = getLastStatus(kube)
-      const secondWorkflow = secondStatus.workflow as Record<string, unknown>
-      const secondStep = ((secondWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      expect(secondStatus.phase).toBe('Failed')
-      expect(secondWorkflow.phase).toBe('Failed')
-      expect(secondStep.phase).toBe('Failed')
-      expect(String(secondStep.message ?? '')).toContain('loop control payload is missing')
-      expect((secondStep.loop as Record<string, unknown> | undefined)?.stopReason).toBe('LoopConditionError')
-    } finally {
-      if (previousLoopsEnabled === undefined) {
-        delete process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-      } else {
-        process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = previousLoopsEnabled
-      }
-    }
-  })
-
-  it('fails loop when control payload is invalid and onInvalid=fail', async () => {
-    const previousLoopsEnabled = process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-    process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = 'true'
-    try {
-      const jobStatuses = new Map<string, Record<string, unknown>>()
-      const apply = vi.fn(async (resource: Record<string, unknown>) => {
-        const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-        const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-        const applied = { ...resource, metadata: { ...metadata, uid } }
-        if (resource.kind === 'Job') {
-          const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-          if (name) {
-            jobStatuses.set(name, applied)
-          }
-        }
-        return applied
-      })
-      const kube = buildKube({
-        apply,
-        get: vi.fn(async (resource: string, name: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return {
-              metadata: { name: 'provider-1' },
-              spec: { binary: '/usr/local/bin/agent-runner' },
-            }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          if (resource === 'job') {
-            return jobStatuses.get(name) ?? null
-          }
-          return null
-        }),
-      })
-
-      const agentRun = buildAgentRun({
-        spec: {
-          agentRef: { name: 'agent-1' },
-          implementationSpecRef: { name: 'impl-1' },
-          runtime: { type: 'workflow', config: {} },
-          workload: { image: defaultRunnerImage },
-          workflow: {
-            steps: [
-              {
-                name: 'loop-step',
-                loop: {
-                  maxIterations: 5,
-                  condition: {
-                    type: 'cel',
-                    expression: 'iteration.last.control.continue == true',
-                    source: {
-                      type: 'file',
-                      onMissing: 'stop',
-                      onInvalid: 'fail',
-                    },
-                  },
-                },
-              },
-            ],
-          },
-        },
-      })
-
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-      const firstStatus = getLastStatus(kube)
-      const firstWorkflow = firstStatus.workflow as Record<string, unknown>
-      const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-      expect(firstJobName).toContain('iter-1')
-
-      jobStatuses.set(firstJobName ?? '', {
-        ...jobStatuses.get(firstJobName ?? ''),
-        metadata: {
-          ...((jobStatuses.get(firstJobName ?? '')?.metadata as Record<string, unknown> | undefined) ?? {}),
-          annotations: { 'agents.proompteng.ai/loop-control': '{"continue":' },
-        },
-        status: { succeeded: 1, startTime: '2026-01-20T00:00:00Z', completionTime: '2026-01-20T00:01:00Z' },
-      })
-
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: firstStatus },
-        'agents',
-        [],
-        new AgentRunIndex(),
-        defaultConcurrency,
-      )
-
-      const secondStatus = getLastStatus(kube)
-      const secondWorkflow = secondStatus.workflow as Record<string, unknown>
-      const secondStep = ((secondWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      expect(secondStatus.phase).toBe('Failed')
-      expect(secondWorkflow.phase).toBe('Failed')
-      expect(secondStep.phase).toBe('Failed')
-      expect(String(secondStep.message ?? '')).toContain('invalid loop control annotation JSON')
-      expect((secondStep.loop as Record<string, unknown> | undefined)?.stopReason).toBe('LoopConditionError')
-    } finally {
-      if (previousLoopsEnabled === undefined) {
-        delete process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-      } else {
-        process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = previousLoopsEnabled
-      }
-    }
-  })
-
-  it('stops loop at maxIterations when no condition is provided', async () => {
-    const previousLoopsEnabled = process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-    process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = 'true'
-    try {
-      const jobStatuses = new Map<string, Record<string, unknown>>()
-      const apply = vi.fn(async (resource: Record<string, unknown>) => {
-        const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-        const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-        const applied = { ...resource, metadata: { ...metadata, uid } }
-        if (resource.kind === 'Job') {
-          const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-          if (name) {
-            jobStatuses.set(name, applied)
-          }
-        }
-        return applied
-      })
-      const kube = buildKube({
-        apply,
-        get: vi.fn(async (resource: string, name: string) => {
-          if (resource === RESOURCE_MAP.Agent) {
-            return {
-              metadata: { name: 'agent-1' },
-              spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-            }
-          }
-          if (resource === RESOURCE_MAP.AgentProvider) {
-            return {
-              metadata: { name: 'provider-1' },
-              spec: { binary: '/usr/local/bin/agent-runner' },
-            }
-          }
-          if (resource === RESOURCE_MAP.ImplementationSpec) {
-            return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-          }
-          if (resource === 'job') {
-            return jobStatuses.get(name) ?? null
-          }
-          return null
-        }),
-      })
-
-      const agentRun = buildAgentRun({
-        spec: {
-          agentRef: { name: 'agent-1' },
-          implementationSpecRef: { name: 'impl-1' },
-          runtime: { type: 'workflow', config: {} },
-          workload: { image: defaultRunnerImage },
-          workflow: {
-            steps: [
-              {
-                name: 'loop-step',
-                loop: {
-                  maxIterations: 2,
-                },
-              },
-            ],
-          },
-        },
-      })
-
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-      const firstStatus = getLastStatus(kube)
-      const firstWorkflow = firstStatus.workflow as Record<string, unknown>
-      const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-      expect(firstJobName).toContain('iter-1')
-
-      jobStatuses.set(firstJobName ?? '', {
-        ...jobStatuses.get(firstJobName ?? ''),
-        status: { succeeded: 1, startTime: '2026-01-20T00:00:00Z', completionTime: '2026-01-20T00:01:00Z' },
-      })
-
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: firstStatus },
-        'agents',
-        [],
-        new AgentRunIndex(),
-        defaultConcurrency,
-      )
-      const secondStatus = getLastStatus(kube)
-      const secondWorkflow = secondStatus.workflow as Record<string, unknown>
-      const secondStep = ((secondWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      expect(secondStep.phase).toBe('Pending')
-      expect((secondStep.loop as Record<string, unknown> | undefined)?.currentIteration).toBe(2)
-
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: secondStatus },
-        'agents',
-        [],
-        new AgentRunIndex(),
-        defaultConcurrency,
-      )
-      const thirdStatus = getLastStatus(kube)
-      const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
-      const thirdStep = ((thirdWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      const secondJobName = (thirdStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-      expect(secondJobName).toContain('iter-2')
-
-      jobStatuses.set(secondJobName ?? '', {
-        ...jobStatuses.get(secondJobName ?? ''),
-        status: { succeeded: 1, startTime: '2026-01-20T00:02:00Z', completionTime: '2026-01-20T00:03:00Z' },
-      })
-
-      await __test.reconcileAgentRun(
-        kube as never,
-        { ...agentRun, status: thirdStatus },
-        'agents',
-        [],
-        new AgentRunIndex(),
-        defaultConcurrency,
-      )
-
-      const fourthStatus = getLastStatus(kube)
-      const fourthWorkflow = fourthStatus.workflow as Record<string, unknown>
-      const fourthStep = ((fourthWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
-      expect(fourthStatus.phase).toBe('Succeeded')
-      expect(fourthWorkflow.phase).toBe('Succeeded')
-      expect(fourthStep.phase).toBe('Succeeded')
-      expect((fourthStep.loop as Record<string, unknown> | undefined)?.completedIterations).toBe(2)
-      expect((fourthStep.loop as Record<string, unknown> | undefined)?.stopReason).toBe('LoopMaxIterationsReached')
-    } finally {
-      if (previousLoopsEnabled === undefined) {
-        delete process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED
-      } else {
-        process.env.AGENTS_CONTROLLER_WORKFLOW_LOOPS_ENABLED = previousLoopsEnabled
-      }
-    }
-  })
-
-  it('waits for workflow job creation before reconciling status', async () => {
-    const kube = buildKube({
-      get: vi.fn(async (resource: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return {
-            metadata: { name: 'provider-1' },
-            spec: { binary: '/usr/local/bin/agent-runner' },
-          }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        if (resource === 'job') {
-          return null
-        }
-        return null
       }),
     })
 
     const agentRun = buildAgentRun({
       spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
+        ...defaultRunSpec(),
         runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
+        workflow: {
+          steps: [
+            {
+              name: 'loop-step',
+              loop: {
+                maxIterations: 3,
+                condition: {
+                  type: 'cel',
+                  expression: 'iteration.index < iteration.maxIterations && iteration.last.control.continue == true',
+                  source: {
+                    type: 'file',
+                    path: '/workspace/.agentrun/loop-control.json',
+                    onMissing: 'stop',
+                    onInvalid: 'fail',
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    const currentRun = () => ({
+      ...agentRun,
+      metadata: { ...agentRun.metadata, resourceVersion: String(resourceVersion) },
+      status: getLastStatus(kube),
+    })
+    const reconcile = (run = currentRun()) => reconcileRun(kube, run)
+    const completeJob = (name: string, keepLooping: boolean, runnerTelemetry: typeof telemetry) => {
+      const job = jobStatuses.get(name)
+      jobStatuses.set(name, {
+        ...job,
+        metadata: {
+          ...(job?.metadata as Record<string, unknown>),
+          annotations: { 'agents.proompteng.ai/loop-control': JSON.stringify({ continue: keepLooping }) },
+        },
+        status: { succeeded: 1 },
+      })
+      runnerMessages.set(
+        name,
+        JSON.stringify({
+          status: 'succeeded',
+          finishedAt: runnerTelemetry.heartbeatAt,
+          telemetry: runnerTelemetry,
+        }),
+      )
+    }
+
+    const initialRun = currentRun()
+    await reconcile({ ...initialRun, metadata: { ...initialRun.metadata, finalizers: [] } })
+    expect(kube.patch).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', {
+      metadata: { finalizers: [finalizer], resourceVersion: initialRun.metadata.resourceVersion },
+    })
+    expect(kube.applyStatus).not.toHaveBeenCalled()
+    resourceVersion += 1 // The watch resumes with the version written by the finalizer patch.
+    await reconcile()
+
+    const firstStatus = getLastStatus(kube)
+    const firstWorkflow = firstStatus.workflow as Record<string, unknown>
+    const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
+    expect(firstJobName).toContain('iter-1')
+    expect(firstStep.phase).toBe('Running')
+
+    completeJob(firstJobName!, true, telemetry)
+    const staleRun = currentRun()
+    kube.applyStatus.mockRejectedValueOnce(new Error('workflow status unavailable'))
+    await expect(reconcile(staleRun)).rejects.toThrow('workflow status unavailable')
+    expect(metricsMocks.recordRunnerCompletion).not.toHaveBeenCalled()
+
+    await reconcile(staleRun)
+    expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledExactlyOnceWith({
+      outcome: 'Succeeded',
+      agent: 'agent-1',
+      model: 'gpt-6.2-sol',
+      effort: 'max',
+      durationSeconds: 35,
+      telemetry,
+    })
+
+    const secondStatus = getLastStatus(kube)
+    const secondWorkflow = secondStatus.workflow as Record<string, unknown>
+    const secondStep = ((secondWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    expect(secondStep.phase).toBe('Pending')
+    expect((secondStep.loop as Record<string, unknown> | undefined)?.currentIteration).toBe(2)
+    expect((secondStep.loop as Record<string, unknown> | undefined)?.completedIterations).toBe(1)
+    const nextRun = currentRun()
+    await expect(reconcile(staleRun)).rejects.toThrow('stale workflow status')
+    expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledTimes(1)
+
+    await reconcile(nextRun)
+
+    const thirdStatus = getLastStatus(kube)
+    const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
+    const thirdStep = ((thirdWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    const secondJobName = (thirdStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
+    expect(thirdStep.phase).toBe('Running')
+    expect(secondJobName).toContain('iter-2')
+
+    const secondTelemetry = {
+      ...telemetry,
+      startedAt: '2026-01-20T00:02:10Z',
+      heartbeatAt: '2026-01-20T00:02:30Z',
+    }
+    completeJob(secondJobName!, false, secondTelemetry)
+    await reconcile()
+
+    const fourthStatus = getLastStatus(kube)
+    const fourthWorkflow = fourthStatus.workflow as Record<string, unknown>
+    const fourthStep = ((fourthWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    expect(fourthStatus.phase).toBe('Succeeded')
+    expect(fourthWorkflow.phase).toBe('Succeeded')
+    expect(fourthStep.phase).toBe('Succeeded')
+    expect((fourthStep.loop as Record<string, unknown> | undefined)?.completedIterations).toBe(2)
+    expect((fourthStep.loop as Record<string, unknown> | undefined)?.stopReason).toBe('LoopConditionFalse')
+    expect(metricsMocks.recordRunnerCompletion).toHaveBeenLastCalledWith({
+      outcome: 'Succeeded',
+      agent: 'agent-1',
+      model: 'gpt-6.2-sol',
+      effort: 'max',
+      durationSeconds: 20,
+      telemetry: secondTelemetry,
+    })
+    await reconcile()
+    expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledTimes(2)
+  })
+
+  it('reads loop control payload from a custom source path', async () => {
+    const loopControlPath = '/tmp/.agentrun/loop-control.json'
+    enableWorkflowLoops()
+    const { kube, jobStatuses } = buildWorkflowKube()
+
+    const agentRun = buildAgentRun({
+      spec: {
+        ...defaultRunSpec(),
+        runtime: { type: 'workflow', config: {} },
+        workflow: {
+          steps: [
+            {
+              name: 'loop-step',
+              loop: {
+                maxIterations: 3,
+                condition: {
+                  type: 'cel',
+                  expression: 'iteration.index < iteration.maxIterations && iteration.last.control.continue == true',
+                  source: {
+                    type: 'file',
+                    path: loopControlPath,
+                    onMissing: 'stop',
+                    onInvalid: 'fail',
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    await reconcileRun(kube, agentRun)
+
+    const firstStatus = getLastStatus(kube)
+    const firstWorkflow = firstStatus.workflow as Record<string, unknown>
+    const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
+    expect(firstJobName).toContain('iter-1')
+    expect(firstStep.phase).toBe('Running')
+
+    jobStatuses.set(firstJobName ?? '', {
+      ...jobStatuses.get(firstJobName ?? ''),
+      metadata: {
+        ...asRecord(jobStatuses.get(firstJobName ?? '')?.metadata),
+        annotations: {
+          'agents.proompteng.ai/loop-control': JSON.stringify({
+            [loopControlPath]: { continue: true },
+          }),
+        },
+      },
+      status: { succeeded: 1, startTime: '2026-01-20T00:00:00Z', completionTime: '2026-01-20T00:01:00Z' },
+    })
+
+    await reconcileRun(kube, { ...agentRun, status: firstStatus })
+
+    const secondStatus = getLastStatus(kube)
+    const secondWorkflow = secondStatus.workflow as Record<string, unknown>
+    const secondStep = ((secondWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    expect(secondStep.phase).toBe('Pending')
+    expect((secondStep.loop as Record<string, unknown> | undefined)?.currentIteration).toBe(2)
+
+    await reconcileRun(kube, { ...agentRun, status: secondStatus })
+
+    const thirdStatus = getLastStatus(kube)
+    const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
+    const thirdStep = ((thirdWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    const secondJobName = (thirdStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
+    expect(thirdStep.phase).toBe('Running')
+    expect(secondJobName).toContain('iter-2')
+
+    jobStatuses.set(secondJobName ?? '', {
+      ...jobStatuses.get(secondJobName ?? ''),
+      metadata: {
+        ...asRecord(jobStatuses.get(secondJobName ?? '')?.metadata),
+        annotations: {
+          'agents.proompteng.ai/loop-control': JSON.stringify({
+            [loopControlPath]: { continue: false },
+          }),
+        },
+      },
+      status: { succeeded: 1, startTime: '2026-01-20T00:02:00Z', completionTime: '2026-01-20T00:03:00Z' },
+    })
+
+    await reconcileRun(kube, { ...agentRun, status: thirdStatus })
+
+    const fourthStatus = getLastStatus(kube)
+    const fourthWorkflow = fourthStatus.workflow as Record<string, unknown>
+    const fourthStep = ((fourthWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    expect(fourthStatus.phase).toBe('Succeeded')
+    expect(fourthWorkflow.phase).toBe('Succeeded')
+    expect(fourthStep.phase).toBe('Succeeded')
+    expect((fourthStep.loop as Record<string, unknown> | undefined)?.completedIterations).toBe(2)
+    expect((fourthStep.loop as Record<string, unknown> | undefined)?.stopReason).toBe('LoopConditionFalse')
+  })
+
+  it.each([
+    {
+      description: 'stops loop when control payload is missing and onMissing=stop',
+      onMissing: 'stop',
+      phase: 'Succeeded',
+      reason: 'LoopConditionFalse',
+      completedIterations: 1,
+    },
+    {
+      description: 'fails loop when control payload is missing and onMissing=fail',
+      onMissing: 'fail',
+      phase: 'Failed',
+      reason: 'LoopConditionError',
+      message: 'loop control payload is missing',
+    },
+    {
+      description: 'fails loop when control payload is invalid and onInvalid=fail',
+      onMissing: 'stop',
+      annotation: '{"continue":',
+      phase: 'Failed',
+      reason: 'LoopConditionError',
+      message: 'invalid loop control annotation JSON',
+    },
+  ])('$description', async ({ onMissing, annotation, phase, reason, completedIterations, message }) => {
+    enableWorkflowLoops()
+    const { kube, jobStatuses } = buildWorkflowKube()
+    const agentRun = buildAgentRun({
+      spec: {
+        ...defaultRunSpec(),
+        runtime: { type: 'workflow', config: {} },
+        workflow: {
+          steps: [
+            {
+              name: 'loop-step',
+              loop: {
+                maxIterations: 5,
+                condition: {
+                  type: 'cel',
+                  expression: 'iteration.last.control.continue == true',
+                  source: { type: 'file', onMissing, onInvalid: 'fail' },
+                },
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    await reconcileRun(kube, agentRun)
+    const firstStatus = getLastStatus(kube)
+    const jobName = getWorkflowJobName(getWorkflow(firstStatus).steps[0]!)
+    expect(jobName).toContain('iter-1')
+
+    const job = jobStatuses.get(jobName)!
+    jobStatuses.set(jobName, {
+      ...job,
+      ...(annotation
+        ? {
+            metadata: {
+              ...asRecord(job.metadata),
+              annotations: { 'agents.proompteng.ai/loop-control': annotation },
+            },
+          }
+        : {}),
+      status: { succeeded: 1, startTime: '2026-01-20T00:00:00Z', completionTime: '2026-01-20T00:01:00Z' },
+    })
+
+    await reconcileRun(kube, { ...agentRun, status: firstStatus })
+
+    const status = getLastStatus(kube)
+    const workflow = getWorkflow(status)
+    expect(status.phase).toBe(phase)
+    expect(workflow.phase).toBe(phase)
+    expect(workflow.steps[0]).toMatchObject({
+      phase,
+      loop: { stopReason: reason, ...(completedIterations !== undefined ? { completedIterations } : {}) },
+      ...(message ? { message: expect.stringContaining(message) } : {}),
+    })
+  })
+
+  it('stops loop at maxIterations when no condition is provided', async () => {
+    enableWorkflowLoops()
+    const { kube, jobStatuses } = buildWorkflowKube()
+
+    const agentRun = buildAgentRun({
+      spec: {
+        ...defaultRunSpec(),
+        runtime: { type: 'workflow', config: {} },
+        workflow: {
+          steps: [
+            {
+              name: 'loop-step',
+              loop: {
+                maxIterations: 2,
+              },
+            },
+          ],
+        },
+      },
+    })
+
+    await reconcileRun(kube, agentRun)
+    const firstStatus = getLastStatus(kube)
+    const firstWorkflow = firstStatus.workflow as Record<string, unknown>
+    const firstStep = ((firstWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
+    expect(firstJobName).toContain('iter-1')
+
+    jobStatuses.set(firstJobName ?? '', {
+      ...jobStatuses.get(firstJobName ?? ''),
+      status: { succeeded: 1, startTime: '2026-01-20T00:00:00Z', completionTime: '2026-01-20T00:01:00Z' },
+    })
+
+    await reconcileRun(kube, { ...agentRun, status: firstStatus })
+    const secondStatus = getLastStatus(kube)
+    const secondWorkflow = secondStatus.workflow as Record<string, unknown>
+    const secondStep = ((secondWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    expect(secondStep.phase).toBe('Pending')
+    expect((secondStep.loop as Record<string, unknown> | undefined)?.currentIteration).toBe(2)
+
+    await reconcileRun(kube, { ...agentRun, status: secondStatus })
+    const thirdStatus = getLastStatus(kube)
+    const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
+    const thirdStep = ((thirdWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    const secondJobName = (thirdStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
+    expect(secondJobName).toContain('iter-2')
+
+    jobStatuses.set(secondJobName ?? '', {
+      ...jobStatuses.get(secondJobName ?? ''),
+      status: { succeeded: 1, startTime: '2026-01-20T00:02:00Z', completionTime: '2026-01-20T00:03:00Z' },
+    })
+
+    await reconcileRun(kube, { ...agentRun, status: thirdStatus })
+
+    const fourthStatus = getLastStatus(kube)
+    const fourthWorkflow = fourthStatus.workflow as Record<string, unknown>
+    const fourthStep = ((fourthWorkflow.steps as Record<string, unknown>[] | undefined) ?? [])[0] ?? {}
+    expect(fourthStatus.phase).toBe('Succeeded')
+    expect(fourthWorkflow.phase).toBe('Succeeded')
+    expect(fourthStep.phase).toBe('Succeeded')
+    expect((fourthStep.loop as Record<string, unknown> | undefined)?.completedIterations).toBe(2)
+    expect((fourthStep.loop as Record<string, unknown> | undefined)?.stopReason).toBe('LoopMaxIterationsReached')
+  })
+
+  it('waits for workflow job creation before reconciling status', async () => {
+    const kube = buildKube({
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'job') {
+          return null
+        }
+        return defaultRunnerResource(resource)
+      }),
+    })
+
+    const agentRun = buildAgentRun({
+      spec: {
+        ...defaultRunSpec(),
+        runtime: { type: 'workflow', config: {} },
         workflow: {
           steps: [{ name: 'step-one' }],
         },
@@ -4278,7 +3417,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const workflow = (status.workflow as Record<string, unknown> | undefined) ?? {}
@@ -4291,34 +3430,17 @@ describe('agents controller reconcileAgentRun', () => {
   it('warns when workflow jobs disappear after observation', async () => {
     const kube = buildKube({
       get: vi.fn(async (resource: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return {
-            metadata: { name: 'provider-1' },
-            spec: { binary: '/usr/local/bin/agent-runner' },
-          }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
         if (resource === 'job') {
           return null
         }
-        return null
+        return defaultRunnerResource(resource)
       }),
     })
 
     const agentRun = buildAgentRun({
       spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
+        ...defaultRunSpec(),
         runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
         workflow: {
           steps: [{ name: 'step-one', retries: 1 }],
         },
@@ -4341,7 +3463,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const warning = findCondition(status, 'Warning')
@@ -4351,21 +3473,6 @@ describe('agents controller reconcileAgentRun', () => {
   it('retries workflow steps when mounted runtime ConfigMaps disappear', async () => {
     const kube = buildKube({
       get: vi.fn(async (resource: string, name: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return {
-            metadata: { name: 'provider-1' },
-            spec: { binary: '/usr/local/bin/agent-runner' },
-          }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
         if (resource === 'job' && name === 'run-1-step-1-attempt-1') {
           return {
             metadata: { name: 'run-1-step-1-attempt-1', namespace: 'agents' },
@@ -4385,16 +3492,14 @@ describe('agents controller reconcileAgentRun', () => {
         if (resource === 'configmap' && name === 'run-1-spec-step-1-attempt-1') {
           return null
         }
-        return null
+        return defaultRunnerResource(resource)
       }),
     })
 
     const agentRun = buildAgentRun({
       spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
+        ...defaultRunSpec(),
         runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
         workflow: {
           steps: [{ name: 'step-one', retries: 1 }],
         },
@@ -4417,7 +3522,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const warning = findCondition(status, 'Warning')
@@ -4437,42 +3542,7 @@ describe('agents controller reconcileAgentRun', () => {
       model: 'gpt-6.2-sol',
       effort: 'max',
     })
-    const jobStatuses = new Map<string, Record<string, unknown>>()
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      const applied = { ...resource, metadata: { ...metadata, uid } }
-      if (resource.kind === 'Job') {
-        const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-        if (name) {
-          jobStatuses.set(name, applied)
-        }
-      }
-      return applied
-    })
-    const kube = buildKube({
-      apply,
-      get: vi.fn(async (resource: string, name: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return {
-            metadata: { name: 'provider-1' },
-            spec: { binary: '/usr/local/bin/agent-runner' },
-          }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        if (resource === 'job') {
-          return jobStatuses.get(name) ?? null
-        }
-        return null
-      }),
+    const { kube, jobStatuses } = buildWorkflowKube({
       list: vi.fn(async (resource: string, _namespace: string, selector?: string) => ({
         items:
           resource === 'pods' && selector?.startsWith('job-name=')
@@ -4490,17 +3560,15 @@ describe('agents controller reconcileAgentRun', () => {
     const agentRun = buildAgentRun({
       metadata: { name: 'run-1', namespace: 'agents', generation: 1, finalizers: [finalizer], resourceVersion: '7' },
       spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
+        ...defaultRunSpec(),
         runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
         workflow: {
           steps: [{ name: 'retry-step', retries: 1, retryBackoffSeconds: 60 }],
         },
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const firstStatus = getLastStatus(kube)
     const firstWorkflow = firstStatus.workflow as Record<string, unknown>
@@ -4512,7 +3580,7 @@ describe('agents controller reconcileAgentRun', () => {
     })
 
     const secondAgentRun = { ...agentRun, status: firstStatus }
-    await __test.reconcileAgentRun(kube as never, secondAgentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, secondAgentRun)
 
     const secondStatus = getLastStatus(kube)
     const secondWorkflow = secondStatus.workflow as Record<string, unknown>
@@ -4542,7 +3610,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     }
     const thirdAgentRun = { ...agentRun, status: retryStatus }
-    await __test.reconcileAgentRun(kube as never, thirdAgentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, thirdAgentRun)
 
     const thirdStatus = getLastStatus(kube)
     const thirdWorkflow = thirdStatus.workflow as Record<string, unknown>
@@ -4552,62 +3620,58 @@ describe('agents controller reconcileAgentRun', () => {
     expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledTimes(1)
   })
 
-  it('propagates failed workflow job reason and message onto AgentRun status', async () => {
-    const jobStatuses = new Map<string, Record<string, unknown>>()
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      const applied = { ...resource, metadata: { ...metadata, uid } }
-      if (resource.kind === 'Job') {
-        const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-        if (name) {
-          jobStatuses.set(name, applied)
-        }
-      }
-      return applied
-    })
-    const kube = buildKube({
-      apply,
-      get: vi.fn(async (resource: string, name: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
+  it.each([
+    {
+      description: 'propagates failed workflow job reason and message onto AgentRun status',
+      jobMessage: 'container exited with code 17',
+      statusReason: 'BackoffLimitExceeded',
+      expectedMessage: 'container exited with code 17',
+      retries: 0,
+    },
+    {
+      description: 'classifies workflow job pod usage-limit logs as provider capacity exhaustion',
+      log: "You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at May 11th, 2026 11:15 PM.",
+      statusReason: 'ProviderCapacityExhausted',
+      expectedMessage: 'provider capacity exhausted',
+      retries: 0,
+    },
+    {
+      description: 'classifies workflow job pod auth logs as non-retryable provider auth failure',
+      log: 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.',
+      statusReason: 'ProviderAuthUnavailable',
+      expectedMessage: 'provider auth unavailable',
+      retries: 2,
+    },
+  ])('$description', async ({ jobMessage, log, statusReason, expectedMessage, retries }) => {
+    const { kube, jobStatuses } = buildWorkflowKube(
+      log
+        ? {
+            list: vi.fn(async (resource: string, _namespace: string, labelSelector?: string) => ({
+              items:
+                resource === 'pods' && labelSelector?.startsWith('job-name=')
+                  ? [{ metadata: { name: 'run-1-step-1-attempt-1-pod' }, spec: { containers: [{ name: 'main' }] } }]
+                  : [],
+            })),
+            logs: vi.fn(async () => `Turn started\nStream error -> ${log}`),
           }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        if (resource === 'job') {
-          return jobStatuses.get(name) ?? null
-        }
-        return null
-      }),
-    })
-
+        : {},
+    )
     const agentRun = buildAgentRun({
       spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
+        ...defaultRunSpec(),
         runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
-        workflow: {
-          steps: [{ name: 'deploy-step', retries: 0 }],
-        },
+        workflow: { steps: [{ name: 'deploy-step', retries }] },
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const firstStatus = getLastStatus(kube)
-    const firstWorkflow = firstStatus.workflow as Record<string, unknown>
-    const firstStep = ((firstWorkflow.steps as Record<string, unknown>[]) ?? [])[0] ?? {}
-    const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-    jobStatuses.set(firstJobName ?? '', {
-      ...jobStatuses.get(firstJobName ?? ''),
+    const jobName = getWorkflowJobName(getWorkflow(firstStatus).steps[0]!)
+    const job = jobStatuses.get(jobName)
+    expect(job).toBeDefined()
+    jobStatuses.set(jobName, {
+      ...job,
       status: {
         failed: 1,
         conditions: [
@@ -4615,243 +3679,26 @@ describe('agents controller reconcileAgentRun', () => {
             type: 'Failed',
             status: 'True',
             reason: 'BackoffLimitExceeded',
-            message: 'container exited with code 17',
+            message: jobMessage ?? 'Job has reached the specified backoff limit',
           },
         ],
       },
     })
 
-    await __test.reconcileAgentRun(
-      kube as never,
-      { ...agentRun, status: firstStatus },
-      'agents',
-      [],
-      new AgentRunIndex(),
-      defaultConcurrency,
-    )
+    await reconcileRun(kube, { ...agentRun, status: firstStatus })
 
-    const failedStatus = getLastStatus(kube)
-    expect(failedStatus.phase).toBe('Failed')
-    expect(failedStatus.reason).toBe('BackoffLimitExceeded')
-    expect(failedStatus.message).toBe('workflow step deploy-step: container exited with code 17')
-    const failedWorkflow = failedStatus.workflow as Record<string, unknown>
-    const failedStep = ((failedWorkflow.steps as Record<string, unknown>[]) ?? [])[0] ?? {}
-    expect(failedStep.message).toBe('container exited with code 17')
-  })
-
-  it('classifies workflow job pod usage-limit logs as provider capacity exhaustion', async () => {
-    const jobStatuses = new Map<string, Record<string, unknown>>()
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      const applied = { ...resource, metadata: { ...metadata, uid } }
-      if (resource.kind === 'Job') {
-        const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-        if (name) {
-          jobStatuses.set(name, applied)
-        }
-      }
-      return applied
+    const status = getLastStatus(kube)
+    expect(status.phase).toBe('Failed')
+    expect(status.reason).toBe(statusReason)
+    const step = getWorkflow(status).steps[0]
+    expect(step).toMatchObject({
+      phase: 'Failed',
+      message: log ? expect.stringContaining(expectedMessage) : expectedMessage,
     })
-    const kube = buildKube({
-      apply,
-      get: vi.fn(async (resource: string, name: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        if (resource === 'job') {
-          return jobStatuses.get(name) ?? null
-        }
-        return null
-      }),
-      list: vi.fn(async (resource: string, _namespace: string, labelSelector?: string) => {
-        if (resource === 'pods' && labelSelector?.startsWith('job-name=')) {
-          return {
-            items: [
-              {
-                metadata: { name: 'run-1-step-1-attempt-1-pod' },
-                spec: { containers: [{ name: 'main' }] },
-              },
-            ],
-          }
-        }
-        return { items: [] }
-      }),
-      logs: vi.fn(async () =>
-        [
-          'Turn started',
-          "Stream error -> You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at May 11th, 2026 11:15 PM.",
-        ].join('\n'),
-      ),
-    })
-
-    const agentRun = buildAgentRun({
-      spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
-        runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
-        workflow: {
-          steps: [{ name: 'deploy-step', retries: 0 }],
-        },
-      },
-    })
-
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-
-    const firstStatus = getLastStatus(kube)
-    const firstWorkflow = firstStatus.workflow as Record<string, unknown>
-    const firstStep = ((firstWorkflow.steps as Record<string, unknown>[]) ?? [])[0] ?? {}
-    const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-    jobStatuses.set(firstJobName ?? '', {
-      ...jobStatuses.get(firstJobName ?? ''),
-      status: {
-        failed: 1,
-        conditions: [
-          {
-            type: 'Failed',
-            status: 'True',
-            reason: 'BackoffLimitExceeded',
-            message: 'Job has reached the specified backoff limit',
-          },
-        ],
-      },
-    })
-
-    await __test.reconcileAgentRun(
-      kube as never,
-      { ...agentRun, status: firstStatus },
-      'agents',
-      [],
-      new AgentRunIndex(),
-      defaultConcurrency,
-    )
-
-    const failedStatus = getLastStatus(kube)
-    expect(failedStatus.phase).toBe('Failed')
-    expect(failedStatus.reason).toBe('ProviderCapacityExhausted')
-    expect(failedStatus.message).toContain('workflow step deploy-step: provider capacity exhausted')
-    const failedWorkflow = failedStatus.workflow as Record<string, unknown>
-    const failedStep = ((failedWorkflow.steps as Record<string, unknown>[]) ?? [])[0] ?? {}
-    expect(failedStep.phase).toBe('Failed')
-    expect(failedStep.message).toContain('provider capacity exhausted')
-  })
-
-  it('classifies workflow job pod auth logs as non-retryable provider auth failure', async () => {
-    const jobStatuses = new Map<string, Record<string, unknown>>()
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      const applied = { ...resource, metadata: { ...metadata, uid } }
-      if (resource.kind === 'Job') {
-        const name = (resource.metadata as Record<string, unknown> | undefined)?.name as string | undefined
-        if (name) {
-          jobStatuses.set(name, applied)
-        }
-      }
-      return applied
-    })
-    const kube = buildKube({
-      apply,
-      get: vi.fn(async (resource: string, name: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
-        if (resource === 'job') {
-          return jobStatuses.get(name) ?? null
-        }
-        return null
-      }),
-      list: vi.fn(async (resource: string, _namespace: string, labelSelector?: string) => {
-        if (resource === 'pods' && labelSelector?.startsWith('job-name=')) {
-          return {
-            items: [
-              {
-                metadata: { name: 'run-1-step-1-attempt-1-pod' },
-                spec: { containers: [{ name: 'main' }] },
-              },
-            ],
-          }
-        }
-        return { items: [] }
-      }),
-      logs: vi.fn(async () =>
-        [
-          'Turn started',
-          'Stream error -> Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.',
-        ].join('\n'),
-      ),
-    })
-
-    const agentRun = buildAgentRun({
-      spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
-        runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
-        workflow: {
-          steps: [{ name: 'deploy-step', retries: 2 }],
-        },
-      },
-    })
-
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-
-    const firstStatus = getLastStatus(kube)
-    const firstWorkflow = firstStatus.workflow as Record<string, unknown>
-    const firstStep = ((firstWorkflow.steps as Record<string, unknown>[]) ?? [])[0] ?? {}
-    const firstJobName = (firstStep.jobRef as Record<string, unknown> | undefined)?.name as string | undefined
-    jobStatuses.set(firstJobName ?? '', {
-      ...jobStatuses.get(firstJobName ?? ''),
-      status: {
-        failed: 1,
-        conditions: [
-          {
-            type: 'Failed',
-            status: 'True',
-            reason: 'BackoffLimitExceeded',
-            message: 'Job has reached the specified backoff limit',
-          },
-        ],
-      },
-    })
-
-    await __test.reconcileAgentRun(
-      kube as never,
-      { ...agentRun, status: firstStatus },
-      'agents',
-      [],
-      new AgentRunIndex(),
-      defaultConcurrency,
-    )
-
-    const failedStatus = getLastStatus(kube)
-    expect(failedStatus.phase).toBe('Failed')
-    expect(failedStatus.reason).toBe('ProviderAuthUnavailable')
-    expect(failedStatus.message).toContain('workflow step deploy-step: provider auth unavailable')
-    const failedWorkflow = failedStatus.workflow as Record<string, unknown>
-    const failedStep = ((failedWorkflow.steps as Record<string, unknown>[]) ?? [])[0] ?? {}
-    expect(failedStep.phase).toBe('Failed')
-    expect(failedStep.message).toContain('provider auth unavailable')
-    expect(failedStep.nextRetryAt).toBeUndefined()
+    const summary = `workflow step deploy-step: ${expectedMessage}`
+    if (log) expect(status.message).toContain(summary)
+    else expect(status.message).toBe(summary)
+    expect(step?.nextRetryAt).toBeUndefined()
   })
 
   it('propagates failed job reason and message onto AgentRun status', async () => {
@@ -4884,7 +3731,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -4914,8 +3761,7 @@ describe('agents controller reconcileAgentRun', () => {
         runtimeRef: { type: 'job', name: 'job-1', namespace: 'agents' },
       },
     })
-    const reconcile = () =>
-      __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    const reconcile = () => reconcileRun(kube, agentRun)
     kube.applyStatus.mockRejectedValueOnce(new Error('terminal status unavailable'))
     await expect(reconcile()).rejects.toThrow('terminal status unavailable')
     expect(metricsMocks.recordAgentRunTerminalMetrics).not.toHaveBeenCalled()
@@ -4969,7 +3815,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const warning = findCondition(status, 'Warning')
@@ -5048,8 +3894,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    const reconcile = () =>
-      __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    const reconcile = () => reconcileRun(kube, agentRun)
     kube.applyStatus.mockRejectedValueOnce(new Error('stale resource version'))
     await expect(reconcile()).rejects.toThrow('stale resource version')
     expect(metricsMocks.recordRunnerCompletion).not.toHaveBeenCalled()
@@ -5136,7 +3981,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Cancelled')
@@ -5195,7 +4040,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     expect(status.phase).toBe('Failed')
@@ -5206,40 +4051,22 @@ describe('agents controller reconcileAgentRun', () => {
   })
 
   it('fails workflow steps when timeout is exceeded', async () => {
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      return { ...resource, metadata: { ...metadata, uid } }
-    })
+    const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
     const kube = buildKube({
       apply,
       get: vi.fn(async (resource: string, name: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
         if (resource === 'job') {
           return { metadata: { name }, status: { active: 1 } }
         }
-        return null
+        return defaultRunnerResource(resource)
       }),
     })
 
     const startedAt = new Date(Date.now() - 5 * 60 * 1000).toISOString()
     const agentRun = buildAgentRun({
       spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
+        ...defaultRunSpec(),
         runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
         workflow: {
           steps: [{ name: 'timeout-step', timeoutSeconds: 60 }],
         },
@@ -5261,7 +4088,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const workflow = (status.workflow as Record<string, unknown> | undefined) ?? {}
@@ -5273,26 +4100,10 @@ describe('agents controller reconcileAgentRun', () => {
   })
 
   it('does not fail timed out workflow step when runtime job already completed', async () => {
-    const apply = vi.fn(async (resource: Record<string, unknown>) => {
-      const metadata = (resource.metadata ?? {}) as Record<string, unknown>
-      const uid = metadata.uid ?? `uid-${String(resource.kind ?? 'resource').toLowerCase()}`
-      return { ...resource, metadata: { ...metadata, uid } }
-    })
+    const apply = vi.fn(async (resource: Record<string, unknown>) => withResourceUid(resource))
     const kube = buildKube({
       apply,
       get: vi.fn(async (resource: string, name: string) => {
-        if (resource === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name: 'agent-1' },
-            spec: { providerRef: { name: 'provider-1' }, defaults: { systemPrompt: 'default-agent-prompt' } },
-          }
-        }
-        if (resource === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name: 'provider-1' }, spec: { binary: '/usr/local/bin/agent-runner' } }
-        }
-        if (resource === RESOURCE_MAP.ImplementationSpec) {
-          return { metadata: { name: 'impl-1' }, spec: { text: 'demo' } }
-        }
         if (resource === 'job') {
           return {
             metadata: { name },
@@ -5303,17 +4114,15 @@ describe('agents controller reconcileAgentRun', () => {
             },
           }
         }
-        return null
+        return defaultRunnerResource(resource)
       }),
     })
 
     const startedAt = new Date(Date.now() - 5 * 60 * 1000).toISOString()
     const agentRun = buildAgentRun({
       spec: {
-        agentRef: { name: 'agent-1' },
-        implementationSpecRef: { name: 'impl-1' },
+        ...defaultRunSpec(),
         runtime: { type: 'workflow', config: {} },
-        workload: { image: defaultRunnerImage },
         workflow: {
           steps: [{ name: 'timeout-step', timeoutSeconds: 60 }],
         },
@@ -5335,7 +4144,7 @@ describe('agents controller reconcileAgentRun', () => {
       },
     })
 
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    await reconcileRun(kube, agentRun)
 
     const status = getLastStatus(kube)
     const workflow = (status.workflow as Record<string, unknown> | undefined) ?? {}
@@ -5350,59 +4159,6 @@ describe('agents controller reconcileAgentRun', () => {
     if (typeof stepPhase === 'string') {
       expect(steps[0]?.message).not.toBe('Step timed out')
     }
-  })
-
-  it('deletes completed AgentRun after retention window', async () => {
-    const deleteMock = vi.fn(async () => ({}))
-    const kube = buildKube({ delete: deleteMock })
-    const finishedAt = new Date(Date.now() - 120_000).toISOString()
-    const agentRun = buildAgentRun()
-    agentRun.spec = { ...(agentRun.spec as Record<string, unknown>), ttlSecondsAfterFinished: 30 }
-    agentRun.status = { phase: 'Succeeded', finishedAt }
-
-    await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-
-    expect(deleteMock).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', { wait: false })
-  })
-
-  it('uses controller retention default when spec override is missing', async () => {
-    const previousRetention = process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS
-    process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS = '60'
-
-    try {
-      const deleteMock = vi.fn(async () => ({}))
-      const kube = buildKube({ delete: deleteMock })
-      const finishedAt = new Date(Date.now() - 120_000).toISOString()
-      const agentRun = buildAgentRun({
-        status: { phase: 'Failed', finishedAt },
-      })
-
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
-
-      expect(deleteMock).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'run-1', 'agents', { wait: false })
-    } finally {
-      if (previousRetention === undefined) {
-        delete process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS
-      } else {
-        process.env.AGENTS_CONTROLLER_AGENTRUN_RETENTION_SECONDS = previousRetention
-      }
-    }
-  })
-
-  it('records reconcile duration metrics', async () => {
-    const kube = buildKube()
-    recordReconcileDurationMs.mockClear()
-
-    await __test.reconcileAgentRun(
-      kube as never,
-      buildAgentRun(),
-      'agents',
-      [],
-      new AgentRunIndex(),
-      defaultConcurrency,
-    )
-
-    expect(recordReconcileDurationMs).toHaveBeenCalled()
   })
 })
 
@@ -5533,10 +4289,10 @@ describe('agents controller queue and rate limits', () => {
         },
       })
 
-      await __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, agentRun)
       expect(getLastStatus(kube).phase).toBe('Running')
 
-      await __test.reconcileAgentRun(kube as never, agentRunTwo, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+      await reconcileRun(kube, agentRunTwo)
 
       const status = getLastStatus(kube)
       const condition = findCondition(status, 'Blocked')

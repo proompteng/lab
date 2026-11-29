@@ -72,10 +72,12 @@ cephClusterSpec:
       rgw_s3_auth_use_sts: "false"
       # Disable per-request OMAP usage logging; Prometheus/Mimir already tracks S3 telemetry.
       rgw_enable_usage_log: "false"
-      # Cache S3 bucket/object metadata in RGW RAM and suppress nonexistent-bucket log noise.
+      # Cache S3 bucket/object metadata in RGW RAM, suppress nonexistent-bucket log noise,
+      # and pre-shard new buckets across 32 index shards to avoid hot OMAP index bottlenecks.
       rgw_cache_lru_size: "200000"
       rgw_thread_pool_size: "256"
       rgw_log_nonexistent_bucket: "false"
+      rgw_override_bucket_index_max_shards: "32"
     osd:
       bluestore_cache_autotune: "true"
       # Favor application latency while retaining the built-in background scrub share.
@@ -317,6 +319,8 @@ cephObjectStores:
         failureDomain: host
         replicated:
           size: 2
+        parameters:
+          pg_num_min: "16"
       dataPool:
         failureDomain: host
         replicated:
@@ -324,6 +328,8 @@ cephObjectStores:
         parameters:
           bulk: "true"
           pg_num_min: "128"
+          compression_mode: "aggressive"
+          compression_algorithm: "lz4"
       preservePoolsOnDelete: true
       gateway:
         port: 80
@@ -333,6 +339,7 @@ cephObjectStores:
           rgw_cache_lru_size: "200000"
           rgw_thread_pool_size: "256"
           rgw_log_nonexistent_bucket: "false"
+          rgw_override_bucket_index_max_shards: "32"
         rgwCommandFlags:
           rgw_frontends: "beast port=8080 tcp_nodelay=1"
         priorityClassName: system-cluster-critical

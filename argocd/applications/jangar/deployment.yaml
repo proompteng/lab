@@ -60,9 +60,9 @@ spec:
             - name: UI_PORT
               value: '8080'
             - name: JANGAR_SOURCE_HEAD_SHA
-              value: 4ffaf5096693b2c47f8e1e5e8b754d707adaeaec
+              value: f56d6ff0a5527f6bd6aa53a37bd2f84b0302ff0c
             - name: JANGAR_GITOPS_REVISION
-              value: 4ffaf5096693b2c47f8e1e5e8b754d707adaeaec
+              value: f56d6ff0a5527f6bd6aa53a37bd2f84b0302ff0c
             - name: JANGAR_HTTP_IDLE_TIMEOUT_SECONDS
               value: '120'
             - name: JANGAR_CONTROL_PLANE_STATUS_CACHE_TTL_MS
@@ -352,15 +352,15 @@ spec:
             - name: ATLAS_CODE_SEARCH_STATEMENT_TIMEOUT_MS
               value: '5000'
             - name: JANGAR_SOURCE_CI_RUN_ID
-              value: "46227612797"
+              value: "46237037134"
             - name: JANGAR_SOURCE_CI_CONCLUSION
               value: success
             - name: JANGAR_MANIFEST_IMAGE_DIGEST
-              value: sha256:0651eead9f3e80ea64f4f194996971ee776a6f87343ead327429f4b19f2002d8
+              value: sha256:65ade544f130aa5a593a5593711553962a0d1f0113caa9cea0193627fa56d2f6
             - name: JANGAR_SERVING_BUILD_COMMIT
-              value: 4ffaf5096693b2c47f8e1e5e8b754d707adaeaec
+              value: f56d6ff0a5527f6bd6aa53a37bd2f84b0302ff0c
             - name: JANGAR_SERVING_IMAGE_DIGEST
-              value: sha256:0651eead9f3e80ea64f4f194996971ee776a6f87343ead327429f4b19f2002d8
+              value: sha256:65ade544f130aa5a593a5593711553962a0d1f0113caa9cea0193627fa56d2f6
             - name: JANGAR_FLAMINGO_MODEL
               value: qwen38-flamingo
             - name: JANGAR_FLAMINGO_REASONING_EFFORT

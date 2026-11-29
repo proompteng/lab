@@ -3,6 +3,16 @@ kind: Kustomization
 resources:
   - postgres-cluster.yaml
   - postgres-backup.yaml
+  - backup-retention.yaml
+
+configMapGenerator:
+  - name: spire-backup-maintenance
+    files:
+      - prune_backups.py
+
+generatorOptions:
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
 helmCharts:
   - name: spire-crds
     repo: https://spiffe.github.io/helm-charts-hardened

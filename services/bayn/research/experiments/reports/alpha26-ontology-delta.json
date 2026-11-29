@@ -1,0 +1,27 @@
+{
+  "changes": [
+    {
+      "description": "Activate an admitted filed-date XBRL vintage only after a full subsequent trading session. Apply amendments prospectively, preserve same-day conflicts as missing, and never combine reporting histories across CIKs.",
+      "key": "alpha26-filed-settlement",
+      "kind": "rule",
+      "searchTerm": "xbrl_filed_date_settlement",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/b743b5b5b5eee4903b1648f4c2793721fcd8505c/services/bayn/research/src/bayn_research/kernels/xbrl_factor_ops.py"
+      ]
+    },
+    {
+      "description": "Calibrate a walk-forward fundamental model only on completed labels whose entire signal-to-exit interval is in the CPCV training mask. Measure actual fixed-allocation log lift separately from the Lean marginal condition.",
+      "key": "alpha26-mature-embargo-labels",
+      "kind": "rule",
+      "searchTerm": "purged_mature_fundamental_labels",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/b743b5b5b5eee4903b1648f4c2793721fcd8505c/services/bayn/research/src/bayn_research/models/xbrl_multifactor_gpu.py",
+        "https://github.com/proompteng/lab/blob/b743b5b5b5eee4903b1648f4c2793721fcd8505c/services/bayn/research/src/bayn_research/experiments/alpha26_eval.py"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "b743b5b5b5eee4903b1648f4c2793721fcd8505c",
+  "verificationNote": "Verified 138 US stocks and 2,012 development sessions. All 20 splits and both share shocks completed on Tesla T4. No positive realized marginal log lift at 5 bp. Zero sealed looks. Proposal only; no live catalog change."
+}
