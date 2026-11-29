@@ -1,0 +1,52 @@
+{
+  "experiment_id": "ALPHA-27",
+  "date": "2026-11-29",
+  "git_commit": "71ab4a638ac948ed02b83959c069f966c6ff92d4",
+  "compute_target": "galactic-cpu-reference (Colab allocation blocked)",
+  "hypothesis": "Causal sector dispersion and signed intraday variation improve net ETF log growth over SHY without meaningful overlap with B0 or Macro V3.",
+  "universe": [
+    "DBC",
+    "DIA",
+    "EEM",
+    "EFA",
+    "GLD",
+    "HYG",
+    "IEF",
+    "IWM",
+    "LQD",
+    "QQQ",
+    "SHY",
+    "SLV",
+    "SMH",
+    "SPY",
+    "TIP",
+    "TLT",
+    "USO",
+    "UUP",
+    "VNQ",
+    "XLB",
+    "XLC",
+    "XLE",
+    "XLF",
+    "XLI",
+    "XLK",
+    "XLP",
+    "XLRE",
+    "XLU",
+    "XLV",
+    "XLY"
+  ],
+  "dev_cpcv_pbo": 0.2,
+  "dev_dsr": 0.00020488256132555893,
+  "holdout_cost_surface": {
+    "sealed_holdout": {
+      "status": "untouched",
+      "looks_consumed": 0
+    }
+  },
+  "corr_vs_b0": -0.030013181509007107,
+  "corr_vs_macro_v3": -0.08189464119434302,
+  "verdict": "NO_PROMOTION",
+  "artifact_sha256": "095be5640ad1803e1a30e3511a40881846e0bc0d5fb9424b25878165700a8b63",
+  "notes": "CPU reference only; Colab L4 FAILED_PRECONDITION, no GPU benchmark or checkpoint. The fixed eg-full selection failed net Sharpe, DSR, and leave-one-ETF-out gates despite low correlations. Canonical and recursive results with private sweep links are in the report. artifact_sha256 binds the checked-in Markdown report."
+}
