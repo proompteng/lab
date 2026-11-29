@@ -83,3 +83,22 @@ replacements:
           name: auto-ontology
         fieldPaths:
           - spec.template.spec.initContainers.[name=copy-sql-runtime].image
+  - source:
+      kind: SealedSecret
+      name: auto-ontology-secrets
+      fieldPath: spec.template.data.DEFAULT_MODELS_MODEL
+    targets:
+      - select:
+          kind: Deployment
+          name: auto-ontology
+        fieldPaths:
+          - spec.template.metadata.annotations.[auto-ontology.proompteng.ai/default-models-model]
+        options:
+          create: true
+      - select:
+          kind: Deployment
+          name: ingestion
+        fieldPaths:
+          - spec.template.metadata.annotations.[auto-ontology.proompteng.ai/default-models-model]
+        options:
+          create: true
