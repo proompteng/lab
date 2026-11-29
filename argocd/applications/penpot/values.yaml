@@ -1,7 +1,7 @@
 # Official Penpot chart 1.16.0 / app 2.19.5. HTTPS is private to the tailnet.
 config:
   publicUri: https://penpot.ide-newton.ts.net
-  flags: enable-registration enable-login-with-password disable-email-verification enable-mcp
+  flags: enable-registration enable-login-with-password enable-login-with-oidc disable-email-verification enable-mcp
   telemetryEnabled: false
   existingSecret: penpot-api-key
   secretKeys:
@@ -39,6 +39,27 @@ ingress:
         - penpot.ide-newton.ts.net
 
 backend:
+  extraEnvs:
+    - name: PENPOT_OIDC_BASE_URI
+      value: "https://auth.proompteng.ai/realms/platform"
+    - name: PENPOT_OIDC_CLIENT_ID
+      valueFrom:
+        secretKeyRef:
+          name: penpot-oidc
+          key: client-id
+    - name: PENPOT_OIDC_CLIENT_SECRET
+      valueFrom:
+        secretKeyRef:
+          name: penpot-oidc
+          key: client-secret
+    - name: PENPOT_OIDC_SCOPES
+      value: "openid profile email"
+    - name: PENPOT_OIDC_ROLES
+      value: ""
+    - name: PENPOT_OIDC_EMAIL_ATTR
+      value: "email"
+    - name: PENPOT_OIDC_NAME_ATTR
+      value: "name"
   podSecurityContext:
     fsGroup: 1001
     seccompProfile:
