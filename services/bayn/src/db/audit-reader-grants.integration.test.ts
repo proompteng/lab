@@ -294,6 +294,87 @@ integration('Bayn audit reader grants', () => {
               })
               const write = yield* sql.withTransaction(sql`DELETE FROM public.orders WHERE false`).pipe(Effect.result)
               expect(write).toMatchObject({ _tag: 'Failure', failure: { reason: { cause: { code: '42501' } } } })
+              const deniedUpsert = yield* sql
+                .withTransaction(
+                  sql`SELECT public.upsert_research_experiment(
+                    'ALPHA-DENIED', '2026-11-28'::date, 'denied', ARRAY['SPY'], 'cpu',
+                    NULL, NULL, NULL, NULL, 'NO_PROMOTION', '{}'::jsonb, NULL,
+                    ${'a'.repeat(64)}, '52c89ae', NULL
+                  )`,
+                )
+                .pipe(Effect.result)
+              expect(deniedUpsert).toMatchObject({
+                _tag: 'Failure',
+                failure: { reason: { cause: { code: '42501' } } },
+              })
+              return yield* Effect.fail(rollback)
+            }),
+          )
+          .pipe(Effect.flip)
+        expect(result).toBe(rollback)
+      }).pipe(Effect.provide(auditLayer())),
+    )
+  }, 30_000)
+
+  test('upsert_research_experiment pairs artifact_s3_uri with artifact_sha256 and accepts 7-char commits', async () => {
+    const rollback = Symbol('discard experiment upsert fixture')
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* postgresMigrations
+        const result = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const shaA = 'a'.repeat(64)
+              const shaB = 'b'.repeat(64)
+              const shaC = 'c'.repeat(64)
+              const uriA = 's3://bayn-research/experiments/alpha-test/a.json'
+              const uriC = 's3://bayn-research/experiments/alpha-test/c.json'
+
+              // 1. Initial insert with 7-char git_commit + paired S3 URI and checksum
+              yield* sql`SELECT public.upsert_research_experiment(
+                'ALPHA-UPSERT-TEST', '2026-11-28'::date, 'initial hypothesis', ARRAY['SPY', 'QQQ'], 'colab-l4-gpu',
+                0.15, 0.88, 0.02, -0.01, 'NO_PROMOTION', '{"5bp":{"sharpe":1.1}}'::jsonb,
+                ${uriA}, ${shaA}, '52c89ae', 'v1'
+              )`
+              expect(
+                yield* sql`SELECT artifact_s3_uri, artifact_sha256, git_commit, notes
+                  FROM public.research_experiments WHERE experiment_id = 'ALPHA-UPSERT-TEST'`,
+              ).toEqual([{ artifact_s3_uri: uriA, artifact_sha256: shaA, git_commit: '52c89ae', notes: 'v1' }])
+
+              // 2. Same checksum without URI preserves existing verified S3 URI
+              yield* sql`SELECT public.upsert_research_experiment(
+                'ALPHA-UPSERT-TEST', '2026-11-28'::date, 'initial hypothesis', ARRAY['SPY', 'QQQ'], 'colab-l4-gpu',
+                0.15, 0.88, 0.02, -0.01, 'NO_PROMOTION', '{"5bp":{"sharpe":1.1}}'::jsonb,
+                NULL, ${shaA}, '52c89ae', 'v1-note-update'
+              )`
+              expect(
+                yield* sql`SELECT artifact_s3_uri, artifact_sha256, notes
+                  FROM public.research_experiments WHERE experiment_id = 'ALPHA-UPSERT-TEST'`,
+              ).toEqual([{ artifact_s3_uri: uriA, artifact_sha256: shaA, notes: 'v1-note-update' }])
+
+              // 3. Changed checksum without replacement URI clears stale S3 URI to NULL
+              yield* sql`SELECT public.upsert_research_experiment(
+                'ALPHA-UPSERT-TEST', '2026-11-28'::date, 'revised hypothesis', ARRAY['SPY', 'QQQ'], 'colab-l4-gpu',
+                0.12, 0.91, 0.01, 0.0, 'NO_PROMOTION', '{"5bp":{"sharpe":1.2}}'::jsonb,
+                NULL, ${shaB}, '52c89ae', 'v2-new-sha-no-uri'
+              )`
+              expect(
+                yield* sql`SELECT artifact_s3_uri, artifact_sha256, notes
+                  FROM public.research_experiments WHERE experiment_id = 'ALPHA-UPSERT-TEST'`,
+              ).toEqual([{ artifact_s3_uri: null, artifact_sha256: shaB, notes: 'v2-new-sha-no-uri' }])
+
+              // 4. Changed checksum WITH replacement URI updates both atomically
+              yield* sql`SELECT public.upsert_research_experiment(
+                'ALPHA-UPSERT-TEST', '2026-11-28'::date, 'final hypothesis', ARRAY['SPY', 'QQQ'], 'colab-l4-gpu',
+                0.10, 0.95, 0.01, 0.0, 'PROMOTED', '{"5bp":{"sharpe":1.35}}'::jsonb,
+                ${uriC}, ${shaC}, ${'d'.repeat(40)}, 'v3-paired'
+              )`
+              expect(
+                yield* sql`SELECT artifact_s3_uri, artifact_sha256, verdict, notes
+                  FROM public.research_experiments WHERE experiment_id = 'ALPHA-UPSERT-TEST'`,
+              ).toEqual([{ artifact_s3_uri: uriC, artifact_sha256: shaC, verdict: 'PROMOTED', notes: 'v3-paired' }])
+
               return yield* Effect.fail(rollback)
             }),
           )

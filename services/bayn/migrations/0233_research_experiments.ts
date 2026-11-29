@@ -626,6 +626,92 @@ export default Effect.gen(function* () {
   yield* sql`CREATE INDEX IF NOT EXISTS research_experiments_recorded_at_idx
     ON public.research_experiments (recorded_at DESC, experiment_id)`
 
+  yield* sql`CREATE OR REPLACE FUNCTION public.upsert_research_experiment(
+    p_experiment_id text,
+    p_experiment_date date,
+    p_hypothesis text,
+    p_universe text[],
+    p_compute_target text,
+    p_dev_cpcv_pbo double precision,
+    p_dev_dsr double precision,
+    p_corr_vs_b0 double precision,
+    p_corr_vs_macro_v3 double precision,
+    p_verdict text,
+    p_holdout_cost_surface jsonb,
+    p_artifact_s3_uri text,
+    p_artifact_sha256 text,
+    p_git_commit text,
+    p_notes text
+  ) RETURNS void
+  LANGUAGE sql
+  SET search_path = pg_catalog, public
+  AS $fn$
+    INSERT INTO public.research_experiments (
+      experiment_id,
+      experiment_date,
+      hypothesis,
+      universe,
+      compute_target,
+      dev_cpcv_pbo,
+      dev_dsr,
+      corr_vs_b0,
+      corr_vs_macro_v3,
+      verdict,
+      holdout_cost_surface,
+      artifact_s3_uri,
+      artifact_sha256,
+      git_commit,
+      notes,
+      recorded_at,
+      updated_at
+    )
+    VALUES (
+      p_experiment_id,
+      p_experiment_date,
+      p_hypothesis,
+      p_universe,
+      p_compute_target,
+      p_dev_cpcv_pbo,
+      p_dev_dsr,
+      p_corr_vs_b0,
+      p_corr_vs_macro_v3,
+      p_verdict,
+      p_holdout_cost_surface,
+      p_artifact_s3_uri,
+      p_artifact_sha256,
+      p_git_commit,
+      p_notes,
+      now(),
+      now()
+    )
+    ON CONFLICT (experiment_id) DO UPDATE SET
+      experiment_date = EXCLUDED.experiment_date,
+      hypothesis = EXCLUDED.hypothesis,
+      universe = EXCLUDED.universe,
+      compute_target = EXCLUDED.compute_target,
+      dev_cpcv_pbo = EXCLUDED.dev_cpcv_pbo,
+      dev_dsr = EXCLUDED.dev_dsr,
+      corr_vs_b0 = EXCLUDED.corr_vs_b0,
+      corr_vs_macro_v3 = EXCLUDED.corr_vs_macro_v3,
+      verdict = EXCLUDED.verdict,
+      holdout_cost_surface = EXCLUDED.holdout_cost_surface,
+      artifact_s3_uri = CASE
+        WHEN EXCLUDED.artifact_s3_uri IS NOT NULL THEN EXCLUDED.artifact_s3_uri
+        WHEN EXCLUDED.artifact_sha256 = public.research_experiments.artifact_sha256
+          THEN public.research_experiments.artifact_s3_uri
+        ELSE NULL
+      END,
+      artifact_sha256 = EXCLUDED.artifact_sha256,
+      git_commit = EXCLUDED.git_commit,
+      notes = EXCLUDED.notes,
+      updated_at = now()
+  $fn$`
+
+  yield* sql`REVOKE ALL ON FUNCTION public.upsert_research_experiment(
+    text, date, text, text[], text, double precision, double precision,
+    double precision, double precision, text, jsonb, text, text, text, text
+  ) FROM PUBLIC`
+
   yield* sql`INSERT INTO public.research_experiments (
       experiment_id,
       experiment_date,
