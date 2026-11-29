@@ -58,6 +58,7 @@ ALPHA55 = replace(
         )
     ),
     worker_module="bayn_research.experiments.alpha55_worker",
+    max_result_bytes=RESULT_LIMIT_BYTES,
 )
 CUDA_PROBE = """\
 import json, torch

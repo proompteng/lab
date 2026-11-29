@@ -155,7 +155,7 @@ class Panel:
     baseline: np.ndarray
 
 
-def read_panel(path: Path) -> Panel:
+def read_panel(path: Path, *, etf_roster: tuple[str, ...] | None = None) -> Panel:
     with np.load(path, allow_pickle=False) as archive:
         if set(archive.files) != MEMBERS or len(archive.files) != len(MEMBERS):
             raise ValueError("ALPHA-42 admits only the daily equity members")
@@ -163,7 +163,7 @@ def read_panel(path: Path) -> Panel:
         check_sessions(dates)  # Admit the calendar before decoding prices.
         symbols, mask = archive["equity_symbols"], archive["stock_mask"]
         if (
-            symbols.shape != (168,)
+            symbols.shape != (len(STOCKS) + (30 if etf_roster is None else len(etf_roster)),)
             or symbols.dtype.kind != "U"
             or mask.shape != symbols.shape
             or mask.dtype != np.bool_
@@ -172,6 +172,8 @@ def read_panel(path: Path) -> Panel:
         ):
             raise ValueError("ALPHA-42 requires the registered stock roster and 30 ETF states")
         etf_symbols = tuple(sorted(symbols[~mask]))
+        if etf_roster is not None and etf_symbols != tuple(sorted(etf_roster)):
+            raise ValueError("unexpected equity panel ETF roster")
         if not {"SPY", "SHY"}.issubset(etf_symbols):
             raise ValueError("SPY and SHY references are required")
         baseline, bars = archive["baseline"], archive["equity_bars"]
@@ -179,7 +181,7 @@ def read_panel(path: Path) -> Panel:
         baseline.shape != (len(dates), 2)
         or not np.isfinite(baseline).all()
         or (baseline <= -1).any()
-        or bars.shape != (len(dates), 168, 6)
+        or bars.shape != (len(dates), len(symbols), 6)
         or bars.dtype != np.float64
         or np.isinf(bars).any()
         or not np.array_equal(np.isfinite(bars), np.broadcast_to(np.isfinite(bars[..., :1]), bars.shape))
@@ -315,12 +317,6 @@ def features(
     residual_risk = np.maximum(rolling_vol(prior_residual, VOL_WINDOW), 0.002)
     columns.extend(np.sqrt(h) * rolling_mean(prior_residual, h) / residual_risk for h in HORIZONS)
     raw = np.stack(columns, axis=-1)
-    seen = np.isfinite(raw) & available[..., None]
-    n = seen.sum(axis=1, keepdims=True).clip(min=1)
-    centered = raw - np.where(seen, raw, 0).sum(axis=1, keepdims=True) / n
-    centered = np.where(seen, centered, 0)
-    scale = np.sqrt((centered**2).sum(axis=1, keepdims=True) / n).clip(min=1e-8)
-    x = np.clip(centered / scale, -5, 5).astype(np.float32)
 
     # Fixed scales, no cross-calendar scaler. The available ETFs may include late starts.
     macro = np.empty((len(stocks), 0), dtype=np.float32)
@@ -331,8 +327,19 @@ def features(
         ).reshape(len(stocks), -1)
         macro = np.nan_to_num(macro).clip(-5, 5).astype(np.float32)
 
+    return build_features(raw, macro, available, beta, close_return, basis_dtype=basis_dtype)
+
+
+def build_features(raw, macro, available, beta, close_return, *, basis_dtype) -> Features:
+    seen = np.isfinite(raw) & available[..., None]
+    n = seen.sum(axis=1, keepdims=True).clip(min=1)
+    centered = raw - np.where(seen, raw, 0).sum(axis=1, keepdims=True) / n
+    centered = np.where(seen, centered, 0)
+    scale = np.sqrt((centered**2).sum(axis=1, keepdims=True) / n).clip(min=1e-8)
+    x = np.clip(centered / scale, -5, 5).astype(np.float32)
+
     # Orthonormal rows: one for each disjoint sector, then market beta orthogonal to all sectors.
-    basis = np.zeros((len(stocks), len(SECTOR_COLUMNS) + 1, len(STOCKS)))
+    basis = np.zeros((len(raw), len(SECTOR_COLUMNS) + 1, len(STOCKS)))
     orth_beta = np.where(available, beta, 0)
     for idx, members in enumerate(SECTOR_COLUMNS.values()):
         eligible = available[:, members]

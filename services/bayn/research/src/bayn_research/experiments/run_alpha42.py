@@ -190,9 +190,27 @@ def eligible_specs(raw):
     return sorted(eligible, key=lambda key: (_accelerator_rank(key["accelerator"]), _shape_rank(key["shape"])))
 
 
-async def allocate(workload, call, *, sleep=asyncio.sleep, courtesy_seconds=None, allowed_specs=None):
+async def allocate(
+    workload,
+    call,
+    *,
+    sleep=asyncio.sleep,
+    courtesy_seconds=None,
+    allowed_specs=None,
+    max_wait_seconds=None,
+):
     due: dict[str, float] = {}
     interval = {"create_runtime": 31.0, "execute_code": 10.25}
+    deadline = None if max_wait_seconds is None else time.monotonic() + max_wait_seconds
+
+    def remaining_wait():
+        return float("inf") if deadline is None else max(0, deadline - time.monotonic())
+
+    async def wait_for_slot(seconds):
+        wait = min(remaining_wait(), seconds)
+        if wait <= 0:
+            raise ColabFailure("colab_accelerator_unavailable", "CUDA lease wait expired")
+        await sleep(wait)
 
     async def retry(name, args):
         reattachments = iter((1, 2, 4, 8, 16, 30, 30))
@@ -228,7 +246,7 @@ async def allocate(workload, call, *, sleep=asyncio.sleep, courtesy_seconds=None
     async def check_slot():
         active = _list_names(await retry("list_runtimes", {}))
         while courtesy_seconds is not None and len(active) >= 2:
-            await sleep(courtesy_seconds)
+            await wait_for_slot(courtesy_seconds)
             active = _list_names(await retry("list_runtimes", {}))
         return active
 
@@ -236,13 +254,16 @@ async def allocate(workload, call, *, sleep=asyncio.sleep, courtesy_seconds=None
         if courtesy_seconds is not None and await check_slot():
             raise ColabFailure("colab_runtimes_active", "refusing to overwrite an existing lease")
         while True:
+            if not remaining_wait():
+                raise ColabFailure("colab_accelerator_unavailable", "CUDA lease wait expired")
             try:
                 return await retry(name, args)
             except ColabFailure as error:
                 if courtesy_seconds is None or error.code != "colab_runtime_limit_reached":
                     raise
                 # The bridge only lists this run's leases. A shared-account rejection is authoritative too.
-                await sleep(courtesy_seconds)
+                print(f"Colab GPU slots occupied; retrying in {courtesy_seconds}s", flush=True)
+                await wait_for_slot(courtesy_seconds)
                 if await check_slot():
                     raise ColabFailure("colab_runtimes_active", "refusing to overwrite an existing lease") from error
 
@@ -262,8 +283,9 @@ async def allocate(workload, call, *, sleep=asyncio.sleep, courtesy_seconds=None
             if receipt is not None:
                 return receipt | {"runtime_spec": spec, "lease_minutes": LEASE_MINUTES, "runtimes_after_cleanup": []}
             print(f"Colab allocation rejected: {spec['accelerator']} {spec['shape']}", flush=True)
-        print("All eligible CUDA specs temporarily rejected; retrying in 180s", flush=True)
-        await sleep(180)
+        delay = courtesy_seconds if max_wait_seconds is not None and courtesy_seconds is not None else 180
+        print(f"All eligible CUDA specs temporarily rejected; retrying in {delay}s", flush=True)
+        await wait_for_slot(delay)
 
 
 async def run_colab(pack, output):

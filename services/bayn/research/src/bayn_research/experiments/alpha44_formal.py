@@ -218,7 +218,17 @@ def classify_discovery_failure(result: subprocess.CompletedProcess, *, cash: boo
 
 
 def formal_replays(
-    panel, zero_fee, primary_5bp, registered, directory, binding, *, study, cohort_id, member_ids, policy_parameters
+    panel,
+    zero_fee,
+    primary_5bp,
+    registered,
+    directory,
+    binding,
+    *,
+    study,
+    cohort_id,
+    member_ids,
+    policy_parameters,
 ):
     registry = registered / "registry.json"
     (record,) = read_json(registry)["records"]
@@ -299,14 +309,9 @@ def formal_replays(
 
     shadows = {}
     for mode, extra in (("control", None), ("treatment", primary_5bp)):
-        path = directory / f"shadow-{mode}.input.json"
-        write_json(path, shadow_input(dates, reference, carry, extra, experiment=study.experiment))
-        raw = bun(SHADOW, "--input", path)
-        result = json.loads(raw)
-        if result["grantsLiveCapitalAuthority"] is not False or len(result["snapshots"]) != len(dates):
-            raise ValueError("missing formal shadow sessions or unexpected authority")
-        (directory / f"shadow-{mode}.json").write_bytes(raw)
-        shadows[mode] = result["snapshots"]
+        shadows[mode] = run_shadow(
+            directory, mode, shadow_input(dates, reference, carry, extra, experiment=study.experiment)
+        )
     control, treatment = (int(shadows[mode][-1]["closingWealthMicros"]) for mode in ("control", "treatment"))
     lift = math.log(treatment / control)
     return {
@@ -324,6 +329,21 @@ def formal_replays(
             ),
         },
     }
+
+
+def run_shadow(directory, mode, replay):
+    path = directory / f"shadow-{mode}.input.json"
+    write_json(path, replay)
+    raw = bun(SHADOW, "--input", path)
+    result = json.loads(raw)
+    expected_dates = [session["sessionDate"] for session in replay["sessions"]]
+    if (
+        result["grantsLiveCapitalAuthority"] is not False
+        or [session["sessionDate"] for session in result["snapshots"]] != expected_dates
+    ):
+        raise ValueError("missing formal shadow sessions or unexpected authority")
+    (directory / f"shadow-{mode}.json").write_bytes(raw)
+    return result["snapshots"]
 
 
 def run_formal(pack, inputs, cuda, registered, directory):

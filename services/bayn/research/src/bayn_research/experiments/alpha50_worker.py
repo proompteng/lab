@@ -1,7 +1,9 @@
 """Score all 120 CUDA paths and compare the fixed primary to the canonical next-open oracle."""
 
+import hashlib
 import json
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from time import monotonic
@@ -30,7 +32,6 @@ from bayn_research.experiments.alpha50_protocol import (
     HYPOTHESIS,
     LABELS,
     PRICE_ONLY_INDICES,
-    PRIMARY,
     PRIMARY_INDEX,
     registration,
 )
@@ -49,78 +50,96 @@ TRIALS = canonical_trials()
 _builders = None
 
 
+def full_review_paths(net, pooled):
+    return {"family": net[:, 0].cpu().numpy(), "phase_pooled_family": pooled.cpu().numpy()}
+
+
+@dataclass(frozen=True)
+class Grid:
+    experiment: str = EXPERIMENT
+    labels: tuple[str, ...] = LABELS
+    primary_index: int = PRIMARY_INDEX
+    price_only: tuple[int, ...] = PRICE_ONLY_INDICES
+    experts: Callable = Experts
+    targets: Callable = targets
+    audit: Callable = constraint_audit
+    review_paths: Callable = full_review_paths
+
+
 class Builders:
-    def __init__(self, panel, device, make_experts=Experts, build_targets=targets):
+    def __init__(self, panel, device, grid=Grid()):
         self.panel, self.device = panel, device
-        self.make_experts, self.build_targets = make_experts, build_targets
+        self.grid = grid
         self.cache = {}
         self.reference = None
         self.phase_zero = native_reviews(len(panel.dates) - WARMUP, device)[0].cpu().numpy()
 
     def build(self, index, dates, symbols, bars, fit):
         if symbols != STOCKS or not np.array_equal(dates, self.panel.dates[WARMUP:]):
-            raise ValueError("canonical review calendar or roster differs from the admitted ALPHA-50 panel")
+            raise ValueError(f"canonical review calendar or roster differs from {self.grid.experiment} admission")
         if self.reference is None:
             if self.panel.stocks[WARMUP:].tobytes() != bars.tobytes():
-                raise ValueError("canonical bars differ from the admitted ALPHA-50 panel")
+                raise ValueError(f"canonical bars differ from the admitted {self.grid.experiment} panel")
             self.reference = bars
         if bars is self.reference:
             daily = self.cache[fit.tobytes()]
         else:
             altered = replace(self.panel, stocks=np.concatenate((self.panel.stocks[:WARMUP], bars)))
-            experts = self.make_experts(altered, self.device)
+            experts = self.grid.experts(altered, self.device)
             price, _ = experts.price(fit)
-            daily = self.build_targets(price, experts.quality(altered.quality), experts.risk).cpu().numpy()
+            daily = self.grid.targets(price, experts.quality(altered.quality), experts.risk).cpu().numpy()
         return daily[:, index], self.phase_zero
 
 
 def canonical_trials():
     if _builders is None:
         raise RuntimeError("canonical ALPHA-50 builders require the initialized CUDA worker")
-    return {label: partial(_builders.build, i) for i, label in enumerate(LABELS)}
+    return {label: partial(_builders.build, i) for i, label in enumerate(_builders.grid.labels)}
 
 
-def prefix_evidence(reference, changed, pivot):
+def prefix_evidence(reference, changed, pivot, *, price_only=PRICE_ONLY_INDICES):
     differences = (reference[pivot:] != changed[pivot:]).any(dim=-1)
     offsets = native_reviews(len(reference), reference.device)[:, pivot:]
     changed_phases = (differences.T[:, None] & offsets).any(dim=-1)
+    hashes = [hashlib.sha256(path[:pivot].cpu().numpy().tobytes()).hexdigest() for path in (reference, changed)]
     return {
         "bitwise_prefix": same_bits(reference[:pivot], changed[:pivot]),
+        "prefix_sha256": hashes,
         "native_paths_changed": int(changed_phases.sum().item()),
-        "price_only_unchanged": not bool(changed_phases[list(PRICE_ONLY_INDICES)].any()),
+        "price_only_unchanged": not bool(changed_phases[list(price_only)].any()),
     }
 
 
-def bootstrap_paths(net, pooled, baseline, sessions):
+def bootstrap_paths(net, pooled, baseline, sessions, grid=Grid()):
     family = torch.cat((pooled, net.flatten(0, 1)))
     return bootstrap(
         paired_growth(family, baseline),
         sessions,
         seed=BOOTSTRAP_SEED,
-        primary=PRIMARY_INDEX,
-        families={"phase_pooled_arms": slice(0, len(LABELS)), "all_native_phases": slice(len(LABELS), None)},
+        primary=grid.primary_index,
+        families={
+            "phase_pooled_arms": slice(0, len(grid.labels)),
+            "all_native_phases": slice(len(grid.labels), None),
+        },
     )
 
 
-def full_review_paths(net, pooled):
-    return {"family": net[:, 0].cpu().numpy(), "phase_pooled_family": pooled.cpu().numpy()}
-
-
-def score(panel, builders, device, *, experiment=EXPERIMENT, audit=constraint_audit, review_paths=full_review_paths):
+def score(panel, builders, device, *, extra_filings=()):
     from bayn_research.kernels.opening_batch import replay_cuda
 
+    grid = builders.grid
+    count = len(grid.labels)
+    build_targets = grid.targets
     dates = panel.dates[WARMUP:]
     tape = OpeningReplay(dates, panel.stocks[WARMUP:])
     replay = opening_inputs(tape, device)
     baseline = torch.as_tensor(panel.baseline[WARMUP:], device=device)
     pivot = filing_pivot(len(panel.dates), warmup=WARMUP)
-    original = builders.make_experts(panel, device)
-    shocked = builders.make_experts(price_shock(panel, pivot), device)
-    build_targets = builders.build_targets
+    original, shocked = grid.experts(panel, device), grid.experts(price_shock(panel, pivot), device)
     quality = original.quality(panel.quality)
     shocked_filings = original.quality(panel.shocked_quality)
     quality_under_price_shock = shocked.quality(panel.quality)
-    reviews = native_reviews(len(dates), device).repeat(len(LABELS), 1)
+    reviews = native_reviews(len(dates), device).repeat(count, 1)
     fee_indices = [COSTS.index(bp) for bp in FOLD_COSTS]
     splits = generate_cpcv_splits(len(dates), GROUPS, TEST_GROUPS, PURGE, EMBARGO)
     arrays, folds, train, test = {}, [], [], []
@@ -137,13 +156,19 @@ def score(panel, builders, device, *, experiment=EXPERIMENT, audit=constraint_au
         relative_pivot = pivot - WARMUP
         provenance = {
             "fitting": fitting,
-            "constraints": audit(daily, original.risk),
+            "constraints": grid.audit(daily, original.risk),
             "causality": {
                 "future_prices_and_spy": prefix_evidence(
-                    daily, build_targets(shocked_price, quality_under_price_shock, shocked.risk), relative_pivot
+                    daily,
+                    build_targets(shocked_price, quality_under_price_shock, shocked.risk),
+                    relative_pivot,
+                    price_only=grid.price_only,
                 ),
                 "future_original_filings": prefix_evidence(
-                    daily, build_targets(price, shocked_filings, original.risk), relative_pivot + 2
+                    daily,
+                    build_targets(price, shocked_filings, original.risk),
+                    relative_pivot + 2,
+                    price_only=grid.price_only,
                 ),
             },
         }
@@ -151,9 +176,33 @@ def score(panel, builders, device, *, experiment=EXPERIMENT, audit=constraint_au
         paths = daily.movedim(1, 0).repeat_interleave(CADENCE, 0)
         native = replay_cuda(paths, reviews, *replay, costs)
         del paths
-        net, turn, borrow, stale = (array.unflatten(0, (len(LABELS), CADENCE)) for array in native)
+        net, turn, borrow, stale = (array.unflatten(0, (count, CADENCE)) for array in native)
         pooled = net.mean(dim=1)
         if split is None:
+            extra_causality = []
+            for extra_pivot, extra_quality in extra_filings:
+                altered = grid.experts(price_shock(panel, extra_pivot), device)
+                alternate_price, _ = altered.price(fit)
+                relative = extra_pivot - WARMUP
+                extra_causality.append(
+                    {
+                        "pivot": str(panel.dates[extra_pivot]),
+                        "causality": {
+                            "future_prices_and_spy": prefix_evidence(
+                                daily,
+                                build_targets(alternate_price, altered.quality(panel.quality), altered.risk),
+                                relative,
+                                price_only=grid.price_only,
+                            ),
+                            "future_original_filings": prefix_evidence(
+                                daily,
+                                build_targets(price, original.quality(extra_quality), original.risk),
+                                relative + 2,
+                                price_only=grid.price_only,
+                            ),
+                        },
+                    }
+                )
             parity = [
                 replay_match(
                     tape,
@@ -161,15 +210,16 @@ def score(panel, builders, device, *, experiment=EXPERIMENT, audit=constraint_au
                     (net[i, 0], turn[i, 0], borrow[i, 0]),
                     stale[i, 0],
                 )
-                for i in range(len(LABELS))
+                for i in range(count)
             ]
             full = provenance | {
+                "extra_causality": extra_causality,
                 "replay_parity_max": {key: max(row[key] for row in parity) for key in parity[0]},
                 "bootstrap": bootstrap_paths(
-                    net[:, :, fee_indices], pooled[:, fee_indices], baseline, np.arange(len(dates))
+                    net[:, :, fee_indices], pooled[:, fee_indices], baseline, np.arange(len(dates)), grid
                 ),
             }
-            arrays.update(review_paths(net, pooled))
+            arrays.update(grid.review_paths(net, pooled))
             arrays.update(
                 phase_full_sharpe=sharpe(net).cpu().numpy(),
                 phase_full_fills=(turn > 0).sum(dim=-1).cpu().numpy(),
@@ -180,12 +230,12 @@ def score(panel, builders, device, *, experiment=EXPERIMENT, audit=constraint_au
             folds.append(
                 provenance
                 | fold_metrics(net, turn, split, arrays)
-                | {"bootstrap": bootstrap_paths(net[..., ix], pooled[..., ix], baseline[ix], ix)}
+                | {"bootstrap": bootstrap_paths(net[..., ix], pooled[..., ix], baseline[ix], ix, grid)}
             )
             train.append(sharpe(pooled[..., split.train_indices]).T.cpu().numpy())
             test.append(sharpe(pooled[..., ix]).T.cpu().numpy())
         where = "full review" if split is None else f"split {split.split_id + 1}/{len(splits)}"
-        print(f"{experiment} {where}: scored {len(LABELS)} arms x {CADENCE} native phases", flush=True)
+        print(f"{grid.experiment} {where}: scored {count} arms x {CADENCE} native phases", flush=True)
     arrays.update(phase_pooled_train_sharpe=np.stack(train), phase_pooled_test_sharpe=np.stack(test))
     return (
         arrays,
@@ -202,20 +252,10 @@ def score(panel, builders, device, *, experiment=EXPERIMENT, audit=constraint_au
     )
 
 
-def run_study(
-    root: Path,
-    binding: dict,
-    *,
-    experiment,
-    hypothesis,
-    schema,
-    protocol,
-    make_experts,
-    build_targets,
-    audit,
-    review_paths,
-):
+def run_study(root: Path, binding: dict, *, grid: Grid, hypothesis, schema, protocol):
     global _builders
+    experiment = grid.experiment
+    primary = grid.labels[grid.primary_index]
     if not torch.cuda.is_available() or not torch.version.cuda or torch.version.hip:
         raise RuntimeError(f"{experiment} requires NVIDIA CUDA; no CPU or ROCm fallback")
     if json.loads((root / "preregistration.json").read_bytes()) != protocol():
@@ -226,11 +266,9 @@ def run_study(
     panel = load_panel(root / "panel.npz", binding["panel_sha256"], warmup=WARMUP)
     started = monotonic()
     print(f"{experiment} on {torch.cuda.get_device_name(0)}: admitted {len(panel.dates)} dev sessions", flush=True)
-    _builders = Builders(panel, device, make_experts, build_targets)
+    _builders = Builders(panel, device, grid)
     try:
-        arrays, checkpoint, study = score(
-            panel, _builders, device, experiment=experiment, audit=audit, review_paths=review_paths
-        )
+        arrays, checkpoint, study = score(panel, _builders, device)
         print(f"{experiment} running unchanged bayn-playground evaluate --defer-unquoted", flush=True)
         canonical_cli(
             root,
@@ -238,7 +276,7 @@ def run_study(
             binding,
             warmup=WARMUP,
             strategy_source=STRATEGY,
-            selected=PRIMARY,
+            selected=primary,
             experiment=experiment,
             hypothesis=hypothesis,
             cadence=CADENCE,
@@ -246,7 +284,7 @@ def run_study(
     finally:
         _builders = None
     torch.cuda.synchronize()
-    np.savez_compressed(root / "phases.npz", dates=panel.dates[WARMUP:], arms=LABELS, costs=COSTS, **arrays)
+    np.savez_compressed(root / "phases.npz", dates=panel.dates[WARMUP:], arms=grid.labels, costs=COSTS, **arrays)
     np.savez_compressed(root / "checkpoint.npz", **checkpoint)
     write_json(
         root / "gpu.json",
@@ -255,14 +293,13 @@ def run_study(
             "schema": schema,
             "binding": binding,
             "device": torch.cuda.get_device_name(0),
-            "vram_bytes": torch.cuda.get_device_properties(0).total_memory,
             "capability": torch.cuda.get_device_capability(0),
             "cuda": torch.version.cuda,
             "torch": torch.__version__,
             "workload_seconds": round(monotonic() - started, 3),
             "canonical_sha256": sha256_file(root / "canonical.json"),
-            "arms": LABELS,
-            "primary": PRIMARY,
+            "arms": grid.labels,
+            "primary": primary,
             "seeds": SEEDS,
             "crypto_observations": 0,
             "sealed_looks": 0,
@@ -272,15 +309,4 @@ def run_study(
 
 
 def run(root: Path, binding: dict):
-    run_study(
-        root,
-        binding,
-        experiment=EXPERIMENT,
-        hypothesis=HYPOTHESIS,
-        schema=CUDA_SCHEMA,
-        protocol=registration,
-        make_experts=Experts,
-        build_targets=targets,
-        audit=constraint_audit,
-        review_paths=full_review_paths,
-    )
+    run_study(root, binding, grid=Grid(), hypothesis=HYPOTHESIS, schema=CUDA_SCHEMA, protocol=registration)

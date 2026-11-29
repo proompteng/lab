@@ -10,7 +10,7 @@ import torch
 from bayn_research.experiments.alpha44_protocol import COSTS
 from bayn_research.experiments.alpha44_worker import write_json
 from bayn_research.experiments.alpha50_protocol import PRIMARY_INDEX
-from bayn_research.experiments.alpha50_worker import run_study
+from bayn_research.experiments.alpha50_worker import Grid, run_study
 from bayn_research.experiments.alpha55_protocol import (
     CUDA_SCHEMA,
     EXPERIMENT,
@@ -63,14 +63,16 @@ def run(root: Path, binding: dict):
     run_study(
         root,
         binding,
-        experiment=EXPERIMENT,
+        grid=Grid(
+            experiment=EXPERIMENT,
+            experts=SectorCappedExperts,
+            targets=targets,
+            audit=audit,
+            review_paths=compact_review_paths,
+        ),
         hypothesis=HYPOTHESIS,
         schema=CUDA_SCHEMA,
         protocol=registration,
-        make_experts=SectorCappedExperts,
-        build_targets=targets,
-        audit=audit,
-        review_paths=compact_review_paths,
     )
     difference = float((projection_probe("cuda:0") - projection_probe("cpu")).abs().max().item())
     if not 0 <= difference <= 1e-10:

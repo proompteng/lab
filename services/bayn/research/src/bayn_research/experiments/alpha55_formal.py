@@ -26,9 +26,9 @@ from bayn_research.experiments.alpha50_formal import (
     development_gates,
     policy_parameters,
     verify_admission,
-    verify_cost_surface,
-    verify_folds,
+    verify_fold_evidence,
     verify_phase_totals,
+    verify_primary_surfaces,
 )
 from bayn_research.experiments.alpha50_protocol import LABELS, PRIMARY, PRIMARY_INDEX
 from bayn_research.experiments.alpha55_protocol import (
@@ -225,9 +225,9 @@ def evaluate(pack, inputs, cuda, registry, output):
     dates = panel.dates[WARMUP:]
     with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
         turnover, active = verify_phase_totals(paths, dates)
-        cpcv = verify_folds(paths, dates, gpu, canonical, audit=partial(audit, review_sessions=len(dates)))
+        cpcv = verify_fold_evidence(paths, dates, gpu, canonical, audit=partial(audit, review_sessions=len(dates)))
         zero_fee, pooled, phase_zero, metrics, vol, distinct = compact_paths(paths, len(dates))
-    verify_cost_surface(phase_zero, pooled, canonical)
+    verify_primary_surfaces(phase_zero, pooled, canonical)
     for bp in FOLD_COSTS:
         net = pooled[COSTS.index(bp)]
         bank = np.array([metrics[arm][str(bp)]["sharpe"] for arm in LABELS], dtype=np.float64) / math.sqrt(252)
