@@ -281,7 +281,7 @@ async def run_workload(
         try:
             created = await retry("create_runtime", request)
         except ColabFailure as exc:
-            if exc.code in {"FAILED_PRECONDITION", "RATE_LIMITED", "RESOURCE_EXHAUSTED", "colab_runtime_limit_reached"}:
+            if exc.code in {"FAILED_PRECONDITION", "RATE_LIMITED", "RESOURCE_EXHAUSTED"}:
                 raise ColabFailure("colab_capacity_rejected", exc.code) from None
             raise
         candidate = created.get("name")

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date
 from pathlib import Path
 
@@ -223,3 +224,32 @@ def test_walk_forward_fit_does_not_read_excluded_or_unfinished_labels(torch_lib)
     assert torch.equal(before, after)
     assert not torch.equal(before[0, 0], before[0, -1])
     assert torch.allclose(before.sum(-1), torch.ones_like(before[..., 0]))
+
+
+def test_colab_retries_l4_without_probing_a100(tmp_path, monkeypatch, torch_lib):
+    from bayn_research.experiments import run_alpha27
+    from bayn_research.playground.colab_runner import ColabFailure, Payload
+
+    calls, delays = [], []
+
+    async def run(_workload, *, accelerator):
+        calls.append(accelerator)
+        if len(calls) == 1:
+            raise ColabFailure("colab_runtime_limit_reached")
+        return {
+            "device": "NVIDIA L4",
+            "max_date": DEV_END,
+            "fit_seconds_including_features": 1,
+            "sweep_seconds": 2,
+            "runtimes_after_cleanup": [],
+        }
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(run_alpha27, "run_workload_on_bridge", run)
+    monkeypatch.setattr(run_alpha27.asyncio, "sleep", sleep)
+    monkeypatch.setattr(run_alpha27, "_payload", lambda _: (Payload(b"", "a" * 64, DEV_END, 1), "b" * 64))
+    result = asyncio.run(run_alpha27.colab(tmp_path / "dev.npz", tmp_path / "sweep.json.gz"))
+    assert result["fallback_attempts"] == {"L4": ["colab_runtime_limit_reached"]}
+    assert calls == ["L4", "L4"] and delays == [65]

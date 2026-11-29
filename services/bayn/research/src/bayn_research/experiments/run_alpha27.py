@@ -130,11 +130,11 @@ def _payload(input_path: Path) -> tuple[Payload, str]:
     return Payload(raw, hashlib.sha256(raw).hexdigest(), DEV_END, 1), hashlib.sha256(tensor).hexdigest()
 
 
-async def colab(input_path: Path, output: Path, *, accelerators: tuple[str, ...] = ("A100", "L4", "T4")) -> dict:
+async def colab(input_path: Path, output: Path, *, accelerators: tuple[str, ...] = ("L4", "T4")) -> dict:
     if output.exists():
         raise ValueError("ALPHA-27 requires a new sweep path")
     payload, tensor_sha256 = _payload(input_path)
-    attempts = {}
+    attempts: dict[str, list[str]] = {}
 
     async def workload(execute) -> dict:
         for chunk in payload.chunks(chunk_bytes=MAX_CHUNK_BYTES):
@@ -176,11 +176,23 @@ except Exception:
 
     for gpu in accelerators:
         try:
-            result = await run_workload_on_bridge(workload, accelerator=gpu)
+            try:
+                result = await run_workload_on_bridge(workload, accelerator=gpu)
+            except ColabFailure as failure:
+                if gpu != "L4" or failure.code != "colab_runtime_limit_reached":
+                    raise
+                attempts[gpu] = [str(failure)]
+                # Let the gateway reconcile unobserved reservations before the L4 retry.
+                await asyncio.sleep(65)
+                result = await run_workload_on_bridge(workload, accelerator=gpu)
         except ColabFailure as failure:
-            if failure.code not in {"colab_capacity_rejected", "colab_accelerator_unavailable"}:
+            if failure.code not in {
+                "colab_capacity_rejected",
+                "colab_accelerator_unavailable",
+                "colab_runtime_limit_reached",
+            }:
                 raise
-            attempts[gpu] = str(failure)
+            attempts.setdefault(gpu, []).append(str(failure))
         else:
             if gpu not in result["device"]:
                 raise ColabFailure("colab_alpha27_unexpected_gpu", result["device"])
