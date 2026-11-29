@@ -32,8 +32,6 @@ from bayn_research.models.alpha42_features import (
     training_trajectories,
 )
 
-N_POLICIES = len(ARMS) * len(SEEDS)
-
 
 def soft_threshold(delta, tau):
     return delta.sign() * (delta.abs() - tau).relu()
@@ -151,8 +149,17 @@ class PolicyBank(nn.Module):
 
 
 class CudaBook:
-    def __init__(self, data: Features, stocks: np.ndarray, dates: np.ndarray, device: torch.device):
+    def __init__(
+        self,
+        data: Features,
+        stocks: np.ndarray,
+        dates: np.ndarray,
+        device: torch.device,
+        *,
+        arms: tuple[Arm, ...] = ARMS,
+    ):
         self.device = device
+        self.arms = arms
         self.dates, self.stocks, self.host_available = dates, stocks, data.available
         self.stock = torch.as_tensor(data.stocks, device=device)
         self.macro = torch.as_tensor(data.macro, device=device)
@@ -161,7 +168,7 @@ class CudaBook:
         self.history = torch.as_tensor(np.ascontiguousarray(data.risk_history), device=device)
         self.diagonal = torch.as_tensor(data.diagonal_vol, device=device)
         self.fees = torch.tensor(COSTS, device=device, dtype=torch.float32) / 10_000
-        self.model = PolicyBank(self.macro.shape[1], device)
+        self.model = PolicyBank(self.macro.shape[1], device, arms=arms)
         self.optimizer = self.new_optimizer()
         self.initial_state = None
         self.last_initial_count = 0
@@ -220,7 +227,7 @@ class CudaBook:
             loss = (-average - 0.01 * mean_return / vol).mean(dim=-1) + self.model.penalty * friction
             loss.sum().backward()
             gradients = [p.grad for p in self.model.parameters()]
-            norm = sum(g.reshape(N_POLICIES, -1).square().sum(dim=-1) for g in gradients).sqrt()
+            norm = sum(g.reshape(len(self.model.log_tau), -1).square().sum(dim=-1) for g in gradients).sqrt()
             if not norm.isfinite().all():
                 raise ValueError("Nonfinite CUDA portfolio objective gradient")
             for gradient in gradients:
@@ -244,7 +251,8 @@ class CudaBook:
         gaps = np.diff(self.dates[index].astype("datetime64[D]"), axis=1).astype(np.float32)
         return tuple(torch.as_tensor(x, device=self.device) for x in (ratios(openings), ratios(close), gaps))
 
-    def path(self, review_mask, *, detail=False):
+    def evaluation_segments(self, review_mask):
+        """Refit the bank at the ALPHA-42 clock before exposing each causal review segment."""
         fits = np.r_[np.ones(WARMUP - PURGE, dtype=bool), np.zeros(PURGE, dtype=bool), review_mask]
         if self.initial_state is None:
             self.last_initial_count, self.last_warmup_decision = self.fit(fits, WARMUP, INITIAL_EPOCHS)
@@ -255,16 +263,22 @@ class CudaBook:
             self.model.load_state_dict(self.initial_state)
         # Each fold starts from the same deterministic warmup. No optimizer or outcomes cross folds.
         self.optimizer = self.new_optimizer()
-        n = len(self.dates)
-        aims = torch.empty((n - WARMUP, N_POLICIES, self.stock.shape[1]), dtype=torch.float32, device=self.device)
-        rebalance = torch.zeros((n - WARMUP, N_POLICIES), dtype=torch.bool, device=self.device)
-        previous = torch.zeros_like(aims[:1])
-        refits = []
         last = self.last_warmup_decision
-        for day in range(WARMUP, n, REFIT_EVERY):
-            end = min(day + REFIT_EVERY, n)
+        for day in range(WARMUP, len(self.dates), REFIT_EVERY):
+            count = None
             if day > WARMUP:
                 count, last = self.fit(fits, day, REFIT_EPOCHS, after=last)
+            yield slice(day, min(day + REFIT_EVERY, len(self.dates))), count
+
+    def path(self, review_mask, *, detail=False):
+        shape = (len(review_mask), len(self.model.log_tau), self.stock.shape[1])
+        aims = torch.empty(shape, dtype=torch.float32, device=self.device)
+        rebalance = torch.zeros(shape[:2], dtype=torch.bool, device=self.device)
+        previous = torch.zeros_like(aims[:1])
+        refits = []
+        for segment, count in self.evaluation_segments(review_mask):
+            day, end = segment.start, segment.stop
+            if count is not None:
                 refits.append(count)
             with torch.no_grad():
                 raw = self.desired(slice(day, end))
@@ -287,10 +301,10 @@ class CudaBook:
                     aims[out] = w
                     rebalance[out.start] = execute
         with torch.no_grad():
-            grouped = aims.reshape(len(aims), len(ARMS), len(SEEDS), self.stock.shape[1])
+            grouped = aims.reshape(len(aims), len(self.arms), len(SEEDS), self.stock.shape[1])
             ensemble = risk_gate(grouped.mean(dim=2), self.diagonal[WARMUP:])
             # Ensembles also honor the physical no-retrade rule after averaging policy proposals.
-            mask = torch.zeros_like(rebalance.reshape(len(aims), len(ARMS), len(SEEDS))[:, :, 0])
+            mask = torch.zeros_like(rebalance.reshape(len(aims), len(self.arms), len(SEEDS))[:, :, 0])
             held = torch.zeros_like(ensemble[0])
             for i in range(0, len(ensemble), CADENCE):
                 change = trades(ensemble[i], held)
