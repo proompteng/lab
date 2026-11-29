@@ -26,6 +26,7 @@ from bayn_research.experiments.alpha43_protocol import (
     PRIMARY,
     PURGE,
     TRIALS,
+    encoder_precision,
 )
 from bayn_research.experiments.run_alpha39 import (
     REPO,
@@ -74,13 +75,16 @@ def _readback(work: Path):
     launch = json.loads((work / "launch.json").read_bytes())
     cuda = work / "cuda"
     evidence = json.loads((cuda / "transport.json").read_bytes())
+    precision = encoder_precision(evidence["runtime_spec"]["accelerator"], evidence["device"]["native_bf16"])
     if (
         evidence["commit"] != launch["commit"]
         or evidence["inputs"] != launch["inputs"]
         or evidence["pack_sha256"] != launch["pack_sha256"]
         or evidence["runtimes_after_cleanup"] != []
         or evidence["lease_minutes"] != 60
-        or not (evidence["session_deleted"] and evidence["runtime_deleted"] and evidence["device"]["native_bf16"])
+        or not (evidence["session_deleted"] and evidence["runtime_deleted"])
+        or precision is None
+        or evidence["encoder_precision"] != precision
         or set(evidence["artifacts"]) != set(ARTIFACTS)
     ):
         raise ValueError("transport evidence is not bound to the cleaned up ALPHA-43 lease")
@@ -90,6 +94,7 @@ def _readback(work: Path):
             raise ValueError(f"unverified Colab artifact: {name}")
     canonical = json.loads((cuda / "canonical.json").read_bytes())
     gpu = json.loads((cuda / "gpu.json").read_bytes())
+    encoding = json.loads((cuda / "encoding.json").read_bytes())
     if (
         canonical["git_commit"] != launch["commit"]
         or gpu["commit"] != launch["commit"]
@@ -97,6 +102,11 @@ def _readback(work: Path):
         or gpu["study_sha256"] != launch["inputs"]["study.zip"]
         or gpu["supplement_sha256"] != launch["inputs"]["alpha43.npz"]
         or gpu["device"] != evidence["device"]["name"]
+        or gpu["encoder_precision"] != precision
+        or canonical["alpha43"]["encoder_precision"] != precision
+        or encoding["encoder_precision"] != precision
+        or len(encoding["models"]) != 2
+        or {m["dtype"] for m in encoding["models"].values()} != {f"torch.{precision}"}
         or canonical["alpha43"]["checkpoint_sha256"] != file_sha(cuda / "checkpoint.npz")
         or gpu["checkpoint_sha256"] != file_sha(cuda / "checkpoint.npz")
         or gpu["encoding_sha256"] != file_sha(cuda / "encoding.json")

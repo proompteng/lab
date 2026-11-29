@@ -17,6 +17,7 @@ from bayn_research.experiments.alpha39_colab import (
     read_remote,
     write_remote,
 )
+from bayn_research.experiments.alpha43_protocol import encoder_precision
 from bayn_research.playground.colab_runner import ColabFailure
 
 INPUTS = ("worker.zip", "study.zip", "alpha43.npz")
@@ -61,11 +62,11 @@ print(json.dumps({
 """)
         )
         print(f"Colab assigned {spec['accelerator']}/{spec['shape']}: {device}", flush=True)
-        if not device["native_bf16"] or not _matches_accelerator(
-            spec["accelerator"], device["name"], device["vram_bytes"]
-        ):
-            # Reuse the shared transport's narrow hardware-rejection path; T4 has no native BF16.
+        precision = encoder_precision(spec["accelerator"], device["native_bf16"])
+        if precision is None or not _matches_accelerator(spec["accelerator"], device["name"], device["vram_bytes"]):
+            # Reuse the shared transport's narrow hardware-rejection path.
             raise ColabFailure("alpha39_native_bf16_unavailable")
+        print(f"Admitted {precision} CUDA filing encoders", flush=True)
         await execute("root = Path('/tmp/work'); root.mkdir(mode=0o700); os.chdir(root)")
         for name in INPUTS:
             print(f"Uploading {name} ({(work / name).stat().st_size} bytes)", flush=True)
@@ -76,6 +77,7 @@ print(json.dumps({
             registration["inputs"]["study.zip"],
             registration["inputs"]["alpha43.npz"],
             registration["pack_sha256"],
+            precision,
         ]
         reply = parsed(
             await execute(f"""
@@ -131,6 +133,7 @@ print(json.dumps({{n: [Path(n).stat().st_size, hashlib.sha256(Path(n).read_bytes
             "pack_sha256": registration["pack_sha256"],
             "inputs": registration["inputs"],
             "device": device,
+            "encoder_precision": precision,
             "chunk_bytes": CHUNK_BYTES,
             "worker_pid": pid,
             "worker_start_new_session": True,
@@ -140,12 +143,20 @@ print(json.dumps({{n: [Path(n).stat().st_size, hashlib.sha256(Path(n).read_bytes
         }
 
     attempts = []
-    for n in range(3):
+    exhausted_cycles = 0
+    while True:
         try:
             result = await bridge(workload, spec_order=SPEC_ORDER, session_id="alpha43")
             break
         except ColabFailure as exc:
-            if exc.code != "alpha39_no_gpu_allocated" or n == 2:
+            if exc.code == "colab_runtime_limit_reached":
+                print(f"Colab slots occupied; checking again after {CAPACITY_RETRY_SECONDS}s", flush=True)
+                await asyncio.sleep(CAPACITY_RETRY_SECONDS)
+                continue
+            if exc.code != "alpha39_no_gpu_allocated":
+                raise
+            exhausted_cycles += 1
+            if exhausted_cycles == 3:
                 raise
             attempts.append(str(exc))
             print(f"No usable GPU in the registered order; retrying after {CAPACITY_RETRY_SECONDS}s", flush=True)

@@ -16,7 +16,9 @@ The authorized Colab bridge requested a 60-minute lease on each of the following
 | T4          | `SHAPE_HIGHMEM`  | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` |
 | T4          | `SHAPE_STANDARD` | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` | `FAILED_PRECONDITION` |
 
-The gateway reports the provider status code, not the reason for the rejection. The smallest unblocker is one native-BF16 A100 or L4 lease on the existing Colab identity. Do not substitute a CPU lease or change the preregistered precision.
+The gateway reports the provider status code, not the reason for the rejection. At the time of these attempts, the
+protocol accepted native BF16 only. Before any scoring, the revised preregistration added H100 and G4 to the start of
+the allocation order and deterministic CUDA float32 for an assigned T4. No CPU or FP16 substitute is permitted.
 
 No model embeddings, phase returns, CPCV/PBO, DSR, SPA, canonical stress scores or formal allocator comparison were produced. This is allocation and input evidence, not a failed empirical promotion test.
 

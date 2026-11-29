@@ -14,6 +14,15 @@ EMBARGO = 5
 COSTS = (0, 2, 5, 10, 15)
 CAP = 0.045
 VOL_TARGET = 0.09
+ENCODER_PRECISIONS = ("bfloat16", "float32")
+
+
+def encoder_precision(accelerator: str, native_bf16: bool) -> str | None:
+    if accelerator in ("H100", "G4", "A100", "L4") and native_bf16:
+        return "bfloat16"
+    if accelerator == "T4" and not native_bf16:
+        return "float32"
+    return None
 
 
 @dataclass(frozen=True)

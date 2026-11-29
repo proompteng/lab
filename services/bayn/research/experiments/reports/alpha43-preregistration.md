@@ -21,17 +21,20 @@ higher Sharpe or diversification.
   Only use observations after the later New York acceptance/filing date and one complete subsequent exchange
   session. No raw post-cutoff prices, filings, or separate sealed tape go to Colab.
 - One 60-minute Colab GPU lease. Try H100 standard, G4 standard, A100 highmem, A100 standard, L4 standard,
-  T4 highmem, T4 standard in order.
-  Recheck capacity after 150 seconds when neither slot is available. The reused encoder requires native BF16;
-  reject a T4 that cannot run it, without FP16 or CPU substitution. Upload at most 180 KiB per chunk, launch a
-  detached worker in `/tmp/work`, poll every 60 seconds, then delete the session and runtime and verify empty inventory.
+  T4 highmem, T4 standard in order. List the scoped inventory before allocation; if the gateway reports that shared
+  slots are occupied, recheck after 150 seconds. H100, G4, A100 and L4 require native CUDA BF16 for filing inference.
+  A T4 without native BF16 uses deterministic CUDA float32 with the same pinned encoders and pooling. Do not use FP16,
+  TF32 or CPU inference. The precision route is fixed before scoring and recorded in the transport and score receipts.
+  Upload at most 180 KiB per chunk, launch a detached worker in `/tmp/work`, poll every 60 seconds, then delete the
+  session and runtime and verify empty inventory.
 
 ## Signals and sizing
 
 1. **Quality:** original accession-matched GP/assets, ROA, operating cash flow/assets, negative Sloan accruals,
    seasonal SUE of ROA, and negative annual asset growth. Use the repository's quarter reconstruction and original
    dated vintage book. Require at least three observed components.
-2. **Displacement:** pinned ALPHA-39 ModernBERT and FinBERT, CUDA native BF16, all registered filing excerpts.
+2. **Displacement:** pinned ALPHA-39 ModernBERT and FinBERT, all registered filing excerpts, with the CUDA precision
+   assigned by the above rule.
    Compare matching MD&A, Risk and Business sections to causal QoQ and YoY comparators. Favor cosine similarity
    (low displacement) and improving sentiment. Carry quarterly section state for 63 sessions and annual Business
    state for 126 sessions. ALPHA-39 body fallback sections are encoded for corpus coverage but not ranked here.

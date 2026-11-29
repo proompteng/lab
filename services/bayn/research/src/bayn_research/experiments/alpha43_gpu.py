@@ -11,14 +11,16 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from bayn_research.data.alpha28 import file_sha
-from bayn_research.data.alpha39 import CANONICAL_DEV_CUTOFF, coverage, effective_session
+from bayn_research.data.alpha39 import CANONICAL_DEV_CUTOFF, SECTIONS, Document, coverage, effective_session
 from bayn_research.data.alpha43 import Inputs, load
 from bayn_research.experiments.alpha39_gpu import SHOCK_TEXT, json_file, tensor_bits
 from bayn_research.experiments.alpha43_protocol import (
     COSTS,
     EMBARGO,
+    ENCODER_PRECISIONS,
     EVAL_START,
     EXPERIMENT,
     HYPOTHESIS,
@@ -28,7 +30,14 @@ from bayn_research.experiments.alpha43_protocol import (
 )
 from bayn_research.kernels.alpha39_ops import bootstrap
 from bayn_research.kernels.opening_batch import replay_cuda
-from bayn_research.models.alpha39_sec_gat import Encoding, encode, require_cuda
+from bayn_research.models.alpha39_sec_gat import (
+    DISTRESS,
+    ENCODERS,
+    Encoding,
+    _encode_section_rows,
+    encode,
+    require_cuda,
+)
 from bayn_research.models.alpha43_ensemble import Study, filing_features
 from bayn_research.playground import evaluate as canonical
 from bayn_research.playground.dev_pack import DevPack
@@ -40,10 +49,71 @@ def _torch(value, device):
     return torch.as_tensor(value, device=device)
 
 
-def _nlp(inputs: Inputs, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, int, dict]:
+def _cuda_device(precision: str) -> torch.device:
+    if precision == "bfloat16":
+        return require_cuda()
+    if (
+        precision != "float32"
+        or not torch.cuda.is_available()
+        or "T4" not in torch.cuda.get_device_name()
+        or torch.cuda.is_bf16_supported(including_emulation=False)
+    ):
+        raise RuntimeError("Float32 filing inference is registered only for a live CUDA T4 without native BF16")
+    torch.use_deterministic_algorithms(True)
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.set_num_threads(2)
+    return torch.device("cuda:0")
+
+
+def _encode_t4(docs: tuple[Document, ...], device: torch.device) -> Encoding:
+    from transformers import AutoModel, AutoModelForSequenceClassification, AutoTokenizer
+
+    refs = [
+        (i, s, doc.sections[key]) for i, doc in enumerate(docs) for s, key in enumerate(SECTIONS) if key in doc.sections
+    ]
+    ix, sx, texts = zip(*refs, strict=True)
+    mapped = []
+    metadata = {}
+    anchors = None
+    for (name, revision), build in zip(ENCODERS, (AutoModel, AutoModelForSequenceClassification), strict=True):
+        sentiment = build is AutoModelForSequenceClassification
+        tokenizer = AutoTokenizer.from_pretrained(name, revision=revision, trust_remote_code=False)
+        model = (
+            build.from_pretrained(
+                name, revision=revision, dtype=torch.float32, attn_implementation="sdpa", trust_remote_code=False
+            )
+            .to(device)
+            .eval()
+        )
+        # Keep attention in CUDA float32 as well as model weights and dense matmuls.
+        with sdpa_kernel(SDPBackend.MATH):
+            values, chunks, tokens = _encode_section_rows(
+                list(texts) if sentiment else [*texts, *DISTRESS], tokenizer, model, device, sentiment=sentiment
+            )
+        out = torch.full((len(docs), len(SECTIONS), values.shape[-1]), torch.nan, device=device)
+        out[list(ix), list(sx)] = values[: len(refs)]
+        mapped.append(out)
+        if not sentiment:
+            anchors = torch.nn.functional.normalize(values[len(refs) :], dim=-1)
+        metadata[name] = {
+            "revision": revision,
+            "dtype": str(next(model.parameters()).dtype),
+            "chunks": chunks,
+            "tokens": tokens,
+            "retained_sections": len(refs),
+        }
+        del model
+    return Encoding(*mapped, anchors, metadata)
+
+
+def _nlp(inputs: Inputs, device: torch.device, precision: str) -> tuple[torch.Tensor, torch.Tensor, int, dict]:
     panel = inputs.panel
     start = time.monotonic()
-    encoded = encode(panel.docs, device)
+    encode_docs = encode if precision == "bfloat16" else _encode_t4
+    encoded = encode_docs(panel.docs, device)
+    if {entry["dtype"] for entry in encoded.metadata.values()} != {f"torch.{precision}"}:
+        raise ValueError("filing model dtype differs from the registered CUDA precision")
     pivot_id = next(
         i
         for i, doc in enumerate(panel.docs)
@@ -56,7 +126,7 @@ def _nlp(inputs: Inputs, device: torch.device) -> tuple[torch.Tensor, torch.Tens
     changed = replace(doc, sections={**doc.sections, "mda": SHOCK_TEXT, "risk": SHOCK_TEXT})
     issuer_ids = [i for i, d in enumerate(panel.docs) if d.filing.symbol == doc.filing.symbol]
     audit_docs = tuple(changed if i == pivot_id else panel.docs[i] for i in issuer_ids)
-    audit = encode(audit_docs, device)
+    audit = encode_docs(audit_docs, device)
     pivot = effective_session(panel.dates, doc.filing) + 1
     earlier = [j for j, d in enumerate(audit_docs) if effective_session(panel.dates, d.filing) + 1 < pivot]
     original = [issuer_ids[j] for j in earlier]
@@ -64,7 +134,7 @@ def _nlp(inputs: Inputs, device: torch.device) -> tuple[torch.Tensor, torch.Tens
         tensor_bits(encoded.vectors[original], audit.vectors[earlier])
         and tensor_bits(encoded.sentiment[original], audit.sentiment[earlier])
     ):
-        raise ValueError("future issuer text changed earlier BF16 encodings")
+        raise ValueError(f"future issuer text changed earlier {precision} encodings")
     before = filing_features(panel.dates, panel.symbols, panel.docs, encoded)
     ix = issuer_ids.index(pivot_id)
     v, s = encoded.vectors.clone(), encoded.sentiment.clone()
@@ -78,6 +148,7 @@ def _nlp(inputs: Inputs, device: torch.device) -> tuple[torch.Tensor, torch.Tens
         pivot,
         {
             "models": encoded.metadata,
+            "encoder_precision": precision,
             "elapsed_seconds": time.monotonic() - start,
             "unchanged_issuer_filings": len(earlier),
             "first_shocked_session": str(panel.dates[pivot]),
@@ -254,6 +325,7 @@ def _canonical(inputs, filing, factory, cache, selected, commit, digest, gpu):
         "first_evaluated_session": str(dates[0]),
         "warmup_sessions": EVAL_START,
         "device": gpu["device"],
+        "encoder_precision": gpu["encoder_precision"],
         "sealed_looks": 0,
         "checkpoint_sha256": gpu["checkpoint_sha256"],
         "full_offset_cuda_stress_in_gpu_receipt": True,
@@ -262,13 +334,13 @@ def _canonical(inputs, filing, factory, cache, selected, commit, digest, gpu):
 
 
 def run(args):
-    device = require_cuda()
+    device = _cuda_device(args.encoder_precision)
     start = time.monotonic()
     inputs = load(Path("study.zip"), args.study_sha256, Path("alpha43.npz"), args.supplement_sha256)
     panel = inputs.panel
-    filing, altered_filing, pivot, encoder = _nlp(inputs, device)
+    filing, altered_filing, pivot, encoder = _nlp(inputs, device, args.encoder_precision)
     json_file(Path("encoding.json"), encoder)
-    print(f"Encoded {encoder['filings']} filings with native CUDA BF16", flush=True)
+    print(f"Encoded {encoder['filings']} filings with CUDA {args.encoder_precision}", flush=True)
 
     membership = _torch((panel.sectors[:, None] == np.unique(panel.sectors)[None]).astype(np.float64), device)
     spy, accounting = (_torch(value, device) for value in (inputs.spy_close, inputs.accounting))
@@ -320,6 +392,7 @@ def run(args):
             "experiment_id": EXPERIMENT,
             "commit": args.commit,
             "device": torch.cuda.get_device_name(device),
+            "encoder_precision": args.encoder_precision,
             "torch": str(torch.__version__),
             "cuda": torch.version.cuda,
             "gpu_peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
@@ -348,4 +421,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for opt in ("commit", "study_sha256", "supplement_sha256", "pack_sha256"):
         parser.add_argument(opt)
+    parser.add_argument("encoder_precision", choices=ENCODER_PRECISIONS)
     run(parser.parse_args())

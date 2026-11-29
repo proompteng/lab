@@ -14,10 +14,10 @@ from bayn_research.data import alpha43
 from bayn_research.data.alpha28 import file_sha
 from bayn_research.data.alpha39 import Panel
 from bayn_research.data.alpha43 import align_yields, annual_yields, original_quality
-from bayn_research.experiments import run_alpha43
+from bayn_research.experiments import alpha43_colab, run_alpha43
 from bayn_research.experiments.alpha39_colab import _matches_accelerator, run
 from bayn_research.experiments.alpha43_colab import SPEC_ORDER
-from bayn_research.experiments.alpha43_protocol import CAP, EVAL_START, PRIMARY, TRIALS
+from bayn_research.experiments.alpha43_protocol import CAP, EVAL_START, PRIMARY, TRIALS, encoder_precision
 from bayn_research.models.sec_nlp_lazy_prices import Fact, Filing
 from bayn_research.playground.colab_runner import ColabFailure
 
@@ -151,6 +151,42 @@ def test_g4_uses_observed_blackwell_device_name_and_vram():
     assert _matches_accelerator("G4", "NVIDIA RTX PRO 6000 Blackwell Server Edition", 95 * 1024**3)
     assert not _matches_accelerator("G4", "NVIDIA RTX 5090 Blackwell", 32 * 1024**3)
     assert not _matches_accelerator("G4", None, None)
+
+
+def test_precision_routes_only_registered_hardware():
+    for tier in ("H100", "G4", "A100", "L4"):
+        assert encoder_precision(tier, True) == "bfloat16"
+        assert encoder_precision(tier, False) is None
+    assert encoder_precision("T4", False) == "float32"
+    assert encoder_precision("T4", True) is None
+    assert encoder_precision("CPU", False) is None
+    assert encoder_precision("unregistered GPU", True) is None
+
+
+def test_launcher_waits_for_slot_limit_before_starting_another_cycle(tmp_path, monkeypatch):
+    paths = {}
+    for name in alpha43_colab.INPUTS:
+        path = tmp_path / name
+        path.write_bytes(b"test")
+        paths[name] = file_sha(path)
+    run_alpha43._json(tmp_path / "launch.json", {"inputs": paths})
+    events = []
+
+    async def bridge(_, *, spec_order, session_id):
+        assert spec_order == SPEC_ORDER and session_id == "alpha43"
+        events.append("bridge")
+        if len(events) == 1:
+            raise ColabFailure("colab_runtime_limit_reached")
+        return {"runtimes_after_cleanup": []}
+
+    async def sleep(seconds):
+        events.append(seconds)
+
+    monkeypatch.setattr(alpha43_colab, "bridge", bridge)
+    monkeypatch.setattr(alpha43_colab.asyncio, "sleep", sleep)
+    result = asyncio.run(alpha43_colab.launch(tmp_path))
+    assert events == ["bridge", 150, "bridge"]
+    assert result["runtimes_after_cleanup"] == []
 
 
 def test_staged_worker_imports_canonical_evaluator_at_colab_depth(monkeypatch):
