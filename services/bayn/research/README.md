@@ -285,6 +285,29 @@ supplies verified data to the unmodified `bayn-playground evaluate` engine with 
 members and cannot directly load this equity-only archive. The GPU phase replay and canonical replay use the same
 next-open fee, borrow, and deferral policy and compare their selected paths. No run grants capital authority.
 
+## Reproduce ALPHA-43 on Colab
+
+Follow the [preregistration](experiments/reports/alpha43-preregistration.md). Use a private scratch directory
+`$WORK`, the registered SIP daily manifest as `$WORK/daily-manifest.json`, and the cutoff-checked
+[ALPHA-18 SEC collector](experiments/reports/alpha18-sec-nlp-lazy-prices-tnic.md#reproduce) with output `$WORK/sec`.
+The exporter authenticates the development SIP inputs and omits crypto, sealed and intraday data from its output.
+Keep the market, filing and weight artifacts out of Git.
+
+```sh
+bun --no-install services/bayn/research/scripts/alpha14-inputs.ts alpha43 "$WORK/alpha43-market.json.gz"
+baynpy() { uv run --directory services/bayn/research python "$@"; }
+baynpy -m bayn_research.data.alpha43 "$WORK" > "$WORK/inputs.json"
+baynpy -m bayn_research.experiments.run_alpha43 stage "$WORK"
+baynpy -m bayn_research.experiments.alpha43_colab "$WORK"
+baynpy -m bayn_research.experiments.run_alpha43 formal "$WORK"
+baynpy -m bayn_research.experiments.run_alpha43 publish "$WORK"
+```
+
+Run the commands with the existing archive, Colab and artifact identities. Inference, all arm and phase scoring,
+fresh CPCV fold paths and the stationary bootstrap require CUDA. The canonical evaluator independently replays
+the CUDA targets with `defer_unquoted=True`. The recursive discovery and shadow allocator receipts are
+retrospective, not capital authority. Do not open the sealed holdout.
+
 ## Local Validation
 
 Use `assert_strict_causality` with a time-major synthetic panel and a strategy callback that returns actual sized

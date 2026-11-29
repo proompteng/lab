@@ -272,8 +272,8 @@ def prepare(market: Path, market_manifest: Path, sec_dir: Path, target: Path) ->
     if file_sha(market_manifest) != MARKET_MANIFEST_SHA:
         raise ValueError("market sector map does not match the registered SIP manifest")
     source = json.loads(gzip.decompress(market.read_bytes()))
-    if source["schemaVersion"] != "bayn.alpha28.market.v1":
-        raise ValueError("expected the stock-only alpha28 development export")
+    if source["schemaVersion"] not in {"bayn.alpha28.market.v1", "bayn.alpha43.market.v1"}:
+        raise ValueError("expected the registered stock-only development export")
     dates = np.asarray([row[0] for row in source["calendar"]])
     symbols = np.asarray(source["stocks"])
     mapping = {sym: s for s, group in json.loads(market_manifest.read_bytes())["sectorMap"].items() for sym in group}

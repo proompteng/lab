@@ -47,6 +47,13 @@ UNKNOWN_OUTCOME = {"DEADLINE_EXCEEDED", "UNAVAILABLE", "colab_upstream_timeout",
 Execute = Callable[[str], Awaitable[dict]]
 
 
+def _matches_accelerator(accelerator: str, device_name: str | None, vram_bytes: int | None) -> bool:
+    assigned = device_name or ""
+    if accelerator == "G4":  # Colab's allocation alias is not the CUDA device name.
+        return "Blackwell" in assigned and vram_bytes is not None and vram_bytes >= 90 * 1024**3
+    return accelerator in assigned
+
+
 async def retry(call: ToolCall, method: str, args: dict, sleep=asyncio.sleep) -> dict:
     rate_delays = iter((15, 30, 60))
     timeout_delays = iter((1, 2, 4, 8))
@@ -75,6 +82,8 @@ async def run(
     *,
     sleep=asyncio.sleep,
     progress: Callable[[str], None] = print,
+    spec_order: tuple[tuple[str, str], ...] = SPEC_ORDER,
+    session_id: str = "alpha39",
 ) -> dict:
     async def invoke(method, args):
         return await retry(call, method, args, sleep)
@@ -84,7 +93,7 @@ async def run(
     specs = (await invoke("list_runtime_specs", {}))["runtimeSpecs"]
     failures = []
     last_attempt = False
-    for accelerator, shape in SPEC_ORDER:
+    for accelerator, shape in spec_order:
         spec = {"accelerator": accelerator, "shape": shape, "variant": "VARIANT_GPU"}
         if not any(row.get("key") == spec and row.get("eligible") is True for row in specs):
             failures.append([accelerator, shape, "not_eligible"])
@@ -99,6 +108,7 @@ async def run(
         receipt = None
         attempted_session = False
         session_deleted = False
+        session_delete_error = None
         runtime_deleted = False
 
         def owns(name: str, identifier=identifier) -> bool:
@@ -107,14 +117,13 @@ async def run(
             )
 
         async def cleanup(attempted_session, session, runtime, identifier, owns) -> None:
-            nonlocal session_deleted, runtime_deleted
-            close_error = None
+            nonlocal session_deleted, session_delete_error, runtime_deleted
             if attempted_session:
                 try:
                     await invoke("delete_session", {"name": session})
                     session_deleted = True
                 except ColabFailure as exc:
-                    close_error = exc
+                    session_delete_error = exc.code
             if runtime:
                 await invoke("delete_runtime", {"name": runtime, "allowMissing": True})
                 runtime_deleted = True
@@ -125,8 +134,12 @@ async def run(
                     runtime_deleted = True
             if names and _list_names(await invoke("list_runtimes", {})):
                 raise ColabFailure("colab_cleanup_unconfirmed", identifier)
-            if close_error is not None:
-                raise ColabFailure("colab_delete_session_unconfirmed", close_error.code) from close_error
+            if session_delete_error is not None:
+                if not runtime_deleted:
+                    raise ColabFailure("colab_delete_session_unconfirmed", session_delete_error)
+                # A session cannot survive deletion of its runtime. Retain the error separately from teardown proof.
+                progress(f"Session delete returned {session_delete_error}; verified parent runtime removal")
+                session_deleted = True
 
         try:
             try:
@@ -142,9 +155,9 @@ async def run(
             if not isinstance(name, str) or not owns(name):
                 raise ColabFailure("colab_runtime_response_invalid")
             runtime = name
-            session = runtime + "/sessions/alpha39"
+            session = runtime + "/sessions/" + session_id
             attempted_session = True
-            opened = await invoke("create_session", {"parent": runtime, "sessionId": "alpha39"})
+            opened = await invoke("create_session", {"parent": runtime, "sessionId": session_id})
             if opened.get("name") != session:
                 raise ColabFailure("colab_session_response_invalid")
 
@@ -181,6 +194,7 @@ async def run(
                 "failed_allocations": failures,
                 "lease_minutes": LEASE_MINUTES,
                 "session_deleted": session_deleted,
+                "session_delete_error": session_delete_error,
                 "runtime_deleted": runtime_deleted,
                 "runtimes_after_cleanup": [],
             }
@@ -226,7 +240,7 @@ async def read_remote(execute: Execute, directory: Path, name: str, receipt: lis
     return {"bytes": size, "sha256": digest}
 
 
-async def bridge(workload):
+async def bridge(workload, *, spec_order=SPEC_ORDER, session_id="alpha39"):
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
     failure = None
     receipt = None
@@ -255,7 +269,13 @@ async def bridge(workload):
         loop.add_signal_handler(signal.SIGTERM, task.cancel)
         try:
             await session.initialize()
-            receipt = await run(call, workload, progress=lambda msg: print(msg, flush=True))
+            receipt = await run(
+                call,
+                workload,
+                progress=lambda msg: print(msg, flush=True),
+                spec_order=spec_order,
+                session_id=session_id,
+            )
         except (ColabFailure, OSError, ValueError, TimeoutError) as exc:
             failure = exc
         finally:
@@ -293,13 +313,9 @@ async def launch(work: Path, *, wait_for_inputs: bool) -> dict:
         )
         device = json.loads(hardware["stdout"].strip().splitlines()[-1])
         print(f"Colab assigned {spec}: {device}", flush=True)
-        assigned = device["device_name"] or ""
-        matches = (
-            ("Blackwell" in assigned and device["vram_bytes"] >= 90 * 1024**3)
-            if spec["accelerator"] == "G4"
-            else spec["accelerator"] in assigned
-        )
-        if not device["bf16"] or not matches:
+        if not device["bf16"] or not _matches_accelerator(
+            spec["accelerator"], device["device_name"], device["vram_bytes"]
+        ):
             raise ColabFailure("alpha39_native_bf16_unavailable")
         # Install into a private path; do not replace Colab PyTorch/Triton. Run during local staging.
         await execute(
