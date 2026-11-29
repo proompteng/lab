@@ -11,8 +11,10 @@ import re
 import signal
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
+from typing import Protocol
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -23,7 +25,6 @@ from bayn_research.playground.colab_runner import (
     ColabFailure,
     Payload,
     ToolCall,
-    Workload,
     _colab_status,
     _list_names,
     _mcp_failure,
@@ -38,6 +39,8 @@ SPECS = (
     ("T4", "SHAPE_HIGHMEM"),
 )
 LEASE_MINUTES = 60
+CAPACITY_ROUND_PAUSE = 150
+MAX_WORKER_SECONDS = 50 * 60
 UPLOAD_CHUNK, CHUNK_PAUSE_EVERY, CHUNK_PAUSE_SECONDS = 184320, 6, 5
 RATE_LIMIT_DELAYS = (15, 30, 60)
 CAPACITY = {"FAILED_PRECONDITION", "RESOURCE_EXHAUSTED", "RATE_LIMITED", "colab_runtime_limit_reached"}
@@ -53,17 +56,39 @@ READBACK_CHUNK = 9_000
 RESULT_LIMIT = 8 * 1024 * 1024
 
 
-async def run_workload(workload: Workload, call: ToolCall, *, sleep=asyncio.sleep) -> dict:
-    async def retry(name: str, args: dict) -> dict:
+class Execute(Protocol):
+    async def __call__(self, code: str, *, long_running: bool = False) -> dict: ...
+
+
+async def run_workload(
+    workload: Callable[[Execute], Awaitable[dict]],
+    call: ToolCall,
+    *,
+    sleep=asyncio.sleep,
+    monotonic=time.monotonic,
+) -> dict:
+    async def retry(name: str, args: dict, *, reattach_until: float | None = None) -> dict:
         throttles, transient = iter(RATE_LIMIT_DELAYS), iter((1, 2, 4))
         unsure = False
         while True:
+            sent_at = monotonic()
             try:
                 return await call(name, args)
             except ColabFailure as failure:
                 code = failure.code
                 if name == "create_runtime" and unsure and code in CAPACITY:
                     raise ColabFailure("colab_runtime_creation_unconfirmed", code) from failure
+                if (
+                    reattach_until is not None
+                    and code in UNCERTAIN
+                    and monotonic() - sent_at >= 480
+                    and monotonic() < reattach_until
+                ):
+                    # The MCP observation expired. The upstream execution ID is
+                    # still live; repeat the same request to attach, not rerun.
+                    print(f"ALPHA-37 reattaching to the same CUDA execution after {code}", flush=True)
+                    transient = iter((1, 2, 4))
+                    continue
                 if code == "RATE_LIMITED":
                     delay = next(throttles, None)
                 elif code in UNCERTAIN or code == "colab_runtime_count_unavailable":
@@ -80,6 +105,7 @@ async def run_workload(workload: Workload, call: ToolCall, *, sleep=asyncio.slee
 
     async def attempt_gpu(spec: dict) -> tuple[dict, str | None]:
         accelerator, shape = spec["accelerator"], spec["shape"]
+        reattach_until = monotonic() + (LEASE_MINUTES - 3) * 60
         rid = f"bayn-exp-{int(time.time()) + LEASE_MINUTES * 60}-{uuid.uuid4().hex[:16]}"
         runtime, session = None, None
         rejected = None
@@ -143,7 +169,7 @@ async def run_workload(workload: Workload, call: ToolCall, *, sleep=asyncio.slee
                 if opened.get("name") != session:
                     raise ColabFailure("colab_session_response_invalid")
 
-                async def execute(code: str) -> dict:
+                async def execute(code: str, *, long_running: bool = False) -> dict:
                     response = await retry(
                         "execute_code",
                         {
@@ -151,6 +177,7 @@ async def run_workload(workload: Workload, call: ToolCall, *, sleep=asyncio.slee
                             "executionId": str(uuid.uuid4()),
                             "code": code,
                         },
+                        reattach_until=reattach_until if long_running else None,
                     )
                     error = response.get("executionError")
                     if error or response.get("outputTruncated"):
@@ -195,19 +222,19 @@ async def run_workload(workload: Workload, call: ToolCall, *, sleep=asyncio.slee
 
 
 async def run_bridge(payload: Payload, output: Path) -> dict:
-    async def workload(execute):
-        stop_at = time.monotonic() + 53 * 60
+    async def workload(execute: Execute) -> dict:
         for i, chunk in enumerate(payload.chunks(), start=1):
             await execute(chunk)
             if i < payload.chunk_count and i % CHUNK_PAUSE_EVERY == 0:
                 print(f"ALPHA-37 uploaded {i}/{payload.chunk_count} verified slices", flush=True)
                 await asyncio.sleep(CHUNK_PAUSE_SECONDS)
-        await execute(f"""
+        print("ALPHA-37 submitted one persistent CUDA execution for all fits, folds and bootstrap draws", flush=True)
+        response = await execute(
+            f"""
 import hashlib, importlib.util, json, os, subprocess, sys, tempfile, zipfile
+from base64 import b64encode
 from pathlib import Path
-try:
-    process
-except NameError:
+if 'worker_result' not in globals():
     bundle = Path({payload.remote_path!r})
     if hashlib.sha256(bundle.read_bytes()).hexdigest() != {payload.sha256!r}:
         raise ValueError('bundle digest mismatch')
@@ -219,40 +246,30 @@ except NameError:
         subprocess.run(pip, check=True, timeout=120)
     log = base / 'gpu.log'
     with log.open('xb') as output:
-        process = subprocess.Popen(
-            [sys.executable, '-u', '-m', 'bayn_research.experiments.alpha37_cuda', str(base)],
-            cwd=base, stdout=output, stderr=subprocess.STDOUT,
-            env={{**os.environ, 'CUBLAS_WORKSPACE_CONFIG': ':4096:8'}},
-        )
+        try:
+            finished = subprocess.run(
+                [sys.executable, '-u', '-m', 'bayn_research.experiments.alpha37_cuda', str(base)],
+                cwd=base, stdout=output, stderr=subprocess.STDOUT, timeout={MAX_WORKER_SECONDS},
+                env={{**os.environ, 'CUBLAS_WORKSPACE_CONFIG': ':4096:8'}},
+            )
+            worker_result = {{'exit_code': finished.returncode}}
+        except subprocess.TimeoutExpired:
+            worker_result = {{'exit_code': 124, 'error': 'CUDA worker reached its lease reserve'}}
     bundle.unlink()
-""")
-        last = ""
-        while time.monotonic() < stop_at:
-            status = await execute("""
-state = process.poll()
-lines = log.read_text().splitlines()[-8 if state else -1:]
-print(json.dumps({'exit_code': state, 'lines': lines}))
-""")
-            outcome = json.loads(status["stdout"])
-            message = "\n".join(outcome["lines"])
-            if message != last:
-                print(message, flush=True)
-                last = message
-            if outcome["exit_code"] is not None:
-                if outcome["exit_code"] != 0:
-                    raise ColabFailure("colab_alpha37_execution_failed", message)
-                break
-            await asyncio.sleep(20)
-        else:
-            raise ColabFailure("colab_alpha37_lease_deadline", "owned worker did not finish before cleanup reserve")
-        response = await execute("""
-from base64 import b64encode
-evidence = base / 'evidence.zip'
-with evidence.open('rb') as stream:
-    digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-print(json.dumps({'bytes': evidence.stat().st_size, 'sha256': digest}))
-""")
+    if worker_result['exit_code'] == 0:
+        evidence = base / 'evidence.zip'
+        with evidence.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        worker_result.update(bytes=evidence.stat().st_size, sha256=digest)
+    else:
+        worker_result['lines'] = log.read_text().splitlines()[-8:]
+print(json.dumps(worker_result))
+""",
+            long_running=True,
+        )
         metadata = json.loads(response["stdout"])
+        if metadata["exit_code"] != 0:
+            raise ColabFailure("colab_alpha37_execution_failed", "\n".join(metadata["lines"]))
         size, expected = metadata["bytes"], metadata["sha256"]
         if type(size) is not int or not 0 < size <= RESULT_LIMIT or not re.fullmatch(r"[0-9a-f]{64}", expected):
             raise ColabFailure("colab_alpha37_evidence_metadata_invalid")
@@ -295,6 +312,8 @@ with evidence.open('rb') as stream:
             try:
                 response = await client.call_tool(name, args, read_timeout_seconds=timedelta(seconds=665))
             except McpError as error:
+                if error.error.code == 408:
+                    raise ColabFailure("DEADLINE_EXCEEDED") from None
                 raise _mcp_failure(error) from None
             data = response.structuredContent
             if data is None and len(response.content) == 1 and response.content[0].type == "text":
@@ -320,7 +339,16 @@ with evidence.open('rb') as stream:
             raise RuntimeError("Colab lease must have an owner task")
         loop.add_signal_handler(signal.SIGTERM, owner.cancel)
         try:
-            receipt = await run_workload(workload, call)
+            while receipt is None:
+                try:
+                    receipt = await run_workload(workload, call)
+                except ColabFailure as error:
+                    if error.code != "colab_accelerator_unavailable":
+                        raise
+                    print(
+                        f"ALPHA-37 no GPU assigned; retrying the ordered specs in {CAPACITY_ROUND_PAUSE}s", flush=True
+                    )
+                    await asyncio.sleep(CAPACITY_ROUND_PAUSE)
         except asyncio.CancelledError:
             failure = ColabFailure("colab_interrupted")
         except (ColabFailure, OSError, ValueError) as error:

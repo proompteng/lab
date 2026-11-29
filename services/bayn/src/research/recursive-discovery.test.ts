@@ -101,7 +101,7 @@ test('SDF-GAN Kelly manifests bind the study inputs and cannot opt into prospect
     strategySourceSha256: '1'.repeat(64),
     packSha256: '2'.repeat(64),
     tensorSha256: '3'.repeat(64),
-  }
+  } as const
   const input = {
     ...makeManifest(cohort),
     family: 'equity-sdf-gan-kelly',

@@ -279,3 +279,44 @@ def test_gpu_bridge_429_idempotence_fallback_and_verified_cleanup():
     assert delays == [15, 30, 60, 3, 3]
     assert deletions == ["delete_session", "delete_runtime"]
     assert result["runtimes_after_cleanup"] == [] and result["lease_minutes"] == 60
+
+
+def test_long_cuda_execution_reattaches_instead_of_restart_after_multiple_observation_timeouts():
+    clock = 0
+    requests = []
+    owned = []
+    spec = {"accelerator": "H100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
+
+    async def call(name, args):
+        nonlocal clock
+        match name:
+            case "list_runtimes":
+                return {"runtimes": [{"name": name} for name in owned]}
+            case "list_runtime_specs":
+                return {"runtimeSpecs": [{"key": spec, "eligible": True}]}
+            case "create_runtime":
+                owned.append("runtimes/" + args["runtimeId"])
+                return {"name": owned[0], "runtimeSpec": spec}
+            case "create_session":
+                return {"name": owned[0] + "/sessions/alpha37"}
+            case "execute_code":
+                requests.append(args)
+                if len(requests) <= 5:
+                    clock += 600
+                    raise ColabFailure("DEADLINE_EXCEEDED")
+                return {"stdout": "one CUDA receipt"}
+            case "delete_session":
+                return {}
+            case "delete_runtime":
+                owned.clear()
+                return {}
+        raise AssertionError(name)
+
+    async def workload(execute):
+        return await execute("full GPU sweep", long_running=True)
+
+    result = asyncio.run(run_workload(workload, call, monotonic=lambda: clock))
+    assert len(requests) == 6
+    assert requests == [requests[0]] * 6
+    assert result["stdout"] == "one CUDA receipt"
+    assert result["runtimes_after_cleanup"] == []
