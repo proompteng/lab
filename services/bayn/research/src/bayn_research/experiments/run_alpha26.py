@@ -133,19 +133,23 @@ def strategy(packet: Path, digest: str) -> dict:
     return {name: builder(name) for name in TRIAL_NAMES}
 
 
-def recursive_diagnostics(pack_path: Path, gpu_result: Path, registry: Path, born_at: str, directory: Path) -> dict:
+def recursive_diagnostics(
+    pack_path: Path, result: Path, registry: Path, born_at: str, directory: Path, *, cpu_diagnostic: bool = False
+) -> dict:
     """Run the existing Lean-conformant CLI without feeding it any prospective evidence."""
-    evaluation = json.loads(gzip.decompress(gpu_result.read_bytes()))["evaluation"]
+    evaluation = json.loads(gzip.decompress(result.read_bytes()))["evaluation"]
     pack = open_pack(pack_path, pack_path.name)
     data = load_daily(pack)
     symbols, dates = data["equity_symbols"][data["stock_mask"]], data["equity_dates"]
+    device = "cpu" if cpu_diagnostic else "cuda"
     if (
-        evaluation["symbols"] != symbols.tolist()
+        evaluation["compute"]["device"] != device
+        or (not cpu_diagnostic and evaluation["runtimes_after_cleanup"] != [])
+        or evaluation["symbols"] != symbols.tolist()
         or evaluation["dates"] != [str(dates[0]), str(dates[-1])]
         or evaluation["sealed_looks"] != 0
-        or evaluation["runtimes_after_cleanup"] != []
     ):
-        raise ValueError("Recursive input must use the same dev-only US equity tape as the GPU receipt")
+        raise ValueError("Recursive input must match the scored device and verified US equity tape")
     (record,) = json.loads(registry.read_bytes())["records"]
     cohort = record["cohort"]
     if tuple(cohort["memberIds"]) != TRIAL_NAMES or record["committedAt"] >= born_at:
@@ -200,7 +204,12 @@ def recursive_diagnostics(pack_path: Path, gpu_result: Path, registry: Path, bor
             cwd=ROOT.parent,
         )
         results[name] = json.loads(raw)
-    return {"scenario": scenario, "cohort_digest": record["cohortDigest"], "evaluation": results}
+    return {
+        "source_device": device,
+        "scenario": scenario,
+        "cohort_digest": record["cohortDigest"],
+        "evaluation": results,
+    }
 
 
 def _bundle(packet: Path, digest: str) -> Payload:
@@ -210,8 +219,10 @@ def _bundle(packet: Path, digest: str) -> Payload:
         # Allowlist the executable modules. No credentials, repository history, metadata about
         # the sealed interval, ETF/crypto prices, intraday data or full filings are transferred.
         for name in MODULES:
-            bundle.writestr(f"bayn_research/{name}", (SOURCE / name).read_bytes(), zipfile.ZIP_DEFLATED)
-        bundle.write(packet, "panel.npz")
+            bundle.writestr(
+                zipfile.ZipInfo(f"bayn_research/{name}"), (SOURCE / name).read_bytes(), zipfile.ZIP_DEFLATED
+            )
+        bundle.writestr(zipfile.ZipInfo("panel.npz"), packet.read_bytes())
     packed = output.getvalue()
     if len(packed) > MAX_ARCHIVE_BYTES:
         raise ValueError("ALPHA-26 payload exceeds the Colab dev limit")
@@ -306,28 +317,19 @@ async def run_colab(packet: Path, digest: str, result: Path) -> dict:
         return value
 
     async def select(call):
-        for accelerator in ("A100", "L4", "T4"):
-            try:
-                return await run_scoped_job(
-                    call,
-                    job,
-                    accelerator=accelerator,
-                    execute_backoff=(15, 30, 60),
-                    provision_once=accelerator == "A100",
-                )
-            except ColabFailure as exc:
-                if (
-                    exc.code
-                    not in {
-                        "colab_accelerator_unavailable",
-                        "colab_provisioning_failed",
-                        "colab_runtime_limit_reached",
-                        "FAILED_PRECONDITION",
-                        "RESOURCE_EXHAUSTED",
-                    }
-                    or accelerator == "T4"
-                ):
-                    raise
+        # A failed A100 provision can reserve a shared gateway slot without returning a runtime.
+        # Use L4 directly on this gateway and retry the same tier if admission is temporarily full.
+        for accelerator in ("L4", "T4"):
+            for attempt in range(2):
+                try:
+                    return await run_scoped_job(call, job, accelerator=accelerator, execute_backoff=(15, 30, 60))
+                except ColabFailure as exc:
+                    if exc.code == "colab_runtime_limit_reached" and attempt == 0:
+                        await asyncio.sleep(65)
+                    elif accelerator == "L4" and exc.code in {"colab_accelerator_unavailable", "FAILED_PRECONDITION"}:
+                        break
+                    else:
+                        raise
         raise AssertionError("accelerator selection did not terminate")
 
     value = await with_mcp_bridge(select)
@@ -347,10 +349,11 @@ def main() -> None:
     prep.add_argument("output", type=Path)
     recursive = commands.add_parser("recursive")
     recursive.add_argument("pack", type=Path)
-    recursive.add_argument("gpu_result", type=Path)
+    recursive.add_argument("study_result", type=Path)
     recursive.add_argument("registry", type=Path)
     recursive.add_argument("born_at")
     recursive.add_argument("directory", type=Path)
+    recursive.add_argument("--cpu-diagnostic", action="store_true", help="label a separate CPU-only diagnostic")
     for name in ("gpu", "cpu-diagnostic"):
         run = commands.add_parser(name)
         run.add_argument("packet", type=Path)
@@ -364,7 +367,12 @@ def main() -> None:
     elif args.command == "recursive":
         args.directory.mkdir(mode=0o700)
         result = recursive_diagnostics(
-            args.pack, args.gpu_result, args.registry.resolve(), args.born_at, args.directory.resolve()
+            args.pack,
+            args.study_result,
+            args.registry.resolve(),
+            args.born_at,
+            args.directory.resolve(),
+            cpu_diagnostic=args.cpu_diagnostic,
         )
     else:
         evaluation, artifacts = score(load_panel(args.packet, args.sha256, CANONICAL_DEV_CUTOFF), "cpu")

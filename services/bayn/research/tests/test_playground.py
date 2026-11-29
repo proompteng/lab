@@ -101,8 +101,7 @@ def test_chunk_retry_cannot_duplicate_bytes_and_launcher_stays_small(tmp_path, m
         assert archive.read("daily.npz") == (pack.path / "daily.npz").read_bytes()
     remote = tmp_path / "remote"
     monkeypatch.setattr(Payload, "remote_path", property(lambda _: str(remote)))
-    monkeypatch.setattr("bayn_research.playground.colab_runner.CHUNK_BYTES", 4096)
-    chunks = list(payload.chunks())
+    chunks = list(payload.chunks(4096))
     assert len(chunks) > 2
     for code in chunks:
         exec(code, {})

@@ -199,12 +199,9 @@ async def run_scoped_job(
     accelerator: str = "L4",
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     execute_backoff: tuple[float, ...] = (0.5, 1, 2, 4),
-    provision_once: bool = False,
 ) -> dict:
     async def retry(name: str, args: dict) -> dict:
         delays = execute_backoff if name == "execute_code" else (0.5, 1, 2, 4)
-        if name == "create_runtime" and provision_once:
-            delays = ()
         for attempt in range(len(delays) + 1):
             try:
                 return await call(name, args)
@@ -254,17 +251,7 @@ async def run_scoped_job(
             )
 
     try:
-        try:
-            created = await retry("create_runtime", request)
-        except ColabFailure as exc:
-            if provision_once and exc.code in {
-                "FAILED_PRECONDITION",
-                "RESOURCE_EXHAUSTED",
-                "colab_upstream_error",
-                "colab_runtime_creation_unconfirmed",
-            }:
-                raise ColabFailure("colab_provisioning_failed", exc.code) from exc
-            raise
+        created = await retry("create_runtime", request)
         candidate = created.get("name")
         if (
             not isinstance(candidate, str)
