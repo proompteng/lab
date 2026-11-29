@@ -101,11 +101,14 @@ const panel = (
     }),
   )
 
-const loadInputs = (phase: 'dev' | 'sealed' | 'playground' | 'alpha24' | 'alpha28', intradayPath?: string) =>
+const loadInputs = (
+  phase: 'dev' | 'sealed' | 'playground' | 'alpha24' | 'alpha28' | 'alpha43',
+  intradayPath?: string,
+) =>
   Effect.gen(function* () {
     const sealed = phase === 'sealed'
     const playground = phase === 'playground'
-    const equityResearch = phase === 'alpha28'
+    const equityResearch = phase === 'alpha28' || phase === 'alpha43'
     const last = sealed ? holdoutEnd : devEnd
     const { daily, macro } = receipts.datasets
     const intraday = yield* withArchive(async (archive) => {
@@ -261,12 +264,14 @@ const loadInputs = (phase: 'dev' | 'sealed' | 'playground' | 'alpha24' | 'alpha2
         return [netB0 / capital, (f4 + o1) / (prior.f4 + prior.o1) - 1]
       })
       if (equityResearch) {
-        const shy = equityDates.map((date) => {
-          const price = equity.get(date)?.get('SHY')?.close
-          if (price === undefined) throw new Error(`Missing SHY total-return close: ${date}`)
-          return price
-        })
-        return {
+        const closes = (symbol: string) =>
+          equityDates.map((date) => {
+            const price = equity.get(date)?.get(symbol)?.close
+            if (price === undefined) throw new Error(`Missing ${symbol} total-return close: ${date}`)
+            return price
+          })
+        const shy = closes('SHY')
+        const market = {
           schemaVersion: 'bayn.alpha28.market.v1',
           calendar: calendar.map(({ date, openMs, minutes }) => [date, openMs, minutes / 5]),
           stocks,
@@ -275,6 +280,9 @@ const loadInputs = (phase: 'dev' | 'sealed' | 'playground' | 'alpha24' | 'alpha2
           carry: shy.map((price, i) => price / (shy[i - 1] ?? price) - 1),
           rthSha256: intraday.rthSha256,
         }
+        return phase === 'alpha43'
+          ? { ...market, schemaVersion: 'bayn.alpha43.market.v1', spyClose: closes('SPY') }
+          : market
       }
       const { symbols: cryptoSymbols } = cryptoRoster(
         await archive.readJson(cryptoPrefix + 'MANIFEST.json', cryptoManifestHash),
@@ -324,7 +332,12 @@ NodeRuntime.runMain(
   Effect.gen(function* () {
     const [phase, output, intraday, ...extra] = Bun.argv.slice(2)
     if (
-      (phase !== 'dev' && phase !== 'sealed' && phase !== 'playground' && phase !== 'alpha24' && phase !== 'alpha28') ||
+      (phase !== 'dev' &&
+        phase !== 'sealed' &&
+        phase !== 'playground' &&
+        phase !== 'alpha24' &&
+        phase !== 'alpha28' &&
+        phase !== 'alpha43') ||
       output === undefined ||
       output.length === 0 ||
       extra.length > 0 ||
@@ -334,7 +347,7 @@ NodeRuntime.runMain(
     )
       return yield* new Alpha14InputsError({
         message:
-          'Usage: alpha14-inputs.ts dev|sealed|alpha24 <daily-output> OR playground|alpha28 <daily-output> <rth-output>',
+          'Usage: alpha14-inputs.ts dev|sealed|alpha24|alpha43 <daily-output> OR playground|alpha28 <daily-output> <rth-output>',
       })
     const inputs = yield* loadInputs(phase, intraday)
     yield* Effect.tryPromise(() => writeFile(output, Bun.gzipSync(JSON.stringify(inputs)), { flag: 'wx', mode: 0o600 }))

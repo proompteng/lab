@@ -37,19 +37,8 @@ def _json(path: Path, data: dict) -> None:
         out.write(json_bytes(data) + b"\n")
 
 
-def stage(work: Path) -> dict:
-    """Seal committed source and verified input hashes before transmitting data or reading any score."""
-    pack = work / "study.zip"
-    digest = file_sha(pack)
-    read_pack(pack, digest)
-    commit = _git("rev-parse", "HEAD").decode().strip()
-    for path in (REGISTRY, PREREGISTRATION):
-        if _git("show", f"{commit}:{path.relative_to(REPO)}") != path.read_bytes():
-            raise ValueError(f"ALPHA-39 requires the committed preregistration: {path.name}")
+def _write_worker_archive(commit: str, source: Path) -> None:
     source_entry = (ROOT / "src").relative_to(REPO)
-    if _git("status", "--porcelain", "--", str(source_entry)):
-        raise ValueError("commit ALPHA-39 source changes before staging")
-    source = work / "worker.zip"
     with source.open("xb") as worker:
         # Preserve the checkout depth used to resolve the canonical evaluator's sibling paths.
         worker.write(
@@ -67,6 +56,22 @@ def stage(work: Path) -> dict:
             "from pathlib import Path\nimport sys\n"
             "sys.path.insert(0, str(Path(__file__).parent / 'lab/services/bayn/research/src'))\n",
         )
+
+
+def stage(work: Path) -> dict:
+    """Seal committed source and verified input hashes before transmitting data or reading any score."""
+    pack = work / "study.zip"
+    digest = file_sha(pack)
+    read_pack(pack, digest)
+    commit = _git("rev-parse", "HEAD").decode().strip()
+    for path in (REGISTRY, PREREGISTRATION):
+        if _git("show", f"{commit}:{path.relative_to(REPO)}") != path.read_bytes():
+            raise ValueError(f"ALPHA-39 requires the committed preregistration: {path.name}")
+    source_entry = (ROOT / "src").relative_to(REPO)
+    if _git("status", "--porcelain", "--", str(source_entry)):
+        raise ValueError("commit ALPHA-39 source changes before staging")
+    source = work / "worker.zip"
+    _write_worker_archive(commit, source)
     record = {
         "commit": commit,
         "source_sha256": file_sha(source),
@@ -80,8 +85,10 @@ def stage(work: Path) -> dict:
     return record
 
 
-def _shadow_request(panel: Panel, selected: np.ndarray, first: int, *, include: bool) -> dict:
-    ids = (*INCUMBENTS, EXPERIMENT)
+def _shadow_request(
+    panel: Panel, selected: np.ndarray, first: int, *, include: bool, experiment=EXPERIMENT, carry=None
+) -> dict:
+    ids = (*INCUMBENTS, experiment)
     owners = (["B0SLEEVE"], ["MACROV3SLEEVE"], panel.symbols.tolist())
     config = {
         "initialWealthMicros": "100000000000",
@@ -117,23 +124,26 @@ def _shadow_request(panel: Panel, selected: np.ndarray, first: int, *, include: 
     ]
     streams = np.rint(np.column_stack((panel.baseline, selected)) * 1_000_000).astype(np.int64)
     index = np.rint(panel.baseline.mean(axis=1) * 1_000_000).astype(np.int64)
+    residual = (
+        np.zeros(len(panel.dates), dtype=np.int64) if carry is None else np.rint(carry * 1_000_000).astype(np.int64)
+    )
     sessions = []
     for i, (day, values) in enumerate(zip(panel.dates, streams, strict=True)):
         actions = incumbents if i == 0 else []
         if include and i == first:
-            actions = [{"_tag": "AuthorizeMicroExperiment", "sleeveId": EXPERIMENT, "killEpoch": 0}]
+            actions = [{"_tag": "AuthorizeMicroExperiment", "sleeveId": experiment, "killEpoch": 0}]
         sessions.append(
             {
                 "sessionDate": day,
                 "marketAvailable": True,
-                "carryReturnMicros": "0",
+                "carryReturnMicros": str(residual[i]),
                 "realizedCostMicros": "0",
                 "actions": actions,
                 "observations": [
                     {
                         "sleeveId": name,
                         "returnMicros": str(v),
-                        "decayDiffMicros": str(v - index[i] if name == EXPERIMENT else v),
+                        "decayDiffMicros": str(v - index[i] if name == experiment else v),
                         "manifestGen": 0,
                         "hasPendingExposure": False,
                     }
@@ -148,13 +158,13 @@ def _bun(tool: str, output: Path, *args: Path | str) -> dict:
     payload = subprocess.check_output(["bun", "--no-install", str(ROOT.parent / "tools" / tool), *map(str, args)])
     result = json.loads(payload)
     if result["grantsLiveCapitalAuthority"] is not False:
-        raise ValueError("ALPHA-39 formal results must never grant capital authority")
+        raise ValueError("Formal research results must never grant capital authority")
     with output.open("xb") as stream:
         stream.write(payload)
     return result
 
 
-def _comparison(control: dict, treated: dict, dates: np.ndarray, first: int) -> dict:
+def _comparison(control: dict, treated: dict, dates: np.ndarray, first: int, *, experiment=EXPERIMENT) -> dict:
     before, after = (r["snapshots"] for r in (control, treated))
     if any([row["sessionDate"] for row in scenario] != dates.tolist() for scenario in (before, after)):
         raise ValueError("formal shadow calendars differ")
@@ -162,7 +172,7 @@ def _comparison(control: dict, treated: dict, dates: np.ndarray, first: int) -> 
         raise ValueError("shadow counterfactual changed before candidate admission")
     a, b = (Decimal(s[-1]["closingWealthMicros"]) for s in (before, after))
     allocation = [
-        sum(int(s["weightMicros"]) for s in row["openingPlan"]["sleeveWeights"] if s["sleeveId"] == EXPERIMENT)
+        sum(int(s["weightMicros"]) for s in row["openingPlan"]["sleeveWeights"] if s["sleeveId"] == experiment)
         for row in after
     ]
     if min(a, b) <= 0 or not 0 < max(allocation) <= 25_000:
