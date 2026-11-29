@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "bayn.cohort-registry.v1",
+  "lifetimeAlphaNumerator": 1,
+  "lifetimeAlphaDenominator": 40,
+  "records": [
+    {
+      "schemaVersion": "bayn.committed-cohort-record.v1",
+      "cohortId": "alpha43-retrospective",
+      "cohortDigest": "bfabf393ba0fb6fc48d10ea0c0e03f0ed1ed1002f26d84f107843c5af0532424",
+      "committedAt": "2026-11-29T10:37:11.172Z",
+      "cohort": {
+        "cohortId": "alpha43-retrospective",
+        "memberIds": ["ALPHA-43"],
+        "alphaNumerator": 1,
+        "alphaDenominator": 40
+      }
+    }
+  ]
+}

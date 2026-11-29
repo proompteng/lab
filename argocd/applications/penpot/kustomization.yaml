@@ -5,6 +5,7 @@ namespace: penpot
 resources:
   - postgres-cluster.yaml
   - application-secret.yaml
+  - penpot-oidc-sealedsecret.yaml
   - valkey.yaml
 
 helmCharts:

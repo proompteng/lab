@@ -7,6 +7,7 @@ resources:
 - server-17-backup.yaml
 - postgres-upgrade-backup.yaml
 - admin-sealedsecret.yaml
+- forgejo-oidc-sealedsecret.yaml
 - postgres-cluster.yaml
 - ingressroute-forgejo-k8s-private.yaml
 helmCharts:
@@ -19,4 +20,4 @@ helmCharts:
 images:
 - name: code.forgejo.org/forgejo/forgejo
   newName: registry.ide-newton.ts.net/lab/forgejo
-  digest: sha256:f039cef147a0a1c358c519cd0159dc0c08024e8f7caa5ceac9220efce1378bdf
+  digest: sha256:d20215782717993e6c0c1dd41a26c1f1208e09861d52f9683a023866b5c50139

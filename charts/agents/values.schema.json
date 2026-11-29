@@ -446,6 +446,8 @@
         "enabled": { "type": "boolean" },
         "quotaProject": { "type": "string", "minLength": 1 },
         "maxConcurrentRuntimes": { "type": "integer", "minimum": 1 },
+        "createRuntimePerMinute": { "type": "integer", "minimum": 1, "maximum": 1000 },
+        "executeCodePerMinute": { "type": "integer", "minimum": 1, "maximum": 10000 },
         "resources": {
           "type": "object",
           "properties": {

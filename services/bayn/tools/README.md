@@ -35,11 +35,13 @@ commands and account boundaries. Runner helpers live in [`macro-etf-core-runner/
 - [`research-8yr-unseen-intraday-oos.ts`](research/intraday/research-8yr-unseen-intraday-oos.ts),
   [`research-10yr-16etf-noise-area.ts`](research-10yr-16etf-noise-area.ts), and
   [`research-10yr-pure-etf-dual-horizon.ts`](research/etf/research-10yr-pure-etf-dual-horizon.ts) replay archived equity and ETF data.
-  The [clean-factor modules](research/factors/) and [`volatility-regime study`](research-10yr-vol-regime-carry.ts) remain available.
+  The [volatility-regime study](research-10yr-vol-regime-carry.ts) remains available.
 - [`research-lib/`](research-lib/) owns archive digest checks, calendars, and shared statistics.
   [`history.ts`](market-data/history.ts), [`backfill.ts`](market-data/backfill.ts), and [`history-store.ts`](market-data/history-store.ts) support the
   [offline history workflow](../README.md#historical-data-workflow). [`equity-edge-screen.ts`](research/equities/equity-edge-screen.ts)
   screens archived candidates.
 
-Use [`package.json`](../package.json) for build and CI commands. Keep receipt-bound sources at their recorded paths
-so frozen evidence can still be verified.
+Use [`package.json`](../package.json) for build and CI commands. Reproduce retired studies at the exact revisions
+linked in their [evidence reports](../../../docs/bayn/README.md#research-evidence), not on current
+`main`. The retired [calendar-event schedule](https://github.com/proompteng/lab/blob/4b25eaee338c3c4766360108733da2f266dff493/services/bayn/tools/research/event-calendar-etf-calendar.ts)
+is also archived there. Keep sources for maintained studies at their recorded paths.

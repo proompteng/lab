@@ -6,6 +6,7 @@ import io
 import json
 import zipfile
 from dataclasses import replace
+from datetime import date, timedelta
 
 import numpy as np
 import pytest
@@ -43,10 +44,12 @@ def test_context_keeps_falsified_families_and_explicit_source(monkeypatch):
     assert fallback["reference_baselines_5bp"] == {"50/50 B0 + Macro V3": 1.924, "100% Macro V3 + 50% B0": 2.112}
     assert "|rho_B0| < 0.20" in context.markdown(fallback)
 
+    ledger = load_ledger(DEFAULT_LEDGER_PATH)
+    next_date = date.fromisoformat(max(row.date for row in ledger)) + timedelta(days=1)
     latest = replace(
-        load_ledger(DEFAULT_LEDGER_PATH)[0],
+        ledger[0],
         experiment_id="ALPHA-99",
-        date="2026-11-29",
+        date=next_date.isoformat(),
         hypothesis="Newest evidence",
         verdict="NO_PROMOTION",
     )

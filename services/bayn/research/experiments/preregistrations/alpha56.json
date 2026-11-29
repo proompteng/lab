@@ -1,0 +1,217 @@
+{
+  "arms": [
+    "leadlag_only:K1",
+    "leadlag_only:K4",
+    "macro_beta_only:K1",
+    "macro_beta_only:K4",
+    "qmj_only:K1",
+    "qmj_only:K4",
+    "leadlag_macro:K1",
+    "leadlag_macro:K4",
+    "leadlag_qmj:K1",
+    "leadlag_qmj:K4",
+    "leadlag_macro_qmj:K1",
+    "leadlag_macro_qmj:K4"
+  ],
+  "authority_state": "OBSERVE",
+  "book": {
+    "annual_short_borrow": 0.005,
+    "annualized_forecast_vol_cap": 0.1,
+    "concentration_repair": {
+      "inner_share": 0.098,
+      "max_iterations": 32,
+      "method": "alternate ALPHA-35 risk-cone and sector/beta projection when above cap",
+      "nonconvergence": "fail closed"
+    },
+    "conviction": "z-score the expert blend, then sign(z) * abs(z)^p",
+    "conviction_exponent": 2.0,
+    "diagonal_share_cap": 0.1,
+    "execution": "R10 next-open decisions; defer whole rebalances across gaps; no execution deadband",
+    "gross_cap": 1.0,
+    "mixes_leadlag_macro_beta_qmj": {
+      "leadlag_macro": [0.6, 0.4, 0.0],
+      "leadlag_macro_qmj": [0.45, 0.25, 0.3],
+      "leadlag_only": [1.0, 0.0, 0.0],
+      "leadlag_qmj": [0.6, 0.0, 0.4],
+      "macro_beta_only": [0.0, 1.0, 0.0],
+      "qmj_only": [0.0, 0.0, 1.0]
+    },
+    "native_phases": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    "overlap": "average up to K available tranches 10 sessions apart, then reproject and resize",
+    "projection": "11 GICS sector indicators and SPY beta on available stocks",
+    "replay_fees_bp": [0, 2, 5, 10, 15],
+    "sizing": "project, repair risk concentration if needed, then size to minimum of unit gross and vol cap",
+    "standardization": "population z-score per eligible seed, then average and z-score per expert",
+    "tranche_depths": [1, 4]
+  },
+  "bootstrap": {
+    "benchmark": "25% sleeve plus 75% equal-weight B0 and Macro V3 vs benchmark alone, daily log growth",
+    "draws": 20000,
+    "mean_block": 20,
+    "method": "synchronized CUDA stationary White RC and consistent Hansen SPA at 5 and 10 bp",
+    "scope": "phase-pooled arms and all native phases on the full review and in every test split",
+    "seed": 4421
+  },
+  "causality": {
+    "canonical_price_probes": 23,
+    "each_fold": "midpoint stock and ETF shock; independent midpoint original-filing shock",
+    "full_review_probe_fractions": ["1/4", "1/2", "3/4"],
+    "native_price_and_filing_probes_per_kind": 23
+  },
+  "comparisons": {
+    "allocator": "matched B0, Macro V3, SHY and calendar; control, ALPHA-56, ALPHA-50, both with 2.5% per overlay",
+    "alpha50_index": "s3://agents-artifacts/bayn-research-results/ALPHA-50/9461e15087d986ddaab7843d9dfc063961ac5903bb088b5d67145108fd870bd2.artifact-index.json",
+    "correlation": "Pearson on exact-date phase-pooled 5 bp net daily returns",
+    "full_traded_nav_per_year_target": [2, 8]
+  },
+  "compute": {
+    "allocation": "all eligible NVIDIA GPU tiers, highest first",
+    "chunk_kib": 180,
+    "cpu_fallback": false,
+    "lease_minutes": 60,
+    "maximum_slot_wait_seconds": 3600,
+    "poll_seconds": 60,
+    "result_zip_max_bytes": 450000,
+    "return_readback": "full 0 bp family, fixed primary at every fee, and all phase/fold statistics",
+    "slot_wait_seconds": 75,
+    "target": "Google Colab NVIDIA CUDA"
+  },
+  "cpcv": {
+    "embargo_sessions": 5,
+    "first_training_feature_session_index": 252,
+    "groups": 6,
+    "purge_sessions": 20,
+    "splits": 20,
+    "test_groups": 3,
+    "warmup_sessions": 555
+  },
+  "experiment": "ALPHA-56",
+  "extends": "ALPHA-50",
+  "features": {
+    "dollar_volume": "trailing mean of close times reported share volume",
+    "macro_beta": "univariate ETF or ETF-spread beta on ALPHA-42 lagged SPY/GICS residuals",
+    "macro_factor_legs": [["TLT"], ["HYG", "IEF"], ["USO"], ["GLD"], ["IWM", "SPY"], ["QQQ", "DIA"], ["UUP"]],
+    "macro_implied_drift": "lag 63-session betas by 21 sessions; sum predicted returns minus realized return",
+    "macro_r2": "intercept plus joint OLS on TLT, HYG-IEF, QQQ-DIA, IWM-SPY",
+    "peer_leaders": "re-rank same-GICS peers excluding self; ceiling quartile, ticker tie-break",
+    "rolling_windows": "complete finite windows; undefined feature is neutral after cross-sectional scaling",
+    "warmup_sessions": 252
+  },
+  "gates": {
+    "absolute_correlation_below": 0.2,
+    "canonical_10bp_min": 1.0,
+    "canonical_and_formal_gates_unchanged": true,
+    "canonical_pbo_strictly_below": 0.25,
+    "dsr_min": 0.95,
+    "pbo_max": 0.25,
+    "positive_test_fraction_min": 0.8,
+    "require_all_native_folds_and_phases": true,
+    "require_alpha50_orthogonality": true,
+    "require_bitwise_price_and_filing_prefix": true,
+    "require_positive_joint_incremental_log_growth": true,
+    "require_positive_shadow_log_growth": true,
+    "sharpe_10bp_min": 0.9,
+    "sharpe_5bp_min": 1.1,
+    "stresses": ["ex_top_1", "inverse_vol_20", "one_day_execution_lag", "phase_average"]
+  },
+  "hypothesis": "Peer lead-lag and volume flow, cross-sectional macro-ETF repricing, and original-vintage quality and asset growth can diversify ALPHA-50 and improve development MetaAllocator log growth in the same four-tranche book.",
+  "primary": "leadlag_macro_qmj:K4",
+  "primary_aggregation": "equal average of independently replayed daily net returns over all 10 native offsets",
+  "schema": "bayn.research.alpha56.preregistration.v1",
+  "source": {
+    "crypto": 0,
+    "dev": ["2016-01-04", "2023-12-29"],
+    "etf_role": "factor inputs and risk/carry references; never traded",
+    "sealed_looks": 0,
+    "sector_manifest_sha256": "ffaa9d30d69d38307f69ec77f07c12cdd82c7407131a110bc3b88421b0f1676e",
+    "stocks": 138,
+    "us_listed_etfs": [
+      "DIA",
+      "GLD",
+      "HYG",
+      "IEF",
+      "IWM",
+      "LQD",
+      "QQQ",
+      "SHY",
+      "SPY",
+      "TLT",
+      "USO",
+      "UUP",
+      "XLB",
+      "XLC",
+      "XLE",
+      "XLF",
+      "XLI",
+      "XLK",
+      "XLP",
+      "XLRE",
+      "XLU",
+      "XLV",
+      "XLY"
+    ]
+  },
+  "training": {
+    "architecture": "ALPHA-42 attention-gated MLP",
+    "cadence_sessions": 10,
+    "experts": {
+      "MacroFactorBetaExpert": {
+        "extra_cost_penalty": 0,
+        "features": [
+          "beta_tlt_63",
+          "beta_tlt_126",
+          "beta_credit_63",
+          "beta_oil_63",
+          "beta_gold_63",
+          "beta_size_63",
+          "beta_growth_63",
+          "beta_usd_63",
+          "macro_implied_drift_21",
+          "macro_r2_63"
+        ],
+        "macro_mask": false,
+        "tau0_bp": 15
+      },
+      "PeerLeadLagFlowExpert": {
+        "extra_cost_penalty": 0,
+        "features": [
+          "sector_leader_lag_5",
+          "sector_leader_lag_21",
+          "vol_cond_rev_5",
+          "vol_cond_rev_21",
+          "high_vol_premium_21",
+          "up_down_dvol_imb_21",
+          "up_down_dvol_imb_63",
+          "vwap_close_pressure_21",
+          "ret_autocorr_21",
+          "sector_corr_63"
+        ],
+        "macro_mask": false,
+        "tau0_bp": 15
+      }
+    },
+    "fees_bp": [5, 10],
+    "fit_history_sessions": 504,
+    "hidden_width": 16,
+    "include_risk": false,
+    "objective": "ALPHA-42 net-of-fees and borrow differentiable log growth plus the registered Sharpe term",
+    "policies_per_fit": 10,
+    "refit_every_sessions": 100,
+    "seeds": [0, 1, 2, 3, 4]
+  },
+  "xbrl": {
+    "admission": "ALPHA-44 original CIK, accession, filed date and period; wait one full session",
+    "expert": "QmjQualityGrowthExpert",
+    "factors": [
+      "neg_asset_growth_4q",
+      "roa_stability_8q",
+      "cfo_stability_8q",
+      "gross_margin",
+      "asset_turnover",
+      "cash_conversion"
+    ],
+    "parameters": 0,
+    "score": "equal mean of available daily component population z-scores; no fitted parameters",
+    "stability": "negative population standard deviation of latest eight quarters with at least four finite ratios"
+  }
+}
