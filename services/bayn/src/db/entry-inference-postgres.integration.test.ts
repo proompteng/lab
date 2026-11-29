@@ -328,23 +328,35 @@ integration('committed sequential provider handoff', () => {
     fixture = replayFixture,
     request = defaultRequest,
     batch = replayBatch,
-  ) =>
-    runtime.runPromise(
+  ) => {
+    if (withRequestVersion) {
+      const nextDatabase = await template.clone()
+      const nextRuntime = makeRuntime(nextDatabase.url)
+      const previousRuntime = runtime
+      const previousDatabase = database
+      database = nextDatabase
+      runtime = nextRuntime
+      try {
+        await previousRuntime.dispose()
+      } finally {
+        await previousDatabase.dispose()
+      }
+      return runtime.runPromise(seedReplayGraph(true, fixture, request, batch))
+    }
+    return runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         yield* sql`DROP SCHEMA public CASCADE`
         yield* sql`CREATE SCHEMA public`
-        if (withRequestVersion) yield* postgresMigrations
-        else {
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 150))),
-            table: 'schema_migrations',
-          })
-          yield* chartDispatchCheckpoints
-        }
-        return yield* seedReplayGraph(withRequestVersion, fixture, request, batch)
+        yield* PgMigrator.run({
+          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 150))),
+          table: 'schema_migrations',
+        })
+        yield* chartDispatchCheckpoints
+        return yield* seedReplayGraph(false, fixture, request, batch)
       }),
     )
+  }
 
   beforeEach(async () => {
     database = await template.clone()
@@ -585,9 +597,10 @@ integration('committed sequential provider handoff', () => {
       const actual = []
       for (const stage of ['CHART'] as const)
         for (const scenario of scenarios) {
+          if (inputs.length > 0) await resetDatabase()
           const observed = await runtime.runPromise(
             Effect.gen(function* () {
-              const current = yield* retainReplayRequest
+              const current = defaultRequest
               const sql = yield* PgClient.PgClient
               const journal = yield* EntryInferenceJournal
               const at = (offset: number) => new Date(Date.parse(current.observedAt) + offset).toISOString()
