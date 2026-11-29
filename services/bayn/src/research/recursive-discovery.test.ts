@@ -136,6 +136,30 @@ test('recursive discovery admits a bound intraday log-growth manifest without le
   expect(() => parse({ ...input, parameters: { ...input.parameters, architecture: 'unregistered' } })).toThrow()
 })
 
+test('a spillover birth binds the frozen grid, source and development pack', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    family: 'cross-firm-spillover',
+    parameters: {
+      signal: 'combined',
+      neutrality: 'sector_beta',
+      refitEverySessions: 21,
+      registrationSha256: 'a'.repeat(64),
+      strategySourceSha256: 'b'.repeat(64),
+      packSha256: 'c'.repeat(64),
+    },
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, refitEverySessions: 5 } })).toThrow()
+  const { registrationSha256: _registrationSha256, ...unbound } = input.parameters
+  expect(() => parse({ ...input, parameters: unbound })).toThrow()
+  const digest = Result.getOrThrow(hashCandidateBirthManifest(input))
+  const changed = parse({ ...input, parameters: { ...input.parameters, registrationSha256: 'd'.repeat(64) } })
+  expect(Result.getOrThrow(hashCandidateBirthManifest(changed))).not.toBe(digest)
+})
+
 test('recursive discovery binds the residual-PCA design and input to its manifest hash', () => {
   const { cohort } = makeSingletonSetup()
   const input = {

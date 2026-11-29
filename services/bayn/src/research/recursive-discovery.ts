@@ -100,6 +100,18 @@ export const CandidateBirthManifestSchema = Schema.Union([
   }),
   Schema.Struct({
     ...birthManifestFields,
+    family: Schema.Literal('cross-firm-spillover'),
+    parameters: Schema.Struct({
+      signal: Schema.Literals(['leader_follower', 'sparse_cross_graph', 'combined']),
+      neutrality: Schema.Literals(['dollar_beta', 'sector_beta']),
+      refitEverySessions: Schema.Literals([10, 21]),
+      registrationSha256: Sha256Schema,
+      strategySourceSha256: Sha256Schema,
+      packSha256: Sha256Schema,
+    }),
+  }),
+  Schema.Struct({
+    ...birthManifestFields,
     family: Schema.Literal('equity-residual-pca'),
     parameters: Schema.Struct({
       lookbackSessions: Schema.Literals([60, 126]),
