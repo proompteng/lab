@@ -235,6 +235,7 @@ export const readTape = async (
   roster: readonly string[],
   expectedRows: number,
   bySymbol?: Readonly<Record<string, number>>,
+  onRthBar?: (line: string) => Promise<void> | undefined,
 ) => {
   if (new Set(roster).size !== 62 || roster.length !== 62 || symbols.some((symbol) => !roster.includes(symbol)))
     throw new Error('Exact-62 roster must contain every registered ETF')
@@ -290,6 +291,8 @@ export const readTape = async (
       outsideRth++
       continue
     }
+    const write = onRthBar?.(line)
+    if (write !== undefined) await write
     const symbol = etfs.get(name)
     if (symbol === undefined) continue
     const [open, high, low, close, volume] = fields.slice(2, 7).map(Number)
@@ -332,7 +335,7 @@ export const readTape = async (
   }
 }
 
-export const loadDevelopment = async (archive: Archive) => {
+export const loadDevelopment = async (archive: Archive, onRthBar?: (line: string) => Promise<void> | undefined) => {
   const src = sources.development
   const manifest = decodeDevelopment(await archive.json(src.manifest, src.manifestSha256))
   const { files, symbols: roster } = manifest
@@ -361,7 +364,7 @@ export const loadDevelopment = async (archive: Archive) => {
     validation,
   )
   const rows = await tapeLines(archive, files.bars_5m, src.memberBytes)
-  return readTape(rows, calendar, roster, src.rows, manifest.symbolRowCounts)
+  return readTape(rows, calendar, roster, src.rows, manifest.symbolRowCounts, onRthBar)
 }
 
 // Roster metadata is not bar evidence and can be authenticated before a development freeze.

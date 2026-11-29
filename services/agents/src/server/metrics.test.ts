@@ -2,11 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   __private,
+  clearAgentsControllerGauges,
   configureAgentsMetricsSink,
   recordAgentQueueDepth,
   recordAgentRateLimitRejection,
   recordAgentRunOutcome,
+  recordAgentRunPhaseSnapshot,
+  recordAgentRunTerminalMetrics,
   recordAgentRunUntouchedBacklog,
+  recordColabMcpToolCall,
   recordReconcileDurationMs,
   recordRunnerCompletion,
   recordSseConnection,
@@ -104,8 +108,82 @@ describe('Agents metrics', () => {
     expect(renderAgentsPrometheusMetrics()).toContain('agents_agentrun_untouched_backlog{namespace="synthesis"} 0\n')
   })
 
+  it('exports current running ages as gauge buckets and drops stale observations', () => {
+    const active = (namespace: string, provider: string, upperBound: string) =>
+      `agents_agentrun_active_age_distribution{namespace="${namespace}",provider="${provider}",upper_bound="${upperBound}"}`
+    recordAgentRunPhaseSnapshot(
+      'agents',
+      [
+        { provider: 'codex', phase: 'Running', startedAtMs: now - 20_000 },
+        { provider: 'codex', phase: 'Running', startedAtMs: now - 29_000 },
+        { provider: 'codex', phase: 'Running', startedAtMs: now - 320_000 },
+        { provider: 'codex', phase: 'Running' },
+        { provider: 'codex', phase: 'Running', startedAtMs: now + 120_000 },
+        { provider: 'codex', phase: 'Queued', startedAtMs: now - 2000 },
+      ],
+      now,
+    )
+    recordAgentRunPhaseSnapshot('synthesis', [{ provider: 'google', phase: 'Running', startedAtMs: now }], now)
+
+    const rendered = renderAgentsPrometheusMetrics(now)
+    expect(rendered).toContain('# TYPE agents_agentrun_active_age_distribution gauge')
+    for (const [le, count] of [
+      ['10', 0],
+      ['30', 2],
+      ['300', 2],
+      ['600', 3],
+      ['+Inf', 3],
+    ] as const) {
+      expect(rendered).toContain(`${active('agents', 'codex', le)} ${count}\n`)
+    }
+    expect(rendered).toContain(`${active('synthesis', 'google', '+Inf')} 1\n`)
+
+    recordAgentRunPhaseSnapshot('agents', [], now)
+    const drained = renderAgentsPrometheusMetrics(now)
+    expect(drained).not.toContain(active('agents', 'codex', '+Inf'))
+    expect(drained).toContain(`${active('synthesis', 'google', '+Inf')} 1\n`)
+    clearAgentsControllerGauges()
+    expect(renderAgentsPrometheusMetrics(now)).not.toContain('agents_agentrun_active_age_distribution')
+  })
+
+  it('counts Colab outcomes by tool, status and allowlisted error code', () => {
+    recordColabMcpToolCall('create_runtime', 'tool_error', 'FAILED_PRECONDITION', 0)
+    recordColabMcpToolCall('create_runtime', 'tool_error', 'FAILED_PRECONDITION')
+    recordColabMcpToolCall('create_runtime', 'tool_error', 'FAILED_PRECONDITION')
+    recordColabMcpToolCall('create_runtime', 'rpc_error', 'DEADLINE_EXCEEDED')
+    recordColabMcpToolCall('list_runtimes', 'ok', 'NONE')
+    const rendered = renderAgentsPrometheusMetrics(now)
+    expect(rendered).toContain('# TYPE agents_colab_mcp_tool_calls_total counter')
+    expect(rendered).toContain(
+      'agents_colab_mcp_tool_calls_total{error_code="FAILED_PRECONDITION",status="tool_error",tool="create_runtime"} 2\n',
+    )
+    expect(rendered).toContain(
+      'agents_colab_mcp_tool_calls_total{error_code="DEADLINE_EXCEEDED",status="rpc_error",tool="create_runtime"} 1\n',
+    )
+    expect(rendered).toContain(
+      'agents_colab_mcp_tool_calls_total{error_code="NONE",status="ok",tool="list_runtimes"} 1\n',
+    )
+  })
+
   it('aggregates completed-run telemetry without exposing run, pod or thread identifiers', () => {
-    const completion = { outcome: 'Succeeded' as const, agent: 'codex', durationSeconds: 30, telemetry }
+    const trajectory = {
+      diskUsedBytes: 75,
+      diskLimitBytes: 100,
+      diskWarnAt75Pct: true,
+      commandTotal: 6,
+      commandFailed: 2,
+      mcpCallErrors: 1,
+      slowestToolMs: 150,
+      tokenCacheHitRatio: 0.75,
+      inferredTurns: 0,
+    }
+    const completion = {
+      outcome: 'Succeeded' as const,
+      agent: 'codex',
+      provider: 'codex',
+      durationSeconds: 30,
+      telemetry: { ...telemetry, trajectory, mcpTools: [{ server: 'auto_ontology', calls: 3, errors: 1 }] },
+    }
     recordRunnerCompletion(completion, now)
     recordRunnerCompletion(completion, now)
     const rendered = renderAgentsPrometheusMetrics(now)
@@ -113,7 +191,7 @@ describe('Agents metrics', () => {
     expect(rendered).toContain('# TYPE agents_runner_tokens_total counter')
     for (const [direction, value] of Object.entries({ input: 240, cached_input: 180, output: 20, reasoning: 16 })) {
       expect(rendered).toContain(
-        `agents_runner_tokens_total{direction="${direction}",effort="max",model="gpt-6.2-sol"} ${value}\n`,
+        `agents_runner_tokens_total{direction="${direction}",effort="max",model="gpt-6.2-sol",provider="codex"} ${value}\n`,
       )
     }
     expect(rendered).toContain('# TYPE agents_runner_quota_used_percent gauge')
@@ -126,7 +204,41 @@ describe('Agents metrics', () => {
       'agents_runner_run_duration_seconds_bucket{effort="max",le="30",model="gpt-6.2-sol",outcome="Succeeded"} 2\n',
     )
     expect(rendered).toContain('agents_runner_telemetry_publish_errors_total{agent="codex"} 4\n')
+    expect(rendered).toContain(
+      'agents_runner_tool_calls_total{kind="commandExecution",provider="codex",result="failed"} 4\n',
+    )
+    expect(rendered).toContain(
+      'agents_runner_tool_calls_total{kind="commandExecution",provider="codex",result="ok"} 8\n',
+    )
+    expect(rendered).toContain(
+      'agents_runner_tool_calls_total{kind="mcpToolCall",provider="codex",result="failed"} 2\n',
+    )
     expect(rendered).not.toMatch(/agent_run_name|uid=|unique-/)
+  })
+
+  it('exports provider phase snapshots and terminal duration and pod failures without a runner receipt', () => {
+    recordAgentRunPhaseSnapshot('agents', [{ provider: 'codex', phase: 'Running' }])
+    recordAgentRunPhaseSnapshot('agents', [{ provider: 'google', phase: 'Queued' }])
+    recordAgentRunTerminalMetrics({
+      namespace: 'agents',
+      provider: 'codex',
+      outcome: 'Failed',
+      runtime: 'job',
+      durationSeconds: 35,
+      reason: 'Evicted',
+    })
+    const rendered = renderAgentsPrometheusMetrics()
+    expect(rendered).toContain('agents_agentrun_active{namespace="agents",phase="Running",provider="codex"} 0\n')
+    expect(rendered).toContain('agents_agentrun_active{namespace="agents",phase="Queued",provider="google"} 1\n')
+    expect(rendered).toContain(
+      'agents_agent_run_outcomes_total{namespace="agents",outcome="Failed",provider="codex",runtime="job"} 1\n',
+    )
+    expect(rendered).toContain(
+      'agents_agentrun_duration_seconds_sum{namespace="agents",outcome="Failed",provider="codex"} 35\n',
+    )
+    expect(rendered).toContain(
+      'agents_agentrun_pod_failures_total{namespace="agents",provider="codex",reason="Evicted"} 1\n',
+    )
   })
 
   it('ignores a short window, keeps the highest snapshot in the same weekly window, and expires it on reset', () => {

@@ -1,9 +1,9 @@
 import { Result } from 'effect'
 
-import { sha256 } from '../../src/hash'
-import { rebalanceDue } from '../../src/strategy/macro-etf-core/planner'
-import { parameters, universe } from '../../src/strategy/macro-etf-core/policy'
-import { Side, type OrderRequest } from '../macro-canary-runner/alpaca'
+import { sha256 } from '@/src/hash'
+import { rebalanceDue } from '@/src/strategy/macro-etf-core/planner'
+import { parameters, universe } from '@/src/strategy/macro-etf-core/policy'
+import { Side, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
 import {
   cents,
   collarBp,
@@ -12,10 +12,10 @@ import {
   microsPerCent,
   overnightCapCents,
   type Snapshot,
-} from '../macro-canary-runner/planner'
-import type { Allocation } from './allocation'
-import { failure, type Options } from './contract'
-import type { Market } from './market'
+} from '@/tools/macro-canary-runner/planner'
+import type { Allocation } from '@/tools/macro-etf-core-runner/allocation'
+import { failure, type Options } from '@/tools/macro-etf-core-runner/contract'
+import type { Market } from '@/tools/macro-etf-core-runner/market'
 
 const shareScale = 10n ** 18n
 const abs = (value: bigint) => (value < 0n ? -value : value)

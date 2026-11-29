@@ -7,6 +7,8 @@ import { startResourceWatch } from './kube-watch'
 import { asRecord, asString, readNested } from './primitives'
 import { createKubernetesClient, RESOURCE_MAP } from './kube-types'
 import { shouldApplyStatus } from './status-utils'
+import { reconcileCoordinatedSwarm } from '../swarm/reconciler'
+import { getSwarmStore } from '../swarm/resources'
 
 const DEFAULT_SUPPORTING_CONTROLLER_ENABLED_FLAG_KEY = 'agents.supporting_controller.enabled'
 const SCHEDULE_DELIVERY_PLACEHOLDER = '__AGENTS_DELIVERY_ID__'
@@ -23,6 +25,49 @@ const BASE_REQUIRED_CRDS = [
   RESOURCE_MAP.Artifact,
   RESOURCE_MAP.Workspace,
 ]
+
+let swarmTimer: ReturnType<typeof setInterval> | undefined
+let swarmLifecycle: AbortController | undefined
+
+const startSwarmReconciliation = (kube: ReturnType<typeof createKubernetesClient>, namespaces: string[]) => {
+  if (!isSwarmPrimitiveEnabled() || !process.env.AGENTS_SWARM_RUNNER_URL) return
+  const controller = new AbortController()
+  swarmLifecycle = controller
+  let active = false
+  const tick = async () => {
+    if (active || controller.signal.aborted) return
+    active = true
+    try {
+      const store = await getSwarmStore()
+      for (const namespace of namespaces) {
+        if (controller.signal.aborted) return
+        for (const swarm of listItems(await kube.list(RESOURCE_MAP.Swarm, namespace))) {
+          if (!readNested(swarm, ['spec', 'coordination']) || readNested(swarm, ['metadata', 'deletionTimestamp']))
+            continue
+          try {
+            await reconcileCoordinatedSwarm(kube, store, swarm, controller.signal)
+          } catch (error) {
+            if (!controller.signal.aborted)
+              console.warn(
+                '[agents] swarm reconcile failed',
+                namespace,
+                readNested(swarm, ['metadata', 'name']),
+                error instanceof Error ? error.name : 'unknown_error',
+              )
+          }
+        }
+      }
+    } catch (error) {
+      if (!controller.signal.aborted)
+        console.warn('[agents] swarm reconciliation unavailable', error instanceof Error ? error.name : 'unknown_error')
+    } finally {
+      active = false
+    }
+  }
+  swarmTimer = setInterval(() => void tick(), 5000)
+  swarmTimer.unref()
+  void tick()
+}
 
 const resolveRequiredCrds = () =>
   isSwarmPrimitiveEnabled() ? [...BASE_REQUIRED_CRDS, RESOURCE_MAP.Swarm] : BASE_REQUIRED_CRDS
@@ -891,6 +936,7 @@ const reconcileArtifact = async (
 }
 
 const reconcileSwarm = async (kube: ReturnType<typeof createKubernetesClient>, swarm: Record<string, unknown>) => {
+  if (readNested(swarm, ['spec', 'coordination'])) return
   const status = asRecord(swarm.status) ?? {}
   const conditions = upsertCondition(
     normalizeConditions(status.conditions),
@@ -1053,6 +1099,7 @@ export const startSupportingPrimitivesController = async () => {
     console.info('[agents] supporting primitives controller namespace scope:', JSON.stringify(namespaces))
 
     startWatches(kube, namespaces)
+    startSwarmReconciliation(kube, namespaces)
     void reconcileAll(kube, namespaces)
   } catch (error) {
     console.error('[agents] supporting primitives controller failed to start', error)
@@ -1068,6 +1115,8 @@ export const startSupportingPrimitivesController = async () => {
 
 export const stopSupportingPrimitivesController = () => {
   starting = false
+  swarmLifecycle?.abort()
+  clearInterval(swarmTimer)
   lifecycleToken += 1
   for (const handle of watchHandles) {
     handle.stop()

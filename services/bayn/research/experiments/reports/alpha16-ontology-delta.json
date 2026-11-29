@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "943c72a8d5852595afc820abab31604620eeebeb",
+  "referencedTables": [],
+  "verificationNote": "ALPHA-16 dev-only research study on 8-year 5-minute SIP archive (2016-01-04 to 2023-12-29, 2012 sessions) with Colab L4 Triton 3.8.0 benchmarks and Galactic CPU parity. Sealed holdout 2024-01-02 to 2026-11-25 remained untouched with 0 looks consumed. Verdict NO_PROMOTION.",
+  "changes": [
+    {
+      "kind": "acronym",
+      "name": "LevyArea",
+      "description": "Depth-2 path signature antisymmetric iterated integral A_t = 0.5 * sum(dX_s * Y_{s-1} - dY_s * X_{s-1}) between normalized 5-minute RTH log-price path X and cumulative volume clock or VWAP-imbalance path Y. In ALPHA-16 dev evaluation on 27 continuous SIP equities, VWAP-imbalance LevyArea achieved PBO20=0.100, +0.752 net Sharpe at 5 bp plus 50 bp/yr borrow, and near-zero correlation vs B0 (+0.025) and Macro V3 (-0.033).",
+      "sources": ["https://github.com/proompteng/lab/pull/16613"]
+    },
+    {
+      "kind": "acronym",
+      "name": "RFFRidge",
+      "description": "High-dimensional Random Fourier Features plus Ridge regression walk-forward return predictor (Kelly-Malamud-Zhou 2024) with strict zero label-overlap training cutoff s + horizon <= t. In ALPHA-16 on 27 SIP tech equities, 14-feature RFFRidge (P=512..2048) overfit small cross-sectional breadth (dev net Sharpe +0.207 at 5 bp, PBO20=0.550).",
+      "sources": ["https://github.com/proompteng/lab/pull/16613"]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha16-concentration-risk-parity",
+      "description": "Require leave-one-out concentration and inverse-volatility risk-parity checks on stock-vs-stock L/S candidates before consuming a sealed holdout look. In ALPHA-16, equal-notional PCA neutralization masked single-name MSTR variance dominance (+1.005 to +0.596 ex-MSTR and +0.481 inverse-GK20 vol weighted at 5 bp + 50 bp/yr borrow), preventing a false holdout promotion.",
+      "searchTerm": "intraday_alpha_baseline_preparations",
+      "sources": ["https://github.com/proompteng/lab/pull/16613"]
+    }
+  ]
+}

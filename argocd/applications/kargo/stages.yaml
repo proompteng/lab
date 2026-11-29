@@ -1680,6 +1680,8 @@ spec:
       value: registry.ide-newton.ts.net/lab/agents-shell
     - name: agentsCodexRunnerImage
       value: registry.ide-newton.ts.net/lab/agents-codex-runner
+    - name: anypiImage
+      value: registry.ide-newton.ts.net/lab/anypi
   requestedFreight:
     - origin:
         kind: Warehouse
@@ -1693,7 +1695,7 @@ spec:
       steps:
         - uses: fail
           as: validate-image-tags
-          if: '${{ imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsControlPlaneImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsShellImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsCodexRunnerImage).Tag }}'
+          if: '${{ imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsControlPlaneImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsShellImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsCodexRunnerImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.anypiImage).Tag }}'
           config:
             message: agents images must be built from the same commit
         - uses: git-clone
@@ -1763,6 +1765,12 @@ spec:
                 value: '${{ imageFrom(vars.agentsCodexRunnerImage).Tag }}'
               - key: runner.image.digest
                 value: '${{ imageFrom(vars.agentsCodexRunnerImage).Digest }}'
+        - uses: yaml-update
+          config:
+            path: ./out/argocd/applications/agents/anypi-agentprovider.yaml
+            updates:
+              - key: spec.workload.image
+                value: '${{ vars.anypiImage }}:${{ imageFrom(vars.anypiImage).Tag }}@${{ imageFrom(vars.anypiImage).Digest }}'
         - uses: git-commit
           as: commit
           config:

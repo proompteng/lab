@@ -75,7 +75,9 @@ test.each(['dormant recovery', 'quiet logs', 'missing publication'] as const)(
       const child = Bun.spawn(
         [
           'python3',
-          fileURLToPath(new URL('../../../../../services/bayn/tools/verify-cache-observability.py', import.meta.url)),
+          fileURLToPath(
+            new URL('../../../../../services/bayn/tools/operations/verify-cache-observability.py', import.meta.url),
+          ),
           '--source',
           source,
           '--mimir',

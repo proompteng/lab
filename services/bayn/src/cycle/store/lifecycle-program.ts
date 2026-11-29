@@ -1,7 +1,7 @@
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Match } from 'effect'
 
-import { CycleState, type CycleCompletionState, type CycleTerminalReason } from '../model'
+import type { CycleCompletionState, CycleTerminalReason } from '../model'
 import {
   decideAcquire,
   decideActivation,
@@ -79,11 +79,11 @@ export const makeCycleLifecyclePrograms = (
     sql<Record<string, unknown>>`
       UPDATE autonomous_cycles
       SET
-        state = ${CycleState.Active},
+        state = ${decision.state},
         state_version = ${decision.cycle.stateVersion + 1},
         updated_at = ${observedAt}
       WHERE cycle_id = ${decision.cycle.identity.cycleId}
-        AND state = ${CycleState.Pending}
+        AND state = ${decision.cycle.state}
         AND state_version = ${decision.cycle.stateVersion}
         AND (
           schema_version IN ('bayn.autonomous-cycle.v3', 'bayn.autonomous-cycle.v4')
@@ -135,7 +135,7 @@ export const makeCycleLifecyclePrograms = (
         updated_at = ${observedAt},
         terminal_at = ${observedAt}
       WHERE cycle_id = ${decision.cycle.identity.cycleId}
-        AND state = ${CycleState.Active}
+        AND state = ${decision.cycle.state}
         AND state_version = ${decision.cycle.stateVersion}
         AND decision_hash = ${decision.decisionHash}
       RETURNING cycle_id
