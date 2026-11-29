@@ -1,0 +1,381 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+
+import { createKyselyDb } from '../server/db'
+import { RESOURCE_MAP, type KubernetesClient } from '../server/kube-types'
+import { up } from '../server/migrations/20261129_agents_swarm_board'
+import { readNested } from '../server/primitives'
+import type { TokenReviewIdentity } from '../linear-mcp/identity'
+import { createSwarmHttpHandler } from './http'
+import { createSwarmOperations, initializeSwarm } from './operations'
+import { reconcileCoordinatedSwarm } from './reconciler'
+import { parseSwarm } from './resources'
+import { SWARM_API_VERSION, SWARM_AUDIENCE, SWARM_LABEL, SWARM_MEMBER, swarmMemberLabel } from './schema'
+import { createSwarmSignals } from './signals'
+import { createSwarmStore } from './store'
+
+const rawUrl = process.env.AGENTS_SWARM_TEST_DATABASE_URL ?? process.env.AGENTS_STORE_TEST_DATABASE_URL
+const url = (() => {
+  if (!rawUrl) return undefined
+  const parsed = new URL(rawUrl)
+  const isLoopback =
+    parsed.hostname === '127.0.0.1' ||
+    parsed.hostname === 'localhost' ||
+    parsed.hostname === '::1' ||
+    parsed.hostname === '[::1]'
+  if (isLoopback && !parsed.searchParams.has('sslmode') && !process.env.PGSSLMODE && !process.env.AGENTS_DB_SSLMODE) {
+    parsed.searchParams.set('sslmode', 'disable')
+  }
+  return parsed.href
+})()
+const human = { name: 'human' } as const
+const signal = () => AbortSignal.timeout(5_000)
+
+const fixture = () => {
+  let id = 0
+  const uid = crypto.randomUUID()
+  const resource = {
+    apiVersion: SWARM_API_VERSION,
+    kind: 'Swarm',
+    metadata: { name: 'test-swarm', namespace: 'agents', uid, resourceVersion: '1', generation: 1 },
+    spec: {
+      coordination: {
+        brief: 'Coordinate the test',
+        coordinator: { provider: 'codex' },
+        steerMentions: true,
+        workers: [{ name: 'worker_', provider: 'google', workspace: 'branch', brief: 'Implement' }],
+        providers: [
+          { name: 'codex', agentRef: 'codex-agent', models: ['sol', 'astra'] },
+          { name: 'google', agentRef: 'google-agent', models: ['carbon'] },
+          { name: 'anypi', agentRef: 'anypi-agent', models: ['qwen38-flamingo'] },
+        ],
+        vcs: { providerRef: 'github', repository: 'example/swarm', baseBranch: 'main' },
+      },
+    },
+  }
+  const resources = new Map<string, Record<string, unknown>>()
+  const set = (kind: string, obj: Record<string, unknown>) =>
+    resources.set(kind + '/' + readNested(obj, ['metadata', 'name']), obj)
+  set(RESOURCE_MAP.Swarm, resource)
+  for (const { name, agentRef } of resource.spec.coordination.providers) {
+    set(RESOURCE_MAP.AgentProvider, { metadata: { name }, spec: {} })
+    set(RESOURCE_MAP.Agent, { metadata: { name: agentRef }, spec: { providerRef: { name } } })
+  }
+  const get = async (kind: string, name: string) => structuredClone(resources.get(kind + '/' + name) ?? null)
+  const kube: KubernetesClient = {
+    get: vi.fn(get),
+    list: vi.fn(async (kind: string, _ns: string, selector?: string) => ({
+      items: [...resources]
+        .filter(
+          ([key, obj]) =>
+            key.startsWith(kind + '/') &&
+            (!selector ||
+              selector.split(',').every((part) => {
+                const [key, value] = part.split('=')
+                return readNested(obj, ['metadata', 'labels', key!]) === value
+              })),
+        )
+        .map(([, obj]) => structuredClone(obj)),
+    })),
+    createManifest: vi.fn(async (manifest) => {
+      const obj = JSON.parse(manifest)
+      obj.metadata.uid = 'fixture-' + ++id
+      obj.metadata.resourceVersion = '1'
+      const kinds = { AgentRun: RESOURCE_MAP.AgentRun, PersistentVolumeClaim: 'pvc', ConfigMap: 'configmap' }
+      set(kinds[obj.kind as keyof typeof kinds], obj)
+      return structuredClone(obj)
+    }),
+    applyStatus: vi.fn(async (obj) => obj),
+    delete: vi.fn(async (kind, name) => {
+      resources.delete(kind + '/' + name)
+      return {}
+    }),
+    logs: vi.fn(async () => ''),
+    apply: vi.fn(),
+    applyManifest: vi.fn(),
+    patch: vi.fn(),
+    listEvents: vi.fn(),
+  }
+  return { resource, swarm: parseSwarm(resource), kube, set, resources }
+}
+
+describe.skipIf(!url)('Swarm over PostgreSQL and the HTTP/MCP boundary', () => {
+  const schema = 'swarm_test_' + crypto.randomUUID().replaceAll('-', '')
+  const root = url ? createKyselyDb(url) : undefined
+  const database = url ? new URL(url) : undefined
+  database?.searchParams.set('options', '-csearch_path=' + schema)
+  const db = database ? createKyselyDb(database.href) : undefined
+  const peerDb = database ? createKyselyDb(database.href) : undefined
+  const store = db ? createSwarmStore(db) : undefined
+  const peer = peerDb ? createSwarmStore(peerDb) : undefined
+  const signals = url ? createSwarmSignals(url) : undefined
+  beforeAll(async () => {
+    await root!.schema.createSchema(schema).execute()
+    await up(db!)
+  })
+  afterAll(async () => {
+    await signals?.close()
+    await peerDb?.destroy()
+    await db?.destroy()
+    await root?.schema.dropSchema(schema).ifExists().cascade().execute()
+    await root?.destroy()
+  })
+
+  it('serializes concurrent authors, redacts before saving, and preserves int64 across cursor and exact reads', async () => {
+    const { swarm, kube } = fixture()
+    const ops = createSwarmOperations(store!, signals!, kube)
+    await initializeSwarm(store!, kube, swarm)
+    const key = swarm.metadata
+    await db!.updateTable('agent_swarm_boards').set({ head: '9007199254740991' }).where('uid', '=', key.uid).execute()
+    const author = createSwarmOperations(peer!, signals!, kube)
+    const posts = await Promise.all(
+      Array.from({ length: 24 }, (_, i) =>
+        (i % 2 ? author : ops).post(swarm, human, {
+          text: `@worker_ see person@example.com ghp_veryPrivate${i}\n-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----`,
+          kind: 'message',
+          urgent: false,
+        }),
+      ),
+    )
+    expect(new Set(posts.map(({ post }) => post.seq)).size).toBe(24)
+    expect(posts.every(({ post }) => post.mentions.join() === 'worker_')).toBe(true)
+    expect(JSON.stringify(posts)).not.toMatch(/ghp_|BEGIN PRIVATE KEY|secret/)
+    const recent = await store!.read(key.uid, {})
+    expect(recent).toHaveLength(20)
+    expect(recent.at(-1)?.seq).toBe('9007199254741015')
+    const cursor = await peer!.read(key.uid, { since: '9007199254740990', limit: 2 })
+    expect(cursor.map(({ seq }) => seq)).toEqual(['9007199254740992', '9007199254740993'])
+    const exact = await peer!.read(key.uid, { seqs: [recent.at(-1)!.seq, '1', '999'] })
+    expect(exact.map(({ seq }) => seq)).toEqual(['1', '9007199254741015'])
+    const recreated = { ...key, uid: crypto.randomUUID() }
+    expect(await store!.read(recreated.uid, {})).toEqual([])
+  })
+
+  it('binds pods, ignores irrelevant posts while parked, and wakes with the whole gap across replicas', async () => {
+    const { swarm, resource, kube, set } = fixture()
+    await reconcileCoordinatedSwarm(kube, store!, resource, signal())
+    const member = (await store!.snapshot(swarm.metadata)).roster.members.find(({ name }) => name === 'worker_')!
+    const run = member.run!
+    const runRef = { apiVersion: 'agents.proompteng.ai/v1alpha1', kind: 'AgentRun', name: run.name, uid: run.uid }
+    const jobRef = { apiVersion: 'batch/v1', kind: 'Job', name: 'worker-job', uid: 'worker-job-uid' }
+    const stored = (await kube.get(RESOURCE_MAP.AgentRun, run.name, 'agents'))!
+    set(RESOURCE_MAP.AgentRun, { ...stored, status: { phase: 'Running', runtimeRef: { ...jobRef, type: 'job' } } })
+    set('job', { metadata: { ...jobRef, ownerReferences: [runRef] } })
+    set('pod', {
+      metadata: { name: 'worker-pod', uid: 'worker-pod-uid', ownerReferences: [jobRef] },
+      status: { phase: 'Running' },
+      spec: { serviceAccountName: 'runner' },
+    })
+    const identity: TokenReviewIdentity = {
+      authenticated: true,
+      error: null,
+      username: 'system:serviceaccount:agents:runner',
+      groups: ['system:serviceaccounts:agents'],
+      audiences: [SWARM_AUDIENCE],
+      extra: {
+        'authentication.kubernetes.io/pod-name': ['worker-pod'],
+        'authentication.kubernetes.io/pod-uid': ['worker-pod-uid'],
+      },
+    }
+    const handler = createSwarmHttpHandler({
+      kube,
+      signals: signals!,
+      store: async () => store!,
+      checkResource: async () => true,
+      namespaces: ['agents'],
+      review: async (token, audience) =>
+        token === 'operator' && !audience
+          ? { ...identity, username: 'operator', extra: {}, audiences: [] }
+          : token === 'triage'
+            ? { ...identity, audiences: [] }
+            : identity,
+    })
+    const request = (endpoint: string, body?: object, overrides?: Record<string, string>) =>
+      new Request('http://swarm.test/v1/swarms/test-swarm/' + endpoint, {
+        method: body ? 'POST' : 'GET',
+        body: body && JSON.stringify(body),
+        headers: {
+          authorization: 'Bearer runner',
+          'x-agent-run-name': run.name,
+          'x-agent-run-uid': run.uid!,
+          'x-swarm-uid': swarm.metadata.uid,
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          ...overrides,
+        },
+        signal: signal(),
+      })
+    expect((await handler(request('board', undefined, { 'x-swarm-uid': 'different-incarnation' }))).status).toBe(403)
+    expect((await handler(request('board', undefined, { 'x-agent-run-uid': 'mismatched-run' }))).status).toBe(403)
+    expect((await handler(request('board', undefined, { authorization: 'Bearer triage' }))).status).toBe(403)
+    expect(
+      (
+        await handler(
+          new Request('http://swarm.test/v1/swarms/test-swarm/board', {
+            headers: { authorization: 'Bearer triage' },
+          }),
+        )
+      ).status,
+    ).toBe(403)
+    expect((await handler(request('board', { text: 'fake', sender: 'coordinator' }))).status).toBe(400)
+
+    const rpc = (id: number, method: string, params?: object) =>
+      handler(request('mcp', { jsonrpc: '2.0', id, method, params }))
+    const listed = await rpc(1, 'tools/list')
+    expect(listed.status).toBe(200)
+    expect((await listed.json()).result.tools.map(({ name }: { name: string }) => name)).toEqual([
+      'swarm',
+      'post_message',
+      'read_board',
+      'swarm_wait',
+    ])
+    const call = await rpc(2, 'tools/call', { name: 'post_message', arguments: { text: 'starting my assignment' } })
+    const own = (await call.json()).result.structuredContent.post
+    expect(own.sender).toBe('worker_')
+    const waiting = rpc(3, 'tools/call', { name: 'swarm_wait', arguments: { since: own.seq } })
+    await vi.waitFor(async () => {
+      const current = await store!.snapshot(swarm.metadata)
+      expect(current.roster.members.find(({ name }) => name === 'worker_')?.wait?.since).toBe(own.seq)
+    })
+    const author = createSwarmOperations(peer!, signals!, kube)
+    await author.post(swarm, human, { text: 'public background', kind: 'message', urgent: false })
+    expect((await store!.snapshot(swarm.metadata)).roster.members.find(({ name }) => name === 'worker_')?.state).toBe(
+      'waiting',
+    )
+    await author.post(swarm, human, { text: '@all use this evidence', kind: 'message', urgent: false })
+    expect(
+      (await (await waiting).json()).result.structuredContent.posts.map(({ text }: { text: string }) => text),
+    ).toEqual(['public background', '@all use this evidence'])
+
+    const afterWake = (await store!.snapshot(swarm.metadata)).head
+    const message = await author.post(swarm, human, { text: 'already here', kind: 'message', urgent: false })
+    const immediate = await handler(request('wait', { since: afterWake, mentions_only: false }))
+    expect(await immediate.json()).toEqual({ posts: [message.post] })
+  })
+
+  it('spawns authorized slices, preserves run lineage and workspace, revives and switches without creating two writers', async () => {
+    const { swarm, resource, kube, set } = fixture()
+    const reconcile = () => reconcileCoordinatedSwarm(kube, store!, resource, signal())
+    await reconcile()
+    const ops = createSwarmOperations(store!, signals!, kube)
+    const members = async () => (await store!.snapshot(swarm.metadata)).roster.members
+    const worker = (await members()).find(({ name }) => name === 'worker_')!
+    const actor = { name: worker.name, run: { name: worker.run!.name, uid: worker.run!.uid! } }
+    const added = await ops.action(swarm, actor, {
+      action: 'add',
+      name: 'slice',
+      provider: 'anypi',
+      tasks: ['API', 'helm'],
+      brief: 'Verify',
+      fork: 'worker_',
+    })
+    expect(added).toMatchObject({
+      members: [
+        { name: 'slice-1', spawnedBy: 'worker_', forkedFrom: 'worker_', state: 'working', provider: 'anypi' },
+        { name: 'slice-2', spawnedBy: 'worker_', forkedFrom: 'worker_', state: 'working', provider: 'anypi' },
+      ],
+    })
+    expect((await peer!.read(swarm.metadata.uid, { limit: 2 })).map(({ text }) => text)).toEqual([
+      expect.stringContaining('Your slice: API'),
+      expect.stringContaining('Your slice: helm'),
+    ])
+    await expect(
+      ops.action(swarm, actor, { action: 'kill', name: 'coordinator', cleanupWorkspace: false }),
+    ).rejects.toMatchObject({ status: 403 })
+    await expect(
+      ops.action(swarm, actor, { action: 'add', name: 'outside', provider: 'unknown', brief: 'Denied' }),
+    ).rejects.toMatchObject({ status: 403 })
+
+    const active = (await kube.get(RESOURCE_MAP.AgentRun, worker.run!.name, 'agents'))!
+    set(RESOURCE_MAP.AgentRun, { ...active, status: { phase: 'Succeeded', runner: { threadId: 'session-id' } } })
+    await reconcile()
+    expect((await members()).find(({ name }) => name === actor.name)).toMatchObject({
+      state: 'stopped',
+      session: { id: 'session-id' },
+    })
+    await ops.post(swarm, human, { text: '@worker_ another task', kind: 'message', urgent: false })
+    await reconcile()
+    const revived = (await members()).find(({ name }) => name === actor.name)!
+    expect(revived).toMatchObject({ attempt: 2, workspaceClaim: worker.workspaceClaim, state: 'working' })
+    expect(await kube.get(RESOURCE_MAP.AgentRun, revived.run!.name, 'agents')).toMatchObject({
+      spec: {
+        parameters: { repository: 'example/swarm', head: 'codex/swarm-test-swarm-worker_' },
+        implementation: { inline: { text: expect.stringContaining('another task') } },
+      },
+    })
+    const replacement = { name: revived.name, run: { name: revived.run!.name, uid: revived.run!.uid! } }
+    await ops.action(swarm, replacement, {
+      action: 'model',
+      provider: 'codex',
+      model: 'astra',
+      reason: 'Quota exhausted',
+    })
+    const labels = { [SWARM_LABEL]: swarm.metadata.uid, [SWARM_MEMBER]: swarmMemberLabel(worker.name) }
+    set('pods', { metadata: { name: 'lingering', labels }, status: { phase: 'Running' } })
+    await reconcile()
+    expect(kube.delete).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, replacement.run.name, 'agents', {
+      uid: replacement.run.uid,
+      foreground: true,
+    })
+    await reconcile()
+    expect((await members()).find(({ name }) => name === actor.name)).toMatchObject({ attempt: 2, state: 'stopped' })
+    set('pods', { metadata: { name: 'lingering', labels }, status: { phase: 'Failed' } })
+    await reconcile()
+    await reconcile()
+    expect((await members()).find(({ name }) => name === actor.name)).toMatchObject({
+      attempt: 3,
+      workspaceClaim: worker.workspaceClaim,
+      state: 'working',
+      provider: 'codex',
+      model: 'astra',
+    })
+    await ops.action(swarm, human, { action: 'kill', name: worker.name, cleanupWorkspace: false })
+    await reconcile()
+    await reconcile()
+    expect((await members()).find(({ name }) => name === worker.name)).toMatchObject({
+      state: 'killed',
+      workspaceCleanup: 'retained',
+    })
+    await ops.post(swarm, human, { text: '@worker_ must not revive', kind: 'message', urgent: false })
+    expect((await members()).find(({ name }) => name === worker.name)?.run).toBeUndefined()
+    expect(await kube.get('pvc', worker.workspaceClaim, 'agents')).not.toBeNull()
+  })
+
+  it('posts one targeted monitor diagnostic and delivers it through the existing steering queue', async () => {
+    const { swarm, resource, kube, set } = fixture()
+    const monitored = {
+      ...resource,
+      spec: {
+        ...resource.spec,
+        monitor: { enabled: true, staleAfterSeconds: 10, checkIntervalSeconds: 5, steer: true },
+      },
+    }
+    const reconcile = () => reconcileCoordinatedSwarm(kube, store!, monitored, signal())
+    await reconcile()
+    const worker = (await store!.snapshot(swarm.metadata)).roster.members.find(({ name }) => name === 'worker_')!
+    const run = (await kube.get(RESOURCE_MAP.AgentRun, worker.run!.name, 'agents'))!
+    const startedAt = new Date(Date.now() - 30_000).toISOString()
+    set(RESOURCE_MAP.AgentRun, {
+      ...run,
+      status: { phase: 'Running', startedAt, runtimeRef: { type: 'job', name: 'fixture-job', uid: 'fixture-job-uid' } },
+    })
+    await store!.lock(swarm.metadata, async ({ value }) => {
+      value.roster.nextMonitorAt = startedAt
+      value.roster.members.find(({ name }) => name === 'worker_')!.stateSince = startedAt
+    })
+    await reconcile()
+    const diagnostics = (await store!.read(swarm.metadata.uid, {})).filter(({ kind }) => kind === 'monitor')
+    expect(diagnostics).toHaveLength(1)
+    expect(diagnostics[0]).toMatchObject({ sender: 'monitor', mentions: ['worker_'] })
+    await reconcile()
+    await reconcile()
+    const queue = await kube.get('configmap', worker.run!.name + '-steering', 'agents')
+    const receipt = JSON.parse(String(readNested(queue, ['data', 'directives.json'])))
+    expect(receipt.directives).toEqual([
+      expect.objectContaining({
+        mode: 'steer',
+        status: 'queued',
+        message: expect.stringContaining('#' + diagnostics[0]!.seq),
+      }),
+    ])
+  })
+})

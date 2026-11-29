@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
 
 import { describe, expect, it } from 'bun:test'
 import { parseDocument } from 'yaml'
@@ -14,18 +15,43 @@ const callerTmpfs = (filename: string, job: string) => {
 }
 
 describe('Nix OCI build runner storage', () => {
-  it('uses the same opt-in for both architectures and defaults to Ceph RBD', () => {
+  it('defaults to Ceph and supports an amd64-only large tmpfs opt-in', () => {
     const workflow = readWorkflow(buildWorkflow)
-    const input = ['on', 'workflow_call', 'inputs', 'tmpfs']
+    const inputs = ['on', 'workflow_call', 'inputs']
     const platform = ['jobs', 'build-platform']
+    const platforms = [...platform, 'strategy', 'matrix', 'include']
+    const matrix = [0, 1].map((index) => ({
+      arch: workflow.getIn([...platforms, index, 'arch']),
+      runner: workflow.getIn([...platforms, index, 'runner']),
+    }))
 
-    expect(workflow.getIn([...input, 'type'])).toBe('boolean')
-    expect(workflow.getIn([...input, 'default'])).toBe(false)
-    expect(workflow.getIn([...platform, 'strategy', 'matrix', 'include', 0, 'runner'])).toBe('arc-amd64')
-    expect(workflow.getIn([...platform, 'strategy', 'matrix', 'include', 1, 'runner'])).toBe('arc-arm64')
-    expect(workflow.getIn([...platform, 'runs-on'])).toBe(
-      "${{ format('{0}{1}', matrix.runner, inputs.tmpfs && '-tmpfs' || '') }}",
-    )
+    for (const name of ['tmpfs', 'amd64_tmpfs_large']) {
+      expect(workflow.getIn([...inputs, name, 'type'])).toBe('boolean')
+      expect(workflow.getIn([...inputs, name, 'default'])).toBe(false)
+    }
+
+    const expression = String(workflow.getIn([...platform, 'runs-on'])).replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+    for (const [tmpfs, large, expected] of [
+      [false, false, ['arc-amd64', 'arc-arm64']],
+      [true, false, ['arc-amd64-tmpfs', 'arc-arm64-tmpfs']],
+      [true, true, ['arc-amd64-tmpfs-large', 'arc-arm64-tmpfs']],
+    ] as const) {
+      const labels = matrix.map((entry) =>
+        runInNewContext(expression, {
+          format: (_pattern: string, runner: string, suffix: string) => runner + suffix,
+          inputs: { tmpfs, amd64_tmpfs_large: large },
+          matrix: entry,
+        }),
+      )
+      expect(labels).toEqual(expected)
+    }
+  })
+
+  it('uses the large amd64 tmpfs only for OpenCode publication', () => {
+    const publication = readWorkflow('opencode-build-push.yml')
+    expect(callerTmpfs('opencode-build-push.yml', 'image')).toBe(true)
+    expect(publication.getIn(['jobs', 'image', 'with', 'amd64_tmpfs_large'])).toBe(true)
+    expect(readWorkflow('opencode-ci.yml').getIn(['jobs', 'image', 'with', 'amd64_tmpfs_large'])).toBeUndefined()
   })
 
   it.each([

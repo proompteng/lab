@@ -4,8 +4,14 @@ import { inspect } from 'node:util'
 
 import { ConfigProvider, Deferred, Effect, Fiber, Result } from 'effect'
 
-import { sha256 } from '../../src/hash'
-import { type ArchiveReader, countArchiveLines, readGzipLines, S3ArchiveError, withS3Archive } from './s3-archive'
+import { sha256 } from '@/src/hash'
+import {
+  type ArchiveReader,
+  countArchiveLines,
+  readGzipLines,
+  S3ArchiveError,
+  withS3Archive,
+} from '@/tools/research-lib/s3-archive'
 
 const key = 'bayn-research-datasets/fixture/MANIFEST.json'
 const json = '{"rows":2}'

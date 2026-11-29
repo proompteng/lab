@@ -708,8 +708,54 @@ data:
               summary: Agents reconcile latency is elevated
               description: The 10-minute p95 for AgentRun reconciliation in {{ $labels.namespace }} has exceeded five seconds for five minutes.
               runbook_url: docs/runbooks/agents-log-observability.md#fleet-triage
+      - name: agents-trajectories.rules
+        rules:
+          - alert: AgentsRunEvictionsHigh
+            expr: sum by (namespace) (increase(agents_agentrun_pod_failures_total{job="agents",service="agents-controllers",reason="Evicted"}[15m])) >= 3
+            labels:
+              severity: warning
+              team: platform
+              service: agents
+              notify: email
+            annotations:
+              summary: AgentRun pod eviction rate is elevated
+              description: At least three AgentRun Job evictions in 15 minutes. Inspect node disk and memory pressure and the runner scratch usage panel.
+              runbook_url: docs/runbooks/agents-log-observability.md#trajectory-triage
+          - alert: AgentsRunnerTelemetryErrorsHigh
+            expr: sum by (namespace) (increase(agents_runner_telemetry_errors_total{job="agents",service="agents-alloy"}[5m])) >= 5
+            labels:
+              severity: warning
+              team: platform
+              service: agents
+              notify: email
+            annotations:
+              summary: AgentRun telemetry error rate is elevated
+              description: At least five structured telemetry errors in five minutes. Inspect runner logs for the failing telemetry dependency or notification.
+              runbook_url: docs/runbooks/agents-log-observability.md#trajectory-triage
+          - alert: AgentsAutoOntologyMcpTimeoutsHigh
+            expr: sum by (namespace) (increase(agents_auto_ontology_mcp_timeouts_total{job="agents",service="agents-alloy"}[10m])) >= 3
+            labels:
+              severity: warning
+              team: platform
+              service: agents
+              notify: email
+            annotations:
+              summary: Agents Auto Ontology MCP requests are timing out
+              description: At least three upstream question calls exceeded their deadline in ten minutes. Check gateway call logs and the frontend, model and embedding services.
+              runbook_url: docs/runbooks/agents-log-observability.md#trajectory-triage
       - name: agents-auto-ontology.rules
         rules:
+          - alert: AgentsServiceHealthProbeFailed
+            expr: max by (namespace, service) (probe_success{job=~"integrations/blackbox/agents-health/.+"}) == 0
+            for: 5m
+            labels:
+              severity: warning
+              team: platform
+              notify: email
+            annotations:
+              summary: Health probe failed for {{ $labels.namespace }}/{{ $labels.service }}
+              description: The in-cluster HTTP health probe has failed for five minutes. Check the Service's EndpointSlices, pod readiness and network policy.
+              runbook_url: argocd/applications/observability/README.md#agents-and-auto-ontology-http-probes
           - alert: AgentsAutoOntologyMcpGatewayUnavailable
             expr: |
               max by (namespace, deployment) (

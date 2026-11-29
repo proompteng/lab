@@ -25,6 +25,7 @@ spec:
         app: restate
       annotations:
         kubectl.kubernetes.io/default-container: restate
+        restate.proompteng.ai/node-config-sha256: "2942be8c19876149e74ecf1d4a980434cf48ad1d9409a9a92301fb43d56cd7e4"
     spec:
       serviceAccountName: restate
       tolerations:
@@ -72,8 +73,8 @@ spec:
               cpu: 500m
               memory: 2Gi
             limits:
-              cpu: "2"
-              memory: 4Gi
+              cpu: "6"
+              memory: 8Gi
           ports:
             - containerPort: 9070
               name: admin
@@ -137,8 +138,6 @@ spec:
               value: "2"
             - name: RESTATE_SHUTDOWN_TIMEOUT
               value: 60s
-            - name: RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE
-              value: 1Gi
             - name: RESTATE_LISTEN_MODE
               value: tcp
             - name: RESTATE_WORKER__SNAPSHOTS__DESTINATION

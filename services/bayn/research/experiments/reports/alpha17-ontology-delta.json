@@ -1,0 +1,25 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "18aad714f4d579c1f01980f99b2c0949e8fbc57b",
+  "referencedTables": [],
+  "verificationNote": "ALPHA-17 standalone ETF development study. The exact B0 and Macro V3 replay reproduced rounded 1.042 at 5 bp. CPU diagnostic only; L4 was unavailable. Sealed holdout untouched with zero looks. NO_PROMOTION. This is a proposal, not a live catalog mutation.",
+  "changes": [
+    {
+      "kind": "acronym",
+      "name": "VIXCalendarCarry",
+      "description": "An ETF calendar proxy that buys mid-term VIX futures exposure through VIXM and shorts front VIX futures through VIXY in contango, then switches the front position long after an observable backwardation signal. It uses normalized Cboe spot-index slopes as features, not futures roll yields. SVXY and VIXM form a separate long-only implementation with zero borrow.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/18aad714f4d579c1f01980f99b2c0949e8fbc57b/services/bayn/research/src/bayn_research/models/vrp_cross_asset_carry.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha17-calendar-lag-and-borrow",
+      "searchTerm": "intraday_alpha_baseline_preparations",
+      "description": "Do not promote daily ETF calendar carry from crisis performance or low turnover alone. ALPHA-17's best calendar earned 0.756 Sharpe at 5 bp with 200 bp annual borrow; extra lag and 500 bp borrow reduced it to 0.440. Preserve actual SVXY returns across its 2018 leverage change and verify broker short eligibility separately.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/18aad714f4d579c1f01980f99b2c0949e8fbc57b/services/bayn/research/src/bayn_research/models/vrp_cross_asset_carry.py"
+      ]
+    }
+  ]
+}
