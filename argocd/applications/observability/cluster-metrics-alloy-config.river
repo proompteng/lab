@@ -74,7 +74,7 @@ discovery.kubernetes "agents" {
 
 	selectors {
 		role  = "pod"
-		label = "app.kubernetes.io/name in (agents,agents-controllers,agents-alloy)"
+		label = "app.kubernetes.io/name in (agents,agents-controllers,agents-alloy,agents-colab-mcp-gateway)"
 	}
 }
 
@@ -84,7 +84,7 @@ discovery.relabel "agents_metrics" {
 	rule {
 		action        = "keep"
 		source_labels = ["__meta_kubernetes_pod_container_name", "__meta_kubernetes_pod_container_port_name"]
-		regex         = "(agents|agents-controllers);http|alloy;http-metrics"
+		regex         = "(agents|agents-controllers|gateway);http|alloy;http-metrics"
 	}
 
 	rule {

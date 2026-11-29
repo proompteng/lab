@@ -2,6 +2,102 @@
 
 First-class Python/PyTorch/CUDA/Triton quantitative alpha research package for Bayn. All autonomous `codex-agent`, `google-agent`, and `anypi-agent` alpha studies build reusable kernels, feature transforms, purged CPCV validators, and versioned experiment ledger entries here rather than scattering loose scripts in `/tmp` or `services/bayn/tools/`.
 
+## 30-second quickstart
+
+From the Lab checkout, use this synthetic smoke to learn the workflow without reading market archives:
+
+```sh
+bayn() { uv run --directory services/bayn/research bayn-playground "$@"; }
+bayn context --format markdown
+bayn dev-pack --synthetic
+bayn evaluate --synthetic
+# Run only on a provider already authorized for Colab:
+bayn colab-kit --synthetic --accelerator L4
+```
+
+The first three commands need no network on a standard runner with the baked CPU environment. Colab provisioning is
+separate. The kit checks the accelerator, retries transient failures with the same request IDs, and verifies
+`delete_runtime` and an empty `list_runtimes` before reporting success. Never reuse someone else's runtime. If using
+`--emit <new-directory>` with manual MCP calls, upload the numbered Python chunks in order, run `launcher.py`, then
+call `delete_session` and **always** call `delete_runtime` and confirm `list_runtimes == []`, even after an error.
+Do not move credentials into Colab. The Agents gateway expires kit-owned leases after 30 minutes if the client
+cannot clean up, for example after pod eviction. Do not rely on expiry for normal cleanup.
+
+### Use the archive and evaluate a candidate
+
+1. Run `bayn context --format json` before picking a hypothesis. It reads aggregate experiment rows using
+   `BAYN_AUDIT_DATABASE_URL` when available; otherwise it uses the reviewed ledger and ontology. The baseline comparison
+   figures are historical references, not live trading evidence.
+2. Run `bayn dev-pack` on Galactic with the existing read-only Agents archive identity. The cold build streams the
+   pinned Alpha 14 inputs. It stores the daily OHLCV and VWAP for 138 stocks, 30 cross-asset ETFs and 10 crypto pairs,
+   plus aligned 5 bp B0 and Macro V3 daily returns. It also writes the registered 5-minute RTH Parquet file.
+   Its exact-62 source has 59 observed development symbols, **not 138**. Missing symbols are not backfilled.
+   The command returns the object path, its SHA-256, and actual coverage. It does not open the separate sealed
+   replay tape or decode post-cutoff prices from mixed archives.
+3. Use the returned object path as `PACK` and absolute paths for other files.
+   `bayn colab-kit --pack "$PACK" --program "$COLAB_PROGRAM"` runs a **source-only** Python file defining
+   `run(daily, device)`. It receives the verified daily tensors and must return
+   the same finite result on CPU and CUDA. It reports warmed, synchronized timings, versions, and parity. Use
+   `--repetitions 1` for a long candidate test. The full RTH tape stays local. The launcher independently parses
+   both actual calendars and checks the digest before importing Torch. Use Colab's preinstalled CUDA PyTorch and
+   Triton; do not replace them just to run the kit.
+4. Write a Python file exposing `TRIALS = {"label": builder, ...}`. A builder takes
+   `(dates, symbols, bars, train_mask)` and returns daily target `weights[T,A]` and a boolean `rebalance_mask[T]`.
+   Keep the full set of trials, including losers. Fit only on marked rows with labels that have matured before each
+   signal. Return the shadow target every day so the phase check can reschedule trade days. Use
+   [the synthetic example](src/bayn_research/playground/demo.py) as a starting point.
+
+   ```sh
+   bayn evaluate --pack "$PACK" --strategy "$STRATEGY" --selected "$TRIAL" \
+     --experiment-id "$EXPERIMENT_ID" --hypothesis "$HYPOTHESIS" \
+     --output "$RECEIPT"
+   ```
+
+   Use `--symbols` to name the exact ordered columns and `--weights` to verify a precomputed NPZ with
+   `weights` and `rebalance_mask` against the rebuilt path. Targets have at most 100% gross exposure. The replay
+   trades at the next open, charges every traded leg at 0/2/5/10/15 bp per side and 50 bp/year calendar-day short borrow,
+   and refuses missing execution marks for positions it must price. It runs 15 independently rebuilt purged/embargoed
+   folds, PBO, DSR, paired lift at 5 bp with a 25% candidate allocation, and all four portfolio stresses. The causality
+   check perturbs three full-sample cut points and each selected CPCV fold, then compares prior weights and masks bit for bit.
+   That check catches common leaks; it does not prove what arbitrary model code did during fitting.
+
+5. Publish only the aggregate receipt and reviewed facts. Upload the exact receipt bytes to the existing Bayn
+   research results path in `agents-artifacts`, under `<experiment-id>/<sha256>.json`. Verify that hash on readback.
+   With `BAYN_RESEARCH_DATABASE_URL` set to the approved research writer, record the URI and receipt, then save the returned `memory_note` through the
+   existing [Agents memory helper](../../../skills/memories/SKILL.md):
+
+   ```sh
+   HASH=$(sha256sum "$RECEIPT" | cut -d ' ' -f1)
+   URI="s3://agents-artifacts/bayn-research-results/$EXPERIMENT_ID/$HASH.json"
+   aws --endpoint-url "$AGENTS_ARTIFACTS_ENDPOINT" s3 cp "$RECEIPT" "$URI"
+   test "$(aws --endpoint-url "$AGENTS_ARTIFACTS_ENDPOINT" s3 cp "$URI" - | sha256sum | cut -d ' ' -f1)" = "$HASH" &&
+     bayn store "$RECEIPT" --artifact-uri "$URI"
+   ```
+
+   Use the approved upload client and archive identity on Galactic; the AWS CLI example requires the CLI to be
+   installed. The CLI uses the existing `public.upsert_research_experiment` function and refuses to replace an
+   experiment ID with different evidence. Do not commit packs, notebooks, model outputs, or logs to Git.
+
+The pre-registration hash binds the strategy bytes, candidate paths, dev pack, dates, and exact tests. A dev pass is
+not promotion or capital authority. Only an approved Galactic scorer may open the sealed 2024–2026 holdout once,
+after registering the selected strategy and claiming that scorer's exclusive lock. The playground has no holdout
+command.
+
+### Runner and cache behavior
+
+The standard Agents runner image supplies a Nix-pinned CPU environment with NumPy, SciPy, scikit-learn, statsmodels,
+PyArrow, jsonschema, pytest, and Ruff. The default `uv run --directory services/bayn/research` command uses the baked
+environment when the checkout's manifest and lock match the image and no explicit environment is selected. On an
+unmatched checkout or custom image, normal uv resolves the checked-in lock. Use `--extra gpu` for Torch/Triton or
+`--extra hf` for transformers outside the baked CPU environment.
+
+Standard jobs with the default disk budget get an 8 GiB cache volume for uv, pip, Hugging Face and Bayn. The cache is
+outside the container's writable layer but still counts toward the pod's disk limit. The project consumes
+`BAYN_RESEARCH_CACHE_DIR` for writes. If a trusted publisher has placed the same `sources/` and `objects/` entries
+under `BAYN_RESEARCH_SHARED_CACHE_DIR`, the kit verifies and reads them without copying or writing to the node cache.
+The runner does not publish research data or grant archive access to the shared cache. Do not make the node cache
+writable by job containers. Outside an AgentRun, use the default user cache or set `--cache-dir` explicitly.
+
 ## Non-Negotiable Guardrails
 
 1. **Strict production separation:** `services/bayn/research/` is **offline research ONLY** (Google Colab GPUs/TPUs and Galactic Blackwell GPUs). It must **never** be imported by `services/bayn/src/` or packaged into `bayn-execution-controller`.
@@ -129,6 +225,17 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
 ```
 
 ## Local Validation
+
+Use `assert_strict_causality` with a time-major synthetic panel and a strategy callback that returns actual sized
+share/unit orders before the close. A fixed target weight does not prove causality: translating it into shares using
+the execution close leaks the print. Exercise dates with nonzero orders and let the verifier perturb future bars and
+the close at each decision independently. Fill prices and realized returns may change; order quantities must not.
+
+Store experiment receipts as strict `ExperimentRecord` JSON. When the artifact is the checked-in Markdown report, use
+`artifact_sha256 binds the checked-in Markdown report.` in `notes`, give the report the same stem as the receipt, and hash
+its final bytes **after** formatting. The pytest gate validates that binding. Bayn's lint gate runs the same check without
+research dependencies so a Markdown-only edit cannot leave a stale hash. The three historical ALPHA-14 auxiliary artifacts
+are not experiment records; pytest checks their original byte digests instead.
 
 ```sh
 uv run --directory services/bayn/research --extra dev ruff check .

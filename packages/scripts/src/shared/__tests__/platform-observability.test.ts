@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
@@ -88,6 +89,137 @@ const evaluateAlerts = (groups: ReturnType<typeof mimirRuleGroup>[], fixture: st
     rmSync(directory, { recursive: true, force: true })
   }
 }
+
+test('trajectory dashboard queries distinguish healthy, failed, and absent observations', () => {
+  const config = YAML.parse(
+    readFileSync(new URL('agents-trajectories-dashboard-configmap.yaml', observabilityDirectory), 'utf8'),
+  )
+  const dashboard = JSON.parse(config.data['agents-trajectories.json']) as {
+    panels: { id: number; datasource: { uid: string }; targets: { expr: string; refId: string }[] }[]
+  }
+  const query = (id: number, refId = 'A') => {
+    const panel = dashboard.panels.find((entry) => entry.id === id)
+    const target = panel?.targets.find((entry) => entry.refId === refId)
+    if (!target || panel?.datasource.uid !== 'prom') throw new Error(`Missing Prometheus query ${id}:${refId}`)
+    return target.expr.replaceAll('[$__rate_interval]', '[4m]').replaceAll('[$__range]', '[4m]')
+  }
+  const controller = 'job="agents",service="agents-controllers"'
+  const codex = `${controller},provider="codex"`
+  const colab = 'job="agents",service="agents-colab-mcp-gateway",tool="create_runtime"'
+  const ageBuckets = (namespace: string, pod: string, under30: number) =>
+    [
+      ['10', 0],
+      ['30', under30],
+      ['60', 2],
+      ['+Inf', 2],
+    ].map(([le, value]) => ({
+      series: `agents_agentrun_active_age_distribution{${codex},namespace="${namespace}",pod="${pod}",upper_bound="${le}"}`,
+      values: `${value}+0x4`,
+    }))
+  const completionBuckets = [
+    ['10', '0+0x4'],
+    ['30', '0+2x4'],
+    ['+Inf', '0+2x4'],
+  ].map(([le, values]) => ({
+    series: `agents_agentrun_duration_seconds_bucket{${codex},outcome="Succeeded",le="${le}"}`,
+    values,
+  }))
+  const checks = [
+    { expr: query(4), samples: [{ labels: '{provider="codex"}', value: 25 }] },
+    {
+      expr: query(5),
+      samples: [
+        { labels: '{provider="codex"}', value: 25 },
+        { labels: '{provider="google"}', value: 0 },
+      ],
+    },
+    { expr: query(6), samples: [{ labels: '{outcome="Succeeded",provider="codex"}', value: 20 }] },
+    { expr: query(6, 'B'), samples: [{ labels: '{outcome="Succeeded",provider="codex"}', value: 29 }] },
+    { expr: query(12), samples: [{ labels: '{provider="codex"}', value: 30 }] },
+    { expr: query(12, 'B'), samples: [{ labels: '{provider="codex"}', value: 57 }] },
+    {
+      expr: query(13),
+      samples: [
+        { labels: '{error_code="FAILED_PRECONDITION",tool="create_runtime"}', value: 2 },
+        { labels: '{error_code="DEADLINE_EXCEEDED",tool="create_runtime"}', value: 1 },
+      ],
+    },
+    { expr: query(13, 'B'), samples: [{ labels: '{}', value: 1 }] },
+  ]
+  const series = [
+    [`agents_runner_tokens_total{${codex},direction="input"}`, '0+40x4'],
+    [`agents_runner_tokens_total{${codex},direction="cached_input"}`, '0+10x4'],
+    [`agents_runner_tokens_total{${controller},provider="google",direction="input"}`, '0+0x4'],
+    [`agents_runner_tokens_total{${controller},provider="google",direction="cached_input"}`, '0+0x4'],
+    [`agents_runner_tool_calls_total{${codex},kind="commandExecution",result="ok"}`, '0+3x4'],
+    [`agents_runner_tool_calls_total{${codex},kind="commandExecution",result="failed"}`, '0+1x4'],
+    [`agents_runner_tool_calls_total{${controller},provider="google",kind="commandExecution",result="ok"}`, '0+2x4'],
+    [
+      `agents_runner_tool_calls_total{${controller},provider="google",kind="commandExecution",result="failed"}`,
+      '0+0x4',
+    ],
+    [`agents_colab_mcp_tool_calls_total{${colab},status="tool_error",error_code="FAILED_PRECONDITION"}`, '0 0 0 1 2'],
+    [`agents_colab_mcp_tool_calls_total{${colab},status="rpc_error",error_code="DEADLINE_EXCEEDED"}`, '0 0 0 0 1'],
+    [`agents_colab_mcp_tool_calls_total{${colab},status="rpc_error",error_code="RATE_LIMITED"}`, '0+0x4'],
+    [`agents_colab_mcp_tool_calls_total{${colab},status="ok",error_code="NONE"}`, '0+8x4'],
+    ['agents_auto_ontology_mcp_timeouts_total{job="agents",service="agents-alloy"}', '0 0 0 0 1'],
+  ].map(([series, values]) => ({ series, values }))
+  evaluateAlerts(
+    [],
+    YAML.stringify({
+      rule_files: ['rules.yaml'],
+      evaluation_interval: '1m',
+      fuzzy_compare: true,
+      tests: [
+        {
+          name: 'dashboard metrics',
+          interval: '1m',
+          input_series: [
+            ...series,
+            ...completionBuckets,
+            ...ageBuckets('agents', 'leader', 2),
+            ...ageBuckets('agents', 'former-leader', 2),
+            ...ageBuckets('synthesis', 'leader', 0),
+          ],
+          promql_expr_test: checks.map(({ expr, samples }) => ({ expr, eval_time: '4m', exp_samples: samples })),
+        },
+        {
+          name: 'no telemetry',
+          promql_expr_test: checks.map(({ expr }) => ({ expr, eval_time: '4m', exp_samples: [] })),
+        },
+      ],
+    }),
+  )
+})
+
+test('Colab metrics reach Mimir via the scoped cluster Alloy scrape', () => {
+  const alloy = readFileSync(new URL('cluster-metrics-alloy-config.river', observabilityDirectory), 'utf8')
+  const scrape = alloy.match(/discovery.kubernetes "agents" \{[\s\S]*?prometheus.scrape "agents" \{[\s\S]*?\n\}/)?.[0]
+  expect(scrape).toContain('agents-colab-mcp-gateway)')
+  expect(scrape).toContain('gateway);http')
+  expect(scrape).toContain('metrics_path    = "/metrics"')
+  expect(scrape).toContain('prometheus.relabel.agents_metrics.receiver')
+  const deployment = readFileSync(new URL('cluster-metrics-alloy-deployment.yaml', observabilityDirectory), 'utf8')
+  expect(deployment).toContain(`config-sha256: ${createHash('sha256').update(alloy).digest('hex')}`)
+  const policies = YAML.parseAllDocuments(
+    readFileSync(resolve(root, 'argocd/applications/agents/colab-mcp-networkpolicy.yaml'), 'utf8'),
+  ).map((doc) => doc.toJSON())
+  expect(policies.find((policy) => policy.metadata.name === 'agents-colab-mcp-gateway-metrics').spec).toMatchObject({
+    podSelector: { matchLabels: { 'app.kubernetes.io/name': 'agents-colab-mcp-gateway' } },
+    policyTypes: ['Ingress'],
+    ingress: [
+      {
+        from: [
+          {
+            namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'observability' } },
+            podSelector: { matchLabels: { 'app.kubernetes.io/name': 'observability-cluster-metrics-alloy' } },
+          },
+        ],
+        ports: [{ port: 8080, protocol: 'TCP' }],
+      },
+    ],
+  })
+})
 
 test.each([
   ['agents-auto-ontology-alerts.yaml', ['agents-auto-ontology.rules']],

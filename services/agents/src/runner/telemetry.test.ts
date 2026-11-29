@@ -2,6 +2,7 @@ import { type SpanData, TracerProvider, SpanStatusCode } from '@proompteng/otel/
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { parseRunnerTelemetry } from '../runner-telemetry'
+import { createRunnerSteering } from './steering'
 import { createRunnerTelemetry, createTelemetryPublisher } from './telemetry'
 
 describe('runner telemetry', () => {
@@ -133,7 +134,60 @@ describe('runner telemetry', () => {
     expect(events.slice(1).map(({ event }) => event.type)).toEqual(Array(5).fill('heartbeat'))
   })
 
-  it('includes a compact trajectory in live and terminal beats and parents tool spans under the turn', async () => {
+  it('keeps steering poll and acknowledgement health separate from execution errors', async () => {
+    const lines: string[] = []
+    const write = (line: string) => lines.push(line)
+    let clock = Date.parse('2026-11-01T00:00:00Z')
+    const telemetry = createRunnerTelemetry({ write, now: () => new Date(clock) })
+    const unavailable = Object.assign(new Error('do-not-log-this-url.example'), { status: 503 })
+    const directive = {
+      id: crypto.randomUUID(),
+      seq: 1,
+      mode: 'steer' as const,
+      status: 'queued' as const,
+      sender: 'supervisor',
+      message: 'private directive',
+      createdAt: new Date().toISOString(),
+    }
+    const list = vi.fn(async () => [] as (typeof directive)[])
+    const steering = createRunnerSteering(telemetry.forSteering({ list, ack: vi.fn().mockRejectedValue(unavailable) }))
+    try {
+      for (let i = 0; i < 25; i++) {
+        list.mockRejectedValueOnce(unavailable)
+        await steering.boundary()
+        await steering.boundary()
+      }
+      expect(lines).toHaveLength(0)
+      expect(telemetry.snapshot()).toMatchObject({ errors: 0, lastActivityAt: null })
+      expect(telemetry.snapshot()).not.toHaveProperty('lastError')
+
+      telemetry.observe({ method: 'error', params: { error: { message: 'provider failed' } } })
+      list.mockRejectedValue(unavailable)
+      for (let i = 0; i < 10; i++) await steering.boundary()
+      list.mockResolvedValue([directive])
+      await steering.boundary()
+      await steering.boundary()
+      clock += 60_000
+      list.mockRejectedValue(unavailable)
+      for (let i = 0; i < 4; i++) await steering.boundary()
+      expect(lines.map((line) => JSON.parse(line)).filter(({ level }) => level === 'warn')).toEqual([
+        expect.objectContaining({ event: { type: 'steering_unavailable', operation: 'poll', httpStatus: 503 } }),
+        expect.objectContaining({ event: { type: 'steering_unavailable', operation: 'ack', httpStatus: 503 } }),
+      ])
+      clock += 5 * 60_000
+      await steering.boundary()
+      expect(JSON.parse(lines.at(-1)!)).toMatchObject({
+        level: 'warn',
+        event: { type: 'steering_unavailable', operation: 'poll' },
+      })
+      expect(await telemetry.finish()).toMatchObject({ errors: 1, lastError: 'provider failed' })
+      expect(lines.join('')).not.toMatch(/do-not-log-this-url|private directive/)
+    } finally {
+      await steering.close()
+    }
+  })
+
+  it('includes trajectory totals in heartbeats and gives each turn its own completed trace root', async () => {
     const spans: SpanData[] = []
     const provider = new TracerProvider()
     provider.addSpanProcessor({
@@ -150,7 +204,8 @@ describe('runner telemetry', () => {
       write,
       now: () => new Date(clock),
       trajectory: { readDisk: async () => 800, diskLimitBytes: 1000 },
-      trace: { tracer: provider.getTracer('fixture'), run: 'codex-fixture' },
+      tracer: provider.getTracer('fixture'),
+      run: { name: 'codex-fixture', provider: 'codex' },
     })
     telemetry.observe({ method: 'turn/started', params: { threadId: 'thread-1', turn: { id: 'turn-1' } } })
     const tool = (method: string, item: Record<string, unknown>) =>
@@ -170,21 +225,25 @@ describe('runner telemetry', () => {
     tool('item/started', mcp)
     clock += 183
     tool('item/completed', { ...mcp, result: { isError: true } })
-    telemetry.observe({
-      method: 'thread/tokenUsage/updated',
-      params: {
-        tokenUsage: {
-          total: {
-            inputTokens: 10,
-            cachedInputTokens: 7,
-            outputTokens: 2,
-            reasoningOutputTokens: 0,
-            cacheWriteInputTokens: 0,
-            totalTokens: 12,
+    tool('item/completed', { ...mcp, result: { isError: true } })
+    const usage = (turnId: string, inputTokens: number, cachedInputTokens: number) =>
+      telemetry.observe({
+        method: 'thread/tokenUsage/updated',
+        params: {
+          turnId,
+          tokenUsage: {
+            total: {
+              inputTokens,
+              cachedInputTokens,
+              outputTokens: 2,
+              reasoningOutputTokens: 0,
+              cacheWriteInputTokens: 0,
+              totalTokens: inputTokens + 2,
+            },
           },
         },
-      },
-    })
+      })
+    usage('turn-1', 10, 7)
     telemetry.observe({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } })
     await telemetry.refreshDisk()
     await telemetry.flush()
@@ -200,26 +259,82 @@ describe('runner telemetry', () => {
       inferredTurns: 1,
     }
     expect(JSON.parse(write.mock.lastCall![0])).toMatchObject({
+      agent_run: 'codex-fixture',
+      provider: 'codex',
       event: { type: 'heartbeat', telemetry: { trajectory: expected } },
     })
+    telemetry.observe({ method: 'turn/started', params: { turn: { id: 'turn-2' } } })
+    usage('turn-2', 30, 9)
+    telemetry.observe({ method: 'turn/completed', params: { turn: { id: 'turn-2', status: 'completed' } } })
     const terminal = parseRunnerTelemetry(await telemetry.finish())
-    expect(terminal).toMatchObject({ state: 'finished', trajectory: expected })
+    expect(terminal).toMatchObject({
+      state: 'finished',
+      trajectory: { ...expected, tokenCacheHitRatio: 0.3 },
+      mcpTools: [{ server: 'auto_ontology', calls: 1, errors: 1 }],
+    })
     telemetry.finishTrace('succeeded')
-    const [commandSpan, mcpSpan, turnSpan, rootSpan] = spans
-    expect(spans.map(({ name }) => name)).toEqual(['codex.tool', 'codex.mcp.call', 'codex.turn', 'agents.agentrun'])
-    expect(spans.every(({ traceId }) => traceId === terminal?.traceId)).toBe(true)
+    const [runRoot, firstRoot, commandSpan, mcpSpan, firstTurn, secondRoot, secondTurn, summarySpan] = spans
+    expect(spans.map(({ name }) => name)).toEqual([
+      'agent.run.start',
+      'codex.turn.start',
+      'codex.tool',
+      'codex.mcp.call',
+      'codex.turn',
+      'codex.turn.start',
+      'codex.turn',
+      'agents.agentrun',
+    ])
+    expect(new Set([runRoot?.traceId, firstRoot?.traceId, secondRoot?.traceId]).size).toBe(3)
+    expect(runRoot?.traceId).toBe(terminal?.traceId)
+    expect(spans.filter(({ parentSpanId }) => !parentSpanId)).toEqual([runRoot, firstRoot, secondRoot])
     expect(commandSpan).toMatchObject({
-      parentSpanId: turnSpan?.spanId,
+      parentSpanId: firstRoot?.spanId,
       attributes: { 'tool.kind': 'commandExecution', 'tool.exit_code': 2 },
       status: { code: SpanStatusCode.ERROR },
     })
     expect(mcpSpan).toMatchObject({
-      parentSpanId: turnSpan?.spanId,
+      parentSpanId: firstRoot?.spanId,
       attributes: { 'mcp.server': 'auto_ontology', 'mcp.tool': 'check_answerable' },
       status: { code: SpanStatusCode.ERROR },
     })
-    expect(turnSpan).toMatchObject({ parentSpanId: rootSpan?.spanId, attributes: { 'tokens.cache_hit_ratio': 0.7 } })
-    expect(rootSpan).toMatchObject({ attributes: { 'agent.run': 'codex-fixture', 'tokens.cache_hit_ratio': 0.7 } })
+    expect(firstTurn).toMatchObject({
+      traceId: firstRoot?.traceId,
+      parentSpanId: firstRoot?.spanId,
+      attributes: {
+        'agent.run.name': 'codex-fixture',
+        'agent.run.trace_id': runRoot?.traceId,
+        'agent.provider': 'codex',
+        'agent.turn.index': 1,
+        'gen_ai.usage.input_tokens': 10,
+        'gen_ai.usage.cached_input_tokens': 7,
+        'gen_ai.usage.cache_hit_ratio': 0.7,
+        'tool.failure_count': 2,
+        'command.failure_count': 1,
+        'mcp.failure_count': 1,
+      },
+    })
+    expect(secondTurn).toMatchObject({
+      traceId: secondRoot?.traceId,
+      parentSpanId: secondRoot?.spanId,
+      attributes: {
+        'agent.turn.index': 2,
+        'gen_ai.usage.input_tokens': 20,
+        'gen_ai.usage.cached_input_tokens': 2,
+        'gen_ai.usage.cache_hit_ratio': 0.1,
+        'tool.failure_count': 0,
+      },
+    })
+    expect(summarySpan).toMatchObject({
+      traceId: terminal?.traceId,
+      parentSpanId: runRoot?.spanId,
+      attributes: { 'agent.run.outcome': 'succeeded', 'gen_ai.usage.cache_hit_ratio': 0.3 },
+    })
+    expect(
+      write.mock.calls.map(([line]) => JSON.parse(line)).filter(({ event }) => event.type === 'turn_started'),
+    ).toEqual([
+      expect.objectContaining({ trace_id: firstRoot?.traceId }),
+      expect.objectContaining({ trace_id: secondRoot?.traceId }),
+    ])
     expect(JSON.stringify(spans)).not.toContain('do-not-export')
   })
 

@@ -78,6 +78,7 @@ import {
   type MutationStoreShape,
 } from './mutations/model'
 import { WriterFenceError } from './writer-fence'
+import { strategyProtocolCutoverRestrictionReason } from './mandate'
 
 const intentId = 'a'.repeat(64)
 const orderId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
@@ -272,11 +273,25 @@ describe('MutationStore decision algebra', () => {
     const closeBinding = resultSuccess(
       decideMutationAuthority(
         MutationOperation.Submit,
-        { ...decisionAuthority, effective: Authority.Observe, killState: KillState.Active },
+        {
+          ...decisionAuthority,
+          effective: Authority.Observe,
+          killState: KillState.Active,
+          reason: strategyProtocolCutoverRestrictionReason,
+        },
         true,
       ),
     )
     expect(closeBinding).toEqual(submitBinding)
+    expect(
+      resultFailure(
+        decideMutationAuthority(
+          MutationOperation.Submit,
+          { ...decisionAuthority, effective: Authority.Observe, killState: KillState.Active, reason: 'operator hold' },
+          true,
+        ),
+      ),
+    ).toMatchObject({ failure: 'authority' })
     expect(
       resultFailure(
         decideMutationAuthority(MutationOperation.Submit, {
@@ -351,7 +366,12 @@ describe('MutationStore decision algebra', () => {
     const closeBinding = resultSuccess(
       decideMutationAuthority(
         MutationOperation.Submit,
-        { ...decisionAuthority, effective: Authority.Observe, killState: KillState.Active },
+        {
+          ...decisionAuthority,
+          effective: Authority.Observe,
+          killState: KillState.Active,
+          reason: strategyProtocolCutoverRestrictionReason,
+        },
         true,
       ),
     )
