@@ -162,6 +162,14 @@ def rank_control(scores: Tensor, risk: Risk) -> Tensor:
     return _size(_repair(scores @ risk.projector, risk), risk.covariance, expand=True)
 
 
+def _projected_inverse(h: Tensor, p: Tensor, eye: Tensor) -> Tensor:
+    # The identity on the orthogonal complement makes this positive definite.
+    # Use the SPD factorization: CUDA 13's batched LU can lack a kernel on Colab's T4.
+    system = p @ h @ p + eye - p
+    factor = torch.linalg.cholesky_ex((system + system.mT) / 2, check_errors=True).L
+    return torch.cholesky_solve(p, factor) @ p
+
+
 def _admm(
     alpha: Tensor, prev: Tensor, risk: Risk, *, concentration: bool, initial: Tensor
 ) -> tuple[Tensor, Tensor | None]:
@@ -174,7 +182,7 @@ def _admm(
     h = (GAMMA + RHO) * cov + 2 * RHO * eye
     if concentration:
         h = h + RHO * torch.diag_embed(risk_units.squeeze(-2).square())
-    operator = torch.linalg.solve_ex(p @ h @ p + eye - p, p).result @ p
+    operator = _projected_inverse(h, p, eye)
     w = z_trade = z_gross = initial
     z_vol = initial @ root
     z_risk = initial * risk_units
@@ -203,7 +211,7 @@ def _admm(
     trade = (RHO * u_trade).clamp(-TURNOVER_PENALTY, TURNOVER_PENALTY)
     gross, vol = RHO * u_gross, RHO * u_vol
     linear = alpha - trade - gross - vol @ root.mT
-    inverse = torch.linalg.solve_ex(GAMMA * (p @ cov @ p) + eye - p, p).result @ p
+    inverse = _projected_inverse(GAMMA * cov, p, eye)
     upper = (
         0.5 * ((linear @ inverse) * linear).sum(dim=-1)
         + (trade * prev).sum(dim=-1)
