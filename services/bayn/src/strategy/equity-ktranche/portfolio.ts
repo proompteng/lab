@@ -4,6 +4,7 @@ import type { StrategyDefinition, TargetPortfolio, VerifiedStrategyContext } fro
 import {
   type EquityKTrancheError,
   type EquityKTranchePolicy,
+  EquityKTrancheProfile,
   equityKTrancheFailure,
   equityKTrancheSectorColumns,
   equityKTrancheUniverse,
@@ -17,6 +18,8 @@ export type EquityKTrancheRiskSnapshot = Readonly<{
   readonly available: readonly boolean[]
   /** Causal SPY beta per asset aligned to `policy.universe`. */
   readonly spyBeta: readonly number[]
+  /** Causal Macro V3 beta per asset (required for ALPHA-58 macro-orthogonal profile). */
+  readonly macroBeta?: readonly number[]
   /** Trailing close-to-close return history `[lookbackDay][assetIndex]` for ex-ante forecast vol. */
   readonly returnHistory: readonly (readonly number[])[]
   /** Per-asset annualized (or consistent daily) diagonal volatility aligned to `policy.universe`. */
@@ -43,6 +46,9 @@ export type EquityKTrancheAudit = Readonly<{
   readonly maxDiagonalShare: number
   readonly dollarResidual: number
   readonly sectorBetaResidual: number
+  readonly maxSectorNet: number
+  readonly spyBetaResidual: number
+  readonly macroBetaResidual: number
   readonly activeNames: number
   readonly trancheCount: number
 }>
@@ -138,6 +144,107 @@ export const buildNeutralBasis = (
     basis.push(betaVec)
   }
 
+  return basis
+}
+
+/**
+ * Per-stock causal paired OLS beta against aligned Macro V3 net returns through each close.
+ * Mirrors `bayn_research.models.alpha58_macro_orthogonal.trailing_macro_beta` in float64.
+ */
+export const computeTrailingMacroBeta = (
+  stockReturns: readonly (readonly number[])[],
+  macroReturns: readonly number[],
+  available: readonly boolean[],
+  options?: {
+    readonly lookbackSessions?: number
+    readonly minPaired?: number
+    readonly varEpsilon?: number
+  },
+): readonly number[] => {
+  const lookback = options?.lookbackSessions ?? 126
+  const minPaired = options?.minPaired ?? 63
+  const varEpsilon = options?.varEpsilon ?? 1e-12
+  const n = available.length
+  const out = Array<number>(n).fill(0)
+  const totalSessions = Math.min(stockReturns.length, macroReturns.length)
+  if (totalSessions < lookback) return out
+  const start = totalSessions - lookback
+
+  for (let i = 0; i < n; i += 1) {
+    if (available[i] !== true) continue
+    let count = 0
+    let sumR = 0
+    let sumM = 0
+    for (let t = start; t < totalSessions; t += 1) {
+      const r = stockReturns[t]?.[i]
+      const m = macroReturns[t]
+      if (r !== undefined && m !== undefined && Number.isFinite(r) && Number.isFinite(m)) {
+        sumR += r
+        sumM += m
+        count += 1
+      }
+    }
+    if (count < minPaired) continue
+    const meanR = sumR / count
+    const meanM = sumM / count
+    let varM = 0
+    let cov = 0
+    for (let t = start; t < totalSessions; t += 1) {
+      const r = stockReturns[t]?.[i]
+      const m = macroReturns[t]
+      if (r !== undefined && m !== undefined && Number.isFinite(r) && Number.isFinite(m)) {
+        const dr = r - meanR
+        const dm = m - meanM
+        varM += dm * dm
+        cov += dr * dm
+      }
+    }
+    varM /= count
+    cov /= count
+    if (varM > varEpsilon) {
+      out[i] = cov / (varM + varEpsilon)
+    }
+  }
+  return out
+}
+
+/**
+ * Build an orthonormal factor basis spanning `[1_active, spyBeta, macroBeta]` via double Gram-Schmidt.
+ * Matches `bayn_research.models.alpha58_macro_orthogonal.factor_basis` in float64.
+ */
+export const buildMacroOrthogonalBasis = (
+  available: readonly boolean[],
+  spyBeta: readonly number[],
+  macroBeta: readonly number[],
+  minNorm = NORM_EPS,
+): readonly (readonly number[])[] => {
+  const n = available.length
+  const inputs: readonly (readonly number[])[] = [available.map((ok) => (ok ? 1 : 0)), spyBeta, macroBeta]
+  const basis: number[][] = []
+  for (const values of inputs) {
+    const row = Array<number>(n).fill(0)
+    for (let i = 0; i < n; i += 1) {
+      const v = values[i]
+      if (available[i] === true && v !== undefined && Number.isFinite(v)) row[i] = v
+    }
+    for (let pass = 0; pass < 2; pass += 1) {
+      for (const prior of basis) {
+        let dot = 0
+        for (let i = 0; i < n; i += 1) dot += (row[i] ?? 0) * (prior[i] ?? 0)
+        for (let i = 0; i < n; i += 1) row[i] = (row[i] ?? 0) - dot * (prior[i] ?? 0)
+      }
+    }
+    let normSq = 0
+    for (let i = 0; i < n; i += 1) {
+      const v = row[i] ?? 0
+      normSq += v * v
+    }
+    const norm = Math.sqrt(normSq)
+    if (norm >= minNorm) {
+      for (let i = 0; i < n; i += 1) row[i] = (row[i] ?? 0) / norm
+      basis.push(row)
+    }
+  }
   return basis
 }
 
@@ -359,6 +466,125 @@ export const sizeNeutralBook = (
   return Result.succeed(w.map((v) => v * scale))
 }
 
+const computeMaxSectorNet = (
+  weights: readonly number[],
+  sectorColumns: readonly (readonly number[])[] = equityKTrancheSectorColumns,
+): number => {
+  let maxNet = 0
+  for (const members of sectorColumns) {
+    let sum = 0
+    for (const idx of members) sum += weights[idx] ?? 0
+    const absSum = Math.abs(sum)
+    if (absSum > maxNet) maxNet = absSum
+  }
+  return maxNet
+}
+
+/**
+ * Size an ALPHA-58 macro-orthogonal, sector-capped book matching `MacroOrthogonalRisk.size` in float64.
+ */
+export const sizeMacroOrthogonalBook = (
+  raw: readonly number[],
+  risk: EquityKTrancheRiskSnapshot,
+  basis: readonly (readonly number[])[],
+  policy: Extract<EquityKTranchePolicy, { profile: EquityKTrancheProfile.ResTugXbrlMacroOrthogonalK4 }>,
+  sectorColumns: readonly (readonly number[])[] = equityKTrancheSectorColumns,
+): Result.Result<readonly number[], EquityKTrancheError> => {
+  const {
+    grossLimit,
+    volTarget,
+    maxDiagonalShare,
+    repairLimit,
+    repairSteps,
+    annualSessions,
+    feasibilitySteps,
+    innerSectorNet,
+  } = policy.parameters
+  const n = risk.available.length
+  const sectorCounts = sectorColumns.map((members) => {
+    let count = 0
+    for (const idx of members) {
+      if (risk.available[idx] === true) count += 1
+    }
+    return Math.max(count, 1)
+  })
+
+  let w = unitGross(projectNullspace(raw, basis, risk.available))
+  const hadSignal = w.some((v) => v !== 0)
+  let coneSteps = 0
+
+  for (let step = 0; step < feasibilitySteps; step += 1) {
+    let gross = 0
+    for (const v of w) gross += Math.abs(v)
+    const over = diagonalRiskShare(w, risk.diagonalVol, risk.available) > maxDiagonalShare && coneSteps < repairSteps
+    let sectorOver = false
+    const nets = sectorColumns.map((members) => {
+      let sum = 0
+      for (const idx of members) sum += w[idx] ?? 0
+      if (Math.abs(sum) > (innerSectorNet + 1e-12) * gross) sectorOver = true
+      return sum
+    })
+    if (!over && !sectorOver) break
+
+    let current = w
+    if (over) {
+      const riskUnits = current.map((v, i) =>
+        risk.available[i] === true && v !== 0 ? v * (risk.diagonalVol[i] ?? 0) : 0,
+      )
+      const cone = projectDiagonalConcentration(riskUnits, risk.available, repairLimit)
+      current = cone.map((v, i) => {
+        const dv = risk.diagonalVol[i] ?? 0
+        return risk.available[i] === true && dv > 0 ? v / dv : 0
+      })
+      coneSteps += 1
+      gross = 0
+      for (const v of current) gross += Math.abs(v)
+      for (let s = 0; s < sectorColumns.length; s += 1) {
+        let sum = 0
+        for (const idx of sectorColumns[s] ?? []) sum += current[idx] ?? 0
+        nets[s] = sum
+      }
+    }
+
+    const cap = innerSectorNet * gross
+    const adjusted = [...current]
+    for (let s = 0; s < sectorColumns.length; s += 1) {
+      const net = nets[s] ?? 0
+      const clamped = Math.max(-cap, Math.min(cap, net))
+      const excess = net - clamped
+      if (excess === 0) continue
+      const delta = excess / (sectorCounts[s] ?? 1)
+      for (const idx of sectorColumns[s] ?? []) {
+        adjusted[idx] = (adjusted[idx] ?? 0) - delta
+      }
+    }
+    w = projectNullspace(adjusted, basis, risk.available)
+  }
+
+  w = projectNullspace(w, basis, risk.available)
+  let gross = 0
+  for (let i = 0; i < n; i += 1) gross += Math.abs(w[i] ?? 0)
+  const vol = forecastAnnualizedVol(w, risk.returnHistory, annualSessions)
+  if (!Number.isFinite(gross) || !Number.isFinite(vol)) {
+    return equityKTrancheFailure('ALPHA-58 sizing produced non-finite gross or forecast volatility')
+  }
+  const collapsed = hadSignal && gross <= NORM_EPS
+  if (collapsed) {
+    return equityKTrancheFailure('ALPHA-58 alternating feasibility repair collapsed the portfolio to zero')
+  }
+  if (gross <= NORM_EPS) {
+    return Result.succeed(Array<number>(n).fill(0))
+  }
+  // Match Python `GROSS_LIMIT - 4 * torch.finfo(float64).eps` roundoff headroom below unit gross.
+  const ceiling = grossLimit - 4 * Number.EPSILON
+  const scale = Math.min(ceiling / Math.max(gross, NORM_EPS), volTarget / Math.max(vol, NORM_EPS))
+  const scaled = w.map((v) => v * scale)
+  // Audit every sized tranche before returning or blending into K4 so non-convergent repair fails closed.
+  const audited = auditNeutralBook(scaled, risk, basis, policy, 1)
+  if (Result.isFailure(audited)) return Result.fail(audited.failure)
+  return Result.succeed(scaled)
+}
+
 const auditNeutralBook = (
   weights: readonly number[],
   risk: EquityKTrancheRiskSnapshot,
@@ -369,6 +595,8 @@ const auditNeutralBook = (
   const { grossLimit, volTarget, maxDiagonalShare, annualSessions } = policy.parameters
   let gross = 0
   let dollarSum = 0
+  let spyBetaExposure = 0
+  let macroBetaExposure = 0
   let activeNames = 0
   for (let i = 0; i < weights.length; i += 1) {
     const v = weights[i] ?? 0
@@ -378,6 +606,12 @@ const auditNeutralBook = (
     }
     gross += Math.abs(v)
     dollarSum += v
+    if (risk.available[i] === true) {
+      spyBetaExposure += v * (risk.spyBeta[i] ?? 0)
+      if (risk.macroBeta !== undefined) {
+        macroBetaExposure += v * (risk.macroBeta[i] ?? 0)
+      }
+    }
     if (Math.abs(v) > 1e-12) activeNames += 1
   }
   let sectorBetaResidual = 0
@@ -389,8 +623,33 @@ const auditNeutralBook = (
   const forecastVol = forecastAnnualizedVol(weights, risk.returnHistory, annualSessions)
   const maxShare = diagonalRiskShare(weights, risk.diagonalVol, risk.available)
   const dollarResidual = Math.abs(dollarSum)
+  const spyBetaResidual = Math.abs(spyBetaExposure)
+  const macroBetaResidual = Math.abs(macroBetaExposure)
+  const maxSectorNet = computeMaxSectorNet(weights)
 
-  if (
+  if (policy.profile === EquityKTrancheProfile.ResTugXbrlMacroOrthogonalK4) {
+    const { neutralityTol, maxSectorNet: sectorLimit } = policy.parameters
+    if (
+      !Number.isFinite(gross) ||
+      !Number.isFinite(forecastVol) ||
+      !Number.isFinite(maxShare) ||
+      !Number.isFinite(dollarResidual) ||
+      !Number.isFinite(spyBetaResidual) ||
+      !Number.isFinite(macroBetaResidual) ||
+      !Number.isFinite(maxSectorNet) ||
+      gross > grossLimit + NORM_EPS ||
+      forecastVol > volTarget + NORM_EPS ||
+      maxShare > maxDiagonalShare ||
+      dollarResidual > neutralityTol ||
+      spyBetaResidual > neutralityTol ||
+      macroBetaResidual > neutralityTol ||
+      maxSectorNet > sectorLimit
+    ) {
+      return equityKTrancheFailure(
+        `ALPHA-58 book violated neutral/risk bounds (gross=${gross}, vol=${forecastVol}, share=${maxShare}, dollar=${dollarResidual}, spyBeta=${spyBetaResidual}, macroBeta=${macroBetaResidual}, sectorNet=${maxSectorNet})`,
+      )
+    }
+  } else if (
     !Number.isFinite(gross) ||
     !Number.isFinite(forecastVol) ||
     !Number.isFinite(maxShare) ||
@@ -414,6 +673,9 @@ const auditNeutralBook = (
       maxDiagonalShare: maxShare,
       dollarResidual,
       sectorBetaResidual,
+      maxSectorNet,
+      spyBetaResidual,
+      macroBetaResidual,
       activeNames,
       trancheCount,
     }),
@@ -445,6 +707,10 @@ const validateMarketContext = (
   ) {
     return equityKTrancheFailure('Risk snapshot or XBRL vector dimension does not match 138-stock universe')
   }
+  const requiresMacroBeta = policy.profile === EquityKTrancheProfile.ResTugXbrlMacroOrthogonalK4
+  if (requiresMacroBeta && (market.risk.macroBeta === undefined || market.risk.macroBeta.length !== n)) {
+    return equityKTrancheFailure('ALPHA-58 macro-orthogonal policy requires a 138-stock causal macroBeta vector')
+  }
   if (
     market.residualSeedScores.length !== policy.parameters.seedsPerExpert ||
     market.tugSeedScores.length !== policy.parameters.seedsPerExpert
@@ -469,6 +735,14 @@ const validateMarketContext = (
       if (dv === undefined || !Number.isFinite(dv) || dv <= 0 || beta === undefined || !Number.isFinite(beta)) {
         return equityKTrancheFailure(`Available asset ${policy.universe[i] ?? String(i)} has invalid risk estimate`)
       }
+      if (requiresMacroBeta) {
+        const macroBeta = market.risk.macroBeta?.[i]
+        if (macroBeta === undefined || !Number.isFinite(macroBeta)) {
+          return equityKTrancheFailure(
+            `Available asset ${policy.universe[i] ?? String(i)} has invalid causal Macro V3 beta`,
+          )
+        }
+      }
     }
   }
   for (const tranche of market.priorSamePhaseTranches) {
@@ -487,7 +761,16 @@ export const decideEquityKTranche = (
   const valid = validateMarketContext(market, policy)
   if (Result.isFailure(valid)) return Result.fail(valid.failure)
 
-  const basis = buildNeutralBasis(market.risk.available, market.risk.spyBeta)
+  const basis =
+    policy.profile === EquityKTrancheProfile.ResTugXbrlMacroOrthogonalK4
+      ? buildMacroOrthogonalBasis(
+          market.risk.available,
+          market.risk.spyBeta,
+          market.risk.macroBeta ?? [],
+          policy.parameters.basisMinNorm,
+        )
+      : buildNeutralBasis(market.risk.available, market.risk.spyBeta)
+
   const rawConviction = blendConvictionScores(
     market.residualSeedScores,
     market.tugSeedScores,
@@ -495,7 +778,12 @@ export const decideEquityKTranche = (
     market.risk.available,
     policy,
   )
-  const freshTranche = sizeNeutralBook(rawConviction, market.risk, basis, policy)
+  const size = (scores: readonly number[]) =>
+    policy.profile === EquityKTrancheProfile.ResTugXbrlMacroOrthogonalK4
+      ? sizeMacroOrthogonalBook(scores, market.risk, basis, policy)
+      : sizeNeutralBook(scores, market.risk, basis, policy)
+
+  const freshTranche = size(rawConviction)
   if (Result.isFailure(freshTranche)) return Result.fail(freshTranche.failure)
 
   const maxPrior = Math.max(0, policy.parameters.trancheDepth - 1)
@@ -510,8 +798,7 @@ export const decideEquityKTranche = (
     blended[i] = (blended[i] ?? 0) + (freshTranche.success[i] ?? 0) / trancheCount
   }
 
-  const finalWeights =
-    trancheCount === 1 ? Result.succeed(freshTranche.success) : sizeNeutralBook(blended, market.risk, basis, policy)
+  const finalWeights = trancheCount === 1 ? Result.succeed(freshTranche.success) : size(blended)
   if (Result.isFailure(finalWeights)) return Result.fail(finalWeights.failure)
 
   const audit = auditNeutralBook(finalWeights.success, market.risk, basis, policy, trancheCount)
