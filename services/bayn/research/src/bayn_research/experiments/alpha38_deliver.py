@@ -11,9 +11,9 @@ from pathlib import Path
 
 import numpy as np
 
-from bayn_research.data.alpha38 import DEV_END, ETFS, N_STOCKS, Panel, load_panel
+from bayn_research.data.alpha38 import DEV_END, ETFS, N_STOCKS, Panel, check_cpcv, load_panel
 from bayn_research.experiments.alpha31_formal import _shadow_payload
-from bayn_research.experiments.alpha38_gpu import EXPERIMENT, FEES, PRIMARY, TRIALS
+from bayn_research.experiments.alpha38_gpu import EXPERIMENT, FEES, PRIMARY, TRIALS, WARMUP_SESSIONS, scoring_panel
 from bayn_research.experiments.run_alpha38 import CHECKED_FILES, write_json
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 from bayn_research.playground.store import upload_receipt
@@ -84,7 +84,14 @@ def _checked(work: Path) -> tuple[dict, Panel, np.ndarray]:
         expected = lease["readbacks"][name]
         if path.stat().st_size != expected["bytes"] or sha256_file(path) != expected["sha256"]:
             raise ValueError(f"Colab readback changed: {name}")
-    panel = load_panel(work / "panel.npz")
+    check_cpcv(json.loads((colab / "canonical.json").read_bytes()))
+    panel = scoring_panel(load_panel(work / "panel.npz"))
+    if (
+        gpu["warmup_sessions"] != WARMUP_SESSIONS
+        or gpu["scored_sessions"] != len(panel.dates)
+        or gpu["first_scored_date"] != str(panel.dates[0])
+    ):
+        raise ValueError("CUDA receipt does not match the registered scored calendar")
     with np.load(colab / "returns.npz", allow_pickle=False) as raw:
         if not np.array_equal(raw["dates"], panel.dates) or tuple(raw["trials"]) != tuple(TRIALS):
             raise ValueError("formal evaluation requires every registered trial and the exact dev calendar")
@@ -253,6 +260,8 @@ def formal(work: Path) -> dict:
         "git_commit": commit,
         "max_date": DEV_END,
         "sealed_looks": 0,
+        "first_scored_date": str(panel.dates[0]),
+        "scored_sessions": len(panel.dates),
         "recursive": recursive(panel, daily, commit, out),
         "shadow": shadow(panel, daily, out),
     }

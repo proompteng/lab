@@ -28,8 +28,12 @@ The fixed primary is `master_factorvae-10bp-R21_monthly`. No development result 
 - Train all combinations of `{master_only, master_factorvae} × {10, 20 bp} × {R5, R21, R63}`,
   with seeds 38001–38005. Refit every 126 sessions when at least 504 training sessions are known.
   Purge 20 sessions from each fit cutoff and use a five-session embargo in six-group CPCV with
-  three held-out groups (20 splits). A sampled episode contains three consecutive reviews; all
-  signal, holding, and terminal opening rows must be training-marked and precede the cutoff.
+  three held-out groups (20 splits). Reserve the first 566 sessions for causal fit history only.
+  The 1,446 scored sessions start 2018-04-04; the canonical replay, all CPCV groups, and formal
+  comparisons use that same suffix. This prevents the earliest test splits from ending before any
+  model can be fit. The warmup may enter a fit only before its purge cutoff. A sampled episode contains
+  three consecutive reviews; all signal, holding, and terminal opening rows must be training-marked
+  and precede the cutoff.
   Each update samples four episodes from the expanding history. Use AdamW (learning rate 0.0007,
   weight decay 0.01, gradient norm cap 1) from seeded initialization at each refit. Fix one step
   budget for all arms before scoring, using synchronized CUDA timing only (4–128 updates, target

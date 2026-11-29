@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from bayn_research.data.alpha38 import DEV_END, ETFS, N_STOCKS, align_accounting, check_dates, load_panel
+from bayn_research.data.alpha38 import DEV_END, ETFS, N_STOCKS, align_accounting, check_cpcv, check_dates, load_panel
 from bayn_research.data.xbrl_payout import sector_roster
 from bayn_research.experiments.alpha38_colab import bridge, device_matches
 from bayn_research.playground.colab_runner import ColabFailure, Execute, Payload
@@ -239,6 +239,7 @@ with (work / {name!r}).open('rb') as f:
             file = output / name
             if file.stat().st_size != size or sha256_file(file) != meta[name]["sha256"]:
                 raise ColabFailure("colab_alpha38_readback_mismatch", name)
+        check_cpcv(json.loads((output / "canonical.json").read_bytes()))
         gpu = json.loads((output / "gpu.json").read_bytes())
         if (
             any(gpu.get(key) != expected for key, expected in admission.items())

@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from bayn_research.data.alpha38 import N_STOCKS, Panel
+from bayn_research.data.alpha38 import FOLD_FEES, N_STOCKS, Panel
 from bayn_research.models.alpha38_master_factorvae import LOOKBACK, Inputs, Master, correlation_penalty, target
 from bayn_research.validation.cpcv import generate_cpcv_splits
 from bayn_research.validation.portfolio import OpeningReplay
@@ -25,10 +25,9 @@ HYPOTHESIS = (
 )
 SEEDS = (38001, 38002, 38003, 38004, 38005)
 MIN_TRAIN, REFIT, PURGE, EMBARGO = 504, 126, 20, 5
-FIRST_REFIT = LOOKBACK - 1 + MIN_TRAIN + PURGE + 1
+WARMUP_SESSIONS = LOOKBACK - 1 + MIN_TRAIN + PURGE + 1
 BATCH, EPISODES, REVIEWS = 24, 4, 3
 FEES = (0, 2, 5, 10, 15)
-FOLD_FEES = (5, 10)
 BORROW = 0.005
 BOOTSTRAP_DRAWS, BLOCK_MEAN = 20_000, 20
 PRIMARY = "master_factorvae-10bp-R21_monthly"
@@ -70,7 +69,7 @@ def refits(fits: np.ndarray, cadence: int) -> tuple[Refit, ...]:
     unmarked = np.r_[0, (~fits).cumsum()]
     clean = unmarked[end + 1] == unmarked[ready]
     dates = []
-    for day in range(FIRST_REFIT, len(fits), REFIT):
+    for day in range(WARMUP_SESSIONS, len(fits), REFIT):
         stop = day - PURGE + 1
         if fits[LOOKBACK - 1 : stop - 1].sum() < MIN_TRAIN:
             continue
@@ -78,6 +77,23 @@ def refits(fits: np.ndarray, cadence: int) -> tuple[Refit, ...]:
         if len(starts):
             dates.append(Refit(day, starts, int(starts[-1]) + REVIEWS * cadence + 2))
     return tuple(dates)
+
+
+def scoring_panel(panel: Panel) -> Panel:
+    """The warmup is admissible fit history but never a scored return."""
+    start = WARMUP_SESSIONS
+    return Panel(
+        panel.dates[start:],
+        panel.symbols,
+        panel.sectors,
+        panel.bars[start:],
+        panel.baseline[start:],
+        panel.accounting[start:],
+    )
+
+
+def fit_history(scored_mask: np.ndarray) -> np.ndarray:
+    return np.r_[np.ones(WARMUP_SESSIONS, dtype=bool), scored_mask]
 
 
 @dataclass
@@ -195,14 +211,15 @@ class Study:
         self.device = torch.device("cuda")
         self.dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
         self.panel = panel
+        self.scoring = scoring_panel(panel)
         self.inputs = Inputs.build(panel, panel.bars, self.device)
         self.labels = Outcomes.build(panel, panel.bars, self.device)
         self.folds = generate_cpcv_splits(
-            len(panel.dates), k_test_groups=3, purge_sessions=PURGE, embargo_sessions=EMBARGO
+            len(self.scoring.dates), k_test_groups=3, purge_sessions=PURGE, embargo_sessions=EMBARGO
         )
-        self.masks = [np.ones(len(panel.dates), dtype=bool)]
+        self.masks = [np.ones(len(self.scoring.dates), dtype=bool)]
         for fold in self.folds:
-            mask = np.zeros(len(panel.dates), dtype=bool)
+            mask = np.zeros(len(self.scoring.dates), dtype=bool)
             mask[fold.train_indices] = True
             self.masks.append(mask)
         self.models: dict[tuple, list[Master]] = {}
@@ -254,7 +271,7 @@ class Study:
         scored = 0
         for trial in TRIALS.values():
             for mask in self.masks:
-                schedule = refits(mask, trial.cadence)
+                schedule = refits(fit_history(mask), trial.cadence)
                 if not schedule:
                     raise ValueError("a CPCV split has no usable expanding fit")
                 fitting.update(self.fit_key(trial, f, bars) for f in schedule)
@@ -262,7 +279,7 @@ class Study:
 
         fit_times, pred_times = [], []
         for trial in (TRIALS[PRIMARY], TRIALS["master_only-10bp-R5_deadband"]):
-            fit = refits(self.masks[0], trial.cadence)[0]
+            fit = refits(fit_history(self.masks[0]), trial.cadence)[0]
             model = self.optimizer_steps(trial, fit, SEEDS[0], self.inputs, self.labels, 4)
             self.forecasts(model, self.inputs, fit.date, fit.date + 2 * BATCH)
             torch.cuda.synchronize()
@@ -290,17 +307,24 @@ class Study:
         return updates
 
     def build(self, name: str, dates: np.ndarray, symbols: tuple[str, ...], bars: np.ndarray, fits: np.ndarray):
-        if symbols != self.panel.symbols or not np.array_equal(dates, self.panel.dates):
-            raise ValueError("canonical builder requires the same registered calendar and scope")
+        if (
+            symbols != self.panel.symbols
+            or not np.array_equal(dates, self.scoring.dates)
+            or bars.shape != self.scoring.bars.shape
+            or fits.shape != self.scoring.dates.shape
+            or fits.dtype != np.bool_
+        ):
+            raise ValueError("canonical builder requires the registered scored calendar and scope")
         key = name, fits.tobytes()
-        original = np.array_equal(bars, self.panel.bars, equal_nan=True)
+        original = np.array_equal(bars, self.scoring.bars, equal_nan=True)
         if original and key in self.paths:
             return self.paths[key]
 
         trial = TRIALS[name]
+        bars = self.panel.bars if original else np.concatenate((self.panel.bars[:WARMUP_SESSIONS], bars), axis=0)
         inputs = self.inputs if original else Inputs.build(self.panel, bars, self.device)
         labels = self.labels if original else Outcomes.build(self.panel, bars, self.device)
-        schedule = refits(fits, trial.cadence)
+        schedule = refits(fit_history(fits), trial.cadence)
         if not schedule:
             raise ValueError("no causal fit for canonical builder")
         if original:
@@ -308,8 +332,8 @@ class Study:
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
         start.record()
-        alphas = torch.zeros((len(dates), N_STOCKS), device=self.device)
-        for fit, stop in zip(schedule, [f.date for f in schedule[1:]] + [len(dates)], strict=True):
+        alphas = torch.zeros((len(self.panel.dates), N_STOCKS), device=self.device)
+        for fit, stop in zip(schedule, [f.date for f in schedule[1:]] + [len(alphas)], strict=True):
             fit_key = self.fit_key(trial, fit, bars)
             models = self.models.get(fit_key)
             if models is None:
@@ -329,18 +353,18 @@ class Study:
         end.synchronize()
         self.device_seconds += start.elapsed_time(end) / 1000
         path = np.zeros((len(dates), len(symbols)), dtype=np.float64)
-        path[:, :N_STOCKS] = weights.cpu().numpy()
-        result = path, mask
+        path[:, :N_STOCKS] = weights[WARMUP_SESSIONS:].cpu().numpy()
+        result = path, mask[WARMUP_SESSIONS:]
         if original:
             self.paths[key] = result
         return result
 
     def run_fold(self, position: int) -> None:
         for name in TRIALS:
-            self.build(name, self.panel.dates, self.panel.symbols, self.panel.bars, self.masks[position])
+            self.build(name, self.scoring.dates, self.scoring.symbols, self.scoring.bars, self.masks[position])
 
     def replay(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
-        tape = OpeningReplay(self.panel.dates, self.panel.bars)
+        tape = OpeningReplay(self.scoring.dates, self.scoring.bars)
         full = np.stack(
             [
                 tape.run(
@@ -377,8 +401,9 @@ class Study:
                 r = net[..., select]
                 std = r.std(dim=-1, correction=1)
                 dest.append(torch.where(std > 0, r.mean(dim=-1) / std * math.sqrt(252), torch.nan))
-        first = refits(self.masks[0], TRIALS[PRIMARY].cadence)[0].date + 1
-        base = self.panel.baseline[first:].mean(axis=1)
+        primary_reviews = self.paths[PRIMARY, self.masks[0].tobytes()][1]
+        first = int(np.flatnonzero(primary_reviews)[0]) + 1
+        base = self.scoring.baseline[first:].mean(axis=1)
         compared = 0.75 * base[:, None] + 0.25 * full[:, FEES.index(5), first:].T
         differences = torch.as_tensor(np.log1p(compared) - np.log1p(base[:, None]), device=self.device)
         start = torch.cuda.Event(enable_timing=True)
@@ -388,7 +413,7 @@ class Study:
         end.record()
         end.synchronize()
         stats.update(
-            start_date=str(self.panel.dates[first]),
+            start_date=str(self.scoring.dates[first]),
             sessions=len(differences),
             gpu_seconds=start.elapsed_time(end) / 1000,
         )
@@ -396,7 +421,7 @@ class Study:
 
     def checkpoint(self, path: Path) -> dict:
         trial = TRIALS[PRIMARY]
-        fit = refits(self.masks[0], trial.cadence)[-1]
+        fit = refits(fit_history(self.masks[0]), trial.cadence)[-1]
         models = self.models[self.fit_key(trial, fit, self.panel.bars)]
         return checkpoint_parity(
             models,

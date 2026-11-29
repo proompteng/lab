@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -20,6 +21,15 @@ N_ACCOUNTING = 7
 STOCK_SECTOR_SHA = "5e033ad7f8d4f61d897f86650ec319f795bcdd54f5aadbaa02e771e0b2d05e55"
 KEYS = ("dates", "symbols", "sectors", "bars", "baseline", "accounting")
 RTX_FIRST, RTX_LAST = "2020-03-31", "2020-04-03"
+FOLD_FEES = (5, 10)
+
+
+def check_cpcv(receipt: dict) -> None:
+    for fee in FOLD_FEES:
+        row = receipt["cpcv"][str(fee)]
+        pbo = row["pbo"]
+        if row["complete_folds"] is not True or type(pbo) not in (int, float) or not math.isfinite(pbo):
+            raise ValueError(f"ALPHA-38 requires all CPCV folds and finite PBO at {fee} bp")
 
 
 @dataclass(frozen=True)

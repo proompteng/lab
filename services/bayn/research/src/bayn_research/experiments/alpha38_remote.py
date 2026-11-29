@@ -14,7 +14,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from bayn_research.data.alpha38 import DEV_END, N_STOCKS
+from bayn_research.data.alpha38 import DEV_END, FOLD_FEES, N_STOCKS, check_cpcv
 from bayn_research.experiments.alpha38_gpu import EXPERIMENT, HYPOTHESIS, PRIMARY, TRIALS, Study
 from bayn_research.playground import cli
 from bayn_research.playground import evaluate as canonical
@@ -45,7 +45,7 @@ def canonical_evaluate(study: Study, work: Path, admission: dict) -> dict:
     (work / ".git" / "HEAD").write_text(revision + "\n", encoding="ascii")
     strategy = work / "alpha38-strategy.py"
     pack = DevPack(work, admission["pack_sha256"], {"kind": "archive", "max_date": DEV_END})
-    panel = study.panel
+    panel = study.scoring
     daily = dict(
         equity_dates=panel.dates,
         equity_symbols=np.asarray(panel.symbols),
@@ -93,6 +93,7 @@ def canonical_evaluate(study: Study, work: Path, admission: dict) -> dict:
         or not receipt["dev_gates"]["causality"]
     ):
         raise ValueError("canonical receipt binding or fresh bitwise causality failed")
+    check_cpcv(receipt)
     return receipt
 
 
@@ -100,7 +101,9 @@ def finalize(study: Study, work: Path, admission: dict) -> dict:
     receipt = canonical_evaluate(study, work, admission)
     returns, train, test, bootstrap = study.replay()
     primary = list(TRIALS).index(PRIMARY)
-    for j, bp in enumerate((5, 10)):
+    if not np.isfinite(train).all() or not np.isfinite(test).all():
+        raise ValueError("CUDA CPCV produced incomplete trial scores")
+    for j, bp in enumerate(FOLD_FEES):
         np.testing.assert_allclose(
             test[:, primary, j],
             np.asarray(receipt["cpcv"][str(bp)]["selected_test_sharpe"], dtype=float),
@@ -111,7 +114,7 @@ def finalize(study: Study, work: Path, admission: dict) -> dict:
     checkpoint = study.checkpoint(work / "checkpoints.pt")
     np.savez_compressed(
         work / "returns.npz",
-        dates=study.panel.dates,
+        dates=study.scoring.dates,
         trials=np.asarray(list(TRIALS)),
         returns=returns,
         train_sharpe=train,
@@ -130,6 +133,9 @@ def finalize(study: Study, work: Path, admission: dict) -> dict:
         "peak_allocated_vram_bytes": torch.cuda.max_memory_allocated(),
         "gpu_seconds": study.device_seconds + bootstrap["gpu_seconds"],
         "sessions": len(study.panel.dates),
+        "warmup_sessions": len(study.panel.dates) - len(study.scoring.dates),
+        "scored_sessions": len(study.scoring.dates),
+        "first_scored_date": str(study.scoring.dates[0]),
         "max_date": str(study.panel.dates[-1]),
         "stocks": N_STOCKS,
         "etfs": len(study.panel.symbols) - N_STOCKS,

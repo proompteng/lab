@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from bayn_research.data.alpha38 import KEYS, N_STOCKS, Panel, check_dates, load_panel
+from bayn_research.data.alpha38 import KEYS, N_STOCKS, Panel, check_cpcv, check_dates, load_panel
 from bayn_research.data.etf_regime import ETFS, SECTORS
 from bayn_research.experiments import alpha38_colab as colab
 from bayn_research.experiments.run_alpha38 import _readback_chunk, _study
@@ -23,7 +23,9 @@ from bayn_research.experiments.alpha38_gpu import (  # noqa: E402
     PURGE,
     SEEDS,
     TRIALS,
+    WARMUP_SESSIONS,
     checkpoint_parity,
+    fit_history,
     generate_cpcv_splits,
     make_path,
     refits,
@@ -136,20 +138,34 @@ def test_fresh_features_and_weights_have_bitwise_unchanged_prefix(sample):
     assert not torch.equal(before[pivot:], after[pivot:])
 
 
-def test_all_twenty_splits_have_train_only_episodes_and_terminal_labels():
+def test_all_twenty_scored_splits_start_with_causal_training_history():
+    # The former full-calendar split (0, 1, 2) finished before its first valid refit.
     dates = 2012
-    folds = generate_cpcv_splits(dates, k_test_groups=3, purge_sessions=PURGE, embargo_sessions=EMBARGO)
+    scored_days = dates - WARMUP_SESSIONS
+    assert WARMUP_SESSIONS == 566 and scored_days == 1446
+    folds = generate_cpcv_splits(scored_days, k_test_groups=3, purge_sessions=PURGE, embargo_sessions=EMBARGO)
     assert len(folds) == 20 and len(TRIALS) == 12 and len(SEEDS) == 5
     for split in folds:
-        allowed = np.zeros(dates, dtype=bool)
-        allowed[split.train_indices] = True
+        scored_mask = np.zeros(scored_days, dtype=bool)
+        scored_mask[split.train_indices] = True
+        allowed = fit_history(scored_mask)
+        assert allowed[:WARMUP_SESSIONS].all()
+        assert not allowed[split.test_indices + WARMUP_SESSIONS].any()
         for cadence in (5, 21, 63):
             schedule = refits(allowed, cadence)
-            assert schedule
+            assert schedule[0].date == WARMUP_SESSIONS
+            first_review = (-WARMUP_SESSIONS) % cadence
+            assert (split.test_indices > first_review).any() and (split.train_indices > first_review).any()
             for fit in schedule:
                 for start in fit.starts:
                     end = start + 3 * cadence + 1
                     assert allowed[start : end + 1].all() and end <= fit.date - PURGE
+
+
+@pytest.mark.parametrize("complete_folds,pbo", [(False, 0.2), (True, None), (True, float("nan"))])
+def test_cpcv_receipt_rejects_incomplete_or_nonfinite_result(complete_folds, pbo):
+    with pytest.raises(ValueError, match="all CPCV folds and finite PBO at 5 bp"):
+        check_cpcv({"cpcv": {"5": {"complete_folds": complete_folds, "pbo": pbo}}})
 
 
 def test_stationary_resample_wraps_when_resets_are_rare():
