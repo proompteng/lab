@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import os
 import uuid
+import zipfile
 
 import numpy as np
 import pytest
 
+from bayn_research.experiments.alpha25_colab import worker_source
 from bayn_research.experiments.alpha25_data import check_calendar
 from bayn_research.experiments.alpha25_replay import FEES, Marks, replay
 from bayn_research.playground.colab_runner import ColabFailure, run_scoped_gpu
@@ -112,6 +116,17 @@ def test_colab_retry_keeps_execution_identity_and_always_cleans_scope():
     uuid.UUID(attempts[0]["executionId"])
     assert [name for name, _ in calls[-3:]] == ["delete_session", "delete_runtime", "list_runtimes"]
     assert delays == [15] and inventory == []
+
+
+def test_colab_worker_payload_excludes_build_timestamps(tmp_path):
+    ranges = tmp_path / "ranges.npz"
+    np.savez(ranges, dates=np.array(["2023-12-29"]))
+    first = worker_source(ranges)
+    os.utime(ranges, (1_799_000_000, 1_799_000_000))
+    assert first == worker_source(ranges)
+    with zipfile.ZipFile(io.BytesIO(first)) as zip_:
+        assert all(entry.date_time[0] == 1980 for entry in zip_.infolist())
+        assert zip_.read("ranges.npz") == ranges.read_bytes()
 
 
 def test_parallel_signature_and_session_shape_handle_sparse_bars():

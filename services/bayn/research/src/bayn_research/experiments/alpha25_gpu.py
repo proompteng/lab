@@ -16,6 +16,7 @@ from bayn_research.kernels.intraday_loggrowth_ops import cost_aware_log_growth, 
 from bayn_research.kernels.microstructure_ops import _levy_area_np, _levy_area_torch
 from bayn_research.models.intraday_deep_loggrowth import (
     ANNUAL_BORROW,
+    COST,
     EXCLUSIONS,
     HOLD,
     TRIAL_GRID,
@@ -178,11 +179,13 @@ def benchmark(data, tensors, shape: torch.Tensor) -> dict:
 
 def loss_parity(targets: torch.Tensor, labels: torch.Tensor, borrow: torch.Tensor) -> dict:
     """Check the fused forward and backward against Torch on actual fitted weights and labels."""
-    realized = labels[::HOLD].double()
-    funded = targets[:, ::HOLD].double().detach().requires_grad_()
+    # The terminal, incomplete hold has no matured forward label.
+    rows = slice(0, -HOLD, HOLD)
+    realized = labels[rows].double()
+    funded = targets[:, rows].double().detach().requires_grad_()
     previous = torch.cat((torch.zeros_like(funded[:, :1]), funded[:, :-1].detach()), dim=1)
-    a = cost_aware_log_growth(funded, previous, realized, cost=0.0005, borrow=borrow[::HOLD], fused=True)
-    b = cost_aware_log_growth(funded, previous, realized, cost=0.0005, borrow=borrow[::HOLD], fused=False)
+    a = cost_aware_log_growth(funded, previous, realized, cost=COST, borrow=borrow[rows], fused=True)
+    b = cost_aware_log_growth(funded, previous, realized, cost=COST, borrow=borrow[rows], fused=False)
     da, db = (torch.autograd.grad(result.sum(), funded)[0] for result in (a, b))
     torch.testing.assert_close(a, b, rtol=0, atol=1e-12)
     torch.testing.assert_close(da, db, rtol=0, atol=1e-12)

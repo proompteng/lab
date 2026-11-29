@@ -81,21 +81,23 @@ async def download(execute: Execute, source: str, target: Path) -> str:
 
 def worker_source(ranges: Path) -> bytes:
     stream = io.BytesIO()
-    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        # Namespace package on the worker: don't import the production or playground entrypoints.
-        for name in (
-            "experiments/alpha25_data.py",
-            "experiments/alpha25_gpu.py",
-            "experiments/alpha25_replay.py",
-            "kernels/intraday_loggrowth_ops.py",
-            "kernels/gpu_ops.py",
-            "kernels/microstructure_ops.py",
-            "models/intraday_deep_loggrowth.py",
-            "validation/cpcv.py",
-            "validation/portfolio.py",
-        ):
-            archive.write(PACKAGE / name, "bayn_research/" + name)
-        archive.write(ranges, "ranges.npz")
+    # Namespace package on the worker: don't import the production or playground entrypoints.
+    names = (
+        "experiments/alpha25_data.py",
+        "experiments/alpha25_gpu.py",
+        "experiments/alpha25_replay.py",
+        "kernels/intraday_loggrowth_ops.py",
+        "kernels/gpu_ops.py",
+        "kernels/microstructure_ops.py",
+        "models/intraday_deep_loggrowth.py",
+        "validation/cpcv.py",
+        "validation/portfolio.py",
+    )
+    members = [(f"bayn_research/{name}", PACKAGE / name) for name in names]
+    with zipfile.ZipFile(stream, "w") as archive:
+        for name, path in [*members, ("ranges.npz", ranges)]:
+            # Fixed ZIP metadata keeps build timestamps out of the payload.
+            archive.writestr(zipfile.ZipInfo(name), path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
     return stream.getvalue()
 
 
@@ -138,6 +140,10 @@ async def run_colab(
                 "sys.path.insert(0, 'alpha25-source')\n"
                 "os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'\n"
                 "from pathlib import Path\n"
+                "import numpy as np\n"
+                "from bayn_research.experiments.alpha25_data import check_calendar\n"
+                "with np.load('equity.npz', allow_pickle=False) as tape:\n"
+                "    check_calendar(tape['dates'])\n"
                 "from bayn_research.experiments.alpha25_gpu import run\n"
                 "run(Path('equity.npz'), Path('alpha25-source/ranges.npz'), Path('.'))\n",
             )
