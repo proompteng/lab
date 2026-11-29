@@ -57,8 +57,16 @@ patches:
           volumeSnapshot:
             className: rook-ceph-block
             snapshotOwnerReference: backup
+        resources:
+          requests:
+            cpu: 100m
+            memory: 512Mi
+          limits:
+            memory: 2Gi
         postgresql:
           parameters:
+            shared_buffers: 512MB
+            effective_cache_size: 1536MB
             wal_buffers: 16MB
             wal_compression: lz4
             max_wal_size: 2GB

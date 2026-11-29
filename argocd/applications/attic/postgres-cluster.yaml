@@ -7,8 +7,16 @@ metadata:
     argocd.argoproj.io/sync-wave: "-5"
 spec:
   instances: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 1Gi
+    limits:
+      memory: 4Gi
   postgresql:
     parameters:
+      shared_buffers: 1GB
+      effective_cache_size: 3GB
       wal_buffers: 16MB
       wal_compression: lz4
       max_wal_size: 2GB

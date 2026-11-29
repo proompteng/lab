@@ -61,6 +61,10 @@ cannot clean up, for example after pod eviction. Do not rely on expiry for norma
    check perturbs three full-sample cut points and each selected CPCV fold, then compares prior weights and masks bit for bit.
    That check catches common leaks; it does not prove what arbitrary model code did during fitting.
 
+   Use `--cpcv-test-groups 3` for a registered 20-split study. The default remains 15 splits. For a neutral stock book
+   with documented archive quote gaps, `--defer-unquoted` keeps the old book and delays the entire pending rebalance
+   until all held and targeted names have an opening quote. The default still rejects missing execution marks.
+
 5. Publish only the aggregate receipt and reviewed facts. Upload the exact receipt bytes to the existing Bayn
    research results path in `agents-artifacts`, under `<experiment-id>/<sha256>.json`. Verify that hash on readback.
    An AgentRun should use [`record_research_experiment`](#3-record-experiment-outcome-in-postgresql-publicresearch_experiments)
