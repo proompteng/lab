@@ -9,6 +9,7 @@ import pytest
 from bayn_research.models import sec_nlp_finbert_packet as finbert
 from bayn_research.models import sec_nlp_full_eval as study
 from bayn_research.models import sec_nlp_lazy_prices as sec
+from bayn_research.validation.causality import UNIT_ATOL, assert_strict_causality
 
 
 def test_preclose_replay_keeps_orders_fixed_but_uses_realized_auction_marks_for_pnl_and_cost():
@@ -29,6 +30,12 @@ def test_preclose_replay_keeps_orders_fixed_but_uses_realized_auction_marks_for_
     # The next order closes the actual remaining shares; it is not based on the old target notional.
     np.testing.assert_allclose(replay.orders[:, 3], -replay.targets[:, 2])
 
+    assert_strict_causality(
+        lambda bars: study.replay_shares(target, review, market, bars[..., 0]).orders.swapaxes(0, 1),
+        prices[..., None],
+        close_column=0,
+        decisions=(1, 2, 3),
+    )
     close_shock = prices.copy()
     close_shock[2] = [156, 53]
     future_shock = prices.copy()
@@ -39,7 +46,7 @@ def test_preclose_replay_keeps_orders_fixed_but_uses_realized_auction_marks_for_
         np.testing.assert_array_equal(shocked.orders[:, :3], replay.orders[:, :3])
         assert not np.array_equal(shocked.net, replay.net)
     # Negative control: share sizing at the auction price would fail the same-bar shock.
-    assert np.max(np.abs(10_000 / close_shock[2] - 10_000 / prices[2])) > study.SHARE_TOLERANCE
+    assert np.max(np.abs(10_000 / close_shock[2] - 10_000 / prices[2])) > UNIT_ATOL
 
 
 def test_preclose_replay_fails_when_an_order_cannot_be_sized_or_filled():

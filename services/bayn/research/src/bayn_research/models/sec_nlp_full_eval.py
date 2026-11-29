@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from bayn_research.models import sec_nlp_lazy_prices as sec_nlp
+from bayn_research.validation.causality import UNIT_ATOL
 from bayn_research.validation.cpcv import ANNUAL_SESSIONS
 
 EXPERIMENT = "ALPHA-18B"
@@ -24,7 +25,6 @@ CPU_CANDIDATES = tuple(
     if c.pillars not in (("A",), ("dense",))
 )
 DENSE_CANDIDATES = tuple(c for c in sec_nlp.CANDIDATES if c.pillars == ("dense",))
-SHARE_TOLERANCE = 1e-12
 REPLAY_CAPITAL = 100_000.0
 
 
@@ -192,7 +192,7 @@ def audit_shares(
             order_error = max(order_error, float(np.max(np.abs(shocked.orders[:, :end] - original.orders[:, :end]))))
             affected = slice(end, None) if label == "future_bar" else t
             fill_effect = max(fill_effect, float(np.max(np.abs(shocked.net[:, affected] - original.net[:, affected]))))
-        if not max(target_error, order_error) < SHARE_TOLERANCE or fill_effect <= 0.0:
+        if not max(target_error, order_error) < UNIT_ATOL or fill_effect <= 0.0:
             raise ValueError(f"{label} failed the share shock audit")
         evidence[label] = {
             "max_target_share_delta": target_error,
@@ -231,7 +231,7 @@ def _registered_protocol() -> dict:
         "tnic": "snapshot TF-IDF of current compact Item 1; reciprocal cross-GICS top 8; similarity-weighted minus own",
         "execution": "prior-close prices and gross equity size fixed shares; only fills use the execution close",
         "gross_capital": REPLAY_CAPITAL,
-        "share_shock_tolerance": SHARE_TOLERANCE,
+        "share_shock_tolerance": UNIT_ATOL,
         "lift": "positive vs aligned dev mix at 5/10bp and blend SR@5bp strictly above fixed 1.924",
         "ex_top_3": "same both-cost Sharpe floors as ex_top_1",
         "holdout": "no reader or freeze output in this development runner",
