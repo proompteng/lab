@@ -1,0 +1,329 @@
+"""Own a single ALPHA-37 bridge lease with exact GPU spec order and verified cleanup."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import re
+import signal
+import time
+import uuid
+from datetime import timedelta
+from pathlib import Path
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.shared.exceptions import McpError
+
+from bayn_research.playground.colab_runner import (
+    RUNTIME,
+    ColabFailure,
+    Payload,
+    ToolCall,
+    Workload,
+    _colab_status,
+    _list_names,
+    _mcp_failure,
+)
+
+SPECS = (
+    ("H100", "SHAPE_STANDARD"),
+    ("G4", "SHAPE_STANDARD"),
+    ("A100", "SHAPE_HIGHMEM"),
+    ("A100", "SHAPE_STANDARD"),
+    ("L4", "SHAPE_STANDARD"),
+    ("T4", "SHAPE_HIGHMEM"),
+)
+LEASE_MINUTES = 60
+UPLOAD_CHUNK, CHUNK_PAUSE_EVERY, CHUNK_PAUSE_SECONDS = 184320, 6, 5
+RATE_LIMIT_DELAYS = (15, 30, 60)
+CAPACITY = {"FAILED_PRECONDITION", "RESOURCE_EXHAUSTED", "RATE_LIMITED", "colab_runtime_limit_reached"}
+UNCERTAIN = {
+    "colab_upstream_error",
+    "colab_upstream_timeout",
+    "colab_runtime_creation_unconfirmed",
+    "DEADLINE_EXCEEDED",
+    "UNAVAILABLE",
+    "colab_tool_error",
+}
+READBACK_CHUNK = 9_000
+RESULT_LIMIT = 8 * 1024 * 1024
+
+
+async def run_workload(workload: Workload, call: ToolCall, *, sleep=asyncio.sleep) -> dict:
+    async def retry(name: str, args: dict) -> dict:
+        throttles, transient = iter(RATE_LIMIT_DELAYS), iter((1, 2, 4))
+        unsure = False
+        while True:
+            try:
+                return await call(name, args)
+            except ColabFailure as failure:
+                code = failure.code
+                if name == "create_runtime" and unsure and code in CAPACITY:
+                    raise ColabFailure("colab_runtime_creation_unconfirmed", code) from failure
+                if code == "RATE_LIMITED":
+                    delay = next(throttles, None)
+                elif code in UNCERTAIN or code == "colab_runtime_count_unavailable":
+                    unsure = True
+                    delay = next(transient, None)
+                else:
+                    raise
+                if delay is None:
+                    if name == "create_runtime" and unsure:
+                        raise ColabFailure("colab_runtime_creation_unconfirmed", code) from failure
+                    raise
+                print(f"ALPHA-37 {name}: {code}; retrying the same request in {delay}s", flush=True)
+                await sleep(delay)
+
+    async def attempt_gpu(spec: dict) -> tuple[dict, str | None]:
+        accelerator, shape = spec["accelerator"], spec["shape"]
+        rid = f"bayn-exp-{int(time.time()) + LEASE_MINUTES * 60}-{uuid.uuid4().hex[:16]}"
+        runtime, session = None, None
+        rejected = None
+        cleanup = {}
+        print(f"ALPHA-37 requesting {accelerator} {shape} for {LEASE_MINUTES} minutes", flush=True)
+
+        def owned(name: str) -> bool:
+            return bool(RUNTIME.fullmatch(name) and name.endswith((f"/{rid}", f"-{rid}")))
+
+        async def finalize():
+            session_error = None
+            if session is not None:
+                try:
+                    await retry("delete_session", {"name": session})
+                    cleanup["delete_session"] = "acknowledged"
+                except ColabFailure as failure:
+                    if failure.code != "NOT_FOUND":
+                        session_error = failure
+                    cleanup["delete_session"] = failure.code
+            if runtime is not None:
+                await retry("delete_runtime", {"name": runtime, "allowMissing": True})
+                cleanup["delete_runtime"] = "acknowledged"
+            for attempt in range(5):
+                names = _list_names(await retry("list_runtimes", {}))
+                if not names:
+                    cleanup["runtimes_after_cleanup"] = names
+                    print(f"ALPHA-37 cleanup: {cleanup}", flush=True)
+                    if session_error is not None:
+                        raise session_error
+                    return
+                for name in names:
+                    if owned(name):
+                        await retry("delete_runtime", {"name": name, "allowMissing": True})
+                        cleanup["delete_runtime"] = "acknowledged"
+                await sleep(0.5 * 2**attempt)
+            raise ColabFailure("colab_cleanup_unconfirmed", f"owned lease {runtime or rid}; list not empty")
+
+        try:
+            try:
+                assigned = await retry(
+                    "create_runtime",
+                    {
+                        "runtime": {"runtimeSpec": spec},
+                        "runtimeId": rid,
+                        "requestId": str(uuid.uuid4()),
+                    },
+                )
+            except ColabFailure as failure:
+                if failure.code not in CAPACITY:
+                    raise
+                rejected = failure.code
+            else:
+                candidate = assigned.get("name")
+                if not isinstance(candidate, str) or not owned(candidate):
+                    raise ColabFailure("colab_runtime_response_invalid")
+                runtime = candidate
+                session = runtime + "/sessions/alpha37"
+                opened = await retry("create_session", {"parent": runtime, "sessionId": "alpha37"})
+                if opened.get("name") != session:
+                    raise ColabFailure("colab_session_response_invalid")
+
+                async def execute(code: str) -> dict:
+                    response = await retry(
+                        "execute_code",
+                        {
+                            "session": session,
+                            "executionId": str(uuid.uuid4()),
+                            "code": code,
+                        },
+                    )
+                    error = response.get("executionError")
+                    if error or response.get("outputTruncated"):
+                        msg = error.get("name", "") if isinstance(error, dict) else "truncated output"
+                        raise ColabFailure("colab_execution_failed", msg)
+                    return response
+
+                result = await workload(execute)
+        finally:
+            task = asyncio.create_task(finalize())
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+            except ColabFailure as failure:
+                raise ColabFailure("colab_cleanup_unconfirmed", f"{runtime or rid}: {failure.code}") from failure
+        if rejected is not None:
+            return cleanup, rejected
+        return {**result, **cleanup}, None
+
+    if _list_names(await retry("list_runtimes", {})):
+        raise ColabFailure("colab_runtimes_active", "reconcile existing owned runtimes before starting ALPHA-37")
+    specs = (await retry("list_runtime_specs", {})).get("runtimeSpecs")
+    if not isinstance(specs, list) or not all(isinstance(row, dict) for row in specs):
+        raise ColabFailure("colab_runtime_specs_invalid")
+    attempts = []
+    for accelerator, shape in SPECS:
+        spec = {"accelerator": accelerator, "shape": shape, "variant": "VARIANT_GPU"}
+        if not any(row.get("eligible") is True and row.get("key") == spec for row in specs):
+            attempts.append({**spec, "status": "ineligible"})
+            continue
+        if any(row["status"] in CAPACITY for row in attempts):
+            await sleep(3)
+        result, rejected = await attempt_gpu(spec)
+        if rejected is not None:
+            attempts.append({**spec, "status": rejected})
+            print(f"ALPHA-37 {accelerator} {shape} allocation rejected: {rejected}", flush=True)
+            continue
+        return {**result, "runtime_spec": spec, "lease_minutes": LEASE_MINUTES, "prior_attempts": attempts}
+    raise ColabFailure("colab_accelerator_unavailable", json.dumps(attempts))
+
+
+async def run_bridge(payload: Payload, output: Path) -> dict:
+    async def workload(execute):
+        stop_at = time.monotonic() + 53 * 60
+        for i, chunk in enumerate(payload.chunks(), start=1):
+            await execute(chunk)
+            if i < payload.chunk_count and i % CHUNK_PAUSE_EVERY == 0:
+                print(f"ALPHA-37 uploaded {i}/{payload.chunk_count} verified slices", flush=True)
+                await asyncio.sleep(CHUNK_PAUSE_SECONDS)
+        await execute(f"""
+import hashlib, importlib.util, json, os, subprocess, sys, tempfile, zipfile
+from pathlib import Path
+try:
+    process
+except NameError:
+    bundle = Path({payload.remote_path!r})
+    if hashlib.sha256(bundle.read_bytes()).hexdigest() != {payload.sha256!r}:
+        raise ValueError('bundle digest mismatch')
+    base = Path(tempfile.mkdtemp(prefix='bayn-alpha37-'))
+    with zipfile.ZipFile(bundle) as package:
+        package.extractall(base)
+    if importlib.util.find_spec('psycopg') is None:
+        pip = [sys.executable, '-m', 'pip', 'install', '-q', 'psycopg[binary]==3.3.2']
+        subprocess.run(pip, check=True, timeout=120)
+    log = base / 'gpu.log'
+    with log.open('xb') as output:
+        process = subprocess.Popen(
+            [sys.executable, '-u', '-m', 'bayn_research.experiments.alpha37_cuda', str(base)],
+            cwd=base, stdout=output, stderr=subprocess.STDOUT,
+            env={{**os.environ, 'CUBLAS_WORKSPACE_CONFIG': ':4096:8'}},
+        )
+    bundle.unlink()
+""")
+        last = ""
+        while time.monotonic() < stop_at:
+            status = await execute("""
+state = process.poll()
+lines = log.read_text().splitlines()[-8 if state else -1:]
+print(json.dumps({'exit_code': state, 'lines': lines}))
+""")
+            outcome = json.loads(status["stdout"])
+            message = "\n".join(outcome["lines"])
+            if message != last:
+                print(message, flush=True)
+                last = message
+            if outcome["exit_code"] is not None:
+                if outcome["exit_code"] != 0:
+                    raise ColabFailure("colab_alpha37_execution_failed", message)
+                break
+            await asyncio.sleep(20)
+        else:
+            raise ColabFailure("colab_alpha37_lease_deadline", "owned worker did not finish before cleanup reserve")
+        response = await execute("""
+from base64 import b64encode
+evidence = base / 'evidence.zip'
+with evidence.open('rb') as stream:
+    digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+print(json.dumps({'bytes': evidence.stat().st_size, 'sha256': digest}))
+""")
+        metadata = json.loads(response["stdout"])
+        size, expected = metadata["bytes"], metadata["sha256"]
+        if type(size) is not int or not 0 < size <= RESULT_LIMIT or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ColabFailure("colab_alpha37_evidence_metadata_invalid")
+        partial = output.with_suffix(".partial")
+        digest = hashlib.sha256()
+        with partial.open("xb") as stream:
+            for i, offset in enumerate(range(0, size, READBACK_CHUNK), start=1):
+                part = await execute(f"""
+with evidence.open('rb') as stream:
+    stream.seek({offset})
+    print(b64encode(stream.read({READBACK_CHUNK})).decode('ascii'))
+""")
+                raw = base64.b64decode(part["stdout"].strip(), validate=True)
+                if len(raw) != min(size - offset, READBACK_CHUNK):
+                    raise ColabFailure("colab_alpha37_readback_length_mismatch")
+                digest.update(raw)
+                stream.write(raw)
+                if i % CHUNK_PAUSE_EVERY == 0 and offset + len(raw) < size:
+                    await asyncio.sleep(CHUNK_PAUSE_SECONDS)
+        if digest.hexdigest() != expected:
+            raise ColabFailure("colab_alpha37_readback_sha256_mismatch")
+        partial.rename(output)
+        return {
+            "evidence_sha256": expected,
+            "evidence_bytes": size,
+            "bundle_sha256": payload.sha256,
+            "chunk_bytes": UPLOAD_CHUNK,
+            "chunk_pause_every": CHUNK_PAUSE_EVERY,
+            "chunk_pause_seconds": CHUNK_PAUSE_SECONDS,
+            "upload_chunks": payload.chunk_count,
+        }
+
+    if output.exists() or output.with_suffix(".partial").exists():
+        raise ValueError("use a new ALPHA-37 evidence path")
+    bridge = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
+    receipt, failure = None, None
+    async with stdio_client(bridge) as (r, w), ClientSession(r, w) as client:
+
+        async def call(name, args):
+            try:
+                response = await client.call_tool(name, args, read_timeout_seconds=timedelta(seconds=665))
+            except McpError as error:
+                raise _mcp_failure(error) from None
+            data = response.structuredContent
+            if data is None and len(response.content) == 1 and response.content[0].type == "text":
+                value = response.content[0].text
+                try:
+                    data = json.loads(value)
+                except ValueError:
+                    if response.isError:
+                        raise ColabFailure(_colab_status(value)) from None
+            if response.isError:
+                raise ColabFailure(_colab_status(str(data)))
+            if not isinstance(data, dict):
+                raise ColabFailure("colab_tool_response_invalid")
+            return data
+
+        await client.initialize()
+        loop = asyncio.get_running_loop()
+        owner = asyncio.current_task()
+        if owner is None:
+            raise RuntimeError("Colab lease must have an owner task")
+        loop.add_signal_handler(signal.SIGTERM, owner.cancel)
+        try:
+            receipt = await run_workload(workload, call)
+        except asyncio.CancelledError:
+            failure = ColabFailure("colab_interrupted")
+        except (ColabFailure, OSError, ValueError) as error:
+            failure = error
+        finally:
+            loop.remove_signal_handler(signal.SIGTERM)
+    if failure is not None:
+        raise failure
+    if receipt is None:
+        raise ColabFailure("colab_missing_receipt")
+    return receipt

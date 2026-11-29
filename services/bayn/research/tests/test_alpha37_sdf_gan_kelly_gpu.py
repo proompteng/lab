@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from io import BytesIO
+
+import numpy as np
+import pytest
+
+from bayn_research.data.alpha37 import MACROS, MEMBERS, Panel, load_panel
+from bayn_research.experiments.alpha37_colab import SPECS, run_workload
+from bayn_research.playground.colab_runner import ColabFailure
+from bayn_research.validation.portfolio import OpeningReplay
+
+
+def _panel(sessions=170, stocks=24):
+    rng = np.random.default_rng(37)
+    stock = 100 * np.exp(rng.normal(0, 0.02, (sessions, stocks)).cumsum(axis=0))
+    opening = stock * np.exp(rng.normal(0, 0.01, stock.shape))
+    bars = np.stack(
+        (
+            opening,
+            np.maximum(opening, stock) * 1.01,
+            np.minimum(opening, stock) / 1.01,
+            stock,
+            rng.lognormal(12, 2, stock.shape),
+            (stock + opening) / 2,
+        ),
+        axis=-1,
+    )
+    macro = 100 * np.exp(rng.normal(0, 0.01, (sessions, len(MACROS), 2)).cumsum(axis=0))
+    return Panel(
+        np.arange(np.datetime64("2020-01-01"), np.datetime64("2020-01-01", "D") + np.timedelta64(sessions, "D")).astype(
+            str
+        ),
+        tuple(f"S{i}" for i in range(stocks)),
+        np.arange(stocks) % 3,
+        bars,
+        macro,
+        rng.normal(size=(*stock.shape, 4)),
+        rng.normal(0, 0.01, (sessions, 2)),
+    )
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_cutoff_and_asset_classes_rejected_before_reading_price_arrays(extra):
+    packet = {name: np.array([object()]) for name in MEMBERS}
+    packet["dates"] = np.asarray(["2024-01-02"])
+    if extra:
+        packet["crypto_bars"] = np.asarray([1.0])
+    stream = BytesIO()
+    np.savez(stream, **packet)
+    stream.seek(0)
+    with pytest.raises(ValueError, match="only the admitted arrays" if extra else "development dates"):
+        load_panel(stream)
+
+
+def test_moment_and_exact_l1_log_wealth_gradients():
+    torch = pytest.importorskip("torch")
+    from bayn_research.models.alpha37_sdf_gan_kelly import net_returns, sdf_moment_loss
+
+    w = torch.tensor([[0.2, -0.3], [-0.1, 0.4]], dtype=torch.float64, requires_grad=True)
+    prev = torch.tensor([[0.1, -0.2], [0.2, -0.3]], dtype=torch.float64, requires_grad=True)
+    ret = torch.tensor([[0.02, -0.01], [0.04, 0.03]], dtype=torch.float64)
+    days = torch.tensor([1, 3])
+    g = torch.tensor([[[0.5, -1.0], [-1.0, 0.1]], [[-0.7, 0.3], [0.8, -0.9]]], dtype=torch.float64)
+    m1, m2 = 1 - 0.007, 1 - 0.008
+    expected = ((m1 * 0.02 + m2 * -0.004) / 2) ** 2 + ((m1 * -0.021 + m2 * -0.015) / 2) ** 2
+    moment = sdf_moment_loss(w, ret, g)
+    assert moment.item() == pytest.approx(expected, abs=1e-15)
+    assert torch.autograd.grad(moment, w)[0].abs().sum().item() > 0
+    net = net_returns(w, prev, ret, days, 0.0015)
+    torch.testing.assert_close(
+        net, w.new_tensor([0.007 - 0.0015 * 0.2 - 0.005 * 0.3 / 365, 0.008 - 0.0015 * 1.0 - 0.005 * 0.1 * 3 / 365])
+    )
+    grad_w, grad_prev = torch.autograd.grad(-net.log1p().mean(), (w, prev))
+    sign = (w - prev).sign()
+    expected_w = -(ret - 0.0015 * sign + (w < 0) * (days[:, None] * (0.005 / 365)).double()) / (2 * (1 + net[:, None]))
+    torch.testing.assert_close(grad_w, expected_w, rtol=1e-7, atol=1e-11)
+    torch.testing.assert_close(grad_prev, -0.0015 * sign / (2 * (1 + net[:, None])))
+
+
+def test_projection_keeps_sector_dollar_beta_and_variance_limits():
+    torch = pytest.importorskip("torch")
+    from bayn_research.models.alpha37_sdf_gan_kelly import risk_for
+
+    rng = torch.Generator().manual_seed(37)
+    raw = torch.rand((4, 138), generator=rng, dtype=torch.float64, requires_grad=True)
+    variance = 0.01 + raw.detach().square()
+    beta = torch.randn(raw.shape, generator=rng, dtype=torch.float64)
+    sectors = torch.arange(138) % 11
+    active = torch.ones_like(raw, dtype=torch.bool)
+    active[:, 17] = False
+    w = risk_for(beta, variance, active, sectors, 11).project(raw)
+    assert w.abs().sum().item() > 0
+    assert (w[:, 17] == 0).all()
+    assert w.abs().sum(1).max().item() <= 1 + 1e-14
+    assert w.sum(1).abs().max().item() < 1e-12
+    assert (w * beta).sum(1).abs().max().item() < 1e-12
+    for sector in range(11):
+        assert w[:, sectors == sector].sum(1).abs().max().item() < 1e-12
+    variance_w = w.square() * variance
+    assert (variance_w.amax(1) <= 0.10 * variance_w.sum(1)).all()
+    assert torch.autograd.grad(w[:, 0].sum(), raw)[0].abs().sum().item() > 0
+
+
+def test_model_prefix_is_bitwise_equal_on_fresh_fits():
+    torch = pytest.importorskip("torch")
+    from bayn_research.experiments.alpha37_fit import Study, refit_schedule
+    from bayn_research.models.alpha37_sdf_gan_kelly import PRIMARY, SEEDS
+
+    panel = _panel()
+    at = 153
+    stock, macro, quality, baseline = (x.copy() for x in (panel.bars, panel.macro, panel.quality, panel.baseline))
+    stock[at:, ..., :5] *= 1.4
+    macro[at:] *= 1.7
+    quality[at:] *= -2.0
+    baseline[at:] += 0.3
+    changed = replace(panel, bars=stock, macro=macro, quality=quality, baseline=baseline)
+    rows = np.arange(127, 141)
+    target_rows = torch.arange(143, 165)
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        outputs = []
+        for tape in (panel, changed):
+            study = Study(tape, torch.device("cpu"))
+            outputs.append(study.targets((study.fit(rows, PRIMARY, SEEDS[0], 2),), target_rows))
+        assert torch.equal(outputs[0][: at - 143], outputs[1][: at - 143])
+        assert not torch.equal(outputs[0][at - 143 :], outputs[1][at - 143 :])
+    finally:
+        torch.set_num_threads(old_threads)
+
+    train = np.ones(2012, dtype=bool)
+    train[700:1036] = False
+    for cut, admitted in refit_schedule(train):
+        assert len(admitted) >= 504
+        assert (admitted + 2 < cut - 20).all()
+        assert (train[admitted] & train[admitted + 1] & train[admitted + 2]).all()
+
+
+def _rtx_replay():
+    dates = np.asarray(["2023-12-22", "2023-12-26", "2023-12-27", "2023-12-28"])
+    symbols = ("RTX", "BA")
+    bars = np.full((4, len(symbols), 4), 100.0)
+    bars[1, symbols.index("RTX")] = np.nan
+    bars[2, :, 3] = [102, 99]
+    targets = np.asarray([[0.25, -0.25]] * len(dates))
+    events = np.array([True, False, False, False])
+    return OpeningReplay(dates, bars), targets, events
+
+
+def test_rtx_unquoted_defers_the_entire_pending_book():
+    tape, weights, events = _rtx_replay()
+    opts = {"annual_borrow": 0.005, "long_only": None, "rebalance_mask": events, "record_order_units": True}
+    with pytest.raises(ValueError, match="no quote at execution row 1"):
+        tape.run(weights, (5,), **opts)
+    path = tape.run(weights, (5,), defer_unquoted=True, **opts)
+    assert (path.order_units[0, 1] == 0).all()
+    np.testing.assert_array_equal(path.order_units[0, 2], [0.0025, -0.0025])
+    assert path.returns[0, 1] == 0
+    assert path.turnover[0, 2] == 0.5
+
+
+def test_cuda_checkpoint_and_rtx_replay_parity():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires real CUDA hardware")
+    from bayn_research.experiments.alpha37_fit import Study
+    from bayn_research.kernels.alpha37_opening_replay import opening_replay
+    from bayn_research.models.alpha37_sdf_gan_kelly import PRIMARY, SEEDS
+
+    device = torch.device("cuda:0")
+    study = Study(_panel(), device)
+    study.tail = 150, tuple(study.fit(np.arange(127, 143), PRIMARY, seed, 2) for seed in SEEDS)
+    raw, receipt = study.checkpoint()
+    assert raw and receipt["bitwise_target_parity"] and receipt["parity_rows"] == 20
+    tape, weights, events = _rtx_replay()
+    cuda = opening_replay(torch.tensor(weights, device=device), torch.tensor(events, device=device), tape, (5,), 0.005)
+    host = tape.run(weights, (5,), annual_borrow=0.005, rebalance_mask=events, long_only=None, defer_unquoted=True)
+    np.testing.assert_allclose(cuda.cpu().numpy(), host.returns, rtol=0, atol=5e-12)
+
+
+def test_gpu_bridge_429_idempotence_fallback_and_verified_cleanup():
+    attempts, delays, deletions = [], [], []
+    allocated = []
+
+    async def call(name, args):
+        if name == "list_runtimes":
+            return {"runtimes": [{"name": value} for value in allocated]}
+        if name == "list_runtime_specs":
+            return {
+                "runtimeSpecs": [
+                    {
+                        "eligible": True,
+                        "key": {
+                            "accelerator": gpu,
+                            "shape": shape,
+                            "variant": "VARIANT_GPU",
+                        },
+                    }
+                    for gpu, shape in SPECS
+                ]
+            }
+        if name == "create_runtime":
+            attempts.append(args)
+            if len(attempts) <= 3:
+                raise ColabFailure("RATE_LIMITED")
+            if len(attempts) <= 5:
+                raise ColabFailure("FAILED_PRECONDITION")
+            allocated.append("runtimes/" + args["runtimeId"])
+            return {"name": allocated[0]}
+        if name == "create_session":
+            return {"name": allocated[0] + "/sessions/" + args["sessionId"]}
+        if name == "execute_code":
+            return {"value": args["code"]}
+        if name in {"delete_session", "delete_runtime"}:
+            deletions.append(name)
+            if name == "delete_runtime":
+                allocated.clear()
+            return {}
+        raise AssertionError(name)
+
+    async def workload(execute):
+        return await execute("training payload")
+
+    async def sleep(delay):
+        delays.append(delay)
+
+    result = asyncio.run(run_workload(workload, call, sleep=sleep))
+    assert attempts[:4] == [attempts[0]] * 4
+    assert [row["runtime"]["runtimeSpec"]["accelerator"] for row in attempts[3:]] == ["H100", "G4", "A100"]
+    assert result["runtime_spec"]["shape"] == "SHAPE_HIGHMEM"
+    assert delays == [15, 30, 60, 3, 3]
+    assert deletions == ["delete_session", "delete_runtime"]
+    assert result["runtimes_after_cleanup"] == [] and result["lease_minutes"] == 60

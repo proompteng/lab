@@ -8,7 +8,7 @@ import json
 import math
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import astuple, dataclass
 from functools import cache
@@ -342,6 +342,48 @@ def _snapshot(book: Book, end: dt.date) -> tuple[float, ...]:
 
 
 def align_factors(dates: Sequence[str], entities: Mapping[str, Sequence[XbrlFact]]) -> np.ndarray:
+    return _align_snapshots(dates, entities, _snapshot, len(FACTORS))
+
+
+def _alpha37_snapshot(book: Book, end: dt.date) -> tuple[float, ...]:
+    ends = sorted(book["assets"])[-16:]
+    previous = {day: prior for prior, day in pairwise(ends) if 60 <= (day - prior).days <= 120}
+
+    def quarter(key, day):
+        return _quarter(book[key], day, previous.get(day)) if day is not None else MISSING
+
+    def assets(day):
+        return book["assets"].get(day, {}).get(None, (0, MISSING))[1]
+
+    roa = {day: _ratio(quarter("income", day), assets(day)) for day in ends}
+    seasonal = {day: value - roa.get(_year_ago(ends, day), MISSING) for day, value in roa.items()}
+    history = [seasonal[day] for day in ends if day < end and math.isfinite(seasonal[day])][-8:]
+    surprise = _ratio(seasonal[end], float(np.std(history, ddof=1))) if len(history) >= 4 else MISSING
+    growth = roa[end] - roa.get(previous.get(end), MISSING)
+    gross, accrual, day = 0.0, 0.0, end
+    for _ in range(4):
+        direct = quarter("gross", day)
+        gross += direct if math.isfinite(direct) else quarter("revenue", day) - quarter("cost", day)
+        accrual += quarter("income", day) - quarter("cash", day)
+        day = previous.get(day)
+    return (
+        surprise,
+        growth,
+        _ratio(gross, assets(end)),
+        _ratio(accrual, (assets(end) + assets(_year_ago(ends, end))) / 2),
+    )
+
+
+def align_alpha37_quality(dates: Sequence[str], entities: Mapping[str, Sequence[XbrlFact]]) -> np.ndarray:
+    return _align_snapshots(dates, entities, _alpha37_snapshot, 4)
+
+
+def _align_snapshots(
+    dates: Sequence[str],
+    entities: Mapping[str, Sequence[XbrlFact]],
+    measure: Callable[[Book, dt.date], tuple[float, ...]],
+    columns: int,
+) -> np.ndarray:
     """A Filed date plus one *complete* following session must elapse before a vintage is usable."""
     sessions = np.array([iso(day) for day in dates], dtype="datetime64[D]")
     if not len(sessions) or (np.diff(sessions).astype(int) <= 0).any() or sessions[-1] > np.datetime64(_cutoff()):
@@ -351,7 +393,7 @@ def align_factors(dates: Sequence[str], entities: Mapping[str, Sequence[XbrlFact
     for cik, facts in entities.items():
         for fact in facts:
             events[fact.filed][(cik, fact.concept, fact.end, fact.start)].append(fact)
-    result = np.full((len(sessions), len(FACTORS)), MISSING)
+    result = np.full((len(sessions), columns), MISSING)
     previous_row = 0
     snapshot = None
 
@@ -382,7 +424,7 @@ def align_factors(dates: Sequence[str], entities: Mapping[str, Sequence[XbrlFact
         if candidates:
             end, _, book = max(candidates, key=lambda item: item[:2])
             if book["assets"][end][None][1] > 0:
-                snapshot = (end, _snapshot(book, end))
+                snapshot = (end, measure(book, end))
         previous_row = active
     carry(len(sessions))
     return result
