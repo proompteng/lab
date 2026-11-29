@@ -235,14 +235,14 @@ def evaluate(pack, inputs, cuda, registered, output):
     gpu, canonical, panel, family, pooled = validate(pack, inputs, cuda)
     study = formal_replays(
         panel,
-        family,
+        family[:, 0],
+        family[PRIMARY_INDEX, COSTS.index(5)],
         registered,
         output,
         gpu["binding"],
         study=ALPHA46,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
-        primary_index=PRIMARY_INDEX,
         policy_parameters=[
             {
                 "architecture": "attention",
