@@ -1,7 +1,15 @@
-import { expect, it } from 'bun:test'
+import { afterEach, expect, it } from 'bun:test'
 import { resolve } from 'node:path'
 
+import { resetKubectlRunner, setKubectlRunner } from '../kube/kubectl'
+import { resetPortForwardStarter, setPortForwardStarter, withKubeSwarmGateway } from '../kube/swarm-tunnel'
+
 const entry = resolve(import.meta.dir, '../index.ts')
+
+afterEach(() => {
+  resetKubectlRunner()
+  resetPortForwardStarter()
+})
 
 it('sends authorized swarm CLI operations to the dedicated gateway and preserves int64 cursors', async () => {
   const requests: Array<{ method: string; path: string; auth: string | null; body?: unknown }> = []
@@ -74,3 +82,155 @@ it('sends authorized swarm CLI operations to the dedicated gateway and preserves
     await server.stop(true)
   }
 }, 30_000)
+
+it('verifies caller RBAC before minting a kube swarm token or starting port-forward', async () => {
+  const calls: string[] = []
+  let portForwardStarted = false
+
+  setKubectlRunner(async (args, options) => {
+    calls.push(`${options.namespace ?? ''}:${args.join(' ')}`)
+    if (args[0] === 'auth' && args[1] === 'can-i') {
+      return { stdout: 'no\n', stderr: '', exitCode: 1 }
+    }
+    throw new Error(`unexpected kubectl call: ${args.join(' ')}`)
+  })
+  setPortForwardStarter(async () => {
+    portForwardStarted = true
+    return { url: 'http://127.0.0.1:18092', close: async () => {} }
+  })
+
+  await expect(
+    withKubeSwarmGateway(
+      {
+        swarmNamespace: 'agents',
+        swarmName: 'hive',
+        verbs: ['get', 'patch'],
+        explicitToken: undefined,
+        options: {},
+      },
+      async () => 'should-not-run',
+    ),
+  ).rejects.toThrow(/Kubernetes RBAC denied get access/)
+
+  expect(calls).toEqual(['agents:auth can-i get swarms.swarm.proompteng.ai/hive --request-timeout=10s'])
+  expect(portForwardStarted).toBe(false)
+})
+
+it('discovers agents-swarm across namespaces, mints short-lived token for cert auth, and closes tunnel on error', async () => {
+  const calls: string[] = []
+  let closed = false
+
+  setKubectlRunner(async (args, options) => {
+    calls.push(`${options.namespace ?? ''}:${args.join(' ')}`)
+    if (args[0] === 'auth' && args[1] === 'can-i') return { stdout: 'yes\n', stderr: '', exitCode: 0 }
+    if (args[0] === 'get' && args[1] === 'svc') {
+      if (options.namespace === 'synthesis') {
+        return {
+          stdout: args[2] === 'agents-swarm' ? '' : JSON.stringify({ items: [] }),
+          stderr: '',
+          exitCode: 0,
+        }
+      }
+      if (args[2] === 'agents-swarm') {
+        return {
+          stdout: JSON.stringify({ metadata: { name: 'agents-swarm' }, spec: { ports: [{ port: 8092 }] } }),
+          stderr: '',
+          exitCode: 0,
+        }
+      }
+      return {
+        stdout: JSON.stringify({
+          items: [{ metadata: { name: 'agents-swarm' }, spec: { ports: [{ port: 8092 }] } }],
+        }),
+        stderr: '',
+        exitCode: 0,
+      }
+    }
+    if (args[0] === 'config' && args[1] === 'view') return { stdout: '', stderr: '', exitCode: 0 }
+    if (args[0] === 'get' && args[1] === 'deploy') {
+      return {
+        stdout: JSON.stringify({ spec: { template: { spec: { serviceAccountName: 'agents-sa' } } } }),
+        stderr: '',
+        exitCode: 0,
+      }
+    }
+    if (args[0] === 'create' && args[1] === 'token') {
+      return { stdout: 'minted-short-lived-token\n', stderr: '', exitCode: 0 }
+    }
+    throw new Error(`unexpected kubectl call: ${args.join(' ')}`)
+  })
+  setPortForwardStarter(async (target) => {
+    expect(target).toEqual({ namespace: 'agents', service: 'agents-swarm', port: 8092 })
+    return {
+      url: 'http://127.0.0.1:49152',
+      close: async () => {
+        closed = true
+      },
+    }
+  })
+
+  await expect(
+    withKubeSwarmGateway(
+      {
+        swarmNamespace: 'synthesis',
+        swarmName: undefined,
+        verbs: ['list'],
+        explicitToken: undefined,
+        options: {},
+      },
+      async ({ url, token }) => {
+        expect(url).toBe('http://127.0.0.1:49152')
+        expect(token).toBe('minted-short-lived-token')
+        throw new Error('simulated gateway failure')
+      },
+    ),
+  ).rejects.toThrow('simulated gateway failure')
+
+  expect(closed).toBe(true)
+  expect(calls).toContain('synthesis:auth can-i list swarms.swarm.proompteng.ai --request-timeout=10s')
+  expect(calls).toContain('agents:create token agents-sa --duration=10m --request-timeout=10s')
+})
+
+it('prefers kubeconfig bearer token over ServiceAccount token minting', async () => {
+  const calls: string[] = []
+  let closed = false
+
+  setKubectlRunner(async (args, options) => {
+    calls.push(`${options.namespace ?? ''}:${args.join(' ')}`)
+    if (args[0] === 'auth' && args[1] === 'can-i') return { stdout: 'yes\n', stderr: '', exitCode: 0 }
+    if (args[0] === 'get' && args[1] === 'svc') {
+      if (args[2] === 'agents-swarm') return { stdout: '', stderr: '', exitCode: 0 }
+      return {
+        stdout: JSON.stringify({
+          items: [{ metadata: { name: 'custom-agents-swarm' }, spec: { ports: [{ port: 8092 }] } }],
+        }),
+        stderr: '',
+        exitCode: 0,
+      }
+    }
+    if (args[0] === 'config' && args[1] === 'view')
+      return { stdout: 'kubeconfig-user-token\n', stderr: '', exitCode: 0 }
+    throw new Error(`unexpected kubectl call: ${args.join(' ')}`)
+  })
+  setPortForwardStarter(async () => ({
+    url: 'http://127.0.0.1:49153',
+    close: async () => {
+      closed = true
+    },
+  }))
+
+  const result = await withKubeSwarmGateway(
+    {
+      swarmNamespace: 'agents',
+      swarmName: 'hive',
+      verbs: ['get'],
+      explicitToken: undefined,
+      options: {},
+    },
+    async ({ token }) => token,
+  )
+
+  expect(result).toBe('kubeconfig-user-token')
+  expect(closed).toBe(true)
+  expect(calls.some((call) => call.includes('create token'))).toBe(false)
+})
