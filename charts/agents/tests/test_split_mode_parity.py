@@ -258,6 +258,14 @@ class SplitModeParityTest(unittest.TestCase):
                     {"value": "5"},
                 )
                 self.assertEqual(
+                    self.env(manifests, COLAB_GATEWAY)["COLAB_CREATE_RUNTIME_PER_MINUTE"],
+                    {"value": "2"},
+                )
+                self.assertEqual(
+                    self.env(manifests, COLAB_GATEWAY)["COLAB_EXECUTE_CODE_PER_MINUTE"],
+                    {"value": "6"},
+                )
+                self.assertEqual(
                     self.env(manifests, COLAB_GATEWAY)["COLAB_QUOTA_PROJECT"],
                     {"value": "proompteng"},
                 )
