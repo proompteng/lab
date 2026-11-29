@@ -34,11 +34,13 @@ def test_training_labels_require_maturity_a_full_mask_and_full_quotes(cadence):
     assert decisions and all(d >= FEATURE_START and (WARMUP - d) % cadence == 0 for d in decisions)
     assert max(decisions) + cadence + 1 < WARMUP - PURGE
     broken = decisions[len(decisions) // 2]
-    bars[broken + 2, 0, 0] = np.nan
-    fit[broken + 2] = False
-    after = training_trajectories(bars, available, fit, WARMUP, cadence=cadence)
-    assert all(not (d <= broken + 2 <= d + cadence + 1) for group in after for d in group)
-    assert any(d > broken + cadence for group in after for d in group)
+    day = broken + 2
+    for quote_gap in (True, False):
+        bars[day, 0, 0] = np.nan if quote_gap else 1
+        fit[day] = quote_gap
+        after = training_trajectories(bars, available, fit, WARMUP, cadence=cadence)
+        assert all(not (d <= day <= d + cadence + 1) for group in after for d in group)
+        assert any(d > broken + cadence for group in after for d in group)
 
 
 def test_isolated_worker_import_excludes_editable_checkout(tmp_path):
@@ -130,3 +132,79 @@ def test_no_cpu_training_or_worker_fallback(tmp_path):
     if not torch.cuda.is_available():
         with pytest.raises(RuntimeError, match="no CPU"):
             run(Path(tmp_path), {})
+
+
+def test_two_occupied_slots_do_not_exhaust_courtesy_retries():
+    import asyncio
+
+    from bayn_research.experiments.alpha42_formal import _matches_accelerator
+    from bayn_research.experiments.run_alpha42 import LEASE_MINUTES, allocate
+
+    spec = {"accelerator": "G4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
+    calls, sleeps = [], []
+    runtime = None
+
+    async def call(name, args):
+        nonlocal runtime
+        calls.append(name)
+        if name == "list_runtimes":
+            if calls.count(name) <= 5:
+                return {"runtimes": [{"name": "runtimes/a"}, {"name": "runtimes/b"}]}
+            return {"runtimes": []}
+        if name == "list_runtime_specs":
+            return {"runtimeSpecs": [{"eligible": True, "key": spec}]}
+        if name == "create_runtime":
+            assert calls[-2] == "list_runtimes"
+            runtime = f"runtimes/{args['runtimeId']}"
+            return {"name": runtime}
+        if name == "create_session":
+            return {"name": f"{runtime}/sessions/bayn"}
+        assert name in {"delete_session", "delete_runtime"}
+        return {}
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    async def workload(_):
+        return {"verified": True}
+
+    receipt = asyncio.run(
+        allocate(workload, call, sleep=sleep, courtesy_seconds=150, allowed_specs={("G4", "SHAPE_STANDARD")})
+    )
+    assert sleeps.count(150) == 5 and calls.count("create_runtime") == 1
+    assert receipt["verified"] and receipt["runtime_spec"] == spec
+    assert receipt["lease_minutes"] == LEASE_MINUTES == 60 and receipt["runtimes_after_cleanup"] == []
+    assert calls[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]
+    assert _matches_accelerator("G4", "NVIDIA RTX PRO 6000 Blackwell Server Edition")
+
+
+def test_filing_shock_keeps_price_only_arms_and_unobservable_prefix():
+    torch = pytest.importorskip("torch")
+    from bayn_research.experiments.alpha46_protocol import XBRL_BOOKS
+    from bayn_research.experiments.alpha46_worker import prefix_evidence
+    from bayn_research.models.alpha46_kelly import Risk, blend_aims, plan
+
+    sessions, assets = 35, len(STOCKS)
+    price = torch.zeros((sessions, len(REGIMES), 2, len(SEEDS), assets), dtype=torch.float64)
+    base = torch.zeros((sessions, assets), dtype=price.dtype)
+    changed = base.clone()
+    changed[12:, ::2] = 1 / assets
+    changed[12:, 1::2] = -1 / assets
+    risk = Risk(
+        torch.ones_like(base, dtype=torch.bool),
+        base.new_full((sessions, 1, assets), assets**-0.5),
+        base.new_zeros((sessions, 2, assets)),
+        base.new_ones((sessions, assets)),
+    )
+    tau = price.new_full((*price.shape[:-1], 1), 0.0005)
+    regimes = [REGIMES.index(arm.regime) for arm in ARMS]
+    mix = price.new_tensor([arm.mix for arm in ARMS])
+
+    def build(quality):
+        raw, band = blend_aims(price, quality, tau, regimes, mix)
+        return plan(raw, band, risk)[0]
+
+    receipt = prefix_evidence(build(base), build(changed), 12)
+    assert receipt["bitwise_prefix"] and receipt["price_only_unchanged"]
+    assert receipt["ensemble_phases_changed"] == len(XBRL_BOOKS)
+    assert receipt["seed_phases_changed"] == len(XBRL_BOOKS) * len(SEEDS)
