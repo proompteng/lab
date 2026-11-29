@@ -152,7 +152,7 @@ test('renders only the exact read-only cluster grants for both standard runner a
   )
 })
 
-test('restricts runner observability traffic to the query proxy and preserves Kubernetes API reachability', () => {
+test('restricts runner observability reads to the query proxy and preserves Kubernetes API reachability', () => {
   const runnerSelector = {
     matchExpressions: [{ key: providerLabel, operator: 'In', values: ['codex', 'google'] }],
   }
@@ -317,6 +317,39 @@ test('restricts runner observability traffic to the query proxy and preserves Ku
   expect(synthesis?.spec?.podSelector).toEqual({
     matchExpressions: [{ key: runUidLabel, operator: 'DoesNotExist' }],
   })
+})
+
+test('allows only Codex AgentRun pods to send OTLP HTTP to the Tempo distributor', () => {
+  const policies = agents.filter(
+    ({ kind, metadata }) => kind === 'NetworkPolicy' && metadata.name === 'codex-runner-tempo-egress',
+  )
+  expect(policies.map(({ metadata }) => metadata.namespace).sort()).toEqual(['agents', 'synthesis'])
+  for (const { spec } of policies) {
+    expect(spec).toEqual({
+      podSelector: {
+        matchLabels: { [providerLabel]: 'codex' },
+        matchExpressions: [{ key: runUidLabel, operator: 'Exists' }],
+      },
+      policyTypes: ['Egress'],
+      egress: [
+        {
+          to: [
+            {
+              namespaceSelector: { matchLabels: { [nsLabel]: 'observability' } },
+              podSelector: {
+                matchLabels: {
+                  'app.kubernetes.io/name': 'tempo',
+                  'app.kubernetes.io/instance': 'observability-tempo-v3',
+                  'app.kubernetes.io/component': 'distributor',
+                },
+              },
+            },
+          ],
+          ports: [{ port: 4318, protocol: 'TCP' }],
+        },
+      ],
+    })
+  }
 })
 
 test('renders a credential-free proxy with explicit GET query paths and a fixed tenant', () => {

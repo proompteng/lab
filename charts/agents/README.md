@@ -420,6 +420,11 @@ metrics:
 The ServiceMonitor scrapes the control-plane metrics Service. With `controllers.enabled: true`, it also scrapes a
 separate controller-only ClusterIP Service so the dashboard receives controller metrics such as queue snapshots.
 
+Set `telemetry.otlpEndpoint` to export controller lifecycle spans over OTLP/HTTP. Set
+`telemetry.runnerTracingEnabled: true` to pass that endpoint to standard Codex Job runners as well.
+Allow egress from those Job pods only to the chosen trace receiver. The runner batches tool and turn spans
+and continues even if the receiver is unavailable.
+
 ### Network Policy
 
 The chart can create a NetworkPolicy, but you must set rules that match your cluster. Start restrictive and explicitly allow Postgres, Kubernetes API, registry, and any external APIs your runners need.

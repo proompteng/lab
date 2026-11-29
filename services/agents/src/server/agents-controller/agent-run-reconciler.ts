@@ -45,7 +45,7 @@ import {
   resolveRunRepository,
 } from './run-utils'
 import {
-  extractRunnerStatusFromJobPods,
+  observeJobRunner,
   mergeAgentRunArtifacts,
   parseRunnerTerminalStatus,
   runnerStatusForAgentRunStatus,
@@ -1435,7 +1435,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       const succeeded = Number(jobStatus.succeeded ?? 0)
       if (succeeded > 0 || isJobComplete(job)) {
         const runnerStatus = jobName
-          ? await extractRunnerStatusFromJobPods(kube, jobNamespace, jobName, ['succeeded', 'failed', 'cancelled'])
+          ? (await observeJobRunner(kube, jobNamespace, jobName, ['succeeded', 'failed', 'cancelled'])).status
           : null
         const runnerOutcome = runnerStatus ? runnerStatusToTerminalOutcome(runnerStatus) : null
         const terminalPhase = runnerOutcome?.phase ?? 'Succeeded'
@@ -1471,12 +1471,13 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         })
         await applyJobTtlAfterStatus(kube, job, jobNamespace, runtimeConfig)
       } else if (isJobFailed(job)) {
-        const runnerStatus = jobName
-          ? await extractRunnerStatusFromJobPods(kube, jobNamespace, jobName, ['failed', 'cancelled'])
-          : null
+        const { status: runnerStatus, podFailure } = jobName
+          ? await observeJobRunner(kube, jobNamespace, jobName, ['failed', 'cancelled'])
+          : { status: null, podFailure: null }
         const runnerOutcome =
           runnerStatus && runnerStatus.status !== 'succeeded' ? runnerStatusToTerminalOutcome(runnerStatus) : null
         const failureDetail =
+          podFailure ??
           runnerOutcome ??
           (await extractProviderAwareJobFailure(kube, jobNamespace, jobName, job, {
             reason: 'JobFailed',
@@ -1484,12 +1485,12 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           }))
         const terminalMessage = failureDetail.message ?? `job ${asString(runtimeRef.name) ?? 'unknown'} failed`
         const updated = upsertCondition(conditions, {
-          type: runnerOutcome?.conditionType ?? 'Failed',
+          type: podFailure ? 'Failed' : (runnerOutcome?.conditionType ?? 'Failed'),
           status: 'True',
           reason: failureDetail.reason,
           message: terminalMessage,
         })
-        const terminalPhase = runnerOutcome?.phase ?? 'Failed'
+        const terminalPhase = podFailure ? 'Failed' : (runnerOutcome?.phase ?? 'Failed')
         const runnerArtifacts = runnerStatus ? runnerStatusOutputArtifacts(runnerStatus) : []
         logTerminalOutcome(terminalPhase, failureDetail.reason, terminalMessage)
         await setStatus(kube, agentRun, {
