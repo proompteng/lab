@@ -223,6 +223,25 @@ const buildJobResources = (
   }
 }
 
+const isPositiveIntegerQuantity = (quantity: string | undefined) =>
+  typeof quantity === 'string' && /^[1-9]\d*$/.test(quantity.trim())
+
+const requestsNvidiaGpu = (resources: { requests?: Record<string, string>; limits?: Record<string, string> }) =>
+  isPositiveIntegerQuantity(resources.limits?.['nvidia.com/gpu']) ||
+  isPositiveIntegerQuantity(resources.requests?.['nvidia.com/gpu'])
+
+const ensureNvidiaGpuToleration = (tolerations: unknown[] | null) => {
+  const existing = tolerations ? [...tolerations] : []
+  const hasGpuToleration = existing.some((entry) => {
+    const record = asRecord(entry)
+    return record?.key === 'nvidia.com/gpu' && (record.effect === undefined || record.effect === 'NoSchedule')
+  })
+  if (!hasGpuToleration) {
+    existing.push({ effect: 'NoSchedule', key: 'nvidia.com/gpu', operator: 'Exists' })
+  }
+  return existing
+}
+
 const buildProviderSecretEnv = (providerSpec: Record<string, unknown>): EnvVar[] => {
   const secretEnv = resolveProviderSecretEnv(providerSpec)
   return secretEnv
@@ -1073,6 +1092,8 @@ export const submitJobRun = async (
   if (existingJobRef) return existingJobRef
 
   const resources = buildJobResources(workload, provider, runtimeConfig)
+  const usesNvidiaGpu = requestsNvidiaGpu(resources)
+  const effectiveTolerations = usesNvidiaGpu ? ensureNvidiaGpuToleration(tolerations) : tolerations
   const memoryLimit = resources.limits?.memory
   const memoryLimitBytes = usesStandardRunner ? resourceQuantityBytes(memoryLimit) : 0
   const tmpfs = (sizeGiB: number) => ({
@@ -1092,9 +1113,15 @@ export const submitJobRun = async (
   const diskScratch: string[] = []
 
   if (usesStandardRunner) {
+    const workspaceScratchGiB =
+      usesNvidiaGpu &&
+      useDiskScratch &&
+      resourceQuantityBytes(resources.limits?.['ephemeral-storage']) >= 48 * GIB_BYTES
+        ? 24
+        : 16
     const declaredMounts = [...volumeMounts, ...(vcsRuntime?.volumeMounts ?? [])]
     for (const [suffix, mountPath, sizeGiB] of [
-      ['scratch-workspace', '/workspace', 16],
+      ['scratch-workspace', '/workspace', workspaceScratchGiB],
       ['scratch-tmp', '/tmp', 6],
       ['scratch-bun-cache', '/opt/bun/install/cache', 8],
     ] as const) {
@@ -1468,11 +1495,14 @@ export const submitJobRun = async (
     volumes: volumes.map((volume) => ({ name: volume.name, ...volume.spec })),
   }
 
+  if (usesNvidiaGpu) {
+    jobPodSpec.runtimeClassName = 'nvidia'
+  }
   if (nodeSelector && Object.keys(nodeSelector).length > 0) {
     jobPodSpec.nodeSelector = nodeSelector
   }
-  if (tolerations && tolerations.length > 0) {
-    jobPodSpec.tolerations = tolerations
+  if (effectiveTolerations && effectiveTolerations.length > 0) {
+    jobPodSpec.tolerations = effectiveTolerations
   }
   if (topologySpreadConstraints && topologySpreadConstraints.length > 0) {
     jobPodSpec.topologySpreadConstraints = topologySpreadConstraints

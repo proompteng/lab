@@ -912,6 +912,34 @@ describe('Kargo direct-push GitOps contract', () => {
     expect(git?.excludePaths).toEqual(excludePaths)
   })
 
+  it('withholds all five Agents aliases until the Nix receipts, rendered values and Anypi succeed', () => {
+    const values = agentsBuildWorkflow.jobs['write-values']
+    const publish = agentsBuildWorkflow.jobs['publish-kargo-receipts']
+    expect(values.needs).toEqual(['controller-image', 'control-plane-image', 'agents-shell-image', 'runner-image'])
+    expect(publish.needs).toEqual(['write-values', 'anypi-image'])
+    for (const job of [values, publish]) {
+      expect(job.if).toBe(
+        "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'",
+      )
+      expect(job['continue-on-error']).toBeUndefined()
+    }
+    expect(values.steps.at(-1)).toMatchObject({
+      uses: 'actions/upload-artifact@v6',
+      with: { name: 'agents-values', 'if-no-files-found': 'error' },
+    })
+    expect(values.steps.at(-1).if).toBeUndefined()
+    expect(values.steps.at(-1)['continue-on-error']).toBeUndefined()
+    expect(publish.steps.at(-2)).toMatchObject({
+      id: 'anypi-receipt',
+      run: expect.stringContaining('--defer-kargo-tag'),
+    })
+    expect(
+      publish.steps.at(-1).run.match(/^\s*publish_receipt "\$\{[A-Z_]+_IMAGE\}" "\$\{[A-Z_]+_REFERENCE\}"$/gm),
+    ).toHaveLength(5)
+    expect(publish.steps.at(-1).if).toBeUndefined()
+    expect(publish.steps.at(-1)['continue-on-error']).toBeUndefined()
+  })
+
   it('pairs promoted Redis bootstrap selection with the matching publisher and Warehouse', () => {
     for (const [name, workflowPath] of [
       ['buzz', '.github/workflows/buzz-relay-build-push.yml'],

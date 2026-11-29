@@ -60,9 +60,9 @@ spec:
             - name: UI_PORT
               value: '8080'
             - name: JANGAR_SOURCE_HEAD_SHA
-              value: f56d6ff0a5527f6bd6aa53a37bd2f84b0302ff0c
+              value: 30eae1df99a99686e89872d0aaa01e84d9f01465
             - name: JANGAR_GITOPS_REVISION
-              value: f56d6ff0a5527f6bd6aa53a37bd2f84b0302ff0c
+              value: 30eae1df99a99686e89872d0aaa01e84d9f01465
             - name: JANGAR_HTTP_IDLE_TIMEOUT_SECONDS
               value: '120'
             - name: JANGAR_CONTROL_PLANE_STATUS_CACHE_TTL_MS
@@ -124,7 +124,7 @@ spec:
             - name: JANGAR_WHITEPAPER_OUTPUT_FETCH_DELAY_MS
               value: '5000'
             - name: JANGAR_MODELS
-              value: gpt-6.2-sol,qwen38-flamingo
+              value: gpt-6.2-sol,qwen38-flash-next-flamingo
             - name: JANGAR_DEFAULT_MODEL
               value: gpt-6.2-sol
             - name: JANGAR_GIT_LOCK_RETRY_ATTEMPTS
@@ -352,17 +352,17 @@ spec:
             - name: ATLAS_CODE_SEARCH_STATEMENT_TIMEOUT_MS
               value: '5000'
             - name: JANGAR_SOURCE_CI_RUN_ID
-              value: "46237037134"
+              value: "46243764785"
             - name: JANGAR_SOURCE_CI_CONCLUSION
               value: success
             - name: JANGAR_MANIFEST_IMAGE_DIGEST
-              value: sha256:65ade544f130aa5a593a5593711553962a0d1f0113caa9cea0193627fa56d2f6
+              value: sha256:4330ec9a93f0138945cc0d0256a1157c62d0e5a3c8dbe1740448e42203ec592f
             - name: JANGAR_SERVING_BUILD_COMMIT
-              value: f56d6ff0a5527f6bd6aa53a37bd2f84b0302ff0c
+              value: 30eae1df99a99686e89872d0aaa01e84d9f01465
             - name: JANGAR_SERVING_IMAGE_DIGEST
-              value: sha256:65ade544f130aa5a593a5593711553962a0d1f0113caa9cea0193627fa56d2f6
+              value: sha256:4330ec9a93f0138945cc0d0256a1157c62d0e5a3c8dbe1740448e42203ec592f
             - name: JANGAR_FLAMINGO_MODEL
-              value: qwen38-flamingo
+              value: qwen38-flash-next-flamingo
             - name: JANGAR_FLAMINGO_REASONING_EFFORT
               value: xhigh
           ports:

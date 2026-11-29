@@ -26,7 +26,7 @@ data:
   PAPERLESS_AI_ENABLED: "true"
   PAPERLESS_AI_LLM_BACKEND: openai-like
   PAPERLESS_AI_LLM_ENDPOINT: http://flamingo.flamingo.svc.cluster.local/v1
-  PAPERLESS_AI_LLM_MODEL: qwen38-flamingo
+  PAPERLESS_AI_LLM_MODEL: qwen38-flash-next-flamingo
   PAPERLESS_AI_LLM_API_KEY: flamingo-local
   PAPERLESS_AI_LLM_REQUEST_TIMEOUT: "180"
   PAPERLESS_AI_LLM_CONTEXT_SIZE: "8192"

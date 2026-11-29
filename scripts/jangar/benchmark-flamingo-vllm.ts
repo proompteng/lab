@@ -197,8 +197,8 @@ const failOnGate = (args.get('fail-on-gate') ?? process.env.FLAMINGO_BENCH_FAIL_
 const kubeContext = args.get('context') ?? process.env.KUBE_CONTEXT ?? 'galactic-tailscale'
 const namespace = args.get('namespace') ?? process.env.FLAMINGO_NAMESPACE ?? 'flamingo'
 const deployment = args.get('deployment') ?? process.env.FLAMINGO_DEPLOYMENT ?? 'flamingo'
-const model = args.get('model') ?? process.env.FLAMINGO_MODEL ?? 'qwen38-flamingo'
-const tokenizer = args.get('tokenizer') ?? process.env.FLAMINGO_BENCH_TOKENIZER ?? 'nvidia/Qwen3.8-27B-NVFP4'
+const model = args.get('model') ?? process.env.FLAMINGO_MODEL ?? 'qwen38-flash-next-flamingo'
+const tokenizer = args.get('tokenizer') ?? process.env.FLAMINGO_BENCH_TOKENIZER ?? 'nvidia/Qwen3.8-Flash-Next-NVFP4'
 const baseUrl = (
   args.get('base-url') ??
   process.env.FLAMINGO_BASE_URL ??
@@ -788,15 +788,15 @@ export function buildGateChecks(summary: RunSummary, baseline?: RunSummary): Gat
     threshold: 'none',
   })
   checks.push({
-    name: '/v1/models exposes only qwen38-flamingo',
-    ok: ids.length === 1 && ids[0] === 'qwen38-flamingo',
+    name: '/v1/models exposes only qwen38-flash-next-flamingo',
+    ok: ids.length === 1 && ids[0] === 'qwen38-flash-next-flamingo',
     actual: ids.join(','),
-    threshold: 'qwen38-flamingo',
+    threshold: 'qwen38-flash-next-flamingo',
   })
   checks.push({
     name: '/v1/models max_model_len is 262144',
-    ok: modelMaxLen(summary.models, 'qwen38-flamingo') === 262144,
-    actual: modelMaxLen(summary.models, 'qwen38-flamingo'),
+    ok: modelMaxLen(summary.models, 'qwen38-flash-next-flamingo') === 262144,
+    actual: modelMaxLen(summary.models, 'qwen38-flash-next-flamingo'),
     threshold: 262144,
   })
   checks.push({ name: 'all chat smokes succeeded', ok: smokeFailures === 0, actual: smokeFailures, threshold: 0 })
