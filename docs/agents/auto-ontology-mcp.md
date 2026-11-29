@@ -102,6 +102,7 @@ gateway API key with them. Bayn execution policy and identities are unchanged.
    `/root/.gemini/config/mcp_config.json`.
    The [AnyPi AgentProvider](../../argocd/applications/agents/anypi-agentprovider.yaml) uses
    `anypi-auto-ontology-runner` and points the Pi client at the projected token file.
+   AnyPi disables the default Kubernetes API token.
 
 ## Verify and roll back
 
