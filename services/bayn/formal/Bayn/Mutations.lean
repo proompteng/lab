@@ -24,6 +24,7 @@ structure MutationAuthoritySnapshot where
   generationHash : String
   generationMaximum : Option AuthorityLevel
   generationAccountId : Option String
+  systemRecovery : Bool
   deriving Repr
 
 def mutationAuthority (snapshot : Option MutationAuthoritySnapshot) (operation : MutationOperationKind)
@@ -32,7 +33,8 @@ def mutationAuthority (snapshot : Option MutationAuthoritySnapshot) (operation :
   | none => none
   | some authority =>
     let permitted := match operation with
-      | .submit => decide (authority.effective = .execution ∧ authority.kill = .clear) || closeOnly
+      | .submit => decide (authority.effective = .execution ∧ authority.kill = .clear) ||
+          (closeOnly && authority.systemRecovery && decide (authority.effective = .observe ∧ authority.kill = .active))
       | .cancel => decide (authority.effective = .execution ∨ authority.kill = .active)
     if authority.maximum = .execution ∧ authority.generationMaximum = some .execution ∧ permitted = true then
       authority.generationAccountId.map (fun account => (account, authority.generationHash))
@@ -53,6 +55,11 @@ theorem killed_authority_cannot_admit_ordinary_submit (a : MutationAuthoritySnap
     mutationAuthority (some a) .submit false = none := by
   simp [mutationAuthority, h]
 
+theorem operator_halt_cannot_admit_close_submit (a : MutationAuthoritySnapshot)
+    (killed : a.kill = .active) (operator : a.systemRecovery = false) :
+    mutationAuthority (some a) .submit true = none := by
+  simp [mutationAuthority, killed, operator]
+
 theorem observe_generation_cannot_admit (a : MutationAuthoritySnapshot) (operation : MutationOperationKind)
     (closeOnly : Bool) (h : a.generationMaximum = some .observe) :
     mutationAuthority (some a) operation closeOnly = none := by
@@ -65,7 +72,8 @@ theorem admitted_mutation_retains_generation (a : MutationAuthoritySnapshot) (op
   cases operation <;> cases accountBinding : a.generationAccountId <;> simp_all [mutationAuthority]
 
 theorem restricted_authority_retains_bounded_close_and_cancel :
-    let a : MutationAuthoritySnapshot := ⟨.execution, .observe, .active, "generation", some .execution, some "account"⟩
+    let a : MutationAuthoritySnapshot :=
+      ⟨.execution, .observe, .active, "generation", some .execution, some "account", true⟩
     mutationAuthority (some a) .submit false = none ∧
     mutationAuthority (some a) .submit true = some ("account", "generation") ∧
     mutationAuthority (some a) .cancel false = some ("account", "generation") := by decide

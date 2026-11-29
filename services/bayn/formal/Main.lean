@@ -207,7 +207,8 @@ def readMutationAuthority (json : Json) : Except String MutationAuthoritySnapsho
     kill,
     generationHash := ← json.getObjValAs? String "generationHash",
     generationMaximum := ← readOptionalField json "generationMaximum" readAuthorityLevel,
-    generationAccountId := ← readOptionalField json "generationAccountId" Json.getStr?
+    generationAccountId := ← readOptionalField json "generationAccountId" Json.getStr?,
+    systemRecovery := ← json.getObjValAs? Bool "systemRecovery"
   }
 
 def readExecutionStrategy (json : Json) : Except String ExecutionStrategyIdentity := do
