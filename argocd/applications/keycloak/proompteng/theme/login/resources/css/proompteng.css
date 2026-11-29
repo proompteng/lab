@@ -189,3 +189,70 @@
   width: 18px;
   height: 18px;
 }
+
+/* Passkey conditional UI button + "Try another way" chooser */
+.proompteng-login a#authenticateWebAuthnButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 12px;
+  padding: 10px 16px;
+  border-radius: 12px;
+  border: 1px solid #ffffff29;
+  background: #ffffff0f;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.proompteng-login a#authenticateWebAuthnButton:hover {
+  background: #ffffff1c;
+  border-color: #7aa2f780;
+}
+
+.proompteng-login #kc-select-credential-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.proompteng-login .select-auth-box-parent {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid #ffffff1f;
+  background: #ffffff0a;
+  color: #fff;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.proompteng-login .select-auth-box-parent:hover {
+  background: #ffffff17;
+  border-color: #7aa2f780;
+}
+
+.proompteng-login .select-auth-box-headline {
+  font-size: 14px;
+  font-weight: 600;
+  color: #fff;
+}
+
+.proompteng-login .select-auth-box-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: #ffffff99;
+}
+
+.proompteng-login #kc-select-try-another-way-form {
+  margin-top: 12px;
+}
