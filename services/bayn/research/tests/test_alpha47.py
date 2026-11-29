@@ -153,3 +153,60 @@ assert Path(worker.__file__).is_relative_to({str(tmp_path)!r})
 assert len(worker.LABELS) == 12
 """
     subprocess.run([sys.executable, "-I", "-c", probe], check=True)
+
+
+def test_canonical_review_pack_admits_only_equity_prices(tmp_path):
+    pytest.importorskip("torch")
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from bayn_research.data.alpha34_equities import STOCKS
+    from bayn_research.experiments.alpha47_worker import canonical_pack
+    from bayn_research.models.alpha42_features import WARMUP
+    from bayn_research.playground.dev_pack import load_daily, open_pack, sha256_file
+
+    dates = np.arange("2016-01-04", "2018-01-01", dtype="datetime64[D]")[: WARMUP + 4].astype(str)
+    panel = SimpleNamespace(
+        dates=dates, stocks=np.ones((len(dates), len(STOCKS), 6)), baseline=np.zeros((len(dates), 2))
+    )
+    witness = tmp_path / "calendar.parquet"
+    pq.write_table(pa.table({"timestamp": [f"{dates[WARMUP]}T14:30:00Z"]}), witness)
+    binding = {"pack_sha256": "a" * 64, "calendar_sha256": sha256_file(witness)}
+    path = canonical_pack(tmp_path, panel, binding)
+    pack = open_pack(path, path.name)
+    daily = load_daily(pack)
+    np.testing.assert_equal(daily["equity_dates"], dates[WARMUP:])
+    assert daily["equity_symbols"].tolist() == list(STOCKS)
+    assert not np.isfinite(daily["crypto_bars"]).any()
+    assert pq.read_schema(path / "intraday.parquet").names == ["timestamp"]
+
+
+def test_formal_workload_validation_rejects_missing_draws_or_lookahead():
+    from bayn_research.experiments.alpha47_formal import verify_run_row
+
+    row = {
+        "fitting": {
+            "warmup_decisions": 27,
+            "last_warmup_decision_index": 515,
+            "refit_decisions": [2],
+            "final_tau_bp": [[25] * 5, [25] * 5],
+        },
+        "constraints": {"gross": 1, "dollar": 0, "sector_beta": 0, "unavailable": 0, "diagonal_share": 0.1},
+        "bootstrap": {
+            "draws": 20_000,
+            "mean_block": 20,
+            "seed": 4759,
+            "sessions": 760,
+            "costs": [5, 10],
+            "pooled_and_native_family_sizes": [12, 120],
+            "phase_pooled_arms": {"white_rc_p": [0.1, 0.1], "hansen_spa_p": [0.1, 0.1]},
+            "all_native_phases": {"white_rc_p": [0.1, 0.1], "hansen_spa_p": [0.1, 0.1]},
+        },
+    }
+    verify_run_row(row, 760)
+    row["bootstrap"]["draws"] = 19_999
+    with pytest.raises(ValueError, match="resampling evidence"):
+        verify_run_row(row, 760)
+    row["fitting"]["last_warmup_decision_index"] = 525
+    with pytest.raises(ValueError, match="causal expert training"):
+        verify_run_row(row, 760)
