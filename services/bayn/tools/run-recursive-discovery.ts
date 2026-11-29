@@ -43,6 +43,13 @@ const DiscoveryCliInputSchema = Schema.fromJsonString(
     incumbentSleeveReturns: Schema.Array(Schema.Array(Schema.Finite)),
     incumbentPortfolioReturns: Schema.Array(Schema.Finite),
     totalTrialsEvaluated: Schema.Int.check(Schema.isGreaterThan(0)),
+    cpcvDesign: Schema.optional(
+      Schema.Struct({
+        testGroups: Schema.Literals([2, 3]),
+        purgeBars: PositiveIntegerSchema,
+        embargoBars: PositiveIntegerSchema,
+      }),
+    ),
     trialSharpeVariance: Schema.optional(PositiveFiniteSchema),
     prospectiveReturnDiffsMicros: Schema.optional(Schema.Array(Schema.String)),
     cohortPeerSelectorEValues: Schema.optional(Schema.Array(EBhCandidateSchema)),
@@ -308,6 +315,7 @@ const runEvaluation = (inputFile: string, registryPath: string) =>
         incumbentSleeveReturns: decoded.incumbentSleeveReturns,
         incumbentPortfolioReturns: decoded.incumbentPortfolioReturns,
         totalTrialsEvaluated: decoded.totalTrialsEvaluated,
+        ...(decoded.cpcvDesign === undefined ? {} : { cpcvDesign: decoded.cpcvDesign }),
         ...(decoded.trialSharpeVariance === undefined ? {} : { trialSharpeVariance: decoded.trialSharpeVariance }),
         ...(decoded.prospectiveReturnDiffsMicros === undefined
           ? {}

@@ -514,6 +514,37 @@ describe('createColabRuntimePolicy security isolation', () => {
     expect(fallback.structuredContent).toEqual({ name: `runtimes/${prefixA}rt2` })
   })
 
+  it('releases an unrecognized create_runtime tool_error immediately when get_runtime confirms NOT_FOUND', async () => {
+    let attempt = 0
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes')
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      if (name === 'get_runtime') {
+        return { isError: true, content: [{ type: 'text', text: 'NOT_FOUND: runtime does not exist' }] }
+      }
+      if (name === 'create_runtime') {
+        attempt += 1
+        if (attempt === 1) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'INTERNAL: backend assignment failed for A100' }],
+          }
+        }
+        const payload = { name: `runtimes/${String(args.runtimeId)}` }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 1)
+
+    const failed = await call('create_runtime', { runtime: { accelerator: 'A100' }, runtimeId: 'rt1' }, context(), runA)
+    expect(failed.isError).toBe(true)
+
+    const fallback = await call('create_runtime', { runtime: { accelerator: 'L4' }, runtimeId: 'rt2' }, context(), runA)
+    expect(fallback.isError).toBeUndefined()
+    expect(fallback.structuredContent).toEqual({ name: `runtimes/${prefixA}rt2` })
+  })
+
   it('expires unobserved reservations absent from list_runtimes after the grace TTL', async () => {
     let clock = 1_000
     let attempt = 0

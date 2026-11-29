@@ -591,6 +591,20 @@ export const createColabRuntimePolicy = (
       // A retry rejection (e.g. HTTP 429/401 or error) does not cancel an original in-flight creation at Google;
       // retain the uncertain reservation so the concurrency cap cannot be exceeded.
       rejected = !isRetry && creationRejectedResult(result)
+      if (!isRetry && result.isError && !rejected) {
+        try {
+          const probe = await upstream.callTool(
+            'get_runtime',
+            { name: resource },
+            token,
+            context,
+            COLAB_DISCOVERY_TIMEOUT_MS,
+          )
+          if (isNotFoundResult(probe)) rejected = true
+        } catch {
+          // Keep the conservative unobserved reservation if NOT_FOUND cannot be confirmed.
+        }
+      }
     } catch (error) {
       if (error instanceof ColabError && error.creationRejected) {
         rejected = !isRetry

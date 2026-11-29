@@ -43,7 +43,6 @@ export const MarginOrthogonalityInputSchema = Schema.Struct({
   portfolioVolMicros: PositiveMicrosSchema,
   corrMicros: SignedMicrosSchema,
 })
-export type MarginOrthogonalityInput = typeof MarginOrthogonalityInputSchema.Type
 
 export const CapacityInputSchema = Schema.Struct({
   scale: PositiveMicrosSchema,
@@ -51,7 +50,6 @@ export const CapacityInputSchema = Schema.Struct({
   impactCoeffMicros: UnsignedMicrosSchema,
   participationMicros: UnsignedMicrosSchema,
 })
-export type CapacityInput = typeof CapacityInputSchema.Type
 
 /** Exact ceiling equity floor `ceil(peak * (scale - maxDrawdownMicros) / scale)`. Matches `Bayn.drawdownBarrierFloor`. */
 export const drawdownBarrierFloor = (scale: bigint, peak: bigint, maxDrawdownMicros: bigint): bigint => {
