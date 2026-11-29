@@ -199,49 +199,67 @@ def read_panel(path: Path) -> Panel:
     )
 
 
-def lag(x: np.ndarray, count: int = 1) -> np.ndarray:
-    output = np.full(x.shape, np.nan)
+def lag(x, count: int = 1, *, xp=np):
+    output = xp.full_like(x, np.nan)
     output[count:] = x[:-count]
     return output
 
 
-def rolling_sum(x: np.ndarray, window: int) -> np.ndarray:
-    prefix = np.concatenate((np.zeros_like(x[:1]), np.cumsum(x, axis=0)))
-    output = prefix[1:].copy()
+def rolling_sum(x, window: int, *, xp=np):
+    prefix = xp.concatenate((xp.zeros_like(x[:1]), xp.cumsum(x, axis=0)))
+    output = prefix[1:].copy() if xp is np else prefix[1:].clone()
     output[window:] -= prefix[1:-window]
     return output
 
 
-def rolling_mean(x: np.ndarray, window: int, *, minimum_fraction: float = 0.8) -> np.ndarray:
-    valid = np.isfinite(x)
-    count = rolling_sum(valid.astype(float), window)
-    total = rolling_sum(np.where(valid, x, 0), window)
-    return np.divide(total, count, out=np.full_like(total, np.nan), where=count >= np.ceil(minimum_fraction * window))
+def rolling_mean(x, window: int, *, minimum_fraction: float = 0.8, xp=np):
+    valid = xp.isfinite(x)
+    count = rolling_sum(valid * 1.0 if xp is np else valid.to(x.dtype), window, xp=xp)
+    total = rolling_sum(xp.where(valid, x, 0), window, xp=xp)
+    return divide(total, count, count >= np.ceil(minimum_fraction * window), xp=xp)
 
 
-def rolling_vol(x: np.ndarray, window: int) -> np.ndarray:
-    return np.sqrt(np.maximum(rolling_mean(x**2, window) - rolling_mean(x, window) ** 2, 0))
+def divide(value, denominator, valid, *, xp=np):
+    if xp is np:
+        return np.divide(value, denominator, out=np.full_like(value, np.nan), where=valid)
+    return xp.where(valid, value / denominator, np.nan)
 
 
-def loadings(stock: np.ndarray, spy: np.ndarray, sector: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def rolling_vol(x, window: int, *, xp=np):
+    variance = rolling_mean(x**2, window, xp=xp) - rolling_mean(x, window, xp=xp) ** 2
+    return np.sqrt(np.maximum(variance, 0)) if xp is np else xp.sqrt(variance.clamp_min(0))
+
+
+def loadings(stock, spy, sector, *, xp=np):
     # Align observations per ticker. Regressions used for residual t end at t-1; trading beta
     # estimated through close t is used only for the next open.
-    y, x, s = (np.where(np.isfinite(stock + spy + sector), arr, np.nan) for arr in (stock, spy, sector))
-    mean_y, mean_x, mean_s = (rolling_mean(a, LOOKBACK) for a in (y, x, s))
+    y, x, s = (xp.where(xp.isfinite(stock + spy + sector), arr, np.nan) for arr in (stock, spy, sector))
+    mean_y, mean_x, mean_s = (rolling_mean(a, LOOKBACK, xp=xp) for a in (y, x, s))
 
     def cov(a, b, ma, mb):
-        return rolling_mean(a * b, LOOKBACK) - ma * mb
+        return rolling_mean(a * b, LOOKBACK, xp=xp) - ma * mb
 
     xx, ss = cov(x, x, mean_x, mean_x), cov(s, s, mean_s, mean_s)
     xs, xy, sy = cov(x, s, mean_x, mean_s), cov(x, y, mean_x, mean_y), cov(s, y, mean_s, mean_y)
     determinant = xx * ss - xs**2
     valid = (xx > 1e-8) & (ss > 1e-8) & (determinant > 1e-4 * xx * ss)
-    market = np.divide(xy * ss - sy * xs, determinant, out=np.full_like(stock, np.nan), where=valid)
-    gics = np.divide(sy * xx - xy * xs, determinant, out=np.full_like(stock, np.nan), where=valid)
+    market = divide(xy * ss - sy * xs, determinant, valid, xp=xp)
+    gics = divide(sy * xx - xy * xs, determinant, valid, xp=xp)
     intercept = mean_y - market * mean_x - gics * mean_s
-    residual = y - lag(intercept) - x * lag(market) - s * lag(gics)
-    beta = np.divide(xy, xx, out=np.full_like(stock, np.nan), where=xx > 1e-8)
+    residual = y - lag(intercept, xp=xp) - x * lag(market, xp=xp) - s * lag(gics, xp=xp)
+    beta = divide(xy, xx, xx > 1e-8, xp=xp)
     return residual, beta
+
+
+def leave_one_out(close_return, *, xp=np):
+    sector = xp.full_like(close_return, np.nan)
+    for columns in SECTOR_COLUMNS.values():
+        roi = close_return[:, columns]
+        finite = xp.isfinite(roi)
+        values = xp.where(finite, roi, 0)
+        counts = finite.sum(axis=1, keepdims=True) - (finite if xp is np else finite.to(xp.int64))
+        sector[:, columns] = divide(values.sum(axis=1, keepdims=True) - values, counts, counts > 0, xp=xp)
+    return sector
 
 
 @dataclass(frozen=True)
@@ -261,15 +279,7 @@ def features(stocks: np.ndarray, etfs: np.ndarray, etf_symbols: tuple[str, ...],
     close_return = log_close - lag(log_close)
     etf_close = np.log(etfs[..., 3])
     etf_return = etf_close - lag(etf_close)
-    sector = np.full_like(close_return, np.nan)
-    for columns in SECTOR_COLUMNS.values():
-        roi = close_return[:, columns]
-        finite = np.isfinite(roi)
-        values = np.where(finite, roi, 0)
-        counts = finite.sum(axis=1, keepdims=True) - finite
-        sector[:, columns] = np.divide(
-            values.sum(axis=1, keepdims=True) - values, counts, out=np.full_like(roi, np.nan), where=counts > 0
-        )
+    sector = leave_one_out(close_return)
     spy = etf_return[:, etf_symbols.index("SPY"), None]
     residual, beta = loadings(close_return, spy, sector)
     available = np.isfinite(close_return) & np.isfinite(beta)
