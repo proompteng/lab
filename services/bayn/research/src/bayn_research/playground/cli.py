@@ -67,7 +67,20 @@ def main() -> None:
     colab = commands.add_parser("colab-kit", help="run a verified dev payload with scoped GPU lifecycle")
     _pack_options(colab)
     colab.add_argument("--program", type=Path, help="Python source defining run(daily, device); never embed data")
-    colab.add_argument("--accelerator", default="L4")
+    colab.add_argument("--accelerator", default="L4", help="exact device, or auto for eligible A100, L4, then T4")
+    colab.add_argument("--lease-minutes", type=int, help="runtime lease, 1..60 minutes (default 30)")
+    colab.add_argument(
+        "--chunk-bytes", type=int, help="raw bytes per chunk (default 180 KiB; larger needs a 4 MiB gateway)"
+    )
+    colab.add_argument(
+        "--chunk-pause-every", type=int, help="pause after this many chunks in long transfers (default 6)"
+    )
+    colab.add_argument("--chunk-pause-seconds", type=int, help="seconds per pause, 0 disables pacing (default 10)")
+    colab.add_argument(
+        "--extra-npz",
+        type=Path,
+        help="dev-only NPZ, up to 64 MiB: ISO dates and session-major numeric tensors exposed as daily['extra']",
+    )
     colab.add_argument("--repetitions", type=int, default=3)
     colab.add_argument("--output", type=Path, help="write the receipt to a new file")
     colab.add_argument("--emit", type=Path, help="emit launcher and chunks for manual MCP, without creating a runtime")
@@ -85,6 +98,10 @@ def main() -> None:
     eval_parser.add_argument("--experiment-id")
     eval_parser.add_argument("--hypothesis")
     eval_parser.add_argument("--output", type=Path)
+
+    formal = commands.add_parser("formal-eval", help="run the unchanged TypeScript gates on dated return arrays")
+    formal.add_argument("input", type=Path, help="private JSON with the birth manifest, calendar, and aligned returns")
+    formal.add_argument("--output", type=Path, help="write the exact TypeScript evaluation JSON to a new file")
 
     store = commands.add_parser("store", help="record an archive evaluation receipt in the research audit database")
     store.add_argument("receipt", type=Path)
@@ -110,15 +127,28 @@ def _run(args: argparse.Namespace) -> None:
         pack = _pack(args)
         _write_json({"path": str(pack.path.resolve()), "sha256": pack.sha256, **pack.manifest})
     elif args.command == "colab-kit":
-        from bayn_research.playground.colab_runner import emit_payload, payload_for, run_on_bridge
+        from bayn_research.playground.colab_runner import (
+            DEFAULT_LEASE_MINUTES,
+            emit_payload,
+            payload_for,
+            run_on_bridge,
+        )
 
         pack = _pack(args)
         program = args.program.read_text(encoding="utf-8") if args.program is not None else None
-        payload = payload_for(pack, program, repetitions=args.repetitions)
+        transfer = {
+            name: value
+            for name in ("chunk_bytes", "chunk_pause_every", "chunk_pause_seconds")
+            if (value := getattr(args, name)) is not None
+        }
+        payload = payload_for(pack, program, repetitions=args.repetitions, extra_npz=args.extra_npz, **transfer)
         if args.emit:
             _write_json(emit_payload(payload, args.emit), args.output)
         else:
-            _write_json(asyncio.run(run_on_bridge(payload, accelerator=args.accelerator)), args.output)
+            lease = DEFAULT_LEASE_MINUTES if args.lease_minutes is None else args.lease_minutes
+            _write_json(
+                asyncio.run(run_on_bridge(payload, accelerator=args.accelerator, lease_minutes=lease)), args.output
+            )
     elif args.command == "evaluate":
         import numpy as np
 
@@ -153,6 +183,15 @@ def _run(args: argparse.Namespace) -> None:
             ),
             args.output,
         )
+    elif args.command == "formal-eval":
+        from bayn_research.playground.formal_gate import formal_evaluate
+
+        evaluation = formal_evaluate(args.input)
+        if args.output is None:
+            sys.stdout.buffer.write(evaluation)
+        else:
+            with args.output.open("xb") as handle:
+                handle.write(evaluation)
     else:
         from psycopg import Error as DatabaseError
 

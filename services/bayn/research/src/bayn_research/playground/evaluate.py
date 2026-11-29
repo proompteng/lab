@@ -166,6 +166,13 @@ def _normalize_sides(weights: np.ndarray, scaled: np.ndarray) -> np.ndarray:
 
 
 def _stress(replay, weights, mask, returns, symbols, base, path, phase_period):
+    def simulate_stress(w, m) -> PortfolioPath | dict:
+        try:
+            return _simulate(replay, w, m, FOLD_COSTS)
+        except ValueError as exc:
+            # Stress can make an otherwise valid path unexecutable. Retain the replay error.
+            return {"status": "unexecutable", "error": str(exc)}
+
     top = int(np.argmax(np.std(path.gross_contributions, axis=0)))
     without_top = weights.copy()
     without_top[:, top] = 0
@@ -178,24 +185,34 @@ def _stress(replay, weights, mask, returns, symbols, base, path, phase_period):
         "inverse_vol_20": (_normalize_sides(weights, inverse_vol), mask),
         "one_day_execution_lag": (np.vstack((np.zeros_like(weights[:1]), weights[:-1])), np.r_[False, mask[:-1]]),
     }
-    results = {
-        label: _summary(_simulate(replay, w, m, FOLD_COSTS), base, FOLD_COSTS) for label, (w, m) in stresses.items()
-    }
+    results = {}
+    for label, (w, m) in stresses.items():
+        outcome = simulate_stress(w, m)
+        results[label] = outcome if isinstance(outcome, dict) else _summary(outcome, base, FOLD_COSTS)
     phases = []
+    failed = []
     for offset in range(phase_period):
         phase_mask = mask if offset == 0 else np.r_[np.zeros(offset, dtype=bool), mask[:-offset]]
-        phases.append(_simulate(replay, weights, phase_mask, FOLD_COSTS).returns)
-    # Average phase portfolios, not Sharpe statistics. Every constituent uses its own fills and fees.
-    ensemble_returns = np.mean(phases, axis=0)
-    results["phase_average"] = {
-        "cost_surface": {
-            str(bp): performance(r, ANNUAL_SESSIONS) for bp, r in zip(FOLD_COSTS, ensemble_returns, strict=True)
-        },
-        "rho_B0": _rho(ensemble_returns[0], base[:, 0]),
-        "rho_MacroV3": _rho(ensemble_returns[0], base[:, 1]),
-        "phases": phase_period,
-        "phase_sharpes_5bp": [annualized_sharpe(r[0]) for r in phases],
-    }
+        outcome = simulate_stress(weights, phase_mask)
+        if isinstance(outcome, dict):
+            failed.append({"offset_sessions": offset, "error": outcome["error"]})
+        else:
+            phases.append(outcome.returns)
+    if failed:
+        # Averaging just the surviving offsets would hide failed execution.
+        results["phase_average"] = {"status": "unexecutable", "phases": phase_period, "failed_offsets": failed}
+    else:
+        # Average phase portfolios, not Sharpe statistics. Every constituent uses its own fills and fees.
+        ensemble = np.mean(phases, axis=0)
+        results["phase_average"] = {
+            "cost_surface": {
+                str(bp): performance(r, ANNUAL_SESSIONS) for bp, r in zip(FOLD_COSTS, ensemble, strict=True)
+            },
+            "rho_B0": _rho(ensemble[0], base[:, 0]),
+            "rho_MacroV3": _rho(ensemble[0], base[:, 1]),
+            "phases": phase_period,
+            "phase_sharpes_5bp": [annualized_sharpe(r[0]) for r in phases],
+        }
     results["ex_top_1"]["excluded_symbol"] = symbols[top]
     return results
 
@@ -341,7 +358,7 @@ def evaluate(
         ),
         "marginal_sharpe_lift": marginal["sharpe"] is not None and marginal["sharpe"] > 0,
         "causality": all(row["bitwise_equal_prefix"] for row in causality),
-        **{name: all(_economic_gates(result).values()) for name, result in stress.items()},
+        **{name: "cost_surface" in result and all(_economic_gates(result).values()) for name, result in stress.items()},
     }
     prereg = {
         "schema": "bayn.playground.preregistration.v1",

@@ -14,7 +14,7 @@ import pytest
 from bayn_research.experiments.alpha25_colab import worker_source
 from bayn_research.experiments.alpha25_data import check_calendar
 from bayn_research.experiments.alpha25_replay import FEES, Marks, replay
-from bayn_research.playground.colab_runner import ColabFailure, run_scoped_gpu
+from bayn_research.playground.colab_runner import ColabFailure, run_workload
 
 
 def test_dates_are_checked_before_a_payload_can_be_admitted():
@@ -98,8 +98,9 @@ def test_colab_retry_keeps_execution_identity_and_always_cleans_scope():
         if name == "create_session":
             return {"name": inventory[0] + "/sessions/" + args["sessionId"]}
         if name == "execute_code":
-            if len([n for n, _ in calls if n == "execute_code"]) == 1:
-                raise ColabFailure("RATE_LIMITED")
+            attempt = sum(n == "execute_code" for n, _ in calls)
+            if attempt <= 3:
+                raise ColabFailure("colab_upstream_error" if attempt == 1 else "RATE_LIMITED")
             return {"stdout": "admitted"}
         if name == "delete_runtime":
             inventory.clear()
@@ -110,12 +111,12 @@ def test_colab_retry_keeps_execution_identity_and_always_cleans_scope():
         raise ValueError("study failed after transfer")
 
     with pytest.raises(ValueError, match="study failed"):
-        asyncio.run(run_scoped_gpu(call, work, accelerator="A100", execute_backoff=(15, 30, 60), sleep=sleep))
+        asyncio.run(run_workload(work, call, accelerator="auto", sleep=sleep))
     attempts = [args for name, args in calls if name == "execute_code"]
-    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert len(attempts) == 4 and all(attempt == attempts[0] for attempt in attempts)
     uuid.UUID(attempts[0]["executionId"])
     assert [name for name, _ in calls[-3:]] == ["delete_session", "delete_runtime", "list_runtimes"]
-    assert delays == [15] and inventory == []
+    assert delays == [15, 30, 60] and inventory == []
 
 
 def test_colab_worker_payload_excludes_build_timestamps(tmp_path):
