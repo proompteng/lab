@@ -60,8 +60,9 @@ jobs:
     with:
       image_name: agents-controller
       package_attr: agents-controller-image
-      tag: sha-${{ github.sha }}
+      tag: prepare-sha-${{ github.sha }}-run-${{ github.run_id }}
       tmpfs: ${{ github.event_name != 'workflow_dispatch' || inputs.tmpfs }}
+      publish_index: false
       publish_kargo_tag: false
       pr_number: ${{ github.event.pull_request.number || '' }}
     secrets: inherit
@@ -72,8 +73,9 @@ jobs:
     with:
       image_name: agents-control-plane
       package_attr: agents-control-plane-image
-      tag: sha-${{ github.sha }}
+      tag: prepare-sha-${{ github.sha }}-run-${{ github.run_id }}
       tmpfs: ${{ github.event_name != 'workflow_dispatch' || inputs.tmpfs }}
+      publish_index: false
       publish_kargo_tag: false
       pr_number: ${{ github.event.pull_request.number || '' }}
     secrets: inherit
@@ -84,8 +86,9 @@ jobs:
     with:
       image_name: agents-shell
       package_attr: agents-shell-image
-      tag: sha-${{ github.sha }}
+      tag: prepare-sha-${{ github.sha }}-run-${{ github.run_id }}
       tmpfs: ${{ github.event_name != 'workflow_dispatch' || inputs.tmpfs }}
+      publish_index: false
       publish_kargo_tag: false
       pr_number: ${{ github.event.pull_request.number || '' }}
     secrets: inherit
@@ -96,9 +99,10 @@ jobs:
     with:
       image_name: agents-codex-runner
       package_attr: agents-codex-runner-image
-      tag: sha-${{ github.sha }}
+      tag: prepare-sha-${{ github.sha }}-run-${{ github.run_id }}
       # Pre-baked ML playground closure exceeds the 16Gi arc-*-tmpfs scratch cap on both amd64 and arm64.
       tmpfs: false
+      publish_index: false
       publish_kargo_tag: false
       pr_number: ${{ github.event.pull_request.number || '' }}
     secrets: inherit
@@ -223,10 +227,10 @@ jobs:
     runs-on: arc-amd64
     timeout-minutes: 15
     outputs:
-      controller_reference: ${{ steps.controller-receipt.outputs.reference }}
-      control_plane_reference: ${{ steps.control-plane-receipt.outputs.reference }}
-      agents_shell_reference: ${{ steps.agents-shell-receipt.outputs.reference }}
-      runner_reference: ${{ steps.runner-receipt.outputs.reference }}
+      controller_reference: ${{ steps.receipts.outputs.controller_reference }}
+      control_plane_reference: ${{ steps.receipts.outputs.control_plane_reference }}
+      agents_shell_reference: ${{ steps.receipts.outputs.agents_shell_reference }}
+      runner_reference: ${{ steps.receipts.outputs.runner_reference }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -242,97 +246,54 @@ jobs:
             substituters = http://attic.attic.svc.cluster.local/lab https://cache.nixos.org/
             extra-trusted-public-keys = ${{ vars.ATTIC_PUBLIC_KEY }}
 
-      - name: Prepare controller receipt index
-        id: controller-receipt
-        env:
-          IMAGE: registry.ide-newton.ts.net/lab/agents-controller
-          PLATFORM_DIGEST_AMD64: ${{ needs.controller-image.outputs.platform_digest_amd64 }}
-          PLATFORM_DIGEST_ARM64: ${{ needs.controller-image.outputs.platform_digest_arm64 }}
+      - name: Prepare Nix image receipts from the successful platform builds
+        id: receipts
         run: |
           set -euo pipefail
+          receipt_dir="$(mktemp -d)"
+          trap 'rm -rf "$receipt_dir"' EXIT
           kargo_tag="kargo-sha-${GITHUB_SHA}-run-${GITHUB_RUN_ID}"
-          bun run packages/scripts/src/shared/oci.ts create-index \
-            --image "${IMAGE}" \
-            --tag "receipt-${kargo_tag}" \
-            --arch-tag "linux/amd64=${IMAGE}@${PLATFORM_DIGEST_AMD64}" \
-            --arch-tag "linux/arm64=${IMAGE}@${PLATFORM_DIGEST_ARM64}" \
-            --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --annotation "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --annotation "ai.proompteng.github-actions-run-id=${GITHUB_RUN_ID}" \
-            --annotation "ai.proompteng.github-actions-build-conclusion=success" \
-            --kargo-tag "${kargo_tag}" \
-            --defer-kargo-tag
+          # The reusable builder exports platform digests only when its index job runs.
+          prepare_tag="prepare-sha-${GITHUB_SHA}-run-${GITHUB_RUN_ID}"
+          members=(controller=agents-controller control_plane=agents-control-plane agents_shell=agents-shell runner=agents-codex-runner)
 
-      - name: Prepare control-plane receipt index
-        id: control-plane-receipt
-        env:
-          IMAGE: registry.ide-newton.ts.net/lab/agents-control-plane
-          PLATFORM_DIGEST_AMD64: ${{ needs.control-plane-image.outputs.platform_digest_amd64 }}
-          PLATFORM_DIGEST_ARM64: ${{ needs.control-plane-image.outputs.platform_digest_arm64 }}
-        run: |
-          set -euo pipefail
-          kargo_tag="kargo-sha-${GITHUB_SHA}-run-${GITHUB_RUN_ID}"
-          bun run packages/scripts/src/shared/oci.ts create-index \
-            --image "${IMAGE}" \
-            --tag "receipt-${kargo_tag}" \
-            --arch-tag "linux/amd64=${IMAGE}@${PLATFORM_DIGEST_AMD64}" \
-            --arch-tag "linux/arm64=${IMAGE}@${PLATFORM_DIGEST_ARM64}" \
-            --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --annotation "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --annotation "ai.proompteng.github-actions-run-id=${GITHUB_RUN_ID}" \
-            --annotation "ai.proompteng.github-actions-build-conclusion=success" \
-            --kargo-tag "${kargo_tag}" \
-            --defer-kargo-tag
+          prepare_receipt() {
+            local key="$1" image="registry.ide-newton.ts.net/lab/$2"
+            GITHUB_OUTPUT="$receipt_dir/$key" bun run packages/scripts/src/shared/oci.ts create-index \
+              --image "$image" \
+              --tag "receipt-${kargo_tag}" \
+              --arch-tag "linux/amd64=${prepare_tag}-amd64" \
+              --arch-tag "linux/arm64=${prepare_tag}-arm64" \
+              --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --annotation "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --annotation "ai.proompteng.github-actions-run-id=${GITHUB_RUN_ID}" \
+              --annotation "ai.proompteng.github-actions-build-conclusion=success" \
+              --kargo-tag "$kargo_tag" \
+              --defer-kargo-tag
+          }
 
-      - name: Prepare Agents shell receipt index
-        id: agents-shell-receipt
-        env:
-          IMAGE: registry.ide-newton.ts.net/lab/agents-shell
-          PLATFORM_DIGEST_AMD64: ${{ needs.agents-shell-image.outputs.platform_digest_amd64 }}
-          PLATFORM_DIGEST_ARM64: ${{ needs.agents-shell-image.outputs.platform_digest_arm64 }}
-        run: |
-          set -euo pipefail
-          kargo_tag="kargo-sha-${GITHUB_SHA}-run-${GITHUB_RUN_ID}"
-          bun run packages/scripts/src/shared/oci.ts create-index \
-            --image "${IMAGE}" \
-            --tag "receipt-${kargo_tag}" \
-            --arch-tag "linux/amd64=${IMAGE}@${PLATFORM_DIGEST_AMD64}" \
-            --arch-tag "linux/arm64=${IMAGE}@${PLATFORM_DIGEST_ARM64}" \
-            --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --annotation "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --annotation "ai.proompteng.github-actions-run-id=${GITHUB_RUN_ID}" \
-            --annotation "ai.proompteng.github-actions-build-conclusion=success" \
-            --kargo-tag "${kargo_tag}" \
-            --defer-kargo-tag
-
-      - name: Prepare runner receipt index
-        id: runner-receipt
-        env:
-          IMAGE: registry.ide-newton.ts.net/lab/agents-codex-runner
-          PLATFORM_DIGEST_AMD64: ${{ needs.runner-image.outputs.platform_digest_amd64 }}
-          PLATFORM_DIGEST_ARM64: ${{ needs.runner-image.outputs.platform_digest_arm64 }}
-        run: |
-          set -euo pipefail
-          kargo_tag="kargo-sha-${GITHUB_SHA}-run-${GITHUB_RUN_ID}"
-          bun run packages/scripts/src/shared/oci.ts create-index \
-            --image "${IMAGE}" \
-            --tag "receipt-${kargo_tag}" \
-            --arch-tag "linux/amd64=${IMAGE}@${PLATFORM_DIGEST_AMD64}" \
-            --arch-tag "linux/arm64=${IMAGE}@${PLATFORM_DIGEST_ARM64}" \
-            --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --annotation "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --annotation "ai.proompteng.github-actions-run-id=${GITHUB_RUN_ID}" \
-            --annotation "ai.proompteng.github-actions-build-conclusion=success" \
-            --kargo-tag "${kargo_tag}" \
-            --defer-kargo-tag
+          pids=()
+          for member in "${members[@]}"; do
+            prepare_receipt "${member%%=*}" "${member#*=}" &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          test "$failed" -eq 0
+          for member in "${members[@]}"; do
+            key="${member%%=*}"
+            sed -n -E "s/^(digest|reference)=/${key}_\1=/p" "$receipt_dir/$key"
+          done >> "$GITHUB_OUTPUT"
 
       - name: Write rendered Agents values
         env:
           TAG: sha-${{ github.sha }}
-          CONTROLLER_DIGEST: ${{ steps.controller-receipt.outputs.digest }}
-          CONTROL_PLANE_DIGEST: ${{ steps.control-plane-receipt.outputs.digest }}
-          AGENTS_SHELL_DIGEST: ${{ steps.agents-shell-receipt.outputs.digest }}
-          RUNNER_DIGEST: ${{ steps.runner-receipt.outputs.digest }}
+          CONTROLLER_DIGEST: ${{ steps.receipts.outputs.controller_digest }}
+          CONTROL_PLANE_DIGEST: ${{ steps.receipts.outputs.control_plane_digest }}
+          AGENTS_SHELL_DIGEST: ${{ steps.receipts.outputs.agents_shell_digest }}
+          RUNNER_DIGEST: ${{ steps.receipts.outputs.runner_digest }}
         run: |
           set -euo pipefail
           test -n "${RUNNER_DIGEST}"
