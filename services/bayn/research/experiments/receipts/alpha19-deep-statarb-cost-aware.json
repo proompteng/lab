@@ -1,5 +1,5 @@
 {
-  "artifact_sha256": "841415237098bb42efb820f4528c4a6245f8f81c518403f2e799dac6c2785d61",
+  "artifact_sha256": "37d9839f1099b1af9e2665b36946f7b00e5abf0b592b209cd48deb94e18acc2c",
   "compute_target": "galactic-cpu-diagnostic;colab-l4-gpu-not-allocated",
   "corr_vs_b0": null,
   "corr_vs_macro_v3": null,

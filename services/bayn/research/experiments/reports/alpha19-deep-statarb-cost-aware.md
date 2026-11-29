@@ -101,8 +101,13 @@ A same-name retry with a different request ID hit a gateway reservation, not a l
 The run-scoped L4 ID returned `Requested entity was not found.`; the final owned-runtime list did
 not contain the L4 or the T4 probe. No runtime or session was created, so there was nothing to
 delete. **No data was uploaded.** L4 Sharpe, seed stability, CUDA parity and timing are unmeasured.
-The smallest unblocker is a successful standard L4 allocation for the same Colab identity;
-the API did not say whether quota or capacity prevented it.
+The provisioning unblocker is a successful standard L4 allocation for the same Colab identity;
+the API did not say whether quota or capacity prevented it. Before allocating, also confirm an
+approved file bridge for the owned session. The Agents gateway [redacts runtime connection
+information](https://github.com/proompteng/lab/blob/e85d77a53062006a4dac6cd9a099cd6b5c409200/services/agents/src/colab-mcp/policy.ts#L307-L346)
+and [does not expose file-transfer RPCs](https://github.com/proompteng/lab/blob/e85d77a53062006a4dac6cd9a099cd6b5c409200/services/agents/src/colab-mcp/upstream.ts#L15-L25).
+No upload or download was attempted. Do not inline input bytes in a code cell or move the input
+to another destination to work around the gateway.
 
 ### Local CPU diagnostic, not a GPU result
 
@@ -257,7 +262,9 @@ uv run --directory services/bayn/research --extra dev python -m "$module" pack "
 uv run --directory services/bayn/research --extra dev python -c \
   'import sys; from pathlib import Path; from bayn_research.models.deep_statarb_cost_aware import load_dev; assert max(load_dev(Path(sys.argv[1])).dates) <= "2023-12-29"' \
   "$work/dev.npz"
-sha256sum "$work/dev.npz"
+printf '%s  %s\n' a689b0af8fccea8ff74dc5fb72e17665cb1294306ed229f32d291b4c13283507 "$work/dev.npz" | sha256sum -c -
+git archive --format=zip --output="$work/research.zip" \
+  "e85d77a53062006a4dac6cd9a099cd6b5c409200:services/bayn/research/src" bayn_research
 ```
 
 The packer uses the canonical cutoff even if Python assertions are disabled. Verify the SHA-256
@@ -266,32 +273,44 @@ bundle for transfer, never the original archive or the local baseline replay inp
 
 </details>
 
-1. Create only your named `bayn-alpha19-l4` standard L4 runtime and session. Verify the hardware
-   and PyTorch build. After verifying the local maximum date, upload `dev.npz` and a source-only
-   zip with `bayn_research/` at its root through the runtime's authorized file-transfer endpoint.
-2. In the session, extract the source and run this cell. The module checks the input dates again
-   and refuses to run empirically on any device or build other than the registered L4 environment.
+1. Confirm an approved file bridge, then create only your named `bayn-alpha19-l4` standard L4
+   runtime and session. Verify the hardware and PyTorch build. After checking the local maximum
+   date and pack digest, send only `dev.npz` and `research.zip` to the owned runtime.
+2. In the session, run this cell. It checks the panel and model digests before starting the study.
+   The module checks the input dates again and requires the registered L4 environment.
 
    ```python
+   import hashlib
    import os
    import subprocess
    import sys
+   from pathlib import Path
    from zipfile import ZipFile
 
-   with ZipFile("/content/research.zip") as source:
-       source.extractall("/content/alpha19")
-   env = dict(os.environ, PYTHONPATH="/content/alpha19", OPENBLAS_NUM_THREADS="1", CUBLAS_WORKSPACE_CONFIG=":4096:8")
+   root = Path("/content")
+   panel = root / "dev.npz"
+   package = root / "alpha19"
+   panel_sha = "a689b0af8fccea8ff74dc5fb72e17665cb1294306ed229f32d291b4c13283507"
+   model_sha = "aa349d7369b4b665aff176374dc945ff782fa7640a46617ae4587631b94b50c0"
+   if hashlib.sha256(panel.read_bytes()).hexdigest() != panel_sha:
+       raise ValueError("Unregistered ALPHA-19 panel")
+   with ZipFile(root / "research.zip") as source:
+       model = source.read("bayn_research/models/deep_statarb_cost_aware.py")
+       if hashlib.sha256(model).hexdigest() != model_sha:
+           raise ValueError("Unregistered ALPHA-19 model source")
+       source.extractall(package)
+   env = dict(os.environ, PYTHONPATH=str(package), OPENBLAS_NUM_THREADS="1", CUBLAS_WORKSPACE_CONFIG=":4096:8")
    subprocess.run(
        [sys.executable, "-m", "bayn_research.models.deep_statarb_cost_aware", "develop",
-        "/content/dev.npz", "/content/dev-result.json"],
+        str(panel), str(root / "dev-result.json")],
        env=env,
        check=True,
    )
    ```
 
-3. Retrieve the dev result and its matching checkpoint **only if it exists**. Delete only your
-   runtime ID and check its absence with `list_runtimes`. Keep the sealed archive closed unless the
-   L4 result passes every predeclared gate. Never send any holdout input to Colab.
+3. Retrieve any dev result and a matching checkpoint only if it exists. On success or failure,
+   delete only your runtime ID and check its absence with `list_runtimes`. Keep the sealed archive
+   closed unless the L4 result passes every predeclared gate. Never send any holdout input to Colab.
 
 To reproduce the **non-admitting CPU diagnostic**, call `develop(load_dev(path), torch.device("cpu"))`
 in Python with PyTorch `2.10.0+cpu`, one Torch and BLAS thread, and deterministic algorithms enabled.
