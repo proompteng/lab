@@ -1,7 +1,9 @@
 """Score all 120 CUDA paths and compare the fixed primary to the canonical next-open oracle."""
 
+import hashlib
 import json
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from time import monotonic
@@ -49,27 +51,38 @@ TRIALS = canonical_trials()
 _builders = None
 
 
+@dataclass(frozen=True)
+class Grid:
+    experiment: str = EXPERIMENT
+    labels: tuple[str, ...] = LABELS
+    primary_index: int = PRIMARY_INDEX
+    price_only: tuple[int, ...] = PRICE_ONLY_INDICES
+    experts: Callable = Experts
+    targets: Callable = targets
+
+
 class Builders:
-    def __init__(self, panel, device):
+    def __init__(self, panel, device, grid=Grid()):
         self.panel, self.device = panel, device
+        self.grid = grid
         self.cache = {}
         self.reference = None
         self.phase_zero = native_reviews(len(panel.dates) - WARMUP, device)[0].cpu().numpy()
 
     def build(self, index, dates, symbols, bars, fit):
         if symbols != STOCKS or not np.array_equal(dates, self.panel.dates[WARMUP:]):
-            raise ValueError("canonical review calendar or roster differs from the admitted ALPHA-50 panel")
+            raise ValueError(f"canonical review calendar or roster differs from {self.grid.experiment} admission")
         if self.reference is None:
             if self.panel.stocks[WARMUP:].tobytes() != bars.tobytes():
-                raise ValueError("canonical bars differ from the admitted ALPHA-50 panel")
+                raise ValueError(f"canonical bars differ from the admitted {self.grid.experiment} panel")
             self.reference = bars
         if bars is self.reference:
             daily = self.cache[fit.tobytes()]
         else:
             altered = replace(self.panel, stocks=np.concatenate((self.panel.stocks[:WARMUP], bars)))
-            experts = Experts(altered, self.device)
+            experts = self.grid.experts(altered, self.device)
             price, _ = experts.price(fit)
-            daily = targets(price, experts.quality(altered.quality), experts.risk).cpu().numpy()
+            daily = self.grid.targets(price, experts.quality(altered.quality), experts.risk).cpu().numpy()
         return daily[:, index], self.phase_zero
 
 
@@ -79,41 +92,49 @@ def canonical_trials():
     return {label: partial(_builders.build, i) for i, label in enumerate(LABELS)}
 
 
-def prefix_evidence(reference, changed, pivot):
+def prefix_evidence(reference, changed, pivot, *, price_only=PRICE_ONLY_INDICES):
     differences = (reference[pivot:] != changed[pivot:]).any(dim=-1)
     offsets = native_reviews(len(reference), reference.device)[:, pivot:]
     changed_phases = (differences.T[:, None] & offsets).any(dim=-1)
+    hashes = [hashlib.sha256(path[:pivot].cpu().numpy().tobytes()).hexdigest() for path in (reference, changed)]
     return {
         "bitwise_prefix": same_bits(reference[:pivot], changed[:pivot]),
+        "prefix_sha256": hashes,
         "native_paths_changed": int(changed_phases.sum().item()),
-        "price_only_unchanged": not bool(changed_phases[list(PRICE_ONLY_INDICES)].any()),
+        "price_only_unchanged": not bool(changed_phases[list(price_only)].any()),
     }
 
 
-def bootstrap_paths(net, pooled, baseline, sessions):
+def bootstrap_paths(net, pooled, baseline, sessions, grid=Grid()):
     family = torch.cat((pooled, net.flatten(0, 1)))
     return bootstrap(
         paired_growth(family, baseline),
         sessions,
         seed=BOOTSTRAP_SEED,
-        primary=PRIMARY_INDEX,
-        families={"phase_pooled_arms": slice(0, len(LABELS)), "all_native_phases": slice(len(LABELS), None)},
+        primary=grid.primary_index,
+        families={
+            "phase_pooled_arms": slice(0, len(grid.labels)),
+            "all_native_phases": slice(len(grid.labels), None),
+        },
     )
 
 
-def score(panel, builders, device):
+def score(panel, builders, device, *, extra_filings=()):
     from bayn_research.kernels.opening_batch import replay_cuda
 
+    grid = builders.grid
+    count = len(grid.labels)
+    build_targets = grid.targets
     dates = panel.dates[WARMUP:]
     tape = OpeningReplay(dates, panel.stocks[WARMUP:])
     replay = opening_inputs(tape, device)
     baseline = torch.as_tensor(panel.baseline[WARMUP:], device=device)
     pivot = filing_pivot(len(panel.dates), warmup=WARMUP)
-    original, shocked = Experts(panel, device), Experts(price_shock(panel, pivot), device)
+    original, shocked = grid.experts(panel, device), grid.experts(price_shock(panel, pivot), device)
     quality = original.quality(panel.quality)
     shocked_filings = original.quality(panel.shocked_quality)
     quality_under_price_shock = shocked.quality(panel.quality)
-    reviews = native_reviews(len(dates), device).repeat(len(LABELS), 1)
+    reviews = native_reviews(len(dates), device).repeat(count, 1)
     fee_indices = [COSTS.index(bp) for bp in FOLD_COSTS]
     splits = generate_cpcv_splits(len(dates), GROUPS, TEST_GROUPS, PURGE, EMBARGO)
     arrays, folds, train, test = {}, [], [], []
@@ -122,7 +143,7 @@ def score(panel, builders, device):
         if split is not None:
             fit[split.train_indices] = True
         price, fitting = original.price(fit)
-        daily = targets(price, quality, original.risk)
+        daily = build_targets(price, quality, original.risk)
         daily_cpu = builders.cache[fit.tobytes()] = daily.cpu().numpy()
         if split is None:
             checkpoint = {name: p.detach().cpu().numpy() for name, p in original.bank.model.named_parameters()}
@@ -133,10 +154,16 @@ def score(panel, builders, device):
             "constraints": constraint_audit(daily, original.risk),
             "causality": {
                 "future_prices_and_spy": prefix_evidence(
-                    daily, targets(shocked_price, quality_under_price_shock, shocked.risk), relative_pivot
+                    daily,
+                    build_targets(shocked_price, quality_under_price_shock, shocked.risk),
+                    relative_pivot,
+                    price_only=grid.price_only,
                 ),
                 "future_original_filings": prefix_evidence(
-                    daily, targets(price, shocked_filings, original.risk), relative_pivot + 2
+                    daily,
+                    build_targets(price, shocked_filings, original.risk),
+                    relative_pivot + 2,
+                    price_only=grid.price_only,
                 ),
             },
         }
@@ -144,9 +171,33 @@ def score(panel, builders, device):
         paths = daily.movedim(1, 0).repeat_interleave(CADENCE, 0)
         native = replay_cuda(paths, reviews, *replay, costs)
         del paths
-        net, turn, borrow, stale = (array.unflatten(0, (len(LABELS), CADENCE)) for array in native)
+        net, turn, borrow, stale = (array.unflatten(0, (count, CADENCE)) for array in native)
         pooled = net.mean(dim=1)
         if split is None:
+            extra_causality = []
+            for extra_pivot, extra_quality in extra_filings:
+                altered = grid.experts(price_shock(panel, extra_pivot), device)
+                alternate_price, _ = altered.price(fit)
+                relative = extra_pivot - WARMUP
+                extra_causality.append(
+                    {
+                        "pivot": str(panel.dates[extra_pivot]),
+                        "causality": {
+                            "future_prices_and_spy": prefix_evidence(
+                                daily,
+                                build_targets(alternate_price, altered.quality(panel.quality), altered.risk),
+                                relative,
+                                price_only=grid.price_only,
+                            ),
+                            "future_original_filings": prefix_evidence(
+                                daily,
+                                build_targets(price, original.quality(extra_quality), original.risk),
+                                relative + 2,
+                                price_only=grid.price_only,
+                            ),
+                        },
+                    }
+                )
             parity = [
                 replay_match(
                     tape,
@@ -154,12 +205,13 @@ def score(panel, builders, device):
                     (net[i, 0], turn[i, 0], borrow[i, 0]),
                     stale[i, 0],
                 )
-                for i in range(len(LABELS))
+                for i in range(count)
             ]
             full = provenance | {
+                "extra_causality": extra_causality,
                 "replay_parity_max": {key: max(row[key] for row in parity) for key in parity[0]},
                 "bootstrap": bootstrap_paths(
-                    net[:, :, fee_indices], pooled[:, fee_indices], baseline, np.arange(len(dates))
+                    net[:, :, fee_indices], pooled[:, fee_indices], baseline, np.arange(len(dates)), grid
                 ),
             }
             arrays.update(
@@ -174,12 +226,12 @@ def score(panel, builders, device):
             folds.append(
                 provenance
                 | fold_metrics(net, turn, split, arrays)
-                | {"bootstrap": bootstrap_paths(net[..., ix], pooled[..., ix], baseline[ix], ix)}
+                | {"bootstrap": bootstrap_paths(net[..., ix], pooled[..., ix], baseline[ix], ix, grid)}
             )
             train.append(sharpe(pooled[..., split.train_indices]).T.cpu().numpy())
             test.append(sharpe(pooled[..., ix]).T.cpu().numpy())
         where = "full review" if split is None else f"split {split.split_id + 1}/{len(splits)}"
-        print(f"{EXPERIMENT} {where}: scored {len(LABELS)} arms x {CADENCE} native phases", flush=True)
+        print(f"{grid.experiment} {where}: scored {count} arms x {CADENCE} native phases", flush=True)
     arrays.update(phase_pooled_train_sharpe=np.stack(train), phase_pooled_test_sharpe=np.stack(test))
     return (
         arrays,

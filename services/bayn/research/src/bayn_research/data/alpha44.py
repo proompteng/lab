@@ -98,7 +98,7 @@ def fetch_facts(directory: Path) -> None:
         list(executor.map(fetch, STOCKS))
 
 
-def snapshots(dates, entities, pivot, shock) -> np.ndarray:
+def snapshots(dates, entities, pivot, shock, *, evaluate=quarters, width=None) -> np.ndarray:
     if shock != 1:
         # Perturb original accounting events, not precomputed daily scores. Assets
         # stay positive while income and operating cash move in opposite directions.
@@ -111,7 +111,9 @@ def snapshots(dates, entities, pivot, shock) -> np.ndarray:
             )
             for cik, records in entities.items()
         }
-    return xbrl.align_snapshots(dates, entities, len(FACTORS), quarters, first_reported=True)
+    return xbrl.align_snapshots(
+        dates, entities, len(FACTORS) if width is None else width, evaluate, first_reported=True
+    )
 
 
 def prepare(pack_path: Path, facts: Path, output: Path, *, warmup=WARMUP) -> dict:
@@ -128,16 +130,28 @@ def prepare(pack_path: Path, facts: Path, output: Path, *, warmup=WARMUP) -> dic
         np.savez(buffer, **{name: daily[name] for name in sorted(MEMBERS)})
         buffer.seek(0)
         panel = read_panel(buffer)
-    pivot = dt.date.fromisoformat(panel.dates[filing_pivot(len(panel.dates), warmup=warmup)])
-    base, changed, facts_sha256 = [], [], {}
-    rng = np.random.default_rng(44)
+    return assemble_panel(panel, facts, output, warmup=warmup) | {
+        "pack_sha256": pack.sha256,
+        "daily_sha256": pack.manifest["files"]["daily.npz"],
+    }
+
+
+def assemble_panel(panel, facts, output, *, warmup, evaluate=quarters, factors=FACTORS, extra_pivots=()) -> dict:
+    offsets = (filing_pivot(len(panel.dates), warmup=warmup), *extra_pivots)
+    pivots = [dt.date.fromisoformat(panel.dates[i]) for i in offsets]
+    base, facts_sha256 = [], {}
+    shocks = [[] for _ in offsets]
+    rngs = [np.random.default_rng(44 + i) for i in range(len(offsets))]
     for symbol in STOCKS:
         path = facts / f"{symbol}.json.gz"
         entities = xbrl.load_company_facts(path)
         if not any(entities.values()):
             raise ValueError(f"{symbol}: no original-period SEC Company Facts")
-        base.append(snapshots(panel.dates, entities, pivot, 1))
-        changed.append(snapshots(panel.dates, entities, pivot, rng.uniform(0.25, 3.5)))
+        base.append(snapshots(panel.dates, entities, pivots[0], 1, evaluate=evaluate, width=len(factors)))
+        for pivot, rng, changed in zip(pivots, rngs, shocks, strict=True):
+            changed.append(
+                snapshots(panel.dates, entities, pivot, rng.uniform(0.25, 3.5), evaluate=evaluate, width=len(factors))
+            )
         facts_sha256[symbol] = sha256_file(path)
     quality = np.stack(base, axis=1)
     output.mkdir(mode=0o700)
@@ -151,18 +165,23 @@ def prepare(pack_path: Path, facts: Path, output: Path, *, warmup=WARMUP) -> dic
         ),
         baseline=panel.baseline,
         quality=quality,
-        shocked_quality=np.stack(changed, axis=1),
+        shocked_quality=np.stack(shocks[0], axis=1),
     )
     digest = sha256_file(target)
     load_panel(target, digest, warmup=warmup)
-    return {
-        "pack_sha256": pack.sha256,
-        "daily_sha256": pack.manifest["files"]["daily.npz"],
+    binding = {
         "panel_sha256": digest,
         "facts_sha256": facts_sha256,
-        "factor_stock_sessions": dict(zip(FACTORS, np.isfinite(quality).sum(axis=(0, 1)).tolist(), strict=True)),
-        "filing_shock_first_filed": pivot.isoformat(),
+        "factor_stock_sessions": dict(zip(factors, np.isfinite(quality).sum(axis=(0, 1)).tolist(), strict=True)),
+        "filing_shock_first_filed": pivots[0].isoformat(),
     }
+    if extra_pivots:
+        target = output / "filing-probes.npz"
+        np.savez_compressed(
+            target, **{str(i): np.stack(rows, axis=1) for i, rows in zip(extra_pivots, shocks[1:], strict=True)}
+        )
+        binding["filing_probes_sha256"] = sha256_file(target)
+    return binding
 
 
 def load_panel(path: Path, digest: str, *, warmup=WARMUP) -> Panel:

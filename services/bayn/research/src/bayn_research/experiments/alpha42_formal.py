@@ -177,20 +177,21 @@ def validate_results(pack_path: Path, cuda: Path):
     return canonical, gpu, dates, baseline, carry, family, adv, adv_stock_count
 
 
-def shadow_input(dates, basis, carry, extra=None, *, experiment=EXPERIMENT):
-    names = ("B0", "Macro V3") if extra is None else ("B0", "Macro V3", experiment)
+def shadow_input(dates, basis, carry, extra=None, *, experiment=EXPERIMENT, additional=()):
+    overlays = (() if extra is None else ((experiment, extra),)) + tuple(additional)
+    names = ("B0", "Macro V3", *(name for name, _ in overlays))
     # Ownership labels identify mathematical sleeves, not actual broker holdings or grants.
     sleeves = [
         dict(sleeveId=name, ownedSymbols=[symbol], initialScoreMicros=score, maxWeightMicros=cap, manifestGen=0)
         for name, symbol, score, cap in zip(
             names,
-            ("B0-INDEX", "MACRO-V3-INDEX", f"{experiment.replace('-', '')}-INDEX"),
-            ("2000000", "1000000", "1000000"),
-            ("250000", "650000", "25000"),
-            strict=False,
+            ("B0-INDEX", "MACRO-V3-INDEX", *(f"{name.replace('-', '')}-INDEX" for name, _ in overlays)),
+            ("2000000", *("1000000" for _ in names[1:])),
+            ("250000", "650000", *("25000" for _ in overlays)),
+            strict=True,
         )
     ]
-    returns = basis if extra is None else np.column_stack((basis, extra))
+    returns = np.column_stack((basis, *(net for _, net in overlays)))
 
     def micros(value):
         return str(round(float(value) * 1_000_000))
@@ -207,8 +208,8 @@ def shadow_input(dates, basis, carry, extra=None, *, experiment=EXPERIMENT):
     sessions = []
     for i, (date, daily, short_rate) in enumerate(zip(dates, returns, carry, strict=True)):
         actions = incumbents if i == 0 else []
-        if extra is not None and i == 1:
-            actions = [{"_tag": "AuthorizeMicroExperiment", "sleeveId": experiment, "killEpoch": 0}]
+        if i == 1:
+            actions = [{"_tag": "AuthorizeMicroExperiment", "sleeveId": name, "killEpoch": 0} for name, _ in overlays]
         sessions.append(
             {
                 "sessionDate": str(date),

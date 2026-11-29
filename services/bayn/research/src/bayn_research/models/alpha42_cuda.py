@@ -87,14 +87,27 @@ def trades(weights, previous):
 
 class PolicyBank(nn.Module):
     def __init__(
-        self, n_macro: int | None, device: torch.device, *, arms: tuple[Arm, ...] = ARMS, include_risk: bool = True
+        self,
+        n_macro: int | None,
+        device: torch.device,
+        *,
+        arms: tuple[Arm, ...] = ARMS,
+        include_risk: bool = True,
+        feature_masks: tuple[tuple[bool, ...], ...] | None = None,
+        seeds=SEEDS,
+        width=WIDTH,
     ):
         super().__init__()
         if device.type != "cuda":
             raise ValueError("ALPHA-42 policy initialization and training require CUDA")
-        self.n_policies = len(arms) * len(SEEDS)
-        n_in = len(RISK_NAMES) + len(TUG_NAMES) + len(RESIDUAL_NAMES)
-        generators = [torch.Generator(device=device).manual_seed(seed) for seed in SEEDS]
+        self.width = width
+        self.n_policies = len(arms) * len(seeds)
+        if feature_masks is None:
+            feature_masks = tuple(
+                (include_risk,) * len(RISK_NAMES) + (arm.tug,) * len(TUG_NAMES) + (arm.residual,) * len(RESIDUAL_NAMES)
+                for arm in arms
+            )
+        generators = [torch.Generator(device=device).manual_seed(seed) for seed in seeds]
 
         def layer(fan_in: int, fan_out: int):
             radius = 1 / math.sqrt(max(1, fan_in))
@@ -106,31 +119,27 @@ class PolicyBank(nn.Module):
             )
             return nn.Parameter(bank.repeat(len(arms), 1, 1))
 
-        self.embed = layer(n_in, WIDTH)
-        self.attention = layer(WIDTH, 1)
+        self.embed = layer(len(feature_masks[0]), width)
+        self.attention = layer(width, 1)
         # ALPHA-45 keeps its zero-width parameter; ALPHA-46 omits it from checkpoints.
-        self.regime = layer(n_macro, WIDTH) if n_macro is not None else None
-        self.gate = layer(WIDTH, WIDTH)
-        self.residual = layer(WIDTH, WIDTH)
-        self.score = layer(WIDTH, 1)
+        self.regime = layer(n_macro, width) if n_macro is not None else None
+        self.gate = layer(width, width)
+        self.residual = layer(width, width)
+        self.score = layer(width, 1)
         self.log_tau = nn.Parameter(torch.zeros(self.n_policies, device=device))
         self.register_buffer(
             "feature_mask",
             torch.tensor(
-                [
-                    [include_risk] * len(RISK_NAMES) + [arm.tug] * len(TUG_NAMES) + [arm.residual] * len(RESIDUAL_NAMES)
-                    for arm in arms
-                    for _ in SEEDS
-                ],
+                [mask for mask in feature_masks for _ in seeds],
                 device=device,
             ),
         )
-        self.register_buffer("macro_mask", torch.tensor([arm.macro for arm in arms for _ in SEEDS], device=device))
+        self.register_buffer("macro_mask", torch.tensor([arm.macro for arm in arms for _ in seeds], device=device))
         self.register_buffer(
-            "tau0", torch.tensor([arm.initial_tau_bp / 10_000 for arm in arms for _ in SEEDS], device=device)
+            "tau0", torch.tensor([arm.initial_tau_bp / 10_000 for arm in arms for _ in seeds], device=device)
         )
         self.register_buffer(
-            "penalty", torch.tensor([arm.extra_cost_penalty for arm in arms for _ in SEEDS], device=device)
+            "penalty", torch.tensor([arm.extra_cost_penalty for arm in arms for _ in seeds], device=device)
         )
 
     def tau(self):
@@ -140,7 +149,7 @@ class PolicyBank(nn.Module):
         steps, assets, _ = stock.shape
         # Grouped linear layers compute the bank in parallel; no mixing between arm/seed states.
         embed = self.embed * self.feature_mask[..., None]
-        h = (stock.flatten(0, 1) @ embed).reshape(self.n_policies, steps, assets, WIDTH).tanh()
+        h = (stock.flatten(0, 1) @ embed).reshape(self.n_policies, steps, assets, self.width).tanh()
 
         def across_asset(x, param):
             return (x.flatten(1, 2) @ param).reshape(self.n_policies, steps, assets, -1)
@@ -157,7 +166,15 @@ class PolicyBank(nn.Module):
 
 class CudaFitter:
     def __init__(
-        self, data: Features, stocks: np.ndarray, dates: np.ndarray, device: torch.device, *, arms=ARMS, cadence=CADENCE
+        self,
+        data: Features,
+        stocks: np.ndarray,
+        dates: np.ndarray,
+        device: torch.device,
+        *,
+        arms=ARMS,
+        cadence=CADENCE,
+        model: nn.Module | None = None,
     ):
         self.cadence = cadence
         self.device = device
@@ -169,7 +186,7 @@ class CudaFitter:
         self.history = torch.as_tensor(np.ascontiguousarray(data.risk_history), device=device)
         self.diagonal = torch.as_tensor(data.diagonal_vol, device=device)
         self.fees = torch.tensor(COSTS, device=device, dtype=torch.float32) / 10_000
-        self.model = PolicyBank(self.macro.shape[1] or None, device, arms=arms)
+        self.model = PolicyBank(self.macro.shape[1] or None, device, arms=arms) if model is None else model
         self.optimizer = self.new_optimizer()
         self.initial_state = None
         self.last_initial_count = 0
