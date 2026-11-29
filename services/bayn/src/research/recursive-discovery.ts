@@ -86,6 +86,18 @@ export const CandidateBirthManifestSchema = Schema.Union([
       packSha256: Sha256Schema,
     }),
   }),
+  Schema.Struct({
+    ...birthManifestFields,
+    family: Schema.Literal('equity-residual-pca'),
+    parameters: Schema.Struct({
+      lookbackSessions: Schema.Literals([60, 126]),
+      eigenfactorCount: Schema.Literals([3, 5]),
+      factorMode: Schema.Literals(['pca', 'sector_plus_pca']),
+      entryScoreHundredths: Schema.Literals([125, 175]),
+      strategySourceSha256: Sha256Schema,
+      packSha256: Sha256Schema,
+    }),
+  }),
 ])
 export type CandidateBirthManifest = typeof CandidateBirthManifestSchema.Type
 
