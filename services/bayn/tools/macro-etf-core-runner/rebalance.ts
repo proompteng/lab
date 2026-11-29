@@ -1,12 +1,12 @@
 import { Clock, Effect } from 'effect'
 
-import { utcInstantFromEpochMillis } from '../../src/time'
-import type { Alpaca } from '../macro-canary-runner/alpaca'
-import type { Snapshot } from '../macro-canary-runner/planner'
-import { computeAllocation } from './allocation'
-import { failure, type Options } from './contract'
-import { readMarket } from './market'
-import { planRebalance } from './planner'
+import { utcInstantFromEpochMillis } from '@/src/time'
+import type { Alpaca } from '@/tools/macro-canary-runner/alpaca'
+import type { Snapshot } from '@/tools/macro-canary-runner/planner'
+import { computeAllocation } from '@/tools/macro-etf-core-runner/allocation'
+import { failure, type Options } from '@/tools/macro-etf-core-runner/contract'
+import { readMarket } from '@/tools/macro-etf-core-runner/market'
+import { planRebalance } from '@/tools/macro-etf-core-runner/planner'
 
 export const prepareMacroEtfCoreRebalance = Effect.fn('macro-etf-core.plan')(function* (
   alpaca: Alpaca,

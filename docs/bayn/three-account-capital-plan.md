@@ -137,7 +137,7 @@ do not apply the cash result to an unverified margin account or use it to infer 
 From the repository root on a runner with the existing read-only Rook-Ceph `agents-artifacts` identity:
 
 ```sh
-bun services/bayn/tools/research-3account-capital-allocation.ts --output /tmp/bayn-three-account-capital.json
+bun services/bayn/tools/research/sizing/research-3account-capital-allocation.ts --output /tmp/bayn-three-account-capital.json
 ```
 
 Use a fresh path for every run. The tool only reads pinned market data and creates a new JSON report; it does

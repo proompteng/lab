@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "9c93c911a9bc6ec137460fc1f0d8912d57b8bc69",
+  "referencedTables": [],
+  "verificationNote": "ALPHA-20, 2016-2023 Galactic CPU replay. No candidate passed development. Colab L4 was unavailable. The sealed holdout remains untouched. This is a proposed catalog delta, not a live catalog update.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha20-bar-pressure-is-not-order-book-imbalance",
+      "description": "SIP OHLCV and VWAP can test a five-minute price-delay sensitivity but cannot identify multi-level order flow imbalance, spread, queue priority, or actual PASSIVE_NBBO fills. Estimate incremental savings only with synchronized depth and the complete opportunity and order outcome set. The ALPHA-20 proxy improved all-opportunity price by at most 0.0392 bp and did not reduce the incidence of adverse markouts.",
+      "searchTerm": "intraday_alpha_baseline_preparations",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/9c93c911a9bc6ec137460fc1f0d8912d57b8bc69/services/bayn/research/src/bayn_research/models/b0_intraday_lps_execution.py",
+        "https://github.com/proompteng/lab/blob/9c93c911a9bc6ec137460fc1f0d8912d57b8bc69/services/bayn/research/tests/test_b0_intraday_lps_execution.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha20-compare-dynamic-allocation-to-static-sleeve-bias",
+      "description": "Compare a dynamic B0 plus Macro V3 allocation with a fixed higher-Macro weight and include transfers from drifted sleeve weights. The ALPHA-20 inverse-variance lead cut turnover and lifted paired 5 and 10 bp Sharpe across all 20 splits, but failed family PBO, DSR, and the non-2020 year gate. A static one-third B0 control beat it at 10, 15, and 25 bp.",
+      "searchTerm": "intraday_alpha_baseline_preparations",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/9c93c911a9bc6ec137460fc1f0d8912d57b8bc69/services/bayn/research/src/bayn_research/models/b0_intraday_lps_execution.py"
+      ]
+    }
+  ]
+}

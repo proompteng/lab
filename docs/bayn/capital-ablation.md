@@ -1,6 +1,6 @@
 # Shared-capital Jev entry cost ablation
 
-`services/bayn/tools/capital-study.ts` compares frozen native **v7 algorithm + Jev entry decisions** against the same
+`services/bayn/tools/research/sizing/capital-study.ts` compares frozen native **v7 algorithm + Jev entry decisions** against the same
 entries with an offline cost hurdle. Each arm owns one cash balance and one position slot across the supplied equity
 and crypto sources. It reuses the existing execution simulator, capital allocation constraints, instrument precision,
 fee ledger, and persistent reducing IOC exit lifecycle. It never calls inference or broker APIs and cannot select a

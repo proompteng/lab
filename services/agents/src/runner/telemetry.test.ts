@@ -1,5 +1,8 @@
+import { type SpanData, TracerProvider, SpanStatusCode } from '@proompteng/otel/sdk-trace'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { parseRunnerTelemetry } from '../runner-telemetry'
+import { createRunnerSteering } from './steering'
 import { createRunnerTelemetry, createTelemetryPublisher } from './telemetry'
 
 describe('runner telemetry', () => {
@@ -106,6 +109,283 @@ describe('runner telemetry', () => {
     expect(publish).toHaveBeenCalledTimes(2)
   })
 
+  it('reports missing optional artifact credentials once and continues heartbeats and terminal status', async () => {
+    vi.useFakeTimers()
+    const write = vi.fn<(line: string) => void>()
+    const fetch = vi.fn<typeof globalThis.fetch>()
+    const publish = createTelemetryPublisher(
+      {
+        AGENT_RUN_NAMESPACE: 'agents',
+        AGENT_RUN_UID: 'run-uid',
+        AGENTS_ARTIFACTS_ENDPOINT: 'http://object-store.test',
+        AGENTS_ARTIFACTS_BUCKET: 'agents-artifacts',
+      },
+      fetch,
+      write,
+    )
+    const telemetry = createRunnerTelemetry({ publish, write })
+    expect(publish).toBeUndefined()
+    await telemetry.start()
+    vi.advanceTimersByTime(3 * 30_000)
+    await expect(telemetry.finish()).resolves.toMatchObject({ state: 'finished', publishErrors: 0 })
+    expect(fetch).not.toHaveBeenCalled()
+    const events = write.mock.calls.map(([line]) => JSON.parse(line))
+    expect(events[0]).toMatchObject({ level: 'info', event: { type: 'artifact_upload_disabled_missing_credentials' } })
+    expect(events.slice(1).map(({ event }) => event.type)).toEqual(Array(5).fill('heartbeat'))
+  })
+
+  it('keeps steering poll and acknowledgement health separate from execution errors', async () => {
+    const lines: string[] = []
+    const write = (line: string) => lines.push(line)
+    let clock = Date.parse('2026-11-01T00:00:00Z')
+    const telemetry = createRunnerTelemetry({ write, now: () => new Date(clock) })
+    const unavailable = Object.assign(new Error('do-not-log-this-url.example'), { status: 503 })
+    const directive = {
+      id: crypto.randomUUID(),
+      seq: 1,
+      mode: 'steer' as const,
+      status: 'queued' as const,
+      sender: 'supervisor',
+      message: 'private directive',
+      createdAt: new Date().toISOString(),
+    }
+    const list = vi.fn(async () => [] as (typeof directive)[])
+    const steering = createRunnerSteering(telemetry.forSteering({ list, ack: vi.fn().mockRejectedValue(unavailable) }))
+    try {
+      for (let i = 0; i < 25; i++) {
+        list.mockRejectedValueOnce(unavailable)
+        await steering.boundary()
+        await steering.boundary()
+      }
+      expect(lines).toHaveLength(0)
+      expect(telemetry.snapshot()).toMatchObject({ errors: 0, lastActivityAt: null })
+      expect(telemetry.snapshot()).not.toHaveProperty('lastError')
+
+      telemetry.observe({ method: 'error', params: { error: { message: 'provider failed' } } })
+      list.mockRejectedValue(unavailable)
+      for (let i = 0; i < 10; i++) await steering.boundary()
+      list.mockResolvedValue([directive])
+      await steering.boundary()
+      await steering.boundary()
+      clock += 60_000
+      list.mockRejectedValue(unavailable)
+      for (let i = 0; i < 4; i++) await steering.boundary()
+      expect(lines.map((line) => JSON.parse(line)).filter(({ level }) => level === 'warn')).toEqual([
+        expect.objectContaining({ event: { type: 'steering_unavailable', operation: 'poll', httpStatus: 503 } }),
+        expect.objectContaining({ event: { type: 'steering_unavailable', operation: 'ack', httpStatus: 503 } }),
+      ])
+      clock += 5 * 60_000
+      await steering.boundary()
+      expect(JSON.parse(lines.at(-1)!)).toMatchObject({
+        level: 'warn',
+        event: { type: 'steering_unavailable', operation: 'poll' },
+      })
+      expect(await telemetry.finish()).toMatchObject({ errors: 1, lastError: 'provider failed' })
+      expect(lines.join('')).not.toMatch(/do-not-log-this-url|private directive/)
+    } finally {
+      await steering.close()
+    }
+  })
+
+  it('includes trajectory totals in heartbeats and gives each turn its own completed trace root', async () => {
+    const spans: SpanData[] = []
+    const provider = new TracerProvider()
+    provider.addSpanProcessor({
+      onStart() {},
+      onEnd: (span) => {
+        spans.push(span)
+      },
+      forceFlush: async () => {},
+      shutdown: async () => {},
+    })
+    const write = vi.fn<(line: string) => void>()
+    let clock = Date.parse('2026-11-01T00:00:00Z')
+    const telemetry = createRunnerTelemetry({
+      write,
+      now: () => new Date(clock),
+      trajectory: { readDisk: async () => 800, diskLimitBytes: 1000 },
+      tracer: provider.getTracer('fixture'),
+      run: { name: 'codex-fixture', provider: 'codex' },
+    })
+    telemetry.observe({ method: 'turn/started', params: { threadId: 'thread-1', turn: { id: 'turn-1' } } })
+    const tool = (method: string, item: Record<string, unknown>) =>
+      telemetry.observe({ method, params: { turnId: 'turn-1', item }, inferredTurn: method === 'item/started' })
+    const command = { type: 'commandExecution', id: 'cmd', command: 'do-not-export-this-command' }
+    tool('item/started', command)
+    clock += 58
+    tool('item/completed', { ...command, exitCode: 2, durationMs: 58 })
+    tool('item/completed', { ...command, exitCode: 2, durationMs: 58 })
+    const mcp = {
+      type: 'mcpToolCall',
+      id: 'mcp',
+      server: 'auto_ontology',
+      tool: 'check_answerable',
+      arguments: { question: 'do-not-export-this-question' },
+    }
+    tool('item/started', mcp)
+    clock += 183
+    tool('item/completed', { ...mcp, result: { isError: true } })
+    tool('item/completed', { ...mcp, result: { isError: true } })
+    const usage = (turnId: string, inputTokens: number, cachedInputTokens: number) =>
+      telemetry.observe({
+        method: 'thread/tokenUsage/updated',
+        params: {
+          turnId,
+          tokenUsage: {
+            total: {
+              inputTokens,
+              cachedInputTokens,
+              outputTokens: 2,
+              reasoningOutputTokens: 0,
+              cacheWriteInputTokens: 0,
+              totalTokens: inputTokens + 2,
+            },
+          },
+        },
+      })
+    usage('turn-1', 10, 7)
+    telemetry.observe({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } })
+    await telemetry.refreshDisk()
+    await telemetry.flush()
+    const expected = {
+      diskUsedBytes: 800,
+      diskLimitBytes: 1000,
+      diskWarnAt75Pct: true,
+      commandTotal: 1,
+      commandFailed: 1,
+      mcpCallErrors: 1,
+      slowestToolMs: 183,
+      tokenCacheHitRatio: 0.7,
+      inferredTurns: 1,
+    }
+    expect(JSON.parse(write.mock.lastCall![0])).toMatchObject({
+      agent_run: 'codex-fixture',
+      provider: 'codex',
+      event: { type: 'heartbeat', telemetry: { trajectory: expected } },
+    })
+    telemetry.observe({ method: 'turn/started', params: { turn: { id: 'turn-2' } } })
+    usage('turn-2', 30, 9)
+    telemetry.observe({ method: 'turn/completed', params: { turn: { id: 'turn-2', status: 'completed' } } })
+    const terminal = parseRunnerTelemetry(await telemetry.finish())
+    expect(terminal).toMatchObject({
+      state: 'finished',
+      trajectory: { ...expected, tokenCacheHitRatio: 0.3 },
+      mcpTools: [{ server: 'auto_ontology', calls: 1, errors: 1 }],
+    })
+    telemetry.finishTrace('succeeded')
+    const [runRoot, firstRoot, commandSpan, mcpSpan, firstTurn, secondRoot, secondTurn, summarySpan] = spans
+    expect(spans.map(({ name }) => name)).toEqual([
+      'agent.run.start',
+      'codex.turn.start',
+      'codex.tool',
+      'codex.mcp.call',
+      'codex.turn',
+      'codex.turn.start',
+      'codex.turn',
+      'agents.agentrun',
+    ])
+    expect(new Set([runRoot?.traceId, firstRoot?.traceId, secondRoot?.traceId]).size).toBe(3)
+    expect(runRoot?.traceId).toBe(terminal?.traceId)
+    expect(spans.filter(({ parentSpanId }) => !parentSpanId)).toEqual([runRoot, firstRoot, secondRoot])
+    expect(commandSpan).toMatchObject({
+      parentSpanId: firstRoot?.spanId,
+      attributes: { 'tool.kind': 'commandExecution', 'tool.exit_code': 2 },
+      status: { code: SpanStatusCode.ERROR },
+    })
+    expect(mcpSpan).toMatchObject({
+      parentSpanId: firstRoot?.spanId,
+      attributes: { 'mcp.server': 'auto_ontology', 'mcp.tool': 'check_answerable' },
+      status: { code: SpanStatusCode.ERROR },
+    })
+    expect(firstTurn).toMatchObject({
+      traceId: firstRoot?.traceId,
+      parentSpanId: firstRoot?.spanId,
+      attributes: {
+        'agent.run.name': 'codex-fixture',
+        'agent.run.trace_id': runRoot?.traceId,
+        'agent.provider': 'codex',
+        'agent.turn.index': 1,
+        'gen_ai.usage.input_tokens': 10,
+        'gen_ai.usage.cached_input_tokens': 7,
+        'gen_ai.usage.cache_hit_ratio': 0.7,
+        'tool.failure_count': 2,
+        'command.failure_count': 1,
+        'mcp.failure_count': 1,
+      },
+    })
+    expect(secondTurn).toMatchObject({
+      traceId: secondRoot?.traceId,
+      parentSpanId: secondRoot?.spanId,
+      attributes: {
+        'agent.turn.index': 2,
+        'gen_ai.usage.input_tokens': 20,
+        'gen_ai.usage.cached_input_tokens': 2,
+        'gen_ai.usage.cache_hit_ratio': 0.1,
+        'tool.failure_count': 0,
+      },
+    })
+    expect(summarySpan).toMatchObject({
+      traceId: terminal?.traceId,
+      parentSpanId: runRoot?.spanId,
+      attributes: { 'agent.run.outcome': 'succeeded', 'gen_ai.usage.cache_hit_ratio': 0.3 },
+    })
+    expect(
+      write.mock.calls.map(([line]) => JSON.parse(line)).filter(({ event }) => event.type === 'turn_started'),
+    ).toEqual([
+      expect.objectContaining({ trace_id: firstRoot?.traceId }),
+      expect.objectContaining({ trace_id: secondRoot?.traceId }),
+    ])
+    expect(JSON.stringify(spans)).not.toContain('do-not-export')
+  })
+
+  it('redacts before publishing snapshots or emitting complete and split notifications', async () => {
+    const lines: string[] = []
+    const publish = vi.fn(async () => {})
+    const telemetry = createRunnerTelemetry({ publish, write: (line) => lines.push(line) })
+    telemetry.observe({
+      method: 'item/started',
+      params: {
+        item: {
+          type: 'commandExecution',
+          id: 'git',
+          command: `git clone https://opaque-user:${'x'.repeat(256)}@github.com/org/repo`,
+        },
+      },
+    })
+    await telemetry.flush()
+    telemetry.observe({
+      method: 'item/commandExecution/outputDelta',
+      params: { itemId: 'git', delta: 'Fetching https://secret-fragment' },
+    })
+    telemetry.observe({
+      method: 'item/commandExecution/outputDelta',
+      params: { itemId: 'git', delta: '@github.com/org/repo\nAuthorization: Bear' },
+    })
+    telemetry.observe({
+      method: 'item/commandExecution/outputDelta',
+      params: { itemId: 'git', delta: 'er opaque-bearer' },
+    })
+    telemetry.observe({
+      method: 'item/completed',
+      params: { item: { type: 'commandExecution', id: 'git', aggregatedOutput: 'ghp_completeButAlreadyStreamed' } },
+    })
+    telemetry.observe({ method: 'error', params: { error: { message: 'auth failure ghs_fixtureToken' } } })
+    await telemetry.finish()
+
+    const log = lines.join('')
+    expect(log).toContain('Fetching https://[REDACTED]@github.com/org/repo')
+    expect(log).toContain('Authorization: Bearer [REDACTED]')
+    expect(log).toContain('auth failure [REDACTED]')
+    expect(log).not.toMatch(/opaque-user|secret-fragment|opaque-bearer|ghp_complete|ghs_fixture/)
+    expect(publish).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        activeTools: [expect.objectContaining({ title: 'git clone https://[REDACTED]@github.com/org/repo' })],
+      }),
+      undefined,
+    )
+  })
+
   it('logs 30-second heartbeats without queueing overlapping PUTs and awaits one final PUT', async () => {
     vi.useFakeTimers()
     const periodic = Promise.withResolvers<void>()
@@ -138,7 +418,10 @@ describe('runner telemetry', () => {
     expect(publish).toHaveBeenCalledTimes(2)
     periodic.resolve()
     await finalStarted.promise
-    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'finished', publishErrors: 0 }))
+    expect(publish).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'finished', publishErrors: 0 }),
+      undefined,
+    )
 
     let returned = false
     void finished.then(() => {

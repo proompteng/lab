@@ -1,0 +1,35 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "5e8c4fea94f99e86d84f2df06ab659a9e0f1d3aa",
+  "referencedTables": [],
+  "verificationNote": "Galactic verified the 138-stock dev panel, 5,955 SEC filings, and 113,803 Company Facts rows. Real filing/XBRL prefix and a scoped CPU FinBERT/TNIC diagnostic passed. Colab L4 did not run, no ALPHA-18 performance was measured, and the holdout remained untouched. NO_PROMOTION. No catalog writes.",
+  "changes": [
+    {
+      "kind": "acronym",
+      "name": "TNIC",
+      "description": "Text-Based Network Industry Classification. ALPHA-18 uses reciprocal top-eight positive-cosine links between distinct GICS sectors, drawn only from the most recent eligible 10-K Item 1 business descriptions.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/5e8c4fea94f99e86d84f2df06ab659a9e0f1d3aa/services/bayn/research/src/bayn_research/models/sec_nlp_lazy_prices.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha18-sec-fact-and-text-availability",
+      "description": "Use acceptance time and the exchange close for periodic filing text. Treat Company Facts filed date as date-only and admit it strictly on the following trading session. Never make a restatement visible at its fiscal period end.",
+      "searchTerm": "point_in_time_sec_filings",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/5e8c4fea94f99e86d84f2df06ab659a9e0f1d3aa/services/bayn/research/src/bayn_research/models/sec_nlp_lazy_prices.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha18-baseline-fee-basis",
+      "description": "The registered B0 comparator applies each quote label as round-trip basis points; Macro V3 and ALPHA-18 use per-side costs. Keep fees at their native conventions when reproducing the pinned 50/50 baseline.",
+      "searchTerm": "intraday_alpha_baseline_preparations",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/5e8c4fea94f99e86d84f2df06ab659a9e0f1d3aa/services/bayn/tools/noise-area-study-replay.ts",
+        "https://github.com/proompteng/lab/blob/5e8c4fea94f99e86d84f2df06ab659a9e0f1d3aa/services/bayn/research/src/bayn_research/models/sec_nlp_lazy_prices.py"
+      ]
+    }
+  ]
+}

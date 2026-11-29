@@ -52,7 +52,7 @@ For [Bayn's seed sync](https://github.com/proompteng/lab/pull/16424), install it
 non-root operator environment with PostgreSQL 18 `initdb` and `postgres` on PATH:
 
 ```sh
-bun services/bayn/tools/sync-auto-ontology.ts --mode dry-run
+bun services/bayn/tools/ontology/sync-auto-ontology.ts --mode dry-run
 ```
 
 Dry-run binds the SQL against a disposable migrated database; it needs no credentials and makes no HTTP requests.
@@ -60,7 +60,7 @@ For an approved apply, inject `AUTO_ONTOLOGY_API_TOKEN` from the secret manager.
 sealed read-only gateway token, and use the HTTPS frontend, never the private backend:
 
 ```sh
-AUTO_ONTOLOGY_API_URL=https://auto-ontology.ide-newton.ts.net bun services/bayn/tools/sync-auto-ontology.ts --mode apply
+AUTO_ONTOLOGY_API_URL=https://auto-ontology.ide-newton.ts.net bun services/bayn/tools/ontology/sync-auto-ontology.ts --mode apply
 ```
 
 Apply repeats the offline check and preflights the intended onboarded catalog before any write. Read back the changed

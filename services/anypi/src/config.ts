@@ -22,6 +22,9 @@ export const DEFAULT_REQUIRED_RUNTIME_TOOLS = [
 ] as const
 
 export type AnypiConfig = {
+  swarmBridge?: string
+  autoOntologyTokenPath?: string
+  memoryMcp?: { tokenPath: string; url: string }
   workspace: string
   worktree: string
   agentDir: string
@@ -117,15 +120,24 @@ const normalizeThinkingLevel = (raw: string): AnypiConfig['thinkingLevel'] => {
 
 export const resolveConfig = (env: NodeJS.ProcessEnv = process.env): AnypiConfig => {
   const workspace = readEnv(env, 'ANYPI_WORKSPACE', '/workspace')
-  const worktree = readEnv(env, 'ANYPI_WORKTREE', resolve(workspace, 'lab'))
+  const swarmBridge = env.AGENTS_SWARM_MCP_BRIDGE?.trim() || undefined
+  const worktree =
+    (swarmBridge && env.AGENTS_SWARM_WORKSPACE) || readEnv(env, 'ANYPI_WORKTREE', resolve(workspace, 'lab'))
   const agentDir = readEnv(env, 'ANYPI_AGENT_DIR', resolve(workspace, '.anypi'))
   const runSpecPath = readEnv(env, 'AGENT_RUN_SPEC', resolve(workspace, 'run.json'))
+  const memoryUrl = env.AGENTS_MEMORY_MCP_URL?.trim()
+  const memoryTokenPath = env.AGENTS_MEMORY_MCP_TOKEN_PATH?.trim()
   const runnerSpecPath = readEnv(env, 'AGENT_RUNNER_SPEC_PATH', resolve(workspace, 'agent-runner.json'))
   return {
+    ...(swarmBridge ? { swarmBridge } : {}),
+    ...(memoryUrl && memoryTokenPath && { memoryMcp: { url: memoryUrl, tokenPath: memoryTokenPath } }),
+    autoOntologyTokenPath: env.AGENTS_MCP_IDENTITY_TOKEN_PATH?.trim() || undefined,
     workspace,
     worktree,
     agentDir,
-    sessionDir: readEnv(env, 'ANYPI_SESSION_DIR', resolve(agentDir, 'sessions')),
+    sessionDir:
+      (swarmBridge && env.AGENTS_SWARM_SESSION_PATH) ||
+      readEnv(env, 'ANYPI_SESSION_DIR', resolve(agentDir, 'sessions')),
     authPath: readEnv(env, 'ANYPI_AUTH_PATH', resolve(agentDir, 'auth.json')),
     modelsPath: readEnv(env, 'ANYPI_MODELS_PATH', resolve(agentDir, 'models.json')),
     runSpecPath,
@@ -133,7 +145,7 @@ export const resolveConfig = (env: NodeJS.ProcessEnv = process.env): AnypiConfig
     statusPath: readEnv(env, 'ANYPI_STATUS_PATH', resolve(workspace, '.agent/status.json')),
     logPath: readEnv(env, 'ANYPI_LOG_PATH', resolve(workspace, '.agent/runner.log')),
     provider: readEnv(env, 'ANYPI_PROVIDER', 'flamingo'),
-    model: readEnv(env, 'ANYPI_MODEL', 'qwen38-flamingo'),
+    model: (swarmBridge && env.AGENTS_SWARM_MODEL) || readEnv(env, 'ANYPI_MODEL', 'qwen38-flash-next-flamingo'),
     baseUrl: readEnv(env, 'ANYPI_BASE_URL', 'http://flamingo.flamingo.svc.cluster.local/v1'),
     apiKey: readEnv(env, 'ANYPI_API_KEY', 'flamingo-local'),
     modelReadyTimeoutSeconds: readNumber(env, 'ANYPI_MODEL_READY_TIMEOUT_SECONDS', 1800),
@@ -145,7 +157,7 @@ export const resolveConfig = (env: NodeJS.ProcessEnv = process.env): AnypiConfig
     maxTokens: readNumber(env, 'ANYPI_MAX_TOKENS', 32768),
     tools: parseTools(env.ANYPI_TOOLS),
     requiredTools: parseRequiredTools(env.ANYPI_REQUIRED_TOOLS),
-    allowNoVcs: readBoolean(env, 'ANYPI_ALLOW_NO_VCS', false),
+    allowNoVcs: !!swarmBridge || readBoolean(env, 'ANYPI_ALLOW_NO_VCS', false),
     validationCommands: parseCommandList(env.ANYPI_VALIDATION_COMMANDS),
     validationPolicy: resolveValidationPolicy(env.ANYPI_VALIDATION_POLICY),
     noChangeRepairAttempts: readNumber(env, 'ANYPI_NO_CHANGE_REPAIR_ATTEMPTS', 2),

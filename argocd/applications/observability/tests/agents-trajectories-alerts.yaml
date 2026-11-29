@@ -1,0 +1,67 @@
+rule_files:
+  - rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: runner infra faults, collector telemetry errors, and ontology timeouts alert independently
+    interval: 1m
+    input_series:
+      - series: agents_agentrun_pod_failures_total{job="agents",service="agents-controllers",namespace="agents",provider="codex",reason="Evicted"}
+        values: '0x2 1 2 3 3x17'
+      - series: agents_agentrun_pod_failures_total{job="agents",service="agents-controllers",namespace="other",provider="codex",reason="OOMKilled"}
+        values: '0+10x22'
+      - series: agents_runner_telemetry_errors_total{job="agents",service="agents-alloy",namespace="agents"}
+        values: '0x2 2 4 6 6x17'
+      - series: agents_auto_ontology_mcp_timeouts_total{job="agents",service="agents-alloy",namespace="agents",pod="gateway-1"}
+        values: '0x2 1 1 2 2x17'
+      - series: agents_auto_ontology_mcp_timeouts_total{job="agents",service="agents-alloy",namespace="agents",pod="gateway-2"}
+        values: '0x2 0 1 1 1x17'
+      - series: agents_runner_telemetry_errors_total{job="agents",service="other",namespace="other"}
+        values: '0+10x22'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: AgentsRunEvictionsHigh
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: AgentsRunEvictionsHigh
+        exp_alerts:
+          - exp_labels: &agents
+              namespace: agents
+              team: platform
+              service: agents
+              severity: warning
+              notify: email
+            exp_annotations:
+              summary: AgentRun pod eviction rate is elevated
+              description: At least three AgentRun Job evictions in 15 minutes. Inspect node disk and memory pressure and the runner scratch usage panel.
+              runbook_url: docs/runbooks/agents-log-observability.md#trajectory-triage
+      - eval_time: 22m
+        alertname: AgentsRunEvictionsHigh
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: AgentsRunnerTelemetryErrorsHigh
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: AgentsRunnerTelemetryErrorsHigh
+        exp_alerts:
+          - exp_labels: *agents
+            exp_annotations:
+              summary: AgentRun telemetry error rate is elevated
+              description: At least five structured telemetry errors in five minutes. Inspect runner logs for the failing telemetry dependency or notification.
+              runbook_url: docs/runbooks/agents-log-observability.md#trajectory-triage
+      - eval_time: 12m
+        alertname: AgentsRunnerTelemetryErrorsHigh
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: AgentsAutoOntologyMcpTimeoutsHigh
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: AgentsAutoOntologyMcpTimeoutsHigh
+        exp_alerts:
+          - exp_labels: *agents
+            exp_annotations:
+              summary: Agents Auto Ontology MCP requests are timing out
+              description: At least three upstream question calls exceeded their deadline in ten minutes. Check gateway call logs and the frontend, model and embedding services.
+              runbook_url: docs/runbooks/agents-log-observability.md#trajectory-triage
+      - eval_time: 16m
+        alertname: AgentsAutoOntologyMcpTimeoutsHigh
+        exp_alerts: []

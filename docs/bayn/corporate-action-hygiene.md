@@ -6,7 +6,7 @@ split or ex-dividend gap as alpha. The verifier reads one local JSON file and wr
 not call a provider, change a sleeve, edit a freeze, or confer authority to trade.
 
 ```sh
-bun services/bayn/tools/verify-corporate-action-hygiene.ts --input /private/hygiene-evidence.json
+bun services/bayn/tools/market-data/verify-corporate-action-hygiene.ts --input /private/hygiene-evidence.json
 ```
 
 ## Prepare the evidence

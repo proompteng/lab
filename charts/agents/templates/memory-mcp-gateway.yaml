@@ -1,0 +1,244 @@
+{{- if .Values.memoryMcpGateway.enabled -}}
+{{- $config := .Values.memoryMcpGateway -}}
+{{- $namespace := .Values.namespaceOverride | default .Release.Namespace -}}
+{{- $name := include "agents.memoryMcpName" . -}}
+{{- $namespaces := splitList "," (include "agents.controllerNamespaces" .) | uniq -}}
+{{- if has "*" $namespaces -}}
+{{- fail "Memory MCP requires explicit controller.namespaces for its read-only RoleBindings" -}}
+{{- end -}}
+{{- $labels := dict "app.kubernetes.io/name" "agents-memory-mcp-gateway" "app.kubernetes.io/instance" .Release.Name -}}
+{{- $image := .Values.controllers.image -}}
+{{- $repository := $image.repository | default .Values.image.repository -}}
+{{- $tag := $image.tag | default .Values.image.tag -}}
+{{- $digest := $image.digest | default .Values.image.digest -}}
+{{- if and .Values.imagePolicy.requireDigest (not $digest) -}}
+{{- fail "controllers.image.digest is required for the Memory MCP gateway when imagePolicy.requireDigest is true" -}}
+{{- end -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+{{- range $namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ . }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get"]
+  - apiGroups: ["agents.proompteng.ai"]
+    resources: ["agentruns", "agents"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ . }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  replicas: {{ $config.replicaCount }}
+  selector:
+    matchLabels:
+      {{- toYaml $labels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $labels | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 165
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with ($image.pullSecrets | default .Values.image.pullSecrets) }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: gateway
+          image: "{{ $repository }}:{{ $tag }}{{- if $digest }}@{{ $digest }}{{ end }}"
+          imagePullPolicy: {{ $image.pullPolicy | default .Values.image.pullPolicy }}
+          command: ["bun", "run", "src/memory-mcp/index.ts"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: AGENTS_MEMORY_MCP_NAMESPACES
+              value: {{ join "," $namespaces | quote }}
+            - name: AGENTS_MIGRATIONS
+              value: "skip"
+            - name: AGENTS_DB_POOL_MAX
+              value: "2"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agents.databaseSecretName" . }}
+                  key: {{ include "agents.databaseSecretKey" . }}
+            {{- $embeddingSecretNames := dict }}
+            {{- range .Values.env.secrets }}
+            {{- if or (eq .name "OPENAI_API_KEY") (eq .name "OPENAI_API_BASE_URL") (eq .name "OPENAI_API_BASE") (hasPrefix "OPENAI_EMBEDDING_" .name) }}
+            {{- $_ := set $embeddingSecretNames .name true }}
+            - name: {{ .name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName }}
+                  key: {{ .key | default "value" }}
+            {{- end }}
+            {{- end }}
+            {{- range $key := sortAlpha (keys (.Values.env.vars | default dict)) }}
+            {{- if and (not (hasKey $embeddingSecretNames $key)) (or (hasPrefix "OPENAI_EMBEDDING_" $key) (eq $key "OPENAI_API_BASE_URL") (eq $key "OPENAI_API_BASE") (eq $key "OPENAI_API_KEY") (eq $key "AGENTS_MEMORIES_IVFFLAT_PROBES") (eq $key "MEMORIES_IVFFLAT_PROBES")) }}
+            - name: {{ $key }}
+              value: {{ index $.Values.env.vars $key | quote }}
+            {{- end }}
+            {{- end }}
+          resources:
+            {{- toYaml $config.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  selector:
+    {{- toYaml $labels | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $labels | nindent 6 }}
+  policyTypes: [Ingress{{ if $config.egress }}, Egress{{ end }}]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: {{ $namespaces | toJson }}
+          podSelector:
+            matchExpressions:
+              - key: agents.proompteng.ai/run-uid
+                operator: Exists
+      ports:
+        - port: 8080
+          protocol: TCP
+  {{- with $config.egress }}
+  egress:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- range $namespaces }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-runner-egress
+  namespace: {{ . }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: agents.proompteng.ai/run-uid
+        operator: Exists
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $labels | nindent 14 }}
+      ports:
+        - port: 8080
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    {{- with $config.runnerEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}

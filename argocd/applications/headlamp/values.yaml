@@ -5,7 +5,7 @@ deploymentAnnotations:
 image:
   registry: registry.ide-newton.ts.net
   repository: lab/headlamp@sha256
-  tag: 6fa9b226674dd9b9c2db8866bbc6f99198c6006f0f2ce89b25fa3db0c6a39306
+  tag: fff1c8c720b7db6f075ac4f796f983e29058a2adb17e0df450cce9a1152f0b53
 persistentVolumeClaim:
   enabled: false
 podSecurityContext:

@@ -11,7 +11,7 @@ function textResponse(content: string, finishReason = 'stop', completionTokens =
 
 describe('withCacheSalt', () => {
   test('isolates every chat payload without mutating the caller input', () => {
-    const payload = { model: 'qwen38-flamingo', messages: [{ role: 'user', content: 'hello' }] }
+    const payload = { model: 'qwen38-flash-next-flamingo', messages: [{ role: 'user', content: 'hello' }] }
 
     expect(withCacheSalt(payload, 'run-specific-salt')).toEqual({ ...payload, cache_salt: 'run-specific-salt' })
     expect(payload).not.toHaveProperty('cache_salt')
