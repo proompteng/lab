@@ -307,6 +307,8 @@ def mature_dates(train_mask: np.ndarray, cut: int) -> np.ndarray:
     return rows[good[rows]]
 
 
+# A forecast cache miss can reach training from an inference-only caller.
+@torch.enable_grad()
 def fit_gat(x, graphs, target, mask, seed: int) -> GAT:
     # Device RNG is explicit. A different fold/seed cannot consume the next fit's random stream.
     with torch.random.fork_rng(devices=[x.device.index or 0] if x.is_cuda else []):

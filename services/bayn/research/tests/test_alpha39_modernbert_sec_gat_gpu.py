@@ -120,6 +120,26 @@ def test_lw_shrinkage_and_trade_constraints():
     assert float(checks["forecast_vol"]) <= 0.10
 
 
+def test_admm_risk_ball_accepts_a_diversified_low_vol_target():
+    torch = pytest.importorskip("torch")
+    from bayn_research.kernels.alpha39_ops import Risk, weights
+
+    assets = 40
+    sector = torch.arange(assets) // 8
+    beta = torch.ones((1, assets), dtype=torch.float64)
+    scores = torch.tensor([1.0, -1.0], dtype=torch.float64).repeat(assets // 2).unsqueeze(0)
+    covariance = 0.04 * torch.eye(assets, dtype=torch.float64).unsqueeze(0)
+    risk = Risk(covariance, beta, torch.ones_like(beta, dtype=torch.bool), beta.new_zeros(1))
+
+    target, checks = weights(scores, risk, sector, torch.zeros_like(beta), admm=True)
+
+    # At unit gross, equally sized names with 20% vol give ~3.16% portfolio vol.
+    # Adding 1.0 (rather than 1e-8) to the diagonal makes even 90% gross infeasible.
+    assert checks["admm_step_retained"].item() > 0.99
+    assert checks["forecast_vol"].item() == pytest.approx(0.2 / assets**0.5, rel=5e-4)
+    torch.testing.assert_close(target, scores / assets, rtol=5e-4, atol=1e-6)
+
+
 def test_label_admission_rejects_a_future_or_purged_path():
     pytest.importorskip("torch")
     from bayn_research.models.alpha39_sec_gat import HORIZON, PURGE, mature_dates
@@ -262,3 +282,40 @@ def test_gat_inference_does_not_cross_the_refit_boundary(monkeypatch):
     assert list(cuts) == [WARMUP, WARMUP + REFIT]
     assert forecast[:WARMUP].isnan().all()
     torch.testing.assert_close(forecast[WARMUP:], values[WARMUP:, :, 0])
+
+
+def test_fresh_gat_paths_train_under_no_grad_caller():
+    torch = pytest.importorskip("torch")
+    from bayn_research.experiments.alpha39_gpu import Study
+    from bayn_research.models.alpha39_sec_gat import SEEDS, WARMUP, Features, Forecaster
+
+    rng = np.random.default_rng(39)
+    n, assets = WARMUP + 3, 8
+    price = 100 * np.exp(rng.normal(0, 0.01, size=(n, assets)).cumsum(axis=0))
+    bars = np.repeat(price[..., None], 4, axis=2)
+    values = torch.from_numpy(rng.normal(size=(n, assets, 20)).astype(np.float32))
+    available = torch.ones((n, assets), dtype=torch.bool)
+    forecast = Forecaster(
+        Features(
+            available,
+            available,
+            values,
+            torch.ones((n, assets, assets)),
+            torch.zeros((n, assets)),
+            torch.arange(assets) // 4,
+        )
+    )
+    study = Study(bars, forecast)
+    train = np.ones(n, dtype=bool)
+
+    with torch.no_grad():
+        _, reviews, _ = study.paths((2, 0, 63), train, 1)
+        assert not torch.is_grad_enabled()
+    predictions, checkpoints, models = study.get_prediction(2, train)
+
+    assert reviews[0, WARMUP]
+    assert tuple(checkpoints) == (WARMUP,)
+    assert len(models) == len(SEEDS)
+    assert all(model.readout.weight.grad is not None for model in models)
+    assert not predictions.requires_grad
+    assert torch.isfinite(predictions[WARMUP:]).all()

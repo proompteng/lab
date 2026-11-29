@@ -186,7 +186,7 @@ def weights(
         floor = 0.90 * norm
         cap = math.sqrt(VARIANCE_CAP) * floor / sigma
         identity = torch.eye(cov.shape[-1], device=cov.device, dtype=cov.dtype)
-        covariance = cov + identity**1e-8
+        covariance = cov + identity * 1e-8
         risk_root = torch.linalg.cholesky(covariance).transpose(-1, -2) / VOL_LIMIT
         proj_risk = risk_root @ p
         prof = 0.08 * ranks

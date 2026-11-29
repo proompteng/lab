@@ -180,7 +180,6 @@ class Study:
             self.predictions[key] = fit
         return self.predictions[key]
 
-    @torch.no_grad()
     def paths(self, trial, train, phases: int, *, shadows=False, verify=True):
         model, admm, cadence = trial
         forecasts, _, _ = self.get_prediction(model, train)
