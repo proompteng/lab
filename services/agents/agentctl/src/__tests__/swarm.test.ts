@@ -234,3 +234,80 @@ it('prefers kubeconfig bearer token over ServiceAccount token minting', async ()
   expect(closed).toBe(true)
   expect(calls.some((call) => call.includes('create token'))).toBe(false)
 })
+
+it('continues discovery when workload namespace Service reads are forbidden and selects a patch-capable SA for mutations', async () => {
+  const calls: string[] = []
+  let closed = false
+
+  setKubectlRunner(async (args, options) => {
+    calls.push(`${options.namespace ?? ''}:${args.join(' ')}`)
+    if (args[0] === 'auth' && args[1] === 'can-i') {
+      const asFlag = args.find((arg) => arg.startsWith('--as='))
+      if (!asFlag) return { stdout: 'yes\n', stderr: '', exitCode: 0 }
+      if (asFlag === '--as=system:serviceaccount:agents:agents-sa' && args[2] === 'patch') {
+        return { stdout: 'no\n', stderr: '', exitCode: 1 }
+      }
+      if (asFlag === '--as=system:serviceaccount:agents:agents-shell') {
+        return { stdout: 'yes\n', stderr: '', exitCode: 0 }
+      }
+      return { stdout: 'no\n', stderr: '', exitCode: 1 }
+    }
+    if (args[0] === 'get' && args[1] === 'svc') {
+      if (options.namespace === 'synthesis') {
+        return { stdout: '', stderr: 'Error from server (Forbidden): services is forbidden', exitCode: 1 }
+      }
+      if (args[2] === 'agents-swarm') {
+        return {
+          stdout: JSON.stringify({ metadata: { name: 'agents-swarm' }, spec: { ports: [{ port: 8092 }] } }),
+          stderr: '',
+          exitCode: 0,
+        }
+      }
+      return { stdout: '', stderr: 'Error from server (Forbidden): list services is forbidden', exitCode: 1 }
+    }
+    if (args[0] === 'config' && args[1] === 'view') return { stdout: '', stderr: '', exitCode: 0 }
+    if (args[0] === 'get' && args[1] === 'deploy') {
+      if (args[2] === 'agents-shell') {
+        return {
+          stdout: JSON.stringify({ spec: { template: { spec: { serviceAccountName: 'agents-shell' } } } }),
+          stderr: '',
+          exitCode: 0,
+        }
+      }
+      return {
+        stdout: JSON.stringify({ spec: { template: { spec: { serviceAccountName: 'agents-sa' } } } }),
+        stderr: '',
+        exitCode: 0,
+      }
+    }
+    if (args[0] === 'create' && args[1] === 'token' && args[2] === 'agents-shell') {
+      return { stdout: 'mutation-capable-token\n', stderr: '', exitCode: 0 }
+    }
+    throw new Error(`unexpected kubectl call: ${args.join(' ')}`)
+  })
+  setPortForwardStarter(async (target) => {
+    expect(target).toEqual({ namespace: 'agents', service: 'agents-swarm', port: 8092 })
+    return {
+      url: 'http://127.0.0.1:49154',
+      close: async () => {
+        closed = true
+      },
+    }
+  })
+
+  const token = await withKubeSwarmGateway(
+    {
+      swarmNamespace: 'synthesis',
+      swarmName: 'hive',
+      verbs: ['get', 'patch'],
+      explicitToken: undefined,
+      options: {},
+    },
+    async ({ token }) => token,
+  )
+
+  expect(token).toBe('mutation-capable-token')
+  expect(closed).toBe(true)
+  expect(calls).toContain('agents:create token agents-shell --duration=10m --request-timeout=10s')
+  expect(calls.some((call) => call.includes('create token agents-sa'))).toBe(false)
+})

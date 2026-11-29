@@ -8,6 +8,7 @@ const DEFAULT_SWARM_SERVICE = 'agents-swarm'
 const DEFAULT_SWARM_PORT = 8092
 const DEFAULT_SWARM_NAMESPACE = 'agents'
 const DEFAULT_OPERATOR_SA = 'agents-sa'
+const DEFAULT_MUTATION_OPERATOR_SA = 'agents-shell'
 const PORT_FORWARD_TIMEOUT_MS = 10_000
 const FORWARD_READY_RE = /Forwarding from 127\.0\.0\.1:(\d+)\s*->/
 
@@ -135,25 +136,47 @@ export const resetPortForwardStarter = () => {
   startPortForward = defaultPortForwardStarter
 }
 
+const tryOptionalJson = async (args: string[], options: KubectlOptions): Promise<unknown> => {
+  try {
+    return await runKubectlOptionalJson(args, options)
+  } catch {
+    return null
+  }
+}
+
+const canPerformSwarmVerbs = async (
+  verbs: readonly ('list' | 'get' | 'patch')[],
+  swarmNamespace: string,
+  swarmName: string | undefined,
+  options: KubectlOptions,
+  impersonateAs?: string,
+) => {
+  for (const verb of verbs) {
+    const resource =
+      verb === 'list' || !swarmName ? 'swarms.swarm.proompteng.ai' : `swarms.swarm.proompteng.ai/${swarmName}`
+    const args = ['auth', 'can-i', verb, resource, '--request-timeout=10s']
+    if (impersonateAs) args.push(`--as=${impersonateAs}`)
+    const result = await runKubectl(args, {
+      kubeconfig: options.kubeconfig,
+      context: options.context,
+      namespace: swarmNamespace,
+      signal: options.signal,
+    })
+    if (result.stdout.trim().toLowerCase() !== 'yes') return { allowed: false as const, deniedVerb: verb }
+  }
+  return { allowed: true as const }
+}
+
 export const assertSwarmRbac = async (
   verbs: readonly ('list' | 'get' | 'patch')[],
   swarmNamespace: string,
   swarmName: string | undefined,
   options: KubectlOptions,
 ) => {
-  for (const verb of verbs) {
-    const resource =
-      verb === 'list' || !swarmName ? 'swarms.swarm.proompteng.ai' : `swarms.swarm.proompteng.ai/${swarmName}`
-    const result = await runKubectl(['auth', 'can-i', verb, resource, '--request-timeout=10s'], {
-      kubeconfig: options.kubeconfig,
-      context: options.context,
-      namespace: swarmNamespace,
-      signal: options.signal,
-    })
-    if (result.stdout.trim().toLowerCase() !== 'yes') {
-      const target = swarmName ? `${swarmNamespace}/${swarmName}` : swarmNamespace
-      throw new Error(`Kubernetes RBAC denied ${verb} access to swarms in ${target}`)
-    }
+  const verdict = await canPerformSwarmVerbs(verbs, swarmNamespace, swarmName, options)
+  if (!verdict.allowed) {
+    const target = swarmName ? `${swarmNamespace}/${swarmName}` : swarmNamespace
+    throw new Error(`Kubernetes RBAC denied ${verdict.deniedVerb} access to swarms in ${target}`)
   }
 }
 
@@ -179,14 +202,16 @@ const parseGatewayService = (raw: unknown, namespace: string): SwarmGatewayTarge
 export const discoverSwarmGateway = async (namespace: string, options: KubectlOptions): Promise<SwarmGatewayTarget> => {
   const candidates = namespace === DEFAULT_SWARM_NAMESPACE ? [namespace] : [namespace, DEFAULT_SWARM_NAMESPACE]
   for (const candidateNs of candidates) {
-    const direct = await runKubectlOptionalJson(
-      ['get', 'svc', DEFAULT_SWARM_SERVICE, '-o', 'json', '--request-timeout=10s'],
-      { kubeconfig: options.kubeconfig, context: options.context, namespace: candidateNs, signal: options.signal },
-    )
+    const direct = await tryOptionalJson(['get', 'svc', DEFAULT_SWARM_SERVICE, '-o', 'json', '--request-timeout=10s'], {
+      kubeconfig: options.kubeconfig,
+      context: options.context,
+      namespace: candidateNs,
+      signal: options.signal,
+    })
     const directFound = parseSingleService(direct, candidateNs)
     if (directFound) return directFound
 
-    const listed = await runKubectlOptionalJson(
+    const listed = await tryOptionalJson(
       ['get', 'svc', '-l', SWARM_SERVICE_LABEL, '-o', 'json', '--request-timeout=10s'],
       { kubeconfig: options.kubeconfig, context: options.context, namespace: candidateNs, signal: options.signal },
     )
@@ -198,12 +223,47 @@ export const discoverSwarmGateway = async (namespace: string, options: KubectlOp
   )
 }
 
-export const resolveKubeSwarmToken = async (
+const discoverCandidateServiceAccounts = async (
   gatewayNamespace: string,
-  explicitToken: string | undefined,
+  requiresMutation: boolean,
+  options: KubectlOptions,
+): Promise<string[]> => {
+  const configured = process.env.AGENTCTL_SWARM_SERVICE_ACCOUNT?.trim()
+  if (configured) return [configured]
+
+  const deployNames = requiresMutation ? ['agents-shell', 'agents'] : ['agents', 'agents-shell']
+  const discovered: string[] = []
+  for (const deployName of deployNames) {
+    const deploy = await tryOptionalJson(['get', 'deploy', deployName, '-o', 'json', '--request-timeout=10s'], {
+      kubeconfig: options.kubeconfig,
+      context: options.context,
+      namespace: gatewayNamespace,
+      signal: options.signal,
+    })
+    const sa = asString(readNested(deploy, ['spec', 'template', 'spec', 'serviceAccountName']))
+    if (sa && !discovered.includes(sa)) discovered.push(sa)
+  }
+
+  const defaults = requiresMutation
+    ? [DEFAULT_MUTATION_OPERATOR_SA, DEFAULT_OPERATOR_SA]
+    : [DEFAULT_OPERATOR_SA, DEFAULT_MUTATION_OPERATOR_SA]
+  for (const fallback of defaults) {
+    if (!discovered.includes(fallback)) discovered.push(fallback)
+  }
+  return discovered
+}
+
+export const resolveKubeSwarmToken = async (
+  input: {
+    gatewayNamespace: string
+    swarmNamespace: string
+    swarmName: string | undefined
+    verbs: readonly ('list' | 'get' | 'patch')[]
+    explicitToken: string | undefined
+  },
   options: KubectlOptions,
 ): Promise<string> => {
-  if (explicitToken) return explicitToken
+  if (input.explicitToken) return input.explicitToken
 
   // Prefer the active kubeconfig user's own bearer token when present.
   const configToken = await runKubectl(
@@ -214,32 +274,28 @@ export const resolveKubeSwarmToken = async (
   if (kubeToken) return kubeToken
 
   // Client-certificate clusters (e.g. Talos/Omni) do not store a static bearer token in kubeconfig.
-  // Caller RBAC was already verified via `kubectl auth can-i`, so mint a short-lived operator token.
-  let serviceAccount = process.env.AGENTCTL_SWARM_SERVICE_ACCOUNT?.trim()
-  if (!serviceAccount) {
-    const deploy = await runKubectlOptionalJson(['get', 'deploy', 'agents', '-o', 'json', '--request-timeout=10s'], {
+  // Caller RBAC was already verified via `kubectl auth can-i`; select an operator ServiceAccount that
+  // is authorized for the exact requested verbs (including `patch` for mutations).
+  const requiresMutation = input.verbs.includes('patch')
+  const candidates = await discoverCandidateServiceAccounts(input.gatewayNamespace, requiresMutation, options)
+  for (const serviceAccount of candidates) {
+    const impersonate = `system:serviceaccount:${input.gatewayNamespace}:${serviceAccount}`
+    const verdict = await canPerformSwarmVerbs(input.verbs, input.swarmNamespace, input.swarmName, options, impersonate)
+    if (!verdict.allowed) continue
+
+    const minted = await runKubectl(['create', 'token', serviceAccount, '--duration=10m', '--request-timeout=10s'], {
       kubeconfig: options.kubeconfig,
       context: options.context,
-      namespace: gatewayNamespace,
+      namespace: input.gatewayNamespace,
       signal: options.signal,
     })
-    serviceAccount =
-      asString(readNested(deploy, ['spec', 'template', 'spec', 'serviceAccountName'])) ?? DEFAULT_OPERATOR_SA
+    const token = minted.exitCode === 0 ? minted.stdout.trim() : ''
+    if (token) return token
   }
 
-  const minted = await runKubectl(['create', 'token', serviceAccount, '--duration=10m', '--request-timeout=10s'], {
-    kubeconfig: options.kubeconfig,
-    context: options.context,
-    namespace: gatewayNamespace,
-    signal: options.signal,
-  })
-  const token = minted.exitCode === 0 ? minted.stdout.trim() : ''
-  if (!token) {
-    throw new Error(
-      `Unable to obtain a Kubernetes bearer token for the swarm gateway (tried kubeconfig token and ServiceAccount ${gatewayNamespace}/${serviceAccount}); set AGENTCTL_TOKEN or --token`,
-    )
-  }
-  return token
+  throw new Error(
+    `Unable to obtain an authorized Kubernetes bearer token for swarm ${input.verbs.join('/')} (checked kubeconfig token and ServiceAccounts ${candidates.map((sa) => `${input.gatewayNamespace}/${sa}`).join(', ')}); set AGENTCTL_SWARM_SERVICE_ACCOUNT or AGENTCTL_TOKEN`,
+  )
 }
 
 export const withKubeSwarmGateway = async <T>(
@@ -254,7 +310,16 @@ export const withKubeSwarmGateway = async <T>(
 ): Promise<T> => {
   await assertSwarmRbac(input.verbs, input.swarmNamespace, input.swarmName, input.options)
   const gateway = await discoverSwarmGateway(input.swarmNamespace, input.options)
-  const token = await resolveKubeSwarmToken(gateway.namespace, input.explicitToken, input.options)
+  const token = await resolveKubeSwarmToken(
+    {
+      gatewayNamespace: gateway.namespace,
+      swarmNamespace: input.swarmNamespace,
+      swarmName: input.swarmName,
+      verbs: input.verbs,
+      explicitToken: input.explicitToken,
+    },
+    input.options,
+  )
   const tunnel = await startPortForward(gateway, input.options)
   try {
     return await fn({ url: tunnel.url, token })
