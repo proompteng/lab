@@ -3,6 +3,7 @@ import { z } from 'zod'
 export const COLAB_AUDIENCE = 'agents.proompteng.ai/colab-mcp'
 export const COLAB_GATEWAY_NAME = 'agents-colab-mcp-gateway'
 export const COLAB_TOOL_TIMEOUT_MS = 630_000
+export const COLAB_QUOTA_WAIT_TIMEOUT_MS = 180_000
 export const COLAB_DISCOVERY_TIMEOUT_MS = 10_000
 
 const positiveInteger = (fallback: number, max: number) =>

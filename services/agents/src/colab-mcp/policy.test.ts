@@ -860,4 +860,64 @@ describe('createColabRuntimePolicy security isolation', () => {
     expect(rt4Result.isError).toBe(true)
     expect(created).toEqual([`${prefixA}rt1`, `${prefixA}rt2`, `${prefixB}rt4`])
   })
+
+  it('records quota timestamps after OAuth token refresh and bounds queue wait separately from execution', async () => {
+    let clock = 10_000
+    const sleeps: number[] = []
+    let tokenCalls = 0
+    const { upstream, getToken } = mockUpstream(async () => ({ content: [], structuredContent: {} }))
+    getToken.mockImplementation(async () => {
+      tokenCalls += 1
+      // First call simulates a 5-second OAuth refresh right before dispatch.
+      if (tokenCalls === 1) clock += 5_000
+      return `oauth-token-${tokenCalls}`
+    })
+
+    const call = createColabRuntimePolicy(upstream, 4, {
+      now: () => clock,
+      rateLimits: {
+        executeCodePerMinute: 1,
+        windowMs: 62_000,
+        waitTimeoutMs: 25,
+        sleep: async (ms, signal) => {
+          signal.throwIfAborted()
+          sleeps.push(ms)
+          clock += ms
+        },
+      },
+    })
+
+    const session = `runtimes/${prefixA}rt1/sessions/s1`
+    // Dispatched at clock = 15_000 (after 5s OAuth refresh).
+    await call('execute_code', { session, code: '1' }, context(), runA)
+    expect(clock).toBe(15_000)
+
+    // Second call arrives immediately at clock = 15_000 and must wait a full 62_000ms (not 57_000ms).
+    await call('execute_code', { session, code: '2' }, context(), runA)
+    expect(sleeps).toEqual([62_000])
+    expect(clock).toBe(77_000)
+
+    // A separate policy with a hanging sleep verifies waitTimeoutMs bounds queue wait with RATE_LIMITED
+    // without aborting the caller's execution signal.
+    const { upstream: blockedUpstream } = mockUpstream(async (name) =>
+      name === 'list_runtimes'
+        ? { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+        : { isError: true, content: [{ type: 'text', text: 'Precondition check failed.' }] },
+    )
+    const blockedCall = createColabRuntimePolicy(blockedUpstream, 1, {
+      now: () => 10_000,
+      rateLimits: {
+        createRuntimePerMinute: 1,
+        windowMs: 62_000,
+        waitTimeoutMs: 20,
+      },
+    })
+    await blockedCall('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    const callerCtx = context()
+    await expectColabError(
+      blockedCall('create_runtime', { runtime: {}, runtimeId: 'rt2' }, callerCtx, runA),
+      'colab_rate_limit_timeout',
+    )
+    expect(callerCtx.signal.aborted).toBe(false)
+  })
 })

@@ -14,7 +14,7 @@ import {
 import { BodyTooLargeError, readBoundedText } from '../auto-ontology-mcp/body'
 import { recordColabMcpToolCall, renderAgentsPrometheusMetrics } from '../server/metrics'
 import { McpRunIdentityError, type McpRunIdentity } from '../server/mcp-run-identity'
-import { COLAB_GATEWAY_NAME, COLAB_TOOL_TIMEOUT_MS } from './config'
+import { COLAB_GATEWAY_NAME, COLAB_QUOTA_WAIT_TIMEOUT_MS, COLAB_TOOL_TIMEOUT_MS } from './config'
 import {
   ColabError,
   type ColabErrorCode,
@@ -132,7 +132,7 @@ export const createColabGatewayHandler = (options: {
     const context = {
       signal:
         method === 'tools/call'
-          ? AbortSignal.any([request.signal, AbortSignal.timeout(COLAB_TOOL_TIMEOUT_MS)])
+          ? AbortSignal.any([request.signal, AbortSignal.timeout(COLAB_TOOL_TIMEOUT_MS + COLAB_QUOTA_WAIT_TIMEOUT_MS)])
           : request.signal,
       protocolVersion,
     }

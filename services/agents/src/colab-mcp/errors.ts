@@ -20,6 +20,7 @@ const localCodes = {
   colab_lease_delete_failed: 'UPSTREAM_ERROR',
   colab_lease_list_incomplete: 'UPSTREAM_ERROR',
   colab_lease_list_invalid: 'UPSTREAM_ERROR',
+  colab_rate_limit_timeout: 'RATE_LIMITED',
   colab_runtime_already_reserved: 'ALREADY_EXISTS',
   colab_runtime_count_unavailable: 'UPSTREAM_ERROR',
   colab_runtime_creation_unconfirmed: 'UPSTREAM_ERROR',
