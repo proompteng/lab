@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Idempotently reconcile the Proompteng platform realm without replacing user credentials."""
+"""Idempotently reconcile the proompteng platform realm without replacing user credentials."""
 
 import json
 import os
@@ -207,7 +207,7 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
         token,
         {
             "alias": BROWSER_FLOW_ALIAS,
-            "description": "Proompteng SSO with Passkeys, touch-only YubiKey, and password fallback",
+            "description": "proompteng SSO with Passkeys, touch-only YubiKey, and password fallback",
             "providerId": "basic-flow",
             "topLevel": True,
             "builtIn": False,
@@ -416,7 +416,7 @@ def bootstrap() -> None:
             "POST",
             realm_path + "/roles",
             token,
-            {"name": ADMIN_ROLE_NAME, "description": "Proompteng platform administrator"},
+            {"name": ADMIN_ROLE_NAME, "description": "proompteng platform administrator"},
             expected=(201,),
         )
         role = request(

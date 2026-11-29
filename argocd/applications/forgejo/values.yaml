@@ -76,7 +76,7 @@ gitea:
       ENABLED: true
       DEFAULT_ACTIONS_URL: https://code.proompteng.ai
   oauth:
-    - name: Proompteng
+    - name: proompteng
       provider: openidConnect
       existingSecret: forgejo-oidc
       autoDiscoverUrl: https://auth.proompteng.ai/realms/platform/.well-known/openid-configuration

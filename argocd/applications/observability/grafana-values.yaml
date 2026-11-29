@@ -15,7 +15,7 @@ grafana.ini:
     oauth_allow_insecure_email_lookup: true
   auth.generic_oauth:
     enabled: true
-    name: Proompteng
+    name: proompteng
     allow_sign_up: true
     auto_login: false
     scopes: openid profile email

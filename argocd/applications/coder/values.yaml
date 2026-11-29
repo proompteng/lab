@@ -23,7 +23,7 @@ coder:
             name: coder-oidc
             key: client-secret
       - name: CODER_OIDC_SIGN_IN_TEXT
-        value: "Sign in with Proompteng"
+        value: "Sign in with proompteng"
       - name: CODER_OIDC_SCOPES
         value: "openid,profile,email"
       - name: CODER_OIDC_EMAIL_DOMAIN

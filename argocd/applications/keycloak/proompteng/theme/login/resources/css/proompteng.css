@@ -1,4 +1,4 @@
-/* Proompteng SSO extensions on top of the shared dark glass login theme */
+/* proompteng SSO extensions on top of the shared dark glass login theme */
 
 .proompteng-brand img {
   filter: none;
@@ -190,18 +190,23 @@
   height: 18px;
 }
 
-/* Passkey conditional UI button + "Try another way" chooser */
+/* Passkey conditional UI button + "Sign in with YubiKey" chooser */
+.proompteng-login #kc-form-login + form#webauth {
+  display: none;
+}
+
 .proompteng-login a#authenticateWebAuthnButton {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 100%;
   min-height: 44px;
-  margin-top: 12px;
+  margin-top: 28px;
   padding: 10px 16px;
   border-radius: 12px;
-  border: 1px solid #ffffff29;
-  background: #ffffff0f;
+  border: 1px solid #ffffff24;
+  background: #ffffff0d;
   color: #fff;
   font-size: 14px;
   font-weight: 500;
@@ -210,9 +215,32 @@
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
+.proompteng-login a#authenticateWebAuthnButton::before {
+  content: "or";
+  position: absolute;
+  top: -22px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 400;
+  color: #ffffff66;
+  pointer-events: none;
+}
+
 .proompteng-login a#authenticateWebAuthnButton:hover {
-  background: #ffffff1c;
+  background: #ffffff1a;
   border-color: #7aa2f780;
+  color: #fff;
+  text-decoration: none;
+}
+
+.proompteng-login #kc-select-try-another-way-form {
+  margin-top: 10px;
+}
+
+.proompteng-login #kc-select-try-another-way-form .tengri-secondary {
+  margin-top: 0;
 }
 
 .proompteng-login #kc-select-credential-form {
@@ -251,8 +279,4 @@
   margin-top: 2px;
   font-size: 12px;
   color: #ffffff99;
-}
-
-.proompteng-login #kc-select-try-another-way-form {
-  margin-top: 12px;
 }
