@@ -190,6 +190,33 @@ test('a spillover birth binds the frozen grid, source and development pack', () 
   expect(Result.getOrThrow(hashCandidateBirthManifest(changed))).not.toBe(digest)
 })
 
+test('cost-aware residual PCA manifests bind the controller and are retrospective only', () => {
+  const cohort = { cohortId: 'alpha36-retrospective', memberIds: ['ALPHA-36'], alphaNumerator: 1, alphaDenominator: 40 }
+  const manifest = {
+    ...makeManifest(cohort),
+    family: 'equity-residual-pca-mpc',
+    evaluationMode: 'retrospective-only',
+    universe: ['AAPL', 'MSFT'],
+    parameters: {
+      pcaWindowSessions: 252,
+      eigenfactorCount: 3,
+      cadenceSessions: 5,
+      controller: 'l1_admm_kappa10bp',
+      strategySourceSha256: 'a'.repeat(64),
+      packSha256: 'b'.repeat(64),
+    },
+  }
+  const decode = Schema.decodeUnknownResult(CandidateBirthManifestSchema)
+  const registered = Result.getOrThrow(decode(manifest))
+  const changed = Result.getOrThrow(
+    decode({ ...manifest, parameters: { ...manifest.parameters, controller: 'l1_admm_kappa20bp' } }),
+  )
+  expect(Result.getOrThrow(hashCandidateBirthManifest(registered))).not.toBe(
+    Result.getOrThrow(hashCandidateBirthManifest(changed)),
+  )
+  expect(Result.isFailure(decode({ ...manifest, evaluationMode: undefined }))).toBe(true)
+})
+
 test('recursive discovery binds the residual-PCA design and input to its manifest hash', () => {
   const { cohort } = makeSingletonSetup()
   const input = {
