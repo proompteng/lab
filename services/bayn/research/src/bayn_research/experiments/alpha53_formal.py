@@ -132,7 +132,7 @@ def verify_admission(pack_path, inputs, cuda):
         or canonical["universe"] != list(STOCKS)
         or canonical["max_date"] != DEV_END
         or canonical["git_commit"] != binding["source_commit"]
-        or canonical["source_archive_manifest_sha256"] != binding["pack_sha256"]
+        or prereg["commit"] != binding["source_commit"]
         or prereg["selected"] != PRIMARY
         or prereg["phase_period"] != CADENCE
         or prereg["cpcv_groups"] != GROUPS
@@ -144,6 +144,7 @@ def verify_admission(pack_path, inputs, cuda):
     ):
         raise ValueError("ALPHA-53 provenance, replay, or sealed/lease invariants did not match")
     verify_source(binding, study=ALPHA53)
+    # The evaluator hashes the equity-only review view. Check its parent archive here.
     pack = open_pack(pack_path, binding["pack_sha256"])
     if (
         pack.manifest["kind"] != "archive"
