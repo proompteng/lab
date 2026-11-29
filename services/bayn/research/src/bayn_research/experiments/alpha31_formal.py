@@ -226,7 +226,10 @@ def recursive(dates, baseline, bars, volume, paths: Mapping[str, np.ndarray], wo
         "alphaDenominator": 40,
     }
     cohort_path, registry = work / "cohort.json", work / "registry.json"
-    _write(cohort_path, {"cohort": cohort, "committedAt": registered_at.isoformat().replace("+00:00", "Z")})
+    _write(
+        cohort_path,
+        {"cohort": cohort, "committedAt": registered_at.isoformat(timespec="milliseconds").replace("+00:00", "Z")},
+    )
     _run(RECURSIVE_CLI, "--register-cohort", cohort_path, registry)
     [record] = json.loads(registry.read_bytes())["records"]
     adv = np.nanmedian(bars[..., 3] * volume, axis=0)
@@ -258,7 +261,7 @@ def recursive(dates, baseline, bars, volume, paths: Mapping[str, np.ndarray], wo
             "referenceAdvUsd": reference_adv,
             "cohortAlphaNumerator": 1,
             "cohortAlphaDenominator": 40,
-            "bornAt": (registered_at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+            "bornAt": (registered_at + timedelta(seconds=1)).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         }
         payload = {
             "manifest": manifest,

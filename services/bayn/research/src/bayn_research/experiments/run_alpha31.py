@@ -280,6 +280,11 @@ def score(source: Path, work: Path, checkpoint_path: Path) -> dict:
         key: replay(tape, *build(data.dates, ETFS, daily, np.ones(len(data.dates), dtype=bool)), fees=(0, 5, 10))
         for key, build in builders.items()
     }
+    registration = subprocess.check_output(
+        ["git", "log", "-1", "--format=%H", "--", "experiments/reports/alpha31-preregistration.md"],
+        cwd=ROOT,
+        text=True,
+    ).strip()
     formal = recursive(
         data.dates,
         data.baseline,
@@ -287,7 +292,7 @@ def score(source: Path, work: Path, checkpoint_path: Path) -> dict:
         daily[..., 4],
         {key: value.returns[0] for key, value in outcomes.items()},
         work,
-        revision,
+        registration,
     )
     shadow = shadow_lift(
         data.dates,
