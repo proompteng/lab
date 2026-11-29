@@ -44,6 +44,14 @@ test('one pending Bayn release can be replaced without cancelling an active publ
   expect(resolveGroup('workflow_dispatch', 'refs/heads/feature', sha)).not.toBe('bayn-build-push-main')
 })
 
+test('one image decision starts both validations and all platform preparations in parallel', () => {
+  for (const job of ['validation', 'broker-feed-validation', 'image', 'research-image', 'broker-feed-image']) {
+    const selected = workflow.jobs[job]
+    expect([selected.needs].flat()).toEqual(['changes'])
+    expect(selected.if).toBe("needs.changes.outputs.image == 'true'")
+  }
+})
+
 const runHistory = (id: number, sha: string, conclusion = 'success') => ({
   id,
   head_sha: sha,

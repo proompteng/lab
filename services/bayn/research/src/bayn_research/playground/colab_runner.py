@@ -28,8 +28,8 @@ from mcp.shared.exceptions import McpError
 from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF
 from bayn_research.playground.dev_pack import DAILY_KEYS, DevPack, load_daily
 
-CHUNK_BYTES = 180 * 1024  # 240 KiB Base64 leaves space for JSON under the 256 KiB gateway ceiling.
-MAX_CHUNK_BYTES = (4 * 1024 * 1024 - 16 * 1024) * 3 // 4  # Opt in only on a 4 MiB gateway.
+CHUNK_BYTES = 180 * 1024  # Colab execute_code rejects >=786 KiB raw; 180 KiB (~240 KiB Base64) succeeds reliably.
+MAX_CHUNK_BYTES = (4 * 1024 * 1024 - 16 * 1024) * 3 // 4  # Gateway 4 MiB ceiling; opt in only if upstream allows it.
 CHUNK_PAUSE_EVERY = 6
 CHUNK_PAUSE_SECONDS = 10
 DEFAULT_LEASE_MINUTES = 30

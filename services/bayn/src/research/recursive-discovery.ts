@@ -47,7 +47,6 @@ export const HypothesisParametersSchema = Schema.Struct({
   collarCapBps: PositiveIntegerSchema,
   volTargetBps: PositiveIntegerSchema,
 })
-export type HypothesisParameters = typeof HypothesisParametersSchema.Type
 
 const birthManifestFields = {
   schemaVersion: Schema.Literal('bayn.recursive-candidate-manifest.v1'),

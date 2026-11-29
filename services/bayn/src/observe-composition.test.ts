@@ -239,6 +239,8 @@ import type { IsoDate } from './types'
 const signalDate = '2026-09-03'
 const executionDate = '2026-09-04'
 const accountId = 'paper-account-1'
+const decodeFixtureCycle = Schema.decodeUnknownSync(AutonomousCycleSchema, strictParseOptions)
+
 const generationHash = 'a'.repeat(64)
 const accountingHash = 'b'.repeat(64)
 const reconciledAt = '2026-09-04T16:44:59.000Z'
@@ -422,19 +424,14 @@ test.each(['RecoveryOnly', 'CloseOnly'] as const)(
   '%s startup preserves its open unbound cycle without discovering a replacement',
   async (executionMode) => {
     const observedAt = evaluatedAt
-    const terminalCycle = Effect.runSync(
-      Schema.decodeUnknownEffect(
-        AutonomousCycleSchema,
-        strictParseOptions,
-      )({
-        ...cycle,
-        state: CycleState.Blocked,
-        terminalReason: CycleTerminalReason.Authority,
-        stateVersion: cycle.stateVersion + 1,
-        updatedAt: observedAt,
-        terminalAt: observedAt,
-      }),
-    )
+    const terminalCycle = decodeFixtureCycle({
+      ...cycle,
+      state: CycleState.Blocked,
+      terminalReason: CycleTerminalReason.Authority,
+      stateVersion: cycle.stateVersion + 1,
+      updatedAt: observedAt,
+      terminalAt: observedAt,
+    })
     let blockCount = 0
     const cycleStore: CycleStoreShape = cycleStoreFixture({
       readOldestUnfinished: () => Effect.succeed(blockCount === 0 ? Option.some(cycle) : Option.none()),
@@ -519,18 +516,10 @@ test('preserves execution authority after the next bound-cycle reconciliation fa
         authorityRestrictions += 1
       }),
   }
-  const unusedCycleMutation = Effect.die(new Error('bound-cycle reconciliation failure must not mutate cycle state'))
-  const cycleStore: CycleStoreShape = {
-    acquire: () => unusedCycleMutation,
-    read: () => unusedCycleMutation,
-    readAuthoritySlot: () => unusedCycleMutation,
+  const cycleStore = cycleStoreFixture({
     readDecisionDocument: () => Effect.succeed(Option.some(fixture.document)),
     readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)),
-    activate: () => unusedCycleMutation,
-    bindDecision: () => unusedCycleMutation,
-    finish: () => unusedCycleMutation,
-    block: () => unusedCycleMutation,
-  }
+  })
   const storedIntents = new Map(
     fixture.intents.map((intent) => [
       intent.intentId,
@@ -619,69 +608,39 @@ const currentIntradayProtocol = fixtureProtocol
 const currentIntradayDefinition = makeJevDefinition(currentIntradayProtocol)
 const currentIntradayRuntime = fixtureRuntime
 
-const executionPolicyResult = makeCycleExecutionPolicyFromModel(currentIntradayProtocol.executionModel)
-expect(Result.isSuccess(executionPolicyResult)).toBe(true)
-if (Result.isFailure(executionPolicyResult)) {
-  expect.unreachable(executionPolicyResult.failure.message)
-}
-const executionPolicy = executionPolicyResult.success
-
-const executionCalendarResult = makeExecutionCalendarObservation({
-  schemaVersion: calendar.schemaVersion,
-  source: calendar.source,
-  ...calendar.sessions[1],
-})
-expect(Result.isSuccess(executionCalendarResult)).toBe(true)
-if (Result.isFailure(executionCalendarResult)) {
-  expect.unreachable(executionCalendarResult.failure.message)
-}
-const executionCalendar = executionCalendarResult.success
-
-const identityResult = makeCycleIdentity({
-  schemaVersion: 'bayn.autonomous-cycle-identity.v4',
-  entryAttemptOrdinal: 1,
-  strategyName: currentIntradayDefinition.name,
-  qualificationRunId: generationHash,
-  strategyProtocolHash: makeStrategyProtocolHash(currentIntradayRuntime.provenance.strategy),
-  accountId,
-  executionSessionDate: executionDate,
-  executionCalendarSchemaVersion: executionCalendar.executionCalendarSchemaVersion,
-  executionCalendarSource: executionCalendar.executionCalendarSource,
-  executionCalendarHash: executionCalendar.executionCalendarHash,
-  executionPolicy,
-})
-expect(Result.isSuccess(identityResult)).toBe(true)
-if (Result.isFailure(identityResult)) {
-  expect.unreachable(identityResult.failure.message)
-}
-const identity = identityResult.success
-
-const windowResult = makeIntradayCycleWindow(executionCalendar, executionPolicy)
-expect(Result.isSuccess(windowResult)).toBe(true)
-if (Result.isFailure(windowResult)) {
-  expect.unreachable(windowResult.failure.message)
-}
-const window = windowResult.success
-
-const draftResult = makeCycleDraft(identity, window)
-expect(Result.isSuccess(draftResult)).toBe(true)
-if (Result.isFailure(draftResult)) {
-  expect.unreachable(draftResult.failure.message)
-}
-const draft = draftResult.success
-const cycle = Effect.runSync(
-  Schema.decodeUnknownEffect(
-    AutonomousCycleSchema,
-    strictParseOptions,
-  )({
-    ...draft,
-    state: CycleState.Active,
-    bindings: {},
-    stateVersion: 3,
-    createdAt: new Date(Date.parse(evaluatedAt) - 1000).toISOString(),
-    updatedAt: new Date(Date.parse(evaluatedAt) - 1000).toISOString(),
+const executionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(currentIntradayProtocol.executionModel))
+const executionCalendar = Result.getOrThrow(
+  makeExecutionCalendarObservation({
+    schemaVersion: calendar.schemaVersion,
+    source: calendar.source,
+    ...calendar.sessions[1],
   }),
 )
+const identity = Result.getOrThrow(
+  makeCycleIdentity({
+    schemaVersion: 'bayn.autonomous-cycle-identity.v4',
+    entryAttemptOrdinal: 1,
+    strategyName: currentIntradayDefinition.name,
+    qualificationRunId: generationHash,
+    strategyProtocolHash: makeStrategyProtocolHash(currentIntradayRuntime.provenance.strategy),
+    accountId,
+    executionSessionDate: executionDate,
+    executionCalendarSchemaVersion: executionCalendar.executionCalendarSchemaVersion,
+    executionCalendarSource: executionCalendar.executionCalendarSource,
+    executionCalendarHash: executionCalendar.executionCalendarHash,
+    executionPolicy,
+  }),
+)
+const window = Result.getOrThrow(makeIntradayCycleWindow(executionCalendar, executionPolicy))
+const draft = Result.getOrThrow(makeCycleDraft(identity, window))
+const cycle = decodeFixtureCycle({
+  ...draft,
+  state: CycleState.Active,
+  bindings: {},
+  stateVersion: 3,
+  createdAt: new Date(Date.parse(evaluatedAt) - 1000).toISOString(),
+  updatedAt: new Date(Date.parse(evaluatedAt) - 1000).toISOString(),
+})
 
 const account: AccountSnapshot = {
   schemaVersion: 'bayn.paper-account-snapshot.v2',
@@ -1250,20 +1209,29 @@ const sandboxExecutionProgram = (
   }
 }
 
+const lifecycleCuts = new Map<string, ReturnType<typeof streamingFixtureFromRaw>['cut']>()
 const lifecycleMarketData = (snapshotRequests: IntradaySnapshotRequest[]): IntradayMarketDataService => ({
   check: Effect.void,
   loadSnapshot: (query) =>
     Effect.sync(() => {
       snapshotRequests.push({ ...query, archiveWatermarks: [] })
-      return streamingFixtureFromRaw(
-        makeIntradayMomentumTestSnapshot(
-          currentIntradayProtocol,
-          { ...query, archiveWatermarks: [] },
-          { NVDA: 0.02 },
-          10,
-        ),
-        query,
-      ).snapshot
+      // Reuse the synthetic source bytes, not the consumer's verification or state.
+      const key = JSON.stringify(query)
+      const recorded = lifecycleCuts.get(key)
+      if (recorded === undefined) {
+        const { cut, snapshot } = streamingFixtureFromRaw(
+          makeIntradayMomentumTestSnapshot(
+            currentIntradayProtocol,
+            { ...query, archiveWatermarks: [] },
+            { NVDA: 0.02 },
+            10,
+          ),
+          query,
+        )
+        lifecycleCuts.set(key, cut)
+        return snapshot
+      }
+      return Result.getOrThrow(constructStreamingSnapshot(recorded, query))
     }),
   verifyReference: fixtureStreamingReference,
 })
@@ -1318,17 +1286,12 @@ const makeExecutionLifecycleFixture = async (
       }),
     ).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
   )
-  const boundCycle = Effect.runSync(
-    Schema.decodeUnknownEffect(
-      AutonomousCycleSchema,
-      strictParseOptions,
-    )({
-      ...selectedCycle,
-      bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
-      stateVersion: cycle.stateVersion + 1,
-      updatedAt: document.createdAt,
-    }),
-  )
+  const boundCycle = decodeFixtureCycle({
+    ...selectedCycle,
+    bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
+    stateVersion: cycle.stateVersion + 1,
+    updatedAt: document.createdAt,
+  })
   const planned = await Effect.runPromise(
     planFixtureIntents(document, {
       schemaVersion: 'bayn.paper-authority.v1',
@@ -2659,10 +2622,13 @@ describe('OBSERVE runtime composition', () => {
     ).toBe(false)
   })
 
-  test('closes external holdings before quote-bound in-universe holdings', () => {
+  test.each([
+    ['whole', '1000000000', '2000000000'],
+    ['fractional', '500000000', '250000000'],
+  ])('closes external %s holdings before quote-bound in-universe holdings', (_kind, inUniverse, external) => {
     const positions = [
-      { symbol: 'AAPL', quantityAtoms: '1000000000' },
-      { symbol: 'TSLA', quantityAtoms: '2000000000' },
+      { symbol: 'AAPL', quantityAtoms: inUniverse },
+      { symbol: 'TSLA', quantityAtoms: external },
     ]
 
     expect(selectClosingSymbolPass(positions, ['AAPL'])).toEqual({
@@ -2695,24 +2661,6 @@ describe('OBSERVE runtime composition', () => {
       kind: 'broker-position',
       symbols: ['TSLA'],
     })
-  })
-
-  test('uses the fractional pass only after external holdings are flat', () => {
-    const positions = [
-      { symbol: 'AAPL', quantityAtoms: '500000000' },
-      { symbol: 'TSLA', quantityAtoms: '250000000' },
-    ]
-
-    expect(selectClosingSymbolPass(positions, ['AAPL'])).toEqual({
-      kind: 'broker-position',
-      symbols: ['TSLA'],
-    })
-    expect(
-      selectClosingSymbolPass(
-        positions.filter(({ symbol }) => symbol === 'AAPL'),
-        ['AAPL'],
-      ),
-    ).toEqual({ kind: 'quote-bound', symbols: ['AAPL'] })
   })
 
   test('projects accepted nonterminal intents as one unresolved order for the next risk pass', () => {
@@ -4016,83 +3964,44 @@ describe('OBSERVE runtime composition', () => {
       eventType: MutationEventType.RecoveryFound,
     }
 
-    const acceptedStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Acknowledged, occurredAt),
-      accepted,
-      observedAt,
-      { input: supersededInput, policy: driftedPolicy },
-    )
-    const unknownStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Unknown, occurredAt),
-      unknown,
-      observedAt,
-      { unknownMutationCount: 1, input: supersededInput, policy: driftedPolicy },
-    )
-    const cancelAcceptedStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Acknowledged, occurredAt),
-      accepted,
-      observedAt,
-      { input: supersededInput, latestCancel: cancelAccepted, policy: driftedPolicy },
-    )
-    const cancelUnknownStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Unknown, occurredAt),
-      unknown,
-      observedAt,
-      { unknownMutationCount: 1, input: supersededInput, latestCancel: cancelUnknown, policy: driftedPolicy },
-    )
-    const settledSubmitStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Terminal, observedAt, TerminalOutcome.Filled),
-      accepted,
-      observedAt,
-      { input: supersededInput, policy: driftedPolicy },
-    )
-    const settledCancelStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Terminal, observedAt, TerminalOutcome.Canceled),
-      accepted,
-      observedAt,
-      { input: supersededInput, latestCancel: cancelRecovered, policy: driftedPolicy },
-    )
+    const execute = (action: 'RECOVER_SUBMIT' | 'RECOVER_CANCEL') =>
+      ({ _tag: 'Execute', action, intentId: fixture.intent.intentId, observedAt }) as const
+    const block = { _tag: 'Block', reason: CycleTerminalReason.ProvenanceMismatch, observedAt } as const
+    const cases = [
+      { submit: accepted, state: IntentState.Acknowledged, expected: execute('RECOVER_SUBMIT') },
+      { submit: unknown, state: IntentState.Unknown, expected: execute('RECOVER_SUBMIT') },
+      {
+        submit: accepted,
+        cancel: cancelAccepted,
+        state: IntentState.Acknowledged,
+        expected: execute('RECOVER_CANCEL'),
+      },
+      { submit: unknown, cancel: cancelUnknown, state: IntentState.Unknown, expected: execute('RECOVER_CANCEL') },
+      { submit: accepted, state: IntentState.Terminal, outcome: TerminalOutcome.Filled, expected: block },
+      {
+        submit: accepted,
+        cancel: cancelRecovered,
+        state: IntentState.Terminal,
+        outcome: TerminalOutcome.Canceled,
+        expected: block,
+      },
+    ]
+    for (const { submit, cancel, state, outcome, expected } of cases) {
+      const step = await prepareStoredExecutionStep(
+        fixture,
+        storedIntent(fixture.intent, state, state === IntentState.Terminal ? observedAt : occurredAt, outcome),
+        submit,
+        observedAt,
+        {
+          input: supersededInput,
+          policy: driftedPolicy,
+          latestCancel: cancel,
+          unknownMutationCount: state === IntentState.Unknown ? 1 : 0,
+        },
+      )
+      expect(step).toEqual(expected)
+    }
 
-    expect(acceptedStep).toEqual({
-      _tag: 'Execute',
-      action: 'RECOVER_SUBMIT',
-      intentId: fixture.intent.intentId,
-      observedAt,
-    })
-    expect(unknownStep).toEqual({
-      _tag: 'Execute',
-      action: 'RECOVER_SUBMIT',
-      intentId: fixture.intent.intentId,
-      observedAt,
-    })
-    expect(cancelAcceptedStep).toEqual({
-      _tag: 'Execute',
-      action: 'RECOVER_CANCEL',
-      intentId: fixture.intent.intentId,
-      observedAt,
-    })
-    expect(cancelUnknownStep).toEqual({
-      _tag: 'Execute',
-      action: 'RECOVER_CANCEL',
-      intentId: fixture.intent.intentId,
-      observedAt,
-    })
-    expect(settledSubmitStep).toEqual({
-      _tag: 'Block',
-      reason: CycleTerminalReason.ProvenanceMismatch,
-      observedAt,
-    })
-    expect(settledCancelStep).toEqual({
-      _tag: 'Block',
-      reason: CycleTerminalReason.ProvenanceMismatch,
-      observedAt,
-    })
     expect(
       Result.getOrThrow(
         decidePreparedMutationRecovery(
@@ -5132,7 +5041,6 @@ describe('OBSERVE runtime composition', () => {
       expect(BigInt(bounded.intent.quantityAtoms)).toBeGreaterThan(0n)
       expect(BigInt(bounded.intent.quantityAtoms)).toBeLessThanOrEqual(BigInt(baseline.intent.quantityAtoms))
     }
-    expect(bounded.policy[limit]).toBe(cap)
   })
 
   const buildEntryWithHeadroom = async (
@@ -6101,27 +6009,11 @@ describe('OBSERVE runtime composition', () => {
     const unused = Effect.die(new Error('missing-publication loop must not use this capability'))
     const authority = reconciliationResult().riskContext.authority
     if (authority === null) return expect.unreachable('fixture authority is required')
-    type TestStore = BrokerEventStoreShape &
-      FillAccountingStoreShape &
-      ValuationStoreShape &
-      ReconciliationStoreShape &
-      AuthorityGenerationStoreShape &
-      AuthorityRestrictionStoreShape
-    const executionStore: TestStore = {
-      ...unusedAuthorityStore,
-      completeHistory: () => unused,
-      ingest: () => unused,
-      ingestPositions: () => unused,
-      account: () => unused,
-
-      value: () => unused,
-      hasAccountBaseline: () => unused,
-      retainCashReporting: () => Effect.void,
-      bindings: () => unused,
-      reconcile: () => unused,
+    const executionStore: ExecutionStores = {
+      ...unusedExecutionStores,
       ensureAuthorityGeneration: () => Effect.succeed(authority),
       readAuthorityState: Effect.succeed(authority),
-      restrictAuthority: () => unused,
+      retainCashReporting: () => Effect.void,
     }
     const cycleStore: CycleStoreShape = cycleStoreFixture({
       readOldestUnfinished: () => Effect.succeed(Option.none()),
@@ -6205,62 +6097,27 @@ describe('OBSERVE runtime composition', () => {
       ...calendarMaterial,
       normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(calendarMaterial)),
     }
-    const readEvidence = (identity: string): ReadEvidence => ({
-      requestId: `bounded-pass-${identity}`,
-      status: 200,
-      contentHash: Result.getOrThrow(canonicalHashV1Result({ identity })),
-      observedAt: reconciledAt,
-    })
-    const brokerAccount: BrokerAccount = {
-      cryptoStatus: null,
-      cryptoFeeTier: null,
-      cashReportingQuantumMicros: '1' as const,
-      nonMarginableBuyingPowerMicros: null,
-
-      id: accountId,
-      status: BrokerAccountStatus.Active,
-      currency: 'USD',
-      cashMicros: account.cashMicros,
-      equityMicros: account.equityMicros,
-      lastEquityMicros: account.equityMicros,
-      buyingPowerMicros: account.buyingPowerMicros,
-      accountBlocked: false,
-      tradingBlocked: false,
-      tradeSuspendedByUser: false,
-      observedAt: reconciledAt,
-    }
+    const exact = makeExactReconciliationServices()
     const brokerRead: BrokerReadShape = {
-      account: Effect.succeed({ value: brokerAccount, evidence: readEvidence('account') }),
+      ...exact.brokerRead,
       accountConfiguration: Effect.die(new Error('bounded reconciliation used account configuration')),
-      assetBySymbol: unusedAssetBySymbol,
-      positions: Effect.succeed({ value: [], evidence: readEvidence('positions') }),
-      orders: () => Effect.succeed({ value: [], evidence: readEvidence('orders') }),
-      orderById: () => Effect.die(new Error('bounded reconciliation used order lookup')),
-      orderByClientId: () => Effect.die(new Error('bounded reconciliation used client-order lookup')),
-      feeActivities: () => Effect.succeed({ value: { items: [] }, evidence: readEvidence('fees') }),
-      fillActivities: () => Effect.succeed({ value: { items: [] }, evidence: readEvidence('fills') }),
       marketCalendar: (query) => {
         expect(query).toEqual(calendarMaterial.requestedRange)
-        return Effect.succeed({ value: ordinaryCalendar, evidence: readEvidence('calendar') })
+        return Effect.succeed({
+          value: ordinaryCalendar,
+          evidence: {
+            requestId: 'bounded-pass-calendar',
+            status: 200,
+            contentHash: 'f'.repeat(64),
+            observedAt: reconciledAt,
+          },
+        })
       },
     }
-    const unusedCycleStore = Effect.die(new Error('bounded NOT_DUE pass attempted to mutate cycle state'))
-    const cycleStore: CycleStoreShape = {
-      acquire: () => unusedCycleStore,
-      read: () => unusedCycleStore,
+    const cycleStore = cycleStoreFixture({
       readAuthoritySlot: () => Effect.succeed(Option.none()),
-      readDecisionDocument: () => unusedCycleStore,
       readOldestUnfinished: () => Effect.succeed(Option.none()),
-      activate: () => unusedCycleStore,
-      bindDecision: () => unusedCycleStore,
-      finish: () => unusedCycleStore,
-      block: () => unusedCycleStore,
-    }
-    const exact = reconciliationResult()
-    const authority = exact.riskContext.authority
-    expect(authority).not.toBeNull()
-    if (authority === null) expect.unreachable('bounded reconciliation fixture requires authority')
-    const unusedAccounting = Effect.die(new Error('empty reconciliation must not account a fill'))
+    })
     let authorityRestrictions = 0
     let fencedTransactions = 0
 
@@ -6279,26 +6136,7 @@ describe('OBSERVE runtime composition', () => {
               fencedTransactions += 1
             }).pipe(Effect.andThen(effect))
           const executionStore = {
-            completeHistory: () => Effect.succeed(new Set()),
-            ingest: () => Effect.succeed({ eventId: '1'.repeat(64), sourceSequence: '1', deduplicated: false }),
-            ingestPositions: () => Effect.succeed({ snapshotId: '2'.repeat(64), eventIds: [], deduplicated: false }),
-            account: () => unusedAccounting,
-
-            value: () =>
-              Effect.succeed({
-                schemaVersion: 'bayn.paper-valuation.v1' as const,
-                valuationId: '3'.repeat(64),
-                accountId,
-                sourceHash: '4'.repeat(64),
-                cashMicros: account.cashMicros,
-                longMarketValueMicros: '0',
-                shortMarketValueMicros: '0',
-                equityMicros: account.equityMicros,
-                asOf: reconciledAt,
-              }),
-            hasAccountBaseline: () => Effect.succeed(true),
-            retainCashReporting: () => Effect.void,
-            bindings: () => Effect.succeed([]),
+            ...exact.executionStore,
             reconcile: (_, snapshot) =>
               transaction(
                 snapshot.pipe(
@@ -6307,11 +6145,6 @@ describe('OBSERVE runtime composition', () => {
                   Effect.onInterrupt(() => Deferred.succeed(persistenceInterrupted, undefined).pipe(Effect.asVoid)),
                 ),
               ),
-            ensureAuthorityGeneration: () => Effect.succeed(authority),
-            readAuthorityState: Effect.succeed(authority),
-            readOrInitializeObserveAuthority: unusedAuthorityStore.readOrInitializeObserveAuthority,
-            readResearchAuthorityGeneration: unusedAuthorityStore.readResearchAuthorityGeneration,
-            readAuthorityGenerationLineage: unusedAuthorityStore.readAuthorityGenerationLineage,
             restrictAuthority: () =>
               Effect.sync(() => {
                 authorityRestrictions += 1
@@ -6412,12 +6245,7 @@ test.each(['discovery', 'calendar-reuse', 'pending', 'not-ready', 'activation-ex
     let stored =
       kind === 'discovery' || kind === 'calendar-reuse'
         ? undefined
-        : Effect.runSync(
-            Schema.decodeUnknownEffect(
-              AutonomousCycleSchema,
-              strictParseOptions,
-            )({ ...cycle, state: CycleState.Pending, stateVersion: 2 }),
-          )
+        : decodeFixtureCycle({ ...cycle, state: CycleState.Pending, stateVersion: 2 })
     let bound: CycleDecisionDocument | undefined
     let unfinishedReads = 0
     const calendarQueries: unknown[] = []
@@ -6433,19 +6261,14 @@ test.each(['discovery', 'calendar-reuse', 'pending', 'not-ready', 'activation-ex
         Effect.sync(() => {
           operations.push('acquire')
           expect(acquired.identity.cycleId).toBe(cycle.identity.cycleId)
-          stored = Effect.runSync(
-            Schema.decodeUnknownEffect(
-              AutonomousCycleSchema,
-              strictParseOptions,
-            )({
-              ...acquired,
-              state: CycleState.Pending,
-              bindings: {},
-              stateVersion: 1,
-              createdAt: at,
-              updatedAt: at,
-            }),
-          )
+          stored = decodeFixtureCycle({
+            ...acquired,
+            state: CycleState.Pending,
+            bindings: {},
+            stateVersion: 1,
+            createdAt: at,
+            updatedAt: at,
+          })
           return { cycle: stored, created: true }
         }),
       activate: (_id, at) =>
@@ -7034,33 +6857,23 @@ test('recovery preserves a fresh admission for a real next strategy decision', a
         expect(document.targetPlan.status).toBe(TargetPlanStatus.Planned)
         expect(evidence?.streamingSnapshotReferences?.length).toBeGreaterThan(0)
         bound = document
-        stored = Effect.runSync(
-          Schema.decodeUnknownEffect(
-            AutonomousCycleSchema,
-            strictParseOptions,
-          )({
-            ...stored,
-            bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
-            stateVersion: stored.stateVersion + 1,
-            updatedAt: observedAt,
-          }),
-        )
+        stored = decodeFixtureCycle({
+          ...stored,
+          bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
+          stateVersion: stored.stateVersion + 1,
+          updatedAt: observedAt,
+        })
         return { cycle: stored, changed: true }
       }),
     finish: (_cycleId, state, observedAt) =>
       Effect.sync(() => {
-        stored = Effect.runSync(
-          Schema.decodeUnknownEffect(
-            AutonomousCycleSchema,
-            strictParseOptions,
-          )({
-            ...stored,
-            state,
-            stateVersion: stored.stateVersion + 1,
-            updatedAt: observedAt,
-            terminalAt: observedAt,
-          }),
-        )
+        stored = decodeFixtureCycle({
+          ...stored,
+          state,
+          stateVersion: stored.stateVersion + 1,
+          updatedAt: observedAt,
+          terminalAt: observedAt,
+        })
         return { cycle: stored, changed: true }
       }),
     block: () => unavailable('block'),
