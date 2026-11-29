@@ -5,7 +5,7 @@ import io
 import numpy as np
 import pytest
 
-from bayn_research.data.alpha28 import NPZ_KEYS, load_panel
+from bayn_research.data.alpha28 import NPZ_KEYS, SIP_STOCKS, admit_sip_identities, load_panel
 from bayn_research.data.xbrl_payout import Fact, align_facts, parse_companyfacts
 from bayn_research.validation.portfolio import OpeningReplay
 
@@ -81,6 +81,16 @@ def test_payout_and_quality_never_combine_two_legal_issuers():
     primary = [_fact("assets", 100), _fact("repurchases", 20, **year)]
     predecessor = [_fact("assets", 200), _fact("dividends", 4, **year), _fact("issuance", 5, **year)]
     assert np.isnan(align_facts(DAYS, [primary, predecessor])[:, -1]).all()
+
+
+def test_reused_ticker_cannot_connect_old_positions_to_snowflake():
+    dates = np.array(["2016-06-23", "2020-09-15", "2020-09-16", "2020-09-17"], dtype="datetime64[D]")
+    bars = np.ones((len(dates), len(SIP_STOCKS), 4, 6))
+    assert admit_sip_identities(dates, bars) == 8
+    snow = SIP_STOCKS.index("SNOW")
+    assert np.isnan(bars[:2, snow]).all()
+    assert (bars[2:, snow] == 1).all()
+    assert (bars[:, SIP_STOCKS.index("SMCI")] == 1).all()
 
 
 def _tape():

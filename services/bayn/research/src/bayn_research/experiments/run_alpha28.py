@@ -348,11 +348,23 @@ def _formal_input(panel: Panel, checkpoint: dict, tape: OpeningReplay, aim: mode
         record_order_units=True,
         defer_unquoted=True,
     )
-    orders = replay.order_units[0] != 0
+    units = replay.order_units[0]
+    orders = units != 0
+    position = units.cumsum(axis=0)
+    before = np.vstack((np.zeros_like(position[:1]), position[:-1]))
+    # A reopen after a suspension can admit an existing position's exit without
+    # establishing capacity for a new order. Never credit missing daily volume.
+    risk_increasing = (np.abs(position) > np.abs(before) + 1e-12) | (position * before < -1e-24)
     dv = np.nan_to_num(panel.bars[..., 4] * panel.bars[..., 5], nan=0.0)
-    adv = np.lib.stride_tricks.sliding_window_view(dv, 20, axis=0)[:-1].mean(-1)[orders[20:]]
-    if orders[:20].any() or not len(adv) or not np.isfinite(adv).all() or adv.min() <= 0:
-        raise ValueError("formal input has executions without conservative prior-20-session ADV")
+    trailing_adv = np.lib.stride_tricks.sliding_window_view(dv, 20, axis=0)[:-1].mean(-1)
+    adv = trailing_adv[risk_increasing[20:]]
+    if risk_increasing[:20].any() or not len(adv) or not np.isfinite(adv).all() or adv.min() <= 0:
+        raise ValueError("formal input has risk-increasing executions without conservative prior-20-session ADV")
+    liquidity = {
+        "reopen_exits_without_trailing_adv": int(np.count_nonzero(orders[20:] & (trailing_adv <= 0))),
+        "risk_increasing_fills": len(adv),
+        "reference_adv_usd": float(adv.min()),
+    }
     registry = json.loads(_git("show", f"HEAD:{COHORT_REGISTRY.relative_to(REPOSITORY)}"))
     (record,) = registry["records"]
     born_at = datetime.fromisoformat(_git("show", "-s", "--format=%cI", commit)).isoformat(timespec="milliseconds")
@@ -392,7 +404,7 @@ def _formal_input(panel: Panel, checkpoint: dict, tape: OpeningReplay, aim: mode
         "incumbentSleeveReturns": panel.baseline.T.tolist(),
         "incumbentPortfolioReturns": panel.baseline.mean(axis=1).tolist(),
         "totalTrialsEvaluated": len(model.TRIALS),
-    }
+    }, liquidity
 
 
 def _shadow_input(panel: Panel, selected: np.ndarray, traded_symbols: list[str], *, include: bool) -> dict:
@@ -520,8 +532,9 @@ def score(work: Path) -> None:
             raise ValueError(f"CUDA and canonical CPCV selection disagree at {bp} bp")
     write_json(work / "canonical.json", receipt)
     write_json(work / "prefix-audit.json", {"pre_open": prefix_audit})
-    formal = _formal_input(panel, checkpoint, tape, aim, selected, gpu["git_commit"])
+    formal, liquidity = _formal_input(panel, checkpoint, tape, aim, selected, gpu["git_commit"])
     write_json(work / "formal-input.json", formal)
+    write_json(work / "liquidity.json", liquidity)
     for name, include in (("control", False), ("with-alpha28", True)):
         shadow = _shadow_input(
             panel, checkpoint["selected_returns"][2], formal["manifest"]["universe"], include=include
@@ -576,6 +589,7 @@ def publish(work: Path) -> None:
         "gpu.json",
         "gpu-checkpoint.npz",
         "inputs.json",
+        "liquidity.json",
         "shadow-control.json",
         "shadow-with-alpha28.json",
     ):

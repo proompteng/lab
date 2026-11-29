@@ -18,6 +18,8 @@ FIRST, SESSIONS = "2016-01-04", 2012
 MAX_TENSOR_BYTES = 32 * 1024 * 1024
 STOCK_ROSTER_SHA = "3409f8ed59783456ee48a00b2c3cbecbb0f5c76dc286560419080413a0de147c"
 SIP_MANIFEST_SHA = "c18d9c4d537ae17a6322dc8a2d5a9338b8851706d58c5ea62f02a31b37ea0eb0"
+# Snowflake's date of first trading. The tape reused SNOW for unrelated pre-IPO bars.
+SNOW_FIRST_TRADE = "2020-09-16"
 SIP_SECTORS = {
     "XLC": ("SPOT",),
     "XLF": ("COIN", "HOOD", "SOFI"),
@@ -177,6 +179,12 @@ def load_panel(source: Path | BinaryIO) -> Panel:
             raise ValueError("invalid ALPHA-28 input arrays")
     if any(not np.isfinite(x).all() or (x <= -1).any() for x in (panel.baseline, panel.carry)):
         raise ValueError("incomplete B0, Macro V3 or SHY series")
+    old_snow = panel.dates < SNOW_FIRST_TRADE
+    if (
+        np.isfinite(panel.bars[old_snow, np.searchsorted(symbols, "SNOW")]).any()
+        or np.isfinite(panel.sip[old_snow, SIP_STOCKS.index("SNOW")]).any()
+    ):
+        raise ValueError("incorrect security identity: SNOW prices or features predate Snowflake trading")
     quoted = np.isfinite(panel.bars[..., 0])
     if not np.array_equal(np.isfinite(panel.bars), np.broadcast_to(quoted[..., None], panel.bars.shape)):
         raise ValueError("partial ALPHA-28 execution marks")
@@ -191,7 +199,16 @@ def load_panel(source: Path | BinaryIO) -> Panel:
     return panel
 
 
-def _intraday(path: Path, calendar: list, expected_rows: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def admit_sip_identities(dates: np.ndarray, cube: np.ndarray) -> int:
+    """Exclude the vendor's reused ticker, not a position based on a future gap."""
+    old_snow = dates < np.datetime64(SNOW_FIRST_TRADE)
+    snow = SIP_STOCKS.index("SNOW")
+    excluded = int(np.isfinite(cube[old_snow, snow, :, 0]).sum())
+    cube[old_snow, snow] = np.nan
+    return excluded
+
+
+def _intraday(path: Path, calendar: list, expected_rows: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.csv as csv
@@ -253,6 +270,7 @@ def _intraday(path: Path, calendar: list, expected_rows: int) -> tuple[np.ndarra
             cube[session, idx, slot] = bars
     if count != expected_rows:
         raise ValueError(f"RTH export row count mismatch: {count} != {expected_rows}")
+    excluded = admit_sip_identities(dates, cube)
     counts = np.isfinite(cube[..., 0]).sum(axis=(0, 2))
     if {s for s, n in zip(SIP_STOCKS, counts, strict=True) if not n} != {"ALAB", "GEV", "SNDK"}:
         raise ValueError("SIP equity coverage changed")
@@ -269,7 +287,7 @@ def _intraday(path: Path, calendar: list, expected_rows: int) -> tuple[np.ndarra
     execution[~np.isfinite(opens_5m[..., 0])] = np.nan
     levy = path_signature_levy_area(closes, volume, vwap, session_slots=slots).levy_area_vwap_imbal
     rough = rough_volatility_scaling(closes, session_slots=slots)
-    return execution, np.stack((levy, rough.rv_mid, rough.rv_daily, strict.close_returns), axis=-1), counts
+    return execution, np.stack((levy, rough.rv_mid, rough.rv_daily, strict.close_returns), axis=-1), counts, excluded
 
 
 def prepare(work: Path, output: Path) -> dict:
@@ -324,7 +342,7 @@ def prepare(work: Path, output: Path) -> dict:
     rth_sha = file_sha(rth_path)
     if rth_sha != market["rthSha256"]:
         raise ValueError("RTH data do not match the authenticated equity export")
-    execution, sip, counts = _intraday(rth_path, market["calendar"], 7_829_805)
+    execution, sip, counts, excluded = _intraday(rth_path, market["calendar"], 7_829_805)
     stocks = np.asarray(tuple(official))
     symbols = np.union1d(stocks, SIP_STOCKS)
     sector_map = {s: sector for sector, names in SIP_SECTORS.items() for s in names}
@@ -359,6 +377,7 @@ def prepare(work: Path, output: Path) -> dict:
         "companyfacts_count": sum(len(facts) for issuer in entities for facts in issuer),
         "finite_factor_rows": dict(zip(FEATURES, np.isfinite(accounting).sum((0, 1)).tolist(), strict=True)),
         "rth_bars_by_symbol": dict(zip(SIP_STOCKS, counts.tolist(), strict=True)),
+        "excluded_preipo_snow_bars": excluded,
         "rtx_unquoted": dates[~np.isfinite(panel.bars[:, np.searchsorted(symbols, "RTX"), 0])].tolist(),
         "max_date": str(dates[-1]),
         "sessions": len(dates),

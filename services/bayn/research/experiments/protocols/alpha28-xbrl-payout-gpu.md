@@ -55,3 +55,15 @@ as a 2.5% micro sleeve. Apply the exact CPPI, two-tier allocator, and realized S
 the same registered benchmark net returns and no further allocator costs. Distinct research-only incumbent unit
 identities represent independent return series, not disjoint broker holdings. The comparison is not a test of
 single-account symbol ownership.
+
+## Security-identity audit amendment
+
+The first replay exposed a reused SIP ticker. Snowflake's Class A stock began trading on 2020-09-16, according
+to its [SEC annual report](https://www.sec.gov/Archives/edgar/data/1640147/000164014722000023/snow-20220131.htm).
+Earlier `SNOW` prints cannot enter its signals or execution marks. Archive the invalid first replay separately.
+Rerun all ten candidates with the same recipes, ranks, clocks, stresses and selection rule. This is a data
+correction after an initial development replay, not a new independent evaluation interval.
+
+Use the minimum prior-20-session ADV for actual risk-increasing fills in the formal capacity diagnostic.
+A pure reduction on reopening can have no observed trailing volume. Count that exit separately rather than
+crediting missing volume or using a later print for prior ADV. The estimate does not prove liquidation liquidity.
