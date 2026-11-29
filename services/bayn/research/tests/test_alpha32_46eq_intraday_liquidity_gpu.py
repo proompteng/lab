@@ -1,3 +1,4 @@
+import base64
 from dataclasses import replace
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from bayn_research.data.alpha32_sip import (
 )
 from bayn_research.experiments import alpha32_canonical
 from bayn_research.experiments import alpha32_protocol as protocol
+from bayn_research.experiments.alpha32_colab import chunk_code
 from bayn_research.experiments.alpha32_replay import replay
 from bayn_research.experiments.alpha32_strategy import (
     Plan,
@@ -38,6 +40,7 @@ from bayn_research.kernels.alpha32_liquidity import (
     tensor_inputs,
 )
 from bayn_research.playground.cli import _load_strategy
+from bayn_research.playground.colab_runner import MAX_CHUNK_BYTES
 
 
 def development_days(n):
@@ -78,6 +81,16 @@ def test_development_cutoff_is_checked_before_tensor_fields(tmp_path):
         load_tape(unsafe)
     assert len(protocol.STOCKS) == 46
     assert not set(protocol.STOCKS) & protocol.ETFS
+
+
+def test_maximum_upload_chunk_is_lossless_and_replay_safe(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    raw = np.random.default_rng(99).bytes(MAX_CHUNK_BYTES)
+    head, tail = chunk_code(raw, 0), chunk_code(b"final bytes", len(raw))
+    assert len(head.encode()) < 4_000_000
+    for code in (head, tail, tail):
+        exec(code, {"base64": base64})
+    assert (tmp_path / "colab-input.zip").read_bytes() == raw + b"final bytes"
 
 
 def test_active_listing_uses_only_sixty_consecutive_completed_sessions():
@@ -217,7 +230,7 @@ def test_canonical_projection_rebuilds_signals_and_fit_from_its_own_bars():
     loaded, _ = _load_strategy(Path(alpha32_canonical.__file__))
     build = loaded["ALPHA-32C-SHRINK"]
     train = np.ones(len(daily), dtype=bool)
-    original, mask = build(dates, protocol.STOCKS, daily, train)
+    original, mask = build(dates, protocol.STOCKS, np.asfortranarray(daily), train)
     shifted = daily.copy()
     shifted[150:, :17, [0, 3]] = shifted[150:, :17, [3, 0]]
     shifted[150:, :17, 4] *= 20

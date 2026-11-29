@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import json
 import zipfile
 from pathlib import Path
 
 from bayn_research.data.alpha32_sip import digest, load_tape
-from bayn_research.experiments.alpha25_colab import download, upload
+from bayn_research.experiments.alpha25_colab import download
 from bayn_research.playground.colab_runner import MAX_CHUNK_BYTES, ColabFailure, Execute, run_workload_on_bridge
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -49,6 +50,18 @@ def source_sha256() -> str:
         hash_.update(name.encode())
         hash_.update(bytes.fromhex(digest(PACKAGE / name)))
     return hash_.hexdigest()
+
+
+def chunk_code(block: bytes, offset: int) -> str:
+    # Base85 retains the 3 MiB raw chunks without crossing a decimal 4 MB code envelope.
+    packed = base64.b85encode(block).decode("ascii")
+    lines = "\n".join(f"        {packed[i : i + 65536]!r}" for i in range(0, len(packed), 65536))
+    mode = "wb" if offset == 0 else "r+b"
+    return (
+        f"with open('colab-input.zip', {mode!r}) as stream:\n"
+        f"    _ = stream.seek({offset})\n"
+        f"    _ = stream.write(base64.b85decode(\n{lines}\n    ))\n"
+    )
 
 
 async def run_colab(work: Path, *, chunk_bytes: int) -> dict:
@@ -92,9 +105,14 @@ async def run_colab(work: Path, *, chunk_bytes: int) -> dict:
 
         print(f"ALPHA-32 transfer: {(source.stat().st_size + chunk_bytes - 1) // chunk_bytes} chunks", flush=True)
         with source.open("rb") as handle:
-            await upload(upload_request, handle, "colab-input.zip", sha, chunk_bytes=chunk_bytes)
+            offset = 0
+            while block := handle.read(chunk_bytes):
+                await upload_request(chunk_code(block, offset))
+                offset += len(block)
         status = await send(
             "from pathlib import Path\n"
+            "with open('colab-input.zip', 'rb') as stream:\n"
+            f"    assert hashlib.file_digest(stream, 'sha256').hexdigest() == {sha!r}\n"
             "with zipfile.ZipFile('colab-input.zip') as archive:\n"
             "    archive.extractall('alpha32-worker')\n"
             "sys.path.insert(0, 'alpha32-worker')\n"
@@ -129,6 +147,7 @@ async def run_colab(work: Path, *, chunk_bytes: int) -> dict:
             "result_zip_sha256": fetched,
             "outputs": receipts,
             "chunk_bytes": chunk_bytes,
+            "encoding": "base85",
             "upload_chunks": (source.stat().st_size + chunk_bytes - 1) // chunk_bytes,
             "successful_execute_calls": calls,
         }

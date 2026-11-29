@@ -15,6 +15,8 @@ def project_daily(trial: Trial, dates, symbols, bars: np.ndarray, train: np.ndar
     protocol.check_dev_dates(dates)
     if tuple(symbols) != protocol.STOCKS:
         raise ValueError("ALPHA-32 daily projection requires the registered 46 stock columns")
+    # The evaluator slices its reference and copies its shocks. Use the same reduction order for both.
+    bars = np.ascontiguousarray(bars, dtype=np.float64)
     o, h, low, c, vol, vwap = np.moveaxis(bars, -1, 0)
     move = np.log(c / o)
     dollar = vwap * vol
