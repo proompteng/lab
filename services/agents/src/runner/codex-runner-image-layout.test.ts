@@ -13,6 +13,7 @@ import { AGENT_RUNNER_SCHEMA_VERSION } from './spec'
 
 const image = () => readFileSync(new URL('../../../../nix/images/agents.nix', import.meta.url), 'utf8')
 const tools = () => readFileSync(new URL('../../../../nix/images/agentrun-tools.nix', import.meta.url), 'utf8')
+const acceptance = () => readFileSync(new URL('../../scripts/runner-acceptance.sh', import.meta.url), 'utf8')
 const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url))
 const execFileAsync = promisify(execFile)
 
@@ -28,6 +29,24 @@ describe('Agents Codex runner image layout', () => {
     expect(tools()).toContain('rustc cargo rustfmt clippy')
     expect(tools()).toContain('autoPatchelfHook')
     expect(tools()).toContain('doInstallCheck = true')
+  })
+
+  it('packages the memory bridge under the controller-projected executable path', () => {
+    const content = image()
+    expect(content).toContain('bun build services/agents/scripts/codex/memory-mcp-bridge.ts --target bun')
+    expect(content).toContain('$out/usr/local/bin/agents-memory-mcp-bridge')
+    expect(content).toContain('/app/services/agents/scripts/codex/memory-mcp-bridge.js')
+  })
+
+  it('provides Python wheel runtime libraries and the standard tool PATH in the Codex OCI config', () => {
+    const content = image()
+    expect(content).toContain('runtimePathPrefix = [ "/usr/local/bin" ];')
+    expect(content).toContain('runnerInterpreterCompat')
+    expect(content).toContain('pkgs.stdenv.cc.bintools.dynamicLinker')
+    expect(content).toContain('LD_LIBRARY_PATH=${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ]}')
+    expect(acceptance()).toContain('python3 uv git gh jq rg')
+    expect(acceptance()).toContain("CDLL('libstdc++.so.6')")
+    expect(acceptance()).toContain("CDLL('libz.so.1')")
   })
 
   it('includes the pinned pstack bundle in the runner outside the mounted Codex home', () => {

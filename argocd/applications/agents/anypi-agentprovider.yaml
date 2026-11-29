@@ -6,9 +6,16 @@ spec:
   binary: /usr/local/bin/anypi-runner
   workload:
     image: registry.ide-newton.ts.net/lab/anypi:a5796fc2b@sha256:4e4e7ac9f646c061baaa7478ae42bf3acefc2ab46b2640ffa52b677cb8ed86ca
+    serviceAccountName: anypi-auto-ontology-runner
+    automountServiceAccountToken: false
+    serviceAccountToken:
+      audience: agents.proompteng.ai/auto-ontology-mcp
+      expirationSeconds: 600
+      mountPath: /var/run/secrets/agents-auto-ontology-mcp
   adapter:
     type: exec
   envTemplate:
+    AGENTS_MCP_IDENTITY_TOKEN_PATH: /var/run/secrets/agents-auto-ontology-mcp/token
     ANYPI_PROVIDER: flamingo
     ANYPI_MODEL: qwen38-flamingo
     ANYPI_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1

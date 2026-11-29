@@ -5,7 +5,8 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 const metricsMocks = vi.hoisted(() => ({
   clearAgentsControllerGauges: vi.fn(),
   recordReconcileDurationMs: vi.fn(),
-  recordAgentRunOutcome: vi.fn(),
+  recordAgentRunPhaseSnapshot: vi.fn(),
+  recordAgentRunTerminalMetrics: vi.fn(),
   recordAgentRunResyncAdoptions: vi.fn(),
   recordAgentRunUntouchedBacklog: vi.fn(),
   recordAgentRunUntouchedOldestAgeSeconds: vi.fn(),
@@ -4891,6 +4892,45 @@ describe('agents controller reconcileAgentRun', () => {
     expect(status.message).toBe('job exceeded active deadline')
   })
 
+  it.each([
+    ['Evicted', { reason: 'Evicted', message: 'The node had disk pressure' }],
+    ['OOMKilled', { containerStatuses: [{ name: 'agent-runner', state: { terminated: { reason: 'OOMKilled' } } }] }],
+  ])('commits and meters %s without requiring a runner termination receipt', async (reason, podStatus) => {
+    metricsMocks.recordAgentRunTerminalMetrics.mockClear()
+    const kube = buildKube({
+      get: vi.fn(async (resource: string) => {
+        if (resource === RESOURCE_MAP.Agent) return { spec: { providerRef: { name: 'codex' } } }
+        if (resource === 'job') {
+          return { status: { conditions: [{ type: 'Failed', status: 'True', reason: 'BackoffLimitExceeded' }] } }
+        }
+        return null
+      }),
+      list: vi.fn(async (resource: string) => ({ items: resource === 'pods' ? [{ status: podStatus }] : [] })),
+    })
+    const agentRun = buildAgentRun({
+      status: {
+        phase: 'Running',
+        startedAt: '2026-05-19T12:00:00Z',
+        runtimeRef: { type: 'job', name: 'job-1', namespace: 'agents' },
+      },
+    })
+    const reconcile = () =>
+      __test.reconcileAgentRun(kube as never, agentRun, 'agents', [], new AgentRunIndex(), defaultConcurrency)
+    kube.applyStatus.mockRejectedValueOnce(new Error('terminal status unavailable'))
+    await expect(reconcile()).rejects.toThrow('terminal status unavailable')
+    expect(metricsMocks.recordAgentRunTerminalMetrics).not.toHaveBeenCalled()
+    await reconcile()
+    expect(getLastStatus(kube)).toMatchObject({ phase: 'Failed', reason })
+    expect(metricsMocks.recordAgentRunTerminalMetrics).toHaveBeenCalledExactlyOnceWith({
+      namespace: 'agents',
+      provider: 'codex',
+      runtime: 'job',
+      outcome: 'Failed',
+      reason,
+      durationSeconds: expect.any(Number),
+    })
+  })
+
   it('warns when a direct job runtime loses mounted ConfigMaps', async () => {
     const kube = buildKube({
       get: vi.fn(async (resource: string, name: string) => {
@@ -5023,6 +5063,7 @@ describe('agents controller reconcileAgentRun', () => {
     expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledExactlyOnceWith({
       outcome: 'Succeeded',
       agent: 'agent-1',
+      provider: 'codex',
       model: 'gpt-6.2-sol',
       effort: 'max',
       durationSeconds: 35,

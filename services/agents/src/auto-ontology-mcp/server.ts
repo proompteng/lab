@@ -9,6 +9,11 @@ import { AUTO_ONTOLOGY_TOOLS, getAutoOntologyTool } from './contract'
 import { AutoOntologyUpstreamError, type AutoOntologyUpstream } from './upstream'
 
 export const GATEWAY_NAME = 'agents-auto-ontology-mcp-gateway'
+type QuestionCall = {
+  tool: 'check_answerable' | 'ask_question'
+  outcome: 'success' | 'error' | 'timeout'
+  durationMs: number
+}
 
 const json = (status: number, value: Record<string, unknown>, headers: Record<string, string> = {}) =>
   Response.json(value, { status, headers: { 'cache-control': 'no-store', ...headers } })
@@ -20,7 +25,12 @@ const toolError = (code: string, message: string): CallToolResult => ({
 })
 
 export const createAutoOntologyGatewayHandler =
-  (options: { verify: (token: string) => Promise<unknown>; upstream: AutoOntologyUpstream; maxRequestBytes: number }) =>
+  (options: {
+    verify: (token: string) => Promise<unknown>
+    upstream: AutoOntologyUpstream
+    maxRequestBytes: number
+    observeQuestionCall?: (call: QuestionCall) => void
+  }) =>
   async (request: Request) => {
     const path = new URL(request.url).pathname
     if (request.method === 'GET' && path === '/healthz') return json(200, { status: 'ok' })
@@ -68,17 +78,26 @@ export const createAutoOntologyGatewayHandler =
     const server = new Server({ name: GATEWAY_NAME, version: '1.0.0' }, { capabilities: { tools: {} } })
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: AUTO_ONTOLOGY_TOOLS }))
     server.setRequestHandler(CallToolRequestSchema, async (message, { signal }) => {
-      const tool = getAutoOntologyTool(message.params.name)
+      const name = message.params.name
+      const tool = getAutoOntologyTool(name)
       if (!tool) return toolError('tool_not_exposed', 'Requested tool is not exposed')
+      const started = performance.now()
+      const observe = (outcome: QuestionCall['outcome']) => {
+        if (name === 'check_answerable' || name === 'ask_question') {
+          options.observeQuestionCall?.({ tool: name, outcome, durationMs: Math.round(performance.now() - started) })
+        }
+      }
       try {
         const result = await tool.call(
           message.params.arguments ?? {},
           options.upstream,
           AbortSignal.any([request.signal, signal]),
         )
+        observe('success')
         return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }
       } catch (error) {
         if (error instanceof z.ZodError) return toolError('argument_denied', 'Tool arguments are not allowed')
+        observe(error instanceof AutoOntologyUpstreamError && error.code === 'upstream_timeout' ? 'timeout' : 'error')
         if (error instanceof AutoOntologyUpstreamError) return toolError(error.code, error.message)
         return toolError('request_failed', 'Auto Ontology MCP request failed')
       }

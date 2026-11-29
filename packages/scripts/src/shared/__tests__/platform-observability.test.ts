@@ -92,6 +92,7 @@ const evaluateAlerts = (groups: ReturnType<typeof mimirRuleGroup>[], fixture: st
 test.each([
   ['agents-auto-ontology-alerts.yaml', ['agents-auto-ontology.rules']],
   ['agents-fleet-alerts.yaml', ['agents-fleet.rules']],
+  ['agents-trajectories-alerts.yaml', ['agents-trajectories.rules']],
   ['bayn-backup-alerts.yaml', ['bayn-database-backup.rules']],
   ['flannel-cbr0-ipam-alerts.yaml', ['flannel-cbr0-ipam.rules']],
   ['platform-alerts.yaml', ['ofz-relay-platform.rules', 'tengri-production.rules']],

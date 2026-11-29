@@ -22,7 +22,7 @@ import { resolveEmbeddingConfig, resolveMemoriesIvfflatProbes } from './memory-c
 export type { MemoriesStats, MemoriesStatsInput, MemoryRecord, PersistMemoryInput, RetrieveMemoryInput }
 
 export type MemoriesStore = {
-  persist: (input: PersistMemoryInput) => Promise<MemoryRecord>
+  persist: (input: PersistMemoryInput, signal?: AbortSignal) => Promise<MemoryRecord>
   retrieve: (input: RetrieveMemoryInput, signal?: AbortSignal) => Promise<MemoryRecord[]>
   list: (input: AgentsListMemoryNotesInput) => Promise<AgentsListMemoryNotesResult>
   get: (id: string) => Promise<MemoryRecord | null>
@@ -249,14 +249,16 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     await schemaReady
   }
 
-  const persist: MemoriesStore['persist'] = async (input) => {
+  const persist: MemoriesStore['persist'] = async (input, signal) => {
     await ensureSchema()
+    signal?.throwIfAborted()
     const { namespace, content, summary, tags, metadataJson, saveKey, embeddingText } = resolveMemoryNoteSave(input)
     const findSaved = () =>
       db.selectFrom('memories.entries').select(noteColumns).where('save_key', '=', saveKey).executeTakeFirst()
     const saved = await findSaved()
     if (saved) return memoryRecord(saved)
-    const embedding = await embed(embeddingText)
+    const embedding = await embed(embeddingText, signal)
+    signal?.throwIfAborted()
     const vectorString = vectorToPgArray(embedding)
 
     const row = await db

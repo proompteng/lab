@@ -266,6 +266,80 @@ describe('CodexAppServerClient v2 notifications', () => {
     client.stop()
   })
 
+  it('binds sparse item notifications and keeps reasoning, quota, usage and tools flowing without info chatter', async () => {
+    const observed = vi.fn()
+    const logger = vi.fn()
+    const { child, client } = setupClient({ onNotification: observed, logger })
+    try {
+      await respondToInitialize(child)
+      const started = client.runTurnStream('task')
+      await respondToThreadStart(child, 'thread-1')
+      await respondToTurnStart(child, 'turn-1')
+      const { stream } = await started
+      const send = (method: string, params: unknown) => writeLine(child, { method, params })
+      send('item/started', { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'reasoning', type: 'reasoning' } })
+      send('item/reasoning/summaryPartAdded', { itemId: 'reasoning', summaryIndex: 0 })
+      send('item/reasoning/summaryTextDelta', { itemId: 'reasoning', delta: 'known item' })
+      send('item/reasoning/summaryTextDelta', { itemId: 'other', threadId: 'different-thread', delta: 'wrong thread' })
+      send('item/reasoning/summaryTextDelta', { itemId: 'unbound', delta: 'single-stream fallback' })
+      send('account/rateLimits/updated', { rateLimits: { primary: null, secondary: null } })
+      send('thread/tokenUsage/updated', { threadId: 'thread-1', tokenUsage: { total: { inputTokens: 2 } } })
+      send('item/completed', {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: {
+          id: 'cmd',
+          type: 'commandExecution',
+          command: 'test',
+          exitCode: 0,
+        },
+      })
+      send('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } })
+      expect(await drainStream(stream)).toEqual([
+        { type: 'reasoning', delta: 'known item' },
+        { type: 'reasoning', delta: 'single-stream fallback' },
+        { type: 'rate_limits', rateLimits: { primary: null, secondary: null } },
+        { type: 'usage', usage: { total: { inputTokens: 2 } } },
+        expect.objectContaining({ type: 'tool', toolKind: 'command', id: 'cmd' }),
+      ])
+      expect(observed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          params: {
+            itemId: 'reasoning',
+            turnId: 'turn-1',
+            threadId: 'thread-1',
+            delta: 'known item',
+          },
+        }),
+      )
+      expect(observed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inferredTurn: true,
+          params: {
+            itemId: 'unbound',
+            turnId: 'turn-1',
+            threadId: 'thread-1',
+            delta: 'single-stream fallback',
+          },
+        }),
+      )
+      expect(
+        logger.mock.calls
+          .filter(([, message]) =>
+            [
+              'inferring turn for notification without turnId',
+              'agent reasoning delta',
+              'account rate limits updated',
+              'codex app-server notification',
+            ].includes(message),
+          )
+          .map(([level]) => level),
+      ).toEqual(Array(6).fill('debug'))
+    } finally {
+      client.stop()
+    }
+  })
+
   it('opts into experimental app-server APIs during initialize', async () => {
     const { child, client } = setupClient()
     await respondToInitialize(child, (request) => {
@@ -945,6 +1019,58 @@ describe('CodexAppServerClient v2 notifications', () => {
       params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [], error: null } },
     })
     await drainStream(stream as unknown as AsyncGenerator<unknown, unknown, void>)
+  })
+
+  it('targets an expected turn for steering and keeps the stream open through an interrupt', async () => {
+    const { child, client } = setupClient()
+    await respondToInitialize(child)
+    await client.ensureReady()
+    const run = client.runTurnStream('task')
+    await respondToThreadStart(child, 'thread-1')
+    await respondToTurnStart(child, 'turn-1')
+    const { stream } = await run
+
+    const unsupported = client.steerTurn('thread-1', 'turn-1', 'correct it')
+    const request = await nextRequest(child)
+    expect(request).toMatchObject({
+      method: 'turn/steer',
+      params: {
+        threadId: 'thread-1',
+        expectedTurnId: 'turn-1',
+        input: [{ type: 'text', text: 'correct it', text_elements: [] }],
+      },
+    })
+    writeLine(child, { id: request.id, error: { code: -32601, message: 'Method not found' } })
+    expect(await unsupported).toBe('unsupported')
+
+    const legacy = client.steerTurn('thread-1', 'turn-1', 'correct it')
+    const legacyRequest = await nextRequest(child)
+    writeLine(child, {
+      id: legacyRequest.id,
+      error: { code: -32600, message: 'Invalid request: unknown variant `turn/steer`' },
+    })
+    expect(await legacy).toBe('unsupported')
+
+    const inactive = client.steerTurn('thread-1', 'turn-1', 'queue this')
+    const inactiveRequest = await nextRequest(child)
+    writeLine(child, { id: inactiveRequest.id, error: { code: -32600, message: 'no active turn to steer' } })
+    expect(await inactive).toBe('inactive')
+
+    const steer = client.steerTurn('thread-1', 'turn-1', 'try this')
+    const steerRequest = await nextRequest(child)
+    writeLine(child, { id: steerRequest.id, result: { turnId: 'turn-1' } })
+    expect(await steer).toBe('applied')
+
+    const stop = client.interruptTurn('turn-1', 'thread-1', { keepStream: true })
+    const interrupt = await nextRequest(child)
+    expect(interrupt).toMatchObject({ method: 'turn/interrupt', params: { threadId: 'thread-1', turnId: 'turn-1' } })
+    writeLine(child, { id: interrupt.id, result: {} })
+    await stop
+    writeLine(child, {
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'interrupted', items: [], error: null } },
+    })
+    expect(await stream.next()).toMatchObject({ done: true, value: { status: 'interrupted' } })
   })
 
   it('sets a thread goal before starting a turn when a goal is provided', async () => {

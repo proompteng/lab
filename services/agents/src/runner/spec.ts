@@ -61,6 +61,7 @@ export type AgyCliAdapterConfig = {
   binaryPath?: string
   cwd?: string
   model?: string
+  threadId?: string
   effort?: AgyCliEffort
   agent?: string
   mode?: 'accept-edits' | 'auto' | 'plan'

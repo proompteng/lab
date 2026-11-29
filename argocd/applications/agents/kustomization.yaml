@@ -1,6 +1,7 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: agents
+transformers:
+  - namespace-transformer.yaml
 resources:
   - postgres-upgrade-backup.yaml
   - agents-audit-ro-db-sealedsecret.yaml
@@ -30,6 +31,7 @@ resources:
   - google-agentprovider.yaml
   - google-agent.yaml
   - codex-agentprovider.yaml
+  - runner-steering-service.yaml
   - agentrun-triage-rbac.yaml
   - agentrun-triage-networkpolicy.yaml
   - observability-query.yaml
