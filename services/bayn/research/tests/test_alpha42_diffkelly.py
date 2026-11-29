@@ -18,6 +18,8 @@ from bayn_research.experiments.run_alpha42 import (
     GPU_ORDER,
     OUTPUTS,
     REGISTRATION,
+    SOURCE_ROOT,
+    SOURCES,
     STATUS_CELL,
     allocate,
     eligible_specs,
@@ -267,7 +269,8 @@ def test_soft_threshold_zero_inside_and_preserves_sector_neutrality():
 
 def test_background_worker_launch_is_idempotent_and_status_binds_readback(tmp_path, capsys):
     package = tmp_path / "package.zip"
-    members = ("bayn_research/__init__.py", "bayn_research/experiments/alpha42_eval.py")
+    package_root = SOURCE_ROOT / "bayn_research"
+    members = tuple((package_root / name).as_posix() for name in ("__init__.py", "experiments/alpha42_eval.py"))
     body = "def run(root, binding):\n" + "".join(f"    (root / {name!r}).write_bytes(b'test')\n" for name in OUTPUTS)
     with zipfile.ZipFile(package, "w") as archive:
         archive.writestr(members[0], "")
@@ -293,3 +296,29 @@ def test_background_worker_launch_is_idempotent_and_status_binds_readback(tmp_pa
         if worker.poll() is None:
             worker.kill()
             worker.wait(timeout=5)
+
+
+def test_colab_bundle_imports_canonical_evaluator_from_worker_layout(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    original = Path(__file__).resolve().parents[1] / "src" / "bayn_research"
+    source = tmp_path / SOURCE_ROOT
+    for name in SOURCES:
+        target = source / "bayn_research" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((original / name).read_bytes())
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            f"import sys; sys.path.insert(0, {str(source)!r}); "
+            "from bayn_research.experiments.alpha42_eval import run; "
+            "from bayn_research.experiments.ontology_bridge import ONTOLOGY_DIR; "
+            f"assert str(ONTOLOGY_DIR) == {str(tmp_path / 'docs/bayn/ontology')!r}",
+        ],
+        check=True,
+        cwd=tmp_path,
+    )

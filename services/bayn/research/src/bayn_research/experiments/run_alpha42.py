@@ -34,6 +34,7 @@ from bayn_research.playground.colab_runner import (
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
 PACKAGE = Path(__file__).resolve().parents[1]
+SOURCE_ROOT = Path("services/bayn/research/src")
 REGISTRATION = ROOT / "experiments" / "preregistrations" / "alpha42.json"
 SOURCES = (
     "data/alpha34_equities.py",
@@ -84,7 +85,8 @@ def payload_for(pack_path: Path) -> tuple[Payload, dict, list[str]]:
         np.savez_compressed(inputs, **{name: original[name] for name in sorted(MEMBERS)})
     raw_input = inputs.getvalue()
     buffer = io.BytesIO()
-    members = ["equities.npz", *(f"bayn_research/{file}" for file in SOURCES)]
+    # Preserve repo-relative paths for modules that derive the ledger and docs roots from __file__.
+    members = ["equities.npz", *((SOURCE_ROOT / "bayn_research" / file).as_posix() for file in SOURCES)]
     source_digest = hashlib.sha256()
     with zipfile.ZipFile(buffer, mode="w") as archive:
         archive.writestr(zipfile.ZipInfo("equities.npz"), raw_input)
@@ -114,6 +116,7 @@ from pathlib import Path
 root = Path({root!r})
 if find_spec("psycopg") is None:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "psycopg[binary]==3.2.12"], check=True)
+sys.path.insert(0, str(root / {SOURCE_ROOT.as_posix()!r}))
 from bayn_research.experiments.alpha42_eval import run
 run(root, {binding!r})
 with zipfile.ZipFile(root / "result.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
