@@ -1,0 +1,528 @@
+import { Result } from 'effect'
+
+import type { StrategyDefinition, TargetPortfolio, VerifiedStrategyContext } from '../core'
+import {
+  type EquityKTrancheError,
+  type EquityKTranchePolicy,
+  equityKTrancheFailure,
+  equityKTrancheSectorColumns,
+  equityKTrancheUniverse,
+} from './policy'
+
+const NORM_EPS = 1e-12
+const AUDIT_TOL = 1e-9
+
+export type EquityKTrancheRiskSnapshot = Readonly<{
+  /** Per-asset eligibility flags aligned to `policy.universe`. */
+  readonly available: readonly boolean[]
+  /** Causal SPY beta per asset aligned to `policy.universe`. */
+  readonly spyBeta: readonly number[]
+  /** Trailing close-to-close return history `[lookbackDay][assetIndex]` for ex-ante forecast vol. */
+  readonly returnHistory: readonly (readonly number[])[]
+  /** Per-asset annualized (or consistent daily) diagonal volatility aligned to `policy.universe`. */
+  readonly diagonalVol: readonly number[]
+}>
+
+export type EquityKTrancheMarketContext = Readonly<{
+  readonly sessionDate: string
+  readonly symbols: readonly string[]
+  /** Five-seed standardized/raw scores from the Residual expert `[seedIdx][assetIdx]`. */
+  readonly residualSeedScores: readonly (readonly number[])[]
+  /** Five-seed standardized/raw scores from the Session Tug expert `[seedIdx][assetIdx]`. */
+  readonly tugSeedScores: readonly (readonly number[])[]
+  /** Parameter-free original-vintage XBRL quality composite `[assetIdx]` (NaN for missing). */
+  readonly xbrlQualityScores: readonly number[]
+  /** Up to `trancheDepth - 1` prior feasible same-phase K1 tranches `[lagIdx][assetIdx]`. */
+  readonly priorSamePhaseTranches: readonly (readonly number[])[]
+  readonly risk: EquityKTrancheRiskSnapshot
+}>
+
+export type EquityKTrancheAudit = Readonly<{
+  readonly gross: number
+  readonly forecastVol: number
+  readonly maxDiagonalShare: number
+  readonly dollarResidual: number
+  readonly sectorBetaResidual: number
+  readonly activeNames: number
+  readonly trancheCount: number
+}>
+
+export type EquityKTrancheTarget = TargetPortfolio &
+  Readonly<{
+    readonly policyHash: string
+    readonly sessionDate: string
+    readonly authority: 'OBSERVE'
+    readonly currentTranche: readonly number[]
+    readonly weights: readonly number[]
+    readonly audit: EquityKTrancheAudit
+  }>
+
+export const standardizeCrossSection = (
+  scores: readonly number[],
+  available: readonly boolean[],
+): readonly number[] => {
+  const n = available.length
+  let count = 0
+  let sum = 0
+  for (let i = 0; i < n; i += 1) {
+    const v = scores[i]
+    if (available[i] === true && v !== undefined && Number.isFinite(v)) {
+      sum += v
+      count += 1
+    }
+  }
+  if (count === 0) return Array<number>(n).fill(0)
+  const mean = sum / count
+  let sq = 0
+  const centered = Array<number>(n).fill(0)
+  for (let i = 0; i < n; i += 1) {
+    const v = scores[i]
+    if (available[i] === true && v !== undefined && Number.isFinite(v)) {
+      const c = v - mean
+      centered[i] = c
+      sq += c * c
+    }
+  }
+  const scale = Math.max(Math.sqrt(sq / count), NORM_EPS)
+  for (let i = 0; i < n; i += 1) {
+    centered[i] = (centered[i] ?? 0) / scale
+  }
+  return centered
+}
+
+/** Build an orthonormal basis spanning active GICS sector indicators and causal SPY beta. */
+export const buildNeutralBasis = (
+  available: readonly boolean[],
+  spyBeta: readonly number[],
+  sectorColumns: readonly (readonly number[])[] = equityKTrancheSectorColumns,
+): readonly (readonly number[])[] => {
+  const n = available.length
+  const basis: number[][] = []
+
+  // Disjoint GICS sector indicators are mutually orthogonal; normalize each active sector vector.
+  for (const members of sectorColumns) {
+    let activeCount = 0
+    for (const idx of members) {
+      if (available[idx] === true) activeCount += 1
+    }
+    if (activeCount === 0) continue
+    const vec = Array<number>(n).fill(0)
+    const invNorm = 1 / Math.sqrt(activeCount)
+    for (const idx of members) {
+      if (available[idx] === true) vec[idx] = invNorm
+    }
+    basis.push(vec)
+  }
+
+  // Orthogonalize causal SPY beta against the sector span (double Gram-Schmidt for float64 accuracy).
+  const betaVec = Array<number>(n).fill(0)
+  for (let i = 0; i < n; i += 1) {
+    const b = spyBeta[i]
+    if (available[i] === true && b !== undefined && Number.isFinite(b)) betaVec[i] = b
+  }
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const u of basis) {
+      let dot = 0
+      for (let i = 0; i < n; i += 1) dot += (betaVec[i] ?? 0) * (u[i] ?? 0)
+      for (let i = 0; i < n; i += 1) betaVec[i] = (betaVec[i] ?? 0) - dot * (u[i] ?? 0)
+    }
+  }
+  let betaNormSq = 0
+  for (let i = 0; i < n; i += 1) {
+    const v = betaVec[i] ?? 0
+    betaNormSq += v * v
+  }
+  const betaNorm = Math.sqrt(betaNormSq)
+  if (betaNorm > NORM_EPS) {
+    for (let i = 0; i < n; i += 1) betaVec[i] = (betaVec[i] ?? 0) / betaNorm
+    basis.push(betaVec)
+  }
+
+  return basis
+}
+
+export const projectNullspace = (
+  raw: readonly number[],
+  basis: readonly (readonly number[])[],
+  available: readonly boolean[],
+): readonly number[] => {
+  const n = available.length
+  const w = Array<number>(n).fill(0)
+  for (let i = 0; i < n; i += 1) {
+    const v = raw[i]
+    if (available[i] === true && v !== undefined && Number.isFinite(v)) w[i] = v
+  }
+  for (const u of basis) {
+    let dot = 0
+    for (let i = 0; i < n; i += 1) dot += (w[i] ?? 0) * (u[i] ?? 0)
+    for (let i = 0; i < n; i += 1) w[i] = (w[i] ?? 0) - dot * (u[i] ?? 0)
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (available[i] !== true) w[i] = 0
+  }
+  return w
+}
+
+const unitGross = (w: readonly number[]): readonly number[] => {
+  let gross = 0
+  for (const v of w) gross += Math.abs(v)
+  if (gross <= NORM_EPS) return Array<number>(w.length).fill(0)
+  return w.map((v) => v / gross)
+}
+
+export const diagonalRiskShare = (weights: readonly number[], diagonalVol: readonly number[]): number => {
+  let maxVar = 0
+  let totalVar = 0
+  for (let i = 0; i < weights.length; i += 1) {
+    const term = (weights[i] ?? 0) * (diagonalVol[i] ?? 0)
+    const v = term * term
+    totalVar += v
+    if (v > maxVar) maxVar = v
+  }
+  return totalVar > 1e-20 ? maxVar / totalVar : 0
+}
+
+export const forecastAnnualizedVol = (
+  weights: readonly number[],
+  returnHistory: readonly (readonly number[])[],
+  annualSessions: number,
+): number => {
+  const days = returnHistory.length
+  if (days === 0) return 0
+  let mean = 0
+  const series = Array<number>(days).fill(0)
+  for (let d = 0; d < days; d += 1) {
+    const row = returnHistory[d]
+    if (row === undefined) continue
+    let r = 0
+    for (let i = 0; i < weights.length; i += 1) {
+      r += (weights[i] ?? 0) * (row[i] ?? 0)
+    }
+    series[d] = r
+    mean += r
+  }
+  mean /= days
+  let variance = 0
+  for (let d = 0; d < days; d += 1) {
+    const diff = (series[d] ?? 0) - mean
+    variance += diff * diff
+  }
+  return Math.sqrt(variance / days) * Math.sqrt(annualSessions)
+}
+
+/** Exact Euclidean projection onto the diagonal-variance concentration cone in risk units. */
+export const projectDiagonalConcentration = (
+  values: readonly number[],
+  available: readonly boolean[],
+  limit: number,
+): readonly number[] => {
+  const n = values.length
+  let eligibleCount = 0
+  for (let i = 0; i < n; i += 1) {
+    if (available[i] === true) eligibleCount += 1
+  }
+  if (eligibleCount < Math.ceil(1 / limit)) return Array<number>(n).fill(0)
+
+  const cap = Math.sqrt(limit)
+  const choices = Math.min(Math.floor(1 / limit) + 1, n)
+  const indices = Array.from({ length: n }, (_, i) => i)
+  indices.sort((a, b) => {
+    const ma = available[a] === true ? Math.abs(values[a] ?? 0) : -1
+    const mb = available[b] === true ? Math.abs(values[b] ?? 0) : -1
+    return mb !== ma ? mb - ma : a - b
+  })
+
+  const ordered = indices.map((idx) => (available[idx] === true ? Math.abs(values[idx] ?? 0) : 0))
+  const tailSq = Array<number>(n).fill(0)
+  let running = 0
+  for (let k = n - 1; k >= 0; k -= 1) {
+    const v = ordered[k] ?? 0
+    running += v * v
+    tailSq[k] = running
+  }
+
+  let amount = choices - 1
+  for (let k = 0; k < choices; k += 1) {
+    const remaining = Math.sqrt(Math.max(0, 1 - limit * k))
+    const tail = Math.sqrt(tailSq[k] ?? 0)
+    if ((ordered[k] ?? 0) * remaining <= cap * tail) {
+      amount = k
+      break
+    }
+  }
+
+  const scale = Math.sqrt(Math.max(0, 1 - limit * amount))
+  const tailLen = Math.sqrt(tailSq[amount] ?? 0)
+  const denom = Math.max(eligibleCount - amount, 1)
+  const uniform = scale / Math.sqrt(denom)
+
+  const direction = Array<number>(n).fill(0)
+  let dot = 0
+  for (let k = 0; k < n; k += 1) {
+    const idx = indices[k] ?? 0
+    if (available[idx] !== true) continue
+    const d = k < amount ? cap : tailLen > 0 ? ((ordered[k] ?? 0) * scale) / tailLen : uniform
+    direction[k] = d
+    dot += (ordered[k] ?? 0) * d
+  }
+
+  const signed = Array<number>(n).fill(0)
+  for (let k = 0; k < n; k += 1) {
+    const idx = indices[k] ?? 0
+    const v = values[idx] ?? 0
+    signed[idx] = (direction[k] ?? 0) * dot * (v < 0 ? -1 : 1)
+  }
+  return signed
+}
+
+export const blendConvictionScores = (
+  residualSeeds: readonly (readonly number[])[],
+  tugSeeds: readonly (readonly number[])[],
+  xbrlQuality: readonly number[],
+  available: readonly boolean[],
+  policy: EquityKTranchePolicy,
+): readonly number[] => {
+  const n = available.length
+  const poolSeeds = (seedRows: readonly (readonly number[])[]) => {
+    const mean = Array<number>(n).fill(0)
+    if (seedRows.length === 0) return mean
+    for (const row of seedRows) {
+      const z = standardizeCrossSection(row, available)
+      for (let i = 0; i < n; i += 1) mean[i] = (mean[i] ?? 0) + (z[i] ?? 0) / seedRows.length
+    }
+    return standardizeCrossSection(mean, available)
+  }
+
+  const res = poolSeeds(residualSeeds)
+  const tug = poolSeeds(tugSeeds)
+  const xbrl = standardizeCrossSection(xbrlQuality, available)
+  const { mix, convictionPower, concentrationCutoff } = policy.parameters
+  const combined = Array<number>(n).fill(0)
+  for (let i = 0; i < n; i += 1) {
+    combined[i] = mix.residual * (res[i] ?? 0) + mix.tug * (tug[i] ?? 0) + mix.xbrl * (xbrl[i] ?? 0)
+  }
+  const standardized = standardizeCrossSection(combined, available)
+  return standardized.map((z, i) => {
+    if (available[i] !== true) return 0
+    const mag = Math.max(Math.abs(z) - concentrationCutoff, 0)
+    if (mag === 0) return 0
+    return (z < 0 ? -1 : 1) * Math.pow(mag, convictionPower)
+  })
+}
+
+export const sizeNeutralBook = (
+  raw: readonly number[],
+  risk: EquityKTrancheRiskSnapshot,
+  basis: readonly (readonly number[])[],
+  policy: EquityKTranchePolicy,
+): Result.Result<readonly number[], EquityKTrancheError> => {
+  const { grossLimit, volTarget, maxDiagonalShare, repairLimit, repairSteps, annualSessions } = policy.parameters
+  let w = unitGross(projectNullspace(raw, basis, risk.available))
+  const hadSignal = w.some((v) => v !== 0)
+
+  for (let step = 0; step < repairSteps; step += 1) {
+    if (diagonalRiskShare(w, risk.diagonalVol) <= maxDiagonalShare) break
+    const riskUnits = w.map((v, i) => v * (risk.diagonalVol[i] ?? 0))
+    const cone = projectDiagonalConcentration(riskUnits, risk.available, repairLimit)
+    const back = cone.map((v, i) => {
+      const dv = risk.diagonalVol[i] ?? 0
+      return risk.available[i] === true && dv > 0 ? v / dv : 0
+    })
+    w = unitGross(projectNullspace(back, basis, risk.available))
+  }
+
+  const finalShare = diagonalRiskShare(w, risk.diagonalVol)
+  const collapsed = hadSignal && w.every((v) => v === 0)
+  if (finalShare > maxDiagonalShare + AUDIT_TOL || collapsed) {
+    return equityKTrancheFailure(
+      `Diagonal concentration repair failed to converge (share=${finalShare.toFixed(6)}, collapsed=${String(collapsed)})`,
+    )
+  }
+
+  const vol = forecastAnnualizedVol(w, risk.returnHistory, annualSessions)
+  const scale = Math.min(grossLimit, volTarget / Math.max(vol, NORM_EPS))
+  return Result.succeed(w.map((v) => v * scale))
+}
+
+const auditNeutralBook = (
+  weights: readonly number[],
+  risk: EquityKTrancheRiskSnapshot,
+  basis: readonly (readonly number[])[],
+  policy: EquityKTranchePolicy,
+  trancheCount: number,
+): Result.Result<EquityKTrancheAudit, EquityKTrancheError> => {
+  const { grossLimit, volTarget, maxDiagonalShare, annualSessions } = policy.parameters
+  let gross = 0
+  let dollarSum = 0
+  let activeNames = 0
+  for (let i = 0; i < weights.length; i += 1) {
+    const v = weights[i] ?? 0
+    if (!Number.isFinite(v)) return equityKTrancheFailure('Non-finite portfolio weight produced')
+    if (risk.available[i] !== true && v !== 0) {
+      return equityKTrancheFailure(`Unavailable asset index ${String(i)} received non-zero target weight`)
+    }
+    gross += Math.abs(v)
+    dollarSum += v
+    if (Math.abs(v) > 1e-12) activeNames += 1
+  }
+  let sectorBetaResidual = 0
+  for (const u of basis) {
+    let dot = 0
+    for (let i = 0; i < weights.length; i += 1) dot += (weights[i] ?? 0) * (u[i] ?? 0)
+    sectorBetaResidual = Math.max(sectorBetaResidual, Math.abs(dot))
+  }
+  const forecastVol = forecastAnnualizedVol(weights, risk.returnHistory, annualSessions)
+  const maxShare = diagonalRiskShare(weights, risk.diagonalVol)
+  const dollarResidual = Math.abs(dollarSum)
+
+  if (
+    gross > grossLimit + AUDIT_TOL ||
+    forecastVol > volTarget + AUDIT_TOL ||
+    maxShare > maxDiagonalShare + AUDIT_TOL ||
+    dollarResidual > AUDIT_TOL ||
+    sectorBetaResidual > AUDIT_TOL
+  ) {
+    return equityKTrancheFailure(
+      `ALPHA-50 book violated neutral/risk bounds (gross=${gross}, vol=${forecastVol}, share=${maxShare}, dollar=${dollarResidual}, basis=${sectorBetaResidual})`,
+    )
+  }
+
+  return Result.succeed(
+    Object.freeze({
+      gross,
+      forecastVol,
+      maxDiagonalShare: maxShare,
+      dollarResidual,
+      sectorBetaResidual,
+      activeNames,
+      trancheCount,
+    }),
+  )
+}
+
+const validateMarketContext = (
+  market: EquityKTrancheMarketContext,
+  policy: EquityKTranchePolicy,
+): Result.Result<void, EquityKTrancheError> => {
+  const n = policy.universe.length
+  if (market.symbols.length !== n) {
+    return equityKTrancheFailure(
+      `Expected ${String(n)} registered SP100 equities, got ${String(market.symbols.length)}`,
+    )
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (market.symbols[i] !== policy.universe[i]) {
+      return equityKTrancheFailure(
+        `Universe mismatch at index ${String(i)}: expected ${policy.universe[i] ?? 'unknown'}, got ${market.symbols[i] ?? 'missing'}`,
+      )
+    }
+  }
+  if (
+    market.risk.available.length !== n ||
+    market.risk.spyBeta.length !== n ||
+    market.risk.diagonalVol.length !== n ||
+    market.xbrlQualityScores.length !== n
+  ) {
+    return equityKTrancheFailure('Risk snapshot or XBRL vector dimension does not match 138-stock universe')
+  }
+  if (
+    market.residualSeedScores.length !== policy.parameters.seedsPerExpert ||
+    market.tugSeedScores.length !== policy.parameters.seedsPerExpert
+  ) {
+    return equityKTrancheFailure(`Expected ${String(policy.parameters.seedsPerExpert)} fixed seeds per neural expert`)
+  }
+  for (const row of [...market.residualSeedScores, ...market.tugSeedScores]) {
+    if (row.length !== n) return equityKTrancheFailure('Expert seed score vector dimension mismatch')
+  }
+  if (market.risk.returnHistory.length < 20) {
+    return equityKTrancheFailure('Forecast volatility history requires at least 20 trailing sessions')
+  }
+  for (const row of market.risk.returnHistory) {
+    if (row.length !== n || row.some((v) => !Number.isFinite(v))) {
+      return equityKTrancheFailure('Return history contains non-finite values or mismatched columns')
+    }
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (market.risk.available[i] === true) {
+      const dv = market.risk.diagonalVol[i]
+      const beta = market.risk.spyBeta[i]
+      if (dv === undefined || !Number.isFinite(dv) || dv <= 0 || beta === undefined || !Number.isFinite(beta)) {
+        return equityKTrancheFailure(`Available asset ${policy.universe[i] ?? String(i)} has invalid risk estimate`)
+      }
+    }
+  }
+  for (const tranche of market.priorSamePhaseTranches) {
+    if (tranche.length !== n || tranche.some((v) => !Number.isFinite(v))) {
+      return equityKTrancheFailure('Prior same-phase tranche contains non-finite values or mismatched length')
+    }
+  }
+  return Result.succeed(undefined)
+}
+
+export const decideEquityKTranche = (
+  policy: EquityKTranchePolicy,
+  context: VerifiedStrategyContext<EquityKTrancheMarketContext>,
+): Result.Result<EquityKTrancheTarget, EquityKTrancheError> => {
+  const { market } = context
+  const valid = validateMarketContext(market, policy)
+  if (Result.isFailure(valid)) return Result.fail(valid.failure)
+
+  const basis = buildNeutralBasis(market.risk.available, market.risk.spyBeta)
+  const rawConviction = blendConvictionScores(
+    market.residualSeedScores,
+    market.tugSeedScores,
+    market.xbrlQualityScores,
+    market.risk.available,
+    policy,
+  )
+  const freshTranche = sizeNeutralBook(rawConviction, market.risk, basis, policy)
+  if (Result.isFailure(freshTranche)) return Result.fail(freshTranche.failure)
+
+  const maxPrior = Math.max(0, policy.parameters.trancheDepth - 1)
+  const keptPrior = market.priorSamePhaseTranches.slice(-maxPrior)
+  const trancheCount = keptPrior.length + 1
+  const n = equityKTrancheUniverse.length
+  const blended = Array<number>(n).fill(0)
+  for (const prior of keptPrior) {
+    for (let i = 0; i < n; i += 1) blended[i] = (blended[i] ?? 0) + (prior[i] ?? 0) / trancheCount
+  }
+  for (let i = 0; i < n; i += 1) {
+    blended[i] = (blended[i] ?? 0) + (freshTranche.success[i] ?? 0) / trancheCount
+  }
+
+  const finalWeights =
+    trancheCount === 1 ? Result.succeed(freshTranche.success) : sizeNeutralBook(blended, market.risk, basis, policy)
+  if (Result.isFailure(finalWeights)) return Result.fail(finalWeights.failure)
+
+  const audit = auditNeutralBook(finalWeights.success, market.risk, basis, policy, trancheCount)
+  if (Result.isFailure(audit)) return Result.fail(audit.failure)
+
+  const targetWeights: Record<string, number> = {}
+  for (let i = 0; i < n; i += 1) {
+    const symbol = policy.universe[i]
+    const weight = finalWeights.success[i] ?? 0
+    if (symbol !== undefined && weight !== 0) targetWeights[symbol] = weight
+  }
+
+  return Result.succeed(
+    Object.freeze({
+      policyHash: policy.hash,
+      sessionDate: market.sessionDate,
+      authority: policy.parameters.authority,
+      currentTranche: Object.freeze([...freshTranche.success]),
+      weights: Object.freeze([...finalWeights.success]),
+      targetWeights: Object.freeze(targetWeights),
+      audit: audit.success,
+    }),
+  )
+}
+
+export const makeEquityKTrancheStrategy = (
+  policy: EquityKTranchePolicy,
+): StrategyDefinition<EquityKTrancheMarketContext, EquityKTrancheError, EquityKTrancheTarget, EquityKTranchePolicy> =>
+  Object.freeze({
+    name: `equity-ktranche:${policy.parameters.experimentId}:${policy.profile}`,
+    holdingPeriod: 'MULTI_SESSION',
+    parameters: policy,
+    decide: (context: VerifiedStrategyContext<EquityKTrancheMarketContext>) => decideEquityKTranche(policy, context),
+  })
