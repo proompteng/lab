@@ -229,6 +229,7 @@ def formal_replays(
     cohort_id,
     member_ids,
     policy_parameters,
+    daily_turnover=None,
 ):
     registry = registered / "registry.json"
     (record,) = read_json(registry)["records"]
@@ -245,7 +246,18 @@ def formal_replays(
     shy = panel.shy[study.warmup :, 3]
     carry = np.r_[0, shy[1:] / shy[:-1] - 1]
     adv, stocks = reference_adv(panel.stocks[study.warmup - ADV_SESSIONS : study.warmup])
-    zero_fee = zero_fee.tolist()  # Still charges borrow; the formal CLI adds its own execution model.
+    zero_fee_rows = zero_fee.tolist()  # Still charges borrow; the formal CLI adds its own execution model.
+    turnover_rows = None
+    if daily_turnover is not None:
+        turnover_array = np.asarray(daily_turnover, dtype=np.float64)
+        if (
+            turnover_array.shape != np.asarray(zero_fee).shape
+            or not (np.isfinite(turnover_array) & (turnover_array >= 0)).all()
+        ):
+            raise ValueError(
+                "daily_turnover must align with zero_fee and contain finite non-negative traded NAV fractions"
+            )
+        turnover_rows = turnover_array.tolist()
     discovery = {}
     for i, (label, candidate, parameters) in enumerate(zip(study.labels, member_ids, policy_parameters, strict=True)):
         path = directory / f"{candidate}.input.json"
@@ -271,19 +283,20 @@ def formal_replays(
             "bornAt": born,
             "evaluationMode": "retrospective-only",
         }
-        write_json(
-            path,
-            {
-                "manifest": manifest,
-                "registeredCohort": cohort,
-                "candidateReturns": zero_fee[i],
-                "familyReturnMatrix": zero_fee,
-                "incumbentSleeveReturns": reference.T.tolist(),
-                "incumbentPortfolioReturns": reference.mean(axis=1).tolist(),
-                "totalTrialsEvaluated": len(study.labels),
-                "cpcvDesign": {"testGroups": TEST_GROUPS, "purgeBars": PURGE, "embargoBars": EMBARGO},
-            },
-        )
+        payload = {
+            "manifest": manifest,
+            "registeredCohort": cohort,
+            "candidateReturns": zero_fee_rows[i],
+            "familyReturnMatrix": zero_fee_rows,
+            "incumbentSleeveReturns": reference.T.tolist(),
+            "incumbentPortfolioReturns": reference.mean(axis=1).tolist(),
+            "totalTrialsEvaluated": len(study.labels),
+            "cpcvDesign": {"testGroups": TEST_GROUPS, "purgeBars": PURGE, "embargoBars": EMBARGO},
+        }
+        if turnover_rows is not None:
+            payload["candidateDailyTurnover"] = turnover_rows[i]
+            payload["familyDailyTurnoverMatrix"] = turnover_rows
+        write_json(path, payload)
         attempt = subprocess.run(
             ["bun", "--no-install", DISCOVERY, str(path), "--registry", str(registry)],
             cwd=ROOT.parent,
@@ -291,7 +304,7 @@ def formal_replays(
             check=False,
         )
         if attempt.returncode:
-            failure = classify_discovery_failure(attempt, cash=not any(zero_fee[i]))
+            failure = classify_discovery_failure(attempt, cash=not any(zero_fee_rows[i]))
             write_json(directory / f"{candidate}.json", failure)
             discovery[label] = {key: value for key, value in failure.items() if key != "diagnostic"}
             continue

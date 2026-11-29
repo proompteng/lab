@@ -522,7 +522,7 @@ prometheus.relabel "bayn_broker_stream_metrics" {
 	rule {
 		action        = "keep"
 		source_labels = ["__name__"]
-		regex         = "up|dorvud_broker_feed_.*"
+		regex         = "up|dorvud_broker_(feed_(ready|publications_total|session_failures_total)|trade_updates_ready|activities_ready|activity_heartbeats_total)"
 	}
 }
 

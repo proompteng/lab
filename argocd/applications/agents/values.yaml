@@ -144,6 +144,8 @@ colabMcpGateway:
   enabled: true
   quotaProject: proompteng
   maxConcurrentRuntimes: 10
+  createRuntimePerMinute: 2
+  executeCodePerMinute: 36
 linearMcpGateway:
   enabled: false
   replicaCount: 2
