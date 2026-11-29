@@ -14,7 +14,6 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import timedelta
 from pathlib import Path
-from typing import Protocol
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -42,9 +41,7 @@ SPECS = (
 LEASE_MINUTES = 60
 CAPACITY_ROUND_PAUSE = 150
 MAX_WORKER_SECONDS = 50 * 60
-# The deployed transport can lose an observation after about five minutes,
-# before Colab's own 600-second observation ceiling.
-MIN_LONG_OBSERVATION_SECONDS = 240
+WORKER_STATUS_SECONDS = 55
 COLAB_SOURCE_ROOT = "services/bayn/research/src"
 UPLOAD_CHUNK, CHUNK_PAUSE_EVERY, CHUNK_PAUSE_SECONDS = 184320, 6, 5
 RATE_LIMIT_DELAYS = (15, 30, 60)
@@ -61,8 +58,52 @@ READBACK_CHUNK = 24 * 1024
 RESULT_LIMIT = 8 * 1024 * 1024
 
 
-class Execute(Protocol):
-    async def __call__(self, code: str, *, long_running: bool = False) -> dict: ...
+Execute = Callable[[str], Awaitable[dict]]
+
+WORKER_BOOTSTRAP = """
+import importlib.util, runpy, subprocess, sys
+if importlib.util.find_spec('psycopg') is None:
+    pip = [sys.executable, '-m', 'pip', 'install', '-q', 'psycopg[binary]==3.3.2']
+    subprocess.run(pip, check=True, timeout=120)
+runpy.run_module('bayn_research.experiments.alpha37_cuda', run_name='__main__')
+"""
+
+
+WORKER_STATUS = f"""
+import hashlib, json, os, signal, time
+from base64 import b64encode
+if 'process' not in globals():
+    raise ValueError('no detached CUDA worker in this kernel')
+state = process.poll()
+elapsed = time.monotonic() - started
+if state is None and elapsed >= {MAX_WORKER_SECONDS}:
+    os.killpg(process.pid, signal.SIGTERM)
+    state = 124
+worker_result = {{'exit_code': state, 'pid': process.pid, 'elapsed': elapsed}}
+if state == 0:
+    evidence = base / 'evidence.zip'
+    with evidence.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    worker_result.update(bytes=evidence.stat().st_size, sha256=digest, bundle_sha256=bundle_sha256)
+else:
+    worker_result['lines'] = log.read_text().splitlines()[-8 if state is not None else -1:]
+print(json.dumps(worker_result))
+"""
+
+
+async def wait_worker(execute: Execute, *, sleep=asyncio.sleep) -> dict:
+    """Observe the actual detached process, without executing or restarting it."""
+    last = ""
+    while True:
+        response = await execute(WORKER_STATUS)
+        result = json.loads(response["stdout"])
+        if result["exit_code"] is not None:
+            return result
+        line = "\n".join(result["lines"])
+        if line and line != last:
+            print(line, flush=True)
+            last = line
+        await sleep(WORKER_STATUS_SECONDS)
 
 
 async def run_workload(
@@ -72,30 +113,17 @@ async def run_workload(
     specs: Sequence[tuple[str, str]] = SPECS,
     resume_runtime: str | None = None,
     sleep=asyncio.sleep,
-    monotonic=time.monotonic,
 ) -> dict:
-    async def retry(name: str, args: dict, *, reattach_until: float | None = None) -> dict:
+    async def retry(name: str, args: dict) -> dict:
         throttles, transient = iter(RATE_LIMIT_DELAYS), iter((1, 2, 4))
         unsure = False
         while True:
-            sent_at = monotonic()
             try:
                 return await call(name, args)
             except ColabFailure as failure:
                 code = failure.code
                 if name == "create_runtime" and unsure and code in CAPACITY:
                     raise ColabFailure("colab_runtime_creation_unconfirmed", code) from failure
-                if (
-                    reattach_until is not None
-                    and code in UNCERTAIN
-                    and monotonic() - sent_at >= MIN_LONG_OBSERVATION_SECONDS
-                    and monotonic() < reattach_until
-                ):
-                    # The MCP observation expired. The upstream execution ID is
-                    # still live; repeat the same request to attach, not rerun.
-                    print(f"ALPHA-37 reattaching to the same CUDA execution after {code}", flush=True)
-                    transient = iter((1, 2, 4))
-                    continue
                 if code == "RATE_LIMITED":
                     delay = next(throttles, None)
                 elif code in UNCERTAIN or code == "colab_runtime_count_unavailable":
@@ -115,11 +143,10 @@ async def run_workload(
         expires = int(time.time()) + LEASE_MINUTES * 60
         rid = f"bayn-exp-{expires}-{uuid.uuid4().hex[:16]}"
         if existing is not None:
-            match = re.search(r"(bayn-exp-(\d+)-[0-9a-f]{16})$", existing)
+            match = re.search(r"(bayn-exp-\d+-[0-9a-f]{16})$", existing)
             if match is None or not RUNTIME.fullmatch(existing):
                 raise ColabFailure("colab_resume_name_invalid")
-            rid, expires = match[1], int(match[2])
-        reattach_until = monotonic() + expires - time.time() - 3 * 60
+            rid = match[1]
         runtime, session = existing, None
         rejected = None
         cleanup = {}
@@ -194,7 +221,7 @@ async def run_workload(
                     if opened != [{"name": session}]:
                         raise ColabFailure("colab_resume_session_mismatch")
 
-                async def execute(code: str, *, long_running: bool = False) -> dict:
+                async def execute(code: str) -> dict:
                     response = await retry(
                         "execute_code",
                         {
@@ -202,7 +229,6 @@ async def run_workload(
                             "executionId": str(uuid.uuid4()),
                             "code": code,
                         },
-                        reattach_until=reattach_until if long_running else None,
                     )
                     error = response.get("executionError")
                     if response.get("outputTruncated"):
@@ -284,15 +310,15 @@ async def run_bridge(
     if recover_result and (not resume_runtime or uploaded):
         raise ValueError("result recovery requires the exact owned lease and does not use upload slices")
 
-    async def launch(execute: Execute) -> dict:
+    async def launch(execute: Execute) -> None:
         if uploaded:
             size = uploaded * UPLOAD_CHUNK
             prefix = hashlib.sha256(payload.packed[:size]).hexdigest()
             await execute(f"""
 import hashlib
 from pathlib import Path
-if 'worker_result' in globals():
-    raise ValueError('CUDA already ran; reconcile its execution, not its upload')
+if 'process' in globals():
+    raise ValueError('CUDA already launched; observe that worker, do not resume its upload')
 resume_target = Path({payload.remote_path!r})
 for partial in Path('/tmp').glob('bayn-*.zip'):
     with partial.open('rb') as stream:
@@ -311,64 +337,39 @@ else:
             if i < payload.chunk_count and i % CHUNK_PAUSE_EVERY == 0:
                 print(f"ALPHA-37 uploaded {i}/{payload.chunk_count} verified slices", flush=True)
                 await asyncio.sleep(CHUNK_PAUSE_SECONDS)
-        print("ALPHA-37 submitted one persistent CUDA execution for all fits, folds and bootstrap draws", flush=True)
         response = await execute(
             f"""
-import hashlib, importlib.util, json, os, subprocess, sys, tempfile, zipfile
-from base64 import b64encode
+import hashlib, json, os, subprocess, sys, tempfile, time, zipfile
 from pathlib import Path
-if 'worker_result' not in globals():
+if 'process' not in globals():
     bundle = Path({payload.remote_path!r})
-    if hashlib.sha256(bundle.read_bytes()).hexdigest() != {payload.sha256!r}:
+    bundle_sha256 = hashlib.sha256(bundle.read_bytes()).hexdigest()
+    if bundle_sha256 != {payload.sha256!r}:
         raise ValueError('bundle digest mismatch')
     base = Path(tempfile.mkdtemp(prefix='bayn-alpha37-'))
     with zipfile.ZipFile(bundle) as package:
         package.extractall(base)
-    if importlib.util.find_spec('psycopg') is None:
-        pip = [sys.executable, '-m', 'pip', 'install', '-q', 'psycopg[binary]==3.3.2']
-        subprocess.run(pip, check=True, timeout=120)
     log = base / 'gpu.log'
+    started = time.monotonic()
     with log.open('xb') as output:
-        try:
-            finished = subprocess.run(
-                [sys.executable, '-u', '-m', 'bayn_research.experiments.alpha37_cuda', str(base)],
-                cwd=base, stdout=output, stderr=subprocess.STDOUT, timeout={MAX_WORKER_SECONDS},
-                env={{**os.environ, 'PYTHONPATH': str(base / {COLAB_SOURCE_ROOT!r}),
-                      'CUBLAS_WORKSPACE_CONFIG': ':4096:8'}},
-            )
-            worker_result = {{'exit_code': finished.returncode}}
-        except subprocess.TimeoutExpired:
-            worker_result = {{'exit_code': 124, 'error': 'CUDA worker reached its lease reserve'}}
-    bundle.unlink()
-    if worker_result['exit_code'] == 0:
-        evidence = base / 'evidence.zip'
-        with evidence.open('rb') as stream:
-            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-        worker_result.update(bytes=evidence.stat().st_size, sha256=digest)
-    else:
-        worker_result['lines'] = log.read_text().splitlines()[-8:]
-print(json.dumps(worker_result))
-""",
-            long_running=True,
+        process = subprocess.Popen(
+            [sys.executable, '-u', '-c', {WORKER_BOOTSTRAP!r}, str(base)],
+            cwd=base, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+            env={{**os.environ, 'PYTHONPATH': str(base / {COLAB_SOURCE_ROOT!r}),
+                  'CUBLAS_WORKSPACE_CONFIG': ':4096:8'}},
         )
-        return json.loads(response["stdout"])
+    bundle.unlink()
+if bundle_sha256 != {payload.sha256!r}:
+    raise ValueError('another detached worker already owns this kernel')
+print(json.dumps({{'pid': process.pid}}))
+""",
+        )
+        print(f"ALPHA-37 started detached CUDA worker {json.loads(response['stdout'])['pid']}", flush=True)
 
     async def workload(execute: Execute) -> dict:
-        if recover_result:
-            response = await execute(
-                """
-import json
-from base64 import b64encode
-if 'worker_result' not in globals():
-    raise ValueError('no CUDA result in this kernel; do not start another execution')
-evidence = base / 'evidence.zip'
-print(json.dumps({**worker_result, 'bundle_sha256': bundle.stem.removeprefix('bayn-')}))
-""",
-                long_running=True,
-            )
-            metadata = json.loads(response["stdout"])
-        else:
-            metadata = await launch(execute)
+        if not recover_result:
+            await launch(execute)
+        metadata = await wait_worker(execute)
         if metadata["exit_code"] != 0:
             raise ColabFailure("colab_alpha37_execution_failed", "\n".join(metadata["lines"]))
         size, expected = metadata["bytes"], metadata["sha256"]
@@ -405,12 +406,14 @@ with evidence.open('rb') as stream:
         return {
             "evidence_sha256": expected,
             "evidence_bytes": size,
-            "bundle_sha256": metadata["bundle_sha256"] if recover_result else payload.sha256,
+            "bundle_sha256": metadata["bundle_sha256"],
             "chunk_bytes": UPLOAD_CHUNK,
             "chunk_pause_every": CHUNK_PAUSE_EVERY,
             "chunk_pause_seconds": CHUNK_PAUSE_SECONDS,
             "upload_chunks": payload.chunk_count,
             "recovered_result": recover_result,
+            "detached_worker_elapsed_seconds": metadata["elapsed"],
+            "worker_status_seconds": WORKER_STATUS_SECONDS,
         }
 
     if output.exists() or output.with_suffix(".partial").exists():

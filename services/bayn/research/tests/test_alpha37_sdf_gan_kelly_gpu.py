@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -290,45 +291,31 @@ def test_gpu_bridge_429_idempotence_fallback_and_verified_cleanup():
     assert result["runtimes_after_cleanup"] == [] and result["lease_minutes"] == 60
 
 
-def test_long_cuda_execution_reattaches_instead_of_restart_after_multiple_observation_timeouts():
-    clock = 0
-    requests = []
-    owned = []
-    spec = {"accelerator": "H100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
+def test_detached_worker_observes_its_pid_at_55_second_intervals_and_returns_terminal_receipt():
+    from bayn_research.experiments.alpha37_colab import WORKER_STATUS, wait_worker
 
-    async def call(name, args):
-        nonlocal clock
-        match name:
-            case "list_runtimes":
-                return {"runtimes": [{"name": name} for name in owned]}
-            case "list_runtime_specs":
-                return {"runtimeSpecs": [{"key": spec, "eligible": True}]}
-            case "create_runtime":
-                owned.append("runtimes/" + args["runtimeId"])
-                return {"name": owned[0], "runtimeSpec": spec}
-            case "create_session":
-                return {"name": owned[0] + "/sessions/alpha37"}
-            case "execute_code":
-                requests.append(args)
-                if len(requests) <= 8:
-                    clock += 300
-                    raise ColabFailure("colab_upstream_error")
-                return {"stdout": "one CUDA receipt"}
-            case "delete_session":
-                return {}
-            case "delete_runtime":
-                owned.clear()
-                return {}
-        raise AssertionError(name)
+    states = iter(
+        [
+            {"pid": 71, "exit_code": None, "lines": ["optimizer running"]},
+            {"pid": 71, "exit_code": None, "lines": ["same process still running"]},
+            {"pid": 71, "exit_code": 0, "bytes": 24_000, "sha256": "b" * 64},
+        ]
+    )
+    delays = []
+    calls = []
 
-    async def workload(execute):
-        return await execute("full GPU sweep", long_running=True)
+    async def execute(code):
+        calls.append(code)
+        return {"stdout": json.dumps(next(states))}
 
-    result = asyncio.run(run_workload(workload, call, monotonic=lambda: clock))
-    assert len(requests) == 9
-    assert requests == [requests[0]] * 9
-    assert result["stdout"] == "one CUDA receipt"
-    assert result["runtimes_after_cleanup"] == []
+    async def sleep(delay):
+        delays.append(delay)
+
+    result = asyncio.run(wait_worker(execute, sleep=sleep))
+    assert calls == [WORKER_STATUS] * 3
+    assert delays == [55, 55]
+    assert result["pid"] == 71 and result["exit_code"] == 0
+    assert result["sha256"] == "b" * 64
 
 
 def test_bundled_worker_imports_the_unchanged_cli_from_the_colab_layout(tmp_path):

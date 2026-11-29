@@ -214,7 +214,7 @@ def main() -> None:
     gpu.add_argument("--a100-first", action="store_true", help="skip H100 and G4 during a regional capacity dip")
     gpu.add_argument("--resume-runtime", help="resume an existing ALPHA-37 run before worker submission")
     gpu.add_argument("--uploaded", type=int, default=0, help="first confirmed upload slices in that runtime")
-    gpu.add_argument("--recover-result", action="store_true", help="read a lost result from the same owned kernel")
+    gpu.add_argument("--recover-result", action="store_true", help="continue observing the same detached CUDA worker")
     args = parser.parse_args()
     directory = args.directory.resolve()
     result = (
