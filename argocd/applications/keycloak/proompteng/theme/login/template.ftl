@@ -2,7 +2,7 @@
 <#import "theme-resources.ftl" as themeResourceTags>
 <#macro registrationLayout bodyClass="" displayInfo=false displayMessage=true displayRequiredFields=false>
 <#assign hasClientName = (client?? && client.name?has_content)>
-<#assign appDisplayName><#if hasClientName>${advancedMsg(client.name)}<#else>${realm.displayName!'Proompteng'}</#if></#assign>
+<#assign appDisplayName = hasClientName?then(advancedMsg(client.name), realm.displayName!'Proompteng')>
 <!DOCTYPE html>
 <html class="${properties.kcHtmlClass!}" lang="${lang}"<#if realm.internationalizationEnabled> dir="${(locale.rtl)?then('rtl','ltr')}"</#if>>
 
@@ -48,7 +48,6 @@
         }
     </script>
     <script src="${url.resourcesPath}/js/menu-button-links.js" type="module"></script>
-    <script src="${url.resourcesPath}/js/passwordVisibility.js" type="module"></script>
     <#if scripts??>
         <#list scripts as script>
             <script src="${script}" type="text/javascript"></script>

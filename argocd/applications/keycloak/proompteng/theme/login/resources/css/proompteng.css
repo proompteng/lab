@@ -27,7 +27,29 @@
   display: inline;
 }
 
-/* Keycloak 26 field.ftl wraps <input> inside <span class="pf-c-form-control"> */
+/* Direct <input class="pf-c-form-control"> (Keycloak PF4) & wrapped <span> (PF5) */
+.proompteng-login input.pf-c-form-control {
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.proompteng-login input.pf-c-form-control:focus {
+  border-color: #7aa2f7;
+  box-shadow: 0 0 0 2px #7aa2f733;
+  outline: none;
+}
+
+.proompteng-login input.pf-c-form-control::placeholder {
+  color: #ffffff66;
+}
+
+.proompteng-login input.pf-c-form-control:-webkit-autofill,
+.proompteng-login input.pf-c-form-control:-webkit-autofill:hover,
+.proompteng-login input.pf-c-form-control:-webkit-autofill:focus {
+  -webkit-text-fill-color: #fff;
+  -webkit-box-shadow: 0 0 0 1000px #1b1c22 inset;
+  transition: background-color 9999s ease-out 0s;
+}
+
 .proompteng-login span.pf-c-form-control {
   display: flex;
   align-items: center;
@@ -71,6 +93,7 @@
   gap: 8px;
 }
 
+.proompteng-login .pf-c-input-group > .pf-c-form-control,
 .proompteng-login .pf-c-input-group > div:first-child {
   flex: 1 1 auto;
   min-width: 0;
