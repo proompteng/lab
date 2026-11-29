@@ -282,6 +282,7 @@ def features(
     *,
     include_macro=True,
     basis_dtype=np.float32,
+    feature_start=FEATURE_START,
 ) -> Features:
     open_, high, low, close, volume, vwap = np.moveaxis(stocks, 2, 0)
     log_open, log_high, log_low, log_close = np.log([open_, high, low, close])
@@ -293,7 +294,7 @@ def features(
     spy = etf_return[:, etf_symbols.index("SPY"), None]
     residual, beta = loadings(close_return, spy, sector)
     available = np.isfinite(close_return) & np.isfinite(beta)
-    available[:FEATURE_START] = False
+    available[:feature_start] = False
     gk = 0.5 * (log_high - log_low) ** 2 - (2 * np.log(2) - 1) * intraday**2
     rs = (log_high - log_open) * (log_high - log_close) + (log_low - log_open) * (log_low - log_close)
     mean = rolling_mean(close_return, 63)
