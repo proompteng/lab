@@ -14,7 +14,7 @@ records and report. No ledger or catalog seed changed.
 
 ## Research basis and strategy
 
-- [Cheng, *The VIX Premium*, RFS, 2019](https://doi.org/10.1093/rfs/hhy062) defines the VIX futures premium as
+- [Cheng, _The VIX Premium_, RFS, 2019](https://doi.org/10.1093/rfs/hhy062) defines the VIX futures premium as
   the futures price less the physical expected settlement value. His Equation 4 expresses expected long
   futures return as `(E[VIX_T] / F_t(T))^(21 / trading_days_to_expiry) - 1`. A high VIX level alone does not
   imply a high short premium. [Johnson, JFQA, 2017](https://www.cambridge.org/core/journals/journal-of-financial-and-quantitative-analysis/article/abs/risk-premia-and-the-vix-term-structure/56572D1F060448571BD8F597C732D9C3) tests slope in the
@@ -24,13 +24,13 @@ records and report. No ledger or catalog seed changed.
   implied **variance** and expected physical variance, with realized variation approximating the latter.
   ALPHA-17 uses a distinct daily-data proxy in **volatility points**: `VIX - 100 sqrt(252 mean(log_return_SPY², 21))`.
   It does not use future realized volatility, reproduce the paper's intraday estimator, or trade variance swaps.
-- [Koijen, Moskowitz, Pedersen and Vrugt, *Carry*, JFE, 2018](https://spinup-000d1a-wp-offload-media.s3.amazonaws.com/faculty/wp-content/uploads/sites/3/2019/04/Carry.pdf)
+- [Koijen, Moskowitz, Pedersen and Vrugt, _Carry_, JFE, 2018](https://spinup-000d1a-wp-offload-media.s3.amazonaws.com/faculty/wp-content/uploads/sites/3/2019/04/Carry.pdf)
   define futures carry at constant spot as `(S_t - F_t) / X_t` for capital `X_t` and a contract expiring next period.
   Here, observable Treasury slope and Baa spread are carry proxies. The commodity and equity legs below are fixed
   relative-value risk exposures, not dividend or roll-yield estimates. The dollar leg uses US cash yield, not an
   unobserved foreign funding rate.
 - [Moreira and Muir, JF, 2017](https://doi.org/10.1111/jofi.12513) scale the next return by `c / variance_t`
-  and also examine inverse volatility. [Baltas and Kosowski, *Market Momentum*, 2020](https://doi.org/10.1002/9781119599364.ch3)
+  and also examine inverse volatility. [Baltas and Kosowski, _Market Momentum_, 2020](https://doi.org/10.1002/9781119599364.ch3)
   analyze volatility sizing, trading frequency and turnover. Both points motivate the matched inverse-volatility and
   inverse-variance trials below. [Pedersen, Babu and Levine, FAJ, 2021](https://www.aqr.com/insights/research/white-papers/enhanced-portfolio-optimization)
   study instability in conditioning and shrink correlations toward the identity. ALPHA-17 does not fit their optimizer.
@@ -38,8 +38,7 @@ records and report. No ledger or catalog seed changed.
 
 The contango book takes long VIXM and short VIXY when the two slopes `(VIX3M - VIX)/VIX` and
 `(VIX - VIX9D)/VIX` and the SPY volatility gap are positive. It weights the three signals 45/30/25 after scaling
-by 0.12, 0.15 and 8 points, clips strength to [0, 1], and discounts strength up to 50% for SKEW between 120 and
-155. At `VIX/VIX3M > 1.00` or `1.05`, depending on the configuration, the front short flips to a small VIXY
+by 0.12, 0.15 and 8 points, clips strength to [0, 1], and discounts strength up to 50% for SKEW between 120 and 155. At `VIX/VIX3M > 1.00` or `1.05`, depending on the configuration, the front short flips to a small VIXY
 long. The separate zero-borrow book holds SVXY in contango and VIXM in backwardation, with SHY or TLT and no
 negative weights. [ProShares' SEC filing](https://www.sec.gov/Archives/edgar/data/1415311/000119312518059052/d503117dex991.htm)
 sets the switch from -1x to -0.5x at the February 27, 2018 close. The model caps SVXY target notional at half the
@@ -47,15 +46,15 @@ post-change allowance until that date. P&L retains the actual fund return on bot
 
 The cross-asset book uses seven spreads:
 
-| Risk source | ETF positions | Ex-ante score |
-| --- | --- | --- |
-| Nominal duration | TLT vs equal IEF and SHY | `(T10Y2Y + T10Y3M) / 3` |
-| Real vs nominal rates | TIP vs IEF | `(T10Y3M - T10Y2Y) / 0.75` |
-| Credit | Equal HYG and LQD vs IEF | `BAA10Y / 4`; IEF hedge fits the trailing 63-session credit beta |
-| Commodities | Equal GLD and DBC vs equal SLV and USO | Fixed direction; no commodity futures curve supplied |
-| FX | UUP vs equal FXE and FXY | `DTB3 / 4`; a US cash-yield proxy |
-| Global equities | Equal EFA and EEM vs SPY | Fixed direction |
-| US equities and REITs | Equal IWM and VNQ vs QQQ | Fixed direction |
+| Risk source           | ETF positions                          | Ex-ante score                                                    |
+| --------------------- | -------------------------------------- | ---------------------------------------------------------------- |
+| Nominal duration      | TLT vs equal IEF and SHY               | `(T10Y2Y + T10Y3M) / 3`                                          |
+| Real vs nominal rates | TIP vs IEF                             | `(T10Y3M - T10Y2Y) / 0.75`                                       |
+| Credit                | Equal HYG and LQD vs IEF               | `BAA10Y / 4`; IEF hedge fits the trailing 63-session credit beta |
+| Commodities           | Equal GLD and DBC vs equal SLV and USO | Fixed direction; no commodity futures curve supplied             |
+| FX                    | UUP vs equal FXE and FXY               | `DTB3 / 4`; a US cash-yield proxy                                |
+| Global equities       | Equal EFA and EEM vs SPY               | Fixed direction                                                  |
+| US equities and REITs | Equal IWM and VNQ vs QQQ               | Fixed direction                                                  |
 
 Each spread's clipped score is scaled by `min(1, (target_vol / forecast_vol)^p)`, with `p=1` or `2`. Targets
 are 4% for the 63-session cross-asset spreads and 40% for the 21-session front-volatility reference. A 126-session
@@ -110,10 +109,10 @@ cost to reset the drifted weights to 50/50 at later closes. This reproduces the 
 ALPHA-13; simply averaging net daily returns would give 1.047819 instead of 1.042334 at 5 bp. The marginal
 test funds 37.5% B0, 37.5% Macro V3 and 25% ALPHA-17 with the same accounting.
 
-| Cost tier | B0 | Macro V3 | 50/50 |
-| --- | ---: | ---: | ---: |
-| 5 bp | +0.583651 | +1.068713 | +1.042334 |
-| 10 bp | +0.583651 | +1.046320 | +1.025108 |
+| Cost tier |        B0 |  Macro V3 |     50/50 |
+| --------- | --------: | --------: | --------: |
+| 5 bp      | +0.583651 | +1.068713 | +1.042334 |
+| 10 bp     | +0.583651 | +1.046320 | +1.025108 |
 
 The Alpaca asset lookup reported VIXM, SVXY, VIXY, VXZ, SHY, TLT and GLD active and tradable, but **VIXY was
 not shortable or easy to borrow**. The calendar and blended short-VIXY trials are research counterfactuals, not
@@ -149,40 +148,40 @@ The adapter preserved the verdict, report digest, and explicit zero sealed looks
 
 The table reports the strongest base-case development candidate in each family, not a frozen holdout candidate. Cost, duration, regime threshold, safe haven and volatility power were not retuned after measuring the grid.
 
-| Family | Trials | Cadence / threshold / hedge / power | DSR 5/10 bp | OOS median 5/10 bp | Split passes | r B0 / Macro V3 (5 bp) | Turnover |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Calendar | 24 | 21 / 1.05 / SHY / 1 | 0.2964 / 0.2225 | +0.765 / +0.719 | 6/20 | -0.0557 / +0.0443 | 0.9244x |
-| Long-only | 16 | 21 / 1.05 / SHY / 1 | 0.119 / 0.08975 | +0.514 / +0.487 | 1/20 | -0.0648 / +0.2048 | 0.5809x |
-| Cross-asset | 4 | 21 / n/a / OLS / 1 | 2.425e-07 / 6.739e-08 | -0.825 / -0.878 | 0/20 | +0.0244 / +0.0313 | 0.5715x |
-| Blended | 16 | 21 / 1.05 / GLD / 1 | 0.1295 / 0.09651 | +0.546 / +0.521 | 1/20 | -0.0112 / +0.5148 | 0.8863x |
+| Family      | Trials | Cadence / threshold / hedge / power |           DSR 5/10 bp | OOS median 5/10 bp | Split passes | r B0 / Macro V3 (5 bp) | Turnover |
+| ----------- | -----: | ----------------------------------- | --------------------: | -----------------: | -----------: | ---------------------: | -------: |
+| Calendar    |     24 | 21 / 1.05 / SHY / 1                 |       0.2964 / 0.2225 |    +0.765 / +0.719 |         6/20 |      -0.0557 / +0.0443 |  0.9244x |
+| Long-only   |     16 | 21 / 1.05 / SHY / 1                 |       0.119 / 0.08975 |    +0.514 / +0.487 |         1/20 |      -0.0648 / +0.2048 |  0.5809x |
+| Cross-asset |      4 | 21 / n/a / OLS / 1                  | 2.425e-07 / 6.739e-08 |    -0.825 / -0.878 |         0/20 |      +0.0244 / +0.0313 |  0.5715x |
+| Blended     |     16 | 21 / 1.05 / GLD / 1                 |      0.1295 / 0.09651 |    +0.546 / +0.521 |         1/20 |      -0.0112 / +0.5148 |  0.8863x |
 
 ### Trading cost, borrow and execution timing
 
-| Family | Scenario | 2 bp | 5 bp | 10 bp | 15 bp | 25 bp | Annual borrow drag |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Calendar | 200 bp borrow | +0.7855 | +0.7560 | +0.7066 | +0.6572 | +0.5579 | 4.76 bp |
-| Calendar | 500 bp borrow | +0.7474 | +0.7179 | +0.6685 | +0.6191 | +0.5199 | 11.91 bp |
-| Calendar | 500 bp + one-day lag | +0.4684 | +0.4401 | +0.3929 | +0.3459 | +0.2519 | 12.02 bp |
-| Calendar | 500 bp + midpoint phase | +0.4547 | +0.4278 | +0.3828 | +0.3378 | +0.2478 | 11.07 bp |
-| Long-only | 200 bp borrow | +0.5272 | +0.5109 | +0.4837 | +0.4565 | +0.4020 | 0.00 bp |
-| Long-only | 500 bp borrow | +0.5272 | +0.5109 | +0.4837 | +0.4565 | +0.4020 | 0.00 bp |
-| Long-only | 500 bp + one-day lag | +0.3128 | +0.2973 | +0.2716 | +0.2459 | +0.1945 | 0.00 bp |
-| Long-only | 500 bp + midpoint phase | +0.3780 | +0.3602 | +0.3306 | +0.3009 | +0.2416 | 0.00 bp |
-| Cross-asset | 200 bp borrow | -0.7884 | -0.8199 | -0.8722 | -0.9240 | -1.0262 | 48.92 bp |
-| Cross-asset | 500 bp borrow | -1.4666 | -1.4980 | -1.5498 | -1.6009 | -1.7009 | 122.31 bp |
-| Cross-asset | 500 bp + one-day lag | -1.4522 | -1.4838 | -1.5362 | -1.5878 | -1.6889 | 122.18 bp |
-| Cross-asset | 500 bp + midpoint phase | -1.5929 | -1.6268 | -1.6826 | -1.7377 | -1.8453 | 121.61 bp |
-| Blended | 200 bp borrow | +0.5620 | +0.5441 | +0.5142 | +0.4844 | +0.4246 | 26.58 bp |
-| Blended | 500 bp borrow | +0.4275 | +0.4096 | +0.3798 | +0.3499 | +0.2901 | 66.45 bp |
-| Blended | 500 bp + one-day lag | +0.3248 | +0.3069 | +0.2772 | +0.2476 | +0.1882 | 66.42 bp |
-| Blended | 500 bp + midpoint phase | +0.2855 | +0.2675 | +0.2374 | +0.2074 | +0.1473 | 65.71 bp |
+| Family      | Scenario                |    2 bp |    5 bp |   10 bp |   15 bp |   25 bp | Annual borrow drag |
+| ----------- | ----------------------- | ------: | ------: | ------: | ------: | ------: | -----------------: |
+| Calendar    | 200 bp borrow           | +0.7855 | +0.7560 | +0.7066 | +0.6572 | +0.5579 |            4.76 bp |
+| Calendar    | 500 bp borrow           | +0.7474 | +0.7179 | +0.6685 | +0.6191 | +0.5199 |           11.91 bp |
+| Calendar    | 500 bp + one-day lag    | +0.4684 | +0.4401 | +0.3929 | +0.3459 | +0.2519 |           12.02 bp |
+| Calendar    | 500 bp + midpoint phase | +0.4547 | +0.4278 | +0.3828 | +0.3378 | +0.2478 |           11.07 bp |
+| Long-only   | 200 bp borrow           | +0.5272 | +0.5109 | +0.4837 | +0.4565 | +0.4020 |            0.00 bp |
+| Long-only   | 500 bp borrow           | +0.5272 | +0.5109 | +0.4837 | +0.4565 | +0.4020 |            0.00 bp |
+| Long-only   | 500 bp + one-day lag    | +0.3128 | +0.2973 | +0.2716 | +0.2459 | +0.1945 |            0.00 bp |
+| Long-only   | 500 bp + midpoint phase | +0.3780 | +0.3602 | +0.3306 | +0.3009 | +0.2416 |            0.00 bp |
+| Cross-asset | 200 bp borrow           | -0.7884 | -0.8199 | -0.8722 | -0.9240 | -1.0262 |           48.92 bp |
+| Cross-asset | 500 bp borrow           | -1.4666 | -1.4980 | -1.5498 | -1.6009 | -1.7009 |          122.31 bp |
+| Cross-asset | 500 bp + one-day lag    | -1.4522 | -1.4838 | -1.5362 | -1.5878 | -1.6889 |          122.18 bp |
+| Cross-asset | 500 bp + midpoint phase | -1.5929 | -1.6268 | -1.6826 | -1.7377 | -1.8453 |          121.61 bp |
+| Blended     | 200 bp borrow           | +0.5620 | +0.5441 | +0.5142 | +0.4844 | +0.4246 |           26.58 bp |
+| Blended     | 500 bp borrow           | +0.4275 | +0.4096 | +0.3798 | +0.3499 | +0.2901 |           66.45 bp |
+| Blended     | 500 bp + one-day lag    | +0.3248 | +0.3069 | +0.2772 | +0.2476 | +0.1882 |           66.42 bp |
+| Blended     | 500 bp + midpoint phase | +0.2855 | +0.2675 | +0.2374 | +0.2074 | +0.1473 |           65.71 bp |
 
-| Search-wide PBO | 2 bp | 5 bp | 10 bp | 15 bp | 25 bp |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 200 bp borrow | 0.10 | 0.10 | 0.10 | 0.10 | 0.10 |
-| 500 bp borrow | 0.05 | 0.05 | 0.05 | 0.05 | 0.10 |
-| 500 bp + one-day lag | 0.35 | 0.35 | 0.30 | 0.30 | 0.30 |
-| 500 bp + midpoint phase | 0.15 | 0.15 | 0.20 | 0.10 | 0.10 |
+| Search-wide PBO         | 2 bp | 5 bp | 10 bp | 15 bp | 25 bp |
+| ----------------------- | ---: | ---: | ----: | ----: | ----: |
+| 200 bp borrow           | 0.10 | 0.10 |  0.10 |  0.10 |  0.10 |
+| 500 bp borrow           | 0.05 | 0.05 |  0.05 |  0.05 |  0.10 |
+| 500 bp + one-day lag    | 0.35 | 0.35 |  0.30 |  0.30 |  0.30 |
+| 500 bp + midpoint phase | 0.15 | 0.15 |  0.20 |  0.10 |  0.10 |
 
 The best calendar SHA-256 is `c451266182b22e1208d8f5b0365fd7dd5841b62bcddd00f4db0ebd2065504bc4`. Its base-case CAGR at 5 bp was 1.41% and its maximum drawdown was 2.81%. Its dev 25% allocation lifted Sharpe by +0.0933 at 5 bp and +0.0848 at 10 bp. At 500 bp borrow and the extra lag, the 10 bp uplift fell to +0.0435; OOS passing splits fell to 3/20.
 Base-case turnover ranged from 0.4662x to 1.5086x across the grid. No configuration passed both OOS Sharpe floors on more than 6/20 splits.
@@ -194,26 +193,26 @@ For the same calendar settings, replacing inverse volatility with inverse varian
 Calendar and zero-borrow columns are fixed configurations, net of 5 bp with the 200 bp scenario.
 
 | Year | Calendar return | Calendar Sharpe | Long-only return | Long-only Sharpe |
-| --- | ---: | ---: | ---: | ---: |
-| 2016 | +0.83% | +0.432 | -0.01% | +0.011 |
-| 2017 | +0.41% | +0.260 | +3.50% | +1.546 |
-| 2018 | +0.16% | +0.113 | +0.79% | +0.559 |
-| 2019 | +3.43% | +2.968 | +2.45% | +1.522 |
-| 2020 | +5.26% | +1.580 | +1.55% | +0.579 |
-| 2021 | +0.82% | +0.417 | -1.48% | -0.579 |
-| 2022 | -1.85% | -1.616 | -1.88% | -1.348 |
-| 2023 | +2.34% | +1.791 | +3.83% | +2.105 |
+| ---- | --------------: | --------------: | ---------------: | ---------------: |
+| 2016 |          +0.83% |          +0.432 |           -0.01% |           +0.011 |
+| 2017 |          +0.41% |          +0.260 |           +3.50% |           +1.546 |
+| 2018 |          +0.16% |          +0.113 |           +0.79% |           +0.559 |
+| 2019 |          +3.43% |          +2.968 |           +2.45% |           +1.522 |
+| 2020 |          +5.26% |          +1.580 |           +1.55% |           +0.579 |
+| 2021 |          +0.82% |          +0.417 |           -1.48% |           -0.579 |
+| 2022 |          -1.85% |          -1.616 |           -1.88% |           -1.348 |
+| 2023 |          +2.34% |          +1.791 |           +3.83% |           +2.105 |
 
-| 10 bp max drawdown | February 2018 | COVID (Feb 19–Mar 31, 2020) |
-| --- | ---: | ---: |
-| Calendar / 200 bp borrow | 1.24% | 0.88% |
-| Calendar / 500 bp + one-day lag | 1.19% | 0.99% |
-| Long-only / 200 bp borrow | 0.51% | 0.73% |
-| Long-only / 500 bp + one-day lag | 0.49% | 0.73% |
-| Cross-asset / 200 bp borrow | 0.40% | 2.03% |
-| Cross-asset / 500 bp + one-day lag | 0.49% | 1.97% |
-| Blended / 200 bp borrow | 0.72% | 2.46% |
-| Blended / 500 bp + one-day lag | 0.79% | 2.50% |
+| 10 bp max drawdown                 | February 2018 | COVID (Feb 19–Mar 31, 2020) |
+| ---------------------------------- | ------------: | --------------------------: |
+| Calendar / 200 bp borrow           |         1.24% |                       0.88% |
+| Calendar / 500 bp + one-day lag    |         1.19% |                       0.99% |
+| Long-only / 200 bp borrow          |         0.51% |                       0.73% |
+| Long-only / 500 bp + one-day lag   |         0.49% |                       0.73% |
+| Cross-asset / 200 bp borrow        |         0.40% |                       2.03% |
+| Cross-asset / 500 bp + one-day lag |         0.49% |                       1.97% |
+| Blended / 200 bp borrow            |         0.72% |                       2.46% |
+| Blended / 500 bp + one-day lag     |         0.79% |                       2.50% |
 
 **Volmageddon.** The adjusted tape retains SVXY's -31.87% on Feb 5 and -83.00% on Feb 6. VIXY gained 33.98% and VIXM gained 13.47% on Feb 5. The two reported configurations had no volatility leg into either mark: their carry condition had already failed. Their February drawdown is therefore not proof of stop-loss execution through the shock. The regression test forces an open carry position into a sudden inversion and verifies that the mark is taken before the exit.
 
