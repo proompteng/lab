@@ -72,15 +72,27 @@ async def run_colab(work: Path, *, chunk_bytes: int) -> dict:
             calls += 1
             return result
 
-        # Bootstrap imports in the same execution as the first chunk.
-        async def bootstrap(code: str) -> dict:
-            return await send(
-                ("import base64, hashlib, json, os, sys, traceback, zipfile\n" if calls == 0 else "") + code
-            )
+        # Establish the kernel with a small request before sending any market bytes.
+        ready = await send("import base64, hashlib, json, os, sys, traceback, zipfile; print('ALPHA32_READY')")
+        if ready["stdout"].strip() != "ALPHA32_READY":
+            raise ColabFailure("alpha32_worker_not_ready")
+
+        async def upload_request(code: str) -> dict:
+            # The bridge can flatten a transient Google tool error into colab_tool_error.
+            # Uploads overwrite fixed offsets and can be retried. Never retry scoring this way.
+            delays = iter((5, 15))
+            while True:
+                try:
+                    return await send(code)
+                except ColabFailure as exc:
+                    delay = next(delays, None)
+                    if exc.code != "colab_tool_error" or delay is None:
+                        raise
+                    await asyncio.sleep(delay)
 
         print(f"ALPHA-32 transfer: {(source.stat().st_size + chunk_bytes - 1) // chunk_bytes} chunks", flush=True)
         with source.open("rb") as handle:
-            await upload(bootstrap, handle, "colab-input.zip", sha, chunk_bytes=chunk_bytes)
+            await upload(upload_request, handle, "colab-input.zip", sha, chunk_bytes=chunk_bytes)
         status = await send(
             "from pathlib import Path\n"
             "with zipfile.ZipFile('colab-input.zip') as archive:\n"
