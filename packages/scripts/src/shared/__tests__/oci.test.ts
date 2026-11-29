@@ -1344,10 +1344,13 @@ describe('native OCI build workflows', () => {
     expect(agentsBuildWorkflow).toContain('AGENTS_SHELL_DIGEST: ${{ steps.agents-shell-receipt.outputs.digest }}')
     expect(agentsBuildWorkflow).toContain('RUNNER_DIGEST: ${{ steps.runner-receipt.outputs.digest }}')
     expect(agentsBuildWorkflow).toContain("'services/anypi/**'")
+    expect(agentsBuildWorkflow).toContain("'.github/workflows/agents-build-push.yml'")
     expect(agentsBuildWorkflow).toContain('IMAGE: registry.ide-newton.ts.net/lab/anypi')
     expect(agentsBuildWorkflow).toContain('ANYPI_IMAGE: registry.ide-newton.ts.net/lab/anypi')
     expect(agentsBuildWorkflow).toContain('ANYPI_REFERENCE: ${{ steps.anypi-receipt.outputs.reference }}')
     expect(jobs['anypi-image']).toMatchObject({
+      'runs-on':
+        "${{ (github.event_name != 'workflow_dispatch' || inputs.tmpfs) && format('{0}-tmpfs', matrix.runner) || matrix.runner }}",
       strategy: {
         matrix: {
           include: [
