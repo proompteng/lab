@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -27,9 +28,12 @@ from mcp.shared.exceptions import McpError
 from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF
 from bayn_research.playground.dev_pack import DAILY_KEYS, DevPack, load_daily
 
-CHUNK_BYTES = 96 * 1024  # Base64 + JSON stays below the gateway's 256 KiB request ceiling.
-LEASE_SECONDS = 30 * 60
+CHUNK_BYTES = 180 * 1024  # 240 KiB Base64 leaves space for JSON under the 256 KiB gateway ceiling.
+DEFAULT_LEASE_MINUTES = 30
+MAX_LEASE_MINUTES = 60
+AUTO_ACCELERATORS = ("A100", "L4", "T4")
 MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
+MAX_EXTRA_BYTES = 64 * 1024 * 1024
 MAX_PROGRAM_BYTES = 128 * 1024
 ToolCall = Callable[[str, dict], Awaitable[dict]]
 RUNTIME = re.compile(r"runtimes/[a-z0-9][a-z0-9-]{0,62}")
@@ -56,6 +60,7 @@ class Payload:
     sha256: str
     max_date: str
     repetitions: int
+    has_extra: bool = False
 
     @property
     def remote_path(self) -> str:
@@ -74,6 +79,9 @@ class Payload:
             )
 
     def launcher(self) -> str:
+        members = ["daily.npz", "program.py", "worker.py"]
+        if self.has_extra:
+            members.insert(1, "extra.npz")
         source = f"""\
 import hashlib, io, zipfile
 from datetime import date
@@ -84,7 +92,7 @@ raw = Path({self.remote_path!r}).read_bytes()
 if hashlib.sha256(raw).hexdigest() != {self.sha256!r}:
     raise ValueError("Bayn dev payload SHA-256 mismatch")
 with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
-    if sorted(bundle.namelist()) != ["daily.npz", "program.py", "worker.py"]:
+    if sorted(bundle.namelist()) != {members!r}:
         raise ValueError("unexpected Bayn payload members")
     with np.load(io.BytesIO(bundle.read("daily.npz")), allow_pickle=False) as daily:
         if sorted(daily.files) != {sorted(DAILY_KEYS)!r}:
@@ -108,6 +116,10 @@ with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
             raise ValueError("Bayn max_date differs from the verified calendars")
         env = {{"__name__": "bayn_colab_worker"}}
         exec(compile(bundle.read("worker.py"), "bayn_colab_worker.py", "exec"), env)
+        if {self.has_extra!r}:
+            extra = env["_load_extra"](bundle.read("extra.npz"), max(ends), {MAX_EXTRA_BYTES})
+            daily = dict(daily)
+            daily["extra"] = extra
         env["benchmark"](daily, bundle.read("program.py").decode("utf-8"), {self.repetitions}, {self.sha256!r})
 """
         if len(source.encode()) >= 3_000:
@@ -115,7 +127,77 @@ with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
         return source
 
 
-def payload_for(pack: DevPack, program: str | None = None, *, repetitions: int = 3) -> Payload:
+def _load_extra(raw: bytes, cutoff: str, max_bytes: int) -> dict:
+    """Load numeric session-major tensors. This same source runs inside the Colab launcher."""
+    import io
+    import re
+    import zipfile
+    from datetime import date
+    from math import prod
+
+    import numpy as np
+    from numpy.lib import format as npy
+
+    if len(raw) > max_bytes:
+        raise ValueError("Colab extra NPZ exceeds the 64 MiB transfer limit")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            members = archive.infolist()
+            by_name = {entry.filename: entry for entry in members}
+            if (
+                len(by_name) != len(members)
+                or len(by_name) < 2
+                or "dates.npy" not in by_name
+                or any(
+                    not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*\.npy", entry.orig_filename)
+                    or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                    for entry in members
+                )
+            ):
+                raise ValueError("Colab extra NPZ needs unique named tensors and a dates.npy calendar")
+            if sum(entry.file_size for entry in members) > 256 * 1024 * 1024:
+                raise ValueError("Colab extra NPZ exceeds 256 MiB when expanded")
+
+            def read_array(name, kinds, *, sessions=None):
+                entry = by_name[name]
+                with archive.open(entry) as stream:
+                    version = npy.read_magic(stream)
+                    if version not in ((1, 0), (2, 0)):
+                        raise ValueError(f"unsupported NPY version in Colab extra NPZ: {name}")
+                    header = npy.read_array_header_1_0 if version == (1, 0) else npy.read_array_header_2_0
+                    shape, fortran, dtype = header(stream)
+                    size = prod(shape) * dtype.itemsize
+                    if (
+                        not shape
+                        or any(dimension <= 0 for dimension in shape)
+                        or dtype.kind not in kinds
+                        or size <= 0
+                        or size != entry.file_size - stream.tell()
+                        or (len(shape) != 1 if sessions is None else shape[0] != sessions)
+                    ):
+                        raise ValueError(f"invalid shape, dtype, or byte length in Colab extra NPZ: {name}")
+                    values = stream.read(size)
+                    return np.frombuffer(values, dtype=dtype).reshape(shape, order="F" if fortran else "C")
+
+            dates = read_array("dates.npy", "U")
+            previous = ""
+            for day in dates:
+                if date.fromisoformat(day).isoformat() != day or day <= previous:
+                    raise ValueError("Colab extra NPZ dates must be unique, increasing YYYY-MM-DD session dates")
+                if day > cutoff:
+                    raise ValueError("Colab extra NPZ exceeds the verified dev cutoff")
+                previous = day
+            # Inspect the calendar before reading any tensor. Each tensor is indexed by that calendar.
+            return {"dates": dates} | {
+                name[:-4]: read_array(name, "biufc", sessions=len(dates)) for name in by_name if name != "dates.npy"
+            }
+    except (EOFError, zipfile.BadZipFile) as exc:
+        raise ValueError("invalid Colab extra NPZ") from exc
+
+
+def payload_for(
+    pack: DevPack, program: str | None = None, *, repetitions: int = 3, extra_npz: Path | None = None
+) -> Payload:
     source = (pack.path / "daily.npz").read_bytes()
     daily = load_daily(pack, payload=source)
     if program is None and pack.manifest["kind"] != "synthetic":
@@ -124,26 +206,37 @@ def payload_for(pack: DevPack, program: str | None = None, *, repetitions: int =
     if len(program.encode()) > MAX_PROGRAM_BYTES or not 1 <= repetitions <= 10:
         raise ValueError("Colab program must be <=128 KiB and request 1..10 timed repetitions")
     compile(program, "<colab-program>", "exec")
+    max_date = str(daily["max_date"].item())
+    worker = Path(__file__).with_name("colab_payload.py").read_bytes()
+    extra = None
+    if extra_npz is not None:
+        with extra_npz.open("rb") as handle:
+            extra = handle.read(MAX_EXTRA_BYTES + 1)
+        _load_extra(extra, max_date, MAX_EXTRA_BYTES)
+        worker += b"\n\n" + inspect.getsource(_load_extra).encode("utf-8")
     packed = io.BytesIO()
     with zipfile.ZipFile(packed, "w") as bundle:
         # The verified NPZ is already compressed. Transfer its original bytes.
         bundle.writestr(zipfile.ZipInfo("daily.npz"), source)
         for name, data_bytes in (
             ("program.py", program.encode()),
-            ("worker.py", Path(__file__).with_name("colab_payload.py").read_bytes()),
+            ("worker.py", worker),
         ):
             entry = zipfile.ZipInfo(name)
             bundle.writestr(entry, data_bytes, compress_type=zipfile.ZIP_DEFLATED)
-    raw = packed.getvalue()
-    if len(raw) > MAX_ARCHIVE_BYTES:
+    if packed.tell() > MAX_ARCHIVE_BYTES:
         raise ValueError("Colab transfer exceeds the 32 MiB dev payload limit")
-    return Payload(raw, hashlib.sha256(raw).hexdigest(), str(daily["max_date"].item()), repetitions)
+    if extra is not None:
+        with zipfile.ZipFile(packed, "a") as bundle:
+            bundle.writestr(zipfile.ZipInfo("extra.npz"), extra)
+    raw = packed.getvalue()
+    return Payload(raw, hashlib.sha256(raw).hexdigest(), max_date, repetitions, has_extra=extra is not None)
 
 
 def _colab_status(text: str) -> str:
     status = re.search(
         r"\b(colab_[a-z_]{1,64}|DEADLINE_EXCEEDED|UNAVAILABLE|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|"
-        r"PERMISSION_DENIED|NOT_FOUND)\b",
+        r"PERMISSION_DENIED|NOT_FOUND|RATE_LIMITED)\b",
         text,
     )
     if status:
@@ -195,13 +288,20 @@ async def run_payload(
     call: ToolCall,
     *,
     accelerator: str = "L4",
+    lease_minutes: int = DEFAULT_LEASE_MINUTES,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> dict:
+    if type(lease_minutes) is not int or not 1 <= lease_minutes <= MAX_LEASE_MINUTES:
+        raise ValueError("Colab lease must be 1..60 minutes")
+
     async def retry(name: str, args: dict) -> dict:
         for attempt in range(5):
             try:
                 return await call(name, args)
             except ColabFailure as exc:
+                if name == "create_runtime" and attempt > 0 and exc.code == "FAILED_PRECONDITION":
+                    # A definite rejection of a retry says nothing about an earlier unconfirmed creation.
+                    raise ColabFailure("colab_runtime_creation_unconfirmed") from exc
                 if (
                     exc.code
                     not in {
@@ -211,6 +311,7 @@ async def run_payload(
                         "DEADLINE_EXCEEDED",
                         "UNAVAILABLE",
                         "RESOURCE_EXHAUSTED",
+                        "RATE_LIMITED",
                     }
                     or attempt == 4
                 ):
@@ -220,15 +321,34 @@ async def run_payload(
 
     if _list_names(await retry("list_runtimes", {})):
         raise ColabFailure("colab_runtimes_active", "delete this AgentRun's earlier runtimes before starting another")
-    spec = {"accelerator": accelerator, "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
     specs = (await retry("list_runtime_specs", {})).get("runtimeSpecs", [])
-    if not any(row.get("eligible") and row.get("key") == spec for row in specs):
-        raise ColabFailure("colab_accelerator_unavailable", accelerator)
+    if not isinstance(specs, list) or not all(isinstance(row, dict) for row in specs):
+        raise ColabFailure("colab_runtime_specs_invalid")
+    auto = accelerator == "auto"
+    preferences = AUTO_ACCELERATORS if auto else (accelerator,)
+    for target in preferences:
+        spec = {"accelerator": target, "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}
+        if not any(row.get("eligible") is True and row.get("key") == spec for row in specs):
+            continue
+        receipt = await _run_attempt(payload, retry, spec, lease_minutes=lease_minutes, auto=auto, sleep=sleep)
+        if receipt is not None:
+            return {**receipt, "accelerator": target, "lease_minutes": lease_minutes, "runtimes_after_cleanup": []}
+    raise ColabFailure("colab_accelerator_unavailable", ", ".join(preferences))
+
+
+async def _run_attempt(
+    payload: Payload,
+    retry: ToolCall,
+    spec: dict,
+    *,
+    lease_minutes: int,
+    auto: bool,
+    sleep: Callable[[float], Awaitable[None]],
+) -> dict | None:
     # The gateway can expire this opt-in lease even if SIGKILL or eviction prevents the finalizer from running.
-    runtime_id = f"bayn-exp-{int(time.time()) + LEASE_SECONDS}-{uuid.uuid4().hex[:16]}"
+    runtime_id = f"bayn-exp-{int(time.time()) + lease_minutes * 60}-{uuid.uuid4().hex[:16]}"
     request = {"runtime": {"runtimeSpec": spec}, "runtimeId": runtime_id, "requestId": str(uuid.uuid4())}
     runtime, session = None, None
-    receipt = None
 
     async def cleanup() -> None:
         # Runtime deletion also terminates a session whose explicit deletion failed.
@@ -251,7 +371,13 @@ async def run_payload(
             )
 
     try:
-        created = await retry("create_runtime", request)
+        try:
+            created = await retry("create_runtime", request)
+        except ColabFailure as exc:
+            if auto and exc.code == "FAILED_PRECONDITION":
+                # Only a definite allocation rejection can fall back, and only after cleanup verification.
+                return None
+            raise
         candidate = created.get("name")
         if (
             not isinstance(candidate, str)
@@ -299,10 +425,12 @@ async def run_payload(
             raise
         except ColabFailure as exc:
             raise ColabFailure("colab_cleanup_unconfirmed", f"{runtime or runtime_id}; {exc.code}") from None
-    return {**receipt, "runtimes_after_cleanup": []}
+    return receipt
 
 
-async def run_on_bridge(payload: Payload, *, accelerator: str = "L4") -> dict:
+async def run_on_bridge(
+    payload: Payload, *, accelerator: str = "L4", lease_minutes: int = DEFAULT_LEASE_MINUTES
+) -> dict:
     # The existing stdio bridge refreshes the projected identity; no tokens enter Colab.
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
     failure = None
@@ -337,7 +465,7 @@ async def run_on_bridge(payload: Payload, *, accelerator: str = "L4") -> dict:
         loop.add_signal_handler(signal.SIGTERM, task.cancel)
         try:
             await session.initialize()
-            receipt = await run_payload(payload, call, accelerator=accelerator)
+            receipt = await run_payload(payload, call, accelerator=accelerator, lease_minutes=lease_minutes)
         except asyncio.CancelledError:
             failure = ColabFailure("colab_interrupted")
         except ColabFailure as exc:

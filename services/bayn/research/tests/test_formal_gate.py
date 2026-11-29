@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+import threading
+from datetime import date, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlsplit
+
+import pytest
+
+from bayn_research.playground.formal_gate import COHORT_REGISTRY, REPOSITORY, RUNNER, formal_evaluate
+from bayn_research.playground.store import upload_receipt
+
+
+def _dates(first: str, length: int) -> list[str]:
+    start = date.fromisoformat(first)
+    return [(start + timedelta(days=i)).isoformat() for i in range(length)]
+
+
+def _returns(seed: int, mean: float, amplitude: float) -> list[float]:
+    rows = []
+    for _ in range(240):
+        seed = (seed * 1664525 + 1013904223) & 0xFFFFFFFF
+        rows.append(mean + amplitude * (2 * seed / 0xFFFFFFFF - 1))
+    return rows
+
+
+@pytest.fixture
+def evidence():
+    registry = json.loads(COHORT_REGISTRY.read_bytes())
+    registered = registry["records"][0]
+    cohort = registered["cohort"]
+    assert cohort["memberIds"] == ["ALPHA-18B-XBRL-C-R126", "ALPHA-25", "ALPHA-26", "ALPHA-27"]
+    assert (cohort["alphaNumerator"], cohort["alphaDenominator"]) == (1, 40)
+    assert (registry["lifetimeAlphaNumerator"], registry["lifetimeAlphaDenominator"]) == (1, 40)
+    b0, macro = _returns(11, 0.0012, 0.007), _returns(22, 0.001, 0.006)
+    candidate = _returns(777, 0.0038, 0.008)
+    return {
+        "manifest": {
+            "schemaVersion": "bayn.recursive-candidate-manifest.v1",
+            "candidateId": "ALPHA-18B-XBRL-C-R126",
+            "cohortId": cohort["cohortId"],
+            "cohortDigest": registered["cohortDigest"],
+            "generation": 1,
+            "family": "cross-sectional-carry",
+            "universe": ["QQQ", "SMH"],
+            "parameters": {
+                "lookbackSessions": 126,
+                "bandMultiplierBps": 12000,
+                "rebalanceDeadbandBps": 500,
+                "stopAtrMultipleBps": 15000,
+                "collarFloorBps": 50,
+                "collarCapBps": 150,
+                "volTargetBps": 1500,
+            },
+            "oneWaySlippageBps": 3,
+            "impactCoeffBps": 10,
+            "targetAumUsd": 250_000,
+            "referenceAdvUsd": 500_000_000,
+            "cohortAlphaNumerator": 1,
+            "cohortAlphaDenominator": 40,
+            "bornAt": registered["committedAt"],
+        },
+        "developmentDates": _dates("2023-01-01", len(candidate)),
+        "candidateReturns": candidate,
+        "familyReturnMatrix": [candidate, _returns(888, 0, 0.009)],
+        "incumbentSleeveReturns": [b0, macro],
+        "incumbentPortfolioReturns": [(a + b) / 2 for a, b in zip(b0, macro, strict=True)],
+        "totalTrialsEvaluated": 6,
+    }, cohort
+
+
+def _write(path, payload):
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_formal_cli_matches_exact_typescript_output_and_preserves_dev_only_witness(tmp_path, evidence):
+    payload, cohort = evidence
+    direct = payload.copy()
+    direct.pop("developmentDates")
+    direct["registeredCohort"] = cohort
+    expected = subprocess.check_output(
+        [
+            "bun",
+            "--no-install",
+            str(RUNNER),
+            str(_write(tmp_path / "ts.json", direct)),
+            "--registry",
+            str(COHORT_REGISTRY),
+        ],
+        cwd=REPOSITORY,
+    )
+    path = _write(tmp_path / "py.json", payload)
+    output = tmp_path / "result.json"
+    subprocess.run(
+        [sys.executable, "-m", "bayn_research.playground.cli", "formal-eval", str(path), "--output", str(output)],
+        cwd=tmp_path,
+        check=True,
+    )
+    assert output.read_bytes() == expected == formal_evaluate(path)
+    result = json.loads(expected)
+    assert result["candidateId"] == "ALPHA-18B-XBRL-C-R126"
+    assert result["verdict"] == "PROMOTE_TO_AUTHORIZED_MICRO"  # TypeScript label, not a grant.
+    assert result["grantsLiveCapitalAuthority"] is False
+    assert result["cpcvPbo"]["splitCount"] == 15
+    assert result["cpcvPbo"]["pbo"] == 0
+    assert result["dsr"]["totalTrialsEvaluated"] == 6
+    assert result["dsr"]["hacDeflatedProbability"] > 0.85
+    assert result["logGrowth"]["scalarOrthogonalityPassed"] is True
+    assert result["logGrowth"]["netExpectedReturnAtTargetAum"] > 0
+    assert result["prospectiveSelectorEValue"] is None
+    assert result["prospectivePromoted"] is False
+
+
+def test_formal_stops_at_the_full_cohort_ebh_hurdle(tmp_path, evidence):
+    payload, _ = evidence
+    birth = date.fromisoformat(payload["manifest"]["bornAt"][:10])
+    start = (birth + timedelta(days=1)).isoformat()
+
+    def check(length):
+        payload["prospectiveDates"] = _dates(start, length)
+        payload["prospectiveReturnDiffsMicros"] = ["7500" if i % 2 == 0 else "-1500" for i in range(length)]
+        return json.loads(formal_evaluate(_write(tmp_path / "formal.json", payload)))
+
+    interim = check(130)
+    witness = interim["prospectiveSelectorEValue"]
+    wealth, initial = int(witness["wealth"]), int(witness["initialWealth"])
+    assert 40 * initial <= wealth < 160 * initial  # A singleton would select; the three absent peers still count.
+    assert not interim["prospectivePromoted"]
+    assert interim["verdict"] == "HOLD_PAPER_SHADOW"
+    qualified = check(280)
+    assert qualified["verdict"] == "QUALIFIED_FOR_AUTHORITY_REVIEW"
+    assert qualified["prospectivePromoted"] is True
+    assert qualified["prospectiveSelectorEValue"] == check(320)["prospectiveSelectorEValue"]
+    assert qualified["grantsLiveCapitalAuthority"] is False
+
+
+def test_formal_cli_uses_capacity_and_rejects_manifest_mismatches(tmp_path, evidence):
+    payload, _ = evidence
+    path = tmp_path / "formal.json"
+    payload["manifest"]["targetAumUsd"] = 50_000_000_000
+    result = json.loads(formal_evaluate(_write(path, payload)))
+    assert result["verdict"] == "REJECT_CAPACITY"
+    assert result["logGrowth"]["netExpectedReturnAtTargetAum"] < 0
+    for field, value, error in [
+        ("cohortDigest", "0" * 64, "disagrees with manifest.cohortDigest"),
+        ("candidateId", "ALPHA-UNCATALOGUED", "not registered in cohort"),
+        ("cohortAlphaDenominator", 20, "does not match manifest alpha"),
+        ("bornAt", "2023-12-29T00:00:00.000Z", "after candidate birth"),
+    ]:
+        with pytest.raises(RuntimeError, match=error):
+            formal_evaluate(_write(path, payload | {"manifest": payload["manifest"] | {field: value}}))
+
+
+@pytest.mark.parametrize(
+    ("modify", "error"),
+    [
+        (lambda p: p["developmentDates"].__setitem__(-1, "2023-12-30"), "exceeds devCutoff"),
+        (lambda p: p["developmentDates"].reverse(), "unique, increasing"),
+        (lambda p: p["incumbentSleeveReturns"][1].pop(), "one return per development session"),
+        (lambda p: p["familyReturnMatrix"].pop(0), "include the selected candidate"),
+        (lambda p: p.update(totalTrialsEvaluated=1), "count cannot be smaller"),
+        (lambda p: p.update(prospectiveReturnDiffsMicros=["100"]), "provided together"),
+        (lambda p: p.update(prospectiveDates=p["developmentDates"], prospectiveReturnDiffsMicros=["100"]), "after"),
+        (lambda p: p.update(cohortPeerSelectorEValues=[]), "external e-values"),
+        (lambda p: p.update(thresholds={}), "threshold overrides"),
+    ],
+)
+def test_formal_refuses_unaligned_or_unauthorized_evidence(tmp_path, evidence, modify, error):
+    payload, _ = evidence
+    modify(payload)
+    with pytest.raises(ValueError, match=error):
+        formal_evaluate(_write(tmp_path / "bad.json", payload))
+
+
+def test_upload_checks_exact_bytes_and_readback_after_create_or_same_key(tmp_path, monkeypatch):
+    requests = []
+    objects = {}
+
+    class S3(BaseHTTPRequestHandler):
+        def do_PUT(self):
+            key = urlsplit(self.path).path
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(("PUT", key, self.headers["If-None-Match"], raw))
+            status = 412 if key in objects else 200
+            objects.setdefault(key, raw)
+            self.send_response(status)
+            self.end_headers()
+
+        def do_GET(self):
+            key = urlsplit(self.path).path
+            requests.append(("GET", key))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(objects[key])
+
+        def log_message(self, *_):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), S3) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            monkeypatch.setenv("AGENTS_ARTIFACTS_ENDPOINT", f"http://127.0.0.1:{server.server_port}")
+            monkeypatch.setenv("S3_ACCESS_KEY_ID", "test-key")
+            monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "test-secret")
+            path = tmp_path / "receipt.json"
+            content = b'{ "verdict" : "NO_PROMOTION" }\n'
+            path.write_bytes(content)
+            uri = f"s3://agents-artifacts/bayn-research-results/ALPHA-18B-FORMAL/{hashlib.sha256(content).hexdigest()}.json"
+            key = uri.removeprefix("s3:/")
+            assert upload_receipt(path, "ALPHA-18B-FORMAL") == uri
+            assert upload_receipt(path, "ALPHA-18B-FORMAL") == uri
+            assert requests == [("PUT", key, "*", content), ("GET", key)] * 2
+            objects[key] = content.replace(b"NO_PROMOTION", b"go now!!!!!!")
+            with pytest.raises(RuntimeError, match="readback SHA-256 mismatch"):
+                upload_receipt(path, "ALPHA-18B-FORMAL")
+            with pytest.raises(ValueError, match="invalid artifact experiment ID"):
+                upload_receipt(path, "../escape")
+        finally:
+            server.shutdown()
+            thread.join()
