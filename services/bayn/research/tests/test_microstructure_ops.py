@@ -431,3 +431,28 @@ def test_levy_area_ignores_infinite_volume_bars() -> None:
     sig = path_signature_levy_area(cube["closes"], cube["volumes"], cube["vwaps"], zscore_window=2, min_valid_slots=12)
     assert np.isfinite(sig.levy_area_pv[1, 0])
     assert np.isfinite(sig.levy_area_pv_norm[1, 0])
+
+
+def test_scores_to_neutral_weights_enforces_tradability_between_rebalances() -> None:
+    """Untradable assets between scheduled rebalances must be zeroed with an exceptional rebalance."""
+    base = np.array([1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0], dtype=np.float64)
+    scores = np.tile(base, (6, 1))
+    tradable = np.ones((6, 8), dtype=bool)
+    tradable[1, 0] = False
+
+    for gp_impact in (0.0, 2.0):
+        w, reb_mask = scores_to_neutral_weights(
+            scores,
+            tradable_mask=tradable,
+            rebalance_every=5,
+            gross_leverage=1.0,
+            gp_impact_cost=gp_impact,
+            max_single_weight=0.15,
+            min_valid_assets=6,
+        )
+        assert w[0, 0] > 0.0
+        assert w[1, 0] == 0.0
+        assert bool(reb_mask[1]) is True
+        assert abs(float(np.sum(w[1]))) < 1e-12
+        assert float(np.max(np.abs(w[1]))) <= 0.15 + 1e-12
+        assert float(np.sum(np.abs(w[1]))) <= 1.0 + 1e-12

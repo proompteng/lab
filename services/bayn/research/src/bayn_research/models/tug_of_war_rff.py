@@ -283,9 +283,27 @@ def scores_to_neutral_weights(
     if first_active < t_len:
         reb_mask[first_active::rebalance_every] = True
 
+    def _enforce_tradable(w_vec: np.ndarray, t_idx: int, *, project_neutral: bool) -> np.ndarray:
+        w_clean = np.where(tradable[t_idx], w_vec, 0.0)
+        if float(np.sum(np.abs(w_clean))) <= 1e-10:
+            return np.zeros(a_len, dtype=np.float64)
+        if not project_neutral:
+            return w_clean
+        fl_row = None if fl_np is None else (fl_np if fl_np.ndim == 2 else fl_np[t_idx])
+        return _project_neutral_capped_row(
+            w_clean,
+            valid_mask=tradable[t_idx],
+            factor_loadings_row=fl_row,
+            dollar_neutral=True,
+            gross_leverage=gross_leverage,
+            max_single_weight=max_single_weight,
+            rescale_to_gross=False,
+        )
+
     if gp_impact_cost > 0.0 or gp_no_trade_band > 0.0:
         # Apply Garleanu-Pedersen partial adjustment strictly on rebalance steps,
-        # projecting within the recurrence without rescaling away partial adjustment.
+        # projecting within the recurrence without rescaling away partial adjustment,
+        # and forcing an exceptional rebalance if any held asset becomes untradable.
         out_w = np.zeros_like(aim)
         w_prev = np.zeros(a_len, dtype=np.float64)
         for t in range(t_len):
@@ -297,31 +315,23 @@ def scores_to_neutral_weights(
                     impact_cost=gp_impact_cost,
                     no_trade_band=gp_no_trade_band,
                 )
-                if re_neutralize_after_gp:
-                    w_step = np.where(tradable[t], w_step, 0.0)
-                    if float(np.sum(np.abs(w_step))) > 1e-10:
-                        fl_row = None if fl_np is None else (fl_np if fl_np.ndim == 2 else fl_np[t])
-                        w_step = _project_neutral_capped_row(
-                            w_step,
-                            valid_mask=tradable[t],
-                            factor_loadings_row=fl_row,
-                            dollar_neutral=True,
-                            gross_leverage=gross_leverage,
-                            max_single_weight=max_single_weight,
-                            rescale_to_gross=False,
-                        )
-                    else:
-                        w_step = np.zeros(a_len, dtype=np.float64)
-                w_prev = w_step
+                w_prev = _enforce_tradable(w_step, t, project_neutral=re_neutralize_after_gp)
+            elif np.any((np.abs(w_prev) > 1e-12) & ~tradable[t]):
+                reb_mask[t] = True
+                w_prev = _enforce_tradable(w_prev, t, project_neutral=re_neutralize_after_gp)
             out_w[t] = w_prev
         return out_w, reb_mask
 
-    # Forward-fill target weights between periodic rebalance dates
+    # Forward-fill target weights between periodic rebalance dates, with exceptional
+    # eligibility rebalances whenever a held asset becomes untradable.
     out_w = np.zeros_like(aim)
     last_w = np.zeros(a_len, dtype=np.float64)
     for t in range(t_len):
         if reb_mask[t]:
             last_w = aim[t]
+        elif np.any((np.abs(last_w) > 1e-12) & ~tradable[t]):
+            reb_mask[t] = True
+            last_w = _enforce_tradable(last_w, t, project_neutral=True)
         out_w[t] = last_w
     return out_w, reb_mask
 
