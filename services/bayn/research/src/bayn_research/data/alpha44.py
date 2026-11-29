@@ -30,8 +30,8 @@ class Panel:
     shocked_quality: np.ndarray
 
 
-def filing_pivot(length: int) -> int:
-    return WARMUP + (length - WARMUP) // 2
+def filing_pivot(length: int, *, warmup=WARMUP) -> int:
+    return warmup + (length - warmup) // 2
 
 
 def quarters(book: xbrl.Book, end: dt.date) -> tuple[float, ...]:
@@ -114,7 +114,7 @@ def snapshots(dates, entities, pivot, shock) -> np.ndarray:
     return xbrl.align_snapshots(dates, entities, len(FACTORS), quarters, first_reported=True)
 
 
-def prepare(pack_path: Path, facts: Path, output: Path) -> dict:
+def prepare(pack_path: Path, facts: Path, output: Path, *, warmup=WARMUP) -> dict:
     pack = open_pack(pack_path, pack_path.name)
     if pack.manifest["kind"] != "archive":
         raise ValueError("ALPHA-44 requires the registered archive")
@@ -128,7 +128,7 @@ def prepare(pack_path: Path, facts: Path, output: Path) -> dict:
         np.savez(buffer, **{name: daily[name] for name in sorted(MEMBERS)})
         buffer.seek(0)
         panel = read_panel(buffer)
-    pivot = dt.date.fromisoformat(panel.dates[filing_pivot(len(panel.dates))])
+    pivot = dt.date.fromisoformat(panel.dates[filing_pivot(len(panel.dates), warmup=warmup)])
     base, changed, facts_sha256 = [], [], {}
     rng = np.random.default_rng(44)
     for symbol in STOCKS:
@@ -154,7 +154,7 @@ def prepare(pack_path: Path, facts: Path, output: Path) -> dict:
         shocked_quality=np.stack(changed, axis=1),
     )
     digest = sha256_file(target)
-    load_panel(target, digest)
+    load_panel(target, digest, warmup=warmup)
     return {
         "pack_sha256": pack.sha256,
         "daily_sha256": pack.manifest["files"]["daily.npz"],
@@ -165,7 +165,7 @@ def prepare(pack_path: Path, facts: Path, output: Path) -> dict:
     }
 
 
-def load_panel(path: Path, digest: str) -> Panel:
+def load_panel(path: Path, digest: str, *, warmup=WARMUP) -> Panel:
     if sha256_file(path) != digest:
         raise ValueError("ALPHA-44 equity and XBRL input digest mismatch")
     with np.load(path, allow_pickle=False) as archive:
@@ -193,7 +193,7 @@ def load_panel(path: Path, digest: str) -> Panel:
         raise ValueError("invalid ALPHA-44 panel shapes, quotes, baseline or factors")
     if np.isfinite(bars[(dates >= "2020-03-31") & (dates <= "2020-04-03"), STOCKS.index("RTX"), 0]).any():
         raise ValueError("RTX corporate-action gap was not preserved")
-    pivot = filing_pivot(len(dates))
+    pivot = filing_pivot(len(dates), warmup=warmup)
     if quality[: pivot + 2].tobytes() != changed[: pivot + 2].tobytes() or np.array_equal(
         quality, changed, equal_nan=True
     ):
