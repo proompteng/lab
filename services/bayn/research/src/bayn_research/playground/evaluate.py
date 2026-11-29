@@ -6,6 +6,7 @@ import hashlib
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from datetime import date
+from functools import partial
 
 import numpy as np
 
@@ -65,7 +66,9 @@ def _returns(bars: np.ndarray) -> np.ndarray:
     return out
 
 
-def _simulate(replay: OpeningReplay, weights, mask, costs=COSTS, *, realized=False) -> PortfolioPath:
+def _simulate(
+    replay: OpeningReplay, weights, mask, costs=COSTS, *, realized=False, defer_unquoted=False
+) -> PortfolioPath:
     return replay.run(
         weights,
         costs,
@@ -73,6 +76,7 @@ def _simulate(replay: OpeningReplay, weights, mask, costs=COSTS, *, realized=Fal
         long_only=None,
         rebalance_mask=mask,
         contribution_fee=5 if realized else None,
+        defer_unquoted=defer_unquoted,
     )
 
 
@@ -165,10 +169,10 @@ def _normalize_sides(weights: np.ndarray, scaled: np.ndarray) -> np.ndarray:
     return adjusted
 
 
-def _stress(replay, weights, mask, returns, symbols, base, path, phase_period):
+def _stress(simulate, weights, mask, returns, symbols, base, path, phase_period):
     def simulate_stress(w, m) -> PortfolioPath | dict:
         try:
-            return _simulate(replay, w, m, FOLD_COSTS)
+            return simulate(w, m, FOLD_COSTS)
         except ValueError as exc:
             # Stress can make an otherwise valid path unexecutable. Retain the replay error.
             return {"status": "unexecutable", "error": str(exc)}
@@ -229,6 +233,8 @@ def evaluate(
     expected: tuple[np.ndarray, np.ndarray] | None = None,
     symbols: tuple[str, ...] | None = None,
     phase_period: int | None = None,
+    cpcv_test_groups: int = 2,
+    defer_unquoted: bool = False,
 ) -> dict:
     if selected not in trials or not EXPERIMENT_ID.fullmatch(experiment_id) or not hypothesis.strip():
         raise ValueError("select a registered trial and provide an experiment ID and hypothesis")
@@ -244,12 +250,16 @@ def evaluate(
         raise ValueError("evaluate needs at least two distinct pack equity or ETF symbols")
     bars = all_bars[:, [all_symbols.index(symbol) for symbol in symbols]]
     dates.flags.writeable = bars.flags.writeable = False
-    replay = OpeningReplay(dates, bars)
+    simulate = partial(_simulate, OpeningReplay(dates, bars), defer_unquoted=defer_unquoted)
     returns = _returns(bars)
     fits = np.ones(len(dates), dtype=bool)
     fits.flags.writeable = False
     trial_ids = sorted(trials)
-    windows = generate_cpcv_splits(len(dates), purge_sessions=PURGE, embargo_sessions=EMBARGO)
+    if cpcv_test_groups not in (2, 3):
+        raise ValueError("playground supports two or three test groups out of six")
+    windows = generate_cpcv_splits(
+        len(dates), k_test_groups=cpcv_test_groups, purge_sessions=PURGE, embargo_sessions=EMBARGO
+    )
     if min(min(len(fold.train_indices), len(fold.test_indices)) for fold in windows) < 2:
         raise ValueError("insufficient history for every purged and embargoed CPCV fold")
     reference = _weights(trials[selected], dates, symbols, bars, fits)
@@ -269,7 +279,7 @@ def evaluate(
     if not natural_period <= phases <= min(63, len(dates) - 1):
         raise ValueError("phase period must cover the median rebalance gap and be at most 63 sessions")
 
-    path = _simulate(replay, weights, mask, realized=True)
+    path = simulate(weights, mask, realized=True)
     primary = _summary(path, base, COSTS)
     train_sr = np.full((2, len(windows), len(trials)), np.nan)
     test_sr = np.full_like(train_sr, np.nan)
@@ -293,7 +303,7 @@ def evaluate(
         full_returns = (
             path.returns[[COSTS.index(bp) for bp in FOLD_COSTS]]
             if label == selected
-            else (_simulate(replay, *trial, FOLD_COSTS).returns)
+            else simulate(*trial, FOLD_COSTS).returns
         )
         for c, series in enumerate(full_returns):
             sr = annualized_sharpe(series)
@@ -308,7 +318,7 @@ def evaluate(
                 pivot = int(fold.test_indices[len(fold.test_indices) // 2])
                 probes = _causality(trials[label], dates, symbols, bars, train, fold_trial, (pivot,))
                 causality.extend({**probe, "fold": fold.split_id} for probe in probes)
-            fold_returns = _simulate(replay, *fold_trial, FOLD_COSTS).returns
+            fold_returns = simulate(*fold_trial, FOLD_COSTS).returns
             for c, series in enumerate(fold_returns):
                 train_sr[c, j, i] = annualized_sharpe(series[fold.train_indices])
                 test_sr[c, j, i] = annualized_sharpe(series[fold.test_indices])
@@ -342,7 +352,7 @@ def evaluate(
         )
         for key in ("sharpe", "cagr", "maxDrawdown")
     }
-    stress = _stress(replay, weights, mask, returns, symbols, base, path, phases)
+    stress = _stress(simulate, weights, mask, returns, symbols, base, path, phases)
     gates = {
         **_economic_gates(primary),
         "distinct_trials": len(trials) >= 2 and len(trade_hashes) == len(trials),
@@ -374,12 +384,14 @@ def evaluate(
         "purge_sessions": PURGE,
         "embargo_sessions": EMBARGO,
         "cpcv_groups": 6,
-        "cpcv_test_groups": 2,
+        "cpcv_test_groups": cpcv_test_groups,
         "gates": {**PROMOTION_GATES, **ANTI_OVERFIT},
         "holdout": [CANONICAL_HOLDOUT_START, HOLDOUT_END],
         "holdout_location": "Galactic only",
         "maximum_holdout_openings": 1,
     }
+    if defer_unquoted:
+        prereg["missing_quote_policy"] = "defer the whole rebalance to the next fully quoted open"
     prereg_sha = hashlib.sha256(canonical_json_dumps(prereg).encode()).hexdigest()
     allowed = all(gates.values()) and pack.manifest["kind"] == "archive"
     failed = ", ".join(key for key, passed in gates.items() if not passed) or "none"
