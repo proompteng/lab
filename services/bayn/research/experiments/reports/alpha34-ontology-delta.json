@@ -1,0 +1,28 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "50e87833cdc9f5eebed826b0f0b4b354a775d27f",
+  "referencedTables": [],
+  "verificationNote": "On 2012 development sessions, beta-neutral ALPHA-34 cleared incumbent correlation limits but had Sharpe 0.142 and 0.086 at 5 and 10 bp and PBO 0.80 at both fees. The split-matched T4 and Galactic rebuilds agreed. Unchanged recursive gates returned REJECT_CAPACITY; paired shadow lost 1.62 annualized bp of log growth. No sealed looks or capital authority.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "equity-beta-target-versus-realized-exposure",
+      "description": "When a cash proxy finances a beta-neutral stock book, state its exact numeraire and compare target beta separately from realized raw market beta. Check diagonal risk for the cash proxy as well as each stock. No target bound guarantees neutrality after market drift.",
+      "searchTerm": "intraday_alpha_baseline_preparations",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/50e87833cdc9f5eebed826b0f0b4b354a775d27f/services/bayn/research/src/bayn_research/kernels/bab_semibeta_ops.py",
+        "https://github.com/proompteng/lab/blob/50e87833cdc9f5eebed826b0f0b4b354a775d27f/services/bayn/research/src/bayn_research/experiments/alpha34_bab_semibeta.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "matched-shadow-log-growth-veto",
+      "description": "Low correlation and a positive static Sharpe lift do not prove higher terminal wealth. Replay the same dated incumbent streams with and without the candidate, using the same carry, gate policy and fee basis. Report the log of the exact terminal wealth ratio separately from recursive capacity and canonical CPCV.",
+      "searchTerm": "intraday_alpha_baseline_preparations",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/706af611f259ba3112d8e5f34a388f8a0d7c05b1/services/bayn/research/src/bayn_research/experiments/alpha34_formal.py",
+        "https://github.com/proompteng/lab/blob/50e87833cdc9f5eebed826b0f0b4b354a775d27f/services/bayn/research/src/bayn_research/experiments/alpha34_bab_semibeta.py"
+      ]
+    }
+  ]
+}
