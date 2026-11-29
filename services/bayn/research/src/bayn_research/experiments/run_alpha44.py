@@ -12,7 +12,10 @@ import os
 import signal
 import subprocess
 import zipfile
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import timedelta
+from itertools import product
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
@@ -24,7 +27,15 @@ from bayn_research.data.alpha44 import fetch_facts, load_panel, prepare
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha44_protocol import LABELS, PRIMARY, WARMUP, registration
 from bayn_research.experiments.run_alpha42 import LEASE_MINUTES, PAGE_BYTES, STATUS_CELL, allocate, source_commit
-from bayn_research.playground.colab_runner import CHUNK_BYTES, ColabFailure, Payload, _colab_status, _mcp_failure
+from bayn_research.playground.colab_runner import (
+    AUTO_ACCELERATORS,
+    AUTO_SHAPES,
+    CHUNK_BYTES,
+    ColabFailure,
+    Payload,
+    _colab_status,
+    _mcp_failure,
+)
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -57,18 +68,46 @@ SOURCES = (
 )
 OUTPUTS = ("canonical.json", "gpu.json", "phases.npz")
 WORK = "/tmp/work"
-STATUS = STATUS_CELL.replace("alpha42_worker", "alpha44_worker")
+STATUS = STATUS_CELL.replace("alpha42_worker", "study_worker")
 
 
-def prepare_inputs(pack_path: Path, facts: Path, output: Path) -> dict:
+@dataclass(frozen=True)
+class Study:
+    experiment: str
+    primary: str
+    labels: tuple[str, ...]
+    warmup: int
+    protocol: Callable[[], dict]
+    registration_path: Path
+    runner_path: Path
+    sources: tuple[str, ...]
+    worker_module: str
+    outputs: tuple[str, ...]
+
+
+ALPHA44 = Study(
+    "ALPHA-44",
+    PRIMARY.label,
+    LABELS,
+    WARMUP,
+    registration,
+    REGISTRATION,
+    Path(__file__),
+    SOURCES,
+    "bayn_research.experiments.alpha44_worker",
+    OUTPUTS,
+)
+
+
+def prepare_inputs(pack_path: Path, facts: Path, output: Path, *, study=ALPHA44) -> dict:
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
-    binding = prepare(pack_path, facts, output)
+    binding = prepare(pack_path, facts, output, warmup=study.warmup)
     pack = open_pack(pack_path, binding["pack_sha256"])
-    panel = load_panel(output / "panel.npz", binding["panel_sha256"])
-    sessions = set(panel.dates[WARMUP:])
+    panel = load_panel(output / "panel.npz", binding["panel_sha256"], warmup=study.warmup)
+    sessions = set(panel.dates[study.warmup :])
     # The archive CLI requires a Parquet calendar check even for daily-only evaluation.
     # Project one actual AAPL timestamp; no intraday prices or unregistered ticker enter the bundle.
     with pq.ParquetFile(pack.path / "intraday.parquet") as tape:
@@ -86,15 +125,17 @@ def prepare_inputs(pack_path: Path, facts: Path, output: Path) -> dict:
     return binding
 
 
-def bundle(directory: Path) -> tuple[Payload, dict, list[str]]:
+def bundle(directory: Path, *, study=ALPHA44) -> tuple[Payload, dict, list[str]]:
     binding = json.loads((directory / "inputs.json").read_bytes())
-    load_panel(directory / "panel.npz", binding["panel_sha256"])
+    load_panel(directory / "panel.npz", binding["panel_sha256"], warmup=study.warmup)
     if sha256_file(directory / "calendar.parquet") != binding["calendar_sha256"]:
         raise ValueError("calendar witness changed after preparation")
-    reg = REGISTRATION.read_bytes()
-    if json.loads(reg) != registration():
-        raise ValueError("checked-in preregistration differs from the executable ALPHA-44 protocol")
-    commit = source_commit([Path(__file__), REGISTRATION, *(PACKAGE / name for name in SOURCES)])
+    reg = study.registration_path.read_bytes()
+    if json.loads(reg) != study.protocol():
+        raise ValueError(f"checked-in preregistration differs from the executable {study.experiment} protocol")
+    commit = source_commit(
+        [Path(__file__), study.runner_path, study.registration_path, *(PACKAGE / name for name in study.sources)]
+    )
     members = {
         "panel.npz": (directory / "panel.npz").read_bytes(),
         "calendar.parquet": (directory / "calendar.parquet").read_bytes(),
@@ -102,7 +143,7 @@ def bundle(directory: Path) -> tuple[Payload, dict, list[str]]:
         "source.commit": subprocess.check_output(["git", "cat-file", "commit", commit], cwd=ROOT),
     }
     source_digest = hashlib.sha256()
-    for source in SOURCES:
+    for source in study.sources:
         name = f"{SRC}/bayn_research/{source}"
         raw = (PACKAGE / source).read_bytes()
         source_digest.update(name.encode() + b"\0" + hashlib.sha256(raw).digest())
@@ -113,7 +154,7 @@ def bundle(directory: Path) -> tuple[Payload, dict, list[str]]:
             archive.writestr(zipfile.ZipInfo(name), raw, zipfile.ZIP_DEFLATED)
     payload = result.getvalue()
     if CHUNK_BYTES != 180 * 1024 or len(payload) > 12 * 1024 * 1024:
-        raise ValueError("ALPHA-44 requires bounded 180 KiB development transfers")
+        raise ValueError(f"{study.experiment} requires bounded 180 KiB development transfers")
     binding.update(
         {
             "source_commit": commit,
@@ -124,54 +165,56 @@ def bundle(directory: Path) -> tuple[Payload, dict, list[str]]:
     return Payload(payload, hashlib.sha256(payload).hexdigest(), DEV_END, 1), binding, list(members)
 
 
-def worker_entry(binding: dict) -> str:
+def worker_entry(binding: dict, study=ALPHA44) -> str:
     return f"""\
 import os, subprocess, sys, zipfile
 from importlib.util import find_spec
+from itertools import product
 from pathlib import Path
 root = Path({WORK!r})
 if find_spec("psycopg") is None:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "psycopg[binary]==3.2.12"], check=True)
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 sys.path.insert(0, str(root / {SRC!r}))
-from bayn_research.experiments.alpha44_worker import run
+from {study.worker_module} import run
 run(root, {binding!r})
 with zipfile.ZipFile(root / "result.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
-    for name in {OUTPUTS!r}:
+    for name in {study.outputs!r}:
         archive.write(root / name, name)
 """
 
 
-def launcher(payload: Payload, binding: dict, members: list[str]) -> str:
+def launcher(payload: Payload, binding: dict, members: list[str], study=ALPHA44) -> str:
     return f"""\
 import hashlib, json, subprocess, sys, zipfile
+from itertools import product
 from pathlib import Path
 study_root = Path({WORK!r})
 raw = Path({payload.remote_path!r})
 with raw.open("rb") as stream:
     if hashlib.file_digest(stream, "sha256").hexdigest() != {payload.sha256!r}:
-        raise ValueError("ALPHA-44 payload checksum mismatch")
+        raise ValueError("{study.experiment} payload checksum mismatch")
 study_root.mkdir(mode=0o700, exist_ok=True, parents=True)
-if "alpha44_worker" not in globals():
+if "study_worker" not in globals():
     with zipfile.ZipFile(raw) as archive:
         if sorted(archive.namelist()) != {sorted(members)!r}:
-            raise ValueError("unregistered ALPHA-44 bundle member")
+            raise ValueError("unregistered {study.experiment} bundle member")
         archive.extractall(study_root)
     entry = study_root / "worker.py"
-    entry.write_text({worker_entry(binding)!r}, encoding="utf-8")
+    entry.write_text({worker_entry(binding, study)!r}, encoding="utf-8")
     with (study_root / "progress.log").open("wb") as log:
-        alpha44_worker = subprocess.Popen(
+        study_worker = subprocess.Popen(
             [sys.executable, "-u", str(entry)], cwd=study_root, stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-print(json.dumps({{"pid": alpha44_worker.pid}}))
+print(json.dumps({{"pid": study_worker.pid}}))
 """
 
 
-async def run_colab(directory: Path, output: Path) -> dict:
+async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
     if output.exists():
-        raise ValueError("ALPHA-44 output already exists")
-    payload, binding, members = bundle(directory)
+        raise ValueError(f"{study.experiment} output already exists")
+    payload, binding, members = bundle(directory, study=study)
     raw = bytearray()
 
     async def work(execute):
@@ -179,7 +222,7 @@ async def run_colab(directory: Path, output: Path) -> dict:
             await execute(cell)
             if i % 6 == 0 or i == payload.chunk_count:
                 print(f"Uploaded {i}/{payload.chunk_count} verified dev chunks", flush=True)
-        result = await execute(launcher(payload, binding, members))
+        result = await execute(launcher(payload, binding, members, study))
         pid = json.loads(result["stdout"])["pid"]
         if type(pid) is not int or pid <= 0:
             raise ColabFailure("colab_receipt_invalid", "detached worker PID")
@@ -240,7 +283,9 @@ async def run_colab(directory: Path, output: Path) -> dict:
         loop.add_signal_handler(signal.SIGTERM, task.cancel)
         try:
             await client.initialize()
-            receipt = await allocate(work, call, courtesy_seconds=150)
+            receipt = await allocate(
+                work, call, courtesy_seconds=150, allowed_specs=set(product(AUTO_ACCELERATORS, AUTO_SHAPES))
+            )
         except ColabFailure as exc:
             failure = exc
         except asyncio.CancelledError:
@@ -251,10 +296,10 @@ async def run_colab(directory: Path, output: Path) -> dict:
         raise failure
     if receipt is None:
         raise ColabFailure("colab_receipt_missing")
-    return accept_readback(raw, {"binding": binding, "payload_sha256": payload.sha256}, receipt, output)
+    return accept_readback(raw, {"binding": binding, "payload_sha256": payload.sha256}, receipt, output, study=study)
 
 
-def accept_readback(raw, manifest: dict, receipt: dict, output: Path) -> dict:
+def accept_readback(raw, manifest: dict, receipt: dict, output: Path, *, study=ALPHA44) -> dict:
     """Admit exact bytes after either scoped bridge or connected Colab MCP cleanup."""
     if (
         not 0 < len(raw) <= 4 * 1024 * 1024
@@ -264,20 +309,20 @@ def accept_readback(raw, manifest: dict, receipt: dict, output: Path) -> dict:
         or receipt["lease_minutes"] != LEASE_MINUTES
         or receipt["runtimes_after_cleanup"] != []
     ):
-        raise ValueError("ALPHA-44 readback checksum, lease or cleanup mismatch")
+        raise ValueError(f"{study.experiment} readback checksum, lease or cleanup mismatch")
     binding = manifest["binding"]
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         if (
-            sorted(archive.namelist()) != sorted(OUTPUTS)
+            sorted(archive.namelist()) != sorted(study.outputs)
             or sum(member.file_size for member in archive.infolist()) > 4 * 1024 * 1024
         ):
-            raise ValueError("unexpected ALPHA-44 output members")
-        files = {name: archive.read(name) for name in OUTPUTS}
+            raise ValueError(f"unexpected {study.experiment} output members")
+        files = {name: archive.read(name) for name in study.outputs}
     gpu = json.loads(files["gpu.json"])
     if (
         gpu["binding"] != binding
-        or gpu["primary"] != PRIMARY.label
-        or gpu["arms"] != list(LABELS)
+        or gpu["primary"] != study.primary
+        or gpu["arms"] != list(study.labels)
         or gpu["authority_state"] != "OBSERVE"
         or gpu["sealed_looks"] != 0
         or gpu["crypto_observations"] != 0
@@ -292,42 +337,43 @@ def accept_readback(raw, manifest: dict, receipt: dict, output: Path) -> dict:
         output / "transport.json",
         receipt
         | {
-            "files": {name: sha256_file(output / name) for name in OUTPUTS},
+            "files": {name: sha256_file(output / name) for name in study.outputs},
         },
     )
     return {"device": gpu["device"], "seconds": gpu["workload_seconds"], **receipt}
 
 
-def emit(directory: Path, output: Path) -> dict:
-    payload, binding, members = bundle(directory)
+def emit(directory: Path, output: Path, *, study=ALPHA44) -> dict:
+    payload, binding, members = bundle(directory, study=study)
     output.mkdir(mode=0o700)
     for i, cell in enumerate(payload.chunks()):
         (output / f"chunk-{i:03d}.py").write_text(cell, encoding="ascii")
-    (output / "launcher.py").write_text(launcher(payload, binding, members), encoding="ascii")
+    (output / "launcher.py").write_text(launcher(payload, binding, members, study), encoding="ascii")
     (output / "status.py").write_text(STATUS, encoding="ascii")
     manifest = {"chunks": payload.chunk_count, "payload_sha256": payload.sha256, "binding": binding}
     write_json(output / "manifest.json", manifest)
     return manifest
 
 
-def accept_manual(emitted: Path, result: Path, transport: Path, output: Path) -> dict:
+def accept_manual(emitted: Path, result: Path, transport: Path, output: Path, *, study=ALPHA44) -> dict:
     return accept_readback(
         result.read_bytes(),
         json.loads((emitted / "manifest.json").read_bytes()),
         json.loads(transport.read_bytes()),
         output,
+        study=study,
     )
 
 
-def main() -> None:
+def main(study=ALPHA44) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
     commands = {
         "fetch-facts": (("directory",), fetch_facts),
-        "prepare": (("pack", "facts", "output"), prepare_inputs),
-        "gpu": (("inputs", "output"), lambda *args: asyncio.run(run_colab(*args))),
-        "emit": (("inputs", "output"), emit),
-        "accept": (("emitted", "result", "transport", "output"), accept_manual),
+        "prepare": (("pack", "facts", "output"), lambda *args: prepare_inputs(*args, study=study)),
+        "gpu": (("inputs", "output"), lambda *args: asyncio.run(run_colab(*args, study=study))),
+        "emit": (("inputs", "output"), lambda *args: emit(*args, study=study)),
+        "accept": (("emitted", "result", "transport", "output"), lambda *args: accept_manual(*args, study=study)),
     }
     for name, (fields, _) in commands.items():
         cmd = subs.add_parser(name)
@@ -338,9 +384,9 @@ def main() -> None:
     try:
         result = run(*(getattr(args, field) for field in fields))
     except asyncio.CancelledError:
-        parser.exit(1, "ALPHA-44: interrupted\n")
+        parser.exit(1, f"{study.experiment}: interrupted\n")
     except (ColabFailure, ValueError, OSError) as error:
-        parser.exit(1, f"ALPHA-44: {error}\n")
+        parser.exit(1, f"{study.experiment}: {error}\n")
     if result is not None:
         print(json.dumps(result, indent=2, allow_nan=False))
 

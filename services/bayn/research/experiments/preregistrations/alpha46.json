@@ -122,7 +122,7 @@
   },
   "policy": {
     "annual_short_borrow": 0.005,
-    "ensemble": "average five pre-trade aims and bands before execution; retain all five individual seed paths",
+    "ensemble": "as in ALPHA-42, average the five constrained seed target proposals before one fill; retain and score every individual seed path",
     "fees_bp": [5, 10],
     "fill_cost_bps": [0, 2, 5, 10, 15],
     "fit_clock": "review-phase-zero labels; independent masked refits; same models scored at every native phase",

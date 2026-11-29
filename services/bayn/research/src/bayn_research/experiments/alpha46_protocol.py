@@ -91,7 +91,10 @@ def registration() -> dict:
             ),
             "netting": "convex blend of projected, vol-scaled aims before a single proximal update",
             "tau": "price-mix-weighted mean of learned residual/tug bands, renormalized over price experts only",
-            "ensemble": "average five pre-trade aims and bands before execution; retain all five individual seed paths",
+            "ensemble": (
+                "as in ALPHA-42, average the five constrained seed target proposals before one fill; "
+                "retain and score every individual seed path"
+            ),
             "position_anchor": "previous requested target, as in ALPHA-42; replay retains old holdings while unquoted",
             "phases": "start in cash; independent next-open portfolios on offsets 0 through cadence minus one",
             "neutrality": (
