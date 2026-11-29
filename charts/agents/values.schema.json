@@ -51,6 +51,10 @@
           "type": "string",
           "pattern": "^(|https?://[^\\s]+)$",
           "description": "Optional OTLP/HTTP protobuf base URL. Leave empty to disable AgentRun lifecycle trace export."
+        },
+        "runnerTracingEnabled": {
+          "type": "boolean",
+          "description": "Also forward the OTLP endpoint to standard Codex Job runners for trajectory tracing."
         }
       },
       "additionalProperties": false

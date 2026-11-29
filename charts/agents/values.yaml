@@ -374,6 +374,7 @@ metrics:
 telemetry:
   # Optional OTLP/HTTP protobuf base URL (the runtime appends /v1/traces).
   otlpEndpoint: ''
+  runnerTracingEnabled: false
 
 cors:
   allowedOrigins: []

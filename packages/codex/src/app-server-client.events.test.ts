@@ -266,6 +266,80 @@ describe('CodexAppServerClient v2 notifications', () => {
     client.stop()
   })
 
+  it('binds sparse item notifications and keeps reasoning, quota, usage and tools flowing without info chatter', async () => {
+    const observed = vi.fn()
+    const logger = vi.fn()
+    const { child, client } = setupClient({ onNotification: observed, logger })
+    try {
+      await respondToInitialize(child)
+      const started = client.runTurnStream('task')
+      await respondToThreadStart(child, 'thread-1')
+      await respondToTurnStart(child, 'turn-1')
+      const { stream } = await started
+      const send = (method: string, params: unknown) => writeLine(child, { method, params })
+      send('item/started', { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'reasoning', type: 'reasoning' } })
+      send('item/reasoning/summaryPartAdded', { itemId: 'reasoning', summaryIndex: 0 })
+      send('item/reasoning/summaryTextDelta', { itemId: 'reasoning', delta: 'known item' })
+      send('item/reasoning/summaryTextDelta', { itemId: 'other', threadId: 'different-thread', delta: 'wrong thread' })
+      send('item/reasoning/summaryTextDelta', { itemId: 'unbound', delta: 'single-stream fallback' })
+      send('account/rateLimits/updated', { rateLimits: { primary: null, secondary: null } })
+      send('thread/tokenUsage/updated', { threadId: 'thread-1', tokenUsage: { total: { inputTokens: 2 } } })
+      send('item/completed', {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: {
+          id: 'cmd',
+          type: 'commandExecution',
+          command: 'test',
+          exitCode: 0,
+        },
+      })
+      send('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } })
+      expect(await drainStream(stream)).toEqual([
+        { type: 'reasoning', delta: 'known item' },
+        { type: 'reasoning', delta: 'single-stream fallback' },
+        { type: 'rate_limits', rateLimits: { primary: null, secondary: null } },
+        { type: 'usage', usage: { total: { inputTokens: 2 } } },
+        expect.objectContaining({ type: 'tool', toolKind: 'command', id: 'cmd' }),
+      ])
+      expect(observed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          params: {
+            itemId: 'reasoning',
+            turnId: 'turn-1',
+            threadId: 'thread-1',
+            delta: 'known item',
+          },
+        }),
+      )
+      expect(observed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inferredTurn: true,
+          params: {
+            itemId: 'unbound',
+            turnId: 'turn-1',
+            threadId: 'thread-1',
+            delta: 'single-stream fallback',
+          },
+        }),
+      )
+      expect(
+        logger.mock.calls
+          .filter(([, message]) =>
+            [
+              'inferring turn for notification without turnId',
+              'agent reasoning delta',
+              'account rate limits updated',
+              'codex app-server notification',
+            ].includes(message),
+          )
+          .map(([level]) => level),
+      ).toEqual(Array(6).fill('debug'))
+    } finally {
+      client.stop()
+    }
+  })
+
   it('opts into experimental app-server APIs during initialize', async () => {
     const { child, client } = setupClient()
     await respondToInitialize(child, (request) => {

@@ -10,7 +10,8 @@ import {
   recordAgentConcurrencyLimit,
   recordAgentQueueDepth,
   recordAgentRateLimitRejection,
-  recordAgentRunOutcome,
+  recordAgentRunPhaseSnapshot,
+  recordAgentRunTerminalMetrics,
   recordAgentRunRetentionDeleteErrors,
   recordAgentRunRetentionDeletes,
   recordAgentRunResyncAdoptions,
@@ -646,6 +647,7 @@ const setStatus = async (
       recordRunnerCompletion({
         outcome: runnerStatusToTerminalOutcome(runner).phase,
         agent,
+        ...(runner.provider ? { provider: runner.provider } : {}),
         model,
         effort,
         durationSeconds,
@@ -666,11 +668,31 @@ const setStatus = async (
       parseTimestampMs(nextStatusBase.startedAt) ?? parseTimestampMs(previousStatus?.startedAt),
       parseTimestampMs(nextStatusBase.finishedAt),
     )
-    recordAgentRunOutcome(terminalPhase, { runtime })
+    const provider =
+      runner?.provider ??
+      completedWorkflowRunners[0]?.runner.provider ??
+      (agent
+        ? asString(
+            readNested(await kube.get(RESOURCE_MAP.Agent, agent, namespace).catch(() => null), [
+              'spec',
+              'providerRef',
+              'name',
+            ]),
+          )
+        : null)
+    recordAgentRunTerminalMetrics({
+      namespace,
+      provider,
+      runtime,
+      outcome: terminalPhase,
+      durationSeconds,
+      reason: nextStatusBase.reason,
+    })
     if (runner) {
       recordRunnerCompletion({
         outcome: terminalPhase,
         agent,
+        provider,
         model,
         effort,
         durationSeconds,
@@ -1160,10 +1182,19 @@ const resyncAgentRunsForNamespace = async (
   let oldestUntouchedAgeSeconds: number | null = null
   let activeRuns = 0
   let queuedRuns = 0
+  const activePhases: { agent: string | null; phase: 'Pending' | 'Queued' | 'Running' }[] = []
 
   for (const [name, run] of refreshedRuns) {
-    if (readNested(run, ['status', 'phase']) === 'Running') activeRuns += 1
-    if (isQueuedRun(run)) queuedRuns += 1
+    const phase = readNested(run, ['status', 'phase'])
+    const queued = isQueuedRun(run)
+    if (phase === 'Running') activeRuns += 1
+    if (queued) queuedRuns += 1
+    if (phase === 'Running' || queued) {
+      activePhases.push({
+        agent: asString(readNested(run, ['spec', 'agentRef', 'name'])),
+        phase: phase === 'Running' || phase === 'Queued' ? phase : 'Pending',
+      })
+    }
     const reasons = getAgentRunUntouchedReasons(run)
     const untouchedReasons = reasons.filter((entry) => entry !== 'generation_drift')
     if (untouchedReasons.length > 0) {
@@ -1249,6 +1280,14 @@ const resyncAgentRunsForNamespace = async (
   syncControllerAgentRunIngestionHealth()
 
   recordAgentConcurrency(activeRuns, { scope: 'namespace', namespace })
+  const agents = ensureNamespaceState(state, namespace).agents
+  recordAgentRunPhaseSnapshot(
+    namespace,
+    activePhases.map(({ agent, phase }) => ({
+      phase,
+      provider: agent ? asString(readNested(agents.get(agent), ['spec', 'providerRef', 'name'])) : null,
+    })),
+  )
   recordAgentConcurrencyLimit(concurrency.perNamespace, { scope: 'namespace', namespace })
   recordAgentConcurrencyLimit(concurrency.cluster, { scope: 'cluster' })
   recordAgentQueueDepth(queuedRuns, { scope: 'namespace', namespace, source: 'snapshot' })
