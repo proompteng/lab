@@ -21,7 +21,7 @@ http://flamingo.ide-newton.ts.net/v1
 The served completion model name is:
 
 ```text
-qwen38-flamingo
+qwen38-flash-next-flamingo
 ```
 
 ## Embedding Contract
@@ -55,8 +55,8 @@ Configure the harness to use the OpenAI-compatible endpoint:
 ```text
 OPENAI_API_BASE_URL=http://flamingo.ide-newton.ts.net/v1
 OPENAI_BASE_URL=http://flamingo.ide-newton.ts.net/v1
-OPENAI_COMPLETION_MODEL=qwen38-flamingo
-OPENAI_MODEL=qwen38-flamingo
+OPENAI_COMPLETION_MODEL=qwen38-flash-next-flamingo
+OPENAI_MODEL=qwen38-flash-next-flamingo
 OPENAI_API_KEY=flamingo-local
 ```
 
@@ -68,7 +68,7 @@ Smoke:
 curl -fsS http://flamingo.ide-newton.ts.net/v1/models
 curl -fsS http://flamingo.ide-newton.ts.net/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen38-flamingo","messages":[{"role":"user","content":"Return only ready."}],"max_tokens":8,"temperature":0}'
+  -d '{"model":"qwen38-flash-next-flamingo","messages":[{"role":"user","content":"Return only ready."}],"max_tokens":8,"temperature":0}'
 ```
 
 ## In-Cluster Consumers
@@ -77,7 +77,7 @@ Use the ClusterIP URL:
 
 ```text
 OPENAI_API_BASE_URL=http://flamingo.flamingo.svc.cluster.local/v1
-OPENAI_COMPLETION_MODEL=qwen38-flamingo
+OPENAI_COMPLETION_MODEL=qwen38-flash-next-flamingo
 ```
 
 Keep embedding variables pointed at `saigak`.
@@ -94,7 +94,7 @@ Flamingo first and the Jangar gateway second as a separate hosted-model path:
 ```text
 OPENAI_API_BASE_URLS=http://flamingo.flamingo.svc.cluster.local/v1;http://jangar.jangar.svc.cluster.local/openai/v1
 OPENAI_API_KEYS=;
-DEFAULT_MODELS=qwen38-flamingo
+DEFAULT_MODELS=qwen38-flash-next-flamingo
 ENABLE_OLLAMA_API=false
 ```
 

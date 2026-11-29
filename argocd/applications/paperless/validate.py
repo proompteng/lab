@@ -40,7 +40,7 @@ def main() -> None:
         config["PAPERLESS_AI_LLM_ENDPOINT"]
         == "http://flamingo.flamingo.svc.cluster.local/v1"
     )
-    assert config["PAPERLESS_AI_LLM_MODEL"] == "qwen38-flamingo"
+    assert config["PAPERLESS_AI_LLM_MODEL"] == "qwen38-flash-next-flamingo"
     assert config["PAPERLESS_AI_LLM_EMBEDDING_BACKEND"] == "huggingface"
     assert config["PAPERLESS_DBENGINE"] == "postgresql"
     assert config["PAPERLESS_PORT"] == "8000"
@@ -73,6 +73,12 @@ def main() -> None:
         ]
         == config["PAPERLESS_ALLOWED_HOSTS"]
     ), "Host changes must roll the envFrom consumer"
+    assert (
+        deployment["template"]["metadata"]["annotations"][
+            "paperless.proompteng.ai/ai-llm-model"
+        ]
+        == config["PAPERLESS_AI_LLM_MODEL"]
+    ), "Model changes must roll the envFrom consumer"
     pod = deployment["template"]["spec"]
     assert pod["securityContext"]["runAsNonRoot"] is True
     assert pod["automountServiceAccountToken"] is False
