@@ -172,6 +172,15 @@ class SplitModeParityTest(unittest.TestCase):
             ingress["from"][0]["podSelector"]["matchExpressions"][0]["values"],
             ["codex", "google", "anypi"],
         )
+        self.assertIn(
+            {
+                "apiGroups": ["agents.proompteng.ai"],
+                "resources": ["agentproviders"],
+                "resourceNames": ["codex", "google", "anypi"],
+                "verbs": ["get"],
+            },
+            manifests["Role", GATEWAY]["rules"],
+        )
         self.assertNotIn(
             ("PodDisruptionBudget", GATEWAY), render({"autoOntologyMcpGateway": {**gateway, "enabled": False}})
         )
