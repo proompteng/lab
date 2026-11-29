@@ -74,6 +74,18 @@ export const CandidateBirthManifestSchema = Schema.Union([
   }),
   Schema.Struct({
     ...birthManifestFields,
+    family: Schema.Literal('equity-bab-semibeta'),
+    parameters: Schema.Struct({
+      signal: Schema.Literals(['bab_fp', 'semibeta_asym', 'bab_semibeta_skew']),
+      cadenceSessions: Schema.Literals([21, 63]),
+      neutrality: Schema.Literals(['beta_only', 'sector_and_beta']),
+      varianceShareCapBps: PositiveIntegerSchema,
+      protocolSha256: Sha256Schema,
+      packSha256: Sha256Schema,
+    }),
+  }),
+  Schema.Struct({
+    ...birthManifestFields,
     family: Schema.Literal('intraday-loggrowth'),
     parameters: Schema.Struct({
       architecture: Schema.Literals(['linear', 'bilinear', 'attention']),

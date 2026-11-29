@@ -91,6 +91,29 @@ const makeSingletonSetup = (
   return { cohort, registry, manifest }
 }
 
+test('retrospective equity BAB manifest binds the preregistered signal and cadence', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    candidateId: 'ALPHA-34',
+    family: 'equity-bab-semibeta',
+    evaluationMode: 'retrospective-only',
+    universe: ['AAPL', 'MSFT', 'SHY'],
+    parameters: {
+      signal: 'bab_semibeta_skew',
+      cadenceSessions: 63,
+      neutrality: 'sector_and_beta',
+      varianceShareCapBps: 1000,
+      protocolSha256: 'a'.repeat(64),
+      packSha256: 'b'.repeat(64),
+    },
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, cadenceSessions: 42 } })).toThrow()
+  expect(() => parse({ ...input, parameters: { ...input.parameters, protocolSha256: 'unknown' } })).toThrow()
+})
+
 test('recursive discovery admits a bound intraday log-growth manifest without legacy tuning fields', () => {
   const { cohort } = makeSingletonSetup()
   const input = {
