@@ -441,6 +441,43 @@ describe('programmatic recursive discovery funnel', () => {
     expect(preLive.verdict).toBe(RecursiveDiscoveryVerdict.PromoteToAuthorizedMicro)
     expect(preLive.grantsLiveCapitalAuthority).toBe(false)
 
+    const unregistered = {
+      manifest: { ...manifest, candidateId: 'unregistered-dev-candidate' },
+      registeredCohort: cohort,
+      cohortRegistry: registry,
+      candidateReturns: orthoAlpha,
+      familyReturnMatrix: familyMatrix,
+      incumbentSleeveReturns: [incumbent1, incumbent2],
+      incumbentPortfolioReturns: incumbentPortfolio,
+      totalTrialsEvaluated: 6,
+    }
+    expect(Result.isFailure(evaluateRecursiveCandidate(unregistered))).toBe(true)
+    const retrospective = {
+      ...unregistered,
+      manifest: { ...unregistered.manifest, evaluationMode: 'retrospective-only' as const },
+    }
+    const diagnostic = Result.getOrThrow(evaluateRecursiveCandidate(retrospective))
+    expect(diagnostic).toMatchObject({
+      verdict: RecursiveDiscoveryVerdict.DevDiagnosticOnly,
+      retrospectiveOnly: true,
+      grantsLiveCapitalAuthority: false,
+      prospectiveSelectorEValue: null,
+      prospectivePromoted: false,
+    })
+    expect(diagnostic.cpcvPbo).toEqual(preLive.cpcvPbo)
+    expect(diagnostic.logGrowth).toEqual(preLive.logGrowth)
+    expect(Result.isFailure(evaluateRecursiveCandidate({ ...retrospective, prospectiveReturnDiffsMicros: [] }))).toBe(
+      true,
+    )
+    expect(
+      Result.isFailure(
+        evaluateRecursiveCandidate({
+          ...retrospective,
+          manifest: { ...retrospective.manifest, cohortDigest: '0'.repeat(64) },
+        }),
+      ),
+    ).toBe(true)
+
     const postBirthQualified = Result.getOrThrow(
       evaluateRecursiveCandidate({
         manifest,

@@ -66,6 +66,7 @@ export const CandidateBirthManifestSchema = Schema.Struct({
   cohortAlphaNumerator: PositiveIntegerSchema,
   cohortAlphaDenominator: PositiveIntegerSchema,
   bornAt: UtcInstantSchema,
+  evaluationMode: Schema.optional(Schema.Literal('retrospective-only')),
 })
 export type CandidateBirthManifest = typeof CandidateBirthManifestSchema.Type
 
@@ -78,6 +79,7 @@ export const RecursiveDiscoveryVerdict = {
   RejectRedundant: 'REJECT_REDUNDANT',
   RejectCapacity: 'REJECT_CAPACITY',
   RejectNegativeLogGrowth: 'REJECT_NEGATIVE_LOG_GROWTH',
+  DevDiagnosticOnly: 'DEV_DIAGNOSTIC_ONLY',
 } as const
 export type RecursiveDiscoveryVerdict = (typeof RecursiveDiscoveryVerdict)[keyof typeof RecursiveDiscoveryVerdict]
 
@@ -123,6 +125,7 @@ export interface RecursiveCandidateEvaluation {
   readonly verdict: RecursiveDiscoveryVerdict
   /** Strictly advisory research/qualification evidence; never grants broker or live capital authority. */
   readonly grantsLiveCapitalAuthority: false
+  readonly retrospectiveOnly?: true
   readonly cpcvPbo: CpcvPboDiagnostics
   readonly dsr: DsrDiagnostics
   readonly logGrowth: MatrixLogGrowthDiagnostics
@@ -863,7 +866,8 @@ export const evaluateRecursiveCandidate = (input: {
       )
     }
     const cohortMemberSet = new Set(cohort.memberIds)
-    if (!cohortMemberSet.has(input.manifest.candidateId)) {
+    const retrospectiveOnly = input.manifest.evaluationMode === 'retrospective-only'
+    if (!retrospectiveOnly && !cohortMemberSet.has(input.manifest.candidateId)) {
       return yield* Result.fail(
         new RecursiveDiscoveryError({
           message: `Candidate ${input.manifest.candidateId} is not registered in cohort ${cohort.cohortId}`,
@@ -883,6 +887,16 @@ export const evaluateRecursiveCandidate = (input: {
     const committedCohort = yield* input.cohortRegistry
       .verifyCommitted(cohort, input.manifest.cohortDigest, input.manifest.bornAt)
       .pipe(Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })))
+    if (
+      retrospectiveOnly &&
+      (input.prospectiveReturnDiffsMicros !== undefined ||
+        input.cohortPeerProspectiveSeries !== undefined ||
+        input.cohortPeerSelectorEValues !== undefined)
+    ) {
+      return yield* Result.fail(
+        new RecursiveDiscoveryError({ message: 'Retrospective-only inputs cannot use prospective evidence' }),
+      )
+    }
     if (input.cohortPeerProspectiveSeries !== undefined && input.cohortPeerSelectorEValues !== undefined) {
       return yield* Result.fail(
         new RecursiveDiscoveryError({
@@ -1076,6 +1090,8 @@ export const evaluateRecursiveCandidate = (input: {
       verdict = RecursiveDiscoveryVerdict.RejectOverfit
     } else if (redundantRejected) {
       verdict = RecursiveDiscoveryVerdict.RejectRedundant
+    } else if (retrospectiveOnly) {
+      verdict = RecursiveDiscoveryVerdict.DevDiagnosticOnly
     } else if (prospectiveSeries === undefined || prospectiveSeries.length === 0) {
       verdict = RecursiveDiscoveryVerdict.PromoteToAuthorizedMicro
     } else if (prospectivePromoted) {
@@ -1092,6 +1108,7 @@ export const evaluateRecursiveCandidate = (input: {
       generation: input.manifest.generation,
       verdict,
       grantsLiveCapitalAuthority: false,
+      ...(retrospectiveOnly ? { retrospectiveOnly: true } : {}),
       cpcvPbo,
       dsr,
       logGrowth,
