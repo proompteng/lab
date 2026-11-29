@@ -226,6 +226,17 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
 
 ## Local Validation
 
+Use `assert_strict_causality` with a time-major synthetic panel and a strategy callback that returns actual sized
+share/unit orders before the close. A fixed target weight does not prove causality: translating it into shares using
+the execution close leaks the print. Exercise dates with nonzero orders and let the verifier perturb future bars and
+the close at each decision independently. Fill prices and realized returns may change; order quantities must not.
+
+Store experiment receipts as strict `ExperimentRecord` JSON. When the artifact is the checked-in Markdown report, use
+`artifact_sha256 binds the checked-in Markdown report.` in `notes`, give the report the same stem as the receipt, and hash
+its final bytes **after** formatting. The pytest gate validates that binding. Bayn's lint gate runs the same check without
+research dependencies so a Markdown-only edit cannot leave a stale hash. The three historical ALPHA-14 auxiliary artifacts
+are not experiment records; pytest checks their original byte digests instead.
+
 ```sh
 uv run --directory services/bayn/research --extra dev ruff check .
 uv run --directory services/bayn/research --extra dev ruff format --check .
