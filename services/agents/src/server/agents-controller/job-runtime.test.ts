@@ -1185,4 +1185,81 @@ describe('agents controller job-runtime module', () => {
     })
     expect(getJobAcceptanceSpecHash(job ?? {})).toBe(expectedHash)
   })
+
+  it('sets nvidia runtimeClassName and GPU toleration when nvidia.com/gpu is requested', async () => {
+    const { kube, applied } = captureJobManifests()
+    const agentRun = {
+      metadata: { name: 'gpu-run', uid: 'gpu-uid-1', namespace: 'agents' },
+      spec: {
+        agentRef: { name: 'codex-agent' },
+        runtime: {
+          type: 'job',
+          config: {
+            nodeSelector: { 'kubernetes.io/hostname': 'turin' },
+          },
+        },
+        workload: {
+          resources: {
+            requests: { 'nvidia.com/gpu': '1', memory: '16Gi' },
+            limits: { 'nvidia.com/gpu': '1', memory: '64Gi' },
+          },
+        },
+        implementation: { inline: { text: 'Run Blackwell GPU alpha research' } },
+      },
+    }
+
+    await submitJobRun(
+      kube as never,
+      agentRun,
+      { metadata: { name: 'codex-agent' }, spec: {} },
+      { metadata: { name: 'codex' }, spec: {} },
+      { text: 'Run Blackwell GPU alpha research' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+    )
+
+    const job = applied.find((resource) => resource.kind === 'Job')
+    const podSpec = (job?.spec as { template?: { spec?: Record<string, unknown> } } | undefined)?.template?.spec
+    expect(podSpec?.runtimeClassName).toBe('nvidia')
+    expect(podSpec?.nodeSelector).toEqual({ 'kubernetes.io/hostname': 'turin' })
+    expect(podSpec?.tolerations).toEqual(
+      expect.arrayContaining([{ effect: 'NoSchedule', key: 'nvidia.com/gpu', operator: 'Exists' }]),
+    )
+    const containers = podSpec?.containers as Array<{ resources?: Record<string, Record<string, string>> }>
+    expect(containers[0]?.resources?.limits?.['nvidia.com/gpu']).toBe('1')
+    expect(containers[0]?.resources?.requests?.['nvidia.com/gpu']).toBe('1')
+  })
+
+  it('does not set nvidia runtimeClassName when nvidia.com/gpu is absent or zero', async () => {
+    for (const gpuValue of [undefined, '0']) {
+      const { kube, applied } = captureJobManifests()
+      const agentRun = {
+        metadata: { name: `cpu-run-${gpuValue ?? 'none'}`, uid: `cpu-uid-${gpuValue ?? 'none'}`, namespace: 'agents' },
+        spec: {
+          agentRef: { name: 'codex-agent' },
+          runtime: { type: 'job' },
+          ...(gpuValue ? { workload: { resources: { limits: { 'nvidia.com/gpu': gpuValue } } } } : {}),
+          implementation: { inline: { text: 'CPU-only job' } },
+        },
+      }
+
+      await submitJobRun(
+        kube as never,
+        agentRun,
+        { metadata: { name: 'codex-agent' }, spec: {} },
+        { metadata: { name: 'codex' }, spec: {} },
+        { text: 'CPU-only job' },
+        null,
+        'agents',
+        'registry.example/runner:latest',
+        'job',
+      )
+
+      const job = applied.find((resource) => resource.kind === 'Job')
+      const podSpec = (job?.spec as { template?: { spec?: Record<string, unknown> } } | undefined)?.template?.spec
+      expect(podSpec?.runtimeClassName).toBeUndefined()
+    }
+  })
 })
