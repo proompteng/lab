@@ -118,7 +118,7 @@ in
     chmod +x "$out/bin/uv"
   '';
   contents = with pkgs; [
-    browser postgres spicedb openssl util-linux ripgrep buf rustc cargo rustfmt clippy
+    browser postgres spicedb openssl util-linux ripgrep ruff buf rustc cargo rustfmt clippy
     stdenv.cc pkg-config cmake protobuf gnumake gnugrep gnused gnutar gzip unzip
     file which
   ];
