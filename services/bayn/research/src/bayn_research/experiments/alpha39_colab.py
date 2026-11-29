@@ -70,7 +70,7 @@ async def retry(call: ToolCall, method: str, args: dict, sleep=asyncio.sleep) ->
             else:
                 delay = None
             if delay is None:
-                if unknown_create and exc.code in ALLOCATION_REJECTED:
+                if unknown_create and exc.code in ALLOCATION_REJECTED | UNKNOWN_OUTCOME:
                     raise ColabFailure("colab_runtime_creation_unconfirmed") from exc
                 raise
             await sleep(delay)
@@ -84,12 +84,19 @@ async def run(
     progress: Callable[[str], None] = print,
     spec_order: tuple[tuple[str, str], ...] = SPEC_ORDER,
     session_id: str = "alpha39",
+    capacity_retry_seconds: float | None = None,
 ) -> dict:
     async def invoke(method, args):
         return await retry(call, method, args, sleep)
 
-    if _list_names(await invoke("list_runtimes", {})):
-        raise ColabFailure("colab_runtimes_active", "refusing to reuse or delete an unverified runtime")
+    async def require_empty():
+        while names := _list_names(await invoke("list_runtimes", {})):
+            if len(names) < 2 or capacity_retry_seconds is None:
+                raise ColabFailure("colab_runtimes_active", "refusing to reuse or delete an unverified runtime")
+            progress(f"Colab slots occupied; checking again after {capacity_retry_seconds}s")
+            await sleep(capacity_retry_seconds)
+
+    await require_empty()
     specs = (await invoke("list_runtime_specs", {}))["runtimeSpecs"]
     failures = []
     last_attempt = False
@@ -100,6 +107,8 @@ async def run(
             continue
         if last_attempt:
             await sleep(3)
+        if capacity_retry_seconds is not None:
+            await require_empty()
         last_attempt = True
         progress(f"allocating {accelerator}/{shape} for {LEASE_MINUTES} minutes")
         deadline = time.monotonic() + LEASE_MINUTES * 60
@@ -146,11 +155,24 @@ async def run(
                 req = {"runtime": {"runtimeSpec": spec}, "runtimeId": identifier, "requestId": str(uuid.uuid4())}
                 row = await invoke("create_runtime", req)
             except ColabFailure as exc:
-                if exc.code not in ALLOCATION_REJECTED:
+                if exc.code == "colab_runtime_creation_unconfirmed" and capacity_retry_seconds is not None:
+                    # Reattachment with the same request ID failed. Allow the gateway's unobserved
+                    # reservation to settle, then reconcile this runtime before requesting another.
+                    progress(f"Rechecking unconfirmed {accelerator}/{shape} allocation in {capacity_retry_seconds}s")
+                    await sleep(capacity_retry_seconds)
+                    matches = [name for name in _list_names(await invoke("list_runtimes", {})) if owns(name)]
+                    if len(matches) > 1:
+                        raise ColabFailure("colab_runtime_response_invalid") from exc
+                    if not matches:
+                        failures.append([accelerator, shape, exc.code])
+                        continue
+                    row = {"name": matches[0]}
+                elif exc.code in ALLOCATION_REJECTED:
+                    progress(f"allocation rejected {accelerator}/{shape}: {exc.code}")
+                    failures.append([accelerator, shape, exc.code])
+                    continue
+                else:
                     raise
-                progress(f"allocation rejected {accelerator}/{shape}: {exc.code}")
-                failures.append([accelerator, shape, exc.code])
-                continue
             name = row.get("name")
             if not isinstance(name, str) or not owns(name):
                 raise ColabFailure("colab_runtime_response_invalid")
@@ -240,7 +262,7 @@ async def read_remote(execute: Execute, directory: Path, name: str, receipt: lis
     return {"bytes": size, "sha256": digest}
 
 
-async def bridge(workload, *, spec_order=SPEC_ORDER, session_id="alpha39"):
+async def bridge(workload, *, spec_order=SPEC_ORDER, session_id="alpha39", capacity_retry_seconds=None):
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
     failure = None
     receipt = None
@@ -275,6 +297,7 @@ async def bridge(workload, *, spec_order=SPEC_ORDER, session_id="alpha39"):
                 progress=lambda msg: print(msg, flush=True),
                 spec_order=spec_order,
                 session_id=session_id,
+                capacity_retry_seconds=capacity_retry_seconds,
             )
         except (ColabFailure, OSError, ValueError, TimeoutError) as exc:
             failure = exc
