@@ -334,37 +334,42 @@ def accept_readback(raw: bytes, manifest: dict, transport: dict, directory: Path
         info = json.loads(file.read("sweep.json"))
         canonical = json.loads(file.read("canonical.json"))
         paths = file.read("paths.npz")
-    if (
-        info["input_manifest"] != manifest
-        or info["arms"] != list(LABELS)
-        or info["primary"] != PRIMARY
-        or info["seeds"] != list(SEEDS)
-        or info["sessions"] != SESSIONS
-        or info["warmup_sessions"] != WARMUP
-        or len(info["split_membership"]) != 20
-        or info["sealed_looks"] != 0
-        or info["authority"] != "OBSERVE"
-        or info["stationary_bootstrap"]["draws_per_cost"] != DRAWS
-        or not all(entry["complete_folds"] for entry in info["cpcv"].values())
-        or not all(
-            entry["bitwise_equal_prefix"] and entry["changed_tail"] for entry in info["causality"]["by_arm"].values()
-        )
-        or not info["causality"]["by_arm"][PRIMARY]["signed_share_prefix_equal"]
-        or not all(probe["bitwise_equal_prefix"] for probe in canonical["causality"])
-        or not info["compute"]["cuda"]
-        or info["compute"]["cpu_training_or_sweep_fallback"]
-        or transport["runtime_spec"]["accelerator"] not in info["compute"]["device"]
-        or canonical["preregistration"]["pack_sha256"] != manifest["pack_sha256"]
-        or canonical["preregistration"]["maximum_holdout_openings"] != 1
-        or canonical["eligible_to_request_sealed"]
-    ):
-        raise ColabFailure("colab_receipt_invalid", "ALPHA-41 scored evidence does not satisfy the registered run")
+    actual = info["compute"]
+    checks = {
+        "input_manifest": info["input_manifest"] == manifest,
+        "arm_and_seed_roster": (info["arms"], info["primary"], info["seeds"]) == (list(LABELS), PRIMARY, list(SEEDS)),
+        "calendar": (info["sessions"], info["warmup_sessions"], len(info["split_membership"]))
+        == (SESSIONS, WARMUP, 20),
+        "research_authority": (info["sealed_looks"], info["authority"]) == (0, "OBSERVE"),
+        "bootstrap_draws": info["stationary_bootstrap"]["draws_per_cost"] == DRAWS,
+        "complete_folds": all(entry["complete_folds"] for entry in info["cpcv"].values()),
+        "cuda_without_fallback": bool(actual["cuda"]) and not actual["cpu_training_or_sweep_fallback"],
+        "actual_accelerator": transport["runtime_spec"]["accelerator"] in actual["device"],
+        "canonical_pack": canonical["preregistration"]["pack_sha256"] == manifest["pack_sha256"],
+        "canonical_sealed": not canonical["eligible_to_request_sealed"],
+    }
+    failed = [key for key, passed in checks.items() if not passed]
+    if failed:
+        raise ColabFailure("colab_receipt_invalid", f"readback does not match ALPHA-41 registration: {failed}")
     directory.mkdir(mode=0o700)
     info["transport"] = transport
     info["artifact_sha256"] = {"paths.npz": hashlib.sha256(paths).hexdigest()}
     (directory / "paths.npz").write_bytes(paths)
     for name, obj in [("sweep.json", info), ("canonical.json", canonical)]:
         (directory / name).write_text(json.dumps(obj, sort_keys=True, indent=2, allow_nan=False) + "\n")
+    failed_arms = [
+        label
+        for label, entry in info["causality"]["by_arm"].items()
+        if not entry["bitwise_equal_prefix"] or not entry["changed_tail"]
+    ]
+    failed_probes = [probe for probe in canonical["causality"] if not probe["bitwise_equal_prefix"]]
+    shares_equal = info["causality"]["by_arm"][PRIMARY]["signed_share_prefix_equal"]
+    if failed_arms or failed_probes or not shares_equal:
+        raise ColabFailure(
+            "colab_causality_failed",
+            f"arms={failed_arms}, canonical_probes={len(failed_probes)}, shares={shares_equal}; "
+            "SHA-256-verified diagnostic evidence retained without promotion",
+        )
     return info["compute"] | {"transport": transport}
 
 

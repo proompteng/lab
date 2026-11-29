@@ -120,6 +120,17 @@ def _cpcv(net, traded, design: Design) -> dict:
     }
 
 
+def _prefix_comparison(reference, rebuilt, cut: int) -> dict:
+    left, right = (np.ascontiguousarray(x[:cut], dtype="<f8") for x in (reference, rebuilt))
+    different = left.view("<u8") != right.view("<u8")
+    rows = np.flatnonzero(different.any(axis=-1))
+    return {
+        "first_weight_mismatch_row": int(rows[0]) if len(rows) else None,
+        "maximum_absolute_prefix_difference": float(np.abs(left - right).max()),
+        "mismatched_weight_values": int(different.sum()),
+    }
+
+
 def _canonical(panel, manifest, design, weight_bank, masks):
     """Call the unchanged playground evaluator on the checked equity-only post-warmup view."""
     candidate = LABELS.index(PRIMARY)
@@ -133,6 +144,7 @@ def _canonical(panel, manifest, design, weight_bank, masks):
     fit_index = {m[WARMUP:].tobytes(): i for i, m in enumerate(design.fits)}
     symbols = tuple(view["equity_symbols"].tolist())
     reference_tape = None
+    probes = []
 
     def load(p):
         if p is not pack:
@@ -155,7 +167,11 @@ def _canonical(panel, manifest, design, weight_bank, masks):
                 raise ValueError("An unregistered canonical path requested altered input")
             altered = panel | {"bars": np.concatenate((panel["bars"][:WARMUP], bars))}
             rebuilt, review, _ = fitted(build_market(altered), i, [fit_mask(training)], len(design.fits))
-            return rebuilt[0].cpu().numpy(), review.cpu().numpy()
+            weights = rebuilt[0].cpu().numpy()
+            changed = ~(np.equal(bars, reference_tape) | (np.isnan(bars) & np.isnan(reference_tape)))
+            cut = int(np.flatnonzero(changed.any(axis=(1, 2)))[0])
+            probes.append({"fit": row, "shock_row": cut, **_prefix_comparison(weight_bank[i][row], weights, cut)})
+            return weights, review.cpu().numpy()
 
         return build
 
@@ -183,6 +199,7 @@ def _canonical(panel, manifest, design, weight_bank, masks):
         "evaluation_start": str(view["equity_dates"][0]),
     }
     receipt["eligible_to_request_sealed"] = False
+    receipt["cuda_rebuild_diagnostics"] = probes
     return receipt
 
 
@@ -212,6 +229,7 @@ def _prefix(panel, design, weight_bank, masks) -> dict:
         result[label] = {
             "bitwise_equal_prefix": same,
             "changed_tail": before[local:].tobytes() != weights[local:].tobytes(),
+            **_prefix_comparison(before, weights, local),
         }
         if i == primary:
             replays = []
