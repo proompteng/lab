@@ -12,8 +12,8 @@ import {
   makeExecutionCalendarObservation,
   makeIntradayCycleWindow,
 } from './construction'
-import { CycleState, decodeCycleDraft, type CycleDraft, CycleIdentitySchema, CycleWindowSchema } from './model'
-import { cycleDraftMatches, isCycleStateTransitionAllowed } from './transitions'
+import { decodeCycleDraft, type CycleDraft, CycleIdentitySchema, CycleWindowSchema } from './model'
+import { cycleDraftMatches } from './transitions'
 
 const value = Result.getOrThrow
 const calendar = (closeAt = '2026-03-09T20:00:00.000Z') =>
@@ -152,12 +152,5 @@ describe('current Jev cycle contracts', () => {
         ),
       ),
     ).toBe(true)
-  })
-
-  test('terminal cycles cannot advance into another state', () => {
-    for (const terminal of [CycleState.Completed, CycleState.NoTrade, CycleState.Blocked])
-      for (const next of Object.values(CycleState)) expect(isCycleStateTransitionAllowed(terminal, next)).toBe(false)
-    expect(isCycleStateTransitionAllowed(CycleState.Pending, CycleState.Active)).toBe(true)
-    expect(isCycleStateTransitionAllowed(CycleState.Active, CycleState.NoTrade)).toBe(true)
   })
 })

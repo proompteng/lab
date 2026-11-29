@@ -13,6 +13,7 @@ export type ArtifactUploadOptions = {
   env?: Record<string, string | undefined>
   fetch?: typeof fetch
   now?: () => Date
+  signal?: AbortSignal
 }
 
 const DEFAULT_REGION = 'us-east-1'
@@ -33,6 +34,14 @@ const firstNonEmpty = (...values: Array<string | undefined | null>) => {
     if (normalized) return normalized
   }
   return null
+}
+
+export class ArtifactUploadConfigurationError extends Error {
+  constructor(readonly missingCredentials: boolean) {
+    super(
+      'artifact upload requires AGENTS_ARTIFACTS_ENDPOINT, AGENTS_ARTIFACTS_ACCESS_KEY_ID, AGENTS_ARTIFACTS_SECRET_ACCESS_KEY, and AGENTS_ARTIFACTS_BUCKET',
+    )
+  }
 }
 
 export const resolveArtifactUploadConfig = (
@@ -59,9 +68,7 @@ export const resolveArtifactUploadConfig = (
   const bucket = firstNonEmpty(env.AGENTS_ARTIFACTS_BUCKET, env.MINIO_BUCKET, env.ARTIFACT_BUCKET)
   if (!endpointRaw && !accessKey && !secretKey && !bucket) return null
   if (!endpointRaw || !accessKey || !secretKey || !bucket) {
-    throw new Error(
-      'artifact upload requires AGENTS_ARTIFACTS_ENDPOINT, AGENTS_ARTIFACTS_ACCESS_KEY_ID, AGENTS_ARTIFACTS_SECRET_ACCESS_KEY, and AGENTS_ARTIFACTS_BUCKET',
-    )
+    throw new ArtifactUploadConfigurationError(!accessKey || !secretKey)
   }
 
   const explicitSecure = parseBool(env.AGENTS_ARTIFACTS_SECURE) || parseBool(env.MINIO_SECURE)
@@ -131,12 +138,14 @@ const requestS3Object = async (input: {
   method: 'GET' | 'PUT'
   range?: string
   timeoutMs?: number
+  signal?: AbortSignal
   config: ArtifactUploadConfig
   key: string
   body: Buffer
   fetch: typeof fetch
   now: Date
 }) => {
+  input.signal?.throwIfAborted()
   const key = normalizeArtifactKey(input.key)
   if (!key) throw new Error('artifact upload key is empty')
 
@@ -157,6 +166,7 @@ const requestS3Object = async (input: {
     `Signature=${signature}`,
   ].join(', ')
 
+  const timeout = AbortSignal.timeout(input.timeoutMs ?? 15_000)
   const response = await input.fetch(url, {
     method: input.method,
     redirect: 'error',
@@ -167,7 +177,7 @@ const requestS3Object = async (input: {
       ...(input.range ? { Range: input.range } : {}),
     },
     ...(input.method === 'PUT' ? { body: new Uint8Array(input.body).buffer } : {}),
-    signal: AbortSignal.timeout(input.timeoutMs ?? 15_000),
+    signal: input.signal ? AbortSignal.any([input.signal, timeout]) : timeout,
   })
   if (!response.ok) {
     await response.body?.cancel()
@@ -190,6 +200,7 @@ export class ArtifactStorageError extends Error {
 
 type S3ObjectRequest = {
   timeoutMs?: number
+  signal?: AbortSignal
   config: ArtifactUploadConfig
   key: string
   fetch: typeof fetch

@@ -151,7 +151,7 @@ the check before activation.
 
 ### Verify five consecutive completed trading sessions
 
-Run the [SIP-vs-IEX verifier](../../services/bayn/tools/verify-sip-vs-iex-shadow.ts) from a pinned checkout with Bun
+Run the [SIP-vs-IEX verifier](../../services/bayn/tools/market-data/verify-sip-vs-iex-shadow.ts) from a pinned checkout with Bun
 1.4.2 and locked dependencies. It makes read-only, parameterized ClickHouse HTTP GETs and obtains RTH bounds from
 Alpaca's `GET /v2/calendar`. Inject credentials through the existing secret path; never put them in arguments,
 reports, or shell traces.
@@ -171,7 +171,7 @@ and weekends. After each close and archive drain, set `SESSION` to that date (`Y
 (
   umask 077
   set -o noclobber
-  bun services/bayn/tools/verify-sip-vs-iex-shadow.ts \
+  bun services/bayn/tools/market-data/verify-sip-vs-iex-shadow.ts \
     --session "${SESSION:?set the session date}" --format json > "sip-shadow-$SESSION.json"
 )
 ```
@@ -218,7 +218,7 @@ percentiles from sampled or split reads.
 `--fixture` reads a local UTF-8 JSON file of at most 64 MiB without network or credentials:
 
 ```sh
-bun services/bayn/tools/verify-sip-vs-iex-shadow.ts \
+bun services/bayn/tools/market-data/verify-sip-vs-iex-shadow.ts \
   --session 2026-11-27 --fixture /path/to/shadow-fixture.json --format json
 ```
 

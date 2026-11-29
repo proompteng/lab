@@ -12,6 +12,7 @@ import {
   decideExecutionControllerActivation,
   decideExecutionDeploymentActivation,
   decideExecutionControllerDeactivation,
+  decideExecutionControllerRotation,
   decideExecutionControllerTick,
   executionControllerMaximumRecoveryWindow,
   executionControllerSuccessorPassCompleted,
@@ -693,4 +694,61 @@ describe('execution controller decisions', () => {
       sourceRevision: nextSourceRevision,
     })
   })
+})
+
+test('only the active epoch can complete, rotate, and deactivate; the exact handoff can replay', () => {
+  const owner = activated()
+  const activationRequest = activation()
+  const deployment = {
+    schemaVersion: 'bayn.execution-deployment-activation.v2',
+    controllerKey,
+    planHash: nextPlanHash,
+    sourceRevision: nextSourceRevision,
+  } as const
+  const deactivation = {
+    schemaVersion: 'bayn.execution-controller-deactivation.v1',
+    controllerKey,
+    epoch: owner.epoch,
+    planHash,
+    sourceRevision,
+  } as const
+  const rotation = {
+    schemaVersion: 'bayn.execution-controller-rotation.v1',
+    deployment,
+    predecessor: deactivation,
+  } as const
+  const inactive = Result.getOrThrow(decideExecutionControllerDeactivation(owner, deactivation)).state
+  const tick = {
+    schemaVersion: 'bayn.execution-controller-tick.v1',
+    epoch: owner.epoch,
+    sequence: owner.nextSequence,
+  } as const
+  const replacement = Result.getOrThrow(decideExecutionControllerRotation(owner, rotation)).state
+  expect(Result.getOrThrow(decideExecutionControllerRotation(replacement, rotation))).toEqual({
+    _tag: 'Replayed',
+    state: replacement,
+  })
+  expect(Result.isFailure(decideExecutionControllerRotation(inactive, rotation))).toBe(true)
+  expect(
+    Result.isFailure(
+      decideExecutionControllerRotation(owner, { ...rotation, deployment: { ...deployment, controllerKey: planHash } }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      decideExecutionControllerRotation(owner, {
+        ...rotation,
+        predecessor: { ...deactivation, epoch: owner.epoch + 1 },
+      }),
+    ),
+  ).toBe(true)
+  expect(Result.isFailure(completeExecutionControllerTick(inactive, tick, completedResult, sourceRevision))).toBe(true)
+  expect(Result.isFailure(completeExecutionControllerTick(replacement, tick, completedResult, sourceRevision))).toBe(
+    true,
+  )
+  expect(Result.isFailure(decideExecutionControllerActivation(inactive, activationRequest))).toBe(true)
+  expect(
+    Result.getOrThrow(decideExecutionControllerActivation(inactive, { ...activationRequest, epoch: inactive.epoch }))
+      ._tag,
+  ).toBe('Activated')
 })

@@ -1,8 +1,8 @@
 import { Result, Schema } from 'effect'
 
-import { MarketCalendarQueryBase } from '../../src/broker/alpaca/model'
-import { normalizeMarketCalendarResult } from '../../src/broker/alpaca/normalizers'
-import { IsoDateSchema } from '../../src/schemas'
+import { MarketCalendarQueryBase } from '@/src/broker/alpaca/model'
+import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
+import { IsoDateSchema } from '@/src/schemas'
 
 enum SessionClose {
   Early = '13:00',

@@ -78,6 +78,7 @@ import {
   type MutationStoreShape,
 } from './mutations/model'
 import { WriterFenceError } from './writer-fence'
+import { strategyProtocolCutoverRestrictionReason } from './mandate'
 
 const intentId = 'a'.repeat(64)
 const orderId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
@@ -272,11 +273,25 @@ describe('MutationStore decision algebra', () => {
     const closeBinding = resultSuccess(
       decideMutationAuthority(
         MutationOperation.Submit,
-        { ...decisionAuthority, effective: Authority.Observe, killState: KillState.Active },
+        {
+          ...decisionAuthority,
+          effective: Authority.Observe,
+          killState: KillState.Active,
+          reason: strategyProtocolCutoverRestrictionReason,
+        },
         true,
       ),
     )
     expect(closeBinding).toEqual(submitBinding)
+    expect(
+      resultFailure(
+        decideMutationAuthority(
+          MutationOperation.Submit,
+          { ...decisionAuthority, effective: Authority.Observe, killState: KillState.Active, reason: 'operator hold' },
+          true,
+        ),
+      ),
+    ).toMatchObject({ failure: 'authority' })
     expect(
       resultFailure(
         decideMutationAuthority(MutationOperation.Submit, {
@@ -351,7 +366,12 @@ describe('MutationStore decision algebra', () => {
     const closeBinding = resultSuccess(
       decideMutationAuthority(
         MutationOperation.Submit,
-        { ...decisionAuthority, effective: Authority.Observe, killState: KillState.Active },
+        {
+          ...decisionAuthority,
+          effective: Authority.Observe,
+          killState: KillState.Active,
+          reason: strategyProtocolCutoverRestrictionReason,
+        },
         true,
       ),
     )
@@ -366,7 +386,11 @@ describe('MutationStore decision algebra', () => {
           undefined,
         ),
       )
-      expect(closeStarted.intentTransition).toBe('ApprovedToIoStarted')
+      expect(closeStarted.intentTransition).toEqual({
+        from: IntentState.Approved,
+        to: IntentState.IoStarted,
+        terminalOutcome: null,
+      })
       expect(
         resultSuccess(
           decideFinalSubmitAuthorization({
@@ -440,7 +464,7 @@ describe('MutationStore decision algebra', () => {
         eventType: MutationEventType.SubmitStarted,
         sequence: 1,
       },
-      intentTransition: 'ApprovedToIoStarted',
+      intentTransition: { from: IntentState.Approved, to: IntentState.IoStarted, terminalOutcome: null },
     })
 
     const bindingFailures: readonly [MutationIntentSnapshot, string][] = [
@@ -529,8 +553,8 @@ describe('MutationStore decision algebra', () => {
       )
       expect(cancel).toMatchObject({
         event: { operation: MutationOperation.Cancel, eventType: MutationEventType.CancelStarted },
-        intentTransition: 'KeepIntentState',
       })
+      expect(cancel.intentTransition).toBeUndefined()
     }
     for (const submitted of [
       undefined,
@@ -634,11 +658,9 @@ describe('MutationStore decision algebra', () => {
         event: { operation: submitOperation, eventType, ...(brokerOrderId === undefined ? {} : { brokerOrderId }) },
       })
       if (decision._tag !== 'AppendMutation') throw new Error('expected append decision')
-      expect(decision.transition).toEqual({
-        _tag: 'TransitionFromIoStarted',
-        nextState,
-        ...(terminalOutcome === undefined ? {} : { terminalOutcome }),
-      })
+      expect(decision.intentWrites).toEqual([
+        { from: IntentState.IoStarted, to: nextState, terminalOutcome: terminalOutcome ?? null },
+      ])
     },
   )
 
@@ -657,10 +679,10 @@ describe('MutationStore decision algebra', () => {
     expect(decision).toMatchObject({
       _tag: 'AppendMutation',
       event: { operation: cancelOperation, eventType, brokerOrderId: orderId },
-      transition: { _tag: 'KeepIntentState' },
+      intentWrites: [],
     })
     if (decision._tag !== 'AppendMutation') throw new Error('expected append decision')
-    expect(decision.transition).toEqual({ _tag: 'KeepIntentState' })
+    expect(decision.intentWrites).toEqual([])
   })
 
   test.each([
@@ -725,7 +747,19 @@ describe('MutationStore decision algebra', () => {
         event: { operation, eventType, brokerOrderId: orderId },
       })
       if (decision._tag !== 'AppendMutation') throw new Error('expected append decision')
-      if (transition !== null) expect(decision.transition).toEqual(transition)
+      if (transition === null) return
+      expect(decision.intentWrites).toEqual(
+        transition._tag === 'KeepIntentState'
+          ? []
+          : [
+              { from: IntentState.Unknown, to: IntentState.Recovered, terminalOutcome: null },
+              {
+                from: IntentState.Recovered,
+                to: transition.nextState,
+                terminalOutcome: 'terminalOutcome' in transition ? transition.terminalOutcome : null,
+              },
+            ],
+      )
     },
   )
 

@@ -33,8 +33,8 @@ helmCharts:
 images:
   - name: ghcr.io/block/buzz
     newName: registry.ide-newton.ts.net/lab/buzz
-    newTag: kargo-sha-121134afcb048a49b4da8ccb7bcec2fda2231e53
-    digest: sha256:faf078c9378ba0662ee5e474aeb2ba287668315d2574242e06d68907c926db04
+    newTag: kargo-sha-4ffaf5096693b2c47f8e1e5e8b754d707adaeaec
+    digest: sha256:e76cd0e9fd69cb2dee9b15c66a107b866411e48f7b69b77b39a5ab6f68ea5155
 
 patches:
   - target:
