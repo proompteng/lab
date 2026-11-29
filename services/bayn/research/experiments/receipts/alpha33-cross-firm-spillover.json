@@ -2,7 +2,7 @@
   "experiment_id": "ALPHA-33",
   "date": "2026-11-29",
   "git_commit": "8b8ed4cea6591012edb4740c673595edc3d9dcb3",
-  "compute_target": "Galactic CPU canonical; Colab allocation denied",
+  "compute_target": "Galactic CPU canonical; live Colab Tesla T4 (CUDA 13.0)",
   "hypothesis": "Lagged sector-bellwether and off-diagonal cross-firm returns predict net US equity spillover.",
   "universe": [
     "AAPL",
@@ -156,5 +156,5 @@
   "corr_vs_macro_v3": -0.0029886394089223933,
   "verdict": "NO_PROMOTION",
   "artifact_sha256": "295e1fcc4fe17177bf717bcc497a6cd5e7b76cdf2cdbcff0dec53af5c2d7caac",
-  "notes": "Development only; zero sealed looks. Primary Sharpe -0.199601 and -0.452710 at 5 and 10 bp; masked-refit PBO is undefined. Recursive verdict REJECT_CAPACITY; paired exact shadow log-growth lift -13.618348 annualized bp. Live Colab allocation is pending; no GPU result. artifact_sha256 refers to the exact private canonical evaluation."
+  "notes": "Development only; zero sealed looks. Primary Sharpe -0.199601 and -0.452710 at 5 and 10 bp; masked-refit PBO is undefined. Recursive verdict REJECT_CAPACITY; paired exact shadow log-growth lift -13.618348 annualized bp. Live T4 covered 12 trials, 20 splits, 11 sector omissions and three bootstrap seeds; maximum CPU/CUDA daily-return difference 4.44e-16 and runtime cleanup verified. The report links the signed GPU receipt and checkpoint. artifact_sha256 refers to the exact private canonical evaluation."
 }

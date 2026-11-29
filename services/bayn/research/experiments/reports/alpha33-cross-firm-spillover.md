@@ -117,17 +117,49 @@ Primary targets used 138 names. Maximum per-name diagonal variance share was 9.9
 
 ## Live Colab
 
-Live GPU evidence is pending. One L4 allocation succeeded, but its 3 MiB upload failed upstream. After [the upstream size fix](https://github.com/proompteng/lab/pull/16665), both standard L4 and T4 returned `FAILED_PRECONDITION` during allocation with the 180 KiB schedule. The bridge returned no owned runtimes after cleanup. The tables above are verified Galactic CPU results, not a substitute for the required live run. No CUDA parity, speedup, checkpoint, or stationary bootstrap result is claimed.
+L4 `create_runtime` returned `FAILED_PRECONDITION`. The permitted standard Tesla T4 fallback ran on CUDA 13.0
+with PyTorch 2.14.1+cu130. The bridge uploaded the 4,900,111-byte equity-only payload in 27 chunks of at most
+180 KiB, pausing five seconds after every six chunks with rate-limit backoff enabled. The finalizer and an independent
+runtime listing both returned `[]`.
+
+The live run covered all 12 trials, 20 CPCV splits, and 11 sector omissions. The largest absolute CPU/CUDA
+differences were 6.42e-17 in graph coefficients, 1.15e-16 in target weights, 4.44e-16 in daily returns, and 3.82e-14
+in fold Sharpe. A fresh CUDA rebuild with price shocks starting 2020-01-02 preserved the graph and target prefix
+bitwise through that bar. The stored Galactic CPU reference also agreed with the live trial and sector results.
+
+| Workload on Colab                          | Two-thread CPU | Tesla T4 | CPU / GPU |
+| ------------------------------------------ | -------------: | -------: | --------: |
+| R10 + R21 graph fit, median of 3 warm runs |        0.750 s |  0.686 s |    1.093x |
+| Full development sweep, one run            |       93.593 s | 93.150 s |    1.005x |
+
+The graph fit was faster on T4 in this measurement; whole-sweep time was essentially unchanged. The sweep includes
+CPU portfolio construction and execution replay. The timings exclude data transfer and bootstrap.
+
+Stationary circular-block bootstrap on CUDA used 2,000 draws per seed and a mean block length of 20 sessions.
+The table shows the 2.5th and 97.5th percentiles. The paired lift is cumulative log growth for a fixed 25%
+candidate allocation alongside B0 and Macro V3, not the formal shadow allocator result.
+
+| Seed | 5 bp Sharpe      | 10 bp Sharpe     | Paired log-growth lift at 5 bp |
+| ---: | ---------------- | ---------------- | ------------------------------ |
+|   33 | -0.896 to +0.525 | -1.141 to +0.267 | -0.1142 to +0.0115             |
+| 3301 | -0.893 to +0.509 | -1.143 to +0.251 | -0.1158 to +0.0101             |
+| 3302 | -0.900 to +0.505 | -1.148 to +0.246 | -0.1143 to +0.0086             |
+
+Every interval includes zero, and every median is negative. The paired lift was positive in 5.15% to 5.35%
+of draws across the three seeds.
 
 ## Private evidence
 
-Canonical replay source: `8b8ed4cea6591012edb4740c673595edc3d9dcb3`. All listed objects passed signed GET SHA-256 readback.
+Canonical replay source: `8b8ed4cea6591012edb4740c673595edc3d9dcb3`. Live Colab source:
+`c03b114d1070ae0a660d6e2c8b2ef011a3e2047c`. All listed objects passed signed GET SHA-256 readback.
 
 - canonical: `s3://agents-artifacts/bayn-research-results/ALPHA-33/295e1fcc4fe17177bf717bcc497a6cd5e7b76cdf2cdbcff0dec53af5c2d7caac.json`
 - recursive: `s3://agents-artifacts/bayn-research-results/ALPHA-33/b0665804130761cdd8a861656fe0181958fd0a7a4875d2000f9ec32b065359e2.recursive.json`
 - formal-summary: `s3://agents-artifacts/bayn-research-results/ALPHA-33/a76e339b0634b5d24804593e401932ef6da8568981a54232eb09c3a92d09dd4d.formal-summary.json`
 - formal-evidence: `s3://agents-artifacts/bayn-research-experiments/alpha33/6bbb5885e0b1f7bbf60a2772d480a83d0f187499b405fcdfcccd34d970c50b71.formal-evidence.json.gz`
 - cpu-reference: `s3://agents-artifacts/bayn-research-experiments/alpha33/9e8d6191babf8b505d2d6f816093a5b803d22244a39619c912c5affa41256d82.cpu-reference.json`
+- gpu-receipt: `s3://agents-artifacts/bayn-research-experiments/alpha33/27312db5f9a25c88122c296f384373f72d1ae8ec398670c71719fef0d46393f0.gpu-receipt.json`
+- gpu-checkpoint: `s3://agents-artifacts/bayn-research-experiments/alpha33/3e7c94adefbabf346a2610597ea4bd631bb5242a752ab0c4fb94d4e5f9416513.gpu-checkpoint.npz`
 
 The Agents memory gateway does not advertise `record_research_experiment`. The Auto Ontology delta is a reviewable proposal only. Neither action changes execution authority.
 
