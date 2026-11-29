@@ -1,13 +1,31 @@
+import asyncio
 import json
 import subprocess
 import sys
 import zipfile
 
 import pytest
+from mcp.shared.exceptions import McpError
+from mcp.types import ErrorData
 
-from bayn_research.experiments.alpha51_protocol import ARMS, CONVICTION, LABELS, MIXES, PRIMARY, registration
+from bayn_research.data.alpha39 import FORM_COUNTS
+from bayn_research.experiments import run_alpha51
+from bayn_research.experiments.alpha49_protocol import PHASES
+from bayn_research.experiments.alpha51_formal import check_gpu
+from bayn_research.experiments.alpha51_protocol import (
+    ARMS,
+    CONVICTION,
+    CUDA_SCHEMA,
+    LABELS,
+    MIXES,
+    PRIMARY,
+    SEC_SHOCKS,
+    registration,
+)
 from bayn_research.experiments.run_alpha44 import PACKAGE, SRC
 from bayn_research.experiments.run_alpha51 import ALPHA51, SPEC_ORDER
+from bayn_research.models.alpha42_features import SEEDS
+from bayn_research.playground.colab_runner import ColabFailure
 
 
 def test_committed_protocol_and_all_eligible_gpu_shapes():
@@ -27,6 +45,81 @@ def test_committed_protocol_and_all_eligible_gpu_shapes():
         ("T4", "SHAPE_STANDARD"),
     ]
     assert [shape for shape in SPEC_ORDER if shape in expected] == expected
+
+
+def test_allocation_retries_capacity_without_a_cycle_cap_and_recovers_bridge_startup(monkeypatch):
+    disconnected = McpError(ErrorData(code=-32000, message="Connection closed"))
+    results = iter(
+        [
+            ColabFailure("colab_runtime_limit_reached"),
+            ExceptionGroup("stdio", [ExceptionGroup("MCP", [disconnected])]),
+            *(ColabFailure("alpha39_no_gpu_allocated") for _ in range(4)),
+            {"runtime_deleted": True},
+            ColabFailure("colab_execution_failed"),
+        ]
+    )
+    sleeps = []
+
+    async def bridge(workload, *, spec_order, session_id, capacity_retry_seconds):
+        assert spec_order == SPEC_ORDER and session_id == "alpha51" and capacity_retry_seconds == 150
+        result = next(results)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(run_alpha51, "bridge", bridge)
+    assert asyncio.run(run_alpha51.acquire(None, sleep=sleep)) == {"runtime_deleted": True}
+    assert sleeps == [150] * 6
+    with pytest.raises(ColabFailure, match="colab_execution_failed"):
+        asyncio.run(run_alpha51.acquire(None, sleep=sleep))
+    assert sleeps == [150] * 6
+
+
+@pytest.mark.parametrize(
+    ("accelerator", "name", "memory", "bf16"),
+    [("G4", "NVIDIA RTX PRO 6000 Blackwell Server Edition", 96, True), ("T4", "Tesla T4", 16, False)],
+)
+def test_formal_hardware_accepts_blackwell_alias_and_t4_float32(accelerator, name, memory, bf16):
+    precision = "bfloat16" if bf16 else "float32"
+    vram = memory * 1024**3
+    transport = {
+        "runtime_spec": {"variant": "VARIANT_GPU", "accelerator": accelerator, "shape": "SHAPE_STANDARD"},
+        "device": {"name": name, "vram_bytes": vram, "cuda": "13.0", "native_bf16": bf16},
+    }
+    gpu = {
+        "device": name,
+        "vram_bytes": vram,
+        "cuda": "13.0",
+        "schema": CUDA_SCHEMA,
+        "primary": PRIMARY,
+        "arms": list(LABELS),
+        "phases": list(PHASES),
+        "seeds": list(SEEDS),
+        "authority_state": "OBSERVE",
+        "crypto_observations": 0,
+        "sealed_looks": 0,
+        "replay_parity_max": dict.fromkeys(("returns", "turnover", "short_borrow"), 0.0),
+        "encoding": {
+            "forms": FORM_COUNTS,
+            "filings": sum(FORM_COUNTS.values()),
+            "max_filed": "2023-12-29",
+            "precision": precision,
+            "fitted_parameters": 0,
+            "models": {
+                model: {"dtype": f"torch.{precision}", "retained_sections": sum(FORM_COUNTS.values())}
+                for model in ("answerdotai/ModernBERT-base", "ProsusAI/finbert")
+            },
+            "text_shocks": {
+                form: {"bitwise_encoder_and_feature_prefix": True, "unchanged_issuer_filings": 1} for form in SEC_SHOCKS
+            },
+        },
+    }
+    check_gpu(transport, gpu)
+    with pytest.raises(ValueError, match="does not bind"):
+        check_gpu(transport, gpu | {"cuda": None})
 
 
 def test_isolated_zip_worker_import_and_cuda_admission(tmp_path):

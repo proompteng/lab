@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
+from mcp.shared.exceptions import McpError
 
 from bayn_research.data import alpha39, alpha44
 from bayn_research.data.alpha34_equities import STOCKS
@@ -99,6 +100,27 @@ def prepare(pack, facts, sec, output):
     return binding
 
 
+async def acquire(workload, *, sleep=asyncio.sleep):
+    while True:
+        try:
+            try:
+                return await bridge(
+                    workload, spec_order=SPEC_ORDER, session_id="alpha51", capacity_retry_seconds=COURTESY_SECONDS
+                )
+            except* McpError as failure:
+                # The bridge wraps tool-call errors. A raw MCP disconnect here is from initialize,
+                # before this attempt could create a runtime or start the worker.
+                if failure.subgroup(lambda e: isinstance(e, McpError) and e.error.message != "Connection closed"):
+                    raise
+                reason = "Colab bridge closed during initialization"
+        except ColabFailure as exc:
+            if exc.code not in {"alpha39_no_gpu_allocated", "colab_runtime_limit_reached"}:
+                raise
+            reason = str(exc)
+        print(f"{reason}; retrying the GPU ladder after {COURTESY_SECONDS}s", flush=True)
+        await sleep(COURTESY_SECONDS)
+
+
 async def launch(inputs: Path, sec: Path, output: Path):
     if output.exists():
         raise ValueError("ALPHA-51 output already exists")
@@ -185,17 +207,7 @@ os.environ.update(TOKENIZERS_PARALLELISM='false', OPENBLAS_NUM_THREADS='2', OMP_
                 "poll_seconds": POLL_SECONDS,
             }
 
-        while True:
-            try:
-                receipt = await bridge(
-                    workload, spec_order=SPEC_ORDER, session_id="alpha51", capacity_retry_seconds=COURTESY_SECONDS
-                )
-                break
-            except ColabFailure as exc:
-                if exc.code not in {"alpha39_no_gpu_allocated", "colab_runtime_limit_reached"}:
-                    raise
-                print(f"{exc}; retrying the GPU ladder after {COURTESY_SECONDS}s", flush=True)
-                await asyncio.sleep(COURTESY_SECONDS)
+        receipt = await acquire(workload)
         return run_alpha44.accept_readback(
             (staged / "result.zip").read_bytes(),
             {"binding": binding, "payload_sha256": payload.sha256},
