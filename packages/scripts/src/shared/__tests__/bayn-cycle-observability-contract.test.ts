@@ -195,6 +195,24 @@ describe('Bayn cycle operations alert contract', () => {
     expect(alloy).toContain('targets         = discovery.relabel.bayn_metrics.output')
     expect(alloy).not.toContain('__meta_kubernetes_pod_ready')
     expect(alloy).toContain('regex         = "up|bayn_.*"')
+    const brokerStreamBlock = /prometheus\.relabel "bayn_broker_stream_metrics" \{([\s\S]*?)\n\}/.exec(alloy)?.[1]
+    const brokerStreamRegex = /regex\s*=\s*"([^"]+)"/.exec(brokerStreamBlock ?? '')?.[1]
+    if (brokerStreamRegex === undefined) throw new Error('Bayn broker stream allowlist regex is missing')
+    const retainedBrokerStreamMetric = new RegExp(`^(?:${brokerStreamRegex})$`)
+    for (const metric of [
+      'up',
+      'dorvud_broker_feed_ready',
+      'dorvud_broker_feed_publications_total',
+      'dorvud_broker_feed_session_failures_total',
+      'dorvud_broker_trade_updates_ready',
+      'dorvud_broker_activities_ready',
+      'dorvud_broker_activity_heartbeats_total',
+    ]) {
+      expect(retainedBrokerStreamMetric.test(metric)).toBe(true)
+    }
+    for (const metric of ['dorvud_broker_unbounded_future_metric', 'jvm_memory_used_bytes']) {
+      expect(retainedBrokerStreamMetric.test(metric)).toBe(false)
+    }
     expect(alloy).toContain('kube_replicaset_spec_replicas')
     expect(alloy).toContain('kube_replicaset_status_ready_replicas')
     expect(alloy).toContain('kube_restate_deployment_spec_replicas')

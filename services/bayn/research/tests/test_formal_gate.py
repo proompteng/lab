@@ -115,8 +115,21 @@ def test_formal_cli_matches_exact_typescript_output_and_preserves_dev_only_witne
     assert result["dsr"]["hacDeflatedProbability"] > 0.85
     assert result["logGrowth"]["scalarOrthogonalityPassed"] is True
     assert result["logGrowth"]["netExpectedReturnAtTargetAum"] > 0
+    assert result["logGrowth"]["turnoverWeightedCosts"] is False
+    assert result["gates"]["capacityPassed"] is True
     assert result["prospectiveSelectorEValue"] is None
     assert result["prospectivePromoted"] is False
+
+    # Turnover-weighted round-trip through formal_gate -> run-recursive-discovery.ts
+    low_turnover = [0.5 if i % 21 == 0 else 0.0 for i in range(len(payload["developmentDates"]))]
+    weighted_payload = payload | {
+        "candidateDailyTurnover": low_turnover,
+        "familyDailyTurnoverMatrix": [low_turnover for _ in payload["familyReturnMatrix"]],
+    }
+    weighted = json.loads(formal_evaluate(_write(tmp_path / "weighted.json", weighted_payload)))
+    assert weighted["logGrowth"]["turnoverWeightedCosts"] is True
+    assert weighted["logGrowth"]["annualizedTurnover"] < 10.0
+    assert weighted["gates"]["capacityPassed"] is True
 
 
 def test_formal_stops_at_the_full_cohort_ebh_hurdle(tmp_path, evidence):
@@ -169,6 +182,21 @@ def test_formal_cli_uses_capacity_and_rejects_manifest_mismatches(tmp_path, evid
         (lambda p: p.update(totalTrialsEvaluated=1), "count cannot be smaller"),
         (lambda p: p.update(prospectiveReturnDiffsMicros=["100"]), "provided together"),
         (lambda p: p.update(prospectiveDates=p["developmentDates"], prospectiveReturnDiffsMicros=["100"]), "after"),
+        (lambda p: p.update(candidateDailyTurnover=[0.05] * len(p["developmentDates"])), "provided together"),
+        (
+            lambda p: p.update(
+                candidateDailyTurnover=[-0.01] * len(p["developmentDates"]),
+                familyDailyTurnoverMatrix=[[0.05] * len(p["developmentDates"]) for _ in p["familyReturnMatrix"]],
+            ),
+            "non-negative",
+        ),
+        (
+            lambda p: p.update(
+                candidateDailyTurnover=[0.01] * len(p["developmentDates"]),
+                familyDailyTurnoverMatrix=[[1.0] * len(p["developmentDates"]) for _ in p["familyReturnMatrix"]],
+            ),
+            "matching both candidateReturns and candidateDailyTurnover",
+        ),
         (lambda p: p.update(cohortPeerSelectorEValues=[]), "external e-values"),
         (lambda p: p.update(thresholds={}), "threshold overrides"),
     ],

@@ -29,24 +29,26 @@ impl Receipt {
 type Slot = Arc<Mutex<Option<Receipt>>>;
 
 pub(super) enum Binding {
-    Reused(String),
+    Reused { id: String, created: Instant },
     New(OwnedMutexGuard<Option<Receipt>>),
 }
 
 impl Binding {
     pub fn id(&self) -> &str {
         match self {
-            Self::Reused(id) => id,
+            Self::Reused { id, .. } => id,
             Self::New(_) => "",
         }
     }
 
-    pub fn record(self, id: String) {
-        if let Self::New(mut receipt) = self {
-            *receipt = Some(Receipt {
-                id,
-                created: Instant::now(),
-            });
+    pub fn record(self, id: String) -> Instant {
+        match self {
+            Self::Reused { created, .. } => created,
+            Self::New(mut receipt) => {
+                let created = Instant::now();
+                *receipt = Some(Receipt { id, created });
+                created
+            }
         }
     }
 }
@@ -72,7 +74,10 @@ impl Cache {
             *receipt = None;
         }
         if let Some(receipt) = receipt.as_ref() {
-            Ok(Binding::Reused(receipt.id.clone()))
+            Ok(Binding::Reused {
+                id: receipt.id.clone(),
+                created: receipt.created,
+            })
         } else {
             Ok(Binding::New(receipt))
         }
@@ -148,6 +153,7 @@ mod tests {
             }),
             target: "/editor/file".into(),
             stream_receipt_id: String::new(),
+            skip_session_renewal: false,
         }
     }
 

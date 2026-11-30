@@ -68,6 +68,7 @@ resources:
   - auto-ontology-sync-cronjob.yaml
   - health-probe-networkpolicy.yaml
   - alloy-rbac.yaml
+  - agentrun-cluster-reader.yaml
   - alloy-configmap.yaml
   - alloy-deployment.yaml
 replacements:

@@ -1,0 +1,28 @@
+{
+  "changes": [
+    {
+      "description": "Exact close-known Macro V3 beta neutrality and realized correlation are separate controls. ALPHA-58 measured a 5 bp phase-pooled correlation of +0.154403614 versus ALPHA-55's +0.240715. Audit target constraints at each review and retest correlation on next-open returns and all four canonical stresses.",
+      "key": "alpha58-target-beta-versus-realized-correlation",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/0e7e827923ec18672ddc577413d94e1267f85a9d/services/bayn/research/experiments/preregistrations/alpha58.json",
+        "https://github.com/proompteng/lab/blob/0e7e827923ec18672ddc577413d94e1267f85a9d/services/bayn/research/src/bayn_research/models/alpha58_macro_orthogonal.py"
+      ]
+    },
+    {
+      "description": "Retain the paired finite observations and use the same trailing close-known window for both covariance and variance. At each preregistered pivot, compare target prefix bytes under separate stock/SPY, Macro V3 return, and original-vintage filing shocks, and verify a suffix change so a no-op cannot pass.",
+      "key": "alpha58-check-orthogonalization-causal-prefix",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/0e7e827923ec18672ddc577413d94e1267f85a9d/services/bayn/research/src/bayn_research/experiments/alpha58_worker.py",
+        "https://github.com/proompteng/lab/blob/0e7e827923ec18672ddc577413d94e1267f85a9d/services/bayn/research/tests/test_alpha58.py"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "0e7e827923ec18672ddc577413d94e1267f85a9d",
+  "verificationNote": "res_tug_xbrl:K4 on Tesla T4 passed 14/14 canonical gates. At 5 bp, pooled rho_MacroV3=+0.154403614, Sharpe=+1.517063, volatility=4.286618%, turnover=7.011918x/year. Matched shadow: +12.920130493 bp/year alone, +22.132648789 bp/year with ALPHA-50, +12.914756975 bp/year increment over ALPHA-50. Retrospective development only; OBSERVE, zero sealed looks."
+}

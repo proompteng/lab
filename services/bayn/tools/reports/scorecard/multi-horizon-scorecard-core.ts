@@ -7,6 +7,11 @@ import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { Profile } from '@/src/strategy/macro-etf-core/policy'
 import { accountTradingDate } from '@/src/time'
+import {
+  type EquityKTrancheShadowReceipt,
+  EquityKTrancheShadowReceiptSchema,
+  verifyEquityKTrancheShadowReceipt,
+} from '@/tools/equity-ktranche-runner/run-equity-ktranche-shadow'
 import { Side } from '@/tools/macro-canary-runner/alpaca'
 import { Mode } from '@/tools/macro-canary-runner/contract'
 import { cents, intradayCapCents, microsPerCent, overnightCapCents } from '@/tools/macro-canary-runner/planner'
@@ -52,6 +57,7 @@ const Input = Schema.Struct({
   macroCore: Schema.Array(CoreReceipt),
   macroCanary: Schema.Array(CanaryReceipt),
   macroV3: Schema.optionalKey(Schema.Array(MacroV3Receipt)),
+  equityKTranche: Schema.optionalKey(Schema.Array(EquityKTrancheShadowReceiptSchema)),
   executionQuality: Schema.optionalKey(ExecutionQualityInput),
   sip: Schema.optionalKey(Schema.Array(SipReceipt)),
   qualification: Schema.optionalKey(QualificationFile),
@@ -453,6 +459,64 @@ const summarizeMacroV3 = (
   }
 }
 
+const summarizeEquityKTrancheReceipt = (receipt: EquityKTrancheShadowReceipt) => ({
+  experimentId: receipt.experimentId,
+  profile: receipt.profile,
+  mode: receipt.mode,
+  authority: receipt.authority,
+  trancheState: receipt.trancheState,
+  priorTrancheCount: receipt.priorTrancheCount,
+  targetTrancheCount: receipt.targetTrancheCount,
+  policyHash: receipt.policyHash,
+  planSha256: receipt.planSha256,
+  sessionDate: receipt.sessionDate,
+  sessionIndex: receipt.sessionIndex ?? null,
+  timestamp: receipt.timestamp,
+  capitalBudgetCents: receipt.capitalBudgetCents,
+  grossNotionalMicros: receipt.grossNotionalMicros,
+  netNotionalMicros: receipt.netNotionalMicros,
+  longCount: receipt.longCount,
+  shortCount: receipt.shortCount,
+  targetCount: receipt.targets.length,
+  audit: receipt.audit,
+})
+
+const summarizeEquityKTranche = (
+  supplied: readonly EquityKTrancheShadowReceipt[] | undefined,
+  fresh: ReadonlyMap<string, EquityKTrancheShadowReceipt>,
+) => {
+  if (supplied === undefined) return null
+  const freshSorted = [...fresh.values()].toSorted((a, b) => a.sessionDate.localeCompare(b.sessionDate))
+  const latestFresh = freshSorted.at(-1)
+  if (latestFresh !== undefined)
+    return {
+      freshness: 'fresh' as const,
+      freshSessions: fresh.size,
+      staleReceipts: supplied.length - fresh.size,
+      latestSessionDate: latestFresh.sessionDate,
+      latestTimestamp: latestFresh.timestamp,
+      latest: summarizeEquityKTrancheReceipt(latestFresh),
+    }
+  const latestStale = supplied.toSorted((a, b) => compareAt(a.timestamp, b.timestamp)).at(-1)
+  if (latestStale !== undefined)
+    return {
+      freshness: 'stale' as const,
+      freshSessions: 0,
+      staleReceipts: supplied.length,
+      latestSessionDate: latestStale.sessionDate,
+      latestTimestamp: latestStale.timestamp,
+      latest: null,
+    }
+  return {
+    freshness: 'missing' as const,
+    freshSessions: 0,
+    staleReceipts: 0,
+    latestSessionDate: null,
+    latestTimestamp: null,
+    latest: null,
+  }
+}
+
 const strategySymbolKey = (strategyName: string | null, symbol: string) =>
   `${strategyName === null ? 'null' : `id:${strategyName}`}\0${symbol}`
 
@@ -628,13 +692,30 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const receipts = yield* decode(input).pipe(
       Result.mapError((cause) => scorecardError('Invalid scorecard receipt or qualification schema', cause)),
     )
-    const fresh = ({ timestamp }: Macro) => daily === undefined || accountTradingDate(timestamp) === daily.date
+    const fresh = ({ timestamp }: { readonly timestamp: string }) =>
+      daily === undefined || accountTradingDate(timestamp) === daily.date
     const macroCore = receipts.macroCore.filter(fresh)
     const macroCanary = receipts.macroCanary.filter(fresh)
     const macroV3Supplied = receipts.macroV3
     if ((macroV3Supplied ?? []).some((row) => row.mode !== Mode.Shadow))
       return yield* fail('Macro V3 receipts must be shadow-only', { _tag: 'InvalidMacroV3Mode' })
     const macroV3 = (macroV3Supplied ?? []).filter(fresh)
+    const equityKTrancheSupplied = receipts.equityKTranche
+    const verifiedEquityKTranche: EquityKTrancheShadowReceipt[] = []
+    for (const row of equityKTrancheSupplied ?? []) {
+      const verified = yield* verifyEquityKTrancheShadowReceipt(row, 'equity K-tranche shadow receipt').pipe(
+        Result.mapError((cause) => scorecardError(cause.message, cause)),
+      )
+      yield* Result.try({
+        try: () => intradayInstantNanos(verified.timestamp),
+        catch: (cause) => scorecardError(`Invalid equity K-tranche shadow timestamp: ${verified.sessionDate}`, cause),
+      })
+      verifiedEquityKTranche.push(verified)
+    }
+    const equityKTranche = verifiedEquityKTranche.filter(
+      (row) =>
+        daily === undefined || (accountTradingDate(row.timestamp) === daily.date && row.sessionDate === daily.date),
+    )
     if (daily !== undefined) {
       const coreAccounts = new Set(macroCore.map((row) => row.reconciliation.account.id))
       if (
@@ -656,6 +737,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const cores = yield* index(macroCore, ({ executionSession }) => executionSession, 'macro ETF core')
     const canaries = yield* index(macroCanary, ({ executionSession }) => executionSession, 'macro canary')
     const v3s = yield* index(macroV3, ({ executionSession }) => executionSession, 'macro V3')
+    const ktranches = yield* index(equityKTranche, ({ sessionDate }) => sessionDate, 'equity K-tranche shadow')
     const sip = yield* index(receipts.sip ?? [], (receipt) => receipt.session.date, 'SIP shadow')
     const calendar = yield* index(receipts.qualification?.calendar ?? [], ({ date }) => date, 'registered calendar')
     const proofs = yield* index(receipts.qualification?.proofs ?? [], ({ date }) => date, 'PAPER proof')
@@ -695,6 +777,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         ...cores.keys(),
         ...canaries.keys(),
         ...v3s.keys(),
+        ...ktranches.keys(),
         ...sip.keys(),
       ]),
     ].sort()
@@ -710,6 +793,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       const core = cores.get(date)
       const canary = canaries.get(date)
       const v3 = v3s.get(date)
+      const ktranche = ktranches.get(date)
       const shadow = sip.get(date)
       const critical: string[] = []
       const missing: string[] = []
@@ -776,6 +860,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         macroCore: core === undefined ? null : { profile: core.profile, mode: core.mode, planSha256: core.planSha256 },
         macroCanary: canary === undefined ? null : { profile: 'O1', mode: canary.mode, planSha256: canary.planSha256 },
         macroV3: v3 === undefined ? null : summarizeMacroV3Receipt(v3),
+        equityKTranche: ktranche === undefined ? null : summarizeEquityKTrancheReceipt(ktranche),
         sip:
           shadow === undefined
             ? { gate: Gate.Incomplete, blockingChecks: ['Missing SIP shadow parity receipt'] }
@@ -848,6 +933,10 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         eodStrandedCount: count('eodStrandedCount'),
       },
       macroV3: summarizeMacroV3(macroV3Supplied, v3s),
+      equityKTranche: summarizeEquityKTranche(
+        equityKTrancheSupplied === undefined ? undefined : verifiedEquityKTranche,
+        ktranches,
+      ),
       executionQuality: summarizeExecutionQuality(receipts.executionQuality),
       sessions: rows.map(({ net, adjusted, samples, ...row }) => ({
         ...row,
@@ -877,7 +966,7 @@ const ratio = (value: number | null) => (value === null ? '—' : value.toFixed(
 const centsDollars = (value: number) => `$${(value / 100).toFixed(2)}`
 
 export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
-  const { intraday, sessions, macroV3, executionQuality } = scorecard
+  const { intraday, sessions, macroV3, equityKTranche, executionQuality } = scorecard
   const slips = intraday.slippage
   const macroV3Line =
     macroV3 === null
@@ -888,6 +977,16 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
           ]
         : [
             `- Macro V3 shadow (${macroV3.freshness}, session ${macroV3.latest.executionSession}): equity ${centsDollars(macroV3.latest.equityCents)}, budget ${centsDollars(macroV3.latest.budgetCents)}, ${macroV3.latest.positionCount} broker positions / ${macroV3.latest.targetPositions.length} target sleeves, expected turnover ${pct(macroV3.latest.expectedTurnover)} (sleeve ${pct(macroV3.latest.expectedSleeveTurnover)}), vol scale ${macroV3.latest.volatilityScale.toFixed(3)}.`,
+          ]
+  const equityKTrancheLine =
+    equityKTranche === null
+      ? []
+      : equityKTranche.latest === null
+        ? [
+            `- Equity K-tranche shadow: ${equityKTranche.freshness} (fresh sessions: ${equityKTranche.freshSessions}, stale receipts: ${equityKTranche.staleReceipts}).`,
+          ]
+        : [
+            `- Equity K-tranche shadow (${equityKTranche.freshness}, ${equityKTranche.latest.experimentId}, session ${equityKTranche.latest.sessionDate}, ${equityKTranche.latest.trancheState} ${equityKTranche.latest.priorTrancheCount}/${equityKTranche.latest.targetTrancheCount}): budget ${centsDollars(equityKTranche.latest.capitalBudgetCents)}, gross ${dollars(equityKTranche.latest.grossNotionalMicros)}, net ${dollars(equityKTranche.latest.netNotionalMicros)}, ${equityKTranche.latest.longCount}L/${equityKTranche.latest.shortCount}S (${equityKTranche.latest.targetCount} targets).`,
           ]
   const eqLine =
     executionQuality === null
@@ -904,6 +1003,7 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
     `- B0 round-trip slippage: ${bp(slips.medianBps)} median / ${bp(slips.meanBps)} mean bp (n=${slips.samples}); median gate ≤ ${slips.promotionBps} bp, research breakeven ${slips.breakevenBps.toFixed(2)} bp (median / mean: ${breakeven(slips.medianBelowBreakeven)} / ${breakeven(slips.meanBelowBreakeven)}).`,
     `- Observed anomalies (${scorecard.observedAuditSessions} audited sessions): ${intraday.gapThroughCount} stop-limit gap-through, ${intraday.noAdmissibleCutCount} NO_ADMISSIBLE_CUT, ${intraday.eodStrandedCount} stranded at EOD.`,
     ...macroV3Line,
+    ...equityKTrancheLine,
     ...eqLine,
     ...scorecard.blockingReasons.map((reason) => `- Blocker: ${reason}`),
     '',

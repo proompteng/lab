@@ -1514,6 +1514,81 @@ describe('codex app-server runner adapter', () => {
     },
   )
 
+  it('copies version-matched shared ox-tools per job without clobbering existing binaries or linking mismatches', async () => {
+    const { dir, runPath, logPath } = await makeRunFiles()
+    const cwd = join(dir, 'lab')
+    const cacheRoot = join(dir, 'shared')
+    const oxSlot = join(cacheRoot, 'ox-tools.0')
+    await mkdir(join(oxSlot, 'node_modules/oxfmt/bin'), { recursive: true })
+    await mkdir(join(oxSlot, 'node_modules/oxlint/bin'), { recursive: true })
+    await writeFile(join(oxSlot, 'node_modules/oxfmt/bin/oxfmt'), '#!/usr/bin/env node\n// shared-oxfmt\n')
+    await writeFile(join(oxSlot, 'node_modules/oxlint/bin/oxlint'), '#!/usr/bin/env node\n// shared-oxlint\n')
+    await writeFile(join(oxSlot, '.key'), '0.48.0 1.63.0\n')
+    await symlink('ox-tools.0', join(cacheRoot, 'ox-tools'))
+    await writeFile(
+      runPath,
+      JSON.stringify({ vcs: { repository: 'proompteng/lab', cloneBaseUrl: 'https://github.com' } }),
+    )
+
+    await runCodexAppServerAdapter(
+      { provider: 'codex-runner', payloads: { eventFilePath: runPath }, artifacts: { logPath } },
+      { cwd, prompt: NORMALIZED_PROMPT },
+      {
+        sharedCachePath: cacheRoot,
+        runCommand: async (command, args) => {
+          if (command === 'git' && args[0] === 'checkout') {
+            await mkdir(join(cwd, 'node_modules/.bin'), { recursive: true })
+            await writeFile(
+              join(cwd, 'bun.lock'),
+              '{"packages":{"oxfmt":["oxfmt@0.48.0"],"oxlint":["oxlint@1.63.0"]}}\n',
+            )
+            await writeFile(join(cwd, 'node_modules/.bin/oxlint'), '#!/usr/bin/env node\n// workspace-local\n')
+          }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+        createClient: () => ({
+          runTurnStream: async () => ({ stream: makeStream(), turnId: 'turn-1', threadId: 'thread-1' }),
+        }),
+      },
+    )
+
+    // Deleting the shared DaemonSet slot must not break the running job's private copy.
+    await rm(oxSlot, { recursive: true, force: true })
+    expect(await readlink(join(cwd, 'node_modules/.bin/oxfmt'))).toBe(
+      join(cwd, 'node_modules/.agents-ox-tools/oxfmt/bin/oxfmt'),
+    )
+    expect(await readFile(join(cwd, 'node_modules/.bin/oxfmt'), 'utf8')).toContain('shared-oxfmt')
+    expect(await readFile(join(cwd, 'node_modules/.bin/oxlint'), 'utf8')).toContain('workspace-local')
+
+    // Mismatched lockfile versions must stay unlinked so bunx resolves the workspace version.
+    const mismatchCwd = join(dir, 'lab-mismatch')
+    await mkdir(join(oxSlot, 'node_modules/oxfmt/bin'), { recursive: true })
+    await writeFile(join(oxSlot, 'node_modules/oxfmt/bin/oxfmt'), '#!/usr/bin/env node\n// shared-oxfmt\n')
+    await writeFile(join(oxSlot, '.key'), '0.48.0 1.63.0\n')
+    await runCodexAppServerAdapter(
+      { provider: 'codex-runner', payloads: { eventFilePath: runPath }, artifacts: { logPath } },
+      { cwd: mismatchCwd, prompt: NORMALIZED_PROMPT },
+      {
+        sharedCachePath: cacheRoot,
+        runCommand: async (command, args) => {
+          if (command === 'git' && args[0] === 'checkout') {
+            await mkdir(mismatchCwd, { recursive: true })
+            await writeFile(
+              join(mismatchCwd, 'bun.lock'),
+              '{"packages":{"oxfmt":["oxfmt@0.49.0"],"oxlint":["oxlint@1.64.0"]}}\n',
+            )
+          }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+        createClient: () => ({
+          runTurnStream: async () => ({ stream: makeStream(), turnId: 'turn-1', threadId: 'thread-1' }),
+        }),
+      },
+    )
+    expect(existsSync(join(mismatchCwd, 'node_modules/.bin/oxfmt'))).toBe(false)
+    expect(existsSync(join(mismatchCwd, 'node_modules/.agents-ox-tools'))).toBe(false)
+  })
+
   it('writes failed status and throws a typed input error when run payload JSON is invalid', async () => {
     const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, '{bad-json', 'utf8')
