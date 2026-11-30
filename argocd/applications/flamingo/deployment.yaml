@@ -66,7 +66,9 @@ spec:
             - --safetensors-load-strategy
             - eager
             - --moe-backend
-            - marlin
+            - b12x
+            - --linear-backend
+            - b12x
             - --engram-config
             - '{"cpu_offload":true}'
             - --max-num-seqs
@@ -92,6 +94,8 @@ spec:
               value: /models/huggingface
             - name: VLLM_CACHE_ROOT
               value: /models/vllm
+            - name: VLLM_B12X_MOE_FP4_FORCE_A16
+              value: "1"
             - name: VLLM_LOGGING_LEVEL
               value: INFO
           ports:
