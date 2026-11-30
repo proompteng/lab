@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import statistics
 import time
 from contextlib import nullcontext
 from functools import partial
@@ -143,7 +144,46 @@ def episode_indices(first, hierarchical, end):
     return window, decisions, local_decisions, rows
 
 
-def run_step(model, arm, features, g, inputs, macro, end, first, dtype, *, encode=embed):
+def portfolio_loss(scores, basis, risk, active, overnight, intraday, quoted, gaps, nuisance, macro):
+    targets = tranche_targets(scores, basis, risk, active, 1)
+    net, turnover = exact_episode(targets, overnight, intraday, quoted, gaps)
+    sharpe = net.mean(0) / net.std(0).clamp_min(1e-6)
+    loss = -net.log1p().mean() - 0.002 * sharpe.mean() + 0.0001 * turnover.mean()
+    if nuisance is not None:
+        exposure = (targets[..., None] * nuisance).sum(-2)
+        centered = net - net.mean(0)
+        m = macro - macro.mean(0)
+        corr = (centered * m).sum(0) / (centered.norm(dim=0) * m.norm(dim=0)).clamp_min(1e-8)
+        loss = loss + 0.001 * exposure.square().mean() + 0.0005 * corr.square().mean()
+    return loss
+
+
+class PortfolioTiming:
+    """CUDA event nodes measure the score-to-loss region in the captured optimizer graph."""
+
+    def __init__(self):
+        self.fwd_start, self.fwd_end, self.bwd_start, self.bwd_end = (
+            torch.cuda.Event(enable_timing=True, external=True) for _ in range(4)
+        )
+
+    def forward(self, scores):
+        def finish_backward(_grad):
+            self.bwd_end.record()
+
+        scores.register_hook(finish_backward)
+        self.fwd_start.record()
+
+    def backward(self):
+        self.fwd_end.record()
+        self.bwd_start.record()
+
+    def read(self):
+        return self.fwd_start.elapsed_time(self.fwd_end), self.bwd_start.elapsed_time(self.bwd_end)
+
+
+def run_step(
+    model, arm, features, g, inputs, macro, end, first, dtype, *, encode=embed, loss_fn=portfolio_loss, timing=None
+):
     window, decisions, local_decisions, rows = episode_indices(first, model.hierarchical, end)
     if model.hierarchical:
         local = type(features)(
@@ -157,19 +197,12 @@ def run_step(model, arm, features, g, inputs, macro, end, first, dtype, *, encod
         em = encode(model, local, 0, stop, training=True)
         scores = model.score(em, eligible, local_decisions).reshape(TRANCHES, len(first), -1)
     basis, risk, active = g.basis[decisions].float(), g.risk[decisions].float(), g.admitted[decisions]
-    targets = tranche_targets(scores, basis, risk, active, 1)
     o, i, q, days = inputs
-    net, turnover = exact_episode(targets, o[rows].float(), i[rows].float(), q[rows], days[rows - 1])
-    sharpe = net.mean(0) / net.std(0).clamp_min(1e-6)
-    loss = -net.log1p().mean() - 0.002 * sharpe.mean() + 0.0001 * turnover.mean()
-    if arm == ARMS[2]:
-        exposure = (targets[..., None] * g.nuisance[decisions].float()).sum(-2)
-        m = macro[rows].float()
-        centered = net - net.mean(0)
-        m = m - m.mean(0)
-        corr = (centered * m).sum(0) / (centered.norm(dim=0) * m.norm(dim=0)).clamp_min(1e-8)
-        loss = loss + 0.001 * exposure.square().mean() + 0.0005 * corr.square().mean()
-    return loss
+    opening = (o[rows].float(), i[rows].float(), q[rows], days[rows - 1])
+    penalty = (g.nuisance[decisions].float(), macro[rows].float()) if arm == ARMS[2] else (None, None)
+    if timing is not None:
+        timing.forward(scores)
+    return loss_fn(scores, basis, risk, active, *opening, *penalty)
 
 
 MIN_TRAIN_INDEX = 100
@@ -194,8 +227,10 @@ def train_one(
     *,
     profile=False,
     encode=embed,
+    loss_fn=portfolio_loss,
     budget=WINDOW_CUDA_SECONDS,
     range_label=None,
+    time_portfolio=False,
 ):
     device = features.slots.device
     torch.manual_seed(seed)
@@ -208,15 +243,17 @@ def train_one(
     rng = np.random.default_rng(seed)
     seconds, stage_steps, stage_events, stage_graphs = 0.0, [], [], []
     kernels = []
-    step = partial(run_step, model, arm, features, g, inputs, macro, dtype=dtype, encode=encode)
+    step = partial(run_step, model, arm, features, g, inputs, macro, dtype=dtype, encode=encode, loss_fn=loss_fn)
     start, stop = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     stream = torch.cuda.Stream(device=device)
 
-    def train_step(end, starts, cursor):
+    def train_step(end, starts, cursor, timing=None):
         # All replay-dependent state lives on CUDA. Only the learning rate and the queued count are set by the host.
         first = starts.index_select(0, cursor).squeeze(0)
         cursor.add_(1)
-        loss = step(end, first)
+        loss = step(end, first, timing=timing)
+        if timing is not None:
+            timing.backward()
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -260,10 +297,12 @@ def train_one(
         optimizer.zero_grad(set_to_none=True)
         wall = time.monotonic()
         graph = torch.cuda.CUDAGraph()
+        timing = PortfolioTiming() if time_portfolio else None
         with torch.cuda.graph(graph, stream=stream):
-            loss = train_step(end, starts, cursor)
+            loss = train_step(end, starts, cursor, timing=timing)
         capture_wall = time.monotonic() - wall
         duration, steps, per_step = 0.0, 0, max(1e-4, eager_step)
+        portfolio_forward, portfolio_backward = [], []
         region = torch.cuda.nvtx.range(f"alpha62:{range_label}:{arm}:{end}") if range_label else nullcontext()
         with region:
             while duration < budget:
@@ -283,6 +322,10 @@ def train_one(
                 elapsed = start.elapsed_time(stop) / 1000
                 duration, steps = duration + elapsed, steps + n
                 per_step = 0.75 * per_step + 0.25 * (elapsed / n)
+                if timing is not None:
+                    fwd, bwd = timing.read()
+                    portfolio_forward.append(fwd)
+                    portfolio_backward.append(bwd)
         if not torch.isfinite(loss).item():
             raise ValueError(f"nonfinite {arm}/{seed} loss at refit {end}")
         updates = int((optimizer.state[params[0]]["step"] - prior_updates).item())
@@ -301,6 +344,12 @@ def train_one(
                 "graph_setup_seconds": capture_wall,
             }
         )
+        if timing is not None:
+            stage_graphs[-1]["portfolio_timing"] = {
+                "samples": len(portfolio_forward),
+                "forward_ms": statistics.median(portfolio_forward),
+                "backward_ms": statistics.median(portfolio_backward),
+            }
         print(
             f"{time.time():.0f} fit {arm} {seed} end={end} graph_updates={updates} cuda_seconds={duration:.2f} "
             f"eager_ms={eager_step * 1000:.2f} graph_ms={duration * 1000 / steps:.2f}",

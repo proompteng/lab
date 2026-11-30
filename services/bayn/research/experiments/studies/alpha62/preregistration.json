@@ -66,6 +66,42 @@
       "replication": "ALPHA-62-CUDA-GRAPH",
       "schema": "bayn.research.alpha62.compute-replication.v1",
       "sealed_looks": 0
+    },
+    "ALPHA-62-PORTFOLIO-FUSION": {
+      "activation_profile_index_sha256": "6064ca570e364dec2d760110ca7f825348cb4449afb6a1ecfc8d38c017c540c5",
+      "authority_state": "OBSERVE",
+      "change": "Compile only the unchanged score-to-loss portfolio region with TorchInductor fullgraph, with static shapes and no inner CUDA Graph. Use the same 10-day retained activation encoder in both arms of this comparison, the same causal draws, and the unchanged CUDA Graph AdamW step.",
+      "disposition": "No new economic fit selection. Do not start a long repeat unless all three arms qualify under the unchanged direct Tensor Active rule.",
+      "ends": [252, 378, 535],
+      "hardware": {
+        "accepted_accelerators": ["H100", "G4", "A100", "L4"],
+        "attribution": "External CUDA events inside the optimizer graph separately time score-to-loss and loss-to-score-gradient. Report cold compilation separately. NVTX whole-replay ranges still determine direct Tensor Active qualification.",
+        "final_minimum_seconds": 1200,
+        "frequency_hz": 20,
+        "measured_region": "NVTX range around timed CUDA Graph replays; no warmup/inference/profiler workload.",
+        "minimum_samples_per_complete_second": 16,
+        "qualification": "A variant warrants a long saturation qualification only if numerical parity holds and at least 90% of complete sampled seconds in each arm/window meet the direct Tensor Active threshold.",
+        "source": "Nsight Systems device Tensor Active (not SM activity or Turing FP16+Tensor).",
+        "tensor_active_threshold_percent": 90
+      },
+      "input_sha256": {
+        "companions.npz": "f40d2d7f59577c0ac9abf8fa83e9bdf5874fe0687ded2ac7e3f8781fdda3faef",
+        "equity.npz": "d17c82a1a34a0353c7593af8826043e685373e3612abf0380bd36948a6292d01"
+      },
+      "parity": {
+        "maximum_absolute_loss_difference": 2e-6,
+        "maximum_relative_l2_gradient_difference": 0.01
+      },
+      "plan": [
+        ["sip_hier_transformer_k4", ["retained", "fused"]],
+        ["sip_decomp_overnight_vpin_k4", ["fused", "retained"]],
+        ["sip_ensemble_alpha58_ortho_k4", ["retained", "fused"]]
+      ],
+      "replication": "ALPHA-62-PORTFOLIO-FUSION",
+      "schema": "bayn.research.alpha62.portfolio-fusion.v1",
+      "sealed_looks": 0,
+      "seed": 42,
+      "window_cuda_event_seconds": 8
     }
   },
   "study": {

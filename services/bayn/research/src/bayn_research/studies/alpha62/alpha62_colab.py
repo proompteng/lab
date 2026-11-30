@@ -30,6 +30,7 @@ from bayn_research.studies.alpha62.alpha62_protocol import (
     ARCHIVE_SHA,
     ARMS,
     EXPERIMENT,
+    FUSION_REPEAT,
     INPUT_HASHES,
     LAST,
     PRIMARY,
@@ -81,10 +82,12 @@ STUDY = Study(
 )
 ACTIVATION_PROFILE = replace(
     STUDY,
+    experiment=ACTIVATION_REPEAT,
     sources=(*STUDY.sources, f"{MODULE}/alpha62_activation_profile.py"),
     worker_module="bayn_research.studies.alpha62.alpha62_activation_profile",
     outputs=("gpu.json", "progress.log", "tensor.csv"),
 )
+FUSION_PROFILE = replace(ACTIVATION_PROFILE, experiment=FUSION_REPEAT)
 
 
 def checked_registration():
@@ -96,7 +99,7 @@ def checked_registration():
 
 def bind(work, *, study=STUDY):
     document = checked_registration()
-    repeat = ACTIVATION_REPEAT if study is ACTIVATION_PROFILE else REPEAT
+    repeat = REPEAT if study is STUDY else study.experiment
     reg = registration_bytes(document["study"])
     annex = registration_bytes(document["execution_annexes"][repeat])
     load(work)
@@ -260,7 +263,7 @@ async def run_colab(work: Path, output: Path, *, study=STUDY):
                 workload,
                 call,
                 courtesy_seconds=WAIT_SECONDS,
-                allowed_specs=set(SPEC_ORDER),
+                allowed_specs={spec for spec in SPEC_ORDER if study is not FUSION_PROFILE or spec[0] != "T4"},
                 max_wait_seconds=WAIT_LIMIT,
             )
         except asyncio.CancelledError:
@@ -279,7 +282,7 @@ async def run_colab(work: Path, output: Path, *, study=STUDY):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "run", "activation-profile"))
+    parser.add_argument("command", choices=("prepare", "run", "activation-profile", "portfolio-profile"))
     parser.add_argument("work", type=Path)
     opt = parser.parse_args()
     work = opt.work.resolve()
@@ -287,8 +290,10 @@ def main():
         prepare(work)
     elif opt.command == "run":
         asyncio.run(run_colab(work, work / "cuda"))
-    else:
+    elif opt.command == "activation-profile":
         asyncio.run(run_colab(work, work / "activation-profile", study=ACTIVATION_PROFILE))
+    else:
+        asyncio.run(run_colab(work, work / "portfolio-profile", study=FUSION_PROFILE))
 
 
 if __name__ == "__main__":

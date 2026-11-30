@@ -32,12 +32,18 @@ INPUT_HASHES = {
 MAX_WINDOW_UPDATES, CAPTURE_GROUP = 32_768, 32
 MIN_BUSY_SAMPLES, BUSY_THRESHOLD = 1200, 90
 ACTIVATION_REPEAT = "ALPHA-62-ACTIVATION-PROFILE"
+FUSION_REPEAT = "ALPHA-62-PORTFOLIO-FUSION"
 PROFILE_HZ, PROFILE_WINDOW_SECONDS = 20, 8
 PROFILE_MODES = ("checkpointed", "retained", "packed")
 PROFILE_PLAN = (
     (ARMS[0], PROFILE_MODES),
     (ARMS[1], PROFILE_MODES[:1]),
     (ARMS[2], PROFILE_MODES[::-1]),
+)
+FUSION_PLAN = (
+    (ARMS[0], ("retained", "fused")),
+    (ARMS[1], ("fused", "retained")),
+    (ARMS[2], ("retained", "fused")),
 )
 
 # Fixed issuer groups for exclusion stress, not historical GICS inputs or portfolio constraints.
@@ -198,10 +204,45 @@ def activation_registration():
     }
 
 
+def fusion_registration():
+    return {
+        "schema": "bayn.research.alpha62.portfolio-fusion.v1",
+        "replication": FUSION_REPEAT,
+        "input_sha256": INPUT_HASHES,
+        "activation_profile_index_sha256": "6064ca570e364dec2d760110ca7f825348cb4449afb6a1ecfc8d38c017c540c5",
+        "change": "Compile only the unchanged score-to-loss portfolio region with TorchInductor fullgraph, "
+        "with static shapes and no inner CUDA Graph. Use the same 10-day retained activation encoder in both "
+        "arms of this comparison, the same causal draws, and the unchanged CUDA Graph AdamW step.",
+        "plan": [[arm, list(modes)] for arm, modes in FUSION_PLAN],
+        "seed": SEEDS[0],
+        "ends": list(PRETRAIN_ENDS),
+        "window_cuda_event_seconds": PROFILE_WINDOW_SECONDS,
+        "parity": {
+            "maximum_absolute_loss_difference": 2e-6,
+            "maximum_relative_l2_gradient_difference": 0.01,
+        },
+        "hardware": {
+            **activation_registration()["hardware"],
+            "accepted_accelerators": ["H100", "G4", "A100", "L4"],
+            "attribution": "External CUDA events inside the optimizer graph separately time score-to-loss "
+            "and loss-to-score-gradient. Report cold compilation separately. NVTX whole-replay ranges "
+            "still determine direct Tensor Active qualification.",
+        },
+        "disposition": "No new economic fit selection. Do not start a long repeat unless all three arms "
+        "qualify under the unchanged direct Tensor Active rule.",
+        "sealed_looks": 0,
+        "authority_state": "OBSERVE",
+    }
+
+
 def registration_document():
     return {
         "study": registration(),
-        "execution_annexes": {REPEAT: compute_registration(), ACTIVATION_REPEAT: activation_registration()},
+        "execution_annexes": {
+            REPEAT: compute_registration(),
+            ACTIVATION_REPEAT: activation_registration(),
+            FUSION_REPEAT: fusion_registration(),
+        },
     }
 
 

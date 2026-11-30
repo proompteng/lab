@@ -38,7 +38,13 @@ from bayn_research.validation.portfolio import OpeningReplay
 
 torch = pytest.importorskip("torch")
 from bayn_research.studies.alpha62.alpha62_activation_profile import ENCODERS, measurements  # noqa: E402
-from bayn_research.studies.alpha62.alpha62_fit import admitted_starts, draw_starts, episode_indices, train  # noqa: E402
+from bayn_research.studies.alpha62.alpha62_fit import (  # noqa: E402
+    admitted_starts,
+    draw_starts,
+    episode_indices,
+    portfolio_loss,
+    train,
+)
 from bayn_research.studies.alpha62.alpha62_microstructure import (  # noqa: E402
     Microstructure,
     exact_episode,
@@ -309,6 +315,46 @@ def test_training_has_no_cpu_fallback():
     features = microstructure(tape, tape.moves // 2, torch.zeros(len(tape.dates)), torch.device("cpu"))
     with pytest.raises(RuntimeError, match="no CPU training path"):
         train(None, features, None, torch.bfloat16)
+
+
+def test_portfolio_loss_compiles_as_one_graph_and_preserves_the_score_gradient():
+    # A synthetic accounting/gradient check, not model training or a CPU fallback.
+    rng = torch.Generator().manual_seed(62)
+    batch, names = 2, len(STOCKS)
+    days = STAGGER * TRANCHES
+
+    def noise(*shape):
+        return torch.randn(*shape, generator=rng)
+
+    risk = 0.02 + 0.001 * noise(TRANCHES, batch, names)
+    eligible = torch.ones_like(risk, dtype=torch.bool)
+    eligible[:, :, -3:] = False
+    basis = neutral_basis(eligible, noise(*risk.shape), noise(*risk.shape))
+    quoted = torch.ones(days, batch, names, dtype=torch.bool)
+    quoted[0, 0, :10] = False  # The first basket must wait for the whole order to be executable.
+    quoted[STAGGER, 1, :10] = False
+    args = (
+        basis,
+        risk,
+        eligible,
+        1 + noise(days, batch, names) * 0.007,
+        1 + noise(days, batch, names) * 0.007,
+        quoted,
+        torch.ones(days, batch, dtype=torch.int64),
+        noise(*risk.shape, 2) * 0.1,
+        noise(days, batch) * 0.01,
+    )
+    # Verify a complete forward/backward graph without requiring GPU compiler tooling locally.
+    compiled = torch.compile(portfolio_loss, backend="aot_eager", dynamic=False, fullgraph=True)
+    scores = noise(*risk.shape).requires_grad_()
+    value = portfolio_loss(scores, *args)
+    grad = torch.autograd.grad(value, scores)[0]
+    other = compiled(scores, *args)
+    other_grad = torch.autograd.grad(other, scores)[0]
+    assert torch.isfinite(value) and grad.abs().max() > 0
+    assert torch.count_nonzero(grad[..., -3:]) == 0
+    torch.testing.assert_close(other, value, atol=1e-7, rtol=1e-5)
+    torch.testing.assert_close(other_grad, grad, atol=1e-7, rtol=1e-5)
 
 
 def test_receipt_binds_compact_result_members_and_exact_cleanup(tmp_path):

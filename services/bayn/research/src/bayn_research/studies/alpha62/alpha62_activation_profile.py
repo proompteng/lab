@@ -1,4 +1,4 @@
-"""Measure ALPHA-62 graph replays with retained or packed encoder activations on stock tape only."""
+"""Measure ALPHA-62 optimizer variants on the pinned stock tape."""
 
 from __future__ import annotations
 
@@ -19,18 +19,26 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from bayn_research.studies.alpha62.alpha62_fit import draw_starts, embed, opening_inputs, run_step, train_one
+from bayn_research.studies.alpha62.alpha62_fit import (
+    draw_starts,
+    embed,
+    opening_inputs,
+    portfolio_loss,
+    run_step,
+    train_one,
+)
 from bayn_research.studies.alpha62.alpha62_microstructure import Microstructure, geometry, microstructure
 from bayn_research.studies.alpha62.alpha62_protocol import (
+    ACTIVATION_REPEAT,
     ARMS,
     BUSY_THRESHOLD,
+    FUSION_REPEAT,
     PRETRAIN_ENDS,
     PRIMARY,
     PROFILE_HZ,
-    PROFILE_PLAN,
-    PROFILE_WINDOW_SECONDS,
     SEEDS,
     activation_registration,
+    fusion_registration,
 )
 from bayn_research.studies.alpha62.alpha62_sip import load
 from bayn_research.studies.alpha62.alpha62_worker import configure_cuda, verify_inputs, write_json
@@ -106,21 +114,37 @@ def measurements(database, raw_file, keys):
         return tensor[0][2] if tensor else None, results
 
 
-def parity(arm, modes, features, geo, inputs, macro, device, dtype):
+def variants(protocol):
+    chosen = {mode for _arm, modes in protocol["plan"] for mode in modes}
+    configured = {name: {"encode": encode} for name, encode in ENCODERS.items() if name in chosen}
+    if "fused" in chosen:
+        configured["fused"] = {
+            "encode": ENCODERS["retained"],
+            "loss_fn": torch.compile(
+                portfolio_loss, backend="inductor", fullgraph=True, dynamic=False, options={"triton.cudagraphs": False}
+            ),
+        }
+    return configured
+
+
+def parity(arm, modes, reference, implementations, features, geo, inputs, macro, device, dtype):
     torch.manual_seed(SEEDS[0])
     model = Microstructure(arm).to(device)
     params = tuple(model.parameters())
     rng = np.random.default_rng(SEEDS[0])
     comparisons = []
     for end in PRETRAIN_ENDS:
-        first = torch.as_tensor(draw_starts(rng, end, 1), device=device)
+        first = torch.as_tensor(draw_starts(rng, end, 1 if model.hierarchical else 32), device=device)
         solve = partial(run_step, model, arm, features, geo, inputs, macro, end, first, dtype)
-        loss = solve(encode=embed)
+        loss = solve(**implementations[reference])
         ref = torch.cat([value.flatten() for value in torch.autograd.grad(loss, params)])
         denom = ref.norm().clamp_min(1e-12)
         for mode in modes:
-            trial_loss = solve(encode=ENCODERS[mode])
+            torch.cuda.synchronize()
+            start = time.monotonic()
+            trial_loss = solve(**implementations[mode])
             jac = torch.cat([value.flatten() for value in torch.autograd.grad(trial_loss, params)])
+            torch.cuda.synchronize()
             comparisons.append(
                 {
                     "mode": mode,
@@ -129,13 +153,26 @@ def parity(arm, modes, features, geo, inputs, macro, device, dtype):
                     "loss_abs_error": (trial_loss - loss).abs().item(),
                     "grad_relative_l2_error": ((jac - ref).norm() / denom).item(),
                     "reference_gradient_l2": denom.item(),
+                    "forward_backward_wall_seconds": time.monotonic() - start,
                 }
             )
     return comparisons
 
 
-def measure(root):
+def protocol_for(repeat):
+    if repeat == ACTIVATION_REPEAT:
+        return activation_registration()
+    if repeat == FUSION_REPEAT:
+        return fusion_registration()
+    raise ValueError(f"unknown ALPHA-62 profile: {repeat}")
+
+
+def measure(root, repeat):
     device, gpu, dtype = configure_cuda()
+    protocol = protocol_for(repeat)
+    is_fusion = repeat == FUSION_REPEAT
+    reference = "retained" if is_fusion else "checkpointed"
+    implementations = variants(protocol)
     print(f"{gpu.name} / {dtype}; measuring pinned SIP CUDA optimizer replays", flush=True)
     data = load(root)
     macro = torch.as_tensor(data.baseline[:, 1], device=device)
@@ -143,12 +180,15 @@ def measure(root):
     geo = geometry(torch.as_tensor(data.bars, device=device), torch.as_tensor(data.spy, device=device), macro)
     inputs = opening_inputs(OpeningReplay(data.dates, data.bars), device)
     traces, comparisons = [], []
-    for arm, modes in PROFILE_PLAN:
+    for arm, modes in protocol["plan"]:
         if len(modes) > 1:
+            print(f"Checking {arm} score-to-loss and gradient parity before profiling", flush=True)
             comparisons.extend(
                 parity(
                     arm,
-                    tuple(mode for mode in modes if mode != "checkpointed"),
+                    tuple(mode for mode in modes if mode != reference),
+                    reference,
+                    implementations,
                     features,
                     geo,
                     inputs,
@@ -168,9 +208,10 @@ def measure(root):
                 inputs,
                 macro,
                 dtype,
-                encode=ENCODERS[mode],
-                budget=PROFILE_WINDOW_SECONDS,
+                **implementations[mode],
+                budget=protocol["window_cuda_event_seconds"],
                 range_label=mode,
+                time_portfolio=is_fusion,
             )
             traces.append(trace | {"mode": mode, "peak_allocated_bytes": torch.cuda.max_memory_allocated(device)})
             del model
@@ -191,14 +232,18 @@ def measure(root):
 
 def run(root, binding):
     start = time.monotonic()
-    protocol = activation_registration()
+    repeat = binding["execution_repeat"]
+    protocol = protocol_for(repeat)
     verify_inputs(root, binding, protocol)
     if binding["input_sha256"] != protocol["input_sha256"] or binding["execution_repeat"] != protocol["replication"]:
         raise ValueError("activation profile must use the original development inputs and registered plan")
     nsys = shutil.which("nsys")
     if not nsys:
         raise RuntimeError("Colab runtime image has no Nsight Systems executable")
-    env = os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parents[3])}
+    env = os.environ | {
+        "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
+        "TORCHINDUCTOR_COMPILE_THREADS": "4",
+    }
     prefix = root / "activation"
     command = [
         nsys,
@@ -215,10 +260,11 @@ def run(root, binding):
         "-m",
         __name__,
         str(root),
+        repeat,
     ]
-    subprocess.run(command, env=env, check=True, timeout=420)
+    subprocess.run(command, env=env, check=True, timeout=840 if repeat == FUSION_REPEAT else 420)
     subprocess.run([nsys, "export", "-t", "sqlite", str(prefix.with_suffix(".nsys-rep"))], check=True, timeout=60)
-    keys = {replay_key(mode, arm, end) for arm, modes in PROFILE_PLAN for mode in modes for end in PRETRAIN_ENDS}
+    keys = {replay_key(mode, arm, end) for arm, modes in protocol["plan"] for mode in modes for end in protocol["ends"]}
     name, counters = measurements(prefix.with_suffix(".sqlite"), root / "tensor.csv", keys)
     write_json(
         root / "gpu.json",
@@ -240,4 +286,4 @@ def run(root, binding):
 
 
 if __name__ == "__main__":
-    measure(Path(sys.argv[1]))
+    measure(Path(sys.argv[1]), sys.argv[2])
