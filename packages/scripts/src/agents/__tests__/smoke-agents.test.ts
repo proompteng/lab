@@ -522,7 +522,7 @@ describe('scheduled AgentRun templates', () => {
         command: '/usr/local/bin/auto-ontology-mcp-bridge',
         required: false,
         startup_timeout_sec: 15,
-        tool_timeout_sec: 40,
+        tool_timeout_sec: 65,
         env_vars: ['AGENTS_MCP_IDENTITY_TOKEN_PATH'],
         env: {
           AUTO_ONTOLOGY_MCP_GATEWAY_URL: 'http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/mcp',

@@ -1,0 +1,45 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "46cfdb6292d03daa9e630f3d51474083088fec7f",
+  "referencedTables": [],
+  "verificationNote": "ALPHA-28 evaluated 10 fixed equity candidates across 2012 development sessions on Tesla T4. CPU parity and all 42 quote-deferred phases passed; zero sealed looks. Recursive verdict REJECT_CAPACITY; shadow lift -2.1415 bp per year. No live authority or catalog write.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha28-split-safe-net-payout",
+      "searchTerm": "cash_flow_net_payout",
+      "description": "Use explicit same-duration filed USD repurchases plus dividends minus issuance, divided by assets, for split-safe net payout. Keep legal issuers separate and leave omitted cash-flow legs missing.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/46cfdb6292d03daa9e630f3d51474083088fec7f/services/bayn/research/src/bayn_research/data/xbrl_payout.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha28-quote-deferred-phase-stress",
+      "searchTerm": "quote_deferred_equity_stress",
+      "description": "If a held or targeted name lacks a genuine open, defer the request rather than using a substitute quote. Include every offset in the phase-average stress and audit market-open order prefixes against later price shocks.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/46cfdb6292d03daa9e630f3d51474083088fec7f/services/bayn/research/src/bayn_research/experiments/run_alpha28.py",
+        "https://github.com/proompteng/lab/blob/46cfdb6292d03daa9e630f3d51474083088fec7f/services/bayn/research/src/bayn_research/validation/portfolio.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha28-sip-security-identity",
+      "searchTerm": "sip_ticker_identity",
+      "description": "Validate the date a security actually traded before admitting historical bars keyed by its ticker. A reused ticker cannot carry inventory into a different issuer. Archive the rejected replay and rerun the same registered family after correcting identity.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/46cfdb6292d03daa9e630f3d51474083088fec7f/services/bayn/research/src/bayn_research/data/alpha28.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "retrospective-recursive-discovery",
+      "searchTerm": "retrospective_recursive_discovery",
+      "description": "Retrospective-only recursive diagnostics verify the committed cohort context without admitting a new member or using prospective evidence. Their decisions never confer execution or capital authority.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/46cfdb6292d03daa9e630f3d51474083088fec7f/services/bayn/src/research/recursive-discovery.ts"
+      ]
+    }
+  ]
+}

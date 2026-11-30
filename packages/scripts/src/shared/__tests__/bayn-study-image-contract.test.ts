@@ -10,6 +10,7 @@ const dailyBundles = [
   'run-macro-etf-core-rebalance',
   'run-macro-canary-etf-rebalance',
   'run-macro-v3-rebalance',
+  'run-equity-ktranche-shadow',
   'bayn-daily-scorecard',
 ] as const
 const temporary: string[] = []

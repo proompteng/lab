@@ -1,0 +1,110 @@
+{
+  "schema": "bayn.alpha33.preregistration.v1",
+  "experiment_id": "ALPHA-33",
+  "hypothesis": "Lagged sector-bellwether and off-diagonal cross-firm returns predict net US equity spillover.",
+  "sector_manifest_sha256": "ffaa9d30d69d38307f69ec77f07c12cdd82c7407131a110bc3b88421b0f1676e",
+  "data": {
+    "pack_sha256": "1908634610ef2fa1c50ee2069a0a2f95f63fd9e5a29dfd8cd04cc5f9762aa5f3",
+    "equities_sha256": "ac1bd3eaa0e79692f71987edf0973efd98757c5106ab5801d5efb3eb0fe2b53b",
+    "reference_adv_usd": 313218205
+  },
+  "session_scope": {
+    "first": "2016-01-04",
+    "last": "2023-12-29",
+    "sessions": 2012,
+    "symbols": 138,
+    "sectors": 11,
+    "crypto": 0,
+    "sealed_looks": 0
+  },
+  "strategy_sha256": "cdb17ae106fd091b7b982a125164a94841e77ad59b61ef719b94f23f429913ad",
+  "workload_sha256": "f3f9ecfa158620c597693cec849a8673812886caa434a88dfa03f0af371aab14",
+  "trial_ids": [
+    "combined-R10-dollar_beta",
+    "combined-R10-sector_beta",
+    "combined-R21-dollar_beta",
+    "combined-R21-sector_beta",
+    "leader_follower-R10-dollar_beta",
+    "leader_follower-R10-sector_beta",
+    "leader_follower-R21-dollar_beta",
+    "leader_follower-R21-sector_beta",
+    "sparse_cross_graph-R10-dollar_beta",
+    "sparse_cross_graph-R10-sector_beta",
+    "sparse_cross_graph-R21-dollar_beta",
+    "sparse_cross_graph-R21-sector_beta"
+  ],
+  "selected": "combined-R21-sector_beta",
+  "selection": "Fixed ex ante. Combine the independent mechanisms with equal risk-unit scores and use the slower, sector-neutral book.",
+  "fixed": {
+    "momentum_sessions": 5,
+    "liquidity_and_beta_sessions": 60,
+    "garman_klass_sessions": 20,
+    "ridge_labels": 252,
+    "min_fit_pairs": 60,
+    "ridge_per_pair": 0.25,
+    "max_incoming_edges": 8,
+    "max_diagonal_variance_share": 0.1,
+    "l1_turnover_band": 0.1,
+    "warmup_sessions": 258,
+    "cost_bps": [0, 2, 5, 10, 15],
+    "annual_short_borrow": 0.005,
+    "cpcv": {
+      "groups": 6,
+      "test_groups": 3,
+      "purge_sessions": 20,
+      "embargo_sessions": 5
+    },
+    "quote_policy": "Defer entire pending rebalance until all held and targeted names are quoted at the open."
+  },
+  "formal": {
+    "one_way_slippage_bps": 5,
+    "impact_coefficient_bps": 10,
+    "target_aum_usd": 250000,
+    "cohort": {
+      "cohortId": "bayn-alpha33.dev",
+      "memberIds": [
+        "combined-R10-dollar_beta",
+        "combined-R10-sector_beta",
+        "combined-R21-dollar_beta",
+        "combined-R21-sector_beta",
+        "leader_follower-R10-dollar_beta",
+        "leader_follower-R10-sector_beta",
+        "leader_follower-R21-dollar_beta",
+        "leader_follower-R21-sector_beta",
+        "sparse_cross_graph-R10-dollar_beta",
+        "sparse_cross_graph-R10-sector_beta",
+        "sparse_cross_graph-R21-dollar_beta",
+        "sparse_cross_graph-R21-sector_beta"
+      ],
+      "alphaNumerator": 1,
+      "alphaDenominator": 40
+    },
+    "cohort_committed_at": "2026-11-29T07:22:57.435Z"
+  },
+  "shadow": {
+    "incumbent_initial_scores_micros": [2000000, 1000000],
+    "candidate_initial_score_micros": 1000000,
+    "incumbent_max_weights_micros": [500000, 750000],
+    "candidate_max_weight_micros": 25000,
+    "max_drawdown_micros": 150000,
+    "max_step_loss_micros": 50000,
+    "max_leverage_micros": 1000000,
+    "max_step_cost_micros": 0,
+    "aggregate_experiment_cap_micros": 50000,
+    "floor_score_micros": 100000,
+    "learning_rate_micros": 500000,
+    "decay_return_bound_micros": 250000,
+    "decay_bet_micros": 1000000,
+    "decay_threshold_multiplier": 2
+  },
+  "amendment": {
+    "initial_registration_commit": "fe62da695fbdc82366a9c76d2540f161a71a3ccb",
+    "reason": "The initial result failed the bitwise prefix gate and did not reproduce across mixed-pack and equity-only array layouts. Freeze feasible risk rows before another date is clipped and canonicalize OHLCV layout. No grid, primary, parameter, cost or gate changed; the first run is excluded."
+  },
+  "robustness": {
+    "method": "paired stationary circular bootstrap as requested after pre-registration; no refit or reselection",
+    "seeds": [33, 3301, 3302],
+    "replicates_per_seed": 2000,
+    "mean_block_sessions": 20
+  }
+}

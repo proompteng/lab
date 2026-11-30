@@ -1,0 +1,28 @@
+{
+  "changes": [
+    {
+      "description": "Standardize and average seed scores before sizing the ensemble. A gross or volatility rescale cannot change a name's diagonal variance share. Repair an over-cap neutral direction in diagonal risk units, reproject into the sector and beta nullspace, and scale only after it is feasible. The registered primary realized 3.23% phase-pooled volatility.",
+      "key": "alpha49-score-pooling-and-diagonal-risk-share",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/c11a76bf8004313fd427bbbb0249a18a7aa36c9f/services/bayn/research/src/bayn_research/models/alpha49_tranches.py",
+        "https://github.com/proompteng/lab/blob/c11a76bf8004313fd427bbbb0249a18a7aa36c9f/services/bayn/research/experiments/preregistrations/alpha49.json"
+      ]
+    },
+    {
+      "description": "Compare overlapping books at the same mix, conviction, gross target and fee. The p=1.8 three-expert K1/K2/K4 arms traded 16.532/11.064/6.856 times NAV per year. Active folds and robust net Sharpe do not override phase-pooled PBO. Keep retrospective shadow and recursive results separate from execution authority.",
+      "key": "alpha49-overlap-turnover-and-phase-pooled-pbo",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/c11a76bf8004313fd427bbbb0249a18a7aa36c9f/services/bayn/research/src/bayn_research/experiments/alpha49_worker.py",
+        "https://github.com/proompteng/lab/blob/c11a76bf8004313fd427bbbb0249a18a7aa36c9f/services/bayn/research/src/bayn_research/experiments/alpha49_formal.py"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "c11a76bf8004313fd427bbbb0249a18a7aa36c9f",
+  "verificationNote": "A100 scored 120 native phase paths and 20 purged splits with bitwise price and filing prefixes. The fixed primary measured +1.503/+1.332 Sharpe at 5/10 bp and 0.40 PBO at 5 bp. The shadow changed log growth by +8.850 bp/year. NO_PROMOTION, 0 sealed looks, OBSERVE."
+}

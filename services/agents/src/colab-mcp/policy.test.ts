@@ -701,4 +701,223 @@ describe('createColabRuntimePolicy security isolation', () => {
     releaseList()
     await expectColabError(createB, 'colab_runtime_limit_reached')
   })
+
+  it('releases reservations immediately on plain-text Precondition check failed and per-minute quota errors', async () => {
+    const errors = [
+      'L4 create_runtime: Precondition check failed.',
+      "Quota exceeded for quota metric 'Create Runtime requests' and limit 'Create Runtime requests per minute per user' of service 'colaboratory.googleapis.com'.",
+    ]
+    let attempt = 0
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes')
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      if (name === 'create_runtime') {
+        attempt += 1
+        if (attempt <= errors.length) {
+          return { isError: true, content: [{ type: 'text', text: errors[attempt - 1]! }] }
+        }
+        const payload = { name: `runtimes/${String(args.runtimeId)}` }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 1)
+
+    const precond = await call(
+      'create_runtime',
+      { runtime: { accelerator: 'H100' }, runtimeId: 'rt1' },
+      context(),
+      runA,
+    )
+    expect(precond.isError).toBe(true)
+    const quota = await call('create_runtime', { runtime: { accelerator: 'G4' }, runtimeId: 'rt2' }, context(), runA)
+    expect(quota.isError).toBe(true)
+    const ok = await call('create_runtime', { runtime: { accelerator: 'L4' }, runtimeId: 'rt3' }, context(), runA)
+    expect(ok.isError).toBeUndefined()
+    expect(ok.structuredContent).toEqual({ name: `runtimes/${prefixA}rt3` })
+  })
+
+  it('paces create_runtime and execute_code inside sliding windows and releases reservations if aborted while queued', async () => {
+    let clock = 10_000
+    const sleeps: number[] = []
+    const created: string[] = []
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes')
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      if (name === 'create_runtime') {
+        created.push(String(args.runtimeId))
+        return { isError: true, content: [{ type: 'text', text: 'Precondition check failed.' }] }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+    const call = createColabRuntimePolicy(upstream, 4, {
+      now: () => clock,
+      rateLimits: {
+        createRuntimePerMinute: 2,
+        executeCodePerMinute: 2,
+        windowMs: 62_000,
+        sleep: async (ms, signal) => {
+          signal.throwIfAborted()
+          sleeps.push(ms)
+          clock += ms
+        },
+      },
+    })
+
+    await call('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    clock += 1_000
+    await call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runA)
+    clock += 1_000
+    await call('create_runtime', { runtime: {}, runtimeId: 'rt3' }, context(), runA)
+    expect(sleeps).toEqual([60_000])
+    expect(created).toHaveLength(3)
+
+    const session = `runtimes/${prefixA}rt1/sessions/s1`
+    await call('execute_code', { session, code: '1' }, context(), runA)
+    await call('execute_code', { session, code: '2' }, context(), runA)
+    await call('execute_code', { session, code: '3' }, context(), runA)
+    expect(sleeps).toEqual([60_000, 62_000])
+
+    // Aborted waiter must release its reservation without hitting upstream create_runtime.
+    const abortController = new AbortController()
+    abortController.abort(new DOMException('cancelled', 'AbortError'))
+    await expect(
+      call('create_runtime', { runtime: {}, runtimeId: 'rt4' }, { signal: abortController.signal }, runA),
+    ).rejects.toThrow()
+    expect(created).toHaveLength(3)
+    const recovered = await call('create_runtime', { runtime: {}, runtimeId: 'rt4' }, context(), runA)
+    expect(recovered.isError).toBe(true)
+    expect(created).toHaveLength(4)
+  })
+
+  it('aborts a queued waiter behind a sleeping predecessor immediately and frees its concurrency slot', async () => {
+    let clock = 10_000
+    const created: string[] = []
+    let releaseFirstSleep!: () => void
+    let notifyFirstSleepStarted!: () => void
+    const firstSleepStarted = new Promise<void>((resolve) => {
+      notifyFirstSleepStarted = resolve
+    })
+    const firstSleepGate = new Promise<void>((resolve) => {
+      releaseFirstSleep = resolve
+    })
+    let sleepCount = 0
+
+    const { upstream } = mockUpstream(async (name, args) => {
+      if (name === 'list_runtimes')
+        return { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+      if (name === 'create_runtime') {
+        created.push(String(args.runtimeId))
+        return { isError: true, content: [{ type: 'text', text: 'Precondition check failed.' }] }
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} }
+    })
+
+    const call = createColabRuntimePolicy(upstream, 2, {
+      now: () => clock,
+      rateLimits: {
+        createRuntimePerMinute: 1,
+        windowMs: 62_000,
+        sleep: async (ms, signal) => {
+          signal.throwIfAborted()
+          sleepCount += 1
+          if (sleepCount === 1) {
+            notifyFirstSleepStarted()
+            await firstSleepGate
+            signal.throwIfAborted()
+          }
+          clock += ms
+        },
+      },
+    })
+
+    // Consume the 1/min slot.
+    await call('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    expect(created).toEqual([`${prefixA}rt1`])
+
+    // rt2 takes concurrency slot 1/2 and blocks inside sleep.
+    const rt2Promise = call('create_runtime', { runtime: {}, runtimeId: 'rt2' }, context(), runA)
+    await firstSleepStarted
+
+    // rt3 takes concurrency slot 2/2 and queues behind rt2 in the limiter.
+    const rt3Abort = new AbortController()
+    const rt3Promise = call('create_runtime', { runtime: {}, runtimeId: 'rt3' }, { signal: rt3Abort.signal }, runB)
+    // Allow rt3's admission check to complete so it sits queued in the rate limiter.
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Abort rt3 while rt2 is still blocked in sleep: rt3 must reject immediately and free slot 2/2.
+    rt3Abort.abort(new DOMException('client cancelled', 'AbortError'))
+    await expect(rt3Promise).rejects.toThrow()
+
+    // rt4 can now claim slot 2/2 immediately instead of hitting colab_runtime_limit_reached.
+    const rt4Promise = call('create_runtime', { runtime: {}, runtimeId: 'rt4' }, context(), runB)
+
+    // Unblock rt2 so both rt2 and rt4 finish in order without rt3 ever calling upstream.
+    releaseFirstSleep()
+    const [rt2Result, rt4Result] = await Promise.all([rt2Promise, rt4Promise])
+    expect(rt2Result.isError).toBe(true)
+    expect(rt4Result.isError).toBe(true)
+    expect(created).toEqual([`${prefixA}rt1`, `${prefixA}rt2`, `${prefixB}rt4`])
+  })
+
+  it('records quota timestamps after OAuth token refresh and bounds queue wait separately from execution', async () => {
+    let clock = 10_000
+    const sleeps: number[] = []
+    let tokenCalls = 0
+    const { upstream, getToken } = mockUpstream(async () => ({ content: [], structuredContent: {} }))
+    getToken.mockImplementation(async () => {
+      tokenCalls += 1
+      // First call simulates a 5-second OAuth refresh right before dispatch.
+      if (tokenCalls === 1) clock += 5_000
+      return `oauth-token-${tokenCalls}`
+    })
+
+    const call = createColabRuntimePolicy(upstream, 4, {
+      now: () => clock,
+      rateLimits: {
+        executeCodePerMinute: 1,
+        windowMs: 62_000,
+        waitTimeoutMs: 25,
+        sleep: async (ms, signal) => {
+          signal.throwIfAborted()
+          sleeps.push(ms)
+          clock += ms
+        },
+      },
+    })
+
+    const session = `runtimes/${prefixA}rt1/sessions/s1`
+    // Dispatched at clock = 15_000 (after 5s OAuth refresh).
+    await call('execute_code', { session, code: '1' }, context(), runA)
+    expect(clock).toBe(15_000)
+
+    // Second call arrives immediately at clock = 15_000 and must wait a full 62_000ms (not 57_000ms).
+    await call('execute_code', { session, code: '2' }, context(), runA)
+    expect(sleeps).toEqual([62_000])
+    expect(clock).toBe(77_000)
+
+    // A separate policy with a hanging sleep verifies waitTimeoutMs bounds queue wait with RATE_LIMITED
+    // without aborting the caller's execution signal.
+    const { upstream: blockedUpstream } = mockUpstream(async (name) =>
+      name === 'list_runtimes'
+        ? { content: [{ type: 'text', text: '{"runtimes":[]}' }], structuredContent: { runtimes: [] } }
+        : { isError: true, content: [{ type: 'text', text: 'Precondition check failed.' }] },
+    )
+    const blockedCall = createColabRuntimePolicy(blockedUpstream, 1, {
+      now: () => 10_000,
+      rateLimits: {
+        createRuntimePerMinute: 1,
+        windowMs: 62_000,
+        waitTimeoutMs: 20,
+      },
+    })
+    await blockedCall('create_runtime', { runtime: {}, runtimeId: 'rt1' }, context(), runA)
+    const callerCtx = context()
+    await expectColabError(
+      blockedCall('create_runtime', { runtime: {}, runtimeId: 'rt2' }, callerCtx, runA),
+      'colab_rate_limit_timeout',
+    )
+    expect(callerCtx.signal.aborted).toBe(false)
+  })
 })

@@ -119,7 +119,8 @@ jobs:
     uses: ./.github/workflows/bayn-broker-feed-validation.yml
 
   image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn
@@ -136,7 +137,8 @@ jobs:
     secrets: inherit
 
   research-image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn-research
@@ -152,7 +154,8 @@ jobs:
     secrets: inherit
 
   broker-feed-image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn-broker-feed
@@ -168,13 +171,18 @@ jobs:
     secrets: inherit
 
   publish-cohort:
-    needs: [image, research-image, broker-feed-image]
+    needs: [validation, broker-feed-validation, image, research-image, broker-feed-image]
     runs-on: arc-amd64
     timeout-minutes: 15
     env:
       KARGO_TAG: kargo-sha-${{ github.sha }}-run-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            .github/actions/setup-nix-toolchain
+            packages/scripts/src/bayn
+            packages/scripts/src/shared
       - uses: ./.github/actions/setup-nix-toolchain
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
