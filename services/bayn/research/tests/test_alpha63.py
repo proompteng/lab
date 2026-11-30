@@ -24,6 +24,7 @@ from bayn_research.studies.alpha63.alpha63_distribution import (
     bounded_decay,
     distribution_loss,
     growth_loss,
+    quantile_rule,
 )
 from bayn_research.studies.alpha63.alpha63_inputs import Inputs, features, load_market
 from bayn_research.studies.alpha63.alpha63_protocol import AUDIT_LIMITS, ETFS, LABELS, MIN_MATURITY_GAP, SEEDS, WARMUP
@@ -178,9 +179,18 @@ def test_quantile_head_decay_and_objective_are_differentiable():
     extremes = bounded_decay(torch.tensor([[100.0, -100, -100, -100], [-100.0, 100, -100, -100]]))
     assert torch.allclose(extremes.sum(dim=-1), torch.ones(2))
     assert bool(((extremes >= 0.10 - 1e-7) & (extremes <= 0.45 + 1e-7)).all())
-    loss = distribution_loss(q, torch.zeros_like(q[..., 0]), valid)
+    loss = distribution_loss(q, torch.zeros_like(q[..., 0]), valid, quantile_rule(q.device))
     grad = torch.autograd.grad(loss + decay[:, 0].mean(), (model.quantiles[-1].weight, model.decay[-1].weight))
     assert all(g.isfinite().all() and g.abs().sum() > 0 for g in grad)
+
+
+def test_reused_quantile_rule_preserves_masked_pinball_and_crps():
+    quantiles = torch.zeros((1, 2, 9))
+    rule = quantile_rule(quantiles.device)
+    target = torch.tensor([[2.0, -4.0]])
+    observed = torch.tensor([[True, False]])
+    torch.testing.assert_close(distribution_loss(quantiles, target, observed, rule), torch.tensor(3.0))
+    torch.testing.assert_close(distribution_loss(quantiles, -target, observed, rule), torch.tensor(3.0))
 
 
 def test_overlap_is_same_phase_and_hard_audited(panel):
@@ -203,7 +213,8 @@ def test_overlap_is_same_phase_and_hard_audited(panel):
     opens, closes, gaps = (x[sampled[:, -3:]] for x in (rows.opens, rows.closes, rows.gaps))
     w = 0.001 * torch.randn(2, 3, len(STOCKS), dtype=torch.float64)
     w.requires_grad_(True)
-    (gradient,) = torch.autograd.grad(growth_loss(w, opens, closes, gaps), (w,))
+    fees = w.new_tensor([0.0005])
+    (gradient,) = torch.autograd.grad(growth_loss(w, opens, closes, gaps, fees), (w,))
     assert bool(gradient.isfinite().all()) and gradient.abs().sum() > 0
 
 

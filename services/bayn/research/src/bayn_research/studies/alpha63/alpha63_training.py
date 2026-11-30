@@ -21,6 +21,7 @@ from bayn_research.studies.alpha63.alpha63_distribution import (
     certainty_equivalent,
     distribution_loss,
     growth_loss,
+    quantile_rule,
     rank_penalty,
     sized,
 )
@@ -209,6 +210,8 @@ class Trainer:
         self.device = device
         self.precision = precision
         self.batch = BATCH
+        self.quantile_rule = quantile_rule(device)
+        self.fees = torch.tensor([0.0005], dtype=torch.float64, device=device)
         self.refs = {}
         self.forecasts = {}
         self.steps = 0
@@ -226,10 +229,12 @@ class Trainer:
     def objective(self, model, rows, day, ranks):
         flat = day.ravel()
         q, weights = rows.predict(model, flat, self.precision)
-        quantile = distribution_loss(q, rows.label[flat], rows.label_observed[flat] & rows.available[flat])
+        quantile = distribution_loss(
+            q, rows.label[flat], rows.label_observed[flat] & rows.available[flat], self.quantile_rule
+        )
         w = tranche_book(q, weights.reshape(*day.shape, TRANCHES), rows, day, training=True)
         current = day[:, TRANCHES - 1 :]
-        growth = growth_loss(w, rows.opens[current], rows.closes[current], rows.gaps[current])
+        growth = growth_loss(w, rows.opens[current], rows.closes[current], rows.gaps[current], self.fees)
         loss = quantile + 2 * growth
         if ranks is not None:
             loss = loss + 0.02 * rank_penalty(

@@ -102,14 +102,19 @@ def certainty_equivalent(q):
     return median + 0.25 * skew - 0.25 * (median - q[..., 0])
 
 
-def distribution_loss(q, realized, observed):
-    tau = q.new_tensor(TAUS)
+def quantile_rule(device):
+    tau = torch.tensor(TAUS, dtype=torch.float32, device=device)
     edges = F.pad(tau, (1, 1), value=0)
     edges[-1] = 1
     # Integrate the quantile score with a nearest-node rule (constant tails).
     mass = (edges[2:] - edges[:-2]) / 2
     mass[0] += tau[0] / 2
     mass[-1] += (1 - tau[-1]) / 2
+    return tau, mass
+
+
+def distribution_loss(q, realized, observed, rule):
+    tau, mass = rule
     error = realized.unsqueeze(-1) - q
     pinball = torch.maximum(tau * error, (tau - 1) * error) * observed.unsqueeze(-1)
     return (pinball.mean(dim=-1) + 2 * (pinball * mass).sum(dim=-1)).sum() / observed.sum().clamp_min(1)
@@ -139,15 +144,13 @@ def rank_penalty(book, ranks, available):
     return rho.square().mean()
 
 
-def growth_loss(weights, opens, closes, gaps):
+def growth_loss(weights, opens, closes, gaps, fees):
     """Replay three consecutive, fully quoted K4 intervals; warm prior drift with the first."""
     previous = weights.new_zeros((len(weights), 1, 1, weights.shape[-1]))
     execute = torch.ones((len(weights), 1), device=weights.device, dtype=torch.bool)
     log_returns = []
     for i, book in enumerate(weights.unbind(dim=1)):
-        result, _, previous = interval(
-            book[:, None], previous, execute, opens[:, i], closes[:, i], gaps[:, i], weights.new_tensor([0.0005])
-        )
+        result, _, previous = interval(book[:, None], previous, execute, opens[:, i], closes[:, i], gaps[:, i], fees)
         if i:
             log_returns.append(result.flatten())
     increments = torch.cat(log_returns)
