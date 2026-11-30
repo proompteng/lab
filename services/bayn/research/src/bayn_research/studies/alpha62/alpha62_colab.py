@@ -88,6 +88,22 @@ ACTIVATION_PROFILE = replace(
     outputs=("gpu.json", "progress.log", "tensor.csv"),
 )
 FUSION_PROFILE = replace(ACTIVATION_PROFILE, experiment=FUSION_REPEAT)
+EXECUTE_SPACING_SECONDS = 12
+
+
+def pace_execution(call, *, monotonic=time.monotonic, sleep=asyncio.sleep):
+    """Leave headroom below six execute requests in the gateway's 62-second rolling window."""
+    next_execute = 0.0
+
+    async def paced(name, args):
+        nonlocal next_execute
+        if name == "execute_code":
+            if (delay := next_execute - monotonic()) > 0:
+                await sleep(delay)
+            next_execute = monotonic() + EXECUTE_SPACING_SECONDS
+        return await call(name, args)
+
+    return paced
 
 
 def bridge_failure(error: McpError | str) -> ColabFailure:
@@ -184,7 +200,7 @@ async def run_colab(work: Path, output: Path, *, study=STUDY, capacity_wait_seco
     teardown = {}
 
     async def workload(execute):
-        # Quota pacing and deadline reattachment are handled by the shared allocator.
+        # Absolute chunk writes and the shared allocator's execution IDs make retries idempotent.
         uploaded = time.monotonic()
         for ix, code in enumerate(payload.chunks(), 1):
             await execute(code)
@@ -277,7 +293,7 @@ async def run_colab(work: Path, output: Path, *, study=STUDY, capacity_wait_seco
             await client.initialize()
             receipt = await allocate(
                 workload,
-                call,
+                pace_execution(call),
                 courtesy_seconds=WAIT_SECONDS,
                 allowed_specs={spec for spec in SPEC_ORDER if study is not FUSION_PROFILE or spec[0] != "T4"},
                 max_wait_seconds=capacity_wait_seconds,

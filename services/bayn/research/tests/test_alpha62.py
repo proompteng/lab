@@ -21,6 +21,7 @@ from bayn_research.studies.alpha62.alpha62_colab import (
     accept_readback,
     bridge_failure,
     checked_registration,
+    pace_execution,
 )
 from bayn_research.studies.alpha62.alpha62_formal import verify_transport
 from bayn_research.studies.alpha62.alpha62_protocol import (
@@ -84,6 +85,33 @@ def test_preregistration_uses_exact_equity_roster():
         ),
     ):
         assert hashlib.sha256(registration_bytes(value)).hexdigest() == expected
+
+
+def test_colab_upload_pacing_respects_the_rolling_gateway_quota():
+    tick = 0.0
+    requests = []
+
+    async def pause(seconds):
+        nonlocal tick
+        tick += seconds
+
+    async def call(name, args):
+        if name == "execute_code":
+            requests.append(tick)
+        return args
+
+    async def upload():
+        execute = pace_execution(call, monotonic=lambda: tick, sleep=pause)
+        for index in range(100):
+            args = {"executionId": str(index)}
+            assert await execute("execute_code", args) is args
+        before = tick
+        await execute("list_runtimes", {})
+        assert tick == before
+
+    asyncio.run(upload())
+    assert len(requests) == 100
+    assert all(now - seventh >= 62 for now, seventh in zip(requests[6:], requests, strict=False))
 
 
 def test_colab_gateway_outage_and_http_429_reattach_the_exact_execute_request():
