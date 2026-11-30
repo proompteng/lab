@@ -12,7 +12,6 @@ import numpy as np
 import torch
 
 from bayn_research.data.alpha34_equities import SESSIONS, STOCKS
-from bayn_research.data.alpha44 import load_panel
 from bayn_research.experiments.alpha33_publish import put_verified, upload
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import DISCOVERY, bun, shadow_input
@@ -20,6 +19,7 @@ from bayn_research.experiments.alpha44_formal import run_shadow
 from bayn_research.experiments.alpha44_protocol import COSTS, GROUPS, TEST_GROUPS
 from bayn_research.experiments.alpha49_protocol import EXPERTS, MAX_CORRELATION, MIN_SHARPE, PHASES
 from bayn_research.experiments.alpha50_protocol import DEPTHS, LABELS, PRIMARY, PRIMARY_INDEX
+from bayn_research.experiments.alpha54_formal import read_object
 from bayn_research.models.alpha42_cuda import FrozenPolicyBank
 from bayn_research.models.alpha42_features import BORROW, CADENCE, EMBARGO, PURGE, REFIT_EVERY, WARMUP, features
 from bayn_research.models.alpha44_book import pillar, sector_matrix
@@ -34,13 +34,17 @@ from bayn_research.studies.alpha58.inputs import (
     load_market,
     load_quality,
     stage_frozen_release,
+    verify_development_prefix,
 )
 from bayn_research.validation.cpcv import generate_cpcv_splits
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
 FEES = (*COSTS, 25)
 FEE5 = FEES.index(5)
-LOCK_KEY = f"{PREFIX}/{FIRST}--{LAST}.sealed-lock.json"
+PRIOR_LOCK_KEY = f"{PREFIX}/{FIRST}--{LAST}.sealed-lock.json"
+PRIOR_LOCK_SHA256 = "84cc1351540dc95456cf40de3c6709fbd865776bff14c203d70d75b9a938720f"
+PRIOR_SUMMARY_SHA256 = "b13a8e8e95b29a0991a93a3937e635834991f52899cc026bae008cfde18cf04a"
+LOCK_KEY = f"{PREFIX}/{FIRST}--{LAST}.sealed-lock-v2.json"
 PROSPECTIVE_REJECTION = "Retrospective-only inputs cannot use prospective evidence"
 GALACTIC = "http://rook-ceph-rgw-objectstore.rook-ceph.svc:80"
 
@@ -51,6 +55,24 @@ def run_exporter(*args):
         cwd=ROOT.parent,
         check=True,
     )
+
+
+def verify_prior_attempt(checkpoint_sha256: str) -> None:
+    lock = json.loads(read_object(PRIOR_LOCK_KEY, PRIOR_LOCK_SHA256, 4096))
+    summary = json.loads(
+        read_object(f"{PREFIX}/{PRIOR_SUMMARY_SHA256}.sealed-attempt-summary.json", PRIOR_SUMMARY_SHA256, 65_536)
+    )["sealed_holdout"]
+    if (
+        lock["first"] != FIRST
+        or lock["last"] != LAST
+        or lock["development_index_sha256"] != INDEX
+        or lock["checkpoint_sha256"] != checkpoint_sha256
+        or lock["looks_consumed"] != 1
+        or summary["lock_sha256"] != PRIOR_LOCK_SHA256
+        or summary["status"] != "opened_incomplete"
+        or summary["scored_sessions"] != 0
+    ):
+        raise ValueError("ALPHA-58 attempt 2 requires the original pre-read failure")
 
 
 @torch.no_grad()
@@ -151,7 +173,12 @@ def discovery(directory, registration, dates, baseline, returns, turnover):
     }
     write_json(path, payload)
     result = json.loads(bun(DISCOVERY, path, "--registry", registry))
-    if not result["logGrowth"]["turnoverWeightedCosts"] or result["grantsLiveCapitalAuthority"]:
+    log_growth = result["logGrowth"]
+    if (
+        log_growth["turnoverWeightedCosts"] is not True
+        or result["grantsLiveCapitalAuthority"] is not False
+        or not math.isclose(log_growth["annualizedTurnover"], float(252 * traded[PRIMARY_INDEX].mean()), rel_tol=1e-12)
+    ):
         raise ValueError("holdout capacity diagnostic did not use observed turnover or granted authority")
 
     # The birth record is immutable. Exercise the actual CLI rejection, not a backdated e-test.
@@ -186,13 +213,19 @@ def discovery(directory, registration, dates, baseline, returns, turnover):
     }
 
 
-def score(directory, dev, bank, registration):
+def score(directory, binding, bank, registration):
     export = directory / "sealed-market.json.gz"
-    run_exporter("alpha58-holdout", export)
-    dates, bars, baseline = load_market(export, dev)
-    quality = load_quality(dates, dev)
+    try:
+        run_exporter("alpha58-holdout", export)
+        dates, bars, baseline = load_market(export)
+    finally:
+        export.unlink(missing_ok=True)
+    quality = load_quality(dates, directory / "dev-facts", binding["facts_sha256"])
+    verify_development_prefix(directory, dates, bars, baseline, quality, binding["panel_sha256"])
     daily, audit = frozen_targets(bank, bars, baseline, quality)
     native, traded, stale = replay_grid(dates[SESSIONS - 1 :], bars[SESSIONS - 1 :, :-2], daily)
+    if not (np.isfinite(native) & (native > -1)).all() or not (np.isfinite(traded) & (traded >= 0)).all():
+        raise ValueError("invalid native holdout return or traded NAV")
     dates, baseline = dates[SESSIONS:], baseline[SESSIONS:]
     pooled, turnover = native.mean(axis=1), traded.mean(axis=1)
     surfaces = {
@@ -211,20 +244,27 @@ def score(directory, dev, bank, registration):
         "orthogonality": all(r is not None and abs(r) < MAX_CORRELATION for r in correlations),
         "positive_shadow_log_growth": lift["marginal_log_growth"] > 0,
         "capacity": recursive["gates"]["capacityPassed"],
-        "all_phases_executable": bool((traded > 0).any(axis=-1).all()),
+        "target_constraints": True,  # The frozen projection audit raises on any violation.
+        "all_phases_executable": bool((traded > 0).any(axis=-1).all() and (native.std(axis=-1, ddof=1) > 0).all()),
         "prospective_e_bh": prospective["e_bh_promoted"],
     }
     missing_mmc = ~np.isfinite(bars[SESSIONS:, STOCKS.index("MMC"), 0])
     return {
-        "verdict": "NO_PROMOTION",
+        "verdict": "PROMOTED" if all(gates.values()) else "NO_PROMOTION",
         "gates": gates,
-        "development_prefix": {"bitwise_equal": True, "sessions": SESSIONS},
+        "development_prefix": {
+            "bitwise_equal": True,
+            "sessions": SESSIONS,
+            "issuer_fact_digests_verified": len(STOCKS),
+        },
+        "replay_grid": {"arms": len(LABELS), "native_phases": len(PHASES), "fees_bp": FEES, "sessions": len(dates)},
         "holdout_cost_surface": surfaces[PRIMARY],
         "ablation_cost_surfaces": surfaces,
         "corr_vs_b0": correlations[0],
         "corr_vs_macro_v3": correlations[1],
         "shadow": lift,
-        "retrospective_capacity_diagnostic": recursive,
+        "retrospective_capacity_diagnostic": recursive
+        | {key: registration["manifest"][key] for key in ("targetAumUsd", "referenceAdvUsd")},
         "prospective": prospective,
         "constraints": audit,
         "native_phase_fills_5bp": dict(zip(LABELS, (traded[:, :, FEE5] > 0).sum(axis=-1).tolist(), strict=True)),
@@ -233,7 +273,7 @@ def score(directory, dev, bank, registration):
     }
 
 
-def run(dev_panel: Path, output: Path) -> dict:
+def run(output: Path) -> dict:
     if (
         os.environ.get("AGENTS_ARTIFACTS_ENDPOINT") != GALACTIC
         or not os.environ.get("AGENT_RUN_UID")
@@ -245,16 +285,18 @@ def run(dev_panel: Path, output: Path) -> dict:
         raise ValueError("supply a new summary path in an existing directory")
     torch.set_num_threads(2)
     torch.use_deterministic_algorithms(True)
-    workspace = TemporaryDirectory(prefix="alpha58-sealed-")
-    try:
-        directory = Path(workspace.name)
+    with TemporaryDirectory(prefix="alpha58-sealed-") as workspace:
+        directory = Path(workspace)
         index, binding, registration = stage_frozen_release(directory)
         digest = index["checkpoint.npz"]["sha256"]
-        dev = load_panel(dev_panel, binding["panel_sha256"], warmup=WARMUP)
         bank = FrozenPolicyBank(directory / "checkpoint.npz", digest, torch.device("cpu"), arms=EXPERTS)
+        verify_prior_attempt(digest)
         run_exporter("alpha58-preflight")
         look = {
+            "attempt": 2,
             "looks_consumed": 1,
+            "prior_incomplete_lock_sha256": PRIOR_LOCK_SHA256,
+            "prior_sessions_scored": 0,
             "first": FIRST,
             "last": LAST,
             "development_index_sha256": INDEX,
@@ -263,16 +305,22 @@ def run(dev_panel: Path, output: Path) -> dict:
         }
         # No read of the sealed export or filings precedes the durable exclusive claim.
         lock = put_verified(json.dumps(look, sort_keys=True).encode(), LOCK_KEY, "application/json")
-        result = score(directory, dev, bank, registration)
-    finally:
-        workspace.cleanup()
+        result = score(directory, binding, bank, registration)
     summary = {
-        "schema": "bayn.research.alpha58.sealed.v1",
-        "sealed_holdout": look | {"status": "scored", "sessions": HOLDOUT_SESSIONS, "lock_sha256": lock["sha256"]},
+        "schema": "bayn.research.alpha58.sealed.v2",
+        "sealed_holdout": look
+        | {
+            "status": "scored",
+            "sessions": HOLDOUT_SESSIONS,
+            "lock_sha256": lock["sha256"],
+            "temporary_workspace_deleted": True,
+        },
         "primary": PRIMARY,
         "compute": {"location": "Galactic", "device": "cpu", "torch": str(torch.__version__), "fit_steps": 0},
         "development_panel_sha256": binding["panel_sha256"],
         "scorer_sha256": sha256_file(Path(__file__)),
+        "input_loader_sha256": sha256_file(Path(__file__).with_name("inputs.py")),
+        "exporter_sha256": sha256_file(ROOT / "scripts" / "alpha14-inputs.ts"),
         **result,
     }
     raw = (json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
@@ -283,10 +331,9 @@ def run(dev_panel: Path, output: Path) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dev_panel", type=lambda path: Path(path).resolve())
     parser.add_argument("summary", type=lambda path: Path(path).resolve())
     args = parser.parse_args()
-    print(json.dumps(run(args.dev_panel, args.summary)))
+    print(json.dumps(run(args.summary)))
 
 
 if __name__ == "__main__":

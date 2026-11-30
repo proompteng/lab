@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 from hashlib import sha256
 from pathlib import Path
 
@@ -139,6 +140,46 @@ def test_first_native_phase_defers_whole_review_without_synthetic_marks():
     assert (returns[:, phase, sealed.FEE5, 1] < 0).all()
 
 
+def test_development_filing_digest_excludes_holdout_vintages(tmp_path, monkeypatch):
+    from bayn_research.data.alpha44 import encode_original_facts
+    from bayn_research.studies.alpha58 import inputs
+
+    symbol, cik = "TEST", "0000000001"
+    template = {"end": "2023-09-30", "form": "10-Q"}
+    rows = [
+        template | {"filed": "2023-11-10", "val": 10, "accn": "0000000001-23-000001"},
+        template | {"filed": "2024-01-02", "val": 99, "accn": "0000000001-24-000001"},
+    ]
+    facts = {"cik": 1, "facts": {"us-gaap": {"Assets": {"units": {"USD": rows}}}}}
+    admitted = parse_admitted_company_facts(facts, cik, through=dt.date(2024, 1, 5))
+    original = encode_original_facts({cik: parse_company_facts(facts, cik)})
+    monkeypatch.setattr(inputs, "STOCKS", (symbol,))
+    monkeypatch.setattr(inputs, "resolve_ciks", lambda *_: {symbol: (cik,)})
+    monkeypatch.setattr(inputs, "original_facts", lambda *_, through: admitted)
+    monkeypatch.setattr(inputs, "quarters", lambda book, end: [book["assets"][end][None][1]] * len(inputs.FACTORS))
+    dates = np.array(["2023-12-28", "2023-12-29", "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+    dev = tmp_path / "dev"
+    rebuilt = inputs.load_quality(dates, dev, {symbol: sha256(original).hexdigest()})
+    assert (dev / f"{symbol}.json.gz").read_bytes() == original
+    assert np.isnan(rebuilt[0, 0, 0])
+    assert (rebuilt[1:, 0, 0] == 10).all()
+    with pytest.raises(ValueError, match="original-vintage development filing digest mismatch"):
+        inputs.load_quality(dates, tmp_path / "mismatch", {symbol: "0" * 64})
+
+
+def test_market_export_removed_if_loading_fails(tmp_path, monkeypatch):
+    tape = tmp_path / "sealed-market.json.gz"
+
+    def exporter(phase, path):
+        assert phase == "alpha58-holdout" and path == tape
+        path.write_text("invalid tape")
+
+    monkeypatch.setattr(sealed, "run_exporter", exporter)
+    with pytest.raises(OSError, match="Not a gzipped file"):
+        sealed.score(tmp_path, {}, None, {})
+    assert not tape.exists()
+
+
 def test_one_shot_claim_precedes_scoring_and_failure_cleans_the_tape(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTS_ARTIFACTS_ENDPOINT", sealed.GALACTIC)
     monkeypatch.setenv("AGENT_RUN_UID", "fixture-run")
@@ -148,10 +189,7 @@ def test_one_shot_claim_precedes_scoring_and_failure_cleans_the_tape(tmp_path, m
     monkeypatch.setattr(sealed.torch, "use_deterministic_algorithms", lambda _: None)
     monkeypatch.setattr(sealed, "FrozenPolicyBank", lambda *args, **kwargs: None)
 
-    def load_panel(path, digest, *, warmup):
-        assert warmup == WARMUP
-
-    monkeypatch.setattr(sealed, "load_panel", load_panel)
+    monkeypatch.setattr(sealed, "verify_prior_attempt", lambda _: None)
     monkeypatch.setattr(
         sealed,
         "stage_frozen_release",
@@ -163,9 +201,13 @@ def test_one_shot_claim_precedes_scoring_and_failure_cleans_the_tape(tmp_path, m
         assert args == ("alpha58-preflight",)
         preflights.append(args)
 
-    def lock(data, key, content_type):
-        assert key == sealed.LOCK_KEY
+    def lock(data, key, content_type, *, allow_existing=False):
+        assert key.endswith("2024-01-02--2026-11-25.sealed-lock-v2.json")
+        assert key != sealed.PRIOR_LOCK_KEY and not allow_existing
+        assert content_type == "application/json"
         assert preflights
+        assert json.loads(data)["prior_incomplete_lock_sha256"] == sealed.PRIOR_LOCK_SHA256
+        assert json.loads(data)["prior_sessions_scored"] == 0
         if claims:
             raise RuntimeError("PUT HTTP 412")
         claims.append(data)
@@ -180,11 +222,19 @@ def test_one_shot_claim_precedes_scoring_and_failure_cleans_the_tape(tmp_path, m
 
     monkeypatch.setattr(sealed, "put_verified", lock)
     monkeypatch.setattr(sealed, "score", score)
-    monkeypatch.setattr(sealed, "run_exporter", exporter)
     monkeypatch.setattr(sealed, "upload", lambda *args: pytest.fail("no summary can be published"))
+
+    def failed_preflight(*args):
+        raise ValueError("preflight rejected")
+
+    monkeypatch.setattr(sealed, "run_exporter", failed_preflight)
+    with pytest.raises(ValueError, match="preflight rejected"):
+        sealed.run(tmp_path / "output")
+    assert not claims and not tapes
+    monkeypatch.setattr(sealed, "run_exporter", exporter)
     with pytest.raises(ValueError, match="prefix mismatch"):
-        sealed.run(tmp_path / "panel", tmp_path / "output")
+        sealed.run(tmp_path / "output")
     assert len(tapes) == 1 and not tapes[0].exists()
     with pytest.raises(RuntimeError, match="PUT HTTP 412"):
-        sealed.run(tmp_path / "panel", tmp_path / "output")
+        sealed.run(tmp_path / "output")
     assert len(tapes) == 1 and not (tmp_path / "output").exists()

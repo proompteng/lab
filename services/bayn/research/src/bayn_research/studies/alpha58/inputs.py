@@ -3,17 +3,21 @@
 import gzip
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
 
 from bayn_research.data.alpha34_equities import DEV_END, DEV_START, SESSIONS, STOCKS, SYMBOLS
-from bayn_research.data.alpha44 import Panel, original_facts, quarters
+from bayn_research.data.alpha44 import assemble_panel, encode_original_facts, load_panel, original_facts, quarters
 from bayn_research.experiments.alpha44_protocol import FACTORS
 from bayn_research.experiments.alpha50_protocol import LABELS, PRIMARY_INDEX
 from bayn_research.experiments.alpha54_formal import read_object
 from bayn_research.experiments.run_alpha58 import verify_panel_binding
 from bayn_research.kernels.xbrl_factor_ops import align_admitted_filing_events
+from bayn_research.models.alpha42_features import WARMUP
+from bayn_research.models.alpha42_features import Panel as MarketPanel
 from bayn_research.models.sec_nlp_lazy_prices import SecClient, resolve_ciks
 
 PREFIX = "bayn-research-results/ALPHA-58"
@@ -53,7 +57,7 @@ def require_prefix(name: str, rebuilt: np.ndarray, registered: np.ndarray) -> No
         raise ValueError(f"sealed rebuild changed the registered {name} prefix")
 
 
-def load_market(path: Path, dev: Panel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def load_market(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     with gzip.open(path, "rt") as stream:
         doc = json.load(stream)
     dates = np.asarray(doc["dates"])
@@ -83,26 +87,35 @@ def load_market(path: Path, dev: Panel) -> tuple[np.ndarray, np.ndarray, np.ndar
         or (baseline <= -1).any()
     ):
         raise ValueError("invalid ALPHA-58 SIP OHLCV/VWAP or baseline coverage")
-    require_prefix("dates", dates, dev.dates)
-    require_prefix("stocks", bars[:, :-2], dev.stocks)
-    require_prefix("SPY", bars[:, -2], dev.spy)
-    require_prefix("SHY", bars[:, -1], dev.shy)
-    require_prefix("B0 and Macro V3", baseline, dev.baseline)
     return dates, bars, baseline
 
 
-def load_quality(dates: np.ndarray, dev: Panel) -> np.ndarray:
+def load_quality(dates: np.ndarray, dev_facts: Path, frozen_facts: dict[str, str]) -> np.ndarray:
     client = SecClient()
     ciks = resolve_ciks(client, STOCKS)
     sessions = dates.astype("datetime64[D]")
+    cutoff = date.fromisoformat(DEV_END)
+    dev_facts.mkdir(mode=0o700)
 
     def quality(symbol: str) -> np.ndarray:
         filings = {cik: original_facts(client, symbol, cik, through=LAST) for cik in ciks[symbol]}
-        if not any(filings.values()):
-            raise ValueError(f"{symbol}: no original-period SEC Company Facts")
+        raw = encode_original_facts(
+            {cik: tuple(f for f in facts if f.filed <= cutoff) for cik, facts in filings.items()}
+        )
+        if sha256(raw).hexdigest() != frozen_facts[symbol]:
+            raise ValueError(f"{symbol}: original-vintage development filing digest mismatch")
+        (dev_facts / f"{symbol}.json.gz").write_bytes(raw)
         return align_admitted_filing_events(sessions, filings, len(FACTORS), quarters, first_reported=True)
 
     with ThreadPoolExecutor(max_workers=6) as executor:
-        data = np.stack(list(executor.map(quality, STOCKS)), axis=1)
-    require_prefix("original-vintage XBRL quality", data, dev.quality)
-    return data
+        return np.stack(list(executor.map(quality, STOCKS)), axis=1)
+
+
+def verify_development_prefix(directory, dates, bars, baseline, quality, panel_sha256):
+    # Rebuild the exact development NPZ from the one export's prefix and verified dev filings.
+    # The frozen digest, not the rebuilt prefix itself, is the independent reference.
+    dev = MarketPanel(dates[:SESSIONS], bars[:SESSIONS, :-2], SYMBOLS[-2:], bars[:SESSIONS, -2:], baseline[:SESSIONS])
+    output = directory / "dev-panel"
+    assemble_panel(dev, directory / "dev-facts", output, warmup=WARMUP)
+    panel = load_panel(output / "panel.npz", panel_sha256, warmup=WARMUP)
+    require_prefix("original-vintage XBRL quality", quality, panel.quality)
