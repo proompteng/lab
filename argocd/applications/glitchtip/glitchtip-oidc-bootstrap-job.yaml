@@ -120,6 +120,12 @@ spec:
                     v_settings
                   );
                 END IF;
+
+                UPDATE public.users_user
+                SET is_superuser = true,
+                    is_staff = true
+                WHERE lower(email) = 'greg@proompteng.ai'
+                  AND (NOT is_superuser OR NOT is_staff);
               END;
               $oidc$;
               SQL
