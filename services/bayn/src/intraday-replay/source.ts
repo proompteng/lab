@@ -4,6 +4,7 @@ import { NodeStream } from '@effect/platform-node'
 import { Cause, Data, Effect, Exit, FileSystem, Option, Pull, Result, Schema, Semaphore, Stream } from 'effect'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { cryptoMarketProfile } from '../jev/markets'
+import { ModeledAlphaWarmupSchema } from '../market-data/alpaca-history/modeled-alpha-warmup'
 import {
   alpacaRestArrivalNormalization,
   alpacaRestReplayReceiptVersion,
@@ -124,6 +125,7 @@ export const BacktestSourceReceiptSchema = Schema.Union([
     sourceDataSha256: Sha256Schema,
     normalization: Schema.Literal(alpacaRestArrivalNormalization),
     legacyQuoteLotSizes: Schema.optionalKey(LegacyQuoteLotSizesSchema),
+    modeledAlphaWarmup: Schema.optionalKey(ModeledAlphaWarmupSchema),
     coordinates: Schema.Literal('virtual-topic-partition-zero-offset-order'),
     originalStreamAvailability: Schema.Literal('NOT_OBSERVED'),
     coverageStartMs: NonNegativeIntegerSchema,

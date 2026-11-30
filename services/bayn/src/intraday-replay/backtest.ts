@@ -54,14 +54,17 @@ import {
 } from '../system-assessment/strategy-binding'
 import { prepareReplayAlphaBaselineSources, selectReplayAlphaBaselineSource } from './alpha-baseline'
 import { prepareReplayAlphaBaselinePreparations, selectReplayAlphaBaselinePreparation } from './alpha-prepared-baseline'
+import { prepareModeledReplayAlphaBaselines, selectModeledReplayAlphaBaseline } from './alpha-modeled-baseline'
 import { AnyReplayAlphaBaselineUseSchema, type AnyReplayAlphaBaselineUse } from './alpha-baseline-use'
 import { AlphaBaselineSourceSchema } from '../system-assessment/alpha-observation-witness'
 import { PreparedAlphaBaselineSourceSchema } from '../system-assessment/alpha-baseline-witness'
 import {
   PreparedReplayAlphaObservationSchema,
+  ModeledReplayAlphaObservationSchema,
   ReplayAlphaObservationSchema,
   verifyPreparedReplayAlphaEvidence,
   verifyReplayAlphaEvidence,
+  verifyModeledReplayAlphaEvidence,
   type ReplayAlphaBaselineGap,
 } from './alpha-report'
 import {
@@ -231,10 +234,17 @@ export const BacktestInputV13Schema = Schema.Struct({
   strategyBinding: ResearchStrategyBindingSchema,
   alphaBaselinePreparations: Schema.Array(PreparedAlphaBaselineSourceSchema),
 })
+const BacktestInputV14Schema = Schema.Struct({
+  ...BacktestInputV11Schema.fields,
+  schemaVersion: Schema.Literal('bayn.backtest.v14'),
+  strategyBinding: ResearchStrategyBindingSchema,
+  latencyStress: Schema.Null,
+})
 export const BacktestInputSchema = Schema.Union([
   BacktestInputV11Schema,
   BacktestInputV12Schema,
   BacktestInputV13Schema,
+  BacktestInputV14Schema,
 ])
 
 export const BacktestBuildEvidenceSchema = Schema.Struct({
@@ -256,10 +266,16 @@ const {
   jevInstructionsHash: _preparedInstructions,
   ...preparedComparisonFields
 } = BacktestInputV13Schema.fields
+const {
+  replicate: _modeledReplicate,
+  jevInstructionsHash: _modeledInstructions,
+  ...modeledComparisonFields
+} = BacktestInputV14Schema.fields
 export const BacktestComparisonInputSchema = Schema.Union([
   Schema.Struct(comparisonFields),
   Schema.Struct(nativeComparisonFields),
   Schema.Struct(preparedComparisonFields),
+  Schema.Struct(modeledComparisonFields),
 ])
 export const backtestComparisonInput = (input: typeof BacktestInputSchema.Type) => {
   const { replicate: _replicate, jevInstructionsHash: _instructions, ...comparison } = input
@@ -485,6 +501,18 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
           new ReplayBrokerFailure({ message: 'Frozen instrument terms differ from retained broker assets' }),
         )
     }
+    const brokerSessions = calendarDays
+      .flatMap((day) => day.providerSessions)
+      .map((session) => ({ date: session.date, openAt: session.regularOpenAt, closeAt: session.regularCloseAt }))
+      .filter((session) => Date.parse(session.openAt) >= openMs && Date.parse(session.closeAt) <= closeMs)
+    const modeledAlpha =
+      supplied.schemaVersion === 'bayn.backtest.v14'
+        ? yield* prepareModeledReplayAlphaBaselines(supplied.strategyBinding, sourceReceipt, brokerSessions)
+        : null
+    if (modeledAlpha === null && 'modeledAlphaWarmup' in sourceReceipt.value)
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Modeled history must use the offline development replay contract' }),
+      )
     const runId = yield* canonicalHashV1Result({ ...decoded, assets, sourceReceiptHash: sourceReceipt.contentHash })
     const identity = yield* makeBrokerIdentity({
       schemaVersion: 'bayn.broker-identity.v2',
@@ -510,11 +538,9 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       strategyBinding,
       alphaBaselineSources,
       alphaBaselinePreparations,
+      modeledAlpha,
       requiresInference,
-      brokerSessions: calendarDays
-        .flatMap((day) => day.providerSessions)
-        .map((session) => ({ date: session.date, openAt: session.regularOpenAt, closeAt: session.regularCloseAt }))
-        .filter((session) => Date.parse(session.openAt) >= openMs && Date.parse(session.closeAt) <= closeMs),
+      brokerSessions,
       openMs,
       closeMs,
       buildEvidence: {
@@ -734,31 +760,48 @@ export const runBacktest = (
     const baselineGaps = new Map<string, ReplayAlphaBaselineGap>()
     const baselineUses = new Map<string, AnyReplayAlphaBaselineUse>()
     const preparedBaseline = prepared.input.schemaVersion === 'bayn.backtest.v13'
-    const baselineAvailability = preparedBaseline
-      ? prepared.alphaBaselinePreparations.map((source) => ({
-          sessionDate: source.payload.sessionDate,
-          availableAt: source.availableAt,
-        }))
-      : prepared.alphaBaselineSources.map((source) => ({
-          sessionDate: source.payload.trailingBaseline.sessionDate,
-          availableAt: source.availableAt,
-        }))
+    const modeledAlpha = prepared.modeledAlpha
+    const baselineUseVersion =
+      modeledAlpha !== null
+        ? 'bayn.replay-alpha-baseline-use.v3'
+        : preparedBaseline
+          ? 'bayn.replay-alpha-baseline-use.v2'
+          : 'bayn.replay-alpha-baseline-use.v1'
+    const baselineAvailability =
+      modeledAlpha !== null
+        ? modeledAlpha.sessions.filter(({ baseline }) => baseline !== null)
+        : preparedBaseline
+          ? prepared.alphaBaselinePreparations.map((source) => ({
+              sessionDate: source.payload.sessionDate,
+              availableAt: source.availableAt,
+            }))
+          : prepared.alphaBaselineSources.map((source) => ({
+              sessionDate: source.payload.trailingBaseline.sessionDate,
+              availableAt: source.availableAt,
+            }))
     const runtime = yield* makeReplayExecutionRuntime({
       decisionTrigger: prepared.input.schemaVersion === 'bayn.backtest.v11' ? 'polling' : 'streaming',
       ...(strategyBinding === null
         ? {}
         : {
             loadAlphaBaseline: (query, observedAt, commandIssuedAt) => {
-              const baselineCut = preparedBaseline ? commandIssuedAt : observedAt
+              const baselineCut = preparedBaseline || modeledAlpha !== null ? commandIssuedAt : observedAt
               return Effect.fromResult<ResearchAlphaBaselineSource, OperationalError>(
-                preparedBaseline
-                  ? selectReplayAlphaBaselinePreparation(
-                      strategyBinding,
-                      prepared.alphaBaselinePreparations,
-                      query,
-                      baselineCut,
-                    )
-                  : selectReplayAlphaBaselineSource(strategyBinding, prepared.alphaBaselineSources, query, baselineCut),
+                modeledAlpha !== null
+                  ? selectModeledReplayAlphaBaseline(modeledAlpha, query.sessionDate, baselineCut)
+                  : preparedBaseline
+                    ? selectReplayAlphaBaselinePreparation(
+                        strategyBinding,
+                        prepared.alphaBaselinePreparations,
+                        query,
+                        baselineCut,
+                      )
+                    : selectReplayAlphaBaselineSource(
+                        strategyBinding,
+                        prepared.alphaBaselineSources,
+                        query,
+                        baselineCut,
+                      ),
               ).pipe(
                 Effect.tapError((cause) =>
                   !cause.retryable
@@ -781,7 +824,7 @@ export const runBacktest = (
             recordAlphaBaselineUse: (raw) =>
               Effect.gen(function* () {
                 const use = yield* Schema.decodeUnknownEffect(AnyReplayAlphaBaselineUseSchema, strictParseOptions)(raw)
-                if (preparedBaseline !== (use.schemaVersion === 'bayn.replay-alpha-baseline-use.v2'))
+                if (use.schemaVersion !== baselineUseVersion)
                   return yield* operationalError({
                     component: 'strategy',
                     operation: 'replay-alpha-baseline',
@@ -1105,7 +1148,18 @@ export const runBacktest = (
           runId: prepared.runId,
           observationReleases: decisionLatencyEvidence.observationReceipts,
         }
-        if (preparedBaseline)
+        if (modeledAlpha !== null)
+          yield* Effect.fromResult(
+            verifyModeledReplayAlphaEvidence({
+              ...sharedEvidence,
+              modeled: modeledAlpha,
+              observations: yield* Schema.decodeUnknownEffect(
+                Schema.Array(ModeledReplayAlphaObservationSchema),
+                strictParseOptions,
+              )(alphaObservations),
+            }),
+          )
+        else if (preparedBaseline)
           yield* Effect.fromResult(
             verifyPreparedReplayAlphaEvidence({
               ...sharedEvidence,
@@ -1134,7 +1188,9 @@ export const runBacktest = (
             ? ('bayn.backtest-report.v9' as const)
             : prepared.input.schemaVersion === 'bayn.backtest.v12'
               ? ('bayn.backtest-report.v10' as const)
-              : ('bayn.backtest-report.v11' as const),
+              : preparedBaseline
+                ? ('bayn.backtest-report.v11' as const)
+                : ('bayn.backtest-report.v12' as const),
         latencyStress:
           prepared.latencyStress === null
             ? null
