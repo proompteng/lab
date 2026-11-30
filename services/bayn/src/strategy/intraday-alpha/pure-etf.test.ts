@@ -166,16 +166,16 @@ test('the half-day has a 12:30 ET last entry and a 12:58 ET mandatory flatten', 
   expect(new Date(Date.parse(schedule.executionCloseAt) - schedule.sessionCloseStartLeadMs).toISOString()).toBe(
     '2026-11-27T17:58:00.000Z',
   )
-  expect(
-    Result.isFailure(
-      makeIntradayAlphaEntryQuery({
-        policy,
-        calendar: halfDay,
-        sessionDate: '2026-11-27',
-        observedAtMs: Date.parse('2026-11-27T17:31:10.000Z'),
-      }),
-    ),
-  ).toBe(true)
+  const postCheckpoint = makeIntradayAlphaEntryQuery({
+    policy,
+    calendar: halfDay,
+    sessionDate: '2026-11-27',
+    observedAtMs: Date.parse('2026-11-27T17:31:10.000Z'),
+  })
+  expect(Result.isFailure(postCheckpoint) && postCheckpoint.failure).toMatchObject({
+    readiness: 'NO_ELIGIBLE_CANDIDATE',
+    availableAt: '2026-11-27T17:55:00.000Z',
+  })
 })
 
 test('a held long exits below the open/previous-close anchor even when checkpoint noise is zero', async () => {
