@@ -22,7 +22,7 @@ export type KubernetesClient = {
     resource: string,
     name: string,
     namespace: string,
-    options?: { wait?: boolean; timeoutSeconds?: number; uid?: string },
+    options?: { wait?: boolean; timeoutSeconds?: number; uid?: string; foreground?: boolean },
   ) => Promise<Record<string, unknown> | null>
   patch: (
     resource: string,
@@ -554,7 +554,7 @@ export const createKubernetesClient = (): KubernetesClient => ({
         {
           apiVersion: 'v1',
           kind: 'DeleteOptions',
-          propagationPolicy: 'Background',
+          propagationPolicy: options?.foreground ? 'Foreground' : 'Background',
           ...(options?.uid ? { preconditions: { uid: options.uid } } : {}),
           ...(gracePeriodSeconds === undefined ? {} : { gracePeriodSeconds }),
         },

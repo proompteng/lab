@@ -17,6 +17,7 @@ import type { ExecutionProgram } from '../execution/runtime-program'
 import type { PreparedProtectionClose } from '../execution/coordinator'
 import { WriterFence } from '../execution/writer-fence'
 import { currentUtcInstant } from '../time'
+import { inspectPreparedMutation, operationForMutationAction, type MutationAction } from './mutation-lifecycle'
 import { decideMutationIntentSettlement, type MutationIntentExecutionResult } from './mutation-decisions'
 
 export type ExecutionMutationExecutor<E, R> = {
@@ -28,8 +29,6 @@ export type ExecutionMutationExecutor<E, R> = {
   readonly cancel?: (intentId: string, consistencyDelayMs: number) => Effect.Effect<MutationEvent, E, R>
   readonly recover: (intentId: string, operation: MutationOperation) => Effect.Effect<MutationEvent, E, R>
 }
-
-export { mutationConsistencyDelayMs } from '../broker/alpaca/model'
 
 export interface MutationRunnerErrorInput {
   readonly operation?: CycleRunnerError['operation']
@@ -87,13 +86,10 @@ export const restrictMutationLoopFailure = (
 ): Effect.Effect<void, CycleRunnerError, AuthorityRestrictionStore | WriterFence> =>
   restrictMutationAuthority(executionCycleRestrictionSubject, `${error.operation}: ${error.message}`)
 
-const submitDoesNotRequireRecovery = (eventType: MutationEvent['eventType']): boolean =>
-  eventType === MutationEventType.SubmitRejected || eventType === MutationEventType.SubmitDenied
-
 export interface ExecuteMutationIntentInput<E, R> {
   readonly executor: ExecutionMutationExecutor<E, R>
   readonly intentId: string
-  readonly action: 'CANCEL' | 'RECOVER_SUBMIT' | 'RECOVER_CANCEL' | 'SUBMIT'
+  readonly action: MutationAction
   readonly submitExpiresAt?: string | undefined
   readonly now?: Effect.Effect<string, never, R>
 }
@@ -123,8 +119,7 @@ export const executeMutationIntentWithExecutor = <E, R>(
   const { executor, intentId, action, submitExpiresAt, now = currentUtcInstant } = input
   return Effect.gen(function* () {
     const store = yield* MutationStore
-    const operation =
-      action === 'CANCEL' || action === 'RECOVER_CANCEL' ? MutationOperation.Cancel : MutationOperation.Submit
+    const operation = operationForMutationAction(action)
     const existing = yield* store.latest(intentId, operation).pipe(
       Effect.mapError((cause) =>
         mutationRunnerError({
@@ -135,15 +130,15 @@ export const executeMutationIntentWithExecutor = <E, R>(
       ),
     )
     let event: MutationEvent
-    if (existing === undefined) {
-      if (action === 'RECOVER_CANCEL' || action === 'RECOVER_SUBMIT') {
+    const dispatch = inspectPreparedMutation({ type: 'DISPATCH', action, intentId, existing })
+    switch (dispatch) {
+      case 'MissingReservation':
         return yield* mutationRunnerError({
           message: `lookup-only execution recovery lost its durable ${operation.toLowerCase()} evidence`,
           cause: { intentId, action, operation },
           failure: 'contract',
         })
-      }
-      if (action === 'CANCEL') {
+      case 'StartCancel':
         if (executor.cancel === undefined) {
           return yield* mutationRunnerError({
             message: 'fresh broker cancellation is unavailable under OBSERVE recovery-only authority',
@@ -156,13 +151,14 @@ export const executeMutationIntentWithExecutor = <E, R>(
           .pipe(
             Effect.mapError((cause) => mutationRunnerError({ message: 'guarded broker cancellation failed', cause })),
           )
-      } else if (submitExpiresAt === undefined) {
-        return yield* mutationRunnerError({
-          message: 'fresh broker submit is missing its immutable submission cutoff',
-          cause: undefined,
-          failure: 'contract',
-        })
-      } else {
+        break
+      case 'StartSubmit': {
+        if (submitExpiresAt === undefined)
+          return yield* mutationRunnerError({
+            message: 'fresh broker submit is missing its immutable submission cutoff',
+            cause: undefined,
+            failure: 'contract',
+          })
         const submitObservedAt = yield* now
         if (submitObservedAt >= submitExpiresAt) {
           return yield* mutationRunnerError({
@@ -181,18 +177,37 @@ export const executeMutationIntentWithExecutor = <E, R>(
         event = yield* executor
           .submit(intentId, mutationConsistencyDelayMs, submitExpiresAt)
           .pipe(Effect.mapError((cause) => mutationRunnerError({ message: 'guarded broker submit failed', cause })))
+        break
       }
-    } else if (operation === MutationOperation.Submit && submitDoesNotRequireRecovery(existing.eventType)) {
-      event = existing
-    } else {
-      event = yield* executor
-        .recover(intentId, operation)
-        .pipe(
+      case 'ReplaySubmit':
+        if (existing === undefined)
+          return yield* mutationRunnerError({
+            message: 'submit replay is missing its reservation',
+            failure: 'contract',
+          })
+        event = existing
+        break
+      case 'Lookup':
+        event = yield* executor.recover(intentId, operation).pipe(
           Effect.mapError((cause) =>
-            mutationRunnerError({ message: `lookup-only execution ${operation.toLowerCase()} recovery failed`, cause }),
+            mutationRunnerError({
+              message: `lookup-only execution ${operation.toLowerCase()} recovery failed`,
+              cause,
+            }),
           ),
         )
+        break
+      default:
+        return yield* mutationRunnerError({
+          message: 'durable mutation read returned a different intent or operation',
+          failure: 'contract',
+        })
     }
+    if (event.intentId !== intentId || event.operation !== operation)
+      return yield* mutationRunnerError({
+        message: 'broker mutation outcome differs from its reserved intent or operation',
+        failure: 'contract',
+      })
     const settlement = decideMutationIntentSettlement(event.eventType)
     if (settlement._tag === 'Unresolved') {
       return yield* mutationRunnerError({

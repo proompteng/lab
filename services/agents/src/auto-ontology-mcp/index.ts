@@ -6,7 +6,7 @@ import { createAutoOntologyUpstream } from './upstream'
 const config = resolveAutoOntologyGatewayConfig()
 const server = Bun.serve({
   port: config.port,
-  idleTimeout: Math.ceil(config.upstream.chatTimeoutMs / 1000) + 20,
+  idleTimeout: Math.ceil(Math.max(config.upstream.chatTimeoutMs, config.upstream.timeoutMs * 2) / 1000) + 10,
   maxRequestBodySize: config.maxRequestBytes,
   fetch: createAutoOntologyGatewayHandler({
     verify: createMcpRunIdentityVerifier({
@@ -15,10 +15,12 @@ const server = Bun.serve({
       serviceAccountsByProvider: {
         codex: config.expectedServiceAccount,
         google: 'google-triage-runner',
+        anypi: 'anypi-auto-ontology-runner',
       },
     }),
     upstream: createAutoOntologyUpstream(config.upstream),
     maxRequestBytes: config.maxRequestBytes,
+    observeQuestionCall: (call) => console.log(JSON.stringify({ event: { type: 'auto_ontology_mcp_call', ...call } })),
   }),
 })
 console.info(`[${GATEWAY_NAME}] listening on port ${server.port}`)

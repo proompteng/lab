@@ -8,7 +8,13 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { useForm } from 'react-hook-form'
 
 import { startSignIn } from '@/lib/platform/auth-client'
-import { desktopRefreshDelay, resolveDesktopGate, type DesktopGateState } from '@/lib/tengri/desktop-gate'
+import {
+  applyAuthorizedReadyAgent,
+  desktopRefreshDelay,
+  resolveDesktopGate,
+  type DesktopGateState,
+  type ExpectedReadyAgent,
+} from '@/lib/tengri/desktop-gate'
 import type { TengriAgent, TengriDesktopSnapshot } from '@/lib/tengri/types'
 import { createAgentFormSchema, type CreateAgentFormValues } from '@/schemas/tengri-agent'
 import { getDesktopSnapshot, runTengriAction } from './client'
@@ -30,6 +36,7 @@ const RecoveryOwnerContext = createContext<string | undefined>(undefined)
 export default function DesktopOnboarding() {
   const mounted = useRef(false)
   const requestSequence = useRef(0)
+  const snapshotRef = useRef<TengriDesktopSnapshot | null>(null)
   const [snapshot, setSnapshot] = useState<TengriDesktopSnapshot | null>(null)
   const [recoveryOwnerId, setRecoveryOwnerId] = useState<string | undefined>()
   const [snapshotError, setSnapshotError] = useState('')
@@ -40,6 +47,7 @@ export default function DesktopOnboarding() {
     try {
       const next = await getDesktopSnapshot()
       if (!mounted.current || sequence !== requestSequence.current) return
+      snapshotRef.current = next
       setSnapshot(next)
       if (next.authenticated && next.user) setRecoveryOwnerId(next.user.id)
       setPendingDeletion((pending) => {
@@ -53,6 +61,24 @@ export default function DesktopOnboarding() {
       setSnapshotError(cause instanceof Error ? cause.message : 'Tengri could not be reached')
     }
   }, [])
+
+  const applyReadyAgent = useCallback(
+    async (agent: TengriAgent, expected: ExpectedReadyAgent) => {
+      const next = applyAuthorizedReadyAgent(snapshotRef.current, agent, expected)
+      if (!next) {
+        await refresh()
+        return
+      }
+      // Invalidate any stale in-flight snapshot fetch, enter the ready desktop immediately,
+      // and refresh full inventory off the critical path.
+      requestSequence.current += 1
+      snapshotRef.current = next
+      setSnapshot(next)
+      setSnapshotError('')
+      void refresh()
+    },
+    [refresh],
+  )
 
   useEffect(() => {
     mounted.current = true
@@ -163,6 +189,7 @@ export default function DesktopOnboarding() {
               gate={gate}
               principalId={snapshot?.user?.id}
               onAgentDeleted={beginAgentDeletion}
+              onAgentReady={applyReadyAgent}
               onRefresh={refresh}
             />
           </AnimatePresence>
@@ -176,11 +203,13 @@ function DesktopGate({
   gate,
   principalId,
   onAgentDeleted,
+  onAgentReady,
   onRefresh,
 }: {
   gate: DesktopGateState
   principalId?: string
   onAgentDeleted: (agent: TengriAgent) => void
+  onAgentReady: (agent: TengriAgent, expected: ExpectedReadyAgent) => Promise<void>
   onRefresh: () => Promise<void>
 }) {
   if (gate.kind === 'loading') {
@@ -223,7 +252,7 @@ function DesktopGate({
       />
     )
   }
-  if (gate.kind === 'create') return <CreateAgentWindow principalId={principalId} onCreated={onRefresh} />
+  if (gate.kind === 'create') return <CreateAgentWindow principalId={principalId} onCreated={onAgentReady} />
   if (gate.kind === 'ready') {
     return (
       <ActionWindow
@@ -247,7 +276,7 @@ function DesktopGate({
     )
   }
   if (gate.kind === 'sleeping')
-    return <SleepingAgentWindow principalId={principalId} agent={gate.agent} onChanged={onRefresh} />
+    return <SleepingAgentWindow principalId={principalId} agent={gate.agent} onResumed={onAgentReady} />
   if (gate.kind === 'failed') {
     return (
       <FailedAgentWindow
@@ -306,7 +335,13 @@ function SignInWindow() {
   )
 }
 
-function CreateAgentWindow({ principalId, onCreated }: { principalId?: string; onCreated: () => Promise<void> }) {
+function CreateAgentWindow({
+  principalId,
+  onCreated,
+}: {
+  principalId?: string
+  onCreated: (agent: TengriAgent, expected: ExpectedReadyAgent) => Promise<void>
+}) {
   const {
     formState: { errors, isSubmitting },
     handleSubmit,
@@ -320,8 +355,8 @@ function CreateAgentWindow({ principalId, onCreated }: { principalId?: string; o
 
   const createAgent = handleSubmit(async ({ displayName }) => {
     try {
-      await runTengriAction<TengriAgent>({ action: 'create-agent', displayName }, { principalId })
-      await onCreated()
+      const created = await runTengriAction<TengriAgent>({ action: 'create-agent', displayName }, { principalId })
+      await onCreated(created, { principalId })
     } catch (cause) {
       setError('root.server', { message: cause instanceof Error ? cause.message : 'Agent could not be created' })
     }
@@ -385,11 +420,11 @@ function CreateAgentWindow({ principalId, onCreated }: { principalId?: string; o
 function SleepingAgentWindow({
   principalId,
   agent,
-  onChanged,
+  onResumed,
 }: {
   principalId?: string
   agent: TengriAgent
-  onChanged: () => Promise<void>
+  onResumed: (agent: TengriAgent, expected: ExpectedReadyAgent) => Promise<void>
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -398,11 +433,16 @@ function SleepingAgentWindow({
     setBusy(true)
     setError('')
     try {
-      await runTengriAction<TengriAgent>(
+      const ready = await runTengriAction<TengriAgent>(
         { action: 'resume-agent', agentId: agent.id, workspaceUid: agent.uid },
         { principalId },
       )
-      await onChanged()
+      await onResumed(ready, {
+        principalId,
+        id: agent.id,
+        uid: agent.uid,
+        minPolicyVersion: agent.policyVersion,
+      })
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Agent could not be resumed')
     } finally {

@@ -5,6 +5,11 @@ catalog. Its links pin each definition and analysis to merged evidence. This cat
 it for execution, readiness, risk, reconciliation, or capital authority. A replay benchmark, catalog tag, or audit
 result cannot authorize an order.
 
+The Agents ontology CronJob does not publish this seed. Migration 0233 defines `public.research_experiments`
+and grants SELECT to `bayn_audit_ro` if the role exists. Use the saved `Bayn: Alpha research experiment ledger`
+analysis after verifying the table and its grants on the registered standby. If it is unavailable, use the
+reviewed [Git ledger](../../../services/bayn/research/experiments/ledger.jsonl).
+
 ## Onboard the standby and mint a token
 
 1. After the [reviewed Bayn GitOps rollout](../../release-automation.md), verify the [cluster identity and context](../../runbooks/galactic-kubernetes-access.md).
@@ -91,13 +96,17 @@ bind the verified live account and an inclusive/exclusive pair of New York midni
 intraday range.
 
 - `public.execution_order_churn_daily` groups orders by the New York date of their first retained broker update and
-  uses their latest status. This is not an as-of snapshot or a count of cancel requests. An order can be canceled
-  after a partial execution. Zero eligible denominators produce null, not zero.
+  uses their latest status. This is not an as-of snapshot or a count of cancel requests or actual replacements.
+  An order can be canceled after a partial execution. Zero eligible denominators produce null, not zero.
 - `public.execution_fill_slippage_daily` groups fills by New York execution date and side. Both views separate the
   intent's strategy and its authority generation's strategy parameter schema version. Unbound fills and orders
   remain visible with a null strategy. Child orders can inherit the parent intent for attribution, not its price
   reference. Limit improvement and decision-reference slippage have separate coverage counts and opposite signs.
-  Neither is an observed submit-time arrival quote or the B0 round-trip slippage verdict.
+  Neither is an observed submit-time arrival quote or the B0 round-trip slippage verdict. After migration 0231,
+  use the saved fill-slippage analysis's signed numerators and benchmark notionals for rollups. For adverse
+  reference slippage, divide the sum of `reference_slippage_micros` by the sum of
+  `reference_benchmark_notional_micros` and multiply by 10,000. A zero denominator is unknown. Do not average
+  grouped basis points or weight them by total executed notional.
 - Fill fee basis points use recorded fill fees and executed notional, in USD micros. A zero recorded fee does not
   prove an execution incurred no cost. Account-level cash fees have no fill or strategy key in
   `broker_cash_fee_deltas`; do not allocate them by guess or add them to the fill-level metric. Read the separately

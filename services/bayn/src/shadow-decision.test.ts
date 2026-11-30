@@ -1,4 +1,5 @@
 import {
+  cycleStoreFixture,
   noProtection,
   planFixtureIntents,
   withFixtureIntentStore,
@@ -11,7 +12,12 @@ import {
   defaultIntradayMomentumProtocolDocument,
 } from './strategy/intraday-momentum/protocol'
 import { maximumFundedBuyQuantities } from './jev/entry-sizing'
-import { nativeJevFixture, nativeJevDecisionEvidence, nativeJevBatchResult } from './jev/native.test-support'
+import {
+  nativeJevCycleDraft,
+  nativeJevMarketInputs,
+  nativeJevDecisionEvidence,
+  nativeJevBatchResult,
+} from './jev/native.test-support'
 import { makeJevObservation } from './jev/observation'
 import { decodeJevPortfolio, JevPurpose } from './jev/portfolio'
 import { decideJevEntry, jevPlanningTargetWeights } from './jev/decision'
@@ -20,7 +26,7 @@ import { intentPlanSchemaVersion } from './execution/contracts'
 import { withProviderSessions } from './testing/market-calendar-fixture'
 import { constructSimulatedSnapshot } from './market-data/streaming/snapshot'
 import { reproduceRecordedStreamingDecision } from './market-data/streaming/recorded-decision.test-support'
-import { streamingFixture, streamingFixtureFromRaw } from './testing/streaming-market-fixture'
+import { streamingFixtureFromRaw } from './testing/streaming-market-fixture'
 import { executionMarketDataBinding } from './observe-composition/intraday-market-data'
 import { persistIntradayRecordRows } from './market-data/intraday/verification'
 import { EquityCutFeed, SipDelayClass, sipTopics } from './market-data/sip/provenance'
@@ -31,7 +37,7 @@ import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Reactivity } from 'effect/reactivity'
 import type { Statement } from 'effect/sql/Statement'
-import { CycleStore, type CycleStoreShape } from './cycle/store/model'
+import { CycleStore } from './cycle/store/model'
 import { CycleStoreLive, makeCycleStore, withWriterFenceCycleStore } from './cycle/store/postgres'
 import { makeCycleQueries } from './cycle/store/queries'
 import { makeCycleBindingPrograms } from './cycle/store/binding-program'
@@ -74,7 +80,7 @@ import { bindCycleExecutionSession } from './execution-session'
 import { canonicalHashV1Result, sha256 } from './hash'
 import { CycleDecisionRow } from './forward-performance/postgres/model'
 import { verifyPerformanceDecisions } from './forward-performance/postgres/projection'
-import { IntradaySnapshotPurpose, type IntradaySnapshotRequest } from './market-data/intraday/model'
+import { IntradaySnapshotPurpose } from './market-data/intraday/model'
 import { reconciledStateHash } from './simulation-reconciliation/broker-model'
 import { BrokerMode, Gate, PolicySchema, Reason, evaluate, type Policy, StateSchema } from './risk'
 import { strictParseOptions } from './schemas'
@@ -141,18 +147,6 @@ const calendar = Object.freeze({
 })
 
 const protocol = value(decodeIntradayMomentumProtocol(defaultIntradayMomentumProtocolDocument))
-
-const activeCycle = (account = accountId): AutonomousCycle => {
-  const native = nativeJevFixture(undefined, observedAt, account, undefined, hash('1'), {}, calendar)
-  return {
-    ...native.draft,
-    state: CycleState.Active,
-    bindings: {},
-    stateVersion: 1,
-    createdAt: observedAt,
-    updatedAt: observedAt,
-  }
-}
 
 const brokerState = (
   selectedAccountId = accountId,
@@ -261,22 +255,23 @@ const makeFixture = (
   account = accountId,
   pricingStopOffsetMicros?: number,
 ): ObserveShadowDecisionInput => {
-  const native = nativeJevFixture(undefined, observedAt, account, undefined, hash('1'), premiums, calendar)
-  const simulatedFixture = (
-    raw: ReturnType<typeof makeIntradayMomentumTestSnapshot>,
-    request: IntradaySnapshotRequest,
-  ) => {
-    const { cut, query } = streamingFixtureFromRaw(raw, request)
+  const { protocol: jevProtocol, query: request } = nativeJevMarketInputs(
+    JevPurpose.Entry,
+    observedAt,
+    undefined,
+    calendar,
+  )
+  const simulatedFixture = ({ cut, query }: Pick<ReturnType<typeof streamingFixtureFromRaw>, 'cut' | 'query'>) => {
     const runId = hash('b')
     const source = {
       runId,
       sourceManifestHash: hash('c'),
       marketSources: [
         {
-          universeId: native.query.universeId,
-          universeSymbolHash: native.query.universeSymbolHash,
-          symbols: native.query.universe,
-          topics: { ...native.query.sourceTopics, features: equityMarketProfile.streamingInput.featureTopic },
+          universeId: query.universeId,
+          universeSymbolHash: query.universeSymbolHash,
+          symbols: query.universe,
+          topics: { ...query.sourceTopics, features: equityMarketProfile.streamingInput.featureTopic },
         },
       ],
       deliveryModel: {
@@ -301,12 +296,16 @@ const makeFixture = (
       ),
     )
   }
-  const cycle = activeCycle(account)
-  const request = { ...native.query, archiveWatermarks: streamingFixture().archive.manifest.archiveWatermarks }
-  const rawSnapshot = makeIntradayMomentumTestSnapshot(native.protocol, request, premiums)
-  const snapshot = simulation
-    ? simulatedFixture(rawSnapshot, request)
-    : streamingFixtureFromRaw(rawSnapshot, native.query).snapshot
+  const source = streamingFixtureFromRaw(makeIntradayMomentumTestSnapshot(jevProtocol, request, premiums), request)
+  const snapshot = simulation ? simulatedFixture(source) : source.snapshot
+  const cycle: AutonomousCycle = {
+    ...nativeJevCycleDraft(jevProtocol, source.snapshot.manifest.calendar, account, hash('1')),
+    state: CycleState.Active,
+    bindings: {},
+    stateVersion: 1,
+    createdAt: observedAt,
+    updatedAt: observedAt,
+  }
   const decisionMarketData = value(executionMarketDataBinding(snapshot))
   const executionPolicy = policy(account)
   const broker = brokerState(account)
@@ -326,24 +325,20 @@ const makeFixture = (
     )
     const observation = value(
       makeJevObservation({
-        ...native.input,
+        protocol: jevProtocol,
         cycleId: cycle.identity.cycleId,
         authorityGenerationHash: hash('6'),
         portfolio,
         snapshot,
       }),
     )
-    const evidence = nativeJevDecisionEvidence(
-      { ...native, observation },
-      Object.values(premiums).some((value) => value > 0) ? true : false,
-    )
+    const supportsEntry = Object.values(premiums).some((value) => value > 0)
+    const evidence = nativeJevDecisionEvidence({ protocol: jevProtocol, observation }, supportsEntry)
     return value(
       decideJevEntry({
         ...evidence,
         decidedAt: observedAt,
-        batchResult: nativeJevBatchResult(evidence.batchPlan, observedAt, () =>
-          Object.values(premiums).some((value) => value > 0) ? true : false,
-        ),
+        batchResult: nativeJevBatchResult(evidence.batchPlan, observedAt, () => supportsEntry),
       }),
     )
   })()
@@ -367,7 +362,7 @@ const makeFixture = (
   }
   const pricing = (() => {
     if (!hasEntryTargets) return snapshot
-    const original = makeIntradayMomentumTestSnapshot(native.protocol, pricingRequest, premiums)
+    const original = makeIntradayMomentumTestSnapshot(jevProtocol, pricingRequest, premiums)
     const rawPricing = {
       ...original,
       quotes: original.quotes.map((quote) => {
@@ -379,9 +374,8 @@ const makeFixture = (
         return { ...quote, bidPrice, askPrice: bidPrice + 0.01 }
       }),
     }
-    return simulation
-      ? simulatedFixture(rawPricing, pricingRequest)
-      : streamingFixtureFromRaw(rawPricing, pricingRequest).snapshot
+    const capture = streamingFixtureFromRaw(rawPricing, pricingRequest)
+    return simulation ? simulatedFixture(capture) : capture.snapshot
   })()
   const pricingMarketData = hasEntryTargets ? value(executionMarketDataBinding(pricing)) : decisionMarketData
   const marketData = pricingMarketData
@@ -453,7 +447,7 @@ const makeFixture = (
                 askPriceMicros,
                 targetWeights: jevPlanningTargetWeights(compiledDecision),
                 capitalMicros: broker.account.equityMicros,
-                precision: native.protocol.executionModel.precision,
+                precision: jevProtocol.executionModel.precision,
               }),
             )
           : {},
@@ -626,6 +620,11 @@ let committedEntry: ReturnType<typeof makeCommittedEntry> | undefined
 // document so no case reuses another case's object or its in-process validation receipt.
 const committedEntryFixture = async () => structuredClone(await (committedEntry ??= makeCommittedEntry()))
 
+const buildRetainedObservation = () => Effect.runPromise(buildObserveShadowDecision(fixture()))
+let retainedObservation: ReturnType<typeof buildRetainedObservation> | undefined
+const retainedObservationFixture = async () =>
+  structuredClone(await (retainedObservation ??= buildRetainedObservation()))
+
 const bindFixtureCycle = (input: ObserveShadowDecisionInput, document: CycleDecisionDocument): AutonomousCycle => ({
   ...input.cycle,
   bindings: { ...input.cycle.bindings, snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
@@ -682,7 +681,7 @@ describe('intraday shadow decision', () => {
     'bound decision retention preserves the stored-row boundary after %s',
     async (outcome) => {
       const input = fixture()
-      const original = structuredClone(await Effect.runPromise(buildObserveShadowDecision(input)))
+      const original = await retainedObservationFixture()
       const persisted = JSON.parse(JSON.stringify(original))
       const digest = sha256(JSON.stringify(persisted))
       await Effect.runPromise(
@@ -912,8 +911,7 @@ describe('intraday shadow decision', () => {
   test.each(['bayn.paper-target-planner-input.v1', 'bayn.paper-target-planner-input.v2'])(
     'retains historical %s decision identities in financial reads without making them executable',
     async (schemaVersion) => {
-      const input = fixture({ AAPL: 0.02 })
-      const document = await Effect.runPromise(buildExecutionDecision(executionFixtureInput(input)))
+      const { input, document } = await committedEntryFixture()
       const row = Schema.decodeUnknownSync(CycleDecisionRow)({
         cycle_id: document.bindings.cycleId,
         decision_hash: document.contentHash,
@@ -1125,7 +1123,7 @@ describe('intraday shadow decision', () => {
   )
 
   test('decision receipt preserves query failures, defects, cancellation and duplicate guards', async () => {
-    const document = await Effect.runPromise(buildObserveShadowDecision(fixture()))
+    const document = await retainedObservationFixture()
     const activeStages = new Map<symbol, ActiveExecutionStage>()
     const stageTimings = new Map<string, ExecutionStageTiming>()
     await Effect.runPromise(
@@ -1731,8 +1729,7 @@ describe('intraday shadow decision', () => {
   })
 
   test('rejects a reproducible SIP pricing cut bound to a retained IEX signal', async () => {
-    const input = fixture({ AAPL: 0.02 })
-    const document = await Effect.runPromise(buildExecutionDecision(executionFixtureInput(input)))
+    const { document } = await committedEntryFixture()
     const binding = document.bindings.executionMarketData
     const rows = document.executionMarketDataRows
     if (binding?.schemaVersion !== 'bayn.execution-market-data-binding.v3' || rows === undefined)
@@ -1768,29 +1765,8 @@ describe('intraday shadow decision', () => {
     expect(String(mixed.failure.cause)).toContain('same verified market source and session')
   })
 
-  test('persists one deterministic no-trade observation against the exact verified snapshot', async () => {
-    const input = fixture()
-
-    const first = await Effect.runPromise(buildObserveShadowDecision(input))
-    const second = await Effect.runPromise(buildObserveShadowDecision(input))
-
-    expect(input.targetPlan.status).toBe(TargetPlanStatus.NoTrade)
-    expect(first).toEqual(second)
-    expect(first).toMatchObject({
-      schemaVersion: 'bayn.observe-shadow-decision.v2',
-      mode: 'OBSERVE',
-      dispatchable: false,
-      bindings: {
-        strategyName: 'jev',
-        snapshotId: input.snapshot.snapshotId,
-        snapshotContentHash: input.snapshot.contentHash,
-      },
-      deltaRisk: [],
-    })
-  })
-
   test.each([Authority.Observe, Authority.Execution])(
-    'starts %s decision construction inside its observed Effect and retains identical evidence',
+    '%s constructs deterministic no-trade evidence inside the observed Effect',
     async (authority) => {
       const input = fixture()
       const cycle = input.cycle
@@ -1818,6 +1794,25 @@ describe('intraday shadow decision', () => {
       )
       expect(cycleReads).toBeGreaterThan(0)
       expect(actual).toEqual(expected)
+      expect(actual).toMatchObject({
+        schemaVersion:
+          authority === Authority.Observe ? 'bayn.observe-shadow-decision.v2' : 'bayn.paper-cycle-decision.v2',
+        targetPlan: { status: TargetPlanStatus.NoTrade },
+        mode: authority === Authority.Observe ? 'OBSERVE' : 'PAPER',
+        dispatchable: authority === Authority.Execution,
+        bindings: {
+          strategyName: 'jev',
+          snapshotId: input.snapshot.snapshotId,
+          snapshotContentHash: input.snapshot.contentHash,
+        },
+        deltaRisk: [],
+      })
+      if (actual.schemaVersion === 'bayn.paper-cycle-decision.v2') {
+        expect(actual.orderedIntentIds).toEqual([])
+        expect(actual.strategyDecision).toEqual(input.compiledDecision)
+        expect(actual.bindings.riskContext).toEqual(executionInput.riskContext)
+        expect(Result.isSuccess(decodeExecutionDecisionDocument(actual))).toBe(true)
+      }
       expect([...timings.values()]).toMatchObject([
         {
           stage: 'bayn.execution.decision-build',
@@ -1873,30 +1868,6 @@ describe('intraday shadow decision', () => {
       { stage: 'bayn.execution.decision-build', operation: Authority.Execution, count: 1, failures: 1 },
     ])
     expect(active.size).toBe(0)
-  })
-
-  test('assembles the same no-trade material under execution authority without broker intents', async () => {
-    const input = fixture()
-    const riskContext = fixtureRiskContext(input)
-
-    const document = await Effect.runPromise(
-      buildExecutionDecision({
-        ...input,
-        authorityGenerationHash: hash('6'),
-        riskContext,
-        executionSession: executionSession(input),
-      }),
-    )
-
-    expect(document).toMatchObject({
-      mode: 'PAPER',
-      dispatchable: true,
-      orderedIntentIds: [],
-      deltaRisk: [],
-    })
-    expect(document.strategyDecision).toEqual(input.compiledDecision)
-    expect(document.bindings.riskContext).toEqual(riskContext)
-    expect(Result.isSuccess(decodeExecutionDecisionDocument(document))).toBe(true)
   })
 
   test('rejects retired intraday-v1 and v2 contracts at every execution boundary', async () => {
@@ -2312,7 +2283,7 @@ describe('intraday shadow decision', () => {
   })
 
   test('durable decoding rejects content rewrites and coordinator-only fields', async () => {
-    const document = await Effect.runPromise(buildObserveShadowDecision(fixture()))
+    const document = await retainedObservationFixture()
 
     expect(
       Result.isFailure(
@@ -2332,21 +2303,6 @@ describe('intraday shadow decision', () => {
     ).toBeTrue()
   })
 })
-
-const bindingOnlyCycleStore = (bindDecision: CycleStoreShape['bindDecision']): CycleStoreShape => {
-  const unexpected = () => Effect.die('unexpected cycle operation during atomic binding')
-  return {
-    acquire: unexpected,
-    read: unexpected,
-    readAuthoritySlot: unexpected,
-    readDecisionDocument: unexpected,
-    readOldestUnfinished: unexpected,
-    activate: unexpected,
-    bindDecision,
-    finish: unexpected,
-    block: unexpected,
-  }
-}
 
 test.each(['committed', 'intent-failed', 'caller-mutated'] as const)(
   'entry decision binding and approval share the writer transaction when %s',
@@ -2377,17 +2333,18 @@ test.each(['committed', 'intent-failed', 'caller-mutated'] as const)(
         }),
     }
     const store = withWriterFenceCycleStore(
-      bindingOnlyCycleStore((_cycleId, retained) =>
-        Effect.sync(() => {
-          expect(transactionActive).toBe(true)
-          events.push('BIND')
-          if (scenario === 'caller-mutated') Reflect.set(document, 'orderedIntentIds', [])
-          return {
-            changed: true,
-            cycle: { ...input.cycle, bindings: { decisionHash: retained.contentHash } },
-          }
-        }),
-      ),
+      cycleStoreFixture({
+        bindDecision: (_cycleId, retained) =>
+          Effect.sync(() => {
+            expect(transactionActive).toBe(true)
+            events.push('BIND')
+            if (scenario === 'caller-mutated') Reflect.set(document, 'orderedIntentIds', [])
+            return {
+              changed: true,
+              cycle: { ...input.cycle, bindings: { decisionHash: retained.contentHash } },
+            }
+          }),
+      }),
       fence,
       {
         commit: (intent, decision) =>
@@ -2431,19 +2388,20 @@ postgresTest.each([false, true])(
         const fence = yield* WriterFence
         yield* sql`CREATE TABLE test_atomic_entry_binding (kind text PRIMARY KEY, transaction_id xid8 NOT NULL)`
         const store = withWriterFenceCycleStore(
-          bindingOnlyCycleStore((_cycleId, retained) =>
-            runCycleStore(
-              'bind-decision',
-              sql.withTransaction(
-                sql`INSERT INTO test_atomic_entry_binding VALUES ('BIND', pg_current_xact_id())`.pipe(
-                  Effect.as({
-                    changed: true,
-                    cycle: { ...input.cycle, bindings: { decisionHash: retained.contentHash } },
-                  }),
+          cycleStoreFixture({
+            bindDecision: (_cycleId, retained) =>
+              runCycleStore(
+                'bind-decision',
+                sql.withTransaction(
+                  sql`INSERT INTO test_atomic_entry_binding VALUES ('BIND', pg_current_xact_id())`.pipe(
+                    Effect.as({
+                      changed: true,
+                      cycle: { ...input.cycle, bindings: { decisionHash: retained.contentHash } },
+                    }),
+                  ),
                 ),
               ),
-            ),
-          ),
+          }),
           fence,
           {
             commit: (intent, decision) =>

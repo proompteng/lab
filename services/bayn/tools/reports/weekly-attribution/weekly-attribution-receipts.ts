@@ -12,7 +12,8 @@ import {
 } from '@/src/schemas'
 import { macroCanaryEtfs, MacroCanaryEtfSchema } from '@/src/strategy/macro-canary-etf/policy'
 import { universe } from '@/src/strategy/macro-etf-core/policy'
-import { AccountId, Bar } from '@/tools/macro-canary-runner/alpaca'
+import { EquityKTrancheShadowReceiptSchema } from '@/tools/equity-ktranche-runner/run-equity-ktranche-shadow'
+import { AccountId, Bar, Positions } from '@/tools/macro-canary-runner/alpaca'
 import { orderPrefix as canaryOrderPrefix } from '@/tools/macro-canary-runner/planner'
 import { intradaySymbols, RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
 import { orderPrefix as coreOrderPrefix } from '@/tools/macro-etf-core-runner/planner'
@@ -21,6 +22,7 @@ import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import {
   AuditReceipt,
   CoreReceipt,
+  MacroV3Receipt,
   Micros,
   UnsignedMicros,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
@@ -169,7 +171,6 @@ const Outcome = Schema.Struct({
     Schema.Struct({ stage: Text, code: Text, cause: Schema.optionalKey(Schema.Record(Schema.String, Schema.Json)) }),
   ),
 })
-export type PortfolioOutcome = typeof Outcome.Type
 
 export const PortfolioReceipt = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.multi-account-daily-sleeves-receipt.v1'),
@@ -194,6 +195,115 @@ export type PortfolioReceipt = typeof PortfolioReceipt.Type
 const Money = Schema.NullOr(Micros)
 const FiniteOrNull = Schema.NullOr(Schema.Finite)
 const Distribution = Schema.Struct({ samples: Count, meanBps: FiniteOrNull, medianBps: FiniteOrNull })
+const MacroV3SessionSummary = Schema.Struct({
+  profile: MacroV3Receipt.fields.profile,
+  mode: MacroV3Receipt.fields.mode,
+  planSha256: Sha256Schema,
+  policyHash: Sha256Schema,
+  signalSession: Date,
+  executionSession: Date,
+  timestamp: MacroV3Receipt.fields.timestamp,
+  reviewDue: Bool,
+  rebalanceDue: Bool,
+  f4ReviewDue: Bool,
+  o1ReviewDue: Bool,
+  volatilityScale: MacroV3Receipt.fields.allocation.fields.volatilityScale,
+  targetVolatility: MacroV3Receipt.fields.allocation.fields.targetVolatility,
+  equityCents: Count,
+  budgetCents: Count,
+  cashCents: Count,
+  managedGrossCents: Count,
+  maximumProjectedGrossCents: Count,
+  positionCount: Count,
+  positions: Schema.Array(
+    Schema.Struct({
+      symbol: SymbolSchema,
+      side: Positions.value.fields.side,
+      qty: Positions.value.fields.qty,
+      marketValue: Positions.value.fields.market_value,
+    }),
+  ),
+  targetPositions: Schema.Array(MacroV3Receipt.fields.allocation.fields.targets.value),
+  plannedOrders: Count,
+  referenceNotionalMicros: Count,
+  expectedTurnover: Schema.Finite,
+  expectedSleeveTurnover: FiniteOrNull,
+  blocked: Schema.NullOr(Text),
+})
+const MacroV3ScorecardSummary = Schema.Struct({
+  freshness: Schema.Literals(['fresh', 'stale', 'missing']),
+  freshSessions: Count,
+  staleReceipts: Count,
+  latestExecutionSession: Schema.NullOr(Date),
+  latestTimestamp: Schema.NullOr(MacroV3Receipt.fields.timestamp),
+  latest: Schema.NullOr(MacroV3SessionSummary),
+})
+const EquityKTrancheSessionSummary = Schema.Struct({
+  experimentId: EquityKTrancheShadowReceiptSchema.fields.experimentId,
+  profile: EquityKTrancheShadowReceiptSchema.fields.profile,
+  mode: EquityKTrancheShadowReceiptSchema.fields.mode,
+  authority: EquityKTrancheShadowReceiptSchema.fields.authority,
+  trancheState: EquityKTrancheShadowReceiptSchema.fields.trancheState,
+  priorTrancheCount: EquityKTrancheShadowReceiptSchema.fields.priorTrancheCount,
+  targetTrancheCount: EquityKTrancheShadowReceiptSchema.fields.targetTrancheCount,
+  policyHash: Sha256Schema,
+  planSha256: Sha256Schema,
+  sessionDate: Date,
+  sessionIndex: Schema.NullOr(Count),
+  timestamp: EquityKTrancheShadowReceiptSchema.fields.timestamp,
+  capitalBudgetCents: EquityKTrancheShadowReceiptSchema.fields.capitalBudgetCents,
+  grossNotionalMicros: EquityKTrancheShadowReceiptSchema.fields.grossNotionalMicros,
+  netNotionalMicros: EquityKTrancheShadowReceiptSchema.fields.netNotionalMicros,
+  longCount: EquityKTrancheShadowReceiptSchema.fields.longCount,
+  shortCount: EquityKTrancheShadowReceiptSchema.fields.shortCount,
+  targetCount: Count,
+  audit: EquityKTrancheShadowReceiptSchema.fields.audit,
+})
+const EquityKTrancheScorecardSummary = Schema.Struct({
+  freshness: Schema.Literals(['fresh', 'stale', 'missing']),
+  freshSessions: Count,
+  staleReceipts: Count,
+  latestSessionDate: Schema.NullOr(Date),
+  latestTimestamp: Schema.NullOr(EquityKTrancheShadowReceiptSchema.fields.timestamp),
+  latest: Schema.NullOr(EquityKTrancheSessionSummary),
+})
+const ExecutionQualityMetrics = {
+  fillCount: Count,
+  totalNotionalMicros: UnsignedMicros,
+  totalFillFeeMicros: Micros,
+  limitBenchmarkFillCount: Count,
+  avgLimitPriceImprovementBps: FiniteOrNull,
+  referenceBenchmarkFillCount: Count,
+  avgReferenceSlippageBps: FiniteOrNull,
+  avgFillFeeBps: FiniteOrNull,
+  orderCount: Count,
+  filledOrders: Count,
+  canceledOrders: Count,
+  expiredOrders: Count,
+  rejectedOrders: Count,
+  partiallyExecutedOrders: Count,
+  intentOrderCount: Count,
+  filledIntents: Schema.NullOr(Count),
+  cancelRatio: FiniteOrNull,
+  partialFillRate: FiniteOrNull,
+  ordersPerFilledIntent: FiniteOrNull,
+  replaceChurnRatio: FiniteOrNull,
+}
+const ExecutionQualityScorecardSummary = Schema.Struct({
+  windowSessions: Count,
+  observedSessions: Count,
+  firstSession: Schema.NullOr(Date),
+  lastSession: Schema.NullOr(Date),
+  summary: Schema.Struct(ExecutionQualityMetrics),
+  byStrategySymbol: Schema.Array(
+    Schema.Struct({
+      strategyName: Schema.NullOr(Text),
+      symbol: SymbolSchema,
+      sessions: Count,
+      ...ExecutionQualityMetrics,
+    }),
+  ),
+})
 const ScorecardReceipt = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.multi-horizon-scorecard.v1'),
   QUALIFICATION_GATE: Schema.Enum(Gate),
@@ -217,6 +327,9 @@ const ScorecardReceipt = Schema.Struct({
     noAdmissibleCutCount: Count,
     eodStrandedCount: Count,
   }),
+  macroV3: Schema.optionalKey(Schema.NullOr(MacroV3ScorecardSummary)),
+  equityKTranche: Schema.optionalKey(Schema.NullOr(EquityKTrancheScorecardSummary)),
+  executionQuality: Schema.optionalKey(Schema.NullOr(ExecutionQualityScorecardSummary)),
   sessions: Schema.Array(
     Schema.Struct({
       date: Date,
@@ -237,6 +350,8 @@ const ScorecardReceipt = Schema.Struct({
       macroCanary: Schema.NullOr(
         Schema.Struct({ profile: Schema.Enum(CanaryProfile), mode: CoreReceipt.fields.mode, planSha256: Sha256Schema }),
       ),
+      macroV3: Schema.optionalKey(Schema.NullOr(MacroV3SessionSummary)),
+      equityKTranche: Schema.optionalKey(Schema.NullOr(EquityKTrancheSessionSummary)),
       sip: Schema.Struct({
         gate: Schema.Enum(Gate),
         blockingChecks: Schema.Array(Text),

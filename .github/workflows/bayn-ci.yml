@@ -19,22 +19,32 @@ jobs:
       fast: ${{ github.event_name == 'pull_request' && steps.filter.outputs.only_paths == 'true' }}
       full: >-
         ${{ github.event_name != 'pull_request' ||
+            (steps.filter.outputs.only_paths != 'true' &&
+             (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image)) }}
+      ledger: >-
+        ${{ github.event_name != 'pull_request' ||
             (steps.filter.outputs.only_paths != 'true' && fromJSON(steps.filter.outputs.affected).full) }}
       pr_checks: >-
         ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
-            (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).contracts)) }}
+            (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image ||
+             fromJSON(steps.filter.outputs.affected).contracts)) }}
       postgres: >-
         ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
-            (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).postgres)) }}
+            (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image ||
+             fromJSON(steps.filter.outputs.affected).postgres)) }}
       archive: >-
         ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
-            (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).archive)) }}
+            (fromJSON(steps.filter.outputs.affected).full || fromJSON(steps.filter.outputs.affected).image ||
+             fromJSON(steps.filter.outputs.affected).archive)) }}
       formal: >-
         ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
             fromJSON(steps.filter.outputs.affected).formal) }}
       gepa: >-
         ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
             fromJSON(steps.filter.outputs.affected).gepa) }}
+      research: >-
+        ${{ github.event_name != 'pull_request' || (steps.filter.outputs.only_paths != 'true' &&
+            fromJSON(steps.filter.outputs.affected).research) }}
     steps:
       - uses: actions/checkout@v5
         if: github.event_name == 'pull_request'
@@ -65,11 +75,13 @@ jobs:
             - '!docs/bayn/jev-migration-acceptance-v2.json'
           workspaces: |
             full: ['', 'services/bayn']
+            image: ['']
             contracts: ['', 'packages/scripts']
             postgres: ['']
             archive: ['']
             formal: ['', 'services/bayn']
             gepa: ['']
+            research: ['']
           filters: |
             full:
               - 'services/bayn/**'
@@ -77,6 +89,8 @@ jobs:
               - '!services/bayn/**/*.mdx'
               - '!services/bayn/formal/**'
               - '!services/bayn/gepa/**'
+              - '!services/bayn/research/**'
+              - '!services/bayn/colab/**'
               - 'services/bayn/src/**'
               - 'services/bayn/migrations/**'
               - 'services/bayn/tools/**'
@@ -92,7 +106,6 @@ jobs:
               - 'nix/images/bayn-frozen-control.nix'
               - 'nix/images/normalize-bayn-bun-deps.sh'
               - 'nix/images/normalize-bayn-bun-deps.test.sh'
-              - 'nix/images/bun-workspace-service.nix'
               - 'nix/images/bun-workspace-deps-source.nix'
               - 'nix/images/bun-workspace-deps-source.test.sh'
               - 'nix/images/prune-bun-dependency-metadata.sh'
@@ -107,6 +120,9 @@ jobs:
               - 'bunfig.toml'
               - 'patches/**'
               - 'tsconfig.base.json'
+            image:
+              # The shared packaging helper is not used by the source/DB ledger shards.
+              - 'nix/images/bun-workspace-service.nix'
             contracts:
               - 'services/bayn/**/*.md'
               - 'services/bayn/**/*.mdx'
@@ -154,6 +170,12 @@ jobs:
               - 'services/bayn/src/jev/**'
               - 'services/bayn/tools/jev/*jev-instruction*.ts'
               - 'services/bayn/tools/jev/*jev-compiler-dependencies*.ts'
+              - '!services/bayn/**/*.md'
+              - '!services/bayn/**/*.mdx'
+              - '.github/workflows/bayn-ci.yml'
+            research:
+              - 'services/bayn/research/**'
+              - 'services/bayn/colab/**'
               - '!services/bayn/**/*.md'
               - '!services/bayn/**/*.mdx'
               - '.github/workflows/bayn-ci.yml'
@@ -216,6 +238,32 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r services/bayn/gepa/requirements.txt
       - run: python -m unittest discover -s services/bayn/gepa -p 'test_*.py' -v
+
+  research:
+    needs: changes
+    if: needs.changes.outputs.research == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - name: Install Bayn formal-discovery dependencies
+        run: >-
+          bun install --frozen-lockfile --ignore-scripts
+          --filter @proompteng/source
+          --filter @proompteng/bayn
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - name: Lint and test Bayn ML research package and Colab CPCV engine
+        run: |
+          uv run --directory services/bayn/research --extra dev ruff check .
+          uv run --directory services/bayn/research --extra dev ruff format --check .
+          uv run --directory services/bayn/research --extra dev pytest tests -v
+          uv run --directory services/bayn/research --extra dev pytest ../colab/test_sweep_cpcv_gpu.py -v
 
   unit-tests:
     needs: changes
@@ -439,7 +487,7 @@ jobs:
 
   ledger-integration:
     needs: changes
-    if: needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.ledger == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -595,6 +643,7 @@ jobs:
       - pr-checks
       - formal-verification
       - gepa
+      - research
       - unit-tests
       - archive-integration
       - ledger-integration
@@ -609,6 +658,7 @@ jobs:
           EXACT_REVISION: ${{ github.event_name != 'pull_request' }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FULL_RELEVANT: ${{ needs.changes.outputs.full }}
+          LEDGER_RELEVANT: ${{ needs.changes.outputs.ledger }}
           FAST_RELEVANT: ${{ needs.changes.outputs.fast }}
           FAST_RESULT: ${{ needs.fast-checks.result }}
           PR_CHECKS_RELEVANT: ${{ needs.changes.outputs.pr_checks }}
@@ -619,6 +669,8 @@ jobs:
           FORMAL_RESULT: ${{ needs.formal-verification.result }}
           GEPA_RELEVANT: ${{ needs.changes.outputs.gepa }}
           GEPA_RESULT: ${{ needs.gepa.result }}
+          RESEARCH_RELEVANT: ${{ needs.changes.outputs.research }}
+          RESEARCH_RESULT: ${{ needs.research.result }}
           UNIT_RESULT: ${{ needs.unit-tests.result }}
           ARCHIVE_RESULT: ${{ needs.archive-integration.result }}
           LEDGER_RESULT: ${{ needs.ledger-integration.result }}
@@ -632,15 +684,15 @@ jobs:
             echo "Bayn change detection failed: ${CHANGES_RESULT}" >&2
             exit 1
           fi
-          if [[ "${EXACT_REVISION}" == 'true' && "${FULL_RELEVANT}/${FORMAL_RELEVANT}/${GEPA_RELEVANT}" != 'true/true/true' ]]; then
-            echo 'Exact-revision validation requires the full Bayn tier, formal verification and GEPA.' >&2
+          if [[ "${EXACT_REVISION}" == 'true' && "${FULL_RELEVANT}/${LEDGER_RELEVANT}/${FORMAL_RELEVANT}/${GEPA_RELEVANT}/${RESEARCH_RELEVANT}" != 'true/true/true/true/true' ]]; then
+            echo 'Exact-revision validation requires the full Bayn tier, formal verification, GEPA and Python research.' >&2
             exit 1
           fi
           if [[ "${FULL_RELEVANT}" == 'true' && "${FAST_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}" != 'false/true/true/true' ]]; then
             echo 'The full Bayn tier must select every full-tier check and no fast checks.' >&2
             exit 1
           fi
-          if [[ "${FAST_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}/${FORMAL_RELEVANT}/${GEPA_RELEVANT}" != 'false/false/false/false/false/false' ]]; then
+          if [[ "${FAST_RELEVANT}" == 'true' && "${FULL_RELEVANT}/${PR_CHECKS_RELEVANT}/${POSTGRES_RELEVANT}/${ARCHIVE_RELEVANT}/${FORMAL_RELEVANT}/${GEPA_RELEVANT}/${RESEARCH_RELEVANT}" != 'false/false/false/false/false/false/false' ]]; then
             echo 'The fast Bayn tier must not select full-tier checks.' >&2
             exit 1
           fi
@@ -656,15 +708,20 @@ jobs:
               exit 1
             fi
           }
+          if [[ "${LEDGER_RELEVANT}" == 'true' && "${FULL_RELEVANT}" != 'true' ]]; then
+            echo 'Ledger validation requires the full Bayn tier.' >&2
+            exit 1
+          fi
+          require_check "${LEDGER_RELEVANT}" LEDGER_RESULT
           require_check "${FAST_RELEVANT}" FAST_RESULT
           require_check "${PR_CHECKS_RELEVANT}" PR_CHECKS_RESULT
           require_check "${POSTGRES_RELEVANT}" POSTGRES_RESULT
           require_check "${ARCHIVE_RELEVANT}" ARCHIVE_RESULT
           require_check "${FORMAL_RELEVANT}" FORMAL_RESULT
           require_check "${GEPA_RELEVANT}" GEPA_RESULT
+          require_check "${RESEARCH_RELEVANT}" RESEARCH_RESULT
           for result_name in \
             UNIT_RESULT \
-            LEDGER_RESULT \
             MARKET_DATA_REPLAY_RESULT \
             STREAMING_INTEGRATION_RESULT \
             REPLAY_EXECUTION_RESULT; do

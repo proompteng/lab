@@ -63,9 +63,9 @@ args:
   - --port
   - "8000"
   - --model
-  - nvidia/Qwen3.8-27B-NVFP4
+  - local-inference-lab/Qwen3.8-Flash-Next-NVFP4
   - --served-model-name
-  - qwen38-flamingo
+  - qwen38-flash-next-flamingo
   - --trust-remote-code
   - --dtype
   - bfloat16
@@ -192,7 +192,7 @@ Render and inspect before Argo sync:
 
 ```bash
 mise exec helm@3 -- kustomize build --enable-helm argocd/applications/flamingo > /tmp/flamingo-render.yaml
-rg -n -- '--pipeline-parallel-size|--tensor-parallel-size|nvidia.com/gpu|sizeLimit|qwen38-flamingo' /tmp/flamingo-render.yaml
+rg -n -- '--pipeline-parallel-size|--tensor-parallel-size|nvidia.com/gpu|sizeLimit|qwen38-flash-next-flamingo' /tmp/flamingo-render.yaml
 ```
 
 Sync through Argo CD after the diff is reviewed:
@@ -235,7 +235,7 @@ kubectl -n flamingo run flamingo-chat-smoke \
   --command -- sh -c '
     curl -fsS http://flamingo.flamingo.svc.cluster.local/v1/chat/completions \
       -H "Content-Type: application/json" \
-      -d "{\"model\":\"qwen38-flamingo\",\"messages\":[{\"role\":\"user\",\"content\":\"Return only the word ready.\"}],\"max_tokens\":8,\"temperature\":0}"
+      -d "{\"model\":\"qwen38-flash-next-flamingo\",\"messages\":[{\"role\":\"user\",\"content\":\"Return only the word ready.\"}],\"max_tokens\":8,\"temperature\":0}"
   '
 ```
 
@@ -245,7 +245,7 @@ Tool-call smoke:
 curl -fsS http://flamingo.ide-newton.ts.net/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "qwen38-flamingo",
+    "model": "qwen38-flash-next-flamingo",
     "messages": [{"role": "user", "content": "Call get_repo_status for lab."}],
     "tools": [{
       "type": "function",

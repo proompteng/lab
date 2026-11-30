@@ -15,9 +15,9 @@ const server = Bun.spawn([process.execPath, '.output/server/index.mjs'], {
     JANGAR_SERVER_PROFILE: 'test',
     JANGAR_CHAT_STATE_BACKEND: 'memory',
     JANGAR_MOCK_CODEX: 'true',
-    JANGAR_MODELS: 'gpt-6.2-sol,qwen38-flamingo',
+    JANGAR_MODELS: 'gpt-6.2-sol,qwen38-flash-next-flamingo',
     JANGAR_DEFAULT_MODEL: 'gpt-6.2-sol',
-    JANGAR_FLAMINGO_MODEL: 'qwen38-flamingo',
+    JANGAR_FLAMINGO_MODEL: 'qwen38-flash-next-flamingo',
     JANGAR_FLAMINGO_REASONING_EFFORT: 'xhigh',
     OPENAI_API_BASE_URL: 'http://127.0.0.1:1/v1',
     AGENTS_SERVICE_BASE_URL: 'http://127.0.0.1:1',
@@ -53,7 +53,7 @@ try {
   assert.equal(catalog.object, 'list')
   assert.deepEqual(
     catalog.data.map((model: { id: string }) => model.id),
-    ['gpt-6.2-sol', 'qwen38-flamingo'],
+    ['gpt-6.2-sol', 'qwen38-flash-next-flamingo'],
   )
 
   const invalidChat = await fetch(`${baseUrl}/openai/v1/chat/completions`, {

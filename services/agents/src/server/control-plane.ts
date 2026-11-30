@@ -74,6 +74,9 @@ const routeModules: AgentsServerRouteLoader[] = [
   () => import('../routes/v1/swarms/resources'),
   () => import('../routes/v1/agent-runs/$id'),
   () => import('../routes/v1/agent-runs/$id/reruns'),
+  () => import('../routes/v1/agent-runs/$id/steer'),
+  () => import('../routes/v1/agent-runs/$id/steering'),
+  () => import('../routes/v1/agent-runs/$id/steering/$directiveId/ack'),
   () => import('../routes/v1/runs/$id'),
 ]
 
@@ -232,6 +235,12 @@ const installShutdownHandlers = () => {
   }
   process.on('SIGTERM', shutdown)
   process.on('SIGINT', shutdown)
+}
+
+export const startCombinedControllerRuntime = () => {
+  configureRuntimeDependencies()
+  startControllerIfEnabled()
+  installShutdownHandlers()
 }
 
 export const startAgentsControllerServer = async () => {

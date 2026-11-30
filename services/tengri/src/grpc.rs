@@ -1079,20 +1079,17 @@ impl MicroVmControlPlane for ControlPlane {
                 .collect::<Result<Vec<_>, _>>()?,
         };
         if !request.images.is_empty() {
-            match crate::runs::read(
-                &principal,
-                &input.id,
-                Some(crate::runs::input_digest(&input)?),
-            )
-            .await
-            {
-                Ok(snapshot) => return Ok(Response::new(codex_run(snapshot)?)),
-                Err(error)
-                    if matches!(
-                        error.code(),
-                        tonic::Code::Unavailable | tonic::Code::NotFound
-                    ) => {}
-                Err(error) => return Err(error),
+            let digest = crate::runs::input_digest(&input)?;
+            match crate::runs::preflight_read(&principal, &input.id, digest.clone()).await? {
+                crate::runs::reader::SnapshotLookup::Found(snapshot) => {
+                    return Ok(Response::new(codex_run(snapshot)?));
+                }
+                crate::runs::reader::SnapshotLookup::Pending => {
+                    let snapshot =
+                        crate::runs::read_committed(&principal, &input.id, digest).await?;
+                    return Ok(Response::new(codex_run(snapshot)?));
+                }
+                crate::runs::reader::SnapshotLookup::NotFound => {}
             }
             let guest = self
                 .guest(&principal, &request.agent_id, &request.thread_id)
@@ -1301,9 +1298,12 @@ impl MicroVmControlPlane for ControlPlane {
         &self,
         request: Request<IssueDesktopSessionRequest>,
     ) -> Result<Response<PreviewSession>, Status> {
-        let principal = self.authorize(&request, "IssueEditorSession").await?;
+        let mut principal = self.authorize(&request, "IssueEditorSession").await?;
         let request = request.into_inner();
         validate_desktop_window_id(&request.window_id)?;
+        if request.renewal {
+            principal.audit_scope = crate::ofz::AuditScope::Observation;
+        }
         let (agent, access) = self.agent_access(&principal, &request.agent_id, "").await?;
         if !request.renewal {
             self.guests
@@ -1313,7 +1313,6 @@ impl MicroVmControlPlane for ControlPlane {
                 .open_editor()
                 .await
                 .map_err(map_guest_error)?;
-            self.activity.touch(&request.agent_id);
         }
         let issued = self
             .tickets
@@ -1361,10 +1360,11 @@ impl MicroVmControlPlane for ControlPlane {
         &self,
         request: Request<IssueDesktopSessionRequest>,
     ) -> Result<Response<PreviewSession>, Status> {
-        let principal = self.authorize(&request, "IssueBrowserSession").await?;
+        let mut principal = self.authorize(&request, "IssueBrowserSession").await?;
         let request = request.into_inner();
         validate_desktop_window_id(&request.window_id)?;
         if request.renewal {
+            principal.audit_scope = crate::ofz::AuditScope::Observation;
             self.authorized_agent(&principal, &request.agent_id).await?;
         } else {
             self.guest(&principal, &request.agent_id, "")
@@ -4010,6 +4010,15 @@ pub(crate) mod tests {
         assert_eq!(
             projected.idle_deadline,
             (activity_at + chrono::Duration::minutes(IDLE_MINUTES)).to_rfc3339(),
+        );
+
+        agent.annotations_mut().insert(
+            crate::activity::ACTIVE_RUN_ANNOTATION.to_owned(),
+            r#"["11111111-1111-4111-8111-111111111111"]"#.to_owned(),
+        );
+        assert!(
+            agent_from_microvm(&agent).idle_deadline.is_empty(),
+            "pinned active run must not project an expiring idle countdown"
         );
     }
 

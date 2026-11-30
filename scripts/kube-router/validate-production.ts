@@ -14,10 +14,17 @@ const trafficNeutralSafetyNamespaces = [
   'synthesis',
   'torghut',
 ]
+const excludeAgentRunJobs = { key: 'agents.proompteng.ai/run-uid', operator: 'DoesNotExist' }
+const synthesisSafetySelector = { matchExpressions: [excludeAgentRunJobs] }
 const agentsSafetySelector = {
   matchExpressions: [
-    { key: 'app.kubernetes.io/name', operator: 'NotIn', values: ['auto-ontology-sync', 'agents-observability-query'] },
+    {
+      key: 'app.kubernetes.io/name',
+      operator: 'NotIn',
+      values: ['auto-ontology-sync', 'agents-observability-query', 'agents-memory-mcp-gateway'],
+    },
     { key: 'agents.proompteng.ai/provider', operator: 'NotIn', values: ['codex', 'google'] },
+    excludeAgentRunJobs,
   ],
 }
 const retiredSafetyNamespace = 'bayn'
@@ -103,7 +110,7 @@ export const reviewedPolicySources = {
 
 // These namespaces combine policies rendered by a pinned Helm chart or owned by an external repository.
 const renderedPolicyHashes = {
-  'rook-ceph': '0827941f4c30c003e17a7294e596fb80e9a5dc8502bf2e30fc33ca37301c3149',
+  'rook-ceph': '72ec16072dbec52057f238d5cdb5b7639465636dbd575ee4dc5a924abdee9732',
   stash: '8564654c8298dd42db2da5af776b925a6a146bdc05a303e87d26cd1caa89de54',
 }
 
@@ -305,7 +312,10 @@ export function validateProductionContent(files: ProductionFiles): string[] {
 
     if (
       !trafficNeutralSafetyNamespaces.includes(namespace) ||
-      JSON.stringify(policy.spec?.podSelector) !== JSON.stringify(namespace === 'agents' ? agentsSafetySelector : {}) ||
+      JSON.stringify(policy.spec?.podSelector) !==
+        JSON.stringify(
+          namespace === 'agents' ? agentsSafetySelector : namespace === 'synthesis' ? synthesisSafetySelector : {},
+        ) ||
       JSON.stringify(policy.spec?.ingress) !== '[{}]' ||
       JSON.stringify(policy.spec?.egress) !== '[{}]'
     ) {
@@ -352,6 +362,8 @@ export function validateProductionContent(files: ProductionFiles): string[] {
     "kubectl -n bayn get pods -l 'network-policy.proompteng.ai/retired-rollout-policy=bayn' -o json",
     'if $namespace == "agents" then',
     JSON.stringify(agentsSafetySelector),
+    'elif $namespace == "synthesis" then',
+    JSON.stringify(synthesisSafetySelector),
     'else {} end',
     '.spec.ingress == [{}]',
     '.spec.egress == [{}]',

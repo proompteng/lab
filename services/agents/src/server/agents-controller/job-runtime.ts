@@ -2,12 +2,35 @@ import { createHash } from 'node:crypto'
 
 import { quantityToScalar } from '@kubernetes/client-node/dist/util.js'
 
+import {
+  MEMORY_MCP_AUDIENCE,
+  MEMORY_MCP_MOUNT_PATH,
+  MEMORY_MCP_SERVER,
+  MEMORY_MCP_TOKEN_PATH,
+  memoryMcpUrl,
+} from '../../memory-mcp/config'
+import { memoryMcpBridge, memoryMcpDescriptor, withMemoryProtocol } from '../../memory-mcp/projection'
+import { STEERING_AUDIENCE, STEERING_TOKEN_PATH } from '../../steering/schema'
+import { addSwarmRunnerFiles, projectSwarmAdapter, SWARM_BRIDGE_ENV } from '../../swarm/projection'
+import { validateSwarmLaunch } from '../../swarm/resources'
+import {
+  SWARM_AUDIENCE,
+  SWARM_BRIDGE_PATH,
+  SWARM_LABEL,
+  SWARM_MEMBER,
+  SWARM_SESSION_PATH,
+  SWARM_TOKEN_DIR,
+  SWARM_WORKSPACE_PATH,
+  swarmMemberLabel,
+} from '../../swarm/schema'
+
 import { asRecord, asString, readNested } from '../primitives'
 import { extractProviderServiceAccount, resolveEffectiveServiceAccount } from '../primitives-policy'
 import type { createKubernetesClient } from '../kube-types'
 import { isGitHubCloneBaseUrl, LAB_REPOSITORY, SHARED_WORKSPACE_CACHE_MOUNT_PATH } from '../../workspace-cache'
 import { providerUsesControllerAuthSecret, resolveProviderSecretEnv } from './policy'
 
+import { addAgyMcpServer } from './provider-mcp'
 import { parseEnvArray, parseEnvRecord, parseOptionalNumber, parseStringList } from './env-config'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
 import { createImplementationContractTools } from './implementation-contract'
@@ -198,6 +221,25 @@ const buildJobResources = (
     ...(Object.keys(requests).length > 0 ? { requests } : {}),
     ...(Object.keys(limits).length > 0 ? { limits } : {}),
   }
+}
+
+const isPositiveIntegerQuantity = (quantity: string | undefined) =>
+  typeof quantity === 'string' && /^[1-9]\d*$/.test(quantity.trim())
+
+const requestsNvidiaGpu = (resources: { requests?: Record<string, string>; limits?: Record<string, string> }) =>
+  isPositiveIntegerQuantity(resources.limits?.['nvidia.com/gpu']) ||
+  isPositiveIntegerQuantity(resources.requests?.['nvidia.com/gpu'])
+
+const ensureNvidiaGpuToleration = (tolerations: unknown[] | null) => {
+  const existing = tolerations ? [...tolerations] : []
+  const hasGpuToleration = existing.some((entry) => {
+    const record = asRecord(entry)
+    return record?.key === 'nvidia.com/gpu' && (record.effect === undefined || record.effect === 'NoSchedule')
+  })
+  if (!hasGpuToleration) {
+    existing.push({ effect: 'NoSchedule', key: 'nvidia.com/gpu', operator: 'Exists' })
+  }
+  return existing
 }
 
 const buildProviderSecretEnv = (providerSpec: Record<string, unknown>): EnvVar[] => {
@@ -505,6 +547,7 @@ const buildCodexAppServerAdapterForRunner = (
   options: {
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
+    memoryMcpUrl?: string
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -512,6 +555,8 @@ const buildCodexAppServerAdapterForRunner = (
   const context = buildRunnerTemplateContext(runSpec, parameters)
   const renderedBaseInstructions = renderOptionalString(codex.baseInstructions, context)
   const bootstrapTimeoutMs = parseOptionalNumber(codex.bootstrapTimeoutMs)
+  const threadConfig = resolveCodexThreadConfig(codex.threadConfig)
+  const prompt = resolveCodexPrompt(codex, runSpec, context)
 
   return {
     type: 'codex-app-server',
@@ -524,13 +569,26 @@ const buildCodexAppServerAdapterForRunner = (
       sandbox: renderOptionalString(codex.sandbox, context) ?? DEFAULT_CODEX_APP_SERVER_SANDBOX,
       approval: renderOptionalString(codex.approval, context) ?? DEFAULT_CODEX_APP_SERVER_APPROVAL,
       threadId: renderOptionalString(codex.threadId, context),
-      threadConfig: resolveCodexThreadConfig(codex.threadConfig),
+      threadConfig: options.memoryMcpUrl
+        ? {
+            ...threadConfig,
+            mcp_servers: {
+              ...asRecord(threadConfig?.mcp_servers),
+              [MEMORY_MCP_SERVER]: {
+                ...memoryMcpBridge(options.memoryMcpUrl),
+                required: false,
+                startup_timeout_sec: 15,
+                tool_timeout_sec: 155,
+              },
+            },
+          }
+        : threadConfig,
       experimentalRawEvents: copyBoolean(codex.experimentalRawEvents),
       persistExtendedHistory: copyBoolean(codex.persistExtendedHistory),
       bootstrapTimeoutMs,
       baseInstructions: renderedBaseInstructions,
       developerInstructions: renderOptionalString(codex.developerInstructions, context),
-      prompt: resolveCodexPrompt(codex, runSpec, context),
+      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt) : prompt,
       goal: asRecord(codex.goal) ?? undefined,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
@@ -545,6 +603,7 @@ const buildAgyCliAdapterForRunner = (
   options: {
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
+    memoryMcpUrl?: string
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -554,6 +613,7 @@ const buildAgyCliAdapterForRunner = (
     typeof agy.settings === 'string'
       ? renderOptionalString(agy.settings, context)
       : (asRecord(agy.settings) ?? undefined)
+  const prompt = resolveCodexPrompt(agy, runSpec, context)
 
   return {
     type: 'agy-cli',
@@ -569,13 +629,14 @@ const buildAgyCliAdapterForRunner = (
       disableSlashCommands: copyBoolean(agy.disableSlashCommands),
       settings,
       baseInstructions: renderOptionalString(agy.baseInstructions, context),
-      prompt: resolveCodexPrompt(agy, runSpec, context),
+      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt) : prompt,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
       adcAuth: copyBoolean(agy.adcAuth) ?? true,
       quotaProject: renderOptionalString(agy.quotaProject, context),
       location: renderOptionalString(agy.location, context) ?? DEFAULT_AGY_CLI_LOCATION,
       credentialsEnvVar: renderOptionalString(agy.credentialsEnvVar, context),
+      threadId: renderOptionalString(agy.threadId, context),
     }),
   }
 }
@@ -589,6 +650,7 @@ const buildAgentRunnerSpec = (
   options: {
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
+    memoryMcpUrl?: string
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter)
@@ -767,10 +829,24 @@ export const submitJobRun = async (
     )
   }
 
-  const providerSpec = asRecord(provider.spec) ?? {}
+  const rawProviderSpec = asRecord(provider.spec) ?? {}
+  const swarm = await validateSwarmLaunch(kube, agentRun)
+  const adapterType = resolveProviderAdapterType(rawProviderSpec)
+  const providerSpec = swarm ? projectSwarmAdapter(rawProviderSpec, adapterType, swarm.config) : rawProviderSpec
   const inputFiles = Array.isArray(providerSpec.inputFiles) ? providerSpec.inputFiles : []
   const binary = asString(providerSpec.binary) ?? '/usr/local/bin/agent-runner'
   const providerName = asString(readNested(provider, ['metadata', 'name'])) ?? ''
+  const configuredMemoryUrl = process.env.AGENTS_MEMORY_MCP_URL?.trim()
+  const memoryUrl =
+    configuredMemoryUrl && asString(readNested(agentRun, ['metadata', 'uid']))
+      ? memoryMcpUrl(configuredMemoryUrl).href
+      : undefined
+  if (
+    swarm &&
+    (runtimeType !== 'job' || !process.env.AGENTS_SWARM_RUNNER_URL || swarm.config.provider !== providerName)
+  ) {
+    throw new Error('Swarm AgentRun requires its configured provider, the Job runtime and a swarm gateway')
+  }
 
   const parameters = options.parameters ?? resolveParameters(agentRun)
   const vcsContext = options.vcs?.context ?? null
@@ -794,7 +870,7 @@ export const submitJobRun = async (
     env.push(...vcsRuntime.env)
   }
 
-  const runSpec = buildRunSpec(
+  const baseRunSpec = buildRunSpec(
     agentRun,
     agent,
     implementation,
@@ -805,6 +881,13 @@ export const submitJobRun = async (
     vcsContext,
     options.systemPrompt ?? null,
   )
+  const runSpec = memoryUrl
+    ? {
+        ...baseRunSpec,
+        mcpServers: { [MEMORY_MCP_SERVER]: memoryMcpDescriptor(memoryUrl) },
+        ...(adapterType === 'exec' && { prompt: withMemoryProtocol(resolveCodexPrompt({}, baseRunSpec, {})) }),
+      }
+    : baseRunSpec
   const runSecrets = parseStringList(readNested(agentRun, ['spec', 'secrets']))
   const envFrom = runSecrets.map((name) => ({ secretRef: { name } }))
   const usesControllerAuthSecret = providerUsesControllerAuthSecret(provider)
@@ -831,6 +914,10 @@ export const submitJobRun = async (
       content: asString(file.content) ?? '',
     }))
     .filter((file) => file.path && file.content)
+  if (swarm) addSwarmRunnerFiles(inputEntries, adapterType)
+  if (memoryUrl && adapterType === 'agy-cli') {
+    addAgyMcpServer(inputEntries, MEMORY_MCP_SERVER, { ...memoryMcpBridge(memoryUrl), timeoutSeconds: 155 })
+  }
 
   const runtimeConfig = options.runtimeConfig ?? asRecord(readNested(agentRun, ['spec', 'runtime', 'config'])) ?? {}
   const activeDeadlineSeconds =
@@ -862,6 +949,7 @@ export const submitJobRun = async (
     ? buildAgentRunnerSpec(runSpec, parameters, providerName, logRetentionSeconds, providerSpec, {
         ...(options.systemPromptRef ? { systemPromptPath: '/workspace/.codex/system-prompt.txt' } : {}),
         systemPromptExpectedHash: options.systemPromptHash,
+        memoryMcpUrl: memoryUrl,
       })
     : null
   const serviceAccount = resolveRunnerServiceAccount(runtimeConfig, provider)
@@ -873,22 +961,60 @@ export const submitJobRun = async (
   const serviceAccountTokens = [...(primaryToken == null ? [] : [primaryToken]), ...additionalTokens].map(
     parseProviderServiceAccountToken,
   )
+  if (memoryUrl) {
+    const memoryTokens = serviceAccountTokens.filter(
+      ({ audience, mountPath }) => audience === MEMORY_MCP_AUDIENCE || mountPath === MEMORY_MCP_MOUNT_PATH,
+    )
+    if (
+      memoryTokens.length > 1 ||
+      memoryTokens.some(
+        ({ audience, mountPath }) => audience !== MEMORY_MCP_AUDIENCE || mountPath !== MEMORY_MCP_MOUNT_PATH,
+      )
+    )
+      throw new Error('AgentProvider conflicts with the reserved Memory MCP token projection')
+    if (memoryTokens.length === 0) {
+      serviceAccountTokens.push({
+        audience: MEMORY_MCP_AUDIENCE,
+        mountPath: MEMORY_MCP_MOUNT_PATH,
+        expirationSeconds: 600,
+      })
+    }
+    const binding = [
+      { name: 'AGENTS_MEMORY_MCP_URL', value: memoryUrl },
+      { name: 'AGENTS_MEMORY_MCP_TOKEN_PATH', value: MEMORY_MCP_TOKEN_PATH },
+    ]
+    for (const entry of binding) {
+      if (env.some(({ name }) => name === entry.name)) throw new Error(`${entry.name} is reserved by the controller`)
+      env.push(entry)
+    }
+  }
   const providerAutomount = readNested(provider, ['spec', 'workload', 'automountServiceAccountToken'])
   const automountServiceAccountToken =
     typeof providerAutomount === 'boolean' && serviceAccount === extractProviderServiceAccount(provider)
       ? providerAutomount
       : serviceAccountTokens.length > 0
         ? false
-        : undefined
+        : swarm
+          ? false
+          : undefined
   const runnerDefaultsConfig = resolveAgentRunnerDefaultsConfig(process.env)
   const usesStandardRunner = workloadImage === runnerDefaultsConfig.defaultRunnerImage
   const runnerAdapterType = asString(readNested(agentRunnerSpec, ['adapter', 'type']))
   const usesManagedRunnerAdapter = runnerAdapterType === 'codex-app-server' || runnerAdapterType === 'agy-cli'
+  const explicitVcsPolicyNone = asString(readNested(agentRun, ['spec', 'vcsPolicy', 'mode'])) === 'none'
+  const effectiveVcsRepository =
+    asString(vcsContext?.repository) ??
+    (explicitVcsPolicyNone || asString(vcsContext?.mode) === 'none' ? null : asString(parameters.repository))
+  const effectiveVcsCloneBaseUrl =
+    asString(vcsContext?.cloneBaseUrl) ??
+    env.find((entry) => entry.name === 'VCS_CLONE_BASE_URL')?.value ??
+    'https://github.com'
   const usesStandardLabRunner =
     usesStandardRunner &&
     usesManagedRunnerAdapter &&
-    vcsContext?.repository === LAB_REPOSITORY &&
-    isGitHubCloneBaseUrl(asString(vcsContext.cloneBaseUrl))
+    swarm?.workspaceMode !== 'branch' &&
+    effectiveVcsRepository === LAB_REPOSITORY &&
+    isGitHubCloneBaseUrl(effectiveVcsCloneBaseUrl)
   const nodeSelector =
     asRecord(runtimeConfig.nodeSelector) ??
     runnerDefaultsConfig.nodeSelector ??
@@ -949,7 +1075,11 @@ export const submitJobRun = async (
     labels['agents.proompteng.ai/implementation'] = normalizeLabelValue(implName)
   }
 
-  const mergedLabels = { ...labels, ...options.labels }
+  const mergedLabels = {
+    ...labels,
+    ...options.labels,
+    ...(swarm ? { [SWARM_LABEL]: swarm.key.uid, [SWARM_MEMBER]: swarmMemberLabel(swarm.config.member) } : {}),
+  }
   const inputsConfig = await createInputFilesConfigMap(
     kube,
     namespace,
@@ -970,6 +1100,8 @@ export const submitJobRun = async (
   if (existingJobRef) return existingJobRef
 
   const resources = buildJobResources(workload, provider, runtimeConfig)
+  const usesNvidiaGpu = requestsNvidiaGpu(resources)
+  const effectiveTolerations = usesNvidiaGpu ? ensureNvidiaGpuToleration(tolerations) : tolerations
   const memoryLimit = resources.limits?.memory
   const memoryLimitBytes = usesStandardRunner ? resourceQuantityBytes(memoryLimit) : 0
   const tmpfs = (sizeGiB: number) => ({
@@ -986,11 +1118,18 @@ export const submitJobRun = async (
 
   const configVolumeMounts = [] as Record<string, unknown>[]
   const volumes = [...volumeSpecs]
+  const diskScratch: string[] = []
 
   if (usesStandardRunner) {
+    const workspaceScratchGiB =
+      usesNvidiaGpu &&
+      useDiskScratch &&
+      resourceQuantityBytes(resources.limits?.['ephemeral-storage']) >= 48 * GIB_BYTES
+        ? 24
+        : 16
     const declaredMounts = [...volumeMounts, ...(vcsRuntime?.volumeMounts ?? [])]
     for (const [suffix, mountPath, sizeGiB] of [
-      ['scratch-workspace', '/workspace', 16],
+      ['scratch-workspace', '/workspace', workspaceScratchGiB],
       ['scratch-tmp', '/tmp', 6],
       ['scratch-bun-cache', '/opt/bun/install/cache', 8],
     ] as const) {
@@ -1004,7 +1143,9 @@ export const submitJobRun = async (
       ) {
         continue
       }
-      const emptyDir = useDiskScratch && mountPath !== '/tmp' ? { sizeLimit: `${sizeGiB}Gi` } : tmpfs(sizeGiB)
+      const diskBacked = useDiskScratch && mountPath !== '/tmp'
+      const emptyDir = diskBacked ? { sizeLimit: `${sizeGiB}Gi` } : tmpfs(sizeGiB)
+      if (diskBacked) diskScratch.push(mountPath)
       volumes.push({ name, spec: { emptyDir } })
       volumeMounts.push({ name, mountPath })
     }
@@ -1170,7 +1311,7 @@ export const submitJobRun = async (
       mountPath: serviceAccountToken.mountPath,
       readOnly: true,
     })
-    if (index === 0 && primaryToken != null) {
+    if (index === 0 && primaryToken != null && serviceAccountToken.audience !== MEMORY_MCP_AUDIENCE) {
       env.push({
         name: 'AGENTS_MCP_IDENTITY_TOKEN_PATH',
         value: `${serviceAccountToken.mountPath}/token`,
@@ -1178,7 +1319,101 @@ export const submitJobRun = async (
     }
   }
 
+  const steeringUrl = runUid ? process.env.AGENTS_STEERING_RUNNER_URL?.trim() : undefined
+  const steeringVolume = 'agents-steering-identity'
+  const steeringMountPath = STEERING_TOKEN_PATH.slice(0, -'/token'.length)
+  if (
+    steeringUrl &&
+    !volumes.some((volume) => volume.name === steeringVolume) &&
+    !hasVolumeMountAtPath(volumeMounts, steeringMountPath) &&
+    !hasVolumeMountAtPath(configVolumeMounts, steeringMountPath)
+  ) {
+    volumes.push({
+      name: steeringVolume,
+      spec: {
+        projected: {
+          sources: [{ serviceAccountToken: { audience: STEERING_AUDIENCE, expirationSeconds: 600, path: 'token' } }],
+        },
+      },
+    })
+    configVolumeMounts.push({
+      name: steeringVolume,
+      mountPath: steeringMountPath,
+      readOnly: true,
+    })
+  }
+
+  const swarmEnv: EnvVar[] = []
+  if (swarm && runUid) {
+    const identityVolume = 'agents-swarm-identity'
+    const workspaceVolume = 'agents-swarm-workspace'
+    const sessionMount =
+      adapterType === 'codex-app-server'
+        ? { mountPath: `${codexHomePath}/sessions`, subPath: 'codex-sessions' }
+        : adapterType === 'agy-cli'
+          ? { mountPath: `${DEFAULT_GEMINI_HOME}/antigravity-cli/conversations`, subPath: 'agy-conversations' }
+          : { mountPath: SWARM_SESSION_PATH, subPath: 'exec-sessions' }
+    const mounts = [
+      { name: identityVolume, mountPath: SWARM_TOKEN_DIR, readOnly: true },
+      { name: workspaceVolume, mountPath: SWARM_WORKSPACE_PATH, subPath: 'checkout' },
+      { name: workspaceVolume, ...sessionMount },
+    ]
+    if (
+      volumes.some((volume) => [identityVolume, workspaceVolume].includes(volume.name)) ||
+      mounts.some(({ mountPath }) => hasVolumeMountAtPath([...volumeMounts, ...configVolumeMounts], mountPath))
+    )
+      throw new Error('Swarm identity and workspace mount paths are reserved')
+    volumes.push(
+      { name: workspaceVolume, spec: { persistentVolumeClaim: { claimName: swarm.config.claim } } },
+      {
+        name: identityVolume,
+        spec: {
+          projected: {
+            sources: [{ serviceAccountToken: { audience: SWARM_AUDIENCE, expirationSeconds: 600, path: 'token' } }],
+          },
+        },
+      },
+    )
+    configVolumeMounts.push(...mounts)
+    swarmEnv.push(
+      { name: 'AGENT_RUN_NAME', value: runName },
+      { name: 'AGENT_RUN_UID', value: runUid },
+      { name: 'AGENT_RUN_NAMESPACE', value: namespace },
+      { name: 'AGENTS_SWARM_NAME', value: swarm.key.name },
+      { name: 'AGENTS_SWARM_UID', value: swarm.key.uid },
+      { name: 'AGENTS_SWARM_MEMBER', value: swarm.config.member },
+      { name: 'AGENTS_SWARM_URL', value: process.env.AGENTS_SWARM_RUNNER_URL! },
+      { name: 'AGENTS_SWARM_TOKEN_PATH', value: SWARM_TOKEN_DIR + '/token' },
+      { name: 'AGENTS_SWARM_MCP_BRIDGE', value: SWARM_BRIDGE_PATH },
+      { name: 'AGENTS_SWARM_WORKSPACE', value: SWARM_WORKSPACE_PATH },
+      ...(adapterType === 'exec' ? [{ name: 'AGENTS_SWARM_SESSION_PATH', value: SWARM_SESSION_PATH }] : []),
+      ...(swarm.config.model ? [{ name: 'AGENTS_SWARM_MODEL', value: swarm.config.model }] : []),
+    )
+    const managedNames = new Set([...SWARM_BRIDGE_ENV, ...swarmEnv.map((entry) => entry.name)])
+    for (let i = env.length - 1; i >= 0; i--) {
+      if (managedNames.has(env[i]!.name) || env[i]!.name.startsWith('AGENTS_SWARM_')) env.splice(i, 1)
+    }
+  }
+
   const sharedCacheHostPath = runnerDefaultsConfig.sharedCacheHostPath
+  const cacheEnv: EnvVar[] = []
+  const packageCache = '/var/cache/agents-runner'
+  if (
+    usesStandardRunner &&
+    resourceQuantityBytes(resources.requests?.['ephemeral-storage']) >= 8 * GIB_BYTES &&
+    resourceQuantityBytes(resources.limits?.['ephemeral-storage']) >= 48 * GIB_BYTES &&
+    !hasVolumeMountAtPath([...volumeMounts, ...configVolumeMounts], packageCache)
+  ) {
+    const name = makeName(runName, 'package-cache')
+    volumes.push({ name, spec: { emptyDir: { sizeLimit: '8Gi' } } })
+    volumeMounts.push({ name, mountPath: packageCache })
+    cacheEnv.push(
+      { name: 'UV_CACHE_DIR', value: `${packageCache}/uv` },
+      { name: 'PIP_CACHE_DIR', value: `${packageCache}/pip` },
+      { name: 'HF_HOME', value: `${packageCache}/hf` },
+      { name: 'BAYN_RESEARCH_CACHE_DIR', value: `${packageCache}/bayn` },
+    )
+  }
   if (sharedCacheHostPath && usesStandardLabRunner) {
     const name = makeName(runName, 'shared-workspace-cache')
     if (
@@ -1189,8 +1424,43 @@ export const submitJobRun = async (
       // On nodes without the refresher, kubelet can mount an empty cache instead of blocking the Job.
       volumes.push({ name, spec: { hostPath: { path: sharedCacheHostPath, type: 'DirectoryOrCreate' } } })
       volumeMounts.push({ name, mountPath: SHARED_WORKSPACE_CACHE_MOUNT_PATH, readOnly: true })
+      cacheEnv.push({ name: 'BAYN_RESEARCH_SHARED_CACHE_DIR', value: `${SHARED_WORKSPACE_CACHE_MOUNT_PATH}/bayn` })
     }
   }
+
+  const providerEnvNames = new Set([...env, ...swarmEnv].map((entry) => entry.name))
+  const runIdentityEnv: EnvVar[] = runUid
+    ? (
+        [
+          { name: 'AGENT_RUN_NAMESPACE', value: namespace },
+          { name: 'AGENT_RUN_NAME', value: runName },
+          { name: 'AGENT_RUN_UID', value: runUid },
+          { name: 'AGENT_RUN_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+        ] satisfies EnvVar[]
+      ).filter((entry) => !providerEnvNames.has(entry.name))
+    : []
+  const steeringEnv: EnvVar[] = steeringUrl
+    ? (
+        [
+          { name: 'AGENTS_STEERING_RUNNER_URL', value: steeringUrl },
+          { name: 'AGENTS_STEERING_TOKEN_PATH', value: STEERING_TOKEN_PATH },
+        ] satisfies EnvVar[]
+      ).filter((entry) => !providerEnvNames.has(entry.name))
+    : []
+  const ephemeralLimit = resourceQuantityBytes(resources.limits?.['ephemeral-storage'])
+  const otlpEndpoint = process.env.AGENTS_CODEX_RUNNER_OTLP_ENDPOINT?.trim()
+  const trajectoryEnv: EnvVar[] =
+    runnerAdapterType === 'codex-app-server'
+      ? (
+          [
+            ...(usesStandardRunner && otlpEndpoint
+              ? [{ name: 'OTEL_EXPORTER_OTLP_ENDPOINT', value: otlpEndpoint }]
+              : []),
+            ...(diskScratch.length ? [{ name: 'AGENTS_RUNNER_DISK_SCRATCH', value: diskScratch.join(',') }] : []),
+            ...(ephemeralLimit > 0 ? [{ name: 'AGENTS_RUNNER_DISK_LIMIT_BYTES', value: String(ephemeralLimit) }] : []),
+          ] satisfies EnvVar[]
+        ).filter((entry) => !providerEnvNames.has(entry.name))
+      : []
 
   const jobPodSpec: Record<string, unknown> = {
     serviceAccountName: serviceAccount,
@@ -1206,15 +1476,13 @@ export const submitJobRun = async (
           { name: 'AGENT_RUN_SPEC', value: '/workspace/run.json' },
           { name: 'AGENT_RUNNER_SPEC_PATH', value: '/workspace/agent-runner.json' },
           ...(usesControllerAuthSecret ? [{ name: 'CODEX_HOME', value: codexHomePath }] : []),
-          ...(usesManagedRunnerAdapter && runUid
-            ? [
-                { name: 'AGENT_RUN_NAMESPACE', value: namespace },
-                { name: 'AGENT_RUN_UID', value: runUid },
-                { name: 'AGENT_RUN_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
-              ]
-            : []),
+          ...runIdentityEnv,
+          ...trajectoryEnv,
           ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
+          ...cacheEnv.filter((entry) => !providerEnvNames.has(entry.name)),
           ...env,
+          ...steeringEnv,
+          ...swarmEnv,
           ...(systemPromptRef
             ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }]
             : []),
@@ -1235,11 +1503,14 @@ export const submitJobRun = async (
     volumes: volumes.map((volume) => ({ name: volume.name, ...volume.spec })),
   }
 
+  if (usesNvidiaGpu) {
+    jobPodSpec.runtimeClassName = 'nvidia'
+  }
   if (nodeSelector && Object.keys(nodeSelector).length > 0) {
     jobPodSpec.nodeSelector = nodeSelector
   }
-  if (tolerations && tolerations.length > 0) {
-    jobPodSpec.tolerations = tolerations
+  if (effectiveTolerations && effectiveTolerations.length > 0) {
+    jobPodSpec.tolerations = effectiveTolerations
   }
   if (topologySpreadConstraints && topologySpreadConstraints.length > 0) {
     jobPodSpec.topologySpreadConstraints = topologySpreadConstraints
