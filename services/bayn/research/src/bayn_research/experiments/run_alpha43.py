@@ -41,8 +41,8 @@ from bayn_research.experiments.run_alpha39 import (
 from bayn_research.playground.store import _UPLOAD_RECEIPT, upload_receipt
 from bayn_research.validation.portfolio import OpeningReplay
 
-REGISTRY = ROOT / "experiments/alpha43-retrospective-cohort.json"
-PREREGISTRATION = ROOT / "experiments/reports/alpha43-preregistration.md"
+REGISTRY = ROOT / "experiments/studies/alpha43/cohort.json"
+PREREGISTRATION = ROOT / "experiments/studies/alpha43/preregistration.md"
 
 
 def stage(work: Path) -> dict:

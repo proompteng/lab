@@ -1,29 +1,56 @@
 # Bayn research agents
 
-Follow [skills/bayn-quant-research/SKILL.md](../../../skills/bayn-quant-research/SKILL.md) and the
-[playground quickstart](README.md#30-second-quickstart). Run `bayn-playground context` before choosing a hypothesis.
-Check the falsified families and explain what new mechanism or architectural leap justifies another test.
+Follow [skills/bayn-quant-research/SKILL.md](../../../skills/bayn-quant-research/SKILL.md), the
+[playground quickstart](README.md#30-second-quickstart), and the [experiments layout contract](experiments/README.md).
+Run `bayn-playground context` before choosing a hypothesis, check the falsified families, and explain what new mechanism
+or architectural leap justifies another test.
 
-- **Big Colab GPUs first — no CPU fallback for training or large sweeps.** Run heavy deep learning, full-corpus SEC NLP
-  embeddings, convex ADMM optimization, and 20,000-draw stationary block-bootstraps on dedicated **Google Colab GPUs**
-  (`accelerator="auto"` -> `H100 -> G4 -> A100 -> L4 -> T4`, preferring `SHAPE_HIGHMEM`, with default `180 KiB` chunks
-  to stay below Google Colab's `786 KiB` `execute_code` limit and `lease_minutes=60`). Keep ONE persistent GPU session
-  saturated with substantive math rather than churning runtimes for sub-second toy ops. If using Galactic `turin`'s
-  shared time-sliced Blackwell GPU (`nvidia.com/gpu: "1"`), verify free VRAM first and never starve live serving
-  workloads (`flamingo`).
+## Runner Environment & Fast Validation (Zero Bootstrap Waste)
+
+The standard `agents-codex-runner` image already bakes Python 3.12, `uv`, `ruff`, `pytest`, `numpy`, `scipy`,
+`scikit-learn`, `statsmodels`, `pyarrow`, `psycopg`, `jsonschema`, and `mcp`:
+
+- **Do not run `uv sync --extra gpu` on CPU AgentRun pods.** Default `uv run --directory services/bayn/research ...`
+  (including `--locked`, `--extra dev`, or running from inside `services/bayn/research`) dispatches directly to the
+  baked Nix Python/Ruff environment with zero network calls. If local CPU PyTorch is needed for unit or CPU/CUDA parity
+  tests, install the lightweight CPU wheel into `/tmp` (`~4s`) rather than downloading CUDA wheels into `.venv`:
+  `uv pip install --target /tmp/torch-cpu --index-url https://download.pytorch.org/whl/cpu torch`.
+- **Do not run bare `bun install --frozen-lockfile`.** Root `postinstall` builds unrelated workspaces and exits `127` in
+  isolated runners. If Bayn TypeScript CLIs (`run-recursive-discovery.ts`, `run-meta-allocator-shadow.ts`) need
+  packages, run `bun install --frozen-lockfile --ignore-scripts --filter @proompteng/bayn` (or `--no-install` when
+  already present).
+- **Do not run the full `@proompteng/bayn` TypeScript test/build suite for Python-only research PRs.** Run only the
+  fast research gates before pushing:
+  ```sh
+  uv run --directory services/bayn/research --extra dev ruff check .
+  uv run --directory services/bayn/research --extra dev ruff format --check .
+  uv run --directory services/bayn/research --extra dev pytest tests/test_receipt_integrity.py tests/<your_tests>.py -v
+  bun run --filter @proompteng/bayn check:receipt-bindings
+  bunx oxfmt --check services/bayn/research/experiments/studies/<study-id>
+  ```
+
+## Experiment Structure (Mechanically Enforced)
+
+- Store all committed study artifacts inside ONE directory `experiments/studies/<study-id>/` using canonical filenames
+  (`preregistration.json`, `receipt.json`, `report.md`, `ontology-delta.json`) via `bayn_research.experiments.layout`.
+  `check:receipt-bindings` fails closed on stray root files, legacy flat folders, or unrecognized filenames.
+- Place new study-specific Python modules in `src/bayn_research/studies/<study-id>/` and reuse shared formal/Colab
+  helpers rather than copy-pasting 4–5 flat scripts into `src/bayn_research/experiments/` or `models/`.
+- Hash the final formatted bytes of `report.md` **after** running `oxfmt`, and bind that exact digest in `receipt.json`
+  and `experiments/ledger.jsonl`.
+
+## Compute & Research Guardrails
+
+- **Big Colab GPUs only — no CPU fallback for training or sweeps, and no `turin` GPU research.** Route all heavy
+  training, convex optimization, and bootstrap sweeps to dedicated Google Colab GPUs (`H100 -> G4 -> A100 HIGHMEM ->
+A100 -> L4 -> T4`) with `CHUNK_BYTES = 180 * 1024` and `lease_minutes=60`. Before `create_runtime`, always call
+  `list_runtimes`; if `>= 2` runtimes are active, wait and re-check instead of spamming `create_runtime`. Always delete
+  your owned session and runtime in `try/finally` and verify `list_runtimes == []`. Do not run research training on
+  `turin` (shared time-sliced serving GPU).
 - **Zero crypto.** Liquid US equities and ETFs inside `TradingScope.lean` only.
-- Use the registered `dev-pack`; never export anything after `2023-12-29` to Colab. Use the synthetic pack for
-  smoke checks. Report unavailable archive coverage. Do not substitute prices or stock histories. Always apply
-  `--defer-unquoted` (for the `RTX` 2020-03-31 merger quote gap) and filter pre-IPO `SNOW` 5m SIP prints before
-  `2020-09-16`.
-- Use `colab-kit` with an already authorized Colab identity. Before opening a runtime, list the runtimes and clean up
-  your earlier allocations. On every exit path, delete the session and runtime and verify an empty `list_runtimes`.
-  Report a failed cleanup and the owned runtime that still needs deletion. Do not send credentials or raw sealed files.
-- Use the canonical `evaluate` command with all trials and fresh, deterministic builders. Do not narrow the trial set
-  after a sweep, hide stress failures, relax Sleeve #3 gates, or rerun sealed evaluation after a consumed lock.
-  Only a separately approved Galactic scorer may open the sealed holdout. A dev receipt cannot grant capital authority.
-- Use the research audit database, content-addressed S3 artifacts, Auto Ontology deltas, and Agents memory for outcomes.
-  Keep data packs, weights, notebooks and logs out of Git. Do not edit any freeze, frozen receipt, capital authority, or
-  cutover rules.
-
-Run Ruff format, Ruff lint and pytest as documented in the [validation section](README.md#local-validation).
+- **Zero sealed holdout looks (`>= 2024-01-02`) and `OBSERVE` authority only.** Never export anything after `2023-12-29`
+  to Colab, apply `--defer-unquoted` (RTX 2020-03-31 quote gap), filter pre-IPO `SNOW` 5m SIP prints before
+  `2020-09-16`, and never relax formal gates or modify frozen receipts/capital authority.
+- **4-layer compounding:** Git (`experiments/studies/<study-id>/` + `ledger.jsonl` + code/tests), content-addressed S3
+  artifacts under `s3://agents-artifacts/bayn-research-results/<EXPERIMENT-ID>/`, `bayn-db` (`record_research_experiment`
+  MCP when configured), and `agents_memory` / `auto_ontology` deltas. Keep packs, weights, notebooks, and logs out of Git.
