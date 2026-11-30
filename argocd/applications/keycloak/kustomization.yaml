@@ -18,6 +18,7 @@ resources:
   - certificate.yaml
   - network-policy.yaml
   - pod-disruption-budget.yaml
+  - platform
   - tengri
 configMapGenerator:
   - name: keycloak-tengri-login-theme

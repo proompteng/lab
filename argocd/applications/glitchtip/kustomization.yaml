@@ -9,6 +9,8 @@ resources:
   - server-upgrade-backup.yaml
   - auto-ontology-db-networkpolicy.yaml
   - glitchtip-audit-views-job.yaml
+  - glitchtip-oidc-sealedsecret.yaml
+  - glitchtip-oidc-bootstrap-job.yaml
 
 configMapGenerator:
   - name: glitchtip-scheduler-health

@@ -1,0 +1,132 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: glitchtip-oidc-bootstrap
+  namespace: glitchtip
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  ttlSecondsAfterFinished: 3600
+  activeDeadlineSeconds: 300
+  backoffLimit: 4
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 26
+        runAsGroup: 26
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: reconcile-oidc
+          image: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453
+          env:
+            - name: PGHOST
+              value: glitchtip-pg-rw.glitchtip.svc.cluster.local
+            - name: PGDATABASE
+              value: glitchtip
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: glitchtip-pg-app
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: glitchtip-pg-app
+                  key: password
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGSSLROOTCERT
+              value: /etc/glitchtip-pg-ca/ca.crt
+            - name: PGCONNECT_TIMEOUT
+              value: "5"
+            - name: OIDC_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: glitchtip-oidc
+                  key: client-id
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: glitchtip-oidc
+                  key: client-secret
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: postgres-ca
+              mountPath: /etc/glitchtip-pg-ca
+              readOnly: true
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              exec psql --no-psqlrc --no-password --set=ON_ERROR_STOP=1 --set=VERBOSITY=terse \
+                -v oidc_client_id="$OIDC_CLIENT_ID" \
+                -v oidc_client_secret="$OIDC_CLIENT_SECRET" <<'SQL'
+              SET lock_timeout = '5s';
+              SET statement_timeout = '30s';
+
+              SELECT set_config('glitchtip.oidc_client_id', :'oidc_client_id', false) IS NOT NULL AS client_id_loaded;
+              SELECT set_config('glitchtip.oidc_client_secret', :'oidc_client_secret', false) IS NOT NULL AS client_secret_loaded;
+
+              DO $oidc$
+              DECLARE
+                v_client_id text := current_setting('glitchtip.oidc_client_id');
+                v_client_secret text := current_setting('glitchtip.oidc_client_secret');
+                v_settings jsonb := '{"server_url":"https://auth.proompteng.ai/realms/platform","oauth_pkce_enabled":true,"email_authentication":true}'::jsonb;
+              BEGIN
+                IF current_database() <> 'glitchtip' OR pg_is_in_recovery() THEN
+                  RAISE EXCEPTION 'Run GlitchTip OIDC bootstrap on the primary glitchtip database';
+                END IF;
+
+                UPDATE public.socialaccount_socialapp
+                SET name = 'proompteng',
+                    client_id = v_client_id,
+                    secret = v_client_secret,
+                    key = '',
+                    settings = v_settings
+                WHERE provider = 'openid_connect'
+                  AND provider_id = 'proompteng';
+
+                IF NOT FOUND THEN
+                  INSERT INTO public.socialaccount_socialapp (
+                    provider,
+                    provider_id,
+                    name,
+                    client_id,
+                    secret,
+                    key,
+                    settings
+                  ) VALUES (
+                    'openid_connect',
+                    'proompteng',
+                    'proompteng',
+                    v_client_id,
+                    v_client_secret,
+                    '',
+                    v_settings
+                  );
+                END IF;
+              END;
+              $oidc$;
+              SQL
+      volumes:
+        - name: postgres-ca
+          secret:
+            secretName: glitchtip-pg-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
