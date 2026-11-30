@@ -247,16 +247,20 @@ export const makeRunnerAlpaca = Effect.fn('macro-rebalance.credentials')(functio
   sleeve: 'CORE' | 'CANARY',
   mode: Mode,
   requireIsolated: boolean = false,
+  confirmPaperAccount?: string,
 ) {
   const scopedPrefix = `BAYN_MACRO_${sleeve}_ALPACA`
   const binding = yield* Config.option(Config.Redacted(`${scopedPrefix}_ACCOUNT_ID`))
   const expectedAccountId = Option.isSome(binding) ? Redacted.value(binding.value) : undefined
   if (expectedAccountId === undefined && requireIsolated)
-    return yield* failure('config', 'Empty exclusions require a verified isolated shadow account')
+    return yield* failure('config', 'Empty exclusions require a verified isolated paper account')
   if (expectedAccountId !== undefined && !Schema.is(AccountId)(expectedAccountId))
     return yield* failure('config', 'Isolated Alpaca account ID must be a UUID')
-  if (expectedAccountId !== undefined && mode !== Mode.Shadow)
-    return yield* failure('config', 'The isolated credentials can only run in shadow mode')
+  if (expectedAccountId !== undefined && mode === Mode.PaperSubmit && confirmPaperAccount !== expectedAccountId)
+    return yield* failure(
+      'config',
+      'Isolated paper-submit requires --confirm-paper-account to match the bound sleeve account ID',
+    )
 
   const prefix = expectedAccountId === undefined ? 'BAYN_ALPACA' : scopedPrefix
   const origin =

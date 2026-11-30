@@ -76,7 +76,7 @@ test('Bayn jobs are registered, weekday after the SIP embargo, and use the resea
   }
 })
 
-test('each macro sleeve can only run in shadow and receives only its own account keys', () => {
+test('promoted macro-v3 and macro-canary submit paper orders on isolated accounts with durable journals while macro-core stays shadow', () => {
   expect(macro.spec).toMatchObject({
     startingDeadlineSeconds: 1800,
     successfulJobsHistoryLimit: 5,
@@ -86,10 +86,10 @@ test('each macro sleeve can only run in shadow and receives only its own account
   const { containers, volumes } = pod(macro)
   expect(containers.map(({ name }) => name)).toEqual(['macro-core', 'macro-canary', 'macro-v3'])
   expect(volumes.filter(({ secret }) => secret !== undefined)).toEqual([])
-  for (const [container, sleeve, secretSleeve, entrypoint] of [
-    [containers[0], 'core', 'core', 'run-macro-etf-core-rebalance'],
-    [containers[1], 'canary', 'canary', 'run-macro-canary-etf-rebalance'],
-    [containers[2], 'macro-v3', 'core', 'run-macro-v3-rebalance'],
+  for (const [container, sleeve, secretSleeve, entrypoint, expectedMode] of [
+    [containers[0], 'core', 'core', 'run-macro-etf-core-rebalance', 'shadow'],
+    [containers[1], 'canary', 'canary', 'run-macro-canary-etf-rebalance', 'paper-submit'],
+    [containers[2], 'macro-v3', 'core', 'run-macro-v3-rebalance', 'paper-submit'],
   ] as const) {
     const name = `bayn-alpaca-macro-${secretSleeve}-auth`
     const prefix = `BAYN_MACRO_${secretSleeve.toUpperCase()}_ALPACA`
@@ -100,9 +100,17 @@ test('each macro sleeve can only run in shadow and receives only its own account
     })
     expect(container.env.some((entry) => entry.name.startsWith('BAYN_ALPACA_'))).toBe(false)
     const invocation = [...container.command, ...container.args].join(' ')
-    expect(invocation).toContain(`node dist/${entrypoint}.js --mode shadow`)
-    expect([...invocation.matchAll(/--mode(?:\s+|=)(\S+)/g)].map((match) => match[1])).toEqual(['shadow'])
-    expect(invocation).not.toMatch(/\b(paper-submit|live)\b/)
+    expect(invocation).toContain(`node dist/${entrypoint}.js --mode ${expectedMode}`)
+    expect([...invocation.matchAll(/--mode(?:\s+|=)(\S+)/g)].map((match) => match[1])).toEqual([expectedMode])
+    expect(invocation).not.toMatch(/\blive\b/)
+    if (expectedMode === 'paper-submit') {
+      expect(invocation).toContain(`--confirm-paper-account "$${prefix}_ACCOUNT_ID"`)
+      expect(invocation).toContain('mkdir -p "$dir" "$dir/journals"')
+      expect(invocation).toContain('*submissions.jsonl')
+      expect(invocation).toContain('trap cleanup EXIT')
+    } else {
+      expect(invocation).not.toMatch(/\bpaper-submit\b/)
+    }
     if (sleeve === 'core') expect(invocation).toContain('--profile F4')
     if (sleeve === 'core' || sleeve === 'macro-v3') expect(invocation).toContain('--exclude-symbols ""')
     expect(invocation).toContain(`dir=/tmp/bayn-macro-sleeves/${sleeve}`)

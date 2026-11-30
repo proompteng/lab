@@ -697,8 +697,6 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const macroCore = receipts.macroCore.filter(fresh)
     const macroCanary = receipts.macroCanary.filter(fresh)
     const macroV3Supplied = receipts.macroV3
-    if ((macroV3Supplied ?? []).some((row) => row.mode !== Mode.Shadow))
-      return yield* fail('Macro V3 receipts must be shadow-only', { _tag: 'InvalidMacroV3Mode' })
     const macroV3 = (macroV3Supplied ?? []).filter(fresh)
     const equityKTrancheSupplied = receipts.equityKTranche
     const verifiedEquityKTranche: EquityKTrancheShadowReceipt[] = []
@@ -717,17 +715,27 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         daily === undefined || (accountTradingDate(row.timestamp) === daily.date && row.sessionDate === daily.date),
     )
     if (daily !== undefined) {
-      const coreAccounts = new Set(macroCore.map((row) => row.reconciliation.account.id))
+      const coreAccounts = new Set([...macroCore, ...macroV3].map((row) => row.reconciliation.account.id))
+      const corePaperSubmitAccounts = new Set(
+        macroCore.filter((row) => row.mode === Mode.PaperSubmit).map((row) => row.reconciliation.account.id),
+      )
+      const dualSubmitCollision = macroV3.some(
+        (row) => row.mode === Mode.PaperSubmit && corePaperSubmitAccounts.has(row.reconciliation.account.id),
+      )
       if (
         receipts.qualification !== undefined ||
         [...macroCore, ...macroCanary, ...macroV3].some(
-          (row) => row.mode !== Mode.Shadow || row.reconciliation.account.id === daily.intradayAccountId,
+          (row) => row.reconciliation.account.id === daily.intradayAccountId,
         ) ||
-        macroCanary.some((row) => coreAccounts.has(row.reconciliation.account.id))
+        macroCanary.some((row) => coreAccounts.has(row.reconciliation.account.id)) ||
+        dualSubmitCollision
       )
-        return yield* fail('Daily scorecard requires separate shadow accounts and no qualification inputs', {
-          _tag: 'InvalidDailyScope',
-        })
+        return yield* fail(
+          'Daily scorecard requires isolated daily accounts without colliding paper submitters or qualification inputs',
+          {
+            _tag: 'InvalidDailyScope',
+          },
+        )
     }
     const audits = yield* index(
       receipts.intraday.flatMap((audit) => audit.sessions),

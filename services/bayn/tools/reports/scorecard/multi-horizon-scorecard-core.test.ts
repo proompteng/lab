@@ -456,11 +456,10 @@ test('daily diagnostics report isolated next-open shadow plans without qualifyin
   expect(score(isolated).QUALIFICATION_GATE).toBe(Gate.Fail)
   expect(Result.isFailure(buildScorecard(isolated, { ...scope, intradayAccountId: coreAccount }))).toBe(true)
   expect(Result.isFailure(buildScorecard({ ...isolated, qualification }, scope))).toBe(true)
-  expect(
-    Result.isFailure(
-      buildScorecard({ ...isolated, macroCore: [{ ...isolated.macroCore[0], mode: Mode.PaperSubmit }] }, scope),
-    ),
-  ).toBe(true)
+  const paperCore = Result.getOrThrow(
+    buildScorecard({ ...isolated, macroCore: [{ ...isolated.macroCore[0], mode: Mode.PaperSubmit }] }, scope),
+  )
+  expect(paperCore.sessions.find((row) => row.date === next)?.macroCore?.mode).toBe(Mode.PaperSubmit)
 })
 
 test('shared inventory is counted once without netting independent plans', () => {
@@ -852,13 +851,29 @@ test('reports Macro V3 shadow attribution, handles missing and stale receipts gr
     latest: null,
   })
 
-  // Safety invariants: non-shadow mode, intraday account collision, and tampered planSha256 are rejected.
+  // Isolated paper-submit on Macro V3 (with shadow macro-core on the same account) succeeds cleanly,
+  // while colliding dual paper-submit on the same account, intraday account collision, and tampered planSha256 fail closed.
+  const paperV3 = Result.getOrThrow(
+    buildScorecard(
+      {
+        intraday: [intraday[0]],
+        macroCore: [core],
+        macroCanary: [{ ...canary, mode: Mode.PaperSubmit }],
+        macroV3: [{ ...freshV3, mode: Mode.PaperSubmit }],
+      },
+      scope,
+    ),
+  )
+  expect(paperV3.macroV3?.latest?.mode).toBe(Mode.PaperSubmit)
+  expect(paperV3.sessions.find((row) => row.date === next)?.macroV3?.mode).toBe(Mode.PaperSubmit)
+  expect(paperV3.sessions.find((row) => row.date === next)?.macroCanary?.mode).toBe(Mode.PaperSubmit)
+
   expect(
     Result.isFailure(
       buildScorecard(
         {
           intraday: [intraday[0]],
-          macroCore: [core],
+          macroCore: [{ ...core, mode: Mode.PaperSubmit }],
           macroCanary: [canary],
           macroV3: [{ ...freshV3, mode: Mode.PaperSubmit }],
         },

@@ -18,12 +18,15 @@ report command rejects them. Both artifacts publish as one commit- and run-bound
 workload credentials and network policies remain separate. Operator qualification commands need their existing
 explicit target configuration; the research service's scoped database identity is not a financial-report credential.
 
-## Daily shadow sleeves and scorecard
+## Daily paper sleeves and scorecard
 
-`bayn-macro-daily-sleeves` runs weekdays at 20:20 New York time, after the SIP embargo. F4 and Macro V3 verify the
-Macro Core Paper account, and O1 verifies the separate Macro Canary Paper account. All three run only in shadow with
-a $10,000 budget per runner. F4 keeps its full allocation because it does not share the intraday account. The private
-receipts volume retains the latest complete JSON per runner; each writer publishes its file atomically.
+`bayn-macro-daily-sleeves` runs weekdays at 20:20 New York time, after the SIP embargo. Macro V3 (`ALPHA-5A`,
+coordinated F4+O1) submits verified next-open paper orders on the isolated Macro Core Paper account (`--mode paper-submit`),
+while standalone F4 (`macro-core`) stays in `--mode shadow` as a non-colliding baseline benchmark on that same account.
+O1 (`macro-canary`) submits verified next-open paper orders on the separate Macro Canary Paper account (`--mode paper-submit`).
+All three use a $10,000 budget per runner and keep full QQQ eligibility because neither daily account shares the primary
+intraday account. The private receipts volume retains each runner's atomic `latest.json` receipt and preserves
+`*submissions.jsonl` paper-submission journals under `<sleeve>/journals/` across normal exit and errors.
 
 `bayn-daily-scorecard` runs weekdays at 20:35 New York time. It selects
 [Paper Account #1](../../../docs/bayn/multi-account-sleeve-architecture.md#account-layout) with the non-secret

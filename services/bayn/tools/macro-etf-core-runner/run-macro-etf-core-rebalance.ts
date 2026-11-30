@@ -23,6 +23,7 @@ export const runRebalance = Effect.fn('macro-etf-core.rebalance')(function* (arg
     'CORE',
     options.mode,
     options.excludeSymbols.length === 0,
+    options.confirmPaperAccount,
   )
   const fs = yield* FileSystem.FileSystem
   const snapshot = yield* readSnapshot(alpaca, expectedAccountId ?? options.confirmPaperAccount)
