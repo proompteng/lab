@@ -22,7 +22,7 @@ grafana.ini:
     auth_url: https://auth.proompteng.ai/realms/platform/protocol/openid-connect/auth
     token_url: https://auth.proompteng.ai/realms/platform/protocol/openid-connect/token
     api_url: https://auth.proompteng.ai/realms/platform/protocol/openid-connect/userinfo
-    role_attribute_path: "contains(realm_access.roles[*], 'platform-admin') && 'Admin' || 'Viewer'"
+    role_attribute_path: "contains(realm_access.roles[*], 'platform-admin') && 'GrafanaAdmin' || 'Viewer'"
     allow_assign_grafana_admin: true
     use_pkce: true
     use_refresh_token: true
