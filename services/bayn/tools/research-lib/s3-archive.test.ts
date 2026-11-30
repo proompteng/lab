@@ -92,6 +92,24 @@ test('redacts transport causes and cancels failed HTTP response bodies', async (
   expect(canceled).toBe(1)
 })
 
+test('an oversized evidence body fails and is canceled without retaining the remaining bytes', async () => {
+  let canceled = 0
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(json + ' '))
+    },
+    cancel() {
+      canceled++
+    },
+  })
+  const read = withS3Archive(
+    ({ readBytes }) => readBytes({ key, bytes: json.length, sha256: sha256(json) }),
+    () => Promise.resolve(new Response(body)),
+  ).pipe(config())
+  await rejects(Effect.runPromise(read), /Byte count mismatch/)
+  expect(canceled).toBe(1)
+})
+
 test('interrupting the Effect aborts a streaming read and releases its body once', async () => {
   const receipt = { key, bytes: 32, sha256: '0'.repeat(64) }
   let canceled = 0

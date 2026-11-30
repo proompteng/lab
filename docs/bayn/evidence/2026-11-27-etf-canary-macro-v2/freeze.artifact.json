@@ -1,0 +1,11 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-etf-canary-macro-v2/7520b0fcf6e6065aa69de15ebece2720dde7a2adb97ef30fadad04ff8bdaa1ea.json",
+  "sha256": "7520b0fcf6e6065aa69de15ebece2720dde7a2adb97ef30fadad04ff8bdaa1ea",
+  "bytes": 218910,
+  "filename": "freeze.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "freeze": "e68746f50fa0a1f83762b8fd053d2ea5c14f9e1c"
+  }
+}

@@ -4,7 +4,7 @@ The shared-account replay covers **2,741 sessions from 2016-01-04 through 2026-1
 retrospective comparison on frozen SIP data, not a new blind experiment or a prospective trading
 qualification. No parameter was selected from the results, and no strategy activation is proposed.
 
-[SUMMARY.json](SUMMARY.json) contains all 27 cost/portfolio results, calendar-year returns, seven windows,
+[SUMMARY.json](SUMMARY.artifact.json) contains all 27 cost/portfolio results, calendar-year returns, seven windows,
 paired bootstrap results, input and ledger hashes, turnover and capacity checks. See the
 [production contract](../../macro-etf-core-architecture.md) for the underlying pure module.
 
@@ -138,12 +138,17 @@ B0/B1/E1/E2 have no intraday leg, so their within-book correlation is undefined.
 
 ## Reproduce
 
-In the cluster runner with the existing `agents-artifacts` secret mounted, run from the repo root:
+For an authorized replay, run from the repository root with the existing `agents-artifacts` credentials mounted:
 
 ```sh
-bun services/bayn/tools/research/macro-etf-core-dual-horizon.ts --output /tmp/macro-etf-core-summary.json
-bunx oxfmt /tmp/macro-etf-core-summary.json
-cmp /tmp/macro-etf-core-summary.json docs/bayn/evidence/2026-11-27-macro-etf-core-dual-horizon/SUMMARY.json
+set -e
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+bun services/bayn/tools/research-lib/evidence-artifact.ts \
+  docs/bayn/evidence/2026-11-27-macro-etf-core-dual-horizon/SUMMARY.artifact.json "$scratch/published.json"
+bun services/bayn/tools/research/macro-etf-core/macro-etf-core-dual-horizon.ts --output "$scratch/replay.json"
+bunx oxfmt "$scratch/replay.json"
+cmp "$scratch/replay.json" "$scratch/published.json"
 ```
 
 The runner reads `AGENTS_ARTIFACTS_ENDPOINT`, `AGENTS_ARTIFACTS_BUCKET`, and the mounted AWS key variables.

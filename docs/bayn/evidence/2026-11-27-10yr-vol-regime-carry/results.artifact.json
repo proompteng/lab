@@ -1,0 +1,12 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-10yr-vol-regime-carry/77734dda94a05dff1f62bfb463874850984504f28bca2052bd3f6b173bf92e38.json",
+  "sha256": "77734dda94a05dff1f62bfb463874850984504f28bca2052bd3f6b173bf92e38",
+  "bytes": 3738567,
+  "filename": "results.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "freeze": "f38e5ce654d22e9119a1f0b2beb63e29a49dcccf"
+  },
+  "freezeSha256": "b901cfb04848c813e5c1d64006959c167fe5ae82e2979c463732bff0dbffd68f"
+}

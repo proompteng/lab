@@ -1,0 +1,11 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-10yr-orthogonal-pillar3/8d87db056dcd0562db91e36da8a88a7e4caecda70fc459d160f9ad779767e2c4.json",
+  "sha256": "8d87db056dcd0562db91e36da8a88a7e4caecda70fc459d160f9ad779767e2c4",
+  "bytes": 110379,
+  "filename": "freeze.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "freeze": "5f603389b87e56f5a41aea87a7e24f1a336fea7d"
+  }
+}

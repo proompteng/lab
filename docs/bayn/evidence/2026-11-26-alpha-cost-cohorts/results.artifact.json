@@ -1,0 +1,11 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-26-alpha-cost-cohorts/4751af6fbe68a78d44f9b2bb61d864bcc132732faed5d90f35f6a6d57b778391.json",
+  "sha256": "4751af6fbe68a78d44f9b2bb61d864bcc132732faed5d90f35f6a6d57b778391",
+  "bytes": 144886,
+  "filename": "results.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "diagnostic": "36d31d6575062cad8d37d2c622955b988e8c788f"
+  }
+}

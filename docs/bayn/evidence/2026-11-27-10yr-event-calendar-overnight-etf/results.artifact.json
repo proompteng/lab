@@ -1,0 +1,11 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-10yr-event-calendar-overnight-etf/085a51d876144c1a0d89d68cc0f44dc3033b25d3c0808c975f54df5bdc4a00f3.json",
+  "sha256": "085a51d876144c1a0d89d68cc0f44dc3033b25d3c0808c975f54df5bdc4a00f3",
+  "bytes": 362493,
+  "filename": "results.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "protocol": "3cd36cf5c2425bf90dc191fc45e9cc4b320fad55"
+  }
+}

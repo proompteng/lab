@@ -1,0 +1,13 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-8yr-unseen-intraday-oos/1cb072bb6871e07dc143757e9338235cc3919935de7fcf3083c01827041a209e.json",
+  "sha256": "1cb072bb6871e07dc143757e9338235cc3919935de7fcf3083c01827041a209e",
+  "bytes": 2601155,
+  "filename": "results.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "freeze": "0ade8141ccba92cd20346579676ee2ca04e62a97",
+    "score": "e4189429764903868a9f22c287e3a26c7b164906"
+  },
+  "freezeSha256": "0fe346561ed3610336a82e812e4f1e4fe873cd60967c1d6af03a0e301f649d33"
+}

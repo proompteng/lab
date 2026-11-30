@@ -14,7 +14,7 @@ and pushed in [`405c783b49`](https://github.com/proompteng/lab/commit/405c783b49
 before Holdout or SHY price access. The score command verified the published revision and regenerated the
 receipt on all 2,012 Train and Validation sessions before requesting either tape. Train's finalists were
 `V0/R1/X2`, `V1/R1/X2`, and `V0/R1/X1`; Validation chose `V0/R1/X1`. No Holdout selection followed.
-[Results](results.json) records the freeze hash, source identities, complete Holdout ablations, and split and
+[Results](results.artifact.json) records the freeze hash, source identities, complete Holdout ablations, and split and
 annual metrics for the baseline, contender, standalone safety stop and separate XLK diagnostic.
 
 **B0 reproduced [Wave 6A](https://github.com/proompteng/lab/pull/16387) to the cent** on every split and on the
@@ -86,22 +86,16 @@ at both costs. At 5 bp it lost in four development years (2016, 2017, 2019, 2020
 reduced it in partial 2026 ($14,079 vs $14,449). The breadth diagnostic improved aggregate returns and Sharpe,
 not all measures of stability. It had no confirmatory gate and did not compete with the 27 registered cells.
 
-## Carry and reproduction
+## Carry and retained results
 
 The separately authenticated SHY overlay adds **$20,041** over the stitched window and **$11,645** in
 Holdout to every book. B0's stitched 5 bp net rises from $69,780 to $89,821 with that overlay. This is a
 buy-and-hold benchmark scenario, not additional intraday alpha or guaranteed collateral economics. Carry
 does not participate in the conditioning verdict.
 
-Use the existing read-only artifact credentials at the pinned endpoint. Run from the repository root on
-the published study branch. The command refuses to overwrite evidence and requires the original tracked freeze
-and locked code.
-
-```sh
-study=services/bayn/tools/research-10yr-qqq-smh-conditioning.ts
-bun "$study" --develop --output /tmp/w9b-development.json
-bun "$study" --score --output /tmp/w9b-results.json
-```
+Use the [verified downloader](../README.md) to inspect the [stored results](results.artifact.json). The original
+scorer required the published study branch, original tracked freeze and locked code. That branch is no longer
+advertised by `origin`. The stored results do not replace the publication check.
 
 These are historical bar simulations. The pair and market periods were researched before Wave 9B;
 the development-only freeze protects this selection, not independence from earlier experiments.

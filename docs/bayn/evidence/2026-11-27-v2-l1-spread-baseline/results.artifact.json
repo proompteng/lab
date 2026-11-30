@@ -1,0 +1,11 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-v2-l1-spread-baseline/c173966d67bbb92ee25f3e33726df1129b7368f83bac8c5181c8f14bae51209f.json",
+  "sha256": "c173966d67bbb92ee25f3e33726df1129b7368f83bac8c5181c8f14bae51209f",
+  "bytes": 472578,
+  "filename": "results.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "replay": "198dc0a716e20e04feff44ad3bba8c1213e4ca6f"
+  }
+}

@@ -7,7 +7,7 @@ compiled `bayn.intraday-alpha-policy.v2` protocol hash remains
 
 ## Evidence and method
 
-[Machine-readable results](results.json) bind all four inputs to their frozen manifest, sizes, and SHA-256 receipts.
+[Machine-readable results](results.artifact.json) bind all four inputs to their frozen manifest, sizes, and SHA-256 receipts.
 The study starts at the exchange's regular open and respects the frozen calendar's DST and early closes. Live tape
 warmup is July 16–August 24, evaluation is August 25–November 25 (66 RTH sessions). The other tape is January 2,
 2024–September 11, 2026; six tradable symbols (AAPL, AMZN, IWM, NVDA, QQQ, SMH) plus SPY as benchmark. It is
@@ -42,21 +42,26 @@ There are **two distinct feeds/models**:
   and [NBBO-based PAPER matching](https://docs.alpaca.markets/us/docs/paper-trading); that simulation does not
   validate live order-book depth, routing outcomes, or realized spreads.
 
-Reproduce from the repository root with the five private objects under
+For an authorized replay, run from the repository root with the five private objects under
 `agents-artifacts/bayn-research-datasets/2026-11-27/` in a local directory:
 
 ```sh
-bun services/bayn/tools/research-execution-microstructure.ts "$DATASET_DIR" /path/to/new-results.json
-bunx oxfmt --write /path/to/new-results.json
-cmp /path/to/new-results.json docs/bayn/evidence/2026-11-27-execution-microstructure/results.json
+set -e
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+bun services/bayn/tools/research-lib/evidence-artifact.ts \
+  docs/bayn/evidence/2026-11-27-execution-microstructure/results.artifact.json "$scratch/published.json"
+bun services/bayn/tools/research/execution/research-execution-microstructure.ts "$DATASET_DIR" "$scratch/replay.json"
+bunx oxfmt --write "$scratch/replay.json"
+cmp "$scratch/replay.json" "$scratch/published.json"
 ```
 
 The CLI checks compressed/raw receipts and row boundaries before writing, refuses to overwrite evidence, and
-does not require a broker connection. See the [model tests](../../../../services/bayn/tools/research-execution-microstructure.test.ts).
+does not require a broker connection. See the [model tests](../../../../services/bayn/tools/research/execution/research-execution-microstructure.test.ts).
 
 ## 1. Entry collar and adverse selection
 
-The unsigned checkpoint distributions in [results](results.json) cover all 20 symbols, including off-sleeve
+The unsigned checkpoint distributions in [results](results.artifact.json) cover all 20 symbols, including off-sleeve
 names and absent pairs. The signed distributions below use only eligible candidates (Midday sign gate applied)
 before daily quotas and ranking; a positive value means movement **with** the signal.
 
@@ -146,7 +151,7 @@ adaptive comparison. At 10 bp, the maximum blocked adverse mark was **28.59 bp /
 stop** (AMD, September 11; realized $34.17 beyond the stop) in live, and **65.06 bp / $224.76**
 (NVDA, February 14, 2024; timed exit realized $149.26 beyond the stop) in the historical tape.
 The historical 10 bp gaps split **6/62 train-dev, 2/32 validation, 1/9 frozen holdout triggers**.
-The four live blocked minutes match the count in [#16342's retained replay](../2026-11-26-alpha-v2-replay/results.json);
+The four live blocked minutes match the count in [#16342's retained replay](../2026-11-26-alpha-v2-replay/results.artifact.json);
 different cohort and pricing rules prevent claiming the exact same four events. Wider offsets remove
 observed gaps under this proxy but did **not** increase paired gross net: narrower orders sometimes
 recovered at a better price. Zero observed gaps is not a guarantee of protection.

@@ -20,9 +20,9 @@ over SHY and turnover below the cap in all three splits; they do not establish s
   executable quotes, impact, or borrow availability. No result authorizes trading.
 
 The unchanged [protocol](protocol.md) fixes the trial grid, accounting, and decision gates.
-The [development receipt](freeze.json) was pushed in
+The [development receipt](freeze.artifact.json) was pushed in
 [`e68746f50`](https://github.com/proompteng/lab/commit/e68746f50fa0a1f83762b8fd053d2ea5c14f9e1c)
-before the single Holdout score. [The complete score](results.json) binds that commit and freeze
+before the single Holdout score. [The complete score](results.artifact.json) binds that commit and freeze
 digest; it contains every trial × cost × window and every omission, without development filtering.
 
 ## Executive results
@@ -56,7 +56,7 @@ Frictionless SHY buy-and-hold returned 8.25% in Train, 0.12% in Validation, and 
 
 ## Split metrics and robustness
 
-Ranges cover every configuration in the stated family. The tables here use the SHY-idle book unless otherwise indicated; the exact split, full-sample and annual values for **both** books are in [results.json](results.json). Positive drawdown denotes a loss from peak. Ex-5/10 cells show net (%) / excess over SHY (pp) on retained dates; Down-SPY shows net (%) / excess (pp) using just sessions when SPY fell. An em dash means undefined; † means the range excludes undefined values. Summaries are rounded only for display. A change in modeled costs can change drift-triggered trades, so a higher-cost row is not the same path with an extra fee deducted.
+Ranges cover every configuration in the stated family. The tables here use the SHY-idle book unless otherwise indicated; the exact split, full-sample and annual values for **both** books are in [results.json](results.artifact.json). Positive drawdown denotes a loss from peak. Ex-5/10 cells show net (%) / excess over SHY (pp) on retained dates; Down-SPY shows net (%) / excess (pp) using just sessions when SPY fell. An em dash means undefined; † means the range excludes undefined values. Summaries are rounded only for display. A change in modeled costs can change drift-triggered trades, so a higher-cost row is not the same path with an extra fee deducted.
 
 ### Canary DAA/BAA (96 trials)
 
@@ -233,9 +233,10 @@ excess is its net wealth minus frictionless SHY wealth, not the ratio of the two
 `loeo[s][i][k][j]` uses the symbol at `universe[s]` and Train, Validation, Holdout for `j`;
 `axes.loeoMetrics` labels its fields. `plateau[i][k]` supplies exact passing and tested neighbor
 counts, and `neighborsByTrial[i]` identifies the neighbors. The result's empty `qualified`
-array records the decision across the full grid. If the JSON is too large for GitHub’s preview, view the raw file or read it from the checkout.
+array records the decision across the full grid. Use the [download guide](../README.md) to read the original bytes
+of the freeze and score without opening source data.
 
-## Reproduction
+## Frozen inputs and original scoring
 
 Use the immutable Wave 3C base archive pinned by the loader and the following files from
 the `agents-artifacts` S3 bucket. Keep the raw inputs in a private directory outside the
@@ -253,22 +254,19 @@ open, high, low, close, volume and VWAP. It supplies **2,741** Alpaca Consolidat
 are not substitutes for DIA or UUP. The loader verifies both symbols' required per-session
 coverage against the pinned base sessions.
 
-From the repository root on the published branch, set `bars_gz` to the verified local
-supplement and run the following against fresh output paths. The scorer verifies the exact
-committed receipt on `origin/codex/bayn-w4d-etf-risk-premia-v2`, then recomputes development
-before parsing any Holdout prices. A reproduction does not replace the committed results.
+The original scorer verified the exact committed receipt on `origin/codex/bayn-w4d-etf-risk-premia-v2`, then
+recomputed development before parsing any Holdout prices. It does not accept a downloaded freeze as a substitute for
+that Git check. The original branch is no longer advertised by `origin`; use the retained artifacts for review:
 
 ```sh
-study=services/bayn/tools/research-etf-canary-macro-v2.ts
+set -e
 evidence=docs/bayn/evidence/2026-11-27-etf-canary-macro-v2
-source_id=alpaca-sip-daily-dia-uup-20160104-20261125-v1
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
-bun "$study" --freeze "$scratch/freeze.json" --supplement "$source_id" "$bars_gz"
-cmp "$scratch/freeze.json" "$evidence/freeze.json"
-bun "$study" --score "$evidence/freeze.json" "$scratch/results.json" --supplement "$source_id" "$bars_gz"
-cmp "$scratch/results.json" "$evidence/results.json"
+download=services/bayn/tools/research-lib/evidence-artifact.ts
+bun "$download" "$evidence/freeze.artifact.json" "$scratch/freeze.json"
+bun "$download" "$evidence/results.artifact.json" "$scratch/results.json"
 ```
 
 Published SHA-256 digests:

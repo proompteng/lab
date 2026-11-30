@@ -29,7 +29,7 @@ L1 session: another required observation is unavailable. No carry-forward values
 The L1 closed-leg subtotal is concentrated: removing the five largest daily subtotals changes +$3,205.32 to
 −$2,472.09; the three in-order, equal-length subtotals are −$724.44, +$1,240.85 and +$2,688.90. The L1
 mean absolute signed entry exposure among incomplete intended four-leg baskets is $15,987.70. The
-[JSON report](results.json) includes portfolio and engine scorecards, the seed and block test, chronological fold
+[JSON report](results.artifact.json) includes portfolio and engine scorecards, the seed and block test, chronological fold
 dates, reselected LOSO outcomes, session totals, and individual gap timestamps.
 
 Every scorecard is **DIAGNOSTIC_ONLY_NON_QUALIFYING**. Its daily inputs are supported closed-leg subtotals,
@@ -55,14 +55,14 @@ calendar hash. The provider envelope has regular-hours fields only, including ea
 From the input directory after decompressing the TSVs:
 
 ```sh
-bun /path/to/lab/services/bayn/tools/verify-intraday-alpha-replay.ts \
+bun /path/to/lab/services/bayn/tools/research/intraday/verify-intraday-alpha-replay.ts \
   --calendar calendar_2024_2026.json \
   --evaluation-start 2026-08-25 --evaluation-end 2026-11-25 \
   --quotes quotes_1m_spreads_20260824_20261125.tsv \
   bars_1m_live_20260716_20261125.tsv > replay.json
 ```
 
-The committed JSON retains the CLI summaries, diagnostics and midday baskets. It condenses full per-session
+The [verified download](../README.md) of the report retains the CLI summaries, diagnostics and midday baskets. It condenses full per-session
 attempt/trade records to daily counts and closed-leg subtotals by engine; rerun the command for individual trades.
 
 The L1 model uses the last BBO from the completed minute as the decision quote, then the first bid for an

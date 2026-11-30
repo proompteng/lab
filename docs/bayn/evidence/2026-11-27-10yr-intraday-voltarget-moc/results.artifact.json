@@ -1,0 +1,12 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-10yr-intraday-voltarget-moc/294659309b2f2e683f0b0ad9e09354e6ddbe64b5d66748f88cef5c8df5ceef8b.json",
+  "sha256": "294659309b2f2e683f0b0ad9e09354e6ddbe64b5d66748f88cef5c8df5ceef8b",
+  "bytes": 457511,
+  "filename": "results.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "freeze": "a3a19c9cc688e0d8452e13e7c271d117cb836cb2"
+  },
+  "freezeSha256": "bca98b2008e975c40d2d067a7b0c0c6ee4acd44c5ba084bdf220b7492986dd71"
+}

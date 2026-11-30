@@ -1,0 +1,14 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-macro-etf-core-dual-horizon/d5a49794d0014b82e2e7a2bc4f71546b93dc999cc0ef44da96bde51cef700847.json",
+  "sha256": "d5a49794d0014b82e2e7a2bc4f71546b93dc999cc0ef44da96bde51cef700847",
+  "bytes": 279488,
+  "filename": "SUMMARY.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "wave5c": "4899b0547f1e5fc8a8dd9a8bd60ec768cbd2b229",
+    "wave5d": "06e85b0e59f70c8b09181266a883179c8c90b498",
+    "wave6c": "f55167fe6a13419d1fe4c15b1df23e7a619dd569",
+    "noiseC5": "73b26d5ad6875064fe4df4dcdc5bf1a844949112"
+  }
+}

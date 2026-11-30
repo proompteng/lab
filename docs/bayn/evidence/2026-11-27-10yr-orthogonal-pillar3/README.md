@@ -26,7 +26,7 @@ The two pinned daily archives contained no TIP. Wave 13C authenticated the appro
 the receipts. TIP matched all 2,741 registered sessions; XLC's 619 sessions before its first captured bar and XLRE's
 two development gaps remain missing, not backfilled. The raw bar payload was not committed.
 
-The [protocol](protocol.md) and [development receipt](freeze.json) lock the selection. The receipt was
+The [protocol](protocol.md) and [development receipt](freeze.artifact.json) lock the selection. The receipt was
 [committed and pushed](https://github.com/proompteng/lab/commit/5f603389b87e56f5a41aea87a7e24f1a336fea7d)
 before opening Holdout. It covers 2,012 Train and Validation dates only and binds the input identities, source
 hashes, 34 trials, and two ensemble weight vectors. Its formatted SHA-256 is
@@ -325,7 +325,8 @@ bootstrap and DSR settings, all fold metrics (including CAGR, max drawdown, Calm
 SPY beta), and the exact decision. Its
 `freezeSha256` identifies the committed development receipt; the receipts do not depend on Git ancestry.
 
-For an independent reproduction from the [archived checkout][study-revision] with the committed receipt and the existing read-only
+To inspect the original [freeze](freeze.artifact.json) on its own, use the [verified downloader](../README.md).
+For an authorized reproduction from the [archived checkout][study-revision] with the committed receipt and the existing read-only
 artifact credentials, set `TIP_SOURCE` to a private directory containing the two authenticated TIP
 objects. Use the pinned Bun toolchain and write to new paths so the committed evidence is never overwritten:
 

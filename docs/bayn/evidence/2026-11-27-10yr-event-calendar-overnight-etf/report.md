@@ -21,7 +21,7 @@ aligned sessions, including 729 in Holdout. Daily bars use split-and-dividend ad
 24-hour diagnostic uses only split-adjusted 5-minute marks. The published
 [F4](../2026-11-27-10yr-vol-regime-carry/README.md), [O1](../2026-11-27-etf-canary-macro-v2/README.md)
 and [B0](../2026-11-27-10yr-qqq-smh-conditioning/README.md) split totals reproduced at their pinned
-costs before comparison. [results.json](results.json) retains the input receipts, split oracles,
+costs before comparison. [results.json](results.artifact.json) retains the input receipts, split oracles,
 all 31 trials × four costs, yearly and split returns, path digests, and unrounded gates.
 
 - The calendar had 652 turn-of-month, 86 scheduled FOMC, and 101 pre-holiday exit sessions.
@@ -134,7 +134,9 @@ substitute. H3 showed no consistent edge across ETFs.
 
 ## Reproduce
 
-From the repository root in the [archived checkout][study-revision], with read-only access to the existing `agents-artifacts` S3 archive:
+Use the [verified downloader](../README.md) to inspect the retained results without replaying. For an authorized
+replay, run the original runner from the repository root in the [archived checkout][study-revision] with read-only
+access to the existing `agents-artifacts` S3 archive:
 
 ```sh
 out=$(mktemp -d)

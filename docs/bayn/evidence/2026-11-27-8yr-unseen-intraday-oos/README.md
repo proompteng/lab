@@ -35,7 +35,7 @@ bound on it. Sharpe, bootstrap p-values and other full-net statistics are not co
 ## Calendar-year and stitched net
 
 Each cell is **2 / 5 / 10 bp RT**. A **†** has the same meaning as above. The exact, unrounded metrics for every
-cell are in [results.json](results.json), along with the separate inspected continuity window.
+cell are in [results.json](results.artifact.json), along with the separate inspected continuity window.
 
 | Candidate   | 2016 (252 sessions)                    | 2017 (251 sessions)                     | 2018 (251 sessions)                     | 2019 (252 sessions)                        |
 | ----------- | -------------------------------------- | --------------------------------------- | --------------------------------------- | ------------------------------------------ |
@@ -154,13 +154,15 @@ calculations, without refitting.
 Reproduce metadata admission from the repository root with the mounted artifact credentials:
 
 ```sh
-bun services/bayn/tools/research-8yr-unseen-intraday-oos.ts --audit
+bun services/bayn/tools/research/intraday/research-8yr-unseen-intraday-oos.ts --audit
 ```
 
-[results.json](results.json) pins the published scoring revision, both tape receipts and the frozen protocol
-digest. It records all 11 candidate variants × 3 costs × 11 windows, active-roster counts by year, first eligible
-stock dates, per-symbol attribution, and all 33 session-aligned equity series (with explicit nulls).
+[The results reference](results.artifact.json) identifies the [verified download](../README.md) of the scorecard.
+The scorecard pins the published scoring revision, both tape receipts and the frozen protocol digest. It records all
+11 candidate variants × 3 costs × 11 windows, active-roster counts by year, first eligible stock dates, per-symbol
+attribution, and all 33 session-aligned equity series (with explicit nulls).
 
-For later reproduction, check out the reviewed squash commit with current `origin/main` history available locally
-and run `--score --output <new-file.json>`. The scorer checks the frozen digest and confirms that the published
-scorecard binds the same archive before opening either tape. Such a reproduction is not a new blind test.
+For an authorized reproduction, use a clean, reviewed `origin/main` commit containing the results reference and
+make the current `origin/main` history available locally. Run the same tool with `--score --output <new-file.json>`.
+Before opening either tape, it checks the original freeze, verifies the committed reference's object bytes and
+SHA-256, and checks that the scorecard binds the same archive. Such a reproduction is not a new blind test.
