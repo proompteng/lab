@@ -1,7 +1,5 @@
 import datetime as dt
-import json
 from hashlib import sha256
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -180,61 +178,11 @@ def test_market_export_removed_if_loading_fails(tmp_path, monkeypatch):
     assert not tape.exists()
 
 
-def test_one_shot_claim_precedes_scoring_and_failure_cleans_the_tape(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTS_ARTIFACTS_ENDPOINT", sealed.GALACTIC)
-    monkeypatch.setenv("AGENT_RUN_UID", "fixture-run")
-    monkeypatch.delenv("COLAB_RELEASE_TAG", raising=False)
-    monkeypatch.setattr(Path, "is_file", lambda self: True)
-    monkeypatch.setattr(sealed.torch, "set_num_threads", lambda _: None)
-    monkeypatch.setattr(sealed.torch, "use_deterministic_algorithms", lambda _: None)
-    monkeypatch.setattr(sealed, "FrozenPolicyBank", lambda *args, **kwargs: None)
+def test_one_shot_holdout_is_permanently_closed_without_touching_exporter(tmp_path, monkeypatch):
+    monkeypatch.setattr(sealed, "run_exporter", lambda *args: pytest.fail("closed holdout must not export"))
+    monkeypatch.setattr(sealed, "score", lambda *args: pytest.fail("closed holdout must not score"))
 
-    monkeypatch.setattr(sealed, "verify_prior_attempt", lambda _: None)
-    monkeypatch.setattr(
-        sealed,
-        "stage_frozen_release",
-        lambda _: ({"checkpoint.npz": {"sha256": "f" * 64}}, {"panel_sha256": "d" * 64}, {}),
-    )
-    claims, tapes, preflights = [], [], []
-
-    def exporter(*args):
-        assert args == ("alpha58-preflight",)
-        preflights.append(args)
-
-    def lock(data, key, content_type, *, allow_existing=False):
-        assert key.endswith("2024-01-02--2026-11-25.sealed-lock-v2.json")
-        assert key != sealed.PRIOR_LOCK_KEY and not allow_existing
-        assert content_type == "application/json"
-        assert preflights
-        assert json.loads(data)["prior_incomplete_lock_sha256"] == sealed.PRIOR_LOCK_SHA256
-        assert json.loads(data)["prior_sessions_scored"] == 0
-        if claims:
-            raise RuntimeError("PUT HTTP 412")
-        claims.append(data)
-        return {"sha256": sha256(data).hexdigest()}
-
-    def score(directory, *args):
-        assert len(claims) == 1
-        export = directory / "test-tape"
-        export.touch()
-        tapes.append(export)
-        raise ValueError("prefix mismatch")
-
-    monkeypatch.setattr(sealed, "put_verified", lock)
-    monkeypatch.setattr(sealed, "score", score)
-    monkeypatch.setattr(sealed, "upload", lambda *args: pytest.fail("no summary can be published"))
-
-    def failed_preflight(*args):
-        raise ValueError("preflight rejected")
-
-    monkeypatch.setattr(sealed, "run_exporter", failed_preflight)
-    with pytest.raises(ValueError, match="preflight rejected"):
+    assert sealed.LOCK_KEY == sealed.PRIOR_LOCK_KEY
+    with pytest.raises(RuntimeError, match="permanently closed as NO_PROMOTION"):
         sealed.run(tmp_path / "output")
-    assert not claims and not tapes
-    monkeypatch.setattr(sealed, "run_exporter", exporter)
-    with pytest.raises(ValueError, match="prefix mismatch"):
-        sealed.run(tmp_path / "output")
-    assert len(tapes) == 1 and not tapes[0].exists()
-    with pytest.raises(RuntimeError, match="PUT HTTP 412"):
-        sealed.run(tmp_path / "output")
-    assert len(tapes) == 1 and not (tmp_path / "output").exists()
+    assert not (tmp_path / "output").exists()

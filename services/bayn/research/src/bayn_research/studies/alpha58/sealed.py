@@ -3,16 +3,13 @@
 import argparse
 import json
 import math
-import os
 import subprocess
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
 
 from bayn_research.data.alpha34_equities import SESSIONS, STOCKS
-from bayn_research.experiments.alpha33_publish import put_verified, upload
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import DISCOVERY, bun, shadow_input
 from bayn_research.experiments.alpha44_formal import run_shadow
@@ -20,20 +17,17 @@ from bayn_research.experiments.alpha44_protocol import COSTS, GROUPS, TEST_GROUP
 from bayn_research.experiments.alpha49_protocol import EXPERTS, MAX_CORRELATION, MIN_SHARPE, PHASES
 from bayn_research.experiments.alpha50_protocol import DEPTHS, LABELS, PRIMARY, PRIMARY_INDEX
 from bayn_research.experiments.alpha54_formal import read_object
-from bayn_research.models.alpha42_cuda import FrozenPolicyBank
 from bayn_research.models.alpha42_features import BORROW, CADENCE, EMBARGO, PURGE, REFIT_EVERY, WARMUP, features
 from bayn_research.models.alpha44_book import pillar, sector_matrix
 from bayn_research.models.alpha58_macro_orthogonal import MacroOrthogonalRisk, macro_beta, targets
-from bayn_research.playground.dev_pack import ROOT, sha256_file
+from bayn_research.playground.dev_pack import ROOT
 from bayn_research.studies.alpha58.inputs import (
     FIRST,
-    HOLDOUT_SESSIONS,
     INDEX,
     LAST,
     PREFIX,
     load_market,
     load_quality,
-    stage_frozen_release,
     verify_development_prefix,
 )
 from bayn_research.validation.cpcv import generate_cpcv_splits
@@ -44,7 +38,9 @@ FEE5 = FEES.index(5)
 PRIOR_LOCK_KEY = f"{PREFIX}/{FIRST}--{LAST}.sealed-lock.json"
 PRIOR_LOCK_SHA256 = "84cc1351540dc95456cf40de3c6709fbd865776bff14c203d70d75b9a938720f"
 PRIOR_SUMMARY_SHA256 = "b13a8e8e95b29a0991a93a3937e635834991f52899cc026bae008cfde18cf04a"
-LOCK_KEY = f"{PREFIX}/{FIRST}--{LAST}.sealed-lock-v2.json"
+LOCK_KEY = PRIOR_LOCK_KEY
+COMPLETED_RECOVERY_LOCK_KEY = f"{PREFIX}/{FIRST}--{LAST}.sealed-lock-v2.json"
+COMPLETED_SUMMARY_SHA256 = "eb9440338c34850a6bfabe02f94b0c7561a5d1030ad9e397455131e6ec9d746d"
 PROSPECTIVE_REJECTION = "Retrospective-only inputs cannot use prospective evidence"
 GALACTIC = "http://rook-ceph-rgw-objectstore.rook-ceph.svc:80"
 
@@ -274,59 +270,13 @@ def score(directory, binding, bank, registration):
 
 
 def run(output: Path) -> dict:
-    if (
-        os.environ.get("AGENTS_ARTIFACTS_ENDPOINT") != GALACTIC
-        or not os.environ.get("AGENT_RUN_UID")
-        or not Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace").is_file()
-        or os.environ.get("COLAB_RELEASE_TAG")
-    ):
-        raise ValueError("ALPHA-58 sealed scoring is restricted to a Galactic AgentRun")
-    if output.exists() or not output.parent.is_dir():
-        raise ValueError("supply a new summary path in an existing directory")
-    torch.set_num_threads(2)
-    torch.use_deterministic_algorithms(True)
-    with TemporaryDirectory(prefix="alpha58-sealed-") as workspace:
-        directory = Path(workspace)
-        index, binding, registration = stage_frozen_release(directory)
-        digest = index["checkpoint.npz"]["sha256"]
-        bank = FrozenPolicyBank(directory / "checkpoint.npz", digest, torch.device("cpu"), arms=EXPERTS)
-        verify_prior_attempt(digest)
-        run_exporter("alpha58-preflight")
-        look = {
-            "attempt": 2,
-            "looks_consumed": 1,
-            "prior_incomplete_lock_sha256": PRIOR_LOCK_SHA256,
-            "prior_sessions_scored": 0,
-            "first": FIRST,
-            "last": LAST,
-            "development_index_sha256": INDEX,
-            "checkpoint_sha256": digest,
-            "run_uid": os.environ["AGENT_RUN_UID"],
-        }
-        # No read of the sealed export or filings precedes the durable exclusive claim.
-        lock = put_verified(json.dumps(look, sort_keys=True).encode(), LOCK_KEY, "application/json")
-        result = score(directory, binding, bank, registration)
-    summary = {
-        "schema": "bayn.research.alpha58.sealed.v2",
-        "sealed_holdout": look
-        | {
-            "status": "scored",
-            "sessions": HOLDOUT_SESSIONS,
-            "lock_sha256": lock["sha256"],
-            "temporary_workspace_deleted": True,
-        },
-        "primary": PRIMARY,
-        "compute": {"location": "Galactic", "device": "cpu", "torch": str(torch.__version__), "fit_steps": 0},
-        "development_panel_sha256": binding["panel_sha256"],
-        "scorer_sha256": sha256_file(Path(__file__)),
-        "input_loader_sha256": sha256_file(Path(__file__).with_name("inputs.py")),
-        "exporter_sha256": sha256_file(ROOT / "scripts" / "alpha14-inputs.ts"),
-        **result,
-    }
-    raw = (json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
-    with output.open("xb") as stream:
-        stream.write(raw)
-    return upload(raw, PREFIX, "sealed-summary.json", "application/json")
+    # The user-authorized attempt-2 recovery after attempt-1's 0-session pre-read Config.string failure
+    # completed all 729 sealed sessions as NO_PROMOTION (COMPLETED_SUMMARY_SHA256). Keep the original
+    # holdout lock authoritative and permanently reject any further sealed looks.
+    raise RuntimeError(
+        f"ALPHA-58 sealed holdout ({FIRST}..{LAST}) is permanently closed as NO_PROMOTION "
+        f"(summary SHA-256 {COMPLETED_SUMMARY_SHA256}); no further looks are permitted ({output})"
+    )
 
 
 def main():
