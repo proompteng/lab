@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 
 import { createAgentFormSchema } from '@/schemas/tengri-agent'
-import { desktopRefreshDelay, resolveDesktopGate, shouldRenderTengriDesktop } from './desktop-gate'
+import {
+  applyAuthorizedReadyAgent,
+  desktopRefreshDelay,
+  resolveDesktopGate,
+  shouldRenderTengriDesktop,
+} from './desktop-gate'
 import type { AgentPhase, TengriAgent, TengriDesktopSnapshot } from './types'
 
 const agent: TengriAgent = {
@@ -108,5 +113,100 @@ describe('Tengri desktop lifecycle gate', () => {
     )
     expect(desktopRefreshDelay({ kind: 'sleeping', agent: agent }, now)).toBe(30_000)
     expect(desktopRefreshDelay({ kind: 'create' }, now)).toBeNull()
+  })
+
+  test('applies an authorized ready agent immediately only when identity and policy version match', () => {
+    const sleepingSnapshot: TengriDesktopSnapshot = {
+      ...snapshot,
+      agents: [{ ...agent, phase: 'sleeping', policyVersion: '5' }],
+    }
+    const resumed: TengriAgent = {
+      ...agent,
+      phase: 'ready',
+      runtimeEpoch: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      policyVersion: '6',
+    }
+    const expected = {
+      principalId: snapshot.user!.id,
+      id: agent.id,
+      uid: agent.uid,
+      minPolicyVersion: '5',
+    }
+
+    const applied = applyAuthorizedReadyAgent(sleepingSnapshot, resumed, expected)
+    expect(applied?.agents).toEqual([resumed])
+    expect(resolveDesktopGate(applied, '')).toEqual({ kind: 'ready', agent: resumed })
+
+    // Rejects switched account, missing principal, newer snapshot observation (e.g. sleep/recreate from another tab), mismatched UID, regressed policy version, non-ready phase, Unknown Ready condition, and unauthenticated state.
+    expect(
+      applyAuthorizedReadyAgent(
+        { ...sleepingSnapshot, user: { ...snapshot.user!, id: 'other-user' } },
+        resumed,
+        expected,
+      ),
+    ).toBeNull()
+    expect(
+      applyAuthorizedReadyAgent(
+        { ...sleepingSnapshot, agents: [{ ...agent, phase: 'sleeping', policyVersion: '7' }] },
+        resumed,
+        expected,
+      ),
+    ).toBeNull()
+    expect(
+      applyAuthorizedReadyAgent(
+        { ...sleepingSnapshot, agents: [{ ...agent, uid: 'recreated-uid', policyVersion: '1' }] },
+        resumed,
+        expected,
+      ),
+    ).toBeNull()
+    expect(
+      applyAuthorizedReadyAgent(
+        { ...sleepingSnapshot, agents: [{ ...agent, phase: 'terminating', policyVersion: '6' }] },
+        resumed,
+        expected,
+      ),
+    ).toBeNull()
+    expect(
+      applyAuthorizedReadyAgent(
+        { ...sleepingSnapshot, agents: [{ ...resumed, phase: 'sleeping' }] },
+        resumed,
+        expected,
+      ),
+    ).toBeNull()
+    expect(
+      applyAuthorizedReadyAgent({ ...sleepingSnapshot, agents: [{ ...resumed, phase: 'booting' }] }, resumed, expected)
+        ?.agents,
+    ).toEqual([resumed])
+    expect(
+      applyAuthorizedReadyAgent({ ...sleepingSnapshot, agents: [] }, resumed, { principalId: snapshot.user!.id }),
+    ).toEqual({
+      ...sleepingSnapshot,
+      agents: [resumed],
+    })
+    expect(applyAuthorizedReadyAgent(sleepingSnapshot, resumed, { ...expected, principalId: undefined })).toBeNull()
+    expect(applyAuthorizedReadyAgent(sleepingSnapshot, { ...resumed, uid: 'other-uid' }, expected)).toBeNull()
+    expect(applyAuthorizedReadyAgent(sleepingSnapshot, { ...resumed, policyVersion: '4' }, expected)).toBeNull()
+    expect(applyAuthorizedReadyAgent(sleepingSnapshot, { ...resumed, phase: 'sleeping' }, expected)).toBeNull()
+    expect(
+      applyAuthorizedReadyAgent(
+        sleepingSnapshot,
+        {
+          ...resumed,
+          conditions: [
+            {
+              type: 'Ready',
+              status: 'Unknown',
+              reason: 'ReconcileUnavailable',
+              message: 'Runtime status cannot be confirmed',
+              lastTransitionAt: '2026-08-26T00:01:00Z',
+            },
+          ],
+        },
+        expected,
+      ),
+    ).toBeNull()
+    expect(
+      applyAuthorizedReadyAgent({ ...sleepingSnapshot, authenticated: false, user: null }, resumed, expected),
+    ).toBeNull()
   })
 })

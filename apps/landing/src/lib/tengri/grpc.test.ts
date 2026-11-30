@@ -1160,6 +1160,22 @@ describe('Tengri gRPC BFF transport', () => {
     expect(agent.policyVersion).toBe(String(lifecycleVersion))
   })
 
+  test('cancels in-flight lifecycle waiting when the caller signal aborts', async () => {
+    const controller = new AbortController()
+    delayedRuntimeReads = 20
+    const readsBefore = agentReads
+    const pending = client.resumeAgent(identity, agentId, workspaceUid, randomUUID(), controller.signal)
+    // Abort after the first stale poll during the 250ms retry wait.
+    setTimeout(() => controller.abort(), 30)
+    const error = await withDeadline(rejection(pending), 1_000, 'Aborted resume wait did not reject promptly')
+    expect(error).toMatchObject({ name: 'AbortError', message: 'Tengri request was canceled' })
+    const readsAtAbort = agentReads
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    expect(agentReads).toBe(readsAtAbort)
+    expect(readsAtAbort - readsBefore).toBeLessThan(5)
+    staleAgents.length = 0
+  })
+
   test('rejects a superseded resume receipt after a later sleep and new epoch without executing it again', async () => {
     const { resumeAgent, sleepAgent } = client
     const originalId = randomUUID()

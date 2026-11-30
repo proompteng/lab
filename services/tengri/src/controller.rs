@@ -262,7 +262,8 @@ pub async fn converge(
         }
         Err(error) => return Err(error.into()),
     };
-    let microvm = ensure_slot(client, namespace, microvm, identity, leadership).await?;
+    let (microvm, validated_lease) =
+        ensure_slot_with_lease(client, namespace, microvm, identity, leadership).await?;
     let authority = match authority {
         Some(authority) => authority,
         None => {
@@ -311,7 +312,7 @@ pub async fn converge(
     } else {
         MicroVMDesiredState::Sleeping
     };
-    if microvm.spec.desired_state != desired
+    let microvm = if microvm.spec.desired_state != desired
         || microvm.spec.runtime_epoch != authority.runtime_epoch
         || microvm.spec.owner_hash != authority.owner_id
         || microvm.spec.policy_version != authority.policy_version
@@ -355,15 +356,33 @@ pub async fn converge(
             patch["metadata"]["annotations"][LIFECYCLE_KIND_ANNOTATION] =
                 json!(lifecycle_kind(&microvm));
         }
-        api.patch(
-            &microvm.name_any(),
-            &PatchParams::default(),
-            &Patch::Merge(patch),
-        )
-        .await?;
-        return api.get(&microvm.name_any()).await.map_err(Into::into);
-    }
-    let pod = bound_pod(client, namespace, &microvm).await?;
+        let updated = api
+            .patch(
+                &microvm.name_any(),
+                &PatchParams::default(),
+                &Patch::Merge(patch),
+            )
+            .await?;
+        ensure!(
+            updated.uid() == microvm.uid()
+                && updated.spec.slot == microvm.spec.slot
+                && updated.spec.desired_state == desired
+                && updated.spec.runtime_epoch == authority.runtime_epoch
+                && updated.spec.owner_hash == authority.owner_id
+                && updated.spec.policy_version == authority.policy_version
+                && updated.metadata.generation.is_some()
+                && updated.metadata.generation >= microvm.metadata.generation,
+            "agent desired state changed during intent update; retry"
+        );
+        ensure!(
+            updated.metadata.deletion_timestamp.is_none(),
+            "agent is terminating"
+        );
+        updated
+    } else {
+        microvm
+    };
+    let pod = bound_pod_with_lease(client, namespace, &microvm, Some(&validated_lease)).await?;
     if let Some(terminal) = classify_terminal_pod(&pod) {
         metrics::global().clear_pty_sessions(&microvm.name_any());
         return commit_status(&api, client, namespace, &microvm, leadership, |current| {
@@ -383,7 +402,6 @@ pub async fn converge(
         &microvm.spec.image,
     )?;
     let allocation = allocation_for(&microvm)?;
-    supervisor.install_fence(leadership.fence()?).await?;
     let status = supervisor.status().await?;
     ensure!(
         matches!(
@@ -473,6 +491,9 @@ pub async fn converge(
         (_, MicroVMDesiredState::Running) => {
             let claim = claim_for(&microvm)?;
             if status.state.serves(&claim) {
+                // Reinstall fencing on the readiness boundary so a restarted supervisor
+                // resumes admitting guest requests without forcing a lifecycle transition.
+                supervisor.install_fence(leadership.fence()?).await?;
                 status
             } else {
                 if let SlotState::Awake { claim: previous }
@@ -1104,6 +1125,7 @@ async fn patch_status(
     Ok(updated)
 }
 
+#[cfg(test)]
 pub async fn ensure_slot(
     client: &Client,
     namespace: &str,
@@ -1111,6 +1133,18 @@ pub async fn ensure_slot(
     identity: &WorkloadIdentity,
     leadership: &crate::leadership::Guard,
 ) -> anyhow::Result<MicroVM> {
+    ensure_slot_with_lease(client, namespace, microvm, identity, leadership)
+        .await
+        .map(|(microvm, _)| microvm)
+}
+
+async fn ensure_slot_with_lease(
+    client: &Client,
+    namespace: &str,
+    microvm: &MicroVM,
+    identity: &WorkloadIdentity,
+    leadership: &crate::leadership::Guard,
+) -> anyhow::Result<(MicroVM, Lease)> {
     let api = Api::<MicroVM>::namespaced(client.clone(), namespace);
     let leases = Api::<Lease>::namespaced(client.clone(), namespace);
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
@@ -1186,9 +1220,10 @@ pub async fn ensure_slot(
                         && lease.annotations().get(HOME_NAME_ANNOTATION) == Some(&binding.pvc_name),
                     "slot Pod or home binding changed"
                 );
-                return Ok(current);
+                return Ok((current, lease));
             }
-            return bind_microvm(client, namespace, &current, &lease, leadership).await;
+            let bound = bind_microvm(client, namespace, &current, &lease, leadership).await?;
+            return Ok((bound, lease));
         }
         let enrolled = leases
             .list(&ListParams::default().labels(SLOT_SELECTOR))
@@ -1212,8 +1247,9 @@ pub async fn ensure_slot(
             enrolled.len() <= 1,
             "agent has multiple slot claims; retain all homes for recovery"
         );
-        if let Some(lease) = enrolled.first() {
-            return bind_microvm(client, namespace, &current, lease, leadership).await;
+        if let Some(lease) = enrolled.into_iter().next() {
+            let bound = bind_microvm(client, namespace, &current, &lease, leadership).await?;
+            return Ok((bound, lease));
         }
         ensure!(
             current
@@ -1455,21 +1491,49 @@ fn ensure_adoptable(metadata: &kube::api::ObjectMeta, microvm: &MicroVM) -> anyh
 }
 
 async fn bound_pod(client: &Client, namespace: &str, microvm: &MicroVM) -> anyhow::Result<Pod> {
+    bound_pod_with_lease(client, namespace, microvm, None).await
+}
+
+fn lease_matches_binding(lease: &Lease, microvm: &MicroVM, slot: &MicroVMSlot) -> bool {
+    let Ok(expected) = allocation_for(microvm) else {
+        return false;
+    };
+    let claim_matches = lease
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.holder_identity.as_deref())
+        .and_then(|holder| serde_json::from_str::<Allocation>(holder).ok())
+        .is_some_and(|claim| claim == expected);
+    lease.name_any() == slot.name
+        && claim_matches
+        && lease.annotations().get(POD_UID_ANNOTATION) == Some(&slot.pod_uid)
+        && lease.annotations().get(HOME_UID_ANNOTATION) == Some(&slot.pvc_uid)
+        && lease.annotations().get(HOME_NAME_ANNOTATION) == Some(&slot.pvc_name)
+}
+
+async fn bound_pod_with_lease(
+    client: &Client,
+    namespace: &str,
+    microvm: &MicroVM,
+    validated_lease: Option<&Lease>,
+) -> anyhow::Result<Pod> {
     let slot = microvm.spec.slot.as_ref().context("agent has no slot")?;
-    let lease = Api::<Lease>::namespaced(client.clone(), namespace)
-        .get(&slot.name)
-        .await?;
-    let claim: Allocation = serde_json::from_str(
-        lease
-            .spec
-            .as_ref()
-            .and_then(|s| s.holder_identity.as_deref())
-            .context("slot owner is missing")?,
-    )?;
-    ensure!(
-        claim == allocation_for(microvm)?,
-        "slot Lease owner or epoch changed"
-    );
+    if !validated_lease.is_some_and(|lease| lease_matches_binding(lease, microvm, slot)) {
+        let lease = Api::<Lease>::namespaced(client.clone(), namespace)
+            .get(&slot.name)
+            .await?;
+        let claim: Allocation = serde_json::from_str(
+            lease
+                .spec
+                .as_ref()
+                .and_then(|s| s.holder_identity.as_deref())
+                .context("slot owner is missing")?,
+        )?;
+        ensure!(
+            claim == allocation_for(microvm)?,
+            "slot Lease owner or epoch changed"
+        );
+    }
     let pod = Api::<Pod>::namespaced(client.clone(), namespace)
         .get(&slot.name)
         .await?;
@@ -2916,10 +2980,6 @@ mod tests {
             let (client, pending) = mock(vec![
                 get(
                     "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
-                    lease.clone(),
-                ),
-                get(
-                    "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
                     lease,
                 ),
                 get(
@@ -2970,6 +3030,52 @@ mod tests {
                 authority.store(6, Ordering::SeqCst);
                 let mut resuming = paused.clone();
                 resuming.spec.desired_state = MicroVMDesiredState::Running;
+                resuming.metadata.generation = Some(3);
+                let restored_claim = claim_for(&resuming).unwrap();
+                let sleeping_status = SlotStatus {
+                    identity: crate::slot::SlotIdentity {
+                        pod_uid: "original-pod".into(),
+                        pvc_uid: "original-pvc".into(),
+                        image: "guest-image".into(),
+                        kernel_sha256: "fixture-kernel".into(),
+                        firecracker_version: crate::slot::FIRECRACKER_VERSION.into(),
+                        cpu: "fixture-cpu".into(),
+                    },
+                    state: SlotState::Sleeping {
+                        claim: restored_claim.clone(),
+                        snapshot: crate::slot::Snapshot { generation: 1 },
+                    },
+                };
+                let mut resumed_status = sleeping_status.clone();
+                resumed_status.state = SlotState::Awake {
+                    claim: restored_claim,
+                };
+                let recovery_restores = Arc::new(AtomicUsize::new(0));
+                let recovery_restore_calls = recovery_restores.clone();
+                let recovery_router = Router::new()
+                    .route("/slot/fence", post(|| async { axum::http::StatusCode::OK }))
+                    .route(
+                        "/slot/status",
+                        route_get(move || {
+                            let status = sleeping_status.clone();
+                            async move { Json(status) }
+                        }),
+                    )
+                    .route(
+                        "/slot/restore",
+                        post(move || {
+                            recovery_restore_calls.fetch_add(1, Ordering::SeqCst);
+                            let status = resumed_status.clone();
+                            async move { Json(status) }
+                        }),
+                    );
+                let recovery_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let recovery_port = recovery_listener.local_addr().unwrap().port();
+                let recovery_server = tokio::spawn(async move {
+                    axum::serve(recovery_listener, recovery_router)
+                        .await
+                        .unwrap()
+                });
                 let lease = json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease",
                     "metadata":{"name":"slot-test","annotations":{POD_UID_ANNOTATION:"original-pod",HOME_UID_ANNOTATION:"original-pvc",HOME_NAME_ANNOTATION:"original-home"}},
                     "spec":{"holderIdentity":serde_json::to_string(&allocation).unwrap()}});
@@ -2986,11 +3092,23 @@ mod tests {
                         body: None,
                     },
                     get(
+                        "/api/v1/namespaces/tengri/pods/slot-test",
+                        json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"slot-test","uid":"original-pod"},"status":{"podIP":"127.0.0.1"}}),
+                    ),
+                    get(
                         "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test",
                         json!(resuming),
                     ),
+                    Exchange {
+                        method: Method::PATCH,
+                        path: "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test/status",
+                        code: 200,
+                        response: json!(resuming),
+                        body: None,
+                    },
                 ]);
                 let mut recovered_context = self::context(client);
+                recovered_context.identity = WorkloadIdentity::Fixture(recovery_port);
                 recovered_context.authorization =
                     crate::authz::WorkspaceAuthorization::ControlledFixture(authority);
                 let recovered = converge(
@@ -3000,6 +3118,8 @@ mod tests {
                 )
                 .await
                 .unwrap();
+                recovery_server.abort();
+                assert_eq!(recovery_restores.load(Ordering::SeqCst), 1);
                 assert_eq!(recovered.spec.desired_state, MicroVMDesiredState::Running);
                 assert_eq!(recovered.spec.runtime_epoch, paused.spec.runtime_epoch);
                 assert!(pending.lock().unwrap().is_empty());
@@ -3147,10 +3267,6 @@ mod tests {
                 runtime_image
             };
             let (client, pending) = mock(vec![
-                get(
-                    "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
-                    lease.clone(),
-                ),
                 get(
                     "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
                     lease,
@@ -4115,10 +4231,6 @@ mod tests {
                 lease.clone(),
             ),
             get(
-                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
-                lease.clone(),
-            ),
-            get(
                 "/api/v1/namespaces/tengri/pods/slot-test",
                 terminal_pod.clone(),
             ),
@@ -4165,10 +4277,6 @@ mod tests {
             "status": {"phase": "Unknown", "podIP": "127.0.0.1"}
         });
         let (unknown_client, unknown_pending) = mock(vec![
-            get(
-                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
-                lease.clone(),
-            ),
             get(
                 "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
                 lease.clone(),
@@ -4480,5 +4588,428 @@ mod tests {
 
         assert_eq!(supervisor_calls.load(Ordering::SeqCst), 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn intent_patch_completes_restore_in_one_reconcile_with_single_fence_and_lease_read() {
+        use crate::slot::runner::SlotStatus;
+        use axum::{
+            Json, Router,
+            routing::{get as route_get, post},
+        };
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+        let mut microvm = agent();
+        microvm.spec.desired_state = MicroVMDesiredState::Sleeping;
+        microvm.metadata.generation = Some(2);
+        microvm.annotations_mut().insert(
+            crate::activity::ACTIVE_RUN_ANNOTATION.into(),
+            "idle-sleep:stale".into(),
+        );
+        microvm.status = Some(MicroVMStatus {
+            phase: MicroVMPhase::Sleeping,
+            pod_uid: Some("original-pod".into()),
+            pvc_name: Some("original-home".into()),
+            ..Default::default()
+        });
+
+        // Mode 8 returns a new runtime_epoch ("22222222-...") with running=true, runtime_allowed=true,
+        // proving sleep racing resume clears the stale idle-sleep claim and restores in one reconcile.
+        let mut updated = microvm.clone();
+        updated.spec.desired_state = MicroVMDesiredState::Running;
+        updated.spec.runtime_epoch = "22222222-2222-4222-8222-222222222222".into();
+        updated.metadata.generation = Some(3);
+        updated.metadata.resource_version = Some("11".into());
+        updated
+            .annotations_mut()
+            .remove(crate::activity::ACTIVE_RUN_ANNOTATION);
+
+        let previous_claim = claim_for(&microvm).unwrap();
+        let next_claim = claim_for(&updated).unwrap();
+        let sleeping_status = SlotStatus {
+            identity: crate::slot::SlotIdentity {
+                pod_uid: "original-pod".into(),
+                pvc_uid: "original-pvc".into(),
+                image: "guest-image".into(),
+                kernel_sha256: "fixture-kernel".into(),
+                firecracker_version: crate::slot::FIRECRACKER_VERSION.into(),
+                cpu: "fixture-cpu".into(),
+            },
+            state: SlotState::Sleeping {
+                claim: previous_claim,
+                snapshot: crate::slot::Snapshot { generation: 1 },
+            },
+        };
+        let mut awake_status = sleeping_status.clone();
+        awake_status.state = SlotState::Awake {
+            claim: next_claim.clone(),
+        };
+
+        let fence_calls = Arc::new(AtomicUsize::new(0));
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+        let fences = fence_calls.clone();
+        let restores = restore_calls.clone();
+        let router = Router::new()
+            .route(
+                "/slot/fence",
+                post(move || {
+                    fences.fetch_add(1, Ordering::SeqCst);
+                    async { axum::http::StatusCode::NO_CONTENT }
+                }),
+            )
+            .route(
+                "/slot/status",
+                route_get(move || {
+                    let status = sleeping_status.clone();
+                    async move { Json(status) }
+                }),
+            )
+            .route(
+                "/slot/restore",
+                post(move |Json(claim): Json<Claim>| {
+                    assert_eq!(claim, next_claim);
+                    restores.fetch_add(1, Ordering::SeqCst);
+                    let status = awake_status.clone();
+                    async move { Json(status) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let lease = json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {
+                "name": "slot-test",
+                "annotations": {
+                    POD_UID_ANNOTATION: "original-pod",
+                    HOME_UID_ANNOTATION: "original-pvc",
+                    HOME_NAME_ANNOTATION: "original-home"
+                }
+            },
+            "spec": {"holderIdentity": serde_json::to_string(&allocation_for(&microvm).unwrap()).unwrap()}
+        });
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "slot-test", "uid": "original-pod"},
+            "status": {"podIP": "127.0.0.1"}
+        });
+        let mut ready_response = updated.clone();
+        ready_response.status = Some(status_for(
+            &updated,
+            &serde_json::from_value(pod.clone()).unwrap(),
+            &SlotState::Awake {
+                claim: claim_for(&updated).unwrap(),
+            },
+            false,
+        ));
+
+        let (client, pending) = mock(vec![
+            get(
+                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                lease,
+            ),
+            Exchange {
+                method: Method::PATCH,
+                path: "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test",
+                code: 200,
+                response: json!(updated),
+                body: None,
+            },
+            get("/api/v1/namespaces/tengri/pods/slot-test", pod),
+            get(
+                "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test",
+                json!(updated),
+            ),
+            Exchange {
+                method: Method::PATCH,
+                path: "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test/status",
+                code: 200,
+                response: json!(ready_response),
+                body: None,
+            },
+        ]);
+        let mut context = context(client);
+        context.identity = WorkloadIdentity::Fixture(port);
+        context.authorization =
+            crate::authz::WorkspaceAuthorization::ControlledFixture(Arc::new(AtomicU8::new(8)));
+
+        let result = converge(&context, &microvm, context.leader().unwrap())
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(result.status.as_ref().unwrap().phase, MicroVMPhase::Ready);
+        assert!(result.status.as_ref().unwrap().guest_ready);
+        assert_eq!(fence_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 1);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn intent_patch_rejects_cas_conflict_regressed_generation_and_reinstalls_fence_after_supervisor_restart()
+     {
+        use crate::slot::runner::SlotStatus;
+        use axum::{
+            Json, Router,
+            routing::{get as route_get, post},
+        };
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+        let (dead_port, dead_calls, dead_server) = counting_supervisor().await;
+        let mut microvm = agent();
+        microvm.spec.desired_state = MicroVMDesiredState::Sleeping;
+        microvm.metadata.generation = Some(4);
+        microvm.status = Some(MicroVMStatus {
+            phase: MicroVMPhase::Sleeping,
+            pod_uid: Some("original-pod".into()),
+            pvc_name: Some("original-home".into()),
+            ..Default::default()
+        });
+        let lease = json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {
+                "name": "slot-test",
+                "annotations": {
+                    POD_UID_ANNOTATION: "original-pod",
+                    HOME_UID_ANNOTATION: "original-pvc",
+                    HOME_NAME_ANNOTATION: "original-home"
+                }
+            },
+            "spec": {"holderIdentity": serde_json::to_string(&allocation_for(&microvm).unwrap()).unwrap()}
+        });
+
+        // 1. CAS 409 on intent PATCH stops before contacting supervisor.
+        let (client, pending) = mock(vec![
+            get(
+                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                lease.clone(),
+            ),
+            Exchange {
+                method: Method::PATCH,
+                path: "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test",
+                code: 409,
+                response: json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "Conflict", "message": "conflict", "code": 409}),
+                body: None,
+            },
+        ]);
+        let mut ctx = context(client);
+        ctx.identity = WorkloadIdentity::Fixture(dead_port);
+        ctx.authorization =
+            crate::authz::WorkspaceAuthorization::ControlledFixture(Arc::new(AtomicU8::new(6)));
+        assert!(
+            converge(&ctx, &microvm, ctx.leader().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(pending.lock().unwrap().is_empty());
+
+        // 2. Regressed generation in PATCH response fails closed without calling supervisor.
+        let mut regressed = microvm.clone();
+        regressed.spec.desired_state = MicroVMDesiredState::Running;
+        regressed.metadata.generation = Some(3);
+        let (client, pending) = mock(vec![
+            get(
+                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                lease.clone(),
+            ),
+            Exchange {
+                method: Method::PATCH,
+                path: "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test",
+                code: 200,
+                response: json!(regressed),
+                body: None,
+            },
+        ]);
+        let mut ctx = context(client);
+        ctx.identity = WorkloadIdentity::Fixture(dead_port);
+        ctx.authorization =
+            crate::authz::WorkspaceAuthorization::ControlledFixture(Arc::new(AtomicU8::new(6)));
+        assert!(
+            converge(&ctx, &microvm, ctx.leader().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(pending.lock().unwrap().is_empty());
+        assert_eq!(dead_calls.load(Ordering::SeqCst), 0);
+        dead_server.abort();
+
+        // 3. Supervisor restart while guest stays Awake reinstalls the leader fence at the readiness boundary.
+        let mut awake_vm = agent();
+        awake_vm.status = Some(MicroVMStatus {
+            phase: MicroVMPhase::Ready,
+            pod_uid: Some("original-pod".into()),
+            pvc_name: Some("original-home".into()),
+            guest_ready: true,
+            ..Default::default()
+        });
+        let claim = claim_for(&awake_vm).unwrap();
+        let awake_status = SlotStatus {
+            identity: crate::slot::SlotIdentity {
+                pod_uid: "original-pod".into(),
+                pvc_uid: "original-pvc".into(),
+                image: "guest-image".into(),
+                kernel_sha256: "fixture-kernel".into(),
+                firecracker_version: crate::slot::FIRECRACKER_VERSION.into(),
+                cpu: "fixture-cpu".into(),
+            },
+            state: SlotState::Awake { claim },
+        };
+        let fence_calls = Arc::new(AtomicUsize::new(0));
+        let fences = fence_calls.clone();
+        let router = Router::new()
+            .route(
+                "/slot/fence",
+                post(move || {
+                    fences.fetch_add(1, Ordering::SeqCst);
+                    async { axum::http::StatusCode::NO_CONTENT }
+                }),
+            )
+            .route(
+                "/slot/status",
+                route_get(move || {
+                    let status = awake_status.clone();
+                    async move { Json(status) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "slot-test", "uid": "original-pod"},
+            "status": {"podIP": "127.0.0.1"}
+        });
+        let (client, pending) = mock(vec![
+            get(
+                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                lease,
+            ),
+            get("/api/v1/namespaces/tengri/pods/slot-test", pod),
+            get(
+                "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test",
+                json!(awake_vm),
+            ),
+            Exchange {
+                method: Method::PATCH,
+                path: "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test/status",
+                code: 200,
+                response: json!(awake_vm),
+                body: None,
+            },
+        ]);
+        let mut ctx = context(client);
+        ctx.identity = WorkloadIdentity::Fixture(port);
+        ctx.authorization =
+            crate::authz::WorkspaceAuthorization::ControlledFixture(Arc::new(AtomicU8::new(6)));
+        converge(&ctx, &awake_vm, ctx.leader().unwrap())
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(fence_calls.load(Ordering::SeqCst), 1);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn leader_loss_during_restore_blocks_restore_dispatch() {
+        use crate::slot::runner::SlotStatus;
+        use axum::{
+            Json, Router,
+            routing::{get as route_get, post},
+        };
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+        let mut microvm = agent();
+        microvm.status = Some(MicroVMStatus {
+            phase: MicroVMPhase::Sleeping,
+            pod_uid: Some("original-pod".into()),
+            pvc_name: Some("original-home".into()),
+            ..Default::default()
+        });
+        let claim = claim_for(&microvm).unwrap();
+        let sleeping_status = SlotStatus {
+            identity: crate::slot::SlotIdentity {
+                pod_uid: "original-pod".into(),
+                pvc_uid: "original-pvc".into(),
+                image: "guest-image".into(),
+                kernel_sha256: "fixture-kernel".into(),
+                firecracker_version: crate::slot::FIRECRACKER_VERSION.into(),
+                cpu: "fixture-cpu".into(),
+            },
+            state: SlotState::Sleeping {
+                claim: claim.clone(),
+                snapshot: crate::slot::Snapshot { generation: 1 },
+            },
+        };
+        let (authority, leadership) = crate::leadership::Guard::fixture();
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+        let restores = restore_calls.clone();
+        let router = Router::new()
+            .route(
+                "/slot/fence",
+                post(move || {
+                    authority.send_replace(None);
+                    async { axum::http::StatusCode::NO_CONTENT }
+                }),
+            )
+            .route(
+                "/slot/status",
+                route_get(move || {
+                    let status = sleeping_status.clone();
+                    async move { Json(status) }
+                }),
+            )
+            .route(
+                "/slot/restore",
+                post(move || {
+                    restores.fetch_add(1, Ordering::SeqCst);
+                    async { axum::http::StatusCode::OK }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let lease = json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {
+                "name": "slot-test",
+                "annotations": {
+                    POD_UID_ANNOTATION: "original-pod",
+                    HOME_UID_ANNOTATION: "original-pvc",
+                    HOME_NAME_ANNOTATION: "original-home"
+                }
+            },
+            "spec": {"holderIdentity": serde_json::to_string(&claim.allocation()).unwrap()}
+        });
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "slot-test", "uid": "original-pod"},
+            "status": {"podIP": "127.0.0.1"}
+        });
+        let (client, pending) = mock(vec![
+            get(
+                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                lease,
+            ),
+            get("/api/v1/namespaces/tengri/pods/slot-test", pod),
+        ]);
+        let mut ctx = context(client);
+        ctx.identity = WorkloadIdentity::Fixture(port);
+        ctx.authorization =
+            crate::authz::WorkspaceAuthorization::ControlledFixture(Arc::new(AtomicU8::new(6)));
+        ctx.leadership = Some(leadership);
+
+        let err = converge(&ctx, &microvm, ctx.leadership.as_ref().unwrap())
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(err.to_string().contains("leader"));
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 0);
+        assert!(pending.lock().unwrap().is_empty());
     }
 }
