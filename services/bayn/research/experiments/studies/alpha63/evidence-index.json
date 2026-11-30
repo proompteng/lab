@@ -28,5 +28,28 @@
     "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-63/5df2b90249d4f06651e2eefd96271373b1b3dd024dd41d87371e5a25ca60eacc.artifact-index.json",
     "sha256": "5df2b90249d4f06651e2eefd96271373b1b3dd024dd41d87371e5a25ca60eacc",
     "bytes": 2992
+  },
+  "engineering_preflight": {
+    "cuda_prefix_and_batch_diagnostic": {
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-63/55a1e35cfa0f41d5f52893968440a2ea7ff875c94d30544471d11a584560c4d4.cuda-engineering-diagnostic.json.gz",
+      "sha256": "55a1e35cfa0f41d5f52893968440a2ea7ff875c94d30544471d11a584560c4d4",
+      "bytes": 10907
+    },
+    "rejected_device_projection_diagnostic": {
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-63/f5e7ce07c8f7ce8f010123ad49a5327e827f7bd36d404fd83ecec22326499565.device-parity-diagnostic.json.gz",
+      "sha256": "f5e7ce07c8f7ce8f010123ad49a5327e827f7bd36d404fd83ecec22326499565",
+      "bytes": 4689
+    },
+    "preregistered_inputs": {
+      "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/ad2dee7aef268acf95ad57c901d7a69fdec3620dcebb68d5e74416c14780be6e.preregistered-inputs.json",
+      "sha256": "ad2dee7aef268acf95ad57c901d7a69fdec3620dcebb68d5e74416c14780be6e",
+      "bytes": 21012
+    },
+    "cuda_input_bundle": {
+      "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/b48145ee82ae72fc8e16f3b713e04a7240792c435e53c00b82ee5af6fdba162a.cuda-inputs.zip",
+      "sha256": "b48145ee82ae72fc8e16f3b713e04a7240792c435e53c00b82ee5af6fdba162a",
+      "bytes": 5890944
+    },
+    "source_git_commit": "e639ac29e92d268b3b1145d3335abd7b9059bfab"
   }
 }

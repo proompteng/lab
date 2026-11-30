@@ -5,6 +5,9 @@ import base64
 import hashlib
 import itertools
 import json
+import os
+import sqlite3
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -23,17 +26,19 @@ from bayn_research.studies.alpha63.alpha63_distribution import (
     growth_loss,
 )
 from bayn_research.studies.alpha63.alpha63_inputs import Inputs, features, load_market
-from bayn_research.studies.alpha63.alpha63_protocol import AUDIT_LIMITS, ETFS, MIN_MATURITY_GAP, WARMUP
-from bayn_research.studies.alpha63.alpha63_run import STUDY
+from bayn_research.studies.alpha63.alpha63_protocol import AUDIT_LIMITS, ETFS, LABELS, MIN_MATURITY_GAP, SEEDS, WARMUP
+from bayn_research.studies.alpha63.alpha63_run import STUDY, write_panel
 from bayn_research.studies.alpha63.alpha63_training import (
     HOLD,
     DeviceRows,
     Trainer,
+    fit_days,
     fit_mask,
     plan,
     tranche_book,
     windows,
 )
+from bayn_research.studies.alpha63.alpha63_worker import Builders
 
 
 @pytest.fixture(scope="module")
@@ -71,6 +76,23 @@ def test_admission_rejects_non_roster_and_post_cutoff(panel, tmp_path):
         admit(np.concatenate((inputs.dates[:-1], ["2024-01-02"])), (*STOCKS, *ETFS))
 
 
+def test_lossless_wire_panel_keeps_original_array_bytes(tmp_path):
+    arrays = {
+        "dates": np.array(["2023-12-28", "2023-12-29"]),
+        "bars": np.array([[[np.nextafter(1, 2), 238.125]], [[np.nan, 0.000000002]]]),
+    }
+    target = tmp_path / "panel.npz"
+    write_panel(target, **arrays)
+    with zipfile.ZipFile(target) as archive:
+        assert {member.compress_type for member in archive.infolist()} == {zipfile.ZIP_LZMA}
+    with np.load(target, allow_pickle=False) as archive:
+        assert archive.files == list(arrays)
+        for name, expected in arrays.items():
+            assert archive[name].dtype == expected.dtype
+            assert archive[name].shape == expected.shape
+            assert archive[name].tobytes() == expected.tobytes()
+
+
 def test_future_market_macro_and_filing_changes_preserve_feature_prefix(panel):
     inputs, quality = panel
     p = WARMUP + 95
@@ -102,6 +124,43 @@ def test_expanding_fit_excludes_any_unadmitted_mark_and_immature_label(panel):
         assert fit[eligible[:, None] + np.arange(HOLD + 1)[None]].all()
     for (_, _, a), (_, _, b) in itertools.pairwise(history):
         assert set(a) < set(b)
+
+
+def test_batch_upload_preserves_seeded_trajectory_order():
+    starts = np.arange(252, 295)
+    for seed in SEEDS:
+        rng = np.random.default_rng(seed)
+        expected = [windows(rng.choice(starts, size=2, replace=False)) for _ in range(21)]
+        assert fit_days(starts, seed, 21, 2).tobytes() == np.stack(expected).tobytes()
+    assert fit_days(starts, SEEDS[0], 21, 2).tobytes() != fit_days(starts, SEEDS[1], 21, 2).tobytes()
+
+
+def test_original_fit_queue_reuses_mature_checkpoints_across_masks(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    trainer = object.__new__(Trainer)
+    trainer.scratch = tmp_path
+    trainer.refs = {}
+    trainer.fit_details = []
+    rows = SimpleNamespace(inputs=SimpleNamespace(dates=np.arange(WARMUP + 40)), starts=np.arange(252, 285))
+    builders = object.__new__(Builders)
+    builders.rows, builders.trainer, builders.steps = rows, trainer, 21
+    masks = (np.ones(40, dtype=bool), np.arange(40) > 15)
+    rank = torch.zeros(1)
+    builders.peer_ranks = {fit.tobytes(): rank for fit in masks}
+    calls = []
+
+    def capture(data, label, seed, starts, steps, ranks):
+        assert data is rows and steps == 21
+        assert starts[-1] + HOLD < WARMUP - MIN_MATURITY_GAP
+        assert ranks is (rank if label == LABELS[2] else None)
+        calls.append((label, seed))
+        return {"frozen": torch.tensor(seed)}
+
+    monkeypatch.setattr(trainer, "fit", capture)
+    builders.train_original(masks)
+    assert calls == list(itertools.product(LABELS, SEEDS))
+    assert len(trainer.refs) == len(trainer.fit_details) == len(LABELS)
 
 
 def test_quantile_head_decay_and_objective_are_differentiable():
@@ -148,9 +207,58 @@ def test_overlap_is_same_phase_and_hard_audited(panel):
     assert bool(gradient.isfinite().all()) and gradient.abs().sum() > 0
 
 
+def test_device_repair_matches_fp64_reference_at_exact_risk_boundary(panel):
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("requires CUDA or the Triton kernel interpreter for projection-only verification")
+    from bayn_research.studies.alpha63.alpha63_device_projection import size
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rows = DeviceRows(*panel, device)
+    day = np.arange(WARMUP, WARMUP + 22)
+    risk = rows.projection(day)
+    raw = np.random.default_rng(63).standard_t(2, (len(day), 1, len(STOCKS)))
+    raw[0] = 0
+    raw[1:4, 0, 0] = 100_000
+    raw[4, 0, ::2] = 3
+    raw[5, 0, 8] = np.inf
+    scores = torch.as_tensor(raw, device=device)
+    expected = risk.size(scores)
+    actual = size(scores, risk)
+    assert torch.equal((actual == 0).all(dim=-1), (expected == 0).all(dim=-1))
+    assert (actual - expected).abs().max().item() <= 1e-12
+    audit = risk.audit(actual)
+    assert all(audit[name] <= limit for name, limit in AUDIT_LIMITS.items())
+
+
 def test_cpu_training_is_refused(tmp_path):
     with pytest.raises(ValueError, match="CPU fallback is forbidden"):
         Trainer(tmp_path / "states", torch.device("cpu"), torch.float16)
+
+
+def test_book_prefix_uses_full_projection_shape_without_future_inputs(panel, monkeypatch):
+    inputs, quality = panel
+    torch.set_num_threads(2)
+    rows = DeviceRows(inputs, quality, torch.device("cpu"))
+    generator = torch.Generator().manual_seed(63)
+    days = np.arange(WARMUP, len(inputs.dates))
+    q = torch.randn(len(days), len(STOCKS), 9, generator=generator).sort(dim=-1).values
+    coeff = bounded_decay(torch.randn(len(days), 4, generator=generator))
+    expected = tranche_book(q, coeff, rows, days, training=False)
+
+    calls = []
+    project = rows.projection
+
+    def watched(decisions):
+        calls.append(decisions.copy())
+        return project(decisions)
+
+    monkeypatch.setattr(rows, "projection", watched)
+    cut = 513
+    actual = tranche_book(q[:cut], coeff[:cut], rows, days[:cut], training=False)
+    assert len(calls) == 1
+    assert np.array_equal(calls[0], np.minimum(days, days[cut - 1]))
+    assert actual.numpy().tobytes() == expected[:cut].numpy().tobytes()
 
 
 def test_maturity_mask_keeps_one_row_per_decision_through_quote_gaps(panel):
@@ -168,9 +276,108 @@ def test_executable_preregistration_matches_source():
     assert json.loads(path.read_bytes()) == STUDY.protocol()
 
 
-def test_result_receipt_binds_actual_archive_and_members(tmp_path):
-    import zipfile
+def test_receipt_keeps_contiguous_training_separate_from_cumulative_cuda_time():
+    from bayn_research.studies.alpha63.alpha63_formal import original_training_interval
 
+    gpu = {
+        "original_train_interval_seconds": 1310,
+        "original_train_cuda_elapsed_seconds": 1260,
+        "original_train_optimizer_steps": 40,
+        "original_train_gpu_utilization_series": [[0.8, 5], [1.82, 95], [1309.8, 99]],
+        "workload_seconds": 2460,
+        "training_cuda_elapsed_seconds": 1510,
+        "fit_populations": [{"source": "original"}, {"source": "original"}, {"source": "canonical"}],
+        "steps_per_fit": 2,
+    }
+    measured = original_training_interval(gpu)
+    assert measured["wall_seconds"] == 1310
+    assert measured["gpu_utilization_mean_percent"] == pytest.approx((5 + 95 + 99) / 3)
+    assert original_training_interval({}) is None
+    with pytest.raises(ValueError, match="inconsistent"):
+        original_training_interval(gpu | {"original_train_optimizer_steps": 60})
+    with pytest.raises(ValueError, match="out of order"):
+        original_training_interval(gpu | {"original_train_gpu_utilization_series": [[2, 90], [1, 90]]})
+
+
+def test_calibration_receipt_rejects_skipping_a_larger_eligible_batch():
+    from bayn_research.studies.alpha63.alpha63_formal import verify_engineering_calibration
+    from bayn_research.studies.alpha63.alpha63_protocol import EXECUTION_PLAN
+
+    rejected = {"batch": 96, "status": "timed", "seconds_per_step": 0.30, "peak_vram_bytes": 4000, "steps": 8}
+    selected = {"batch": 48, "status": "timed", "seconds_per_step": 0.14, "peak_vram_bytes": 3000, "steps": 10}
+    gpu = {
+        "binding": {"execution_plan": EXECUTION_PLAN},
+        "training_batch": 48,
+        "projection_reference_max_abs": 1.4e-15,
+        "batch_calibration": [rejected, selected],
+        "steps_per_fit": 10,
+        "planned_model_fits": 1110,
+        "optimizer_steps": 11100,
+        "successful_optimizer_updates": 11098,
+        "warmup_seconds_per_step": 0.14,
+        "fit_populations": [{"source": "original"}] * 93,
+        "workload_seconds": 2440,
+        "original_train_interval_seconds": 1312,
+        "original_train_cuda_elapsed_seconds": 1290,
+        "original_train_optimizer_steps": 9300,
+        "original_train_gpu_utilization_series": [[0.8, 95], [1.82, 95], [1309.8, 99]],
+        "training_cuda_elapsed_seconds": 1500,
+        "total_vram_bytes": 6000,
+        "peak_vram_bytes": 4500,
+    }
+    verify_engineering_calibration(gpu)
+    with pytest.raises(ValueError, match="first eligible batch"):
+        verify_engineering_calibration(gpu | {"batch_calibration": [selected | {"batch": 96}, selected]})
+    with pytest.raises(ValueError, match="FP64 reference"):
+        verify_engineering_calibration(gpu | {"projection_reference_max_abs": 1e-8})
+
+
+def test_nsight_counter_is_bound_to_markers_and_contiguous_time(tmp_path):
+    from bayn_research.studies.alpha63.alpha63_tensor_activity import (
+        BEGIN,
+        END,
+        EXCLUSIVE,
+        MIXED,
+        NANOSECONDS,
+        read_tensor_interval,
+        sustained_tensor_seconds,
+    )
+
+    database = tmp_path / "nsight.sqlite"
+    with pytest.raises(sqlite3.OperationalError):
+        read_tensor_interval(database)
+    assert not database.exists()
+    begin, elapsed = 3 * NANOSECONDS, 1205
+    with sqlite3.connect(database) as db:
+        db.executescript(
+            """
+            CREATE TABLE NVTX_EVENTS (start INTEGER, text TEXT, textId INTEGER);
+            CREATE TABLE StringIds (id INTEGER, value TEXT);
+            CREATE TABLE TARGET_INFO_GPU_METRICS (metricId INTEGER, metricName TEXT);
+            CREATE TABLE GPU_METRICS (timestamp INTEGER, metricId INTEGER, value REAL);
+            """
+        )
+        db.executemany(
+            "INSERT INTO NVTX_EVENTS VALUES (?, ?, NULL)",
+            [(begin, BEGIN), (begin + elapsed * NANOSECONDS, END)],
+        )
+        db.execute("INSERT INTO TARGET_INFO_GPU_METRICS VALUES (1, ?)", (f"{EXCLUSIVE} [Throughput %]",))
+        db.executemany(
+            "INSERT INTO GPU_METRICS VALUES (?, 1, 92)",
+            [(begin + i * NANOSECONDS // 10,) for i in range(-10, (elapsed + 1) * 10)],
+        )
+    activity = read_tensor_interval(database)
+    assert len(activity["seconds"]) == elapsed
+    assert activity["metric_label"] == f"{EXCLUSIVE} [Throughput %]"
+    assert sustained_tensor_seconds(activity, elapsed) == 1200
+    assert sustained_tensor_seconds(activity | {"metric": MIXED}, elapsed) == 0
+    gapped = activity | {"seconds": [row for row in activity["seconds"] if row[0] != 602]}
+    assert sustained_tensor_seconds(gapped, elapsed) == 600
+    with pytest.raises(ValueError, match="wall clock disagree"):
+        sustained_tensor_seconds(activity, elapsed - 10)
+
+
+def test_result_receipt_binds_actual_archive_and_members(tmp_path):
     from bayn_research.playground.colab_runner import CHUNK_BYTES
     from bayn_research.studies.alpha63.alpha63_formal import verify_archive
 

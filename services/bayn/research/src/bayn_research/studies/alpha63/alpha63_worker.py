@@ -29,6 +29,7 @@ from bayn_research.studies.alpha63.alpha63_protocol import (
     COSTS,
     CUDA_SCHEMA,
     EMBARGO,
+    EXECUTION_PLAN,
     EXPERIMENT,
     GATE_NAMES,
     HYPOTHESIS,
@@ -42,11 +43,13 @@ from bayn_research.studies.alpha63.alpha63_protocol import (
     WARMUP,
     registration,
 )
+from bayn_research.studies.alpha63.alpha63_tensor_activity import TensorActivity
 from bayn_research.studies.alpha63.alpha63_training import (
     HOLD,
     DeviceRows,
     PeerRanks,
     Trainer,
+    fit_key,
     fit_mask,
     plan,
     tranche_book,
@@ -102,7 +105,7 @@ def planned_fits(starts, masks, cuts, length):
             for p in cuts[:3] if i == 0 else (cuts[i + 2],):
                 if sample[-1] + HOLD >= p:
                     changed.add((p, sample.tobytes()))
-    return (2 * len(clean) + len(peer) + len(changed)) * len(SEEDS)
+    return (2 * len(clean) + len(peer)) * len(SEEDS), len(changed) * len(SEEDS)
 
 
 class Builders:
@@ -111,8 +114,25 @@ class Builders:
         self.review = slice(WARMUP, None)
         self.panel = rows.inputs.peer_panel(quality)
         self.peer = PeerRanks(rows.inputs, quality, rows.device)
+        self.peer_ranks = {}
         self.clean = {}
         self.canonical_probes = []
+
+    def prepare_peers(self, masks):
+        for fit in masks:
+            self.peer_ranks[fit.tobytes()] = torch.as_tensor(self.peer.build(fit), device=self.rows.device)
+
+    def train_original(self, masks):
+        # Finish the original checkpoint populations before running inference,
+        # replays or bootstrap. Each key still uses its own matured samples.
+        rows, trainer = self.rows, self.trainer
+        for fit in masks:
+            spans = tuple(plan(fit_mask(fit), rows.starts, len(rows.inputs.dates)))
+            for label in LABELS:
+                ranks = self.peer_ranks[fit.tobytes()] if label == LABELS[2] else None
+                for _, _, sample in spans:
+                    key = fit_key(label, sample, peer_key=peer_key(fit, sample) if ranks is not None else "")
+                    trainer.checkpoints(rows, sample, self.steps, ranks, key)
 
     def path(self, rows, fit, label, *, until=None, source="original", pivot=None, peer=None):
         stop = len(rows.inputs.dates) if until is None else until
@@ -139,7 +159,7 @@ class Builders:
         return weight, coefficients
 
     def score(self, fit):
-        peers = self.peer.build(fit)
+        peers = self.peer_ranks[fit.tobytes()]
         scores = [self.path(self.rows, fit, label, peer=peers if i == 2 else None) for i, label in enumerate(LABELS)]
         books = torch.stack([w for w, _ in scores], dim=1)
         self.clean[fit.tobytes()] = books.cpu().numpy()
@@ -308,14 +328,67 @@ def observed_tensor_kernels(trainer, rows, warm):
 
     pattern = re.compile(r"tensorop|hmma|xmma|s168(?:8|16)|[hs]884gemm|flash_fwd", re.IGNORECASE)
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as trace:
-        trainer.fit(rows, PRIMARY, SEEDS[0], warm, 2, benchmark=True)
-    return sorted({event.name[:180] for event in trace.events() if pattern.search(event.name)})[:12]
+        wall = trainer.fit(rows, PRIMARY, SEEDS[0], warm, 6, benchmark=True)
+    cuda = [event for event in trace.events() if event.device_type.name == "CUDA"]
+    tensor = [event for event in cuda if pattern.search(event.name)]
+    return sorted({event.name[:180] for event in tensor})[:12], {
+        "training_wall_seconds": wall,
+        "cuda_kernel_seconds": sum(event.self_device_time_total for event in cuda) / 1e6,
+        "matched_tensor_kernel_seconds": sum(event.self_device_time_total for event in tensor) / 1e6,
+    }
+
+
+def verify_device_projection(rows, warm):
+    from bayn_research.studies.alpha63.alpha63_device_projection import size
+
+    sample = warm[np.linspace(0, len(warm) - 1, 48, dtype=int)]
+    risk = rows.projection(sample)
+    rng = np.random.default_rng(6363)
+    raw = rng.standard_t(2, size=(len(sample), 1, len(STOCKS)))
+    raw[:2] = 0
+    raw[2:6, ..., 0] = 100_000.0
+    scores = torch.as_tensor(raw, device=rows.device)
+    reference = risk.size(scores)
+    candidate = size(scores, risk)
+    delta = (reference - candidate).abs().max().item()
+    if not 0 <= delta <= 1e-12 or not torch.equal((reference != 0).any(dim=-1), (candidate != 0).any(dim=-1)):
+        raise ValueError(f"ALPHA-63 device projection diverged from its FP64 reference: {delta}")
+    risk.audit(candidate)
+    return delta
+
+
+def calibrate_optimizer(trainer, rows, warm, fits):
+    peak_limit = (
+        EXECUTION_PLAN["maximum_warmup_vram_fraction"] * torch.cuda.get_device_properties(rows.device).total_memory
+    )
+    minimum = EXECUTION_PLAN["minimum_steps_per_fit"]
+    samples = []
+    for batch in EXECUTION_PLAN["training_batches"]:
+        if len(warm) < batch:
+            continue
+        trainer.batch = batch
+        try:
+            trainer.fit(rows, PRIMARY, SEEDS[0], warm, 3, benchmark=True)
+            torch.cuda.reset_peak_memory_stats(rows.device)
+            elapsed = trainer.fit(rows, PRIMARY, SEEDS[0], warm, 12, benchmark=True)
+        except torch.cuda.OutOfMemoryError:
+            samples.append({"batch": batch, "status": "oom"})
+            continue
+        per_step = elapsed / 12
+        peak = torch.cuda.max_memory_allocated(rows.device)
+        steps = max(minimum, round(TARGET_SECONDS / (fits * per_step)))
+        estimate = fits * steps * per_step
+        samples.append(
+            {"batch": batch, "status": "timed", "seconds_per_step": per_step, "peak_vram_bytes": peak, "steps": steps}
+        )
+        if MIN_SECONDS <= estimate <= MAX_SECONDS and peak <= peak_limit:
+            return per_step, steps, samples
+    raise ValueError(f"no ALPHA-63 registered CUDA batch fits the available training window and memory: {samples}")
 
 
 def utilization(trainer, done, samples):
     while not done.wait(1):
-        if not trainer.busy:
-            continue
+        sampled_at, training = monotonic(), trainer.busy
         check = subprocess.run(
             ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits", "--id=0"],
             capture_output=True,
@@ -324,14 +397,17 @@ def utilization(trainer, done, samples):
             check=False,
         )
         if check.returncode == 0 and check.stdout.strip().isdigit():
-            samples.append(int(check.stdout.strip()))
+            samples.append((sampled_at, training, int(check.stdout.strip())))
 
 
 def run(root: Path, binding: dict):
     global BUILDERS
     if not torch.cuda.is_available() or not torch.version.cuda or torch.version.hip:
         raise RuntimeError("ALPHA-63 requires live NVIDIA CUDA, with no CPU fallback")
-    if json.loads((root / "preregistration.json").read_bytes()) != registration():
+    if (
+        json.loads((root / "preregistration.json").read_bytes()) != registration()
+        or binding.get("execution_plan") != EXECUTION_PLAN
+    ):
         raise ValueError("ALPHA-63 worker preregistration mismatch")
     torch.use_deterministic_algorithms(True)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -351,25 +427,41 @@ def run(root: Path, binding: dict):
     splits = generate_cpcv_splits(len(dates), 6, 3, PURGE, EMBARGO)
     masks, cuts = trial_masks(len(dates), splits), pivots(len(dates), splits)
     _, _, warm = next(plan(fit_mask(masks[0]), rows.starts, len(inputs.dates)))
-    fit_trainer.fit(rows, PRIMARY, SEEDS[0], warm, 8, benchmark=True)
-    kernels = observed_tensor_kernels(fit_trainer, rows, warm)
-    benchmark = fit_trainer.fit(rows, PRIMARY, SEEDS[0], warm, 24, benchmark=True) / 24
-    fits = planned_fits(rows.starts, masks, cuts, len(inputs.dates))
-    steps = max(8, round(TARGET_SECONDS / (fits * benchmark)))
+    original_fits, perturbed_fits = planned_fits(rows.starts, masks, cuts, len(inputs.dates))
+    fits = original_fits + perturbed_fits
+    projection_parity = verify_device_projection(rows, warm)
+    benchmark, steps, calibration = calibrate_optimizer(fit_trainer, rows, warm, fits)
+    kernels, kernel_timing = observed_tensor_kernels(fit_trainer, rows, warm)
     print(
         f"{EXPERIMENT}: {torch.cuda.get_device_name(device)}, {amp}, params={counts}, "
-        f"{benchmark:.5f}s CUDA training step; {fits} planned fits x {steps} steps",
+        f"{benchmark:.5f}s CUDA training step at batch {fit_trainer.batch}; {fits} planned fits x {steps} steps",
         flush=True,
     )
     BUILDERS = Builders(rows, fit_trainer, quality, steps)
+    BUILDERS.prepare_peers(masks)
     tape = OpeningReplay(dates, inputs.stocks[WARMUP:])
     replay = opening_inputs(tape, device)
     base = torch.as_tensor(inputs.baseline[WARMUP:], device=device)
     full, arrays, details = {}, {}, []
-    done, activity = Event(), []
-    watcher = Thread(target=utilization, args=(fit_trainer, done, activity), daemon=True)
+    done, samples = Event(), []
+    watcher = Thread(target=utilization, args=(fit_trainer, done, samples), daemon=True)
     watcher.start()
     try:
+        with TensorActivity(root / "tensor-counter") as recorder:
+            original_start = monotonic()
+            BUILDERS.train_original(masks)
+            original_stop = monotonic()
+        tensor_activity = recorder.read()
+        original_wall = original_stop - original_start
+        original_cuda = fit_trainer.cuda_seconds
+        original_steps = fit_trainer.steps
+        if original_steps != original_fits * steps:
+            raise ValueError("ALPHA-63 original checkpoint population disagrees with the causal fit plan")
+        print(
+            f"{EXPERIMENT}: original checkpoint populations trained before replay "
+            f"({original_steps} steps, {original_wall:.1f}s wall, {original_cuda:.1f}s CUDA)",
+            flush=True,
+        )
         for split, fit in zip((None, *splits), masks, strict=True):
             books, decay = BUILDERS.score(fit)
             audit = rows.projection(np.arange(WARMUP, len(inputs.dates))).audit(books)
@@ -440,7 +532,11 @@ def run(root: Path, binding: dict):
         done.set()
         watcher.join()
         BUILDERS = None
-    if not activity:
+    activity = [value for _, training, value in samples if training]
+    original_activity = [
+        (round(at - original_start, 3), value) for at, _, value in samples if original_start <= at < original_stop
+    ]
+    if not activity or not original_activity:
         raise ValueError("no live GPU utilization samples during training")
     elapsed = fit_trainer.runtime_seconds
     evidence = {
@@ -455,19 +551,30 @@ def run(root: Path, binding: dict):
         "capability": capability,
         "precision": str(amp).removeprefix("torch."),
         "profiled_tensor_kernel_names": kernels,
+        "warmup_kernel_timing": kernel_timing,
         "parameter_count": counts,
         "peak_vram_bytes": torch.cuda.max_memory_allocated(device),
+        "total_vram_bytes": torch.cuda.get_device_properties(device).total_memory,
         "training_cuda_elapsed_seconds": fit_trainer.cuda_seconds,
         "training_wall_seconds": elapsed,
+        "original_train_interval_seconds": original_wall,
+        "original_train_cuda_elapsed_seconds": original_cuda,
+        "original_train_optimizer_steps": original_steps,
+        "original_train_gpu_utilization_series": original_activity,
+        "original_tensor_activity": tensor_activity,
         "workload_seconds": monotonic() - started,
         "gpu_utilization_samples": len(activity),
         "gpu_utilization_mean_percent": float(np.mean(activity)),
         "gpu_utilization_p50_percent": float(np.median(activity)),
         "duration_in_bounds": MIN_SECONDS <= elapsed <= MAX_SECONDS,
         "warmup_seconds_per_step": benchmark,
+        "training_batch": fit_trainer.batch,
+        "batch_calibration": calibration,
+        "projection_reference_max_abs": projection_parity,
         "planned_model_fits": fits,
         "steps_per_fit": steps,
         "optimizer_steps": fit_trainer.steps,
+        "successful_optimizer_updates": fit_trainer.optimizer_updates,
         "fit_populations": fit_trainer.fit_details,
         "canonical_sha256": sha256_file(root / "canonical.json"),
         "authority_state": "OBSERVE",

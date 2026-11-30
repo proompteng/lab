@@ -5,9 +5,7 @@
       "key": "alpha63-distributional-tranche-control",
       "kind": "rule",
       "searchTerm": "research_experiments",
-      "sources": [
-        "https://github.com/proompteng/lab/blob/55eccbc12adc7f2f8d4c2c731e739c3632e62aa1/services/bayn/research/experiments/studies/alpha63/preregistration.json"
-      ]
+      "sources": ["https://github.com/proompteng/lab/pull/16735"]
     }
   ],
   "referencedTables": ["public.research_experiments"],

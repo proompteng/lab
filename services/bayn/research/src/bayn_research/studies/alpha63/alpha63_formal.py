@@ -8,6 +8,7 @@ import json
 import math
 import re
 import zipfile
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +38,7 @@ from bayn_research.studies.alpha63.alpha63_protocol import (
     COSTS,
     CUDA_SCHEMA,
     EMBARGO,
+    EXECUTION_PLAN,
     EXPERIMENT,
     GATE_NAMES,
     HYPOTHESIS,
@@ -51,9 +53,11 @@ from bayn_research.studies.alpha63.alpha63_protocol import (
     PURGE,
     REFIT_SESSIONS,
     SEEDS,
+    TARGET_SECONDS,
     WARMUP,
 )
 from bayn_research.studies.alpha63.alpha63_run import STUDY
+from bayn_research.studies.alpha63.alpha63_tensor_activity import sustained_tensor_seconds
 from bayn_research.validation.cpcv import compute_pbo, deflated_sharpe_ratio, generate_cpcv_splits
 from bayn_research.validation.portfolio import performance
 
@@ -92,6 +96,33 @@ def verify_archive(cuda, proof):
 def audit(row):
     if any(not 0 <= row[name] <= cap for name, cap in AUDIT_LIMITS.items()):
         raise ValueError(f"ALPHA-63 hard book audit failed: {row}")
+
+
+def original_training_interval(gpu):
+    if "original_train_interval_seconds" not in gpu:
+        return None
+    wall = gpu["original_train_interval_seconds"]
+    cuda = gpu["original_train_cuda_elapsed_seconds"]
+    samples = gpu["original_train_gpu_utilization_series"]
+    if (
+        not 0 < cuda <= wall <= gpu["workload_seconds"]
+        or cuda > gpu["training_cuda_elapsed_seconds"]
+        or gpu["original_train_optimizer_steps"]
+        != sum(row["source"] == "original" for row in gpu["fit_populations"]) * len(SEEDS) * gpu["steps_per_fit"]
+        or not samples
+        or not all(type(value) is int and 0 <= value <= 100 and 0 <= at < wall + 0.0005 for at, value in samples)
+    ):
+        raise ValueError("ALPHA-63 measured original-fit interval is inconsistent")
+    times, values = zip(*samples, strict=True)
+    if any(a >= b for a, b in pairwise(times)):
+        raise ValueError("ALPHA-63 original-fit utilization samples are out of order")
+    return {
+        "wall_seconds": wall,
+        "cuda_elapsed_seconds": cuda,
+        "gpu_utilization_samples": len(values),
+        "gpu_utilization_mean_percent": float(np.mean(values)),
+        "gpu_utilization_p10_percent": float(np.percentile(values, 10)),
+    }
 
 
 def verify_gpu(gpu, transport, canonical):
@@ -134,6 +165,8 @@ def verify_gpu(gpu, transport, canonical):
             raise ValueError("a fit did not retain distinct optimizer state digests for ten seeds")
     if any(sum(row["arm"] == label and row["source"] == "original" for row in fit_sets) < 4 for label in LABELS):
         raise ValueError("the complete three-arm expanding-window family was not executed")
+    if "execution_plan" in gpu["binding"]:
+        verify_engineering_calibration(gpu)
     if len(gpu["replay_parity"]) != len(LABELS) or any(
         set(row) != {"returns", "turnover", "short_borrow"} or any(not 0 <= v <= 1e-12 for v in row.values())
         for row in gpu["replay_parity"]
@@ -171,6 +204,53 @@ def verify_gpu(gpu, transport, canonical):
     ):
         raise ValueError("dynamic tranche control exceeded its registered constraints")
     audit(gpu["constraints"])
+
+
+def verify_engineering_calibration(gpu):
+    samples = gpu["batch_calibration"]
+    batches = EXECUTION_PLAN["training_batches"]
+    fits = gpu["planned_model_fits"]
+    memory = gpu["total_vram_bytes"] * EXECUTION_PLAN["maximum_warmup_vram_fraction"]
+    if (
+        gpu["binding"]["execution_plan"] != EXECUTION_PLAN
+        or not 0 <= gpu["projection_reference_max_abs"] <= 1e-12
+        or not samples
+        or [entry["batch"] for entry in samples] != batches[: len(samples)]
+        or not fits > 0
+        or not 0 < gpu["peak_vram_bytes"] <= gpu["total_vram_bytes"]
+        or not fits <= gpu["successful_optimizer_updates"] <= gpu["optimizer_steps"]
+    ):
+        raise ValueError("ALPHA-63 engineering execution plan or FP64 reference check is inconsistent")
+
+    eligible = []
+    for row in samples:
+        if row["status"] == "oom":
+            continue
+        if (
+            row["status"] != "timed"
+            or not 0 < row["seconds_per_step"] <= gpu["workload_seconds"]
+            or not 0 < row["peak_vram_bytes"] <= gpu["total_vram_bytes"]
+            or row["steps"]
+            != max(
+                EXECUTION_PLAN["minimum_steps_per_fit"],
+                round(TARGET_SECONDS / (fits * row["seconds_per_step"])),
+            )
+        ):
+            raise ValueError("ALPHA-63 CUDA warmup evidence does not bind the step budget")
+        wall = fits * row["steps"] * row["seconds_per_step"]
+        if MIN_SECONDS <= wall <= MAX_SECONDS and row["peak_vram_bytes"] <= memory:
+            eligible.append(row)
+    if len(eligible) != 1:
+        raise ValueError("ALPHA-63 CUDA calibration did not select the first eligible batch")
+    (selected,) = eligible
+    if (
+        selected is not samples[-1]
+        or selected["batch"] != gpu["training_batch"]
+        or selected["seconds_per_step"] != gpu["warmup_seconds_per_step"]
+        or selected["steps"] != gpu["steps_per_fit"]
+        or original_training_interval(gpu) is None
+    ):
+        raise ValueError("ALPHA-63 CUDA training diverged from the measured execution plan")
 
 
 def read_preregistration_proof(prereg_file):
@@ -510,6 +590,22 @@ def evaluate(inputs, cuda, registry, prereg, output):
         ),
         "profiled_tensor_core_kernels": bool(gpu["profiled_tensor_kernel_names"]),
     }
+    if (interval := original_training_interval(gpu)) is not None:
+        computation["original_training_interval"] = interval
+    if "execution_plan" in gpu["binding"]:
+        computation["training_batch"] = gpu["training_batch"]
+        computation["projection_reference_max_abs"] = gpu["projection_reference_max_abs"]
+        computation["successful_optimizer_updates"] = gpu["successful_optimizer_updates"]
+        series = gpu["original_tensor_activity"]
+        original = gpu["original_train_interval_seconds"]
+        seconds = sustained_tensor_seconds(series, original)
+        computation["tensor_activity_proof"] = {
+            "status": series["status"],
+            "metric": series.get("metric"),
+            "error": series.get("error"),
+            "longest_saturated_seconds": seconds,
+            "sustained_saturation_pass": seconds >= MIN_SECONDS and MIN_SECONDS <= original <= MAX_SECONDS,
+        }
     summary = formal | {
         "schema": "bayn.research.alpha63.formal.v1",
         "git_commit": gpu["binding"]["source_commit"],

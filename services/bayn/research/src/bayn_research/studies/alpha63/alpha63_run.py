@@ -25,6 +25,7 @@ from bayn_research.studies.alpha63.alpha63_inputs import load_market
 from bayn_research.studies.alpha63.alpha63_protocol import (
     COHORT,
     ETFS,
+    EXECUTION_PLAN,
     EXPERIMENT,
     LABELS,
     MARKET_SHA256,
@@ -40,6 +41,15 @@ def validate_panel(path, digest, *, warmup):
     if warmup != WARMUP:
         raise ValueError("ALPHA-63 warmup does not match the registration")
     load_market(path, digest)
+
+
+def write_panel(path, **arrays):
+    # The panel dominates transfer time within the CUDA lease. LZMA lowers
+    # its wire size without narrowing any prices, returns, or timestamps.
+    with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_LZMA) as archive:
+        for name, array in arrays.items():
+            with archive.open(f"{name}.npy", "w") as member:
+                np.save(member, array, allow_pickle=False)
 
 
 STUDY = replace(
@@ -58,8 +68,10 @@ STUDY = replace(
         sorted(
             {
                 *ALPHA58.sources,
+                "studies/alpha63/alpha63_device_projection.py",
                 "studies/alpha63/alpha63_inputs.py",
                 "studies/alpha63/alpha63_protocol.py",
+                "studies/alpha63/alpha63_tensor_activity.py",
                 "studies/alpha63/alpha63_training.py",
                 "studies/alpha63/alpha63_worker.py",
                 "models/alpha54_sleeve4.py",
@@ -95,7 +107,7 @@ def prepare(market, facts, output):
         raise ValueError("market export changed while preparing the study")
     output.mkdir(mode=0o700)
     target = output / "panel.npz"
-    np.savez_compressed(
+    write_panel(
         target,
         dates=panel.dates,
         symbols=(*STOCKS, *ETFS),
@@ -126,6 +138,7 @@ def prepare(market, facts, output):
         "filings_sha256": sha256_file(filings),
         "facts_sha256": digests,
         "etfs": list(ETFS),
+        "execution_plan": EXECUTION_PLAN,
     }
     write_json(output / "inputs.json", binding)
     return binding

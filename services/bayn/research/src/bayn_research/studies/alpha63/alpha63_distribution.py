@@ -116,7 +116,12 @@ def distribution_loss(q, realized, observed):
 
 
 def sized(raw, risk, *, differentiable=False):
-    exact = risk.size(raw.unsqueeze(1)).squeeze(1)
+    if raw.is_cuda:
+        from bayn_research.studies.alpha63.alpha63_device_projection import size
+
+        exact = size(raw.unsqueeze(1), risk).squeeze(1)
+    else:
+        exact = risk.size(raw.unsqueeze(1)).squeeze(1)
     if not differentiable:
         return exact
     # The inherited cone repair has no backward. Use its audited forward book

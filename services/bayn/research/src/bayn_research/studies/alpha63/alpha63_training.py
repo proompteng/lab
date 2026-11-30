@@ -85,6 +85,16 @@ def windows(sample):
     return sample[:, None] + CADENCE * np.arange(TRAJECTORY)
 
 
+def fit_days(starts, seed, steps, batch):
+    rng = np.random.default_rng(seed)
+    return np.stack([windows(rng.choice(starts, size=batch, replace=False)) for _ in range(steps)])
+
+
+def fit_key(label, starts, *, source="original", pivot=None, peer_key=""):
+    source = source if pivot is not None and starts[-1] + HOLD >= pivot else "original"
+    return label, source, starts.tobytes(), peer_key
+
+
 def risk_rows(rows, day, sectors, device):
     j = torch.as_tensor(day, device=device)
     valid, spy, macro, history, diag = rows
@@ -162,6 +172,13 @@ class PeerRanks:
 
 def tranche_book(q, coefficients, rows, days, *, training):
     """Project each tranche at its own close and the blend on the current basis."""
+    count = len(days)
+    review_length = len(rows.inputs.dates) - WARMUP
+    if not training and count < review_length:
+        # cuBLAS can select different reductions for a shorter book. Replay the
+        # full dispatch shape with the last admitted row, not future inputs.
+        padded = np.minimum(np.arange(review_length), count - 1)
+        days, q, coefficients = days[padded], q[padded], coefficients[padded]
     risk = rows.projection(days.ravel())
     q = q.reshape(-1, q.shape[-2], q.shape[-1])
     tranches = sized(certainty_equivalent(q), risk, differentiable=training)
@@ -181,7 +198,7 @@ def tranche_book(q, coefficients, rows, days, *, training):
         )
         blend = (history * coefficients[:, None, :]).sum(dim=-1)
         current = risk
-    return sized(blend.flatten(end_dim=-2), current, differentiable=training).reshape(blend.shape)
+    return sized(blend.flatten(end_dim=-2), current, differentiable=training).reshape(blend.shape)[:count]
 
 
 class Trainer:
@@ -191,9 +208,11 @@ class Trainer:
         self.scratch = scratch
         self.device = device
         self.precision = precision
+        self.batch = BATCH
         self.refs = {}
         self.forecasts = {}
         self.steps = 0
+        self.optimizer_updates = 0
         self.runtime_seconds = 0.0
         self.cuda_seconds = 0.0
         self.busy = False
@@ -224,27 +243,31 @@ class Trainer:
         if steps <= 0:
             raise ValueError("expanding fit requires a positive step budget")
         model = self.new_model(rows, label, seed)
-        rng = np.random.default_rng(seed)
+        days = torch.as_tensor(fit_days(starts, seed, steps, self.batch), device=self.device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, fused=True)
         scaler = torch.amp.GradScaler("cuda", enabled=self.precision == torch.float16, init_scale=512)
         parameters = list(model.parameters())
         ema = [p.detach().clone() for p in parameters]
+        finite = torch.ones((), dtype=torch.bool, device=self.device)
         warm = max(1, steps // 10)
         start_event, stop_event = (torch.cuda.Event(enable_timing=True) for _ in range(2))
         self.busy = True
         started = monotonic()
         start_event.record()
         try:
-            for i in range(steps):
+            for i, day in enumerate(days):
                 optimizer.param_groups[0]["lr"] = LEARNING_RATE * (
                     (i + 1) / warm if i < warm else (1 + math.cos(math.pi * (i - warm) / (steps - warm))) / 2
                 )
-                day = windows(rng.choice(starts, size=BATCH, replace=False))
                 optimizer.zero_grad(set_to_none=True)
                 loss = self.objective(model, rows, day, ranks)
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(parameters, GRADIENT_CLIP, error_if_nonfinite=not scaler.is_enabled())
+                norm = torch.nn.utils.clip_grad_norm_(parameters, GRADIENT_CLIP)
+                # Accumulate checks on device. A scalar check per step stalls the stream.
+                finite &= torch.isfinite(loss.detach())
+                if not scaler.is_enabled():
+                    finite &= torch.isfinite(norm)
                 scaler.step(optimizer)
                 scaler.update()
                 torch._foreach_lerp_(ema, [p.detach() for p in parameters], 1 - EMA_DECAY)
@@ -253,13 +276,17 @@ class Trainer:
         finally:
             self.busy = False
         seconds = monotonic() - started
-        if not torch.isfinite(loss) or not all(p.isfinite().all() for p in ema):
+        if not (finite & torch.stack([p.isfinite().all() for p in ema]).all()):
             raise ValueError("nonfinite ALPHA-63 optimizer state or loss")
+        updates = int(optimizer.state[parameters[0]]["step"].item())
+        if not 0 < updates <= steps:
+            raise ValueError("ALPHA-63 fit did not perform any finite optimizer update")
         if benchmark:
             return seconds
         self.runtime_seconds += seconds
         self.cuda_seconds += start_event.elapsed_time(stop_event) / 1000
         self.steps += steps
+        self.optimizer_updates += updates
         state = {name: value.cpu() for (name, _), value in zip(model.named_parameters(), ema, strict=True)}
         return state
 
@@ -267,21 +294,16 @@ class Trainer:
     def forecast(self, model, rows, start, stop):
         q, coeff = [], []
         for i in range(start, stop, PREDICT_BATCH):
-            day = np.minimum(i + np.arange(PREDICT_BATCH), len(rows.inputs.dates) - 1)
-            # Keep the CUDA dispatch shape fixed even for a truncated causality probe.
+            # Fix the dispatch shape without reading beyond the admitted prefix.
+            day = np.minimum(i + np.arange(PREDICT_BATCH), stop - 1)
             result, decay = rows.predict(model, day, self.precision)
             size = min(PREDICT_BATCH, stop - i)
             q.append(result[:size])
             coeff.append(decay[:size])
         return torch.cat(q), torch.cat(coeff)
 
-    def segment(
-        self, rows, label, start, stop, starts, steps, *, source="original", pivot=None, ranks=None, peer_key=""
-    ):
-        fit_source = source if pivot is not None and starts[-1] + HOLD >= pivot else "original"
-        key = (label, fit_source, starts.tobytes(), peer_key)
-        if (cache := self.forecasts.get((key, start, stop))) and source == "original":
-            return cache
+    def checkpoints(self, rows, starts, steps, ranks, key):
+        label, fit_source, _, peer_key = key
         stored = self.refs.get(key)
         if stored is None:
             stored = []
@@ -302,6 +324,15 @@ class Trainer:
                     "checkpoint_sha256": [sha256_file(p) for p in stored],
                 }
             )
+        return stored
+
+    def segment(
+        self, rows, label, start, stop, starts, steps, *, source="original", pivot=None, ranks=None, peer_key=""
+    ):
+        key = fit_key(label, starts, source=source, pivot=pivot, peer_key=peer_key)
+        if (cache := self.forecasts.get((key, start, stop))) and source == "original":
+            return cache
+        stored = self.checkpoints(rows, starts, steps, ranks, key)
         q_sum, a_sum = None, None
         for seed, path in zip(SEEDS, stored, strict=True):
             model = self.new_model(rows, label, seed)

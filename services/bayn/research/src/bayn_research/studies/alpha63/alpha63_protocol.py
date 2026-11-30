@@ -24,6 +24,15 @@ WIDTH, HEADS, DROPOUT = 256, 8, 0.15
 LEARNING_RATE, WEIGHT_DECAY, EMA_DECAY, GRADIENT_CLIP = 3e-4, 0.01, 0.98, 1.0
 TARGET_SECONDS, MIN_SECONDS, MAX_SECONDS = 1550, 1200, 1920
 MAX_RESULT_BYTES = 450_000
+EXECUTION_PLAN = {
+    "schema": "bayn.research.alpha63.cuda-engineering.v1",
+    "training_batches": [96, 48, 16, BATCH],
+    "minimum_steps_per_fit": 8,
+    "maximum_warmup_vram_fraction": 0.80,
+    "selection": "Largest batch with a finite timed optimizer fit inside the preregistered duration and memory.",
+    "projection": "Device-resident FP64 repair checked against the ALPHA-58 sizing reference before fitting.",
+    "tensor_saturation": "Twenty consecutive full minutes at >=90% exclusive Tensor Active, sampled at 10 Hz.",
+}
 MARKET_SHA256 = "2f49f1527c07171fb9c250273cae74cad6b25edfb581f0a832614f8fb2a30def"
 PEER58_INDEX = "7fe03c0514e8e543afbdf111e1672e328c117cc4c5a4e64180bfbd30d6ce2ebd"
 COHORT = "alpha63-dev-retrospective"
