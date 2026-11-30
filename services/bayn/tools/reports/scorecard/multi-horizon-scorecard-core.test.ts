@@ -851,15 +851,24 @@ test('reports Macro V3 shadow attribution, handles missing and stale receipts gr
     latest: null,
   })
 
-  // Isolated paper-submit on Macro V3 (with shadow macro-core on the same account) succeeds cleanly,
+  // Isolated paper-submit on Macro V3 (with shadow macro-core on the same account) succeeds cleanly and
+  // uses Macro V3's executing projected gross (not shadow F4) for overnight exposure calculations,
   // while colliding dual paper-submit on the same account, intraday account collision, and tampered planSha256 fail closed.
+  const v3Submitting = resign({
+    ...macroV3Receipt(next, date, coreAccount, v3Positions),
+    timestamp: at(date, '22:00:00'),
+    plan: {
+      ...freshV3.plan,
+      maximumProjectedGrossCents: 12_000_000,
+    },
+  })
   const paperV3 = Result.getOrThrow(
     buildScorecard(
       {
         intraday: [intraday[0]],
         macroCore: [core],
         macroCanary: [{ ...canary, mode: Mode.PaperSubmit }],
-        macroV3: [{ ...freshV3, mode: Mode.PaperSubmit }],
+        macroV3: [{ ...v3Submitting, mode: Mode.PaperSubmit }],
       },
       scope,
     ),
@@ -867,6 +876,9 @@ test('reports Macro V3 shadow attribution, handles missing and stale receipts gr
   expect(paperV3.macroV3?.latest?.mode).toBe(Mode.PaperSubmit)
   expect(paperV3.sessions.find((row) => row.date === next)?.macroV3?.mode).toBe(Mode.PaperSubmit)
   expect(paperV3.sessions.find((row) => row.date === next)?.macroCanary?.mode).toBe(Mode.PaperSubmit)
+  // Shadow core has $50k projected gross, canary has $50k, while executing Macro V3 has $120k -> $170k (> $150k cap).
+  expect(paperV3.sessions.find((row) => row.date === next)?.overnightGrossMicros).toBe(dollars(170_000).toString())
+  expect(paperV3.blockingReasons.join('\n')).toContain('Combined overnight gross exceeds $150,000')
 
   expect(
     Result.isFailure(

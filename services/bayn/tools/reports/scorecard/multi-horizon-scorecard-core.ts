@@ -106,7 +106,7 @@ const verifyMacro = (receipt: Macro) =>
 const matchesCalendar = (source: { readonly openAt: string; readonly closeAt: string }, calendar: Session) =>
   compareAt(source.openAt, calendar.openAt) === 0 && compareAt(source.closeAt, calendar.closeAt) === 0
 
-const gross = (receipt: QualificationMacro) => {
+const gross = (receipt: Macro) => {
   const plan = receipt.plan
   const reportedCurrent =
     BigInt(plan.managedGrossCents) +
@@ -128,7 +128,7 @@ const isIntraday = (symbol: string) => intradaySymbols.some((candidate) => candi
 const nonzero = (quantity: string | null) => quantity !== null && /[1-9]/.test(quantity)
 
 const validateMacroSession = (
-  receipt: QualificationMacro,
+  receipt: Macro,
   label: string,
   checkCoexistence: boolean,
   calendar?: Session,
@@ -176,7 +176,7 @@ const validateMacroSession = (
         missing.push(`${label} does not explicitly exclude ${symbol} from every overnight review`)
     }
   }
-  if ('allocation' in receipt) {
+  if ('allocation' in receipt && 'components' in receipt.allocation) {
     const { components, targets } = receipt.allocation
     const profiles =
       receipt.profile === RunnerProfile.Equal
@@ -202,12 +202,12 @@ const validateMacroSession = (
   return { critical, missing }
 }
 
-const inventoryKey = ({ reconciliation: { positions } }: QualificationMacro) =>
+const inventoryKey = ({ reconciliation: { positions } }: Macro) =>
   JSON.stringify(
     positions.map(({ symbol, qty, side }) => [symbol, qty, side]).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
   )
 
-const overnightGross = (core: CoreReceipt, canary: CanaryReceipt) => {
+const overnightGross = (core: CoreReceipt | MacroV3Receipt, canary: CanaryReceipt) => {
   const a = gross(core)
   const b = gross(canary)
   const coreBuys = max(a.projected - a.current, a.buysAtLimit)
@@ -829,12 +829,19 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
           missing.push(...checked.missing)
         }
       }
-      const overnightCents = core === undefined || canary === undefined ? null : overnightGross(core, canary)
-      if (overnightCents === null && core !== undefined && canary !== undefined)
+      if (v3 !== undefined && v3.mode === Mode.PaperSubmit) {
+        const checked = validateMacroSession(v3, 'Macro V3', daily === undefined, session, previous.get(date))
+        critical.push(...checked.critical)
+        missing.push(...checked.missing)
+      }
+      const activeCore = v3 !== undefined && v3.mode === Mode.PaperSubmit ? v3 : core
+      const overnightCents =
+        activeCore === undefined || canary === undefined ? null : overnightGross(activeCore, canary)
+      if (overnightCents === null && activeCore !== undefined && canary !== undefined)
         missing.push('Overnight receipts disagree on shared account inventory')
       const overnight = overnightCents === null ? null : overnightCents * microsInCent
       const peak = proof === undefined || audit === undefined ? null : BigInt(proof.intradayPeakGrossMicros)
-      const known = [core, canary].flatMap((receipt) => (receipt === undefined ? [] : [gross(receipt)]))
+      const known = [activeCore, canary].flatMap((receipt) => (receipt === undefined ? [] : [gross(receipt)]))
       const minimumOvernight = known.reduce(
         (bound, { current, projected, buysAtLimit }) =>
           max(bound, max(projected, current + buysAtLimit) * microsInCent),
@@ -877,7 +884,12 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       }
     })
     const paperRows = rows.filter(
-      ({ date }) => calendar.has(date) || audits.has(date) || cores.has(date) || canaries.has(date),
+      ({ date }) =>
+        calendar.has(date) ||
+        audits.has(date) ||
+        cores.has(date) ||
+        canaries.has(date) ||
+        v3s.get(date)?.mode === Mode.PaperSubmit,
     )
     const qualified = paperRows.filter((row) => row.registered)
     const clean = qualified.filter((row) => row.critical.length === 0 && row.missing.length === 0).length

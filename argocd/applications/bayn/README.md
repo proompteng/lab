@@ -20,13 +20,14 @@ explicit target configuration; the research service's scoped database identity i
 
 ## Daily paper sleeves and scorecard
 
-`bayn-macro-daily-sleeves` runs weekdays at 20:20 New York time, after the SIP embargo. Macro V3 (`ALPHA-5A`,
-coordinated F4+O1) submits verified next-open paper orders on the isolated Macro Core Paper account (`--mode paper-submit`),
-while standalone F4 (`macro-core`) stays in `--mode shadow` as a non-colliding baseline benchmark on that same account.
-O1 (`macro-canary`) submits verified next-open paper orders on the separate Macro Canary Paper account (`--mode paper-submit`).
+`bayn-macro-daily-sleeves` runs weekdays at 20:20 New York time, after the SIP embargo. Standalone F4 (`macro-core`)
+runs first as an init container in `--mode shadow` so it captures a clean pre-dispatch baseline snapshot on the isolated
+Macro Core Paper account before any orders are placed. After `macro-core` succeeds, Macro V3 (`ALPHA-5A`, coordinated
+F4+O1) submits verified next-open paper orders on the Macro Core Paper account (`--mode paper-submit`) and O1
+(`macro-canary`) submits verified next-open paper orders on the separate Macro Canary Paper account (`--mode paper-submit`).
 All three use a $10,000 budget per runner and keep full QQQ eligibility because neither daily account shares the primary
-intraday account. The private receipts volume retains each runner's atomic `latest.json` receipt and preserves
-`*submissions.jsonl` paper-submission journals under `<sleeve>/journals/` across normal exit and errors.
+intraday account. The private receipts volume retains each runner's atomic `latest.json` receipt and preserves both
+`*submissions.jsonl` paper-submission journals and any unpublished failed-run receipts under `<sleeve>/journals/`.
 
 `bayn-daily-scorecard` runs weekdays at 20:35 New York time. It selects
 [Paper Account #1](../../../docs/bayn/multi-account-sleeve-architecture.md#account-layout) with the non-secret

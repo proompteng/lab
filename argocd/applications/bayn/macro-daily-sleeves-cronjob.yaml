@@ -44,7 +44,7 @@ spec:
             fsGroup: 65532
             seccompProfile:
               type: RuntimeDefault
-          containers:
+          initContainers:
             - name: macro-core
               image: bayn-research
               command: [sh, -ec]
@@ -93,6 +93,7 @@ spec:
               volumeMounts:
                 - name: receipts
                   mountPath: /tmp/bayn-macro-sleeves
+          containers:
             - name: macro-canary
               image: bayn-research
               command: [sh, -ec]
@@ -103,14 +104,27 @@ spec:
                   mkdir -p "$dir" "$dir/journals"
                   run=$(mktemp -d "$dir/.run.XXXXXX")
                   cleanup() {
+                    journal_base=""
                     for j in "$run"/*submissions.jsonl; do
                       if [ -e "$j" ]; then
-                        dst="$dir/journals/$(basename "$j")"
+                        base=$(basename "$j")
+                        journal_base="${base%.jsonl}"
+                        dst="$dir/journals/$base"
                         if [ ! -e "$dst" ]; then
                           mv "$j" "$dst"
                         fi
                       fi
                     done
+                    if [ -e "$run/receipt.json" ]; then
+                      if [ -n "$journal_base" ]; then
+                        rdst="$dir/journals/${journal_base}.receipt.json"
+                      else
+                        rdst="$dir/journals/failed-receipt-$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
+                      fi
+                      if [ ! -e "$rdst" ]; then
+                        mv "$run/receipt.json" "$rdst"
+                      fi
+                    fi
                     rm -rf "$run"
                   }
                   trap cleanup EXIT
@@ -163,14 +177,27 @@ spec:
                   mkdir -p "$dir" "$dir/journals"
                   run=$(mktemp -d "$dir/.run.XXXXXX")
                   cleanup() {
+                    journal_base=""
                     for j in "$run"/*submissions.jsonl; do
                       if [ -e "$j" ]; then
-                        dst="$dir/journals/$(basename "$j")"
+                        base=$(basename "$j")
+                        journal_base="${base%.jsonl}"
+                        dst="$dir/journals/$base"
                         if [ ! -e "$dst" ]; then
                           mv "$j" "$dst"
                         fi
                       fi
                     done
+                    if [ -e "$run/receipt.json" ]; then
+                      if [ -n "$journal_base" ]; then
+                        rdst="$dir/journals/${journal_base}.receipt.json"
+                      else
+                        rdst="$dir/journals/failed-receipt-$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
+                      fi
+                      if [ ! -e "$rdst" ]; then
+                        mv "$run/receipt.json" "$rdst"
+                      fi
+                    fi
                     rm -rf "$run"
                   }
                   trap cleanup EXIT
