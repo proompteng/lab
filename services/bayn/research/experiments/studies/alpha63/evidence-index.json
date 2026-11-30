@@ -170,5 +170,28 @@
       "path": "stream-qualification-report.md",
       "sha256": "24efd8eb69dee05814ad5ece8e011c2d638ee43d72e637e351f4fb85c9876be6"
     }
+  },
+  "fusion_ladder": {
+    "evidence_kind": "unscored engineering benchmark",
+    "source_git_commit": "1002caa3334d1e0fdfb0b52cc6b16727c991fea4",
+    "preregistered_inputs": {
+      "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/2f6fde8e9756cb09d942317f1ceacbe59ebca2b449b52e90d117c968e0a94fb6.preregistered-fusion-ladder.json",
+      "sha256": "2f6fde8e9756cb09d942317f1ceacbe59ebca2b449b52e90d117c968e0a94fb6",
+      "bytes": 1763
+    },
+    "input_artifact": {
+      "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/c4a3430ea4ad09b9249ec987731cb2501c2939981bfc24feaa80c56b4b5f27d4.fusion-ladder-inputs.zip",
+      "sha256": "c4a3430ea4ad09b9249ec987731cb2501c2939981bfc24feaa80c56b4b5f27d4",
+      "bytes": 1543995
+    },
+    "result_artifact_index": {
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-63/e60ad31a54f6943b9c904acb683368463fb30c122e39c6bcc5e1b4b2a13ea1be.fusion-ladder-index.json",
+      "sha256": "e60ad31a54f6943b9c904acb683368463fb30c122e39c6bcc5e1b4b2a13ea1be",
+      "bytes": 14245
+    },
+    "report": {
+      "path": "fusion-ladder-report.md",
+      "sha256": "4ee00f6bad01e81f1e8418d9c156203cabb8b31d461107df8cdaa9219914963b"
+    }
   }
 }
