@@ -712,7 +712,10 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       })
       verifiedEquityKTranche.push(verified)
     }
-    const equityKTranche = verifiedEquityKTranche.filter(fresh)
+    const equityKTranche = verifiedEquityKTranche.filter(
+      (row) =>
+        daily === undefined || (accountTradingDate(row.timestamp) === daily.date && row.sessionDate === daily.date),
+    )
     if (daily !== undefined) {
       const coreAccounts = new Set(macroCore.map((row) => row.reconciliation.account.id))
       if (

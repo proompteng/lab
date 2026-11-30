@@ -1519,6 +1519,33 @@ test('wires verified equity-ktranche shadow receipts into scorecard JSON and Mar
     '- Equity K-tranche shadow: stale (fresh sessions: 0, stale receipts: 1).',
   )
 
+  // Daily scope also treats a receipt regenerated today for an older sessionDate as stale.
+  const regeneratedOlderSession = equityKTrancheReceipt(date, {
+    trancheState: 'WARMUP',
+    priorTrancheCount: 1,
+    sessionIndex: 4,
+    timestamp: at(next, '21:15:00'),
+  })
+  const dailyRegeneratedStale = Result.getOrThrow(
+    buildScorecard(
+      {
+        intraday: [bundle.intraday[0]],
+        macroCore: [],
+        macroCanary: [],
+        equityKTranche: [regeneratedOlderSession],
+      },
+      scope,
+    ),
+  )
+  expect(dailyRegeneratedStale.equityKTranche).toEqual({
+    freshness: 'stale',
+    freshSessions: 0,
+    staleReceipts: 1,
+    latestSessionDate: date,
+    latestTimestamp: regeneratedOlderSession.timestamp,
+    latest: null,
+  })
+
   // Tampered planSha256 fails closed.
   expect(
     Result.isFailure(
