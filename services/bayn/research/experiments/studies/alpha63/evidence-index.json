@@ -51,5 +51,32 @@
       "bytes": 5890944
     },
     "source_git_commit": "e639ac29e92d268b3b1145d3335abd7b9059bfab"
+  },
+  "engineering_replay": {
+    "diagnostic_artifact": {
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-63/55a1e35cfa0f41d5f52893968440a2ea7ff875c94d30544471d11a584560c4d4.cuda-engineering-diagnostic.json.gz",
+      "sha256": "55a1e35cfa0f41d5f52893968440a2ea7ff875c94d30544471d11a584560c4d4",
+      "bytes": 10907
+    },
+    "result_artifact_index": {
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-63/6f6c8da0b0ef945820fa279f88506144a789ceb33e3a1069504dd62dc258611a.artifact-index.json",
+      "sha256": "6f6c8da0b0ef945820fa279f88506144a789ceb33e3a1069504dd62dc258611a",
+      "bytes": 3574
+    },
+    "input_artifact": {
+      "bytes": 5890944,
+      "sha256": "b48145ee82ae72fc8e16f3b713e04a7240792c435e53c00b82ee5af6fdba162a",
+      "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/b48145ee82ae72fc8e16f3b713e04a7240792c435e53c00b82ee5af6fdba162a.cuda-inputs.zip"
+    },
+    "preregistered_inputs": {
+      "bytes": 21012,
+      "sha256": "ad2dee7aef268acf95ad57c901d7a69fdec3620dcebb68d5e74416c14780be6e",
+      "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/ad2dee7aef268acf95ad57c901d7a69fdec3620dcebb68d5e74416c14780be6e.preregistered-inputs.json"
+    },
+    "live_tensor_counter": {
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-63/218e344f61046cbf9a89dc90d859a29ce1391cd11cce5aff1c1a71dac2b7b758.engineering-nsight-counter.json.gz",
+      "sha256": "218e344f61046cbf9a89dc90d859a29ce1391cd11cce5aff1c1a71dac2b7b758",
+      "bytes": 5430
+    }
   }
 }
