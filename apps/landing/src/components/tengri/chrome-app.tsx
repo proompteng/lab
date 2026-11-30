@@ -181,7 +181,7 @@ export function ChromeApp({
           src={connectionGeneration ? session.previewOrigin : session.launchUrl}
           data-window-default-focus
           className="h-[200%] w-[200%] origin-top-left scale-50 border-0"
-          allow={`clipboard-write ${session.previewOrigin}`}
+          allow={`clipboard-read ${session.previewOrigin}; clipboard-write ${session.previewOrigin}`}
           referrerPolicy="no-referrer"
           sandbox="allow-same-origin allow-scripts"
         />

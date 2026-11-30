@@ -217,6 +217,7 @@ test('shares a real persistent Chromium browser between the desktop and CUA @bro
   await expect(frame.getByRole('button', { name: 'Take control', exact: true })).toBeVisible()
   const desktopOrigin = new URL(page.url()).origin
   await context.grantPermissions(['clipboard-write'], { origin: desktopOrigin })
+  await context.grantPermissions(['clipboard-write'], { origin: browserOrigin })
   await page.evaluate(() => navigator.clipboard.writeText('Clipboard input works'))
   await page.keyboard.press(`${modifier}+a`)
   await page.keyboard.press(`${modifier}+v`)
