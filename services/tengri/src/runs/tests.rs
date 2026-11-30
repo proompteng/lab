@@ -32,10 +32,16 @@ fn fixture_with_agent(mut agent: crate::crd::MicroVM) -> ControlPlane {
                     patch["metadata"]["resourceVersion"],
                     agent.resource_version().unwrap()
                 );
-                let annotations = patch["metadata"]["annotations"]
-                    .as_object()
-                    .expect("only the run fence can mutate in this fixture");
-                assert_eq!(annotations.len(), 1);
+                let annotations = patch["metadata"]["annotations"].as_object().expect(
+                    "only the run fence and agent work timestamp can mutate in this fixture",
+                );
+                assert!(
+                    annotations.keys().all(|key| {
+                        key == crate::activity::ACTIVE_RUN_ANNOTATION
+                            || key == crate::activity::LAST_AGENT_WORK_ANNOTATION
+                    }),
+                    "unexpected annotation keys: {annotations:?}"
+                );
                 let value = annotations
                     .get(crate::activity::ACTIVE_RUN_ANNOTATION)
                     .unwrap();
@@ -48,6 +54,15 @@ fn fixture_with_agent(mut agent: crate::crd::MicroVM) -> ControlPlane {
                     agent
                         .annotations_mut()
                         .remove(crate::activity::ACTIVE_RUN_ANNOTATION);
+                }
+                if let Some(work_at) = annotations
+                    .get(crate::activity::LAST_AGENT_WORK_ANNOTATION)
+                    .and_then(serde_json::Value::as_str)
+                {
+                    agent.annotations_mut().insert(
+                        crate::activity::LAST_AGENT_WORK_ANNOTATION.into(),
+                        work_at.into(),
+                    );
                 }
                 version += 1;
                 agent.metadata.resource_version = Some(version.to_string());
@@ -1838,10 +1853,24 @@ async fn completing_one_conversation_keeps_the_other_run_pinned() {
             .is_err()
     );
     service.release_run_pin(&principal(), &first).await.unwrap();
-    service.release_run_pin(&principal(), &first).await.unwrap();
     let agents: kube::Api<crate::crd::MicroVM> =
         kube::Api::namespaced(service.client.clone(), "tengri");
+    let after_first = agents.get(&first.agent_id).await.unwrap();
+    let first_work_stamp = after_first
+        .annotations()
+        .get(crate::activity::LAST_AGENT_WORK_ANNOTATION)
+        .cloned()
+        .expect("releasing a run pin must stamp last-agent-work-at");
+    // Retrying release after removal must not rewrite last-agent-work-at.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    service.release_run_pin(&principal(), &first).await.unwrap();
     let agent = agents.get(&first.agent_id).await.unwrap();
+    assert_eq!(
+        agent
+            .annotations()
+            .get(crate::activity::LAST_AGENT_WORK_ANNOTATION),
+        Some(&first_work_stamp)
+    );
     let pins: BTreeSet<String> =
         serde_json::from_str(&agent.annotations()[crate::activity::ACTIVE_RUN_ANNOTATION]).unwrap();
     assert_eq!(pins, BTreeSet::from([second.id.clone()]));
@@ -1849,13 +1878,26 @@ async fn completing_one_conversation_keeps_the_other_run_pinned() {
         .release_run_pin(&principal(), &second)
         .await
         .unwrap();
+    let released = agents.get(&first.agent_id).await.unwrap();
     assert!(
-        !agents
-            .get(&first.agent_id)
-            .await
-            .unwrap()
+        !released
             .annotations()
             .contains_key(crate::activity::ACTIVE_RUN_ANNOTATION)
+    );
+    assert!(
+        released
+            .annotations()
+            .contains_key(crate::activity::LAST_AGENT_WORK_ANNOTATION),
+        "clearing the final pin must leave a fresh last-agent-work-at timestamp"
+    );
+    let mut running_after_release = released;
+    running_after_release.spec.desired_state = crate::crd::MicroVMDesiredState::Running;
+    running_after_release.spec.power.idle_timeout_minutes = 5;
+    running_after_release.spec.idle_deadline =
+        (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    assert!(
+        !crate::activity::idle_deadline_passed(&running_after_release, chrono::Utc::now()),
+        "completing a long run must grant a full idle interval after pin release"
     );
 }
 

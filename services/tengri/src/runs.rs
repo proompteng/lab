@@ -1369,7 +1369,10 @@ impl ControlPlane {
         input: &Input,
         state: &State,
     ) -> State {
-        let guest = match self.run_guest(principal, input).await {
+        let guest = match self
+            .run_guest_with_scope(principal, input, crate::ofz::AuditScope::Observation)
+            .await
+        {
             Ok(guest) => guest,
             Err(error)
                 if matches!(
@@ -1420,14 +1423,23 @@ impl ControlPlane {
     async fn release_run_pin(&self, principal: &Principal, input: &Input) -> Result<(), Status> {
         use kube::{Api, ResourceExt};
         let api: Api<crate::crd::MicroVM> = Api::namespaced(self.client.clone(), &self.namespace);
-        match api.get(&input.agent_id).await {
-            Ok(agent) if agent.uid().as_deref() == Some(&principal.context.workspace_uid) => {
-                self.set_run_pin(&agent, input, false).await
+        for attempt in 0..4 {
+            match api.get(&input.agent_id).await {
+                Ok(agent) if agent.uid().as_deref() == Some(&principal.context.workspace_uid) => {
+                    match self.set_run_pin(&agent, input, false).await {
+                        Ok(()) => return Ok(()),
+                        Err(error) if error.code() == tonic::Code::Aborted && attempt < 3 => {
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(_) => return Ok(()),
+                Err(kube::Error::Api(error)) if error.code == 404 => return Ok(()),
+                Err(_) => return Err(Status::unavailable("run sleep fence cleanup unavailable")),
             }
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(error)) if error.code == 404 => Ok(()),
-            Err(_) => Err(Status::unavailable("run sleep fence cleanup unavailable")),
         }
+        Err(Status::unavailable("run sleep fence cleanup conflicted"))
     }
 
     async fn set_run_pin(
@@ -1480,7 +1492,38 @@ impl ControlPlane {
         let uid = agent
             .uid()
             .ok_or_else(|| Status::unavailable("run sleep fence has no workspace UID"))?;
-        api.patch(&input.agent_id, &PatchParams::default(), &Patch::Merge(serde_json::json!({"metadata":{"uid":uid,"resourceVersion":version,"annotations":{crate::activity::ACTIVE_RUN_ANNOTATION: value}}}))).await.map_err(|_| Status::unavailable("run sleep fence could not be recorded"))?;
+        let mut annotations = serde_json::Map::new();
+        annotations.insert(
+            crate::activity::ACTIVE_RUN_ANNOTATION.into(),
+            match value {
+                Some(text) => serde_json::Value::String(text),
+                None => serde_json::Value::Null,
+            },
+        );
+        if !active {
+            annotations.insert(
+                crate::activity::LAST_AGENT_WORK_ANNOTATION.into(),
+                serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
+            );
+        }
+        api.patch(
+            &input.agent_id,
+            &PatchParams::default(),
+            &Patch::Merge(serde_json::json!({
+                "metadata": {
+                    "uid": uid,
+                    "resourceVersion": version,
+                    "annotations": annotations,
+                }
+            })),
+        )
+        .await
+        .map_err(|error| match error {
+            kube::Error::Api(response) if response.code == 409 => {
+                Status::aborted("run sleep fence changed concurrently")
+            }
+            _ => Status::unavailable("run sleep fence could not be recorded"),
+        })?;
         Ok(())
     }
 
@@ -1489,8 +1532,19 @@ impl ControlPlane {
         principal: &Principal,
         input: &Input,
     ) -> Result<crate::guest::GuestClient, Status> {
+        self.run_guest_with_scope(principal, input, crate::ofz::AuditScope::Submission)
+            .await
+    }
+
+    async fn run_guest_with_scope(
+        &self,
+        principal: &Principal,
+        input: &Input,
+        scope: crate::ofz::AuditScope,
+    ) -> Result<crate::guest::GuestClient, Status> {
         let mut principal = principal.clone();
         principal.refresh_run_context()?;
+        principal.audit_scope = scope;
         self.guest(&principal, &input.agent_id, &input.thread_id)
             .await
     }
@@ -1643,7 +1697,10 @@ impl ControlPlane {
         let Some(turn_id) = turn_id(state) else {
             return state.clone();
         };
-        let guest = match self.run_guest(principal, input).await {
+        let guest = match self
+            .run_guest_with_scope(principal, input, crate::ofz::AuditScope::Observation)
+            .await
+        {
             Ok(guest) => guest,
             Err(error)
                 if matches!(

@@ -1298,9 +1298,12 @@ impl MicroVmControlPlane for ControlPlane {
         &self,
         request: Request<IssueDesktopSessionRequest>,
     ) -> Result<Response<PreviewSession>, Status> {
-        let principal = self.authorize(&request, "IssueEditorSession").await?;
+        let mut principal = self.authorize(&request, "IssueEditorSession").await?;
         let request = request.into_inner();
         validate_desktop_window_id(&request.window_id)?;
+        if request.renewal {
+            principal.audit_scope = crate::ofz::AuditScope::Observation;
+        }
         let (agent, access) = self.agent_access(&principal, &request.agent_id, "").await?;
         if !request.renewal {
             self.guests
@@ -1310,7 +1313,6 @@ impl MicroVmControlPlane for ControlPlane {
                 .open_editor()
                 .await
                 .map_err(map_guest_error)?;
-            self.activity.touch(&request.agent_id);
         }
         let issued = self
             .tickets
@@ -1358,10 +1360,11 @@ impl MicroVmControlPlane for ControlPlane {
         &self,
         request: Request<IssueDesktopSessionRequest>,
     ) -> Result<Response<PreviewSession>, Status> {
-        let principal = self.authorize(&request, "IssueBrowserSession").await?;
+        let mut principal = self.authorize(&request, "IssueBrowserSession").await?;
         let request = request.into_inner();
         validate_desktop_window_id(&request.window_id)?;
         if request.renewal {
+            principal.audit_scope = crate::ofz::AuditScope::Observation;
             self.authorized_agent(&principal, &request.agent_id).await?;
         } else {
             self.guest(&principal, &request.agent_id, "")
@@ -4007,6 +4010,15 @@ pub(crate) mod tests {
         assert_eq!(
             projected.idle_deadline,
             (activity_at + chrono::Duration::minutes(IDLE_MINUTES)).to_rfc3339(),
+        );
+
+        agent.annotations_mut().insert(
+            crate::activity::ACTIVE_RUN_ANNOTATION.to_owned(),
+            r#"["11111111-1111-4111-8111-111111111111"]"#.to_owned(),
+        );
+        assert!(
+            agent_from_microvm(&agent).idle_deadline.is_empty(),
+            "pinned active run must not project an expiring idle countdown"
         );
     }
 
