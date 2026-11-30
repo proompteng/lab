@@ -197,6 +197,10 @@ For direct, operator-managed Python use, `bayn_research.experiments.record_exper
 
 ### 4. Single Sealed Holdout Check & Production Compilation
 
+The recursive discovery file CLI and playground `formal-eval` accept development inputs. Prospective qualification
+requires the frozen candidate and dated observations from an independently committed source. The file commands reject
+caller-supplied prospective observations and peer e-values until that evidence is available.
+
 Only candidates that clear dev CPCV PBO, DSR, plateau stability, cost resilience, and decorrelation vs `B0`/`Macro V3`/`F4`/`O1` earn a single sealed holdout check on Galactic (`2024-01-02` onward). Winning rules are compiled into pure, deterministic TypeScript under `services/bayn/src/strategy/<sleeve>/` with colocated unit tests—never loaded from Python or JSON at runtime.
 
 ### Load institutional context before a sweep
