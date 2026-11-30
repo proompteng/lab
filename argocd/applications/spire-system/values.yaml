@@ -20,6 +20,8 @@ global:
 spire-server:
   enabled: false
 spire-agent:
+  podAnnotations:
+    spire.proompteng.ai/kubelet-cert-roll: "2026-11-29"
   tolerations:
     - key: workload.proompteng.ai/compute-local
       operator: Equal
