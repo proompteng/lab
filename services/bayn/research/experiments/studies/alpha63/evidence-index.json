@@ -145,7 +145,30 @@
     },
     "report": {
       "path": "stream-qualification-report.md",
-      "sha256": "824c784a73d44e068df050c1841eb5fe731e6efd3289a7fb774a359336f437d8"
+      "sha256": "24efd8eb69dee05814ad5ece8e011c2d638ee43d72e637e351f4fb85c9876be6"
+    }
+  },
+  "capture_scope_qualification": {
+    "evidence_kind": "unscored engineering benchmark",
+    "source_git_commit": "e39e93d3fd2c3ad030ed169cb9a1809a45fde755",
+    "preregistered_inputs": {
+      "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/62539ffc28573285ac560827ea98dc0c488b0ec35f92d10c88a5afa5114fef64.preregistered-capture-scope-qualification.json",
+      "sha256": "62539ffc28573285ac560827ea98dc0c488b0ec35f92d10c88a5afa5114fef64",
+      "bytes": 1330
+    },
+    "input_artifact": {
+      "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/babe69810a607455016f85f400fee9e3d368bf9ff4cae693be51935f540e765c.capture-scope-qualification-inputs.zip",
+      "sha256": "babe69810a607455016f85f400fee9e3d368bf9ff4cae693be51935f540e765c",
+      "bytes": 1543722
+    },
+    "result_artifact_index": {
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-63/6cad0f63f9f25ee3995809ba6550261feb2dc2709bfe3d8e8c6c859d913fdf50.capture-scope-qualification-index.json",
+      "sha256": "6cad0f63f9f25ee3995809ba6550261feb2dc2709bfe3d8e8c6c859d913fdf50",
+      "bytes": 2834
+    },
+    "report": {
+      "path": "stream-qualification-report.md",
+      "sha256": "24efd8eb69dee05814ad5ece8e011c2d638ee43d72e637e351f4fb85c9876be6"
     }
   }
 }
