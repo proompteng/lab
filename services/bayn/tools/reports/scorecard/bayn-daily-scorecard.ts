@@ -33,6 +33,7 @@ const Options = Schema.Struct({
   'macro-core-dir': path,
   'macro-canary-dir': path,
   'macro-v3-dir': Schema.optionalKey(path),
+  'equity-ktranche-dir': Schema.optionalKey(path),
   'sip-dir': Schema.optionalKey(path),
   'qualification-file': Schema.optionalKey(path),
   format: Schema.optionalKey(format),
@@ -42,7 +43,7 @@ const Options = Schema.Struct({
 const usage = [
   'Usage: bun services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts',
   '  (--intraday-dir <dir> | --postgres) --macro-core-dir <dir> --macro-canary-dir <dir>',
-  '  [--macro-v3-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
+  '  [--macro-v3-dir <dir>] [--equity-ktranche-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
   '  --postgres reads today’s New York PAPER audit from the TLS-verified standby and only fresh shadow receipts.',
 ].join('\n')
 
@@ -58,6 +59,7 @@ const parseOptions = (args: readonly string[]) =>
             'macro-core-dir': { type: 'string' },
             'macro-canary-dir': { type: 'string' },
             'macro-v3-dir': { type: 'string' },
+            'equity-ktranche-dir': { type: 'string' },
             'sip-dir': { type: 'string' },
             'qualification-file': { type: 'string' },
             format: { type: 'string' },
@@ -209,13 +211,19 @@ const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<
     const coreDir = options['macro-core-dir']
     const canaryDir = options['macro-canary-dir']
     const v3Dir = options['macro-v3-dir']
+    const equityKTrancheDir = options['equity-ktranche-dir']
     if (options.source.kind === 'directory') {
       const macroV3 = v3Dir === undefined ? undefined : yield* readOptionalDirectory(fs, v3Dir, 'macro V3')
+      const equityKTranche =
+        equityKTrancheDir === undefined
+          ? undefined
+          : yield* readOptionalDirectory(fs, equityKTrancheDir, 'equity K-tranche')
       return {
         intraday: yield* readDirectory(fs, options.source.directory, 'intraday audit'),
         macroCore: yield* readDirectory(fs, coreDir, 'macro ETF core'),
         macroCanary: yield* readDirectory(fs, canaryDir, 'macro canary'),
         ...(macroV3 === undefined ? {} : { macroV3 }),
+        ...(equityKTranche === undefined ? {} : { equityKTranche }),
         daily: undefined,
       }
     }
@@ -225,11 +233,13 @@ const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<
     const date = accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
     const { audit, executionQuality } = yield* readStandbyAudit(fs, intradayAccountId, date)
     const macroV3 = v3Dir === undefined ? undefined : yield* readLatest(fs, v3Dir)
+    const equityKTranche = equityKTrancheDir === undefined ? undefined : yield* readLatest(fs, equityKTrancheDir)
     return {
       intraday: [audit],
       macroCore: yield* readLatest(fs, coreDir),
       macroCanary: yield* readLatest(fs, canaryDir),
       ...(macroV3 === undefined ? {} : { macroV3 }),
+      ...(equityKTranche === undefined ? {} : { equityKTranche }),
       executionQuality,
       daily: { intradayAccountId, date },
     }
