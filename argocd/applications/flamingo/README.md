@@ -59,10 +59,15 @@ separate topology readback.
 layers, NVFP4 for the 51B PLE n-gram embedding table (~26.8 GiB offloaded to
 pinned host RAM via `--engram-config '{"cpu_offload":true}'`), MXFP8 for GDN
 linear attention, QSA full attention, and shared experts, and W4A16 NVFP4 for
-the optional MTP layer. `--moe-backend b12x` with `VLLM_B12X_MOE_FP4_FORCE_A16=1`
-and `--linear-backend b12x` runs SM120-native Blackwell W4A16 MoE and MXFP8
-dense GEMM kernels (via `flashinfer`'s `b12x`), `--safetensors-load-strategy eager`
-avoids slow 4KB random `mmap` faults across Ceph RBD EXT4 shards (~2.3 GiB per shard), and
+the optional MTP layer (left disabled in production: enabling `MTP-3` on
+`vllm v0.34.0` cut KV cache from `821,564` to `514,488` tokens, measured
+`AL = 1.88` with per-position acceptance `0.500 / 0.250 / 0.125` on the
+un-distilled MTP head, and segfaulted `EngineCore` under concurrent requests).
+`--moe-backend b12x` with `VLLM_B12X_MOE_FP4_FORCE_A16=1`,
+`B12X_COMPILE_CACHE_DIR=/models/b12x`, and `--linear-backend b12x` runs
+SM120-native Blackwell W4A16 MoE and MXFP8 dense GEMM kernels (via `flashinfer`'s `b12x`),
+`--safetensors-load-strategy eager` avoids slow 4KB random `mmap` faults across
+Ceph RBD EXT4 shards (~2.3 GiB per shard), and
 `--kv-cache-dtype fp8` plus `--attention-config.indexer_kv_dtype fp8` keep the
 12 QSA full-attention layers compact at 262K context. An earlier rollout proved
 that `--kv-cache-dtype nvfp4` fails on this Blackwell Max-Q card with

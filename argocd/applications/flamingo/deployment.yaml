@@ -96,6 +96,8 @@ spec:
               value: /models/vllm
             - name: VLLM_B12X_MOE_FP4_FORCE_A16
               value: "1"
+            - name: B12X_COMPILE_CACHE_DIR
+              value: /models/b12x
             - name: VLLM_LOGGING_LEVEL
               value: INFO
           ports:

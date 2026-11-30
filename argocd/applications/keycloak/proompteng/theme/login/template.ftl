@@ -3,21 +3,19 @@
 <#macro registrationLayout bodyClass="" displayInfo=false displayMessage=true displayRequiredFields=false>
 <#assign hasClientName = (client?? && client.name?has_content)>
 <#assign appDisplayName = hasClientName?then(advancedMsg(client.name), realm.displayName!'proompteng')>
+<#assign isSignInPage = (pageId == "login" || pageId == "login-username" || pageId == "login-password" || pageId == "select-authenticator")>
+<#assign isCrossPlatformRegister = (pageId == "webauthn-register" && authenticatorAttachment?? && authenticatorAttachment == "cross-platform")>
+<#assign isIdentifiedWebAuthn = (pageId == "webauthn-authenticate" && isUserIdentified?? && ((isUserIdentified?is_boolean && isUserIdentified) || (isUserIdentified?is_string && isUserIdentified == "true")))>
 <!DOCTYPE html>
-<html class="${properties.kcHtmlClass!}" lang="${lang}"<#if realm.internationalizationEnabled> dir="${(locale.rtl)?then('rtl','ltr')}"</#if>>
+<html class="pt-html ${properties.kcHtmlClass!}" lang="${lang}"<#if realm.internationalizationEnabled> dir="${(locale.rtl)?then('rtl','ltr')}"</#if>>
 
 <head>
     <meta charset="utf-8">
     <meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
-
-    <#if properties.meta?has_content>
-        <#list properties.meta?split(' ') as meta>
-            <meta name="${meta?split('==')[0]}" content="${meta?split('==')[1]}"/>
-        </#list>
-    </#if>
-    <title><#if hasClientName>${appDisplayName} · proompteng<#else>${msg("proomptengPageTitle")}</#if></title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title><#if hasClientName && isSignInPage>${appDisplayName} · proompteng<#else>${msg("proomptengPageTitle")}</#if></title>
     <meta name="color-scheme" content="dark" />
-    <link rel="icon" type="image/svg+xml" href="${url.resourcesPath}/img/proompteng-mark.svg" />
+    <link rel="icon" type="image/svg+xml" href="${url.resourcesPath}/img/proompteng-mark.svg?v=20261129d" />
     <link rel="preload" href="${url.resourcesPath}/fonts/GeistSans.woff2" as="font" type="font/woff2" crossorigin />
     <#if themeResources?? && themeResources.stylesCommon?has_content>
         <@themeResourceTags.renderStyles themeResources.stylesCommon url.resourcesCommonPath />
@@ -28,7 +26,7 @@
     </#if>
     <#if properties.styles?has_content>
         <#list properties.styles?split(' ') as style>
-            <link href="${url.resourcesPath}/${style}?v=20261129b" rel="stylesheet" />
+            <link href="${url.resourcesPath}/${style}?v=20261129d" rel="stylesheet" />
         </#list>
     <#elseif themeResources?? && themeResources.styles?has_content>
         <@themeResourceTags.renderStyles themeResources.styles url.resourcesPath />
@@ -65,22 +63,17 @@
     <script type="module">
         document.addEventListener("click", (event) => {
             const link = event.target.closest("a[data-once-link]");
-
             if (!link) {
                 return;
             }
-
             if (link.getAttribute("aria-disabled") === "true") {
                 event.preventDefault();
                 return;
             }
-
             const { disabledClass } = link.dataset;
-
             if (disabledClass) {
                 link.classList.add(...disabledClass.trim().split(/\s+/));
             }
-
             link.setAttribute("role", "link");
             link.setAttribute("aria-disabled", "true");
         });
@@ -98,80 +91,77 @@
     </#if>
 </head>
 
-<body class="tengri-login proompteng-login ${bodyClass}" data-page-id="login-${pageId}">
-    <header class="tengri-menubar">
-        <span class="tengri-brand proompteng-brand">
-            <img src="${url.resourcesPath}/img/proompteng-mark.svg" width="20" height="20" alt="" />
-            proompteng
-        </span>
-        <span><#if hasClientName>${appDisplayName}<#else>${msg("proomptengWorkspace")}</#if></span>
-    </header>
-    <main class="tengri-stage">
-        <section class="tengri-window" aria-labelledby="kc-page-title">
-            <div class="tengri-titlebar">
-                <span class="tengri-window-controls" aria-hidden="true"><span></span><span></span><span></span></span>
-                <span>${msg("proomptengWindowTitle")}</span>
+<body class="pt-body ${bodyClass}" data-page-id="login-${pageId}">
+    <main class="pt-shell">
+        <section class="pt-card" aria-labelledby="kc-page-title">
+            <div class="pt-brand">
+                <img src="${url.resourcesPath}/img/proompteng-mark.svg?v=20261129d" width="24" height="24" alt="" />
+                <span>proompteng</span>
             </div>
-            <div class="tengri-window-body">
-                <header class="tengri-form-header">
-                    <div class="proompteng-mark" aria-hidden="true">
-                        <img src="${url.resourcesPath}/img/proompteng-mark.svg" width="52" height="52" alt="" />
-                    </div>
-                    <h1 id="kc-page-title"><#nested "header"></h1>
-                    <#if pageId == "webauthn-register">
-                        <p class="tengri-description">${msg("tengriRegisterDescription")}</p>
-                    <#elseif pageId == "webauthn-authenticate">
-                        <p class="tengri-description">${msg("tengriAuthenticateDescription")}</p>
-                    <#elseif hasClientName>
-                        <p class="tengri-description">${msg("proomptengContinueTo", appDisplayName)}</p>
-                    </#if>
-                    <#if displayRequiredFields>
-                        <p class="tengri-required"><span aria-hidden="true">*</span> ${msg("requiredFields")}</p>
-                    </#if>
-                </header>
-                <#if realm.internationalizationEnabled && locale.supported?size gt 1>
-                    <nav id="kc-locale" aria-label="${msg("languages")}">
-                        <#list locale.supported as l>
-                            <a href="${l.url}">${l.label}</a>
-                        </#list>
-                    </nav>
+
+            <header class="pt-header">
+                <h1 id="kc-page-title"><#nested "header"></h1>
+                <#if isCrossPlatformRegister>
+                    <p class="pt-subtitle">${msg("proomptengSecurityKeyRegisterDescription")}</p>
+                <#elseif pageId == "webauthn-register">
+                    <p class="pt-subtitle">${msg("proomptengRegisterDescription")}</p>
+                <#elseif isIdentifiedWebAuthn>
+                    <p class="pt-subtitle">${msg("proomptengSecurityKeyAuthDescription")}</p>
+                <#elseif pageId == "webauthn-authenticate">
+                    <p class="pt-subtitle">${msg("proomptengAuthenticateDescription")}</p>
+                <#elseif hasClientName && isSignInPage>
+                    <p class="pt-subtitle">${msg("proomptengContinueTo", appDisplayName)}</p>
                 </#if>
-                <div id="kc-content">
-                    <div id="kc-content-wrapper">
-                        <#if displayMessage && message?has_content && (message.type != 'warning' || !isAppInitiatedAction??)>
-                            <div class="tengri-alert alert-${message.type}" role="<#if message.type == 'error'>alert<#else>status</#if>">
-                                ${kcSanitize(message.summary)?no_esc}
-                            </div>
-                        </#if>
+                <#if displayRequiredFields>
+                    <p class="pt-required"><span aria-hidden="true">*</span> ${msg("requiredFields")}</p>
+                </#if>
+            </header>
 
-                        <#nested "form">
+            <#if realm.internationalizationEnabled && locale.supported?size gt 1>
+                <nav id="kc-locale" class="pt-locale" aria-label="${msg("languages")}">
+                    <#list locale.supported as l>
+                        <a href="${l.url}">${l.label}</a>
+                    </#list>
+                </nav>
+            </#if>
 
-                        <#if auth?has_content && auth.showTryAnotherWayLink()>
-                            <form id="kc-select-try-another-way-form" action="${url.loginAction}" method="post">
-                                <input type="hidden" name="tryAnotherWay" value="on" />
-                                <button class="tengri-secondary" id="try-another-way" type="submit">${msg("doTryAnotherWay")}</button>
-                            </form>
-                        </#if>
-                        <#if switchOrganizationEnabled?? && switchOrganizationEnabled>
-                            <form id="kc-switch-organization-form" action="${url.loginAction}" method="post">
-                                <input type="hidden" name="switchOrganization" value="true" />
-                                <button class="tengri-secondary" id="switch-organization" type="submit">${msg("doSwitchOrganization")}</button>
-                            </form>
-                        </#if>
+            <div id="kc-content">
+                <div id="kc-content-wrapper">
+                    <#if displayMessage && message?has_content && (message.type != 'warning' || !isAppInitiatedAction??)>
+                        <div class="pt-alert pt-alert-${message.type}" role="<#if message.type == 'error'>alert<#else>status</#if>">
+                            ${kcSanitize(message.summary)?no_esc}
+                        </div>
+                    </#if>
 
-                        <#nested "socialProviders">
+                    <#nested "form">
 
-                        <#if displayInfo>
-                            <div id="kc-info"><#nested "info"></div>
-                        </#if>
-                    </div>
+                    <#if auth?has_content && auth.showTryAnotherWayLink()>
+                        <form id="kc-select-try-another-way-form" class="pt-secondary-form" action="${url.loginAction}" method="post">
+                            <input type="hidden" name="tryAnotherWay" value="on" />
+                            <button class="pt-btn pt-btn-secondary" id="try-another-way" type="submit">${msg("doTryAnotherWay")}</button>
+                        </form>
+                    </#if>
+
+                    <#if switchOrganizationEnabled?? && switchOrganizationEnabled>
+                        <form id="kc-switch-organization-form" class="pt-secondary-form" action="${url.loginAction}" method="post">
+                            <input type="hidden" name="switchOrganization" value="true" />
+                            <button class="pt-btn pt-btn-secondary" id="switch-organization" type="submit">${msg("doSwitchOrganization")}</button>
+                        </form>
+                    </#if>
+
+                    <#nested "socialProviders">
+
+                    <#if displayInfo>
+                        <div id="kc-info" class="pt-info"><#nested "info"></div>
+                    </#if>
                 </div>
-                <#if auth?has_content && auth.showUsername() && !auth.showResetCredentials()>
-                    <div class="tengri-account">
-                        <a id="reset-login" href="${url.loginRestartFlowUrl}">${msg("proomptengRestartLogin")}</a>
-                    </div>
-                </#if>
             </div>
+
+            <#if auth?has_content && auth.showUsername() && !auth.showResetCredentials()>
+                <footer class="pt-footer">
+                    <a id="reset-login" href="${url.loginRestartFlowUrl}">${msg("proomptengRestartLogin")}</a>
+                </footer>
+            </#if>
         </section>
     </main>
 </body>

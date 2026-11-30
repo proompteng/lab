@@ -10,8 +10,17 @@ import urllib.request
 from pathlib import Path
 
 REALM_NAME = "platform"
+MASTER_REALM_NAME = "master"
 BROWSER_FLOW_ALIAS = "platform-browser"
 FORMS_SUBFLOW_ALIAS = "platform-forms"
+VERIFICATION_SUBFLOW_ALIAS = "platform-user-verification"
+VERIFY_METHODS_SUBFLOW_ALIAS = "platform-verify-methods"
+PASSKEY_SKIP_CONFIG_ALIAS = "platform-skip-if-passkey"
+MASTER_BROKER_FLOW_ALIAS = "proompteng-broker-login"
+MASTER_IDP_ALIAS = "proompteng"
+MASTER_ADMIN_CLIENT_ID = "keycloak-master-admin"
+PUBLIC_BASE_URL = "https://auth.proompteng.ai"
+LOOPBACK_BASE_URL = "http://127.0.0.1:8080"
 ADMIN_ROLE_NAME = "platform-admin"
 ADMIN_GROUP_NAME = "platform-admins"
 PRIMARY_USER = {
@@ -158,7 +167,11 @@ def build_client_doc(spec: dict, secret: str) -> dict:
 
 
 def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
-    """Create unified platform-browser flow supporting Passkeys (1Password + YubiKey) and password."""
+    """Create platform-browser flow with 1-click Passkey hero, touch-only YubiKey, and password fallback."""
+    expected_skip_config = {
+        "credentials": "webauthn-passwordless",
+        "included": "false",
+    }
     flows = {
         flow["alias"]: flow
         for flow in request("GET", realm_path + "/authentication/flows", token)
@@ -169,21 +182,41 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
             realm_path + f"/authentication/flows/{BROWSER_FLOW_ALIAS}/executions",
             token,
         )
-        actual_requirements = {
-            (entry.get("providerId") or entry.get("displayName")): entry.get("requirement")
+        actual_sequence = [
+            (entry.get("providerId") or entry.get("displayName"), entry.get("requirement"))
             for entry in existing_execs
             if entry.get("providerId") or entry.get("displayName")
-        }
-        expected_requirements = {
-            "auth-cookie": "ALTERNATIVE",
-            FORMS_SUBFLOW_ALIAS: "ALTERNATIVE",
-            "auth-username-password-form": "REQUIRED",
-        }
-        if len(existing_execs) == len(expected_requirements) and all(
-            actual_requirements.get(key) == req
-            for key, req in expected_requirements.items()
-        ):
-            return
+        ]
+        expected_sequence = [
+            ("auth-cookie", "ALTERNATIVE"),
+            (FORMS_SUBFLOW_ALIAS, "ALTERNATIVE"),
+            ("auth-username-form", "REQUIRED"),
+            (VERIFICATION_SUBFLOW_ALIAS, "CONDITIONAL"),
+            ("conditional-credential", "REQUIRED"),
+            (VERIFY_METHODS_SUBFLOW_ALIAS, "REQUIRED"),
+            ("webauthn-authenticator", "ALTERNATIVE"),
+            ("auth-password-form", "ALTERNATIVE"),
+        ]
+        if actual_sequence == expected_sequence:
+            cond_exec = next(
+                (e for e in existing_execs if e.get("providerId") == "conditional-credential"),
+                None,
+            )
+            config_id = cond_exec.get("authenticationConfig") if cond_exec else None
+            if config_id:
+                cfg_doc = request(
+                    "GET",
+                    realm_path + f"/authentication/config/{urllib.parse.quote(config_id, safe='')}",
+                    token,
+                    expected=(200, 404),
+                )
+                cfg = cfg_doc.get("config") if cfg_doc else None
+                if (
+                    cfg
+                    and cfg.get("credentials") == "webauthn-passwordless"
+                    and cfg.get("included", "false") == "false"
+                ):
+                    return
         # Rebuild stale or partial custom flow cleanly after temporarily switching browserFlow.
         realm_doc = request("GET", realm_path, token)
         if realm_doc.get("browserFlow") == BROWSER_FLOW_ALIAS:
@@ -198,7 +231,7 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
         token,
         {
             "alias": BROWSER_FLOW_ALIAS,
-            "description": "proompteng SSO with unified Passkeys (1Password and YubiKey) and password fallback",
+            "description": "proompteng SSO with 1-click Passkey (1Password), touch-only YubiKey (no PIN), and password fallback",
             "providerId": "basic-flow",
             "topLevel": True,
             "builtIn": False,
@@ -206,7 +239,7 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
         expected=(201,),
     )
 
-    def add_exec(flow_alias: str, provider: str, requirement: str) -> None:
+    def add_exec(flow_alias: str, provider: str, requirement: str) -> dict:
         encoded = urllib.parse.quote(flow_alias, safe="")
         request(
             "POST",
@@ -229,6 +262,7 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
             target,
             expected=(204,),
         )
+        return target
 
     def add_subflow(parent_alias: str, subflow_alias: str, description: str, requirement: str) -> None:
         encoded = urllib.parse.quote(parent_alias, safe="")
@@ -263,10 +297,354 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
     add_subflow(
         BROWSER_FLOW_ALIAS,
         FORMS_SUBFLOW_ALIAS,
-        "Passkey or password sign-in",
+        "Passkey or username-first sign-in",
         "ALTERNATIVE",
     )
-    add_exec(FORMS_SUBFLOW_ALIAS, "auth-username-password-form", "REQUIRED")
+    add_exec(FORMS_SUBFLOW_ALIAS, "auth-username-form", "REQUIRED")
+    add_subflow(
+        FORMS_SUBFLOW_ALIAS,
+        VERIFICATION_SUBFLOW_ALIAS,
+        "Verify credential unless first-page passkey already authenticated",
+        "CONDITIONAL",
+    )
+    cond_target = add_exec(VERIFICATION_SUBFLOW_ALIAS, "conditional-credential", "REQUIRED")
+    request(
+        "POST",
+        realm_path
+        + f"/authentication/executions/{urllib.parse.quote(cond_target['id'], safe='')}/config",
+        token,
+        {
+            "alias": PASSKEY_SKIP_CONFIG_ALIAS,
+            "config": expected_skip_config,
+        },
+        expected=(201,),
+    )
+    add_subflow(
+        VERIFICATION_SUBFLOW_ALIAS,
+        VERIFY_METHODS_SUBFLOW_ALIAS,
+        "Touch-only security key or password verification",
+        "REQUIRED",
+    )
+    add_exec(VERIFY_METHODS_SUBFLOW_ALIAS, "webauthn-authenticator", "ALTERNATIVE")
+    add_exec(VERIFY_METHODS_SUBFLOW_ALIAS, "auth-password-form", "ALTERNATIVE")
+
+
+def reconcile_master_admin_broker(
+    request, realm_path: str, token: str, desired_mappers: list[dict], platform_user_id: str
+) -> None:
+    """Wire master-realm SSO through platform so /platform-admins (and greg) have full Keycloak admin."""
+    master_path = f"/admin/realms/{MASTER_REALM_NAME}"
+
+    # 1. Reconcile confidential OIDC client in platform for the master realm broker.
+    broker_client_doc = {
+        "clientId": MASTER_ADMIN_CLIENT_ID,
+        "name": "Keycloak Admin",
+        "description": "proompteng master realm admin broker",
+        "enabled": True,
+        "protocol": "openid-connect",
+        "publicClient": False,
+        "standardFlowEnabled": True,
+        "directAccessGrantsEnabled": False,
+        "implicitFlowEnabled": False,
+        "serviceAccountsEnabled": False,
+        "fullScopeAllowed": True,
+        "consentRequired": False,
+        "redirectUris": [
+            f"{PUBLIC_BASE_URL}/realms/{MASTER_REALM_NAME}/broker/{MASTER_IDP_ALIAS}/endpoint*",
+        ],
+        "webOrigins": [PUBLIC_BASE_URL],
+        "attributes": {
+            "pkce.code.challenge.required": "true",
+            "pkce.code.challenge.method": "S256",
+            "use.refresh.tokens": "true",
+            "oauth2.device.authorization.grant.enabled": "false",
+            "post.logout.redirect.uris": f"{PUBLIC_BASE_URL}/realms/{MASTER_REALM_NAME}/*",
+        },
+    }
+    query = urllib.parse.urlencode({"clientId": MASTER_ADMIN_CLIENT_ID})
+    found = request("GET", realm_path + "/clients?" + query, token)
+    if found:
+        client_url = realm_path + f"/clients/{urllib.parse.quote(found[0]['id'], safe='')}"
+        existing_client = request("GET", client_url, token)
+        existing_client.pop("secret", None)
+        existing_client.update(broker_client_doc)
+        request("PUT", client_url, token, existing_client, expected=(204,))
+    else:
+        request("POST", realm_path + "/clients", token, broker_client_doc, expected=(201,))
+        found = request("GET", realm_path + "/clients?" + query, token)
+        if not found:
+            raise RuntimeError(f"Failed to resolve created client {MASTER_ADMIN_CLIENT_ID}")
+        client_url = realm_path + f"/clients/{urllib.parse.quote(found[0]['id'], safe='')}"
+
+    broker_secret = request("GET", client_url + "/client-secret", token).get("value")
+    if not broker_secret:
+        raise RuntimeError(f"Missing generated client secret for {MASTER_ADMIN_CLIENT_ID}")
+
+    mapper_url = client_url + "/protocol-mappers/models"
+    existing_mappers = request("GET", mapper_url, token)
+    by_name = {m["name"]: m for m in existing_mappers}
+    for wanted in desired_mappers:
+        if wanted["name"] in by_name:
+            current_mapper = dict(by_name[wanted["name"]])
+            current_mapper["protocol"] = wanted["protocol"]
+            current_mapper["protocolMapper"] = wanted["protocolMapper"]
+            current_mapper["consentRequired"] = wanted["consentRequired"]
+            current_mapper["config"] = wanted["config"]
+            mapper_id = urllib.parse.quote(current_mapper["id"], safe="")
+            request("PUT", mapper_url + f"/{mapper_id}", token, current_mapper, expected=(204,))
+        else:
+            request("POST", mapper_url, token, wanted, expected=(201,))
+
+    # 2. Ensure non-interactive first-broker-login flow in master (no profile-review screen).
+    master_flows = {
+        flow["alias"]: flow
+        for flow in request("GET", master_path + "/authentication/flows", token)
+    }
+    rebuild_broker_flow = MASTER_BROKER_FLOW_ALIAS not in master_flows
+    if not rebuild_broker_flow:
+        execs = request(
+            "GET",
+            master_path + f"/authentication/flows/{MASTER_BROKER_FLOW_ALIAS}/executions",
+            token,
+        )
+        seq = [(e.get("providerId") or e.get("displayName"), e.get("requirement")) for e in execs]
+        if seq != [("idp-create-user-if-unique", "REQUIRED")]:
+            rebuild_broker_flow = True
+
+    # Detach existing IdP before deleting a stale flow if needed.
+    existing_idp = request(
+        "GET",
+        master_path + f"/identity-provider/instances/{MASTER_IDP_ALIAS}",
+        token,
+        expected=(200, 404),
+    )
+    if rebuild_broker_flow and MASTER_BROKER_FLOW_ALIAS in master_flows:
+        if existing_idp and existing_idp.get("firstBrokerLoginFlowAlias") == MASTER_BROKER_FLOW_ALIAS:
+            existing_idp["firstBrokerLoginFlowAlias"] = "first broker login"
+            request(
+                "PUT",
+                master_path + f"/identity-provider/instances/{MASTER_IDP_ALIAS}",
+                token,
+                existing_idp,
+                expected=(204,),
+            )
+        flow_id = urllib.parse.quote(master_flows[MASTER_BROKER_FLOW_ALIAS]["id"], safe="")
+        request("DELETE", master_path + f"/authentication/flows/{flow_id}", token, expected=(204,))
+
+    if rebuild_broker_flow:
+        request(
+            "POST",
+            master_path + "/authentication/flows",
+            token,
+            {
+                "alias": MASTER_BROKER_FLOW_ALIAS,
+                "description": "Create federated proompteng user without interactive profile review",
+                "providerId": "basic-flow",
+                "topLevel": True,
+                "builtIn": False,
+            },
+            expected=(201,),
+        )
+        request(
+            "POST",
+            master_path + f"/authentication/flows/{MASTER_BROKER_FLOW_ALIAS}/executions/execution",
+            token,
+            {"provider": "idp-create-user-if-unique"},
+            expected=(201,),
+        )
+        execs = request(
+            "GET",
+            master_path + f"/authentication/flows/{MASTER_BROKER_FLOW_ALIAS}/executions",
+            token,
+        )
+        target = next(e for e in reversed(execs) if e.get("providerId") == "idp-create-user-if-unique")
+        target["requirement"] = "REQUIRED"
+        request(
+            "PUT",
+            master_path + f"/authentication/flows/{MASTER_BROKER_FLOW_ALIAS}/executions",
+            token,
+            target,
+            expected=(204,),
+        )
+
+    # 3. Reconcile master realm OIDC Identity Provider pointing back to platform.
+    idp_doc = {
+        "alias": MASTER_IDP_ALIAS,
+        "displayName": "proompteng",
+        "providerId": "oidc",
+        "enabled": True,
+        "trustEmail": True,
+        "storeToken": False,
+        "addReadTokenRoleOnCreate": False,
+        "authenticateByDefault": False,
+        "linkOnly": False,
+        "hideOnLogin": False,
+        "firstBrokerLoginFlowAlias": MASTER_BROKER_FLOW_ALIAS,
+        "postBrokerLoginFlowAlias": "",
+        "config": {
+            "issuer": f"{PUBLIC_BASE_URL}/realms/{REALM_NAME}",
+            "authorizationUrl": f"{PUBLIC_BASE_URL}/realms/{REALM_NAME}/protocol/openid-connect/auth",
+            "logoutUrl": f"{PUBLIC_BASE_URL}/realms/{REALM_NAME}/protocol/openid-connect/logout",
+            "tokenUrl": f"{LOOPBACK_BASE_URL}/realms/{REALM_NAME}/protocol/openid-connect/token",
+            "userInfoUrl": f"{LOOPBACK_BASE_URL}/realms/{REALM_NAME}/protocol/openid-connect/userinfo",
+            "jwksUrl": f"{LOOPBACK_BASE_URL}/realms/{REALM_NAME}/protocol/openid-connect/certs",
+            "validateSignature": "true",
+            "useJwksUrl": "true",
+            "clientId": MASTER_ADMIN_CLIENT_ID,
+            "clientSecret": broker_secret,
+            "clientAuthMethod": "client_secret_post",
+            "pkceEnabled": "true",
+            "pkceMethod": "S256",
+            "defaultScope": "openid email profile",
+            "syncMode": "FORCE",
+            "backchannelSupported": "false",
+            "hideOnLoginPage": "false",
+        },
+    }
+    if existing_idp is not None:
+        updated_idp = dict(existing_idp)
+        updated_idp.update(idp_doc)
+        request(
+            "PUT",
+            master_path + f"/identity-provider/instances/{MASTER_IDP_ALIAS}",
+            token,
+            updated_idp,
+            expected=(204,),
+        )
+    else:
+        request(
+            "POST",
+            master_path + "/identity-provider/instances",
+            token,
+            idp_doc,
+            expected=(201,),
+        )
+
+    # 4. Map platform-admins group to master realm's admin super-admin role on every login.
+    idp_mapper_name = "platform-admins-to-master-admin"
+    idp_mapper_doc = {
+        "name": idp_mapper_name,
+        "identityProviderAlias": MASTER_IDP_ALIAS,
+        "identityProviderMapper": "oidc-role-idp-mapper",
+        "config": {
+            "syncMode": "FORCE",
+            "claim": "groups",
+            "claim.value": ADMIN_GROUP_NAME,
+            "role": "admin",
+        },
+    }
+    existing_idp_mappers = request(
+        "GET",
+        master_path + f"/identity-provider/instances/{MASTER_IDP_ALIAS}/mappers",
+        token,
+    )
+    existing_role_mapper = next(
+        (m for m in existing_idp_mappers if m.get("name") == idp_mapper_name), None
+    )
+    if existing_role_mapper is not None:
+        updated_mapper = dict(existing_role_mapper)
+        updated_mapper.update(idp_mapper_doc)
+        mid = urllib.parse.quote(updated_mapper["id"], safe="")
+        request(
+            "PUT",
+            master_path + f"/identity-provider/instances/{MASTER_IDP_ALIAS}/mappers/{mid}",
+            token,
+            updated_mapper,
+            expected=(204,),
+        )
+    else:
+        request(
+            "POST",
+            master_path + f"/identity-provider/instances/{MASTER_IDP_ALIAS}/mappers",
+            token,
+            idp_mapper_doc,
+            expected=(201,),
+        )
+
+    # 5. Pre-provision and link greg in master with the admin super-admin role.
+    master_users = request(
+        "GET",
+        master_path
+        + "/users?"
+        + urllib.parse.urlencode({"username": PRIMARY_USER["username"], "exact": "true"}),
+        token,
+    )
+    if master_users:
+        master_user_id = master_users[0]["id"]
+        master_user_doc = request(
+            "GET", master_path + f"/users/{urllib.parse.quote(master_user_id, safe='')}", token
+        )
+        changed = False
+        for field in ("email", "emailVerified", "firstName", "lastName", "enabled"):
+            if master_user_doc.get(field) != PRIMARY_USER[field]:
+                master_user_doc[field] = PRIMARY_USER[field]
+                changed = True
+        if changed:
+            request(
+                "PUT",
+                master_path + f"/users/{urllib.parse.quote(master_user_id, safe='')}",
+                token,
+                master_user_doc,
+                expected=(204,),
+            )
+    else:
+        request("POST", master_path + "/users", token, PRIMARY_USER, expected=(201,))
+        master_users = request(
+            "GET",
+            master_path
+            + "/users?"
+            + urllib.parse.urlencode({"username": PRIMARY_USER["username"], "exact": "true"}),
+            token,
+        )
+        master_user_id = master_users[0]["id"]
+
+    encoded_master_uid = urllib.parse.quote(master_user_id, safe="")
+    master_admin_role = request("GET", master_path + "/roles/admin", token)
+    master_user_roles = request(
+        "GET", master_path + f"/users/{encoded_master_uid}/role-mappings/realm", token
+    )
+    if not any(r.get("name") == "admin" for r in master_user_roles):
+        request(
+            "POST",
+            master_path + f"/users/{encoded_master_uid}/role-mappings/realm",
+            token,
+            [{"id": master_admin_role["id"], "name": master_admin_role["name"]}],
+            expected=(204,),
+        )
+
+    fed_links = request(
+        "GET", master_path + f"/users/{encoded_master_uid}/federated-identity", token
+    )
+    desired_link = {
+        "identityProvider": MASTER_IDP_ALIAS,
+        "userId": platform_user_id,
+        "userName": PRIMARY_USER["username"],
+    }
+    existing_link = next(
+        (link for link in fed_links if link.get("identityProvider") == MASTER_IDP_ALIAS), None
+    )
+    if existing_link is None:
+        request(
+            "POST",
+            master_path + f"/users/{encoded_master_uid}/federated-identity/{MASTER_IDP_ALIAS}",
+            token,
+            desired_link,
+            expected=(204,),
+        )
+    elif existing_link.get("userId") != platform_user_id or existing_link.get("userName") != PRIMARY_USER["username"]:
+        request(
+            "DELETE",
+            master_path + f"/users/{encoded_master_uid}/federated-identity/{MASTER_IDP_ALIAS}",
+            token,
+            expected=(204,),
+        )
+        request(
+            "POST",
+            master_path + f"/users/{encoded_master_uid}/federated-identity/{MASTER_IDP_ALIAS}",
+            token,
+            desired_link,
+            expected=(204,),
+        )
 
 
 def bootstrap() -> None:
@@ -345,14 +723,14 @@ def bootstrap() -> None:
             doc["enabled"] = True
             request("PUT", realm_path + f"/clients/{cid}", token, doc, expected=(204,))
 
-    # Keep only unified Passkey enrollment enabled (covers both 1Password and YubiKey without PIN).
+    # Enable both 1-click Passkey (1Password / Touch ID) and touch-only Security key (YubiKey, no PIN).
     required_actions = request(
         "GET", realm_path + "/authentication/required-actions", token
     )
     existing_actions = {action["alias"]: action for action in required_actions}
     for alias, enabled, name in (
-        ("webauthn-register", False, "Webauthn Register"),
-        ("webauthn-register-passwordless", True, "Passkey (1Password / YubiKey)"),
+        ("webauthn-register-passwordless", True, "Passkey (1Password / Touch ID)"),
+        ("webauthn-register", True, "Security key (YubiKey touch-only, no PIN)"),
     ):
         if alias in existing_actions:
             action = dict(existing_actions[alias])
@@ -593,9 +971,11 @@ def bootstrap() -> None:
             else:
                 request("POST", mapper_url, token, wanted, expected=(201,))
 
+    reconcile_master_admin_broker(request, realm_path, token, desired_mappers, user_id)
+
     print(
-        f"Reconciled Keycloak {REALM_NAME} realm, WebAuthn/Passkey policies, user {PRIMARY_USER['username']}, "
-        f"and {len(config['clients'])} OIDC clients"
+        f"Reconciled Keycloak {REALM_NAME} realm, master admin SSO broker, WebAuthn/Passkey policies, "
+        f"user {PRIMARY_USER['username']}, and {len(config['clients'])} OIDC clients"
     )
 
 
