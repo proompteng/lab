@@ -63,11 +63,15 @@ def quarters(book: xbrl.Book, end: dt.date) -> tuple[float, ...]:
     )
 
 
-def original_facts(client: sec.SecClient, symbol: str, cik: str) -> tuple[xbrl.XbrlFact, ...]:
+def original_facts(
+    client: sec.SecClient, symbol: str, cik: str, *, through: str = sec.CANONICAL_DEV_CUTOFF
+) -> tuple[xbrl.XbrlFact, ...]:
     # ALPHA-35 accession matching, without fetching the unused filing text.
-    filings = sec.archive_filings(client, symbol, cik, sec.CANONICAL_DEV_CUTOFF)
+    filings = sec.archive_filings(client, symbol, cik, through)
     reported = {f.accession: (f.filed, f.period_end) for f in filings}
-    facts = xbrl.parse_company_facts(client.json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"), cik)
+    facts = xbrl.parse_admitted_company_facts(
+        client.json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"), cik, through=xbrl.iso(through)
+    )
     return tuple(f for f in facts if reported.get(f.accession) == (f.filed.isoformat(), f.end.isoformat()))
 
 

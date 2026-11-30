@@ -1,0 +1,108 @@
+"""Admit the ALPHA-58 frozen release and the Galactic-only holdout panel."""
+
+import gzip
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+
+from bayn_research.data.alpha34_equities import DEV_END, DEV_START, SESSIONS, STOCKS, SYMBOLS
+from bayn_research.data.alpha44 import Panel, original_facts, quarters
+from bayn_research.experiments.alpha44_protocol import FACTORS
+from bayn_research.experiments.alpha50_protocol import LABELS, PRIMARY_INDEX
+from bayn_research.experiments.alpha54_formal import read_object
+from bayn_research.experiments.run_alpha58 import verify_panel_binding
+from bayn_research.kernels.xbrl_factor_ops import align_admitted_filing_events
+from bayn_research.models.sec_nlp_lazy_prices import SecClient, resolve_ciks
+
+PREFIX = "bayn-research-results/ALPHA-58"
+INDEX = "7fe03c0514e8e543afbdf111e1672e328c117cc4c5a4e64180bfbd30d6ce2ebd"
+FIRST, LAST, HOLDOUT_SESSIONS = "2024-01-02", "2026-11-25", 729
+
+
+def stage_frozen_release(directory: Path) -> tuple[dict, dict, dict]:
+    index = json.loads(read_object(f"{PREFIX}/{INDEX}.artifact-index.json", INDEX, 16_384))
+    raw = {}
+    for label, row in index.items():
+        name = {"formal": "formal.json.gz", "preregistration": "preregistration.json"}.get(label, label)
+        key = f"{PREFIX}/{row['sha256']}.{name}"
+        if row["uri"] != f"s3://agents-artifacts/{key}":
+            raise ValueError(f"incorrect ALPHA-58 artifact URI: {label}")
+        raw[label] = read_object(key, row["sha256"], row["bytes"])
+        if len(raw[label]) != row["bytes"]:
+            raise ValueError(f"incorrect ALPHA-58 artifact length: {label}")
+    binding = json.loads(raw["inputs.json"])
+    verify_panel_binding(binding)
+    (directory / "checkpoint.npz").write_bytes(raw["checkpoint.npz"])
+    formal = json.loads(gzip.decompress(raw["formal"]))
+    registry = formal["registry"]["registry.json"]
+    (directory / "registry.json").write_text(json.dumps(registry))
+    primary_id = registry["records"][0]["cohort"]["memberIds"][PRIMARY_INDEX]
+    primary = formal["formal"][f"{primary_id}.input.json"]
+    if primary["manifest"]["universe"] != list(STOCKS) or len(registry["records"][0]["cohort"]["memberIds"]) != len(
+        LABELS
+    ):
+        raise ValueError("frozen recursive input does not cover the registered family")
+    return index, binding, primary
+
+
+def require_prefix(name: str, rebuilt: np.ndarray, registered: np.ndarray) -> None:
+    prefix = rebuilt[:SESSIONS]
+    if prefix.shape != registered.shape or prefix.dtype != registered.dtype or prefix.tobytes() != registered.tobytes():
+        raise ValueError(f"sealed rebuild changed the registered {name} prefix")
+
+
+def load_market(path: Path, dev: Panel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    with gzip.open(path, "rt") as stream:
+        doc = json.load(stream)
+    dates = np.asarray(doc["dates"])
+    if (
+        doc["schemaVersion"] != "bayn.alpha58.holdout-market.v1"
+        or tuple(doc["symbols"]) != SYMBOLS
+        or dates.shape != (SESSIONS + HOLDOUT_SESSIONS,)
+        or dates[0] != DEV_START
+        or dates[SESSIONS - 1] != DEV_END
+        or dates[SESSIONS] != FIRST
+        or dates[-1] != LAST
+        or not np.array_equal(dates.astype("datetime64[D]").astype(str), dates)
+        or (dates[1:] <= dates[:-1]).any()
+    ):
+        raise ValueError("invalid ALPHA-58 sealed SIP calendar or stock roster")
+    bars = np.array(
+        [[bar if bar is not None else [np.nan] * 6 for bar in day] for day in doc["bars"]], dtype=np.float64
+    )
+    baseline = np.asarray(doc["baseline"], dtype=np.float64)
+    if (
+        bars.shape != (len(dates), len(SYMBOLS), 6)
+        or np.isinf(bars).any()
+        or not np.array_equal(np.isfinite(bars), np.broadcast_to(np.isfinite(bars[..., :1]), bars.shape))
+        or not np.isfinite(bars[:, -2:]).all()
+        or baseline.shape != (len(dates), 2)
+        or not np.isfinite(baseline).all()
+        or (baseline <= -1).any()
+    ):
+        raise ValueError("invalid ALPHA-58 SIP OHLCV/VWAP or baseline coverage")
+    require_prefix("dates", dates, dev.dates)
+    require_prefix("stocks", bars[:, :-2], dev.stocks)
+    require_prefix("SPY", bars[:, -2], dev.spy)
+    require_prefix("SHY", bars[:, -1], dev.shy)
+    require_prefix("B0 and Macro V3", baseline, dev.baseline)
+    return dates, bars, baseline
+
+
+def load_quality(dates: np.ndarray, dev: Panel) -> np.ndarray:
+    client = SecClient()
+    ciks = resolve_ciks(client, STOCKS)
+    sessions = dates.astype("datetime64[D]")
+
+    def quality(symbol: str) -> np.ndarray:
+        filings = {cik: original_facts(client, symbol, cik, through=LAST) for cik in ciks[symbol]}
+        if not any(filings.values()):
+            raise ValueError(f"{symbol}: no original-period SEC Company Facts")
+        return align_admitted_filing_events(sessions, filings, len(FACTORS), quarters, first_reported=True)
+
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        data = np.stack(list(executor.map(quality, STOCKS)), axis=1)
+    require_prefix("original-vintage XBRL quality", data, dev.quality)
+    return data
