@@ -6,6 +6,7 @@ import hashlib
 import math
 import re
 import time
+from contextlib import nullcontext
 from functools import partial
 
 import numpy as np
@@ -32,6 +33,7 @@ from bayn_research.validation.portfolio import OpeningReplay
 
 EPISODE = STAGGER * TRANCHES
 EMA = 0.97
+WINDOW_CUDA_SECONDS = TARGET_CUDA_SECONDS / (len(ARMS) * len(SEEDS) * len(PRETRAIN_ENDS))
 
 
 def opening_inputs(replay, device):
@@ -141,7 +143,7 @@ def episode_indices(first, hierarchical, end):
     return window, decisions, local_decisions, rows
 
 
-def run_step(model, arm, features, g, inputs, macro, end, first, dtype):
+def run_step(model, arm, features, g, inputs, macro, end, first, dtype, *, encode=embed):
     window, decisions, local_decisions, rows = episode_indices(first, model.hierarchical, end)
     if model.hierarchical:
         local = type(features)(
@@ -152,7 +154,7 @@ def run_step(model, arm, features, g, inputs, macro, end, first, dtype):
     else:
         local, eligible, stop = features, g.admitted[:end], end
     with torch.autocast(device_type="cuda", dtype=dtype, cache_enabled=False):
-        em = embed(model, local, 0, stop, training=True)
+        em = encode(model, local, 0, stop, training=True)
         scores = model.score(em, eligible, local_decisions).reshape(TRANCHES, len(first), -1)
     basis, risk, active = g.basis[decisions].float(), g.risk[decisions].float(), g.admitted[decisions]
     targets = tranche_targets(scores, basis, risk, active, 1)
@@ -181,7 +183,20 @@ def checksum(model):
     return sha.hexdigest()
 
 
-def train_one(arm, seed, features, g, inputs, macro, dtype, *, profile=False):
+def train_one(
+    arm,
+    seed,
+    features,
+    g,
+    inputs,
+    macro,
+    dtype,
+    *,
+    profile=False,
+    encode=embed,
+    budget=WINDOW_CUDA_SECONDS,
+    range_label=None,
+):
     device = features.slots.device
     torch.manual_seed(seed)
     model = Microstructure(arm).to(device)
@@ -193,7 +208,7 @@ def train_one(arm, seed, features, g, inputs, macro, dtype, *, profile=False):
     rng = np.random.default_rng(seed)
     seconds, stage_steps, stage_events, stage_graphs = 0.0, [], [], []
     kernels = []
-    step = partial(run_step, model, arm, features, g, inputs, macro, dtype=dtype)
+    step = partial(run_step, model, arm, features, g, inputs, macro, dtype=dtype, encode=encode)
     start, stop = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     stream = torch.cuda.Stream(device=device)
 
@@ -211,7 +226,6 @@ def train_one(arm, seed, features, g, inputs, macro, dtype, *, profile=False):
             torch._foreach_lerp_(average, params, 1 - EMA)
         return loss.detach()
 
-    budget = TARGET_CUDA_SECONDS / (len(ARMS) * len(SEEDS) * len(PRETRAIN_ENDS))
     for index, end in enumerate(PRETRAIN_ENDS):
         starts = torch.as_tensor(
             draw_starts(rng, end, (MAX_WINDOW_UPDATES, 1 if model.hierarchical else 32)), device=device
@@ -250,21 +264,25 @@ def train_one(arm, seed, features, g, inputs, macro, dtype, *, profile=False):
             loss = train_step(end, starts, cursor)
         capture_wall = time.monotonic() - wall
         duration, steps, per_step = 0.0, 0, max(1e-4, eager_step)
-        while duration < budget:
-            progress = min(1, duration / budget)
-            scale = max(0.1, progress / 0.1) if progress < 0.1 else 0.1 + 0.9 * (1 + math.cos(math.pi * progress)) / 2
-            rate.fill_(2e-4 * scale)
-            n = min(CAPTURE_GROUP, max(1, int((budget - duration) / per_step)))
-            if warmup_steps + steps + n > MAX_WINDOW_UPDATES:
-                raise RuntimeError("captured stage exhausted its registered episode table")
-            start.record()
-            for _ in range(n):
-                graph.replay()
-            stop.record()
-            stop.synchronize()
-            elapsed = start.elapsed_time(stop) / 1000
-            duration, steps = duration + elapsed, steps + n
-            per_step = 0.75 * per_step + 0.25 * (elapsed / n)
+        region = torch.cuda.nvtx.range(f"alpha62:{range_label}:{arm}:{end}") if range_label else nullcontext()
+        with region:
+            while duration < budget:
+                progress = min(1, duration / budget)
+                scale = (
+                    max(0.1, progress / 0.1) if progress < 0.1 else 0.1 + 0.9 * (1 + math.cos(math.pi * progress)) / 2
+                )
+                rate.fill_(2e-4 * scale)
+                n = min(CAPTURE_GROUP, max(1, int((budget - duration) / per_step)))
+                if warmup_steps + steps + n > MAX_WINDOW_UPDATES:
+                    raise RuntimeError("captured stage exhausted its registered episode table")
+                start.record()
+                for _ in range(n):
+                    graph.replay()
+                stop.record()
+                stop.synchronize()
+                elapsed = start.elapsed_time(stop) / 1000
+                duration, steps = duration + elapsed, steps + n
+                per_step = 0.75 * per_step + 0.25 * (elapsed / n)
         if not torch.isfinite(loss).item():
             raise ValueError(f"nonfinite {arm}/{seed} loss at refit {end}")
         updates = int((optimizer.state[params[0]]["step"] - prior_updates).item())

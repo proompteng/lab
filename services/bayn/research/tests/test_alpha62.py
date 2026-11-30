@@ -2,14 +2,15 @@
 
 import hashlib
 import json
+import sqlite3
 import zipfile
 from dataclasses import replace
 
 import numpy as np
 import pytest
-
 from bayn_research.data.alpha32_sip import Tape, load_tape
 from bayn_research.experiments.alpha62_colab import (
+    ACTIVATION_ANNEX,
     CHUNK_BYTES,
     COMPUTE_ANNEX,
     OUTPUTS,
@@ -29,6 +30,7 @@ from bayn_research.experiments.alpha62_protocol import (
     STAGGER,
     STOCKS,
     TRANCHES,
+    activation_registration,
     compute_registration,
     registration,
 )
@@ -36,6 +38,7 @@ from bayn_research.experiments.alpha62_telemetry import summary
 from bayn_research.validation.portfolio import OpeningReplay
 
 torch = pytest.importorskip("torch")
+from bayn_research.experiments.alpha62_activation_profile import ENCODERS, measurements  # noqa: E402
 from bayn_research.experiments.alpha62_fit import admitted_starts, draw_starts, episode_indices, train  # noqa: E402
 from bayn_research.experiments.alpha62_worker import write_result  # noqa: E402
 from bayn_research.models.alpha62_microstructure import (  # noqa: E402
@@ -62,6 +65,52 @@ def test_preregistration_uses_exact_equity_roster():
     assert protocol["source"]["stocks"] == list(STOCKS)
     assert protocol["source"]["crypto_observations"] == protocol["source"]["sealed_looks"] == 0
     assert json.loads(COMPUTE_ANNEX.read_bytes()) == compute_registration()
+    assert json.loads(ACTIVATION_ANNEX.read_bytes()) == activation_registration()
+
+
+def test_profile_counts_only_direct_tensor_counter_inside_optimizer_range(tmp_path):
+    database, raw = tmp_path / "profile.sqlite", tmp_path / "tensor.csv"
+    phase = "alpha62:test"
+    start = 800_000_000
+    conn = sqlite3.connect(database)
+    with conn:
+        conn.executescript(
+            "CREATE TABLE StringIds (id, value);"
+            "CREATE TABLE NVTX_EVENTS (start, end, text, textId);"
+            "CREATE TABLE TARGET_INFO_GPU_METRICS (typeId, metricId, metricName);"
+            "CREATE TABLE GPU_METRICS (typeId, metricId, timestamp, value);"
+        )
+        conn.execute("INSERT INTO StringIds VALUES (10, ?)", (phase,))
+        conn.execute("INSERT INTO NVTX_EVENTS VALUES (?, ?, NULL, 10)", (start, start + 3_500_000_000))
+        conn.executemany(
+            "INSERT INTO TARGET_INFO_GPU_METRICS VALUES (?, ?, ?)",
+            [(5, 1, "Tensor Active [Throughput %]"), (5, 2, "SMs Active"), (5, 3, "Tensor Active / FP16 Active")],
+        )
+        conn.executemany(
+            "INSERT INTO GPU_METRICS VALUES (5, ?, ?, ?)",
+            [
+                (1, start + 1_000_000_000 * second + i * 50_000_000, value)
+                for second, count, value in [(-1, 20, 99), (0, 20, 92), (1, 15, 100), (2, 16, 8), (3, 9, 100)]
+                for i in range(count)
+            ]
+            + [(2, start + i * 50_000_000, 100) for i in range(65)],
+        )
+    try:
+        name, regions = measurements(database, raw, {phase})
+        assert name == "Tensor Active [Throughput %]"
+        assert regions[phase] == {
+            "possible_seconds": 3,
+            "well_sampled_seconds": 2,
+            "median_pct": 50.0,
+            "seconds_at_least_90pct": 1,
+            "samples": 60,
+        }
+        with conn:
+            conn.execute("DELETE FROM TARGET_INFO_GPU_METRICS WHERE metricId=1")
+        name, regions = measurements(database, raw, {phase})
+        assert name is None and regions[phase]["seconds_at_least_90pct"] == 0
+    finally:
+        conn.close()
 
 
 @pytest.mark.parametrize("hierarchical", [True, False])
@@ -128,6 +177,22 @@ def tensors(n=26, a=5):
         gk=rng.uniform(0.00005, 0.00010, (n, a)),
         dv=rng.uniform(1e6, 2e6, (n, a)),
     )
+
+
+def test_retaining_activations_preserves_encoder_values_and_gradients():
+    tape = tensors(n=12, a=2)
+    tape.dollars[1, 1] = 0  # An entirely masked stock-day and the early close both cross the same encoder.
+    torch.manual_seed(321)
+    features = microstructure(tape, tape.moves // 2, torch.zeros(len(tape.dates)), "cpu")
+    model = Microstructure(PRIMARY).double()
+    features = replace(features, slots=features.slots.double(), daily=features.daily.double())
+    packed = {}
+    for mode, encode in ENCODERS.items():
+        out = encode(model, features, 0, len(tape.dates), training=True)
+        grads = torch.autograd.grad(out.square().mean(), model.scale.parameters())
+        packed[mode] = out, torch.cat([g.flatten() for g in grads])
+    for mode in ("retained", "packed"):
+        torch.testing.assert_close(packed[mode], packed["checkpointed"], rtol=1e-11, atol=1e-13)
 
 
 @pytest.mark.parametrize("arm", ARMS)

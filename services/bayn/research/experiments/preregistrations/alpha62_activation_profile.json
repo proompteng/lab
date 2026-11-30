@@ -1,0 +1,61 @@
+{
+  "authority_state": "OBSERVE",
+  "comparison": "Paired GPU-event seconds per actual optimizer update in the same arm and window. No predictions, review labels, promotion, or strategy selection.",
+  "ends": [
+    252,
+    378,
+    535
+  ],
+  "graph_repeat_index_sha256": "0f6f9e0c87f1204888ca626827e9eada53ac41a7e89057e60c715f6c8bbf09df",
+  "hardware": {
+    "final_minimum_seconds": 1200,
+    "frequency_hz": 20,
+    "measured_region": "NVTX range around timed CUDA Graph replays; no warmup/inference/profiler workload.",
+    "minimum_samples_per_complete_second": 16,
+    "qualification": "A variant warrants a long saturation qualification only if numerical parity holds and at least 90% of complete sampled seconds in each arm/window meet the direct Tensor Active threshold.",
+    "source": "Nsight Systems device Tensor Active (not SM activity or Turing FP16+Tensor).",
+    "tensor_active_threshold_percent": 90
+  },
+  "input_sha256": {
+    "companions.npz": "f40d2d7f59577c0ac9abf8fa83e9bdf5874fe0687ded2ac7e3f8781fdda3faef",
+    "equity.npz": "d17c82a1a34a0353c7593af8826043e685373e3612abf0380bd36948a6292d01"
+  },
+  "modes": {
+    "checkpointed": "Exact CUDA Graph repeat optimizer, 10-day checkpointed slot encoder batches.",
+    "packed": "Keep the saved activations and encode the same 50 real days in one batch.",
+    "retained": "Keep the same 10-day batches, saving the slot activations instead of recomputing them."
+  },
+  "parity": {
+    "maximum_absolute_loss_difference": 2e-05,
+    "maximum_relative_l2_gradient_difference": 0.05
+  },
+  "plan": [
+    [
+      "sip_hier_transformer_k4",
+      [
+        "checkpointed",
+        "retained",
+        "packed"
+      ]
+    ],
+    [
+      "sip_decomp_overnight_vpin_k4",
+      [
+        "checkpointed"
+      ]
+    ],
+    [
+      "sip_ensemble_alpha58_ortho_k4",
+      [
+        "packed",
+        "retained",
+        "checkpointed"
+      ]
+    ]
+  ],
+  "replication": "ALPHA-62-ACTIVATION-PROFILE",
+  "schema": "bayn.research.alpha62.activation-profile.v1",
+  "sealed_looks": 0,
+  "seed": 42,
+  "window_cuda_event_seconds": 8
+}

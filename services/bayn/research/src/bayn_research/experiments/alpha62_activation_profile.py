@@ -1,0 +1,243 @@
+"""Measure ALPHA-62 graph replays with retained or packed encoder activations on stock tape only."""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import shutil
+import sqlite3
+import statistics
+import subprocess
+import sys
+import time
+from contextlib import closing
+from functools import partial
+from itertools import pairwise
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from bayn_research.data.alpha62_sip import load
+from bayn_research.experiments.alpha62_fit import draw_starts, embed, opening_inputs, run_step, train_one
+from bayn_research.experiments.alpha62_protocol import (
+    ARMS,
+    BUSY_THRESHOLD,
+    PRETRAIN_ENDS,
+    PRIMARY,
+    PROFILE_HZ,
+    PROFILE_PLAN,
+    PROFILE_WINDOW_SECONDS,
+    SEEDS,
+    activation_registration,
+)
+from bayn_research.experiments.alpha62_worker import configure_cuda, verify_inputs, write_json
+from bayn_research.models.alpha62_microstructure import Microstructure, geometry, microstructure
+from bayn_research.validation.portfolio import OpeningReplay
+
+ENCODERS = {
+    "checkpointed": embed,
+    "retained": lambda model, features, lo, hi, **_: embed(model, features, lo, hi, training=False),
+    "packed": lambda model, features, lo, hi, **_: model.day_embeddings(
+        features.slots[lo:hi], features.observed[lo:hi], features.daily[lo:hi]
+    ),
+}
+TENSOR_NAMES = ("Tensor Active [Throughput %]", "Tensor Active")
+SECOND = 10**9
+
+
+def replay_key(mode, arm, end):
+    return f"alpha62:{mode}:{arm}:{end}"
+
+
+def quantize_seconds(start, stop, readings):
+    """Count only fully contained, sufficiently sampled seconds; never bridge missing counter values."""
+    bins = [[] for _ in range((stop - start) // SECOND)]
+    for timestamp, percent in readings:
+        slot = (timestamp - start) // SECOND
+        if 0 <= slot < len(bins) and 0 <= percent <= 100:
+            bins[slot].append(percent)
+    means = [statistics.mean(values) for values in bins if len(values) >= PROFILE_HZ * 4 // 5]
+    return {
+        "possible_seconds": len(bins),
+        "well_sampled_seconds": len(means),
+        "seconds_at_least_90pct": sum(value >= BUSY_THRESHOLD for value in means),
+        "median_pct": statistics.median(means) if means else None,
+    }
+
+
+def measurements(database, raw_file, keys):
+    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as sql, raw_file.open("w", newline="") as out:
+        windows = sql.execute(
+            "SELECT start, end, label FROM (SELECT n.start, n.end, coalesce(n.text, s.value) AS label "
+            "FROM NVTX_EVENTS n LEFT JOIN StringIds s ON n.textId=s.id) WHERE label LIKE 'alpha62:%' ORDER BY start"
+        ).fetchall()
+        if {key for _, _, key in windows} != keys or len(windows) != len(keys):
+            raise ValueError("Nsight did not record exactly one range for each registered training window")
+        if any(stop is None or stop <= start for start, stop, _ in windows) or any(
+            stop > next_start for (_, stop, _), (next_start, _, _) in pairwise(windows)
+        ):
+            raise ValueError("Nsight optimizer ranges are incomplete or overlap")
+        metrics = sql.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='GPU_METRICS'").fetchone()
+        tensor = (
+            sql.execute(
+                "SELECT typeId, metricId, metricName FROM TARGET_INFO_GPU_METRICS WHERE metricName IN (?, ?)",
+                TENSOR_NAMES,
+            ).fetchall()
+            if metrics
+            else []
+        )
+        if len(tensor) > 1:
+            raise ValueError("expected a single direct Tensor Active counter on the dedicated device")
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(("phase", "start_ns", "stop_ns", "timestamp_ns", "tensor_active_pct"))
+        results = {}
+        for start, stop, key in windows:
+            readings = []
+            if tensor:
+                readings = sql.execute(
+                    "SELECT timestamp, value FROM GPU_METRICS WHERE typeId=? AND metricId=? "
+                    "AND timestamp>=? AND timestamp<? AND value IS NOT NULL ORDER BY timestamp",
+                    (*tensor[0][:2], start, stop),
+                ).fetchall()
+            writer.writerows((key, start, stop, timestamp, value) for timestamp, value in readings)
+            results[key] = quantize_seconds(start, stop, readings) | {"samples": len(readings)}
+        return tensor[0][2] if tensor else None, results
+
+
+def parity(arm, modes, features, geo, inputs, macro, device, dtype):
+    torch.manual_seed(SEEDS[0])
+    model = Microstructure(arm).to(device)
+    params = tuple(model.parameters())
+    rng = np.random.default_rng(SEEDS[0])
+    comparisons = []
+    for end in PRETRAIN_ENDS:
+        first = torch.as_tensor(draw_starts(rng, end, 1), device=device)
+        solve = partial(run_step, model, arm, features, geo, inputs, macro, end, first, dtype)
+        loss = solve(encode=embed)
+        ref = torch.cat([value.flatten() for value in torch.autograd.grad(loss, params)])
+        denom = ref.norm().clamp_min(1e-12)
+        for mode in modes:
+            trial_loss = solve(encode=ENCODERS[mode])
+            jac = torch.cat([value.flatten() for value in torch.autograd.grad(trial_loss, params)])
+            comparisons.append(
+                {
+                    "mode": mode,
+                    "arm": arm,
+                    "end": end,
+                    "loss_abs_error": (trial_loss - loss).abs().item(),
+                    "grad_relative_l2_error": ((jac - ref).norm() / denom).item(),
+                    "reference_gradient_l2": denom.item(),
+                }
+            )
+    return comparisons
+
+
+def measure(root):
+    device, gpu, dtype = configure_cuda()
+    print(f"{gpu.name} / {dtype}; measuring pinned SIP CUDA optimizer replays", flush=True)
+    data = load(root)
+    macro = torch.as_tensor(data.baseline[:, 1], device=device)
+    features = microstructure(data.tape, data.bar_vwap, macro, device)
+    geo = geometry(torch.as_tensor(data.bars, device=device), torch.as_tensor(data.spy, device=device), macro)
+    inputs = opening_inputs(OpeningReplay(data.dates, data.bars), device)
+    traces, comparisons = [], []
+    for arm, modes in PROFILE_PLAN:
+        if len(modes) > 1:
+            comparisons.extend(
+                parity(
+                    arm,
+                    tuple(mode for mode in modes if mode != "checkpointed"),
+                    features,
+                    geo,
+                    inputs,
+                    macro,
+                    device,
+                    dtype,
+                )
+            )
+        for mode in modes:
+            torch.cuda.reset_peak_memory_stats(device)
+            print(f"Measuring {arm} {mode} at each registered burn-in end", flush=True)
+            model, trace = train_one(
+                arm,
+                SEEDS[0],
+                features,
+                geo,
+                inputs,
+                macro,
+                dtype,
+                encode=ENCODERS[mode],
+                budget=PROFILE_WINDOW_SECONDS,
+                range_label=mode,
+            )
+            traces.append(trace | {"mode": mode, "peak_allocated_bytes": torch.cuda.max_memory_allocated(device)})
+            del model
+    write_json(
+        root / "replays.json",
+        {
+            "traces": traces,
+            "parity": comparisons,
+            "device": gpu.name,
+            "dtype": str(dtype),
+            "torch": torch.__version__,
+            "torch_cuda": torch.version.cuda,
+            "device_memory_bytes": gpu.total_memory,
+            "scope": {"observed_bars": int((data.tape.dollars > 0).sum()), "last": str(data.dates[-1])},
+        },
+    )
+
+
+def run(root, binding):
+    start = time.monotonic()
+    protocol = activation_registration()
+    verify_inputs(root, binding, protocol)
+    if binding["input_sha256"] != protocol["input_sha256"] or binding["execution_repeat"] != protocol["replication"]:
+        raise ValueError("activation profile must use the original development inputs and registered plan")
+    nsys = shutil.which("nsys")
+    if not nsys:
+        raise RuntimeError("Colab runtime image has no Nsight Systems executable")
+    env = os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+    prefix = root / "activation"
+    command = [
+        nsys,
+        "profile",
+        "--sample=none",
+        "--trace=nvtx",
+        "--cpuctxsw=none",
+        "--gpu-metrics-devices=0",
+        f"--gpu-metrics-frequency={PROFILE_HZ}",
+        "--output",
+        str(prefix),
+        sys.executable,
+        "-u",
+        "-m",
+        __name__,
+        str(root),
+    ]
+    subprocess.run(command, env=env, check=True, timeout=420)
+    subprocess.run([nsys, "export", "-t", "sqlite", str(prefix.with_suffix(".nsys-rep"))], check=True, timeout=60)
+    keys = {replay_key(mode, arm, end) for arm, modes in PROFILE_PLAN for mode in modes for end in PRETRAIN_ENDS}
+    name, counters = measurements(prefix.with_suffix(".sqlite"), root / "tensor.csv", keys)
+    write_json(
+        root / "gpu.json",
+        json.loads((root / "replays.json").read_bytes())
+        | {
+            "schema": protocol["schema"],
+            "binding": binding,
+            "primary": PRIMARY,
+            "arms": list(ARMS),
+            "tensor_counter": name,
+            "ranges": counters,
+            "cuda": True,
+            "crypto_observations": 0,
+            "sealed_looks": 0,
+            "authority_state": "OBSERVE",
+            "workload_seconds": time.monotonic() - start,
+        },
+    )
+
+
+if __name__ == "__main__":
+    measure(Path(sys.argv[1]))

@@ -348,15 +348,7 @@ def write_result(root, evidence, audit, arrays, *, workload_seconds):
     np.savez(root / "paths.npz", **arrays)
 
 
-def run(root, binding):
-    started = time.monotonic()
-    if any(digest(root / name) != sha for name, sha in binding["input_sha256"].items()):
-        raise ValueError("SIP worker input failed its SHA-256 binding")
-    if json.loads((root / "preregistration.json").read_bytes()) != registration():
-        raise ValueError("SIP worker preregistration mismatch")
-    annex = root / "compute-annex.json"
-    if digest(annex) != binding["execution_annex_sha256"] or json.loads(annex.read_bytes()) != compute_registration():
-        raise ValueError("SIP worker compute annex mismatch")
+def configure_cuda():
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
         raise RuntimeError("ALPHA-62 requires a dedicated Google Colab GPU; CPU fallback is prohibited")
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -369,6 +361,23 @@ def run(root, binding):
     dtype = torch.float16 if "T4" in gpu.name else torch.bfloat16
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported(including_emulation=False):
         raise RuntimeError(f"registered accelerator requires native BF16: {gpu.name}")
+    return device, gpu, dtype
+
+
+def verify_inputs(root, binding, annex_protocol):
+    if any(digest(root / name) != sha for name, sha in binding["input_sha256"].items()):
+        raise ValueError("SIP worker input failed its SHA-256 binding")
+    if json.loads((root / "preregistration.json").read_bytes()) != registration():
+        raise ValueError("SIP worker preregistration mismatch")
+    annex = root / "compute-annex.json"
+    if digest(annex) != binding["execution_annex_sha256"] or json.loads(annex.read_bytes()) != annex_protocol:
+        raise ValueError("SIP worker compute annex mismatch")
+
+
+def run(root, binding):
+    started = time.monotonic()
+    verify_inputs(root, binding, compute_registration())
+    device, gpu, dtype = configure_cuda()
     print(f"{gpu.name} {dtype} on {torch.__version__} CUDA {torch.version.cuda}; admitting full SIP cube", flush=True)
     data = load(root)
     macro = torch.as_tensor(data.baseline[:, 1], device=device)

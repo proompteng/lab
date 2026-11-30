@@ -11,6 +11,7 @@ import json
 import signal
 import time
 import zipfile
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -28,11 +29,11 @@ from bayn_research.experiments.alpha62_protocol import (
     INPUT_HASHES,
     LAST,
     PRIMARY,
-    REPEAT,
     RESULT_LIMIT,
     WAIT_LIMIT,
     WAIT_SECONDS,
     WARMUP,
+    activation_registration,
     compute_registration,
     registration,
 )
@@ -42,6 +43,7 @@ from bayn_research.playground.colab_runner import CHUNK_BYTES, ColabFailure, Pay
 
 REGISTRATION = ROOT / "experiments/preregistrations/alpha62_protocol.json"
 COMPUTE_ANNEX = ROOT / "experiments/preregistrations/alpha62_cuda_graph.json"
+ACTIVATION_ANNEX = ROOT / "experiments/preregistrations/alpha62_activation_profile.json"
 OUTPUTS = ("canonical.json", "gpu.json", "paths.npz", "progress.log", "nvidia.csv", "tensor.csv")
 STUDY = Study(
     experiment=EXPERIMENT,
@@ -67,19 +69,30 @@ STUDY = Study(
     max_result_bytes=RESULT_LIMIT,
     result_compression=zipfile.ZIP_LZMA,
 )
+ACTIVATION_PROFILE = replace(
+    STUDY,
+    sources=(*STUDY.sources, "experiments/alpha62_activation_profile.py"),
+    worker_module="bayn_research.experiments.alpha62_activation_profile",
+    outputs=("gpu.json", "progress.log", "tensor.csv"),
+)
 
 
-def bind(work):
+def bind(work, *, study=STUDY):
     reg = REGISTRATION.read_bytes()
     if registration() != json.loads(reg):
         raise ValueError("checked-in preregistration differs from the executable protocol")
-    annex = COMPUTE_ANNEX.read_bytes()
-    if compute_registration() != json.loads(annex):
-        raise ValueError("checked-in compute annex differs from the registered repeat")
+    annex_path, annex_protocol = (
+        (ACTIVATION_ANNEX, activation_registration())
+        if study is ACTIVATION_PROFILE
+        else (COMPUTE_ANNEX, compute_registration())
+    )
+    annex = annex_path.read_bytes()
+    if annex_protocol != json.loads(annex):
+        raise ValueError("checked-in compute annex differs from the registered workload")
     load(work)
     sd = hashlib.sha256()
     members = {}
-    for name in STUDY.sources:
+    for name in study.sources:
         path = f"{SRC}/bayn_research/{name}"
         raw = (PACKAGE / name).read_bytes()
         sd.update(path.encode() + b"\0" + hashlib.sha256(raw).digest())
@@ -88,8 +101,8 @@ def bind(work):
         [
             Path(__file__),
             REGISTRATION,
-            COMPUTE_ANNEX,
-            *(PACKAGE / name for name in STUDY.sources),
+            annex_path,
+            *(PACKAGE / name for name in study.sources),
             PACKAGE / "experiments/run_alpha42.py",
             PACKAGE / "experiments/run_alpha44.py",
             PACKAGE / "playground/colab_runner.py",
@@ -104,15 +117,15 @@ def bind(work):
         "preregistration_sha256": hashlib.sha256(reg).hexdigest(),
         "archive_sha256": ARCHIVE_SHA,
         "input_sha256": input_hashes,
-        "execution_repeat": REPEAT,
+        "execution_repeat": annex_protocol["replication"],
         "execution_annex_sha256": hashlib.sha256(annex).hexdigest(),
     }
     members["compute-annex.json"] = annex
     return binding, reg, members
 
 
-def bundle(work):
-    binding, reg, members = bind(work)
+def bundle(work, *, study=STUDY):
+    binding, reg, members = bind(work, study=study)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for key, raw in members.items():
@@ -130,10 +143,10 @@ def bundle(work):
     return Payload(payload, hashlib.sha256(payload).hexdigest(), LAST, 1), binding, names
 
 
-async def run_colab(work: Path, output: Path):
+async def run_colab(work: Path, output: Path, *, study=STUDY):
     if output.exists():
         raise ValueError("refusing to replace a prior ALPHA-62 run")
-    payload, binding, members = bundle(work)
+    payload, binding, members = bundle(work, study=study)
     print(
         f"Registered commit {binding['source_commit']}; {len(payload.packed)} bytes / {payload.chunk_count} chunks",
         flush=True,
@@ -148,7 +161,7 @@ async def run_colab(work: Path, output: Path):
             await execute(code)
             if ix % 6 == 0 or ix == payload.chunk_count:
                 print(f"Uploaded {ix}/{payload.chunk_count} chunks", flush=True)
-        info = json.loads((await execute(launcher(payload, binding, members, STUDY)))["stdout"])
+        info = json.loads((await execute(launcher(payload, binding, members, study)))["stdout"])
         pid = info["pid"]
         print(
             f"Detached Colab PID {pid}. The launcher verified the exact payload SHA-256. Checking every 60s.",
@@ -248,22 +261,24 @@ async def run_colab(work: Path, output: Path):
             loop.remove_signal_handler(signal.SIGTERM)
     if failure:
         raise failure
-    if receipt is None or "delete_runtime" not in teardown:
+    if receipt is None or teardown.get("delete_session") != f"{teardown.get('delete_runtime')}/sessions/bayn":
         raise ColabFailure("colab_cleanup_unconfirmed")
     receipt["teardown"] = teardown
-    return accept_readback(raw, {"binding": binding, "payload_sha256": payload.sha256}, receipt, output, study=STUDY)
+    return accept_readback(raw, {"binding": binding, "payload_sha256": payload.sha256}, receipt, output, study=study)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "run"))
+    parser.add_argument("command", choices=("prepare", "run", "activation-profile"))
     parser.add_argument("work", type=Path)
     opt = parser.parse_args()
     work = opt.work.resolve()
     if opt.command == "prepare":
         prepare(work)
-    else:
+    elif opt.command == "run":
         asyncio.run(run_colab(work, work / "cuda"))
+    else:
+        asyncio.run(run_colab(work, work / "activation-profile", study=ACTIVATION_PROFILE))
 
 
 if __name__ == "__main__":

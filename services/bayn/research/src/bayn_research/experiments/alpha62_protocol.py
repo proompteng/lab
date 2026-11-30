@@ -29,6 +29,14 @@ INPUT_HASHES = {
 }
 MAX_WINDOW_UPDATES, CAPTURE_GROUP = 32_768, 32
 MIN_BUSY_SAMPLES, BUSY_THRESHOLD = 1200, 90
+ACTIVATION_REPEAT = "ALPHA-62-ACTIVATION-PROFILE"
+PROFILE_HZ, PROFILE_WINDOW_SECONDS = 20, 8
+PROFILE_MODES = ("checkpointed", "retained", "packed")
+PROFILE_PLAN = (
+    (ARMS[0], PROFILE_MODES),
+    (ARMS[1], PROFILE_MODES[:1]),
+    (ARMS[2], PROFILE_MODES[::-1]),
+)
 
 # Fixed issuer groups for exclusion stress, not historical GICS inputs or portfolio constraints.
 SECTOR_GROUPS = {
@@ -150,6 +158,39 @@ def compute_registration():
             "on_missing_counter": "unverified, never infer saturation from kernel names or GPU-busy samples",
         },
         "disposition": "One compute replicate; retain both outcomes, never select an economic result by a rerun.",
+        "sealed_looks": 0,
+        "authority_state": "OBSERVE",
+    }
+
+
+def activation_registration():
+    return {
+        "schema": "bayn.research.alpha62.activation-profile.v1",
+        "replication": ACTIVATION_REPEAT,
+        "input_sha256": INPUT_HASHES,
+        "graph_repeat_index_sha256": "0f6f9e0c87f1204888ca626827e9eada53ac41a7e89057e60c715f6c8bbf09df",
+        "modes": {
+            "checkpointed": "Exact CUDA Graph repeat optimizer, 10-day checkpointed slot encoder batches.",
+            "retained": "Keep the same 10-day batches, saving the slot activations instead of recomputing them.",
+            "packed": "Keep the saved activations and encode the same 50 real days in one batch.",
+        },
+        "plan": [[arm, list(modes)] for arm, modes in PROFILE_PLAN],
+        "seed": SEEDS[0],
+        "ends": list(PRETRAIN_ENDS),
+        "window_cuda_event_seconds": PROFILE_WINDOW_SECONDS,
+        "comparison": "Paired GPU-event seconds per actual optimizer update in the same arm and window. "
+        "No predictions, review labels, promotion, or strategy selection.",
+        "parity": {"maximum_absolute_loss_difference": 2e-5, "maximum_relative_l2_gradient_difference": 0.05},
+        "hardware": {
+            "source": "Nsight Systems device Tensor Active (not SM activity or Turing FP16+Tensor).",
+            "measured_region": "NVTX range around timed CUDA Graph replays; no warmup/inference/profiler workload.",
+            "frequency_hz": PROFILE_HZ,
+            "minimum_samples_per_complete_second": PROFILE_HZ * 4 // 5,
+            "qualification": "A variant warrants a long saturation qualification only if numerical parity holds "
+            "and at least 90% of complete sampled seconds in each arm/window meet the direct Tensor Active threshold.",
+            "tensor_active_threshold_percent": BUSY_THRESHOLD,
+            "final_minimum_seconds": MIN_BUSY_SAMPLES,
+        },
         "sealed_looks": 0,
         "authority_state": "OBSERVE",
     }
