@@ -10,9 +10,15 @@ import { withShyCarry } from '@/src/strategy/macro-etf-core/planner'
 import { emptyWeights, universe } from '@/src/strategy/macro-etf-core/policy'
 import { readF4SignalHistory } from '@/src/strategy/macro-etf-core/signals'
 import { utcInstantFromEpochMillis } from '@/src/time'
-import { makeRunnerAlpaca, Side, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
+import { AccountId, makeRunnerAlpaca, Side, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
 import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
-import { hashEvidence, newPrivateFile, readSnapshot, writeRecord } from '@/tools/macro-canary-runner/paper-rebalance'
+import {
+  hashEvidence,
+  newPrivateFile,
+  readSnapshot,
+  submitPaperRebalance,
+  writeRecord,
+} from '@/tools/macro-canary-runner/paper-rebalance'
 import {
   cents,
   collarBp,
@@ -40,7 +46,9 @@ export class MacroV3RebalanceFailure extends Data.TaggedError('MacroV3RebalanceF
 const failure = (stage: string, message: string, cause?: unknown) =>
   new MacroV3RebalanceFailure({ stage, message, ...(cause === undefined ? {} : { cause }) })
 
+const isMode = Schema.is(Schema.Enum(Mode))
 const isTif = Schema.is(Schema.Enum(TimeInForce))
+const isAccountId = Schema.is(AccountId)
 const shareScale = 10n ** 18n
 const deadbandBps = Math.round(cashV3Rules.driftBand * 10_000)
 const defaultF4Share = cashV3Start.f4 / (cashV3Start.f4 + cashV3Start.o1)
@@ -63,9 +71,9 @@ export const macroV3OrderPrefix = (accountId: string, session: string) =>
 
 export const usage = [
   'Usage: bun services/bayn/tools/multi-account-daily-sleeves/run-macro-v3-rebalance.ts --output <new-receipt.json>',
-  '  [--mode shadow] [--exclude-symbols QQQ,SMH] [--capital-budget-usd 10000] [--tif opg|day]',
-  '  Macro V3 is shadow-only and never submits broker orders.',
-  '  Use --exclude-symbols "" only with verified isolated shadow credentials.',
+  '  [--mode shadow|paper-submit] [--confirm-paper-account <uuid>] [--exclude-symbols QQQ,SMH]',
+  '  [--capital-budget-usd 10000] [--tif opg|day]',
+  '  Use --exclude-symbols "" only with verified isolated paper credentials.',
 ].join('\n')
 
 export const parseOptions = (args: readonly string[]) =>
@@ -77,6 +85,7 @@ export const parseOptions = (args: readonly string[]) =>
           options: {
             output: { type: 'string' },
             mode: { type: 'string', default: Mode.Shadow },
+            'confirm-paper-account': { type: 'string' },
             'exclude-symbols': { type: 'string', default: intradaySymbols.join(',') },
             'capital-budget-usd': { type: 'string' },
             tif: { type: 'string', default: TimeInForce.Open },
@@ -85,17 +94,14 @@ export const parseOptions = (args: readonly string[]) =>
         }),
       catch: () => failure('config', usage),
     })
-    const { mode, tif, output, 'capital-budget-usd': budget } = values
-    if (mode !== Mode.Shadow)
-      return yield* Result.fail(
-        failure('config', 'Macro V3 only supports --mode shadow; broker submission is forbidden'),
-      )
-    const isolatedShadow = values['exclude-symbols'] === ''
-    const exclusions = isolatedShadow
+    const { mode, tif, output, 'confirm-paper-account': accountId, 'capital-budget-usd': budget } = values
+    const isolatedAccount = values['exclude-symbols'] === ''
+    const exclusions = isolatedAccount
       ? []
       : values['exclude-symbols'].split(',').map((symbol) => symbol.trim().toUpperCase())
     if (
       new Set(tokens.map((token) => (token.kind === 'option' ? token.name : ''))).size !== tokens.length ||
+      !isMode(mode) ||
       !isTif(tif) ||
       output === undefined ||
       output.trim().length === 0 ||
@@ -107,12 +113,17 @@ export const parseOptions = (args: readonly string[]) =>
     const capitalBudgetCents = budget === undefined ? overnightCapCents : cents(budget)
     if (capitalBudgetCents <= 0 || capitalBudgetCents > overnightCapCents)
       return yield* Result.fail(failure('config', '--capital-budget-usd must be positive and no more than 150000'))
+    if ((mode === Mode.PaperSubmit && !isAccountId(accountId)) || (mode === Mode.Shadow && accountId !== undefined))
+      return yield* Result.fail(
+        failure('config', 'Only paper-submit accepts and requires --confirm-paper-account <uuid>'),
+      )
 
     return {
-      mode: Mode.Shadow,
+      mode,
       tif,
       output,
-      excludeSymbols: isolatedShadow ? [] : [...new Set([...intradaySymbols, ...exclusions])].sort(),
+      ...(accountId === undefined ? {} : { confirmPaperAccount: accountId }),
+      excludeSymbols: isolatedAccount ? [] : [...new Set([...intradaySymbols, ...exclusions])].sort(),
       capitalBudgetCents,
     }
   })
@@ -483,15 +494,16 @@ const planMacroV3Rebalance = (
     }
   })
 
-export const runMacroV3Shadow = Effect.fn('macro-v3.shadow')(function* (args: readonly string[]) {
+export const runMacroV3Rebalance = Effect.fn('macro-v3.rebalance')(function* (args: readonly string[]) {
   const options = yield* Effect.fromResult(parseOptions(args))
   const { alpaca, expectedAccountId } = yield* makeRunnerAlpaca(
     'CORE',
-    Mode.Shadow,
+    options.mode,
     options.excludeSymbols.length === 0,
+    options.confirmPaperAccount,
   )
   const fs = yield* FileSystem.FileSystem
-  const snapshot = yield* readSnapshot(alpaca, expectedAccountId)
+  const snapshot = yield* readSnapshot(alpaca, expectedAccountId ?? options.confirmPaperAccount)
   const market = yield* readMarket(alpaca)
   const { window } = market
   const { policyHash, priorWeights, allocation } = yield* Effect.fromResult(
@@ -535,7 +547,7 @@ export const runMacroV3Shadow = Effect.fn('macro-v3.shadow')(function* (args: re
   }
   const receipt = {
     ...retainedMaterial,
-    mode: Mode.Shadow,
+    mode: options.mode,
     timestamp: utcInstantFromEpochMillis(observedAt),
     planSha256: yield* hashEvidence(retainedMaterial),
   }
@@ -544,8 +556,22 @@ export const runMacroV3Shadow = Effect.fn('macro-v3.shadow')(function* (args: re
   const outputDirectory = dirname(options.output)
   const directory = yield* fs.open(outputDirectory, { flag: 'r' })
   yield* directory.sync
+
+  if (options.mode === Mode.Shadow) return receipt
+  if (receipt.plan.blocked !== null) return yield* failure('paper-submit', receipt.plan.blocked)
+  yield* submitPaperRebalance({
+    alpaca,
+    snapshot,
+    window,
+    orders: receipt.plan.orders,
+    planSha256: receipt.planSha256,
+    output: options.output,
+    journalPrefix: macroV3OrderPrefix(snapshot.account.id, window.executionDate),
+  })
   return receipt
 })
+
+export const runMacroV3Shadow = runMacroV3Rebalance
 
 const runtime = Layer.mergeAll(NodeFileSystem.layer, FetchHttpClient.layer, Logger.layer([Logger.consoleJson]))
 if (import.meta.main) {
@@ -553,10 +579,10 @@ if (import.meta.main) {
   NodeRuntime.runMain(
     args.length === 1 && args[0] === '--help'
       ? Console.log(usage)
-      : runMacroV3Shadow(args).pipe(
+      : runMacroV3Rebalance(args).pipe(
           Effect.scoped,
           Effect.flatMap(({ mode, planSha256, plan }) =>
-            Effect.logInfo('Macro V3 shadow receipt written', { mode, planSha256, orders: plan.orders.length }),
+            Effect.logInfo('Macro V3 receipt written', { mode, planSha256, orders: plan.orders.length }),
           ),
           // @effect-diagnostics-next-line strictEffectProvide:off -- entry point owns HTTP and receipt files
           Effect.provide(runtime),

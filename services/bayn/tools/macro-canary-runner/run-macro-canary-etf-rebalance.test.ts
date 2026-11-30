@@ -338,7 +338,7 @@ const independentCanonical = (value: unknown): string => {
 }
 const sha256 = (value: unknown) => createHash('sha256').update(independentCanonical(value)).digest('hex')
 
-test('uses canary-scoped credentials only for the verified shadow account', () =>
+test('uses canary-scoped credentials only for the verified paper account', () =>
   fixture(async (dir) => {
     const broker = mock({ scopedAccountId: accountId })
     const receipt = verify(await broker.run(join(dir, 'isolated.json'), ['--mode', 'shadow']))
@@ -350,8 +350,20 @@ test('uses canary-scoped credentials only for the verified shadow account', () =
     rejected(await mismatch.run(join(dir, 'mismatch.json')), 'Paper account ID does not match the expected account')
     expect(mismatch.calls.at(-1)?.url.pathname).toBe('/v2/account')
     expect(mismatch.calls.every(({ method }) => method === 'GET')).toBe(true)
-    rejected(await broker.run(join(dir, 'submit.json'), paper), 'isolated credentials can only run in shadow mode')
-    expect(await readdir(dir)).toEqual(['isolated.json'])
+
+    rejected(
+      await broker.run(join(dir, 'wrong-confirm.json'), ['--mode', 'paper-submit', '--confirm-paper-account', otherId]),
+      'Isolated paper-submit requires --confirm-paper-account to match the bound sleeve account ID',
+    )
+    expect(broker.posts).toEqual([])
+
+    const submitted = verify(await broker.run(join(dir, 'submit.json'), paper))
+    expect(submitted.mode).toBe(Mode.PaperSubmit)
+    expect(submitted.reconciliation.account.id).toBe(accountId)
+    expect(broker.posts.length).toBe(submitted.plan.orders.length)
+    expect((await readdir(dir)).filter((name) => name.endsWith('submissions.jsonl')).length).toBe(
+      submitted.plan.orders.length > 0 ? 1 : 0,
+    )
   }))
 
 test('defaults to shadow and rejects ambiguous or unsafe options', () => {
