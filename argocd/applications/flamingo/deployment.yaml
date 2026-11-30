@@ -71,6 +71,8 @@ spec:
             - b12x
             - --engram-config
             - '{"cpu_offload":true}'
+            - --speculative-config
+            - '{"method":"mtp","num_speculative_tokens":3,"moe_backend":"b12x"}'
             - --max-num-seqs
             - "8"
             - --max-num-batched-tokens
@@ -96,6 +98,8 @@ spec:
               value: /models/vllm
             - name: VLLM_B12X_MOE_FP4_FORCE_A16
               value: "1"
+            - name: B12X_COMPILE_CACHE_DIR
+              value: /models/b12x
             - name: VLLM_LOGGING_LEVEL
               value: INFO
           ports:
