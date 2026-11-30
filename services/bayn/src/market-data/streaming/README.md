@@ -372,8 +372,9 @@ consumption, and the receipt hash remains part of the run identity and report.
 
 Archive reconstruction uses `bayn.archive-reconstruction-receipt.v2`. It retains original query and response hashes,
 source coordinates and explicit `NOT_OBSERVED` original availability. Partitions without retained records remain
-`archiveUnobservedPartitions`; no empty Kafka offsets are invented. REST uses `bayn.alpaca-rest-replay-receipt.v3`,
-with the dataset, raw chunk and feature receipt hashes, acquired symbols and their exact unacquired complement.
+`archiveUnobservedPartitions`; no empty Kafka offsets are invented. REST uses `bayn.alpaca-rest-replay-receipt.v4`,
+with the dataset, raw chunk and feature receipt hashes, acquired symbols and their exact unacquired complement,
+and the shares-per-lot map for acquired symbols when the export includes sessions before 2025-11-03.
 Those transports retain their modeled availability and cannot qualify as original native captures. See the
 [historical data workflow](../../../README.md#historical-data-workflow) for acquisition and feature production.
 
