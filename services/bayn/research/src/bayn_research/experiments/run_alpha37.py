@@ -48,7 +48,7 @@ REMOTE_MODULES = (
     "validation/cpcv.py",
     "validation/portfolio.py",
 )
-PROTOCOL = ROOT / "experiments/reports/alpha37-preregistration.md"
+PROTOCOL = ROOT / "experiments/studies/alpha37/preregistration.md"
 LOCAL_MODULES = (
     "experiments/alpha37_colab.py",
     "experiments/run_alpha37.py",
@@ -141,7 +141,7 @@ def _binding(directory: Path) -> tuple[dict, dict[str, bytes]]:
     metadata = json.loads((directory / "input.json").read_bytes())
     if sha256_file(directory / "panel.npz") != metadata["panel_sha256"]:
         raise ValueError("ALPHA-37 panel does not match prepared inputs")
-    revision = _git("log", "-1", "--diff-filter=A", "--format=%H", "--", str(PROTOCOL)).decode().strip()
+    revision = _git("log", "--follow", "-1", "--diff-filter=A", "--format=%H", "--", str(PROTOCOL)).decode().strip()
     if not revision:
         raise ValueError("commit the ALPHA-37 preregistration before scoring")
     files, hashes = {}, {}

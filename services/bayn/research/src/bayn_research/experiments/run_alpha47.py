@@ -34,7 +34,7 @@ from bayn_research.playground.colab_runner import (
 )
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 
-REGISTRATION = ROOT / "experiments" / "preregistrations" / "alpha47.json"
+REGISTRATION = ROOT / "experiments" / "studies" / "alpha47" / "preregistration.json"
 WORKER_SOURCES = (
     *SOURCES,
     "experiments/alpha42_eval.py",

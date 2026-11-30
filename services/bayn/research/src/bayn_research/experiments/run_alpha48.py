@@ -33,7 +33,7 @@ from bayn_research.playground.colab_runner import (
 )
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 
-REGISTRATION = ROOT / "experiments" / "preregistrations" / "alpha48.json"
+REGISTRATION = ROOT / "experiments" / "studies" / "alpha48" / "preregistration.json"
 PACKETS = ("worker.zip", "study.zip", SUPPLEMENT)
 FILES = ("gpu.json", "canonical.json", "checkpoint.npz", "returns.npz", "progress.log")
 SOURCE = "src/lab/services/bayn/research/src"

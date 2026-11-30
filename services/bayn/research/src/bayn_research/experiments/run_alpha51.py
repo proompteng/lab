@@ -50,7 +50,7 @@ ALPHA51 = run_alpha44.Study(
     labels=LABELS,
     warmup=WARMUP,
     protocol=registration,
-    registration_path=ROOT / "experiments" / "preregistrations" / "alpha51.json",
+    registration_path=ROOT / "experiments" / "studies" / "alpha51" / "preregistration.json",
     runner_path=Path(__file__),
     sources=tuple(
         sorted(

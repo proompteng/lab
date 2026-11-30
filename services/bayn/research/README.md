@@ -218,7 +218,7 @@ catalog. Verify and review the proposal, then update the Git seed and run the on
 
 ### Reproduce ALPHA-14
 
-Start at the study revision cited in the [report](experiments/reports/alpha14-codex-ml-ontology.md).
+Start at the study revision cited in the [report](experiments/studies/alpha14/report.md).
 On Galactic, with the read-only archive identity and the `gpu` extra installed:
 
 ```sh
@@ -255,18 +255,18 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
 
 ## Reproduce ALPHA-39 on Colab
 
-Read the [preregistration](experiments/reports/alpha39-preregistration.md) first. Use an authorized Colab bridge and
+Read the [preregistration](experiments/studies/alpha39/preregistration.md) first. Use an authorized Colab bridge and
 the registered SIP development export and EDGAR collector. Do not use the generic multi-asset pack for this study:
 the stock-only input contains all 138 equity columns, no crypto rows, and two aligned incumbent return streams.
-The separate sealed tape is not an input. The initial [Colab conformance](experiments/reports/alpha39-colab-conformance.md)
-records input and encoder checks. The [development report](experiments/reports/alpha39-colab-development.md)
+The separate sealed tape is not an input. The initial [Colab conformance](experiments/studies/alpha39/colab-conformance-report.md)
+records input and encoder checks. The [development report](experiments/studies/alpha39/colab-development-report.md)
 records the complete L4 fallback sweep and the no-promotion decision.
 
 1. From the Bayn service directory run
    `bun --no-install research/scripts/alpha14-inputs.ts alpha28 "$WORK/market.json.gz" "$WORK/rth.tsv"`.
    The daily export includes the exact RTX gap. The exporter requires a dev RTH output path, but ALPHA-39 does not
    read that output. Retain the registered SIP daily manifest and build the compact SEC cache as in the
-   [ALPHA-18 reproduction instructions](experiments/reports/alpha18-sec-nlp-lazy-prices-tnic.md#reproduce).
+   [ALPHA-18 reproduction instructions](experiments/studies/alpha18/report.md#reproduce).
 2. Run the following in `services/bayn/research` using a private, fresh working directory:
 
    ```sh
@@ -287,9 +287,9 @@ next-open fee, borrow, and deferral policy and compare their selected paths. No 
 
 ## Reproduce ALPHA-43 on Colab
 
-Follow the [preregistration](experiments/reports/alpha43-preregistration.md). Use a private scratch directory
+Follow the [preregistration](experiments/studies/alpha43/preregistration.md). Use a private scratch directory
 `$WORK`, the registered SIP daily manifest as `$WORK/daily-manifest.json`, and the cutoff-checked
-[ALPHA-18 SEC collector](experiments/reports/alpha18-sec-nlp-lazy-prices-tnic.md#reproduce) with output `$WORK/sec`.
+[ALPHA-18 SEC collector](experiments/studies/alpha18/report.md#reproduce) with output `$WORK/sec`.
 The exporter authenticates the development SIP inputs and omits crypto, sealed and intraday data from its output.
 Keep the market, filing and weight artifacts out of Git.
 
@@ -315,11 +315,13 @@ share/unit orders before the close. A fixed target weight does not prove causali
 the execution close leaks the print. Exercise dates with nonzero orders and let the verifier perturb future bars and
 the close at each decision independently. Fill prices and realized returns may change; order quantities must not.
 
-Store experiment receipts as strict `ExperimentRecord` JSON. When the artifact is the checked-in Markdown report, use
-`artifact_sha256 binds the checked-in Markdown report.` in `notes`, give the report the same stem as the receipt, and hash
-its final bytes **after** formatting. The pytest gate validates that binding. Bayn's lint gate runs the same check without
-research dependencies so a Markdown-only edit cannot leave a stale hash. The three historical ALPHA-14 auxiliary artifacts
-are not experiment records; pytest checks their original byte digests instead.
+Store experiment artifacts inside `experiments/studies/<study-id>/` (see [experiments/README.md](experiments/README.md))
+with receipts as strict `ExperimentRecord` JSON (`receipt.json`, or `<phase>-receipt.json` for multi-phase studies).
+When the artifact is the checked-in Markdown report, use `artifact_sha256 binds the checked-in Markdown report.` in
+`notes`, place it beside the receipt as `report.md` (or `<phase>-report.md`), and hash its final bytes **after**
+formatting. The pytest gate validates that layout and binding. Bayn's lint gate runs the same check without research
+dependencies so a Markdown-only edit cannot leave a stale hash or stray file. The three historical ALPHA-14 auxiliary
+artifacts in `experiments/studies/alpha14/` are not experiment records; pytest checks their original byte digests instead.
 
 ```sh
 uv run --directory services/bayn/research --extra dev ruff check .
