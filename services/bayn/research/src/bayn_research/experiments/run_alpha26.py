@@ -54,7 +54,9 @@ def prepare(pack_path: Path, roster: Mapping[str, list[str]], sec: Path, output:
     data = load_daily(pack)
     mask = data["stock_mask"]
     symbols, dates = data["equity_symbols"][mask], data["equity_dates"]
-    registered = json.loads((ROOT / "experiments/receipts/alpha18b-sec-nlp-full-scoring.json").read_bytes())["universe"]
+    registered = json.loads((ROOT / "experiments/studies/alpha18b/sec-nlp-full-scoring-receipt.json").read_bytes())[
+        "universe"
+    ]
     by_name = {symbol: sector for sector, group in roster.items() for symbol in group}
     if (
         symbols.tolist() != registered

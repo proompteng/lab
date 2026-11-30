@@ -214,7 +214,7 @@ def test_formal_liquidity_does_not_use_pre_ipo_missing_volume():
 
 
 def test_preregistration_and_gpu_selection_are_exact():
-    file = Path(__file__).parents[1] / "experiments/preregistrations/alpha41.json"
+    file = Path(__file__).parents[1] / "experiments/studies/alpha41/preregistration.json"
     assert json.loads(file.read_bytes()) == json.loads(registration_bytes())
     specs = [
         {"eligible": True, "key": {"accelerator": gpu, "shape": shape, "variant": "VARIANT_GPU"}}

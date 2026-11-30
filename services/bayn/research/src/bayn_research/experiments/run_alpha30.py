@@ -51,7 +51,7 @@ def json_bytes(data) -> bytes:
 
 
 def universe() -> tuple[str, ...]:
-    path = ROOT / "experiments/receipts/alpha18b-sec-nlp-full-scoring.json"
+    path = ROOT / "experiments/studies/alpha18b/sec-nlp-full-scoring-receipt.json"
     return tuple(json.loads(path.read_bytes())["universe"])
 
 
