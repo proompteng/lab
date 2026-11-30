@@ -170,6 +170,7 @@ extraInitContainers: |
         python - <<'PY'
         import json
         import os
+        import uuid
         from pathlib import Path
         from urllib.parse import parse_qs, unquote, urlparse
 
@@ -236,6 +237,8 @@ extraInitContainers: |
                 'Port': port,
                 'MaintenanceDB': dbname,
                 'Username': username,
+                'Shared': True,
+                'SharedUsername': username,
                 'SSLMode': sslmode,
                 'PasswordExecCommand': f'cat {secret_dir}/password',
                 'PasswordExecExpiration': 300,
@@ -255,9 +258,33 @@ extraInitContainers: |
             conn = sqlite3.connect(db_path)
             cur = conn.cursor()
             cur.execute(
-                'update server set connection_params = ?',
+                'update server set connection_params = ?, shared = 1, shared_username = coalesce(shared_username, username)',
                 (json.dumps({'passfile': passfile_name}),),
             )
+            row = cur.execute(
+                'select id from "user" where username = ? and auth_source = ?',
+                (user_email, 'oauth2'),
+            ).fetchone()
+            if row is None:
+                cur.execute(
+                    'insert into "user" (email, password, active, username, auth_source, fs_uniquifier, locked, login_attempts) '
+                    'values (?, NULL, 1, ?, ?, ?, 0, 0)',
+                    (user_email, user_email, 'oauth2', uuid.uuid4().hex),
+                )
+                oauth_user_id = cur.lastrowid
+            else:
+                oauth_user_id = row[0]
+            cur.execute('delete from roles_users where user_id = ?', (oauth_user_id,))
+            cur.execute('insert into roles_users (user_id, role_id) values (?, 1)', (oauth_user_id,))
+            has_group = cur.execute(
+                'select 1 from servergroup where user_id = ? and name = ?',
+                (oauth_user_id, 'Servers'),
+            ).fetchone()
+            if has_group is None:
+                cur.execute(
+                    'insert into servergroup (user_id, name) values (?, ?)',
+                    (oauth_user_id, 'Servers'),
+                )
             conn.commit()
             conn.close()
 
