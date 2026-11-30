@@ -489,7 +489,8 @@ def append_review_receipts(formal, index):
     )
     existing = next((r for r in load_ledger(LEDGER) if r.experiment_id == EXPERIMENT), None)
     if existing is None:
-        record_experiment(row, ledger_path=LEDGER)
+        # Binding the Git artifacts must not also write through an ambient database URL.
+        record_experiment(row, ledger_path=LEDGER, database_url="")
     elif existing != row:
         raise ValueError("existing ALPHA-60 ledger row is bound to different evidence")
     write_json(RECEIPT, row.to_dict())

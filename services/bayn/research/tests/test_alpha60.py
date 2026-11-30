@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime as dt
+import hashlib
 import json
 import zipfile
 from dataclasses import replace
@@ -379,6 +380,52 @@ def test_formal_rejects_a_skipped_optimization_step(monkeypatch):
     folds[0]["fitting"]["training_steps"] -= 1
     with pytest.raises(ValueError, match="model fits"):
         formal.verify_fits(gpu, sessions)
+
+
+def test_bind_review_writes_only_local_sha_bound_artifacts(tmp_path, monkeypatch):
+    from bayn_research.experiments import alpha60_formal as formal
+    from bayn_research.experiments import store
+
+    monkeypatch.setenv("BAYN_RESEARCH_DATABASE_URL", "postgresql://invalid/test")
+    monkeypatch.setattr(store, "upsert_experiment", lambda *args, **kwargs: pytest.fail("unexpected database write"))
+    for name, filename in {
+        "REPORT": "report.md",
+        "RECEIPT": "receipt.json",
+        "LEDGER": "ledger.jsonl",
+        "DELTA": "ontology-delta.json",
+    }.items():
+        monkeypatch.setattr(formal, name, tmp_path / filename)
+    formal.REPORT.write_text("# Development review\n", encoding="utf-8")
+    witness = {
+        "date": "2023-12-29",
+        "source_commit": "b" * 40,
+        "phase_pooled_development": {formal.PRIMARY: {"5": {"sharpe": 1.0}, "10": {"sharpe": 0.5}}},
+        "phase_pooled_cpcv": {"5": {"pbo": 0.1, "dsr": 0.9}},
+        "gpu": {"device": "NVIDIA A100", "shape": "SHAPE_STANDARD"},
+        "alpha50_comparison": {"rho_alpha50_5bp": 0.1, "incremental_over_alpha50_bp": 1.2},
+        "canonical_gates": {"causality": True},
+        "causality": {"canonical": 23, "price_etf": 23, "filing": 23},
+        "rho_b0": 0.1,
+        "rho_macro_v3": 0.2,
+    }
+    formal.write_json(tmp_path / "formal.json", witness)
+    digest = "a" * 64
+    index = tmp_path / "index.json"
+    formal.write_json(
+        index,
+        {
+            "artifact_index": {
+                "sha256": digest,
+                "uri": f"s3://agents-artifacts/{formal.PREFIX}/{digest}.artifact-index.json",
+            }
+        },
+    )
+    formal.append_review_receipts(tmp_path, index)
+    formal.append_review_receipts(tmp_path, index)
+    receipt = formal.read_json(formal.RECEIPT)
+    assert receipt["artifact_sha256"] == hashlib.sha256(formal.REPORT.read_bytes()).hexdigest()
+    assert formal.LEDGER.read_text().splitlines() == [formal.load_ledger(formal.LEDGER)[0].to_canonical_json()]
+    assert formal.read_json(formal.DELTA)["sourceCommit"] == witness["source_commit"]
 
 
 def test_detached_worker_imports_from_transferred_source_only(tmp_path):
