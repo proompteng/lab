@@ -257,6 +257,11 @@ const executeDurablePaperSleeve = async (
   const planned = await ctx.run(`plan-${sleeve}`, () => ops.plan(bootstrapEmptyBook, signal), {
     maxRetryAttempts: 1,
   })
+  // The broker may have accepted a dispatch before its history becomes visible to another invocation.
+  if (prior !== null && prior.journal?.some(({ outcome }) => outcome === 'dispatching') === true) {
+    const priorSession = receiptSession(prior.receipt)
+    if (!planned.ok || priorSession === null || priorSession >= planned.window.executionDate) return prior
+  }
   if (!planned.ok) {
     const failed = mergeFailedSleeveRecord(prior, {
       ok: false,
@@ -486,20 +491,17 @@ const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
 export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
   runSession: async (ctx: restate.ObjectContext, input?: RunSessionInput) => {
     const bootstrapEmptyBook = input?.bootstrapEmptyBook ?? true
-    const session = await executeDailySession(ctx, runtime, bootstrapEmptyBook)
     const next = await armNextWeekdayRun(ctx)
+    const session = await executeDailySession(ctx, runtime, bootstrapEmptyBook)
     return { ...session, next }
   },
   ensureScheduled: async (ctx: restate.ObjectContext) => armNextWeekdayRun(ctx),
   runScheduled: async (ctx: restate.ObjectContext, input: RunScheduledInput) => {
     const lastScheduledRun = (await ctx.get<string>(stateKeys.lastScheduledRun)) ?? null
-    if (lastScheduledRun === input.scheduledFor) {
-      const next = await armNextWeekdayRun(ctx)
-      return { skipped: true, scheduledFor: input.scheduledFor, next }
-    }
+    const next = await armNextWeekdayRun(ctx)
+    if (lastScheduledRun === input.scheduledFor) return { skipped: true, scheduledFor: input.scheduledFor, next }
     ctx.set(stateKeys.lastScheduledRun, input.scheduledFor)
     const result = await executeDailySession(ctx, runtime, true)
-    const next = await armNextWeekdayRun(ctx)
     return { skipped: false, scheduledFor: input.scheduledFor, result, next }
   },
   status: restate.handlers.object.shared(
