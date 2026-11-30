@@ -286,13 +286,16 @@ const makeLiveDailySleevesRuntime = (accounts: {
 const scheduleBootstrapAttempts = 24
 const scheduleBootstrapInterval = '5 seconds'
 
-const bootstrapSchedule = (ingressOrigin: string) =>
+export const bootstrapSchedule = (
+  ingressOrigin: string,
+  request: (url: string, init: RequestInit) => Promise<Response> = fetch,
+) =>
   Effect.gen(function* () {
     const url = `${ingressOrigin}/${baynDailySleevesName}/daily/ensureScheduled`
     for (let attempt = 1; attempt <= scheduleBootstrapAttempts; attempt++) {
       const outcome = yield* Effect.tryPromise({
         try: async (signal) => {
-          const response = await fetch(url, {
+          const response = await request(url, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: '{}',
@@ -313,12 +316,17 @@ const bootstrapSchedule = (ingressOrigin: string) =>
       const detail = Result.isFailure(outcome)
         ? outcome.failure.message
         : `HTTP ${outcome.success.status}: ${outcome.success.text.slice(0, 200)}`
+      if (attempt === scheduleBootstrapAttempts) {
+        return yield* new DailySleevesServerError({
+          message: `BaynDailySleeves schedule could not be armed after ${attempt} attempts: ${detail}`,
+        })
+      }
       yield* Effect.logWarning('Waiting for Restate registration before arming BaynDailySleeves schedule', {
         attempt,
         maxAttempts: scheduleBootstrapAttempts,
         detail,
       })
-      if (attempt < scheduleBootstrapAttempts) yield* Effect.sleep(scheduleBootstrapInterval)
+      yield* Effect.sleep(scheduleBootstrapInterval)
     }
   })
 
@@ -344,7 +352,7 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     createServer(restate.createEndpointHandler({ services: [dailySleeves], identityKeys: [...identityKeys] })),
     config.port,
   )
-  yield* bootstrapSchedule(config.ingressOrigin).pipe(Effect.forkScoped)
+  yield* bootstrapSchedule(config.ingressOrigin)
   return yield* Effect.never
 }).pipe(Effect.scoped)
 

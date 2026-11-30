@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import subprocess
 from datetime import date
 from pathlib import Path
@@ -50,6 +49,8 @@ def _discovery_input(payload: object, records: list[dict]) -> dict:
         raise ValueError("expected a formal-eval object with a manifest, developmentDates, and all daily return arrays")
     if payload.keys() - REQUIRED_FIELDS - PROSPECTIVE_FIELDS - TURNOVER_FIELDS:
         raise ValueError("formal-eval does not accept extra fields, external e-values, or threshold overrides")
+    if payload.keys() & PROSPECTIVE_FIELDS:
+        raise ValueError("formal-eval cannot verify prospective evidence against an independently committed source")
     manifest = payload["manifest"]
     if not isinstance(manifest, dict) or not isinstance(manifest.get("cohortId"), str):
         raise ValueError("manifest must name a committed cohortId")
@@ -92,22 +93,6 @@ def _discovery_input(payload: object, records: list[dict]) -> dict:
             for arm, arm_turnover in zip(family, family_turnover, strict=True)
         ):
             raise ValueError("family must include a row matching both candidateReturns and candidateDailyTurnover")
-
-    prospective_fields = payload.keys() & PROSPECTIVE_FIELDS
-    if prospective_fields:
-        if prospective_fields != PROSPECTIVE_FIELDS:
-            raise ValueError("prospectiveDates and prospectiveReturnDiffsMicros must be provided together")
-        prospective = _session_dates(payload["prospectiveDates"], "prospectiveDates")
-        born_at = manifest.get("bornAt")
-        if not isinstance(born_at, str) or prospective[0] <= max(dates[-1], born_at[:10]):
-            raise ValueError("prospective sessions must be strictly after development and the UTC birth date")
-        differences = payload["prospectiveReturnDiffsMicros"]
-        if (
-            not isinstance(differences, list)
-            or len(differences) != len(prospective)
-            or not all(isinstance(v, str) and re.fullmatch(r"-?(?:0|[1-9][0-9]*)", v) for v in differences)
-        ):
-            raise ValueError("prospective returns need one signed integer micro-unit string per prospective date")
 
     # TypeScript verifies the manifest, registry digest, birth time, and all returns, and owns the decision.
     return {

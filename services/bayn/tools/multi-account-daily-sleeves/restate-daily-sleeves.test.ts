@@ -5,11 +5,14 @@ import { fileURLToPath } from 'node:url'
 
 import * as restate from '@restatedev/restate-sdk'
 import { describe, expect, test } from 'bun:test'
+import { Effect, Fiber, Result } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import { Side, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
 import { TimeInForce } from '@/tools/macro-canary-runner/contract'
 import type { Window } from '@/tools/macro-canary-runner/market'
 import type { Snapshot } from '@/tools/macro-canary-runner/planner'
+import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   baynDailySleevesName,
   makeBaynDailySleeves,
@@ -262,6 +265,35 @@ describe('BaynDailySleeves virtual object', () => {
     expect(sends).toHaveLength(1)
   })
 })
+
+test.each([false, true])(
+  'schedule startup after the last attempt, armed=%s',
+  async (armed) => {
+    let attempts = 0
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const bootstrap = bootstrapSchedule('http://ingress.test', async (url, init) => {
+          expect(url).toBe('http://ingress.test/BaynDailySleeves/daily/ensureScheduled')
+          expect(init.method).toBe('POST')
+          attempts++
+          return new Response('', { status: armed && attempts === 24 ? 200 : 503 })
+        })
+        const fiber = yield* Effect.result(bootstrap).pipe(Effect.forkChild({ startImmediately: true }))
+        for (let attempt = 1; attempt < 24; attempt++) yield* TestClock.adjust('5 seconds')
+        return yield* Fiber.join(fiber)
+        // @effect-diagnostics-next-line strictEffectProvide:off -- test entry point owns the virtual clock
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(attempts).toBe(24)
+    if (armed) expect(Result.isSuccess(outcome)).toBe(true)
+    else
+      expect(outcome).toMatchObject({
+        _tag: 'Failure',
+        failure: { message: 'BaynDailySleeves schedule could not be armed after 24 attempts: HTTP 503: ' },
+      })
+  },
+  7_000,
+)
 
 test('bundled restate-daily-sleeves-server executes only its own server startup without triggering imported CLI entrypoints', () => {
   const dir = mkdtempSync(join(tmpdir(), 'bayn-restate-daily-sleeves-bundle-'))
