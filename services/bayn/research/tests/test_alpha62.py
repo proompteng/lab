@@ -9,12 +9,13 @@ import numpy as np
 import pytest
 
 from bayn_research.data.alpha32_sip import Tape, load_tape
-from bayn_research.experiments.alpha62_colab import CHUNK_BYTES, OUTPUTS, REGISTRATION
+from bayn_research.experiments.alpha62_colab import CHUNK_BYTES, OUTPUTS, REGISTRATION, STUDY, accept_readback
 from bayn_research.experiments.alpha62_formal import verify_transport
 from bayn_research.experiments.alpha62_protocol import (
     ARMS,
     FIRST,
     LAST,
+    PRIMARY,
     SESSIONS,
     STAGGER,
     STOCKS,
@@ -25,6 +26,7 @@ from bayn_research.validation.portfolio import OpeningReplay
 
 torch = pytest.importorskip("torch")
 from bayn_research.experiments.alpha62_fit import admitted_starts, train  # noqa: E402
+from bayn_research.experiments.alpha62_worker import write_result  # noqa: E402
 from bayn_research.models.alpha62_microstructure import (  # noqa: E402
     Microstructure,
     exact_episode,
@@ -229,3 +231,44 @@ def test_receipt_binds_compact_result_members_and_exact_cleanup(tmp_path):
     transport.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="runtime cleanup"):
         verify_transport(tmp_path)
+
+
+def test_worker_receipt_completes_the_shared_colab_reader(tmp_path):
+    binding = {"test_binding": "test"}
+    (tmp_path / "canonical.json").write_text("{}\n")
+    (tmp_path / "progress.log").write_text("test worker\n")
+    write_result(
+        tmp_path,
+        {
+            "binding": binding,
+            "primary": PRIMARY,
+            "arms": list(ARMS),
+            "authority_state": "OBSERVE",
+            "sealed_looks": 0,
+            "crypto_observations": 0,
+            "cuda": True,
+            "device": "test device label",
+        },
+        {},
+        {},
+        workload_seconds=4.5,
+    )
+    result = tmp_path / "result.zip"
+    with zipfile.ZipFile(result, "w", compression=zipfile.ZIP_LZMA) as archive:
+        for name in OUTPUTS:
+            archive.write(tmp_path / name, name)
+    raw = result.read_bytes()
+    accepted = accept_readback(
+        raw,
+        {"binding": binding, "payload_sha256": "a" * 64},
+        {
+            "payload_sha256": "a" * 64,
+            "result_sha256": hashlib.sha256(raw).hexdigest(),
+            "chunk_bytes": CHUNK_BYTES,
+            "lease_minutes": 60,
+            "runtimes_after_cleanup": [],
+        },
+        tmp_path / "accepted",
+        study=STUDY,
+    )
+    assert accepted["seconds"] == 4.5

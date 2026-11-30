@@ -197,7 +197,9 @@ def study(review, data, binding, root):
     n, device = review.n, review.device
     dates = data.dates[WARMUP:]
     replay = OpeningReplay(dates, data.bars[WARMUP:])
-    opening = opening_inputs(replay, device)
+    overnight, intraday, quoted, days = opening_inputs(replay, device)
+    # A float64 span keeps the borrowed cash calculation in the same precision as NAV.
+    opening = overnight, intraday, quoted, days.double()
     train_opening = OpeningReplay(data.dates, data.bars)
     cal = Calibrator(review.raw, review.geo, train_opening)
     splits = generate_cpcv_splits(n, k_test_groups=3, purge_sessions=PURGE, embargo_sessions=EMBARGO)
@@ -357,7 +359,16 @@ def telemetry(path):
     }
 
 
+def write_result(root, evidence, audit, arrays, *, workload_seconds):
+    write_json(
+        root / "gpu.json",
+        evidence | audit | {"canonical_sha256": digest(root / "canonical.json"), "workload_seconds": workload_seconds},
+    )
+    np.savez(root / "paths.npz", **arrays)
+
+
 def run(root, binding):
+    started = time.monotonic()
     if any(digest(root / name) != sha for name, sha in binding["input_sha256"].items()):
         raise ValueError("SIP worker input failed its SHA-256 binding")
     if json.loads((root / "preregistration.json").read_bytes()) != registration():
@@ -429,6 +440,4 @@ def run(root, binding):
             embeddings = [embed(model, features, 0, len(data.dates), training=False) for model in models]
             raw = torch.stack([model.score(em, g.admitted) for model, em in zip(models, embeddings, strict=True)])
         audit, arrays = study(Review(data, device, dtype, models, features, g, raw, embeddings), data, binding, root)
-    evidence.update(audit, canonical_sha256=digest(root / "canonical.json"))
-    write_json(root / "gpu.json", evidence)
-    np.savez(root / "paths.npz", **arrays)
+    write_result(root, evidence, audit, arrays, workload_seconds=time.monotonic() - started)

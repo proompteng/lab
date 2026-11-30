@@ -51,6 +51,7 @@ from bayn_research.experiments.alpha62_protocol import (
     SESSIONS,
     STAGGER,
     STOCKS,
+    TRANCHES,
     WARMUP,
 )
 from bayn_research.experiments.ledger import canonical_json_dumps
@@ -80,6 +81,7 @@ CANONICAL_GATES = frozenset(
 SHA256 = re.compile("[0-9a-f]{64}")
 PEER_PREFIX = "bayn-research-results/ALPHA-58"
 FEE5 = FEES.index(5)
+STRICT_REPLAY_PARITY = 1e-12
 
 
 def read(path):
@@ -293,8 +295,11 @@ def verify_result(work):
             raise ValueError("projection broke a target constraint")
         if result["bootstrap"]["draws"] != 20_000 or result["bootstrap"]["mean_block"] != 20:
             raise ValueError("full stationary-bootstrap evidence is required")
-    if any(not 0 <= err <= 1e-12 for err in gpu["parity"].values()):
-        raise ValueError("canonical replay and native CUDA diverged")
+    parity = gpu["parity"]
+    if parity.keys() != {"returns", "turnover", "borrow"} or any(
+        not math.isfinite(err) or err < 0 for err in parity.values()
+    ):
+        raise ValueError("canonical and native replay errors must be measured")
     dates = data.dates[WARMUP:]
     with np.load(cuda / "paths.npz", allow_pickle=False) as npz:
         paths = dict(npz)
@@ -348,10 +353,14 @@ def discovery(work, output, data, gross, binding):
             "family": "intraday-loggrowth",
             "universe": list(STOCKS),
             "parameters": {
-                "arm": arm,
-                "staggerSessions": STAGGER,
-                "tranches": 4,
-                "source": binding["source_bundle_sha256"],
+                "architecture": "attention",
+                "track": "B",
+                "holdingsSessions": STAGGER * TRANCHES,
+                "rollingFitSessions": SESSIONS,  # Expanding fit, bounded by the registered tape.
+                "refitEverySessions": REFIT,
+                "varianceShareCapBps": round(CAP * 10_000),
+                "strategySourceSha256": binding["source_bundle_sha256"],
+                "packSha256": binding["archive_sha256"],
             },
             "oneWaySlippageBps": 5,
             "impactCoeffBps": 10,
@@ -466,6 +475,7 @@ def run(work):
         ),
         "observed_busy_cuda_training": saturated,
         "download_within_60s": 0 < transport["download_seconds"] < 60,
+        "strict_replay_parity": all(err <= STRICT_REPLAY_PARITY for err in gpu["parity"].values()),
         "recursive": discovery(work, out, data, paths["pooled_gross"], gpu["binding"]),
         "shadow": allocator(out, data, paths["pooled_5bp"]),
         "authority_state": "OBSERVE",
