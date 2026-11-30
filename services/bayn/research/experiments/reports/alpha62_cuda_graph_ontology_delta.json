@@ -1,0 +1,17 @@
+{
+  "changes": [
+    {
+      "description": "Report warmed eager and graph latency on the same trajectory and window. Confirm each replay advances actual optimizer state. Device busy is not direct Tensor Core utilization; preserve direct counter availability and raw samples. Do not replace the original preregistered verdict with a compute repeat.",
+      "key": "alpha62-profile-durable-gpu-updates-and-tensor-counters",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/pull/16711"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "37a58993b943bb0121cfaa4762e1c5658342cb23",
+  "verificationNote": "NVIDIA A100-SXM4-40GB; 25.04 CUDA Graph training minutes, 34,674 optimizer updates. Median GPU busy 100.0%; 1496 samples at least 90%. 6/14 canonical gates; +4.2695 bp/year standalone and -4.5513 bp/year incremental to both peers. OBSERVE; zero sealed looks. Independent Tensor Active median 3.6% across 1224.76s; not saturated. Live replay parity passed."
+}
