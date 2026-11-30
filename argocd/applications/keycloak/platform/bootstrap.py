@@ -499,6 +499,7 @@ def reconcile_master_admin_broker(
             "syncMode": "FORCE",
             "backchannelSupported": "false",
             "hideOnLoginPage": "false",
+            "allowAdminRoleMapping": "true",
         },
     }
     if existing_idp is not None:
