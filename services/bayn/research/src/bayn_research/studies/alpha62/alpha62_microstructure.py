@@ -131,21 +131,41 @@ class TokenBlock(nn.Module):
         return x + self.feed(x)
 
 
+def time_conv(signal, conv, left, right):
+    return conv(F.pad(signal, (left, right))).transpose(1, 2)
+
+
+def channels_last_time_conv(signal, conv, left, right):
+    # Keep the time-major activation layout all the way into the convolution backend.
+    padded = F.pad(signal.transpose(1, 2), (0, 0, left, right)).transpose(1, 2).unsqueeze(2)
+    signal = padded.contiguous(memory_format=torch.channels_last)
+    filt = conv.weight.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+    return (
+        F.conv2d(
+            signal, filt, conv.bias, stride=(1, conv.stride[0]), dilation=(1, conv.dilation[0]), groups=conv.groups
+        )
+        .squeeze(2)
+        .transpose(1, 2)
+    )
+
+
 class DilatedResidual(nn.Module):
-    def __init__(self, width, kernel, dilation):
+    def __init__(self, width, kernel, dilation, convolution):
         super().__init__()
         self.conv = nn.Conv1d(width, width, kernel, dilation=dilation)
         self.norm = nn.LayerNorm(width)
         self.left = (kernel - 1) * dilation
+        self.convolution = convolution
 
     def forward(self, x):
-        return x + F.gelu(self.conv(F.pad(self.norm(x).transpose(1, 2), (self.left, 0))).transpose(1, 2))
+        return x + F.gelu(self.convolution(self.norm(x).transpose(1, 2), self.conv, self.left, 0))
 
 
 class Microstructure(nn.Module):
-    def __init__(self, arm):
+    def __init__(self, arm, *, convolution=time_conv):
         super().__init__()
         self.hierarchical = arm != ARMS[1]
+        self.convolution = convolution
         width = 160 if self.hierarchical else 192
         if self.hierarchical:
             self.slot_in = nn.Linear(SLOT_CHANNELS, 128)
@@ -153,11 +173,15 @@ class Microstructure(nn.Module):
             self.slot_blocks = nn.ModuleList(TokenBlock(128, 4) for _ in range(3))
             self.pool = nn.Linear(128, 1)
             self.day_in = nn.Linear(128 + DAY_CHANNELS, width)
-            self.temporal = nn.Sequential(*(DilatedResidual(width, k, d) for k, d in ((2, 1), (3, 3), (3, 6))))
+            self.temporal = nn.Sequential(
+                *(DilatedResidual(width, k, d, convolution) for k, d in ((2, 1), (3, 3), (3, 6)))
+            )
             self.cross = nn.ModuleList(TokenBlock(width, 4) for _ in range(2))
         else:
             self.day_in = nn.Linear(DAY_CHANNELS, width)
-            self.temporal = nn.Sequential(*(DilatedResidual(width, k, d) for k, d in ((2, 1), (3, 2), (3, 3), (3, 4))))
+            self.temporal = nn.Sequential(
+                *(DilatedResidual(width, k, d, convolution) for k, d in ((2, 1), (3, 2), (3, 3), (3, 4)))
+            )
             self.cross = nn.ModuleList(TokenBlock(width, 3) for _ in range(4))
             self.vol_gate = nn.Linear(1, width)
         self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 3 * width), nn.GELU(), nn.Linear(3 * width, 1))
@@ -168,11 +192,12 @@ class Microstructure(nn.Module):
         days, names, nslot, channels = intraday.shape
         keep = observed.reshape(days * names, nslot)
         x = self.slot_in(intraday.reshape(days * names, nslot, channels))
+        # Preserve the common backward reduction shared by the three slot scales.
         signal = x.transpose(1, 2)
         acc = x
         for conv in self.scale:
             pad = conv.kernel_size[0] - 1
-            acc = acc + F.gelu(conv(F.pad(signal, (pad // 2, (pad + 1) // 2))).transpose(1, 2)) / 3
+            acc = acc + F.gelu(self.convolution(signal, conv, pad // 2, (pad + 1) // 2)) / 3
         for block in self.slot_blocks:
             acc = block(acc, keep)
         weight = self.pool(acc).squeeze(-1).float().masked_fill(~keep, -1e4).softmax(-1)

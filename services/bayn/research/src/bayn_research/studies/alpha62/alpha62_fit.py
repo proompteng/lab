@@ -14,7 +14,12 @@ import numpy as np
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from bayn_research.studies.alpha62.alpha62_microstructure import Microstructure, exact_episode, tranche_targets
+from bayn_research.studies.alpha62.alpha62_microstructure import (
+    Microstructure,
+    exact_episode,
+    time_conv,
+    tranche_targets,
+)
 from bayn_research.studies.alpha62.alpha62_protocol import (
     ARMS,
     CAPTURE_GROUP,
@@ -158,24 +163,34 @@ def portfolio_loss(scores, basis, risk, active, overnight, intraday, quoted, gap
     return loss
 
 
-class PortfolioTiming:
-    """CUDA event nodes measure the score-to-loss region in the captured optimizer graph."""
+class StepTiming:
+    """CUDA event nodes measure one side of the scores boundary in the captured optimizer."""
 
-    def __init__(self):
+    def __init__(self, region):
+        self.encoder = region == "encoder"
         self.fwd_start, self.fwd_end, self.bwd_start, self.bwd_end = (
             torch.cuda.Event(enable_timing=True, external=True) for _ in range(4)
         )
 
-    def forward(self, scores):
-        def finish_backward(_grad):
+    def start_encoder(self):
+        if self.encoder:
+            self.fwd_start.record()
+
+    def at_scores(self, scores):
+        def score_gradient(_grad):
+            (self.bwd_start if self.encoder else self.bwd_end).record()
+
+        scores.register_hook(score_gradient)
+        (self.fwd_end if self.encoder else self.fwd_start).record()
+
+    def start_backward(self):
+        if not self.encoder:
+            self.fwd_end.record()
+            self.bwd_start.record()
+
+    def finish_backward(self):
+        if self.encoder:
             self.bwd_end.record()
-
-        scores.register_hook(finish_backward)
-        self.fwd_start.record()
-
-    def backward(self):
-        self.fwd_end.record()
-        self.bwd_start.record()
 
     def read(self):
         return self.fwd_start.elapsed_time(self.fwd_end), self.bwd_start.elapsed_time(self.bwd_end)
@@ -193,15 +208,19 @@ def run_step(
         stop = len(window)
     else:
         local, eligible, stop = features, g.admitted[:end], end
+    if timing is not None:
+        timing.start_encoder()
     with torch.autocast(device_type="cuda", dtype=dtype, cache_enabled=False):
         em = encode(model, local, 0, stop, training=True)
         scores = model.score(em, eligible, local_decisions).reshape(TRANCHES, len(first), -1)
+    if timing is not None and timing.encoder:
+        timing.at_scores(scores)
     basis, risk, active = g.basis[decisions].float(), g.risk[decisions].float(), g.admitted[decisions]
     o, i, q, days = inputs
     opening = (o[rows].float(), i[rows].float(), q[rows], days[rows - 1])
     penalty = (g.nuisance[decisions].float(), macro[rows].float()) if arm == ARMS[2] else (None, None)
-    if timing is not None:
-        timing.forward(scores)
+    if timing is not None and not timing.encoder:
+        timing.at_scores(scores)
     return loss_fn(scores, basis, risk, active, *opening, *penalty)
 
 
@@ -226,15 +245,16 @@ def train_one(
     dtype,
     *,
     profile=False,
+    convolution=time_conv,
     encode=embed,
     loss_fn=portfolio_loss,
     budget=WINDOW_CUDA_SECONDS,
     range_label=None,
-    time_portfolio=False,
+    timed_region=None,
 ):
     device = features.slots.device
     torch.manual_seed(seed)
-    model = Microstructure(arm).to(device)
+    model = Microstructure(arm, convolution=convolution).to(device)
     params = list(model.parameters())
     average = [p.detach().clone() for p in params]
     rate = torch.full((), 6e-5, device=device)
@@ -253,8 +273,10 @@ def train_one(
         cursor.add_(1)
         loss = step(end, first, timing=timing)
         if timing is not None:
-            timing.backward()
+            timing.start_backward()
         scaler.scale(loss).backward()
+        if timing is not None:
+            timing.finish_backward()
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         scaler.step(optimizer)
@@ -297,12 +319,12 @@ def train_one(
         optimizer.zero_grad(set_to_none=True)
         wall = time.monotonic()
         graph = torch.cuda.CUDAGraph()
-        timing = PortfolioTiming() if time_portfolio else None
+        timing = StepTiming(timed_region) if timed_region else None
         with torch.cuda.graph(graph, stream=stream):
             loss = train_step(end, starts, cursor, timing=timing)
         capture_wall = time.monotonic() - wall
         duration, steps, per_step = 0.0, 0, max(1e-4, eager_step)
-        portfolio_forward, portfolio_backward = [], []
+        forward, backward = [], []
         region = torch.cuda.nvtx.range(f"alpha62:{range_label}:{arm}:{end}") if range_label else nullcontext()
         with region:
             while duration < budget:
@@ -324,8 +346,8 @@ def train_one(
                 per_step = 0.75 * per_step + 0.25 * (elapsed / n)
                 if timing is not None:
                     fwd, bwd = timing.read()
-                    portfolio_forward.append(fwd)
-                    portfolio_backward.append(bwd)
+                    forward.append(fwd)
+                    backward.append(bwd)
         if not torch.isfinite(loss).item():
             raise ValueError(f"nonfinite {arm}/{seed} loss at refit {end}")
         updates = int((optimizer.state[params[0]]["step"] - prior_updates).item())
@@ -345,10 +367,10 @@ def train_one(
             }
         )
         if timing is not None:
-            stage_graphs[-1]["portfolio_timing"] = {
-                "samples": len(portfolio_forward),
-                "forward_ms": statistics.median(portfolio_forward),
-                "backward_ms": statistics.median(portfolio_backward),
+            stage_graphs[-1][f"{timed_region}_timing"] = {
+                "samples": len(forward),
+                "forward_ms": statistics.median(forward),
+                "backward_ms": statistics.median(backward),
             }
         print(
             f"{time.time():.0f} fit {arm} {seed} end={end} graph_updates={updates} cuda_seconds={duration:.2f} "

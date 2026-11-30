@@ -28,6 +28,7 @@ from bayn_research.studies.alpha62.alpha62_protocol import (
     ACTIVATION_REPEAT,
     ARMS,
     FIRST,
+    FUSION_REPEAT,
     HISTORY,
     LAST,
     PRETRAIN_ENDS,
@@ -37,13 +38,19 @@ from bayn_research.studies.alpha62.alpha62_protocol import (
     STAGGER,
     STOCKS,
     TRANCHES,
+    encoder_registration,
     registration_bytes,
 )
 from bayn_research.studies.alpha62.alpha62_telemetry import summary
 from bayn_research.validation.portfolio import OpeningReplay
 
 torch = pytest.importorskip("torch")
-from bayn_research.studies.alpha62.alpha62_activation_profile import ENCODERS, measurements  # noqa: E402
+from bayn_research.studies.alpha62.alpha62_activation_profile import (  # noqa: E402
+    ENCODERS,
+    measurements,
+    qualifies_nhwc,
+    replay_key,
+)
 from bayn_research.studies.alpha62.alpha62_fit import (  # noqa: E402
     admitted_starts,
     draw_starts,
@@ -53,6 +60,7 @@ from bayn_research.studies.alpha62.alpha62_fit import (  # noqa: E402
 )
 from bayn_research.studies.alpha62.alpha62_microstructure import (  # noqa: E402
     Microstructure,
+    channels_last_time_conv,
     exact_episode,
     microstructure,
     neutral_basis,
@@ -75,7 +83,7 @@ def test_preregistration_uses_exact_equity_roster():
     protocol = doc["study"]
     assert protocol["source"]["stocks"] == list(STOCKS)
     assert protocol["source"]["crypto_observations"] == protocol["source"]["sealed_looks"] == 0
-    # These are the exact three byte digests used by the already completed Colab runs.
+    # Keep the exact on-wire preregistrations for the completed Colab runs.
     for value, expected in (
         (protocol, "4be73973c159549af4798f7db5fa172bb8a84862f48e656be4462dfbf3c67f74"),
         (doc["execution_annexes"][REPEAT], "68c35c9bdd81785cabc9253349b1e4e051f4b80cb949edb957f6d9ffb985a906"),
@@ -83,6 +91,7 @@ def test_preregistration_uses_exact_equity_roster():
             doc["execution_annexes"][ACTIVATION_REPEAT],
             "467f163cdb6988030c9083abe1c7dd93a9184a9edf3073d5674fa34577bf3780",
         ),
+        (doc["execution_annexes"][FUSION_REPEAT], "9789978048e921ea70c2670d5d62e0612a8b3a4c60b774266de305cf26f8fab0"),
     ):
         assert hashlib.sha256(registration_bytes(value)).hexdigest() == expected
 
@@ -284,6 +293,53 @@ def test_retaining_activations_preserves_encoder_values_and_gradients():
         packed[mode] = out, torch.cat([g.flatten() for g in grads])
     for mode in ("retained", "packed"):
         torch.testing.assert_close(packed[mode], packed["checkpointed"], rtol=1e-11, atol=1e-13)
+
+
+@pytest.mark.parametrize("arm", ARMS)
+def test_channels_last_encoder_preserves_same_filters_scores_and_gradients(arm):
+    tape = tensors(n=12, a=2)
+    tape.dollars[1, 1] = 0
+    f = microstructure(tape, tape.moves // 2, torch.zeros(len(tape.dates)), "cpu")
+    listed = f.observed.any(-1)
+    torch.manual_seed(42)
+    reference = Microstructure(arm).double()
+    torch.manual_seed(42)
+    trial = Microstructure(arm, convolution=channels_last_time_conv).double()
+    torch.testing.assert_close(reference.state_dict(), trial.state_dict(), rtol=0, atol=0)
+
+    def values(model):
+        emb = model.day_embeddings(f.slots.double(), f.observed, f.daily.double())
+        scores = model.score(emb, listed).double()
+        grads = torch.autograd.grad(scores.square().mean(), tuple(model.parameters()))
+        return emb, scores, grads
+
+    torch.testing.assert_close(values(trial), values(reference), rtol=1e-8, atol=1e-11)
+
+
+def test_nhwc_requires_parity_and_complete_direct_tensor_coverage_for_each_window():
+    protocol = encoder_registration()
+    parity = [
+        {
+            "mode": "nhwc",
+            "arm": arm,
+            "end": end,
+            "loss_abs_error": 1e-7,
+            "grad_relative_l2_error": 0.002,
+            "reference_gradient_l2": 0.01,
+        }
+        for arm, _ in protocol["plan"]
+        for end in protocol["ends"]
+    ]
+    counter = "Tensor Active [Throughput %]"
+    counts = {"possible_seconds": 10, "well_sampled_seconds": 10, "seconds_at_least_90pct": 9}
+    windows = {replay_key("nhwc", row["arm"], row["end"]): counts.copy() for row in parity}
+    assert qualifies_nhwc(protocol, parity, counter, windows)
+    assert not qualifies_nhwc(protocol, parity, "Tensor Active / FP16 Active", windows)
+    assert not qualifies_nhwc(protocol, parity[:-1], counter, windows)
+    assert not qualifies_nhwc(protocol, [*parity[:-1], parity[-1] | {"grad_relative_l2_error": 0.03}], counter, windows)
+    first = next(iter(windows))
+    assert not qualifies_nhwc(protocol, parity, counter, windows | {first: counts | {"seconds_at_least_90pct": 8}})
+    assert not qualifies_nhwc(protocol, parity, counter, windows | {first: counts | {"well_sampled_seconds": 9}})
 
 
 @pytest.mark.parametrize("arm", ARMS)

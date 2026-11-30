@@ -33,6 +33,7 @@ MAX_WINDOW_UPDATES, CAPTURE_GROUP = 32_768, 32
 MIN_BUSY_SAMPLES, BUSY_THRESHOLD = 1200, 90
 ACTIVATION_REPEAT = "ALPHA-62-ACTIVATION-PROFILE"
 FUSION_REPEAT = "ALPHA-62-PORTFOLIO-FUSION"
+ENCODER_REPEAT = "ALPHA-62-ENCODER-LAYOUT"
 PROFILE_HZ, PROFILE_WINDOW_SECONDS = 20, 8
 PROFILE_MODES = ("checkpointed", "retained", "packed")
 PROFILE_PLAN = (
@@ -44,6 +45,11 @@ FUSION_PLAN = (
     (ARMS[0], ("retained", "fused")),
     (ARMS[1], ("fused", "retained")),
     (ARMS[2], ("retained", "fused")),
+)
+ENCODER_PLAN = (
+    (ARMS[0], ("fused", "nhwc")),
+    (ARMS[1], ("nhwc", "fused")),
+    (ARMS[2], ("fused", "nhwc")),
 )
 
 # Fixed issuer groups for exclusion stress, not historical GICS inputs or portfolio constraints.
@@ -235,6 +241,33 @@ def fusion_registration():
     }
 
 
+def encoder_registration():
+    fusion = fusion_registration()
+    return {
+        "schema": "bayn.research.alpha62.encoder-layout.v1",
+        "replication": ENCODER_REPEAT,
+        "input_sha256": INPUT_HASHES,
+        "portfolio_fusion_index_sha256": "f5c481840621b3cdd3f2cbae02eda7f1c8b1aa162b8b8ca3be75455fb73c9d73",
+        "change": "Keep the same Conv1D filters, bias, zero padding, dilation and model parameters. "
+        "Represent each convolution as singleton-height Conv2D with channels-last activations and filters. "
+        "Both variants use retained 10-day activations and the same compiled portfolio loss.",
+        "plan": [[arm, list(modes)] for arm, modes in ENCODER_PLAN],
+        "seed": SEEDS[0],
+        "ends": list(PRETRAIN_ENDS),
+        "window_cuda_event_seconds": PROFILE_WINDOW_SECONDS,
+        "parity": fusion["parity"],
+        "hardware": {
+            **fusion["hardware"],
+            "attribution": "External CUDA events time feature-to-scores and score-gradient-to-parameter-gradient. "
+            "Compare paired whole AdamW replays separately; use the direct Tensor Active counter over those replays, "
+            "not over selected convolution kernels. Any missing complete second precludes qualification.",
+        },
+        "disposition": fusion["disposition"],
+        "sealed_looks": 0,
+        "authority_state": "OBSERVE",
+    }
+
+
 def registration_document():
     return {
         "study": registration(),
@@ -242,6 +275,7 @@ def registration_document():
             REPEAT: compute_registration(),
             ACTIVATION_REPEAT: activation_registration(),
             FUSION_REPEAT: fusion_registration(),
+            ENCODER_REPEAT: encoder_registration(),
         },
     }
 

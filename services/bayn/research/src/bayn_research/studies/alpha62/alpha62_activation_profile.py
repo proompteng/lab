@@ -27,17 +27,25 @@ from bayn_research.studies.alpha62.alpha62_fit import (
     run_step,
     train_one,
 )
-from bayn_research.studies.alpha62.alpha62_microstructure import Microstructure, geometry, microstructure
+from bayn_research.studies.alpha62.alpha62_microstructure import (
+    Microstructure,
+    channels_last_time_conv,
+    geometry,
+    microstructure,
+    time_conv,
+)
 from bayn_research.studies.alpha62.alpha62_protocol import (
     ACTIVATION_REPEAT,
     ARMS,
     BUSY_THRESHOLD,
+    ENCODER_REPEAT,
     FUSION_REPEAT,
     PRETRAIN_ENDS,
     PRIMARY,
     PROFILE_HZ,
     SEEDS,
     activation_registration,
+    encoder_registration,
     fusion_registration,
 )
 from bayn_research.studies.alpha62.alpha62_sip import load
@@ -124,26 +132,35 @@ def variants(protocol):
                 portfolio_loss, backend="inductor", fullgraph=True, dynamic=False, options={"triton.cudagraphs": False}
             ),
         }
+    if "nhwc" in chosen:
+        configured["nhwc"] = configured["fused"] | {"convolution": channels_last_time_conv}
     return configured
 
 
 def parity(arm, modes, reference, implementations, features, geo, inputs, macro, device, dtype):
-    torch.manual_seed(SEEDS[0])
-    model = Microstructure(arm).to(device)
-    params = tuple(model.parameters())
+    setups = {}
+    for mode in (reference, *modes):
+        options = implementations[mode].copy()
+        torch.manual_seed(SEEDS[0])
+        model = Microstructure(arm, convolution=options.pop("convolution", time_conv)).to(device)
+        setups[mode] = (
+            partial(run_step, model, arm, features, geo, inputs, macro, dtype=dtype, **options),
+            tuple(model.parameters()),
+        )
+    solve, params = setups[reference]
     rng = np.random.default_rng(SEEDS[0])
     comparisons = []
     for end in PRETRAIN_ENDS:
         first = torch.as_tensor(draw_starts(rng, end, 1 if model.hierarchical else 32), device=device)
-        solve = partial(run_step, model, arm, features, geo, inputs, macro, end, first, dtype)
-        loss = solve(**implementations[reference])
+        loss = solve(end, first)
         ref = torch.cat([value.flatten() for value in torch.autograd.grad(loss, params)])
         denom = ref.norm().clamp_min(1e-12)
         for mode in modes:
             torch.cuda.synchronize()
             start = time.monotonic()
-            trial_loss = solve(**implementations[mode])
-            jac = torch.cat([value.flatten() for value in torch.autograd.grad(trial_loss, params)])
+            trial, trial_params = setups[mode]
+            trial_loss = trial(end, first)
+            jac = torch.cat([value.flatten() for value in torch.autograd.grad(trial_loss, trial_params)])
             torch.cuda.synchronize()
             comparisons.append(
                 {
@@ -164,14 +181,19 @@ def protocol_for(repeat):
         return activation_registration()
     if repeat == FUSION_REPEAT:
         return fusion_registration()
+    if repeat == ENCODER_REPEAT:
+        return encoder_registration()
     raise ValueError(f"unknown ALPHA-62 profile: {repeat}")
 
 
 def measure(root, repeat):
     device, gpu, dtype = configure_cuda()
     protocol = protocol_for(repeat)
-    is_fusion = repeat == FUSION_REPEAT
-    reference = "retained" if is_fusion else "checkpointed"
+    reference, timed_region = {
+        ACTIVATION_REPEAT: ("checkpointed", None),
+        FUSION_REPEAT: ("retained", "portfolio"),
+        ENCODER_REPEAT: ("fused", "encoder"),
+    }[repeat]
     implementations = variants(protocol)
     print(f"{gpu.name} / {dtype}; measuring pinned SIP CUDA optimizer replays", flush=True)
     data = load(root)
@@ -211,7 +233,7 @@ def measure(root, repeat):
                 **implementations[mode],
                 budget=protocol["window_cuda_event_seconds"],
                 range_label=mode,
-                time_portfolio=is_fusion,
+                timed_region=timed_region,
             )
             traces.append(trace | {"mode": mode, "peak_allocated_bytes": torch.cuda.max_memory_allocated(device)})
             del model
@@ -228,6 +250,31 @@ def measure(root, repeat):
             "scope": {"observed_bars": int((data.tape.dollars > 0).sum()), "last": str(data.dates[-1])},
         },
     )
+
+
+def qualifies_nhwc(protocol, parity_rows, metric_name, counters):
+    windows = {(arm, end) for arm, _ in protocol["plan"] for end in protocol["ends"]}
+    limits = protocol["parity"]
+    parity_keys = {(row["arm"], row["end"]) for row in parity_rows if row["mode"] == "nhwc"}
+    if (
+        parity_keys != windows
+        or len(parity_rows) != len(windows)
+        or not all(
+            0 <= row["loss_abs_error"] <= limits["maximum_absolute_loss_difference"]
+            and 0 <= row["grad_relative_l2_error"] <= limits["maximum_relative_l2_gradient_difference"]
+            and 0 < row["reference_gradient_l2"] < float("inf")
+            for row in parity_rows
+        )
+    ):
+        return False
+    if metric_name not in TENSOR_NAMES:
+        return False
+    for arm, end in windows:
+        counts = counters[replay_key("nhwc", arm, end)]
+        total = counts["possible_seconds"]
+        if not 0 < total == counts["well_sampled_seconds"] or counts["seconds_at_least_90pct"] * 10 < total * 9:
+            return False
+    return True
 
 
 def run(root, binding):
@@ -262,13 +309,16 @@ def run(root, binding):
         str(root),
         repeat,
     ]
-    subprocess.run(command, env=env, check=True, timeout=840 if repeat == FUSION_REPEAT else 420)
+    subprocess.run(command, env=env, check=True, timeout=420 if repeat == ACTIVATION_REPEAT else 840)
     subprocess.run([nsys, "export", "-t", "sqlite", str(prefix.with_suffix(".nsys-rep"))], check=True, timeout=60)
     keys = {replay_key(mode, arm, end) for arm, modes in protocol["plan"] for mode in modes for end in protocol["ends"]}
     name, counters = measurements(prefix.with_suffix(".sqlite"), root / "tensor.csv", keys)
+    replay = json.loads((root / "replays.json").read_bytes())
+    if repeat == ENCODER_REPEAT:
+        replay["qualified_for_sustained_repeat"] = qualifies_nhwc(protocol, replay["parity"], name, counters)
     write_json(
         root / "gpu.json",
-        json.loads((root / "replays.json").read_bytes())
+        replay
         | {
             "schema": protocol["schema"],
             "binding": binding,

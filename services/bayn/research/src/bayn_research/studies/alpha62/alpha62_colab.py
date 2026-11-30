@@ -29,6 +29,7 @@ from bayn_research.studies.alpha62.alpha62_protocol import (
     ACTIVATION_REPEAT,
     ARCHIVE_SHA,
     ARMS,
+    ENCODER_REPEAT,
     EXPERIMENT,
     FUSION_REPEAT,
     INPUT_HASHES,
@@ -88,6 +89,7 @@ ACTIVATION_PROFILE = replace(
     outputs=("gpu.json", "progress.log", "tensor.csv"),
 )
 FUSION_PROFILE = replace(ACTIVATION_PROFILE, experiment=FUSION_REPEAT)
+ENCODER_PROFILE = replace(ACTIVATION_PROFILE, experiment=ENCODER_REPEAT)
 EXECUTE_SPACING_SECONDS = 12
 
 
@@ -295,7 +297,9 @@ async def run_colab(work: Path, output: Path, *, study=STUDY, capacity_wait_seco
                 workload,
                 pace_execution(call),
                 courtesy_seconds=WAIT_SECONDS,
-                allowed_specs={spec for spec in SPEC_ORDER if study is not FUSION_PROFILE or spec[0] != "T4"},
+                allowed_specs={
+                    spec for spec in SPEC_ORDER if study not in (FUSION_PROFILE, ENCODER_PROFILE) or spec[0] != "T4"
+                },
                 max_wait_seconds=capacity_wait_seconds,
             )
         except asyncio.CancelledError:
@@ -314,7 +318,9 @@ async def run_colab(work: Path, output: Path, *, study=STUDY, capacity_wait_seco
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "run", "activation-profile", "portfolio-profile"))
+    parser.add_argument(
+        "command", choices=("prepare", "run", "activation-profile", "portfolio-profile", "encoder-profile")
+    )
     parser.add_argument("work", type=Path)
     opt = parser.parse_args()
     work = opt.work.resolve()
@@ -324,8 +330,10 @@ def main():
         asyncio.run(run_colab(work, work / "cuda"))
     elif opt.command == "activation-profile":
         asyncio.run(run_colab(work, work / "activation-profile", study=ACTIVATION_PROFILE))
-    else:
+    elif opt.command == "portfolio-profile":
         asyncio.run(run_colab(work, work / "portfolio-profile", study=FUSION_PROFILE))
+    else:
+        asyncio.run(run_colab(work, work / "encoder-profile", study=ENCODER_PROFILE))
 
 
 if __name__ == "__main__":
