@@ -5,7 +5,7 @@ use chrono::Utc;
 use futures::StreamExt;
 use k8s_openapi::api::{
     coordination::v1::Lease,
-    core::v1::{PersistentVolumeClaim, Pod, Secret},
+    core::v1::{ContainerStatus, PersistentVolumeClaim, Pod, Secret},
 };
 use kube::{
     Api, Client, ResourceExt,
@@ -37,6 +37,7 @@ const SLOT_COUNT: usize = 6;
 const LIFECYCLE_KIND_ANNOTATION: &str = "runtime.proompteng.ai/lifecycle-kind";
 const SPARE_POD_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const STOPPED_POD_ANNOTATION: &str = "runtime.proompteng.ai/stopped-slot-pod-uid";
+const TERMINAL_POD_ANNOTATION: &str = "runtime.proompteng.ai/terminal-slot-pod-uid";
 const RETIRING_ANNOTATION: &str = "runtime.proompteng.ai/retiring-slot";
 
 #[derive(Clone)]
@@ -363,6 +364,16 @@ pub async fn converge(
         return api.get(&microvm.name_any()).await.map_err(Into::into);
     }
     let pod = bound_pod(client, namespace, &microvm).await?;
+    if let Some(terminal) = classify_terminal_pod(&pod) {
+        metrics::global().clear_pty_sessions(&microvm.name_any());
+        return commit_status(&api, client, namespace, &microvm, leadership, |current| {
+            terminal_pod_status(current, &pod, &terminal)
+        })
+        .await;
+    }
+    if pod_phase_is_unknown(&pod) {
+        return Err(tonic::Status::unavailable("slot Pod phase is Unknown").into());
+    }
     let binding = microvm.spec.slot.as_ref().context("missing slot binding")?;
     let supervisor = SlotClient::new(
         identity,
@@ -507,6 +518,53 @@ pub async fn converge(
         leadership.fence()?;
         authorization.stop_runtime(&microvm).await?;
     }
+    commit_status_with_metrics(
+        &api,
+        client,
+        namespace,
+        &microvm,
+        leadership,
+        !cold_recovery,
+        |current| status_for(current, &pod, &state.state, authorization_paused),
+    )
+    .await
+}
+
+async fn commit_status<F>(
+    api: &Api<MicroVM>,
+    client: &Client,
+    namespace: &str,
+    microvm: &MicroVM,
+    leadership: &crate::leadership::Guard,
+    build_status: F,
+) -> anyhow::Result<MicroVM>
+where
+    F: Fn(&MicroVM) -> MicroVMStatus,
+{
+    commit_status_with_metrics(
+        api,
+        client,
+        namespace,
+        microvm,
+        leadership,
+        false,
+        build_status,
+    )
+    .await
+}
+
+async fn commit_status_with_metrics<F>(
+    api: &Api<MicroVM>,
+    client: &Client,
+    namespace: &str,
+    microvm: &MicroVM,
+    leadership: &crate::leadership::Guard,
+    observe_lifecycle_latency: bool,
+    build_status: F,
+) -> anyhow::Result<MicroVM>
+where
+    F: Fn(&MicroVM) -> MicroVMStatus,
+{
     let mut current = api.get(&microvm.name_any()).await?;
     for _ in 0..3 {
         ensure!(
@@ -521,7 +579,7 @@ pub async fn converge(
             current.metadata.deletion_timestamp.is_none(),
             "agent is terminating"
         );
-        let status = status_for(&current, &pod, &state.state, authorization_paused);
+        let status = build_status(&current);
         match patch_status(
             client,
             namespace,
@@ -533,7 +591,7 @@ pub async fn converge(
         .await
         {
             Ok(updated) => {
-                if !cold_recovery
+                if observe_lifecycle_latency
                     && status.phase == MicroVMPhase::Ready
                     && current.status.as_ref().is_none_or(|s| !s.guest_ready)
                     && let Some((resume, millis)) = lifecycle_latency(&current, Utc::now())
@@ -645,6 +703,274 @@ fn lifecycle_latency(microvm: &MicroVM, now: chrono::DateTime<Utc>) -> Option<(b
     }
     let elapsed = now.signed_duration_since(started).to_std().ok()?;
     Some((resume, u64::try_from(elapsed.as_millis()).ok()?))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TerminalPodEvidence {
+    NeverStarted {
+        phase: String,
+        reason: Option<String>,
+        message: Option<String>,
+    },
+    AllContainersTerminated {
+        phase: String,
+        reason: Option<String>,
+        message: Option<String>,
+    },
+    Ambiguous {
+        phase: String,
+        reason: Option<String>,
+        message: Option<String>,
+    },
+}
+
+impl TerminalPodEvidence {
+    fn is_proven_terminated(&self) -> bool {
+        matches!(
+            self,
+            Self::NeverStarted { .. } | Self::AllContainersTerminated { .. }
+        )
+    }
+
+    fn phase(&self) -> &str {
+        match self {
+            Self::NeverStarted { phase, .. }
+            | Self::AllContainersTerminated { phase, .. }
+            | Self::Ambiguous { phase, .. } => phase,
+        }
+    }
+
+    fn message(&self) -> String {
+        let (phase, reason, message) = match self {
+            Self::NeverStarted {
+                phase,
+                reason,
+                message,
+            }
+            | Self::AllContainersTerminated {
+                phase,
+                reason,
+                message,
+            }
+            | Self::Ambiguous {
+                phase,
+                reason,
+                message,
+            } => (phase.as_str(), reason.as_deref(), message.as_deref()),
+        };
+        match (
+            reason.filter(|value| !value.is_empty()),
+            message.filter(|value| !value.is_empty()),
+        ) {
+            (Some(reason), Some(message)) => {
+                format!("Slot Pod terminated ({phase}: {reason}): {message}")
+            }
+            (Some(reason), None) => format!("Slot Pod terminated ({phase}: {reason})"),
+            (None, Some(message)) => format!("Slot Pod terminated ({phase}): {message}"),
+            (None, None) => {
+                format!("Slot Pod terminated ({phase}); retain claim and home for fenced recovery")
+            }
+        }
+    }
+}
+
+fn pod_phase_is_unknown(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        == Some("Unknown")
+}
+
+fn container_is_positively_terminated(status: &ContainerStatus) -> bool {
+    status.started != Some(true)
+        && status.state.as_ref().is_some_and(|state| {
+            state.running.is_none()
+                && state.waiting.is_none()
+                && state.terminated.as_ref().is_some_and(|terminated| {
+                    terminated.reason.as_deref() != Some("ContainerStatusUnknown")
+                })
+        })
+}
+
+fn container_never_started(status: &ContainerStatus) -> bool {
+    status.started != Some(true)
+        && status.restart_count == 0
+        && status.container_id.as_deref().is_none_or(str::is_empty)
+        && status
+            .state
+            .as_ref()
+            .is_none_or(|state| state.running.is_none() && state.terminated.is_none())
+        && status
+            .last_state
+            .as_ref()
+            .is_none_or(|state| state.running.is_none() && state.terminated.is_none())
+}
+
+fn condition_is_true(pod: &Pod, condition_type: &str) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.conditions.as_ref())
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|condition| condition.type_ == condition_type && condition.status == "True")
+        })
+}
+
+fn classify_terminal_pod(pod: &Pod) -> Option<TerminalPodEvidence> {
+    let status = pod.status.as_ref()?;
+    let phase = status.phase.as_deref()?;
+    if !matches!(phase, "Failed" | "Succeeded") {
+        return None;
+    }
+    let reason = status.reason.clone();
+    let message = status.message.clone();
+    let spec_containers = pod
+        .spec
+        .as_ref()
+        .map(|spec| spec.containers.as_slice())
+        .unwrap_or_default();
+    let spec_init_containers = pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.init_containers.as_deref())
+        .unwrap_or_default();
+    let container_statuses = status.container_statuses.as_deref().unwrap_or_default();
+    let init_statuses = status
+        .init_container_statuses
+        .as_deref()
+        .unwrap_or_default();
+    let ephemeral_ok = status
+        .ephemeral_container_statuses
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .all(|container| {
+            container_is_positively_terminated(container) || container_never_started(container)
+        });
+    let ready_active = condition_is_true(pod, "Ready") || condition_is_true(pod, "ContainersReady");
+
+    if !spec_containers.is_empty() && !ready_active && ephemeral_ok {
+        let all_app_terminated = !container_statuses.is_empty()
+            && container_statuses
+                .iter()
+                .all(container_is_positively_terminated)
+            && spec_containers.iter().all(|spec| {
+                container_statuses.iter().any(|status| {
+                    status.name == spec.name && container_is_positively_terminated(status)
+                })
+            });
+        let all_init_terminated = init_statuses.iter().all(container_is_positively_terminated)
+            && spec_init_containers.iter().all(|spec| {
+                init_statuses.iter().any(|status| {
+                    status.name == spec.name && container_is_positively_terminated(status)
+                })
+            });
+        if all_app_terminated && all_init_terminated {
+            return Some(TerminalPodEvidence::AllContainersTerminated {
+                phase: phase.into(),
+                reason,
+                message,
+            });
+        }
+
+        if phase == "Failed"
+            && !condition_is_true(pod, "Initialized")
+            && container_statuses.iter().all(container_never_started)
+            && init_statuses.iter().all(|container| {
+                container_is_positively_terminated(container) || container_never_started(container)
+            })
+        {
+            let init_failed = init_statuses.iter().any(|container| {
+                container_is_positively_terminated(container)
+                    && container
+                        .state
+                        .as_ref()
+                        .and_then(|state| state.terminated.as_ref())
+                        .is_some_and(|terminated| terminated.exit_code != 0)
+            });
+            let admission_rejected = status.pod_ip.is_none()
+                && status.pod_ips.as_ref().is_none_or(Vec::is_empty)
+                && container_statuses.is_empty()
+                && init_statuses.is_empty()
+                && reason
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty() && value != "NodeLost");
+            if init_failed || admission_rejected {
+                return Some(TerminalPodEvidence::NeverStarted {
+                    phase: phase.into(),
+                    reason,
+                    message,
+                });
+            }
+        }
+    }
+
+    Some(TerminalPodEvidence::Ambiguous {
+        phase: phase.into(),
+        reason,
+        message,
+    })
+}
+
+fn terminal_pod_status(
+    microvm: &MicroVM,
+    pod: &Pod,
+    terminal: &TerminalPodEvidence,
+) -> MicroVMStatus {
+    let now = Utc::now();
+    let reason = "SlotPodTerminal";
+    let message = terminal.message();
+    let binding = microvm.spec.slot.as_ref().expect("bound MicroVM");
+    let previous_transition = microvm
+        .status
+        .as_ref()
+        .filter(|status| status.phase == MicroVMPhase::Failed)
+        .and_then(|status| status.conditions.first())
+        .filter(|condition| {
+            condition.type_ == "Ready" && condition.status == "False" && condition.reason == reason
+        })
+        .map(|condition| condition.last_transition_at.clone());
+    MicroVMStatus {
+        observed_policy_version: microvm.spec.policy_version,
+        runtime_epoch: microvm.spec.runtime_epoch.clone(),
+        phase: MicroVMPhase::Failed,
+        pod_name: Some(binding.name.clone()),
+        pod_uid: Some(binding.pod_uid.clone()),
+        pvc_name: Some(binding.pvc_name.clone()),
+        pod_ip: pod.status.as_ref().and_then(|status| status.pod_ip.clone()),
+        node_name: pod.spec.as_ref().and_then(|spec| spec.node_name.clone()),
+        guest_ready: false,
+        failure_reason: Some(reason.into()),
+        message: Some(message.clone()),
+        ready_at: None,
+        last_activity_at: last_activity_at(microvm),
+        observed_generation: microvm.metadata.generation.unwrap_or_default(),
+        conditions: vec![MicroVMCondition {
+            type_: "Ready".into(),
+            status: "False".into(),
+            reason: reason.into(),
+            message,
+            last_transition_at: previous_transition.unwrap_or_else(|| now.to_rfc3339()),
+        }],
+        ..Default::default()
+    }
+}
+
+fn has_pod_termination_receipt(
+    annotations: &std::collections::BTreeMap<String, String>,
+    pod_uid: Option<&str>,
+) -> bool {
+    match pod_uid {
+        Some(uid) => {
+            annotations.get(STOPPED_POD_ANNOTATION).map(String::as_str) == Some(uid)
+                || annotations.get(TERMINAL_POD_ANNOTATION).map(String::as_str) == Some(uid)
+        }
+        None => {
+            annotations.contains_key(STOPPED_POD_ANNOTATION)
+                || annotations.contains_key(TERMINAL_POD_ANNOTATION)
+        }
+    }
 }
 
 fn status_for(
@@ -951,6 +1277,9 @@ pub async fn prepared_slot(
             pod.uid().as_ref() == Some(pod_uid),
             "slot Pod identity changed"
         );
+        if classify_terminal_pod(&pod).is_some() || pod_phase_is_unknown(&pod) {
+            continue;
+        }
         if !pod
             .status
             .as_ref()
@@ -1166,7 +1495,7 @@ async fn cleanup(context: &ControllerContext, microvm: &MicroVM) -> anyhow::Resu
     let client = &context.client;
     let namespace = &context.namespace;
     let api = Api::<MicroVM>::namespaced(client.clone(), namespace);
-    let unclaimed = if microvm.annotations().contains_key(STOPPED_POD_ANNOTATION) {
+    let unclaimed = if has_pod_termination_receipt(microvm.annotations(), None) {
         false
     } else if let Some(slot) = &microvm.spec.slot {
         release_unclaimed_slot(client, namespace, microvm, slot, context.leader()?).await?
@@ -1174,7 +1503,7 @@ async fn cleanup(context: &ControllerContext, microvm: &MicroVM) -> anyhow::Resu
         false
     };
     ensure!(
-        enrolled || !microvm.annotations().contains_key(STOPPED_POD_ANNOTATION),
+        enrolled || !has_pod_termination_receipt(microvm.annotations(), None),
         "stopped retained home is missing from Ofz; retain it for fenced recovery"
     );
     ensure!(
@@ -1186,22 +1515,38 @@ async fn cleanup(context: &ControllerContext, microvm: &MicroVM) -> anyhow::Resu
         "claimed retained home requires Ofz enrollment before approved removal"
     );
     if !unclaimed && let Some(slot) = &microvm.spec.slot {
-        if microvm.annotations().get(STOPPED_POD_ANNOTATION) != Some(&slot.pod_uid) {
+        if !has_pod_termination_receipt(microvm.annotations(), Some(&slot.pod_uid)) {
             let pod = bound_pod(client, namespace, microvm).await?;
-            let supervisor = SlotClient::new(
-                &context.identity,
-                namespace,
-                &pod,
-                &slot.pvc_uid,
-                &microvm.spec.image,
-            )?;
-            let status = supervisor
-                .stop(&allocation_for(microvm)?, context.leader()?.fence()?)
-                .await?;
-            ensure!(
-                matches!(status.state, SlotState::Stopped { .. }),
-                "VMM termination is not proven; retain owner and disks"
-            );
+            let receipt_annotation = match classify_terminal_pod(&pod) {
+                Some(evidence) if evidence.is_proven_terminated() => TERMINAL_POD_ANNOTATION,
+                Some(evidence) => {
+                    anyhow::bail!(
+                        "slot Pod is terminal ({}) without positive container termination proof; retain owner and disks",
+                        evidence.phase()
+                    );
+                }
+                None => {
+                    ensure!(
+                        !pod_phase_is_unknown(&pod),
+                        "slot Pod phase is Unknown; VMM termination is not proven; retain owner and disks"
+                    );
+                    let supervisor = SlotClient::new(
+                        &context.identity,
+                        namespace,
+                        &pod,
+                        &slot.pvc_uid,
+                        &microvm.spec.image,
+                    )?;
+                    let status = supervisor
+                        .stop(&allocation_for(microvm)?, context.leader()?.fence()?)
+                        .await?;
+                    ensure!(
+                        matches!(status.state, SlotState::Stopped { .. }),
+                        "VMM termination is not proven; retain owner and disks"
+                    );
+                    STOPPED_POD_ANNOTATION
+                }
+            };
             // Persist the receipt before deleting the only process that can prove termination.
             context.leader()?;
             api.patch(
@@ -1209,7 +1554,7 @@ async fn cleanup(context: &ControllerContext, microvm: &MicroVM) -> anyhow::Resu
                 &PatchParams::default(),
                 &Patch::Merge(json!({
                     "metadata": {"resourceVersion": microvm.resource_version(),
-                        "annotations": {STOPPED_POD_ANNOTATION: slot.pod_uid}}
+                        "annotations": {receipt_annotation: slot.pod_uid}}
                 })),
             )
             .await?;
@@ -1440,6 +1785,67 @@ async fn delete_slot_assets(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssetDeletion {
+    Pending,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotMaintenance {
+    Active,
+    Retired,
+}
+
+async fn advance_retirement_assets(
+    client: &Client,
+    namespace: &str,
+    slot: &MicroVMSlot,
+    leadership: &crate::leadership::Guard,
+) -> anyhow::Result<AssetDeletion> {
+    let pods = Api::<Pod>::namespaced(client.clone(), namespace);
+    if let Some(pod) = pods.get_opt(&slot.name).await? {
+        ensure!(
+            pod.uid().as_ref() == Some(&slot.pod_uid),
+            "slot Pod replaced during deletion"
+        );
+        ensure_asset_owner(&pod.metadata, None)?;
+        if pod.metadata.deletion_timestamp.is_none() {
+            leadership.fence()?;
+            pods.delete(&slot.name, &delete_metadata(&pod.metadata)?)
+                .await?;
+        }
+        return Ok(AssetDeletion::Pending);
+    }
+    let homes = Api::<PersistentVolumeClaim>::namespaced(client.clone(), namespace);
+    if let Some(home) = homes.get_opt(&slot.pvc_name).await? {
+        ensure!(
+            home.uid().as_ref() == Some(&slot.pvc_uid),
+            "home replaced during deletion"
+        );
+        ensure_asset_owner(&home.metadata, None)?;
+        if home.metadata.deletion_timestamp.is_none() {
+            leadership.fence()?;
+            homes
+                .delete(&slot.pvc_name, &delete_metadata(&home.metadata)?)
+                .await?;
+        }
+        return Ok(AssetDeletion::Pending);
+    }
+    let secrets = Api::<Secret>::namespaced(client.clone(), namespace);
+    let name = pod::bootstrap_secret_name(&slot.name);
+    if let Some(secret) = secrets.get_opt(&name).await? {
+        ensure_asset_owner(&secret.metadata, None)?;
+        if secret.metadata.deletion_timestamp.is_none() {
+            leadership.fence()?;
+            secrets
+                .delete(&name, &delete_metadata(&secret.metadata)?)
+                .await?;
+        }
+    }
+    Ok(AssetDeletion::Complete)
+}
+
 #[tracing::instrument(
     name = "controller.pool.maintain",
     skip_all,
@@ -1452,13 +1858,20 @@ async fn maintain_pool(context: &ControllerContext) -> anyhow::Result<()> {
     let list = leases
         .list(&ListParams::default().labels(SLOT_SELECTOR))
         .await?;
+    let mut active_slots = list.items.len();
     for lease in &list.items {
         context.leader()?;
-        if let Err(error) = maintain_slot(context, lease).await {
-            tracing::error!(operation = "controller.slot.maintain", slot = lease.name_any(), error = %error, "slot preparation or retirement failed");
+        match maintain_slot(context, lease).await {
+            Ok(SlotMaintenance::Active) => {}
+            Ok(SlotMaintenance::Retired) => {
+                active_slots = active_slots.saturating_sub(1);
+            }
+            Err(error) => {
+                tracing::error!(operation = "controller.slot.maintain", slot = lease.name_any(), error = %error, "slot preparation or retirement failed");
+            }
         }
     }
-    for _ in list.items.len()..SLOT_COUNT {
+    for _ in active_slots..SLOT_COUNT {
         context.leader()?;
         let name = format!("tengri-slot-{}", uuid::Uuid::new_v4().simple());
         let lease = Lease {
@@ -1471,7 +1884,10 @@ async fn maintain_pool(context: &ControllerContext) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn maintain_slot(context: &ControllerContext, lease: &Lease) -> anyhow::Result<()> {
+async fn maintain_slot(
+    context: &ControllerContext,
+    lease: &Lease,
+) -> anyhow::Result<SlotMaintenance> {
     if lease.annotations().contains_key(RETIRING_ANNOTATION) {
         return retire_slot(context, lease).await;
     }
@@ -1495,6 +1911,9 @@ async fn maintain_slot(context: &ControllerContext, lease: &Lease) -> anyhow::Re
                         && owner.controller == Some(true))),
                 "claimed slot Pod ownership changed"
             );
+            if classify_terminal_pod(&pod).is_some() || pod_phase_is_unknown(&pod) {
+                return Ok(SlotMaintenance::Active);
+            }
             let supervisor = pod
                 .spec
                 .as_ref()
@@ -1516,7 +1935,8 @@ async fn maintain_slot(context: &ControllerContext, lease: &Lease) -> anyhow::Re
                 .await?;
             }
         }
-        return prepare_slot(context, lease).await;
+        prepare_slot(context, lease).await?;
+        return Ok(SlotMaintenance::Active);
     }
     if let Some(uid) = lease.annotations().get(POD_UID_ANNOTATION) {
         let pod = Api::<Pod>::namespaced(context.client.clone(), &context.namespace)
@@ -1526,8 +1946,22 @@ async fn maintain_slot(context: &ControllerContext, lease: &Lease) -> anyhow::Re
             pod.uid().as_ref() == Some(uid),
             "prepared slot Pod was replaced"
         );
+        if let Some(terminal) = classify_terminal_pod(&pod) {
+            ensure!(
+                terminal.is_proven_terminated(),
+                "unclaimed slot Pod is terminal ({}) without positive container termination proof; retaining home until fenced",
+                terminal.phase()
+            );
+            ensure_asset_owner(&pod.metadata, None)?;
+            let reserved = reserve_slot_retirement(context, lease).await?;
+            return retire_slot(context, &reserved).await;
+        }
+        ensure!(
+            !pod_phase_is_unknown(&pod),
+            "unclaimed slot Pod phase is Unknown; retaining home until confirmed"
+        );
         if spare_slot_is_starting(&pod) {
-            return Ok(());
+            return Ok(SlotMaintenance::Active);
         }
         let image = lease
             .annotations()
@@ -1560,34 +1994,43 @@ async fn maintain_slot(context: &ControllerContext, lease: &Lease) -> anyhow::Re
                 || matches!(status.state, SlotState::Failed { .. }))
         {
             ensure_asset_owner(&pod.metadata, None)?;
-            let claim = Allocation {
-                microvm_id: lease.name_any(),
-                microvm_uid: lease.uid().context("Lease has no UID")?,
-                epoch: u64::try_from(
-                    lease
-                        .spec
-                        .as_ref()
-                        .and_then(|s| s.lease_transitions)
-                        .unwrap_or_default(),
-                )?
-                .checked_add(1)
-                .context("slot epoch exhausted")?,
-            };
-            let mut reserved = lease.clone();
-            let spec = reserved.spec.get_or_insert_default();
-            spec.holder_identity = Some(serde_json::to_string(&claim)?);
-            spec.lease_transitions = Some(i32::try_from(claim.epoch)?);
-            reserved
-                .annotations_mut()
-                .insert(RETIRING_ANNOTATION.into(), claim.microvm_uid.clone());
-            context.leader()?;
-            let reserved = Api::<Lease>::namespaced(context.client.clone(), &context.namespace)
-                .replace(&lease.name_any(), &PostParams::default(), &reserved)
-                .await?;
+            let reserved = reserve_slot_retirement(context, lease).await?;
             return retire_slot(context, &reserved).await;
         }
     }
-    prepare_slot(context, lease).await
+    prepare_slot(context, lease).await?;
+    Ok(SlotMaintenance::Active)
+}
+
+async fn reserve_slot_retirement(
+    context: &ControllerContext,
+    lease: &Lease,
+) -> anyhow::Result<Lease> {
+    let claim = Allocation {
+        microvm_id: lease.name_any(),
+        microvm_uid: lease.uid().context("Lease has no UID")?,
+        epoch: u64::try_from(
+            lease
+                .spec
+                .as_ref()
+                .and_then(|s| s.lease_transitions)
+                .unwrap_or_default(),
+        )?
+        .checked_add(1)
+        .context("slot epoch exhausted")?,
+    };
+    let mut reserved = lease.clone();
+    let spec = reserved.spec.get_or_insert_default();
+    spec.holder_identity = Some(serde_json::to_string(&claim)?);
+    spec.lease_transitions = Some(i32::try_from(claim.epoch)?);
+    reserved
+        .annotations_mut()
+        .insert(RETIRING_ANNOTATION.into(), claim.microvm_uid.clone());
+    context.leader()?;
+    Api::<Lease>::namespaced(context.client.clone(), &context.namespace)
+        .replace(&lease.name_any(), &PostParams::default(), &reserved)
+        .await
+        .map_err(Into::into)
 }
 
 async fn update_slot_image(
@@ -1666,7 +2109,10 @@ fn spare_slot_is_starting(pod: &Pod) -> bool {
     (0..grace.as_millis() as i64).contains(&now.saturating_sub(started.0.as_millisecond()))
 }
 
-async fn retire_slot(context: &ControllerContext, lease: &Lease) -> anyhow::Result<()> {
+async fn retire_slot(
+    context: &ControllerContext,
+    lease: &Lease,
+) -> anyhow::Result<SlotMaintenance> {
     let leases = Api::<Lease>::namespaced(context.client.clone(), &context.namespace);
     let claim: Allocation = serde_json::from_str(
         lease
@@ -1682,7 +2128,7 @@ async fn retire_slot(context: &ControllerContext, lease: &Lease) -> anyhow::Resu
         "retiring slot claim changed"
     );
     let slot = binding_for(lease, &claim)?;
-    if lease.annotations().get(STOPPED_POD_ANNOTATION) != Some(&slot.pod_uid) {
+    if !has_pod_termination_receipt(lease.annotations(), Some(&slot.pod_uid)) {
         let pod = Api::<Pod>::namespaced(context.client.clone(), &context.namespace)
             .get(&slot.name)
             .await?;
@@ -1691,35 +2137,63 @@ async fn retire_slot(context: &ControllerContext, lease: &Lease) -> anyhow::Resu
             "retiring slot Pod changed"
         );
         ensure_asset_owner(&pod.metadata, None)?;
-        let status = SlotClient::new(
-            &context.identity,
-            &context.namespace,
-            &pod,
-            &slot.pvc_uid,
-            lease
-                .annotations()
-                .get(IMAGE_ANNOTATION)
-                .context("retiring slot has no image")?,
-        )?
-        .stop(&claim, context.leader()?.fence()?)
-        .await?;
-        ensure!(
-            matches!(status.state, SlotState::Stopped { .. }),
-            "prepared VMM stop is unproven"
-        );
+        let receipt_annotation = match classify_terminal_pod(&pod) {
+            Some(evidence) if evidence.is_proven_terminated() => TERMINAL_POD_ANNOTATION,
+            Some(evidence) => {
+                anyhow::bail!(
+                    "retiring slot Pod is terminal ({}) without positive container termination proof; retaining home",
+                    evidence.phase()
+                );
+            }
+            None => {
+                ensure!(
+                    !pod_phase_is_unknown(&pod),
+                    "retiring slot Pod phase is Unknown; retaining home"
+                );
+                let status = SlotClient::new(
+                    &context.identity,
+                    &context.namespace,
+                    &pod,
+                    &slot.pvc_uid,
+                    lease
+                        .annotations()
+                        .get(IMAGE_ANNOTATION)
+                        .context("retiring slot has no image")?,
+                )?
+                .stop(&claim, context.leader()?.fence()?)
+                .await?;
+                ensure!(
+                    matches!(status.state, SlotState::Stopped { .. }),
+                    "prepared VMM stop is unproven"
+                );
+                STOPPED_POD_ANNOTATION
+            }
+        };
         context.leader()?;
-        leases.patch(&slot.name, &PatchParams::default(), &Patch::Merge(json!({
-            "metadata": {"resourceVersion": lease.resource_version(), "annotations": {STOPPED_POD_ANNOTATION: slot.pod_uid}}
-        }))).await?;
+        leases
+            .patch(
+                &slot.name,
+                &PatchParams::default(),
+                &Patch::Merge(json!({
+                    "metadata": {
+                        "resourceVersion": lease.resource_version(),
+                        "annotations": {receipt_annotation: slot.pod_uid}
+                    }
+                })),
+            )
+            .await?;
     }
-    delete_slot_assets(
+    if advance_retirement_assets(
         &context.client,
         &context.namespace,
         &slot,
-        None,
         context.leader()?,
     )
-    .await?;
+    .await?
+        == AssetDeletion::Pending
+    {
+        return Ok(SlotMaintenance::Active);
+    }
     let current = leases.get(&slot.name).await?;
     ensure!(
         current
@@ -1727,14 +2201,14 @@ async fn retire_slot(context: &ControllerContext, lease: &Lease) -> anyhow::Resu
             .as_ref()
             .and_then(|s| s.holder_identity.as_ref())
             == lease.spec.as_ref().and_then(|s| s.holder_identity.as_ref())
-            && current.annotations().get(STOPPED_POD_ANNOTATION) == Some(&slot.pod_uid),
+            && has_pod_termination_receipt(current.annotations(), Some(&slot.pod_uid)),
         "retirement claim changed"
     );
     context.leader()?;
     leases
         .delete(&slot.name, &delete_metadata(&current.metadata)?)
         .await?;
-    Ok(())
+    Ok(SlotMaintenance::Retired)
 }
 
 async fn prepare_slot(context: &ControllerContext, lease: &Lease) -> anyhow::Result<()> {
@@ -3407,5 +3881,604 @@ mod tests {
         let mut other = microvm;
         other.metadata.uid = Some("different-owner".into());
         assert!(ensure_asset_owner(&metadata, Some(&other)).is_err());
+    }
+
+    async fn counting_supervisor() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{Router, routing::any};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let router = Router::new().fallback(any(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { axum::http::StatusCode::SERVICE_UNAVAILABLE }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (port, calls, task)
+    }
+
+    fn slot_pod_spec() -> serde_json::Value {
+        json!({
+            "initContainers": [{"name": "guest-artifacts", "image": "guest-image"}],
+            "containers": [
+                {"name": "supervisor", "image": "runtime-image"},
+                {"name": "runner", "image": "runtime-image"}
+            ]
+        })
+    }
+
+    fn spare_lease_json(uid: &str, rv: &str) -> serde_json::Value {
+        json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {
+                "name": "slot-test",
+                "uid": uid,
+                "resourceVersion": rv,
+                "annotations": {
+                    POD_UID_ANNOTATION: "original-pod",
+                    HOME_NAME_ANNOTATION: "original-home",
+                    HOME_UID_ANNOTATION: "original-pvc",
+                    IMAGE_ANNOTATION: "guest-image"
+                }
+            },
+            "spec": {"leaseTransitions": 1}
+        })
+    }
+
+    #[test]
+    fn terminal_pod_classification_distinguishes_proven_termination_from_ambiguous_states() {
+        let admission_rejected: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "slot-test", "uid": "original-pod"},
+            "spec": slot_pod_spec(),
+            "status": {
+                "phase": "Failed",
+                "reason": "UnexpectedAdmissionError",
+                "message": "Allocate failed due to no healthy devices present",
+                "conditions": [{"type": "PodScheduled", "status": "True"}]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            classify_terminal_pod(&admission_rejected),
+            Some(TerminalPodEvidence::NeverStarted { .. })
+        ));
+
+        let init_failed: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "slot-test", "uid": "original-pod"},
+            "spec": slot_pod_spec(),
+            "status": {
+                "phase": "Failed",
+                "podIP": "127.0.0.1",
+                "initContainerStatuses": [{
+                    "name": "guest-artifacts",
+                    "image": "guest-image",
+                    "imageID": "guest-image",
+                    "ready": false,
+                    "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 1, "reason": "Error"}}
+                }],
+                "containerStatuses": [
+                    {"name": "supervisor", "image": "runtime-image", "imageID": "", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "PodInitializing"}}},
+                    {"name": "runner", "image": "runtime-image", "imageID": "", "ready": false, "restartCount": 0, "state": {"waiting": {"reason": "PodInitializing"}}}
+                ]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            classify_terminal_pod(&init_failed),
+            Some(TerminalPodEvidence::NeverStarted { .. })
+        ));
+
+        let all_terminated: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "slot-test", "uid": "original-pod"},
+            "spec": slot_pod_spec(),
+            "status": {
+                "phase": "Failed",
+                "reason": "UnexpectedAdmissionError",
+                "podIP": "127.0.0.1",
+                "initContainerStatuses": [{
+                    "name": "guest-artifacts",
+                    "image": "guest-image",
+                    "imageID": "guest-image",
+                    "ready": false,
+                    "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}
+                }],
+                "containerStatuses": [
+                    {"name": "supervisor", "image": "runtime-image", "imageID": "runtime-image", "ready": false, "restartCount": 0, "started": false, "state": {"terminated": {"exitCode": 137, "reason": "Error"}}},
+                    {"name": "runner", "image": "runtime-image", "imageID": "runtime-image", "ready": false, "restartCount": 0, "started": false, "state": {"terminated": {"exitCode": 137, "reason": "Error"}}}
+                ]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            classify_terminal_pod(&all_terminated),
+            Some(TerminalPodEvidence::AllContainersTerminated { .. })
+        ));
+
+        for ambiguous in [
+            // Bare Failed without container proof or kubelet rejection reason.
+            json!({"metadata": {"name": "slot-test"}, "spec": slot_pod_spec(), "status": {"phase": "Failed"}}),
+            // Previously had a podIP/sandbox without terminated container statuses.
+            json!({"metadata": {"name": "slot-test"}, "spec": slot_pod_spec(), "status": {"phase": "Failed", "reason": "UnexpectedAdmissionError", "podIP": "127.0.0.1"}}),
+            // ContainerStatusUnknown is not positive termination proof.
+            json!({
+                "metadata": {"name": "slot-test"},
+                "spec": slot_pod_spec(),
+                "status": {
+                    "phase": "Failed",
+                    "initContainerStatuses": [{"name": "guest-artifacts", "image": "guest-image", "imageID": "guest-image", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}],
+                    "containerStatuses": [
+                        {"name": "supervisor", "image": "runtime-image", "imageID": "runtime-image", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 137, "reason": "Error"}}},
+                        {"name": "runner", "image": "runtime-image", "imageID": "runtime-image", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 137, "reason": "ContainerStatusUnknown"}}}
+                    ]
+                }
+            }),
+            // Runner still reports running despite Failed phase.
+            json!({
+                "metadata": {"name": "slot-test"},
+                "spec": slot_pod_spec(),
+                "status": {
+                    "phase": "Failed",
+                    "initContainerStatuses": [{"name": "guest-artifacts", "image": "guest-image", "imageID": "guest-image", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}],
+                    "containerStatuses": [
+                        {"name": "supervisor", "image": "runtime-image", "imageID": "runtime-image", "ready": false, "restartCount": 0, "state": {"terminated": {"exitCode": 137, "reason": "Error"}}},
+                        {"name": "runner", "image": "runtime-image", "imageID": "runtime-image", "ready": false, "restartCount": 0, "started": true, "state": {"running": {}}}
+                    ]
+                }
+            }),
+        ] {
+            let pod: Pod = serde_json::from_value(ambiguous).unwrap();
+            assert!(matches!(
+                classify_terminal_pod(&pod),
+                Some(TerminalPodEvidence::Ambiguous { .. })
+            ));
+        }
+
+        let unknown: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "slot-test"},
+            "spec": slot_pod_spec(),
+            "status": {"phase": "Unknown"}
+        }))
+        .unwrap();
+        assert!(classify_terminal_pod(&unknown).is_none());
+        assert!(pod_phase_is_unknown(&unknown));
+    }
+
+    #[tokio::test]
+    async fn claimed_terminal_pod_publishes_slot_pod_terminal_without_contacting_supervisor() {
+        use std::sync::atomic::Ordering;
+
+        let (port, supervisor_calls, server) = counting_supervisor().await;
+        let mut microvm = agent();
+        microvm.status = Some(MicroVMStatus {
+            phase: MicroVMPhase::Ready,
+            pod_uid: Some("original-pod".into()),
+            pvc_name: Some("original-home".into()),
+            guest_ready: true,
+            ..Default::default()
+        });
+        let allocation = allocation_for(&microvm).unwrap();
+        let lease = json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {
+                "name": "slot-test",
+                "annotations": {
+                    POD_UID_ANNOTATION: "original-pod",
+                    HOME_UID_ANNOTATION: "original-pvc",
+                    HOME_NAME_ANNOTATION: "original-home"
+                }
+            },
+            "spec": {"holderIdentity": serde_json::to_string(&allocation).unwrap()}
+        });
+        let terminal_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "slot-test",
+                "uid": "original-pod",
+                "resourceVersion": "15",
+                "ownerReferences": [{
+                    "apiVersion": "runtime.proompteng.ai/v1alpha1",
+                    "kind": "MicroVM",
+                    "name": allocation.microvm_id,
+                    "uid": allocation.microvm_uid,
+                    "controller": true
+                }]
+            },
+            "spec": slot_pod_spec(),
+            "status": {
+                "phase": "Failed",
+                "reason": "UnexpectedAdmissionError",
+                "message": "Allocate failed due to no healthy devices present",
+                "podIP": "127.0.0.1"
+            }
+        });
+        let mut expected_updated = microvm.clone();
+        let expected_status = terminal_pod_status(
+            &microvm,
+            &serde_json::from_value(terminal_pod.clone()).unwrap(),
+            &classify_terminal_pod(&serde_json::from_value(terminal_pod.clone()).unwrap()).unwrap(),
+        );
+        expected_updated.status = Some(expected_status);
+
+        let (client, pending) = mock(vec![
+            get(
+                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                lease.clone(),
+            ),
+            get(
+                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                lease.clone(),
+            ),
+            get(
+                "/api/v1/namespaces/tengri/pods/slot-test",
+                terminal_pod.clone(),
+            ),
+            get(
+                "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test",
+                json!(microvm),
+            ),
+            Exchange {
+                method: Method::PATCH,
+                path: "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test/status",
+                code: 200,
+                response: json!(expected_updated),
+                body: None,
+            },
+            // maintain_slot on the claimed terminal Pod must skip in-place image upgrade.
+            get("/api/v1/namespaces/tengri/pods/slot-test", terminal_pod),
+        ]);
+        let mut context = context(client);
+        context.identity = WorkloadIdentity::Fixture(port);
+        context.runtime_image = Arc::from("new-runtime-image");
+        context.authorization = crate::authz::WorkspaceAuthorization::ControlledFixture(Arc::new(
+            std::sync::atomic::AtomicU8::new(6),
+        ));
+
+        let updated = converge(&context, &microvm, context.leader().unwrap())
+            .await
+            .unwrap();
+        let status = updated.status.as_ref().unwrap();
+        assert_eq!(status.phase, MicroVMPhase::Failed);
+        assert!(!status.guest_ready);
+        assert_eq!(status.failure_reason.as_deref(), Some("SlotPodTerminal"));
+        assert_eq!(status.conditions[0].status, "False");
+        assert_eq!(status.conditions[0].reason, "SlotPodTerminal");
+        assert_eq!(updated.spec.slot, microvm.spec.slot);
+        assert_eq!(updated.spec.runtime_epoch, microvm.spec.runtime_epoch);
+        assert_eq!(updated.finalizers(), microvm.finalizers());
+
+        // Claimed Pod in phase=Unknown returns transient Unavailable without calling supervisor.
+        let unknown_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "slot-test", "uid": "original-pod", "resourceVersion": "16"},
+            "spec": slot_pod_spec(),
+            "status": {"phase": "Unknown", "podIP": "127.0.0.1"}
+        });
+        let (unknown_client, unknown_pending) = mock(vec![
+            get(
+                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                lease.clone(),
+            ),
+            get(
+                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                lease.clone(),
+            ),
+            get("/api/v1/namespaces/tengri/pods/slot-test", unknown_pod),
+        ]);
+        let mut unknown_context = self::context(unknown_client);
+        unknown_context.identity = WorkloadIdentity::Fixture(port);
+        unknown_context.authorization = crate::authz::WorkspaceAuthorization::ControlledFixture(
+            Arc::new(std::sync::atomic::AtomicU8::new(6)),
+        );
+        let unknown_err = converge(
+            &unknown_context,
+            &microvm,
+            unknown_context.leader().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        let unknown_status = failure_status(&microvm, &unknown_err);
+        assert_eq!(unknown_status.conditions[0].status, "Unknown");
+        assert_eq!(unknown_status.conditions[0].reason, "ReconcileUnavailable");
+        assert!(unknown_pending.lock().unwrap().is_empty());
+
+        let claimed_lease: Lease = serde_json::from_value(lease).unwrap();
+        assert_eq!(
+            maintain_slot(&context, &claimed_lease).await.unwrap(),
+            SlotMaintenance::Active
+        );
+        assert_eq!(supervisor_calls.load(Ordering::SeqCst), 0);
+        assert!(pending.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unclaimed_terminal_spare_retires_across_reconciles_without_supervisor_and_handles_csi_ebusy()
+     {
+        use std::sync::atomic::Ordering;
+
+        let (port, supervisor_calls, server) = counting_supervisor().await;
+        for pod_status in [
+            json!({
+                "phase": "Failed",
+                "reason": "UnexpectedAdmissionError",
+                "message": "Allocate failed due to no healthy devices present",
+                "conditions": [{"type": "PodScheduled", "status": "True"}]
+            }),
+            json!({
+                "phase": "Failed",
+                "reason": "UnexpectedAdmissionError",
+                "podIP": "127.0.0.1",
+                "initContainerStatuses": [{
+                    "name": "guest-artifacts",
+                    "image": "guest-image",
+                    "imageID": "guest-image",
+                    "ready": false,
+                    "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}
+                }],
+                "containerStatuses": [
+                    {"name": "supervisor", "image": "runtime-image", "imageID": "runtime-image", "ready": false, "restartCount": 0, "started": false, "state": {"terminated": {"exitCode": 137, "reason": "Error"}}},
+                    {"name": "runner", "image": "runtime-image", "imageID": "runtime-image", "ready": false, "restartCount": 0, "started": false, "state": {"terminated": {"exitCode": 137, "reason": "Error"}}}
+                ]
+            }),
+        ] {
+            let lease_uid = "22222222-2222-4222-8222-222222222222";
+            let lease: Lease = serde_json::from_value(spare_lease_json(lease_uid, "20")).unwrap();
+            let retirement_claim = Allocation {
+                microvm_id: "slot-test".into(),
+                microvm_uid: lease_uid.into(),
+                epoch: 2,
+            };
+            let mut reserved = spare_lease_json(lease_uid, "21");
+            reserved["spec"]["holderIdentity"] =
+                json!(serde_json::to_string(&retirement_claim).unwrap());
+            reserved["spec"]["leaseTransitions"] = json!(2);
+            reserved["metadata"]["annotations"][RETIRING_ANNOTATION] = json!(lease_uid);
+            let mut recorded = reserved.clone();
+            recorded["metadata"]["resourceVersion"] = json!("22");
+            recorded["metadata"]["annotations"][TERMINAL_POD_ANNOTATION] = json!("original-pod");
+
+            let pod = json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "slot-test", "uid": "original-pod", "resourceVersion": "30"},
+                "spec": slot_pod_spec(),
+                "status": pod_status
+            });
+            let mut terminating_pod = pod.clone();
+            terminating_pod["metadata"]["deletionTimestamp"] = json!("2026-11-29T00:00:00Z");
+
+            let home = json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": "original-home", "uid": "original-pvc", "resourceVersion": "40"}
+            });
+            let secret = json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "slot-test-bootstrap", "uid": "secret-uid", "resourceVersion": "50"}
+            });
+
+            let (client, pending) = mock(vec![
+                // Pass 1: discover terminal spare, CAS Lease retirement, record TERMINAL_POD_ANNOTATION, issue Pod DELETE, return Active (non-blocking).
+                get("/api/v1/namespaces/tengri/pods/slot-test", pod.clone()),
+                Exchange {
+                    method: Method::PUT,
+                    path: "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                    code: 200,
+                    response: reserved.clone(),
+                    body: None,
+                },
+                get("/api/v1/namespaces/tengri/pods/slot-test", pod.clone()),
+                Exchange {
+                    method: Method::PATCH,
+                    path: "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                    code: 200,
+                    response: recorded.clone(),
+                    body: Some(json!({
+                        "metadata": {
+                            "resourceVersion": "21",
+                            "annotations": {TERMINAL_POD_ANNOTATION: "original-pod"}
+                        }
+                    })),
+                },
+                get("/api/v1/namespaces/tengri/pods/slot-test", pod.clone()),
+                Exchange {
+                    method: Method::DELETE,
+                    path: "/api/v1/namespaces/tengri/pods/slot-test",
+                    code: 200,
+                    response: terminating_pod.clone(),
+                    body: Some(
+                        json!({"preconditions": {"resourceVersion": "30", "uid": "original-pod"}}),
+                    ),
+                },
+                // Pass 2 (CSI EBUSY): Pod still has deletionTimestamp; must NOT re-delete Pod or touch PVC/Secret/Lease.
+                get("/api/v1/namespaces/tengri/pods/slot-test", terminating_pod),
+                // Pass 3 (replay after Pod disappears): delete PVC with preconditions and wait until PVC is gone.
+                missing("/api/v1/namespaces/tengri/pods/slot-test"),
+                get(
+                    "/api/v1/namespaces/tengri/persistentvolumeclaims/original-home",
+                    home.clone(),
+                ),
+                Exchange {
+                    method: Method::DELETE,
+                    path: "/api/v1/namespaces/tengri/persistentvolumeclaims/original-home",
+                    code: 200,
+                    response: home,
+                    body: Some(
+                        json!({"preconditions": {"resourceVersion": "40", "uid": "original-pvc"}}),
+                    ),
+                },
+                // Pass 4 (replay after PVC disappears): delete Secret and Lease with preconditions, return Retired.
+                missing("/api/v1/namespaces/tengri/pods/slot-test"),
+                missing("/api/v1/namespaces/tengri/persistentvolumeclaims/original-home"),
+                get(
+                    "/api/v1/namespaces/tengri/secrets/slot-test-bootstrap",
+                    secret.clone(),
+                ),
+                Exchange {
+                    method: Method::DELETE,
+                    path: "/api/v1/namespaces/tengri/secrets/slot-test-bootstrap",
+                    code: 200,
+                    response: secret,
+                    body: Some(
+                        json!({"preconditions": {"resourceVersion": "50", "uid": "secret-uid"}}),
+                    ),
+                },
+                get(
+                    "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                    recorded.clone(),
+                ),
+                Exchange {
+                    method: Method::DELETE,
+                    path: "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                    code: 200,
+                    response: recorded.clone(),
+                    body: Some(
+                        json!({"preconditions": {"resourceVersion": "22", "uid": lease_uid}}),
+                    ),
+                },
+            ]);
+            let mut context = context(client);
+            context.identity = WorkloadIdentity::Fixture(port);
+
+            assert_eq!(
+                maintain_slot(&context, &lease).await.unwrap(),
+                SlotMaintenance::Active
+            );
+            let recorded_lease: Lease = serde_json::from_value(recorded).unwrap();
+            assert!(
+                !recorded_lease
+                    .annotations()
+                    .contains_key(STOPPED_POD_ANNOTATION)
+            );
+            assert_eq!(
+                recorded_lease
+                    .annotations()
+                    .get(TERMINAL_POD_ANNOTATION)
+                    .map(String::as_str),
+                Some("original-pod")
+            );
+            assert_eq!(
+                maintain_slot(&context, &recorded_lease).await.unwrap(),
+                SlotMaintenance::Active
+            );
+            assert_eq!(
+                maintain_slot(&context, &recorded_lease).await.unwrap(),
+                SlotMaintenance::Active
+            );
+            assert_eq!(
+                maintain_slot(&context, &recorded_lease).await.unwrap(),
+                SlotMaintenance::Retired
+            );
+            assert!(pending.lock().unwrap().is_empty());
+        }
+        assert_eq!(supervisor_calls.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_unknown_missing_replaced_and_conflicting_terminal_spares_keep_home_protected()
+     {
+        use std::sync::atomic::Ordering;
+
+        let (port, supervisor_calls, server) = counting_supervisor().await;
+        let lease_uid = "22222222-2222-4222-8222-222222222222";
+        let lease: Lease = serde_json::from_value(spare_lease_json(lease_uid, "20")).unwrap();
+
+        // 1. Unknown phase, 404 missing Pod, ambiguous Failed Pod, replaced UID: all fail closed with zero supervisor calls.
+        for exchange in [
+            get(
+                "/api/v1/namespaces/tengri/pods/slot-test",
+                json!({"metadata": {"name": "slot-test", "uid": "original-pod"}, "spec": slot_pod_spec(), "status": {"phase": "Unknown", "podIP": "127.0.0.1"}}),
+            ),
+            missing("/api/v1/namespaces/tengri/pods/slot-test"),
+            get(
+                "/api/v1/namespaces/tengri/pods/slot-test",
+                json!({"metadata": {"name": "slot-test", "uid": "original-pod"}, "spec": slot_pod_spec(), "status": {"phase": "Failed", "reason": "UnexpectedAdmissionError", "podIP": "127.0.0.1"}}),
+            ),
+            get(
+                "/api/v1/namespaces/tengri/pods/slot-test",
+                json!({"metadata": {"name": "slot-test", "uid": "replaced-pod"}, "spec": slot_pod_spec(), "status": {"phase": "Failed", "reason": "UnexpectedAdmissionError"}}),
+            ),
+        ] {
+            let (client, pending) = mock(vec![exchange]);
+            let mut context = context(client);
+            context.identity = WorkloadIdentity::Fixture(port);
+            assert!(maintain_slot(&context, &lease).await.is_err());
+            assert!(pending.lock().unwrap().is_empty());
+        }
+
+        // 2. Concurrent claim CAS (409 on Lease replace) stops before any Pod or PVC deletion.
+        let (client, pending) = mock(vec![
+            get(
+                "/api/v1/namespaces/tengri/pods/slot-test",
+                json!({
+                    "metadata": {"name": "slot-test", "uid": "original-pod", "resourceVersion": "30"},
+                    "spec": slot_pod_spec(),
+                    "status": {"phase": "Failed", "reason": "UnexpectedAdmissionError"}
+                }),
+            ),
+            Exchange {
+                method: Method::PUT,
+                path: "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                code: 409,
+                response: json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "Conflict", "message": "claimed concurrently", "code": 409}),
+                body: None,
+            },
+        ]);
+        let mut context = context(client);
+        context.identity = WorkloadIdentity::Fixture(port);
+        assert!(maintain_slot(&context, &lease).await.is_err());
+        assert!(pending.lock().unwrap().is_empty());
+
+        // 3. Candidate selection skips terminal and Unknown Pods before constructing SlotClient.
+        let (client, pending) = mock(vec![
+            get(
+                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases",
+                json!({"metadata": {}, "items": [spare_lease_json(lease_uid, "20")]}),
+            ),
+            get(
+                "/api/v1/namespaces/tengri/pods/slot-test",
+                json!({
+                    "metadata": {"name": "slot-test", "uid": "original-pod"},
+                    "spec": slot_pod_spec(),
+                    "status": {
+                        "phase": "Failed",
+                        "reason": "UnexpectedAdmissionError",
+                        "podIP": "127.0.0.1",
+                        "conditions": [{"type": "Ready", "status": "True"}]
+                    }
+                }),
+            ),
+        ]);
+        let candidate = prepared_slot(
+            &client,
+            "tengri",
+            "guest-image",
+            &WorkloadIdentity::Fixture(port),
+        )
+        .await;
+        assert!(
+            candidate
+                .unwrap_err()
+                .downcast_ref::<NoPreparedSlot>()
+                .is_some()
+        );
+        assert!(pending.lock().unwrap().is_empty());
+
+        assert_eq!(supervisor_calls.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 }
