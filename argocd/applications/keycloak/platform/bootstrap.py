@@ -14,6 +14,8 @@ MASTER_REALM_NAME = "master"
 BROWSER_FLOW_ALIAS = "platform-browser"
 FORMS_SUBFLOW_ALIAS = "platform-forms"
 VERIFICATION_SUBFLOW_ALIAS = "platform-user-verification"
+VERIFY_METHODS_SUBFLOW_ALIAS = "platform-verify-methods"
+PASSKEY_SKIP_CONFIG_ALIAS = "platform-skip-if-passkey"
 MASTER_BROKER_FLOW_ALIAS = "proompteng-broker-login"
 MASTER_IDP_ALIAS = "proompteng"
 MASTER_ADMIN_CLIENT_ID = "keycloak-master-admin"
@@ -166,6 +168,10 @@ def build_client_doc(spec: dict, secret: str) -> dict:
 
 def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
     """Create platform-browser flow with 1-click Passkey hero, touch-only YubiKey, and password fallback."""
+    expected_skip_config = {
+        "credentials": "webauthn-passwordless",
+        "included": "false",
+    }
     flows = {
         flow["alias"]: flow
         for flow in request("GET", realm_path + "/authentication/flows", token)
@@ -185,12 +191,32 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
             ("auth-cookie", "ALTERNATIVE"),
             (FORMS_SUBFLOW_ALIAS, "ALTERNATIVE"),
             ("auth-username-form", "REQUIRED"),
-            (VERIFICATION_SUBFLOW_ALIAS, "REQUIRED"),
+            (VERIFICATION_SUBFLOW_ALIAS, "CONDITIONAL"),
+            ("conditional-credential", "REQUIRED"),
+            (VERIFY_METHODS_SUBFLOW_ALIAS, "REQUIRED"),
             ("webauthn-authenticator", "ALTERNATIVE"),
             ("auth-password-form", "ALTERNATIVE"),
         ]
         if actual_sequence == expected_sequence:
-            return
+            cond_exec = next(
+                (e for e in existing_execs if e.get("providerId") == "conditional-credential"),
+                None,
+            )
+            config_id = cond_exec.get("authenticationConfig") if cond_exec else None
+            if config_id:
+                cfg_doc = request(
+                    "GET",
+                    realm_path + f"/authentication/config/{urllib.parse.quote(config_id, safe='')}",
+                    token,
+                    expected=(200, 404),
+                )
+                cfg = cfg_doc.get("config") if cfg_doc else None
+                if (
+                    cfg
+                    and cfg.get("credentials") == "webauthn-passwordless"
+                    and cfg.get("included", "false") == "false"
+                ):
+                    return
         # Rebuild stale or partial custom flow cleanly after temporarily switching browserFlow.
         realm_doc = request("GET", realm_path, token)
         if realm_doc.get("browserFlow") == BROWSER_FLOW_ALIAS:
@@ -213,7 +239,7 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
         expected=(201,),
     )
 
-    def add_exec(flow_alias: str, provider: str, requirement: str) -> None:
+    def add_exec(flow_alias: str, provider: str, requirement: str) -> dict:
         encoded = urllib.parse.quote(flow_alias, safe="")
         request(
             "POST",
@@ -236,6 +262,7 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
             target,
             expected=(204,),
         )
+        return target
 
     def add_subflow(parent_alias: str, subflow_alias: str, description: str, requirement: str) -> None:
         encoded = urllib.parse.quote(parent_alias, safe="")
@@ -277,11 +304,29 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
     add_subflow(
         FORMS_SUBFLOW_ALIAS,
         VERIFICATION_SUBFLOW_ALIAS,
+        "Verify credential unless first-page passkey already authenticated",
+        "CONDITIONAL",
+    )
+    cond_target = add_exec(VERIFICATION_SUBFLOW_ALIAS, "conditional-credential", "REQUIRED")
+    request(
+        "POST",
+        realm_path
+        + f"/authentication/executions/{urllib.parse.quote(cond_target['id'], safe='')}/config",
+        token,
+        {
+            "alias": PASSKEY_SKIP_CONFIG_ALIAS,
+            "config": expected_skip_config,
+        },
+        expected=(201,),
+    )
+    add_subflow(
+        VERIFICATION_SUBFLOW_ALIAS,
+        VERIFY_METHODS_SUBFLOW_ALIAS,
         "Touch-only security key or password verification",
         "REQUIRED",
     )
-    add_exec(VERIFICATION_SUBFLOW_ALIAS, "webauthn-authenticator", "ALTERNATIVE")
-    add_exec(VERIFICATION_SUBFLOW_ALIAS, "auth-password-form", "ALTERNATIVE")
+    add_exec(VERIFY_METHODS_SUBFLOW_ALIAS, "webauthn-authenticator", "ALTERNATIVE")
+    add_exec(VERIFY_METHODS_SUBFLOW_ALIAS, "auth-password-form", "ALTERNATIVE")
 
 
 def reconcile_master_admin_broker(
