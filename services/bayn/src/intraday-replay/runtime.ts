@@ -175,7 +175,9 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       yield* makeJevBatchStore.pipe(Effect.provideService(JevEvaluationStore, jevEvaluations)),
     )
     const jevPositions = yield* makeJevPositionStore
-    const riskPolicy = yield* Effect.fromResult(strategyExecutionRiskPolicy(identity.accountId, input.strategy))
+    const riskPolicy = yield* Effect.fromResult(
+      strategyExecutionRiskPolicy(identity.accountId, input.strategy, identity.environment),
+    )
     const plan = {
       schemaVersion: 'bayn.research-execution-plan.v1' as const,
       activation: {
