@@ -215,13 +215,15 @@ test('shares a real persistent Chromium browser between the desktop and CUA @bro
   await expect.poll(async () => (await state()).submitted?.message).toBe('Human input works')
   await frame.getByRole('button', { name: 'Let agent use browser', exact: true }).click()
   await expect(frame.getByRole('button', { name: 'Take control', exact: true })).toBeVisible()
-  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const desktopOrigin = new URL(page.url()).origin
+  await context.grantPermissions(['clipboard-write'], { origin: desktopOrigin })
   await page.evaluate(() => navigator.clipboard.writeText('Clipboard input works'))
   await page.keyboard.press(`${modifier}+a`)
   await page.keyboard.press(`${modifier}+v`)
   await expect.poll(async () => (await state()).input?.message).toBe('Clipboard input works')
   await page.keyboard.press('Enter')
   await expect.poll(async () => (await state()).submitted?.message).toBe('Clipboard input works')
+  await context.grantPermissions(['clipboard-read'], { origin: desktopOrigin })
   await page.evaluate(() => navigator.clipboard.writeText('Host clipboard before guest copy'))
   await page.keyboard.press(`${modifier}+a`)
   await page.keyboard.type('Copied from guest Chrome')
@@ -241,6 +243,28 @@ test('shares a real persistent Chromium browser between the desktop and CUA @bro
   const bytes = Buffer.from(image.data, 'base64')
   expect(bytes.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
   await testInfo.attach('agent-sees-shared-chromium', { body: bytes, contentType: 'image/png' })
+
+  const passwordUrl = `http://127.0.0.1:8080/_test/site?password=1&run=${Date.now()}`
+  const passwordPage = await computer({ action: 'navigate', url: passwordUrl })
+  expect(passwordPage.isError, JSON.stringify(passwordPage.content)).not.toBe(true)
+  await expect.poll(async () => (await state()).loaded).toMatchObject({ url: passwordUrl, inputType: 'password' })
+  await canvas.focus()
+  await expect(
+    frame.locator('#screen').evaluate(async () => {
+      try {
+        await navigator.clipboard.readText()
+        return null
+      } catch (error) {
+        return (error as DOMException).name
+      }
+    }),
+  ).resolves.toBe('NotAllowedError')
+  const testPassword = 'fixture-only 密碼! ☕'
+  await page.evaluate((text) => navigator.clipboard.writeText(text), testPassword)
+  await page.keyboard.press(`${modifier}+v`)
+  await expect.poll(async () => (await state()).input?.message).toBe(testPassword)
+  await expect(frame.locator('#status')).toBeHidden()
+
   const agentUrl = `http://127.0.0.1:8080/_test/site?agent=1&language=世界&run=${Date.now()}`
   const navigated = await computer({ action: 'navigate', url: agentUrl })
   expect(navigated.isError, JSON.stringify(navigated.content)).not.toBe(true)
