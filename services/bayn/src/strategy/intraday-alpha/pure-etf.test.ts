@@ -48,7 +48,7 @@ const halfDay = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(
 test('native v3 decision funds only whole-share QQQ/SMH orders at 25 bp and preserves the exact policy identity', async () => {
   const { document, jevCalls, riskPolicy } = await nativeAlphaDecisionFixture({
     pureEtf: true,
-    snapshot: { minutesFromOpen: 30, profiles: regular, quoteSpreadBps: 6 },
+    snapshot: { minutesFromOpen: 30, profiles: regular, quoteSpreadBps: 6, nanosecondOpeningBarTimestamp: true },
   })
   const target = document.strategyDecision
   if (target?.schemaVersion !== 'bayn.intraday-alpha-target.v3') throw new Error('Missing v3 target')
