@@ -1079,20 +1079,17 @@ impl MicroVmControlPlane for ControlPlane {
                 .collect::<Result<Vec<_>, _>>()?,
         };
         if !request.images.is_empty() {
-            match crate::runs::read(
-                &principal,
-                &input.id,
-                Some(crate::runs::input_digest(&input)?),
-            )
-            .await
-            {
-                Ok(snapshot) => return Ok(Response::new(codex_run(snapshot)?)),
-                Err(error)
-                    if matches!(
-                        error.code(),
-                        tonic::Code::Unavailable | tonic::Code::NotFound
-                    ) => {}
-                Err(error) => return Err(error),
+            let digest = crate::runs::input_digest(&input)?;
+            match crate::runs::preflight_read(&principal, &input.id, digest.clone()).await? {
+                crate::runs::reader::SnapshotLookup::Found(snapshot) => {
+                    return Ok(Response::new(codex_run(snapshot)?));
+                }
+                crate::runs::reader::SnapshotLookup::Pending => {
+                    let snapshot =
+                        crate::runs::read_committed(&principal, &input.id, digest).await?;
+                    return Ok(Response::new(codex_run(snapshot)?));
+                }
+                crate::runs::reader::SnapshotLookup::NotFound => {}
             }
             let guest = self
                 .guest(&principal, &request.agent_id, &request.thread_id)

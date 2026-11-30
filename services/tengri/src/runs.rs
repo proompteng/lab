@@ -21,13 +21,35 @@ const STATUS_RECOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 // Leave room for ingress authorization within the BFF's 130-second RPC deadline.
 const ADMISSION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 
+enum StatusOutcome<T> {
+    Ready(T),
+    Pending,
+}
+
 async fn recover_status<T, F, Fut>(operation: &'static str, mut request: F) -> Result<T, Status>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, Status>>,
 {
-    tokio::time::timeout(STATUS_RECOVERY_TIMEOUT, async {
-        let mut backoff = Duration::from_millis(100);
+    recover_status_outcome(operation, || {
+        let future = request();
+        async move { future.await.map(StatusOutcome::Ready) }
+    })
+    .await
+}
+
+async fn recover_status_outcome<T, F, Fut>(
+    operation: &'static str,
+    mut request: F,
+) -> Result<T, Status>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<StatusOutcome<T>, Status>>,
+{
+    let mut last_pending = false;
+    let mut last_transient_error: Option<Status> = None;
+    let result = tokio::time::timeout(STATUS_RECOVERY_TIMEOUT, async {
+        let mut backoff = Duration::from_millis(25);
         loop {
             let response = request();
             tokio::pin!(response);
@@ -40,7 +62,11 @@ where
                     }
                 };
             match result {
-                Ok(value) => return Ok(value),
+                Ok(StatusOutcome::Ready(value)) => return Ok(value),
+                Ok(StatusOutcome::Pending) => {
+                    last_pending = true;
+                    last_transient_error = None;
+                }
                 Err(error)
                     if !matches!(
                         error.code(),
@@ -49,18 +75,33 @@ where
                 {
                     return Err(error);
                 }
-                Err(_) => {}
+                Err(error) => {
+                    last_pending = false;
+                    last_transient_error = Some(error);
+                }
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(1));
         }
     })
-    .await
-    .map_err(|_| {
-        crate::metrics::global().record_run_read_failure();
-        tracing::warn!(operation, "durable run read recovery timed out");
-        Status::unavailable("durable run status recovery timed out")
-    })?
+    .await;
+    match result {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            crate::metrics::global().record_run_read_failure();
+            if last_pending {
+                tracing::warn!(operation, "durable run snapshot remains pending");
+                Err(Status::unavailable(
+                    "durable run admission is still pending; retry the same operation",
+                ))
+            } else {
+                tracing::warn!(operation, "durable run read recovery timed out");
+                Err(last_transient_error.unwrap_or_else(|| {
+                    Status::unavailable("durable run status recovery timed out")
+                }))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -334,7 +375,7 @@ pub(crate) async fn submit(
                 .into_body()
                 .map_err(client_error)
         },
-        || read(&principal, &input.id, Some(digest.clone())),
+        || read_committed(&principal, &input.id, digest.clone()),
     )
     .await
 }
@@ -393,22 +434,93 @@ fn require_transient_admission(error: Status) -> Result<(), Status> {
     }
 }
 
+pub(crate) async fn preflight_read(
+    principal: &Principal,
+    id: &str,
+    digest: String,
+) -> Result<reader::SnapshotLookup, Status> {
+    preflight_read_with_client(
+        reader::client()?,
+        principal,
+        id,
+        digest,
+        STATUS_RECOVERY_TIMEOUT,
+    )
+    .await
+}
+
+async fn preflight_read_with_client(
+    client: &reader::Client,
+    principal: &Principal,
+    id: &str,
+    digest: String,
+    timeout: Duration,
+) -> Result<reader::SnapshotLookup, Status> {
+    let _latency = crate::metrics::global().latency_timer(crate::metrics::Latency::RunStatus);
+    let query = Query {
+        run_id: id.into(),
+        owner_hash: principal.owner_hash.clone(),
+        workspace_uid: principal.context.workspace_uid.clone(),
+        digest: Some(digest),
+        expires_at_ms: crate::ofz::now_ms()? + 2000,
+    };
+    tokio::time::timeout(timeout, client.status_lookup(&query))
+        .await
+        .map_err(|_| {
+            crate::metrics::global().record_run_read_failure();
+            Status::unavailable("run preflight read timed out")
+        })?
+}
+
+pub(crate) async fn read_committed(
+    principal: &Principal,
+    id: &str,
+    digest: String,
+) -> Result<Snapshot, Status> {
+    let _latency = crate::metrics::global().latency_timer(crate::metrics::Latency::RunStatus);
+    recover_status_outcome("admission_status", || async {
+        match reader::client()?
+            .status_lookup(&Query {
+                run_id: id.into(),
+                owner_hash: principal.owner_hash.clone(),
+                workspace_uid: principal.context.workspace_uid.clone(),
+                digest: Some(digest.clone()),
+                expires_at_ms: crate::ofz::now_ms()? + 2000,
+            })
+            .await?
+        {
+            reader::SnapshotLookup::Found(snapshot) => Ok(StatusOutcome::Ready(snapshot)),
+            reader::SnapshotLookup::Pending | reader::SnapshotLookup::NotFound => {
+                Ok(StatusOutcome::Pending)
+            }
+        }
+    })
+    .await
+}
+
 pub(crate) async fn read(
     principal: &Principal,
     id: &str,
     digest: Option<String>,
 ) -> Result<Snapshot, Status> {
     let _latency = crate::metrics::global().latency_timer(crate::metrics::Latency::RunStatus);
-    recover_status("status", || async {
-        reader::client()?
-            .status(&Query {
+    recover_status_outcome("status", || async {
+        match reader::client()?
+            .status_lookup(&Query {
                 run_id: id.into(),
                 owner_hash: principal.owner_hash.clone(),
                 workspace_uid: principal.context.workspace_uid.clone(),
                 digest: digest.clone(),
                 expires_at_ms: crate::ofz::now_ms()? + 2000,
             })
-            .await
+            .await?
+        {
+            reader::SnapshotLookup::Found(snapshot) => Ok(StatusOutcome::Ready(snapshot)),
+            reader::SnapshotLookup::Pending => Ok(StatusOutcome::Pending),
+            reader::SnapshotLookup::NotFound => Err(Status::not_found(
+                "run is unavailable or its retention expired",
+            )),
+        }
     })
     .await
 }
