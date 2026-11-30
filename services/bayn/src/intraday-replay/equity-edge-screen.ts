@@ -1,7 +1,7 @@
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { Data, Result } from 'effect'
 
-import { calculateSessionFees, equityTafRate, type FeeInput } from '../strategy/execution-model/fees'
+import { calculateSessionFees, equityFeeScheduleAt, type FeeInput } from '../strategy/execution-model/fees'
 import { intradayExecutionModel } from '../strategy/intraday-market'
 import { canonicalHashV1Result } from '../hash'
 import { AccountingInventorySide, prepareAccounting } from '../accounting/domain'
@@ -442,7 +442,7 @@ export const runEquityEdgeScreen = (
       symbols.some((symbol) => symbol.includes('/'))
     )
       return yield* Result.fail(new EquityScreenError({ message: 'Invalid screen scope' }))
-    yield* equityTafRate(intradayExecutionModel, executionFeeDate)
+    yield* equityFeeScheduleAt(intradayExecutionModel, executionFeeDate)
     for (let i = 0; i < days.length; i++) {
       const day = days[i]
       const previous = days[i - 1]
