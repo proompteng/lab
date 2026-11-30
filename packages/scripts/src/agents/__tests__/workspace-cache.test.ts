@@ -204,7 +204,7 @@ describe('Agents workspace cache', () => {
     }
   })
 
-  it('prewarms uv-torch-cpu in alternating slots and isolates extra-cache failures from git and bun-cache', () => {
+  it('prewarms uv-torch-cpu in immutable versioned directories and isolates extra-cache failures from git and bun-cache', () => {
     const dir = mkdtempSync(join(tmpdir(), 'agents-workspace-cache-extras-'))
     try {
       const upstream = join(dir, 'upstream')
@@ -279,18 +279,18 @@ PY
 
       ok(refresh)
       const torchLink = join(root, 'uv-torch-cpu')
-      const firstSlot = readlinkSync(torchLink)
-      expect(firstSlot).toBe('uv-torch-cpu.0')
+      const firstTarget = readlinkSync(torchLink)
+      expect(firstTarget).toMatch(/^uv-torch-cpu-versions\/py\d+\.\d+-2\.15\.0-cpu$/)
       const firstKey = readFileSync(join(torchLink, '.key'), 'utf8').trim()
       expect(firstKey).toMatch(/^\d+\.\d+ 2\.15\.0 cpu$/)
       expect(readFileSync(uvLog, 'utf8').trim().split('\n')).toHaveLength(1)
 
-      // Unchanged uv.lock must reuse the live slot without re-invoking uv.
+      // Unchanged uv.lock must reuse the live versioned directory without re-invoking uv.
       ok(refresh)
-      expect(readlinkSync(torchLink)).toBe(firstSlot)
+      expect(readlinkSync(torchLink)).toBe(firstTarget)
       expect(readFileSync(uvLog, 'utf8').trim().split('\n')).toHaveLength(1)
 
-      // Bump torch version and force uv failure: refresh still exits 0 and preserves the previous slot.
+      // Bump torch version and force uv failure: refresh still exits 0 and preserves the previous target.
       writeFileSync(
         join(upstream, 'services/bayn/research/uv.lock'),
         'version = 1\n\n[[package]]\nname = "torch"\nversion = "2.16.0"\n',
@@ -299,16 +299,38 @@ PY
       ok(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'bump torch'])
       writeFileSync(failFlag, '1')
       ok(refresh)
-      expect(readlinkSync(torchLink)).toBe(firstSlot)
+      expect(readlinkSync(torchLink)).toBe(firstTarget)
       expect(readFileSync(join(torchLink, '.key'), 'utf8').trim()).toBe(firstKey)
 
-      // Clear uv failure: refresh publishes the new version into the alternate slot while retaining slot 0.
+      // Clear uv failure: refresh publishes 2.16.0 while preserving 2.15.0 for active readers.
       rmSync(failFlag)
       ok(refresh)
-      const secondSlot = readlinkSync(torchLink)
-      expect(secondSlot).toBe('uv-torch-cpu.1')
+      const secondTarget = readlinkSync(torchLink)
+      expect(secondTarget).toMatch(/^uv-torch-cpu-versions\/py\d+\.\d+-2\.16\.0-cpu$/)
       expect(readFileSync(join(torchLink, '.key'), 'utf8').trim()).toMatch(/^\d+\.\d+ 2\.16\.0 cpu$/)
-      expect(readFileSync(join(root, firstSlot, '.key'), 'utf8').trim()).toBe(firstKey)
+      expect(readFileSync(join(root, firstTarget, '.key'), 'utf8').trim()).toBe(firstKey)
+
+      // A second version bump (2.17.0) must still preserve both 2.15.0 and 2.16.0 for in-flight readers.
+      writeFileSync(
+        join(upstream, 'services/bayn/research/uv.lock'),
+        'version = 1\n\n[[package]]\nname = "torch"\nversion = "2.17.0"\n',
+      )
+      ok(['git', 'add', 'services/bayn/research/uv.lock'])
+      ok([
+        'git',
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.invalid',
+        'commit',
+        '-m',
+        'bump torch 2.17',
+      ])
+      ok(refresh)
+      const thirdTarget = readlinkSync(torchLink)
+      expect(thirdTarget).toMatch(/^uv-torch-cpu-versions\/py\d+\.\d+-2\.17\.0-cpu$/)
+      expect(readFileSync(join(root, firstTarget, '.key'), 'utf8').trim()).toBe(firstKey)
+      expect(readFileSync(join(root, secondTarget, '.key'), 'utf8').trim()).toMatch(/^\d+\.\d+ 2\.16\.0 cpu$/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

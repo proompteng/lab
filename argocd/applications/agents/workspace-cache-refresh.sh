@@ -144,26 +144,40 @@ if pkgs:
     if [[ -n "$torch_meta" ]]; then
       read -r py_abi torch_ver <<< "$torch_meta"
       torch_key="$py_abi $torch_ver cpu"
-      if [[ ! -f "$uv_torch_cpu/.key" || $(cat "$uv_torch_cpu/.key") != "$torch_key" ]]; then
-        staged_torch=$(inactive_slot "$uv_torch_cpu")
-        rm -rf -- "$staged_torch" "$uv_tmp"
-        mkdir -p "$staged_torch/site-packages" "$root/.uv-cache" "$uv_tmp"
-        env -u GITHUB_TOKEN \
-          UV_CACHE_DIR="$root/.uv-cache" \
-          TMPDIR="$uv_tmp" \
-          UV_CONCURRENT_DOWNLOADS=2 \
-          UV_CONCURRENT_INSTALLS=2 \
-          uv pip install \
-            --target "$staged_torch/site-packages" \
-            --python "$(command -v python3)" \
-            --index-url https://download.pytorch.org/whl/cpu \
-            --extra-index-url https://pypi.org/simple \
-            --index-strategy unsafe-best-match \
-            "torch==${torch_ver}+cpu"
-        PYTHONPATH="$staged_torch/site-packages" python3 -c \
-          "import torch; assert not torch.cuda.is_available(); assert torch.__version__.startswith('${torch_ver}')"
-        printf '%s\n' "$torch_key" > "$staged_torch/.key"
-        publish "$staged_torch" "$uv_torch_cpu"
+      torch_slug="py${py_abi}-${torch_ver}-cpu"
+      torch_store="$root/uv-torch-cpu-versions"
+      torch_target="uv-torch-cpu-versions/$torch_slug"
+      if [[ "$torch_slug" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        version_dir="$torch_store/$torch_slug"
+        staging_dir="$torch_store/.${torch_slug}.staging"
+        mkdir -p "$torch_store"
+        if [[ ! -f "$version_dir/.key" || $(cat "$version_dir/.key") != "$torch_key" ]]; then
+          rm -rf -- "$staging_dir" "$uv_tmp"
+          mkdir -p "$staging_dir/site-packages" "$root/.uv-cache" "$uv_tmp"
+          env -u GITHUB_TOKEN \
+            UV_CACHE_DIR="$root/.uv-cache" \
+            TMPDIR="$uv_tmp" \
+            UV_CONCURRENT_DOWNLOADS=2 \
+            UV_CONCURRENT_INSTALLS=2 \
+            uv pip install \
+              --target "$staging_dir/site-packages" \
+              --python "$(command -v python3)" \
+              --index-url https://download.pytorch.org/whl/cpu \
+              --extra-index-url https://pypi.org/simple \
+              --index-strategy unsafe-best-match \
+              "torch==${torch_ver}+cpu"
+          PYTHONPATH="$staging_dir/site-packages" python3 -c \
+            "import torch; assert not torch.cuda.is_available(); assert torch.__version__.startswith('${torch_ver}')"
+          printf '%s\n' "$torch_key" > "$staging_dir/.key"
+          rm -rf -- "$version_dir"
+          mv "$staging_dir" "$version_dir"
+        fi
+        if [[ "$(readlink "$uv_torch_cpu" 2>/dev/null || true)" != "$torch_target" ]]; then
+          ln -sfn "$torch_target" "$uv_torch_cpu.next"
+          bun -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$uv_torch_cpu.next" "$uv_torch_cpu"
+        fi
+        # Retain non-live versioned directories for at least 24h so active Python processes never lose imports.
+        find "$torch_store" -mindepth 1 -maxdepth 1 -type d ! -name "$torch_slug" -mmin +1440 -exec rm -rf -- {} +
       fi
     fi
   fi
