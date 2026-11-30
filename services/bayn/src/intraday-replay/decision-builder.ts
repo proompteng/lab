@@ -11,6 +11,7 @@ import {
   type EntryObservation,
 } from '../observe-composition/entry-observation'
 import { isIntradayAlphaRuntime, isRepeatedMomentumRuntime } from '../strategy'
+import { makeIntradayAlphaTrailingBaselineQuery } from '../strategy/intraday-alpha/policy'
 import { evaluateRepeatedMomentumFromSnapshot } from '../strategy/repeated-momentum/runtime'
 import type { TrailingBaselineQuery } from '../market-data/intraday/trailing-baseline'
 import { operationalError, type OperationalError } from '../errors'
@@ -107,19 +108,7 @@ export const observeResearchEntry =
           )
         return yield* observeNativeAlphaEntry(context, (query) =>
           loadAlphaBaseline(
-            {
-              sessionDate: context.sessionDate,
-              symbols: policy.candidateSymbols,
-              noiseAreaSymbols: policy.noiseAreaSymbols,
-              lookbackSessions: policy.trailingBaseline.lookbackSessions,
-              minimumSessions: policy.trailingBaseline.minimumSessions,
-              sourceContract: {
-                provider: 'alpaca',
-                feed: query.feed,
-                sourceTopic: query.sourceTopics.bars,
-                universeId: query.universeId,
-              },
-            },
+            makeIntradayAlphaTrailingBaselineQuery(policy, context.sessionDate, query),
             context.observedAt,
           ).pipe(
             Effect.map((source) => {
