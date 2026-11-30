@@ -76,15 +76,14 @@ export const makeIntradayAlphaEntryQuery = (input: {
       const next = grid.find((minute) => minute > elapsed)
       return Result.fail(
         new JevAwaitingEvidence({
-          message: 'Pure ETF strategy awaits a completed 30-minute checkpoint',
+          message:
+            next === undefined
+              ? 'Pure ETF regular-session checkpoints have ended'
+              : 'Pure ETF strategy awaits a completed 30-minute checkpoint',
           readiness: DecisionReadinessReason.NoEligibleCandidate,
-          ...(next === undefined
-            ? {}
-            : {
-                availableAt: utcInstantFromEpochMillis(
-                  jevSignalDueAtMs(regular.success.openMs + next * 60_000, protocol),
-                ),
-              }),
+          availableAt: utcInstantFromEpochMillis(
+            next === undefined ? entryCutoffMs : jevSignalDueAtMs(regular.success.openMs + next * 60_000, protocol),
+          ),
         }),
       )
     }
