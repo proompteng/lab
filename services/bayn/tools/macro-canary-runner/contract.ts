@@ -16,6 +16,7 @@ export type Options = {
   confirmPaperAccount?: string
   excludeSymbols: readonly string[]
   capitalBudgetCents?: number
+  bootstrapEmptyBook?: boolean
   output: string
 }
 

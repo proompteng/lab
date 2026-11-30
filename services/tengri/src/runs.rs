@@ -21,13 +21,35 @@ const STATUS_RECOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 // Leave room for ingress authorization within the BFF's 130-second RPC deadline.
 const ADMISSION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 
+enum StatusOutcome<T> {
+    Ready(T),
+    Pending,
+}
+
 async fn recover_status<T, F, Fut>(operation: &'static str, mut request: F) -> Result<T, Status>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, Status>>,
 {
-    tokio::time::timeout(STATUS_RECOVERY_TIMEOUT, async {
-        let mut backoff = Duration::from_millis(100);
+    recover_status_outcome(operation, || {
+        let future = request();
+        async move { future.await.map(StatusOutcome::Ready) }
+    })
+    .await
+}
+
+async fn recover_status_outcome<T, F, Fut>(
+    operation: &'static str,
+    mut request: F,
+) -> Result<T, Status>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<StatusOutcome<T>, Status>>,
+{
+    let mut last_pending = false;
+    let mut last_transient_error: Option<Status> = None;
+    let result = tokio::time::timeout(STATUS_RECOVERY_TIMEOUT, async {
+        let mut backoff = Duration::from_millis(25);
         loop {
             let response = request();
             tokio::pin!(response);
@@ -40,7 +62,11 @@ where
                     }
                 };
             match result {
-                Ok(value) => return Ok(value),
+                Ok(StatusOutcome::Ready(value)) => return Ok(value),
+                Ok(StatusOutcome::Pending) => {
+                    last_pending = true;
+                    last_transient_error = None;
+                }
                 Err(error)
                     if !matches!(
                         error.code(),
@@ -49,18 +75,33 @@ where
                 {
                     return Err(error);
                 }
-                Err(_) => {}
+                Err(error) => {
+                    last_pending = false;
+                    last_transient_error = Some(error);
+                }
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(1));
         }
     })
-    .await
-    .map_err(|_| {
-        crate::metrics::global().record_run_read_failure();
-        tracing::warn!(operation, "durable run read recovery timed out");
-        Status::unavailable("durable run status recovery timed out")
-    })?
+    .await;
+    match result {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            crate::metrics::global().record_run_read_failure();
+            if last_pending {
+                tracing::warn!(operation, "durable run snapshot remains pending");
+                Err(Status::unavailable(
+                    "durable run admission is still pending; retry the same operation",
+                ))
+            } else {
+                tracing::warn!(operation, "durable run read recovery timed out");
+                Err(last_transient_error.unwrap_or_else(|| {
+                    Status::unavailable("durable run status recovery timed out")
+                }))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -334,7 +375,7 @@ pub(crate) async fn submit(
                 .into_body()
                 .map_err(client_error)
         },
-        || read(&principal, &input.id, Some(digest.clone())),
+        || read_committed(&principal, &input.id, digest.clone()),
     )
     .await
 }
@@ -393,22 +434,93 @@ fn require_transient_admission(error: Status) -> Result<(), Status> {
     }
 }
 
+pub(crate) async fn preflight_read(
+    principal: &Principal,
+    id: &str,
+    digest: String,
+) -> Result<reader::SnapshotLookup, Status> {
+    preflight_read_with_client(
+        reader::client()?,
+        principal,
+        id,
+        digest,
+        STATUS_RECOVERY_TIMEOUT,
+    )
+    .await
+}
+
+async fn preflight_read_with_client(
+    client: &reader::Client,
+    principal: &Principal,
+    id: &str,
+    digest: String,
+    timeout: Duration,
+) -> Result<reader::SnapshotLookup, Status> {
+    let _latency = crate::metrics::global().latency_timer(crate::metrics::Latency::RunStatus);
+    let query = Query {
+        run_id: id.into(),
+        owner_hash: principal.owner_hash.clone(),
+        workspace_uid: principal.context.workspace_uid.clone(),
+        digest: Some(digest),
+        expires_at_ms: crate::ofz::now_ms()? + 2000,
+    };
+    tokio::time::timeout(timeout, client.status_lookup(&query))
+        .await
+        .map_err(|_| {
+            crate::metrics::global().record_run_read_failure();
+            Status::unavailable("run preflight read timed out")
+        })?
+}
+
+pub(crate) async fn read_committed(
+    principal: &Principal,
+    id: &str,
+    digest: String,
+) -> Result<Snapshot, Status> {
+    let _latency = crate::metrics::global().latency_timer(crate::metrics::Latency::RunStatus);
+    recover_status_outcome("admission_status", || async {
+        match reader::client()?
+            .status_lookup(&Query {
+                run_id: id.into(),
+                owner_hash: principal.owner_hash.clone(),
+                workspace_uid: principal.context.workspace_uid.clone(),
+                digest: Some(digest.clone()),
+                expires_at_ms: crate::ofz::now_ms()? + 2000,
+            })
+            .await?
+        {
+            reader::SnapshotLookup::Found(snapshot) => Ok(StatusOutcome::Ready(snapshot)),
+            reader::SnapshotLookup::Pending | reader::SnapshotLookup::NotFound => {
+                Ok(StatusOutcome::Pending)
+            }
+        }
+    })
+    .await
+}
+
 pub(crate) async fn read(
     principal: &Principal,
     id: &str,
     digest: Option<String>,
 ) -> Result<Snapshot, Status> {
     let _latency = crate::metrics::global().latency_timer(crate::metrics::Latency::RunStatus);
-    recover_status("status", || async {
-        reader::client()?
-            .status(&Query {
+    recover_status_outcome("status", || async {
+        match reader::client()?
+            .status_lookup(&Query {
                 run_id: id.into(),
                 owner_hash: principal.owner_hash.clone(),
                 workspace_uid: principal.context.workspace_uid.clone(),
                 digest: digest.clone(),
                 expires_at_ms: crate::ofz::now_ms()? + 2000,
             })
-            .await
+            .await?
+        {
+            reader::SnapshotLookup::Found(snapshot) => Ok(StatusOutcome::Ready(snapshot)),
+            reader::SnapshotLookup::Pending => Ok(StatusOutcome::Pending),
+            reader::SnapshotLookup::NotFound => Err(Status::not_found(
+                "run is unavailable or its retention expired",
+            )),
+        }
     })
     .await
 }
@@ -971,12 +1083,12 @@ impl TengriAgentRun {
             .into_inner())
     }
 
-    async fn dispatch_prepared(
+    async fn has_recorded_stop(
         &self,
         ctx: &WorkflowContext<'_>,
         admission: &Admission,
-    ) -> HandlerResult<State> {
-        if ctx
+    ) -> HandlerResult<bool> {
+        Ok(ctx
             .object_client::<TengriWorkspaceRunsClient>(&admission.claim.workspace_uid)
             .latest_stop(Json(StopQuery {
                 claim: admission.claim.clone(),
@@ -985,17 +1097,67 @@ impl TengriAgentRun {
             .call()
             .await?
             .into_inner()
-            .is_some()
-        {
+            .is_some())
+    }
+
+    async fn dispatch_prepared(
+        &self,
+        ctx: &WorkflowContext<'_>,
+        admission: &Admission,
+    ) -> HandlerResult<State> {
+        if self.has_recorded_stop(ctx, admission).await? {
             return Ok(State::Cancelled {
                 turn_id: String::new(),
             });
         }
+        // On a normal non-replayed text turn, pin and acquire the guest once in a
+        // separate journaled readiness gate, then hand that live client to dispatch.
+        // If Restate replays past this gate after a worker crash, the local client is
+        // absent and dispatch falls back to its conservative NeedsReconciliation path.
+        let prepared_guest: Arc<std::sync::Mutex<Option<crate::guest::GuestClient>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        if admission.input.images.is_empty() {
+            let guest_slot = prepared_guest.clone();
+            let readiness = ctx
+                .run(|| async {
+                    let state = match self
+                        .service
+                        .pin_durable_run(&admission.principal, &admission.input)
+                        .await
+                    {
+                        Ok(guest) => {
+                            *guest_slot.lock().expect("prepared guest slot lock") = Some(guest);
+                            State::Accepted
+                        }
+                        Err(state) => state,
+                    };
+                    Ok(Json(state))
+                })
+                .name("pin_codex_dispatch")
+                .await?
+                .into_inner();
+            if !matches!(readiness, State::Accepted) {
+                return Ok(readiness);
+            }
+            if self.has_recorded_stop(ctx, admission).await? {
+                return Ok(State::Cancelled {
+                    turn_id: String::new(),
+                });
+            }
+        }
         Ok(ctx
             .run(|| async {
+                let guest = prepared_guest
+                    .lock()
+                    .expect("prepared guest slot lock")
+                    .take();
                 Ok(Json(
                     self.service
-                        .dispatch_durable_run(&admission.principal, &admission.input)
+                        .dispatch_durable_run_with_guest(
+                            &admission.principal,
+                            &admission.input,
+                            guest,
+                        )
                         .await,
                 ))
             })
@@ -1207,7 +1369,10 @@ impl ControlPlane {
         input: &Input,
         state: &State,
     ) -> State {
-        let guest = match self.run_guest(principal, input).await {
+        let guest = match self
+            .run_guest_with_scope(principal, input, crate::ofz::AuditScope::Observation)
+            .await
+        {
             Ok(guest) => guest,
             Err(error)
                 if matches!(
@@ -1258,14 +1423,23 @@ impl ControlPlane {
     async fn release_run_pin(&self, principal: &Principal, input: &Input) -> Result<(), Status> {
         use kube::{Api, ResourceExt};
         let api: Api<crate::crd::MicroVM> = Api::namespaced(self.client.clone(), &self.namespace);
-        match api.get(&input.agent_id).await {
-            Ok(agent) if agent.uid().as_deref() == Some(&principal.context.workspace_uid) => {
-                self.set_run_pin(&agent, input, false).await
+        for attempt in 0..4 {
+            match api.get(&input.agent_id).await {
+                Ok(agent) if agent.uid().as_deref() == Some(&principal.context.workspace_uid) => {
+                    match self.set_run_pin(&agent, input, false).await {
+                        Ok(()) => return Ok(()),
+                        Err(error) if error.code() == tonic::Code::Aborted && attempt < 3 => {
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(_) => return Ok(()),
+                Err(kube::Error::Api(error)) if error.code == 404 => return Ok(()),
+                Err(_) => return Err(Status::unavailable("run sleep fence cleanup unavailable")),
             }
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(error)) if error.code == 404 => Ok(()),
-            Err(_) => Err(Status::unavailable("run sleep fence cleanup unavailable")),
         }
+        Err(Status::unavailable("run sleep fence cleanup conflicted"))
     }
 
     async fn set_run_pin(
@@ -1318,7 +1492,38 @@ impl ControlPlane {
         let uid = agent
             .uid()
             .ok_or_else(|| Status::unavailable("run sleep fence has no workspace UID"))?;
-        api.patch(&input.agent_id, &PatchParams::default(), &Patch::Merge(serde_json::json!({"metadata":{"uid":uid,"resourceVersion":version,"annotations":{crate::activity::ACTIVE_RUN_ANNOTATION: value}}}))).await.map_err(|_| Status::unavailable("run sleep fence could not be recorded"))?;
+        let mut annotations = serde_json::Map::new();
+        annotations.insert(
+            crate::activity::ACTIVE_RUN_ANNOTATION.into(),
+            match value {
+                Some(text) => serde_json::Value::String(text),
+                None => serde_json::Value::Null,
+            },
+        );
+        if !active {
+            annotations.insert(
+                crate::activity::LAST_AGENT_WORK_ANNOTATION.into(),
+                serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
+            );
+        }
+        api.patch(
+            &input.agent_id,
+            &PatchParams::default(),
+            &Patch::Merge(serde_json::json!({
+                "metadata": {
+                    "uid": uid,
+                    "resourceVersion": version,
+                    "annotations": annotations,
+                }
+            })),
+        )
+        .await
+        .map_err(|error| match error {
+            kube::Error::Api(response) if response.code == 409 => {
+                Status::aborted("run sleep fence changed concurrently")
+            }
+            _ => Status::unavailable("run sleep fence could not be recorded"),
+        })?;
         Ok(())
     }
 
@@ -1327,30 +1532,53 @@ impl ControlPlane {
         principal: &Principal,
         input: &Input,
     ) -> Result<crate::guest::GuestClient, Status> {
+        self.run_guest_with_scope(principal, input, crate::ofz::AuditScope::Submission)
+            .await
+    }
+
+    async fn run_guest_with_scope(
+        &self,
+        principal: &Principal,
+        input: &Input,
+        scope: crate::ofz::AuditScope,
+    ) -> Result<crate::guest::GuestClient, Status> {
         let mut principal = principal.clone();
         principal.refresh_run_context()?;
+        principal.audit_scope = scope;
         self.guest(&principal, &input.agent_id, &input.thread_id)
             .await
     }
 
-    async fn prepare_durable_run(&self, principal: &Principal, input: &Input) -> State {
-        let guest = match self.pinned_start_guest(principal, input).await {
-            Ok(guest) => guest,
+    async fn pin_durable_run(
+        &self,
+        principal: &Principal,
+        input: &Input,
+    ) -> Result<crate::guest::GuestClient, State> {
+        match self.pinned_start_guest(principal, input).await {
+            Ok(guest) => Ok(guest),
             Err(error)
                 if matches!(
                     error.code(),
                     tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
                 ) =>
             {
-                return State::Rejected {
+                Err(State::Rejected {
                     reason: "run authority was revoked or expired before dispatch".into(),
-                };
+                })
             }
-            Err(_) => {
-                return State::WaitingForGuest {
-                    reason: "waiting for the authorized guest".into(),
-                };
-            }
+            Err(_) => Err(State::WaitingForGuest {
+                reason: "waiting for the authorized guest".into(),
+            }),
+        }
+    }
+
+    async fn prepare_durable_run(&self, principal: &Principal, input: &Input) -> State {
+        if input.images.is_empty() {
+            return State::Accepted;
+        }
+        let guest = match self.pin_durable_run(principal, input).await {
+            Ok(guest) => guest,
+            Err(state) => return state,
         };
         for image in &input.images {
             if !guest
@@ -1366,15 +1594,29 @@ impl ControlPlane {
         State::Accepted
     }
 
+    #[cfg(test)]
     async fn dispatch_durable_run(&self, principal: &Principal, input: &Input) -> State {
-        let guest = match self.pinned_start_guest(principal, input).await {
-            Ok(guest) => guest,
-            Err(_) => {
-                return State::NeedsReconciliation {
-                    turn_id: None,
-                    reason: "dispatch authority, sleep protection or transport is unavailable; a previous attempt may already have reached Codex".into(),
-                };
-            }
+        self.dispatch_durable_run_with_guest(principal, input, None)
+            .await
+    }
+
+    async fn dispatch_durable_run_with_guest(
+        &self,
+        principal: &Principal,
+        input: &Input,
+        prepared_guest: Option<crate::guest::GuestClient>,
+    ) -> State {
+        let guest = match prepared_guest {
+            Some(guest) => guest,
+            None => match self.pinned_start_guest(principal, input).await {
+                Ok(guest) => guest,
+                Err(_) => {
+                    return State::NeedsReconciliation {
+                        turn_id: None,
+                        reason: "dispatch authority, sleep protection or transport is unavailable; a previous attempt may already have reached Codex".into(),
+                    };
+                }
+            },
         };
         let mut parts = Vec::new();
         if !input.text.trim().is_empty() {
@@ -1455,7 +1697,10 @@ impl ControlPlane {
         let Some(turn_id) = turn_id(state) else {
             return state.clone();
         };
-        let guest = match self.run_guest(principal, input).await {
+        let guest = match self
+            .run_guest_with_scope(principal, input, crate::ofz::AuditScope::Observation)
+            .await
+        {
             Ok(guest) => guest,
             Err(error)
                 if matches!(

@@ -137,9 +137,11 @@ impl GatewayState {
         &self,
         session: &PreviewSessionRecord,
         target: &str,
+        scope: crate::ofz::AuditScope,
     ) -> Result<crate::authz::WorkspaceAccess, tonic::Status> {
         let mut principal = session.principal.clone();
         principal.action = crate::ofz::proto::Action::PreviewAccess;
+        principal.audit_scope = scope;
         let access = self.authorization.access(
             &principal,
             &session.incarnation,
@@ -408,8 +410,9 @@ async fn terminal_websocket(
         .collect::<Vec<_>>();
     let attachment = terminal_rpc::attachment(&terminal_id, &terminal_query);
     let rpc = guest.rpc.clone();
+    let claim = rpc.claim().clone();
     let activity = state.activity;
-    let agent_id = ticket.agent_id;
+    let bridge_access = access.clone();
     websocket
         .max_frame_size(MAX_WEBSOCKET_FRAME)
         .max_message_size(MAX_WEBSOCKET_MESSAGE)
@@ -417,7 +420,7 @@ async fn terminal_websocket(
         .protocols([protocol])
         .on_upgrade(move |socket| async move {
             tokio::select! {
-                _ = terminal_rpc::bridge(socket, rpc, attachment, activity, agent_id) => {},
+                _ = terminal_rpc::bridge(socket, rpc, attachment, activity, claim, bridge_access) => {},
                 _ = access.revoked() => {},
             }
         })
@@ -440,7 +443,10 @@ async fn open_preview(
         Ok(session) => session,
         Err(error) => return status_response(error.code(), error.message()),
     };
-    if let Err(error) = state.preview_access(&session, "").await {
+    if let Err(error) = state
+        .preview_access(&session, "", crate::ofz::AuditScope::Observation)
+        .await
+    {
         return status_response(error.code(), error.message());
     }
     let location = preview_launch_location(&state.preview_origin, &session.id, &session.token);
@@ -510,7 +516,10 @@ async fn preview_bootstrap(
         Ok(session) => session,
         Err(error) => return status_response(error.code(), error.message()),
     };
-    if let Err(error) = state.preview_access(&session, "").await {
+    if let Err(error) = state
+        .preview_access(&session, "", crate::ofz::AuditScope::Observation)
+        .await
+    {
         return status_response(error.code(), error.message());
     }
     let remaining = session
@@ -678,11 +687,17 @@ async fn preview_host_proxy(
         ),
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let access = match state.preview_access(&session, &guest_uri).await {
+    let access = match state
+        .preview_access(
+            &session,
+            &guest_uri,
+            preview_request_audit_scope(request.method()),
+        )
+        .await
+    {
         Ok(access) => access,
         Err(error) => return status_response(error.code(), error.message()),
     };
-    state.activity.touch(&session.agent_id);
     let guest = match state
         .guests
         .for_agent(
@@ -711,7 +726,7 @@ async fn preview_host_proxy(
             .replacen("http://", "ws://", 1);
         let token = guest.token().to_owned();
         let activity = state.activity.clone();
-        let agent_id = session.agent_id.clone();
+        let claim = guest.rpc.claim().clone();
         let mut admission_headers = guest.claim_headers.clone();
         let proof = match guest
             .rpc
@@ -747,12 +762,21 @@ async fn preview_host_proxy(
             websocket
         };
         let connection_span = tracing::Span::current();
+        let preview_path = path.to_owned();
+        let session_port = session.port;
         return websocket
             .on_upgrade(move |socket| {
                 async move {
+                    let renewal_access = access.clone();
                     let revoked = state.wait_for_preview_revocation(&session, &access);
                     tokio::select! {
-                        _ = bridge_open_websocket(socket, upstream, activity, agent_id) => {},
+                        _ = bridge_open_websocket(
+                            socket,
+                            upstream,
+                            activity,
+                            claim,
+                            Some((renewal_access, session_port, preview_path)),
+                        ) => {},
                         _ = revoked => {},
                     }
                 }
@@ -761,6 +785,20 @@ async fn preview_host_proxy(
             .into_response();
     }
     proxy_http(state, session, guest, target, request, access).await
+}
+
+fn preview_request_audit_scope(method: &http::Method) -> crate::ofz::AuditScope {
+    // Passive read-only fetches (and WebSocket GET handshakes) stay observational
+    // so background asset polling and lease reconnects do not silently extend
+    // interactive human sessions; HTTP writes retain distinct durable audits.
+    if matches!(
+        *method,
+        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+    ) {
+        crate::ofz::AuditScope::Observation
+    } else {
+        crate::ofz::AuditScope::Submission
+    }
 }
 
 fn preview_bootstrap_document(desktop_origin: &str) -> axum::response::Response {
@@ -1029,13 +1067,81 @@ async fn connect_upstream_websocket(
     Ok((upstream, selected_protocol))
 }
 
+const PREVIEW_SESSION_RENEW_INTERVAL: Duration = Duration::from_secs(30);
+
+fn preview_websocket_message_is_human_input(
+    port: u16,
+    path: &str,
+    message: &TungsteniteMessage,
+) -> bool {
+    if port == crate::guest::BROWSER_PORT && path == "/websockify" {
+        let TungsteniteMessage::Binary(bytes) = message else {
+            return false;
+        };
+        // RFB client-to-server input messages: KeyEvent (4, 8B), PointerEvent (5, 6B),
+        // ClientCutText (6, >=8B), and QEMU Extended Key Event (255, submessage 0, 12B).
+        // Excludes passive FramebufferUpdateRequest (3), handshake, and keepalives.
+        return match bytes.first().copied() {
+            Some(4) => bytes.len() == 8,
+            Some(5) => bytes.len() == 6,
+            Some(6) => bytes.len() >= 8,
+            Some(255) => bytes.len() == 12 && bytes.get(1).copied() == Some(0),
+            _ => false,
+        };
+    }
+    if port == crate::guest::EDITOR_PORT && path == "/_tengri/editor-bridge" {
+        let TungsteniteMessage::Text(text) = message else {
+            return false;
+        };
+        return serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|kind| matches!(kind, "open" | "close" | "activity"))
+            })
+            .unwrap_or(false);
+    }
+    false
+}
+
+fn preview_websocket_message_is_gateway_only(
+    port: u16,
+    path: &str,
+    message: &TungsteniteMessage,
+) -> bool {
+    if port != crate::guest::EDITOR_PORT || path != "/_tengri/editor-bridge" {
+        return false;
+    }
+    let TungsteniteMessage::Text(text) = message else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(|kind| kind == "activity")
+        })
+        .unwrap_or(false)
+}
+
 async fn bridge_open_websocket(
     mut browser: axum::extract::ws::WebSocket,
     upstream: UpstreamWebSocket,
     activity: ActivityTracker,
-    agent_id: String,
+    claim: crate::slot::Claim,
+    session_renewal: Option<(crate::authz::WorkspaceAccess, u16, String)>,
 ) {
+    type PendingSessionRenewal =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), tonic::Status>> + Send>>;
+
     let (mut upstream_write, mut upstream_read) = upstream.split();
+    let mut last_vm_activity = None;
+    let mut last_session_renewal: Option<std::time::Instant> = None;
+    let mut pending_session_renewal: Option<PendingSessionRenewal> = None;
     let mut keepalive = tokio::time::interval_at(
         tokio::time::Instant::now() + PREVIEW_KEEPALIVE_INTERVAL,
         PREVIEW_KEEPALIVE_INTERVAL,
@@ -1043,6 +1149,26 @@ async fn bridge_open_websocket(
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            result = async {
+                pending_session_renewal
+                    .as_mut()
+                    .expect("guarded by pending_session_renewal.is_some()")
+                    .await
+            }, if pending_session_renewal.is_some() => {
+                pending_session_renewal = None;
+                match result {
+                    Ok(()) => last_session_renewal = Some(std::time::Instant::now()),
+                    Err(error)
+                        if matches!(
+                            error.code(),
+                            tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
             _ = keepalive.tick() => {
                 if browser.send(AxumMessage::Ping(Default::default())).await.is_err()
                     || upstream_write.send(TungsteniteMessage::Ping(Default::default())).await.is_err() {
@@ -1058,8 +1184,29 @@ async fn bridge_open_websocket(
                     AxumMessage::Pong(value) => TungsteniteMessage::Pong(value),
                     AxumMessage::Close(_) => TungsteniteMessage::Close(None),
                 };
-                if matches!(&message, TungsteniteMessage::Text(_) | TungsteniteMessage::Binary(_)) {
-                    activity.touch(&agent_id);
+                let mut gateway_only = false;
+                if let Some((access, port, path)) = session_renewal.as_ref() {
+                    gateway_only = preview_websocket_message_is_gateway_only(*port, path, &message);
+                    if pending_session_renewal.is_none()
+                        && preview_websocket_message_is_human_input(*port, path, &message)
+                        && last_session_renewal
+                            .is_none_or(|at| at.elapsed() >= PREVIEW_SESSION_RENEW_INTERVAL)
+                    {
+                        let renew_access = access.clone();
+                        pending_session_renewal =
+                            Some(Box::pin(async move { renew_access.renew_session().await }));
+                    }
+                }
+                if matches!(&message, TungsteniteMessage::Text(_) | TungsteniteMessage::Binary(_))
+                    && let Err(error) = activity
+                        .record_stream_activity(&claim, &mut last_vm_activity)
+                        .await
+                    && error.code() == tonic::Code::FailedPrecondition
+                {
+                    break;
+                }
+                if gateway_only {
+                    continue;
                 }
                 if upstream_write.send(message).await.is_err() { break; }
             }
@@ -1073,8 +1220,13 @@ async fn bridge_open_websocket(
                     TungsteniteMessage::Close(_) => AxumMessage::Close(None),
                     TungsteniteMessage::Frame(_) => continue,
                 };
-                if matches!(&message, AxumMessage::Text(_) | AxumMessage::Binary(_)) {
-                    activity.touch(&agent_id);
+                if matches!(&message, AxumMessage::Text(_) | AxumMessage::Binary(_))
+                    && let Err(error) = activity
+                        .record_stream_activity(&claim, &mut last_vm_activity)
+                        .await
+                    && error.code() == tonic::Code::FailedPrecondition
+                {
+                    break;
                 }
                 if browser.send(message).await.is_err() { break; }
             }
@@ -1479,6 +1631,115 @@ mod tests {
         state
     }
 
+    #[test]
+    fn preview_websocket_message_classification_distinguishes_human_input_from_passive_frames() {
+        let browser = crate::guest::BROWSER_PORT;
+        let editor = crate::guest::EDITOR_PORT;
+
+        // Genuine RFB human inputs renew sessions.
+        assert!(preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(vec![4, 1, 0, 0, 0, 0, 0, b'a'].into()),
+        ));
+        assert!(preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(vec![5, 1, 0, 10, 0, 20].into()),
+        ));
+        assert!(preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(vec![6, 0, 0, 0, 0, 0, 0, 1, b'x'].into()),
+        ));
+        assert!(preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(vec![255, 0, 0, 1, 0, 0, 0, 65, 0, 0, 0, 30].into()),
+        ));
+
+        // Passive RFB polling, handshake, keepalive, and malformed frames never renew sessions.
+        assert!(!preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(vec![3, 1, 0, 0, 0, 0, 4, 0, 3, 0].into()),
+        ));
+        assert!(!preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(b"RFB 003.008\n".to_vec().into()),
+        ));
+        assert!(!preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Ping(Default::default()),
+        ));
+
+        // Editor bridge open/close/activity renew; passive state/check polls do not.
+        // Activity signals stay gateway-only and are not forwarded to the guest extension.
+        let editor_open =
+            TungsteniteMessage::Text(r#"{"type":"open","id":"1","path":"/workspace/a.rs"}"#.into());
+        assert!(preview_websocket_message_is_human_input(
+            editor,
+            "/_tengri/editor-bridge",
+            &editor_open,
+        ));
+        assert!(!preview_websocket_message_is_gateway_only(
+            editor,
+            "/_tengri/editor-bridge",
+            &editor_open,
+        ));
+        assert!(preview_websocket_message_is_human_input(
+            editor,
+            "/_tengri/editor-bridge",
+            &TungsteniteMessage::Text(r#"{"type":"close","id":"1"}"#.into()),
+        ));
+        let editor_activity = TungsteniteMessage::Text(r#"{"type":"activity"}"#.into());
+        assert!(preview_websocket_message_is_human_input(
+            editor,
+            "/_tengri/editor-bridge",
+            &editor_activity,
+        ));
+        assert!(preview_websocket_message_is_gateway_only(
+            editor,
+            "/_tengri/editor-bridge",
+            &editor_activity,
+        ));
+        assert!(!preview_websocket_message_is_human_input(
+            editor,
+            "/_tengri/editor-bridge",
+            &TungsteniteMessage::Text(r#"{"type":"state"}"#.into()),
+        ));
+        assert!(!preview_websocket_message_is_human_input(
+            editor,
+            "/_tengri/editor-bridge",
+            &TungsteniteMessage::Text(r#"{"type":"check","id":"1"}"#.into()),
+        ));
+    }
+
+    #[test]
+    fn preview_request_audit_scope_keeps_http_writes_as_submissions() {
+        for method in [http::Method::GET, http::Method::HEAD, http::Method::OPTIONS] {
+            assert_eq!(
+                preview_request_audit_scope(&method),
+                crate::ofz::AuditScope::Observation,
+                "{method}"
+            );
+        }
+        for method in [
+            http::Method::POST,
+            http::Method::PUT,
+            http::Method::PATCH,
+            http::Method::DELETE,
+        ] {
+            assert_eq!(
+                preview_request_audit_scope(&method),
+                crate::ofz::AuditScope::Submission,
+                "{method}"
+            );
+        }
+    }
+
     fn preview_principal() -> crate::auth::Principal {
         crate::auth::Principal::fixture(
             &"a".repeat(64),
@@ -1507,7 +1768,10 @@ mod tests {
                 .await
                 .unwrap();
             let session = state.tickets.consume_preview(&first.token).await.unwrap();
-            let access = state.preview_access(&session, "").await.unwrap();
+            let access = state
+                .preview_access(&session, "", crate::ofz::AuditScope::Observation)
+                .await
+                .unwrap();
             let next = state
                 .tickets
                 .issue_browser(&owner, "agent", "desktop-connection-01")

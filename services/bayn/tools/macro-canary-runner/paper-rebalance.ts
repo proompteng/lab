@@ -45,6 +45,52 @@ export const writeRecord = Effect.fn('macro-rebalance.persist')(function* (file:
   yield* file.sync
 })
 
+export const verifyPaperSubmissionWindow = Effect.fn('macro-rebalance.verify-window')(function* (input: {
+  readonly alpaca: Alpaca
+  readonly snapshot: Snapshot
+  readonly window: Window
+  readonly prefix?: string
+}) {
+  const { alpaca, snapshot, window, prefix } = input
+  const fresh = yield* readSnapshot(alpaca, snapshot.account.id)
+  if ((yield* hashEvidence(fresh)) !== (yield* hashEvidence(snapshot)))
+    return yield* failure('paper-submit', 'Broker account or inventory changed after planning; no orders submitted')
+  const since =
+    prefix === undefined ? utcInstantFromEpochMillis(Date.parse(window.lastCloseAt) - 1) : window.lastCloseAt
+  const history = yield* alpaca.orders(since)
+  const occupied =
+    prefix === undefined
+      ? history.length > 0
+      : history.some(({ client_order_id }) => client_order_id.startsWith(prefix))
+  if (occupied) return yield* failure('paper-submit', 'Paper account already has an order for this next-open session')
+  const clock = yield* alpaca.clock()
+  const checkedAt = yield* Clock.currentTimeMillis
+  yield* Effect.fromResult(assertSubmissionWindow(window, clock, checkedAt))
+  return { checkedAt, dispatchDeadline: Math.min(checkedAt + 60_000, window.cutoff) }
+})
+
+export const submitVerifiedPaperOrder = Effect.fn('macro-rebalance.submit-order')(function* (input: {
+  readonly alpaca: Alpaca
+  readonly request: OrderRequest
+  readonly dispatchDeadline: number
+}) {
+  const { alpaca, request, dispatchDeadline } = input
+  const dispatchMs = yield* Clock.currentTimeMillis
+  if (dispatchMs >= dispatchDeadline)
+    return yield* failure('paper-submit', 'Verified submission window expired; reconcile the journal and broker')
+  return yield* alpaca
+    .submit(request)
+    .pipe(
+      Effect.mapError((cause) =>
+        failure(
+          'paper-submit',
+          `No verified acknowledgement for ${request.client_order_id}; reconcile before retrying`,
+          cause,
+        ),
+      ),
+    )
+})
+
 export const submitPaperRebalance = Effect.fn('macro-rebalance.submit')(function* (input: {
   readonly alpaca: Alpaca
   readonly snapshot: Snapshot
@@ -57,24 +103,13 @@ export const submitPaperRebalance = Effect.fn('macro-rebalance.submit')(function
 }) {
   const { alpaca, snapshot, window, orders, planSha256, journalPlan } = input
   const fs = yield* FileSystem.FileSystem
-  const fresh = yield* readSnapshot(alpaca, snapshot.account.id)
-  if ((yield* hashEvidence(fresh)) !== (yield* hashEvidence(snapshot)))
-    return yield* failure('paper-submit', 'Broker account or inventory changed after planning; no orders submitted')
-  // Terminal orders from any writer in this interval also consume this account's next-open session.
-  const history = yield* alpaca.orders(utcInstantFromEpochMillis(Date.parse(window.lastCloseAt) - 1))
-  if (history.length > 0)
-    return yield* failure('paper-submit', 'Paper account already has an order for this next-open session')
-
-  const clock = yield* alpaca.clock()
-  const checkedAt = yield* Clock.currentTimeMillis
-  yield* Effect.fromResult(assertSubmissionWindow(window, clock, checkedAt))
+  const { dispatchDeadline } = yield* verifyPaperSubmissionWindow({ alpaca, snapshot, window })
   if (orders.length === 0) return
 
   const outputDirectory = dirname(input.output)
   const journal = yield* fs.open(submissionJournalPath(outputDirectory, input.journalPrefix), newPrivateFile)
   const directory = yield* fs.open(outputDirectory, { flag: 'r' })
   yield* directory.sync
-  const dispatchDeadline = Math.min(checkedAt + 60_000, window.cutoff)
   if (journalPlan !== undefined) yield* writeRecord(journal, { planSha256, outcome: 'prepared', plan: journalPlan })
   for (const { request } of orders) {
     const dispatchMs = yield* Clock.currentTimeMillis
@@ -89,17 +124,7 @@ export const submitPaperRebalance = Effect.fn('macro-rebalance.submit')(function
     if ((yield* Clock.currentTimeMillis) >= dispatchDeadline)
       return yield* failure('paper-submit', 'Submission window expired after journaling; reconcile before retrying')
 
-    const ack = yield* alpaca
-      .submit(request)
-      .pipe(
-        Effect.mapError((cause) =>
-          failure(
-            'paper-submit',
-            `No verified acknowledgement for ${request.client_order_id}; reconcile before retrying`,
-            cause,
-          ),
-        ),
-      )
+    const ack = yield* submitVerifiedPaperOrder({ alpaca, request, dispatchDeadline })
     yield* writeRecord(journal, {
       planSha256,
       outcome: 'acknowledged',
