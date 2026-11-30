@@ -550,3 +550,99 @@ def test_wait_for_capacity_retries_full_ladder_until_slot_opens_and_respects_dea
         )
     assert uncertain_l4.attempts == ["L4", "L4"]
     assert 60.0 not in uncertain_delays
+
+
+def test_wait_for_capacity_waits_on_gateway_runtime_limit_without_hammering_ladder(tmp_path, monkeypatch):
+    monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
+    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    specs = [
+        {"eligible": True, "key": {"accelerator": "A100", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+    ]
+
+    # Gateway runtime-slot limit breaks out of the round immediately, waits, then succeeds on round 2.
+    delays: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    gated = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={("A100", "SHAPE_HIGHMEM"): ("colab_runtime_limit_reached",)},
+    )
+    result = asyncio.run(
+        run_payload(
+            payload,
+            gated.call,
+            accelerator="auto",
+            wait_for_capacity_seconds=180,
+            capacity_retry_interval=60.0,
+            sleep=record_sleep,
+        )
+    )
+    assert result["accelerator"] == "A100"
+    assert gated.attempts == ["A100", "A100"]
+    assert delays == [60.0]
+
+    # Exhausting wait_for_capacity_seconds propagates colab_runtime_limit_reached cleanly.
+    exhausted = FakeColab(
+        payload,
+        (),
+        specs=[{"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}}],
+        reject_by_spec={
+            ("L4", "SHAPE_STANDARD"): (
+                "colab_runtime_limit_reached",
+                "colab_runtime_limit_reached",
+                "colab_runtime_limit_reached",
+            )
+        },
+    )
+    exhausted_delays: list[float] = []
+
+    async def record_exhausted(seconds: float) -> None:
+        exhausted_delays.append(seconds)
+
+    with pytest.raises(ColabFailure, match="colab_runtime_limit_reached"):
+        asyncio.run(
+            run_payload(
+                payload,
+                exhausted.call,
+                accelerator="L4",
+                wait_for_capacity_seconds=100,
+                capacity_retry_interval=60.0,
+                sleep=record_exhausted,
+            )
+        )
+    assert exhausted.attempts == ["L4", "L4", "L4"]
+    assert exhausted_delays[0] == 60.0
+    assert 0 < exhausted_delays[1] <= 40.0
+
+    # Unconfirmed creation followed by colab_runtime_limit_reached NEVER waits; it fails closed as unconfirmed.
+    uncertain_limit = FakeColab(
+        payload,
+        (),
+        specs=[{"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}}],
+        reject_by_spec={
+            ("L4", "SHAPE_STANDARD"): ("colab_runtime_creation_unconfirmed", "colab_runtime_limit_reached")
+        },
+    )
+    uncertain_delays: list[float] = []
+
+    async def record_uncertain(seconds: float) -> None:
+        uncertain_delays.append(seconds)
+
+    with pytest.raises(ColabFailure, match="colab_runtime_creation_unconfirmed"):
+        asyncio.run(
+            run_payload(
+                payload,
+                uncertain_limit.call,
+                accelerator="L4",
+                wait_for_capacity_seconds=180,
+                capacity_retry_interval=60.0,
+                sleep=record_uncertain,
+            )
+        )
+    assert uncertain_limit.attempts == ["L4", "L4"]
+    assert 60.0 not in uncertain_delays

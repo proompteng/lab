@@ -39,6 +39,8 @@ AUTO_ACCELERATORS = ("H100", "G4", "A100", "L4", "T4")
 AUTO_SHAPES = ("SHAPE_HIGHMEM", "SHAPE_STANDARD")
 PREMIUM_ACCELERATORS = {"H100", "G4", "A100"}
 ALLOCATION_REJECTIONS = {"FAILED_PRECONDITION", "RESOURCE_EXHAUSTED"}
+CAPACITY_REJECTIONS = {*ALLOCATION_REJECTIONS, "colab_runtime_limit_reached"}
+_SLOT_LIMIT_REACHED = object()
 
 
 def _accelerator_rank(accelerator: str) -> tuple[int, str]:
@@ -428,7 +430,7 @@ async def run_workload(
             try:
                 return await call(name, args)
             except ColabFailure as exc:
-                if name == "create_runtime" and retried and exc.code in ALLOCATION_REJECTIONS:
+                if name == "create_runtime" and retried and exc.code in CAPACITY_REJECTIONS:
                     # A definite rejection of a retry says nothing about an earlier unconfirmed creation.
                     raise ColabFailure("colab_runtime_creation_unconfirmed") from exc
                 # A large upload on an older gateway can report throttling as an opaque execute error.
@@ -503,9 +505,19 @@ async def run_workload(
             allow_fallback = auto or can_wait or index < len(candidates) - 1
             create = retry_rate_limit_only if auto and _is_premium_accelerator(target) else retry
             receipt = await _run_attempt(
-                workload, retry, spec, create=create, lease_minutes=lease_minutes, auto=allow_fallback, sleep=sleep
+                workload,
+                retry,
+                spec,
+                create=create,
+                lease_minutes=lease_minutes,
+                auto=allow_fallback,
+                allow_capacity_wait=can_wait,
+                sleep=sleep,
             )
-            if receipt is not None:
+            if receipt is _SLOT_LIMIT_REACHED:
+                # Gateway concurrent-runtime quota applies across all GPU specs; wait before retrying.
+                break
+            if isinstance(receipt, dict):
                 return {
                     **receipt,
                     "accelerator": target,
@@ -553,8 +565,9 @@ async def _run_attempt(
     create: ToolCall,
     lease_minutes: int,
     auto: bool,
+    allow_capacity_wait: bool = False,
     sleep: Callable[[float], Awaitable[None]],
-) -> dict | None:
+) -> dict | object | None:
     # The gateway can expire this opt-in lease even if SIGKILL or eviction prevents the finalizer from running.
     runtime_id = f"bayn-exp-{int(time.time()) + lease_minutes * 60}-{uuid.uuid4().hex[:16]}"
     request = {"runtime": {"runtimeSpec": spec}, "runtimeId": runtime_id, "requestId": str(uuid.uuid4())}
@@ -584,6 +597,8 @@ async def _run_attempt(
         try:
             created = await create("create_runtime", request)
         except ColabFailure as exc:
+            if allow_capacity_wait and exc.code == "colab_runtime_limit_reached":
+                return _SLOT_LIMIT_REACHED
             if auto and exc.code in ALLOCATION_REJECTIONS:
                 # Only a definite allocation rejection can fall back, and only after cleanup verification.
                 return None
