@@ -234,8 +234,11 @@ postgres('committed prospective alpha baseline preparation', () => {
     if (candidate?.strategyBinding.engine !== ResearchStrategyEngine.PureEtf || session === undefined)
       throw new Error('Expected the exact v3 policy')
     const policy = candidate.strategyBinding.parameters
-    const fixtureV3 = preparedAlphaBaselineFixture(fixture.payload.sessionDate, policy)
+    const fixtureV3 = preparedAlphaBaselineFixture(fixture.payload.sessionDate, policy, { pureEtfCheckpointSwing: 0 })
     expect(fixtureV3.payload.acquisition.startedAt < session.openAt).toBe(true)
+    expect(
+      Object.values(fixtureV3.payload.acquisition.trailingBaseline.symbols['QQQ']?.avgSwingByCheckpoint ?? {}),
+    ).toContain(0)
     const draftV3 = Result.getOrThrow(
       makeIntradayCycleDraft(
         {
