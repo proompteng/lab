@@ -1,0 +1,231 @@
+"""ALPHA-62 causal, accounting and evidence boundaries. No optimizer runs on CPU."""
+
+import hashlib
+import json
+import zipfile
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from bayn_research.data.alpha32_sip import Tape, load_tape
+from bayn_research.experiments.alpha62_colab import CHUNK_BYTES, OUTPUTS, REGISTRATION
+from bayn_research.experiments.alpha62_formal import verify_transport
+from bayn_research.experiments.alpha62_protocol import (
+    ARMS,
+    FIRST,
+    LAST,
+    SESSIONS,
+    STAGGER,
+    STOCKS,
+    TRANCHES,
+    registration,
+)
+from bayn_research.validation.portfolio import OpeningReplay
+
+torch = pytest.importorskip("torch")
+from bayn_research.experiments.alpha62_fit import admitted_starts, train  # noqa: E402
+from bayn_research.models.alpha62_microstructure import (  # noqa: E402
+    Microstructure,
+    exact_episode,
+    microstructure,
+    neutral_basis,
+    projection_audit,
+    tranche_targets,
+)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def small_thread_pool():
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(threads)
+
+
+def test_preregistration_uses_exact_equity_roster():
+    protocol = json.loads(REGISTRATION.read_bytes())
+    assert protocol == registration()
+    assert protocol["source"]["stocks"] == list(STOCKS)
+    assert protocol["source"]["crypto_observations"] == protocol["source"]["sealed_looks"] == 0
+
+
+@pytest.mark.parametrize("attack", ["symbol", "date"])
+def test_tape_rejects_crypto_and_sealed_calendars_before_decoding_prices(tmp_path, attack):
+    available = np.arange(np.datetime64(FIRST, "D"), np.datetime64(LAST, "D") + np.timedelta64(1, "D"))
+    dates = available[np.linspace(0, len(available) - 1, SESSIONS, dtype=int)].astype(str)
+    symbols = list(STOCKS)
+    if attack == "symbol":
+        symbols[-1] = "ETH/USD"
+    else:
+        dates[-1] = "2024-01-02"
+    tape = tmp_path / "equity.npz"
+    # No price arrays are needed to reject an out-of-scope transport.
+    np.savez(tape, dates=dates, symbols=symbols)
+    with pytest.raises(ValueError, match="46-stock roster" if attack == "symbol" else "development"):
+        load_tape(tape)
+
+
+def tensors(n=26, a=5):
+    rng = np.random.default_rng(322)
+    slots = np.full(n, 78)
+    slots[11] = 42
+    observed = np.broadcast_to((np.arange(78) < slots[:, None])[:, None, :], (n, a, 78))
+    shape = observed.shape
+    return Tape(
+        dates=np.arange(
+            np.datetime64("2020-01-01", "D"), np.datetime64("2020-01-01", "D") + np.timedelta64(n, "D")
+        ).astype(str),
+        slots=slots,
+        moves=np.where(observed, rng.integers(-75, 75, shape), 0).astype(np.int8),
+        dollars=np.where(observed, rng.integers(15, 166, shape), 0).astype(np.uint8),
+        vwap_delta=np.zeros((n, a, 7), dtype=np.int8),
+        opening=rng.normal(0, 0.002, (n, a)),
+        marks=rng.uniform(25, 26, (n, a, 7)),
+        last_slot=np.broadcast_to((slots - 1)[:, None], (n, a)).copy(),
+        gk=rng.uniform(0.00005, 0.00010, (n, a)),
+        dv=rng.uniform(1e6, 2e6, (n, a)),
+    )
+
+
+@pytest.mark.parametrize("arm", ARMS)
+def test_rebuilt_intraday_and_macro_suffix_cannot_change_neural_prefix(arm):
+    tape = tensors()
+    pivot = 19
+    pressure = tape.moves // 2
+    macro = torch.linspace(-0.03, 0.03, len(pressure))
+    stock_mask = torch.ones((len(pressure), tape.moves.shape[1]), dtype=torch.bool)
+    model = Microstructure(arm).eval()
+    assert 1_800_000 <= sum(p.numel() for p in model.parameters()) <= 2_500_000
+
+    def score(src, bar_vwap, ref):
+        f = microstructure(src, bar_vwap, ref, torch.device("cpu"))
+        assert f.observed[11].sum().item() == 42 * stock_mask.shape[1]
+        assert (f.slots[11, :, 42:] == 0).all()
+        with torch.no_grad():
+            return model.score(model.day_embeddings(f.slots, f.observed, f.daily), stock_mask)
+
+    first = score(tape, pressure, macro)
+    changed, v, m = tape.moves.copy(), pressure.copy(), macro.clone()
+    changed[pivot:] = np.clip(-changed[pivot:].astype(np.int16) + 30, -127, 127)
+    v[pivot:] *= -1
+    m[pivot:] -= 0.07
+    other = score(replace(tape, moves=changed), v, m)
+    assert first[:pivot].numpy().tobytes() == other[:pivot].numpy().tobytes()
+    assert not torch.equal(first[pivot:], other[pivot:])
+
+
+def test_maturity_and_interior_fold_masks():
+    mask = np.ones(160, dtype=bool)
+    mask[72:90] = False
+    usable = admitted_starts(mask, 132).numpy()
+    assert usable[51]  # Endpoint 71, before the held-out segment.
+    assert not usable[52:90].any()  # Neither endpoint checks nor row-count tolerances let a crossing label through.
+    assert usable[91]
+    assert not usable[92:].any()  # Endpoint 112 or later violates the independent 20-session cutoff.
+
+
+def test_k4_average_reprojects_to_current_dollar_and_two_betas():
+    generator = torch.Generator().manual_seed(42)
+    rows, names = 90, 46
+    opts = {"generator": generator, "dtype": torch.float64}
+    scores = torch.randn((rows, names), **opts)
+    spy, macro = torch.randn((2, rows, names), **opts)
+    risk = 0.01 + 0.02 * torch.rand((rows, names), **opts)
+    eligible = torch.ones_like(risk, dtype=torch.bool)
+    eligible[:40, :10] = False
+    eligible[60:, 7:12] = False
+    basis = neutral_basis(eligible, spy, macro)
+    weights = tranche_targets(scores, basis, risk, eligible, STAGGER)
+    gross, name, diag, residual, unavailable = projection_audit(weights, basis, risk, eligible)
+    assert (gross[30:] > 0).all()
+    assert gross[0] <= 0.8 / TRANCHES + 1e-12
+    assert gross.max() <= 0.8 + 1e-12
+    assert name.max() <= 0.12
+    assert diag.max() <= 0.12
+    assert residual.max() < 1e-10
+    assert unavailable.max() == 0
+    for raw_basis in (torch.ones_like(risk), spy, macro):
+        assert (weights * raw_basis).sum(-1).abs().amax().item() < 1e-10
+
+    # A later change cannot alter a target or its trailing tranche stack before the cutoff.
+    scores[61:] *= -3
+    changed = tranche_targets(scores, basis, risk, eligible, STAGGER)
+    assert changed[:61].numpy().tobytes() == weights[:61].numpy().tobytes()
+    assert not torch.equal(changed[61:], weights[61:])
+
+
+def test_training_pnl_matches_quote_deferred_replay_and_is_differentiable():
+    n = STAGGER * TRANCHES + 1
+    rng = np.random.default_rng(41)
+    dates = np.busday_offset("2020-01-02", np.arange(n))
+    price = 20 * np.exp(rng.normal(0, 0.01, (n, 4)).cumsum(0))
+    bars = np.stack((price * 0.999, price * 1.02, price * 0.98, price), -1)
+    bars[1, 0] = np.nan  # The first order must wait rather than becoming directional on day one.
+    replay = OpeningReplay(dates, bars)
+    targets = torch.tensor(
+        [
+            [0.15, -0.12, -0.05, 0.02],
+            [-0.10, 0.09, 0.06, -0.05],
+            [0.04, 0.06, -0.08, -0.02],
+            [-0.12, 0.10, -0.04, 0.06],
+        ],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    net, turnover = exact_episode(
+        targets,
+        *(torch.from_numpy(x[1:]) for x in (replay.overnight, replay.intraday, replay.quoted)),
+        torch.from_numpy(replay.days).to(targets.dtype),
+    )
+    aims = np.zeros((n, targets.shape[-1]))
+    pick = (np.arange(n) % STAGGER == 0) & (np.arange(n) < n - 1)
+    aims[pick] = targets.detach().numpy()
+    expected = replay.run(aims, (5,), annual_borrow=0.005, long_only=None, rebalance_mask=pick, defer_unquoted=True)
+    assert turnover[0] == 0 and turnover[1] > 0
+    np.testing.assert_allclose(net.detach().numpy(), expected.returns[0, 1:], rtol=0, atol=2e-15)
+    np.testing.assert_allclose(turnover.detach().numpy(), expected.turnover[0, 1:], rtol=0, atol=2e-15)
+    (net.log1p().mean() - 0.001 * turnover.mean()).backward()
+    assert torch.isfinite(targets.grad).all()
+    assert targets.grad.abs().sum() > 0
+
+
+def test_training_has_no_cpu_fallback():
+    tape = tensors()
+    features = microstructure(tape, tape.moves // 2, torch.zeros(len(tape.dates)), torch.device("cpu"))
+    with pytest.raises(RuntimeError, match="no CPU training path"):
+        train(None, features, None, torch.bfloat16)
+
+
+def test_receipt_binds_compact_result_members_and_exact_cleanup(tmp_path):
+    runtime = "runtimes/bayn-exp-1231231231-0123456789abcdef"
+    result = tmp_path / "result.zip"
+    files = {}
+    with zipfile.ZipFile(result, "w", compression=zipfile.ZIP_LZMA) as archive:
+        for name in OUTPUTS:
+            data = name.encode()
+            (tmp_path / name).write_bytes(data)
+            archive.writestr(name, data)
+            files[name] = hashlib.sha256(data).hexdigest()
+    manifest = {
+        "teardown": {"delete_runtime": runtime, "delete_session": f"{runtime}/sessions/bayn"},
+        "runtimes_after_cleanup": [],
+        "lease_minutes": 60,
+        "poll_seconds": 60,
+        "chunk_bytes": CHUNK_BYTES,
+        "result_bytes": result.stat().st_size,
+        "result_sha256": hashlib.sha256(result.read_bytes()).hexdigest(),
+        "payload_bytes": 99 * CHUNK_BYTES + 1,
+        "upload_chunks": 100,
+        "files": files,
+    }
+    transport = tmp_path / "transport.json"
+    transport.write_text(json.dumps(manifest))
+    assert verify_transport(tmp_path) == manifest
+    (tmp_path / "gpu.json").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match=r"does not match the verified archive: gpu\.json"):
+        verify_transport(tmp_path)
+    manifest["teardown"]["delete_session"] = "runtimes/someone-else/sessions/bayn"
+    transport.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="runtime cleanup"):
+        verify_transport(tmp_path)
