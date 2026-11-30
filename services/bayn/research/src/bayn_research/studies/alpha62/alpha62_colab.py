@@ -90,6 +90,20 @@ ACTIVATION_PROFILE = replace(
 FUSION_PROFILE = replace(ACTIVATION_PROFILE, experiment=FUSION_REPEAT)
 
 
+def bridge_failure(error: McpError | str) -> ColabFailure:
+    if isinstance(error, McpError):
+        message, code = error.error.message, _mcp_failure(error).code
+    else:
+        message, code = error, _colab_status(error)
+    # The bridge can return HTTP/connection failures as generic MCP errors without an upstream status.
+    if code in {"colab_tool_error", "colab_upstream_error"}:
+        if "Unable to connect. Is the computer able to access the url?" in message:
+            code = "UNAVAILABLE"
+        elif "Colab returned HTTP 429" in message:
+            code = "RATE_LIMITED"
+    return ColabFailure(code)
+
+
 def checked_registration():
     document = json.loads(REGISTRATION.read_bytes())
     if document != registration_document():
@@ -156,9 +170,11 @@ def bundle(work, *, study=STUDY):
     return Payload(payload, hashlib.sha256(payload).hexdigest(), LAST, 1), binding, names
 
 
-async def run_colab(work: Path, output: Path, *, study=STUDY):
+async def run_colab(work: Path, output: Path, *, study=STUDY, capacity_wait_seconds=WAIT_LIMIT):
     if output.exists():
         raise ValueError("refusing to replace a prior ALPHA-62 run")
+    if not 0 < capacity_wait_seconds <= WAIT_LIMIT:
+        raise ValueError("capacity wait must be within the registered 45-minute bound")
     payload, binding, members = bundle(work, study=study)
     print(
         f"Registered commit {binding['source_commit']}; {len(payload.packed)} bytes / {payload.chunk_count} chunks",
@@ -239,9 +255,9 @@ async def run_colab(work: Path, output: Path, *, study=STUDY):
             try:
                 result = await client.call_tool(name, args, read_timeout_seconds=timedelta(seconds=665))
             except McpError as exc:
-                raise _mcp_failure(exc) from None
+                raise bridge_failure(exc) from None
             if result.isError:
-                raise ColabFailure(_colab_status(str(result.structuredContent or result.content)))
+                raise bridge_failure(str(result.structuredContent or result.content))
             response = result.structuredContent
             if response is None and len(result.content) == 1 and result.content[0].type == "text":
                 response = json.loads(result.content[0].text)
@@ -264,7 +280,7 @@ async def run_colab(work: Path, output: Path, *, study=STUDY):
                 call,
                 courtesy_seconds=WAIT_SECONDS,
                 allowed_specs={spec for spec in SPEC_ORDER if study is not FUSION_PROFILE or spec[0] != "T4"},
-                max_wait_seconds=WAIT_LIMIT,
+                max_wait_seconds=capacity_wait_seconds,
             )
         except asyncio.CancelledError:
             failure = ColabFailure("colab_interrupted")

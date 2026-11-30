@@ -1,5 +1,6 @@
 """ALPHA-62 causal, accounting and evidence boundaries. No optimizer runs on CPU."""
 
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -8,13 +9,17 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from mcp.shared.exceptions import McpError
+from mcp.types import ErrorData
 
 from bayn_research.data.alpha32_sip import Tape, load_tape
+from bayn_research.experiments.run_alpha42 import allocate
 from bayn_research.studies.alpha62.alpha62_colab import (
     CHUNK_BYTES,
     OUTPUTS,
     STUDY,
     accept_readback,
+    bridge_failure,
     checked_registration,
 )
 from bayn_research.studies.alpha62.alpha62_formal import verify_transport
@@ -79,6 +84,51 @@ def test_preregistration_uses_exact_equity_roster():
         ),
     ):
         assert hashlib.sha256(registration_bytes(value)).hexdigest() == expected
+
+
+def test_colab_gateway_outage_and_http_429_reattach_the_exact_execute_request():
+    spec = {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}
+    names, execute_args, pauses = [], [], []
+
+    async def call(name, args):
+        if name == "list_runtimes":
+            return {"runtimes": [{"name": name} for name in names]}
+        if name == "list_runtime_specs":
+            return {"runtimeSpecs": [{"eligible": True, "key": spec}]}
+        if name == "create_runtime":
+            names.append("runtimes/" + args["runtimeId"])
+            return {"name": names[0]}
+        if name == "create_session":
+            return {"name": names[0] + "/sessions/bayn"}
+        if name == "execute_code":
+            execute_args.append(args)
+            if len(execute_args) == 1:
+                raise bridge_failure(
+                    McpError(
+                        ErrorData(code=-32603, message="Unable to connect. Is the computer able to access the url?")
+                    )
+                )
+            if len(execute_args) == 2:
+                raise bridge_failure("colab_upstream_error: Colab returned HTTP 429.")
+            return {"stdout": "upload acknowledged"}
+        if name == "delete_session":
+            assert args["name"] == names[0] + "/sessions/bayn"
+            return {}
+        assert name == "delete_runtime" and args["name"] == names.pop()
+        return {}
+
+    async def workload(execute):
+        return await execute("registered absolute chunk write")
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    receipt = asyncio.run(allocate(workload, call, sleep=sleep, allowed_specs={("L4", "SHAPE_STANDARD")}))
+    assert receipt["stdout"] == "upload acknowledged" and names == []
+    assert len(execute_args) == 3 and execute_args[0] == execute_args[1] == execute_args[2]
+    assert execute_args[0]["executionId"] and 1 in pauses and 15 in pauses
+    assert bridge_failure(McpError(ErrorData(code=-32000, message="Colab returned HTTP 429."))).code == "RATE_LIMITED"
+    assert bridge_failure("PERMISSION_DENIED: Colab returned HTTP 429.").code == "PERMISSION_DENIED"
 
 
 def test_profile_counts_only_direct_tensor_counter_inside_optimizer_range(tmp_path):
