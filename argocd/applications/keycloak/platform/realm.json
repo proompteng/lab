@@ -37,8 +37,8 @@
     "RS256"
   ],
   "webAuthnPolicyAttestationConveyancePreference": "none",
-  "webAuthnPolicyAuthenticatorAttachment": "not specified",
-  "webAuthnPolicyResidentKey": "required",
+  "webAuthnPolicyAuthenticatorAttachment": "cross-platform",
+  "webAuthnPolicyResidentKey": "discouraged",
   "webAuthnPolicyUserVerificationRequirement": "discouraged",
   "webAuthnPolicyCreateTimeout": 60,
   "webAuthnPolicyAvoidSameAuthenticatorRegister": true,

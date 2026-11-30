@@ -3,7 +3,9 @@
 <#macro registrationLayout bodyClass="" displayInfo=false displayMessage=true displayRequiredFields=false>
 <#assign hasClientName = (client?? && client.name?has_content)>
 <#assign appDisplayName = hasClientName?then(advancedMsg(client.name), realm.displayName!'proompteng')>
-<#assign isSignInPage = (pageId == "login" || pageId == "login-username" || pageId == "select-authenticator")>
+<#assign isSignInPage = (pageId == "login" || pageId == "login-username" || pageId == "login-password" || pageId == "select-authenticator")>
+<#assign isCrossPlatformRegister = (pageId == "webauthn-register" && authenticatorAttachment?? && authenticatorAttachment == "cross-platform")>
+<#assign isIdentifiedWebAuthn = (pageId == "webauthn-authenticate" && isUserIdentified?? && ((isUserIdentified?is_boolean && isUserIdentified) || (isUserIdentified?is_string && isUserIdentified == "true")))>
 <!DOCTYPE html>
 <html class="pt-html ${properties.kcHtmlClass!}" lang="${lang}"<#if realm.internationalizationEnabled> dir="${(locale.rtl)?then('rtl','ltr')}"</#if>>
 
@@ -13,7 +15,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title><#if hasClientName && isSignInPage>${appDisplayName} · proompteng<#else>${msg("proomptengPageTitle")}</#if></title>
     <meta name="color-scheme" content="dark" />
-    <link rel="icon" type="image/svg+xml" href="${url.resourcesPath}/img/proompteng-mark.svg?v=20261129c" />
+    <link rel="icon" type="image/svg+xml" href="${url.resourcesPath}/img/proompteng-mark.svg?v=20261129d" />
     <link rel="preload" href="${url.resourcesPath}/fonts/GeistSans.woff2" as="font" type="font/woff2" crossorigin />
     <#if themeResources?? && themeResources.stylesCommon?has_content>
         <@themeResourceTags.renderStyles themeResources.stylesCommon url.resourcesCommonPath />
@@ -24,7 +26,7 @@
     </#if>
     <#if properties.styles?has_content>
         <#list properties.styles?split(' ') as style>
-            <link href="${url.resourcesPath}/${style}?v=20261129c" rel="stylesheet" />
+            <link href="${url.resourcesPath}/${style}?v=20261129d" rel="stylesheet" />
         </#list>
     <#elseif themeResources?? && themeResources.styles?has_content>
         <@themeResourceTags.renderStyles themeResources.styles url.resourcesPath />
@@ -93,14 +95,18 @@
     <main class="pt-shell">
         <section class="pt-card" aria-labelledby="kc-page-title">
             <div class="pt-brand">
-                <img src="${url.resourcesPath}/img/proompteng-mark.svg?v=20261129c" width="24" height="24" alt="" />
+                <img src="${url.resourcesPath}/img/proompteng-mark.svg?v=20261129d" width="24" height="24" alt="" />
                 <span>proompteng</span>
             </div>
 
             <header class="pt-header">
                 <h1 id="kc-page-title"><#nested "header"></h1>
-                <#if pageId == "webauthn-register">
+                <#if isCrossPlatformRegister>
+                    <p class="pt-subtitle">${msg("proomptengSecurityKeyRegisterDescription")}</p>
+                <#elseif pageId == "webauthn-register">
                     <p class="pt-subtitle">${msg("proomptengRegisterDescription")}</p>
+                <#elseif isIdentifiedWebAuthn>
+                    <p class="pt-subtitle">${msg("proomptengSecurityKeyAuthDescription")}</p>
                 <#elseif pageId == "webauthn-authenticate">
                     <p class="pt-subtitle">${msg("proomptengAuthenticateDescription")}</p>
                 <#elseif hasClientName && isSignInPage>

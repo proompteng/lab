@@ -224,6 +224,10 @@ spec:
                 path: template.ftl
               - key: login.ftl
                 path: login.ftl
+              - key: login-username.ftl
+                path: login-username.ftl
+              - key: login-password.ftl
+                path: login-password.ftl
               - key: webauthn-register.ftl
                 path: webauthn-register.ftl
               - key: webauthn-authenticate.ftl

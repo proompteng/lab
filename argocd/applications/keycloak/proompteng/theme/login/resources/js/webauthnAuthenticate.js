@@ -69,6 +69,10 @@ export function doAuthenticate(input) {
         challenge: base64url.parse(input.challenge, { loose: true }),
     };
 
+    if (input.securityKeyOnly) {
+        publicKey.hints = ["security-key"];
+    }
+
     if (input.createTimeout !== 0) {
         publicKey.timeout = input.createTimeout * 1000;
     }

@@ -52,6 +52,9 @@ export async function registerByWebAuthn(input) {
     if (input.authenticatorAttachment && input.authenticatorAttachment !== "not specified") {
         authenticatorSelection.authenticatorAttachment = input.authenticatorAttachment;
         isAuthenticatorSelectionSpecified = true;
+        if (input.authenticatorAttachment === "cross-platform") {
+            publicKey.hints = ["security-key"];
+        }
     }
 
     if (input.residentKey && input.residentKey !== "not specified") {
