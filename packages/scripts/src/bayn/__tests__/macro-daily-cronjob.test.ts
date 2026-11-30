@@ -118,7 +118,10 @@ test('macro-core init captures shadow baseline before promoted macro-v3 and macr
     } else {
       expect(invocation).not.toMatch(/\bpaper-submit\b/)
     }
-    if (sleeve === 'core') expect(invocation).toContain('--profile F4')
+    if (sleeve === 'core') {
+      expect(invocation).toContain('--profile F4')
+      expect(invocation).toContain('cur.executionSession === next.executionSession && curClean && nextBlocked')
+    }
     if (sleeve === 'core' || sleeve === 'macro-v3') expect(invocation).toContain('--exclude-symbols ""')
     expect(invocation).toContain(`dir=/tmp/bayn-macro-sleeves/${sleeve}`)
     expect(invocation).toContain('--capital-budget-usd 10000')

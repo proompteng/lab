@@ -57,7 +57,21 @@ spec:
                   trap 'rm -rf "$run"' EXIT
                   node dist/run-macro-etf-core-rebalance.js --mode shadow --profile F4 \
                     --exclude-symbols "" --capital-budget-usd 10000 --output "$run/receipt.json"
-                  mv -f "$run/receipt.json" "$dir/latest.json"
+                  node -e '
+                    const fs = require("node:fs");
+                    const [nextPath, curPath] = process.argv.slice(1);
+                    const next = JSON.parse(fs.readFileSync(nextPath, "utf8"));
+                    let keep = false;
+                    if (fs.existsSync(curPath)) {
+                      try {
+                        const cur = JSON.parse(fs.readFileSync(curPath, "utf8"));
+                        const curClean = cur.plan?.blocked === null && (cur.reconciliation?.openOrders?.length ?? 0) === 0;
+                        const nextBlocked = next.plan?.blocked !== null || (next.reconciliation?.openOrders?.length ?? 0) > 0;
+                        keep = cur.executionSession === next.executionSession && curClean && nextBlocked;
+                      } catch {}
+                    }
+                    if (!keep) fs.renameSync(nextPath, curPath);
+                  ' "$run/receipt.json" "$dir/latest.json"
               env:
                 - name: NODE_USE_ENV_PROXY
                   value: "1"
