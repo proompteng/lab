@@ -34,7 +34,8 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 --kv-cache-dtype fp8
 --attention-config.indexer_kv_dtype fp8
 --safetensors-load-strategy eager
---moe-backend marlin
+--moe-backend b12x
+--linear-backend b12x
 --engram-config '{"cpu_offload":true}'
 --max-num-seqs 8
 --max-num-batched-tokens 8192
@@ -58,9 +59,10 @@ separate topology readback.
 layers, NVFP4 for the 51B PLE n-gram embedding table (~26.8 GiB offloaded to
 pinned host RAM via `--engram-config '{"cpu_offload":true}'`), MXFP8 for GDN
 linear attention, QSA full attention, and shared experts, and W4A16 NVFP4 for
-the optional MTP layer. `--moe-backend marlin` keeps the proven RTX PRO 6000
-(`sm_120`) NVFP4 MoE path, `--safetensors-load-strategy eager` avoids slow 4KB
-random `mmap` faults across Ceph RBD EXT4 shards (~2.3 GiB per shard), and
+the optional MTP layer. `--moe-backend b12x` with `VLLM_B12X_MOE_FP4_FORCE_A16=1`
+and `--linear-backend b12x` runs SM120-native Blackwell W4A16 MoE and MXFP8
+dense GEMM kernels (via `flashinfer`'s `b12x`), `--safetensors-load-strategy eager`
+avoids slow 4KB random `mmap` faults across Ceph RBD EXT4 shards (~2.3 GiB per shard), and
 `--kv-cache-dtype fp8` plus `--attention-config.indexer_kv_dtype fp8` keep the
 12 QSA full-attention layers compact at 262K context. An earlier rollout proved
 that `--kv-cache-dtype nvfp4` fails on this Blackwell Max-Q card with

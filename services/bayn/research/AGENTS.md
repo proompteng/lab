@@ -34,8 +34,11 @@ The standard `agents-codex-runner` image already bakes Python 3.12, `uv`, `ruff`
 - Store all committed study artifacts inside ONE directory `experiments/studies/<study-id>/` using canonical filenames
   (`preregistration.json`, `receipt.json`, `report.md`, `ontology-delta.json`) via `bayn_research.experiments.layout`.
   `check:receipt-bindings` fails closed on stray root files, legacy flat folders, or unrecognized filenames.
-- Place new study-specific Python modules in `src/bayn_research/studies/<study-id>/` and reuse shared formal/Colab
-  helpers rather than copy-pasting 4–5 flat scripts into `src/bayn_research/experiments/` or `models/`.
+- Place new study-specific Python modules in `src/bayn_research/studies/<study-id>/` and reuse
+  `bayn_research.experiments.study_harness` (`verify_colab_transport`, `verify_cuda_invariants`,
+  `evaluate_canonical_gates`, `write_study_artifacts`) + `bayn_research.playground.colab_runner`
+  (`wait_for_capacity_seconds=1800`) rather than copy-pasting formal/Colab retry boilerplate into
+  `src/bayn_research/experiments/` or `models/`.
 - Hash the final formatted bytes of `report.md` **after** running `oxfmt`, and bind that exact digest in `receipt.json`
   and `experiments/ledger.jsonl`.
 

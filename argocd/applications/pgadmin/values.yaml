@@ -236,6 +236,8 @@ extraInitContainers: |
                 'Port': port,
                 'MaintenanceDB': dbname,
                 'Username': username,
+                'Shared': True,
+                'SharedUsername': username,
                 'SSLMode': sslmode,
                 'PasswordExecCommand': f'cat {secret_dir}/password',
                 'PasswordExecExpiration': 300,
@@ -250,13 +252,16 @@ extraInitContainers: |
             passfile_path.chmod(0o600)
 
         db_path = Path('/var/lib/pgadmin/pgadmin4.db')
-        if db_path.exists():
+        managed_names = [server['Name'] for server in servers.values()]
+        if db_path.exists() and managed_names:
             import sqlite3
             conn = sqlite3.connect(db_path)
             cur = conn.cursor()
+            placeholders = ', '.join('?' for _ in managed_names)
             cur.execute(
-                'update server set connection_params = ?',
-                (json.dumps({'passfile': passfile_name}),),
+                f'update server set connection_params = ?, shared = 1, shared_username = coalesce(shared_username, username) '
+                f'where name in ({placeholders}) and servergroup_id in (select id from servergroup where name = ?)',
+                (json.dumps({'passfile': passfile_name}), *managed_names, 'CNPG'),
             )
             conn.commit()
             conn.close()
@@ -273,4 +278,48 @@ extraInitContainers: |
         mountPath: /var/lib/pgadmin
       - name: cnpg-app-secrets
         mountPath: /etc/pgadmin/secrets
+        readOnly: true
+  - name: pgadmin-oidc-admin
+    image: {{ include "pgadmin.image" . | quote }}
+    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    env:
+      - name: PGADMIN_DEFAULT_EMAIL
+        value: {{ .Values.env.email | quote }}
+      - name: PGADMIN_DEFAULT_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: {{ .Values.existingSecret | quote }}
+            key: password
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        printf "LOG_FILE = '/dev/null'\n" > /pgadmin4/config_distro.py
+        if [ ! -f /var/lib/pgadmin/pgadmin4.db ]; then
+          export PGADMIN_SETUP_EMAIL="$PGADMIN_DEFAULT_EMAIL"
+          export PGADMIN_SETUP_PASSWORD="$PGADMIN_DEFAULT_PASSWORD"
+          /venv/bin/python3 /pgadmin4/setup.py setup-db
+        fi
+        /venv/bin/python3 /pgadmin4/setup.py add-external-user \
+          "$PGADMIN_DEFAULT_EMAIL" \
+          --auth-source oauth2 \
+          --email "$PGADMIN_DEFAULT_EMAIL" \
+          --admin \
+          --active
+        /venv/bin/python3 /pgadmin4/setup.py update-external-user \
+          "$PGADMIN_DEFAULT_EMAIL" \
+          --auth-source oauth2 \
+          --email "$PGADMIN_DEFAULT_EMAIL" \
+          --admin \
+          --active
+    volumeMounts:
+      - name: pgadmin-data
+        mountPath: /var/lib/pgadmin
+      - name: pgadmin-oidc-config
+        mountPath: /pgadmin4/config_local.py
+        subPath: config_local.py
+        readOnly: true
+      - name: pgadmin-oidc
+        mountPath: /etc/pgadmin/oidc
         readOnly: true
