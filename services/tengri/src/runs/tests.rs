@@ -576,6 +576,218 @@ async fn read_recovery_stops_at_its_total_budget_and_does_not_retry_invalid_resp
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn admission_reconciles_pending_and_missing_snapshots_while_keeping_backend_outages_distinct()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Delayed first snapshot publication after durable send: Pending -> Pending -> Ready.
+    let attempts = AtomicUsize::new(0);
+    let snapshot = confirm_admission(async { Ok(()) }, || {
+        recover_status_outcome("admission_status", || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt < 2 {
+                    Ok(StatusOutcome::Pending)
+                } else {
+                    Ok(StatusOutcome::Ready("delayed-snapshot"))
+                }
+            }
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshot, "delayed-snapshot");
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    // 2. Dropped ingress response after commit reconciles the same run UUID via Pending -> Ready.
+    let attempts = AtomicUsize::new(0);
+    let recovered = confirm_admission(
+        async { Err(Status::unavailable("ingress response dropped after commit")) },
+        || {
+            recover_status_outcome("admission_status", || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        Ok(StatusOutcome::Pending)
+                    } else {
+                        Ok(StatusOutcome::Ready("recovered-snapshot"))
+                    }
+                }
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered, "recovered-snapshot");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // 3. Conflicting digest (409) and wrong workspace/owner (403) fail immediately without retrying.
+    for code in [
+        Status::already_exists("operation ID already has different input"),
+        Status::permission_denied("run unavailable"),
+    ] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let error = confirm_admission::<&str, _, _, _>(async { Ok(()) }, || {
+            let code = code.clone();
+            let attempts = attempts.clone();
+            recover_status_outcome("admission_status", move || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let code = code.clone();
+                async move { Err(code) }
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), code.code());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    // 4. Pending admission timeout stays distinct from a Restate /query outage timeout.
+    let pending_timeout = recover_status_outcome::<&str, _, _>("admission_status", || async {
+        Ok(StatusOutcome::Pending)
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(pending_timeout.code(), tonic::Code::Unavailable);
+    assert!(pending_timeout.message().contains("still pending"));
+
+    let outage_timeout = recover_status_outcome::<&str, _, _>("admission_status", || async {
+        Err(Status::unavailable("run state reader unavailable"))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(outage_timeout.code(), tonic::Code::Unavailable);
+    assert!(outage_timeout.message().contains("reader unavailable"));
+}
+
+#[tokio::test]
+async fn image_preflight_proceeds_immediately_on_verified_miss_and_fails_closed_on_outage() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let call_count = calls.clone();
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let current_mode = mode.clone();
+    let app = axum::Router::new().route(
+        "/query",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            call_count.fetch_add(1, Ordering::SeqCst);
+            let mode = current_mode.load(Ordering::SeqCst);
+            async move {
+                if mode == 1 {
+                    return (
+                        http::StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({"error": "restate query down"})),
+                    );
+                }
+                let sql = body["query"].as_str().unwrap();
+                if mode == 2 && sql.contains("TengriWorkspaceRuns") {
+                    let claim = Claim {
+                        workspace_uid: principal().context.workspace_uid,
+                        owner_hash: principal().owner_hash,
+                        thread_id: "thread-fixture".into(),
+                        run_id: "55555555-5555-4555-8555-555555555555".into(),
+                    };
+                    let map = BTreeMap::from([(claim.thread_id.clone(), claim)]);
+                    return (
+                        http::StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "rows": [{"value_utf8": serde_json::to_string(&map).unwrap()}]
+                        })),
+                    );
+                }
+                (
+                    http::StatusCode::OK,
+                    axum::Json(serde_json::json!({"rows": []})),
+                )
+            }
+        }),
+    );
+    let query_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let query_url = format!("http://{}", query_listener.local_addr().unwrap());
+    let query_server = tokio::spawn(async move { axum::serve(query_listener, app).await.unwrap() });
+
+    let reader_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reader_url = format!("http://{}", reader_listener.local_addr().unwrap());
+    let backend = reader::Backend::new(&query_url).unwrap();
+    let reader_server = tokio::spawn(async move {
+        axum::serve(reader_listener, reader::router(backend))
+            .await
+            .unwrap()
+    });
+
+    let client = reader::Client::new(&reader_url).unwrap();
+    let query = Query {
+        run_id: "55555555-5555-4555-8555-555555555555".into(),
+        owner_hash: principal().owner_hash,
+        workspace_uid: principal().context.workspace_uid,
+        digest: Some("fresh-image-digest".into()),
+        expires_at_ms: crate::ofz::now_ms().unwrap() + 2000,
+    };
+
+    // Fresh image preflight: single lookup, verified NotFound immediately with zero retry delay.
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        client.status_lookup(&query).await.unwrap(),
+        reader::SnapshotLookup::NotFound
+    ));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 2); // 1 snapshot query + 1 active claims query
+
+    // Active claim present without snapshot yet: explicit Pending (HTTP 202).
+    mode.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        client.status_lookup(&query).await.unwrap(),
+        reader::SnapshotLookup::Pending
+    ));
+
+    // Restate /query unavailable: fails closed with Unavailable (503), never masquerading as NotFound.
+    mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        client.status_lookup(&query).await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+
+    reader_server.abort();
+    query_server.abort();
+}
+
+#[tokio::test]
+async fn preflight_read_bounds_stalled_reader_responses() {
+    let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_url = format!("http://{}", stalled_listener.local_addr().unwrap());
+    let stalled_router = axum::Router::new().route(
+        "/status",
+        axum::routing::post(|| async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            axum::http::StatusCode::OK
+        }),
+    );
+    let stalled_server = tokio::spawn(async move {
+        axum::serve(stalled_listener, stalled_router).await.unwrap();
+    });
+
+    let client = reader::Client::new(&stalled_url).unwrap();
+    let started = std::time::Instant::now();
+    let error = preflight_read_with_client(
+        &client,
+        &principal(),
+        "55555555-5555-4555-8555-555555555555",
+        "stalled-digest".into(),
+        Duration::from_millis(75),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "stalled preflight read must fail at the status deadline instead of hanging"
+    );
+
+    stalled_server.abort();
+}
+
 #[tokio::test]
 async fn run_admission_is_bound_to_payload_and_domain() {
     let service = fixture();
