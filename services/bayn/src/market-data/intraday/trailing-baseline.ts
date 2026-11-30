@@ -103,7 +103,7 @@ export class TrailingBaselinePendingCoverage extends Data.TaggedError('TrailingB
   readonly regularOpenAt: string
 }> {}
 
-class TrailingBaselineInsufficientCoverage extends Data.TaggedError('TrailingBaselineInsufficientCoverage')<{
+export class TrailingBaselineInsufficientCoverage extends Data.TaggedError('TrailingBaselineInsufficientCoverage')<{
   readonly sessionDate: IsoDate
   readonly minimumSessions: number
 }> {}
@@ -150,6 +150,10 @@ export class IntradayTrailingBaseline extends Context.Service<
 >()('@proompteng/bayn/market-data/intraday/IntradayTrailingBaseline') {}
 
 const round6 = (value: number): number => Math.round(value * 1_000_000) / 1_000_000
+
+export const trailingBaselineLookbackCalendarDays = (lookbackSessions: number) => Math.max(35, lookbackSessions * 3)
+
+export const pureEtfFullSessionMinimumBars = 200
 
 /**
  * Pure, strictly causal 14-session baseline builder shared by live ClickHouse reads and offline replay.
@@ -432,7 +436,7 @@ export const makeClickhouseTrailingBaseline = (
           operation: 'trailing-baseline',
           message: 'Pure ETF history requires the provider regular-session calendar',
         })
-      const lookbackCalendarDays = Math.max(35, query.lookbackSessions * 3)
+      const lookbackCalendarDays = trailingBaselineLookbackCalendarDays(query.lookbackSessions)
       const checkpointMins =
         query.checkpointMinutesFromOpen === undefined ? [...noiseAreaCheckpointMinutes] : [...pureEtfCheckpointMinutes]
       // The HTTP client encodes nested arrays as arrays, which ClickHouse cannot read as tuple parameters.
@@ -458,7 +462,7 @@ export const makeClickhouseTrailingBaseline = (
           ? sql`count() >= 200`
           : sql`has(${regularSessions},
               tuple(toUnixTimestamp(min(ny_ts)), toUnixTimestamp(max(ny_ts)) + 60))
-            AND count() * 390 * 60 >= 200 * (toUnixTimestamp(max(ny_ts)) + 60 - toUnixTimestamp(min(ny_ts)))`
+            AND count() * 390 * 60 >= ${sql.param('UInt32', pureEtfFullSessionMinimumBars)} * (toUnixTimestamp(max(ny_ts)) + 60 - toUnixTimestamp(min(ny_ts)))`
       const checkpointHaving = pureEtf ? sql`countIf(m < cp) > 0 AND cp <= max(m) + 1` : sql`countIf(m < cp) > 0`
       const preferredUniverse = universeId ?? ''
 

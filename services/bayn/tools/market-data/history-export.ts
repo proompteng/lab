@@ -36,6 +36,7 @@ import {
   matchesLegacyQuoteLotSizes,
 } from '@/src/market-data/alpaca-history/model'
 import { writeImmutableDatasetFile } from '@/tools/market-data/backfill'
+import { exportModeledAlphaWarmup } from '@/tools/market-data/history-alpha-warmup'
 
 const DelaySchema = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(60_000))
 export const HistoricalExportRequestSchema = Schema.Struct({
@@ -49,6 +50,7 @@ export const HistoricalExportRequestSchema = Schema.Struct({
   featureProducerRevision: GitSourceRevisionSchema,
   featureJarSha256: Sha256Schema,
   legacyQuoteLotSizes: Schema.optionalKey(LegacyQuoteLotSizesSchema),
+  modeledAlphaProtocolHash: Schema.optionalKey(Sha256Schema),
 })
 
 const compare = (a: HistoricalMarketArrival, b: HistoricalMarketArrival) =>
@@ -275,6 +277,10 @@ export const exportHistoricalDataset = (
           message:
             'Quote lot sizes must cover exactly the acquired symbols for exports containing sessions before 2025-11-03',
         })
+      const modeledAlphaWarmup =
+        request.modeledAlphaProtocolHash === undefined
+          ? undefined
+          : yield* exportModeledAlphaWarmup(dataset, request.sessionDates, request.modeledAlphaProtocolHash)
       const chunks = dataset.manifest.chunks.filter((chunk) => request.sessionDates.includes(chunk.sessionDate))
       for (const date of request.sessionDates)
         for (const symbol of dataset.manifest.request.symbols)
@@ -459,6 +465,7 @@ export const exportHistoricalDataset = (
         sourceDataSha256: source.dataSha256,
         normalization: alpacaRestArrivalNormalization,
         ...(request.legacyQuoteLotSizes === undefined ? {} : { legacyQuoteLotSizes: request.legacyQuoteLotSizes }),
+        ...(modeledAlphaWarmup === undefined ? {} : { modeledAlphaWarmup }),
         coordinates: 'virtual-topic-partition-zero-offset-order',
         originalStreamAvailability: 'NOT_OBSERVED',
         coverageStartMs: manifest.coverageStartMs,

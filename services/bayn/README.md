@@ -2672,6 +2672,21 @@ account for the historical lot unit. Re-export from the original acquired datase
 See the [Alpaca quote size contract](https://docs.alpaca.markets/us/reference/stockquotesingle-1) and
 [IEX round-lot rule filing](https://www.sec.gov/files/rules/sro/iex/2025/34-104194.pdf).
 
+### Pure ETF development replay
+
+Acquire QQQ, SMH and SPY in the same pinned IEX dataset. Include the 42 calendar days preceding the first
+execution session. Finish the dataset by 2023-12-29. For the history export, supply `modeledAlphaProtocolHash`
+from the frozen Pure ETF strategy binding and the verified historical quote lot sizes. The exporter reads the
+independently hashed prior-session bar chunks and binds the calendar, chunk hashes and reduced inputs to the
+same receipt as the execution tape. It retains the coverage rules for regular and early-close sessions.
+
+Use `bayn.backtest.v14` with that receipt, the same strategy binding and exact regular execution sessions, and
+`latencyStress: null`. The normal backtest command recomputes each trailing baseline from strictly earlier
+sessions and makes it available at the modeled session open. Missing coverage remains visible in the replay.
+Reports use `bayn.backtest-report.v12` and cite the source receipt as modeled evidence. Registered latency
+assessments continue to use original observation or preparation witnesses. Keep captures and receipts in the
+existing private research storage.
+
 Historical tables retain dataset versions without the live archive TTL. Each row carries dataset/query identity,
 provider, feed, event time, and retrieval time. REST is explicitly `REST_AS_OF_RETRIEVAL` and original stream
 availability is `NOT_OBSERVED`; a REST response cannot reproduce updates that were unavailable at its historical time.
