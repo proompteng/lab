@@ -2652,6 +2652,10 @@ read-only ClickHouse access. See `tools/market-data/history.ts` for the strict j
    `schemaVersion: "bayn.alpaca-history-export.v1"`, pinned `datasetId`, consecutive `sessionDates`, canonical
    `universe` (including raw, rolling, and technical topics), `rawDeliveryDelayMs`, `barFinalizationDelayMs`,
    `featureProcessingDelayMs`, exact `featureProducerRevision`, and `featureJarSha256`.
+   If any selected session precedes 2025-11-03, provide `legacyQuoteLotSizes` with the verified number of shares
+   per round lot for each acquired symbol. Split the export into separate intervals if a lot size changes.
+   Alpaca's raw counts stay in the acquired dataset. The receipt binds the map used to convert older quotes
+   into share counts for replay. Omit the map for newer sessions, where the provider already reports shares.
    Build the jar using Dorvud's `:technical-analysis-flink:uberJar` task. Export requires acquisition coverage for bars,
    quotes, and trades for every selected dataset symbol/session. It generates both feature families through the
    production Dorvud transitions, writes `source.json`, `source-receipt.json`, `arrivals.ndjson.gz`, calendar and coverage,
@@ -2662,6 +2666,11 @@ the routing and evaluation contract; it does not claim complete acquisition. Mis
 zero weight. A result from the seven-symbol dataset must not be described as a full-universe strategy comparison.
 Finalized bars become available after minute completion plus both the configured finalization and raw delivery delays.
 Simulation fees round separately for each New York session while account cash and positions carry across sessions.
+
+Export archives with `bayn.alpaca-rest-replay-receipt.v4` before starting a new replay. Earlier REST receipts did not
+account for the historical lot unit. Re-export from the original acquired dataset to avoid fetching the tape again.
+See the [Alpaca quote size contract](https://docs.alpaca.markets/us/reference/stockquotesingle-1) and
+[IEX round-lot rule filing](https://www.sec.gov/files/rules/sro/iex/2025/34-104194.pdf).
 
 Historical tables retain dataset versions without the live archive TTL. Each row carries dataset/query identity,
 provider, feed, event time, and retrieval time. REST is explicitly `REST_AS_OF_RETRIEVAL` and original stream
