@@ -12,7 +12,7 @@ agents. It is a normal Kubernetes Deployment, not a KubeVirt VM.
 - RuntimeClass: `nvidia`
 - Server: `vllm/vllm-openai:v0.34.0` with CUDA 13.0
 - Image digest: `sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1`
-- Model: `nvidia/Qwen3.8-Flash-Next-NVFP4`
+- Model: `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`
 - Served model name: `qwen38-flash-next-flamingo`
 - Internal URL: `http://flamingo.flamingo.svc.cluster.local/v1`
 - Tailnet URL: `http://flamingo.ide-newton.ts.net/v1`
@@ -23,9 +23,9 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 ## Current Launch Profile
 
 ```text
---model nvidia/Qwen3.8-Flash-Next-NVFP4
---revision fc694b54fb0174e0913e6adf86691ef85a4ead47
---tokenizer-revision fc694b54fb0174e0913e6adf86691ef85a4ead47
+--model local-inference-lab/Qwen3.8-Flash-Next-NVFP4
+--revision 6c01ac378d22f6652c9f392c87700496eca8e5dc
+--tokenizer-revision 6c01ac378d22f6652c9f392c87700496eca8e5dc
 --served-model-name qwen38-flash-next-flamingo
 --trust-remote-code
 --dtype bfloat16
@@ -33,6 +33,7 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 --gpu-memory-utilization 0.90
 --kv-cache-dtype fp8
 --attention-config.indexer_kv_dtype fp8
+--safetensors-load-strategy eager
 --moe-backend marlin
 --engram-config '{"cpu_offload":true}'
 --max-num-seqs 8
@@ -52,13 +53,15 @@ that Turin's GPU-to-NUMA topology was not detected automatically and exited with
 automatically`. Test NUMA only with explicit `--numa-bind-nodes` values after a
 separate topology readback.
 
-NVIDIA's `Qwen3.8-Flash-Next-NVFP4` checkpoint uses `MIXED_PRECISION` ModelOpt
-quantization: NVFP4 for the 48 routed MoE expert layers, FP8 for the 51B PLE
-n-gram embedding table (offloaded to pinned host RAM via
-`--engram-config '{"cpu_offload":true}'`), and FP8 block scales for the optional
-MTP layer. `--moe-backend marlin` matches vLLM's RTX PRO 6000 (`sm_120`) recipe
-to avoid native SM120 NVFP4 grouped-GEMM corruption, while
-`--kv-cache-dtype fp8` and `--attention-config.indexer_kv_dtype fp8` keep the
+`local-inference-lab/Qwen3.8-Flash-Next-NVFP4` is a Quatrain QAD-distilled
+`MIXED_PRECISION` ModelOpt checkpoint: NVFP4 for the 48 routed MoE expert
+layers, NVFP4 for the 51B PLE n-gram embedding table (~26.8 GiB offloaded to
+pinned host RAM via `--engram-config '{"cpu_offload":true}'`), MXFP8 for GDN
+linear attention, QSA full attention, and shared experts, and W4A16 NVFP4 for
+the optional MTP layer. `--moe-backend marlin` keeps the proven RTX PRO 6000
+(`sm_120`) NVFP4 MoE path, `--safetensors-load-strategy eager` avoids slow 4KB
+random `mmap` faults across Ceph RBD EXT4 shards (~2.3 GiB per shard), and
+`--kv-cache-dtype fp8` plus `--attention-config.indexer_kv_dtype fp8` keep the
 12 QSA full-attention layers compact at 262K context. An earlier rollout proved
 that `--kv-cache-dtype nvfp4` fails on this Blackwell Max-Q card with
 `requires sm100f`; do not retry NVFP4 KV unless the vLLM/image/GPU capability
@@ -308,8 +311,8 @@ accepting the rollout. The results below remain historical Qwen3.6 evidence.
 
 ## Qwen3.8 Flash-Next hard migration
 
-The active checkpoint is `nvidia/Qwen3.8-Flash-Next-NVFP4`, pinned to
-`fc694b54fb0174e0913e6adf86691ef85a4ead47`. The only served alias is
+The active checkpoint is `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`, pinned to
+`6c01ac378d22f6652c9f392c87700496eca8e5dc`. The only served alias is
 `qwen38-flash-next-flamingo`. Update every caller together. Bayn rejects new registrations
 for the retired checkpoint while retaining immutable research-receipt verification.
 
@@ -493,14 +496,14 @@ GPUs after Plex preservation; time-sliced replicas are not enough.
 
 ## References
 
-- [NVIDIA Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)
+- [local-inference-lab Qwen3.8-Flash-Next-NVFP4 (QAD)](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-NVFP4)
 - [vLLM Qwen3.8-Flash-Next recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-Flash-Next)
 - [vLLM tool calling](https://docs.vllm.ai/en/stable/features/tool_calling/)
 - [vLLM optimization](https://docs.vllm.ai/en/stable/configuration/optimization/)
 
 ## Serving identity and availability
 
-Model and tokenizer revisions are pinned to `fc694b54fb0174e0913e6adf86691ef85a4ead47`.
+Model and tokenizer revisions are pinned to `6c01ac378d22f6652c9f392c87700496eca8e5dc`.
 The ASGI middleware emits `x-model-serving-identity` after matching the configured commit against the revision
 vLLM passes to its model loader. It also checks the configuration repository, tokenizer revision and chat-template
 source. Response bodies pass through without buffering. This metadata allows

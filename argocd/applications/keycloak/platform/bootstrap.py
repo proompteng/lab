@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Idempotently reconcile the Proompteng platform realm without replacing user credentials."""
+"""Idempotently reconcile the proompteng platform realm without replacing user credentials."""
 
 import json
 import os
@@ -12,8 +12,6 @@ from pathlib import Path
 REALM_NAME = "platform"
 BROWSER_FLOW_ALIAS = "platform-browser"
 FORMS_SUBFLOW_ALIAS = "platform-forms"
-SECURITY_KEY_SUBFLOW_ALIAS = "platform-security-key"
-WEBAUTHN_VERIFY_SUBFLOW_ALIAS = "platform-webauthn-verify"
 ADMIN_ROLE_NAME = "platform-admin"
 ADMIN_GROUP_NAME = "platform-admins"
 PRIMARY_USER = {
@@ -60,7 +58,6 @@ REALM_MANAGED_KEYS = (
     "webAuthnPolicySignatureAlgorithms",
     "webAuthnPolicyAttestationConveyancePreference",
     "webAuthnPolicyAuthenticatorAttachment",
-    "webAuthnPolicyRequireResidentKey",
     "webAuthnPolicyResidentKey",
     "webAuthnPolicyUserVerificationRequirement",
     "webAuthnPolicyCreateTimeout",
@@ -70,7 +67,6 @@ REALM_MANAGED_KEYS = (
     "webAuthnPolicyPasswordlessSignatureAlgorithms",
     "webAuthnPolicyPasswordlessAttestationConveyancePreference",
     "webAuthnPolicyPasswordlessAuthenticatorAttachment",
-    "webAuthnPolicyPasswordlessRequireResidentKey",
     "webAuthnPolicyPasswordlessResidentKey",
     "webAuthnPolicyPasswordlessUserVerificationRequirement",
     "webAuthnPolicyPasswordlessCreateTimeout",
@@ -162,7 +158,7 @@ def build_client_doc(spec: dict, secret: str) -> dict:
 
 
 def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
-    """Create platform-browser flow supporting 1Password Passkeys, touch-only YubiKey, and password."""
+    """Create unified platform-browser flow supporting Passkeys (1Password + YubiKey) and password."""
     flows = {
         flow["alias"]: flow
         for flow in request("GET", realm_path + "/authentication/flows", token)
@@ -181,12 +177,7 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
         expected_requirements = {
             "auth-cookie": "ALTERNATIVE",
             FORMS_SUBFLOW_ALIAS: "ALTERNATIVE",
-            "auth-username-password-form": "ALTERNATIVE",
-            SECURITY_KEY_SUBFLOW_ALIAS: "ALTERNATIVE",
-            "auth-username-form": "REQUIRED",
-            WEBAUTHN_VERIFY_SUBFLOW_ALIAS: "REQUIRED",
-            "webauthn-authenticator": "ALTERNATIVE",
-            "webauthn-authenticator-passwordless": "ALTERNATIVE",
+            "auth-username-password-form": "REQUIRED",
         }
         if len(existing_execs) == len(expected_requirements) and all(
             actual_requirements.get(key) == req
@@ -207,7 +198,7 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
         token,
         {
             "alias": BROWSER_FLOW_ALIAS,
-            "description": "Proompteng SSO with Passkeys, touch-only YubiKey, and password fallback",
+            "description": "proompteng SSO with unified Passkeys (1Password and YubiKey) and password fallback",
             "providerId": "basic-flow",
             "topLevel": True,
             "builtIn": False,
@@ -272,29 +263,10 @@ def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
     add_subflow(
         BROWSER_FLOW_ALIAS,
         FORMS_SUBFLOW_ALIAS,
-        "Passkey, YubiKey, or password sign-in",
+        "Passkey or password sign-in",
         "ALTERNATIVE",
     )
-    add_exec(FORMS_SUBFLOW_ALIAS, "auth-username-password-form", "ALTERNATIVE")
-    add_subflow(
-        FORMS_SUBFLOW_ALIAS,
-        SECURITY_KEY_SUBFLOW_ALIAS,
-        "YubiKey or passkey (touch only, no PIN)",
-        "ALTERNATIVE",
-    )
-    add_exec(SECURITY_KEY_SUBFLOW_ALIAS, "auth-username-form", "REQUIRED")
-    add_subflow(
-        SECURITY_KEY_SUBFLOW_ALIAS,
-        WEBAUTHN_VERIFY_SUBFLOW_ALIAS,
-        "Verify security key or passkey",
-        "REQUIRED",
-    )
-    add_exec(WEBAUTHN_VERIFY_SUBFLOW_ALIAS, "webauthn-authenticator", "ALTERNATIVE")
-    add_exec(
-        WEBAUTHN_VERIFY_SUBFLOW_ALIAS,
-        "webauthn-authenticator-passwordless",
-        "ALTERNATIVE",
-    )
+    add_exec(FORMS_SUBFLOW_ALIAS, "auth-username-password-form", "REQUIRED")
 
 
 def bootstrap() -> None:
@@ -373,18 +345,18 @@ def bootstrap() -> None:
             doc["enabled"] = True
             request("PUT", realm_path + f"/clients/{cid}", token, doc, expected=(204,))
 
-    # Enable both Security Key (touch-only, non-resident) and Passkey (discoverable) enrollment.
+    # Keep only unified Passkey enrollment enabled (covers both 1Password and YubiKey without PIN).
     required_actions = request(
         "GET", realm_path + "/authentication/required-actions", token
     )
     existing_actions = {action["alias"]: action for action in required_actions}
-    for alias, name in (
-        ("webauthn-register", "Security Key (YubiKey)"),
-        ("webauthn-register-passwordless", "Passkey (1Password / Platform)"),
+    for alias, enabled, name in (
+        ("webauthn-register", False, "Webauthn Register"),
+        ("webauthn-register-passwordless", True, "Passkey (1Password / YubiKey)"),
     ):
         if alias in existing_actions:
             action = dict(existing_actions[alias])
-            action["enabled"] = True
+            action["enabled"] = enabled
             action["defaultAction"] = False
             action["name"] = name
             request(
@@ -416,7 +388,7 @@ def bootstrap() -> None:
             "POST",
             realm_path + "/roles",
             token,
-            {"name": ADMIN_ROLE_NAME, "description": "Proompteng platform administrator"},
+            {"name": ADMIN_ROLE_NAME, "description": "proompteng platform administrator"},
             expected=(201,),
         )
         role = request(

@@ -1,8 +1,8 @@
 {
   "realm": "platform",
   "enabled": true,
-  "displayName": "Proompteng",
-  "displayNameHtml": "Proompteng",
+  "displayName": "proompteng",
+  "displayNameHtml": "proompteng",
   "loginTheme": "proompteng",
   "sslRequired": "all",
   "registrationAllowed": false,
@@ -30,7 +30,7 @@
   "revokeRefreshToken": false,
   "defaultSignatureAlgorithm": "RS256",
   "browserFlow": "platform-browser",
-  "webAuthnPolicyRpEntityName": "Proompteng",
+  "webAuthnPolicyRpEntityName": "proompteng",
   "webAuthnPolicyRpId": "auth.proompteng.ai",
   "webAuthnPolicySignatureAlgorithms": [
     "ES256",
@@ -38,12 +38,11 @@
   ],
   "webAuthnPolicyAttestationConveyancePreference": "none",
   "webAuthnPolicyAuthenticatorAttachment": "not specified",
-  "webAuthnPolicyRequireResidentKey": "No",
-  "webAuthnPolicyResidentKey": "discouraged",
+  "webAuthnPolicyResidentKey": "required",
   "webAuthnPolicyUserVerificationRequirement": "discouraged",
   "webAuthnPolicyCreateTimeout": 60,
   "webAuthnPolicyAvoidSameAuthenticatorRegister": true,
-  "webAuthnPolicyPasswordlessRpEntityName": "Proompteng",
+  "webAuthnPolicyPasswordlessRpEntityName": "proompteng",
   "webAuthnPolicyPasswordlessRpId": "auth.proompteng.ai",
   "webAuthnPolicyPasswordlessSignatureAlgorithms": [
     "ES256",
@@ -51,8 +50,7 @@
   ],
   "webAuthnPolicyPasswordlessAttestationConveyancePreference": "none",
   "webAuthnPolicyPasswordlessAuthenticatorAttachment": "not specified",
-  "webAuthnPolicyPasswordlessRequireResidentKey": "not specified",
-  "webAuthnPolicyPasswordlessResidentKey": "preferred",
+  "webAuthnPolicyPasswordlessResidentKey": "required",
   "webAuthnPolicyPasswordlessUserVerificationRequirement": "discouraged",
   "webAuthnPolicyPasswordlessCreateTimeout": 60,
   "webAuthnPolicyPasswordlessAvoidSameAuthenticatorRegister": true,
@@ -66,7 +64,7 @@
     {
       "clientId": "coder",
       "name": "Coder",
-      "description": "Proompteng cloud workspaces",
+      "description": "proompteng cloud workspaces",
       "secretEnv": "CODER_OIDC_CLIENT_SECRET",
       "redirectUris": [
         "https://coder.proompteng.ai/api/v2/users/oidc/callback",
@@ -81,11 +79,11 @@
     {
       "clientId": "forgejo",
       "name": "Forgejo",
-      "description": "Proompteng Git hosting",
+      "description": "proompteng Git hosting",
       "secretEnv": "FORGEJO_OIDC_CLIENT_SECRET",
       "redirectUris": [
-        "https://code.proompteng.ai/user/oauth2/Proompteng/callback",
-        "https://forgejo.k8s.proompteng.ai/user/oauth2/Proompteng/callback"
+        "https://code.proompteng.ai/user/oauth2/proompteng/callback",
+        "https://forgejo.k8s.proompteng.ai/user/oauth2/proompteng/callback"
       ],
       "webOrigins": [
         "https://code.proompteng.ai",
@@ -96,7 +94,7 @@
     {
       "clientId": "grafana",
       "name": "Grafana",
-      "description": "Proompteng observability dashboards",
+      "description": "proompteng observability dashboards",
       "secretEnv": "GRAFANA_OIDC_CLIENT_SECRET",
       "redirectUris": [
         "https://grafana.ide-newton.ts.net/login/generic_oauth",
@@ -111,7 +109,7 @@
     {
       "clientId": "glitchtip",
       "name": "GlitchTip",
-      "description": "Proompteng error tracking",
+      "description": "proompteng error tracking",
       "secretEnv": "GLITCHTIP_OIDC_CLIENT_SECRET",
       "redirectUris": [
         "https://glitchtip.ide-newton.ts.net/accounts/oidc/proompteng/login/callback/"
@@ -124,7 +122,7 @@
     {
       "clientId": "paperless",
       "name": "Paperless",
-      "description": "Proompteng document management",
+      "description": "proompteng document management",
       "secretEnv": "PAPERLESS_OIDC_CLIENT_SECRET",
       "redirectUris": [
         "https://paperless.ide-newton.ts.net/accounts/oidc/proompteng/login/callback/"
@@ -137,7 +135,7 @@
     {
       "clientId": "penpot",
       "name": "Penpot",
-      "description": "Proompteng design workspace",
+      "description": "proompteng design workspace",
       "secretEnv": "PENPOT_OIDC_CLIENT_SECRET",
       "redirectUris": [
         "https://penpot.ide-newton.ts.net/api/auth/oidc/callback"
@@ -150,7 +148,7 @@
     {
       "clientId": "pgadmin",
       "name": "pgAdmin",
-      "description": "Proompteng PostgreSQL administration",
+      "description": "proompteng PostgreSQL administration",
       "secretEnv": "PGADMIN_OIDC_CLIENT_SECRET",
       "redirectUris": [
         "https://pgadmin.ide-newton.ts.net/oauth2/authorize",

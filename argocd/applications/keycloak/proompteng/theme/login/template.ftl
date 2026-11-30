@@ -2,7 +2,7 @@
 <#import "theme-resources.ftl" as themeResourceTags>
 <#macro registrationLayout bodyClass="" displayInfo=false displayMessage=true displayRequiredFields=false>
 <#assign hasClientName = (client?? && client.name?has_content)>
-<#assign appDisplayName = hasClientName?then(advancedMsg(client.name), realm.displayName!'Proompteng')>
+<#assign appDisplayName = hasClientName?then(advancedMsg(client.name), realm.displayName!'proompteng')>
 <!DOCTYPE html>
 <html class="${properties.kcHtmlClass!}" lang="${lang}"<#if realm.internationalizationEnabled> dir="${(locale.rtl)?then('rtl','ltr')}"</#if>>
 
@@ -15,7 +15,7 @@
             <meta name="${meta?split('==')[0]}" content="${meta?split('==')[1]}"/>
         </#list>
     </#if>
-    <title><#if hasClientName>${appDisplayName} · Proompteng<#else>${msg("proomptengPageTitle")}</#if></title>
+    <title><#if hasClientName>${appDisplayName} · proompteng<#else>${msg("proomptengPageTitle")}</#if></title>
     <meta name="color-scheme" content="dark" />
     <link rel="icon" type="image/svg+xml" href="${url.resourcesPath}/img/proompteng-mark.svg" />
     <link rel="preload" href="${url.resourcesPath}/fonts/GeistSans.woff2" as="font" type="font/woff2" crossorigin />
@@ -26,12 +26,12 @@
             <link href="${url.resourcesCommonPath}/${style}" rel="stylesheet" />
         </#list>
     </#if>
-    <#if themeResources?? && themeResources.styles?has_content>
-        <@themeResourceTags.renderStyles themeResources.styles url.resourcesPath />
-    <#elseif properties.styles?has_content>
+    <#if properties.styles?has_content>
         <#list properties.styles?split(' ') as style>
-            <link href="${url.resourcesPath}/${style}" rel="stylesheet" />
+            <link href="${url.resourcesPath}/${style}?v=20261129b" rel="stylesheet" />
         </#list>
+    <#elseif themeResources?? && themeResources.styles?has_content>
+        <@themeResourceTags.renderStyles themeResources.styles url.resourcesPath />
     </#if>
     <#if themeResources?? && themeResources.scripts?has_content>
         <@themeResourceTags.renderScripts themeResources.scripts url.resourcesPath "text/javascript" />
@@ -102,7 +102,7 @@
     <header class="tengri-menubar">
         <span class="tengri-brand proompteng-brand">
             <img src="${url.resourcesPath}/img/proompteng-mark.svg" width="20" height="20" alt="" />
-            Proompteng
+            proompteng
         </span>
         <span><#if hasClientName>${appDisplayName}<#else>${msg("proomptengWorkspace")}</#if></span>
     </header>

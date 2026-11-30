@@ -93,7 +93,7 @@ spec:
                 END IF;
 
                 UPDATE public.socialaccount_socialapp
-                SET name = 'Proompteng',
+                SET name = 'proompteng',
                     client_id = v_client_id,
                     secret = v_client_secret,
                     key = '',
@@ -113,7 +113,7 @@ spec:
                   ) VALUES (
                     'openid_connect',
                     'proompteng',
-                    'Proompteng',
+                    'proompteng',
                     v_client_id,
                     v_client_secret,
                     '',

@@ -217,7 +217,7 @@ spec:
             - name: KEYCLOAK_REALM
               value: master
             - name: KEYCLOAK_REALM_DISPLAY_NAME
-              value: Proompteng
+              value: proompteng
             - name: KEYCLOAK_REALM_LOGIN_THEME
               value: proompteng
             - name: HEADLAMP_TAILSCALE_BASE_URL

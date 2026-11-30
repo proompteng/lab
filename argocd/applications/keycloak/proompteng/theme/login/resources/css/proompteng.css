@@ -1,53 +1,201 @@
-/* Proompteng SSO extensions on top of the shared dark glass login theme */
+/* proompteng SSO theme — restrained dark glass surface with tactile micro-interactions */
+
+.proompteng-login {
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-out-fast: cubic-bezier(0.215, 0.61, 0.355, 1);
+  --surface-card: rgba(24, 24, 27, 0.84);
+  --surface-well: rgba(0, 0, 0, 0.28);
+  --surface-control: rgba(255, 255, 255, 0.06);
+  --surface-control-hover: rgba(255, 255, 255, 0.11);
+  --hairline: rgba(255, 255, 255, 0.1);
+  --hairline-hover: rgba(255, 255, 255, 0.18);
+  --accent: #2563eb;
+  --accent-hover: #3b82f6;
+  --accent-ring: rgba(122, 162, 247, 0.24);
+  --radius-card: 20px;
+  --radius-control: 10px;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Quiet chrome so focus stays on the sign-in card */
+.proompteng-login .tengri-menubar {
+  height: 32px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(12, 12, 16, 0.42);
+  color: rgba(255, 255, 255, 0.64);
+  letter-spacing: -0.01em;
+}
+
+.proompteng-brand {
+  gap: 7px;
+  letter-spacing: -0.02em;
+}
 
 .proompteng-brand img {
   filter: none;
   border-radius: 5px;
+  outline: 1px solid rgba(255, 255, 255, 0.14);
+  outline-offset: -1px;
+}
+
+/* Layered shadow elevation instead of harsh solid borders, with disciplined width */
+.proompteng-login .tengri-window {
+  max-width: 420px;
+  border: 0;
+  border-radius: var(--radius-card);
+  background: var(--surface-card);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.09),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 2px 4px rgba(0, 0, 0, 0.28),
+    0 12px 32px rgba(0, 0, 0, 0.42),
+    0 36px 96px rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(56px) saturate(140%);
+  animation: proompteng-enter 220ms var(--ease-out) both;
+}
+
+.proompteng-login .tengri-titlebar {
+  min-height: 40px;
+  padding: 6px 72px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.025);
+  color: rgba(255, 255, 255, 0.62);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
+.proompteng-login .tengri-window-controls {
+  left: 16px;
+  gap: 7px;
+}
+
+.proompteng-login .tengri-window-controls span {
+  width: 10px;
+  height: 10px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.proompteng-login .tengri-window-body {
+  padding: 28px;
+}
+
+/* Concentric brand mark with subtle inset hairline */
+.proompteng-login .tengri-form-header {
+  margin-bottom: 22px;
 }
 
 .proompteng-mark {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 56px;
-  height: 56px;
-  border-radius: 16px;
+  width: 48px;
+  height: 48px;
+  border-radius: 13px;
   overflow: hidden;
-  box-shadow: 0 12px 32px #00000059;
+  outline: 1px solid rgba(255, 255, 255, 0.12);
+  outline-offset: -1px;
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.32),
+    0 10px 24px rgba(0, 0, 0, 0.36);
 }
 
 .proompteng-mark img {
   display: block;
-  width: 56px;
-  height: 56px;
+  width: 48px;
+  height: 48px;
   filter: none;
+}
+
+.proompteng-login #kc-page-title {
+  margin: 18px 0 0;
+  font-size: 21px;
+  line-height: 1.25;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: rgba(255, 255, 255, 0.96);
+  text-wrap: balance;
 }
 
 .proompteng-login #kc-page-title > span {
   display: inline;
 }
 
-/* Direct <input class="pf-c-form-control"> (Keycloak PF4) & wrapped <span> (PF5) */
+.proompteng-login .tengri-description,
+.proompteng-login .instruction {
+  margin: 6px 0 0;
+  color: rgba(255, 255, 255, 0.58);
+  font-size: 13.5px;
+  line-height: 20px;
+  letter-spacing: -0.005em;
+  text-wrap: pretty;
+}
+
+/* Alerts with low-alpha hairline ring and quick ease-out entrance */
+.proompteng-login .tengri-alert {
+  margin: 0 0 18px;
+  padding: 11px 13px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: rgba(239, 68, 68, 0.1);
+  color: #fecdd3;
+  font-size: 13px;
+  line-height: 19px;
+  text-wrap: pretty;
+  box-shadow:
+    0 0 0 1px rgba(251, 113, 133, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  animation: proompteng-alert-in 180ms var(--ease-out) both;
+}
+
+.proompteng-login .tengri-alert.alert-info,
+.proompteng-login .tengri-alert.alert-success {
+  background: rgba(37, 99, 235, 0.14);
+  color: #dbeafe;
+  box-shadow:
+    0 0 0 1px rgba(147, 197, 253, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+/* Form layout and crisp recessed inputs */
+.proompteng-login .form-group {
+  margin: 0 0 16px;
+}
+
+.proompteng-login .pf-c-form__label {
+  display: block;
+  margin-bottom: 7px;
+  color: rgba(255, 255, 255, 0.68);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+}
+
+.proompteng-login .pf-c-form__label-text {
+  display: block;
+}
+
+/* Direct <input class="pf-c-form-control"> (PF4) & wrapped <span> (PF5) */
+.proompteng-login input.pf-c-form-control,
+.proompteng-login span.pf-c-form-control {
+  min-height: 42px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface-well);
+  box-shadow:
+    0 0 0 1px var(--hairline),
+    inset 0 1px 2px rgba(0, 0, 0, 0.24);
+  transition: box-shadow 150ms var(--ease-out-fast), background-color 150ms var(--ease-out-fast);
+}
+
 .proompteng-login input.pf-c-form-control {
-  transition: border-color 120ms ease, box-shadow 120ms ease;
-}
-
-.proompteng-login input.pf-c-form-control:focus {
-  border-color: #7aa2f7;
-  box-shadow: 0 0 0 2px #7aa2f733;
-  outline: none;
-}
-
-.proompteng-login input.pf-c-form-control::placeholder {
-  color: #ffffff66;
-}
-
-.proompteng-login input.pf-c-form-control:-webkit-autofill,
-.proompteng-login input.pf-c-form-control:-webkit-autofill:hover,
-.proompteng-login input.pf-c-form-control:-webkit-autofill:focus {
-  -webkit-text-fill-color: #fff;
-  -webkit-box-shadow: 0 0 0 1000px #1b1c22 inset;
-  transition: background-color 9999s ease-out 0s;
+  padding: 9px 12px;
+  font-size: 14px;
+  color: #fff;
 }
 
 .proompteng-login span.pf-c-form-control {
@@ -55,18 +203,12 @@
   align-items: center;
   padding: 0;
   overflow: hidden;
-  transition: border-color 120ms ease, box-shadow 120ms ease;
-}
-
-.proompteng-login span.pf-c-form-control:focus-within {
-  border-color: #7aa2f7;
-  box-shadow: 0 0 0 2px #7aa2f733;
 }
 
 .proompteng-login span.pf-c-form-control > input {
   width: 100%;
   min-height: 42px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   border: 0;
   background: transparent;
   color: #fff;
@@ -74,19 +216,42 @@
   outline: none;
 }
 
-.proompteng-login span.pf-c-form-control > input::placeholder {
-  color: #ffffff66;
+@media (hover: hover) {
+  .proompteng-login input.pf-c-form-control:hover,
+  .proompteng-login span.pf-c-form-control:hover {
+    box-shadow:
+      0 0 0 1px var(--hairline-hover),
+      inset 0 1px 2px rgba(0, 0, 0, 0.24);
+  }
 }
 
+.proompteng-login input.pf-c-form-control:focus,
+.proompteng-login span.pf-c-form-control:focus-within {
+  background: rgba(0, 0, 0, 0.36);
+  box-shadow:
+    0 0 0 1px #7aa2f7,
+    0 0 0 3px var(--accent-ring),
+    inset 0 1px 2px rgba(0, 0, 0, 0.24);
+  outline: none;
+}
+
+.proompteng-login input.pf-c-form-control::placeholder,
+.proompteng-login span.pf-c-form-control > input::placeholder {
+  color: rgba(255, 255, 255, 0.36);
+}
+
+.proompteng-login input.pf-c-form-control:-webkit-autofill,
+.proompteng-login input.pf-c-form-control:-webkit-autofill:hover,
+.proompteng-login input.pf-c-form-control:-webkit-autofill:focus,
 .proompteng-login span.pf-c-form-control > input:-webkit-autofill,
 .proompteng-login span.pf-c-form-control > input:-webkit-autofill:hover,
 .proompteng-login span.pf-c-form-control > input:-webkit-autofill:focus {
   -webkit-text-fill-color: #fff;
-  -webkit-box-shadow: 0 0 0 1000px #1b1c22 inset;
+  -webkit-box-shadow: 0 0 0 1000px #15161b inset;
   transition: background-color 9999s ease-out 0s;
 }
 
-/* Password field + visibility toggle button */
+/* Password field + tactile visibility toggle */
 .proompteng-login .pf-c-input-group {
   display: flex;
   align-items: stretch;
@@ -101,25 +266,49 @@
 
 .proompteng-login button[data-password-toggle] {
   flex: 0 0 auto;
-  width: 44px;
-  min-width: 44px;
+  width: 42px;
+  min-width: 42px;
+  min-height: 42px;
   padding: 0;
-  border-radius: 12px;
-  background: #ffffff0d;
-  border: 1px solid #ffffff24;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface-control);
+  box-shadow:
+    0 0 0 1px var(--hairline),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  transition:
+    transform 120ms var(--ease-out),
+    background-color 150ms var(--ease-out-fast),
+    box-shadow 150ms var(--ease-out-fast);
 }
 
-.proompteng-login button[data-password-toggle]:hover {
-  background: #ffffff1a;
+@media (hover: hover) {
+  .proompteng-login button[data-password-toggle]:hover {
+    background: var(--surface-control-hover);
+    box-shadow:
+      0 0 0 1px var(--hairline-hover),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+}
+
+.proompteng-login button[data-password-toggle]:active {
+  transform: scale(0.95);
 }
 
 .proompteng-login button[data-password-toggle] i {
   display: block;
-  width: 18px;
-  height: 18px;
-  background-color: #d4d4d8;
+  width: 17px;
+  height: 17px;
+  background-color: rgba(255, 255, 255, 0.68);
   -webkit-mask: center / contain no-repeat;
   mask: center / contain no-repeat;
+  transition: background-color 150ms var(--ease-out-fast);
+}
+
+@media (hover: hover) {
+  .proompteng-login button[data-password-toggle]:hover i {
+    background-color: #fff;
+  }
 }
 
 .proompteng-login button[data-password-toggle] i.fa-eye {
@@ -132,44 +321,213 @@
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.88 9.88a3 3 0 1 0 4.24 4.24'/%3E%3Cpath d='M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68'/%3E%3Cpath d='M6.61 6.61A13.526 13.526 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61'/%3E%3Cline x1='2' y1='2' x2='22' y2='22'/%3E%3C/svg%3E");
 }
 
-/* Helper text, remember-me checkbox, and inline validation errors */
+/* Helper text and remember-me checkbox */
 .proompteng-login .pf-c-form__helper-text {
-  margin-top: 8px;
-  font-size: 13px;
-  line-height: 20px;
+  margin-top: 7px;
+  font-size: 12.5px;
+  line-height: 18px;
 }
 
+.proompteng-login .checkbox label,
 .proompteng-login .pf-c-check {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  margin-top: 4px;
-  color: #ffffffc2;
+  min-height: 32px;
+  color: rgba(255, 255, 255, 0.72);
   font-size: 13px;
+  letter-spacing: -0.005em;
   cursor: pointer;
+  user-select: none;
 }
 
-.proompteng-login .pf-c-check__input {
+.proompteng-login input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  place-content: center;
   width: 16px;
   height: 16px;
   margin: 0;
-  accent-color: #7aa2f7;
+  border: 0;
+  border-radius: 5px;
+  background: var(--surface-well);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2);
   cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-out-fast),
+    box-shadow 140ms var(--ease-out-fast),
+    transform 120ms var(--ease-out);
 }
 
-.proompteng-login .pf-c-form__label-text {
-  display: block;
+.proompteng-login input[type="checkbox"]::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  transform: scale(0);
+  opacity: 0;
+  background-color: #fff;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5 6.5 11.5 12.5 4.5'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5 6.5 11.5 12.5 4.5'/%3E%3C/svg%3E") center / contain no-repeat;
+  transition: transform 140ms var(--ease-out), opacity 120ms var(--ease-out-fast);
+}
+
+.proompteng-login input[type="checkbox"]:checked {
+  background: var(--accent);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.proompteng-login input[type="checkbox"]:checked::before {
+  transform: scale(1);
+  opacity: 1;
+}
+
+.proompteng-login input[type="checkbox"]:active {
+  transform: scale(0.92);
+}
+
+/* Tactile buttons: strong ease-out, subtle inner highlight, scale(0.975) press */
+.proompteng-login #kc-form-buttons {
+  margin-top: 20px;
+}
+
+.proompteng-login .pf-c-button,
+.proompteng-login .tengri-secondary {
+  min-height: 44px;
+  border: 0;
+  border-radius: var(--radius-control);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  transition:
+    transform 130ms var(--ease-out),
+    background-color 150ms var(--ease-out-fast),
+    box-shadow 150ms var(--ease-out-fast),
+    opacity 150ms var(--ease-out-fast);
+}
+
+.proompteng-login .pf-c-button.pf-m-primary {
+  background: linear-gradient(180deg, #2d6ef2 0%, #1d5ed8 100%);
+  color: #fff;
+  font-weight: 600;
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 1px 2px rgba(0, 0, 0, 0.32),
+    0 6px 16px rgba(29, 94, 216, 0.28);
+}
+
+@media (hover: hover) {
+  .proompteng-login .pf-c-button.pf-m-primary:hover {
+    background: linear-gradient(180deg, #3b7cf7 0%, #2563eb 100%);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.14),
+      inset 0 1px 0 rgba(255, 255, 255, 0.26),
+      0 2px 4px rgba(0, 0, 0, 0.34),
+      0 8px 20px rgba(37, 99, 235, 0.36);
+  }
+}
+
+.proompteng-login .pf-c-button:active:not(:disabled),
+.proompteng-login .tengri-secondary:active:not(:disabled) {
+  transform: scale(0.975);
 }
 
 .proompteng-login #kc-login {
-  margin-top: 4px;
+  margin-top: 0;
 }
 
-/* Social / broker identity providers */
+/* Unified Passkey button with hairline "or" divider */
+.proompteng-login #kc-form-login + form#webauth {
+  display: none;
+}
+
+.proompteng-login a#authenticateWebAuthnButton {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 34px;
+  padding: 10px 16px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface-control);
+  color: rgba(255, 255, 255, 0.94);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+  cursor: pointer;
+  box-shadow:
+    0 0 0 1px var(--hairline),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 1px 2px rgba(0, 0, 0, 0.24);
+  transition:
+    transform 130ms var(--ease-out),
+    background-color 150ms var(--ease-out-fast),
+    box-shadow 150ms var(--ease-out-fast);
+}
+
+.proompteng-login a#authenticateWebAuthnButton::before {
+  content: "";
+  position: absolute;
+  top: -17px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.12) 20%,
+    rgba(255, 255, 255, 0.12) 38%,
+    transparent 44%,
+    transparent 56%,
+    rgba(255, 255, 255, 0.12) 62%,
+    rgba(255, 255, 255, 0.12) 80%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+
+.proompteng-login a#authenticateWebAuthnButton::after {
+  content: "or";
+  position: absolute;
+  top: -26px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.42);
+  pointer-events: none;
+}
+
+@media (hover: hover) {
+  .proompteng-login a#authenticateWebAuthnButton:hover {
+    background: var(--surface-control-hover);
+    color: #fff;
+    text-decoration: none;
+    box-shadow:
+      0 0 0 1px var(--hairline-hover),
+      inset 0 1px 0 rgba(255, 255, 255, 0.1),
+      0 2px 6px rgba(0, 0, 0, 0.3);
+  }
+}
+
+.proompteng-login a#authenticateWebAuthnButton:active {
+  transform: scale(0.975);
+}
+
+/* Social / broker identity providers & chooser cards */
 .proompteng-login #kc-social-providers {
   margin-top: 20px;
   padding-top: 20px;
-  border-top: 1px solid #ffffff1a;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .proompteng-login .kc-social-links {
@@ -190,31 +548,6 @@
   height: 18px;
 }
 
-/* Passkey conditional UI button + "Try another way" chooser */
-.proompteng-login a#authenticateWebAuthnButton {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  min-height: 44px;
-  margin-top: 12px;
-  padding: 10px 16px;
-  border-radius: 12px;
-  border: 1px solid #ffffff29;
-  background: #ffffff0f;
-  color: #fff;
-  font-size: 14px;
-  font-weight: 500;
-  text-decoration: none;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.proompteng-login a#authenticateWebAuthnButton:hover {
-  background: #ffffff1c;
-  border-color: #7aa2f780;
-}
-
 .proompteng-login #kc-select-credential-form {
   display: flex;
   flex-direction: column;
@@ -226,33 +559,73 @@
   align-items: center;
   gap: 12px;
   width: 100%;
-  padding: 14px 16px;
-  border-radius: 14px;
-  border: 1px solid #ffffff1f;
-  background: #ffffff0a;
+  padding: 13px 15px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface-control);
   color: #fff;
   text-align: left;
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  box-shadow: 0 0 0 1px var(--hairline);
+  transition:
+    transform 130ms var(--ease-out),
+    background-color 150ms var(--ease-out-fast),
+    box-shadow 150ms var(--ease-out-fast);
 }
 
-.proompteng-login .select-auth-box-parent:hover {
-  background: #ffffff17;
-  border-color: #7aa2f780;
+@media (hover: hover) {
+  .proompteng-login .select-auth-box-parent:hover {
+    background: var(--surface-control-hover);
+    box-shadow: 0 0 0 1px var(--hairline-hover);
+  }
+}
+
+.proompteng-login .select-auth-box-parent:active {
+  transform: scale(0.98);
 }
 
 .proompteng-login .select-auth-box-headline {
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
   color: #fff;
 }
 
 .proompteng-login .select-auth-box-desc {
   margin-top: 2px;
   font-size: 12px;
-  color: #ffffff99;
+  color: rgba(255, 255, 255, 0.56);
 }
 
-.proompteng-login #kc-select-try-another-way-form {
-  margin-top: 12px;
+@keyframes proompteng-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes proompteng-alert-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .proompteng-login .tengri-window,
+  .proompteng-login .tengri-alert {
+    animation: none;
+  }
+
+  .proompteng-login *,
+  .proompteng-login *::before {
+    transition: none !important;
+  }
 }
