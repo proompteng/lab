@@ -44,7 +44,7 @@ spec:
             fsGroup: 65532
             seccompProfile:
               type: RuntimeDefault
-          containers:
+          initContainers:
             - name: macro-core
               image: bayn-research
               command: [sh, -ec]
@@ -57,7 +57,21 @@ spec:
                   trap 'rm -rf "$run"' EXIT
                   node dist/run-macro-etf-core-rebalance.js --mode shadow --profile F4 \
                     --exclude-symbols "" --capital-budget-usd 10000 --output "$run/receipt.json"
-                  mv -f "$run/receipt.json" "$dir/latest.json"
+                  node -e '
+                    const fs = require("node:fs");
+                    const [nextPath, curPath] = process.argv.slice(1);
+                    const next = JSON.parse(fs.readFileSync(nextPath, "utf8"));
+                    let keep = false;
+                    if (fs.existsSync(curPath)) {
+                      try {
+                        const cur = JSON.parse(fs.readFileSync(curPath, "utf8"));
+                        const curClean = cur.plan?.blocked === null && (cur.reconciliation?.openOrders?.length ?? 0) === 0;
+                        const nextBlocked = next.plan?.blocked !== null || (next.reconciliation?.openOrders?.length ?? 0) > 0;
+                        keep = cur.executionSession === next.executionSession && curClean && nextBlocked;
+                      } catch {}
+                    }
+                    if (!keep) fs.renameSync(nextPath, curPath);
+                  ' "$run/receipt.json" "$dir/latest.json"
               env:
                 - name: NODE_USE_ENV_PROXY
                   value: "1"
@@ -93,6 +107,7 @@ spec:
               volumeMounts:
                 - name: receipts
                   mountPath: /tmp/bayn-macro-sleeves
+          containers:
             - name: macro-canary
               image: bayn-research
               command: [sh, -ec]
@@ -100,10 +115,28 @@ spec:
                 - |
                   umask 077
                   dir=/tmp/bayn-macro-sleeves/canary
-                  mkdir -p "$dir"
+                  mkdir -p "$dir" "$dir/journals"
                   run=$(mktemp -d "$dir/.run.XXXXXX")
-                  trap 'rm -rf "$run"' EXIT
-                  node dist/run-macro-canary-etf-rebalance.js --mode shadow \
+                  cleanup() {
+                    run_tag="$(date -u +%Y%m%dT%H%M%SZ)-${run##*.}"
+                    archive=""
+                    for j in "$run"/*submissions.jsonl; do
+                      if [ -e "$j" ]; then
+                        archive="${archive:-$dir/journals/$run_tag}"
+                        mkdir -p "$archive"
+                        mv "$j" "$archive/$(basename "$j")"
+                      fi
+                    done
+                    if [ -e "$run/receipt.json" ]; then
+                      archive="${archive:-$dir/journals/$run_tag}"
+                      mkdir -p "$archive"
+                      mv "$run/receipt.json" "$archive/receipt.json"
+                    fi
+                    rm -rf "$run"
+                  }
+                  trap cleanup EXIT
+                  node dist/run-macro-canary-etf-rebalance.js --mode paper-submit \
+                    --confirm-paper-account "$BAYN_MACRO_CANARY_ALPACA_ACCOUNT_ID" \
                     --capital-budget-usd 10000 --output "$run/receipt.json"
                   mv -f "$run/receipt.json" "$dir/latest.json"
               env:
@@ -148,10 +181,28 @@ spec:
                 - |
                   umask 077
                   dir=/tmp/bayn-macro-sleeves/macro-v3
-                  mkdir -p "$dir"
+                  mkdir -p "$dir" "$dir/journals"
                   run=$(mktemp -d "$dir/.run.XXXXXX")
-                  trap 'rm -rf "$run"' EXIT
-                  node dist/run-macro-v3-rebalance.js --mode shadow \
+                  cleanup() {
+                    run_tag="$(date -u +%Y%m%dT%H%M%SZ)-${run##*.}"
+                    archive=""
+                    for j in "$run"/*submissions.jsonl; do
+                      if [ -e "$j" ]; then
+                        archive="${archive:-$dir/journals/$run_tag}"
+                        mkdir -p "$archive"
+                        mv "$j" "$archive/$(basename "$j")"
+                      fi
+                    done
+                    if [ -e "$run/receipt.json" ]; then
+                      archive="${archive:-$dir/journals/$run_tag}"
+                      mkdir -p "$archive"
+                      mv "$run/receipt.json" "$archive/receipt.json"
+                    fi
+                    rm -rf "$run"
+                  }
+                  trap cleanup EXIT
+                  node dist/run-macro-v3-rebalance.js --mode paper-submit \
+                    --confirm-paper-account "$BAYN_MACRO_CORE_ALPACA_ACCOUNT_ID" \
                     --exclude-symbols "" --capital-budget-usd 10000 --output "$run/receipt.json"
                   mv -f "$run/receipt.json" "$dir/latest.json"
               env:

@@ -82,7 +82,12 @@ const fileMode = { flag: 'wx', mode: 0o600, noFollow: true } as const
 
 export const runRebalance = Effect.fn('macro-canary.rebalance')(function* (args: readonly string[]) {
   const options = yield* Effect.fromResult(parseOptions(args))
-  const { alpaca, expectedAccountId } = yield* makeRunnerAlpaca('CANARY', options.mode)
+  const { alpaca, expectedAccountId } = yield* makeRunnerAlpaca(
+    'CANARY',
+    options.mode,
+    false,
+    options.confirmPaperAccount,
+  )
   const fs = yield* FileSystem.FileSystem
   const now = yield* Clock.currentTimeMillis
   const window = yield* readWindow(alpaca, now)

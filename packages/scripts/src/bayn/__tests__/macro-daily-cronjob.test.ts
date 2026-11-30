@@ -17,7 +17,7 @@ type PodSpec = {
   serviceAccountName: string
   automountServiceAccountToken: boolean
   containers: Container[]
-  initContainers?: unknown[]
+  initContainers?: Container[]
   volumes: {
     name: string
     secret?: { secretName: string; items: { key: string; path: string }[] }
@@ -65,8 +65,12 @@ test('Bayn jobs are registered, weekday after the SIP embargo, and use the resea
     expect(job).toMatchObject({ kind: 'CronJob', apiVersion: 'batch/v1', metadata: { name, namespace: 'bayn' } })
     expect(job.spec).toMatchObject({ schedule, timeZone: 'America/New_York', concurrencyPolicy: 'Forbid' })
     expect(pod(job)).toMatchObject({ serviceAccountName: 'bayn', automountServiceAccountToken: false })
-    expect(pod(job).initContainers ?? []).toEqual([])
-    for (const container of pod(job).containers) {
+    if (name === 'bayn-daily-scorecard') {
+      expect(pod(job).initContainers ?? []).toEqual([])
+    } else {
+      expect((pod(job).initContainers ?? []).map(({ name: containerName }) => containerName)).toEqual(['macro-core'])
+    }
+    for (const container of [...(pod(job).initContainers ?? []), ...pod(job).containers]) {
       expect(container.image).toBe(research.spec.template.spec.containers[0].image)
       expect(container.image).toBe('bayn-research')
       expect(container.envFrom ?? []).toEqual([])
@@ -76,20 +80,21 @@ test('Bayn jobs are registered, weekday after the SIP embargo, and use the resea
   }
 })
 
-test('each macro sleeve can only run in shadow and receives only its own account keys', () => {
+test('macro-core init captures shadow baseline before promoted macro-v3 and macro-canary submit paper orders with durable journals', () => {
   expect(macro.spec).toMatchObject({
     startingDeadlineSeconds: 1800,
     successfulJobsHistoryLimit: 5,
     failedJobsHistoryLimit: 5,
     jobTemplate: { spec: { backoffLimit: 1, activeDeadlineSeconds: 600 } },
   })
-  const { containers, volumes } = pod(macro)
-  expect(containers.map(({ name }) => name)).toEqual(['macro-core', 'macro-canary', 'macro-v3'])
+  const { initContainers = [], containers, volumes } = pod(macro)
+  expect(initContainers.map(({ name }) => name)).toEqual(['macro-core'])
+  expect(containers.map(({ name }) => name)).toEqual(['macro-canary', 'macro-v3'])
   expect(volumes.filter(({ secret }) => secret !== undefined)).toEqual([])
-  for (const [container, sleeve, secretSleeve, entrypoint] of [
-    [containers[0], 'core', 'core', 'run-macro-etf-core-rebalance'],
-    [containers[1], 'canary', 'canary', 'run-macro-canary-etf-rebalance'],
-    [containers[2], 'macro-v3', 'core', 'run-macro-v3-rebalance'],
+  for (const [container, sleeve, secretSleeve, entrypoint, expectedMode] of [
+    [initContainers[0], 'core', 'core', 'run-macro-etf-core-rebalance', 'shadow'],
+    [containers[0], 'canary', 'canary', 'run-macro-canary-etf-rebalance', 'paper-submit'],
+    [containers[1], 'macro-v3', 'core', 'run-macro-v3-rebalance', 'paper-submit'],
   ] as const) {
     const name = `bayn-alpaca-macro-${secretSleeve}-auth`
     const prefix = `BAYN_MACRO_${secretSleeve.toUpperCase()}_ALPACA`
@@ -100,10 +105,23 @@ test('each macro sleeve can only run in shadow and receives only its own account
     })
     expect(container.env.some((entry) => entry.name.startsWith('BAYN_ALPACA_'))).toBe(false)
     const invocation = [...container.command, ...container.args].join(' ')
-    expect(invocation).toContain(`node dist/${entrypoint}.js --mode shadow`)
-    expect([...invocation.matchAll(/--mode(?:\s+|=)(\S+)/g)].map((match) => match[1])).toEqual(['shadow'])
-    expect(invocation).not.toMatch(/\b(paper-submit|live)\b/)
-    if (sleeve === 'core') expect(invocation).toContain('--profile F4')
+    expect(invocation).toContain(`node dist/${entrypoint}.js --mode ${expectedMode}`)
+    expect([...invocation.matchAll(/--mode(?:\s+|=)(\S+)/g)].map((match) => match[1])).toEqual([expectedMode])
+    expect(invocation).not.toMatch(/\blive\b/)
+    if (expectedMode === 'paper-submit') {
+      expect(invocation).toContain(`--confirm-paper-account "$${prefix}_ACCOUNT_ID"`)
+      expect(invocation).toContain('mkdir -p "$dir" "$dir/journals"')
+      expect(invocation).toContain('*submissions.jsonl')
+      expect(invocation).toContain('archive="${archive:-$dir/journals/$run_tag}"')
+      expect(invocation).toContain('if [ -e "$run/receipt.json" ]; then')
+      expect(invocation).toContain('trap cleanup EXIT')
+    } else {
+      expect(invocation).not.toMatch(/\bpaper-submit\b/)
+    }
+    if (sleeve === 'core') {
+      expect(invocation).toContain('--profile F4')
+      expect(invocation).toContain('cur.executionSession === next.executionSession && curClean && nextBlocked')
+    }
     if (sleeve === 'core' || sleeve === 'macro-v3') expect(invocation).toContain('--exclude-symbols ""')
     expect(invocation).toContain(`dir=/tmp/bayn-macro-sleeves/${sleeve}`)
     expect(invocation).toContain('--capital-budget-usd 10000')
@@ -142,7 +160,7 @@ test('one RBD claim hands receipts from the macro Pod to the read-only scorecard
     },
   ])
   expect(pod(macro).volumes).toEqual([{ name: 'receipts', persistentVolumeClaim: { claimName: rbdClaim } }])
-  for (const container of pod(macro).containers)
+  for (const container of [...(pod(macro).initContainers ?? []), ...pod(macro).containers])
     expect(container.volumeMounts).toEqual([{ name: 'receipts', mountPath: '/tmp/bayn-macro-sleeves' }])
   expect(pod(scorecard).volumes.find(({ name }) => name === 'receipts')?.persistentVolumeClaim).toEqual({
     claimName: rbdClaim,
