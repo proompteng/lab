@@ -94,8 +94,13 @@ if [[ $# -ge 1 && ($1 == run || $1 == sync) && -z ${VIRTUAL_ENV:-}${UV_PROJECT_E
             if [[ -n "$work_dir" ]]; then
               cd -- "$project"
             fi
+            shared_torch="${AGENTRUN_SHARED_CACHE_DIR:-/var/cache/agents-shared}/uv-torch-cpu"
+            torch_site=""
+            if [[ -f "$shared_torch/.key" && -d "$shared_torch/site-packages" && $(< "$shared_torch/.key") == "@torch_cache_key@" ]]; then
+              torch_site=$(@coreutils@/realpath -e -- "$shared_torch/site-packages" 2>/dev/null || true)
+            fi
             export PATH="@python@:@ruff@:$PATH"
-            export PYTHONPATH="$project/src${PYTHONPATH:+:$PYTHONPATH}"
+            export PYTHONPATH="$project/src${PYTHONPATH:+:$PYTHONPATH}${torch_site:+:$torch_site}"
             if [[ ${cmd[0]} == bayn-playground ]]; then
               exec python -m bayn_research.playground.cli "${cmd[@]:1}"
             fi
