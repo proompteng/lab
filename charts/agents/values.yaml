@@ -162,6 +162,8 @@ colabMcpGateway:
   enabled: false
   quotaProject: proompteng
   maxConcurrentRuntimes: 5
+  createRuntimePerMinute: 2
+  executeCodePerMinute: 6
   resources:
     requests:
       cpu: 100m

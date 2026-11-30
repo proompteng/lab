@@ -109,17 +109,17 @@ async function runAction(request: Request) {
     let result: unknown
     switch (action.action) {
       case 'create-agent':
-        result = await createAgent(identity, action.displayName, action.operationId)
+        result = await createAgent(identity, action.displayName, action.operationId, request.signal)
         break
       case 'delete-agent':
         await deleteAgent(identity, action.agentId, action.workspaceUid, action.operationId)
         result = null
         break
       case 'sleep-agent':
-        result = await sleepAgent(identity, action.agentId, action.workspaceUid, action.operationId)
+        result = await sleepAgent(identity, action.agentId, action.workspaceUid, action.operationId, request.signal)
         break
       case 'resume-agent':
-        result = await resumeAgent(identity, action.agentId, action.workspaceUid, action.operationId)
+        result = await resumeAgent(identity, action.agentId, action.workspaceUid, action.operationId, request.signal)
         break
       case 'update-power-settings':
         result = await updatePowerSettings(identity, action.agentId, action.power)

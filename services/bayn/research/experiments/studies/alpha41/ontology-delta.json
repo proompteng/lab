@@ -1,0 +1,27 @@
+{
+  "changes": [
+    {
+      "description": "For Form 4, an issuer's submissions slice can also contain filings it made as a reporting owner for a different issuer. Check the legal issuer in the original XML before scoring. Freeze routine classification at January using only three completed transaction calendars disclosed by then.",
+      "key": "sec-ownership-issuer-identity-and-routine-history",
+      "kind": "rule",
+      "searchTerm": "filing_acceptance",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/8284b67928c951d6e8615a1cbdf69e44244d8061/services/bayn/research/src/bayn_research/models/alpha41_edgar.py"
+      ]
+    },
+    {
+      "description": "Reserve causal fit warmup before the evaluated fold calendar. Reject labels whose signal-through-exit interval is not fully in the observable train mask, and count executed noncash trades as well as finite Sharpe for every test split.",
+      "key": "separate-causal-fit-warmup-from-cpcv-calendar",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/8284b67928c951d6e8615a1cbdf69e44244d8061/services/bayn/research/src/bayn_research/experiments/alpha41_spec.py",
+        "https://github.com/proompteng/lab/blob/8284b67928c951d6e8615a1cbdf69e44244d8061/services/bayn/research/src/bayn_research/experiments/alpha41_worker.py"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "8284b67928c951d6e8615a1cbdf69e44244d8061",
+  "verificationNote": "Tesla T4 scored all twelve arms and 20 purged/embargoed splits after a 546-session warmup. Checked exact SEC and calendar hashes, next-open canonical parity, and bounded point-in-time prefixes. Both formal tools ran under retrospective OBSERVE with zero sealed holdout looks."
+}

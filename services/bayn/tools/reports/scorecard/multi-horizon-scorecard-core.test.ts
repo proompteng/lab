@@ -11,7 +11,12 @@ import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
+import { EquityKTrancheProfile } from '@/src/strategy/equity-ktranche/policy'
 import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
+import {
+  type EquityKTrancheShadowReceipt,
+  equityKTrancheShadowReceiptSchemaVersion,
+} from '@/tools/equity-ktranche-runner/run-equity-ktranche-shadow'
 import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
@@ -1390,4 +1395,263 @@ test('classifies transient standby startup connection errors separately from SQL
   )
   expect(isTransientConnectionCause({ code: '42501', message: 'permission denied for view' })).toBe(false)
   expect(isTransientConnectionCause(null)).toBe(false)
+})
+
+const equityKTrancheReceipt = (
+  sessionDate: string,
+  overrides: Partial<Omit<EquityKTrancheShadowReceipt, 'planSha256'>> = {},
+): EquityKTrancheShadowReceipt => {
+  const { mode = Mode.Shadow, timestamp = at(sessionDate, '21:15:00'), ...rest } = overrides
+  const material = {
+    schemaVersion: equityKTrancheShadowReceiptSchemaVersion,
+    authority: 'OBSERVE' as const,
+    zeroCrypto: true as const,
+    sealedHoldoutLooks: 0 as const,
+    experimentId: 'ALPHA-58',
+    profile: EquityKTrancheProfile.ResTugXbrlMacroOrthogonalK4,
+    policyHash: digest,
+    inputSha256: digest,
+    sessionDate,
+    sessionIndex: 12,
+    trancheState: 'STEADY_K4' as const,
+    priorTrancheCount: 3,
+    targetTrancheCount: 4,
+    capitalBudgetCents: 250_000,
+    grossNotionalMicros: '2500000000',
+    netNotionalMicros: '0',
+    longCount: 4,
+    shortCount: 4,
+    audit: {
+      gross: 1,
+      forecastVol: 0.1,
+      maxDiagonalShare: 0.08,
+      dollarResidual: 0,
+      sectorBetaResidual: 0,
+      maxSectorNet: 0.04,
+      spyBetaResidual: 0,
+      macroBetaResidual: 0,
+      activeNames: 8,
+      trancheCount: 4,
+    },
+    currentTranche: [0.125, -0.125],
+    targets: [
+      { symbol: 'AAPL', side: 'LONG' as const, weight: 0.125, targetNotionalMicros: '312500000' },
+      { symbol: 'MSFT', side: 'SHORT' as const, weight: -0.125, targetNotionalMicros: '-312500000' },
+    ],
+    ...rest,
+  }
+  return {
+    ...material,
+    mode,
+    timestamp,
+    planSha256: hash(material),
+  }
+}
+
+test('wires verified equity-ktranche shadow receipts into scorecard JSON and Markdown without changing QUALIFICATION_GATE', () => {
+  const bundle = campaign(1)
+  const date = calendar[0].date
+  const next = calendar[1].date
+
+  const omitted = score(bundle)
+  expect(omitted.equityKTranche).toBeNull()
+  expect(renderScorecardMarkdown(omitted)).not.toContain('Equity K-tranche shadow')
+
+  const missing = score({ ...bundle, equityKTranche: [] })
+  expect(missing.equityKTranche).toEqual({
+    freshness: 'missing',
+    freshSessions: 0,
+    staleReceipts: 0,
+    latestSessionDate: null,
+    latestTimestamp: null,
+    latest: null,
+  })
+
+  const warmup = equityKTrancheReceipt(date, {
+    trancheState: 'WARMUP',
+    priorTrancheCount: 1,
+    sessionIndex: 4,
+    timestamp: at(date, '21:15:00'),
+  })
+  const steady = equityKTrancheReceipt(next, {
+    trancheState: 'STEADY_K4',
+    priorTrancheCount: 3,
+    sessionIndex: 12,
+    timestamp: at(next, '21:15:00'),
+  })
+
+  const withShadow = score({ ...bundle, equityKTranche: [warmup, steady] })
+  expect(withShadow.QUALIFICATION_GATE).toBe(omitted.QUALIFICATION_GATE)
+  expect(withShadow.equityKTranche).toMatchObject({
+    freshness: 'fresh',
+    freshSessions: 2,
+    staleReceipts: 0,
+    latestSessionDate: next,
+    latest: {
+      experimentId: 'ALPHA-58',
+      trancheState: 'STEADY_K4',
+      priorTrancheCount: 3,
+      targetTrancheCount: 4,
+      targetCount: 2,
+      planSha256: steady.planSha256,
+    },
+  })
+  expect(withShadow.sessions.find((row) => row.date === date)?.equityKTranche?.trancheState).toBe('WARMUP')
+  expect(withShadow.sessions.find((row) => row.date === next)?.equityKTranche?.trancheState).toBe('STEADY_K4')
+  expect(renderScorecardMarkdown(withShadow)).toContain(
+    `- Equity K-tranche shadow (fresh, ALPHA-58, session ${next}, STEADY_K4 3/4): budget $2500.00, gross $2500.00, net $0.00, 4L/4S (2 targets).`,
+  )
+
+  // Daily scope treats prior-day receipts as stale without failing.
+  const scope = { intradayAccountId: 'PA-INTRADAY', date: next }
+  const dailyStale = Result.getOrThrow(
+    buildScorecard({ intraday: [bundle.intraday[0]], macroCore: [], macroCanary: [], equityKTranche: [warmup] }, scope),
+  )
+  expect(dailyStale.equityKTranche).toEqual({
+    freshness: 'stale',
+    freshSessions: 0,
+    staleReceipts: 1,
+    latestSessionDate: date,
+    latestTimestamp: warmup.timestamp,
+    latest: null,
+  })
+  expect(renderScorecardMarkdown(dailyStale)).toContain(
+    '- Equity K-tranche shadow: stale (fresh sessions: 0, stale receipts: 1).',
+  )
+
+  // Daily scope also treats a receipt regenerated today for an older sessionDate as stale.
+  const regeneratedOlderSession = equityKTrancheReceipt(date, {
+    trancheState: 'WARMUP',
+    priorTrancheCount: 1,
+    sessionIndex: 4,
+    timestamp: at(next, '21:15:00'),
+  })
+  const dailyRegeneratedStale = Result.getOrThrow(
+    buildScorecard(
+      {
+        intraday: [bundle.intraday[0]],
+        macroCore: [],
+        macroCanary: [],
+        equityKTranche: [regeneratedOlderSession],
+      },
+      scope,
+    ),
+  )
+  expect(dailyRegeneratedStale.equityKTranche).toEqual({
+    freshness: 'stale',
+    freshSessions: 0,
+    staleReceipts: 1,
+    latestSessionDate: date,
+    latestTimestamp: regeneratedOlderSession.timestamp,
+    latest: null,
+  })
+
+  // Tampered planSha256 fails closed.
+  expect(
+    Result.isFailure(
+      buildScorecard({
+        ...bundle,
+        equityKTranche: [{ ...steady, capitalBudgetCents: 999_999 }],
+      }),
+    ),
+  ).toBe(true)
+
+  // Malformed timestamp fails closed.
+  expect(
+    Result.isFailure(
+      buildScorecard({
+        ...bundle,
+        equityKTranche: [equityKTrancheReceipt(date, { timestamp: 'not-a-timestamp' })],
+      }),
+    ),
+  ).toBe(true)
+
+  // Duplicate sessionDate fails closed.
+  expect(
+    Result.isFailure(
+      buildScorecard({
+        ...bundle,
+        equityKTranche: [warmup, equityKTrancheReceipt(date, { sessionIndex: 5 })],
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('CLI --equity-ktranche-dir handles a missing directory gracefully and loads valid receipts when present', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bayn-scorecard-ktranche-cli-'))
+  try {
+    const bundle = campaign(1)
+    const intraday = join(root, 'intraday')
+    const macroCore = join(root, 'macro-core')
+    const macroCanary = join(root, 'macro-canary')
+    const missingDir = join(root, 'ktranche-missing')
+    const presentDir = join(root, 'ktranche-present')
+    await Promise.all([intraday, macroCore, macroCanary, presentDir].map((directory) => mkdir(directory)))
+    const receipt = equityKTrancheReceipt(calendar[0].date)
+    await Promise.all([
+      writeFile(join(intraday, 'sessions.json'), JSON.stringify(bundle.intraday)),
+      writeFile(join(macroCore, 'sessions.json'), JSON.stringify(bundle.macroCore)),
+      writeFile(join(macroCanary, 'sessions.json'), JSON.stringify(bundle.macroCanary)),
+      writeFile(join(presentDir, 'latest.json'), JSON.stringify(receipt)),
+    ])
+    const run = (argv: string[]) =>
+      Effect.runPromise(
+        runScorecard(argv).pipe(
+          // @effect-diagnostics-next-line strictEffectProvide:off -- test runtime boundary
+          Effect.provide(NodeFileSystem.layer),
+          Effect.result,
+        ),
+      )
+
+    const outMissing = join(root, 'out-missing.json')
+    expect(
+      Result.isSuccess(
+        await run([
+          '--intraday-dir',
+          intraday,
+          '--macro-core-dir',
+          macroCore,
+          '--macro-canary-dir',
+          macroCanary,
+          '--equity-ktranche-dir',
+          missingDir,
+          '--format',
+          'json',
+          '--output',
+          outMissing,
+        ]),
+      ),
+    ).toBe(true)
+    expect(JSON.parse(await readFile(outMissing, 'utf8')).equityKTranche).toMatchObject({
+      freshness: 'missing',
+      latest: null,
+    })
+
+    const outPresent = join(root, 'out-present.json')
+    expect(
+      Result.isSuccess(
+        await run([
+          '--intraday-dir',
+          intraday,
+          '--macro-core-dir',
+          macroCore,
+          '--macro-canary-dir',
+          macroCanary,
+          '--equity-ktranche-dir',
+          presentDir,
+          '--format',
+          'json',
+          '--output',
+          outPresent,
+        ]),
+      ),
+    ).toBe(true)
+    expect(JSON.parse(await readFile(outPresent, 'utf8')).equityKTranche).toMatchObject({
+      freshness: 'fresh',
+      freshSessions: 1,
+      latest: { experimentId: 'ALPHA-58', trancheState: 'STEADY_K4', planSha256: receipt.planSha256 },
+    })
+  } finally {
+    await rm(root, { force: true, recursive: true })
+  }
 })

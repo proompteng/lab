@@ -471,6 +471,65 @@ describe('agents controller job-runtime module', () => {
   )
 
   it.each([
+    { name: 'lab parameters without vcsRef', repository: 'proompteng/lab', enabled: true },
+    { name: 'explicit vcsPolicy mode none', repository: 'proompteng/lab', vcsPolicyMode: 'none', enabled: false },
+    { name: 'other repository without vcsRef', repository: 'org/other', enabled: false },
+  ])(
+    'applies shared workspace cache and disk scratch for standard runners without vcsRef ($name)',
+    async ({ repository, vcsPolicyMode, enabled }) => {
+      const standardImage = 'registry.example/agents-codex-runner:standard'
+      vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
+      vi.stubEnv('AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH', '/var/lib/agents-workspace-cache')
+      vi.stubEnv(
+        'AGENTS_AGENT_RUNNER_RESOURCES',
+        JSON.stringify({
+          requests: { 'ephemeral-storage': '8Gi' },
+          limits: { memory: '32Gi', 'ephemeral-storage': '48Gi' },
+        }),
+      )
+      const { kube } = captureJobManifests()
+      await submitJobRun(
+        kube as never,
+        {
+          metadata: { name: 'param-cache-run', namespace: 'agents', uid: 'param-cache-uid' },
+          spec: {
+            parameters: { repository },
+            ...(vcsPolicyMode ? { vcsPolicy: { mode: vcsPolicyMode } } : {}),
+          },
+        },
+        { metadata: { name: 'codex-agent' } },
+        { metadata: { name: 'codex' }, spec: { adapter: { type: 'codex-app-server' } } },
+        { summary: 'Run summary' },
+        null,
+        'agents',
+        standardImage,
+        'job',
+      )
+
+      const podSpec = readJobPodSpec(kube.apply.mock.calls.find(([resource]) => resource.kind === 'Job')?.[0])
+      const volumes = podSpec.volumes as { name: string; emptyDir?: { medium?: string; sizeLimit?: string } }[]
+      const [container] = podSpec.containers as {
+        volumeMounts: { name: string; mountPath: string; readOnly?: boolean }[]
+        env: { name: string; value?: string }[]
+      }[]
+      const scratchAt = (path: string) => {
+        const mount = container.volumeMounts.find((entry) => entry.mountPath === path)
+        return volumes.find((volume) => volume.name === mount?.name)?.emptyDir
+      }
+
+      expect(container.volumeMounts.filter((mount) => mount.mountPath === '/var/cache/agents-shared')).toEqual(
+        enabled
+          ? [{ name: 'param-cache-run-shared-workspace-cache', mountPath: '/var/cache/agents-shared', readOnly: true }]
+          : [],
+      )
+      expect(container.env.find((entry) => entry.name === 'BAYN_RESEARCH_SHARED_CACHE_DIR')?.value).toBe(
+        enabled ? '/var/cache/agents-shared/bayn' : undefined,
+      )
+      expect(scratchAt('/workspace')).toEqual(enabled ? { sizeLimit: '16Gi' } : { medium: 'Memory', sizeLimit: '16Gi' })
+    },
+  )
+
+  it.each([
     { name: 'cache enabled', hostPath: '/var/lib/agents-workspace-cache', disk: true, packages: true },
     { name: 'cache disabled', disk: true, packages: true },
     { name: 'existing storage budget', storageLimit: '16Gi', disk: true },
@@ -1184,5 +1243,82 @@ describe('agents controller job-runtime module', () => {
       [AGENT_RUN_SPEC_HASH_ANNOTATION]: expectedHash,
     })
     expect(getJobAcceptanceSpecHash(job ?? {})).toBe(expectedHash)
+  })
+
+  it('sets nvidia runtimeClassName and GPU toleration when nvidia.com/gpu is requested', async () => {
+    const { kube, applied } = captureJobManifests()
+    const agentRun = {
+      metadata: { name: 'gpu-run', uid: 'gpu-uid-1', namespace: 'agents' },
+      spec: {
+        agentRef: { name: 'codex-agent' },
+        runtime: {
+          type: 'job',
+          config: {
+            nodeSelector: { 'kubernetes.io/hostname': 'turin' },
+          },
+        },
+        workload: {
+          resources: {
+            requests: { 'nvidia.com/gpu': '1', memory: '16Gi' },
+            limits: { 'nvidia.com/gpu': '1', memory: '64Gi' },
+          },
+        },
+        implementation: { inline: { text: 'Run Blackwell GPU alpha research' } },
+      },
+    }
+
+    await submitJobRun(
+      kube as never,
+      agentRun,
+      { metadata: { name: 'codex-agent' }, spec: {} },
+      { metadata: { name: 'codex' }, spec: {} },
+      { text: 'Run Blackwell GPU alpha research' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+    )
+
+    const job = applied.find((resource) => resource.kind === 'Job')
+    const podSpec = (job?.spec as { template?: { spec?: Record<string, unknown> } } | undefined)?.template?.spec
+    expect(podSpec?.runtimeClassName).toBe('nvidia')
+    expect(podSpec?.nodeSelector).toEqual({ 'kubernetes.io/hostname': 'turin' })
+    expect(podSpec?.tolerations).toEqual(
+      expect.arrayContaining([{ effect: 'NoSchedule', key: 'nvidia.com/gpu', operator: 'Exists' }]),
+    )
+    const containers = podSpec?.containers as Array<{ resources?: Record<string, Record<string, string>> }>
+    expect(containers[0]?.resources?.limits?.['nvidia.com/gpu']).toBe('1')
+    expect(containers[0]?.resources?.requests?.['nvidia.com/gpu']).toBe('1')
+  })
+
+  it('does not set nvidia runtimeClassName when nvidia.com/gpu is absent or zero', async () => {
+    for (const gpuValue of [undefined, '0']) {
+      const { kube, applied } = captureJobManifests()
+      const agentRun = {
+        metadata: { name: `cpu-run-${gpuValue ?? 'none'}`, uid: `cpu-uid-${gpuValue ?? 'none'}`, namespace: 'agents' },
+        spec: {
+          agentRef: { name: 'codex-agent' },
+          runtime: { type: 'job' },
+          ...(gpuValue ? { workload: { resources: { limits: { 'nvidia.com/gpu': gpuValue } } } } : {}),
+          implementation: { inline: { text: 'CPU-only job' } },
+        },
+      }
+
+      await submitJobRun(
+        kube as never,
+        agentRun,
+        { metadata: { name: 'codex-agent' }, spec: {} },
+        { metadata: { name: 'codex' }, spec: {} },
+        { text: 'CPU-only job' },
+        null,
+        'agents',
+        'registry.example/runner:latest',
+        'job',
+      )
+
+      const job = applied.find((resource) => resource.kind === 'Job')
+      const podSpec = (job?.spec as { template?: { spec?: Record<string, unknown> } } | undefined)?.template?.spec
+      expect(podSpec?.runtimeClassName).toBeUndefined()
+    }
   })
 })
