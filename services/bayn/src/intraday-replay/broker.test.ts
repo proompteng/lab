@@ -23,7 +23,7 @@ import { IntentState, OrderSide, OrderType, TimeInForce, type Intent } from '../
 import { streamingFixture } from '../testing/streaming-market-fixture'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import type { IntradayQuote } from '../market-data/intraday/model'
-import { makeReplayBroker, ReplayBrokerFailure, type ReplayBrokerConfig } from './broker'
+import { makeReplayBroker, ReplayBrokerFailure, replayBrokerNotificationHash, type ReplayBrokerConfig } from './broker'
 import { fillObservation, orderObservation, positionSnapshot } from '../broker/observations'
 import { restoreReplayBrokerCheckpoint, type ReplayBrokerCheckpoint } from './broker-checkpoint'
 import { ReplayQuoteRejection } from './broker-execution-evidence'
@@ -315,6 +315,50 @@ test('a DAY order captures a later brief crossing before the next account poll',
   expect(state.ledger.fills).toHaveLength(1)
   expect(state.ledger.fills[0]?.observedAt).toBe('2026-09-04T14:31:01.000Z')
   expect(state.ledger.fills[0]?.priceMicros).toBe('99010000')
+})
+
+test('a resting order retains missed quotes without emitting a broker change', async () => {
+  await run(
+    Effect.gen(function* () {
+      const assumptions = { ...config.assumptions, slippageBps: 1 }
+      const broker = yield* setup({ assumptions })
+      yield* submit(
+        broker,
+        intent({
+          limitPriceMicros: '100000000',
+          notionalLimitMicros: '500000000',
+        }),
+      )
+      const opened = yield* broker.passSnapshot
+      const missedAt = startMs + 1_000
+      yield* TestClock.setTime(missedAt)
+      yield* broker.observeMarket(
+        missedAt,
+        observedQuoteAtTime(missedAt, { bidPrice: 101, askPrice: 101, sourceOffset: '2' }),
+      )
+      const missed = yield* broker.passSnapshot
+      expect(missed.orders[0]?.executions.length).toBe((opened.orders[0]?.executions.length ?? 0) + 1)
+      expect(missed.orders[0]?.order.updatedAt).not.toBe(opened.orders[0]?.order.updatedAt)
+      expect(Result.getOrThrow(replayBrokerNotificationHash(missed))).toBe(
+        Result.getOrThrow(replayBrokerNotificationHash(opened)),
+      )
+      const checkpoint = yield* broker.checkpoint
+      const restored = yield* restore(checkpoint, { assumptions })
+      expect(yield* restored.snapshot).toEqual(yield* broker.snapshot)
+
+      const crossingAt = startMs + 1_100
+      yield* TestClock.setTime(crossingAt)
+      yield* broker.observeMarket(
+        crossingAt,
+        observedQuoteAtTime(crossingAt, { bidPrice: 99, askPrice: 99, sourceOffset: '3' }),
+      )
+      const filled = yield* broker.passSnapshot
+      expect(filled.ledger.fills).toHaveLength(1)
+      expect(Result.getOrThrow(replayBrokerNotificationHash(filled))).not.toBe(
+        Result.getOrThrow(replayBrokerNotificationHash(missed)),
+      )
+    }),
+  )
 })
 
 test('a partial DAY order resumes after restart and retains each fill and fee activity', async () => {
