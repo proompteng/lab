@@ -9,6 +9,7 @@ import os
 import signal
 import sys
 import zipfile
+from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -23,6 +24,7 @@ from bayn_research.experiments.alpha60_inputs import load_market, prepare
 from bayn_research.experiments.alpha60_protocol import (
     EXPERIMENT,
     LABELS,
+    LEASE_MINUTES,
     POLL_SECONDS,
     PRIMARY,
     RESULT_BYTES,
@@ -33,7 +35,7 @@ from bayn_research.experiments.alpha60_protocol import (
     registration,
 )
 from bayn_research.experiments.layout import preregistration_path
-from bayn_research.experiments.run_alpha42 import PAGE_BYTES, allocate
+from bayn_research.experiments.run_alpha42 import PAGE_BYTES
 from bayn_research.experiments.run_alpha44 import (
     OUTPUTS,
     STATUS,
@@ -44,7 +46,16 @@ from bayn_research.experiments.run_alpha44 import (
     launcher,
 )
 from bayn_research.experiments.run_alpha50 import ALPHA50
-from bayn_research.playground.colab_runner import CHUNK_BYTES, ColabFailure, _colab_status, _mcp_failure
+from bayn_research.playground.colab_runner import (
+    ALLOCATION_REJECTIONS,
+    CHUNK_BYTES,
+    CHUNK_PAUSE_EVERY,
+    CHUNK_PAUSE_SECONDS,
+    ColabFailure,
+    _colab_status,
+    _mcp_failure,
+    run_workload,
+)
 from bayn_research.playground.dev_pack import ROOT
 
 ALPHA60 = replace(
@@ -137,9 +148,10 @@ async def launch(inputs, output):
     manifest = {"binding": binding, "payload_sha256": payload.sha256}
     result = bytearray()
     expiry = None
+    runtime_spec = None
 
     async def work(execute):
-        if expiry is None:
+        if expiry is None or runtime_spec is None:
             raise ColabFailure("colab_receipt_invalid", "missing owned lease expiry")
         # Reserve 10 minutes plus a cleanup cushion; transfer delays count against this deadline.
         deadline = expiry - SAFETY_MINUTES * 60 - 20
@@ -149,6 +161,8 @@ async def launch(inputs, output):
                     await execute(cell)
                     if i % 6 == 0 or i == payload.chunk_count:
                         print(f"Uploaded {i}/{payload.chunk_count} verified dev chunks", flush=True)
+                    if i % CHUNK_PAUSE_EVERY == 0 and i < payload.chunk_count:
+                        await asyncio.sleep(CHUNK_PAUSE_SECONDS)
                 budget = int(min(WORKER_SECONDS, deadline - time() - 90))
                 if budget < 900:
                     raise ColabFailure("alpha60_lease_budget", f"only {budget}s left for the worker")
@@ -196,6 +210,7 @@ async def launch(inputs, output):
                 if hashlib.sha256(result).hexdigest() != status["sha256"]:
                     raise ColabFailure("colab_receipt_invalid", "result ZIP SHA-256")
                 verified = {
+                    "runtime_spec": runtime_spec,
                     "payload_sha256": payload.sha256,
                     "result_sha256": status["sha256"],
                     "result_bytes": size,
@@ -218,19 +233,40 @@ async def launch(inputs, output):
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
 
     async def call(name, args):
-        nonlocal expiry
-        if name == "create_runtime":
-            expiry = int(args["runtimeId"].split("-")[2])
-        # A fresh bridge can observe and finalize a long-running owned session after a transport interruption.
-        return await bridge_request(server, name, args)
+        nonlocal expiry, runtime_spec
+        if name != "create_runtime":
+            # A fresh bridge can observe and finalize an owned session after a transport interruption.
+            return await bridge_request(server, name, args)
+        expiry = int(args["runtimeId"].split("-")[2])
+        runtime_spec = args["runtime"]["runtimeSpec"]
+        shape = f"{runtime_spec['accelerator']} {runtime_spec['shape']}"
+        print(f"Requesting Colab {shape}", flush=True)
+        creation = asyncio.create_task(bridge_request(server, name, args))
+        try:
+            return await asyncio.shield(creation)
+        except asyncio.CancelledError:
+            # Resolve a pending creation before the shared finalizer checks owned leases.
+            with suppress(ColabFailure):
+                await creation
+            raise
+        except ColabFailure as exc:
+            if exc.code in ALLOCATION_REJECTIONS:
+                print(f"Colab allocation rejected: {shape} ({exc.code})", flush=True)
+            raise
 
     loop, task = asyncio.get_running_loop(), asyncio.current_task()
     if task is None:
         raise RuntimeError("ALPHA-60 does not have an owning task")
     loop.add_signal_handler(signal.SIGTERM, task.cancel)
     try:
-        receipt = await allocate(
-            work, call, courtesy_seconds=ALPHA60.slot_wait_seconds, max_wait_seconds=ALPHA60.max_wait_seconds
+        receipt = await run_workload(
+            work,
+            call,
+            accelerator="auto",
+            lease_minutes=LEASE_MINUTES,
+            pace_opaque_execute_errors=True,
+            wait_for_capacity_seconds=ALPHA60.max_wait_seconds,
+            capacity_retry_interval=ALPHA60.slot_wait_seconds,
         )
     except asyncio.CancelledError:
         raise ColabFailure("colab_interrupted") from None

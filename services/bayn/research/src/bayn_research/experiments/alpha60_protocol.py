@@ -34,12 +34,14 @@ CORRELATION, MACRO_BETA, REFIT = 63, 126, 220
 WIDTH, HEADS, LAYERS, HIDDEN = 128, 8, 4, 256
 DROPOUT, DROP_PATH = 0.15, 0.10
 EPOCH_MIN, EPOCH_TARGET, EPOCH_MAX = 35, 40, 45
+EPOCH_HEADROOM = 1.15
 FIT_DECISIONS = 24
 LR, WEIGHT_DECAY, L2, CLIP, FEE = 3e-4, 1e-2, 1e-4, 1.0, 5e-4
 SECTOR_CAP, NEUTRALITY_TOL = 0.15, 1e-10
 LEASE_MINUTES, SAFETY_MINUTES, POLL_SECONDS, RETRY_SECONDS = 60, 10, 60, 75
-# The transport reserves another 9 min for upload, startup and paged readback.
-WORKER_SECONDS = (LEASE_MINUTES - SAFETY_MINUTES - 9) * 60
+# This ceiling includes inference, replay and canonical evaluation, not just CUDA optimization.
+# The transport further bounds the worker by the wall time actually left after upload.
+WORKER_SECONDS = (LEASE_MINUTES - SAFETY_MINUTES - 5) * 60
 RESULT_BYTES = 450_000
 MIN_TRAINING_SECONDS = 900
 PRICE_ONLY = tuple(i for i, (name, _) in enumerate(ARMS) if name == "st_no_xbrl")
@@ -165,6 +167,7 @@ def registration():
             "chunk_kib": 180,
             "cpu_fallback": False,
             "worker_seconds_limit": WORKER_SECONDS,
+            "epoch_forecast_headroom": EPOCH_HEADROOM,
             "minimum_training_seconds": MIN_TRAINING_SECONDS,
             "precision": "native BF16 on Ampere and newer; FP16 plus GradScaler on Turing",
             "result_zip_max_bytes": RESULT_BYTES,

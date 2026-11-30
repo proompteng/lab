@@ -161,7 +161,8 @@
     "poll_seconds": 60,
     "chunk_kib": 180,
     "cpu_fallback": false,
-    "worker_seconds_limit": 2460,
+    "worker_seconds_limit": 2700,
+    "epoch_forecast_headroom": 1.15,
     "minimum_training_seconds": 900,
     "precision": "native BF16 on Ampere and newer; FP16 plus GradScaler on Turing",
     "result_zip_max_bytes": 450000

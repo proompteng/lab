@@ -15,6 +15,7 @@ from bayn_research.experiments.alpha60_protocol import (
     BORROW,
     CADENCE,
     CLIP,
+    EPOCH_HEADROOM,
     EPOCH_MAX,
     EPOCH_MIN,
     EPOCH_TARGET,
@@ -278,6 +279,18 @@ def inference_groups(paths, cases, stage):
     return variants
 
 
+def select_epochs(projected, remaining):
+    # Calibration uses fresh short fits. Walk-forward optimizer forks and changing
+    # portfolio repair costs are slower than those samples.
+    safe = [epoch for epoch, seconds in projected.items() if seconds * EPOCH_HEADROOM <= remaining]
+    if not safe:
+        raise TimeoutError(
+            f"{EPOCH_MIN} registered epochs require about {projected[EPOCH_MIN] * EPOCH_HEADROOM:.0f}s; "
+            f"{remaining:.0f}s available"
+        )
+    return max(safe)
+
+
 def calibrate(paths, data, length, dtype, started, budget):
     settings = []
     stages = {model: list(shared_stages(paths, model, length)) for model in MODELS}
@@ -318,13 +331,8 @@ def calibrate(paths, data, length, dtype, started, budget):
                         )
         projected[epochs] = sum(durations) * len(SEEDS)
     remaining = budget - (monotonic() - started) - 110
-    safe = [epoch for epoch, seconds in projected.items() if seconds <= remaining]
     print(f"CUDA calibration: {settings}; modeled {projected}; available {remaining:.1f}s", flush=True)
-    if not safe:
-        raise TimeoutError(
-            f"35 registered epochs require about {projected[EPOCH_MIN]:.0f}s; {remaining:.0f}s available"
-        )
-    return max(safe), settings, stages
+    return select_epochs(projected, remaining), settings, stages
 
 
 def fit_paths(paths, sources, length, *, dtype, started, budget):

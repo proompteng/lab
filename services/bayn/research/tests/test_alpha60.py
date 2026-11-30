@@ -46,10 +46,10 @@ from bayn_research.experiments.alpha60_worker import (
     run,
     write_phases,
 )
-from bayn_research.experiments.run_alpha42 import allocate, eligible_specs
 from bayn_research.experiments.run_alpha60 import ALPHA60
 from bayn_research.kernels.xbrl_factor_ops import XbrlFact
 from bayn_research.models.alpha60_st_transformer import Attention, FactorGraphTransformer
+from bayn_research.playground.colab_runner import run_workload
 from bayn_research.validation.cpcv import generate_cpcv_splits
 
 
@@ -102,7 +102,6 @@ def test_preregistered_gpu_ladder_retries_and_cleans_owned_lease():
             {"eligible": True, "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_HIGHMEM"}},
         ]
     }
-    assert [(k["accelerator"], k["shape"]) for k in eligible_specs(specs)] == ladder
     calls, delays = [], []
     runtime = None
 
@@ -134,21 +133,31 @@ def test_preregistered_gpu_ladder_retries_and_cleans_owned_lease():
         return {"result": "native NVIDIA"}
 
     receipt = asyncio.run(
-        allocate(
+        run_workload(
             workload,
             call,
             sleep=sleep,
-            courtesy_seconds=ALPHA60.slot_wait_seconds,
-            max_wait_seconds=ALPHA60.max_wait_seconds,
+            accelerator="auto",
+            lease_minutes=60,
+            wait_for_capacity_seconds=ALPHA60.max_wait_seconds,
+            capacity_retry_interval=ALPHA60.slot_wait_seconds,
         )
     )
-    assert [args["runtime"]["runtimeSpec"]["accelerator"] for tool, args in calls if tool == "create_runtime"] == [
-        *(a for a, _ in ladder * 3),
-        "H100",
-    ]
+    requested = [args["runtime"]["runtimeSpec"] for tool, args in calls if tool == "create_runtime"]
+    assert [(spec["accelerator"], spec["shape"]) for spec in requested] == [*(ladder * 3), ladder[0]]
     assert delays.count(75) == 3
     assert receipt["lease_minutes"] == 60 and receipt["runtimes_after_cleanup"] == []
     assert [tool for tool, _ in calls[-3:]] == ["delete_session", "delete_runtime", "list_runtimes"]
+
+
+def test_epoch_selection_reserves_headroom_without_moving_the_35_epoch_floor():
+    from bayn_research.experiments.alpha60_training import select_epochs
+
+    projected = {35: 2174.55, 36: 2184.63, 37: 2267.05, 38: 2295.24}
+    assert select_epochs(projected, 2520) == 36
+    assert select_epochs(projected, 2501) == 35
+    with pytest.raises(TimeoutError, match="35 registered epochs"):
+        select_epochs(projected, 2330)
 
 
 def test_cpcv_windows_and_refit_maturity():
@@ -547,7 +556,7 @@ def test_opaque_observation_is_reattached_without_reallocating_or_cleaning_early
         assert (await execute("poll owned worker"))["stdout"] == "verified"
         return {}
 
-    receipt = asyncio.run(allocate(work, call, sleep=sleep, courtesy_seconds=75, max_wait_seconds=60))
+    receipt = asyncio.run(run_workload(work, call, accelerator="auto", pace_opaque_execute_errors=True, sleep=sleep))
     assert events.count("create_runtime") == 1
     assert len(executions) == 3 and len(set(executions)) == 1
     assert events[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]

@@ -60,6 +60,7 @@ from bayn_research.experiments.alpha60_protocol import (
     SEEDS,
     TEST_GROUPS,
     WARMUP,
+    WORKER_SECONDS,
 )
 from bayn_research.experiments.layout import EXPERIMENTS_DIR, ontology_delta_path, receipt_path, report_path
 from bayn_research.experiments.ledger import ExperimentRecord, load_ledger, record_experiment
@@ -89,7 +90,7 @@ def verify_admission(market, inputs, cuda):
         or transport["chunk_bytes"] != CHUNK_BYTES
         or transport["poll_seconds"] != POLL_SECONDS
         or transport["lease_seconds_left_after_readback"] < SAFETY_MINUTES * 60
-        or gpu["workload_seconds"] > transport["worker_budget_seconds"]
+        or not 0 < gpu["workload_seconds"] <= transport["worker_budget_seconds"] <= WORKER_SECONDS
         or transport["runtimes_after_cleanup"] != []
         or transport["result_bytes"] != result.stat().st_size
         or not 0 < transport["result_bytes"] <= RESULT_BYTES
