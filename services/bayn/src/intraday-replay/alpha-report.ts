@@ -9,6 +9,7 @@ import {
   IntradayAlphaObservationSchema,
   reproduceIntradayAlphaObservation,
 } from '../strategy/intraday-alpha/observation'
+import { makeIntradayAlphaTrailingBaselineQuery } from '../strategy/intraday-alpha/policy'
 import { isAlphaBinding, type ResearchStrategyBinding } from '../system-assessment/strategy-binding'
 import type { AlphaBaselineSource } from '../system-assessment/alpha-observation-witness'
 import type { PreparedAlphaBaselineSource } from '../system-assessment/alpha-baseline-witness'
@@ -111,19 +112,7 @@ const verifyAlphaEvidence = (input: AlphaEvidenceInput & AlphaEvidenceSources) =
           (release.commandIssuedAt !== use.commandIssuedAt || release.observedAt !== observed.observedAt))
       )
         return yield* fail('Alpha baseline-use receipt changed its original command, admission, owner or window')
-      const query = {
-        sessionDate: manifest.sessionDate,
-        symbols: binding.parameters.candidateSymbols,
-        noiseAreaSymbols: binding.parameters.noiseAreaSymbols,
-        lookbackSessions: binding.parameters.trailingBaseline.lookbackSessions,
-        minimumSessions: binding.parameters.trailingBaseline.minimumSessions,
-        sourceContract: {
-          provider: 'alpaca' as const,
-          feed: manifest.feed,
-          sourceTopic: manifest.sourceTopics.bars,
-          universeId: manifest.universeId,
-        },
-      }
+      const query = makeIntradayAlphaTrailingBaselineQuery(binding.parameters, manifest.sessionDate, manifest)
       const selected =
         input.sourceKind === 'preparation'
           ? yield* selectReplayAlphaBaselinePreparation(binding, preparations, query, use.commandIssuedAt).pipe(

@@ -31,6 +31,7 @@ import {
   isPureEtfPolicy,
   intradayAlphaEquityMarketProfile,
   intradayAlphaStrategyIdentity,
+  makeIntradayAlphaTrailingBaselineQuery,
   type IntradayAlphaPolicy,
 } from './policy'
 import { extractIntradayAlphaCandidates, resolveAlphaRegularSession } from './signals'
@@ -158,22 +159,9 @@ export const evaluateIntradayAlphaFromSnapshot = <E, R, EE = never, RE = never, 
           message: 'Intraday alpha requires the causal trailing-baseline service',
         })
       }
-      trailingBaseline = yield* baselineService.value.load({
-        sessionDate: snapshot.manifest.sessionDate,
-        symbols: input.policy.candidateSymbols,
-        noiseAreaSymbols: input.policy.noiseAreaSymbols,
-        lookbackSessions: input.policy.trailingBaseline.lookbackSessions,
-        minimumSessions: input.policy.trailingBaseline.minimumSessions,
-        ...(isPureEtfPolicy(input.policy)
-          ? { checkpointMinutesFromOpen: input.policy.noiseArea.checkpointMinutesFromOpen }
-          : {}),
-        sourceContract: {
-          provider: 'alpaca',
-          feed: snapshot.manifest.feed,
-          sourceTopic: snapshot.manifest.sourceTopics.bars,
-          universeId: snapshot.manifest.universeId,
-        },
-      })
+      trailingBaseline = yield* baselineService.value.load(
+        makeIntradayAlphaTrailingBaselineQuery(input.policy, snapshot.manifest.sessionDate, snapshot.manifest),
+      )
     }
 
     const owned = yield* Effect.fromResult(
