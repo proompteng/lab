@@ -15,7 +15,10 @@ use kube::{
 use serde_json::json;
 
 use crate::{
-    activity::{AgentWorkMonitor, idle_deadline_passed, last_activity_at},
+    activity::{
+        AgentWorkMonitor, current_ready_at, idle_deadline_passed, last_activity_at,
+        last_activity_at_with_ready,
+    },
     crd::{
         MicroVM, MicroVMArchitecture, MicroVMCondition, MicroVMDesiredState, MicroVMPhase,
         MicroVMSlot, MicroVMStatus,
@@ -415,6 +418,7 @@ pub async fn converge(
     );
     if microvm.spec.desired_state == MicroVMDesiredState::Running
         && status.state.serves(&claim_for(&microvm)?)
+        && crate::activity::current_ready_at(&microvm).is_some()
         && idle_deadline_passed(&microvm, Utc::now())
         && match agent_work.permits_sleep(&microvm).await {
             Ok(permitted) => permitted,
@@ -1063,6 +1067,21 @@ fn status_for(
         .and_then(|s| s.conditions.first())
         .filter(|c| c.type_ == "Ready" && c.status == condition_status && c.reason == reason)
         .map(|c| c.last_transition_at.clone());
+    let ready_at = ready.then(|| {
+        microvm
+            .status
+            .as_ref()
+            .filter(|s| {
+                s.phase == MicroVMPhase::Ready
+                    && s.guest_ready
+                    && s.runtime_epoch == microvm.spec.runtime_epoch
+                    && s.pod_uid.as_deref() == Some(binding.pod_uid.as_str())
+            })
+            .and_then(|s| s.ready_at.clone())
+            .unwrap_or_else(|| now.to_rfc3339())
+    });
+    let effective_ready_at = ready_at.as_deref().or_else(|| current_ready_at(microvm));
+    let last_activity_at = last_activity_at_with_ready(microvm, effective_ready_at);
     MicroVMStatus {
         observed_policy_version: microvm.spec.policy_version,
         runtime_epoch: microvm.spec.runtime_epoch.clone(),
@@ -1075,14 +1094,8 @@ fn status_for(
         guest_ready: ready,
         failure_reason: (phase == MicroVMPhase::Failed).then(|| reason.into()),
         message: (phase == MicroVMPhase::Failed).then(|| message.into()),
-        ready_at: ready.then(|| {
-            microvm
-                .status
-                .as_ref()
-                .and_then(|s| s.ready_at.clone())
-                .unwrap_or_else(|| now.to_rfc3339())
-        }),
-        last_activity_at: last_activity_at(microvm),
+        ready_at,
+        last_activity_at,
         observed_generation: microvm.metadata.generation.unwrap_or_default(),
         conditions: vec![MicroVMCondition {
             type_: "Ready".into(),
@@ -5010,6 +5023,165 @@ mod tests {
         server.abort();
         assert!(err.to_string().contains("leader"));
         assert_eq!(restore_calls.load(Ordering::SeqCst), 0);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn status_for_refreshes_ready_at_on_new_activation_and_preserves_across_probes() {
+        let mut microvm = agent();
+        let stale_ready = "2020-01-01T00:00:00Z".to_owned();
+        let pod: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "slot-test", "uid": "original-pod"},
+            "status": {"podIP": "127.0.0.1"}
+        }))
+        .unwrap();
+        let awake = SlotState::Awake {
+            claim: claim_for(&microvm).unwrap(),
+        };
+
+        // 1. Stale ready_at from a prior runtime epoch must be replaced on activation.
+        microvm.status = Some(MicroVMStatus {
+            phase: MicroVMPhase::Ready,
+            guest_ready: true,
+            runtime_epoch: "11111111-1111-4111-8111-111111111111".into(),
+            pod_uid: Some("original-pod".into()),
+            ready_at: Some(stale_ready.clone()),
+            ..MicroVMStatus::default()
+        });
+        let activated = status_for(&microvm, &pod, &awake, false);
+        assert_eq!(activated.phase, MicroVMPhase::Ready);
+        assert_ne!(activated.ready_at.as_deref(), Some(stale_ready.as_str()));
+
+        // 2. Repeated probes of the same Ready activation preserve ready_at.
+        microvm.status = Some(activated.clone());
+        let probed = status_for(&microvm, &pod, &awake, false);
+        assert_eq!(probed.ready_at, activated.ready_at);
+
+        // 3. Same-epoch cold recovery after Booting/Failed stamps a fresh ready_at.
+        microvm.status = Some(MicroVMStatus {
+            phase: MicroVMPhase::Booting,
+            guest_ready: false,
+            runtime_epoch: microvm.spec.runtime_epoch.clone(),
+            pod_uid: Some("original-pod".into()),
+            ready_at: Some(stale_ready.clone()),
+            ..MicroVMStatus::default()
+        });
+        let recovered = status_for(&microvm, &pod, &awake, false);
+        assert_ne!(recovered.ready_at.as_deref(), Some(stale_ready.as_str()));
+    }
+
+    #[tokio::test]
+    async fn converge_publishes_ready_before_evaluating_automatic_sleep_on_slow_restore() {
+        use crate::slot::runner::SlotStatus;
+        use axum::{
+            Json, Router,
+            routing::{get as route_get, post},
+        };
+        use std::sync::atomic::AtomicU8;
+
+        let mut microvm = agent();
+        microvm.spec.power.idle_timeout_minutes = 1;
+        // Restore took longer than the 1-minute timeout, so spec.idle_deadline is already past
+        // while status has not yet published Ready for this activation.
+        microvm.spec.idle_deadline = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        microvm.status = Some(MicroVMStatus {
+            phase: MicroVMPhase::Booting,
+            guest_ready: false,
+            runtime_epoch: microvm.spec.runtime_epoch.clone(),
+            pod_uid: Some("original-pod".into()),
+            ..MicroVMStatus::default()
+        });
+        let claim = claim_for(&microvm).unwrap();
+        let awake_status = SlotStatus {
+            identity: crate::slot::SlotIdentity {
+                pod_uid: "original-pod".into(),
+                pvc_uid: "original-pvc".into(),
+                image: "guest-image".into(),
+                kernel_sha256: "fixture-kernel".into(),
+                firecracker_version: crate::slot::FIRECRACKER_VERSION.into(),
+                cpu: "fixture-cpu".into(),
+            },
+            state: SlotState::Awake {
+                claim: claim.clone(),
+            },
+        };
+        let router = Router::new()
+            .route(
+                "/slot/status",
+                route_get(move || {
+                    let status = awake_status.clone();
+                    async move { Json(status) }
+                }),
+            )
+            .route(
+                "/slot/fence",
+                post(|| async { axum::http::StatusCode::NO_CONTENT }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let lease = json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {
+                "name": "slot-test",
+                "annotations": {
+                    POD_UID_ANNOTATION: "original-pod",
+                    HOME_UID_ANNOTATION: "original-pvc",
+                    HOME_NAME_ANNOTATION: "original-home"
+                }
+            },
+            "spec": {"holderIdentity": serde_json::to_string(&claim.allocation()).unwrap()}
+        });
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "slot-test", "uid": "original-pod"},
+            "status": {"podIP": "127.0.0.1"}
+        });
+        let mut ready_microvm = microvm.clone();
+        ready_microvm.status = Some(MicroVMStatus {
+            phase: MicroVMPhase::Ready,
+            guest_ready: true,
+            runtime_epoch: microvm.spec.runtime_epoch.clone(),
+            pod_uid: Some("original-pod".into()),
+            ready_at: Some(Utc::now().to_rfc3339()),
+            ..MicroVMStatus::default()
+        });
+        let (client, pending) = mock(vec![
+            get(
+                "/apis/coordination.k8s.io/v1/namespaces/tengri/leases/slot-test",
+                lease,
+            ),
+            get("/api/v1/namespaces/tengri/pods/slot-test", pod),
+            get(
+                "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test",
+                json!(microvm),
+            ),
+            Exchange {
+                method: Method::PATCH,
+                path: "/apis/runtime.proompteng.ai/v1alpha1/namespaces/tengri/microvms/agent-test/status",
+                code: 200,
+                response: json!(ready_microvm),
+                body: None,
+            },
+        ]);
+        let mut ctx = context(client);
+        ctx.identity = WorkloadIdentity::Fixture(port);
+        ctx.authorization =
+            crate::authz::WorkspaceAuthorization::ControlledFixture(Arc::new(AtomicU8::new(6)));
+
+        let updated = converge(&ctx, &microvm, ctx.leader().unwrap())
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(
+            updated.status.as_ref().map(|s| s.phase),
+            Some(MicroVMPhase::Ready)
+        );
+        assert!(!crate::activity::idle_deadline_passed(&updated, Utc::now()));
         assert!(pending.lock().unwrap().is_empty());
     }
 }

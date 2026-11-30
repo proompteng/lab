@@ -111,6 +111,7 @@ describe('Tengri desktop lifecycle gate', () => {
     expect(desktopRefreshDelay({ kind: 'ready', agent: { ...agent, idleDeadline: '2026-08-26T00:00:01Z' } }, now)).toBe(
       1_250,
     )
+    expect(desktopRefreshDelay({ kind: 'ready', agent: { ...agent, idleDeadline: '' } }, now)).toBe(30_000)
     expect(desktopRefreshDelay({ kind: 'sleeping', agent: agent }, now)).toBe(30_000)
     expect(desktopRefreshDelay({ kind: 'create' }, now)).toBeNull()
   })
