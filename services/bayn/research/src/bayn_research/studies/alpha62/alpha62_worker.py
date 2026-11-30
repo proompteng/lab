@@ -13,10 +13,13 @@ import numpy as np
 import torch
 
 from bayn_research.data.alpha32_sip import digest
-from bayn_research.data.alpha62_sip import load
 from bayn_research.experiments.alpha44_worker import bootstrap, paired_growth
-from bayn_research.experiments.alpha62_fit import Calibrator, embed, fit_mask, opening_inputs, train
-from bayn_research.experiments.alpha62_protocol import (
+from bayn_research.kernels.opening_batch import replay_cuda
+from bayn_research.playground.dev_pack import DevPack
+from bayn_research.playground.evaluate import evaluate
+from bayn_research.studies.alpha62.alpha62_fit import Calibrator, embed, fit_mask, opening_inputs, train
+from bayn_research.studies.alpha62.alpha62_microstructure import geometry, microstructure, projection_audit
+from bayn_research.studies.alpha62.alpha62_protocol import (
     ARCHIVE_SHA,
     ARMS,
     BARS,
@@ -34,11 +37,8 @@ from bayn_research.experiments.alpha62_protocol import (
     compute_registration,
     registration,
 )
-from bayn_research.experiments.alpha62_telemetry import BUSY_COMMAND, TENSOR_COMMAND, record, summary
-from bayn_research.kernels.opening_batch import replay_cuda
-from bayn_research.models.alpha62_microstructure import geometry, microstructure, projection_audit
-from bayn_research.playground.dev_pack import DevPack
-from bayn_research.playground.evaluate import evaluate
+from bayn_research.studies.alpha62.alpha62_sip import load
+from bayn_research.studies.alpha62.alpha62_telemetry import BUSY_COMMAND, TENSOR_COMMAND, record, summary
 from bayn_research.validation.cpcv import compute_pbo, deflated_sharpe_ratio, generate_cpcv_splits
 from bayn_research.validation.portfolio import OpeningReplay, performance
 

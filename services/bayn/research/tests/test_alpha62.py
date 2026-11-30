@@ -8,40 +8,38 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+
 from bayn_research.data.alpha32_sip import Tape, load_tape
-from bayn_research.experiments.alpha62_colab import (
-    ACTIVATION_ANNEX,
+from bayn_research.studies.alpha62.alpha62_colab import (
     CHUNK_BYTES,
-    COMPUTE_ANNEX,
     OUTPUTS,
-    REGISTRATION,
     STUDY,
     accept_readback,
+    checked_registration,
 )
-from bayn_research.experiments.alpha62_formal import verify_transport
-from bayn_research.experiments.alpha62_protocol import (
+from bayn_research.studies.alpha62.alpha62_formal import verify_transport
+from bayn_research.studies.alpha62.alpha62_protocol import (
+    ACTIVATION_REPEAT,
     ARMS,
     FIRST,
     HISTORY,
     LAST,
     PRETRAIN_ENDS,
     PRIMARY,
+    REPEAT,
     SESSIONS,
     STAGGER,
     STOCKS,
     TRANCHES,
-    activation_registration,
-    compute_registration,
-    registration,
+    registration_bytes,
 )
-from bayn_research.experiments.alpha62_telemetry import summary
+from bayn_research.studies.alpha62.alpha62_telemetry import summary
 from bayn_research.validation.portfolio import OpeningReplay
 
 torch = pytest.importorskip("torch")
-from bayn_research.experiments.alpha62_activation_profile import ENCODERS, measurements  # noqa: E402
-from bayn_research.experiments.alpha62_fit import admitted_starts, draw_starts, episode_indices, train  # noqa: E402
-from bayn_research.experiments.alpha62_worker import write_result  # noqa: E402
-from bayn_research.models.alpha62_microstructure import (  # noqa: E402
+from bayn_research.studies.alpha62.alpha62_activation_profile import ENCODERS, measurements  # noqa: E402
+from bayn_research.studies.alpha62.alpha62_fit import admitted_starts, draw_starts, episode_indices, train  # noqa: E402
+from bayn_research.studies.alpha62.alpha62_microstructure import (  # noqa: E402
     Microstructure,
     exact_episode,
     microstructure,
@@ -49,6 +47,7 @@ from bayn_research.models.alpha62_microstructure import (  # noqa: E402
     projection_audit,
     tranche_targets,
 )
+from bayn_research.studies.alpha62.alpha62_worker import write_result  # noqa: E402
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -60,12 +59,20 @@ def small_thread_pool():
 
 
 def test_preregistration_uses_exact_equity_roster():
-    protocol = json.loads(REGISTRATION.read_bytes())
-    assert protocol == registration()
+    doc = checked_registration()
+    protocol = doc["study"]
     assert protocol["source"]["stocks"] == list(STOCKS)
     assert protocol["source"]["crypto_observations"] == protocol["source"]["sealed_looks"] == 0
-    assert json.loads(COMPUTE_ANNEX.read_bytes()) == compute_registration()
-    assert json.loads(ACTIVATION_ANNEX.read_bytes()) == activation_registration()
+    # These are the exact three byte digests used by the already completed Colab runs.
+    for value, expected in (
+        (protocol, "4be73973c159549af4798f7db5fa172bb8a84862f48e656be4462dfbf3c67f74"),
+        (doc["execution_annexes"][REPEAT], "68c35c9bdd81785cabc9253349b1e4e051f4b80cb949edb957f6d9ffb985a906"),
+        (
+            doc["execution_annexes"][ACTIVATION_REPEAT],
+            "467f163cdb6988030c9083abe1c7dd93a9184a9edf3073d5674fa34577bf3780",
+        ),
+    ):
+        assert hashlib.sha256(registration_bytes(value)).hexdigest() == expected
 
 
 def test_profile_counts_only_direct_tensor_counter_inside_optimizer_range(tmp_path):

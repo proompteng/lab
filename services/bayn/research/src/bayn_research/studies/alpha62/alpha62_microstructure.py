@@ -10,7 +10,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from bayn_research.data.alpha32_sip import FINAL, LATE_OPEN, SLOTS
-from bayn_research.experiments.alpha62_protocol import (
+from bayn_research.studies.alpha62.alpha62_protocol import (
     ARMS,
     BETA_WINDOW,
     BORROW,

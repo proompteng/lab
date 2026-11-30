@@ -1,5 +1,5 @@
 {
-  "artifact_sha256": "d15cf67120a90c33ceac8984439f546821d63ce7db4cef8c4146137a9369592b",
+  "artifact_sha256": "9bf1bd9eec90b56eec8893e4568a9b8a7ac9e0cc07e1b85a255e0e73094192f7",
   "compute_target": "google-colab-cuda: NVIDIA A100-SXM4-40GB",
   "corr_vs_b0": -0.014006157682468537,
   "corr_vs_macro_v3": 0.11780433348684542,

@@ -20,31 +20,33 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 
 from bayn_research.data.alpha32_sip import digest
-from bayn_research.data.alpha62_sip import load, prepare
 from bayn_research.experiments.alpha39_colab import SPEC_ORDER
-from bayn_research.experiments.alpha62_protocol import (
+from bayn_research.experiments.layout import preregistration_path
+from bayn_research.experiments.run_alpha42 import PAGE_BYTES, allocate, source_commit
+from bayn_research.experiments.run_alpha44 import PACKAGE, SOURCES, SRC, STATUS, Study, accept_readback, launcher
+from bayn_research.playground.colab_runner import CHUNK_BYTES, ColabFailure, Payload, _colab_status, _mcp_failure
+from bayn_research.studies.alpha62.alpha62_protocol import (
+    ACTIVATION_REPEAT,
     ARCHIVE_SHA,
     ARMS,
     EXPERIMENT,
     INPUT_HASHES,
     LAST,
     PRIMARY,
+    REPEAT,
     RESULT_LIMIT,
     WAIT_LIMIT,
     WAIT_SECONDS,
     WARMUP,
-    activation_registration,
-    compute_registration,
     registration,
+    registration_bytes,
+    registration_document,
 )
-from bayn_research.experiments.run_alpha42 import PAGE_BYTES, allocate, source_commit
-from bayn_research.experiments.run_alpha44 import PACKAGE, ROOT, SOURCES, SRC, STATUS, Study, accept_readback, launcher
-from bayn_research.playground.colab_runner import CHUNK_BYTES, ColabFailure, Payload, _colab_status, _mcp_failure
+from bayn_research.studies.alpha62.alpha62_sip import load, prepare
 
-REGISTRATION = ROOT / "experiments/preregistrations/alpha62_protocol.json"
-COMPUTE_ANNEX = ROOT / "experiments/preregistrations/alpha62_cuda_graph.json"
-ACTIVATION_ANNEX = ROOT / "experiments/preregistrations/alpha62_activation_profile.json"
+REGISTRATION = preregistration_path(EXPERIMENT)
 OUTPUTS = ("canonical.json", "gpu.json", "paths.npz", "progress.log", "nvidia.csv", "tensor.csv")
+MODULE = "studies/alpha62"
 STUDY = Study(
     experiment=EXPERIMENT,
     primary=PRIMARY,
@@ -54,41 +56,49 @@ STUDY = Study(
     registration_path=REGISTRATION,
     runner_path=Path(__file__),
     sources=(
+        "__init__.py",
+        "studies/__init__.py",
         *SOURCES,
         "data/alpha32_sip.py",
-        "data/alpha62_sip.py",
         "experiments/alpha32_protocol.py",
-        "experiments/alpha62_protocol.py",
-        "experiments/alpha62_fit.py",
-        "experiments/alpha62_telemetry.py",
-        "experiments/alpha62_worker.py",
-        "models/alpha62_microstructure.py",
+        *(
+            f"{MODULE}/{name}.py"
+            for name in (
+                "__init__",
+                "alpha62_sip",
+                "alpha62_protocol",
+                "alpha62_fit",
+                "alpha62_telemetry",
+                "alpha62_worker",
+                "alpha62_microstructure",
+            )
+        ),
     ),
-    worker_module="bayn_research.experiments.alpha62_worker",
+    worker_module="bayn_research.studies.alpha62.alpha62_worker",
     outputs=OUTPUTS,
     max_result_bytes=RESULT_LIMIT,
     result_compression=zipfile.ZIP_LZMA,
 )
 ACTIVATION_PROFILE = replace(
     STUDY,
-    sources=(*STUDY.sources, "experiments/alpha62_activation_profile.py"),
-    worker_module="bayn_research.experiments.alpha62_activation_profile",
+    sources=(*STUDY.sources, f"{MODULE}/alpha62_activation_profile.py"),
+    worker_module="bayn_research.studies.alpha62.alpha62_activation_profile",
     outputs=("gpu.json", "progress.log", "tensor.csv"),
 )
 
 
-def bind(work, *, study=STUDY):
-    reg = REGISTRATION.read_bytes()
-    if registration() != json.loads(reg):
+def checked_registration():
+    document = json.loads(REGISTRATION.read_bytes())
+    if document != registration_document():
         raise ValueError("checked-in preregistration differs from the executable protocol")
-    annex_path, annex_protocol = (
-        (ACTIVATION_ANNEX, activation_registration())
-        if study is ACTIVATION_PROFILE
-        else (COMPUTE_ANNEX, compute_registration())
-    )
-    annex = annex_path.read_bytes()
-    if annex_protocol != json.loads(annex):
-        raise ValueError("checked-in compute annex differs from the registered workload")
+    return document
+
+
+def bind(work, *, study=STUDY):
+    document = checked_registration()
+    repeat = ACTIVATION_REPEAT if study is ACTIVATION_PROFILE else REPEAT
+    reg = registration_bytes(document["study"])
+    annex = registration_bytes(document["execution_annexes"][repeat])
     load(work)
     sd = hashlib.sha256()
     members = {}
@@ -101,8 +111,8 @@ def bind(work, *, study=STUDY):
         [
             Path(__file__),
             REGISTRATION,
-            annex_path,
             *(PACKAGE / name for name in study.sources),
+            PACKAGE / "experiments/layout.py",
             PACKAGE / "experiments/run_alpha42.py",
             PACKAGE / "experiments/run_alpha44.py",
             PACKAGE / "playground/colab_runner.py",
@@ -117,7 +127,7 @@ def bind(work, *, study=STUDY):
         "preregistration_sha256": hashlib.sha256(reg).hexdigest(),
         "archive_sha256": ARCHIVE_SHA,
         "input_sha256": input_hashes,
-        "execution_repeat": annex_protocol["replication"],
+        "execution_repeat": repeat,
         "execution_annex_sha256": hashlib.sha256(annex).hexdigest(),
     }
     members["compute-annex.json"] = annex

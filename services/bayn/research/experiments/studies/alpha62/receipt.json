@@ -1,5 +1,5 @@
 {
-  "artifact_sha256": "17a5ca46399aa65f9dd60fc9194d079e46c19a099186264cadee893be554fff3",
+  "artifact_sha256": "8ffb56c56b9d1c8560b36b8391ccb160f8f99c62b8ae1eb5fdc1d3edf6e754e3",
   "compute_target": "google-colab-cuda: NVIDIA RTX PRO 6000 Blackwell Server Edition",
   "corr_vs_b0": -0.005409181518898647,
   "corr_vs_macro_v3": 0.11869903573492122,

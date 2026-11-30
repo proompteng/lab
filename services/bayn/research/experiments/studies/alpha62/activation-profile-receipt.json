@@ -1,6 +1,5 @@
 {
-  "artifact_sha256": "8d72d7aa8923c2536253ab03e17c54d2f623f9bb6048defacaf6405275ba7738",
-  "authority_state": "OBSERVE",
+  "artifact_sha256": "888d0f9bff3324b25c38c0740866c59938d94e394b0bf57554f4739f772d29e4",
   "compute_target": "google-colab-cuda: Tesla T4",
   "corr_vs_b0": null,
   "corr_vs_macro_v3": null,
@@ -16,8 +15,7 @@
     }
   },
   "hypothesis": "Retaining ALPHA-62 slot encoder activations reduces real CUDA Graph optimizer latency.",
-  "notes": "Compute profiling only. No new economic evaluation or trade replay. No direct Tensor Active samples on this device. artifact_sha256 binds the checked-in Markdown report.",
-  "private_artifact_index_sha256": "6064ca570e364dec2d760110ca7f825348cb4449afb6a1ecfc8d38c017c540c5",
+  "notes": "Compute profiling only; OBSERVE. No new economic evaluation or trade replay. No direct Tensor Active samples on this device. artifact_sha256 binds the checked-in Markdown report.",
   "universe": [
     "AAPL",
     "ALAB",

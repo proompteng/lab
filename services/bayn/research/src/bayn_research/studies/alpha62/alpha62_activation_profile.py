@@ -19,9 +19,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from bayn_research.data.alpha62_sip import load
-from bayn_research.experiments.alpha62_fit import draw_starts, embed, opening_inputs, run_step, train_one
-from bayn_research.experiments.alpha62_protocol import (
+from bayn_research.studies.alpha62.alpha62_fit import draw_starts, embed, opening_inputs, run_step, train_one
+from bayn_research.studies.alpha62.alpha62_microstructure import Microstructure, geometry, microstructure
+from bayn_research.studies.alpha62.alpha62_protocol import (
     ARMS,
     BUSY_THRESHOLD,
     PRETRAIN_ENDS,
@@ -32,8 +32,8 @@ from bayn_research.experiments.alpha62_protocol import (
     SEEDS,
     activation_registration,
 )
-from bayn_research.experiments.alpha62_worker import configure_cuda, verify_inputs, write_json
-from bayn_research.models.alpha62_microstructure import Microstructure, geometry, microstructure
+from bayn_research.studies.alpha62.alpha62_sip import load
+from bayn_research.studies.alpha62.alpha62_worker import configure_cuda, verify_inputs, write_json
 from bayn_research.validation.portfolio import OpeningReplay
 
 ENCODERS = {
@@ -198,7 +198,7 @@ def run(root, binding):
     nsys = shutil.which("nsys")
     if not nsys:
         raise RuntimeError("Colab runtime image has no Nsight Systems executable")
-    env = os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+    env = os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parents[3])}
     prefix = root / "activation"
     command = [
         nsys,

@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from bayn_research.data.alpha32_sip import FIRST_LISTING, Tape, _calendar, digest, encode_moves, load_tape
-from bayn_research.experiments.alpha62_protocol import ARCHIVE_SHA, BARS, LAST, STOCKS
+from bayn_research.studies.alpha62.alpha62_protocol import ARCHIVE_SHA, BARS, LAST, STOCKS
 
 
 @dataclass(frozen=True)

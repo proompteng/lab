@@ -1,7 +1,7 @@
 # ALPHA-62: CUDA Graph compute repeat
 
-The [original study](alpha62_sip_microstructure_swing_gpu.md) stays frozen. This [preregistered
-repeat](../preregistrations/alpha62_cuda_graph.json) changed the delivery of the optimizer step, not the data,
+The [original study](report.md) stays frozen. This [preregistered
+repeat](preregistration.json) changed the delivery of the optimizer step, not the data,
 the three model arms, the objective, the selected arm, or the evaluation gates. The two input SHA-256 digests
 match the original receipt. The elapsed-time budget permits a different number of genuine optimizer updates;
 this is not a bitwise retraining claim. Both outcomes are retained.
@@ -44,18 +44,18 @@ disconnected during upload; the resumed client verified the 25-chunk prefix and 
 +0.6147 at 10 bp. Failed gates: `dsr`, `ex_top_1`, `inverse_vol_20`, `one_day_execution_lag`, `pbo`,
 `phase_average`, `sharpe_10bp`, `sharpe_5bp`.
 
-| Pooled arm | 0 bp | 2 bp | 5 bp | 10 bp | 15 bp |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| A | +0.7104 | +0.6913 | +0.6626 | +0.6147 | +0.5668 |
-| B | -0.1813 | -0.2167 | -0.2698 | -0.3584 | -0.4471 |
-| C | +0.6540 | +0.6336 | +0.6030 | +0.5519 | +0.5008 |
+| Pooled arm |    0 bp |    2 bp |    5 bp |   10 bp |   15 bp |
+| ---------- | ------: | ------: | ------: | ------: | ------: |
+| A          | +0.7104 | +0.6913 | +0.6626 | +0.6147 | +0.5668 |
+| B          | -0.1813 | -0.2167 | -0.2698 | -0.3584 | -0.4471 |
+| C          | +0.6540 | +0.6336 | +0.6030 | +0.5519 | +0.5008 |
 
-| CPCV | Fee | PBO | DSR | Positive test splits |
-| --- | ---: | ---: | ---: | ---: |
-| Canonical | 5 | +0.3500 | +0.7289 | 17/20 |
-| Canonical | 10 | +0.2500 | +0.6813 | 17/20 |
-| Phase pooled | 5 | +0.0500 | +0.6998 | 19/20 |
-| Phase pooled | 10 | +0.0500 | +0.6413 | 18/20 |
+| CPCV         | Fee |     PBO |     DSR | Positive test splits |
+| ------------ | --: | ------: | ------: | -------------------: |
+| Canonical    |   5 | +0.3500 | +0.7289 |                17/20 |
+| Canonical    |  10 | +0.2500 | +0.6813 |                17/20 |
+| Phase pooled |   5 | +0.0500 | +0.6998 |                19/20 |
+| Phase pooled |  10 | +0.0500 | +0.6413 |                18/20 |
 
 Arm A turnover was 4.3912x/year at 5 bp. At 5 bp the pooled correlations against B0, Macro V3, ALPHA-50 and
 ALPHA-58 were -0.0245, +0.1155, +0.1563, and +0.1461.
@@ -73,13 +73,12 @@ the two-peer stack. No prospective or live capital claim is made.
 
 The run binds Git `37a58993b943bb0121cfaa4762e1c5658342cb23`. The private
 `s3://agents-artifacts/bayn-research-results/ALPHA-62/cuda-graph-repeat/0f6f9e0c87f1204888ca626827e9eada53ac41a7e89057e60c715f6c8bbf09df.artifact-index.json`
-index was verified by SHA-256 and preserves the exact source and registered compute annex. The original ALPHA-62
-ledger row and report hash are unchanged. The repeat is an execution receipt for the same study, not a new
-selected candidate.
+index was verified by SHA-256 and preserves the exact source and registered compute annex. The repeat is an
+execution receipt for the same study, not a new selected candidate or ledger row.
 
 ## Reproduce
 
-Use the [original staging commands](alpha62_sip_microstructure_swing_gpu.md#reproduce) and a fresh working
+Use the [original staging commands](report.md#reproduce) and a fresh working
 directory with the current graph runner. The runner refuses a different input file digest or compute annex.
 On the owned device during training, the supplemental sampler used:
 

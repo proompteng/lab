@@ -13,7 +13,8 @@ import numpy as np
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from bayn_research.experiments.alpha62_protocol import (
+from bayn_research.studies.alpha62.alpha62_microstructure import Microstructure, exact_episode, tranche_targets
+from bayn_research.studies.alpha62.alpha62_protocol import (
     ARMS,
     CAPTURE_GROUP,
     HISTORY,
@@ -28,7 +29,6 @@ from bayn_research.experiments.alpha62_protocol import (
     TRANCHES,
     WARMUP,
 )
-from bayn_research.models.alpha62_microstructure import Microstructure, exact_episode, tranche_targets
 from bayn_research.validation.portfolio import OpeningReplay
 
 EPISODE = STAGGER * TRANCHES

@@ -5,9 +5,7 @@
       "key": "alpha62-pair-activation-recomputation-and-allocation",
       "kind": "rule",
       "searchTerm": "research_experiments",
-      "sources": [
-        "https://github.com/proompteng/lab/pull/16711"
-      ]
+      "sources": ["https://github.com/proompteng/lab/pull/16711"]
     }
   ],
   "referencedTables": [],

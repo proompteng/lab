@@ -1,5 +1,7 @@
 """Frozen development-only ALPHA-62 design."""
 
+import json
+
 from bayn_research.experiments.alpha32_protocol import BORROW, FEES, FIRST, LAST, SESSIONS, SLOTS, STOCKS
 
 EXPERIMENT = "ALPHA-62"
@@ -194,3 +196,15 @@ def activation_registration():
         "sealed_looks": 0,
         "authority_state": "OBSERVE",
     }
+
+
+def registration_document():
+    return {
+        "study": registration(),
+        "execution_annexes": {REPEAT: compute_registration(), ACTIVATION_REPEAT: activation_registration()},
+    }
+
+
+def registration_bytes(value):
+    # The on-wire documents predate the study layout. Preserve their exact bytes through formatter and path changes.
+    return (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()

@@ -16,7 +16,6 @@ from pathlib import Path
 import numpy as np
 
 from bayn_research.data.alpha32_sip import digest
-from bayn_research.data.alpha62_sip import load
 from bayn_research.experiments.alpha33_publish import upload
 from bayn_research.experiments.alpha42_formal import (
     DISCOVERY,
@@ -28,17 +27,17 @@ from bayn_research.experiments.alpha42_formal import (
 from bayn_research.experiments.alpha44_formal import classify_discovery_failure, run_shadow
 from bayn_research.experiments.alpha54_formal import read_object, registered_alpha50
 from bayn_research.experiments.alpha58_protocol import read_returns
-from bayn_research.experiments.alpha62_colab import (
+from bayn_research.experiments.ledger import canonical_json_dumps
+from bayn_research.experiments.run_alpha44 import ROOT, SOURCES
+from bayn_research.studies.alpha62.alpha62_colab import (
     CHUNK_BYTES,
-    COMPUTE_ANNEX,
     OUTPUTS,
-    REGISTRATION,
-    ROOT,
     SPEC_ORDER,
     SRC,
     STUDY,
+    checked_registration,
 )
-from bayn_research.experiments.alpha62_protocol import (
+from bayn_research.studies.alpha62.alpha62_protocol import (
     ALPHA58_INDEX_SHA,
     ARCHIVE_SHA,
     ARMS,
@@ -67,9 +66,10 @@ from bayn_research.experiments.alpha62_protocol import (
     STOCKS,
     TRANCHES,
     WARMUP,
+    registration_bytes,
 )
-from bayn_research.experiments.alpha62_telemetry import summary as gpu_activity
-from bayn_research.experiments.ledger import canonical_json_dumps
+from bayn_research.studies.alpha62.alpha62_sip import load
+from bayn_research.studies.alpha62.alpha62_telemetry import summary as gpu_activity
 from bayn_research.validation.cpcv import compute_pbo, deflated_sharpe_ratio, generate_cpcv_splits
 from bayn_research.validation.portfolio import performance
 
@@ -97,6 +97,18 @@ SHA256 = re.compile("[0-9a-f]{64}")
 PEER_PREFIX = "bayn-research-results/ALPHA-58"
 FEE5 = FEES.index(5)
 STRICT_REPLAY_PARITY = 1e-12
+ARCHIVED_GRAPH_COMMIT = "37a58993b943bb0121cfaa4762e1c5658342cb23"
+ARCHIVED_GRAPH_SOURCES = (
+    *SOURCES,
+    "data/alpha32_sip.py",
+    "data/alpha62_sip.py",
+    "experiments/alpha32_protocol.py",
+    "experiments/alpha62_protocol.py",
+    "experiments/alpha62_fit.py",
+    "experiments/alpha62_telemetry.py",
+    "experiments/alpha62_worker.py",
+    "models/alpha62_microstructure.py",
+)
 
 
 def read(path):
@@ -212,7 +224,9 @@ def verify_strategy(binding):
     if not re.fullmatch("[0-9a-f]{40}", source):
         raise ValueError("expected the full preregistered Git commit")
     sha = hashlib.sha256()
-    for module in STUDY.sources:
+    # The historical CUDA Graph bundle is immutable and predates the per-study layout.
+    sources = ARCHIVED_GRAPH_SOURCES if source == ARCHIVED_GRAPH_COMMIT else STUDY.sources
+    for module in sources:
         path = f"{SRC}/bayn_research/{module}"
         raw = subprocess.check_output(["git", "show", f"{source}:{path}"], cwd=ROOT)
         sha.update(path.encode() + b"\0" + hashlib.sha256(raw).digest())
@@ -229,9 +243,11 @@ def verify_result(work):
     scope = gpu["scope"]
     spec = transport["runtime_spec"]
     data = load(work)
+    document = checked_registration()
     if (
-        digest(REGISTRATION) != binding["preregistration_sha256"]
-        or digest(COMPUTE_ANNEX) != binding["execution_annex_sha256"]
+        hashlib.sha256(registration_bytes(document["study"])).hexdigest() != binding["preregistration_sha256"]
+        or hashlib.sha256(registration_bytes(document["execution_annexes"][REPEAT])).hexdigest()
+        != binding["execution_annex_sha256"]
         or binding["execution_repeat"] != REPEAT
         or binding["archive_sha256"] != ARCHIVE_SHA
         or binding["input_sha256"] != INPUT_HASHES
@@ -548,9 +564,8 @@ def publish(work):
     bundle = work / "source.bundle"
     if bundle.is_file():
         members["source.bundle"] = upload(bundle.read_bytes(), run_prefix, "source.bundle", "application/octet-stream")
-    members["compute-annex.json"] = upload(
-        COMPUTE_ANNEX.read_bytes(), run_prefix, "compute-annex.json", "application/json"
-    )
+    annex = registration_bytes(checked_registration()["execution_annexes"][REPEAT])
+    members["compute-annex.json"] = upload(annex, run_prefix, "compute-annex.json", "application/json")
     index = upload(canonical_json_dumps(members).encode(), result_prefix, "artifact-index.json", "application/json")
     save(work / "published.json", {"index": index, "objects": members})
     return index
