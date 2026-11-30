@@ -100,7 +100,7 @@ def test_lossless_wire_panel_keeps_original_array_bytes(tmp_path):
             assert archive[name].tobytes() == expected.tobytes()
 
 
-def test_observed_daily_turnover_binds_zero_fee_and_is_required_for_new_captures():
+def test_observed_daily_turnover_is_required_and_matches_zero_fee_turnover():
     from bayn_research.studies.alpha63.alpha63_formal import ZERO_FEE, pooled_daily_turnover
     from bayn_research.studies.alpha63.alpha63_protocol import CADENCE, COSTS
 
@@ -110,12 +110,11 @@ def test_observed_daily_turnover_binds_zero_fee_and_is_required_for_new_captures
     phases[:, :, ZERO_FEE] = annual[:, None]
     lanes = daily.view(np.uint8).reshape(*daily.shape, 4).swapaxes(-1, -2)
     archive = {"pooled_daily_turnover_f32_lanes": lanes}
-    np.testing.assert_array_equal(pooled_daily_turnover(archive, phases, 3, required=True), daily)
-    assert pooled_daily_turnover({}, phases, 3, required=False) is None
+    np.testing.assert_array_equal(pooled_daily_turnover(archive, phases, 3), daily)
     with pytest.raises(ValueError, match="missing observed daily turnover"):
-        pooled_daily_turnover({}, phases, 3, required=True)
+        pooled_daily_turnover({}, phases, 3)
     with pytest.raises(ValueError, match="zero-fee turnover"):
-        pooled_daily_turnover(archive, phases + 1, 3, required=True)
+        pooled_daily_turnover(archive, phases + 1, 3)
 
 
 @requires_torch

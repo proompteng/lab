@@ -100,15 +100,7 @@ def verify_archive(cuda, proof):
 
 
 def verified_capture(cuda):
-    gpu = read_json(cuda / "gpu.json")
-    if gpu.get("cuda") is True:
-        transport, gpu, canonical = verify_colab_transport(
-            cuda, STUDY.outputs, accelerator_matcher=_matches_accelerator
-        )
-    else:
-        # Frozen receipts recorded the CUDA version in this field. Do not rewrite
-        # their bytes to fit the shared harness's boolean transport contract.
-        transport, canonical = (read_json(cuda / name) for name in ("transport.json", "canonical.json"))
+    transport, gpu, canonical = verify_colab_transport(cuda, STUDY.outputs, accelerator_matcher=_matches_accelerator)
     verify_archive(cuda, transport)
     return transport, gpu, canonical
 
@@ -150,7 +142,7 @@ def verify_gpu(gpu, transport, canonical, phase_count):
     device, precision = gpu["device"], gpu["precision"]
     kernels, count = gpu["profiled_tensor_kernel_names"], gpu["parameter_count"]
     fit_sets, nsteps = gpu["fit_populations"], gpu["steps_per_fit"]
-    cuda_version = gpu.get("cuda_version") if gpu.get("cuda") is True else gpu.get("cuda")
+    cuda_version = gpu.get("cuda_version")
     if (
         spec["variant"] != "VARIANT_GPU"
         or spec["accelerator"] not in AUTO_ACCELERATORS
@@ -360,12 +352,10 @@ def decoded_lanes(values):
     return np.ascontiguousarray(values.swapaxes(-1, -2)).view("<f4")[..., 0].astype(np.float64)
 
 
-def pooled_daily_turnover(archive, phase_turn, sessions, *, required):
+def pooled_daily_turnover(archive, phase_turn, sessions):
     key = "pooled_daily_turnover_f32_lanes"
     if key not in archive:
-        if required:
-            raise ValueError("CUDA readback is missing observed daily turnover")
-        return None
+        raise ValueError("CUDA readback is missing observed daily turnover")
     daily = decoded_lanes(archive[key])
     if (
         daily.shape != (len(LABELS), sessions)
@@ -478,7 +468,7 @@ def verify_paths(archive, gpu, canonical, dates, splits):
             "complete_folds": valid,
             "positive_test_fraction": float((right[:, PI] > 0).mean()),
         }
-    daily = pooled_daily_turnover(archive, phase_turn, len(dates), required=gpu.get("cuda") is True)
+    daily = pooled_daily_turnover(archive, phase_turn, len(dates))
     return pooled, cpcv, all_phases, phase_turn[:, :, FEE].mean(axis=1).tolist(), daily
 
 
@@ -683,6 +673,7 @@ def evaluate(inputs, cuda, registry, prereg, output):
         "causality_probes_passed": probes,
         "compute_checks": computation,
         "comparison": comparisons,
+        "shared_promotion_checks": {"gates": shared_gates, "verdict": verdict},
         "peer_orthogonality_pass": all(
             peer[key] is not None and abs(peer[key]) < cutoff
             for key, cutoff in (("rho_alpha50", 0.35), ("rho_macro_v3", 0.20))
@@ -690,8 +681,6 @@ def evaluate(inputs, cuda, registry, prereg, output):
         "authority_state": "OBSERVE",
         "sealed_looks": 0,
     }
-    if daily_turnover is not None:
-        summary["shared_promotion_checks"] = {"gates": shared_gates, "verdict": verdict}
     write_json(output / "formal.json", summary)
     return summary
 
