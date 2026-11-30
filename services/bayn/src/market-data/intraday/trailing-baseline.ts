@@ -453,14 +453,13 @@ export const makeClickhouseTrailingBaseline = (
         regularSessions === undefined
           ? sql`(toHour(ny_ts) * 60 + toMinute(ny_ts)) >= 570 AND (toHour(ny_ts) * 60 + toMinute(ny_ts)) < 960`
           : sql`arrayExists(s -> toUnixTimestamp(ny_ts) >= s.1 AND toUnixTimestamp(ny_ts) < s.2, ${regularSessions})`
-      const exactUniverse = pureEtf ? sql`AND universe_id = ${sql.param('String', universeId)}` : sql``
       const dailyCoverage =
         regularSessions === undefined
           ? sql`count() >= 200`
           : sql`has(${regularSessions},
               tuple(toUnixTimestamp(min(ny_ts)), toUnixTimestamp(max(ny_ts)) + 60))
             AND count() * 390 * 60 >= 200 * (toUnixTimestamp(max(ny_ts)) + 60 - toUnixTimestamp(min(ny_ts)))`
-      const checkpointBar = pureEtf ? sql`m = cp - 1` : sql`m < cp`
+      const checkpointHaving = pureEtf ? sql`countIf(m < cp) > 0 AND cp <= max(m) + 1` : sql`countIf(m < cp) > 0`
       const preferredUniverse = universeId ?? ''
 
       const intradayDailyRaw = yield* sql`
@@ -476,7 +475,6 @@ export const makeClickhouseTrailingBaseline = (
           WHERE provider = ${sql.param('String', provider)}
             AND feed = ${sql.param('String', feed)}
             AND source_topic = ${sql.param('String', sourceTopic)}
-            ${exactUniverse}
             AND is_final = 1
             AND has(${sql.param('Array(String)', sortedSymbols)}, symbol)
             AND event_ts >= parseDateTime64BestEffort(${sql.param('String', `${query.sessionDate}T00:00:00Z`)}, 3, 'UTC') - toIntervalDay(${sql.param('UInt32', lookbackCalendarDays)})
@@ -511,7 +509,6 @@ export const makeClickhouseTrailingBaseline = (
                 WHERE provider = ${sql.param('String', provider)}
                   AND feed = ${sql.param('String', feed)}
                   AND source_topic = ${sql.param('String', sourceTopic)}
-                  ${exactUniverse}
                   AND is_final = 1
                   AND has(${sql.param('Array(String)', sortedNoise)}, symbol)
                   AND event_ts >= parseDateTime64BestEffort(${sql.param('String', `${query.sessionDate}T00:00:00Z`)}, 3, 'UTC') - toIntervalDay(${sql.param('UInt32', lookbackCalendarDays)})
@@ -532,11 +529,11 @@ export const makeClickhouseTrailingBaseline = (
                 symbol,
                 session_date,
                 cp AS minute_from_open,
-                argMaxIf(close, m, ${checkpointBar}) AS close
+                argMaxIf(close, m, m < cp) AS close
               FROM rth
               ARRAY JOIN ${sql.param('Array(Int32)', checkpointMins)} AS cp
               GROUP BY symbol, session_date, cp
-              HAVING countIf(${checkpointBar}) > 0
+              HAVING ${checkpointHaving}
               ORDER BY symbol, session_date, cp
             `
 
