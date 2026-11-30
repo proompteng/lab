@@ -2,11 +2,12 @@
 <#import "template.ftl" as layout>
 <#import "password-commons.ftl" as passwordCommons>
 <#assign hasCancel = (!isSetRetry?has_content && isAppInitiatedAction?has_content)>
+<#assign isSecurityKey = (authenticatorAttachment?? && authenticatorAttachment == "cross-platform")>
 <@layout.registrationLayout; section>
     <#if section = "title">
-        ${msg("webauthn-registration-title")}
+        <#if isSecurityKey>${msg("proomptengSecurityKeyRegisterTitle")}<#else>${msg("webauthn-registration-title")}</#if>
     <#elseif section = "header">
-        ${msg("webauthn-registration-title")}
+        <#if isSecurityKey>${msg("proomptengSecurityKeyRegisterTitle")}<#else>${msg("webauthn-registration-title")}</#if>
     <#elseif section = "form">
         <form id="register" class="pt-form" action="${url.loginAction}" method="post">
             <input type="hidden" id="clientDataJSON" name="clientDataJSON" />
@@ -19,7 +20,7 @@
 
             <div class="pt-field">
                 <div class="pt-label-row">
-                    <label for="passkeyLabelInput" class="pt-label">${msg("proomptengPasskeyNameLabel")}</label>
+                    <label for="passkeyLabelInput" class="pt-label"><#if isSecurityKey>${msg("proomptengSecurityKeyNameLabel")}<#else>${msg("proomptengPasskeyNameLabel")}</#if></label>
                     <span class="pt-label-meta">${msg("proomptengPasskeyNameOptional")}</span>
                 </div>
                 <input id="passkeyLabelInput"
@@ -27,7 +28,7 @@
                        type="text"
                        maxlength="64"
                        autocomplete="off"
-                       placeholder="${msg("proomptengPasskeyNamePlaceholder")}"
+                       placeholder="<#if isSecurityKey>${msg("proomptengSecurityKeyNamePlaceholder")}<#else>${msg("proomptengPasskeyNamePlaceholder")}</#if>"
                        aria-describedby="passkeyLabelHint" />
                 <p id="passkeyLabelHint" class="pt-hint">${msg("proomptengPasskeyNameHint")}</p>
             </div>
@@ -46,7 +47,7 @@
                             value="true">${msg("doCancel")}</button>
                 </#if>
                 <button type="button" class="pt-btn pt-btn-primary" id="registerWebAuthn">
-                    <span class="pt-btn-label">${msg("doRegisterSecurityKey")}</span>
+                    <span class="pt-btn-label"><#if isSecurityKey>${msg("proomptengSecurityKeyRegisterButton")}<#else>${msg("doRegisterSecurityKey")}</#if></span>
                 </button>
             </div>
         </form>
@@ -57,14 +58,14 @@
 
         <script type="module">
             <#outputformat "JavaScript">
-            import { registerByWebAuthn } from ${(url.resourcesPath + "/js/webauthnRegister.js?v=20261129c")?c};
+            import { registerByWebAuthn } from ${(url.resourcesPath + "/js/webauthnRegister.js?v=20261129d")?c};
 
             const registerForm = document.getElementById("register");
             const registerButton = document.getElementById("registerWebAuthn");
             const labelEl = registerButton?.querySelector(".pt-btn-label");
             const labelInput = document.getElementById("passkeyLabelInput");
-            const idleLabel = ${msg("doRegisterSecurityKey")?c};
-            const pendingLabel = ${msg("proomptengRegisterPending")?c};
+            const idleLabel = <#if isSecurityKey>${msg("proomptengSecurityKeyRegisterButton")?c}<#else>${msg("doRegisterSecurityKey")?c}</#if>;
+            const pendingLabel = <#if isSecurityKey>${msg("proomptengSecurityKeyRegisterPending")?c}<#else>${msg("proomptengRegisterPending")?c}</#if>;
 
             let inFlight = false;
 

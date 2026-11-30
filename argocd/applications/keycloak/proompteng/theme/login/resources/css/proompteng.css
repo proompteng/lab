@@ -191,6 +191,62 @@ a {
   line-height: 1.4;
 }
 
+/* Account identity & enrolled security key pills */
+.pt-account-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin: 0 0 18px;
+  padding: 6px 11px;
+  border: 1px solid var(--border-surface);
+  border-radius: 999px;
+  background: var(--bg-well);
+  color: var(--fg-label);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.pt-account-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pt-key-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 18px;
+  padding: 0;
+  list-style: none;
+}
+
+.pt-key-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-surface);
+  border-radius: var(--radius-control);
+  background: var(--bg-well);
+  color: var(--fg-primary);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.pt-key-chip .pt-icon {
+  color: var(--fg-secondary);
+}
+
+.pt-provider-mark {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  flex: 0 0 auto;
+}
+
 /* Alerts */
 .pt-alert {
   margin: 0 0 18px;

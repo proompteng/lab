@@ -1,6 +1,7 @@
 <#-- SPDX-License-Identifier: Apache-2.0 -->
 <#import "template.ftl" as layout>
 <#assign hasPasskey = enableWebAuthnConditionalUI?has_content>
+<#assign hasPromotedSocial = (!hasPasskey && realm.password && social?? && social.providers?has_content)>
 <@layout.registrationLayout displayMessage=!messagesPerField.existsError('username','password') displayInfo=(realm.password && realm.registrationAllowed && !registrationDisabled??); section>
     <#if section = "header">
         ${msg("loginAccountTitle")}
@@ -38,7 +39,7 @@
 
             <script type="module">
                 <#outputformat "JavaScript">
-                import { authenticateByWebAuthn } from ${(url.resourcesPath + "/js/webauthnAuthenticate.js?v=20261129c")?c};
+                import { authenticateByWebAuthn } from ${(url.resourcesPath + "/js/webauthnAuthenticate.js?v=20261129d")?c};
 
                 const authButton = document.getElementById("authenticateWebAuthnButton");
                 const labelEl = authButton?.querySelector(".pt-btn-label");
@@ -87,6 +88,17 @@
                 }
                 </#outputformat>
             </script>
+        <#elseif hasPromotedSocial>
+            <ul class="pt-social-list">
+                <#list social.providers as p>
+                    <li>
+                        <a data-once-link id="social-${p.alias}" class="pt-btn pt-btn-primary pt-btn-passkey" href="${p.loginUrl}">
+                            <span>${msg("proomptengSignInWithProvider", p.displayName!)}</span>
+                        </a>
+                    </li>
+                </#list>
+            </ul>
+            <div class="pt-divider" role="separator"><span>${msg("proomptengDividerOr")}</span></div>
         </#if>
 
         <div id="kc-form">
@@ -101,7 +113,7 @@
                                        name="username"
                                        value="${(login.username!'')}"
                                        type="text"
-                                       <#if !hasPasskey>autofocus</#if>
+                                       <#if !hasPasskey && !hasPromotedSocial>autofocus</#if>
                                        autocomplete="username"
                                        autocapitalize="none"
                                        spellcheck="false"
@@ -162,8 +174,8 @@
                             <button name="login"
                                     id="kc-login"
                                     type="submit"
-                                    class="pt-btn <#if hasPasskey>pt-btn-secondary<#else>pt-btn-primary</#if>">
-                                <#if hasPasskey>${msg("proomptengSignInWithPassword")}<#else>${msg("doLogIn")}</#if>
+                                    class="pt-btn <#if hasPasskey || hasPromotedSocial>pt-btn-secondary<#else>pt-btn-primary</#if>">
+                                <#if hasPasskey || hasPromotedSocial>${msg("proomptengSignInWithPassword")}<#else>${msg("doLogIn")}</#if>
                             </button>
                         </div>
                     </form>
@@ -180,14 +192,14 @@
             </div>
         </#if>
     <#elseif section = "socialProviders">
-        <#if realm.password && social?? && social.providers?has_content>
+        <#if !hasPromotedSocial && realm.password && social?? && social.providers?has_content>
             <div id="kc-social-providers" class="pt-social">
                 <div class="pt-divider" role="separator"><span>${msg("identity-provider-login-label")}</span></div>
                 <ul class="pt-social-list">
                     <#list social.providers as p>
                         <li>
                             <a data-once-link id="social-${p.alias}" class="pt-btn pt-btn-secondary" href="${p.loginUrl}">
-                                <span>${p.displayName!}</span>
+                                <span>${msg("proomptengSignInWithProvider", p.displayName!)}</span>
                             </a>
                         </li>
                     </#list>
