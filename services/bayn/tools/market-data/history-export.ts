@@ -29,6 +29,12 @@ import {
 } from '@/src/market-data/alpaca-history/dataset'
 import { MarketSourceSchema } from '@/src/market-data/streaming/raw-events'
 import { restCaptureArrivals } from '@/src/market-data/alpaca-history/arrivals'
+import {
+  alpacaRestArrivalNormalization,
+  alpacaRestReplayReceiptVersion,
+  LegacyQuoteLotSizesSchema,
+  matchesLegacyQuoteLotSizes,
+} from '@/src/market-data/alpaca-history/model'
 import { writeImmutableDatasetFile } from '@/tools/market-data/backfill'
 
 const DelaySchema = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(60_000))
@@ -42,6 +48,7 @@ export const HistoricalExportRequestSchema = Schema.Struct({
   featureProcessingDelayMs: DelaySchema,
   featureProducerRevision: GitSourceRevisionSchema,
   featureJarSha256: Sha256Schema,
+  legacyQuoteLotSizes: Schema.optionalKey(LegacyQuoteLotSizesSchema),
 })
 
 const compare = (a: HistoricalMarketArrival, b: HistoricalMarketArrival) =>
@@ -257,6 +264,17 @@ export const exportHistoricalDataset = (
           message:
             'Execution export requires retained bars, quotes and trades for its declared dataset symbols and sessions',
         })
+      if (
+        !matchesLegacyQuoteLotSizes(
+          Date.parse(first.openAt),
+          dataset.manifest.request.symbols,
+          request.legacyQuoteLotSizes,
+        )
+      )
+        return yield* new HistoricalDatasetFailure({
+          message:
+            'Quote lot sizes must cover exactly the acquired symbols for exports containing sessions before 2025-11-03',
+        })
       const chunks = dataset.manifest.chunks.filter((chunk) => request.sessionDates.includes(chunk.sessionDate))
       for (const date of request.sessionDates)
         for (const symbol of dataset.manifest.request.symbols)
@@ -296,6 +314,7 @@ export const exportHistoricalDataset = (
             sessionCloseAt: session.closeAt,
             rawDeliveryDelayMs: request.rawDeliveryDelayMs,
             barFinalizationDelayMs: request.barFinalizationDelayMs,
+            ...(request.legacyQuoteLotSizes === undefined ? {} : { legacyQuoteLotSizes: request.legacyQuoteLotSizes }),
           }),
         )
         boundaryRecordsExcluded += capture.rows.length - arrivals.count
@@ -427,7 +446,7 @@ export const exportHistoricalDataset = (
       yield* Effect.fromResult(validateBacktestSourceManifest(manifest))
       const recordedAt = DateTime.formatIso(yield* DateTime.now)
       const receipt = {
-        schemaVersion: 'bayn.alpaca-rest-replay-receipt.v3',
+        schemaVersion: alpacaRestReplayReceiptVersion,
         recordedAt,
         origin,
         datasetId: request.datasetId,
@@ -438,7 +457,8 @@ export const exportHistoricalDataset = (
         rawChunkHashes: chunks.map((chunk) => chunk.sha256),
         featureReceiptHash: sha256(featureText),
         sourceDataSha256: source.dataSha256,
-        normalization: 'bayn.alpaca-rest-arrivals.v2',
+        normalization: alpacaRestArrivalNormalization,
+        ...(request.legacyQuoteLotSizes === undefined ? {} : { legacyQuoteLotSizes: request.legacyQuoteLotSizes }),
         coordinates: 'virtual-topic-partition-zero-offset-order',
         originalStreamAvailability: 'NOT_OBSERVED',
         coverageStartMs: manifest.coverageStartMs,

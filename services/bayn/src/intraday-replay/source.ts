@@ -4,6 +4,12 @@ import { NodeStream } from '@effect/platform-node'
 import { Cause, Data, Effect, Exit, FileSystem, Option, Pull, Result, Schema, Semaphore, Stream } from 'effect'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { cryptoMarketProfile } from '../jev/markets'
+import {
+  alpacaRestArrivalNormalization,
+  alpacaRestReplayReceiptVersion,
+  LegacyQuoteLotSizesSchema,
+  matchesLegacyQuoteLotSizes,
+} from '../market-data/alpaca-history/model'
 import { MarketSourcesSchema, marketSourceForTopic, type MarketSource } from '../market-data/streaming/raw-events'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import type { ObservedMarketValue } from '../market-data/streaming/projection'
@@ -107,7 +113,7 @@ export const BacktestSourceReceiptSchema = Schema.Union([
     positions: BacktestSourceManifestSchema.fields.positions,
   }),
   Schema.Struct({
-    schemaVersion: Schema.Literal('bayn.alpaca-rest-replay-receipt.v3'),
+    schemaVersion: Schema.Literal(alpacaRestReplayReceiptVersion),
     recordedAt: UtcInstantSchema,
     origin: StrictNonEmptyStringSchema,
     datasetId: Sha256Schema,
@@ -116,7 +122,8 @@ export const BacktestSourceReceiptSchema = Schema.Union([
     rawChunkHashes: Schema.Array(Sha256Schema).check(Schema.isMinLength(1), Schema.isUnique()),
     featureReceiptHash: Sha256Schema,
     sourceDataSha256: Sha256Schema,
-    normalization: Schema.Literal('bayn.alpaca-rest-arrivals.v2'),
+    normalization: Schema.Literal(alpacaRestArrivalNormalization),
+    legacyQuoteLotSizes: Schema.optionalKey(LegacyQuoteLotSizesSchema),
     coordinates: Schema.Literal('virtual-topic-partition-zero-offset-order'),
     originalStreamAvailability: Schema.Literal('NOT_OBSERVED'),
     coverageStartMs: NonNegativeIntegerSchema,
@@ -143,7 +150,7 @@ export const validateBacktestSourceReceipt = (text: string, expectedHash: string
     )
       return yield* Result.fail(fail('Source capture must observe the complete export interval'))
     if (
-      value.schemaVersion === 'bayn.alpaca-rest-replay-receipt.v3' &&
+      value.schemaVersion === alpacaRestReplayReceiptVersion &&
       (value.acquiredSymbols.join(',') !== [...value.acquiredSymbols].sort().join(',') ||
         value.acquiredSymbols.some(
           (symbol) => !value.marketSources.some((source) => source.symbols.includes(symbol)),
@@ -157,6 +164,11 @@ export const validateBacktestSourceReceipt = (text: string, expectedHash: string
       return yield* Result.fail(
         fail('REST receipt must distinguish acquired symbols from unacquired strategy candidates'),
       )
+    if (
+      value.schemaVersion === alpacaRestReplayReceiptVersion &&
+      !matchesLegacyQuoteLotSizes(value.coverageStartMs, value.acquiredSymbols, value.legacyQuoteLotSizes)
+    )
+      return yield* Result.fail(fail('REST receipt quote lot sizes must match the acquired symbols and covered dates'))
     return { value, contentHash: expectedHash }
   })
 export type BacktestSourceReceipt = Result.Result.Success<ReturnType<typeof validateBacktestSourceReceipt>>
@@ -168,7 +180,7 @@ export const validateBacktestSourceCuts = (manifest: BacktestSourceManifest, cap
         ? 'original-capture'
         : capture.value.schemaVersion === 'bayn.replay-source-capture.v2'
           ? 'captured-kafka'
-          : capture.value.schemaVersion === 'bayn.alpaca-rest-replay-receipt.v3'
+          : capture.value.schemaVersion === alpacaRestReplayReceiptVersion
             ? 'alpaca-rest'
             : 'archive-reconstruction'
     if (manifest.transport !== expectedTransport)
