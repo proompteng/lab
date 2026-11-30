@@ -1,0 +1,29 @@
+{
+  "artifact_sha256": "f87285c55632ca3f0ead13212bb3b4f8a9b2eed7a89e22afa02673ce67be53db",
+  "compute_target": "google-colab-cuda-tesla-t4",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-11-30",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-65",
+  "git_commit": "22da1118fad8dad0a0922dff82a879902dff3b1a",
+  "holdout_cost_surface": {
+    "5bp_dev_quote_proxy": {
+      "changed_sessions_from_size": 0,
+      "feed_cost_micros": null,
+      "geometry_log_growth_bp": -154.3522,
+      "geometry_vs_unfiltered_log_lift_bp": 801.156532,
+      "size_increment_bp": 0.0,
+      "valued_sessions": 125
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "Displayed ask size conditioned on unchanged quotes improves a matched geometry model on Pure ETF development markouts.",
+  "notes": "Chronological quote proxy. Displayed size changed zero actions. Native B0 outcomes remain outside the pilot. artifact_sha256 binds the checked-in Markdown report.",
+  "universe": ["QQQ", "SMH"],
+  "verdict": "NO_PROMOTION"
+}
