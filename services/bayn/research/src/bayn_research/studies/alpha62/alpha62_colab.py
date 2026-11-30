@@ -8,6 +8,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import signal
 import time
 import zipfile
@@ -91,6 +92,12 @@ ACTIVATION_PROFILE = replace(
 FUSION_PROFILE = replace(ACTIVATION_PROFILE, experiment=FUSION_REPEAT)
 ENCODER_PROFILE = replace(ACTIVATION_PROFILE, experiment=ENCODER_REPEAT)
 EXECUTE_SPACING_SECONDS = 12
+
+
+def colab_bridge_server():
+    settings = ("COLAB_MCP_GATEWAY_URL", "COLAB_MCP_TOKEN_PATH")
+    env = {name: value for name in settings if (value := os.getenv(name)) is not None}
+    return StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=env)
 
 
 def pace_execution(call, *, monotonic=time.monotonic, sleep=asyncio.sleep):
@@ -265,7 +272,7 @@ async def run_colab(work: Path, output: Path, *, study=STUDY, capacity_wait_seco
             "poll_seconds": 60,
         }
 
-    server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge")
+    server = colab_bridge_server()
     receipt, failure = None, None
     async with stdio_client(server) as (source, sink), ClientSession(source, sink) as client:
 

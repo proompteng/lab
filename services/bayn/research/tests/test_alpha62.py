@@ -21,19 +21,23 @@ from bayn_research.studies.alpha62.alpha62_colab import (
     accept_readback,
     bridge_failure,
     checked_registration,
+    colab_bridge_server,
     pace_execution,
 )
-from bayn_research.studies.alpha62.alpha62_formal import verify_transport
+from bayn_research.studies.alpha62.alpha62_formal import verify_cuda_receipt, verify_transport
 from bayn_research.studies.alpha62.alpha62_protocol import (
     ACTIVATION_REPEAT,
     ARMS,
+    EXPERIMENT,
     FIRST,
     FUSION_REPEAT,
     HISTORY,
+    HYPOTHESIS,
     LAST,
     PRETRAIN_ENDS,
     PRIMARY,
     REPEAT,
+    SEEDS,
     SESSIONS,
     STAGGER,
     STOCKS,
@@ -121,6 +125,14 @@ def test_colab_upload_pacing_respects_the_rolling_gateway_quota():
     asyncio.run(upload())
     assert len(requests) == 100
     assert all(now - seventh >= 62 for now, seventh in zip(requests[6:], requests, strict=False))
+
+
+def test_approved_colab_bridge_overrides_are_forwarded_to_the_child(monkeypatch):
+    env = {"COLAB_MCP_GATEWAY_URL": "http://localhost:8080/mcp", "COLAB_MCP_TOKEN_PATH": "/test/token"}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("ALPHA62_UNRELATED_ENV", "not forwarded")
+    assert colab_bridge_server().env == env
 
 
 def test_colab_gateway_outage_and_http_429_reattach_the_exact_execute_request():
@@ -494,14 +506,18 @@ def test_portfolio_loss_compiles_as_one_graph_and_preserves_the_score_gradient()
 def test_receipt_binds_compact_result_members_and_exact_cleanup(tmp_path):
     runtime = "runtimes/bayn-exp-1231231231-0123456789abcdef"
     result = tmp_path / "result.zip"
+    gpu = {"cuda": True, "device": "NVIDIA A100-SXM4-40GB"}
+    canonical = {"experiment_id": EXPERIMENT}
+    contents = {"gpu.json": json.dumps(gpu).encode(), "canonical.json": json.dumps(canonical).encode()}
     files = {}
     with zipfile.ZipFile(result, "w", compression=zipfile.ZIP_LZMA) as archive:
         for name in OUTPUTS:
-            data = name.encode()
+            data = contents.get(name, name.encode())
             (tmp_path / name).write_bytes(data)
             archive.writestr(name, data)
             files[name] = hashlib.sha256(data).hexdigest()
     manifest = {
+        "runtime_spec": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"},
         "teardown": {"delete_runtime": runtime, "delete_session": f"{runtime}/sessions/bayn"},
         "runtimes_after_cleanup": [],
         "lease_minutes": 60,
@@ -515,14 +531,53 @@ def test_receipt_binds_compact_result_members_and_exact_cleanup(tmp_path):
     }
     transport = tmp_path / "transport.json"
     transport.write_text(json.dumps(manifest))
-    assert verify_transport(tmp_path) == manifest
-    (tmp_path / "gpu.json").write_bytes(b"tampered")
+    assert verify_transport(tmp_path) == (manifest, gpu, canonical)
+    replacement = json.dumps(gpu | {"tampered": True}).encode()
+    (tmp_path / "gpu.json").write_bytes(replacement)
+    with pytest.raises(ValueError, match="output digest verification failed"):
+        verify_transport(tmp_path)
+    files["gpu.json"] = hashlib.sha256(replacement).hexdigest()
+    transport.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match=r"does not match the verified archive: gpu\.json"):
         verify_transport(tmp_path)
+    (tmp_path / "gpu.json").write_bytes(contents["gpu.json"])
+    files["gpu.json"] = hashlib.sha256(contents["gpu.json"]).hexdigest()
     manifest["teardown"]["delete_session"] = "runtimes/someone-else/sessions/bayn"
     transport.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="runtime cleanup"):
         verify_transport(tmp_path)
+
+
+def test_cuda_admission_uses_measured_axes_and_replay_errors():
+    gpu = {
+        "schema": "bayn.research.alpha62.cuda.v1",
+        "primary": PRIMARY,
+        "arms": list(ARMS),
+        "trajectories": [{"arm": arm, "seed": seed} for arm in ARMS for seed in SEEDS],
+        "parity": {"returns": 1e-14, "turnover": 2e-14, "borrow": 0},
+        "authority_state": "OBSERVE",
+        "crypto_observations": 0,
+        "sealed_looks": 0,
+    }
+    canonical = {
+        "experiment_id": EXPERIMENT,
+        "hypothesis": HYPOTHESIS,
+        "universe": list(STOCKS),
+        "pack_kind": "archive",
+        "max_date": LAST,
+        "stress": {"phase_average": {"phase_sharpes_5bp": [0.0] * STAGGER}},
+    }
+    verify_cuda_receipt(gpu, canonical)
+    for changed in (
+        {"parity": gpu["parity"] | {"turnover": 1e-11}},
+        {"sealed_looks": 1},
+        {"crypto_observations": 1},
+        {"trajectories": [row for row in gpu["trajectories"] if row["seed"] != SEEDS[-1]]},
+    ):
+        with pytest.raises(ValueError, match="CUDA provenance"):
+            verify_cuda_receipt(gpu | changed, canonical)
+    with pytest.raises(ValueError, match="CUDA provenance"):
+        verify_cuda_receipt(gpu, canonical | {"stress": {"phase_average": {"phase_sharpes_5bp": [0.0]}}})
 
 
 def test_worker_receipt_completes_the_shared_colab_reader(tmp_path):

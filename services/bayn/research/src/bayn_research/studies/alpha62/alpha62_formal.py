@@ -29,6 +29,7 @@ from bayn_research.experiments.alpha54_formal import read_object, registered_alp
 from bayn_research.experiments.alpha58_protocol import read_returns
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.experiments.run_alpha44 import ROOT, SOURCES
+from bayn_research.experiments.study_harness import verify_colab_transport, verify_cuda_invariants
 from bayn_research.studies.alpha62.alpha62_colab import (
     CHUNK_BYTES,
     OUTPUTS,
@@ -121,21 +122,17 @@ def save(path, value):
 
 
 def verify_transport(cuda: Path):
-    transport = read(cuda / "transport.json")
+    transport, gpu, canonical = verify_colab_transport(cuda, OUTPUTS, accelerator_matcher=_matches_accelerator)
     status = transport["teardown"]
     runtime = status["delete_runtime"]
     result = cuda / "result.zip"
     if (
         not runtime.startswith("runtimes/")
         or status.get("delete_session") != f"{runtime}/sessions/bayn"
-        or transport["runtimes_after_cleanup"]
-        or transport["lease_minutes"] != 60
-        or transport["chunk_bytes"] != CHUNK_BYTES
         or transport["poll_seconds"] != 60
         or not 0 < result.stat().st_size == transport["result_bytes"] < RESULT_LIMIT
         or digest(result) != transport["result_sha256"]
         or transport["upload_chunks"] != math.ceil(transport["payload_bytes"] / CHUNK_BYTES)
-        or not set(transport["files"]) == set(OUTPUTS)
     ):
         raise ValueError("Colab result, chunk pacing, or owned runtime cleanup is unbound")
     with zipfile.ZipFile(result) as archive:
@@ -147,9 +144,40 @@ def verify_transport(cuda: Path):
             raise ValueError("unexpected ALPHA-62 result ZIP members or compression")
         for output in OUTPUTS:
             sha = hashlib.sha256(archive.read(output)).hexdigest()
-            if sha != transport["files"][output] or sha != digest(cuda / output):
+            if sha != transport["files"][output]:
                 raise ValueError(f"Colab output does not match the verified archive: {output}")
-    return transport
+    return transport, gpu, canonical
+
+
+def verify_cuda_receipt(gpu, canonical):
+    # The frozen worker receipt records seeds per trajectory and phases as canonical replay rows.
+    phase_sharpes = canonical["stress"]["phase_average"]["phase_sharpes_5bp"]
+    parity = gpu["parity"]
+    if parity.keys() != {"returns", "turnover", "borrow"}:
+        raise ValueError("canonical and native replay errors must be measured")
+    verify_cuda_invariants(
+        gpu
+        | {
+            "seeds": list(dict.fromkeys(trace["seed"] for trace in gpu["trajectories"])),
+            "phases": list(range(len(phase_sharpes))) if isinstance(phase_sharpes, list) else [],
+            "replay_parity_max": {
+                "returns": parity["returns"],
+                "turnover": parity["turnover"],
+                "short_borrow": parity["borrow"],
+            },
+        },
+        canonical,
+        experiment_id=EXPERIMENT,
+        hypothesis=HYPOTHESIS,
+        primary=PRIMARY,
+        labels=ARMS,
+        phases=range(STAGGER),
+        seeds=SEEDS,
+        universe=STOCKS,
+        dev_end=LAST,
+        schema="bayn.research.alpha62.cuda.v1",
+        max_parity_error=STRICT_REPLAY_PARITY,
+    )
 
 
 def verify_surfaces(paths, gpu, dates):
@@ -236,8 +264,8 @@ def verify_strategy(binding):
 
 def verify_result(work):
     cuda = work / "cuda"
-    transport = verify_transport(cuda)
-    gpu, canonical = read(cuda / "gpu.json"), read(cuda / "canonical.json")
+    transport, gpu, canonical = verify_transport(cuda)
+    verify_cuda_receipt(gpu, canonical)
     binding, prereg = gpu["binding"], canonical["preregistration"]
     source = binding["source_commit"]
     scope = gpu["scope"]
@@ -253,11 +281,7 @@ def verify_result(work):
         or binding["input_sha256"] != INPUT_HASHES
         or {name: digest(work / name) for name in INPUT_HASHES} != INPUT_HASHES
         or transport["files"]["canonical.json"] != gpu["canonical_sha256"]
-        or spec["variant"] != "VARIANT_GPU"
         or (spec["accelerator"], spec["shape"]) not in SPEC_ORDER
-        or not _matches_accelerator(spec["accelerator"], gpu["device"])
-        or gpu["schema"] != "bayn.research.alpha62.cuda.v1"
-        or gpu["cuda"] is not True
         or gpu["dtype"] != ("torch.float16" if "T4" in gpu["device"] else "torch.bfloat16")
         or scope
         != {
@@ -269,11 +293,6 @@ def verify_result(work):
             "crypto_observations": 0,
             "sealed_looks": 0,
         }
-        or canonical["universe"] != list(STOCKS)
-        or canonical["experiment_id"] != EXPERIMENT
-        or canonical["hypothesis"] != HYPOTHESIS
-        or canonical["max_date"] != LAST
-        or canonical["pack_kind"] != "archive"
         or canonical["git_commit"] != source
         or canonical["eligible_to_request_sealed"] is not False
         or prereg["strategy_sha256"] != binding["source_bundle_sha256"]
@@ -340,11 +359,6 @@ def verify_result(work):
             raise ValueError("projection broke a target constraint")
         if result["bootstrap"]["draws"] != 20_000 or result["bootstrap"]["mean_block"] != 20:
             raise ValueError("full stationary-bootstrap evidence is required")
-    parity = gpu["parity"]
-    if parity.keys() != {"returns", "turnover", "borrow"} or any(
-        not math.isfinite(err) or err < 0 for err in parity.values()
-    ):
-        raise ValueError("canonical and native replay errors must be measured")
     dates = data.dates[WARMUP:]
     with np.load(cuda / "paths.npz", allow_pickle=False) as npz:
         paths = dict(npz)
