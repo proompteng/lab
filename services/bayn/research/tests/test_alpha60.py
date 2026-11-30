@@ -1,5 +1,7 @@
 """ALPHA-60 protocol, exact risk, causal attention and compact transport checks."""
 
+# ruff: noqa: E402
+
 import asyncio
 import datetime as dt
 import hashlib
@@ -9,7 +11,8 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from bayn_research.data.alpha34_equities import STOCKS
 from bayn_research.data.alpha44 import snapshots
