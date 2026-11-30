@@ -1,0 +1,294 @@
+{
+  "execution_annexes": {
+    "ALPHA-62-ACTIVATION-PROFILE": {
+      "authority_state": "OBSERVE",
+      "comparison": "Paired GPU-event seconds per actual optimizer update in the same arm and window. No predictions, review labels, promotion, or strategy selection.",
+      "ends": [252, 378, 535],
+      "graph_repeat_index_sha256": "0f6f9e0c87f1204888ca626827e9eada53ac41a7e89057e60c715f6c8bbf09df",
+      "hardware": {
+        "final_minimum_seconds": 1200,
+        "frequency_hz": 20,
+        "measured_region": "NVTX range around timed CUDA Graph replays; no warmup/inference/profiler workload.",
+        "minimum_samples_per_complete_second": 16,
+        "qualification": "A variant warrants a long saturation qualification only if numerical parity holds and at least 90% of complete sampled seconds in each arm/window meet the direct Tensor Active threshold.",
+        "source": "Nsight Systems device Tensor Active (not SM activity or Turing FP16+Tensor).",
+        "tensor_active_threshold_percent": 90
+      },
+      "input_sha256": {
+        "companions.npz": "f40d2d7f59577c0ac9abf8fa83e9bdf5874fe0687ded2ac7e3f8781fdda3faef",
+        "equity.npz": "d17c82a1a34a0353c7593af8826043e685373e3612abf0380bd36948a6292d01"
+      },
+      "modes": {
+        "checkpointed": "Exact CUDA Graph repeat optimizer, 10-day checkpointed slot encoder batches.",
+        "packed": "Keep the saved activations and encode the same 50 real days in one batch.",
+        "retained": "Keep the same 10-day batches, saving the slot activations instead of recomputing them."
+      },
+      "parity": {
+        "maximum_absolute_loss_difference": 2e-5,
+        "maximum_relative_l2_gradient_difference": 0.05
+      },
+      "plan": [
+        ["sip_hier_transformer_k4", ["checkpointed", "retained", "packed"]],
+        ["sip_decomp_overnight_vpin_k4", ["checkpointed"]],
+        ["sip_ensemble_alpha58_ortho_k4", ["packed", "retained", "checkpointed"]]
+      ],
+      "replication": "ALPHA-62-ACTIVATION-PROFILE",
+      "schema": "bayn.research.alpha62.activation-profile.v1",
+      "sealed_looks": 0,
+      "seed": 42,
+      "window_cuda_event_seconds": 8
+    },
+    "ALPHA-62-CUDA-GRAPH": {
+      "authority_state": "OBSERVE",
+      "budget": {
+        "queued_replays_max": 32,
+        "target_replayed_cuda_event_seconds": 1500,
+        "timed_eager_updates_per_window": 4,
+        "warmup_updates": 3,
+        "window_updates_max": 32768
+      },
+      "change": "Capture one real AdamW update per causal window in a CUDA Graph. Consume CUDA-resident episode indices, fixed by each registered seed, from a device cursor. Retain all attempted and actual updates; fixed training duration allows different update counts from the original run.",
+      "disposition": "One compute replicate; retain both outcomes, never select an economic result by a rerun.",
+      "hardware_evidence": {
+        "busy_threshold_percent": 90,
+        "collect_training_only": true,
+        "minimum_samples_above_threshold": 1200,
+        "on_missing_counter": "unverified, never infer saturation from kernel names or GPU-busy samples",
+        "sample_period_seconds": 1,
+        "tensor_counter": "NVML_GPM_METRIC_ANY_TENSOR_UTIL"
+      },
+      "input_sha256": {
+        "companions.npz": "f40d2d7f59577c0ac9abf8fa83e9bdf5874fe0687ded2ac7e3f8781fdda3faef",
+        "equity.npz": "d17c82a1a34a0353c7593af8826043e685373e3612abf0380bd36948a6292d01"
+      },
+      "original_artifact_index_sha256": "4bdc1a2ba5e7ce142e35f8817a362b07fc1b5aff8c1bdc7b946d19b51d7d4c36",
+      "protocol": "Retain the parent ALPHA-62 preregistration, primary, arms, sample, loss, and all review gates.",
+      "replication": "ALPHA-62-CUDA-GRAPH",
+      "schema": "bayn.research.alpha62.compute-replication.v1",
+      "sealed_looks": 0
+    },
+    "ALPHA-62-ENCODER-LAYOUT": {
+      "authority_state": "OBSERVE",
+      "change": "Keep the same Conv1D filters, bias, zero padding, dilation and model parameters. Represent each convolution as singleton-height Conv2D with channels-last activations and filters. Both variants use retained 10-day activations and the same compiled portfolio loss.",
+      "disposition": "No new economic fit selection. Do not start a long repeat unless all three arms qualify under the unchanged direct Tensor Active rule.",
+      "ends": [252, 378, 535],
+      "hardware": {
+        "accepted_accelerators": ["H100", "G4", "A100", "L4"],
+        "attribution": "External CUDA events time feature-to-scores and score-gradient-to-parameter-gradient. Compare paired whole AdamW replays separately; use the direct Tensor Active counter over those replays, not over selected convolution kernels. Any missing complete second precludes qualification.",
+        "final_minimum_seconds": 1200,
+        "frequency_hz": 20,
+        "measured_region": "NVTX range around timed CUDA Graph replays; no warmup/inference/profiler workload.",
+        "minimum_samples_per_complete_second": 16,
+        "qualification": "A variant warrants a long saturation qualification only if numerical parity holds and at least 90% of complete sampled seconds in each arm/window meet the direct Tensor Active threshold.",
+        "source": "Nsight Systems device Tensor Active (not SM activity or Turing FP16+Tensor).",
+        "tensor_active_threshold_percent": 90
+      },
+      "input_sha256": {
+        "companions.npz": "f40d2d7f59577c0ac9abf8fa83e9bdf5874fe0687ded2ac7e3f8781fdda3faef",
+        "equity.npz": "d17c82a1a34a0353c7593af8826043e685373e3612abf0380bd36948a6292d01"
+      },
+      "parity": {
+        "maximum_absolute_loss_difference": 2e-6,
+        "maximum_relative_l2_gradient_difference": 0.01
+      },
+      "plan": [
+        ["sip_hier_transformer_k4", ["fused", "nhwc"]],
+        ["sip_decomp_overnight_vpin_k4", ["nhwc", "fused"]],
+        ["sip_ensemble_alpha58_ortho_k4", ["fused", "nhwc"]]
+      ],
+      "portfolio_fusion_index_sha256": "f5c481840621b3cdd3f2cbae02eda7f1c8b1aa162b8b8ca3be75455fb73c9d73",
+      "replication": "ALPHA-62-ENCODER-LAYOUT",
+      "schema": "bayn.research.alpha62.encoder-layout.v1",
+      "sealed_looks": 0,
+      "seed": 42,
+      "window_cuda_event_seconds": 8
+    },
+    "ALPHA-62-PORTFOLIO-FUSION": {
+      "activation_profile_index_sha256": "6064ca570e364dec2d760110ca7f825348cb4449afb6a1ecfc8d38c017c540c5",
+      "authority_state": "OBSERVE",
+      "change": "Compile only the unchanged score-to-loss portfolio region with TorchInductor fullgraph, with static shapes and no inner CUDA Graph. Use the same 10-day retained activation encoder in both arms of this comparison, the same causal draws, and the unchanged CUDA Graph AdamW step.",
+      "disposition": "No new economic fit selection. Do not start a long repeat unless all three arms qualify under the unchanged direct Tensor Active rule.",
+      "ends": [252, 378, 535],
+      "hardware": {
+        "accepted_accelerators": ["H100", "G4", "A100", "L4"],
+        "attribution": "External CUDA events inside the optimizer graph separately time score-to-loss and loss-to-score-gradient. Report cold compilation separately. NVTX whole-replay ranges still determine direct Tensor Active qualification.",
+        "final_minimum_seconds": 1200,
+        "frequency_hz": 20,
+        "measured_region": "NVTX range around timed CUDA Graph replays; no warmup/inference/profiler workload.",
+        "minimum_samples_per_complete_second": 16,
+        "qualification": "A variant warrants a long saturation qualification only if numerical parity holds and at least 90% of complete sampled seconds in each arm/window meet the direct Tensor Active threshold.",
+        "source": "Nsight Systems device Tensor Active (not SM activity or Turing FP16+Tensor).",
+        "tensor_active_threshold_percent": 90
+      },
+      "input_sha256": {
+        "companions.npz": "f40d2d7f59577c0ac9abf8fa83e9bdf5874fe0687ded2ac7e3f8781fdda3faef",
+        "equity.npz": "d17c82a1a34a0353c7593af8826043e685373e3612abf0380bd36948a6292d01"
+      },
+      "parity": {
+        "maximum_absolute_loss_difference": 2e-6,
+        "maximum_relative_l2_gradient_difference": 0.01
+      },
+      "plan": [
+        ["sip_hier_transformer_k4", ["retained", "fused"]],
+        ["sip_decomp_overnight_vpin_k4", ["fused", "retained"]],
+        ["sip_ensemble_alpha58_ortho_k4", ["retained", "fused"]]
+      ],
+      "replication": "ALPHA-62-PORTFOLIO-FUSION",
+      "schema": "bayn.research.alpha62.portfolio-fusion.v1",
+      "sealed_looks": 0,
+      "seed": 42,
+      "window_cuda_event_seconds": 8
+    }
+  },
+  "study": {
+    "arms": {
+      "sip_decomp_overnight_vpin_k4": "Width 192 decomposed-flow daily inputs, four causal residual temporal convs, four stock blocks and close-known macro-volatility gating.",
+      "sip_ensemble_alpha58_ortho_k4": "Hierarchical encoder with loss penalties on 5d reversal, 21d momentum and Macro V3 net P&L correlation.",
+      "sip_hier_transformer_k4": "Width 128 parallel Conv1D 3/6/12, 3 four-head slot blocks and attention pool, width 160 three causal dilated convs and two four-head stock blocks."
+    },
+    "authority_state": "OBSERVE",
+    "book": {
+      "annual_short_borrow": 0.005,
+      "beta_minimum_pairs": 63,
+      "beta_window": 126,
+      "cadence": 10,
+      "cost_bps": [0, 2, 5, 10, 15],
+      "cycle": 40,
+      "execution": "Next-open; defer the whole order across unquoted opens. Charge all trading legs and borrow.",
+      "max_gross": 0.8,
+      "max_single_name_diagonal_variance_share": 0.12,
+      "max_single_name_gross_share": 0.12,
+      "neutrality": ["dollar", "SPY beta", "Macro V3 beta"],
+      "phases": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+      "tranches": 4
+    },
+    "compute": {
+      "H100_G4_A100_L4": "native bfloat16",
+      "T4": "float16",
+      "chunk_bytes": 184320,
+      "cpu_fallback": false,
+      "lease_minutes": 60,
+      "maximum_slot_wait_seconds": 2700,
+      "poll_seconds": 60,
+      "result_bytes_max": 450000,
+      "slot_retry_seconds": 90,
+      "target": "Google Colab CUDA",
+      "target_cuda_training_seconds": 1500,
+      "training_seconds_range": [1200, 2400]
+    },
+    "experiment": "ALPHA-62",
+    "gates": {
+      "absolute_peer_correlation_target": 0.3,
+      "additional": "All issuer-group exclusion stresses, paired stationary White RC/Hansen SPA (20,000 draws), recursive discovery and matched MetaAllocator control, candidate, peers and candidate with both peers.",
+      "canonical": "Unchanged bayn-playground 14 development gates, all trials and all 10 phases.",
+      "cpcv": {
+        "embargo": 5,
+        "groups": 6,
+        "purge": 20,
+        "splits": 20,
+        "test_groups": 3
+      },
+      "sectors": {
+        "consumer_transport": ["AAPL", "AMZN", "SHOP", "TSLA", "UBER"],
+        "digital_media": ["GOOGL", "META", "NFLX", "SPOT"],
+        "financial_services": ["COIN", "HOOD", "MSTR", "SOFI"],
+        "power_industrials": ["CEG", "GEV", "VRT", "VST"],
+        "semiconductors_hardware": [
+          "ALAB",
+          "AMAT",
+          "AMD",
+          "ARM",
+          "ASML",
+          "AVGO",
+          "COHR",
+          "CRDO",
+          "INTC",
+          "KLAC",
+          "LITE",
+          "LRCX",
+          "MRVL",
+          "MU",
+          "NVDA",
+          "SNDK",
+          "SMCI",
+          "TSM",
+          "WDC"
+        ],
+        "software_networking": ["ANET", "APP", "CRWD", "MSFT", "NET", "NOW", "ORCL", "PANW", "PLTR", "SNOW"]
+      }
+    },
+    "hypothesis": "Five-minute equity SIP paths carry persistent flow and liquidity information that survives 5-15 bp costs in a 10-session staggered, four-tranche book and adds shadow growth alongside B0, Macro V3, ALPHA-50 and ALPHA-58.",
+    "primary": "sip_hier_transformer_k4",
+    "schema": "bayn.research.alpha62.preregistration.v1",
+    "source": {
+      "admitted_bars": 5323191,
+      "archive_sha256": "d0d9c0a988e18516d9dee757cbbc7e720d6a8825c05beb3b90a4138d11fff1b3",
+      "baseline": ["B0", "Macro V3"],
+      "crypto_observations": 0,
+      "dev": ["2016-01-04", "2023-12-29"],
+      "etf_references": ["SPY", "SHY"],
+      "padded_slots": 78,
+      "sealed_looks": 0,
+      "sessions": 2012,
+      "stocks": [
+        "AAPL",
+        "ALAB",
+        "AMAT",
+        "AMD",
+        "AMZN",
+        "ANET",
+        "APP",
+        "ARM",
+        "ASML",
+        "AVGO",
+        "CEG",
+        "COHR",
+        "COIN",
+        "CRDO",
+        "CRWD",
+        "GEV",
+        "GOOGL",
+        "HOOD",
+        "INTC",
+        "KLAC",
+        "LITE",
+        "LRCX",
+        "META",
+        "MRVL",
+        "MSFT",
+        "MSTR",
+        "MU",
+        "NET",
+        "NFLX",
+        "NOW",
+        "NVDA",
+        "ORCL",
+        "PANW",
+        "PLTR",
+        "SHOP",
+        "SMCI",
+        "SNDK",
+        "SNOW",
+        "SOFI",
+        "SPOT",
+        "TSLA",
+        "TSM",
+        "UBER",
+        "VRT",
+        "VST",
+        "WDC"
+      ]
+    },
+    "training": {
+      "burn_in_train_ends_exclusive": [252, 378, 535],
+      "history": 20,
+      "label_sessions": 20,
+      "loss": "K4 next-open signed NAV log growth, Sharpe and turnover with exact 5 bp fees and 50 bp borrow.",
+      "optimizer": "AdamW, 10% cosine warmup, EMA 0.97; no checkpoint selection by review outcomes.",
+      "refit_every": 126,
+      "review_refits": "Freeze each burn-in encoder. Refit per-seed causal score calibration on each expanding train-only prefix, including the common burn-in. Calibrate using 20-session next-open labels and require every session in a label wholly admitted and matured before the 20-session gap.",
+      "review_start_index": 555,
+      "seeds": [42, 217, 441, 809, 1301, 1709, 2003, 2801]
+    }
+  }
+}
