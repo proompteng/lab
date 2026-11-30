@@ -193,6 +193,21 @@ def test_full_model_size_and_masked_attention(synthetic):
         assert base.shape == (2, len(STOCKS))
 
 
+def test_final_temporal_query_matches_full_causal_block():
+    model = FactorGraphTransformer().eval()
+    last = model.blocks[-1].temporal
+    x = torch.randn(3, 30, WIDTH, requires_grad=True)
+    params = tuple(last.parameters())
+    latest = last(x, latest=True)
+    full = last(x)[:, -1:]
+    assert latest.shape == full.shape == (3, 1, WIDTH)
+    torch.testing.assert_close(latest, full)
+    actual_grads = torch.autograd.grad(latest.square().sum(), (x, *params))
+    expected_grads = torch.autograd.grad(full.square().sum(), (x, *params))
+    for actual, expected in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=1e-4)
+
+
 def test_exact_neutral_book_and_differentiable_cost(synthetic):
     data = build(synthetic, "cpu")
     generator = torch.Generator().manual_seed(60)

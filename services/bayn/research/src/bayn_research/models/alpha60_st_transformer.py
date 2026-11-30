@@ -40,7 +40,7 @@ class Attention(nn.Module):
         self.projection = nn.Linear(WIDTH, WIDTH)
         self.edges = nn.Parameter(torch.zeros(2, HEADS)) if graph else None
 
-    def forward(self, x, *, correlation=None, sectors=None, available=None):
+    def forward(self, x, *, latest=False, correlation=None, sectors=None, available=None):
         q, k, v = self.qkv(x).unflatten(-1, (3, HEADS, WIDTH // HEADS)).permute(2, 0, 3, 1, 4).unbind()
         dropout = DROPOUT if self.training else 0
         if self.edges is None:
@@ -53,6 +53,8 @@ class Attention(nn.Module):
             logits = logits.masked_fill(~available[:, None, None, :], torch.finfo(logits.dtype).min)
             probability = F.dropout(logits.softmax(dim=-1).to(v.dtype), dropout, self.training)
             attn = probability @ v
+        if latest:
+            attn = attn[..., -1:, :]
         return self.projection(attn.transpose(1, 2).flatten(-2))
 
 
@@ -78,8 +80,9 @@ class TransformerUnit(nn.Module):
             update = F.dropout(update, DROPOUT) * mask / keep
         return x + update
 
-    def forward(self, x, **graph):
-        x = self.residual(x, self.attention(self.attn_norm(x), **graph))
+    def forward(self, x, *, latest=False, **graph):
+        attended = self.attention(self.attn_norm(x), latest=latest, **graph)
+        x = self.residual(x[..., -1:, :] if latest else x, attended)
         return self.residual(x, self.ff(self.ff_norm(x)))
 
 
@@ -87,6 +90,7 @@ class FactorBlock(nn.Module):
     def __init__(self, layer, *, temporal, graph, macro):
         super().__init__()
         probability = DROP_PATH * (layer + 1) / LAYERS
+        self.latest = layer == LAYERS - 1
         self.temporal = TransformerUnit(probability, graph=False) if temporal else None
         self.graph = TransformerUnit(probability, graph=True) if graph else None
         self.film = (
@@ -98,13 +102,17 @@ class FactorBlock(nn.Module):
     def forward(self, x, regime, graph):
         batch, stocks = x.shape[:2]
         if self.temporal is not None:
-            x = self.temporal(x.flatten(0, 1)).unflatten(0, (batch, stocks))
+            # The last block has no later temporal reader. Keep the complete causal
+            # attention, but project and feed forward only its consumed output token.
+            x = self.temporal(x.flatten(0, 1), latest=self.latest).unflatten(0, (batch, stocks))
         close = x[..., -1, :]
         if self.graph is not None:
             close = self.graph(close, **graph)
         if self.film is not None:
             gamma, beta = self.film(regime).chunk(2, dim=-1)
             close = close * (1 + gamma[:, None].tanh()) + beta[:, None]
+        if x.shape[-2] == 1:
+            return close.unsqueeze(-2)
         # Graph and macro inputs are dated today; never inject them into historical tokens.
         return torch.cat((x[..., :-1, :], close.unsqueeze(-2)), dim=-2)
 
