@@ -3,7 +3,7 @@ import { expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { gunzipSync } from 'node:zlib'
 import { NodeServices } from '@effect/platform-node'
-import { ConfigProvider, Effect, FileSystem, Layer, Redacted, Result } from 'effect'
+import { Chunk, ConfigProvider, Effect, FileSystem, Layer, Redacted, Result } from 'effect'
 import { HttpClient } from 'effect/http'
 import {
   compressBacktestPass,
@@ -94,9 +94,20 @@ test('saved passes reconstruct order history and retry from the last retained ex
   ] as const
   const members: Uint8Array[] = []
   let reject = false
-  const append = makeBacktestPassAppender((bytes) =>
+  const appendStored = makeBacktestPassAppender((bytes) =>
     reject ? Effect.fail('unavailable') : Effect.sync(() => void members.push(bytes)),
   )
+  const append = (pass: (typeof passes)[number]) =>
+    appendStored({
+      ...pass,
+      brokerState: {
+        ...pass.brokerState,
+        orders: pass.brokerState.orders.map((entry) => ({
+          ...entry,
+          executions: Chunk.fromIterable(entry.executions),
+        })),
+      },
+    })
   await Effect.runPromise(append(passes[0]))
   await Effect.runPromise(append(passes[1]))
   reject = true

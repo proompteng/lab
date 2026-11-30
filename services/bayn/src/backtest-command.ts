@@ -6,6 +6,7 @@ import { OperationDeadlineClock } from './operation-timeout'
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import {
   Cause,
+  Chunk,
   Clock,
   Config,
   Data,
@@ -118,7 +119,7 @@ interface PassWithOrderHistory {
   readonly brokerState: {
     readonly orders: readonly {
       readonly order: { readonly brokerOrderId: string }
-      readonly executions: readonly unknown[]
+      readonly executions: Chunk.Chunk<unknown>
     }[]
   }
 }
@@ -132,15 +133,21 @@ export const makeBacktestPassAppender = <E>(append: (bytes: Uint8Array) => Effec
         const { order, executions } = entry
         const prior = retained.get(order.brokerOrderId)
         const executionStart = prior?.count ?? 0
-        // The broker copies its array on append and retains the immutable execution objects.
-        if (prior !== undefined && (executions.length < prior.count || executions[prior.count - 1] !== prior.last)) {
+        if (
+          prior !== undefined &&
+          (executions.length < prior.count || Chunk.getUnsafe(executions, prior.count - 1) !== prior.last)
+        ) {
           return yield* operationalError({
             component: 'strategy',
             operation: 'replay-pass',
             message: `Execution history changed for ${order.brokerOrderId}`,
           })
         }
-        orders.push({ ...entry, executionStart, executions: executions.slice(executionStart) })
+        orders.push({
+          ...entry,
+          executionStart,
+          executions: Chunk.toReadonlyArray(Chunk.drop(executions, executionStart)),
+        })
       }
       const line = yield* Effect.fromResult(
         canonicalJsonV1Result({
@@ -152,7 +159,7 @@ export const makeBacktestPassAppender = <E>(append: (bytes: Uint8Array) => Effec
       yield* append(yield* compressBacktestPass(line))
       for (const { order, executions } of pass.brokerState.orders) {
         if (executions.length > 0)
-          retained.set(order.brokerOrderId, { count: executions.length, last: executions.at(-1) })
+          retained.set(order.brokerOrderId, { count: executions.length, last: Chunk.lastUnsafe(executions) })
       }
     }).pipe(
       Effect.mapError((cause) =>
