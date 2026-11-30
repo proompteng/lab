@@ -471,6 +471,65 @@ describe('agents controller job-runtime module', () => {
   )
 
   it.each([
+    { name: 'lab parameters without vcsRef', repository: 'proompteng/lab', enabled: true },
+    { name: 'explicit vcsPolicy mode none', repository: 'proompteng/lab', vcsPolicyMode: 'none', enabled: false },
+    { name: 'other repository without vcsRef', repository: 'org/other', enabled: false },
+  ])(
+    'applies shared workspace cache and disk scratch for standard runners without vcsRef ($name)',
+    async ({ repository, vcsPolicyMode, enabled }) => {
+      const standardImage = 'registry.example/agents-codex-runner:standard'
+      vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
+      vi.stubEnv('AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH', '/var/lib/agents-workspace-cache')
+      vi.stubEnv(
+        'AGENTS_AGENT_RUNNER_RESOURCES',
+        JSON.stringify({
+          requests: { 'ephemeral-storage': '8Gi' },
+          limits: { memory: '32Gi', 'ephemeral-storage': '48Gi' },
+        }),
+      )
+      const { kube } = captureJobManifests()
+      await submitJobRun(
+        kube as never,
+        {
+          metadata: { name: 'param-cache-run', namespace: 'agents', uid: 'param-cache-uid' },
+          spec: {
+            parameters: { repository },
+            ...(vcsPolicyMode ? { vcsPolicy: { mode: vcsPolicyMode } } : {}),
+          },
+        },
+        { metadata: { name: 'codex-agent' } },
+        { metadata: { name: 'codex' }, spec: { adapter: { type: 'codex-app-server' } } },
+        { summary: 'Run summary' },
+        null,
+        'agents',
+        standardImage,
+        'job',
+      )
+
+      const podSpec = readJobPodSpec(kube.apply.mock.calls.find(([resource]) => resource.kind === 'Job')?.[0])
+      const volumes = podSpec.volumes as { name: string; emptyDir?: { medium?: string; sizeLimit?: string } }[]
+      const [container] = podSpec.containers as {
+        volumeMounts: { name: string; mountPath: string; readOnly?: boolean }[]
+        env: { name: string; value?: string }[]
+      }[]
+      const scratchAt = (path: string) => {
+        const mount = container.volumeMounts.find((entry) => entry.mountPath === path)
+        return volumes.find((volume) => volume.name === mount?.name)?.emptyDir
+      }
+
+      expect(container.volumeMounts.filter((mount) => mount.mountPath === '/var/cache/agents-shared')).toEqual(
+        enabled
+          ? [{ name: 'param-cache-run-shared-workspace-cache', mountPath: '/var/cache/agents-shared', readOnly: true }]
+          : [],
+      )
+      expect(container.env.find((entry) => entry.name === 'BAYN_RESEARCH_SHARED_CACHE_DIR')?.value).toBe(
+        enabled ? '/var/cache/agents-shared/bayn' : undefined,
+      )
+      expect(scratchAt('/workspace')).toEqual(enabled ? { sizeLimit: '16Gi' } : { medium: 'Memory', sizeLimit: '16Gi' })
+    },
+  )
+
+  it.each([
     { name: 'cache enabled', hostPath: '/var/lib/agents-workspace-cache', disk: true, packages: true },
     { name: 'cache disabled', disk: true, packages: true },
     { name: 'existing storage budget', storageLimit: '16Gi', disk: true },
