@@ -435,20 +435,29 @@ export const makeClickhouseTrailingBaseline = (
       const lookbackCalendarDays = Math.max(35, query.lookbackSessions * 3)
       const checkpointMins =
         query.checkpointMinutesFromOpen === undefined ? [...noiseAreaCheckpointMinutes] : [...pureEtfCheckpointMinutes]
-      const regularSessions = (historySessions ?? []).map((session) => [
-        Date.parse(session.openAt) / 1000,
-        Date.parse(session.closeAt) / 1000,
-      ])
-      const regularBar =
+      // The HTTP client encodes nested arrays as arrays, which ClickHouse cannot read as tuple parameters.
+      const regularSessions =
         historySessions === undefined
+          ? undefined
+          : sql`arrayZip(
+              ${sql.param(
+                'Array(UInt32)',
+                historySessions.map((session) => Date.parse(session.openAt) / 1000),
+              )},
+              ${sql.param(
+                'Array(UInt32)',
+                historySessions.map((session) => Date.parse(session.closeAt) / 1000),
+              )}
+            )`
+      const regularBar =
+        regularSessions === undefined
           ? sql`(toHour(ny_ts) * 60 + toMinute(ny_ts)) >= 570 AND (toHour(ny_ts) * 60 + toMinute(ny_ts)) < 960`
-          : sql`arrayExists(s -> toUnixTimestamp(ny_ts) >= s.1 AND toUnixTimestamp(ny_ts) < s.2,
-                ${sql.param('Array(Tuple(UInt32, UInt32))', regularSessions)})`
+          : sql`arrayExists(s -> toUnixTimestamp(ny_ts) >= s.1 AND toUnixTimestamp(ny_ts) < s.2, ${regularSessions})`
       const exactUniverse = pureEtf ? sql`AND universe_id = ${sql.param('String', universeId)}` : sql``
       const dailyCoverage =
-        historySessions === undefined
+        regularSessions === undefined
           ? sql`count() >= 200`
-          : sql`has(${sql.param('Array(Tuple(UInt32, UInt32))', regularSessions)},
+          : sql`has(${regularSessions},
               tuple(toUnixTimestamp(min(ny_ts)), toUnixTimestamp(max(ny_ts)) + 60))
             AND count() * 390 * 60 >= 200 * (toUnixTimestamp(max(ny_ts)) + 60 - toUnixTimestamp(min(ny_ts)))`
       const checkpointBar = pureEtf ? sql`m = cp - 1` : sql`m < cp`
