@@ -1083,12 +1083,12 @@ impl TengriAgentRun {
             .into_inner())
     }
 
-    async fn dispatch_prepared(
+    async fn has_recorded_stop(
         &self,
         ctx: &WorkflowContext<'_>,
         admission: &Admission,
-    ) -> HandlerResult<State> {
-        if ctx
+    ) -> HandlerResult<bool> {
+        Ok(ctx
             .object_client::<TengriWorkspaceRunsClient>(&admission.claim.workspace_uid)
             .latest_stop(Json(StopQuery {
                 claim: admission.claim.clone(),
@@ -1097,17 +1097,67 @@ impl TengriAgentRun {
             .call()
             .await?
             .into_inner()
-            .is_some()
-        {
+            .is_some())
+    }
+
+    async fn dispatch_prepared(
+        &self,
+        ctx: &WorkflowContext<'_>,
+        admission: &Admission,
+    ) -> HandlerResult<State> {
+        if self.has_recorded_stop(ctx, admission).await? {
             return Ok(State::Cancelled {
                 turn_id: String::new(),
             });
         }
+        // On a normal non-replayed text turn, pin and acquire the guest once in a
+        // separate journaled readiness gate, then hand that live client to dispatch.
+        // If Restate replays past this gate after a worker crash, the local client is
+        // absent and dispatch falls back to its conservative NeedsReconciliation path.
+        let prepared_guest: Arc<std::sync::Mutex<Option<crate::guest::GuestClient>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        if admission.input.images.is_empty() {
+            let guest_slot = prepared_guest.clone();
+            let readiness = ctx
+                .run(|| async {
+                    let state = match self
+                        .service
+                        .pin_durable_run(&admission.principal, &admission.input)
+                        .await
+                    {
+                        Ok(guest) => {
+                            *guest_slot.lock().expect("prepared guest slot lock") = Some(guest);
+                            State::Accepted
+                        }
+                        Err(state) => state,
+                    };
+                    Ok(Json(state))
+                })
+                .name("pin_codex_dispatch")
+                .await?
+                .into_inner();
+            if !matches!(readiness, State::Accepted) {
+                return Ok(readiness);
+            }
+            if self.has_recorded_stop(ctx, admission).await? {
+                return Ok(State::Cancelled {
+                    turn_id: String::new(),
+                });
+            }
+        }
         Ok(ctx
             .run(|| async {
+                let guest = prepared_guest
+                    .lock()
+                    .expect("prepared guest slot lock")
+                    .take();
                 Ok(Json(
                     self.service
-                        .dispatch_durable_run(&admission.principal, &admission.input)
+                        .dispatch_durable_run_with_guest(
+                            &admission.principal,
+                            &admission.input,
+                            guest,
+                        )
                         .await,
                 ))
             })
@@ -1445,24 +1495,36 @@ impl ControlPlane {
             .await
     }
 
-    async fn prepare_durable_run(&self, principal: &Principal, input: &Input) -> State {
-        let guest = match self.pinned_start_guest(principal, input).await {
-            Ok(guest) => guest,
+    async fn pin_durable_run(
+        &self,
+        principal: &Principal,
+        input: &Input,
+    ) -> Result<crate::guest::GuestClient, State> {
+        match self.pinned_start_guest(principal, input).await {
+            Ok(guest) => Ok(guest),
             Err(error)
                 if matches!(
                     error.code(),
                     tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
                 ) =>
             {
-                return State::Rejected {
+                Err(State::Rejected {
                     reason: "run authority was revoked or expired before dispatch".into(),
-                };
+                })
             }
-            Err(_) => {
-                return State::WaitingForGuest {
-                    reason: "waiting for the authorized guest".into(),
-                };
-            }
+            Err(_) => Err(State::WaitingForGuest {
+                reason: "waiting for the authorized guest".into(),
+            }),
+        }
+    }
+
+    async fn prepare_durable_run(&self, principal: &Principal, input: &Input) -> State {
+        if input.images.is_empty() {
+            return State::Accepted;
+        }
+        let guest = match self.pin_durable_run(principal, input).await {
+            Ok(guest) => guest,
+            Err(state) => return state,
         };
         for image in &input.images {
             if !guest
@@ -1478,15 +1540,29 @@ impl ControlPlane {
         State::Accepted
     }
 
+    #[cfg(test)]
     async fn dispatch_durable_run(&self, principal: &Principal, input: &Input) -> State {
-        let guest = match self.pinned_start_guest(principal, input).await {
-            Ok(guest) => guest,
-            Err(_) => {
-                return State::NeedsReconciliation {
-                    turn_id: None,
-                    reason: "dispatch authority, sleep protection or transport is unavailable; a previous attempt may already have reached Codex".into(),
-                };
-            }
+        self.dispatch_durable_run_with_guest(principal, input, None)
+            .await
+    }
+
+    async fn dispatch_durable_run_with_guest(
+        &self,
+        principal: &Principal,
+        input: &Input,
+        prepared_guest: Option<crate::guest::GuestClient>,
+    ) -> State {
+        let guest = match prepared_guest {
+            Some(guest) => guest,
+            None => match self.pinned_start_guest(principal, input).await {
+                Ok(guest) => guest,
+                Err(_) => {
+                    return State::NeedsReconciliation {
+                        turn_id: None,
+                        reason: "dispatch authority, sleep protection or transport is unavailable; a previous attempt may already have reached Codex".into(),
+                    };
+                }
+            },
         };
         let mut parts = Vec::new();
         if !input.text.trim().is_empty() {
