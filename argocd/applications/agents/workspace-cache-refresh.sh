@@ -96,7 +96,7 @@ set +e
       const text = await Bun.stdin.text()
       const oxfmt = /"oxfmt":\s*\[\s*"oxfmt@([^"]+)"/.exec(text)?.[1] ?? ""
       const oxlint = /"oxlint":\s*\[\s*"oxlint@([^"]+)"/.exec(text)?.[1] ?? ""
-      if (oxfmt && oxlint) console.log(`${oxfmt} ${oxlint}`)
+      if (oxfmt && oxlint) console.log(oxfmt, oxlint)
     '
   )
   if [[ -n "$ox_versions" ]]; then
