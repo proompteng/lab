@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -6,6 +6,10 @@ import { fileURLToPath } from 'node:url'
 import * as restate from '@restatedev/restate-sdk'
 import { describe, expect, test } from 'bun:test'
 
+import { Side, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
+import { TimeInForce } from '@/tools/macro-canary-runner/contract'
+import type { Window } from '@/tools/macro-canary-runner/market'
+import type { Snapshot } from '@/tools/macro-canary-runner/planner'
 import {
   baynDailySleevesName,
   makeBaynDailySleeves,
@@ -46,9 +50,45 @@ const mockReceipt = (executionSession: string, blocked: string | null, orders: n
   plan: { blocked, orders: Array.from({ length: orders }, (_, i) => ({ symbol: `ETF${i}` })) },
 })
 
+const mockSnapshot = (id: string): Snapshot => ({
+  account: {
+    id,
+    status: 'ACTIVE',
+    currency: 'USD',
+    equity: '10000.00',
+    cash: '10000.00',
+    buying_power: '10000.00',
+    account_blocked: false,
+    trading_blocked: false,
+    trade_suspended_by_user: false,
+  },
+  positions: [],
+  openOrders: [],
+})
+
+const mockWindow: Window = {
+  sessions: [],
+  lastDate: '2026-11-27',
+  lastCloseAt: '2026-11-27T18:00:00.000Z',
+  barEnd: '2026-11-27T18:00:00.000Z',
+  executionDate: '2026-11-30',
+  executionOpenAt: '2026-11-30T14:30:00.000Z',
+  cutoff: Date.parse('2026-11-30T14:28:00.000Z'),
+}
+
+const mockOrder = (symbol: string, clientOrderId: string): OrderRequest => ({
+  symbol,
+  qty: '10',
+  side: Side.Buy,
+  type: 'limit',
+  time_in_force: TimeInForce.Open,
+  limit_price: '100.15',
+  extended_hours: false,
+  client_order_id: clientOrderId,
+})
+
 describe('nextWeekdayEveningRunMs', () => {
   test('schedules Monday 20:20 EST on Sunday evening in winter (EST = UTC-5)', () => {
-    // Sunday 2026-11-29 20:15 PST = 2026-11-30T04:15:00Z (Sunday 23:15 EST) -> Monday 2026-11-30 20:20 EST = 2026-12-01T01:20:00Z
     const now = Date.parse('2026-11-30T04:15:00Z')
     const next = nextWeekdayEveningRunMs(now)
     expect(next.scheduledFor).toBe('2026-12-01T01:20:00.000Z')
@@ -56,14 +96,12 @@ describe('nextWeekdayEveningRunMs', () => {
   })
 
   test('skips weekend from Friday after 20:20 EST to Monday 20:20 EST', () => {
-    // Friday 2026-12-04 20:21 EST = 2026-12-05T01:21:00Z -> Monday 2026-12-07 20:20 EST = 2026-12-08T01:20:00Z
     const now = Date.parse('2026-12-05T01:21:00Z')
     const next = nextWeekdayEveningRunMs(now)
     expect(next.scheduledFor).toBe('2026-12-08T01:20:00.000Z')
   })
 
   test('handles EDT (UTC-4) accurately in summer', () => {
-    // Monday 2026-07-06 16:00 EDT = 2026-07-06T20:00:00Z -> Monday 2026-07-06 20:20 EDT = 2026-07-07T00:20:00Z
     const now = Date.parse('2026-07-06T20:00:00Z')
     const next = nextWeekdayEveningRunMs(now)
     expect(next.scheduledFor).toBe('2026-07-07T00:20:00.000Z')
@@ -71,64 +109,138 @@ describe('nextWeekdayEveningRunMs', () => {
 })
 
 describe('BaynDailySleeves virtual object', () => {
-  test('isolates per-sleeve failures, uses maxRetryAttempts=0 on paper-submit, and preserves clean baseline', async () => {
+  test('commits plan and dispatching journal durably in Restate before each order POST, halts on uncertain write, and arms next schedule', async () => {
     const cleanCore: SleeveReceiptRecord = {
       ok: true,
+      phase: 'completed',
       ranAt: '2026-11-30T04:20:00.000Z',
       receipt: mockReceipt('2026-11-30', null, 0),
     }
     const dirtyCore: SleeveReceiptRecord = {
       ok: true,
+      phase: 'completed',
       ranAt: '2026-11-30T04:25:00.000Z',
       receipt: mockReceipt('2026-11-30', 'Outstanding account orders', 0),
     }
+    const canaryOrder1 = mockOrder('SHY', 'canary-2026-11-30-SHY')
+    const canaryOrder2 = mockOrder('IEF', 'canary-2026-11-30-IEF')
+    const canaryOrder3 = mockOrder('GLD', 'canary-2026-11-30-GLD')
+    const v3Order1 = mockOrder('SHY', 'v3-2026-11-30-SHY')
+
+    const { ctx, state, sends, runCalls } = createMockContext(Date.parse('2026-11-30T04:25:04.000Z'), {
+      latestCore: cleanCore,
+    })
+
+    const observedStateAtCanaryDispatch: unknown[] = []
+    const canarySubmitted: string[] = []
     const runtime: DailySleevesRuntime = {
       runCore: async () => dirtyCore,
-      runCanary: async (bootstrap) => ({
-        ok: false,
-        ranAt: '2026-11-30T04:25:01.000Z',
-        error: `canary failed (bootstrap=${bootstrap})`,
-        journal: ['{"outcome":"dispatching"}'],
-      }),
-      runV3: async (bootstrap) => ({
-        ok: true,
-        ranAt: '2026-11-30T04:25:02.000Z',
-        receipt: mockReceipt('2026-11-30', null, bootstrap ? 6 : 0),
-        journal: ['{"outcome":"acknowledged"}'],
-      }),
+      canary: {
+        plan: async () => ({
+          ok: true,
+          ranAt: '2026-11-30T04:25:01.000Z',
+          receipt: mockReceipt('2026-11-30', null, 3),
+          planSha256: 'a'.repeat(64),
+          blocked: null,
+          orders: [canaryOrder1, canaryOrder2, canaryOrder3],
+          snapshot: mockSnapshot('11111111-1111-4111-8111-111111111111'),
+          window: mockWindow,
+          journalPrefix: 'canary-2026-11-30-',
+        }),
+        verifyWindow: async () => ({ ok: true, dispatchDeadline: Date.parse('2026-11-30T04:26:00.000Z') }),
+        submitOrder: async (request) => {
+          canarySubmitted.push(request.client_order_id)
+          // Verify durable dispatching intent is ALREADY persisted in Restate state BEFORE broker POST executes.
+          const current = state.get('latestCanary') as SleeveReceiptRecord
+          observedStateAtCanaryDispatch.push(
+            current.journal?.map((entry) => `${entry.outcome}:${entry.clientOrderId ?? ''}`),
+          )
+          if (request.client_order_id === canaryOrder2.client_order_id) {
+            return { ok: false, error: 'No verified acknowledgement for canary-2026-11-30-IEF' }
+          }
+          return { ok: true, ack: { id: 'ack-1', client_order_id: request.client_order_id, status: 'accepted' } }
+        },
+      },
+      v3: {
+        plan: async () => ({
+          ok: true,
+          ranAt: '2026-11-30T04:25:02.000Z',
+          receipt: mockReceipt('2026-11-30', null, 1),
+          planSha256: 'b'.repeat(64),
+          blocked: null,
+          orders: [v3Order1],
+          snapshot: mockSnapshot('22222222-2222-4222-8222-222222222222'),
+          window: mockWindow,
+          journalPrefix: 'v3-2026-11-30-',
+        }),
+        verifyWindow: async () => ({ ok: true, dispatchDeadline: Date.parse('2026-11-30T04:26:00.000Z') }),
+        submitOrder: async (request) => ({
+          ok: true,
+          ack: { id: 'ack-v3-1', client_order_id: request.client_order_id, status: 'accepted' },
+        }),
+      },
       runScorecard: async (receipts) => ({
         ok: true,
         ranAt: '2026-11-30T04:25:03.000Z',
         scorecard: { receivedCore: receipts.core, receivedV3: receipts.v3 },
       }),
     }
+
     expect(makeBaynDailySleeves(runtime).name).toBe(baynDailySleevesName)
     const handlers = makeBaynDailySleevesHandlers(runtime)
-    const { ctx, runCalls } = createMockContext(Date.parse('2026-11-30T04:25:04.000Z'), {
-      latestCore: cleanCore,
-    })
-
     const result = await handlers.runSession(ctx as unknown as restate.ObjectContext, { bootstrapEmptyBook: true })
+
+    // Core preserved clean baseline.
     expect(result.core).toEqual(cleanCore)
-    expect(result.canary.ok).toBe(false)
-    expect(result.v3.ok).toBe(true)
-    expect(runCalls).toEqual([
-      { name: 'macro-core-shadow', maxRetryAttempts: 1 },
-      { name: 'macro-canary-paper-submit', maxRetryAttempts: 0 },
-      { name: 'macro-v3-paper-submit', maxRetryAttempts: 0 },
-      { name: 'daily-scorecard', maxRetryAttempts: 1 },
+    // Canary halted after uncertain order #2 without submitting order #3, preserving full receipt & journal.
+    expect(canarySubmitted).toEqual(['canary-2026-11-30-SHY', 'canary-2026-11-30-IEF'])
+    expect(observedStateAtCanaryDispatch[0]).toEqual(['prepared:', 'dispatching:canary-2026-11-30-SHY'])
+    expect(observedStateAtCanaryDispatch[1]).toEqual([
+      'prepared:',
+      'dispatching:canary-2026-11-30-SHY',
+      'acknowledged:canary-2026-11-30-SHY',
+      'dispatching:canary-2026-11-30-IEF',
     ])
+    expect(result.canary.ok).toBe(false)
+    expect(result.canary.receipt).toBeDefined()
+    expect(result.canary.journal?.map((entry) => entry.outcome)).toEqual([
+      'prepared',
+      'dispatching',
+      'acknowledged',
+      'dispatching',
+      'uncertain',
+    ])
+    // V3 still ran independently and succeeded on Account #2.
+    expect(result.v3.ok).toBe(true)
+    expect(result.v3.journal?.map((entry) => entry.outcome)).toEqual(['prepared', 'dispatching', 'acknowledged'])
+    // Every broker submission step uses maxRetryAttempts: 0.
+    expect(runCalls.filter((call) => call.name.startsWith('submit-') || call.name.startsWith('verify-'))).toEqual([
+      { name: 'verify-canary-window', maxRetryAttempts: 0 },
+      { name: 'submit-canary-canary-2026-11-30-SHY', maxRetryAttempts: 0 },
+      { name: 'submit-canary-canary-2026-11-30-IEF', maxRetryAttempts: 0 },
+      { name: 'verify-v3-window', maxRetryAttempts: 0 },
+      { name: 'submit-v3-v3-2026-11-30-SHY', maxRetryAttempts: 0 },
+    ])
+    // runSession also arms next weekday schedule.
+    expect(result.next.scheduledFor).toBe('2026-12-01T01:20:00.000Z')
+    expect(sends).toHaveLength(1)
 
     const status = await handlers.status(ctx as unknown as restate.ObjectSharedContext)
     expect(status.latestCore).toEqual(cleanCore)
     expect(status.latestV3?.ok).toBe(true)
+    expect(status.nextScheduledFor).toBe('2026-12-01T01:20:00.000Z')
   })
 
-  test('ensureScheduled is idempotent and arms Restate delayed self-send', async () => {
+  test('ensureScheduled is idempotent and arms Restate delayed self-send once', async () => {
+    const emptyOps = {
+      plan: async () => ({ ok: false as const, ranAt: '2026-11-30T04:20:00.000Z', error: 'unused' }),
+      verifyWindow: async () => ({ ok: false as const, error: 'unused' }),
+      submitOrder: async () => ({ ok: false as const, error: 'unused' }),
+    }
     const runtime: DailySleevesRuntime = {
       runCore: async () => ({ ok: true, ranAt: '2026-11-30T04:20:00.000Z' }),
-      runCanary: async () => ({ ok: true, ranAt: '2026-11-30T04:20:00.000Z' }),
-      runV3: async () => ({ ok: true, ranAt: '2026-11-30T04:20:00.000Z' }),
+      canary: emptyOps,
+      v3: emptyOps,
       runScorecard: async () => ({ ok: true, ranAt: '2026-11-30T04:20:00.000Z' }),
     }
     const handlers = makeBaynDailySleevesHandlers(runtime)
@@ -151,7 +263,7 @@ describe('BaynDailySleeves virtual object', () => {
   })
 })
 
-test('bundled restate-daily-sleeves-server compiles cleanly without imported CLI import.meta.main side effects', () => {
+test('bundled restate-daily-sleeves-server executes only its own server startup without triggering imported CLI entrypoints', () => {
   const dir = mkdtempSync(join(tmpdir(), 'bayn-restate-daily-sleeves-bundle-'))
   try {
     const baynRoot = fileURLToPath(new URL('../..', import.meta.url))
@@ -175,11 +287,21 @@ test('bundled restate-daily-sleeves-server compiles cleanly without imported CLI
       { stdout: 'pipe', stderr: 'pipe' },
     )
     expect(built.exitCode).toBe(0)
-    const bundle = readFileSync(join(dir, 'restate-daily-sleeves-server.js'), 'utf8')
-    expect(bundle).not.toContain('Macro ETF core receipt written')
-    expect(bundle).not.toContain('Macro canary receipt written')
-    expect(bundle).not.toContain('Macro V3 receipt written')
-    expect(bundle).not.toContain('run-equity-ktranche-shadow.ts')
+
+    const bundlePath = join(dir, 'restate-daily-sleeves-server.js')
+    const executed = Bun.spawnSync(['node', bundlePath], {
+      env: {
+        PATH: process.env['PATH'] ?? '',
+        BAYN_CODE_REVISION: '0'.repeat(40),
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+      timeout: 5_000,
+    })
+    const output = `${executed.stdout.toString()}\n${executed.stderr.toString()}`
+    expect(executed.exitCode).not.toBe(0)
+    expect(output).toContain('RESTATE_REQUEST_IDENTITY_KEYS')
+    expect(output).not.toContain('Usage:')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

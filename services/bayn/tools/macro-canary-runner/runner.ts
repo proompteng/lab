@@ -5,11 +5,21 @@ import { Clock, Effect, FileSystem, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, canonicalJsonV1Result } from '@/src/hash'
 import { utcInstantFromEpochMillis } from '@/src/time'
-import { AccountId, makeRunnerAlpaca } from '@/tools/macro-canary-runner/alpaca'
+import { AccountId, makeRunnerAlpaca, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
 import { failure, Mode, TimeInForce, type Options } from '@/tools/macro-canary-runner/contract'
-import { assertSubmissionWindow, readMarket, readWindow } from '@/tools/macro-canary-runner/market'
-import { readSnapshot } from '@/tools/macro-canary-runner/paper-rebalance'
-import { cents, orderPrefix, overnightCapCents, planRebalance } from '@/tools/macro-canary-runner/planner'
+import { assertSubmissionWindow, readMarket, readWindow, type Window } from '@/tools/macro-canary-runner/market'
+import {
+  readSnapshot,
+  submitVerifiedPaperOrder,
+  verifyPaperSubmissionWindow,
+} from '@/tools/macro-canary-runner/paper-rebalance'
+import {
+  cents,
+  orderPrefix,
+  overnightCapCents,
+  planRebalance,
+  type Snapshot,
+} from '@/tools/macro-canary-runner/planner'
 import { computeSignals, historyLength, wave5dRevision } from '@/tools/macro-canary-runner/signals'
 
 export const usage =
@@ -87,7 +97,7 @@ const canonicalText = (material: unknown) =>
 
 const fileMode = { flag: 'wx', mode: 0o600, noFollow: true } as const
 
-export const runRebalance = Effect.fn('macro-canary.rebalance')(function* (args: readonly string[]) {
+export const planMacroCanaryRebalance = Effect.fn('macro-canary.plan')(function* (args: readonly string[]) {
   const options = yield* Effect.fromResult(parseOptions(args))
   const { alpaca, expectedAccountId } = yield* makeRunnerAlpaca(
     'CANARY',
@@ -95,7 +105,6 @@ export const runRebalance = Effect.fn('macro-canary.rebalance')(function* (args:
     false,
     options.confirmPaperAccount,
   )
-  const fs = yield* FileSystem.FileSystem
   const now = yield* Clock.currentTimeMillis
   const window = yield* readWindow(alpaca, now)
   const market = yield* readMarket(alpaca, window)
@@ -136,19 +145,53 @@ export const runRebalance = Effect.fn('macro-canary.rebalance')(function* (args:
     timestamp: utcInstantFromEpochMillis(observedAt),
     planSha256: yield* hash(material),
   }
+  const journalPrefix = orderPrefix(snapshot.account.id, window.executionDate)
+  return { options, alpaca, receipt, snapshot, window, journalPrefix }
+})
+
+export const verifyMacroCanarySubmission = Effect.fn('macro-canary.verify-submission')(function* (input: {
+  readonly snapshot: Snapshot
+  readonly window: Window
+  readonly confirmPaperAccount: string
+  readonly journalPrefix: string
+}) {
+  const { alpaca } = yield* makeRunnerAlpaca('CANARY', Mode.PaperSubmit, false, input.confirmPaperAccount)
+  return yield* verifyPaperSubmissionWindow({
+    alpaca,
+    snapshot: input.snapshot,
+    window: input.window,
+    prefix: input.journalPrefix,
+  })
+})
+
+export const submitMacroCanaryOrder = Effect.fn('macro-canary.submit-order')(function* (input: {
+  readonly confirmPaperAccount: string
+  readonly request: OrderRequest
+  readonly dispatchDeadline: number
+}) {
+  const { alpaca } = yield* makeRunnerAlpaca('CANARY', Mode.PaperSubmit, false, input.confirmPaperAccount)
+  return yield* submitVerifiedPaperOrder({
+    alpaca,
+    request: input.request,
+    dispatchDeadline: input.dispatchDeadline,
+  })
+})
+
+export const runRebalance = Effect.fn('macro-canary.rebalance')(function* (args: readonly string[]) {
+  const { options, alpaca, receipt, snapshot, window, journalPrefix } = yield* planMacroCanaryRebalance(args)
+  const fs = yield* FileSystem.FileSystem
   const encoder = new TextEncoder()
   const receiptFile = yield* fs.open(options.output, fileMode)
   yield* receiptFile.writeAll(encoder.encode(`${yield* canonicalText(receipt)}\n`))
   yield* receiptFile.sync
 
   if (options.mode === Mode.Shadow) return receipt
-  if (plan.blocked !== null) return yield* failure('paper-submit', plan.blocked)
-  if (plan.orders.length === 0) return receipt
+  if (receipt.plan.blocked !== null) return yield* failure('paper-submit', receipt.plan.blocked)
+  if (receipt.plan.orders.length === 0) return receipt
 
   // Terminal orders also fence a rerun with a different receipt path, even if no order is still open.
-  const prefix = orderPrefix(snapshot.account.id, window.executionDate)
   const history = yield* alpaca.orders(window.lastCloseAt)
-  if (history.some(({ client_order_id }) => client_order_id.startsWith(prefix)))
+  if (history.some(({ client_order_id }) => client_order_id.startsWith(journalPrefix)))
     return yield* failure('paper-submit', 'This account already has a runner order for the execution session')
   const fresh = yield* readSnapshot(alpaca, options.confirmPaperAccount)
   if ((yield* hash(fresh)) !== (yield* hash(snapshot)))
@@ -158,7 +201,7 @@ export const runRebalance = Effect.fn('macro-canary.rebalance')(function* (args:
   const checkedAt = yield* Clock.currentTimeMillis
   yield* Effect.fromResult(assertSubmissionWindow(window, clock, checkedAt))
   const outputDirectory = dirname(options.output)
-  const journal = yield* fs.open(join(outputDirectory, `${prefix}submissions.jsonl`), fileMode)
+  const journal = yield* fs.open(join(outputDirectory, `${journalPrefix}submissions.jsonl`), fileMode)
   // Persist the receipt and journal directory entries before the first broker mutation.
   const directory = yield* fs.open(outputDirectory, { flag: 'r' })
   yield* directory.sync
@@ -167,7 +210,7 @@ export const runRebalance = Effect.fn('macro-canary.rebalance')(function* (args:
       yield* journal.writeAll(encoder.encode(`${yield* canonicalText({ planSha256: receipt.planSha256, ...entry })}\n`))
       yield* journal.sync
     })
-  for (const { request } of plan.orders) {
+  for (const { request } of receipt.plan.orders) {
     const dispatchMs = yield* Clock.currentTimeMillis
     if (dispatchMs >= Math.min(checkedAt + 60_000, window.cutoff))
       return yield* failure('paper-submit', 'Verified submission window expired; reconcile the journal and broker')

@@ -10,11 +10,14 @@ import { readF4SignalHistory } from '@/src/strategy/macro-etf-core/signals'
 import { utcInstantFromEpochMillis } from '@/src/time'
 import { AccountId, makeRunnerAlpaca, Side, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
 import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
+import type { Window } from '@/tools/macro-canary-runner/market'
 import {
   hashEvidence,
   newPrivateFile,
   readSnapshot,
   submitPaperRebalance,
+  submitVerifiedPaperOrder,
+  verifyPaperSubmissionWindow,
   writeRecord,
 } from '@/tools/macro-canary-runner/paper-rebalance'
 import {
@@ -504,7 +507,7 @@ const planMacroV3Rebalance = (
     }
   })
 
-export const runMacroV3Rebalance = Effect.fn('macro-v3.rebalance')(function* (args: readonly string[]) {
+export const planMacroV3RebalanceRun = Effect.fn('macro-v3.plan')(function* (args: readonly string[]) {
   const options = yield* Effect.fromResult(parseOptions(args))
   const { alpaca, expectedAccountId } = yield* makeRunnerAlpaca(
     'CORE',
@@ -512,7 +515,6 @@ export const runMacroV3Rebalance = Effect.fn('macro-v3.rebalance')(function* (ar
     options.excludeSymbols.length === 0,
     options.confirmPaperAccount,
   )
-  const fs = yield* FileSystem.FileSystem
   const snapshot = yield* readSnapshot(alpaca, expectedAccountId ?? options.confirmPaperAccount)
   const market = yield* readMarket(alpaca)
   const { window } = market
@@ -561,6 +563,39 @@ export const runMacroV3Rebalance = Effect.fn('macro-v3.rebalance')(function* (ar
     timestamp: utcInstantFromEpochMillis(observedAt),
     planSha256: yield* hashEvidence(retainedMaterial),
   }
+  const journalPrefix = macroV3OrderPrefix(snapshot.account.id, window.executionDate)
+  return { options, alpaca, receipt, snapshot, window, journalPrefix }
+})
+
+export const verifyMacroV3Submission = Effect.fn('macro-v3.verify-submission')(function* (input: {
+  readonly snapshot: Snapshot
+  readonly window: Window
+  readonly confirmPaperAccount: string
+}) {
+  const { alpaca } = yield* makeRunnerAlpaca('CORE', Mode.PaperSubmit, true, input.confirmPaperAccount)
+  return yield* verifyPaperSubmissionWindow({
+    alpaca,
+    snapshot: input.snapshot,
+    window: input.window,
+  })
+})
+
+export const submitMacroV3Order = Effect.fn('macro-v3.submit-order')(function* (input: {
+  readonly confirmPaperAccount: string
+  readonly request: OrderRequest
+  readonly dispatchDeadline: number
+}) {
+  const { alpaca } = yield* makeRunnerAlpaca('CORE', Mode.PaperSubmit, true, input.confirmPaperAccount)
+  return yield* submitVerifiedPaperOrder({
+    alpaca,
+    request: input.request,
+    dispatchDeadline: input.dispatchDeadline,
+  })
+})
+
+export const runMacroV3Rebalance = Effect.fn('macro-v3.rebalance')(function* (args: readonly string[]) {
+  const { options, alpaca, receipt, snapshot, window, journalPrefix } = yield* planMacroV3RebalanceRun(args)
+  const fs = yield* FileSystem.FileSystem
   const receiptFile = yield* fs.open(options.output, newPrivateFile)
   yield* writeRecord(receiptFile, receipt)
   const outputDirectory = dirname(options.output)
@@ -576,7 +611,7 @@ export const runMacroV3Rebalance = Effect.fn('macro-v3.rebalance')(function* (ar
     orders: receipt.plan.orders,
     planSha256: receipt.planSha256,
     output: options.output,
-    journalPrefix: macroV3OrderPrefix(snapshot.account.id, window.executionDate),
+    journalPrefix,
   })
   return receipt
 })

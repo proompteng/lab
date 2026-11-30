@@ -1,30 +1,43 @@
 import { createServer } from 'node:http2'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import * as restate from '@restatedev/restate-sdk'
-import { Config, Data, Effect, FileSystem, Layer, Logger, Scope } from 'effect'
+import { Config, Data, Effect, FileSystem, Layer, Logger, Result, Scope } from 'effect'
 import { FetchHttpClient, HttpClient } from 'effect/http'
 
 import { embeddedBuildMetadata } from '@/src/build'
 import { initializeErrorTracking, reportTerminalFailure } from '@/src/error-tracking'
 import { acquireRestateHttp2Server } from '@/src/restate/restate-http2-server'
 import { decodeRestateRequestIdentityKeys } from '@/src/restate/restate-identity'
+import { InternalHttpOriginSchema } from '@/src/restate/restate-invocation-client'
 import { acquireRestateTelemetry, currentOpenTelemetryParentSpan } from '@/src/restate/restate-telemetry'
 import { GitSourceRevisionSchema } from '@/src/schemas'
 import { makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '@/src/telemetry'
 import { AccountId } from '@/tools/macro-canary-runner/alpaca'
-import { runRebalance as runMacroCanaryRebalance } from '@/tools/macro-canary-runner/runner'
+import {
+  planMacroCanaryRebalance,
+  submitMacroCanaryOrder,
+  verifyMacroCanarySubmission,
+} from '@/tools/macro-canary-runner/runner'
 import { runRebalance as runMacroCoreRebalance } from '@/tools/macro-etf-core-runner/runner'
 import {
+  baynDailySleevesName,
   makeBaynDailySleeves,
   type DailySleevesRuntime,
+  type PlannedSleeveResult,
   type ScorecardRecord,
   type SleeveReceiptRecord,
+  type SubmittedOrderResult,
+  type VerifiedWindowResult,
 } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
-import { runMacroV3Rebalance } from '@/tools/multi-account-daily-sleeves/runner'
+import {
+  planMacroV3RebalanceRun,
+  submitMacroV3Order,
+  verifyMacroV3Submission,
+} from '@/tools/multi-account-daily-sleeves/runner'
 import { runScorecard } from '@/tools/reports/scorecard/runner'
 
 export class DailySleevesServerError extends Data.TaggedError('DailySleevesServerError')<{
@@ -39,36 +52,14 @@ export const dailySleevesServerConfig = Config.all({
       ? Config.schema(GitSourceRevisionSchema, 'BAYN_CODE_REVISION')
       : Config.succeed(embeddedBuildMetadata.sourceRevision),
   identityKeys: Config.NonEmptyString('RESTATE_REQUEST_IDENTITY_KEYS'),
+  ingressOrigin: Config.schema(InternalHttpOriginSchema, 'RESTATE_INGRESS_ORIGIN').pipe(
+    Config.withDefault('http://restate.restate.svc.cluster.local:8080'),
+  ),
   macroCoreAccountId: Config.schema(AccountId, 'BAYN_MACRO_CORE_ALPACA_ACCOUNT_ID'),
   macroCanaryAccountId: Config.schema(AccountId, 'BAYN_MACRO_CANARY_ALPACA_ACCOUNT_ID'),
 })
 
 const runnerLayer = Layer.mergeAll(NodeFileSystem.layer, FetchHttpClient.layer, Logger.layer([Logger.consoleJson]))
-
-const readOptionalJson = async (path: string): Promise<unknown> => {
-  try {
-    return JSON.parse(await readFile(path, 'utf8')) as unknown
-  } catch {
-    return undefined
-  }
-}
-
-const readSubmissionJournals = async (directory: string): Promise<readonly string[]> => {
-  try {
-    const entries = (await readdir(directory)).filter((name) => name.endsWith('submissions.jsonl')).sort()
-    const lines: string[] = []
-    for (const entry of entries) {
-      const text = await readFile(join(directory, entry), 'utf8')
-      for (const line of text.split('\n')) {
-        const trimmed = line.trim()
-        if (trimmed.length > 0) lines.push(trimmed)
-      }
-    }
-    return lines
-  } catch {
-    return []
-  }
-}
 
 const formatError = (cause: unknown): string => {
   if (cause instanceof Error) return cause.message
@@ -79,57 +70,28 @@ const formatError = (cause: unknown): string => {
   return String(cause)
 }
 
-const executeInTempDir = async <A, E>(
-  prefix: string,
-  run: (outputPath: string) => Effect.Effect<A, E, FileSystem.FileSystem | HttpClient.HttpClient | Scope.Scope>,
+const runWithLayer = <A, E>(
+  effect: Effect.Effect<A, E, FileSystem.FileSystem | HttpClient.HttpClient | Scope.Scope>,
   signal: AbortSignal,
-): Promise<SleeveReceiptRecord> => {
-  const dir = await mkdtemp(join(tmpdir(), `bayn-${prefix}-`))
-  const outputPath = join(dir, 'receipt.json')
-  const ranAt = new Date().toISOString()
+): Promise<A> => {
   const parent = currentOpenTelemetryParentSpan()
-  try {
-    const effect = run(outputPath).pipe(
-      Effect.scoped,
-      // @effect-diagnostics-next-line strictEffectProvide:off -- Restate step owns isolated runner resources
-      Effect.provide(runnerLayer),
-    )
-    const receipt = await Effect.runPromise(
-      parent === undefined ? effect : effect.pipe(Effect.withParentSpan(parent)),
-      {
-        signal,
-      },
-    )
-    const journal = await readSubmissionJournals(dir)
-    return {
-      ok: true,
-      ranAt,
-      receipt,
-      ...(journal.length > 0 ? { journal } : {}),
-    }
-  } catch (cause) {
-    const receipt = await readOptionalJson(outputPath)
-    const journal = await readSubmissionJournals(dir)
-    return {
-      ok: false,
-      ranAt,
-      ...(receipt === undefined ? {} : { receipt }),
-      ...(journal.length > 0 ? { journal } : {}),
-      error: formatError(cause),
-    }
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
+  const provided = effect.pipe(
+    Effect.scoped,
+    // @effect-diagnostics-next-line strictEffectProvide:off -- Restate step owns isolated runner resources
+    Effect.provide(runnerLayer),
+  )
+  return Effect.runPromise(parent === undefined ? provided : provided.pipe(Effect.withParentSpan(parent)), { signal })
 }
 
 const makeLiveDailySleevesRuntime = (accounts: {
   readonly macroCoreAccountId: string
   readonly macroCanaryAccountId: string
 }): DailySleevesRuntime => ({
-  runCore: (signal) =>
-    executeInTempDir(
-      'macro-core',
-      (outputPath) =>
+  runCore: async (signal): Promise<SleeveReceiptRecord> => {
+    const dir = await mkdtemp(join(tmpdir(), 'bayn-macro-core-'))
+    const ranAt = new Date().toISOString()
+    try {
+      const receipt = await runWithLayer(
         runMacroCoreRebalance([
           '--mode',
           'shadow',
@@ -140,50 +102,151 @@ const makeLiveDailySleevesRuntime = (accounts: {
           '--capital-budget-usd',
           '10000',
           '--output',
-          outputPath,
+          join(dir, 'receipt.json'),
         ]),
-      signal,
-    ),
-  runCanary: (bootstrapEmptyBook, signal) =>
-    executeInTempDir(
-      'macro-canary',
-      (outputPath) =>
-        runMacroCanaryRebalance([
-          '--mode',
-          'paper-submit',
-          '--confirm-paper-account',
-          accounts.macroCanaryAccountId,
-          ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
-          '--capital-budget-usd',
-          '10000',
-          '--output',
-          outputPath,
-        ]),
-      signal,
-    ),
-  runV3: (bootstrapEmptyBook, signal) =>
-    executeInTempDir(
-      'macro-v3',
-      (outputPath) =>
-        runMacroV3Rebalance([
-          '--mode',
-          'paper-submit',
-          '--confirm-paper-account',
-          accounts.macroCoreAccountId,
-          ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
-          '--exclude-symbols',
-          '',
-          '--capital-budget-usd',
-          '10000',
-          '--output',
-          outputPath,
-        ]),
-      signal,
-    ),
+        signal,
+      )
+      return { ok: true, phase: 'completed', ranAt, receipt }
+    } catch (cause) {
+      return { ok: false, phase: 'failed', ranAt, error: formatError(cause) }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  },
+  canary: {
+    plan: async (bootstrapEmptyBook, signal): Promise<PlannedSleeveResult> => {
+      const ranAt = new Date().toISOString()
+      try {
+        const planned = await runWithLayer(
+          planMacroCanaryRebalance([
+            '--mode',
+            'paper-submit',
+            '--confirm-paper-account',
+            accounts.macroCanaryAccountId,
+            ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
+            '--capital-budget-usd',
+            '10000',
+            '--output',
+            'restate-state',
+          ]),
+          signal,
+        )
+        return {
+          ok: true,
+          ranAt,
+          receipt: planned.receipt,
+          planSha256: planned.receipt.planSha256,
+          blocked: planned.receipt.plan.blocked,
+          orders: planned.receipt.plan.orders.map(({ request }) => request),
+          snapshot: planned.snapshot,
+          window: planned.window,
+          journalPrefix: planned.journalPrefix,
+        }
+      } catch (cause) {
+        return { ok: false, ranAt, error: formatError(cause) }
+      }
+    },
+    verifyWindow: async (planned, signal): Promise<VerifiedWindowResult> => {
+      try {
+        const verified = await runWithLayer(
+          verifyMacroCanarySubmission({
+            snapshot: planned.snapshot,
+            window: planned.window,
+            confirmPaperAccount: accounts.macroCanaryAccountId,
+            journalPrefix: planned.journalPrefix,
+          }),
+          signal,
+        )
+        return { ok: true, dispatchDeadline: verified.dispatchDeadline }
+      } catch (cause) {
+        return { ok: false, error: formatError(cause) }
+      }
+    },
+    submitOrder: async (request, dispatchDeadline, signal): Promise<SubmittedOrderResult> => {
+      try {
+        const ack = await runWithLayer(
+          submitMacroCanaryOrder({
+            confirmPaperAccount: accounts.macroCanaryAccountId,
+            request,
+            dispatchDeadline,
+          }),
+          signal,
+        )
+        return { ok: true, ack }
+      } catch (cause) {
+        return { ok: false, error: formatError(cause) }
+      }
+    },
+  },
+  v3: {
+    plan: async (bootstrapEmptyBook, signal): Promise<PlannedSleeveResult> => {
+      const ranAt = new Date().toISOString()
+      try {
+        const planned = await runWithLayer(
+          planMacroV3RebalanceRun([
+            '--mode',
+            'paper-submit',
+            '--confirm-paper-account',
+            accounts.macroCoreAccountId,
+            ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
+            '--exclude-symbols',
+            '',
+            '--capital-budget-usd',
+            '10000',
+            '--output',
+            'restate-state',
+          ]),
+          signal,
+        )
+        return {
+          ok: true,
+          ranAt,
+          receipt: planned.receipt,
+          planSha256: planned.receipt.planSha256,
+          blocked: planned.receipt.plan.blocked,
+          orders: planned.receipt.plan.orders.map(({ request }) => request),
+          snapshot: planned.snapshot,
+          window: planned.window,
+          journalPrefix: planned.journalPrefix,
+        }
+      } catch (cause) {
+        return { ok: false, ranAt, error: formatError(cause) }
+      }
+    },
+    verifyWindow: async (planned, signal): Promise<VerifiedWindowResult> => {
+      try {
+        const verified = await runWithLayer(
+          verifyMacroV3Submission({
+            snapshot: planned.snapshot,
+            window: planned.window,
+            confirmPaperAccount: accounts.macroCoreAccountId,
+          }),
+          signal,
+        )
+        return { ok: true, dispatchDeadline: verified.dispatchDeadline }
+      } catch (cause) {
+        return { ok: false, error: formatError(cause) }
+      }
+    },
+    submitOrder: async (request, dispatchDeadline, signal): Promise<SubmittedOrderResult> => {
+      try {
+        const ack = await runWithLayer(
+          submitMacroV3Order({
+            confirmPaperAccount: accounts.macroCoreAccountId,
+            request,
+            dispatchDeadline,
+          }),
+          signal,
+        )
+        return { ok: true, ack }
+      } catch (cause) {
+        return { ok: false, error: formatError(cause) }
+      }
+    },
+  },
   runScorecard: async (receipts, signal): Promise<ScorecardRecord> => {
     const dir = await mkdtemp(join(tmpdir(), 'bayn-scorecard-'))
     const ranAt = new Date().toISOString()
-    const parent = currentOpenTelemetryParentSpan()
     try {
       const coreDir = join(dir, 'core')
       const canaryDir = join(dir, 'canary')
@@ -194,23 +257,22 @@ const makeLiveDailySleevesRuntime = (accounts: {
         await writeFile(join(canaryDir, 'latest.json'), JSON.stringify(receipts.canary))
       if (receipts.v3 !== undefined) await writeFile(join(v3Dir, 'latest.json'), JSON.stringify(receipts.v3))
       const outputPath = join(dir, 'scorecard.json')
-      const effect = runScorecard([
-        '--postgres',
-        '--macro-core-dir',
-        coreDir,
-        '--macro-canary-dir',
-        canaryDir,
-        '--macro-v3-dir',
-        v3Dir,
-        '--format',
-        'json',
-        '--output',
-        outputPath,
-      ]).pipe(
-        // @effect-diagnostics-next-line strictEffectProvide:off -- Restate step owns isolated scorecard resources
-        Effect.provide(runnerLayer),
+      await runWithLayer(
+        runScorecard([
+          '--postgres',
+          '--macro-core-dir',
+          coreDir,
+          '--macro-canary-dir',
+          canaryDir,
+          '--macro-v3-dir',
+          v3Dir,
+          '--format',
+          'json',
+          '--output',
+          outputPath,
+        ]),
+        signal,
       )
-      await Effect.runPromise(parent === undefined ? effect : effect.pipe(Effect.withParentSpan(parent)), { signal })
       const scorecard = JSON.parse(await readFile(outputPath, 'utf8')) as unknown
       return { ok: true, ranAt, scorecard }
     } catch (cause) {
@@ -220,6 +282,45 @@ const makeLiveDailySleevesRuntime = (accounts: {
     }
   },
 })
+
+const scheduleBootstrapAttempts = 24
+const scheduleBootstrapInterval = '5 seconds'
+
+const bootstrapSchedule = (ingressOrigin: string) =>
+  Effect.gen(function* () {
+    const url = `${ingressOrigin}/${baynDailySleevesName}/daily/ensureScheduled`
+    for (let attempt = 1; attempt <= scheduleBootstrapAttempts; attempt++) {
+      const outcome = yield* Effect.tryPromise({
+        try: async (signal) => {
+          const response = await fetch(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+            signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+          })
+          const text = await response.text()
+          return { ok: response.ok, status: response.status, text }
+        },
+        catch: (cause) => new DailySleevesServerError({ message: formatError(cause), cause }),
+      }).pipe(Effect.result)
+      if (Result.isSuccess(outcome) && outcome.success.ok) {
+        yield* Effect.logInfo('BaynDailySleeves recurring schedule armed via Restate', {
+          attempt,
+          response: outcome.success.text,
+        })
+        return
+      }
+      const detail = Result.isFailure(outcome)
+        ? outcome.failure.message
+        : `HTTP ${outcome.success.status}: ${outcome.success.text.slice(0, 200)}`
+      yield* Effect.logWarning('Waiting for Restate registration before arming BaynDailySleeves schedule', {
+        attempt,
+        maxAttempts: scheduleBootstrapAttempts,
+        detail,
+      })
+      if (attempt < scheduleBootstrapAttempts) yield* Effect.sleep(scheduleBootstrapInterval)
+    }
+  })
 
 export const dailySleevesServerProgram = Effect.gen(function* () {
   const config = yield* dailySleevesServerConfig
@@ -243,6 +344,7 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     createServer(restate.createEndpointHandler({ services: [dailySleeves], identityKeys: [...identityKeys] })),
     config.port,
   )
+  yield* bootstrapSchedule(config.ingressOrigin).pipe(Effect.forkScoped)
   return yield* Effect.never
 }).pipe(Effect.scoped)
 
