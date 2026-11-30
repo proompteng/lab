@@ -92,7 +92,7 @@ export async function registerByWebAuthn(input) {
         if (!result) {
             return "cancelled";
         }
-        returnSuccess(result, input.customLabel, input.initLabel);
+        returnSuccess(result, input.customLabel, input.initLabel, excludeCredentials.length > 0);
         return "submitted";
     } catch (error) {
         if (error?.name === "NotAllowedError" || error?.name === "AbortError") {
@@ -150,34 +150,48 @@ function extractAaguid(response) {
     return aaguid === ZERO_AAGUID ? null : aaguid;
 }
 
-function resolveCredentialLabel(result, customLabel, transports, fallbackLabel) {
+function shortCredentialTag(rawId) {
+    const bytes = new Uint8Array(rawId);
+    // 32-bit FNV-1a over the credential rawId keeps automatic labels short and unique across keys.
+    let hash = 0x811c9dc5;
+    for (const byte of bytes) {
+        hash ^= byte;
+        hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(16).padStart(8, "0").slice(0, 6);
+}
+
+function resolveCredentialLabel(result, customLabel, transports, fallbackLabel, hasExistingCredentials) {
     const trimmed = typeof customLabel === "string" ? customLabel.trim() : "";
     if (trimmed) {
         return trimmed;
     }
 
+    let baseLabel = null;
     const aaguid = extractAaguid(result.response);
     if (aaguid && AAGUID_NAMES[aaguid]) {
-        return AAGUID_NAMES[aaguid];
+        baseLabel = AAGUID_NAMES[aaguid];
     }
-
-    if (Array.isArray(transports)) {
+    if (!baseLabel && Array.isArray(transports)) {
         if (transports.includes("usb") || transports.includes("nfc")) {
-            return "Security key";
-        }
-        if (transports.includes("internal")) {
-            return "This device";
+            baseLabel = "Security key";
+        } else if (transports.includes("internal")) {
+            baseLabel = "This device";
         }
     }
+    if (!baseLabel && result.authenticatorAttachment === "cross-platform") {
+        baseLabel = "Security key";
+    }
+    baseLabel = baseLabel || fallbackLabel || "Passkey";
 
-    if (result.authenticatorAttachment === "cross-platform") {
-        return "Security key";
+    if (hasExistingCredentials && result.rawId) {
+        return `${baseLabel} · ${shortCredentialTag(result.rawId)}`;
     }
 
-    return fallbackLabel || "Passkey";
+    return baseLabel;
 }
 
-function returnSuccess(result, customLabel, fallbackLabel) {
+function returnSuccess(result, customLabel, fallbackLabel, hasExistingCredentials) {
     document.getElementById("clientDataJSON").value = base64url.stringify(
         new Uint8Array(result.response.clientDataJSON),
         { pad: false },
@@ -209,6 +223,7 @@ function returnSuccess(result, customLabel, fallbackLabel) {
         customLabel,
         transports,
         fallbackLabel,
+        hasExistingCredentials,
     );
 
     document.getElementById("register").requestSubmit();
