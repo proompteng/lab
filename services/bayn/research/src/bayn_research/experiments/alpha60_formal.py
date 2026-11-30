@@ -159,14 +159,17 @@ def verify_fits(gpu, sessions):
         or not EPOCH_MIN <= gpu["epochs"] <= EPOCH_MAX
     ):
         raise ValueError("ALPHA-60 model size or epochs disagree with the registration")
+    fits_per_path = len(SEEDS) * len(MODELS)
+    # Each epoch consumes one minibatch per logical fit even when a causal prefix shares its checkpoint.
+    expected_steps = fits_per_path * gpu["epochs"]
     telemetry = []
     for row in (gpu, *gpu["folds"]):
         fit = row["fitting"]
         if (
-            fit["fit_count"] != len(SEEDS) * len(MODELS)
+            fit["fit_count"] != fits_per_path
             or fit["epochs_per_seed_model"] != gpu["epochs"]
             or not SHA256.fullmatch(fit["checkpoint_sha256"])
-            or fit["training_steps"] <= 0
+            or fit["training_steps"] != expected_steps
             or not 0 < fit["training_cuda_seconds"] <= gpu["workload_seconds"]
             or len(fit["training_review_counts"]) != math.ceil(sessions / REFIT)
             or not all(2 <= count <= FIT_DECISIONS for count in fit["training_review_counts"])

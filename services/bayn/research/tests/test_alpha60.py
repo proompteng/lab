@@ -338,6 +338,49 @@ def test_causality_receipt_requires_every_probe_and_a_real_suffix_shock():
         count_causality(gpu, canonical)
 
 
+def test_formal_rejects_a_skipped_optimization_step(monkeypatch):
+    from bayn_research.experiments import alpha60_formal as formal
+
+    monkeypatch.setattr(formal, "verify_bootstrap", lambda *_: None)
+    sessions, epochs = 4 * formal.REFIT, formal.EPOCH_MIN
+    fits = len(formal.SEEDS) * len(formal.MODELS)
+    row = {
+        "fitting": {
+            "fit_count": fits,
+            "epochs_per_seed_model": epochs,
+            "training_steps": fits * epochs,
+            "checkpoint_sha256": "a" * 64,
+            "training_cuda_seconds": 40.0,
+            "causality_fit_cuda_seconds": 5.0,
+            "training_review_counts": [formal.FIT_DECISIONS] * 4,
+            "telemetry": [{"gpu_util_pct": 89, "vram_mib": 3000, "vram_total_mib": 16000}],
+        },
+        "constraints": dict.fromkeys((*formal.AUDIT_LIMITS, "max_macro_beta_error", "max_feasible_gross_error"), 0),
+        "complete": True,
+        "min_test_fills": 1,
+        "min_train_fills": 1,
+        "bootstrap": {},
+    }
+    splits = formal.generate_cpcv_splits(sessions, formal.GROUPS, formal.TEST_GROUPS, formal.PURGE, formal.EMBARGO)
+    folds = [
+        row | {"split": split.split_id, "test_groups": list(split.test_groups), "fitting": row["fitting"].copy()}
+        for split in splits
+    ]
+    gpu = row | {
+        "folds": folds,
+        "complete_folds": True,
+        "epochs": epochs,
+        "calibration": [{"model": name, "parameters": 1_400_000} for name in formal.MODELS],
+        "training_cuda_seconds": 40.0 * (1 + len(splits)),
+        "causality_fit_cuda_seconds": 5.0 * (1 + len(splits)),
+        "workload_seconds": 1500,
+    }
+    assert formal.verify_fits(gpu, sessions)["fits"] == fits * (1 + len(splits))
+    folds[0]["fitting"]["training_steps"] -= 1
+    with pytest.raises(ValueError, match="model fits"):
+        formal.verify_fits(gpu, sessions)
+
+
 def test_detached_worker_imports_from_transferred_source_only(tmp_path):
     import os
     import shutil
