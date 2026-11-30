@@ -55,6 +55,7 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [232, 'execution_decision_reference_targets'],
     [233, 'research_experiments'],
     [234, 'research_writer_role'],
+    [235, 'alpha_baseline_regular_session'],
   ])
 })
 
