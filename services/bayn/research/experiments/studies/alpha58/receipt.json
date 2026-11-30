@@ -1,21 +1,46 @@
 {
-  "artifact_sha256": "1c08b0b617f3b938918526d38ab807f10a1643a510221fe7edecb001d23092fe",
-  "compute_target": "google-colab-cuda: Tesla T4",
-  "corr_vs_b0": 0.042783084131008856,
-  "corr_vs_macro_v3": 0.15440361390795054,
-  "date": "2026-11-29",
+  "artifact_sha256": "4edd44b974ec75093080eb28deb8460d34fe310ac0b7390993422e5d4704afe8",
+  "compute_target": "Galactic CPU (inference preflight; holdout not scored)",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-11-30",
   "dev_cpcv_pbo": 0.2,
   "dev_dsr": 0.9847331986183495,
   "experiment_id": "ALPHA-58",
-  "git_commit": "0e7e827923ec18672ddc577413d94e1267f85a9d",
+  "git_commit": "6793000deae1e94a8f21bbf6c74d1eab8286cf7e",
   "holdout_cost_surface": {
+    "0bp": {
+      "status": "not_scored"
+    },
+    "10bp": {
+      "status": "not_scored"
+    },
+    "15bp": {
+      "status": "not_scored"
+    },
+    "25bp": {
+      "status": "not_scored"
+    },
+    "2bp": {
+      "status": "not_scored"
+    },
+    "5bp": {
+      "status": "not_scored"
+    },
     "sealed_holdout": {
-      "looks_consumed": 0,
-      "status": "untouched"
+      "attempt_summary_sha256": "b13a8e8e95b29a0991a93a3937e635834991f52899cc026bae008cfde18cf04a",
+      "expected_sessions": 729,
+      "first": "2024-01-02",
+      "last": "2026-11-25",
+      "lock_sha256": "84cc1351540dc95456cf40de3c6709fbd865776bff14c203d70d75b9a938720f",
+      "looks_consumed": 1,
+      "prospective_status": "ineligible",
+      "scored_sessions": 0,
+      "status": "opened_incomplete"
     }
   },
   "hypothesis": "Adding a close-known Macro V3 beta constraint to the ALPHA-55 sector-capped book reduces absolute Macro V3 return correlation below 0.10 while retaining higher shadow log growth than ALPHA-50.",
-  "notes": "res_tug_xbrl:K4 on Tesla T4 passed 14/14 canonical gates. At 5 bp, pooled rho_MacroV3=+0.154403614, Sharpe=+1.517063, volatility=4.286618%, turnover=7.011918x/year. Matched shadow: +12.920130493 bp/year alone, +22.132648789 bp/year with ALPHA-50, +12.914756975 bp/year increment over ALPHA-50. Retrospective development only; OBSERVE, zero sealed looks. artifact_sha256 binds the checked-in Markdown report.",
+  "notes": "The Galactic one-shot lock was consumed. The SIP exporter failed at its endpoint guard before archive access, so no holdout metrics were measured. The retrospective-only registration is ineligible for prospective e-BH. The 12 legacy development verdicts reproduced; the #16712 correction requires observed daily turnover rows absent from the frozen bundle. CPCV PBO and DSR are from the original development receipt. artifact_sha256 binds the checked-in Markdown report.",
   "universe": [
     "AAPL",
     "ABBV",
