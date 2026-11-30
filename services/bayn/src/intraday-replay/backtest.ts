@@ -95,7 +95,12 @@ import {
   type BacktestSourceReceipt,
 } from './source'
 import { makeSimulatedExecutionClock } from './clock'
-import { makeReplayBroker, ReplayBrokerFailure, type ReplayBrokerState, type ReplayValuationEvidence } from './broker'
+import {
+  makeReplayBroker,
+  ReplayBrokerFailure,
+  type ReplayBrokerPassState,
+  type ReplayValuationEvidence,
+} from './broker'
 import type { CycleRunResult } from '../cycle/runner/model'
 import { makeReplayExecutionRuntime } from './runtime'
 import type { ResearchAlphaBaselineSource } from './decision-builder'
@@ -626,7 +631,7 @@ export const prepareFreshReplayDatabase = (timeoutMs = 30_000) =>
 export type BacktestPass = Parameters<RecordAutonomousCyclePass>[0] & {
   readonly executionIssuedAt: string
   readonly cycleResult: CycleRunResult | null
-  readonly brokerState: ReplayBrokerState
+  readonly brokerState: ReplayBrokerPassState
   readonly valuation: ReplayValuationEvidence | null
   readonly valuationFailure: Readonly<Record<string, string>> | null
 }
@@ -909,7 +914,7 @@ export const runBacktest = (
         : makeStreamingReplaySession({
             nextAvailableAtMs: source.nextAvailableAtMs,
             sourceRevision: source.sourceRevision,
-            brokerStateHash: broker.snapshot.pipe(
+            brokerStateHash: broker.passSnapshot.pipe(
               Effect.flatMap((state) =>
                 Effect.fromResult(
                   canonicalHashV1Result({
@@ -953,7 +958,7 @@ export const runBacktest = (
                           ...pass.observation,
                           executionIssuedAt: utcInstantFromEpochMillis(issuedAtMs),
                           cycleResult: pass.result ?? null,
-                          brokerState: yield* broker.snapshot,
+                          brokerState: yield* broker.passSnapshot,
                           valuation: Result.isSuccess(valued) ? valued.success.valuation : null,
                           valuationFailure: Result.isFailure(valued)
                             ? causeSummary(valued.failure)
@@ -978,7 +983,7 @@ export const runBacktest = (
           if (closingEquity.valuationQualified) observeEquity(closingNetEquity)
           else valuationFailureCount++
           const reconciliation = yield* run(runtime.reconcile)
-          const state = yield* broker.snapshot
+          const state = yield* broker.passSnapshot
           const netEquityChangeMicros = (closingNetEquity - previousClosingEquity).toString()
           previousClosingEquity = closingNetEquity
           const modelCosts = calculateReplayInferenceCosts(
