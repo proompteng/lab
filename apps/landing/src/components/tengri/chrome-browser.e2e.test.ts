@@ -249,6 +249,9 @@ test('shares a real persistent Chromium browser between the desktop and CUA @bro
   const passwordPage = await computer({ action: 'navigate', url: passwordUrl })
   expect(passwordPage.isError, JSON.stringify(passwordPage.content)).not.toBe(true)
   await expect.poll(async () => (await state()).loaded).toMatchObject({ url: passwordUrl, inputType: 'password' })
+  await context.clearPermissions()
+  await context.grantPermissions(['clipboard-write'], { origin: desktopOrigin })
+  await context.grantPermissions(['clipboard-write'], { origin: browserOrigin })
   await canvas.focus()
   await expect(
     frame.locator('#screen').evaluate(async () => {
