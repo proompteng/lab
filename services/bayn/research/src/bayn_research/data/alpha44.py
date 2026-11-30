@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import gzip
+import json
 import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import astuple, dataclass, replace
@@ -75,11 +77,14 @@ def original_facts(
     return tuple(f for f in facts if reported.get(f.accession) == (f.filed.isoformat(), f.end.isoformat()))
 
 
+def encode_original_facts(entities: dict[str, tuple[xbrl.XbrlFact, ...]]) -> bytes:
+    original = {cik: [astuple(fact) for fact in facts] for cik, facts in entities.items()}
+    raw = json.dumps(original, default=dt.date.isoformat, separators=(",", ":"), allow_nan=False).encode()
+    return gzip.compress(raw, mtime=0)
+
+
 def fetch_facts(directory: Path) -> None:
     """Galactic only: shared SEC rate limiter; persist only original dev vintages."""
-    import gzip
-    import json
-
     client = sec.SecClient()
     ciks = sec.resolve_ciks(client, STOCKS)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -90,12 +95,11 @@ def fetch_facts(directory: Path) -> None:
             if tuple(xbrl.load_company_facts(path)) != ciks[symbol]:
                 raise ValueError(f"{symbol}: cached issuer identities differ from SEC")
             return
-        original = {cik: [astuple(f) for f in original_facts(client, symbol, cik)] for cik in ciks[symbol]}
+        original = {cik: original_facts(client, symbol, cik) for cik in ciks[symbol]}
         if not any(original.values()):
             raise ValueError(f"{symbol}: no original-period SEC Company Facts")
-        raw = json.dumps(original, default=dt.date.isoformat, separators=(",", ":"), allow_nan=False).encode()
         temporary = path.with_suffix(".partial")
-        temporary.write_bytes(gzip.compress(raw, mtime=0))
+        temporary.write_bytes(encode_original_facts(original))
         temporary.replace(path)
 
     with ThreadPoolExecutor(max_workers=6) as executor:

@@ -1,6 +1,5 @@
 import datetime as dt
 from hashlib import sha256
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -139,52 +138,51 @@ def test_first_native_phase_defers_whole_review_without_synthetic_marks():
     assert (returns[:, phase, sealed.FEE5, 1] < 0).all()
 
 
-def test_one_shot_claim_precedes_scoring_and_failure_cleans_the_tape(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTS_ARTIFACTS_ENDPOINT", sealed.GALACTIC)
-    monkeypatch.setenv("AGENT_RUN_UID", "fixture-run")
-    monkeypatch.delenv("COLAB_RELEASE_TAG", raising=False)
-    monkeypatch.setattr(Path, "is_file", lambda self: True)
-    monkeypatch.setattr(sealed.torch, "set_num_threads", lambda _: None)
-    monkeypatch.setattr(sealed.torch, "use_deterministic_algorithms", lambda _: None)
-    monkeypatch.setattr(sealed, "FrozenPolicyBank", lambda *args, **kwargs: None)
+def test_development_filing_digest_excludes_holdout_vintages(tmp_path, monkeypatch):
+    from bayn_research.data.alpha44 import encode_original_facts
+    from bayn_research.studies.alpha58 import inputs
 
-    def load_panel(path, digest, *, warmup):
-        assert warmup == WARMUP
+    symbol, cik = "TEST", "0000000001"
+    template = {"end": "2023-09-30", "form": "10-Q"}
+    rows = [
+        template | {"filed": "2023-11-10", "val": 10, "accn": "0000000001-23-000001"},
+        template | {"filed": "2024-01-02", "val": 99, "accn": "0000000001-24-000001"},
+    ]
+    facts = {"cik": 1, "facts": {"us-gaap": {"Assets": {"units": {"USD": rows}}}}}
+    admitted = parse_admitted_company_facts(facts, cik, through=dt.date(2024, 1, 5))
+    original = encode_original_facts({cik: parse_company_facts(facts, cik)})
+    monkeypatch.setattr(inputs, "STOCKS", (symbol,))
+    monkeypatch.setattr(inputs, "resolve_ciks", lambda *_: {symbol: (cik,)})
+    monkeypatch.setattr(inputs, "original_facts", lambda *_, through: admitted)
+    monkeypatch.setattr(inputs, "quarters", lambda book, end: [book["assets"][end][None][1]] * len(inputs.FACTORS))
+    dates = np.array(["2023-12-28", "2023-12-29", "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+    dev = tmp_path / "dev"
+    rebuilt = inputs.load_quality(dates, dev, {symbol: sha256(original).hexdigest()})
+    assert (dev / f"{symbol}.json.gz").read_bytes() == original
+    assert np.isnan(rebuilt[0, 0, 0])
+    assert (rebuilt[1:, 0, 0] == 10).all()
+    with pytest.raises(ValueError, match="original-vintage development filing digest mismatch"):
+        inputs.load_quality(dates, tmp_path / "mismatch", {symbol: "0" * 64})
 
-    monkeypatch.setattr(sealed, "load_panel", load_panel)
-    monkeypatch.setattr(
-        sealed,
-        "stage_frozen_release",
-        lambda _: ({"checkpoint.npz": {"sha256": "f" * 64}}, {"panel_sha256": "d" * 64}, {}),
-    )
-    claims, tapes, preflights = [], [], []
 
-    def exporter(*args):
-        assert args == ("alpha58-preflight",)
-        preflights.append(args)
+def test_market_export_removed_if_loading_fails(tmp_path, monkeypatch):
+    tape = tmp_path / "sealed-market.json.gz"
 
-    def lock(data, key, content_type):
-        assert key == sealed.LOCK_KEY
-        assert preflights
-        if claims:
-            raise RuntimeError("PUT HTTP 412")
-        claims.append(data)
-        return {"sha256": sha256(data).hexdigest()}
+    def exporter(phase, path):
+        assert phase == "alpha58-holdout" and path == tape
+        path.write_text("invalid tape")
 
-    def score(directory, *args):
-        assert len(claims) == 1
-        export = directory / "test-tape"
-        export.touch()
-        tapes.append(export)
-        raise ValueError("prefix mismatch")
-
-    monkeypatch.setattr(sealed, "put_verified", lock)
-    monkeypatch.setattr(sealed, "score", score)
     monkeypatch.setattr(sealed, "run_exporter", exporter)
-    monkeypatch.setattr(sealed, "upload", lambda *args: pytest.fail("no summary can be published"))
-    with pytest.raises(ValueError, match="prefix mismatch"):
-        sealed.run(tmp_path / "panel", tmp_path / "output")
-    assert len(tapes) == 1 and not tapes[0].exists()
-    with pytest.raises(RuntimeError, match="PUT HTTP 412"):
-        sealed.run(tmp_path / "panel", tmp_path / "output")
-    assert len(tapes) == 1 and not (tmp_path / "output").exists()
+    with pytest.raises(OSError, match="Not a gzipped file"):
+        sealed.score(tmp_path, {}, None, {})
+    assert not tape.exists()
+
+
+def test_one_shot_holdout_is_permanently_closed_without_touching_exporter(tmp_path, monkeypatch):
+    monkeypatch.setattr(sealed, "run_exporter", lambda *args: pytest.fail("closed holdout must not export"))
+    monkeypatch.setattr(sealed, "score", lambda *args: pytest.fail("closed holdout must not score"))
+
+    assert sealed.LOCK_KEY == sealed.PRIOR_LOCK_KEY
+    with pytest.raises(RuntimeError, match="permanently closed as NO_PROMOTION"):
+        sealed.run(tmp_path / "output")
+    assert not (tmp_path / "output").exists()
