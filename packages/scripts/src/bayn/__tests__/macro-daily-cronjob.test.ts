@@ -112,6 +112,7 @@ test('macro-core init captures shadow baseline before promoted macro-v3 and macr
       expect(invocation).toContain(`--confirm-paper-account "$${prefix}_ACCOUNT_ID"`)
       expect(invocation).toContain('mkdir -p "$dir" "$dir/journals"')
       expect(invocation).toContain('*submissions.jsonl')
+      expect(invocation).toContain('archive="${archive:-$dir/journals/$run_tag}"')
       expect(invocation).toContain('if [ -e "$run/receipt.json" ]; then')
       expect(invocation).toContain('trap cleanup EXIT')
     } else {
