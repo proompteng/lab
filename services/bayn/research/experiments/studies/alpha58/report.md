@@ -1,10 +1,42 @@
 # ALPHA-58: Macro V3-neutral, sector-capped K-tranches
 
-**Verdict: NO_PROMOTION.** The fixed `res_tug_xbrl:K4` primary passed 14/14 canonical development gates, up from 9/14 for [ALPHA-55](https://github.com/proompteng/lab/pull/16698). Its 5 bp pooled Macro V3 correlation fell from +0.240715 to +0.154403614. That clears the canonical 0.20 ceiling but misses the preregistered 0.10 target. Realized volatility (4.286618%) and standalone MetaAllocator shadow lift (+12.920130493 bp/year) also fell below their target ranges of 4.5–5.0% and +14–16 bp/year. The unchanged recursive discovery replay returned `REJECT_CAPACITY`; there is no prospective e-BH evidence or capital authority.
+**Verdict: NO_PROMOTION.** The Galactic attempt consumed the single authorized look but stopped before scoring. There is no out-of-sample performance evidence. The development results below remain historical and do not substitute for holdout results.
 
-[Preregistration](../preregistrations/alpha58.json) · [Bound receipt](../receipts/alpha58-macro-orthogonal-sector-capped-gpu.json) · [Ontology proposal](alpha58-ontology-delta.json)
+[Preregistration](preregistration.json) · [Bound receipt](receipt.json) · [Ontology proposal](ontology-delta.json)
 
-## What changed
+## Authorized Galactic look
+
+The immutable lock for 2024-01-02 through 2026-11-25 was claimed at 02:41:45 UTC on 2026-11-30. Its SHA-256 is `84cc1351540dc95456cf40de3c6709fbd865776bff14c203d70d75b9a938720f`. Readback confirmed `looks_consumed: 1` and that the lock belongs to this run. The status is `opened_incomplete`.
+
+The SIP exporter exited 1 before an archive read. The endpoint guard called `Config.string`, which does not exist in the pinned Effect version. Running just that guard against a non-Galactic endpoint reproduced the `TypeError` without accessing the tape. The exporter now uses `Config.NonEmptyString`. The scorer runs the same guard before acquiring a lock and leaves exporter diagnostics visible. Tests exercise the real command on each side of the guard without reading an archive.
+
+The temporary workspace was deleted in `finally`. The holdout invocation stopped before loading sealed SIP or XBRL data and scored no return path. The lock was not removed or retried. The attempt used no training, refitting, Colab, or `turin` GPU.
+
+| Holdout measure                            | Evidence                                 |
+| ------------------------------------------ | ---------------------------------------- |
+| 0, 2, 5, 10, 15, and 25 bp cost surfaces   | Not scored. 0 of 729 sessions.           |
+| Correlations with B0 and Macro V3          | Not measured                             |
+| Matched MetaAllocator lift                 | Not measured                             |
+| Turnover-weighted capacity and constraints | Not measured                             |
+| Prospective sequential e-value and e-BH    | Ineligible under the frozen registration |
+
+The frozen manifest is `retrospective-only` and was born on 2026-11-29, after the last requested session. The discovery CLI rejects prospective input for this mode. It separately requires prospective dates strictly after candidate birth. Backdating the manifest or reporting a retrospective e-value as prospective would invalidate the gate.
+
+The aggregate-only attempt summary includes the lock evidence, frozen input digests and exact legacy recursive diagnostics for all 12 arms. It passed upload and SHA-256 readback at `s3://agents-artifacts/bayn-research-results/ALPHA-58/b13a8e8e95b29a0991a93a3937e635834991f52899cc026bae008cfde18cf04a.sealed-attempt-summary.json`.
+
+## Development turnover correction
+
+All ten objects in the frozen index passed byte-count and SHA-256 verification, including the width-12 checkpoint. A Galactic rebuild matched the registered development daily array, 2,012-session equity and accounting panel, calendar and filing-probe hashes. All 138 issuers' original-vintage fact digests also matched. This verifies the **development** panel. The sealed exporter did not finish, so equality of its development prefix remains unverified.
+
+The archived `phases.npz` retains observed annualized turnover by arm, phase and fee, not daily traded NAV. The formal JSON contains the exact return matrix and original inputs but neither turnover field introduced by [#16712](https://github.com/proompteng/lab/pull/16712). The final checkpoint does not contain the earlier policy states from the 14 development refits. A constant daily series from the annual average would invent the trade timing and change the nonlinear impact charge.
+
+The current discovery CLI reproduced the archived legacy verdict, CPCV/PBO, DSR and rejection reasons for all 12 arms. All 12 still return `REJECT_CAPACITY` when supplied the original inputs: the legacy replay models 252× turnover per year, not the primary's observed **7.011918020615343×** at 5 bp. Legacy PBO is 0.40 for the family. For the primary, legacy DSR probability is `4.168234757351286e-8`, mean modeled cost is 5.375002525135004 bp per day, and the capacity ceiling is $0. None is a turnover-corrected result. The corrected rerun needs the original daily turnover rows aligned with the retained 1,457 review dates, for all 12 arms.
+
+## Development result
+
+The fixed `res_tug_xbrl:K4` primary passed 14/14 canonical development gates, up from 9/14 for [ALPHA-55](https://github.com/proompteng/lab/pull/16698). Its 5 bp pooled Macro V3 correlation fell from +0.240715 to +0.154403614. That clears the canonical 0.20 ceiling but misses the preregistered 0.10 target. Realized volatility (4.286618%) and standalone MetaAllocator shadow lift (+12.920130493 bp/year) also fell below their target ranges of 4.5–5.0% and +14–16 bp/year.
+
+### Development model and projection
 
 Only the target projection gained a constraint. On each review close, the stock beta uses the last 126 arithmetic close-to-close returns paired with the aligned Macro V3 net return through that close. Fewer than 63 finite pairs, insufficient factor variance, or an unavailable stock contribute a zero slope. The feature starts at session index 252; formal replay retains ALPHA-50's 555-session warmup.
 
@@ -78,7 +110,7 @@ The 20,000 CUDA stationary resamples compare a 25% candidate / 75% incumbent mix
 
 Paired 95% annual log-growth intervals were -0.261378% to +1.901774% at 5 bp and -0.350559% to +1.814045% at 10 bp.
 
-Additional failed gates: `prospective_e_bh`. No result was substituted for the preregistered primary. No sealed evaluation was requested or opened.
+Additional failed gate: `prospective_e_bh`. No result was substituted for the preregistered primary. The development run did not open the seal.
 
 [Executed source and preregistration](https://github.com/proompteng/lab/blob/0e7e827923ec18672ddc577413d94e1267f85a9d/services/bayn/research/experiments/preregistrations/alpha58.json). Daily archive SHA-256: `a332cf6c5e61e4c46a5a675b63380a9f3679c8ac44bcf3e78af12dee5f05195b`. Equity/accounting panel SHA-256: `d1955c9bbd3ebe90206b15ed99c5915a3eb68f76b5dabfce8e37a908c6dda958`.
 
@@ -88,7 +120,7 @@ Read-only ALPHA-50 index: `s3://agents-artifacts/bayn-research-results/ALPHA-50/
 
 Auto Ontology confirmed the ALPHA-50 and ALPHA-55 ledger entries. The schema-validated ALPHA-58 delta is included for review and in the private bundle. This AgentRun's Auto Ontology gateway exposes read tools only, so the proposal was not applied to the live catalog.
 
-## Reproduce
+## Historical development commands
 
 Use the approved archive, Colab and artifact identities. Prepare the registered dev pack and commit the preregistration before opening a runtime.
 
