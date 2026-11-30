@@ -1863,12 +1863,27 @@ async fn completing_one_conversation_keeps_the_other_run_pinned() {
 async fn an_accepted_run_is_pinned_before_guest_availability_is_required() {
     let service = fixture();
     let input = input();
-    assert!(matches!(
+    // Text-only preparation skips guest I/O before claim acquisition and latest_stop.
+    assert_eq!(
         service.prepare_durable_run(&principal(), &input).await,
-        State::WaitingForGuest { .. }
-    ));
+        State::Accepted
+    );
     let agents: kube::Api<crate::crd::MicroVM> =
         kube::Api::namespaced(service.client.clone(), "tengri");
+    assert!(
+        !agents
+            .get(&input.agent_id)
+            .await
+            .unwrap()
+            .annotations()
+            .contains_key(crate::activity::ACTIVE_RUN_ANNOTATION)
+    );
+    // The pre-dispatch readiness gate pins the run before checking guest readiness.
+    let err = match service.pin_durable_run(&principal(), &input).await {
+        Ok(_) => panic!("sleeping fixture cannot supply a ready guest"),
+        Err(state) => state,
+    };
+    assert!(matches!(err, State::WaitingForGuest { .. }));
     let agent = agents.get(&input.agent_id).await.unwrap();
     assert_eq!(
         agent
@@ -1880,6 +1895,14 @@ async fn an_accepted_run_is_pinned_before_guest_availability_is_required() {
         agent.spec.desired_state,
         crate::crd::MicroVMDesiredState::Sleeping
     );
+    // Revoked authority before dispatch is rejected cleanly without entering dispatch_codex_turn.
+    let mut denied = principal();
+    denied.context.workspace_uid = Uuid::new_v4().to_string();
+    let rejected = match service.pin_durable_run(&denied, &input).await {
+        Ok(_) => panic!("wrong workspace UID cannot acquire a guest"),
+        Err(state) => state,
+    };
+    assert!(matches!(rejected, State::Rejected { .. }));
     service.release_run_pin(&principal(), &input).await.unwrap();
     assert!(
         !agents
@@ -2021,4 +2044,312 @@ fn identifying_an_old_turn_does_not_revive_its_dead_process() {
         bind_native_generation(live.clone(), true, false, "accepted"),
         live
     );
+}
+
+#[tokio::test]
+async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_reconciles_crash_replay()
+{
+    use crate::guest::rpc::{
+        proto,
+        test_server::{TestServer, TestService},
+    };
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let turn_starts = Arc::new(AtomicUsize::new(0));
+    let reconciles = Arc::new(AtomicUsize::new(0));
+    let file_reads = Arc::new(AtomicUsize::new(0));
+    let image_bytes = Arc::new(Mutex::new(b"original-image".to_vec()));
+    let starts = turn_starts.clone();
+    let reconcile_calls = reconciles.clone();
+    let reads = file_reads.clone();
+    let stored_image = image_bytes.clone();
+    let server = TestServer::start(TestService {
+        get_info: Some(Arc::new(|_| {
+            Ok(proto::GuestInfo {
+                microvm_id: "55555555-5555-4555-8555-555555555555".into(),
+                protocol_version: tengri::GUEST_API_PROTOCOL_VERSION,
+                ..Default::default()
+            })
+        })),
+        read_file: Some(Arc::new(move |_| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let content = stored_image.lock().unwrap().clone();
+            Ok(proto::FileContent {
+                revision: format!("{:x}", Sha256::digest(&content)),
+                content_type: "image/png".into(),
+                content,
+            })
+        })),
+        codex_call: Some(Arc::new(move |request| {
+            let call = request.into_inner();
+            match call.method.as_str() {
+                "turn/start" => {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    Ok(proto::CodexResult {
+                        result_json: serde_json::json!({"turn": {"id": "turn-native-1"}})
+                            .to_string()
+                            .into_bytes(),
+                        event_sequence: 1,
+                    })
+                }
+                "tengri/reconcileOperation" => {
+                    reconcile_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(proto::CodexResult {
+                        result_json: serde_json::json!({"turn": {"id": "turn-native-1"}})
+                            .to_string()
+                            .into_bytes(),
+                        event_sequence: 1,
+                    })
+                }
+                "tengri/operation" => Ok(proto::CodexResult {
+                    result_json: serde_json::json!({"terminalStatus": "completed"})
+                        .to_string()
+                        .into_bytes(),
+                    event_sequence: 2,
+                }),
+                other => Err(Status::invalid_argument(format!(
+                    "unexpected codex method {other}"
+                ))),
+            }
+        })),
+        ..Default::default()
+    })
+    .await;
+
+    let port = server
+        .guest
+        .base_url()
+        .strip_prefix("http://")
+        .unwrap()
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .port();
+
+    let mut ready_agent = crate::grpc::tests::provisional_terminal_test_agent(Utc::now());
+    ready_agent.metadata.resource_version = Some("1".into());
+    ready_agent.metadata.generation = Some(2);
+    ready_agent.spec.desired_state = crate::crd::MicroVMDesiredState::Running;
+    ready_agent.spec.slot = Some(crate::crd::MicroVMSlot {
+        name: "slot-current".into(),
+        pod_uid: "55555555-5555-4555-8555-555555555555".into(),
+        pvc_name: "pvc-current".into(),
+        pvc_uid: "66666666-6666-4666-8666-666666666666".into(),
+        epoch: 1,
+    });
+    ready_agent.status = Some(crate::crd::MicroVMStatus {
+        phase: crate::crd::MicroVMPhase::Ready,
+        pod_uid: Some("55555555-5555-4555-8555-555555555555".into()),
+        pod_ip: Some("127.0.0.1".into()),
+        guest_ready: true,
+        observed_generation: 2,
+        ..Default::default()
+    });
+
+    let agent_state = Arc::new(Mutex::new((ready_agent.clone(), 1_u64)));
+    let agent_gets = Arc::new(AtomicUsize::new(0));
+    let agent_patches = Arc::new(AtomicUsize::new(0));
+    let fail_agent = Arc::new(AtomicBool::new(false));
+    let state_handle = agent_state.clone();
+    let get_counter = agent_gets.clone();
+    let patch_counter = agent_patches.clone();
+    let fail_flag = fail_agent.clone();
+
+    let kube_service = tower::service_fn(move |request: Request<Body>| {
+        let state_handle = state_handle.clone();
+        let get_counter = get_counter.clone();
+        let patch_counter = patch_counter.clone();
+        let fail_flag = fail_flag.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            if path.contains("/secrets/") {
+                let body = serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "immutable": true,
+                    "data": {"token": "Zml4dHVyZS10b2tlbg=="}
+                });
+                return Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string().into_bytes()))
+                        .unwrap(),
+                );
+            }
+            if fail_flag.load(Ordering::SeqCst) {
+                return Ok(Response::builder()
+                    .status(503)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"apiVersion":"v1","kind":"Status","status":"Failure","message":"unavailable","code":503})
+                            .to_string()
+                            .into_bytes(),
+                    ))
+                    .unwrap());
+            }
+            if request.method() == http::Method::PATCH {
+                patch_counter.fetch_add(1, Ordering::SeqCst);
+                let patch: serde_json::Value =
+                    serde_json::from_slice(&request.into_body().collect_bytes().await.unwrap())
+                        .unwrap();
+                let mut guard = state_handle.lock().unwrap();
+                if let Some(annotations) = patch["metadata"]["annotations"].as_object() {
+                    for (key, value) in annotations {
+                        if let Some(text) = value.as_str() {
+                            guard
+                                .0
+                                .annotations_mut()
+                                .insert(key.clone(), text.to_owned());
+                        } else if value.is_null() {
+                            guard.0.annotations_mut().remove(key);
+                        }
+                    }
+                }
+                guard.1 += 1;
+                guard.0.metadata.resource_version = Some(guard.1.to_string());
+                let body = serde_json::to_vec(&guard.0).unwrap();
+                return Ok(Response::builder()
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap());
+            }
+            get_counter.fetch_add(1, Ordering::SeqCst);
+            let body = serde_json::to_vec(&state_handle.lock().unwrap().0).unwrap();
+            Ok(Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap())
+        }
+    });
+
+    let kube_client = Client::new(kube_service, "tengri");
+    let control = ControlPlane::new(
+        kube_client.clone(),
+        crate::grpc::ControlPlaneConfig {
+            identity: crate::identity::WorkloadIdentity::Fixture(port),
+            authorization: crate::authz::WorkspaceAuthorization::Fixture,
+            guest_authority: crate::guest::authorization::GuestAuthority::fixture(),
+            namespace: "tengri".into(),
+            default_image: format!("registry.example/nanoagent@sha256:{}", "b".repeat(64)),
+            architecture: crate::crd::MicroVMArchitecture::Amd64,
+            database: Arc::new(crate::control::Database::unconnected_fixture()),
+            auth: crate::auth::Authenticator::fixture("https://proompteng.ai".into()),
+            public_url: "https://tengri.example.test".into(),
+            preview_origin: crate::gateway::PreviewOrigin::parse(
+                "https://tengri-{session}.example.test".into(),
+                "https://tengri.example.test".into(),
+            )
+            .unwrap(),
+        },
+        crate::activity::ActivityTracker::new(kube_client, "tengri".into()),
+    )
+    .unwrap();
+
+    let mut principal = principal();
+    principal.context.workspace_uid = ready_agent.uid().unwrap();
+    principal.context.runtime_epoch = ready_agent.spec.runtime_epoch.clone();
+    let text_input = input();
+
+    // 1. Text-only preparation does ZERO Kube/guest I/O.
+    assert_eq!(
+        control.prepare_durable_run(&principal, &text_input).await,
+        State::Accepted
+    );
+    assert_eq!(agent_gets.load(Ordering::SeqCst), 0);
+    assert_eq!(agent_patches.load(Ordering::SeqCst), 0);
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 0);
+
+    // 2. Single pinned guest acquisition + handoff dispatches turn/start with 1 pinned_start_guest
+    // (1 GET + 1 pin PATCH) and 1 control admission on turn/start (1 GET + 1 activity PATCH).
+    let guest = control
+        .pin_durable_run(&principal, &text_input)
+        .await
+        .unwrap();
+    assert_eq!(agent_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(agent_patches.load(Ordering::SeqCst), 1);
+    let running = control
+        .dispatch_durable_run_with_guest(&principal, &text_input, Some(guest))
+        .await;
+    assert_eq!(
+        running,
+        State::Running {
+            turn_id: "turn-native-1".into()
+        }
+    );
+    assert_eq!(agent_gets.load(Ordering::SeqCst), 2);
+    assert_eq!(agent_patches.load(Ordering::SeqCst), 2);
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        agent_state
+            .lock()
+            .unwrap()
+            .0
+            .annotations()
+            .get(crate::activity::ACTIVE_RUN_ANNOTATION),
+        Some(&serde_json::to_string(&vec![text_input.id.clone()]).unwrap())
+    );
+
+    // 3. Simulated crash replay (cached guest absent) with unavailable guest enters NeedsReconciliation
+    // with ZERO duplicate turn/start calls, then reconciles by native receipt once available.
+    fail_agent.store(true, Ordering::SeqCst);
+    let uncertain = control
+        .dispatch_durable_run_with_guest(&principal, &text_input, None)
+        .await;
+    assert!(matches!(
+        uncertain,
+        State::NeedsReconciliation { turn_id: None, .. }
+    ));
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
+
+    fail_agent.store(false, Ordering::SeqCst);
+    let reconciled = control
+        .reconcile_durable_run(&principal, &text_input, &uncertain)
+        .await;
+    assert_eq!(
+        reconciled,
+        State::Succeeded {
+            turn_id: "turn-native-1".into()
+        }
+    );
+    assert_eq!(reconciles.load(Ordering::SeqCst), 1);
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
+
+    // 4. Image-bearing preparation still validates attachment revisions and rejects changed images.
+    let good_revision = format!("{:x}", Sha256::digest(b"original-image"));
+    let image_input = Input {
+        images: vec![Image {
+            path: "/workspace/.tengri-attachments/pic.png".into(),
+            revision: good_revision,
+        }],
+        ..input()
+    };
+    assert_eq!(
+        control.prepare_durable_run(&principal, &image_input).await,
+        State::Accepted
+    );
+    assert_eq!(file_reads.load(Ordering::SeqCst), 1);
+
+    *image_bytes.lock().unwrap() = b"tampered-image".to_vec();
+    assert_eq!(
+        control.prepare_durable_run(&principal, &image_input).await,
+        State::Rejected {
+            reason: "an accepted image is missing or changed".into()
+        }
+    );
+    assert_eq!(file_reads.load(Ordering::SeqCst), 2);
+
+    // 5. Automatic idle-sleep claim blocks pinning and prevents dispatch.
+    agent_state.lock().unwrap().0.annotations_mut().insert(
+        crate::activity::ACTIVE_RUN_ANNOTATION.into(),
+        "idle-sleep:committed".into(),
+    );
+    let blocked_input = input();
+    let blocked = match control.pin_durable_run(&principal, &blocked_input).await {
+        Ok(_) => panic!("idle-sleep claim must block run pinning"),
+        Err(state) => state,
+    };
+    assert!(matches!(blocked, State::WaitingForGuest { .. }));
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
 }
