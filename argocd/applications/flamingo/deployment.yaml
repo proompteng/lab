@@ -71,8 +71,6 @@ spec:
             - b12x
             - --engram-config
             - '{"cpu_offload":true}'
-            - --speculative-config
-            - '{"method":"mtp","num_speculative_tokens":3,"moe_backend":"b12x"}'
             - --max-num-seqs
             - "8"
             - --max-num-batched-tokens
