@@ -112,6 +112,60 @@ export const compressBacktestPass = (line: string) =>
         cause,
       }),
   })
+
+const passLogEncoding = 'gzip-members-json-lines-order-execution-deltas-v1'
+interface PassWithOrderHistory {
+  readonly brokerState: {
+    readonly orders: readonly {
+      readonly order: { readonly brokerOrderId: string }
+      readonly executions: readonly unknown[]
+    }[]
+  }
+}
+
+export const makeBacktestPassAppender = <E>(append: (bytes: Uint8Array) => Effect.Effect<void, E>) => {
+  const retained = new Map<string, { readonly count: number; readonly last: unknown }>()
+  return (pass: PassWithOrderHistory) =>
+    Effect.gen(function* () {
+      const orders = []
+      for (const entry of pass.brokerState.orders) {
+        const { order, executions } = entry
+        const prior = retained.get(order.brokerOrderId)
+        const executionStart = prior?.count ?? 0
+        // The broker copies its array on append and retains the immutable execution objects.
+        if (prior !== undefined && (executions.length < prior.count || executions[prior.count - 1] !== prior.last)) {
+          return yield* operationalError({
+            component: 'strategy',
+            operation: 'replay-pass',
+            message: `Execution history changed for ${order.brokerOrderId}`,
+          })
+        }
+        orders.push({ ...entry, executionStart, executions: executions.slice(executionStart) })
+      }
+      const line = yield* Effect.fromResult(
+        canonicalJsonV1Result({
+          ...pass,
+          schemaVersion: 'bayn.backtest-pass.v1',
+          brokerState: { ...pass.brokerState, orders },
+        }),
+      )
+      yield* append(yield* compressBacktestPass(line))
+      for (const { order, executions } of pass.brokerState.orders) {
+        if (executions.length > 0)
+          retained.set(order.brokerOrderId, { count: executions.length, last: executions.at(-1) })
+      }
+    }).pipe(
+      Effect.mapError((cause) =>
+        operationalError({
+          component: 'strategy',
+          operation: 'replay-pass',
+          message: 'Cannot retain execution pass',
+          cause,
+        }),
+      ),
+    )
+}
+
 const main = Effect.scoped(
   Effect.gen(function* () {
     const args = parseBacktestArgs(process.argv.slice(2))
@@ -184,24 +238,13 @@ const main = Effect.scoped(
       PersistedCapitalGrantStoreLive,
     ).pipe(Layer.provideMerge(base))
     const deadlineClock = yield* Clock.clockWith(Effect.succeed)
+    const recordPass = makeBacktestPassAppender((bytes) => fs.writeFile(passesPath, bytes, { flag: 'a' }))
     const execute = (liveProviders: ReplayInferenceProviders | null) =>
       runBacktest(
         prepared,
         args.arrivalsPath,
         databases,
-        (pass) =>
-          Effect.fromResult(canonicalJsonV1Result(pass)).pipe(
-            Effect.flatMap(compressBacktestPass),
-            Effect.flatMap((bytes) => fs.writeFile(passesPath, bytes, { flag: 'a' })),
-            Effect.mapError((cause) =>
-              operationalError({
-                component: 'strategy',
-                operation: 'replay-pass',
-                message: 'Cannot retain execution pass',
-                cause,
-              }),
-            ),
-          ),
+        recordPass,
         (call) =>
           inferenceWrite.withPermit(
             Effect.fromResult(canonicalJsonV1Result(call)).pipe(
@@ -257,7 +300,7 @@ const main = Effect.scoped(
         executableSha256: sha256(yield* fs.readFile(yield* path.fromFileUrl(new URL(import.meta.url)))),
         passLog: {
           file: 'passes.ndjson.gz',
-          encoding: 'gzip-members-json-lines',
+          encoding: passLogEncoding,
           sha256: passHash,
           records: report.schedule.passCount,
         },
