@@ -11,11 +11,15 @@ import { TestClock } from 'effect/testing'
 import { canonicalHashV1Result } from '@/src/hash'
 import { fixture } from '@/src/strategy/macro-etf-core/fixtures.test-support'
 import { parameters, universe } from '@/src/strategy/macro-etf-core/policy'
-import { BarAdjustment, Side, type Bar, type Position } from '@/tools/macro-canary-runner/alpaca'
+import { BarAdjustment, Side, type Bar, type OrderRequest, type Position } from '@/tools/macro-canary-runner/alpaca'
 import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
 import { limitCents, microsPerCent } from '@/tools/macro-canary-runner/planner'
 import { cashV3Rules, cashV3Start } from '@/tools/multi-account-daily-sleeves/cash-v3-targets'
-import { parseOptions, runMacroV3Shadow } from '@/tools/multi-account-daily-sleeves/run-macro-v3-rebalance'
+import {
+  macroV3OrderPrefix,
+  parseOptions,
+  runMacroV3Rebalance,
+} from '@/tools/multi-account-daily-sleeves/run-macro-v3-rebalance'
 import { buildScorecard } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 
 const accountId = '11111111-1234-4234-8123-000000000001'
@@ -63,6 +67,8 @@ const mock = (options: MockOptions = {}) => {
   const lastMidnight = timestamp(signalDate, '00:00')
   const end = timestamp(signalDate, '16:00')
   const calls: { url: URL; method: string }[] = []
+  const posts: OrderRequest[] = []
+  let orderCounter = 0
 
   const adjusted = () => {
     const series = new Map(universe.map((symbol) => [symbol, Array<Bar>()]))
@@ -93,8 +99,34 @@ const mock = (options: MockOptions = {}) => {
   const fetchMock: typeof fetch = Object.assign(
     async (input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> => {
       const url = new URL(input instanceof Request ? input.url : input)
-      const method = init?.method ?? 'GET'
+      const method = init?.method ?? (input instanceof Request ? input.method : 'GET')
       calls.push({ url, method })
+      if (url.pathname === '/v2/orders' && method === 'POST') {
+        expect(url.origin).toBe('https://paper-api.alpaca.markets')
+        const rawBody =
+          typeof init?.body === 'string'
+            ? init.body
+            : init?.body instanceof Uint8Array
+              ? new TextDecoder().decode(init.body)
+              : input instanceof Request
+                ? await input.clone().text()
+                : ''
+        const order = JSON.parse(rawBody) as OrderRequest
+        posts.push(order)
+        orderCounter += 1
+        return Response.json({
+          id: `22222222-1234-4234-8123-${String(orderCounter).padStart(12, '0')}`,
+          symbol: order.symbol,
+          client_order_id: order.client_order_id,
+          status: 'accepted',
+          side: order.side,
+          qty: order.qty,
+          type: order.type,
+          time_in_force: order.time_in_force,
+          limit_price: order.limit_price,
+          extended_hours: order.extended_hours,
+        })
+      }
       expect(method).toBe('GET')
       if (url.pathname === '/v2/stocks/bars') {
         expect(url.origin).toBe('https://data.alpaca.markets')
@@ -154,7 +186,7 @@ const mock = (options: MockOptions = {}) => {
   const run = (output: string, flags: readonly string[] = []) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(now))
-      return yield* runMacroV3Shadow(['--output', output, ...flags])
+      return yield* runMacroV3Rebalance(['--output', output, ...flags])
     }).pipe(
       Effect.scoped,
       Effect.provideService(FetchHttpClient.Fetch, fetchMock),
@@ -163,7 +195,7 @@ const mock = (options: MockOptions = {}) => {
       Effect.runPromiseExit,
     )
 
-  return { run, calls, signalDate, executionDate }
+  return { run, calls, posts, signalDate, executionDate }
 }
 
 const inDirectory = async (f: (directory: string) => Promise<void>) => {
@@ -188,7 +220,7 @@ const failure = <A, E>(exit: Exit.Exit<A, E>, message: string) => {
   expect(error).not.toContain(testSecret)
 }
 
-test('Macro V3 CLI enforces shadow-only mode and closed inputs', () => {
+test('Macro V3 CLI enforces paper-only mode, account confirmation, and closed inputs', () => {
   expect(Result.getOrThrow(parseOptions(['--output', 'v3.json']))).toEqual({
     mode: Mode.Shadow,
     tif: TimeInForce.Open,
@@ -216,8 +248,33 @@ test('Macro V3 CLI enforces shadow-only mode and closed inputs', () => {
     excludeSymbols: [],
     capitalBudgetCents: 1_000_000,
   })
+  expect(
+    Result.getOrThrow(
+      parseOptions([
+        '--output',
+        'v3.json',
+        '--mode',
+        'paper-submit',
+        '--confirm-paper-account',
+        accountId,
+        '--exclude-symbols',
+        '',
+        '--capital-budget-usd',
+        '10000',
+      ]),
+    ),
+  ).toEqual({
+    mode: Mode.PaperSubmit,
+    tif: TimeInForce.Open,
+    output: 'v3.json',
+    confirmPaperAccount: accountId,
+    excludeSymbols: [],
+    capitalBudgetCents: 1_000_000,
+  })
   for (const rejected of [
     ['--mode', 'paper-submit'],
+    ['--confirm-paper-account', accountId],
+    ['--mode', 'paper-submit', '--confirm-paper-account', 'not-a-uuid'],
     ['--mode', 'live'],
     ['--tif', 'gtc'],
     ['--capital-budget-usd', '0.00'],
@@ -297,7 +354,7 @@ test('Macro V3 off-cadence shadow run computes targets with zero planned orders 
     expect(receipt.allocation.targets.reduce((sum, row) => sum + row.weight, 0)).toBeCloseTo(1, 10)
 
     const unscoped = mock()
-    failure(await unscoped.run(join(dir, 'unscoped.json'), flags), 'require a verified isolated shadow account')
+    failure(await unscoped.run(join(dir, 'unscoped.json'), flags), 'require a verified isolated paper account')
     expect(unscoped.calls).toEqual([])
 
     const mismatched = mock({ scopedAccountId: 'ffffffff-ffff-ffff-ffff-ffffffffffff' })
@@ -306,6 +363,52 @@ test('Macro V3 off-cadence shadow run computes targets with zero planned orders 
       'Paper account ID does not match the expected account',
     )
     expect(await readdir(dir)).toEqual(['off-cadence.json'])
+  }))
+
+test('Macro V3 paper-submit verifies bound isolated account, submits paper orders, and writes a submission journal', () =>
+  inDirectory(async (dir) => {
+    const otherId = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
+    const wrongConfirm = mock({ scopedAccountId: accountId })
+    failure(
+      await wrongConfirm.run(join(dir, 'wrong.json'), [
+        '--mode',
+        'paper-submit',
+        '--confirm-paper-account',
+        otherId,
+        '--exclude-symbols',
+        '',
+        '--capital-budget-usd',
+        '10000',
+      ]),
+      'Isolated paper-submit requires --confirm-paper-account to match the bound sleeve account ID',
+    )
+    expect(wrongConfirm.posts).toEqual([])
+
+    const broker = mock({ scopedAccountId: accountId, positions: [bookPosition('SHY', 20)] })
+    const output = join(dir, 'v3-paper.json')
+    const receipt = success(
+      await broker.run(output, [
+        '--mode',
+        'paper-submit',
+        '--confirm-paper-account',
+        accountId,
+        '--exclude-symbols',
+        '',
+        '--capital-budget-usd',
+        '10000',
+      ]),
+    )
+    expect(receipt.mode).toBe(Mode.PaperSubmit)
+    expect(receipt.plan.orders.length).toBeGreaterThan(0)
+    expect(broker.posts).toEqual(receipt.plan.orders.map(({ request }) => request))
+
+    const journalName = `${macroV3OrderPrefix(accountId, broker.executionDate)}submissions.jsonl`
+    const journalLines = (await readFile(join(dir, journalName), 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { outcome: string })
+    expect(journalLines.length).toBe(receipt.plan.orders.length * 2)
+    expect(journalLines.filter((entry) => entry.outcome === 'acknowledged').length).toBe(receipt.plan.orders.length)
   }))
 
 test('Macro V3 preserves independent F4 and O1 review gates at session 268 (F4 due, O1 off-cadence) and session 254 (O1 due, F4 off-cadence)', () =>
