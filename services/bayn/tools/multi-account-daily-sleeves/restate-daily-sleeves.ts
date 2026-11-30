@@ -259,8 +259,13 @@ const executeDurablePaperSleeve = async (
   })
   // The broker may have accepted a dispatch before its history becomes visible to another invocation.
   if (prior !== null && prior.journal?.some(({ outcome }) => outcome === 'dispatching') === true) {
+    if (!planned.ok) {
+      const failed: SleeveReceiptRecord = { ...prior, ok: false, phase: 'failed', error: planned.error }
+      ctx.set(stateKey, failed)
+      return failed
+    }
     const priorSession = receiptSession(prior.receipt)
-    if (!planned.ok || priorSession === null || priorSession >= planned.window.executionDate) return prior
+    if (priorSession === null || priorSession >= planned.window.executionDate) return prior
   }
   if (!planned.ok) {
     const failed = mergeFailedSleeveRecord(prior, {

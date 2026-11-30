@@ -245,11 +245,11 @@ describe('BaynDailySleeves virtual object', () => {
 
     canaryPlanReadFailed = true
     const unreadable = await handlers.runSession(ctx as unknown as restate.ObjectContext)
-    expect(unreadable.canary).toEqual(result.canary)
+    expect(unreadable.canary).toEqual({ ...result.canary, error: 'Broker read unavailable' })
 
     canaryPlanReadFailed = false
     const repeated = await handlers.runSession(ctx as unknown as restate.ObjectContext)
-    expect(repeated.canary).toEqual(result.canary)
+    expect(repeated.canary).toEqual(unreadable.canary)
     expect(repeated.v3).toEqual(result.v3)
     expect(canarySubmitted).toEqual([canaryOrder1.client_order_id, canaryOrder2.client_order_id])
     expect(runCalls.filter(({ name }) => name.startsWith('submit-'))).toHaveLength(3)
