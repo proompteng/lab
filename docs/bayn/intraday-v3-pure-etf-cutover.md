@@ -71,8 +71,9 @@ PAPER authority to `OBSERVE / ACTIVE / BLOCKED_STRATEGY_PROTOCOL_CUTOVER`. Opera
 3. The old encrypted request is **not mounted** by v3; Kargo writes no mandate lineage without the corresponding
    environment field. Confirm migrations 0228 and 0229, new controller ownership, maximum/effective `OBSERVE`,
    kill `CLEAR` with no restriction, terminal predecessor work, exact reconciliation, and no unresolved mutations.
-   Record a v3 prepared baseline and a checkpoint observation under v3 (no broker entry in OBSERVE). Stop if
-   evidence is missing. A standalone health check is not proof of the cutover.
+   Verify the prior-session IEX coverage for QQQ and SMH with the configured baseline loader and broker regular-session
+   calendar. Stop the activation if coverage is incomplete. The native controller records a prepared baseline after
+   PAPER admits an execution cycle.
 
 ## Separate reviewed PAPER activation
 
@@ -134,8 +135,8 @@ Use the same broker account, sandbox identity and credential keys. Do not reuse 
    build lineage. Argo orders the Secret (-2), controller (-1), activation hook (0), and read-only status/feed (1).
 
 5. Require effective PAPER on the bound account, exact reconciliation, zero unresolved mutations, and advancing
-   controller evidence. On the first eligible session, inspect the actual v3 observation, order, fill-anchored
-   protection, close and posted accounting. Do not submit a test order. An unfilled session cannot establish the
-   fill or close behavior. If activation or protection fails, stop new exposure through the established reviewed
-   OBSERVE transition and reconcile residual orders/positions under the existing owner; do not restore v2
+   controller evidence. On the first eligible session, verify the native v3 baseline and checkpoint observation,
+   then inspect any order, fill-anchored protection, close and posted accounting. Do not submit a test order.
+   An unfilled session cannot establish the fill or close behavior. If activation or protection fails, stop new exposure
+   through the established reviewed OBSERVE transition and reconcile residual orders/positions under the existing owner; do not restore v2
    ciphertext alone or remove a controller holding positions.
