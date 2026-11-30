@@ -560,6 +560,27 @@ test('suppresses orders inside the absolute ten-point band and on non-review ses
     expect(next.signals.targetWeights).toEqual(first.signals.targetWeights)
     expect(next.plan.orders).toEqual([])
     expect(offDate.posts).toEqual([])
+
+    const bootstrapEmpty = mock({ prior: reviewIndex + 1, scopedAccountId: accountId })
+    const bootstrapped = verify(
+      await bootstrapEmpty.run(join(dir, 'bootstrap-empty.json'), [...paper, '--bootstrap-empty-book']),
+    )
+    expect(bootstrapped.signals.reviewDue).toBe(false)
+    expect(bootstrapped.plan.rebalanceDue).toBe(true)
+    expect(bootstrapped.plan.orders.length).toBeGreaterThan(0)
+    expect(bootstrapEmpty.posts).toEqual(bootstrapped.plan.orders.map(({ request }) => request))
+
+    const bootstrapFunded = mock({
+      prior: reviewIndex + 1,
+      scopedAccountId: accountId,
+      positions: [position('SHY', 10)],
+    })
+    const funded = verify(
+      await bootstrapFunded.run(join(dir, 'bootstrap-funded.json'), [...paper, '--bootstrap-empty-book']),
+    )
+    expect(funded.plan.rebalanceDue).toBe(false)
+    expect(funded.plan.orders).toEqual([])
+    expect(bootstrapFunded.posts).toEqual([])
   }))
 
 test('coexists without selling excluded inventory, caps sleeve/account gross and never spends pending sells', () =>
