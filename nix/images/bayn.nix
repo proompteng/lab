@@ -27,6 +27,7 @@ let
     "tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts"
     "tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts"
     "tools/multi-account-daily-sleeves/run-macro-v3-rebalance.ts"
+    "tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts"
     "tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts"
     "tools/reports/scorecard/bayn-daily-scorecard.ts"
   ] else [
@@ -203,6 +204,7 @@ let
     "rm services/bayn/dist/verify-build-contract.js"
   ] ++ map (command: "node services/bayn/dist/${command}.js --help") helpCommands ++ (if research then [
     "grep -F -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-research-server.js"
+    "grep -F -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-daily-sleeves-server.js"
   ] else [
     "node --check services/bayn/dist/market-projection-worker.js"
     "node --check services/bayn/dist/decision-construction-worker.js"
