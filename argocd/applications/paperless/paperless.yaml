@@ -13,7 +13,15 @@ data:
   PAPERLESS_DBPORT: "5432"
   PAPERLESS_PORT: "8000"
   PAPERLESS_ADMIN_USER: greg
-  PAPERLESS_ADMIN_MAIL: admin@paperless.local
+  PAPERLESS_ADMIN_MAIL: greg@proompteng.ai
+  PAPERLESS_APPS: allauth.socialaccount.providers.openid_connect
+  PAPERLESS_SOCIALACCOUNT_ALLOW_SIGNUPS: "true"
+  PAPERLESS_SOCIAL_AUTO_SIGNUP: "true"
+  PAPERLESS_SOCIAL_ACCOUNT_SYNC_GROUPS: "true"
+  PAPERLESS_SOCIAL_ACCOUNT_SYNC_GROUPS_CLAIM: groups
+  PAPERLESS_SOCIAL_ACCOUNT_SYNC_SUPERUSER_GROUP: platform-admins
+  PAPERLESS_SOCIAL_ACCOUNT_SYNC_STAFF_GROUP: platform-admins
+  PAPERLESS_SESSION_COOKIE_AGE: "2592000"
   PAPERLESS_TIME_ZONE: America/Los_Angeles
   PAPERLESS_TASK_WORKERS: "2"
   PAPERLESS_THREADS_PER_WORKER: "2"
@@ -138,6 +146,11 @@ spec:
                 secretKeyRef:
                   name: paperless-db-app
                   key: password
+            - name: PAPERLESS_SOCIALACCOUNT_PROVIDERS
+              valueFrom:
+                secretKeyRef:
+                  name: paperless-oidc
+                  key: PAPERLESS_SOCIALACCOUNT_PROVIDERS
           ports:
             - name: http
               containerPort: 8000

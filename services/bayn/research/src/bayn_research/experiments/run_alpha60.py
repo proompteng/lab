@@ -32,6 +32,7 @@ from bayn_research.experiments.alpha60_protocol import (
     WORKER_SECONDS,
     registration,
 )
+from bayn_research.experiments.layout import preregistration_path
 from bayn_research.experiments.run_alpha42 import PAGE_BYTES, allocate
 from bayn_research.experiments.run_alpha44 import (
     OUTPUTS,
@@ -53,7 +54,7 @@ ALPHA60 = replace(
     labels=LABELS,
     warmup=WARMUP,
     protocol=registration,
-    registration_path=ALPHA50.registration_path.with_name("alpha60.json"),
+    registration_path=preregistration_path(EXPERIMENT),
     runner_path=Path(__file__),
     local_sources=(ROOT / "scripts" / "alpha14-inputs.ts",),
     sources=tuple(

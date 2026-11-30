@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""Idempotently reconcile the proompteng platform realm without replacing user credentials."""
+
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+REALM_NAME = "platform"
+BROWSER_FLOW_ALIAS = "platform-browser"
+FORMS_SUBFLOW_ALIAS = "platform-forms"
+ADMIN_ROLE_NAME = "platform-admin"
+ADMIN_GROUP_NAME = "platform-admins"
+PRIMARY_USER = {
+    "username": "greg",
+    "email": "greg@proompteng.ai",
+    "emailVerified": True,
+    "firstName": "Greg",
+    "lastName": "Konush",
+    "enabled": True,
+}
+
+REALM_MANAGED_KEYS = (
+    "enabled",
+    "displayName",
+    "displayNameHtml",
+    "loginTheme",
+    "sslRequired",
+    "registrationAllowed",
+    "loginWithEmailAllowed",
+    "registrationEmailAsUsername",
+    "duplicateEmailsAllowed",
+    "editUsernameAllowed",
+    "resetPasswordAllowed",
+    "rememberMe",
+    "verifyEmail",
+    "bruteForceProtected",
+    "permanentLockout",
+    "maxFailureWaitSeconds",
+    "failureFactor",
+    "accessTokenLifespan",
+    "ssoSessionIdleTimeout",
+    "ssoSessionMaxLifespan",
+    "ssoSessionIdleTimeoutRememberMe",
+    "ssoSessionMaxLifespanRememberMe",
+    "clientSessionIdleTimeout",
+    "clientSessionMaxLifespan",
+    "offlineSessionIdleTimeout",
+    "accessCodeLifespan",
+    "accessCodeLifespanLogin",
+    "revokeRefreshToken",
+    "defaultSignatureAlgorithm",
+    "webAuthnPolicyRpEntityName",
+    "webAuthnPolicyRpId",
+    "webAuthnPolicySignatureAlgorithms",
+    "webAuthnPolicyAttestationConveyancePreference",
+    "webAuthnPolicyAuthenticatorAttachment",
+    "webAuthnPolicyResidentKey",
+    "webAuthnPolicyUserVerificationRequirement",
+    "webAuthnPolicyCreateTimeout",
+    "webAuthnPolicyAvoidSameAuthenticatorRegister",
+    "webAuthnPolicyPasswordlessRpEntityName",
+    "webAuthnPolicyPasswordlessRpId",
+    "webAuthnPolicyPasswordlessSignatureAlgorithms",
+    "webAuthnPolicyPasswordlessAttestationConveyancePreference",
+    "webAuthnPolicyPasswordlessAuthenticatorAttachment",
+    "webAuthnPolicyPasswordlessResidentKey",
+    "webAuthnPolicyPasswordlessUserVerificationRequirement",
+    "webAuthnPolicyPasswordlessCreateTimeout",
+    "webAuthnPolicyPasswordlessAvoidSameAuthenticatorRegister",
+    "webAuthnPolicyPasswordlessPasskeysEnabled",
+    "webAuthnPolicyPasswordlessMediation",
+    "eventsEnabled",
+    "eventsExpiration",
+    "adminEventsEnabled",
+    "adminEventsDetailsEnabled",
+)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def required_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise RuntimeError(f"Missing required environment variable {name}")
+    return value
+
+
+def build_protocol_mappers() -> list[dict]:
+    return [
+        {
+            "name": "groups",
+            "protocol": "openid-connect",
+            "protocolMapper": "oidc-group-membership-mapper",
+            "consentRequired": False,
+            "config": {
+                "claim.name": "groups",
+                "full.path": "false",
+                "id.token.claim": "true",
+                "access.token.claim": "true",
+                "userinfo.token.claim": "true",
+            },
+        },
+        {
+            "name": "realm-roles",
+            "protocol": "openid-connect",
+            "protocolMapper": "oidc-usermodel-realm-role-mapper",
+            "consentRequired": False,
+            "config": {
+                "claim.name": "realm_access.roles",
+                "jsonType.label": "String",
+                "multivalued": "true",
+                "id.token.claim": "true",
+                "access.token.claim": "true",
+                "userinfo.token.claim": "true",
+            },
+        },
+    ]
+
+
+def build_client_doc(spec: dict, secret: str) -> dict:
+    if len(secret) < 32:
+        raise RuntimeError(f"OIDC client secret for {spec['clientId']} is too short")
+    pkce_required = bool(spec.get("pkceRequired", False))
+    attributes = {
+        "pkce.code.challenge.required": "true" if pkce_required else "false",
+        "pkce.code.challenge.method": "S256" if pkce_required else "",
+        "use.refresh.tokens": "true",
+        "oauth2.device.authorization.grant.enabled": "false",
+    }
+    post_logout_uris = spec.get("postLogoutRedirectUris")
+    if post_logout_uris:
+        attributes["post.logout.redirect.uris"] = "##".join(post_logout_uris)
+    return {
+        "clientId": spec["clientId"],
+        "name": spec["name"],
+        "description": spec.get("description", ""),
+        "enabled": True,
+        "protocol": "openid-connect",
+        "publicClient": False,
+        "standardFlowEnabled": True,
+        "directAccessGrantsEnabled": False,
+        "implicitFlowEnabled": False,
+        "serviceAccountsEnabled": False,
+        "fullScopeAllowed": True,
+        "consentRequired": False,
+        "secret": secret,
+        "redirectUris": spec["redirectUris"],
+        "webOrigins": spec["webOrigins"],
+        "attributes": attributes,
+    }
+
+
+def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
+    """Create unified platform-browser flow supporting Passkeys (1Password + YubiKey) and password."""
+    flows = {
+        flow["alias"]: flow
+        for flow in request("GET", realm_path + "/authentication/flows", token)
+    }
+    if BROWSER_FLOW_ALIAS in flows:
+        existing_execs = request(
+            "GET",
+            realm_path + f"/authentication/flows/{BROWSER_FLOW_ALIAS}/executions",
+            token,
+        )
+        actual_requirements = {
+            (entry.get("providerId") or entry.get("displayName")): entry.get("requirement")
+            for entry in existing_execs
+            if entry.get("providerId") or entry.get("displayName")
+        }
+        expected_requirements = {
+            "auth-cookie": "ALTERNATIVE",
+            FORMS_SUBFLOW_ALIAS: "ALTERNATIVE",
+            "auth-username-password-form": "REQUIRED",
+        }
+        if len(existing_execs) == len(expected_requirements) and all(
+            actual_requirements.get(key) == req
+            for key, req in expected_requirements.items()
+        ):
+            return
+        # Rebuild stale or partial custom flow cleanly after temporarily switching browserFlow.
+        realm_doc = request("GET", realm_path, token)
+        if realm_doc.get("browserFlow") == BROWSER_FLOW_ALIAS:
+            realm_doc["browserFlow"] = "browser"
+            request("PUT", realm_path, token, realm_doc, expected=(204,))
+        flow_id = urllib.parse.quote(flows[BROWSER_FLOW_ALIAS]["id"], safe="")
+        request("DELETE", realm_path + f"/authentication/flows/{flow_id}", token, expected=(204,))
+
+    request(
+        "POST",
+        realm_path + "/authentication/flows",
+        token,
+        {
+            "alias": BROWSER_FLOW_ALIAS,
+            "description": "proompteng SSO with unified Passkeys (1Password and YubiKey) and password fallback",
+            "providerId": "basic-flow",
+            "topLevel": True,
+            "builtIn": False,
+        },
+        expected=(201,),
+    )
+
+    def add_exec(flow_alias: str, provider: str, requirement: str) -> None:
+        encoded = urllib.parse.quote(flow_alias, safe="")
+        request(
+            "POST",
+            realm_path + f"/authentication/flows/{encoded}/executions/execution",
+            token,
+            {"provider": provider},
+            expected=(201,),
+        )
+        execs = request(
+            "GET", realm_path + f"/authentication/flows/{encoded}/executions", token
+        )
+        target = next(
+            e for e in reversed(execs) if e.get("providerId") == provider
+        )
+        target["requirement"] = requirement
+        request(
+            "PUT",
+            realm_path + f"/authentication/flows/{encoded}/executions",
+            token,
+            target,
+            expected=(204,),
+        )
+
+    def add_subflow(parent_alias: str, subflow_alias: str, description: str, requirement: str) -> None:
+        encoded = urllib.parse.quote(parent_alias, safe="")
+        request(
+            "POST",
+            realm_path + f"/authentication/flows/{encoded}/executions/flow",
+            token,
+            {
+                "alias": subflow_alias,
+                "type": "basic-flow",
+                "provider": "registration-page-form",
+                "description": description,
+            },
+            expected=(201,),
+        )
+        execs = request(
+            "GET", realm_path + f"/authentication/flows/{encoded}/executions", token
+        )
+        target = next(
+            e for e in reversed(execs) if e.get("displayName") == subflow_alias
+        )
+        target["requirement"] = requirement
+        request(
+            "PUT",
+            realm_path + f"/authentication/flows/{encoded}/executions",
+            token,
+            target,
+            expected=(204,),
+        )
+
+    add_exec(BROWSER_FLOW_ALIAS, "auth-cookie", "ALTERNATIVE")
+    add_subflow(
+        BROWSER_FLOW_ALIAS,
+        FORMS_SUBFLOW_ALIAS,
+        "Passkey or password sign-in",
+        "ALTERNATIVE",
+    )
+    add_exec(FORMS_SUBFLOW_ALIAS, "auth-username-password-form", "REQUIRED")
+
+
+def bootstrap() -> None:
+    root = Path(__file__).resolve().parent
+    config = json.loads((root / "realm.json").read_text())
+
+    base = required_env("KEYCLOAK_ADMIN_URL").rstrip("/")
+    parsed = urllib.parse.urlsplit(base)
+    if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
+        raise RuntimeError("Invalid fixed administrator endpoint")
+
+    opener = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({}))
+
+    def request(method: str, path: str, token: str = "", data=None, form=None, expected=(200,)):
+        headers = {"Accept": "application/json"}
+        body = None
+        if data is not None:
+            body = json.dumps(data).encode()
+            headers["Content-Type"] = "application/json"
+        if form is not None:
+            body = urllib.parse.urlencode(form).encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(base + path, body, headers, method=method)
+        try:
+            with opener.open(req, timeout=15) as response:
+                status = response.status
+                payload = response.read(2_097_153)
+        except urllib.error.HTTPError as error:
+            if error.code == 404 and 404 in expected:
+                return None
+            # Responses can contain credentials or identity data. Never print raw payloads.
+            raise RuntimeError(
+                f"Keycloak {method} {path} failed with HTTP {error.code}"
+            ) from None
+        if status not in expected or len(payload) > 2_097_152:
+            raise RuntimeError(f"Unexpected Keycloak response status {status} on {method} {path}")
+        return json.loads(payload) if payload else None
+
+    token = None
+    for attempt in range(60):
+        try:
+            token = request(
+                "POST",
+                "/realms/master/protocol/openid-connect/token",
+                form={
+                    "client_id": "admin-cli",
+                    "grant_type": "password",
+                    "username": required_env("KEYCLOAK_ADMIN_USERNAME"),
+                    "password": required_env("KEYCLOAK_ADMIN_PASSWORD"),
+                },
+            )["access_token"]
+            break
+        except (RuntimeError, urllib.error.URLError):
+            if attempt == 59:
+                raise RuntimeError("Keycloak administrator login unavailable") from None
+            time.sleep(2)
+
+    realm_path = f"/admin/realms/{REALM_NAME}"
+    existing = request("GET", realm_path, token, expected=(200, 404))
+    if existing is None:
+        create_doc = {"realm": REALM_NAME}
+        for key in REALM_MANAGED_KEYS:
+            if key in config:
+                create_doc[key] = config[key]
+        request("POST", "/admin/realms", token, create_doc, expected=(201,))
+
+    # Ensure account & account-console remain enabled for self-service YubiKey / Passkey enrollment.
+    for builtin_client in ("account", "account-console"):
+        query = urllib.parse.urlencode({"clientId": builtin_client})
+        found = request("GET", realm_path + "/clients?" + query, token)
+        if found and not found[0].get("enabled", True):
+            cid = urllib.parse.quote(found[0]["id"], safe="")
+            doc = request("GET", realm_path + f"/clients/{cid}", token)
+            doc["enabled"] = True
+            request("PUT", realm_path + f"/clients/{cid}", token, doc, expected=(204,))
+
+    # Keep only unified Passkey enrollment enabled (covers both 1Password and YubiKey without PIN).
+    required_actions = request(
+        "GET", realm_path + "/authentication/required-actions", token
+    )
+    existing_actions = {action["alias"]: action for action in required_actions}
+    for alias, enabled, name in (
+        ("webauthn-register", False, "Webauthn Register"),
+        ("webauthn-register-passwordless", True, "Passkey (1Password / YubiKey)"),
+    ):
+        if alias in existing_actions:
+            action = dict(existing_actions[alias])
+            action["enabled"] = enabled
+            action["defaultAction"] = False
+            action["name"] = name
+            request(
+                "PUT",
+                realm_path + f"/authentication/required-actions/{urllib.parse.quote(alias, safe='')}",
+                token,
+                action,
+                expected=(204,),
+            )
+
+    # Reconcile browser flow, then apply realm settings + browserFlow binding.
+    reconcile_browser_flow(request, realm_path, token)
+    realm_doc = request("GET", realm_path, token)
+    for key in REALM_MANAGED_KEYS:
+        if key in config:
+            realm_doc[key] = config[key]
+    realm_doc["browserFlow"] = config["browserFlow"]
+    request("PUT", realm_path, token, realm_doc, expected=(204,))
+
+    # Ensure platform-admin realm role exists.
+    role = request(
+        "GET",
+        realm_path + f"/roles/{urllib.parse.quote(ADMIN_ROLE_NAME, safe='')}",
+        token,
+        expected=(200, 404),
+    )
+    if role is None:
+        request(
+            "POST",
+            realm_path + "/roles",
+            token,
+            {"name": ADMIN_ROLE_NAME, "description": "proompteng platform administrator"},
+            expected=(201,),
+        )
+        role = request(
+            "GET",
+            realm_path + f"/roles/{urllib.parse.quote(ADMIN_ROLE_NAME, safe='')}",
+            token,
+        )
+
+    # Ensure /platform-admins group exists and carries platform-admin role.
+    groups = request(
+        "GET",
+        realm_path + "/groups?" + urllib.parse.urlencode({"search": ADMIN_GROUP_NAME, "exact": "true"}),
+        token,
+    )
+    admin_group = next((g for g in groups if g.get("name") == ADMIN_GROUP_NAME), None)
+    if admin_group is None:
+        request(
+            "POST",
+            realm_path + "/groups",
+            token,
+            {"name": ADMIN_GROUP_NAME},
+            expected=(201,),
+        )
+        groups = request(
+            "GET",
+            realm_path + "/groups?" + urllib.parse.urlencode({"search": ADMIN_GROUP_NAME, "exact": "true"}),
+            token,
+        )
+        admin_group = next(g for g in groups if g.get("name") == ADMIN_GROUP_NAME)
+    group_id = urllib.parse.quote(admin_group["id"], safe="")
+    group_roles = request(
+        "GET", realm_path + f"/groups/{group_id}/role-mappings/realm", token
+    )
+    if not any(r.get("name") == ADMIN_ROLE_NAME for r in group_roles):
+        request(
+            "POST",
+            realm_path + f"/groups/{group_id}/role-mappings/realm",
+            token,
+            [{"id": role["id"], "name": role["name"]}],
+            expected=(204,),
+        )
+
+    # Ensure primary operator user exists without overwriting passwords or enrolled WebAuthn keys.
+    users = request(
+        "GET",
+        realm_path
+        + "/users?"
+        + urllib.parse.urlencode({"username": PRIMARY_USER["username"], "exact": "true"}),
+        token,
+    )
+    if users:
+        user_id = users[0]["id"]
+        user_doc = request(
+            "GET", realm_path + f"/users/{urllib.parse.quote(user_id, safe='')}", token
+        )
+        updated = False
+        for field in ("email", "emailVerified", "firstName", "lastName", "enabled"):
+            if user_doc.get(field) != PRIMARY_USER[field]:
+                user_doc[field] = PRIMARY_USER[field]
+                updated = True
+        if updated:
+            request(
+                "PUT",
+                realm_path + f"/users/{urllib.parse.quote(user_id, safe='')}",
+                token,
+                user_doc,
+                expected=(204,),
+            )
+    else:
+        request("POST", realm_path + "/users", token, PRIMARY_USER, expected=(201,))
+        users = request(
+            "GET",
+            realm_path
+            + "/users?"
+            + urllib.parse.urlencode({"username": PRIMARY_USER["username"], "exact": "true"}),
+            token,
+        )
+        user_id = users[0]["id"]
+
+    encoded_user_id = urllib.parse.quote(user_id, safe="")
+    credentials = request(
+        "GET", realm_path + f"/users/{encoded_user_id}/credentials", token
+    )
+    if not credentials:
+        request(
+            "PUT",
+            realm_path + f"/users/{encoded_user_id}/reset-password",
+            token,
+            {
+                "type": "password",
+                "value": required_env("PLATFORM_USER_PASSWORD"),
+                "temporary": False,
+            },
+            expected=(204,),
+        )
+
+    user_groups = request(
+        "GET", realm_path + f"/users/{encoded_user_id}/groups", token
+    )
+    if not any(g.get("id") == admin_group["id"] for g in user_groups):
+        request(
+            "PUT",
+            realm_path + f"/users/{encoded_user_id}/groups/{group_id}",
+            token,
+            expected=(204,),
+        )
+
+    user_roles = request(
+        "GET", realm_path + f"/users/{encoded_user_id}/role-mappings/realm", token
+    )
+    if not any(r.get("name") == ADMIN_ROLE_NAME for r in user_roles):
+        request(
+            "POST",
+            realm_path + f"/users/{encoded_user_id}/role-mappings/realm",
+            token,
+            [{"id": role["id"], "name": role["name"]}],
+            expected=(204,),
+        )
+
+    # Grant built-in realm-management:realm-admin so /platform-admins and greg can administer the platform realm.
+    rm_clients = request(
+        "GET",
+        realm_path + "/clients?" + urllib.parse.urlencode({"clientId": "realm-management"}),
+        token,
+    )
+    if rm_clients:
+        rm_client_id = urllib.parse.quote(rm_clients[0]["id"], safe="")
+        realm_admin_role = request(
+            "GET",
+            realm_path + f"/clients/{rm_client_id}/roles/realm-admin",
+            token,
+            expected=(200, 404),
+        )
+        if realm_admin_role is not None:
+            role_payload = [{"id": realm_admin_role["id"], "name": realm_admin_role["name"]}]
+            group_client_roles = request(
+                "GET",
+                realm_path + f"/groups/{group_id}/role-mappings/clients/{rm_client_id}",
+                token,
+            )
+            if not any(r.get("name") == "realm-admin" for r in group_client_roles):
+                request(
+                    "POST",
+                    realm_path + f"/groups/{group_id}/role-mappings/clients/{rm_client_id}",
+                    token,
+                    role_payload,
+                    expected=(204,),
+                )
+            user_client_roles = request(
+                "GET",
+                realm_path + f"/users/{encoded_user_id}/role-mappings/clients/{rm_client_id}",
+                token,
+            )
+            if not any(r.get("name") == "realm-admin" for r in user_client_roles):
+                request(
+                    "POST",
+                    realm_path + f"/users/{encoded_user_id}/role-mappings/clients/{rm_client_id}",
+                    token,
+                    role_payload,
+                    expected=(204,),
+                )
+
+    # Reconcile all OIDC clients, secrets, and groups/roles protocol mappers.
+    desired_mappers = build_protocol_mappers()
+    for client_spec in config["clients"]:
+        secret = required_env(client_spec["secretEnv"])
+        client_doc = build_client_doc(client_spec, secret)
+        query = urllib.parse.urlencode({"clientId": client_spec["clientId"]})
+        found = request("GET", realm_path + "/clients?" + query, token)
+        if found:
+            resource_id = found[0]["id"]
+            client_url = realm_path + f"/clients/{urllib.parse.quote(resource_id, safe='')}"
+            existing_client = request("GET", client_url, token)
+            existing_client.update(client_doc)
+            request("PUT", client_url, token, existing_client, expected=(204,))
+        else:
+            request("POST", realm_path + "/clients", token, client_doc, expected=(201,))
+            found = request("GET", realm_path + "/clients?" + query, token)
+            if not found:
+                raise RuntimeError(f"Failed to resolve created client {client_spec['clientId']}")
+            resource_id = found[0]["id"]
+            client_url = realm_path + f"/clients/{urllib.parse.quote(resource_id, safe='')}"
+
+        actual_secret = request("GET", client_url + "/client-secret", token).get("value")
+        if actual_secret != secret:
+            raise RuntimeError(
+                f"Client secret reconciliation failed for {client_spec['clientId']}"
+            )
+
+        mapper_url = client_url + "/protocol-mappers/models"
+        existing_mappers = request("GET", mapper_url, token)
+        by_name = {m["name"]: m for m in existing_mappers}
+        for wanted in desired_mappers:
+            if wanted["name"] in by_name:
+                current_mapper = dict(by_name[wanted["name"]])
+                current_mapper["protocol"] = wanted["protocol"]
+                current_mapper["protocolMapper"] = wanted["protocolMapper"]
+                current_mapper["consentRequired"] = wanted["consentRequired"]
+                current_mapper["config"] = wanted["config"]
+                mapper_id = urllib.parse.quote(current_mapper["id"], safe="")
+                request("PUT", mapper_url + f"/{mapper_id}", token, current_mapper, expected=(204,))
+            else:
+                request("POST", mapper_url, token, wanted, expected=(201,))
+
+    print(
+        f"Reconciled Keycloak {REALM_NAME} realm, WebAuthn/Passkey policies, user {PRIMARY_USER['username']}, "
+        f"and {len(config['clients'])} OIDC clients"
+    )
+
+
+if __name__ == "__main__":
+    bootstrap()

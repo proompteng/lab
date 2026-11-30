@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises'
 
 export const requiredTerms = [
-  'nvidia/Qwen3.8-Flash-Next-NVFP4',
+  'local-inference-lab/Qwen3.8-Flash-Next-NVFP4',
   'qwen38-flash-next-flamingo',
-  'fc694b54fb0174e0913e6adf86691ef85a4ead47',
+  '6c01ac378d22f6652c9f392c87700496eca8e5dc',
   'qwen3',
   'qwen3_coder',
   '262144',
@@ -19,6 +19,8 @@ export const requiredTerms = [
 ]
 
 export const forbiddenTerms = [
+  'nvidia/Qwen3.8-Flash-Next-NVFP4',
+  'fc694b54fb0174e0913e6adf86691ef85a4ead47',
   'nvidia/Qwen3.8-27B-NVFP4',
   'qwen38-flamingo',
   '482ca0f3832238542f8f5295dde86b5f22711d80',

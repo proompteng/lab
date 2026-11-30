@@ -61,22 +61,22 @@ from bayn_research.experiments.alpha60_protocol import (
     TEST_GROUPS,
     WARMUP,
 )
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, ontology_delta_path, receipt_path, report_path
 from bayn_research.experiments.ledger import ExperimentRecord, load_ledger, record_experiment
 from bayn_research.experiments.ontology_bridge import build_knowledge_delta
 from bayn_research.experiments.run_alpha60 import ALPHA60
 from bayn_research.models.alpha42_features import WARMUP as ALPHA50_WARMUP
 from bayn_research.playground.colab_runner import AUTO_ACCELERATORS, AUTO_SHAPES, CHUNK_BYTES
-from bayn_research.playground.dev_pack import ROOT, sha256_file
+from bayn_research.playground.dev_pack import sha256_file
 from bayn_research.validation.cpcv import deflated_sharpe_ratio, generate_cpcv_splits
 from bayn_research.validation.portfolio import performance
 
 FIVE = COSTS.index(5)
 PREFIX = f"bayn-research-results/{EXPERIMENT}"
-STEM = "alpha60-st-graph-transformer-gpu"
-REPORT = ROOT / "experiments" / "reports" / f"{STEM}.md"
-RECEIPT = ROOT / "experiments" / "receipts" / f"{STEM}.json"
-DELTA = REPORT.with_name("alpha60-ontology-delta.json")
-LEDGER = ROOT / "experiments" / "ledger.jsonl"
+REPORT = report_path(EXPERIMENT)
+RECEIPT = receipt_path(EXPERIMENT)
+DELTA = ontology_delta_path(EXPERIMENT)
+LEDGER = EXPERIMENTS_DIR / "ledger.jsonl"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -506,7 +506,7 @@ def append_review_receipts(formal, index):
                 ),
                 "searchTerm": "research_experiments",
                 "sources": [
-                    source + "experiments/preregistrations/alpha60.json",
+                    source + "src/bayn_research/experiments/alpha60_protocol.py",
                     source + "src/bayn_research/experiments/alpha60_training.py",
                 ],
             },
@@ -519,7 +519,7 @@ def append_review_receipts(formal, index):
                     "This development replay grants no execution authority."
                 ),
                 "searchTerm": "research_experiments",
-                "sources": [source + "experiments/preregistrations/alpha60.json"],
+                "sources": [source + "src/bayn_research/experiments/alpha60_protocol.py"],
             },
         ],
     )
