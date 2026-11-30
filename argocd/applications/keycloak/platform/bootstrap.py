@@ -508,6 +508,49 @@ def bootstrap() -> None:
             expected=(204,),
         )
 
+    # Grant built-in realm-management:realm-admin so /platform-admins and greg can administer the platform realm.
+    rm_clients = request(
+        "GET",
+        realm_path + "/clients?" + urllib.parse.urlencode({"clientId": "realm-management"}),
+        token,
+    )
+    if rm_clients:
+        rm_client_id = urllib.parse.quote(rm_clients[0]["id"], safe="")
+        realm_admin_role = request(
+            "GET",
+            realm_path + f"/clients/{rm_client_id}/roles/realm-admin",
+            token,
+            expected=(200, 404),
+        )
+        if realm_admin_role is not None:
+            role_payload = [{"id": realm_admin_role["id"], "name": realm_admin_role["name"]}]
+            group_client_roles = request(
+                "GET",
+                realm_path + f"/groups/{group_id}/role-mappings/clients/{rm_client_id}",
+                token,
+            )
+            if not any(r.get("name") == "realm-admin" for r in group_client_roles):
+                request(
+                    "POST",
+                    realm_path + f"/groups/{group_id}/role-mappings/clients/{rm_client_id}",
+                    token,
+                    role_payload,
+                    expected=(204,),
+                )
+            user_client_roles = request(
+                "GET",
+                realm_path + f"/users/{encoded_user_id}/role-mappings/clients/{rm_client_id}",
+                token,
+            )
+            if not any(r.get("name") == "realm-admin" for r in user_client_roles):
+                request(
+                    "POST",
+                    realm_path + f"/users/{encoded_user_id}/role-mappings/clients/{rm_client_id}",
+                    token,
+                    role_payload,
+                    expected=(204,),
+                )
+
     # Reconcile all OIDC clients, secrets, and groups/roles protocol mappers.
     desired_mappers = build_protocol_mappers()
     for client_spec in config["clients"]:
