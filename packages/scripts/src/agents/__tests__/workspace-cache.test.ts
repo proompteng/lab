@@ -1,4 +1,13 @@
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -190,6 +199,116 @@ describe('Agents workspace cache', () => {
           .filter((name) => name.startsWith('bun-cache.'))
           .sort(),
       ).toEqual(['bun-cache.0', 'bun-cache.1'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('prewarms uv-torch-cpu in alternating slots and isolates extra-cache failures from git and bun-cache', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agents-workspace-cache-extras-'))
+    try {
+      const upstream = join(dir, 'upstream')
+      const root = join(dir, 'cache')
+      const globalGit = join(dir, 'gitconfig')
+      const fakeBin = join(dir, 'fake-bin')
+      const uvLog = join(dir, 'uv-calls.log')
+      const failFlag = join(dir, 'fail-uv')
+      mkdirSync(fakeBin, { recursive: true })
+      const fakeUv = join(fakeBin, 'uv')
+      writeFileSync(
+        fakeUv,
+        `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> ${JSON.stringify(uvLog)}
+if [[ -f ${JSON.stringify(failFlag)} ]]; then
+  exit 1
+fi
+target=""
+spec=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--target" ]]; then
+    target="$2"
+    shift 2
+  else
+    spec="$1"
+    shift
+  fi
+done
+ver="\${spec#torch==}"
+mkdir -p "$target/torch"
+cat > "$target/torch/__init__.py" <<PY
+__version__ = "\${ver}"
+class cuda:
+    @staticmethod
+    def is_available():
+        return False
+PY
+`,
+      )
+      chmodSync(fakeUv, 0o755)
+
+      const env = {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+        BUN_INSTALL_CACHE_DIR: join(dir, 'runner-image-default-cache'),
+        GIT_CONFIG_GLOBAL: globalGit,
+        TMPDIR: dir,
+        GITHUB_TOKEN: 'fixture-token',
+      }
+      const run = (argv: string[], cwd = upstream) => Bun.spawnSync(argv, { cwd, env, stdout: 'pipe', stderr: 'pipe' })
+      const ok = (argv: string[], cwd?: string) => {
+        const result = run(argv, cwd)
+        expect(result.exitCode, result.stderr.toString()).toBe(0)
+        return result.stdout.toString().trim()
+      }
+      const refresh = ['bash', join(app, 'workspace-cache-refresh.sh'), root]
+
+      mkdirSync(join(upstream, 'services/memories'), { recursive: true })
+      mkdirSync(join(upstream, 'services/bayn/research'), { recursive: true })
+      writeFileSync(globalGit, `[url "file://${upstream}"]\n  insteadOf = https://github.com/proompteng/lab.git\n`)
+      ok(['git', 'init', '-b', 'main'])
+      writeFileSync(join(upstream, 'package.json'), JSON.stringify({ name: 'fixture', workspaces: ['services/*'] }))
+      writeFileSync(join(upstream, 'services/memories/package.json'), JSON.stringify({ name: 'memories' }))
+      writeFileSync(
+        join(upstream, 'services/bayn/research/uv.lock'),
+        'version = 1\n\n[[package]]\nname = "torch"\nversion = "2.15.0"\n',
+      )
+      ok(['bun', 'install', '--ignore-scripts', '--filter', 'memories'])
+      ok(['git', 'add', 'package.json', 'services', 'bun.lock'])
+      ok(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'initial'])
+
+      ok(refresh)
+      const torchLink = join(root, 'uv-torch-cpu')
+      const firstSlot = readlinkSync(torchLink)
+      expect(firstSlot).toBe('uv-torch-cpu.0')
+      const firstKey = readFileSync(join(torchLink, '.key'), 'utf8').trim()
+      expect(firstKey).toMatch(/^\d+\.\d+ 2\.15\.0 cpu$/)
+      expect(readFileSync(uvLog, 'utf8').trim().split('\n')).toHaveLength(1)
+
+      // Unchanged uv.lock must reuse the live slot without re-invoking uv.
+      ok(refresh)
+      expect(readlinkSync(torchLink)).toBe(firstSlot)
+      expect(readFileSync(uvLog, 'utf8').trim().split('\n')).toHaveLength(1)
+
+      // Bump torch version and force uv failure: refresh still exits 0 and preserves the previous slot.
+      writeFileSync(
+        join(upstream, 'services/bayn/research/uv.lock'),
+        'version = 1\n\n[[package]]\nname = "torch"\nversion = "2.16.0"\n',
+      )
+      ok(['git', 'add', 'services/bayn/research/uv.lock'])
+      ok(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'bump torch'])
+      writeFileSync(failFlag, '1')
+      ok(refresh)
+      expect(readlinkSync(torchLink)).toBe(firstSlot)
+      expect(readFileSync(join(torchLink, '.key'), 'utf8').trim()).toBe(firstKey)
+
+      // Clear uv failure: refresh publishes the new version into the alternate slot while retaining slot 0.
+      rmSync(failFlag)
+      ok(refresh)
+      const secondSlot = readlinkSync(torchLink)
+      expect(secondSlot).toBe('uv-torch-cpu.1')
+      expect(readFileSync(join(torchLink, '.key'), 'utf8').trim()).toMatch(/^\d+\.\d+ 2\.16\.0 cpu$/)
+      expect(readFileSync(join(root, firstSlot, '.key'), 'utf8').trim()).toBe(firstKey)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

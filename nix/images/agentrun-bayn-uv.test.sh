@@ -72,6 +72,7 @@ for old, new in {
     "@coreutils@": f"{root}/coreutils-bin",
     "@diffutils@": f"{root}/diffutils-bin",
     "@inputs@": f"{root}/inputs",
+    "@torch_cache_key@": "3.12 2.15.0 cpu",
 }.items():
     assert old in content, f"missing placeholder {old}"
     content = content.replace(old, new)
@@ -91,6 +92,7 @@ assert_eq() {
 }
 
 unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT UV_PYTHON PYTHONPATH
+export AGENTRUN_SHARED_CACHE_DIR="${tmp_dir}/empty-shared-cache"
 
 # 1. Classic --directory + --extra dev from repo root
 out="$(cd "${tmp_dir}/repo" && "${wrapper}" run --directory services/bayn/research --extra dev pytest tests -q)"
@@ -144,5 +146,19 @@ rmdir "${research_dir}/.venv"
 printf 'version = 2\n' > "${research_dir}/uv.lock"
 out="$(cd "${research_dir}" && "${wrapper}" run --extra dev pytest tests)"
 assert_eq "modified uv.lock fallback" "${out}" "FALLBACK_UV:run --extra dev pytest tests"
+cp "${tmp_dir}/inputs/uv.lock" "${research_dir}/uv.lock"
+
+# 10. Matching node-local CPU torch cache appends resolved site-packages to PYTHONPATH
+mkdir -p "${tmp_dir}/shared-cache/uv-torch-cpu.0/site-packages"
+printf '3.12 2.15.0 cpu\n' > "${tmp_dir}/shared-cache/uv-torch-cpu.0/.key"
+ln -sfn "uv-torch-cpu.0" "${tmp_dir}/shared-cache/uv-torch-cpu"
+torch_site_real="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${tmp_dir}/shared-cache/uv-torch-cpu.0/site-packages")"
+out="$(cd "${research_dir}" && AGENTRUN_SHARED_CACHE_DIR="${tmp_dir}/shared-cache" PYTHONPATH="/custom/lib" "${wrapper}" run --extra dev python -c "import torch")"
+assert_eq "matching shared cpu torch cache" "${out}" "BAKED_python:PWD=${research_dir}:PYTHONPATH=${research_dir}/src:/custom/lib:${torch_site_real}:ARGS=-c import torch"
+
+# 11. Mismatched shared CPU torch key is ignored cleanly
+printf '3.12 2.14.0 cpu\n' > "${tmp_dir}/shared-cache/uv-torch-cpu.0/.key"
+out="$(cd "${research_dir}" && AGENTRUN_SHARED_CACHE_DIR="${tmp_dir}/shared-cache" "${wrapper}" run --extra dev pytest tests)"
+assert_eq "mismatched shared cpu torch key ignored" "${out}" "BAKED_pytest:PWD=${research_dir}:PYTHONPATH=${research_dir}/src:ARGS=tests"
 
 printf 'PASS: agentrun-bayn-uv wrapper dispatch and fallback contract\n'

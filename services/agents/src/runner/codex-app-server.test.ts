@@ -1514,6 +1514,46 @@ describe('codex app-server runner adapter', () => {
     },
   )
 
+  it('symlinks shared ox-tools binaries into node_modules/.bin without clobbering existing workspace binaries', async () => {
+    const { dir, runPath, logPath } = await makeRunFiles()
+    const cwd = join(dir, 'lab')
+    const cacheRoot = join(dir, 'shared')
+    const oxSlot = join(cacheRoot, 'ox-tools.0')
+    await mkdir(join(oxSlot, 'node_modules/oxfmt/bin'), { recursive: true })
+    await mkdir(join(oxSlot, 'node_modules/oxlint/bin'), { recursive: true })
+    await writeFile(join(oxSlot, 'node_modules/oxfmt/bin/oxfmt'), '#!/usr/bin/env node\n')
+    await writeFile(join(oxSlot, 'node_modules/oxlint/bin/oxlint'), '#!/usr/bin/env node\n')
+    await symlink('ox-tools.0', join(cacheRoot, 'ox-tools'))
+    await writeFile(
+      runPath,
+      JSON.stringify({ vcs: { repository: 'proompteng/lab', cloneBaseUrl: 'https://github.com' } }),
+    )
+
+    await runCodexAppServerAdapter(
+      { provider: 'codex-runner', payloads: { eventFilePath: runPath }, artifacts: { logPath } },
+      { cwd, prompt: NORMALIZED_PROMPT },
+      {
+        sharedCachePath: cacheRoot,
+        runCommand: async (command, args) => {
+          if (command === 'git' && args[0] === 'checkout') {
+            await mkdir(join(cwd, 'node_modules/.bin'), { recursive: true })
+            await writeFile(join(cwd, 'node_modules/.bin/oxlint'), '#!/usr/bin/env node\n// workspace-local\n')
+          }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+        createClient: () => ({
+          runTurnStream: async () => ({ stream: makeStream(), turnId: 'turn-1', threadId: 'thread-1' }),
+        }),
+      },
+    )
+
+    const resolvedOxSlot = await realpath(oxSlot)
+    expect(await readlink(join(cwd, 'node_modules/.bin/oxfmt'))).toBe(
+      join(resolvedOxSlot, 'node_modules/oxfmt/bin/oxfmt'),
+    )
+    expect(await readFile(join(cwd, 'node_modules/.bin/oxlint'), 'utf8')).toContain('workspace-local')
+  })
+
   it('writes failed status and throws a typed input error when run payload JSON is invalid', async () => {
     const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, '{bad-json', 'utf8')

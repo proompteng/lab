@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createWriteStream } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readdir, realpath, rm, stat, statfs, symlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, stat, statfs, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { finished } from 'node:stream/promises'
@@ -795,6 +795,42 @@ const installWorkspaceContextDependencies = async (cwd: string, cacheRoot: strin
   return 'failed'
 }
 
+const SHARED_OX_TOOLS = ['oxfmt', 'oxlint'] as const
+
+const linkSharedOxTools = async (cwd: string, cacheRoot: string): Promise<void> => {
+  let oxRoot: string
+  try {
+    oxRoot = await realpath(join(cacheRoot, 'ox-tools'))
+  } catch {
+    return
+  }
+  const available: { name: string; target: string }[] = []
+  for (const name of SHARED_OX_TOOLS) {
+    const target = join(oxRoot, 'node_modules', name, 'bin', name)
+    try {
+      const info = await stat(target)
+      if (info.isFile()) available.push({ name, target })
+    } catch {
+      // Missing binary in the shared cache is non-fatal.
+    }
+  }
+  if (available.length === 0) return
+  try {
+    const binDir = join(cwd, 'node_modules', '.bin')
+    await mkdir(binDir, { recursive: true })
+    for (const { name, target } of available) {
+      const linkPath = join(binDir, name)
+      const exists = await lstat(linkPath).then(
+        () => true,
+        () => false,
+      )
+      if (!exists) await symlink(target, linkPath)
+    }
+  } catch {
+    // Linking shared formatter/linter tools is best-effort and must never fail startup.
+  }
+}
+
 export const prepareRunnerWorkspace = async (
   adapter: Pick<CodexAppServerAdapterConfig, 'cwd'>,
   runPayload: AgentRunPayload,
@@ -821,6 +857,7 @@ export const prepareRunnerWorkspace = async (
     if (vcs.repository === LAB_REPOSITORY && isGitHubCloneBaseUrl(vcs.cloneBaseUrl)) {
       const bunStarted = performance.now()
       reportStartupPhase('bun_bootstrap', bunStarted, await installWorkspaceContextDependencies(cwd, cacheRoot, runner))
+      await linkSharedOxTools(cwd, cacheRoot)
     }
     return
   }
