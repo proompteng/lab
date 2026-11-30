@@ -170,7 +170,6 @@ extraInitContainers: |
         python - <<'PY'
         import json
         import os
-        import uuid
         from pathlib import Path
         from urllib.parse import parse_qs, unquote, urlparse
 
@@ -253,38 +252,17 @@ extraInitContainers: |
             passfile_path.chmod(0o600)
 
         db_path = Path('/var/lib/pgadmin/pgadmin4.db')
-        if db_path.exists():
+        managed_names = [server['Name'] for server in servers.values()]
+        if db_path.exists() and managed_names:
             import sqlite3
             conn = sqlite3.connect(db_path)
             cur = conn.cursor()
+            placeholders = ', '.join('?' for _ in managed_names)
             cur.execute(
-                'update server set connection_params = ?, shared = 1, shared_username = coalesce(shared_username, username)',
-                (json.dumps({'passfile': passfile_name}),),
+                f'update server set connection_params = ?, shared = 1, shared_username = coalesce(shared_username, username) '
+                f'where name in ({placeholders}) and servergroup_id in (select id from servergroup where name = ?)',
+                (json.dumps({'passfile': passfile_name}), *managed_names, 'CNPG'),
             )
-            row = cur.execute(
-                'select id from "user" where username = ? and auth_source = ?',
-                (user_email, 'oauth2'),
-            ).fetchone()
-            if row is None:
-                cur.execute(
-                    'insert into "user" (email, password, active, username, auth_source, fs_uniquifier, locked, login_attempts) '
-                    'values (?, NULL, 1, ?, ?, ?, 0, 0)',
-                    (user_email, user_email, 'oauth2', uuid.uuid4().hex),
-                )
-                oauth_user_id = cur.lastrowid
-            else:
-                oauth_user_id = row[0]
-            cur.execute('delete from roles_users where user_id = ?', (oauth_user_id,))
-            cur.execute('insert into roles_users (user_id, role_id) values (?, 1)', (oauth_user_id,))
-            has_group = cur.execute(
-                'select 1 from servergroup where user_id = ? and name = ?',
-                (oauth_user_id, 'Servers'),
-            ).fetchone()
-            if has_group is None:
-                cur.execute(
-                    'insert into servergroup (user_id, name) values (?, ?)',
-                    (oauth_user_id, 'Servers'),
-                )
             conn.commit()
             conn.close()
 
@@ -300,4 +278,48 @@ extraInitContainers: |
         mountPath: /var/lib/pgadmin
       - name: cnpg-app-secrets
         mountPath: /etc/pgadmin/secrets
+        readOnly: true
+  - name: pgadmin-oidc-admin
+    image: {{ include "pgadmin.image" . | quote }}
+    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    env:
+      - name: PGADMIN_DEFAULT_EMAIL
+        value: {{ .Values.env.email | quote }}
+      - name: PGADMIN_DEFAULT_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: {{ .Values.existingSecret | quote }}
+            key: password
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        printf "LOG_FILE = '/dev/null'\n" > /pgadmin4/config_distro.py
+        if [ ! -f /var/lib/pgadmin/pgadmin4.db ]; then
+          export PGADMIN_SETUP_EMAIL="$PGADMIN_DEFAULT_EMAIL"
+          export PGADMIN_SETUP_PASSWORD="$PGADMIN_DEFAULT_PASSWORD"
+          /venv/bin/python3 /pgadmin4/setup.py setup-db
+        fi
+        /venv/bin/python3 /pgadmin4/setup.py add-external-user \
+          "$PGADMIN_DEFAULT_EMAIL" \
+          --auth-source oauth2 \
+          --email "$PGADMIN_DEFAULT_EMAIL" \
+          --admin \
+          --active
+        /venv/bin/python3 /pgadmin4/setup.py update-external-user \
+          "$PGADMIN_DEFAULT_EMAIL" \
+          --auth-source oauth2 \
+          --email "$PGADMIN_DEFAULT_EMAIL" \
+          --admin \
+          --active
+    volumeMounts:
+      - name: pgadmin-data
+        mountPath: /var/lib/pgadmin
+      - name: pgadmin-oidc-config
+        mountPath: /pgadmin4/config_local.py
+        subPath: config_local.py
+        readOnly: true
+      - name: pgadmin-oidc
+        mountPath: /etc/pgadmin/oidc
         readOnly: true
