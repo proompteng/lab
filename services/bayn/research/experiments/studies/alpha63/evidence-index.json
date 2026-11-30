@@ -1,0 +1,32 @@
+{
+  "schema": "bayn.research.alpha63.input-readback.v1",
+  "experiment": "ALPHA-63",
+  "evidence_kind": "verified-development-study",
+  "source_git_commit": "304ef6cc819fc94b84f28e7e493e79759d0bb16d",
+  "dev_scope": {
+    "first": "2016-01-04",
+    "last": "2023-12-29",
+    "sessions": 2012,
+    "stocks": 138,
+    "conditioning_etfs": 23,
+    "original_filing_issuers": 138,
+    "crypto_observations": 0,
+    "sealed_looks": 0
+  },
+  "preregistered_inputs": {
+    "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/868275c99baf3c987e818d426bedf883dd59c8b7cf03c2c43bd16d902feaaf2f.preregistered-inputs.json",
+    "sha256": "868275c99baf3c987e818d426bedf883dd59c8b7cf03c2c43bd16d902feaaf2f",
+    "bytes": 17321
+  },
+  "cuda_input_bundle": {
+    "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/e2641b4a8ab0babc988bcf8c02eb320109cd77da4b14b214127529d34ebc6fb1.cuda-inputs.zip",
+    "sha256": "e2641b4a8ab0babc988bcf8c02eb320109cd77da4b14b214127529d34ebc6fb1",
+    "bytes": 7871848
+  },
+  "superseded_cuda_input_sha256": "43e02709a651b3171a8d35c9d2caeb52da5ededb91a0b20e033b537bd9dc14fd",
+  "result_artifact_index": {
+    "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-63/5df2b90249d4f06651e2eefd96271373b1b3dd024dd41d87371e5a25ca60eacc.artifact-index.json",
+    "sha256": "5df2b90249d4f06651e2eefd96271373b1b3dd024dd41d87371e5a25ca60eacc",
+    "bytes": 2992
+  }
+}

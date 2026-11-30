@@ -1,0 +1,17 @@
+{
+  "changes": [
+    {
+      "description": "Evaluate a distributional tranche policy on frozen development data before inferring diversification. Test stress and return correlations separately from the hard target projection. Compare a fixed dynamic policy against both standalone and matched peer-containing MetaAllocator controls.",
+      "key": "alpha63-distributional-tranche-control",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/55eccbc12adc7f2f8d4c2c731e739c3632e62aa1/services/bayn/research/experiments/studies/alpha63/preregistration.json"
+      ]
+    }
+  ],
+  "referencedTables": ["public.research_experiments"],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "304ef6cc819fc94b84f28e7e493e79759d0bb16d",
+  "verificationNote": "ALPHA-63 on NVIDIA L4 passed 4/14 canonical gates. The fixed dynamic arm's matched shadow lift was -1.807432278 bp/year standalone and -8.567881639 bp/year incrementally alongside both peers. Independent ETF, Macro V3 and filing target prefixes each passed 10 of 23. Elapsed CUDA time did not establish sustained Tensor Core saturation. These are development observations in OBSERVE with no sealed looks."
+}
