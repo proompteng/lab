@@ -36,10 +36,8 @@ resources:
 - bayn-audit-ro-db-sealedsecret.yaml
 - bayn-research-authority-sealedsecret.yaml
 - research-worker.yaml
-- macro-daily-sleeves-receipts.yaml
-- macro-daily-sleeves-cronjob.yaml
-- daily-scorecard-cronjob.yaml
-- daily-jobs-networkpolicy.yaml
+- daily-sleeves-worker.yaml
+- daily-sleeves-networkpolicy.yaml
 - opencode-retained-state.yaml
 - research-networkpolicy.yaml
 - auto-ontology-networkpolicy.yaml
@@ -56,10 +54,10 @@ configMapGenerator:
 images:
 - name: bayn-broker-feed
   newName: registry.ide-newton.ts.net/lab/bayn-broker-feed
-  digest: sha256:07c8867792069942040cb4c04b639d3266050c5e2c1eb06d32fa96b4c01eed41
+  digest: sha256:6f2ee3bd92fd666845da1e434fb6e3aaa4fe2fd66bb963850ee4d3b3b6f89db0
 - name: bayn-main
   newName: registry.ide-newton.ts.net/lab/bayn
-  digest: sha256:cc0dd6c5af3bbbecde15cb6f8449d95ef29d5a961ba3ee719db839b6a274cfa6
+  digest: sha256:f54e9c7ef4db41bbde693659944d3d1c47db21d749c07d98cf0552f84c74c9cd
 - name: bayn-research
   newName: registry.ide-newton.ts.net/lab/bayn-research
-  digest: sha256:ba070c2f9d1e7a0fedfda59cedde36a0d9a8fed1c0f9b978230b574bd1e5c160
+  digest: sha256:cc087691bd6d2361851aca5edc3aa0de4842127390842c44a59868f26d5b5aa0
