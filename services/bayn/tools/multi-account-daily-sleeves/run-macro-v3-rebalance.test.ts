@@ -409,6 +409,46 @@ test('Macro V3 paper-submit verifies bound isolated account, submits paper order
       .map((line) => JSON.parse(line) as { outcome: string })
     expect(journalLines.length).toBe(receipt.plan.orders.length * 2)
     expect(journalLines.filter((entry) => entry.outcome === 'acknowledged').length).toBe(receipt.plan.orders.length)
+
+    // Off-cadence empty book with --bootstrap-empty-book deploys the carried F4+O1 book immediately,
+    // while an already-invested book stays idle off-cadence.
+    const emptyOffCadence = mock({ count: 267, scopedAccountId: accountId, positions: [] })
+    const bootstrapped = success(
+      await emptyOffCadence.run(join(dir, 'v3-bootstrap.json'), [
+        '--mode',
+        'paper-submit',
+        '--confirm-paper-account',
+        accountId,
+        '--bootstrap-empty-book',
+        '--exclude-symbols',
+        '',
+        '--capital-budget-usd',
+        '10000',
+      ]),
+    )
+    expect(bootstrapped.allocation.f4ReviewDue).toBe(false)
+    expect(bootstrapped.allocation.o1ReviewDue).toBe(false)
+    expect(bootstrapped.plan.rebalanceDue).toBe(true)
+    expect(bootstrapped.plan.orders.length).toBeGreaterThan(0)
+    expect(emptyOffCadence.posts).toEqual(bootstrapped.plan.orders.map(({ request }) => request))
+
+    const investedOffCadence = mock({ count: 267, scopedAccountId: accountId, positions: [bookPosition('SHY', 20)] })
+    const heldOffCadence = success(
+      await investedOffCadence.run(join(dir, 'v3-invested-off-cadence.json'), [
+        '--mode',
+        'paper-submit',
+        '--confirm-paper-account',
+        accountId,
+        '--bootstrap-empty-book',
+        '--exclude-symbols',
+        '',
+        '--capital-budget-usd',
+        '10000',
+      ]),
+    )
+    expect(heldOffCadence.plan.rebalanceDue).toBe(false)
+    expect(heldOffCadence.plan.orders).toEqual([])
+    expect(investedOffCadence.posts).toEqual([])
   }))
 
 test('Macro V3 preserves independent F4 and O1 review gates at session 268 (F4 due, O1 off-cadence) and session 254 (O1 due, F4 off-cadence)', () =>
