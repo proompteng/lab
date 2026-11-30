@@ -97,7 +97,14 @@ spec:
               value: read-only
             - name: BAYN_CAPITAL_AUTHORITY
               value: none
-            # The v2 ciphertext is retained but not mounted. Enable only with the reviewed v3 PAPER mandate.
+            - name: BAYN_CAPITAL_ACTIVATION_REQUEST
+              valueFrom:
+                secretKeyRef:
+                  name: bayn-alpaca-auth
+                  key: capital-activation-request
+                  optional: true
+            - name: BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE
+              value: "{}"
             - name: BAYN_BROKER_PROVIDER
               value: alpaca
             - name: BAYN_BROKER_ENVIRONMENT
