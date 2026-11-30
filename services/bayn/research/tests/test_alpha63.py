@@ -9,37 +9,43 @@ import os
 import sqlite3
 import zipfile
 from dataclasses import replace
+from importlib.util import find_spec
 from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
 
 from bayn_research.data.alpha34_equities import DEV_END, DEV_START, SESSIONS, STOCKS
 from bayn_research.playground.colab_runner import ColabFailure
 from bayn_research.playground.dev_pack import sha256_file
 from bayn_research.studies.alpha63.alpha63_colab import resume_execution
-from bayn_research.studies.alpha63.alpha63_distribution import (
-    DistributionPolicy,
-    bounded_decay,
-    distribution_loss,
-    growth_loss,
-    quantile_rule,
-)
 from bayn_research.studies.alpha63.alpha63_inputs import Inputs, features, load_market
 from bayn_research.studies.alpha63.alpha63_protocol import AUDIT_LIMITS, ETFS, LABELS, MIN_MATURITY_GAP, SEEDS, WARMUP
 from bayn_research.studies.alpha63.alpha63_run import STUDY, write_panel
-from bayn_research.studies.alpha63.alpha63_training import (
-    HOLD,
-    DeviceRows,
-    Trainer,
-    fit_days,
-    fit_mask,
-    plan,
-    tranche_book,
-    windows,
-)
-from bayn_research.studies.alpha63.alpha63_worker import Builders
+
+HAS_TORCH = find_spec("torch") is not None
+requires_torch = pytest.mark.skipif(not HAS_TORCH, reason="requires the optional PyTorch dependency")
+if HAS_TORCH:
+    import torch
+
+    from bayn_research.studies.alpha63.alpha63_distribution import (
+        DistributionPolicy,
+        bounded_decay,
+        distribution_loss,
+        growth_loss,
+        quantile_rule,
+    )
+    from bayn_research.studies.alpha63.alpha63_training import (
+        HOLD,
+        DeviceRows,
+        Trainer,
+        fit_days,
+        fit_mask,
+        plan,
+        tranche_book,
+        windows,
+    )
+    from bayn_research.studies.alpha63.alpha63_worker import Builders
 
 
 @pytest.fixture(scope="module")
@@ -94,6 +100,25 @@ def test_lossless_wire_panel_keeps_original_array_bytes(tmp_path):
             assert archive[name].tobytes() == expected.tobytes()
 
 
+def test_observed_daily_turnover_binds_zero_fee_and_is_required_for_new_captures():
+    from bayn_research.studies.alpha63.alpha63_formal import ZERO_FEE, pooled_daily_turnover
+    from bayn_research.studies.alpha63.alpha63_protocol import CADENCE, COSTS
+
+    daily = np.array([[0.01, 0.03, 0.0], [0.02, 0.0, 0.04], [0.03, 0.04, 0.05]], dtype="<f4")
+    annual = 252 * daily.astype(np.float64).mean(axis=-1)
+    phases = np.zeros((len(LABELS), CADENCE, len(COSTS)))
+    phases[:, :, ZERO_FEE] = annual[:, None]
+    lanes = daily.view(np.uint8).reshape(*daily.shape, 4).swapaxes(-1, -2)
+    archive = {"pooled_daily_turnover_f32_lanes": lanes}
+    np.testing.assert_array_equal(pooled_daily_turnover(archive, phases, 3, required=True), daily)
+    assert pooled_daily_turnover({}, phases, 3, required=False) is None
+    with pytest.raises(ValueError, match="missing observed daily turnover"):
+        pooled_daily_turnover({}, phases, 3, required=True)
+    with pytest.raises(ValueError, match="zero-fee turnover"):
+        pooled_daily_turnover(archive, phases + 1, 3, required=True)
+
+
+@requires_torch
 def test_future_market_macro_and_filing_changes_preserve_feature_prefix(panel):
     inputs, quality = panel
     p = WARMUP + 95
@@ -112,6 +137,7 @@ def test_future_market_macro_and_filing_changes_preserve_feature_prefix(panel):
         assert a[p:].tobytes() != b[p:].tobytes(), name
 
 
+@requires_torch
 def test_expanding_fit_excludes_any_unadmitted_mark_and_immature_label(panel):
     inputs, _ = panel
     review = np.ones(len(inputs.dates) - WARMUP, dtype=bool)
@@ -127,6 +153,7 @@ def test_expanding_fit_excludes_any_unadmitted_mark_and_immature_label(panel):
         assert set(a) < set(b)
 
 
+@requires_torch
 def test_batch_upload_preserves_seeded_trajectory_order():
     starts = np.arange(252, 295)
     for seed in SEEDS:
@@ -136,6 +163,7 @@ def test_batch_upload_preserves_seeded_trajectory_order():
     assert fit_days(starts, SEEDS[0], 21, 2).tobytes() != fit_days(starts, SEEDS[1], 21, 2).tobytes()
 
 
+@requires_torch
 def test_original_fit_queue_reuses_mature_checkpoints_across_masks(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -164,6 +192,7 @@ def test_original_fit_queue_reuses_mature_checkpoints_across_masks(tmp_path, mon
     assert len(trainer.refs) == len(trainer.fit_details) == len(LABELS)
 
 
+@requires_torch
 def test_quantile_head_decay_and_objective_are_differentiable():
     torch.set_num_threads(2)
     torch.manual_seed(63)
@@ -184,6 +213,7 @@ def test_quantile_head_decay_and_objective_are_differentiable():
     assert all(g.isfinite().all() and g.abs().sum() > 0 for g in grad)
 
 
+@requires_torch
 def test_reused_quantile_rule_preserves_masked_pinball_and_crps():
     quantiles = torch.zeros((1, 2, 9))
     rule = quantile_rule(quantiles.device)
@@ -193,6 +223,7 @@ def test_reused_quantile_rule_preserves_masked_pinball_and_crps():
     torch.testing.assert_close(distribution_loss(quantiles, -target, observed, rule), torch.tensor(3.0))
 
 
+@requires_torch
 def test_overlap_is_same_phase_and_hard_audited(panel):
     inputs, quality = panel
     rows = DeviceRows(inputs, quality, torch.device("cpu"))
@@ -218,6 +249,7 @@ def test_overlap_is_same_phase_and_hard_audited(panel):
     assert bool(gradient.isfinite().all()) and gradient.abs().sum() > 0
 
 
+@requires_torch
 def test_device_repair_matches_fp64_reference_at_exact_risk_boundary(panel):
     pytest.importorskip("triton")
     if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
@@ -242,11 +274,13 @@ def test_device_repair_matches_fp64_reference_at_exact_risk_boundary(panel):
     assert all(audit[name] <= limit for name, limit in AUDIT_LIMITS.items())
 
 
+@requires_torch
 def test_cpu_training_is_refused(tmp_path):
     with pytest.raises(ValueError, match="CPU fallback is forbidden"):
         Trainer(tmp_path / "states", torch.device("cpu"), torch.float16)
 
 
+@requires_torch
 def test_book_prefix_uses_full_projection_shape_without_future_inputs(panel, monkeypatch):
     inputs, quality = panel
     torch.set_num_threads(2)
@@ -272,6 +306,7 @@ def test_book_prefix_uses_full_projection_shape_without_future_inputs(panel, mon
     assert actual.numpy().tobytes() == expected[:cut].numpy().tobytes()
 
 
+@requires_torch
 def test_maturity_mask_keeps_one_row_per_decision_through_quote_gaps(panel):
     inputs, quality = panel
     rows = DeviceRows(inputs, quality, torch.device("cpu"))
@@ -416,6 +451,39 @@ def test_result_receipt_binds_actual_archive_and_members(tmp_path):
     (tmp_path / "gpu.json").write_bytes(b"changed")
     with pytest.raises(ValueError, match="do not bind"):
         verify_archive(tmp_path, transport)
+
+
+def test_new_capture_uses_shared_cuda_transport_verification(tmp_path):
+    from bayn_research.playground.colab_runner import CHUNK_BYTES
+    from bayn_research.studies.alpha63.alpha63_formal import verified_capture
+
+    gpu = {"cuda": True, "cuda_version": "13.0", "device": "NVIDIA A100-SXM4-40GB"}
+    canonical = {"experiment_id": "ALPHA-63"}
+    (tmp_path / "gpu.json").write_text(json.dumps(gpu))
+    (tmp_path / "canonical.json").write_text(json.dumps(canonical))
+    for name in ("phases.npz", "progress.log"):
+        (tmp_path / name).write_bytes(name.encode())
+    result = tmp_path / "result.zip"
+    with zipfile.ZipFile(result, "w", compression=zipfile.ZIP_LZMA) as archive:
+        for name in STUDY.outputs:
+            archive.write(tmp_path / name, name)
+    transport = {
+        "chunk_bytes": CHUNK_BYTES,
+        "lease_minutes": 60,
+        "poll_seconds": 60,
+        "runtimes_after_cleanup": [],
+        "download_seconds": 1.0,
+        "result_bytes": result.stat().st_size,
+        "result_sha256": sha256_file(result),
+        "runtime_spec": {"accelerator": "A100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"},
+        "files": {name: sha256_file(tmp_path / name) for name in STUDY.outputs},
+    }
+    receipt = tmp_path / "transport.json"
+    receipt.write_text(json.dumps(transport))
+    assert verified_capture(tmp_path) == (transport, gpu, canonical)
+    receipt.write_text(json.dumps(transport | {"runtime_spec": transport["runtime_spec"] | {"accelerator": "T4"}}))
+    with pytest.raises(ValueError, match="GPU runtime spec"):
+        verified_capture(tmp_path)
 
 
 @pytest.mark.parametrize(

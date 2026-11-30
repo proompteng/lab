@@ -476,6 +476,7 @@ def run(root: Path, binding: dict):
                     phase_zero_primary_f32_lanes=byte_lanes(net[PF, 0].cpu().numpy()),
                     phase_sharpe=sr_array(net),
                     phase_turnover=(252 * turn.mean(dim=-1)).cpu().numpy(),
+                    pooled_daily_turnover_f32_lanes=byte_lanes(turn[:, :, COSTS.index(0)].mean(dim=1).cpu().numpy()),
                     phase_fills=(turn > 0).sum(dim=-1).cpu().numpy(),
                     pooled_performance_input_sha256=np.asarray(
                         [hashlib.sha256(x.cpu().numpy().tobytes()).hexdigest() for x in pooled]
@@ -546,7 +547,8 @@ def run(root: Path, binding: dict):
         "arms": LABELS,
         "seeds": SEEDS,
         "device": torch.cuda.get_device_name(device),
-        "cuda": torch.version.cuda,
+        "cuda": True,
+        "cuda_version": torch.version.cuda,
         "torch": torch.__version__,
         "capability": capability,
         "precision": str(amp).removeprefix("torch."),

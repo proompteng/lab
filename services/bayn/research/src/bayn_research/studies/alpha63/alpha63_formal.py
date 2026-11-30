@@ -27,9 +27,15 @@ from bayn_research.experiments.alpha54_formal import read_object, registered_alp
 from bayn_research.experiments.alpha58_formal import registered_shadow
 from bayn_research.experiments.alpha58_protocol import read_returns
 from bayn_research.experiments.run_alpha44 import SRC
+from bayn_research.experiments.study_harness import (
+    evaluate_canonical_gates,
+    verify_colab_transport,
+    verify_cuda_invariants,
+)
 from bayn_research.playground.colab_runner import AUTO_ACCELERATORS, AUTO_SHAPES, CHUNK_BYTES
+from bayn_research.playground.context import PROMOTION_GATES
 from bayn_research.playground.dev_pack import sha256_file
-from bayn_research.playground.evaluate import FOLD_COSTS
+from bayn_research.playground.evaluate import ANTI_OVERFIT, FOLD_COSTS
 from bayn_research.studies.alpha63.alpha63_inputs import ETFS, SHY, load_market
 from bayn_research.studies.alpha63.alpha63_protocol import (
     AUDIT_LIMITS,
@@ -64,7 +70,7 @@ from bayn_research.validation.portfolio import performance
 EXPERIMENT_PREFIX = "bayn-research-experiments/alpha63"
 RESULT_PREFIX = f"bayn-research-results/{EXPERIMENT}"
 SHA256 = re.compile(r"[a-f0-9]{64}")
-PI, FEE = LABELS.index(PRIMARY), COSTS.index(5)
+PI, FEE, ZERO_FEE = LABELS.index(PRIMARY), COSTS.index(5), COSTS.index(0)
 
 
 def verify_archive(cuda, proof):
@@ -91,6 +97,20 @@ def verify_archive(cuda, proof):
             )
         ):
             raise ValueError("ALPHA-63 published members do not bind the LZMA readback")
+
+
+def verified_capture(cuda):
+    gpu = read_json(cuda / "gpu.json")
+    if gpu.get("cuda") is True:
+        transport, gpu, canonical = verify_colab_transport(
+            cuda, STUDY.outputs, accelerator_matcher=_matches_accelerator
+        )
+    else:
+        # Frozen receipts recorded the CUDA version in this field. Do not rewrite
+        # their bytes to fit the shared harness's boolean transport contract.
+        transport, canonical = (read_json(cuda / name) for name in ("transport.json", "canonical.json"))
+    verify_archive(cuda, transport)
+    return transport, gpu, canonical
 
 
 def audit(row):
@@ -125,25 +145,20 @@ def original_training_interval(gpu):
     }
 
 
-def verify_gpu(gpu, transport, canonical):
+def verify_gpu(gpu, transport, canonical, phase_count):
     spec = transport["runtime_spec"]
     device, precision = gpu["device"], gpu["precision"]
     kernels, count = gpu["profiled_tensor_kernel_names"], gpu["parameter_count"]
     fit_sets, nsteps = gpu["fit_populations"], gpu["steps_per_fit"]
+    cuda_version = gpu.get("cuda_version") if gpu.get("cuda") is True else gpu.get("cuda")
     if (
         spec["variant"] != "VARIANT_GPU"
         or spec["accelerator"] not in AUTO_ACCELERATORS
         or spec["shape"] not in AUTO_SHAPES
         or not _matches_accelerator(spec["accelerator"], device)
         or precision != ("float16" if spec["accelerator"] == "T4" else "bfloat16")
-        or not gpu["cuda"]
-        or gpu["schema"] != CUDA_SCHEMA
-        or gpu["authority_state"] != "OBSERVE"
-        or gpu["crypto_observations"] != 0
-        or gpu["sealed_looks"] != 0
-        or gpu["primary"] != PRIMARY
-        or gpu["arms"] != list(LABELS)
-        or gpu["seeds"] != list(SEEDS)
+        or not isinstance(cuda_version, str)
+        or re.fullmatch(r"\d+\.\d+(?:\.\d+)?", cuda_version) is None
         or gpu["canonical_sha256"] != transport["files"]["canonical.json"]
         or set(count) != set(LABELS)
         or not all(type(n) is int and 2_000_000 <= n <= 2_800_000 for n in count.values())
@@ -167,19 +182,29 @@ def verify_gpu(gpu, transport, canonical):
         raise ValueError("the complete three-arm expanding-window family was not executed")
     if "execution_plan" in gpu["binding"]:
         verify_engineering_calibration(gpu)
-    if len(gpu["replay_parity"]) != len(LABELS) or any(
-        set(row) != {"returns", "turnover", "short_borrow"} or any(not 0 <= v <= 1e-12 for v in row.values())
-        for row in gpu["replay_parity"]
+    parity, keys = gpu["replay_parity"], ("returns", "turnover", "short_borrow")
+    if len(parity) != len(LABELS) or any(
+        set(row) != set(keys) or any(type(v) not in (int, float) or not 0 <= v <= 1e-12 for v in row.values())
+        for row in parity
     ):
         raise ValueError("independent next-open replay parity is missing")
+    verify_cuda_invariants(
+        gpu
+        | {"phases": list(range(phase_count)), "replay_parity_max": {k: max(row[k] for row in parity) for k in keys}},
+        canonical,
+        experiment_id=EXPERIMENT,
+        hypothesis=HYPOTHESIS,
+        primary=PRIMARY,
+        labels=LABELS,
+        phases=range(CADENCE),
+        seeds=SEEDS,
+        universe=STOCKS,
+        dev_end=DEV_END,
+        schema=CUDA_SCHEMA,
+    )
     reg = canonical["preregistration"]
     if (
-        canonical["pack_kind"] != "archive"
-        or canonical["experiment_id"] != EXPERIMENT
-        or canonical["hypothesis"] != HYPOTHESIS
-        or canonical["universe"] != list(STOCKS)
-        or canonical["max_date"] != DEV_END
-        or canonical["git_commit"] != gpu["binding"]["source_commit"]
+        canonical["git_commit"] != gpu["binding"]["source_commit"]
         or reg["commit"] != gpu["binding"]["source_commit"]
         or reg["selected"] != PRIMARY
         or reg["phase_period"] != CADENCE
@@ -335,6 +360,22 @@ def decoded_lanes(values):
     return np.ascontiguousarray(values.swapaxes(-1, -2)).view("<f4")[..., 0].astype(np.float64)
 
 
+def pooled_daily_turnover(archive, phase_turn, sessions, *, required):
+    key = "pooled_daily_turnover_f32_lanes"
+    if key not in archive:
+        if required:
+            raise ValueError("CUDA readback is missing observed daily turnover")
+        return None
+    daily = decoded_lanes(archive[key])
+    if (
+        daily.shape != (len(LABELS), sessions)
+        or not (np.isfinite(daily) & (daily >= 0)).all()
+        or not np.allclose(252 * daily.mean(axis=-1), phase_turn[:, :, ZERO_FEE].mean(axis=1), rtol=1e-7, atol=1e-10)
+    ):
+        raise ValueError("observed daily turnover does not match phase-pooled zero-fee turnover")
+    return daily
+
+
 def same_prefix(row):
     a, b = row["prefix"]
     if not SHA256.fullmatch(a) or not SHA256.fullmatch(b):
@@ -424,15 +465,11 @@ def verify_paths(archive, gpu, canonical, dates, splits):
             all_phases &= bool((count > 0).all() and np.isfinite(native).all())
             scores[name].append(mean)
     train, test = np.stack(scores["train"]), np.stack(scores["test"])
-    metrics = {
-        label: {str(bp): performance(path, 252) for bp, path in zip(COSTS, row, strict=True)}
-        for label, row in zip(LABELS, pooled, strict=True)
-    }
     for i, bp in enumerate(FOLD_COSTS):
         index = COSTS.index(bp)
         left, right = train[..., i], test[..., i]
         valid = bool(np.isfinite(left).all() and np.isfinite(right).all())
-        sigma = [metrics[label][str(bp)]["sharpe"] for label in LABELS]
+        sigma = [performance(path, 252)["sharpe"] for path in pooled[:, index]]
         spread = float(np.std(sigma, ddof=1) / math.sqrt(252)) if None not in sigma else 0.0
         dsr, _ = deflated_sharpe_ratio(pooled[PI, index], len(LABELS), spread)
         cpcv[str(bp)] = {
@@ -441,7 +478,8 @@ def verify_paths(archive, gpu, canonical, dates, splits):
             "complete_folds": valid,
             "positive_test_fraction": float((right[:, PI] > 0).mean()),
         }
-    return pooled, metrics, cpcv, all_phases, phase_turn[:, :, FEE].mean(axis=1).tolist()
+    daily = pooled_daily_turnover(archive, phase_turn, len(dates), required=gpu.get("cuda") is True)
+    return pooled, cpcv, all_phases, phase_turn[:, :, FEE].mean(axis=1).tolist(), daily
 
 
 def peer58(dates):
@@ -537,9 +575,12 @@ def shadow_comparisons(panel, pooled, output, single):
 def evaluate(inputs, cuda, registry, prereg, output):
     from bayn_research.data.alpha44 import Panel
 
-    transport, canonical, gpu = (read_json(cuda / name) for name in ("transport.json", "canonical.json", "gpu.json"))
-    verify_archive(cuda, transport)
-    verify_gpu(gpu, transport, canonical)
+    transport, gpu, canonical = verified_capture(cuda)
+    with np.load(cuda / "phases.npz", allow_pickle=False) as archive:
+        phase_shape = archive["phase_sharpe"].shape
+    if len(phase_shape) != 3:
+        raise ValueError("missing native phase evidence")
+    verify_gpu(gpu, transport, canonical, phase_shape[1])
     input_artifact = verify_preregistered(inputs, prereg, transport, gpu, registry)
     when, bars, base = load_market(inputs / "panel.npz", gpu["binding"]["panel_sha256"])
     dates = when[WARMUP:]
@@ -557,10 +598,10 @@ def evaluate(inputs, cuda, registry, prereg, output):
     splits = generate_cpcv_splits(len(dates), 6, 3, PURGE, EMBARGO)
     probes = verify_prefixes(gpu, canonical, dates, splits)
     with np.load(cuda / "phases.npz", allow_pickle=False) as archive:
-        pooled, metrics, cpcv, active, turnover = verify_paths(archive, gpu, canonical, dates, splits)
+        pooled, cpcv, active, turnover, daily_turnover = verify_paths(archive, gpu, canonical, dates, splits)
     formal = formal_replays(
         panel,
-        pooled[:, 0],
+        pooled[:, ZERO_FEE],
         pooled[PI, FEE],
         registry,
         output,
@@ -580,10 +621,30 @@ def evaluate(inputs, cuda, registry, prereg, output):
             }
             for _ in LABELS
         ),
+        daily_turnover=daily_turnover,
     )
     comparisons = shadow_comparisons(panel, pooled, output, formal["shadow"])
     peer = comparisons["arms"][LABELS[2]]
-    gates = canonical["dev_gates"]
+    metrics, shared_gates, verdict = evaluate_canonical_gates(
+        canonical,
+        pooled,
+        cpcv,
+        formal,
+        labels=LABELS,
+        primary=PRIMARY,
+        costs=COSTS,
+        fold_costs=FOLD_COSTS,
+        min_sharpe=tuple(PROMOTION_GATES[f"sharpe_{bp}bp_min"] for bp in FOLD_COSTS),
+        max_pbo=math.nextafter(ANTI_OVERFIT["pbo_lt"], -math.inf),
+        min_dsr=ANTI_OVERFIT["dsr_min"],
+        min_positive_fraction=ANTI_OVERFIT["positive_test_fraction_min"],
+        max_correlation=min(PROMOTION_GATES["abs_rho_b0_lt"], PROMOTION_GATES["abs_rho_macro_v3_lt"]),
+        cadence=CADENCE,
+        complete_folds=all(row["complete_folds"] for row in cpcv.values()),
+        native_prefix_ok=all(count == len(gpu["price_probes"]) for count in probes.values()),
+        all_phases_active=active,
+    )
+    gates = {name: shared_gates[name] for name in canonical["dev_gates"]}
     computation = {
         "within_registered_wall_and_cuda_duration": all(
             MIN_SECONDS <= gpu[key] <= MAX_SECONDS for key in ("training_wall_seconds", "training_cuda_elapsed_seconds")
@@ -629,14 +690,15 @@ def evaluate(inputs, cuda, registry, prereg, output):
         "authority_state": "OBSERVE",
         "sealed_looks": 0,
     }
+    if daily_turnover is not None:
+        summary["shared_promotion_checks"] = {"gates": shared_gates, "verdict": verdict}
     write_json(output / "formal.json", summary)
     return summary
 
 
 def publish(inputs, cuda, registry, formal, output):
     receipt = read_json(formal / "formal.json")
-    transport = read_json(cuda / "transport.json")
-    verify_archive(cuda, transport)
+    verified_capture(cuda)
     if receipt["cuda_sha256"] != sha256_file(cuda / "gpu.json"):
         raise ValueError("formal receipt refers to a different GPU run")
     index = publish_artifacts(cuda, registry, formal, output, study=STUDY)
