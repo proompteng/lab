@@ -11,7 +11,7 @@ import {
   type EquityKTrancheShadowReceipt,
   EquityKTrancheShadowReceiptSchema,
   verifyEquityKTrancheShadowReceipt,
-} from '@/tools/equity-ktranche-runner/run-equity-ktranche-shadow'
+} from '@/tools/equity-ktranche-runner/receipt'
 import { Side } from '@/tools/macro-canary-runner/alpaca'
 import { Mode } from '@/tools/macro-canary-runner/contract'
 import { cents, intradayCapCents, microsPerCent, overnightCapCents } from '@/tools/macro-canary-runner/planner'

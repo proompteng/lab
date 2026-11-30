@@ -16,7 +16,7 @@ import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
 import {
   type EquityKTrancheShadowReceipt,
   equityKTrancheShadowReceiptSchemaVersion,
-} from '@/tools/equity-ktranche-runner/run-equity-ktranche-shadow'
+} from '@/tools/equity-ktranche-runner/receipt'
 import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
@@ -1678,6 +1678,67 @@ test('CLI --equity-ktranche-dir handles a missing directory gracefully and loads
       freshSessions: 1,
       latest: { experimentId: 'ALPHA-58', trancheState: 'STEADY_K4', planSha256: receipt.planSha256 },
     })
+  } finally {
+    await rm(root, { force: true, recursive: true })
+  }
+})
+
+test('bundled bayn-daily-scorecard executes only its own CLI entrypoint without imported import.meta.main side effects', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bayn-scorecard-bundle-'))
+  try {
+    const cli = fileURLToPath(new URL('./bayn-daily-scorecard.ts', import.meta.url))
+    const built = await Bun.build({ entrypoints: [cli], outdir: root, target: 'node' })
+    expect(built.success).toBe(true)
+    const bundle = join(root, 'bayn-daily-scorecard.js')
+
+    const help = Bun.spawn([process.execPath, bundle, '--help'], { stdout: 'pipe', stderr: 'pipe' })
+    const [helpCode, helpOut, helpErr] = await Promise.all([
+      help.exited,
+      new Response(help.stdout).text(),
+      new Response(help.stderr).text(),
+    ])
+    expect(helpCode).toBe(0)
+    expect(helpOut).toContain('bayn-daily-scorecard.ts')
+    expect(helpOut).not.toContain('run-equity-ktranche-shadow')
+    expect(helpErr).not.toContain('EquityKTrancheShadowError')
+
+    const intraday = join(root, 'intraday')
+    const macroCore = join(root, 'core')
+    const macroCanary = join(root, 'canary')
+    const output = join(root, 'scorecard.json')
+    const bundleData = campaign(1)
+    await Promise.all([intraday, macroCore, macroCanary].map((directory) => mkdir(directory)))
+    await Promise.all([
+      writeFile(join(intraday, 'sessions.json'), JSON.stringify(bundleData.intraday)),
+      writeFile(join(macroCore, 'sessions.json'), JSON.stringify(bundleData.macroCore)),
+      writeFile(join(macroCanary, 'sessions.json'), JSON.stringify(bundleData.macroCanary)),
+    ])
+
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        bundle,
+        '--intraday-dir',
+        intraday,
+        '--macro-core-dir',
+        macroCore,
+        '--macro-canary-dir',
+        macroCanary,
+        '--format',
+        'json',
+        '--output',
+        output,
+      ],
+      { stdout: 'pipe', stderr: 'pipe' },
+    )
+    const [code, _stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ])
+    expect(code).toBe(0)
+    expect(stderr).not.toContain('EquityKTrancheShadowError')
+    expect(JSON.parse(await readFile(output, 'utf8'))).toHaveProperty('QUALIFICATION_GATE')
   } finally {
     await rm(root, { force: true, recursive: true })
   }
