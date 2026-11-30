@@ -30,10 +30,11 @@ from bayn_research.playground.dev_pack import DAILY_KEYS, DevPack, load_daily
 
 CHUNK_BYTES = 180 * 1024  # Colab execute_code rejects >=786 KiB raw; 180 KiB (~240 KiB Base64) succeeds reliably.
 MAX_CHUNK_BYTES = (4 * 1024 * 1024 - 16 * 1024) * 3 // 4  # Gateway 4 MiB ceiling; opt in only if upstream allows it.
-CHUNK_PAUSE_EVERY = 6
-CHUNK_PAUSE_SECONDS = 10
+CHUNK_PAUSE_EVERY = 24
+CHUNK_PAUSE_SECONDS = 5
 DEFAULT_LEASE_MINUTES = 30
 MAX_LEASE_MINUTES = 60
+DEFAULT_CAPACITY_RETRY_INTERVAL = 90.0
 AUTO_ACCELERATORS = ("H100", "G4", "A100", "L4", "T4")
 AUTO_SHAPES = ("SHAPE_HIGHMEM", "SHAPE_STANDARD")
 PREMIUM_ACCELERATORS = {"H100", "G4", "A100"}
@@ -408,10 +409,16 @@ async def run_workload(
     accelerator: str = "L4",
     lease_minutes: int = DEFAULT_LEASE_MINUTES,
     pace_opaque_execute_errors: bool = False,
+    wait_for_capacity_seconds: float = 0,
+    capacity_retry_interval: float = DEFAULT_CAPACITY_RETRY_INTERVAL,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> dict:
     if type(lease_minutes) is not int or not 1 <= lease_minutes <= MAX_LEASE_MINUTES:
         raise ValueError("Colab lease must be 1..60 minutes")
+    if isinstance(wait_for_capacity_seconds, bool) or wait_for_capacity_seconds < 0:
+        raise ValueError("wait_for_capacity_seconds must be >= 0")
+    if isinstance(capacity_retry_interval, bool) or capacity_retry_interval < 1.0:
+        raise ValueError("capacity_retry_interval must be >= 1.0 seconds")
 
     async def retry(name: str, args: dict) -> dict:
         short_delays = iter((0.5, 1.0, 2.0, 4.0))
@@ -460,48 +467,61 @@ async def run_workload(
 
     if _list_names(await retry("list_runtimes", {})):
         raise ColabFailure("colab_runtimes_active", "delete this AgentRun's earlier runtimes before starting another")
-    specs = (await retry("list_runtime_specs", {})).get("runtimeSpecs", [])
-    if not isinstance(specs, list) or not all(isinstance(row, dict) for row in specs):
-        raise ColabFailure("colab_runtime_specs_invalid")
     auto = accelerator == "auto"
     preferences = AUTO_ACCELERATORS if auto else (accelerator,)
-    eligible_gpu_keys = [
-        key
-        for row in specs
-        if row.get("eligible") is True
-        and isinstance((key := row.get("key")), dict)
-        and key.get("variant") == "VARIANT_GPU"
-        and isinstance(key.get("accelerator"), str)
-        and isinstance(key.get("shape"), str)
-    ]
-    if auto:
-        ranked = sorted(
-            eligible_gpu_keys,
-            key=lambda key: (_accelerator_rank(key["accelerator"]), _shape_rank(key["shape"])),
-        )
-        candidates = [(key["accelerator"], key) for key in ranked]
-    else:
-        matched = sorted(
-            [key for key in eligible_gpu_keys if key["accelerator"] == accelerator],
-            key=lambda key: _shape_rank(key["shape"]),
-        )
-        candidates = [(key["accelerator"], key) for key in matched]
-    for index, (target, spec) in enumerate(candidates):
-        allow_fallback = auto or index < len(candidates) - 1
-        create = retry_rate_limit_only if auto and _is_premium_accelerator(target) else retry
-        receipt = await _run_attempt(
-            workload, retry, spec, create=create, lease_minutes=lease_minutes, auto=allow_fallback, sleep=sleep
-        )
-        if receipt is not None:
-            return {
-                **receipt,
-                "accelerator": target,
-                "lease_minutes": lease_minutes,
-                "runtimes_after_cleanup": [],
-            }
-        if index < len(candidates) - 1:
-            await sleep(2.0)
-    raise ColabFailure("colab_accelerator_unavailable", ", ".join(preferences))
+    started = time.monotonic()
+    waited = 0.0
+    while True:
+        specs = (await retry("list_runtime_specs", {})).get("runtimeSpecs", [])
+        if not isinstance(specs, list) or not all(isinstance(row, dict) for row in specs):
+            raise ColabFailure("colab_runtime_specs_invalid")
+        eligible_gpu_keys = [
+            key
+            for row in specs
+            if row.get("eligible") is True
+            and isinstance((key := row.get("key")), dict)
+            and key.get("variant") == "VARIANT_GPU"
+            and isinstance(key.get("accelerator"), str)
+            and isinstance(key.get("shape"), str)
+        ]
+        if auto:
+            ranked = sorted(
+                eligible_gpu_keys,
+                key=lambda key: (_accelerator_rank(key["accelerator"]), _shape_rank(key["shape"])),
+            )
+            candidates = [(key["accelerator"], key) for key in ranked]
+        else:
+            matched = sorted(
+                [key for key in eligible_gpu_keys if key["accelerator"] == accelerator],
+                key=lambda key: _shape_rank(key["shape"]),
+            )
+            candidates = [(key["accelerator"], key) for key in matched]
+
+        elapsed = max(waited, time.monotonic() - started)
+        can_wait = wait_for_capacity_seconds > 0 and elapsed < wait_for_capacity_seconds
+        for index, (target, spec) in enumerate(candidates):
+            allow_fallback = auto or can_wait or index < len(candidates) - 1
+            create = retry_rate_limit_only if auto and _is_premium_accelerator(target) else retry
+            receipt = await _run_attempt(
+                workload, retry, spec, create=create, lease_minutes=lease_minutes, auto=allow_fallback, sleep=sleep
+            )
+            if receipt is not None:
+                return {
+                    **receipt,
+                    "accelerator": target,
+                    "lease_minutes": lease_minutes,
+                    "runtimes_after_cleanup": [],
+                }
+            if index < len(candidates) - 1:
+                await sleep(2.0)
+
+        elapsed = max(waited, time.monotonic() - started)
+        remaining = wait_for_capacity_seconds - elapsed
+        if not candidates or remaining <= 0:
+            raise ColabFailure("colab_accelerator_unavailable", ", ".join(preferences))
+        pause = min(capacity_retry_interval, remaining)
+        await sleep(pause)
+        waited += pause
 
 
 async def run_payload(
@@ -510,6 +530,8 @@ async def run_payload(
     *,
     accelerator: str = "L4",
     lease_minutes: int = DEFAULT_LEASE_MINUTES,
+    wait_for_capacity_seconds: float = 0,
+    capacity_retry_interval: float = DEFAULT_CAPACITY_RETRY_INTERVAL,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> dict:
     return await run_workload(
@@ -517,6 +539,8 @@ async def run_payload(
         call,
         accelerator=accelerator,
         lease_minutes=lease_minutes,
+        wait_for_capacity_seconds=wait_for_capacity_seconds,
+        capacity_retry_interval=capacity_retry_interval,
         sleep=sleep,
     )
 
@@ -605,6 +629,8 @@ async def run_workload_on_bridge(
     accelerator: str = "L4",
     lease_minutes: int = DEFAULT_LEASE_MINUTES,
     pace_opaque_execute_errors: bool = False,
+    wait_for_capacity_seconds: float = 0,
+    capacity_retry_interval: float = DEFAULT_CAPACITY_RETRY_INTERVAL,
 ) -> dict:
     # The existing stdio bridge refreshes the projected identity; no tokens enter Colab.
     server = StdioServerParameters(command="/usr/local/bin/colab-mcp-bridge", env=dict(os.environ))
@@ -644,6 +670,8 @@ async def run_workload_on_bridge(
                 accelerator=accelerator,
                 lease_minutes=lease_minutes,
                 pace_opaque_execute_errors=pace_opaque_execute_errors,
+                wait_for_capacity_seconds=wait_for_capacity_seconds,
+                capacity_retry_interval=capacity_retry_interval,
             )
         except asyncio.CancelledError:
             failure = ColabFailure("colab_interrupted")
@@ -662,8 +690,17 @@ async def run_workload_on_bridge(
 
 
 async def run_on_bridge(
-    payload: Payload, *, accelerator: str = "L4", lease_minutes: int = DEFAULT_LEASE_MINUTES
+    payload: Payload,
+    *,
+    accelerator: str = "L4",
+    lease_minutes: int = DEFAULT_LEASE_MINUTES,
+    wait_for_capacity_seconds: float = 0,
+    capacity_retry_interval: float = DEFAULT_CAPACITY_RETRY_INTERVAL,
 ) -> dict:
     return await run_workload_on_bridge(
-        _payload_workload(payload), accelerator=accelerator, lease_minutes=lease_minutes
+        _payload_workload(payload),
+        accelerator=accelerator,
+        lease_minutes=lease_minutes,
+        wait_for_capacity_seconds=wait_for_capacity_seconds,
+        capacity_retry_interval=capacity_retry_interval,
     )
