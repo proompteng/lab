@@ -78,5 +78,28 @@
       "sha256": "218e344f61046cbf9a89dc90d859a29ce1391cd11cce5aff1c1a71dac2b7b758",
       "bytes": 5430
     }
+  },
+  "graph_qualification": {
+    "evidence_kind": "unscored engineering benchmark",
+    "source_git_commit": "63e98a25dc9568a58f4ebd7aadeaa64f2a6917e4",
+    "preregistered_inputs": {
+      "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/eafdf9344a258e3fc7e8ae3535b6041373bb03c9db67ef4454dfa388d24ff900.preregistered-graph-qualification.json",
+      "sha256": "eafdf9344a258e3fc7e8ae3535b6041373bb03c9db67ef4454dfa388d24ff900",
+      "bytes": 1018
+    },
+    "input_artifact": {
+      "uri": "s3://agents-artifacts/bayn-research-experiments/alpha63/0fb8885ca7dc4834314a969c794add3e708ab1e05ea86a4fd843aaef68bee5e3.graph-qualification-inputs.zip",
+      "sha256": "0fb8885ca7dc4834314a969c794add3e708ab1e05ea86a4fd843aaef68bee5e3",
+      "bytes": 1535089
+    },
+    "result_artifact_index": {
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-63/073fc946c1bb6e49bd4845c6a60630be8f11ca874af973f369ac1ffae2681e97.graph-qualification-index.json",
+      "sha256": "073fc946c1bb6e49bd4845c6a60630be8f11ca874af973f369ac1ffae2681e97",
+      "bytes": 2799
+    },
+    "report": {
+      "path": "graph-qualification-report.md",
+      "sha256": "aed58765d7ce58b4cc57e4221e1c0816e8b8c3a96519c545f607f3d474dcd019"
+    }
   }
 }
