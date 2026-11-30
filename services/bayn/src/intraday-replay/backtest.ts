@@ -98,6 +98,7 @@ import { makeSimulatedExecutionClock } from './clock'
 import {
   makeReplayBroker,
   ReplayBrokerFailure,
+  replayBrokerNotificationHash,
   type ReplayBrokerPassState,
   type ReplayValuationEvidence,
 } from './broker'
@@ -915,17 +916,7 @@ export const runBacktest = (
             nextAvailableAtMs: source.nextAvailableAtMs,
             sourceRevision: source.sourceRevision,
             brokerStateHash: broker.passSnapshot.pipe(
-              Effect.flatMap((state) =>
-                Effect.fromResult(
-                  canonicalHashV1Result({
-                    // Quote attempts are retained research evidence, not broker notifications. Only observable state wakes the owner.
-                    orders: state.orders.map(({ order }) => order),
-                    fills: state.fills,
-                    fees: state.fees,
-                    ledger: state.ledger,
-                  }),
-                ),
-              ),
+              Effect.flatMap((state) => Effect.fromResult(replayBrokerNotificationHash(state))),
               Effect.mapError(
                 (cause) => new ReplayBrokerFailure({ message: 'Replay broker notification identity failed', cause }),
               ),

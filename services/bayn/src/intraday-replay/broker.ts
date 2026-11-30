@@ -155,6 +155,15 @@ export type ReplayBrokerPassState = Omit<ReplayBrokerState, 'orders'> & {
   readonly orders: readonly ReplayBrokerPassOrder[]
 }
 
+export const replayBrokerNotificationHash = (state: ReplayBrokerPassState) =>
+  canonicalHashV1Result({
+    // A missed quote advances the evidence timestamps without changing the broker order lifecycle.
+    orders: state.orders.map(({ order: { observedAt: _observedAt, updatedAt: _updatedAt, ...order } }) => order),
+    fills: state.fills,
+    fees: state.fees,
+    ledger: state.ledger,
+  })
+
 const toBrokerState = (state: ReplayBrokerPassState): ReplayBrokerState => ({
   ...state,
   orders: state.orders.map((entry) => ({ ...entry, executions: Chunk.toReadonlyArray(entry.executions) })),
