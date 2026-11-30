@@ -54,7 +54,7 @@ from bayn_research.experiments.alpha62_protocol import (
     WARMUP,
 )
 from bayn_research.experiments.ledger import canonical_json_dumps
-from bayn_research.validation.cpcv import generate_cpcv_splits
+from bayn_research.validation.cpcv import compute_pbo, deflated_sharpe_ratio, generate_cpcv_splits
 from bayn_research.validation.portfolio import performance
 
 COHORT = "alpha62-dev-retrospective"
@@ -148,6 +148,23 @@ def verify_surfaces(paths, gpu, dates):
                     or not math.isclose(value, expected_value, abs_tol=2e-7, rel_tol=3e-6)
                 ):
                     raise ValueError(f"float32 path differs from its bound {arm}/{fee} {stat} statistic")
+    primary = ARMS.index(PRIMARY)
+    for i, fee in enumerate((5, 10)):
+        train, test = (paths[f"{mode}_sharpe"][:, i].astype(float) for mode in ("train", "test"))
+        metrics = gpu["phase_pooled_cpcv"][str(fee)]
+        if (
+            compute_pbo(train, test, ARMS).pbo != metrics["pbo"]
+            or float((test[:, primary] > 0).mean()) != metrics["positive_test_fraction"]
+        ):
+            raise ValueError(f"compact CPCV paths do not reproduce the phase-pooled {fee} bp ranks")
+    net = paths["pooled_5bp"].astype(float)
+    daily_sharpes = net.mean(-1) / np.maximum(net.std(-1, ddof=1), 1e-20)
+    dsr, _ = deflated_sharpe_ratio(net[primary], len(ARMS), float(daily_sharpes.std(ddof=1)))
+    expected_dsr = gpu["phase_pooled_cpcv"]["5"]["dsr"]
+    if dsr != expected_dsr and (
+        dsr is None or expected_dsr is None or not math.isclose(dsr, expected_dsr, abs_tol=3e-6)
+    ):
+        raise ValueError("compact 5 bp returns do not reproduce the phase-pooled DSR")
 
 
 def verify_causality(gpu, canonical, dates, splits):
@@ -448,6 +465,7 @@ def run(work):
             r["phases_with_train_fills"] == r["phases_with_test_fills"] == STAGGER * len(ARMS) for r in gpu["folds"]
         ),
         "observed_busy_cuda_training": saturated,
+        "download_within_60s": 0 < transport["download_seconds"] < 60,
         "recursive": discovery(work, out, data, paths["pooled_gross"], gpu["binding"]),
         "shadow": allocator(out, data, paths["pooled_5bp"]),
         "authority_state": "OBSERVE",
