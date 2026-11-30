@@ -80,7 +80,7 @@ if [[ "${role}" = trading ]]; then
       exit 1
     fi
   done
-  for command in restate-research-server research-command control-study-command system-assessment-command \
+  for command in restate-research-server restate-daily-sleeves-server research-command control-study-command system-assessment-command \
     jev-study-export-command equity-edge-screen run-macro-etf-core-rebalance run-macro-canary-etf-rebalance run-macro-v3-rebalance run-equity-ktranche-shadow bayn-daily-scorecard; do
     if [[ -e "${rootfs}/app/services/bayn/dist/${command}.js" ]]; then
       echo "Trading image contains research bundle ${command}." >&2
@@ -107,7 +107,7 @@ else
   for command in system-assessment forward-performance research webull-research jev-evaluate backtest frozen-control-backtest control-study native-arrival-export jev-study-export equity-edge-screen gepa gepa-native; do
     test -x "$(resolve_image_entry "/bin/bayn-${command}")"
   done
-  for command in restate-research-server system-assessment-command forward-performance-command forward-performance-verification-worker research-command \
+  for command in restate-research-server restate-daily-sleeves-server system-assessment-command forward-performance-command forward-performance-verification-worker research-command \
     webull-research-command jev-evaluation-command backtest-command frozen-control-command control-study-command \
     native-arrival-export-command jev-study-export-command equity-edge-screen \
     run-macro-etf-core-rebalance run-macro-canary-etf-rebalance run-macro-v3-rebalance run-equity-ktranche-shadow bayn-daily-scorecard; do
