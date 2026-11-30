@@ -25,12 +25,15 @@ from bayn_research.experiments.alpha62_protocol import (
     ARCHIVE_SHA,
     ARMS,
     EXPERIMENT,
+    INPUT_HASHES,
     LAST,
     PRIMARY,
+    REPEAT,
     RESULT_LIMIT,
     WAIT_LIMIT,
     WAIT_SECONDS,
     WARMUP,
+    compute_registration,
     registration,
 )
 from bayn_research.experiments.run_alpha42 import PAGE_BYTES, allocate, source_commit
@@ -38,7 +41,8 @@ from bayn_research.experiments.run_alpha44 import PACKAGE, ROOT, SOURCES, SRC, S
 from bayn_research.playground.colab_runner import CHUNK_BYTES, ColabFailure, Payload, _colab_status, _mcp_failure
 
 REGISTRATION = ROOT / "experiments/preregistrations/alpha62_protocol.json"
-OUTPUTS = ("canonical.json", "gpu.json", "paths.npz", "progress.log")
+COMPUTE_ANNEX = ROOT / "experiments/preregistrations/alpha62_cuda_graph.json"
+OUTPUTS = ("canonical.json", "gpu.json", "paths.npz", "progress.log", "nvidia.csv", "tensor.csv")
 STUDY = Study(
     experiment=EXPERIMENT,
     primary=PRIMARY,
@@ -54,6 +58,7 @@ STUDY = Study(
         "experiments/alpha32_protocol.py",
         "experiments/alpha62_protocol.py",
         "experiments/alpha62_fit.py",
+        "experiments/alpha62_telemetry.py",
         "experiments/alpha62_worker.py",
         "models/alpha62_microstructure.py",
     ),
@@ -68,6 +73,9 @@ def bind(work):
     reg = REGISTRATION.read_bytes()
     if registration() != json.loads(reg):
         raise ValueError("checked-in preregistration differs from the executable protocol")
+    annex = COMPUTE_ANNEX.read_bytes()
+    if compute_registration() != json.loads(annex):
+        raise ValueError("checked-in compute annex differs from the registered repeat")
     load(work)
     sd = hashlib.sha256()
     members = {}
@@ -80,6 +88,7 @@ def bind(work):
         [
             Path(__file__),
             REGISTRATION,
+            COMPUTE_ANNEX,
             *(PACKAGE / name for name in STUDY.sources),
             PACKAGE / "experiments/run_alpha42.py",
             PACKAGE / "experiments/run_alpha44.py",
@@ -87,13 +96,18 @@ def bind(work):
         ]
     )
     input_hashes = {name: digest(work / name) for name in ("equity.npz", "companions.npz")}
+    if input_hashes != INPUT_HASHES:
+        raise ValueError("compute repeat must use the original development payload bytes")
     binding = {
         "source_commit": commit,
         "source_bundle_sha256": sd.hexdigest(),
         "preregistration_sha256": hashlib.sha256(reg).hexdigest(),
         "archive_sha256": ARCHIVE_SHA,
         "input_sha256": input_hashes,
+        "execution_repeat": REPEAT,
+        "execution_annex_sha256": hashlib.sha256(annex).hexdigest(),
     }
+    members["compute-annex.json"] = annex
     return binding, reg, members
 
 

@@ -21,6 +21,14 @@ RESULT_LIMIT = 450_000
 WAIT_SECONDS, WAIT_LIMIT = 90, 45 * 60
 ARCHIVE_SHA = "d0d9c0a988e18516d9dee757cbbc7e720d6a8825c05beb3b90a4138d11fff1b3"
 ALPHA58_INDEX_SHA = "7fe03c0514e8e543afbdf111e1672e328c117cc4c5a4e64180bfbd30d6ce2ebd"
+REPEAT = "ALPHA-62-CUDA-GRAPH"
+ORIGINAL_INDEX_SHA = "4bdc1a2ba5e7ce142e35f8817a362b07fc1b5aff8c1bdc7b946d19b51d7d4c36"
+INPUT_HASHES = {
+    "companions.npz": "f40d2d7f59577c0ac9abf8fa83e9bdf5874fe0687ded2ac7e3f8781fdda3faef",
+    "equity.npz": "d17c82a1a34a0353c7593af8826043e685373e3612abf0380bd36948a6292d01",
+}
+MAX_WINDOW_UPDATES, CAPTURE_GROUP = 32_768, 32
+MIN_BUSY_SAMPLES, BUSY_THRESHOLD = 1200, 90
 
 # Fixed issuer groups for exclusion stress, not historical GICS inputs or portfolio constraints.
 SECTOR_GROUPS = {
@@ -113,4 +121,35 @@ def registration():
             "maximum_slot_wait_seconds": WAIT_LIMIT,
             "result_bytes_max": RESULT_LIMIT,
         },
+    }
+
+
+def compute_registration():
+    return {
+        "schema": "bayn.research.alpha62.compute-replication.v1",
+        "replication": REPEAT,
+        "original_artifact_index_sha256": ORIGINAL_INDEX_SHA,
+        "input_sha256": INPUT_HASHES,
+        "protocol": "Retain the parent ALPHA-62 preregistration, primary, arms, sample, loss, and all review gates.",
+        "change": "Capture one real AdamW update per causal window in a CUDA Graph. Consume CUDA-resident "
+        "episode indices, fixed by each registered seed, from a device cursor. Retain all attempted and "
+        "actual updates; fixed training duration allows different update counts from the original run.",
+        "budget": {
+            "target_replayed_cuda_event_seconds": TARGET_CUDA_SECONDS,
+            "window_updates_max": MAX_WINDOW_UPDATES,
+            "queued_replays_max": CAPTURE_GROUP,
+            "warmup_updates": 3,
+            "timed_eager_updates_per_window": 4,
+        },
+        "hardware_evidence": {
+            "collect_training_only": True,
+            "sample_period_seconds": 1,
+            "busy_threshold_percent": BUSY_THRESHOLD,
+            "minimum_samples_above_threshold": MIN_BUSY_SAMPLES,
+            "tensor_counter": "NVML_GPM_METRIC_ANY_TENSOR_UTIL",
+            "on_missing_counter": "unverified, never infer saturation from kernel names or GPU-busy samples",
+        },
+        "disposition": "One compute replicate; retain both outcomes, never select an economic result by a rerun.",
+        "sealed_looks": 0,
+        "authority_state": "OBSERVE",
     }

@@ -9,23 +9,34 @@ import numpy as np
 import pytest
 
 from bayn_research.data.alpha32_sip import Tape, load_tape
-from bayn_research.experiments.alpha62_colab import CHUNK_BYTES, OUTPUTS, REGISTRATION, STUDY, accept_readback
+from bayn_research.experiments.alpha62_colab import (
+    CHUNK_BYTES,
+    COMPUTE_ANNEX,
+    OUTPUTS,
+    REGISTRATION,
+    STUDY,
+    accept_readback,
+)
 from bayn_research.experiments.alpha62_formal import verify_transport
 from bayn_research.experiments.alpha62_protocol import (
     ARMS,
     FIRST,
+    HISTORY,
     LAST,
+    PRETRAIN_ENDS,
     PRIMARY,
     SESSIONS,
     STAGGER,
     STOCKS,
     TRANCHES,
+    compute_registration,
     registration,
 )
+from bayn_research.experiments.alpha62_telemetry import summary
 from bayn_research.validation.portfolio import OpeningReplay
 
 torch = pytest.importorskip("torch")
-from bayn_research.experiments.alpha62_fit import admitted_starts, train  # noqa: E402
+from bayn_research.experiments.alpha62_fit import admitted_starts, draw_starts, episode_indices, train  # noqa: E402
 from bayn_research.experiments.alpha62_worker import write_result  # noqa: E402
 from bayn_research.models.alpha62_microstructure import (  # noqa: E402
     Microstructure,
@@ -50,6 +61,35 @@ def test_preregistration_uses_exact_equity_roster():
     assert protocol == registration()
     assert protocol["source"]["stocks"] == list(STOCKS)
     assert protocol["source"]["crypto_observations"] == protocol["source"]["sealed_looks"] == 0
+    assert json.loads(COMPUTE_ANNEX.read_bytes()) == compute_registration()
+
+
+@pytest.mark.parametrize("hierarchical", [True, False])
+def test_device_episode_addresses_match_eager_causal_windows(hierarchical):
+    rng = np.random.default_rng(42)
+    for end in PRETRAIN_ENDS:
+        starts = draw_starts(rng, end, 1 if hierarchical else 32)
+        first = torch.as_tensor(starts)
+        window, decisions, local, labels = episode_indices(first, hierarchical, end)
+        expected = starts[None, :] + np.arange(TRANCHES)[:, None] * STAGGER
+        np.testing.assert_array_equal(decisions.numpy(), expected)
+        np.testing.assert_array_equal(window[local].numpy(), expected.flatten())
+        assert int(labels.max()) < end
+        assert int(window[0]) == (int(starts[0]) - HISTORY + 1 if hierarchical else 0)
+
+
+def test_tensor_proof_does_not_substitute_busy_or_unavailable_values(tmp_path):
+    busy, tensor = tmp_path / "busy.csv", tmp_path / "tensor.csv"
+    busy.write_text("2026/11/29 22:34:00.000, 99, 2048\n2026/11/29 22:34:01.000, 98, 2051\n")
+    tensor.write_text("# Time, gpu, sm, mmaact\n22:34:00, 0, 99, -\n22:34:01, 0, 98, 44.5\n")
+    result = summary(busy, tensor)
+    assert result["samples_gpu_busy_at_least_90pct"] == 2
+    assert result["tensor_counter"]["samples"] == 1
+    assert result["tensor_counter"]["samples_at_least_90pct"] == 0
+    assert result["tensor_counter"]["median_pct"] == 44.5
+    tensor.write_text("# Time, gpu, sm\n22:34:00, 0, 99\n")
+    missing = summary(busy, tensor)["tensor_counter"]
+    assert missing["samples"] == 0 and missing["median_pct"] is None
 
 
 @pytest.mark.parametrize("attack", ["symbol", "date"])
@@ -237,6 +277,8 @@ def test_worker_receipt_completes_the_shared_colab_reader(tmp_path):
     binding = {"test_binding": "test"}
     (tmp_path / "canonical.json").write_text("{}\n")
     (tmp_path / "progress.log").write_text("test worker\n")
+    (tmp_path / "nvidia.csv").write_text("device samples\n")
+    (tmp_path / "tensor.csv").write_text("tensor samples\n")
     write_result(
         tmp_path,
         {

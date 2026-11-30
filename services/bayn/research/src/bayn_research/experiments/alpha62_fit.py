@@ -14,8 +14,10 @@ from torch.utils.checkpoint import checkpoint
 
 from bayn_research.experiments.alpha62_protocol import (
     ARMS,
+    CAPTURE_GROUP,
     HISTORY,
     LABEL,
+    MAX_WINDOW_UPDATES,
     PRETRAIN_ENDS,
     PURGE,
     REFIT,
@@ -113,27 +115,47 @@ def embed(model, features, start, stop, *, training):
         d = slice(lo, min(lo + 10, stop) if model.hierarchical else stop)
         args = features.slots[d], features.observed[d], features.daily[d]
         if training and model.hierarchical:
-            parts.append(checkpoint(model.day_embeddings, *args, use_reentrant=False))
+            # This encoder has no stochastic layers. RNG bookkeeping is not part of the captured step.
+            parts.append(checkpoint(model.day_embeddings, *args, use_reentrant=False, preserve_rng_state=False))
         else:
             parts.append(model.day_embeddings(*args))
     return torch.cat(parts)
 
 
-def run_step(model, arm, features, g, inputs, macro, end, rng, dtype):
-    device = g.risk.device
-    n = 1 if model.hierarchical else 32
-    first = rng.integers(MIN_TRAIN_INDEX, end - EPISODE, size=n)
-    decisions = torch.as_tensor(first[None, :] + np.arange(TRANCHES)[:, None] * STAGGER, device=device)
-    if model.hierarchical:
-        lo, hi = int(first[0]) - HISTORY + 1, int(first[0]) + (TRANCHES - 1) * STAGGER + 1
+def draw_starts(rng, end, n):
+    return rng.integers(MIN_TRAIN_INDEX, end - EPISODE, size=n)
+
+
+def episode_indices(first, hierarchical, end):
+    def days(n):
+        return torch.arange(n, device=first.device)
+
+    decisions = first + days(TRANCHES)[:, None] * STAGGER
+    rows = first + days(EPISODE)[:, None] + 1
+    if hierarchical:
+        window = first - HISTORY + 1 + days(HISTORY + (TRANCHES - 1) * STAGGER)
+        local_decisions = HISTORY - 1 + days(TRANCHES) * STAGGER
     else:
-        lo, hi = 0, end
-    with torch.autocast(device_type="cuda", dtype=dtype):
-        em = embed(model, features, lo, hi, training=True)
-        scores = model.score(em, g.admitted[lo:hi], decisions.flatten() - lo).reshape(TRANCHES, n, -1)
+        window = days(end)
+        local_decisions = decisions.flatten()
+    return window, decisions, local_decisions, rows
+
+
+def run_step(model, arm, features, g, inputs, macro, end, first, dtype):
+    window, decisions, local_decisions, rows = episode_indices(first, model.hierarchical, end)
+    if model.hierarchical:
+        local = type(features)(
+            *(x.index_select(0, window) for x in (features.slots, features.observed, features.daily))
+        )
+        eligible = g.admitted.index_select(0, window)
+        stop = len(window)
+    else:
+        local, eligible, stop = features, g.admitted[:end], end
+    with torch.autocast(device_type="cuda", dtype=dtype, cache_enabled=False):
+        em = embed(model, local, 0, stop, training=True)
+        scores = model.score(em, eligible, local_decisions).reshape(TRANCHES, len(first), -1)
     basis, risk, active = g.basis[decisions].float(), g.risk[decisions].float(), g.admitted[decisions]
     targets = tranche_targets(scores, basis, risk, active, 1)
-    rows = torch.as_tensor(first[None, :] + np.arange(1, EPISODE + 1)[:, None], device=device)
     o, i, q, days = inputs
     net, turnover = exact_episode(targets, o[rows].float(), i[rows].float(), q[rows], days[rows - 1])
     sharpe = net.mean(0) / net.std(0).clamp_min(1e-6)
@@ -165,18 +187,21 @@ def train_one(arm, seed, features, g, inputs, macro, dtype, *, profile=False):
     model = Microstructure(arm).to(device)
     params = list(model.parameters())
     average = [p.detach().clone() for p in params]
-    optimizer = torch.optim.AdamW(params, lr=2e-4, weight_decay=0.02, fused=True)
+    rate = torch.full((), 6e-5, device=device)
+    optimizer = torch.optim.AdamW(params, lr=rate, weight_decay=0.02, fused=True, capturable=True)
     scaler = torch.amp.GradScaler("cuda", enabled=dtype == torch.float16, init_scale=256)
     rng = np.random.default_rng(seed)
-    seconds, stage_steps, stage_events = 0.0, [], []
+    seconds, stage_steps, stage_events, stage_graphs = 0.0, [], [], []
     kernels = []
-    step = partial(run_step, model, arm, features, g, inputs, macro, rng=rng, dtype=dtype)
+    step = partial(run_step, model, arm, features, g, inputs, macro, dtype=dtype)
     start, stop = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    stream = torch.cuda.Stream(device=device)
 
-    def train_step(end, lr):
-        optimizer.param_groups[0]["lr"] = lr
-        optimizer.zero_grad(set_to_none=True)
-        loss = step(end)
+    def train_step(end, starts, cursor):
+        # All replay-dependent state lives on CUDA. Only the learning rate and the queued count are set by the host.
+        first = starts.index_select(0, cursor).squeeze(0)
+        cursor.add_(1)
+        loss = step(end, first)
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -188,20 +213,53 @@ def train_one(arm, seed, features, g, inputs, macro, dtype, *, profile=False):
 
     budget = TARGET_CUDA_SECONDS / (len(ARMS) * len(SEEDS) * len(PRETRAIN_ENDS))
     for index, end in enumerate(PRETRAIN_ENDS):
-        start.record()
-        loss = train_step(end, 6e-5)
-        stop.record()
+        starts = torch.as_tensor(
+            draw_starts(rng, end, (MAX_WINDOW_UPDATES, 1 if model.hierarchical else 32)), device=device
+        )
+        cursor = torch.zeros(1, device=device, dtype=torch.int64)
+        rate.fill_(6e-5)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                optimizer.zero_grad(set_to_none=True)
+                train_step(end, starts, cursor)
+            start.record()
+            for _ in range(4):
+                optimizer.zero_grad(set_to_none=True)
+                train_step(end, starts, cursor)
+            stop.record()
+        torch.cuda.current_stream().wait_stream(stream)
         stop.synchronize()
-        per_step = max(1e-4, start.elapsed_time(stop) / 1000)
-        duration, steps = per_step, 1
-        # At least three actual updates per window; never repeat dummy kernels to meet the budget.
-        while duration < budget or steps < 3:
+        eager_step = start.elapsed_time(stop) / 4_000
+        warmup_steps = 7
+        if profile and index == 0:
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                optimizer.zero_grad(set_to_none=True)
+                train_step(end, starts, cursor)
+                torch.cuda.synchronize()
+            kernels = sorted(
+                {event.name[:200] for event in prof.events() if re.search(r"[hx]?mma|tensorop", event.name, re.I)}
+            )[:12]
+            warmup_steps += 1
+
+        prior_updates = optimizer.state[params[0]]["step"].clone()
+        optimizer.zero_grad(set_to_none=True)
+        wall = time.monotonic()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            loss = train_step(end, starts, cursor)
+        capture_wall = time.monotonic() - wall
+        duration, steps, per_step = 0.0, 0, max(1e-4, eager_step)
+        while duration < budget:
             progress = min(1, duration / budget)
-            scale = progress / 0.1 if progress < 0.1 else 0.1 + 0.9 * (1 + math.cos(math.pi * progress)) / 2
-            n = min(8, max(1, int((budget - duration) / per_step)))
+            scale = max(0.1, progress / 0.1) if progress < 0.1 else 0.1 + 0.9 * (1 + math.cos(math.pi * progress)) / 2
+            rate.fill_(2e-4 * scale)
+            n = min(CAPTURE_GROUP, max(1, int((budget - duration) / per_step)))
+            if warmup_steps + steps + n > MAX_WINDOW_UPDATES:
+                raise RuntimeError("captured stage exhausted its registered episode table")
             start.record()
             for _ in range(n):
-                loss = train_step(end, 2e-4 * scale)
+                graph.replay()
             stop.record()
             stop.synchronize()
             elapsed = start.elapsed_time(stop) / 1000
@@ -209,19 +267,29 @@ def train_one(arm, seed, features, g, inputs, macro, dtype, *, profile=False):
             per_step = 0.75 * per_step + 0.25 * (elapsed / n)
         if not torch.isfinite(loss).item():
             raise ValueError(f"nonfinite {arm}/{seed} loss at refit {end}")
-        if profile and index == 0:
-            # A real additional optimizer update exercises the same kernels as the timed path.
-            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-                train_step(end, 2e-5)
-                torch.cuda.synchronize()
-            kernels = sorted(
-                {event.name[:200] for event in prof.events() if re.search(r"[hx]?mma|tensorop", event.name, re.I)}
-            )[:12]
-            steps += 1
+        updates = int((optimizer.state[params[0]]["step"] - prior_updates).item())
+        if not 3 <= updates <= steps or (dtype != torch.float16 and updates != steps):
+            raise RuntimeError("captured AdamW state does not account for the actual replayed updates")
         seconds += duration
-        stage_steps.append(steps)
+        stage_steps.append(updates)
         stage_events.append(round(duration, 3))
-        print(f"{time.time():.0f} fit {arm} {seed} end={end} steps={steps} cuda_seconds={duration:.2f}", flush=True)
+        stage_graphs.append(
+            {
+                "attempts": steps,
+                "updates": updates,
+                "eager_warmup_attempts": warmup_steps,
+                "eager_seconds_per_step": eager_step,
+                "graph_seconds_per_step": duration / steps,
+                "graph_setup_seconds": capture_wall,
+            }
+        )
+        print(
+            f"{time.time():.0f} fit {arm} {seed} end={end} graph_updates={updates} cuda_seconds={duration:.2f} "
+            f"eager_ms={eager_step * 1000:.2f} graph_ms={duration * 1000 / steps:.2f}",
+            flush=True,
+        )
+        optimizer.zero_grad(set_to_none=True)
+        del loss, graph
     with torch.no_grad():
         torch._foreach_copy_(params, average)
     model.eval()
@@ -233,6 +301,7 @@ def train_one(arm, seed, features, g, inputs, macro, dtype, *, profile=False):
         "steps": stage_steps,
         "stage_cuda_seconds": stage_events,
         "cuda_seconds": seconds,
+        "graph_stages": stage_graphs,
         "tensor_core_kernel_samples": kernels,
     }
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
 import time
 from dataclasses import replace
 from functools import partial
@@ -32,8 +31,10 @@ from bayn_research.experiments.alpha62_protocol import (
     STAGGER,
     STOCKS,
     WARMUP,
+    compute_registration,
     registration,
 )
+from bayn_research.experiments.alpha62_telemetry import BUSY_COMMAND, TENSOR_COMMAND, record, summary
 from bayn_research.kernels.opening_batch import replay_cuda
 from bayn_research.models.alpha62_microstructure import geometry, microstructure, projection_audit
 from bayn_research.playground.dev_pack import DevPack
@@ -42,7 +43,6 @@ from bayn_research.validation.cpcv import compute_pbo, deflated_sharpe_ratio, ge
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
 CUDA_SCHEMA = "bayn.research.alpha62.cuda.v1"
-OUTPUTS = ("canonical.json", "gpu.json", "paths.npz", "progress.log")
 SCORED_FEES = [FEES.index(bp) for bp in (5, 10)]
 PRIMARY_INDEX = ARMS.index(PRIMARY)
 
@@ -340,25 +340,6 @@ def study(review, data, binding, root):
     )
 
 
-def telemetry(path):
-    utilized, memory = [], []
-    for row in path.read_text().splitlines():
-        fields = row.split(", ")
-        if len(fields) == 2 and all(x.isdigit() for x in fields):
-            gpu, mem = map(int, fields)
-            utilized.append(gpu)
-            memory.append(mem)
-    if not utilized:
-        raise RuntimeError("no live NVIDIA utilization samples")
-    return {
-        "samples": len(utilized),
-        "median_gpu_busy_pct": float(np.median(utilized)),
-        "p10_gpu_busy_pct": float(np.percentile(utilized, 10)),
-        "samples_gpu_busy_at_least_90pct": sum(x >= 90 for x in utilized),
-        "peak_device_memory_mib": max(memory),
-    }
-
-
 def write_result(root, evidence, audit, arrays, *, workload_seconds):
     write_json(
         root / "gpu.json",
@@ -373,6 +354,9 @@ def run(root, binding):
         raise ValueError("SIP worker input failed its SHA-256 binding")
     if json.loads((root / "preregistration.json").read_bytes()) != registration():
         raise ValueError("SIP worker preregistration mismatch")
+    annex = root / "compute-annex.json"
+    if digest(annex) != binding["execution_annex_sha256"] or json.loads(annex.read_bytes()) != compute_registration():
+        raise ValueError("SIP worker compute annex mismatch")
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
         raise RuntimeError("ALPHA-62 requires a dedicated Google Colab GPU; CPU fallback is prohibited")
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -390,18 +374,9 @@ def run(root, binding):
     macro = torch.as_tensor(data.baseline[:, 1], device=device)
     features = microstructure(data.tape, data.bar_vwap, macro, device)
     g = geometry(torch.as_tensor(data.bars, device=device), torch.as_tensor(data.spy, device=device), macro)
-    with (root / "nvidia.csv").open("wb") as log:
-        monitor = subprocess.Popen(
-            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits", "-l", "1"],
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
-        start = time.monotonic()
-        try:
-            models, traces = train(data, features, g, dtype)
-        finally:
-            monitor.terminate()
-            monitor.wait(timeout=10)
+    start = time.monotonic()
+    with record(root / "nvidia.csv", BUSY_COMMAND), record(root / "tensor.csv", TENSOR_COMMAND):
+        models, traces = train(data, features, g, dtype)
     seconds = sum(t["cuda_seconds"] for t in traces)
     if not 1_200 <= seconds <= 2_400:
         raise ValueError(f"registered training duration not met: {seconds:.1f} CUDA-event seconds")
@@ -422,7 +397,7 @@ def run(root, binding):
         "peak_allocated_vram_bytes": torch.cuda.max_memory_allocated(device),
         "training_cuda_seconds": seconds,
         "training_wall_seconds": time.monotonic() - start,
-        "training_utilization": telemetry(root / "nvidia.csv"),
+        "training_utilization": summary(root / "nvidia.csv", root / "tensor.csv"),
         "trajectories": traces,
         "scope": {
             "start": str(data.dates[0]),

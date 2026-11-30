@@ -28,23 +28,37 @@ from bayn_research.experiments.alpha42_formal import (
 from bayn_research.experiments.alpha44_formal import classify_discovery_failure, run_shadow
 from bayn_research.experiments.alpha54_formal import read_object, registered_alpha50
 from bayn_research.experiments.alpha58_protocol import read_returns
-from bayn_research.experiments.alpha62_colab import CHUNK_BYTES, OUTPUTS, REGISTRATION, ROOT, SPEC_ORDER, SRC, STUDY
+from bayn_research.experiments.alpha62_colab import (
+    CHUNK_BYTES,
+    COMPUTE_ANNEX,
+    OUTPUTS,
+    REGISTRATION,
+    ROOT,
+    SPEC_ORDER,
+    SRC,
+    STUDY,
+)
 from bayn_research.experiments.alpha62_protocol import (
     ALPHA58_INDEX_SHA,
     ARCHIVE_SHA,
     ARMS,
     BARS,
+    BUSY_THRESHOLD,
     CAP,
     EMBARGO,
     EXPERIMENT,
     FEES,
     GROSS,
     HYPOTHESIS,
+    INPUT_HASHES,
     LAST,
+    MAX_WINDOW_UPDATES,
+    MIN_BUSY_SAMPLES,
     PRETRAIN_ENDS,
     PRIMARY,
     PURGE,
     REFIT,
+    REPEAT,
     RESULT_LIMIT,
     SECTOR_GROUPS,
     SEEDS,
@@ -54,12 +68,13 @@ from bayn_research.experiments.alpha62_protocol import (
     TRANCHES,
     WARMUP,
 )
+from bayn_research.experiments.alpha62_telemetry import summary as gpu_activity
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.validation.cpcv import compute_pbo, deflated_sharpe_ratio, generate_cpcv_splits
 from bayn_research.validation.portfolio import performance
 
-COHORT = "alpha62-dev-retrospective"
-MEMBER_IDS = tuple(f"{EXPERIMENT}-{i:02d}" for i in range(1, len(ARMS) + 1))
+COHORT = "alpha62-graph-repeat-dev"
+MEMBER_IDS = tuple(f"ALPHA-62-GRAPH-{i:02d}" for i in range(1, len(ARMS) + 1))
 CANONICAL_GATES = frozenset(
     [
         "sharpe_5bp",
@@ -216,8 +231,11 @@ def verify_result(work):
     data = load(work)
     if (
         digest(REGISTRATION) != binding["preregistration_sha256"]
+        or digest(COMPUTE_ANNEX) != binding["execution_annex_sha256"]
+        or binding["execution_repeat"] != REPEAT
         or binding["archive_sha256"] != ARCHIVE_SHA
-        or binding["input_sha256"] != {name: digest(work / name) for name in ("equity.npz", "companions.npz")}
+        or binding["input_sha256"] != INPUT_HASHES
+        or {name: digest(work / name) for name in INPUT_HASHES} != INPUT_HASHES
         or transport["files"]["canonical.json"] != gpu["canonical_sha256"]
         or spec["variant"] != "VARIANT_GPU"
         or (spec["accelerator"], spec["shape"]) not in SPEC_ORDER
@@ -272,8 +290,19 @@ def verify_result(work):
             or len(trace["stage_cuda_seconds"]) != len(PRETRAIN_ENDS)
             or min(trace["steps"]) < 3
             or min(trace["stage_cuda_seconds"]) <= 0
+            or len(trace["graph_stages"]) != len(PRETRAIN_ENDS)
+            or any(
+                g["updates"] != count
+                or not 3 <= g["updates"] <= g["attempts"] <= MAX_WINDOW_UPDATES
+                or not all(
+                    0 < g[k] < 2000 for k in ("eager_seconds_per_step", "graph_seconds_per_step", "graph_setup_seconds")
+                )
+                for count, g in zip(trace["steps"], trace["graph_stages"], strict=True)
+            )
         ):
             raise ValueError("insufficient deep model, training or checkpoint evidence")
+    if gpu_activity(cuda / "nvidia.csv", cuda / "tensor.csv") != gpu["training_utilization"]:
+        raise ValueError("CUDA utilization summary does not match the training-only samples")
     if not (
         1200 <= gpu["training_cuda_seconds"] <= 2400
         and math.isclose(sum(t["cuda_seconds"] for t in trajectories), gpu["training_cuda_seconds"], abs_tol=1e-8)
@@ -459,8 +488,15 @@ def run(work):
     out = work / "formal"
     out.mkdir(mode=0o700)
     u = gpu["training_utilization"]
-    saturated = u["samples_gpu_busy_at_least_90pct"] >= 1200 and all(
+    busy = u["samples_gpu_busy_at_least_90pct"] >= MIN_BUSY_SAMPLES and all(
         gpu["trajectories"][i * len(SEEDS)]["tensor_core_kernel_samples"] for i in range(len(ARMS))
+    )
+    tensor = u["tensor_counter"]
+    saturated = (
+        busy
+        and tensor["samples_at_least_90pct"] >= MIN_BUSY_SAMPLES
+        and tensor["p10_pct"] is not None
+        and tensor["p10_pct"] >= BUSY_THRESHOLD
     )
     report = {
         "schema": "bayn.research.alpha62.formal.v1",
@@ -473,7 +509,8 @@ def run(work):
         "all_fold_phases_trade": all(
             r["phases_with_train_fills"] == r["phases_with_test_fills"] == STAGGER * len(ARMS) for r in gpu["folds"]
         ),
-        "observed_busy_cuda_training": saturated,
+        "observed_busy_cuda_training": busy,
+        "tensor_core_saturation_verified": saturated,
         "download_within_60s": 0 < transport["download_seconds"] < 60,
         "strict_replay_parity": all(err <= STRICT_REPLAY_PARITY for err in gpu["parity"].values()),
         "recursive": discovery(work, out, data, paths["pooled_gross"], gpu["binding"]),
@@ -491,8 +528,8 @@ def publish(work):
     formal = read(out / "formal.json")
     if formal["cuda_sha256"] != transport["files"]["gpu.json"] or formal["binding"] != gpu["binding"]:
         raise ValueError("formal receipts do not bind the same CUDA run")
-    run_prefix = "bayn-research-experiments/alpha62"
-    result_prefix = "bayn-research-results/ALPHA-62"
+    run_prefix = "bayn-research-experiments/alpha62/cuda-graph-repeat"
+    result_prefix = "bayn-research-results/ALPHA-62/cuda-graph-repeat"
     members = {}
     for name in ("result.zip", "transport.json", *OUTPUTS):
         path = work / "cuda" / name
@@ -511,6 +548,9 @@ def publish(work):
     bundle = work / "source.bundle"
     if bundle.is_file():
         members["source.bundle"] = upload(bundle.read_bytes(), run_prefix, "source.bundle", "application/octet-stream")
+    members["compute-annex.json"] = upload(
+        COMPUTE_ANNEX.read_bytes(), run_prefix, "compute-annex.json", "application/json"
+    )
     index = upload(canonical_json_dumps(members).encode(), result_prefix, "artifact-index.json", "application/json")
     save(work / "published.json", {"index": index, "objects": members})
     return index
