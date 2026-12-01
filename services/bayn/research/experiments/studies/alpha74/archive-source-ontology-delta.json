@@ -2,7 +2,7 @@
   "schemaVersion": "bayn.ontology.knowledge-delta.v1",
   "sourceCommit": "079f7317bd5cebec4b4143554b13b3b669c5a9a3",
   "referencedTables": [],
-  "verificationNote": "Hash-verified retained epoch, cursor, and export receipt. Read the five archive manifests, verified the Barman server prefix, and checked the backup metadata by exact object key.",
+  "verificationNote": "Hash-verified retained epoch, cursor, and export receipt. Read the five archive manifests, verified the Barman server prefix, and checked the backup metadata by exact object key. Checked the original observed start of each legacy group against the development cutoff on the read-only standby.",
   "changes": [
     {
       "kind": "rule",
