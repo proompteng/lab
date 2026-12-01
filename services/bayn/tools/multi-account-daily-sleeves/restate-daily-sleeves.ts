@@ -13,6 +13,7 @@ import {
 } from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
+export const dailySleevesBootstrapProtocol = 'bayn.daily-sleeves-bootstrap.v1'
 
 const newYorkFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/New_York',
@@ -786,7 +787,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
         parameter: {},
         inputSerde: restate.serde.json.schema<Record<string, never>>({ type: 'object', additionalProperties: false }),
       })
-    return next
+    return { ...next, protocol: dailySleevesBootstrapProtocol }
   },
   ensurePaperObservations: async (ctx: restate.ObjectContext) => {
     if (ctx.key !== openingStateKeys.canary.owner && ctx.key !== openingStateKeys.v3.owner) return
