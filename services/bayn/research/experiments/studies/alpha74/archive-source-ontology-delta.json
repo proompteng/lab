@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "079f7317bd5cebec4b4143554b13b3b669c5a9a3",
+  "referencedTables": [],
+  "verificationNote": "Hash-verified retained epoch, cursor, and export receipt. Read the five archive manifests, verified the Barman server prefix, and checked the backup metadata by exact object key.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha74-source-prefix-and-backup-availability",
+      "description": "Before reusing a native prefix, verify the byte-bound source receipt, original observation scope, and end witness over the complete registered session interval. Verify recoverability in the configured backup object store by exact backup identity as well as the controller record.",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/079f7317bd5cebec4b4143554b13b3b669c5a9a3/docs/bayn/market-data-archive.md"
+      ]
+    }
+  ]
+}

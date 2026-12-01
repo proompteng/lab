@@ -1,0 +1,51 @@
+{
+  "artifact_sha256": "f5fa58addd2d8bcc82b8f96458a47e6d7b962dcc4518b26f7b13a2942922773d",
+  "compute_target": "galactic-read-only-archive-metadata",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-12-01",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-74",
+  "git_commit": "aa535e560fedec1c9d3c60cf7903dd30d15e3bf2",
+  "holdout_cost_surface": {
+    "archive_source": {
+      "admissible_original_sources": 0,
+      "complete_session_coverage": "INCOMPLETE",
+      "last_native_available_at": "2026-10-24T09:39:10.186Z",
+      "native_archive_chunk_count": 8,
+      "original_native_epochs": 1,
+      "retired_backup_base_groups": 0,
+      "retired_backup_metadata": "NO_SUCH_KEY",
+      "retired_backup_retention": "14d",
+      "unqualified_native_evaluation_manifests": 5,
+      "verified_end_witnesses": 0,
+      "verified_legacy_export_receipts": 1
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "An archived native prefix or retired database backup can supply the original arrivals required by frozen B0.",
+  "notes": "Source admission only. The readable archive is incomplete and the retired Barman backup metadata is absent. No replay economics or sealed holdout outcomes were read. artifact_sha256 binds the checked-in report.",
+  "universe": [
+    "AAPL",
+    "AMD",
+    "AMZN",
+    "AVGO",
+    "COHR",
+    "CRDO",
+    "IWM",
+    "LITE",
+    "MRVL",
+    "MU",
+    "NVDA",
+    "QQQ",
+    "SMH",
+    "SNDK",
+    "SPY",
+    "WDC"
+  ],
+  "verdict": "NO_PROMOTION"
+}

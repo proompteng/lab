@@ -44,5 +44,26 @@
       "bytes": 33403
     }
   },
-  "sealed_looks": 0
+  "sealed_looks": 0,
+  "archive_source_readback": {
+    "observed_at": "2026-12-01T18:33:57.696923+00:00",
+    "source_revision": "aa535e560fedec1c9d3c60cf7903dd30d15e3bf2",
+    "original_native_epochs": 1,
+    "verified_legacy_export_receipts": 1,
+    "native_archive_chunk_count": 8,
+    "last_native_available_at": "2026-10-24T09:39:10.186Z",
+    "complete_session_coverage": false,
+    "verified_end_witnesses": 0,
+    "unqualified_native_evaluation_manifests": 5,
+    "retired_backup_base_groups": 0,
+    "retired_backup_metadata": "NO_SUCH_KEY",
+    "retired_backup_retention": "14d",
+    "admissible_original_sources": 0,
+    "artifact": {
+      "bucket": "agents-artifacts",
+      "key": "bayn-research-results/ALPHA-74/810cff1350d9b2ce386fddf47915a31ee2aef36595033e9208b5d250f1f4ad32.tar.gz",
+      "sha256": "810cff1350d9b2ce386fddf47915a31ee2aef36595033e9208b5d250f1f4ad32",
+      "bytes": 7092
+    }
+  }
 }
