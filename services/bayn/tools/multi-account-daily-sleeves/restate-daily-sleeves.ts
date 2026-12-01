@@ -3,6 +3,14 @@ import * as restate from '@restatedev/restate-sdk'
 import type { OrderRequest } from '@/tools/macro-canary-runner/alpaca'
 import type { PaperOpeningWindow } from '@/tools/macro-canary-runner/paper-rebalance'
 import type { Snapshot } from '@/tools/macro-canary-runner/planner'
+import {
+  decodePaperExecutionBinding,
+  makePaperExecutionBinding,
+  PaperExecutionState,
+  recoverPaperExecutionBinding,
+  type PaperExecutionBinding,
+  type PaperExecutionObservation,
+} from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
 
@@ -103,11 +111,34 @@ export interface SubmissionJournalEntry {
 
 export interface SleeveReceiptRecord {
   readonly ok: boolean
-  readonly phase?: 'planned' | 'submitting' | 'completed' | 'failed'
+  readonly phase?:
+    | 'planned'
+    | 'submitting'
+    | 'submitted'
+    | 'filled'
+    | 'incomplete'
+    | 'unresolved'
+    | 'completed'
+    | 'idle'
+    | 'failed'
   readonly ranAt: string
   readonly receipt?: unknown
   readonly journal?: readonly SubmissionJournalEntry[]
   readonly error?: string
+  readonly execution?: PaperExecutionObservation
+}
+
+export interface PaperExecutionRecord {
+  readonly binding: PaperExecutionBinding
+  readonly observation: PaperExecutionObservation | null
+  readonly lastObservationIndex: number
+  readonly final: boolean
+}
+
+interface ObservePaperInput {
+  readonly sleeve: 'canary' | 'v3'
+  readonly planSha256: string
+  readonly observationIndex: number
 }
 
 export type PlannedSleeveResult =
@@ -149,6 +180,8 @@ export interface DailySleevesStatus {
   readonly latestCanary: SleeveReceiptRecord | null
   readonly latestV3: SleeveReceiptRecord | null
   readonly latestScorecard: ScorecardRecord | null
+  readonly latestCanaryExecution: PaperExecutionRecord | null
+  readonly latestV3Execution: PaperExecutionRecord | null
 }
 
 export interface RunSessionInput {
@@ -177,12 +210,16 @@ const openingInputSerde = restate.serde.json.schema<RunOpeningInput>({
 
 export interface PaperSleeveRuntimeOps {
   readonly plan: (bootstrapEmptyBook: boolean, signal: AbortSignal) => Promise<PlannedSleeveResult>
-  readonly verifyWindow: (planned: OpeningPlan, signal: AbortSignal) => Promise<VerifiedWindowResult>
+  readonly verifyWindow: (
+    planned: Extract<PlannedSleeveResult, { readonly ok: true }>,
+    signal: AbortSignal,
+  ) => Promise<VerifiedWindowResult>
   readonly submitOrder: (
     request: OrderRequest,
     dispatchDeadline: number,
     signal: AbortSignal,
   ) => Promise<SubmittedOrderResult>
+  readonly observeExecution: (binding: PaperExecutionBinding, signal: AbortSignal) => Promise<PaperExecutionObservation>
 }
 
 export interface DailySleevesRuntime {
@@ -255,7 +292,102 @@ const stateKeys = {
   nextScheduledFor: 'nextScheduledFor',
   lastRunAt: 'lastRunAt',
   lastScheduledRun: 'lastScheduledRun',
+  latestCanaryExecution: 'latestCanaryExecution',
+  latestV3Execution: 'latestV3Execution',
 } as const
+
+const paperExecutionKey = (sleeve: 'canary' | 'v3', planSha256: string) => `paperExecution:${sleeve}:${planSha256}`
+const latestExecutionKey = (sleeve: 'canary' | 'v3') =>
+  sleeve === 'canary' ? stateKeys.latestCanaryExecution : stateKeys.latestV3Execution
+const latestReceiptKey = (sleeve: 'canary' | 'v3') =>
+  sleeve === 'canary' ? stateKeys.latestCanary : stateKeys.latestV3
+const receiptPlanSha256 = (receipt: unknown): string | null => {
+  if (receipt === null || typeof receipt !== 'object') return null
+  const value = (receipt as Record<string, unknown>)['planSha256']
+  return typeof value === 'string' ? value : null
+}
+
+const observeInputSerde = restate.serde.json.schema<ObservePaperInput>({
+  type: 'object',
+  properties: {
+    sleeve: { type: 'string', enum: ['canary', 'v3'] },
+    planSha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+    observationIndex: { type: 'integer', minimum: 0, maximum: 2 },
+  },
+  required: ['sleeve', 'planSha256', 'observationIndex'],
+  additionalProperties: false,
+})
+
+const paperExecutionInputSerde = restate.serde.json.schema<Pick<ObservePaperInput, 'sleeve' | 'planSha256'>>({
+  type: 'object',
+  properties: {
+    sleeve: { type: 'string', enum: ['canary', 'v3'] },
+    planSha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+  },
+  required: ['sleeve', 'planSha256'],
+  additionalProperties: false,
+})
+
+const sendPaperObservation = async (
+  ctx: restate.ObjectContext,
+  sleeve: 'canary' | 'v3',
+  binding: PaperExecutionBinding,
+  observationIndex: number,
+) => {
+  const at = binding.observationTimes[observationIndex]
+  if (at === undefined) return
+  ctx.genericSend({
+    service: baynDailySleevesName,
+    method: 'observePaper',
+    key: ctx.key,
+    parameter: { sleeve, planSha256: binding.planSha256, observationIndex } satisfies ObservePaperInput,
+    inputSerde: observeInputSerde,
+    delay: Math.max(1_000, Date.parse(at) - (await ctx.date.now())),
+    idempotencyKey: `paper-observation-${ctx.key}-${sleeve}-${binding.planSha256}-${observationIndex}`,
+  })
+}
+
+const armPaperObservations = async (
+  ctx: restate.ObjectContext,
+  sleeve: 'canary' | 'v3',
+  binding: PaperExecutionBinding,
+) => {
+  const key = paperExecutionKey(sleeve, binding.planSha256)
+  const prior = await ctx.get<PaperExecutionRecord>(key)
+  if (prior !== null) return
+  const record: PaperExecutionRecord = { binding, observation: null, lastObservationIndex: -1, final: false }
+  ctx.set(key, record)
+  ctx.set(latestExecutionKey(sleeve), record)
+  await sendPaperObservation(ctx, sleeve, binding, 0)
+}
+
+const restorePaperObservations = async (ctx: restate.ObjectContext) => {
+  for (const sleeve of ['canary', 'v3'] as const) {
+    if (ctx.key !== dailyOwner && ctx.key !== openingStateKeys[sleeve].owner) continue
+    const opening = ctx.key === dailyOwner ? null : await ctx.get<OpeningReceipt>(openingReceiptKey)
+    const prior =
+      ctx.key === dailyOwner ? await ctx.get<SleeveReceiptRecord>(latestReceiptKey(sleeve)) : opening?.record
+    if (prior?.journal?.some(({ outcome }) => outcome === 'dispatching') !== true) continue
+    const binding = recoverPaperExecutionBinding(prior.receipt)
+    if (
+      binding === null ||
+      (opening !== null &&
+        (opening.planSha256 !== binding.planSha256 || opening.executionDate !== binding.executionSession))
+    )
+      continue
+    await armPaperObservations(ctx, sleeve, binding)
+  }
+}
+
+const paperReceiptStatus = (record: SleeveReceiptRecord | null): SleeveReceiptRecord | null => {
+  if (
+    record?.phase !== 'completed' ||
+    record.execution !== undefined ||
+    record.journal?.some(({ outcome }) => outcome === 'dispatching') !== true
+  )
+    return record
+  return { ...record, ok: false, phase: 'submitted' }
+}
 
 const openingStateKeys = {
   canary: { latest: stateKeys.latestCanary, plan: 'canaryOpeningPlan', owner: 'macro-canary' },
@@ -282,9 +414,14 @@ const currentSleeveReceipt = async (
 ): Promise<SleeveReceiptRecord | null> => {
   const { latest, plan, owner } = openingStateKeys[sleeve]
   const record = await ctx.get<SleeveReceiptRecord>(latest)
-  if (record?.phase !== 'planned') return record
   const planned = await ctx.get<OpeningPlan>(plan)
-  if (planned === null) return record
+  if (
+    record === null ||
+    planned === null ||
+    receiptSession(record.receipt) !== planned.window.executionDate ||
+    receiptPlanSha256(record.receipt) !== planned.planSha256
+  )
+    return record
   const opening = await ctx.genericCall<RunOpeningInput, SleeveReceiptRecord | null>({
     service: baynDailySleevesName,
     method: 'openingReceipt',
@@ -295,6 +432,26 @@ const currentSleeveReceipt = async (
   })
   if (opening === null) return record
   return record.error === undefined ? opening : { ...opening, error: record.error }
+}
+
+const currentPaperExecution = async (
+  ctx: restate.ObjectSharedContext,
+  sleeve: OpeningSleeve,
+): Promise<PaperExecutionRecord | null> => {
+  const receipt = await currentSleeveReceipt(ctx, sleeve)
+  const planSha256 = receiptPlanSha256(receipt?.receipt)
+  if (planSha256 === null) return null
+  const local = await ctx.get<PaperExecutionRecord>(paperExecutionKey(sleeve, planSha256))
+  if (local !== null) return local
+  if (ctx.key !== dailyOwner) return null
+  return ctx.genericCall<Pick<ObservePaperInput, 'sleeve' | 'planSha256'>, PaperExecutionRecord | null>({
+    service: baynDailySleevesName,
+    method: 'paperExecution',
+    key: openingStateKeys[sleeve].owner,
+    parameter: { sleeve, planSha256 },
+    inputSerde: paperExecutionInputSerde,
+    outputSerde: restate.serde.json.schema<PaperExecutionRecord | null>({ type: ['object', 'null'] }),
+  })
 }
 
 const stagePaperOpening = async (
@@ -353,7 +510,7 @@ const stagePaperOpening = async (
   if (planned.orders.length === 0) {
     const idleRecord: SleeveReceiptRecord = {
       ok: true,
-      phase: 'completed',
+      phase: 'idle',
       ranAt: planned.ranAt,
       receipt: planned.receipt,
     }
@@ -410,6 +567,18 @@ const dispatchPaperOpening = async (
   if (planned === null || (await ctx.date.now()) < Date.parse(planned.window.executionOpenAt)) return null
 
   const retain = (record: SleeveReceiptRecord) => ctx.set(openingReceiptKey, { executionDate, planSha256, record })
+  const binding = makePaperExecutionBinding(planned)
+  if (binding === null) {
+    const failed: SleeveReceiptRecord = {
+      ok: false,
+      phase: 'failed',
+      ranAt: planned.ranAt,
+      receipt: planned.receipt,
+      error: 'Cannot bind paper execution observation to the verified account, plan and calendar',
+    }
+    retain(failed)
+    return failed
+  }
   retain({ ok: false, phase: 'submitting', ranAt: planned.ranAt, receipt: planned.receipt })
   const journal: SubmissionJournalEntry[] = []
   const signal = ctx.request().attemptCompletedSignal
@@ -436,6 +605,8 @@ const dispatchPaperOpening = async (
     at: new Date(await ctx.date.now()).toISOString(),
     orderCount: planned.orders.length,
   })
+  // The opening owner retains and observes its exact dispatch, including uncertain submissions.
+  await armPaperObservations(ctx, sleeve, binding)
   retain({
     ok: false,
     phase: 'submitting',
@@ -517,8 +688,8 @@ const dispatchPaperOpening = async (
   }
 
   const completed: SleeveReceiptRecord = {
-    ok: true,
-    phase: 'completed',
+    ok: false,
+    phase: 'submitted',
     ranAt: planned.ranAt,
     receipt: planned.receipt,
     journal: [...journal],
@@ -604,7 +775,110 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     const session = await executeDailySession(ctx, runtime, bootstrapEmptyBook)
     return { ...session, next }
   },
-  ensureScheduled: async (ctx: restate.ObjectContext) => armNextWeekdayRun(ctx),
+  ensureScheduled: async (ctx: restate.ObjectContext) => {
+    const next = await armNextWeekdayRun(ctx)
+    await restorePaperObservations(ctx)
+    for (const sleeve of ['canary', 'v3'] as const)
+      ctx.genericSend({
+        service: baynDailySleevesName,
+        method: 'ensurePaperObservations',
+        key: openingStateKeys[sleeve].owner,
+        parameter: {},
+        inputSerde: restate.serde.json.schema<Record<string, never>>({ type: 'object', additionalProperties: false }),
+      })
+    return next
+  },
+  ensurePaperObservations: async (ctx: restate.ObjectContext) => {
+    if (ctx.key !== openingStateKeys.canary.owner && ctx.key !== openingStateKeys.v3.owner) return
+    await restorePaperObservations(ctx)
+  },
+  observePaper: restate.handlers.object.exclusive(
+    { input: observeInputSerde },
+    async (ctx: restate.ObjectContext, input: ObservePaperInput) => {
+      if (
+        (input?.sleeve !== 'canary' && input?.sleeve !== 'v3') ||
+        typeof input.planSha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(input.planSha256) ||
+        !Number.isInteger(input.observationIndex) ||
+        input.observationIndex < 0 ||
+        input.observationIndex > 2
+      )
+        return { skipped: true, reason: 'Invalid paper observation input' }
+      if (ctx.key !== dailyOwner && ctx.key !== openingStateKeys[input.sleeve].owner)
+        return { skipped: true, reason: 'Wrong paper execution owner' }
+      const key = paperExecutionKey(input.sleeve, input.planSha256)
+      const prior = await ctx.get<PaperExecutionRecord>(key)
+      if (prior === null) return { skipped: true, reason: 'No retained execution binding' }
+      const binding = decodePaperExecutionBinding(prior.binding)
+      if (binding === null || binding.planSha256 !== input.planSha256)
+        return { skipped: true, reason: 'Invalid retained execution binding' }
+      if (prior.final || input.observationIndex <= prior.lastObservationIndex) return { skipped: true, record: prior }
+      const due = prior.binding.observationTimes[input.observationIndex]
+      if (due === undefined || (await ctx.date.now()) < Date.parse(due))
+        return { skipped: true, reason: 'Observation is not due' }
+      // Persist the next bounded read before I/O so a failed broker read cannot abandon the observation chain.
+      await sendPaperObservation(ctx, input.sleeve, prior.binding, input.observationIndex + 1)
+      const observation = await ctx.run(
+        `observe-${input.sleeve}-${input.planSha256}-${input.observationIndex}`,
+        () => runtime[input.sleeve].observeExecution(prior.binding, ctx.request().attemptCompletedSignal),
+        { maxRetryAttempts: 0 },
+      )
+      const final =
+        observation.state === PaperExecutionState.Filled ||
+        observation.state === PaperExecutionState.Incomplete ||
+        input.observationIndex === prior.binding.observationTimes.length - 1
+      const record: PaperExecutionRecord = {
+        binding: prior.binding,
+        observation,
+        lastObservationIndex: input.observationIndex,
+        final,
+      }
+      ctx.set(key, record)
+      const latest = await ctx.get<PaperExecutionRecord>(latestExecutionKey(input.sleeve))
+      if (latest?.binding.planSha256 === input.planSha256) ctx.set(latestExecutionKey(input.sleeve), record)
+      const withObservation = (receipt: SleeveReceiptRecord): SleeveReceiptRecord => ({
+        ...receipt,
+        ok: observation.state === PaperExecutionState.Filled,
+        phase: observation.state === PaperExecutionState.Pending ? 'submitted' : observation.state,
+        execution: observation,
+      })
+      if (ctx.key === dailyOwner) {
+        const receipt = await ctx.get<SleeveReceiptRecord>(latestReceiptKey(input.sleeve))
+        if (receipt !== null && receiptPlanSha256(receipt.receipt) === input.planSha256)
+          ctx.set(latestReceiptKey(input.sleeve), withObservation(receipt))
+      } else {
+        const opening = await ctx.get<OpeningReceipt>(openingReceiptKey)
+        if (opening?.planSha256 === input.planSha256 && opening.executionDate === binding.executionSession)
+          ctx.set(openingReceiptKey, { ...opening, record: withObservation(opening.record) })
+      }
+      return { skipped: false, record }
+    },
+  ),
+  paperExecution: restate.handlers.object.shared(
+    { input: paperExecutionInputSerde },
+    async (
+      ctx: restate.ObjectSharedContext,
+      input: Pick<ObservePaperInput, 'sleeve' | 'planSha256'>,
+    ): Promise<PaperExecutionRecord | null> => {
+      if (
+        (input?.sleeve !== 'canary' && input?.sleeve !== 'v3') ||
+        typeof input.planSha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(input.planSha256)
+      )
+        return null
+      if (ctx.key !== dailyOwner && ctx.key !== openingStateKeys[input.sleeve].owner) return null
+      const local = await ctx.get<PaperExecutionRecord>(paperExecutionKey(input.sleeve, input.planSha256))
+      if (local !== null || ctx.key !== dailyOwner) return local
+      return ctx.genericCall<Pick<ObservePaperInput, 'sleeve' | 'planSha256'>, PaperExecutionRecord | null>({
+        service: baynDailySleevesName,
+        method: 'paperExecution',
+        key: openingStateKeys[input.sleeve].owner,
+        parameter: input,
+        inputSerde: paperExecutionInputSerde,
+        outputSerde: restate.serde.json.schema<PaperExecutionRecord | null>({ type: ['object', 'null'] }),
+      })
+    },
+  ),
   runOpening: async (ctx: restate.ObjectContext, input: RunOpeningInput) => {
     if ((input?.sleeve !== 'canary' && input?.sleeve !== 'v3') || ctx.key !== openingStateKeys[input.sleeve].owner)
       return null
@@ -626,7 +900,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       return null
     const retained = await ctx.get<OpeningReceipt>(openingReceiptKey)
     return retained?.executionDate === input.executionDate && retained.planSha256 === input.planSha256
-      ? retained.record
+      ? paperReceiptStatus(retained.record)
       : null
   }),
   runScheduled: async (ctx: restate.ObjectContext, input: RunScheduledInput) => {
@@ -642,9 +916,11 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       nextScheduledFor: (await ctx.get<string>(stateKeys.nextScheduledFor)) ?? null,
       lastRunAt: (await ctx.get<string>(stateKeys.lastRunAt)) ?? null,
       latestCore: (await ctx.get<SleeveReceiptRecord>(stateKeys.latestCore)) ?? null,
-      latestCanary: await currentSleeveReceipt(ctx, 'canary'),
-      latestV3: await currentSleeveReceipt(ctx, 'v3'),
+      latestCanary: paperReceiptStatus(await currentSleeveReceipt(ctx, 'canary')),
+      latestV3: paperReceiptStatus(await currentSleeveReceipt(ctx, 'v3')),
       latestScorecard: (await ctx.get<ScorecardRecord>(stateKeys.latestScorecard)) ?? null,
+      latestCanaryExecution: await currentPaperExecution(ctx, 'canary'),
+      latestV3Execution: await currentPaperExecution(ctx, 'v3'),
     }),
   ),
 })
