@@ -99,6 +99,7 @@ import {
   makeReplayBroker,
   ReplayBrokerFailure,
   replayBrokerNotificationHash,
+  summarizeReplayBrokerState,
   type ReplayBrokerPassState,
   type ReplayValuationEvidence,
 } from './broker'
@@ -1018,7 +1019,7 @@ export const runBacktest = (
         }),
       { concurrency: 1 },
     ).pipe(Effect.withSpan('bayn.backtest.sessions'))
-    const brokerState = yield* broker.snapshot
+    const brokerState = yield* broker.passSnapshot
     const decisionLatencyEvidence = yield* runtime.decisionLatencyEvidence
     const alphaBaselineGaps = [...baselineGaps.values()].sort(
       (a, b) => a.observedAt.localeCompare(b.observedAt) || a.sessionDate.localeCompare(b.sessionDate),
@@ -1178,15 +1179,26 @@ export const runBacktest = (
             }),
           )
       }
+      const brokerEvidence =
+        modeledAlpha === null
+          ? yield* broker.checkpoint.pipe(
+              Effect.map((brokerCheckpoint) => ({
+                schemaVersion:
+                  prepared.input.schemaVersion === 'bayn.backtest.v11'
+                    ? ('bayn.backtest-report.v9' as const)
+                    : prepared.input.schemaVersion === 'bayn.backtest.v12'
+                      ? ('bayn.backtest-report.v10' as const)
+                      : ('bayn.backtest-report.v11' as const),
+                brokerState: brokerCheckpoint.state,
+                brokerCheckpoint,
+              })),
+            )
+          : {
+              schemaVersion: 'bayn.backtest-report.v13' as const,
+              brokerState: summarizeReplayBrokerState(brokerState),
+            }
       const report = {
-        schemaVersion:
-          prepared.input.schemaVersion === 'bayn.backtest.v11'
-            ? ('bayn.backtest-report.v9' as const)
-            : prepared.input.schemaVersion === 'bayn.backtest.v12'
-              ? ('bayn.backtest-report.v10' as const)
-              : preparedBaseline
-                ? ('bayn.backtest-report.v11' as const)
-                : ('bayn.backtest-report.v12' as const),
+        ...brokerEvidence,
         latencyStress:
           prepared.latencyStress === null
             ? null
@@ -1238,8 +1250,6 @@ export const runBacktest = (
         peakEquityMicros: peakEquity.toString(),
         maximumObservedDrawdownMicros: complete ? maximumObservedDrawdown.toString() : null,
         maximumObservedDrawdownAfterKnownCostsMicros: maximumObservedDrawdown.toString(),
-        brokerState,
-        brokerCheckpoint: yield* broker.checkpoint,
         batches,
         momentumObservations,
         ...(prepared.input.schemaVersion !== 'bayn.backtest.v11' ? { alphaObservations, alphaBaselineGaps } : {}),

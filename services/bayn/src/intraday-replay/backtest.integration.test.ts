@@ -561,6 +561,8 @@ durableTest.each([
         expect(report.initialization.elapsedMs).toBeGreaterThanOrEqual(25)
         expect(report.brokerState.ledger.openingCashMicros).toBe('100000000000')
         expect(report.brokerState.ledger.positions).toEqual([])
+        if (report.schemaVersion === 'bayn.backtest-report.v13')
+          throw new Error('Expected a restorable checkpoint from original replay evidence')
         expect(Result.getOrThrow(canonicalHashV1Result(report.brokerCheckpoint.state))).toBe(
           Result.getOrThrow(canonicalHashV1Result(report.brokerState)),
         )

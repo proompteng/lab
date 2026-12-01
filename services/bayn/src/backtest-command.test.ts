@@ -98,7 +98,7 @@ test('saved passes reconstruct order history and retry from the last retained ex
     reject ? Effect.fail('unavailable') : Effect.sync(() => void members.push(bytes)),
   )
   const append = (pass: (typeof passes)[number]) =>
-    appendStored({
+    appendStored.record({
       ...pass,
       brokerState: {
         ...pass.brokerState,
@@ -110,10 +110,16 @@ test('saved passes reconstruct order history and retry from the last retained ex
     })
   await Effect.runPromise(append(passes[0]))
   await Effect.runPromise(append(passes[1]))
+  const terminalOrders = passes[2].brokerState.orders.map(({ order, executions }) => ({
+    order,
+    executionCount: executions.length,
+  }))
   reject = true
   expect((await Effect.runPromiseExit(append(passes[2])))._tag).toBe('Failure')
+  expect((await Effect.runPromiseExit(appendStored.verifyTerminalExecutionCounts(terminalOrders)))._tag).toBe('Failure')
   reject = false
   await Effect.runPromise(append(passes[2]))
+  await Effect.runPromise(appendStored.verifyTerminalExecutionCounts(terminalOrders))
 
   const seen = new Map<string, (typeof first)[]>()
   const recovered = members.map((member) => {
