@@ -7,7 +7,7 @@
       "searchTerm": "research_experiments",
       "sources": [
         "https://github.com/proompteng/lab/pull/16778",
-        "https://docs.alpaca.markets/us/reference/stockquotes-1"
+        "https://github.com/proompteng/lab/blob/7ff03ddea559147422c0eb2bebf3674567de3309/services/bayn/research/experiments/studies/alpha71/report.md"
       ]
     }
   ],

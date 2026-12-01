@@ -1,0 +1,32 @@
+{
+  "artifact_sha256": "124e92d78e4a01c6db08b66365e5acf2f0fa4dec45d51c7ab847b28546414fe2",
+  "compute_target": "sip-historical-trade-quote-source-coverage",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-12-01",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-72",
+  "git_commit": "7ff03ddea559147422c0eb2bebf3674567de3309",
+  "holdout_cost_surface": {
+    "development": {
+      "calendar_windows": 24,
+      "completed_market_endpoint_windows": 88,
+      "economic_markouts": 0,
+      "midpoint_proxy_calendar_windows_passed": 0,
+      "midpoint_proxy_sell_event_windows_passed": 4,
+      "original_ordering": "UNAVAILABLE",
+      "sell_event_windows": 40,
+      "touch_proxy_calendar_windows_passed": 0,
+      "touch_proxy_sell_event_windows_passed": 0
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "The available historical SIP cuts can support prior-available signed-flow exhaustion evidence.",
+  "notes": "Only pre-signal source windows were read. Coverage for the historical event-time join cannot establish the exact signed-flow rule or executable economics. artifact_sha256 binds report.md.",
+  "universe": ["AMD", "AVGO", "INTC", "MRVL", "MU", "NVDA", "SMH", "SPY"],
+  "verdict": "NO_PROMOTION"
+}
