@@ -42,6 +42,25 @@ Each daily run executes four durable steps in order:
 requests using `RESTATE_REQUEST_IDENTITY_KEYS`. Query current receipts and schedule state via the read-only shared
 handler `POST /BaynDailySleeves/daily/status` on Restate ingress.
 
+The recurring handler arms the following weekday before current-session work. Same-session retries preserve the
+dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
+produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
+
+Before dispatch, Restate binds the plan hash, account, session, original requests and initial positions and schedules
+read-only execution observations at the regular open plus 10 and 30 minutes and the verified close plus 15 minutes.
+There are at most three observations, using only PAPER broker GETs with a cancellable 12-second deadline. `filled`
+requires exact order terms, complete quantities, in-limit fill prices in the bound session, matching final positions
+and zero open orders. Terminal unfilled plans are `incomplete`; missing or contradictory evidence is `unresolved`,
+with unknown counts represented as `null`. These observations cannot submit replacement orders or qualify capital.
+
+Status exposes `latestCanaryExecution` and `latestV3Execution`. Read a retained plan through
+`POST /BaynDailySleeves/daily/paperExecution` with `{ "sleeve": "canary", "planSha256": "<retained hash>" }`
+(use `v3` for Macro V3). Results are archived by sleeve and plan hash. Startup verifies the canonical hashes of legacy
+dispatch receipts and schedules a read-only observation when due; their old `completed` phase is displayed as
+`submitted` until verified. A legacy receipt provides one post-open observation because it lacks a verified close.
+See the [November 30 investigation](../../../docs/bayn/incidents/2026-11-30-performance-and-execution.md) for the
+expired-order regression and release acceptance boundary.
+
 ## Streaming broker delivery
 
 `bayn-broker-feed` runs Dorvud's `BrokerFeedMain` for the existing Bayn PAPER account. It verifies `/v2/account`

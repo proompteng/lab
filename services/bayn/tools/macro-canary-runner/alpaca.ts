@@ -50,17 +50,26 @@ export const Positions = Schema.Array(
     market_value: Decimal,
   }),
 )
+export enum Side {
+  Buy = 'buy',
+  Sell = 'sell',
+}
 const OrderIdentity = Schema.Struct({
   id: AccountId,
   symbol: SymbolSchema,
   client_order_id: StrictNonEmptyStringSchema,
   status: StrictNonEmptyStringSchema,
+  side: Schema.optionalKey(Schema.Enum(Side)),
+  qty: Schema.optionalKey(Decimal),
+  filled_qty: Schema.optionalKey(Decimal),
+  type: Schema.optionalKey(StrictNonEmptyStringSchema),
+  time_in_force: Schema.optionalKey(StrictNonEmptyStringSchema),
+  limit_price: Schema.optionalKey(Schema.NullOr(Decimal)),
+  extended_hours: Schema.optionalKey(Schema.Boolean),
+  filled_avg_price: Schema.optionalKey(Schema.NullOr(Decimal)),
+  filled_at: Schema.optionalKey(Schema.NullOr(Instant)),
 })
 export const Orders = Schema.Array(OrderIdentity)
-export enum Side {
-  Buy = 'buy',
-  Sell = 'sell',
-}
 const Acknowledgement = Schema.Struct({
   ...OrderIdentity.fields,
   side: Schema.Enum(Side),

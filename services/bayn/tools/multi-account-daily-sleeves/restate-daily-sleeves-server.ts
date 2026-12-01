@@ -5,7 +5,7 @@ import { join } from 'node:path'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import * as restate from '@restatedev/restate-sdk'
-import { Config, Data, Effect, FileSystem, Layer, Logger, Result, Scope } from 'effect'
+import { Clock, Config, Data, Effect, FileSystem, Layer, Logger, Result, Scope } from 'effect'
 import { FetchHttpClient, HttpClient } from 'effect/http'
 
 import { embeddedBuildMetadata } from '@/src/build'
@@ -15,8 +15,17 @@ import { decodeRestateRequestIdentityKeys } from '@/src/restate/restate-identity
 import { InternalHttpOriginSchema } from '@/src/restate/restate-invocation-client'
 import { acquireRestateTelemetry, currentOpenTelemetryParentSpan } from '@/src/restate/restate-telemetry'
 import { GitSourceRevisionSchema } from '@/src/schemas'
+import { utcInstantFromEpochMillis } from '@/src/time'
 import { makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '@/src/telemetry'
-import { AccountId } from '@/tools/macro-canary-runner/alpaca'
+import { AccountId, makeRunnerAlpaca } from '@/tools/macro-canary-runner/alpaca'
+import { Mode } from '@/tools/macro-canary-runner/contract'
+import { readSnapshot } from '@/tools/macro-canary-runner/paper-rebalance'
+import {
+  observePaperExecution,
+  unresolvedPaperExecution,
+  type PaperExecutionBinding,
+  type PaperExecutionObservation,
+} from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
 import {
   planMacroCanaryRebalance,
   submitMacroCanaryOrder,
@@ -83,6 +92,31 @@ const runWithLayer = <A, E>(
   return Effect.runPromise(parent === undefined ? provided : provided.pipe(Effect.withParentSpan(parent)), { signal })
 }
 
+export const readPaperExecution = (
+  sleeve: 'CORE' | 'CANARY',
+  expectedAccountId: string,
+  binding: PaperExecutionBinding,
+) =>
+  Effect.gen(function* () {
+    if (binding.accountId !== expectedAccountId)
+      return unresolvedPaperExecution(
+        binding,
+        utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
+        'Retained plan account differs from the configured sleeve account',
+      )
+    // Shadow capability only reads the already bound PAPER account. It never invokes submit or changes an order.
+    const { alpaca } = yield* makeRunnerAlpaca(sleeve, Mode.Shadow, true)
+    const history = yield* alpaca.orders(binding.signalCloseAt)
+    const snapshot = yield* readSnapshot(alpaca, expectedAccountId)
+    return observePaperExecution(binding, snapshot, history, utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
+  }).pipe(
+    Effect.catch((cause) =>
+      Clock.currentTimeMillis.pipe(
+        Effect.map((now) => unresolvedPaperExecution(binding, utcInstantFromEpochMillis(now), formatError(cause))),
+      ),
+    ),
+  )
+
 const makeLiveDailySleevesRuntime = (accounts: {
   readonly macroCoreAccountId: string
   readonly macroCanaryAccountId: string
@@ -114,6 +148,8 @@ const makeLiveDailySleevesRuntime = (accounts: {
     }
   },
   canary: {
+    observeExecution: (binding, signal): Promise<PaperExecutionObservation> =>
+      runWithLayer(readPaperExecution('CANARY', accounts.macroCanaryAccountId, binding), signal),
     plan: async (bootstrapEmptyBook, signal): Promise<PlannedSleeveResult> => {
       const ranAt = new Date().toISOString()
       try {
@@ -179,6 +215,8 @@ const makeLiveDailySleevesRuntime = (accounts: {
     },
   },
   v3: {
+    observeExecution: (binding, signal): Promise<PaperExecutionObservation> =>
+      runWithLayer(readPaperExecution('CORE', accounts.macroCoreAccountId, binding), signal),
     plan: async (bootstrapEmptyBook, signal): Promise<PlannedSleeveResult> => {
       const ranAt = new Date().toISOString()
       try {
