@@ -136,20 +136,30 @@ describe('BaynDailySleeves virtual object', () => {
 
     const observedStateAtCanaryDispatch: unknown[] = []
     const canarySubmitted: string[] = []
+    let canaryPlanReadFailed = false
+    let canaryWindow = mockWindow
+    let canaryOrders = [canaryOrder1, canaryOrder2, canaryOrder3]
     const runtime: DailySleevesRuntime = {
       runCore: async () => dirtyCore,
       canary: {
-        plan: async () => ({
-          ok: true,
-          ranAt: '2026-11-30T04:25:01.000Z',
-          receipt: mockReceipt('2026-11-30', null, 3),
-          planSha256: 'a'.repeat(64),
-          blocked: null,
-          orders: [canaryOrder1, canaryOrder2, canaryOrder3],
-          snapshot: mockSnapshot('11111111-1111-4111-8111-111111111111'),
-          window: mockWindow,
-          journalPrefix: 'canary-2026-11-30-',
-        }),
+        plan: async () =>
+          canaryPlanReadFailed
+            ? {
+                ok: false,
+                ranAt: '2026-11-30T04:25:01.000Z',
+                error: 'Broker read unavailable',
+              }
+            : {
+                ok: true,
+                ranAt: '2026-11-30T04:25:01.000Z',
+                receipt: mockReceipt(canaryWindow.executionDate, null, canaryOrders.length),
+                planSha256: 'a'.repeat(64),
+                blocked: null,
+                orders: canaryOrders,
+                snapshot: mockSnapshot('11111111-1111-4111-8111-111111111111'),
+                window: canaryWindow,
+                journalPrefix: 'canary-2026-11-30-',
+              },
         verifyWindow: async () => ({ ok: true, dispatchDeadline: Date.parse('2026-11-30T04:26:00.000Z') }),
         submitOrder: async (request) => {
           canarySubmitted.push(request.client_order_id)
@@ -232,6 +242,60 @@ describe('BaynDailySleeves virtual object', () => {
     expect(status.latestCore).toEqual(cleanCore)
     expect(status.latestV3?.ok).toBe(true)
     expect(status.nextScheduledFor).toBe('2026-12-01T01:20:00.000Z')
+
+    canaryPlanReadFailed = true
+    const unreadable = await handlers.runSession(ctx as unknown as restate.ObjectContext)
+    expect(unreadable.canary).toEqual({ ...result.canary, error: 'Broker read unavailable' })
+
+    canaryPlanReadFailed = false
+    const repeated = await handlers.runSession(ctx as unknown as restate.ObjectContext)
+    expect(repeated.canary).toEqual(unreadable.canary)
+    expect(repeated.v3).toEqual(result.v3)
+    expect(canarySubmitted).toEqual([canaryOrder1.client_order_id, canaryOrder2.client_order_id])
+    expect(runCalls.filter(({ name }) => name.startsWith('submit-'))).toHaveLength(3)
+
+    canaryWindow = {
+      ...mockWindow,
+      executionDate: '2026-12-01',
+      executionOpenAt: '2026-12-01T14:30:00.000Z',
+      cutoff: Date.parse('2026-12-01T14:28:00.000Z'),
+    }
+    const nextOrder = mockOrder('SHY', 'canary-2026-12-01-SHY')
+    canaryOrders = [nextOrder]
+    const followingSession = await handlers.runSession(ctx as unknown as restate.ObjectContext)
+    expect(followingSession.canary.ok).toBe(true)
+    expect(canarySubmitted).toEqual([
+      canaryOrder1.client_order_id,
+      canaryOrder2.client_order_id,
+      nextOrder.client_order_id,
+    ])
+  })
+
+  test('arms the next scheduled run before trading work can fail', async () => {
+    const scheduledFor = '2026-12-01T01:20:00.000Z'
+    const { ctx, sends } = createMockContext(Date.parse(scheduledFor), { nextScheduledFor: scheduledFor })
+    const unusedOps = {
+      plan: async () => ({ ok: false as const, ranAt: scheduledFor, error: 'unused' }),
+      verifyWindow: async () => ({ ok: false as const, error: 'unused' }),
+      submitOrder: async () => ({ ok: false as const, error: 'unused' }),
+    }
+    const handlers = makeBaynDailySleevesHandlers({
+      runCore: async () => {
+        throw new Error('simulated terminal Restate step failure')
+      },
+      canary: unusedOps,
+      v3: unusedOps,
+      runScorecard: async () => ({ ok: false, ranAt: scheduledFor, error: 'unused' }),
+    })
+    await expect(handlers.runScheduled(ctx as unknown as restate.ObjectContext, { scheduledFor })).rejects.toThrow(
+      'simulated terminal Restate step failure',
+    )
+    expect(sends).toEqual([
+      expect.objectContaining({
+        method: 'runScheduled',
+        parameter: { scheduledFor: '2026-12-02T01:20:00.000Z' },
+      }),
+    ])
   })
 
   test('ensureScheduled is idempotent and arms Restate delayed self-send once', async () => {
