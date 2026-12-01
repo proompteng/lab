@@ -1,5 +1,5 @@
 {
-  "artifact_sha256": "e30dafd702df049bda59a5bfd1444538bc8d271d2db11b11052692c4ba18a540",
+  "artifact_sha256": "fe8daf867240644ec0eb3e43dbdf68faee1db4aed7a681bc266d840369b09380",
   "compute_target": "galactic-read-only-archive-metadata",
   "corr_vs_b0": null,
   "corr_vs_macro_v3": null,
@@ -28,6 +28,12 @@
       "legacy_groups_with_local_seal": 4,
       "legacy_unqualified_seals": 13,
       "oldest_legacy_group_started_at": "2026-10-07T01:26:31.814+00:00"
+    },
+    "legacy_identity": {
+      "economic_registrations": 0,
+      "legacy_bucket_listing": "DENIED",
+      "legacy_exact_object_read": "VERIFIED_SYNTHETIC_FIXTURE",
+      "replay_execution_receipts": 0
     },
     "sealed_holdout": {
       "looks_consumed": 0,

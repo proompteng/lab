@@ -78,6 +78,21 @@
         "sha256": "c6200aa1ff2e4d712c2f0deb2f2b6695b85e60c7e48f1670dd6236a30eaf3126",
         "bytes": 1115
       }
+    },
+    "legacy_identity_readback": {
+      "observed_at": "2026-12-01T18:44:53.478630+00:00",
+      "registry_observed_at": "2026-12-01T18:46:41.678907+00:00",
+      "fixture_sha256": "858db03f7c635a3b38ee14f7a1b079d037356363afb7dec57a4dac6a5519adcc",
+      "legacy_exact_object_read": "VERIFIED_SYNTHETIC_FIXTURE",
+      "legacy_bucket_listing": "DENIED",
+      "economic_registrations": 0,
+      "replay_execution_receipts": 0,
+      "artifact": {
+        "bucket": "agents-artifacts",
+        "key": "bayn-research-results/ALPHA-74/3d67bf1a21949220d343b4eb12655c934ad0869cc5c9b23b0d7149f0ebdf704d.tar.gz",
+        "sha256": "3d67bf1a21949220d343b4eb12655c934ad0869cc5c9b23b0d7149f0ebdf704d",
+        "bytes": 882
+      }
     }
   }
 }
