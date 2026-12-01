@@ -62,6 +62,26 @@
   },
   "frozen_model_sha256": "3d9464d44182521b404da55e66178a57b617986f72034da5ea8ceed7016a8c65",
   "full_evaluation_sha256": "cf65c58a59feea9d31d6874b3f4d21e8a499ca2b13efaf4d26af1f1fae73e628",
+  "posthoc_fixed_trade_cost_bounds": {
+    "artifact": {
+      "bucket": "agents-artifacts",
+      "bytes": 21184,
+      "key": "bayn-research-results/ALPHA-77/aa58786eb7c86ac745e8e19534269ba754bfd856f1048e2f1b299db2735867fc.tar.gz",
+      "sha256": "aa58786eb7c86ac745e8e19534269ba754bfd856f1048e2f1b299db2735867fc"
+    },
+    "closed_trades": 683,
+    "hindsight_best_at_least_40_trades_5bp_per_side_usd": {
+      "2021-07-13": "-28.049530",
+      "2021-08-13": "-31.554085"
+    },
+    "local_independent_check": "MATCHED_BOTH_DATES",
+    "new_jev_calls": 0,
+    "optimistic_best_prices_net_2bp_per_side_usd": "-332.424616",
+    "optimistic_best_prices_net_5bp_per_side_usd": "-1072.051540",
+    "scope": "Conditions on the resolved signed-flow trades from the original 5 bp stress with fixed symbols, times and share counts. Each session had one unpriced exit. The price bound assumes a bid entry and ask exit without queue constraints. The hindsight subset uses observed ask entries and bid exits.",
+    "sealed_looks": 0,
+    "touch_net_before_friction_usd": "-132.550000"
+  },
   "schema": "bayn.research.alpha77-evidence.v1",
   "sealed_looks": 0,
   "source_commit": "a06c0961158e8baf64ded547d5cb1cef173c359a"
