@@ -5,7 +5,7 @@ import { join } from 'node:path'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import * as restate from '@restatedev/restate-sdk'
-import { Clock, Config, Data, Effect, FileSystem, Layer, Logger, Result, Scope } from 'effect'
+import { Clock, Config, Data, Effect, FileSystem, Layer, Logger, Result, Schema, Scope } from 'effect'
 import { FetchHttpClient, HttpClient } from 'effect/http'
 
 import { embeddedBuildMetadata } from '@/src/build'
@@ -14,7 +14,7 @@ import { acquireRestateHttp2Server } from '@/src/restate/restate-http2-server'
 import { decodeRestateRequestIdentityKeys } from '@/src/restate/restate-identity'
 import { InternalHttpOriginSchema } from '@/src/restate/restate-invocation-client'
 import { acquireRestateTelemetry, currentOpenTelemetryParentSpan } from '@/src/restate/restate-telemetry'
-import { GitSourceRevisionSchema } from '@/src/schemas'
+import { GitSourceRevisionSchema, NonNegativeIntegerSchema, UtcSourceTimestampSchema } from '@/src/schemas'
 import { utcInstantFromEpochMillis } from '@/src/time'
 import { makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '@/src/telemetry'
 import { AccountId, makeRunnerAlpaca } from '@/tools/macro-canary-runner/alpaca'
@@ -37,6 +37,7 @@ import { planMacroCanaryRebalance, submitMacroCanaryOrder } from '@/tools/macro-
 import { runRebalance as runMacroCoreRebalance } from '@/tools/macro-etf-core-runner/runner'
 import {
   baynDailySleevesName,
+  dailySleevesBootstrapProtocol,
   makeBaynDailySleeves,
   type DailySleevesRuntime,
   type PlannedSleeveResult,
@@ -340,6 +341,16 @@ const makeLiveDailySleevesRuntime = (accounts: {
 
 const scheduleBootstrapAttempts = 24
 const scheduleBootstrapInterval = '5 seconds'
+const decodeScheduleBootstrapAcknowledgement = Schema.decodeUnknownResult(
+  Schema.fromJsonString(
+    Schema.Struct({
+      protocol: Schema.Literal(dailySleevesBootstrapProtocol),
+      scheduledFor: UtcSourceTimestampSchema,
+      delayMs: NonNegativeIntegerSchema,
+      alreadyArmed: Schema.Boolean,
+    }),
+  ),
+)
 
 export const bootstrapSchedule = (
   ingressOrigin: string,
@@ -361,16 +372,23 @@ export const bootstrapSchedule = (
         },
         catch: (cause) => new DailySleevesServerError({ message: formatError(cause), cause }),
       }).pipe(Effect.result)
-      if (Result.isSuccess(outcome) && outcome.success.ok) {
+      // A rollout can route an early HTTP 200 to the previous deployment before registration switches over.
+      const acknowledgement =
+        Result.isSuccess(outcome) && outcome.success.ok
+          ? decodeScheduleBootstrapAcknowledgement(outcome.success.text)
+          : null
+      if (acknowledgement !== null && Result.isSuccess(acknowledgement)) {
         yield* Effect.logInfo('BaynDailySleeves recurring schedule armed via Restate', {
           attempt,
-          response: outcome.success.text,
+          ...acknowledgement.success,
         })
         return
       }
       const detail = Result.isFailure(outcome)
         ? outcome.failure.message
-        : `HTTP ${outcome.success.status}: ${outcome.success.text.slice(0, 200)}`
+        : outcome.success.ok
+          ? `HTTP ${outcome.success.status}: missing compatible ${dailySleevesBootstrapProtocol} acknowledgement`
+          : `HTTP ${outcome.success.status}: ${outcome.success.text.slice(0, 200)}`
       if (attempt === scheduleBootstrapAttempts) {
         return yield* new DailySleevesServerError({
           message: `BaynDailySleeves schedule could not be armed after ${attempt} attempts: ${detail}`,

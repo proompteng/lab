@@ -52,6 +52,12 @@ The recurring handler arms the following weekday before current-session work. Sa
 dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
 produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
 
+Startup accepts `ensureScheduled` only when its JSON response confirms `bayn.daily-sleeves-bootstrap.v1` and a valid
+schedule. That acknowledgement is returned after legacy observation recovery and both opening-owner recovery sends
+are durably requested. During a rollout, HTTP 200 from an older registered implementation is retried within the
+existing bounded startup budget; HTTP success alone cannot complete bootstrap. The marker proves compatible
+recovery behavior, not an exact source revision or trading authority.
+
 Before dispatch, the owning Restate object binds the plan hash, account, session, original requests and initial
 positions and schedules read-only execution observations at the regular open plus 10 and 30 minutes and the verified
 close plus 15 minutes. Previously staged opening plans without a verified close retain only the two open-relative
