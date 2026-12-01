@@ -5,7 +5,7 @@ import { join } from 'node:path'
 
 import { NodeFileSystem, NodeRuntime } from '@effect/platform-node'
 import * as restate from '@restatedev/restate-sdk'
-import { Config, Data, Effect, FileSystem, Layer, Logger, Result, Scope } from 'effect'
+import { Clock, Config, Data, Effect, FileSystem, Layer, Logger, Result, Scope } from 'effect'
 import { FetchHttpClient, HttpClient } from 'effect/http'
 
 import { embeddedBuildMetadata } from '@/src/build'
@@ -15,10 +15,23 @@ import { decodeRestateRequestIdentityKeys } from '@/src/restate/restate-identity
 import { InternalHttpOriginSchema } from '@/src/restate/restate-invocation-client'
 import { acquireRestateTelemetry, currentOpenTelemetryParentSpan } from '@/src/restate/restate-telemetry'
 import { GitSourceRevisionSchema } from '@/src/schemas'
+import { utcInstantFromEpochMillis } from '@/src/time'
 import { makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '@/src/telemetry'
 import { AccountId, makeRunnerAlpaca } from '@/tools/macro-canary-runner/alpaca'
 import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
-import { verifyPaperOpeningWindow, type PaperOpeningWindow } from '@/tools/macro-canary-runner/paper-rebalance'
+import {
+  readSnapshot,
+  verifyPaperOpeningWindow,
+  type PaperOpeningWindow,
+} from '@/tools/macro-canary-runner/paper-rebalance'
+import { nyTime, type Window } from '@/tools/macro-canary-runner/market'
+import {
+  observePaperExecution,
+  unresolvedPaperExecution,
+  type PaperExecutionBinding,
+  type PaperExecutionObservation,
+} from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
+
 import { cents } from '@/tools/macro-canary-runner/planner'
 import { planMacroCanaryRebalance, submitMacroCanaryOrder } from '@/tools/macro-canary-runner/runner'
 import { runRebalance as runMacroCoreRebalance } from '@/tools/macro-etf-core-runner/runner'
@@ -79,15 +92,17 @@ const runWithLayer = <A, E>(
 }
 
 const sleeveBudgetUsd = '10000'
-const paperOpeningWindow = ({
-  executionDate,
-  executionOpenAt,
-  lastCloseAt,
-}: PaperOpeningWindow): PaperOpeningWindow => ({
-  executionDate,
-  executionOpenAt,
-  lastCloseAt,
-})
+const paperOpeningWindow = (window: Window): PaperOpeningWindow & { readonly executionCloseAt?: string } => {
+  const session = window.sessions.find(({ date }) => date === window.executionDate)
+  return {
+    executionDate: window.executionDate,
+    executionOpenAt: window.executionOpenAt,
+    lastCloseAt: window.lastCloseAt,
+    ...(session === undefined
+      ? {}
+      : { executionCloseAt: utcInstantFromEpochMillis(nyTime(session.date, session.close)) }),
+  }
+}
 
 const verifyOpening = (
   sleeve: 'CORE' | 'CANARY',
@@ -111,6 +126,37 @@ const verifyOpening = (
   ).then(
     ({ dispatchDeadline }) => ({ ok: true, dispatchDeadline }),
     (cause: unknown) => ({ ok: false, error: formatError(cause) }),
+  )
+
+export const readPaperExecution = (
+  sleeve: 'CORE' | 'CANARY',
+  expectedAccountId: string,
+  binding: PaperExecutionBinding,
+) =>
+  Effect.gen(function* () {
+    if (binding.accountId !== expectedAccountId)
+      return unresolvedPaperExecution(
+        binding,
+        utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
+        'Retained plan account differs from the configured sleeve account',
+      )
+    // Shadow capability only reads the already bound PAPER account. It never invokes submit or changes an order.
+    const { alpaca } = yield* makeRunnerAlpaca(sleeve, Mode.Shadow, true)
+    const history = yield* alpaca.orders(binding.signalCloseAt)
+    const snapshot = yield* readSnapshot(alpaca, expectedAccountId)
+    return observePaperExecution(binding, snapshot, history, utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
+  }).pipe(
+    Effect.timeout('12 seconds'),
+    Effect.catchTag('TimeoutError', () =>
+      Effect.fail(
+        new DailySleevesServerError({ message: 'Paper execution observation exceeded its 12-second deadline' }),
+      ),
+    ),
+    Effect.catch((cause) =>
+      Clock.currentTimeMillis.pipe(
+        Effect.map((now) => unresolvedPaperExecution(binding, utcInstantFromEpochMillis(now), formatError(cause))),
+      ),
+    ),
   )
 
 const makeLiveDailySleevesRuntime = (accounts: {
@@ -144,6 +190,8 @@ const makeLiveDailySleevesRuntime = (accounts: {
     }
   },
   canary: {
+    observeExecution: (binding, signal): Promise<PaperExecutionObservation> =>
+      runWithLayer(readPaperExecution('CANARY', accounts.macroCanaryAccountId, binding), signal),
     plan: async (bootstrapEmptyBook, signal): Promise<PlannedSleeveResult> => {
       const ranAt = new Date().toISOString()
       try {
@@ -196,6 +244,8 @@ const makeLiveDailySleevesRuntime = (accounts: {
     },
   },
   v3: {
+    observeExecution: (binding, signal): Promise<PaperExecutionObservation> =>
+      runWithLayer(readPaperExecution('CORE', accounts.macroCoreAccountId, binding), signal),
     plan: async (bootstrapEmptyBook, signal): Promise<PlannedSleeveResult> => {
       const ranAt = new Date().toISOString()
       try {
