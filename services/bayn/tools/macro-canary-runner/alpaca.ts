@@ -65,6 +65,7 @@ const Acknowledgement = Schema.Struct({
   ...OrderIdentity.fields,
   side: Schema.Enum(Side),
   qty: Decimal,
+  filled_qty: Schema.optionalKey(Decimal),
   type: Schema.Literal('limit'),
   time_in_force: Schema.Enum(TimeInForce),
   limit_price: Decimal,
@@ -229,12 +230,16 @@ export const makeAlpaca = Effect.fn('macro-canary.alpaca')(function* (
             ack.symbol === order.symbol &&
             ack.side === order.side &&
             Number(ack.qty) === Number(order.qty) &&
+            (ack.filled_qty === undefined ||
+              (Number(ack.filled_qty) >= 0 && Number(ack.filled_qty) <= Number(order.qty))) &&
             ack.type === order.type &&
             ack.time_in_force === order.time_in_force &&
             Number(ack.limit_price) === Number(order.limit_price) &&
-            ['accepted', 'pending_new', 'new', 'partially_filled', 'filled', 'accepted_for_bidding'].includes(
+            (['accepted', 'pending_new', 'new', 'partially_filled', 'filled', 'accepted_for_bidding'].includes(
               ack.status,
-            ),
+            ) ||
+              (order.time_in_force === TimeInForce.ImmediateOrCancel &&
+                (ack.status === 'canceled' || ack.status === 'expired'))),
           () => failure('paper-submit', `Unverified acknowledgement for ${order.client_order_id}`),
         ),
       ),

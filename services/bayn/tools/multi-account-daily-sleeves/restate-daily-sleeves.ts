@@ -1,7 +1,7 @@
 import * as restate from '@restatedev/restate-sdk'
 
 import type { OrderRequest } from '@/tools/macro-canary-runner/alpaca'
-import type { Window } from '@/tools/macro-canary-runner/market'
+import type { PaperOpeningWindow } from '@/tools/macro-canary-runner/paper-rebalance'
 import type { Snapshot } from '@/tools/macro-canary-runner/planner'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
@@ -119,8 +119,7 @@ export type PlannedSleeveResult =
       readonly blocked: string | null
       readonly orders: readonly OrderRequest[]
       readonly snapshot: Snapshot
-      readonly window: Window
-      readonly journalPrefix: string
+      readonly window: PaperOpeningWindow
     }
   | {
       readonly ok: false
@@ -160,12 +159,25 @@ export interface RunScheduledInput {
   readonly scheduledFor: string
 }
 
+type OpeningSleeve = 'canary' | 'v3'
+type OpeningPlan = Extract<PlannedSleeveResult, { readonly ok: true }>
+
+interface RunOpeningInput {
+  readonly sleeve: OpeningSleeve
+  readonly executionDate: string
+  readonly planSha256: string
+}
+
+const openingInputSerde = restate.serde.json.schema<RunOpeningInput>({
+  type: 'object',
+  properties: { sleeve: { enum: ['canary', 'v3'] }, executionDate: { type: 'string' }, planSha256: { type: 'string' } },
+  required: ['sleeve', 'executionDate', 'planSha256'],
+  additionalProperties: false,
+})
+
 export interface PaperSleeveRuntimeOps {
   readonly plan: (bootstrapEmptyBook: boolean, signal: AbortSignal) => Promise<PlannedSleeveResult>
-  readonly verifyWindow: (
-    planned: Extract<PlannedSleeveResult, { readonly ok: true }>,
-    signal: AbortSignal,
-  ) => Promise<VerifiedWindowResult>
+  readonly verifyWindow: (planned: OpeningPlan, signal: AbortSignal) => Promise<VerifiedWindowResult>
   readonly submitOrder: (
     request: OrderRequest,
     dispatchDeadline: number,
@@ -245,22 +257,35 @@ const stateKeys = {
   lastScheduledRun: 'lastScheduledRun',
 } as const
 
-const executeDurablePaperSleeve = async (
+const openingStateKeys = {
+  canary: { latest: stateKeys.latestCanary, pending: 'pendingCanaryOpening' },
+  v3: { latest: stateKeys.latestV3, pending: 'pendingV3Opening' },
+} as const
+
+const stagePaperOpening = async (
   ctx: restate.ObjectContext,
-  stateKey: typeof stateKeys.latestCanary | typeof stateKeys.latestV3,
-  sleeve: 'canary' | 'v3',
+  sleeve: OpeningSleeve,
   ops: PaperSleeveRuntimeOps,
   bootstrapEmptyBook: boolean,
   signal: AbortSignal,
 ): Promise<SleeveReceiptRecord> => {
+  const { latest: stateKey, pending: pendingKey } = openingStateKeys[sleeve]
   const prior = (await ctx.get<SleeveReceiptRecord>(stateKey)) ?? null
   const planned = await ctx.run(`plan-${sleeve}`, () => ops.plan(bootstrapEmptyBook, signal), {
     maxRetryAttempts: 1,
   })
   // The broker may have accepted a dispatch before its history becomes visible to another invocation.
-  if (prior !== null && prior.journal?.some(({ outcome }) => outcome === 'dispatching') === true) {
+  if (
+    prior !== null &&
+    (prior.phase === 'planned' || prior.journal?.some(({ outcome }) => outcome === 'dispatching') === true)
+  ) {
     if (!planned.ok) {
-      const failed: SleeveReceiptRecord = { ...prior, ok: false, phase: 'failed', error: planned.error }
+      const failed: SleeveReceiptRecord = {
+        ...prior,
+        ok: false,
+        phase: prior.phase === 'planned' ? 'planned' : 'failed',
+        error: planned.error,
+      }
       ctx.set(stateKey, failed)
       return failed
     }
@@ -301,27 +326,74 @@ const executeDurablePaperSleeve = async (
     return idleRecord
   }
 
-  const journal: SubmissionJournalEntry[] = []
-  ctx.set(stateKey, {
+  const record: SleeveReceiptRecord = {
     ok: false,
     phase: 'planned',
     ranAt: planned.ranAt,
     receipt: planned.receipt,
-    journal,
-  } satisfies SleeveReceiptRecord)
+  }
+  const delay = Date.parse(planned.window.executionOpenAt) + 2_000 - (await ctx.date.now())
+  if (!Number.isSafeInteger(delay) || delay <= 0) {
+    const failed: SleeveReceiptRecord = {
+      ...record,
+      phase: 'failed',
+      error: 'Opening plan no longer has a future dispatch',
+    }
+    ctx.set(stateKey, failed)
+    return failed
+  }
+  ctx.set(pendingKey, planned)
+  ctx.set(stateKey, record)
+  ctx.genericSend({
+    service: baynDailySleevesName,
+    method: 'runOpening',
+    key: ctx.key,
+    parameter: {
+      sleeve,
+      executionDate: planned.window.executionDate,
+      planSha256: planned.planSha256,
+    } satisfies RunOpeningInput,
+    inputSerde: openingInputSerde,
+    delay,
+    idempotencyKey: `daily-sleeves-opening-${sleeve}-${planned.window.executionDate}`,
+  })
+  return record
+}
+
+const dispatchPaperOpening = async (
+  ctx: restate.ObjectContext,
+  { sleeve, executionDate, planSha256 }: RunOpeningInput,
+  ops: PaperSleeveRuntimeOps,
+): Promise<SleeveReceiptRecord | null> => {
+  const { latest: stateKey, pending: pendingKey } = openingStateKeys[sleeve]
+  const prior = await ctx.get<SleeveReceiptRecord>(stateKey)
+  const planned = await ctx.get<OpeningPlan>(pendingKey)
+  if (
+    prior?.phase !== 'planned' ||
+    planned?.window.executionDate !== executionDate ||
+    planned.planSha256 !== planSha256 ||
+    receiptSession(prior.receipt) !== executionDate ||
+    (await ctx.date.now()) < Date.parse(planned.window.executionOpenAt)
+  )
+    return null
+
+  ctx.clear(pendingKey)
+  ctx.set(stateKey, { ...prior, phase: 'submitting' } satisfies SleeveReceiptRecord)
+  const journal: SubmissionJournalEntry[] = []
+  const signal = ctx.request().attemptCompletedSignal
 
   const verified = await ctx.run(`verify-${sleeve}-window`, () => ops.verifyWindow(planned, signal), {
     maxRetryAttempts: 0,
   })
   if (!verified.ok) {
-    const failed = mergeFailedSleeveRecord(prior, {
+    const failed: SleeveReceiptRecord = {
       ok: false,
       phase: 'failed',
       ranAt: planned.ranAt,
       receipt: planned.receipt,
       journal,
       error: verified.error,
-    })
+    }
     ctx.set(stateKey, failed)
     return failed
   }
@@ -341,11 +413,24 @@ const executeDurablePaperSleeve = async (
   } satisfies SleeveReceiptRecord)
 
   for (const request of planned.orders) {
+    const dispatchAt = await ctx.date.now()
+    if (dispatchAt >= verified.dispatchDeadline) {
+      const failed: SleeveReceiptRecord = {
+        ok: false,
+        phase: 'failed',
+        ranAt: planned.ranAt,
+        receipt: planned.receipt,
+        journal: [...journal],
+        error: 'Opening window elapsed before the remaining orders could be sent',
+      }
+      ctx.set(stateKey, failed)
+      return failed
+    }
     // Commit the dispatching intent durably in Restate state before sending the broker POST.
     journal.push({
       planSha256: planned.planSha256,
       outcome: 'dispatching',
-      at: new Date(await ctx.date.now()).toISOString(),
+      at: new Date(dispatchAt).toISOString(),
       clientOrderId: request.client_order_id,
       request,
     })
@@ -421,22 +506,8 @@ const executeDailySession = async (
   const latestCore = shouldPreserveCleanCoreBaseline(priorCore, coreAttempt) ? (priorCore ?? coreAttempt) : coreAttempt
   ctx.set(stateKeys.latestCore, latestCore)
 
-  const latestCanary = await executeDurablePaperSleeve(
-    ctx,
-    stateKeys.latestCanary,
-    'canary',
-    runtime.canary,
-    bootstrapEmptyBook,
-    signal,
-  )
-  const latestV3 = await executeDurablePaperSleeve(
-    ctx,
-    stateKeys.latestV3,
-    'v3',
-    runtime.v3,
-    bootstrapEmptyBook,
-    signal,
-  )
+  const latestCanary = await stagePaperOpening(ctx, 'canary', runtime.canary, bootstrapEmptyBook, signal)
+  const latestV3 = await stagePaperOpening(ctx, 'v3', runtime.v3, bootstrapEmptyBook, signal)
 
   const latestScorecard = await ctx.run(
     'daily-scorecard',
@@ -501,6 +572,10 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     return { ...session, next }
   },
   ensureScheduled: async (ctx: restate.ObjectContext) => armNextWeekdayRun(ctx),
+  runOpening: async (ctx: restate.ObjectContext, input: RunOpeningInput) => {
+    if (input?.sleeve !== 'canary' && input?.sleeve !== 'v3') return null
+    return dispatchPaperOpening(ctx, input, runtime[input.sleeve])
+  },
   runScheduled: async (ctx: restate.ObjectContext, input: RunScheduledInput) => {
     const lastScheduledRun = (await ctx.get<string>(stateKeys.lastScheduledRun)) ?? null
     const next = await armNextWeekdayRun(ctx)
