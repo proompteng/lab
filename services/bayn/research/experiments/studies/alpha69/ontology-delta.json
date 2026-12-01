@@ -5,7 +5,9 @@
       "key": "alpha69-semiconductor-lag-quote-and-touch-markout",
       "kind": "rule",
       "searchTerm": "research_experiments",
-      "sources": ["https://docs.alpaca.markets/us/reference/stockquotes-1"]
+      "sources": [
+        "https://github.com/proompteng/lab/blob/51a0eedde1a258d7c48a3c267a06b3e0bbeb4e8c/services/bayn/research/experiments/studies/alpha69/report.md"
+      ]
     }
   ],
   "referencedTables": ["public.research_experiments"],
