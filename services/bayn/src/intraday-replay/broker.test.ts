@@ -4,7 +4,7 @@ import { chartProviderFixture } from '../jev/entry-inference.test-support'
 import { equityMarketProfile } from '../jev/markets'
 
 import { expect, test } from 'bun:test'
-import { Clock, Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect'
+import { Chunk, Clock, Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect'
 import { TestClock } from 'effect/testing'
 import {
   AssetClass,
@@ -21,9 +21,15 @@ import { normalizeAssetResult } from '../broker/alpaca/normalizers'
 import { prepareAccounting } from '../accounting/domain'
 import { IntentState, OrderSide, OrderType, TimeInForce, type Intent } from '../execution/contracts'
 import { streamingFixture } from '../testing/streaming-market-fixture'
-import { canonicalHashV1Result, sha256 } from '../hash'
+import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../hash'
 import type { IntradayQuote } from '../market-data/intraday/model'
-import { makeReplayBroker, ReplayBrokerFailure, replayBrokerNotificationHash, type ReplayBrokerConfig } from './broker'
+import {
+  makeReplayBroker,
+  ReplayBrokerFailure,
+  replayBrokerNotificationHash,
+  summarizeReplayBrokerState,
+  type ReplayBrokerConfig,
+} from './broker'
 import { fillObservation, orderObservation, positionSnapshot } from '../broker/observations'
 import { restoreReplayBrokerCheckpoint, type ReplayBrokerCheckpoint } from './broker-checkpoint'
 import { ReplayQuoteRejection } from './broker-execution-evidence'
@@ -354,6 +360,19 @@ test('a resting order retains missed quotes without emitting a broker change', a
       )
       const filled = yield* broker.passSnapshot
       expect(filled.ledger.fills).toHaveLength(1)
+      const order = filled.orders[0]
+      if (order === undefined || order.executions.length === 0)
+        throw new Error('Expected recorded executions for the filled resting order')
+      let executions = order.executions
+      while (executions.length < 1_000_000) executions = Chunk.appendAll(executions, executions)
+      const reportState = summarizeReplayBrokerState({ ...filled, orders: [{ ...order, executions }] })
+      const serialized = Result.getOrThrow(canonicalJsonV1Result(reportState))
+      const { executions: _executions, ...retainedOrder } = order
+      expect(JSON.parse(serialized)).toEqual({
+        ...filled,
+        schemaVersion: 'bayn.simulated-broker-summary.v1',
+        orders: [{ ...retainedOrder, executionCount: executions.length }],
+      })
       expect(Result.getOrThrow(replayBrokerNotificationHash(filled))).not.toBe(
         Result.getOrThrow(replayBrokerNotificationHash(missed)),
       )

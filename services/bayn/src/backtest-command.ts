@@ -126,7 +126,7 @@ interface PassWithOrderHistory {
 
 export const makeBacktestPassAppender = <E>(append: (bytes: Uint8Array) => Effect.Effect<void, E>) => {
   const retained = new Map<string, { readonly count: number; readonly last: unknown }>()
-  return (pass: PassWithOrderHistory) =>
+  const record = (pass: PassWithOrderHistory) =>
     Effect.gen(function* () {
       const orders = []
       for (const entry of pass.brokerState.orders) {
@@ -171,6 +171,28 @@ export const makeBacktestPassAppender = <E>(append: (bytes: Uint8Array) => Effec
         }),
       ),
     )
+  const verifyTerminalExecutionCounts = (
+    orders: readonly { readonly order: { readonly brokerOrderId: string }; readonly executionCount: number }[],
+  ) =>
+    Effect.gen(function* () {
+      const expected = new Map(
+        orders.flatMap(({ order, executionCount }) =>
+          executionCount === 0 ? [] : [[order.brokerOrderId, executionCount] as const],
+        ),
+      )
+      for (const [orderId, { count }] of retained) {
+        if (expected.get(orderId) !== count)
+          return yield* new BacktestCommandFailure({
+            message: `Terminal order evidence disagrees with the pass journal for ${orderId}`,
+          })
+        expected.delete(orderId)
+      }
+      if (expected.size !== 0)
+        return yield* new BacktestCommandFailure({
+          message: 'Pass journal is missing terminal order execution evidence',
+        })
+    })
+  return { record, verifyTerminalExecutionCounts }
 }
 
 const main = Effect.scoped(
@@ -245,13 +267,13 @@ const main = Effect.scoped(
       PersistedCapitalGrantStoreLive,
     ).pipe(Layer.provideMerge(base))
     const deadlineClock = yield* Clock.clockWith(Effect.succeed)
-    const recordPass = makeBacktestPassAppender((bytes) => fs.writeFile(passesPath, bytes, { flag: 'a' }))
+    const passJournal = makeBacktestPassAppender((bytes) => fs.writeFile(passesPath, bytes, { flag: 'a' }))
     const execute = (liveProviders: ReplayInferenceProviders | null) =>
       runBacktest(
         prepared,
         args.arrivalsPath,
         databases,
-        recordPass,
+        passJournal.record,
         (call) =>
           inferenceWrite.withPermit(
             Effect.fromResult(canonicalJsonV1Result(call)).pipe(
@@ -300,6 +322,8 @@ const main = Effect.scoped(
       ),
     )
     yield* Effect.gen(function* () {
+      if (report.schemaVersion === 'bayn.backtest-report.v13')
+        yield* passJournal.verifyTerminalExecutionCounts(report.brokerState.orders)
       const passHash = yield* hashBacktestPassLog(passesPath)
       const { reportHash: _reportHash, ...reportBody } = report
       const material = {

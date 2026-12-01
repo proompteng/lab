@@ -164,6 +164,15 @@ export const replayBrokerNotificationHash = (state: ReplayBrokerPassState) =>
     ledger: state.ledger,
   })
 
+export const summarizeReplayBrokerState = (state: ReplayBrokerPassState) => ({
+  ...state,
+  schemaVersion: 'bayn.simulated-broker-summary.v1' as const,
+  orders: state.orders.map(({ executions, ...entry }) => ({
+    ...entry,
+    executionCount: executions.length,
+  })),
+})
+
 const toBrokerState = (state: ReplayBrokerPassState): ReplayBrokerState => ({
   ...state,
   orders: state.orders.map((entry) => ({ ...entry, executions: Chunk.toReadonlyArray(entry.executions) })),
