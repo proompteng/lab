@@ -1,0 +1,15 @@
+{
+  "changes": [
+    {
+      "description": "For the fixed semiconductor lag rule on SIP, 47 of the first 100 chronological candidates retained a gap at 30 seconds. The 43 evaluable retained candidates averaged -1.26 bp at the touch. Exclude exits outside regular hours and retain exclusions in denominators. Require costed markout before investing in native replay.",
+      "key": "alpha69-semiconductor-lag-quote-and-touch-markout",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": ["https://docs.alpaca.markets/us/reference/stockquotes-1"]
+    }
+  ],
+  "referencedTables": ["public.research_experiments"],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "e805925002a87b67a3199dd340dff253f1330c4c",
+  "verificationNote": "Independent quote joins matched counts, means, the paired delay effect, and all 16 bootstrap interval endpoints. Evidence bundle SHA-256 verified on readback."
+}

@@ -17,6 +17,7 @@ import { jevPricingQuery } from '../../jev/runtime'
 import { IntradaySnapshotPurpose } from '../../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../../market-data/intraday/verification'
 import { constructStreamingSnapshot } from '../../market-data/streaming/snapshot'
+import { decodeExecutionDecisionDocument } from '../../shadow-decision-contract'
 import { reconciledStateHash } from '../../simulation-reconciliation/broker-model'
 import { pureEtfCheckpointMinutes } from '../../market-data/intraday/trailing-baseline'
 import { executionCycleCloseSchedule } from '../../observe-composition/execution-window'
@@ -93,6 +94,21 @@ test('native v3 decision funds only whole-share QQQ/SMH orders at 25 bp and pres
     profitLimitPriceMicros: '586730000',
   })
   expect(target.exitPolicy.plans['SMH']?.levels.fillAnchored?.collarBps).toBe(150)
+})
+
+test('a later checkpoint persists an SMH entry while QQQ is already held', async () => {
+  const { document } = await nativeAlphaDecisionFixture({
+    pureEtf: true,
+    heldSymbol: 'QQQ',
+    snapshot: { minutesFromOpen: 60, profiles: regular, quoteSpreadBps: 6 },
+  })
+
+  expect(document.strategyDecision).toMatchObject({ selectedSymbols: ['SMH'] })
+  expect(document.targetPlan.executionTerms?.executionPurpose).toBe('disjoint-entry')
+  expect(document.targetPlan.intentTargets.map(({ symbol, side }) => ({ symbol, side }))).toEqual([
+    { symbol: 'SMH', side: OrderSide.Buy },
+  ])
+  expect(Result.isSuccess(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(document))))).toBe(true)
 })
 
 test('30-minute slots enforce 1.4× gap-aware bands, do not fall back to single stocks and floor volatility', () => {
