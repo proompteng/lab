@@ -1,0 +1,25 @@
+{
+  "schema": "bayn.research.alpha74-evidence.v1",
+  "experiment": "ALPHA-74",
+  "prior_experiment": "ALPHA-67",
+  "source_commit": "77f3ee2b8aa279cdf988dc3f50d7b19f311fae27",
+  "prior_development_bundles": [
+    {
+      "session": "2023-12-01",
+      "sha256": "04b2c0835cfc05bd6adf9b24cd52501b9566af48fa06ac13d286d5b9d78a76f5",
+      "member": "cadence-control/source-receipt.json"
+    },
+    {
+      "session": "2023-12-01",
+      "sha256": "da6de423d167cdb4a6668a6444e345c82158a14b89f2f5ee76db24d9888fa19b",
+      "member": "fixed-control/source-receipt.json"
+    }
+  ],
+  "reproduction_bundle": {
+    "bucket": "agents-artifacts",
+    "key": "bayn-research-results/ALPHA-74/bb1165782abc862e42fa975a35a432280e3f587e6f77bcf593dd42f221c1a7c5.tar.gz",
+    "sha256": "bb1165782abc862e42fa975a35a432280e3f587e6f77bcf593dd42f221c1a7c5",
+    "bytes": 23427
+  },
+  "sealed_looks": 0
+}
