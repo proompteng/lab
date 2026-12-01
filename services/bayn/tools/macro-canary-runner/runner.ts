@@ -6,20 +6,10 @@ import { Clock, Effect, FileSystem, Result, Schema } from 'effect'
 import { canonicalHashV1Result, canonicalJsonV1Result } from '@/src/hash'
 import { utcInstantFromEpochMillis } from '@/src/time'
 import { AccountId, makeRunnerAlpaca, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
-import { failure, Mode, TimeInForce, type Options } from '@/tools/macro-canary-runner/contract'
-import { assertSubmissionWindow, readMarket, readWindow, type Window } from '@/tools/macro-canary-runner/market'
-import {
-  readSnapshot,
-  submitVerifiedPaperOrder,
-  verifyPaperSubmissionWindow,
-} from '@/tools/macro-canary-runner/paper-rebalance'
-import {
-  cents,
-  orderPrefix,
-  overnightCapCents,
-  planRebalance,
-  type Snapshot,
-} from '@/tools/macro-canary-runner/planner'
+import { failure, isQueuedTimeInForce, Mode, TimeInForce, type Options } from '@/tools/macro-canary-runner/contract'
+import { assertSubmissionWindow, readMarket, readWindow } from '@/tools/macro-canary-runner/market'
+import { readSnapshot, submitVerifiedPaperOrder } from '@/tools/macro-canary-runner/paper-rebalance'
+import { cents, orderPrefix, overnightCapCents, planRebalance } from '@/tools/macro-canary-runner/planner'
 import { computeSignals, historyLength, wave5dRevision } from '@/tools/macro-canary-runner/signals'
 
 export const usage =
@@ -58,7 +48,7 @@ export const parseOptions = (args: readonly string[]) =>
     if (
       new Set(tokens.map((token) => (token.kind === 'option' ? token.name : ''))).size !== tokens.length ||
       (mode !== Mode.Shadow && mode !== Mode.PaperSubmit) ||
-      (tif !== TimeInForce.Open && tif !== TimeInForce.Day) ||
+      !isQueuedTimeInForce(tif) ||
       output === undefined ||
       output.trim().length === 0 ||
       excludeSymbols.some((symbol) => !/^[A-Z][A-Z0-9.-]{0,14}$/.test(symbol)) ||
@@ -97,8 +87,12 @@ const canonicalText = (material: unknown) =>
 
 const fileMode = { flag: 'wx', mode: 0o600, noFollow: true } as const
 
-export const planMacroCanaryRebalance = Effect.fn('macro-canary.plan')(function* (args: readonly string[]) {
-  const options = yield* Effect.fromResult(parseOptions(args))
+export const planMacroCanaryRebalance = Effect.fn('macro-canary.plan')(function* (
+  args: readonly string[],
+  openingTimeInForce?: TimeInForce.ImmediateOrCancel,
+) {
+  const parsed = yield* Effect.fromResult(parseOptions(args))
+  const options = openingTimeInForce === undefined ? parsed : { ...parsed, tif: openingTimeInForce }
   const { alpaca, expectedAccountId } = yield* makeRunnerAlpaca(
     'CANARY',
     options.mode,
@@ -147,21 +141,6 @@ export const planMacroCanaryRebalance = Effect.fn('macro-canary.plan')(function*
   }
   const journalPrefix = orderPrefix(snapshot.account.id, window.executionDate)
   return { options, alpaca, receipt, snapshot, window, journalPrefix }
-})
-
-export const verifyMacroCanarySubmission = Effect.fn('macro-canary.verify-submission')(function* (input: {
-  readonly snapshot: Snapshot
-  readonly window: Window
-  readonly confirmPaperAccount: string
-  readonly journalPrefix: string
-}) {
-  const { alpaca } = yield* makeRunnerAlpaca('CANARY', Mode.PaperSubmit, false, input.confirmPaperAccount)
-  return yield* verifyPaperSubmissionWindow({
-    alpaca,
-    snapshot: input.snapshot,
-    window: input.window,
-    prefix: input.journalPrefix,
-  })
 })
 
 export const submitMacroCanaryOrder = Effect.fn('macro-canary.submit-order')(function* (input: {

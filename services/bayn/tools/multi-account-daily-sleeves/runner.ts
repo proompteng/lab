@@ -9,15 +9,13 @@ import { emptyWeights, universe } from '@/src/strategy/macro-etf-core/policy'
 import { readF4SignalHistory } from '@/src/strategy/macro-etf-core/signals'
 import { utcInstantFromEpochMillis } from '@/src/time'
 import { AccountId, makeRunnerAlpaca, Side, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
-import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
-import type { Window } from '@/tools/macro-canary-runner/market'
+import { isQueuedTimeInForce, Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
 import {
   hashEvidence,
   newPrivateFile,
   readSnapshot,
   submitPaperRebalance,
   submitVerifiedPaperOrder,
-  verifyPaperSubmissionWindow,
   writeRecord,
 } from '@/tools/macro-canary-runner/paper-rebalance'
 import {
@@ -48,7 +46,6 @@ const failure = (stage: string, message: string, cause?: unknown) =>
   new MacroV3RebalanceFailure({ stage, message, ...(cause === undefined ? {} : { cause }) })
 
 const isMode = Schema.is(Schema.Enum(Mode))
-const isTif = Schema.is(Schema.Enum(TimeInForce))
 const isAccountId = Schema.is(AccountId)
 const shareScale = 10n ** 18n
 const deadbandBps = Math.round(cashV3Rules.driftBand * 10_000)
@@ -111,7 +108,7 @@ export const parseOptions = (args: readonly string[]) =>
     if (
       new Set(tokens.map((token) => (token.kind === 'option' ? token.name : ''))).size !== tokens.length ||
       !isMode(mode) ||
-      !isTif(tif) ||
+      !isQueuedTimeInForce(tif) ||
       output === undefined ||
       output.trim().length === 0 ||
       exclusions.some((symbol) => !/^[A-Z][A-Z0-9.-]{0,14}$/.test(symbol)) ||
@@ -291,7 +288,7 @@ const outsideCashV3Band = (
 
 const planMacroV3Rebalance = (
   snapshot: Snapshot,
-  options: Pick<Options, 'capitalBudgetCents' | 'tif' | 'bootstrapEmptyBook'>,
+  options: Pick<Options, 'capitalBudgetCents' | 'bootstrapEmptyBook'> & { readonly tif: TimeInForce },
   allocation: Result.Result.Success<ReturnType<typeof computeMacroV3Allocation>>['allocation'],
   priorWeights: Result.Result.Success<ReturnType<typeof computeMacroV3Allocation>>['priorWeights'],
   market: Market,
@@ -507,8 +504,12 @@ const planMacroV3Rebalance = (
     }
   })
 
-export const planMacroV3RebalanceRun = Effect.fn('macro-v3.plan')(function* (args: readonly string[]) {
-  const options = yield* Effect.fromResult(parseOptions(args))
+export const planMacroV3RebalanceRun = Effect.fn('macro-v3.plan')(function* (
+  args: readonly string[],
+  openingTimeInForce?: TimeInForce.ImmediateOrCancel,
+) {
+  const parsed = yield* Effect.fromResult(parseOptions(args))
+  const options = openingTimeInForce === undefined ? parsed : { ...parsed, tif: openingTimeInForce }
   const { alpaca, expectedAccountId } = yield* makeRunnerAlpaca(
     'CORE',
     options.mode,
@@ -565,19 +566,6 @@ export const planMacroV3RebalanceRun = Effect.fn('macro-v3.plan')(function* (arg
   }
   const journalPrefix = macroV3OrderPrefix(snapshot.account.id, window.executionDate)
   return { options, alpaca, receipt, snapshot, window, journalPrefix }
-})
-
-export const verifyMacroV3Submission = Effect.fn('macro-v3.verify-submission')(function* (input: {
-  readonly snapshot: Snapshot
-  readonly window: Window
-  readonly confirmPaperAccount: string
-}) {
-  const { alpaca } = yield* makeRunnerAlpaca('CORE', Mode.PaperSubmit, true, input.confirmPaperAccount)
-  return yield* verifyPaperSubmissionWindow({
-    alpaca,
-    snapshot: input.snapshot,
-    window: input.window,
-  })
 })
 
 export const submitMacroV3Order = Effect.fn('macro-v3.submit-order')(function* (input: {
