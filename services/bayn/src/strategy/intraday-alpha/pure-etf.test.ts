@@ -22,6 +22,7 @@ import { reconciledStateHash } from '../../simulation-reconciliation/broker-mode
 import { pureEtfCheckpointMinutes } from '../../market-data/intraday/trailing-baseline'
 import { executionCycleCloseSchedule } from '../../observe-composition/execution-window'
 import { advancePositionProtection } from '../../observe-composition/position-protection-interpreter'
+import { DecisionReadinessReason } from '../../cycle/runner/readiness'
 import { loadActiveStrategyProtocol } from '../../strategy'
 import { nativeAlphaDecisionFixture } from './alpha-decision.test-support'
 import { actualAlphaProtectionPrices } from './exit-plan'
@@ -109,6 +110,25 @@ test('a later checkpoint persists an SMH entry while QQQ is already held', async
     { symbol: 'SMH', side: OrderSide.Buy },
   ])
   expect(Result.isSuccess(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(document))))).toBe(true)
+})
+
+test('a later checkpoint with no new signal leaves admission unbound while QQQ is protected', async () => {
+  await expect(
+    nativeAlphaDecisionFixture({
+      pureEtf: true,
+      heldSymbol: 'QQQ',
+      decisionFinalizationHeadroomMs: 60_000,
+      snapshot: {
+        minutesFromOpen: 60,
+        profiles: { ...regular, SMH: { basePrice: 250, endReturnBps: 0 } },
+        quoteSpreadBps: 6,
+      },
+    }),
+  ).rejects.toMatchObject({
+    _tag: 'ObserveDecisionAwaitingSignal',
+    readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+    entryAbstention: { selectedSymbols: [], reason: 'NO_ELIGIBLE_ALPHA_SIGNAL' },
+  })
 })
 
 test('30-minute slots enforce 1.4× gap-aware bands, do not fall back to single stocks and floor volatility', () => {
