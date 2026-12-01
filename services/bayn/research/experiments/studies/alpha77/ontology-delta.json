@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "4ae51e663ebf3f651ab1bd2f1effdbfcbb6bc777",
+  "referencedTables": [],
+  "verificationNote": "The frozen stock selector produced zero trades on calibration and both evaluation days. Two execution calculations agreed on twelve arms. Both private archives were verified by SHA-256 readback and reproduced the receipts.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha77-require-net-gain-and-executable-turnover",
+      "description": "Require the registered executable turnover and net-gain thresholds together before advancing a seconds-scale stock selector. ALPHA-77 tied cash with zero round trips, while the signed-flow control turned over repeatedly and lost money on the priced prefix. Preserve full portfolio P&L as unknown after an unpriced exit.",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/4ae51e663ebf3f651ab1bd2f1effdbfcbb6bc777/services/bayn/research/experiments/studies/alpha77/report.md"
+      ]
+    }
+  ]
+}

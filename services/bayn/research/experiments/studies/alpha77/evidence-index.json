@@ -1,5 +1,11 @@
 {
   "calibration_sha256": "3b74daa32e2f6aafaf475ac9f3549446b523488626c894a1841021999ea21cf0",
+  "canonical_receipt_archive": {
+    "bucket": "agents-artifacts",
+    "bytes": 1704,
+    "key": "bayn-research-results/ALPHA-77/347736eeb1e45561fba7b6766a15c27110b02deebcab00c6f2752c2a0467564d.json",
+    "sha256": "347736eeb1e45561fba7b6766a15c27110b02deebcab00c6f2752c2a0467564d"
+  },
   "evaluation_archive": {
     "bucket": "agents-artifacts",
     "bytes": 15810589,
