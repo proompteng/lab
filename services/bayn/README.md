@@ -772,10 +772,11 @@ registration binds the existing approved request and build lineage to its physic
 that saved binding when the reporting worker is later upgraded, preserving late-fee evidence. An unknown or different
 worker build cannot establish correctly completed controller work or supported reporting provenance. Current qualification
 uses `bayn.qualification-runtime.v3` with `decisionTrigger: streaming` and an explicit complete strategy binding.
-Retained v1/v2 registrations remain readable. Old polling latency/replay studies cannot qualify this runtime;
-a new prospective v6 registration and independently witnessed live evidence are required. Candidate and incumbent
-are comparison roles; either can bind the native Jev v44 or a versioned intraday alpha engine. The incumbent must still match
-its independently witnessed serving generation and retain separate account, store and authority identity.
+New economic attempts require a prospective `bayn.system-registration.v7` registration. Prepared alpha policies also
+require independent evidence of production source preparation. The frozen B0 polling replay belongs to its retained
+comparison. Qualification of the streaming runtime requires a separately serving, independently witnessed incumbent
+and a forward Paper cohort. The candidate and incumbent can each bind native Jev v44 or a versioned intraday alpha
+engine and must retain separate account, store and authority identities.
 
 This hard migration changes handler and journal shapes. Roll out immutable `RestateDeployment` revisions so in-flight
 invocations retain their pinned old deployment. Do not force-repin an old invocation onto this revision. The controller
