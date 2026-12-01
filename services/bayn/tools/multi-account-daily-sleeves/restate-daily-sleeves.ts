@@ -258,9 +258,44 @@ const stateKeys = {
 } as const
 
 const openingStateKeys = {
-  canary: { latest: stateKeys.latestCanary, pending: 'pendingCanaryOpening' },
-  v3: { latest: stateKeys.latestV3, pending: 'pendingV3Opening' },
+  canary: { latest: stateKeys.latestCanary, plan: 'canaryOpeningPlan', owner: 'macro-canary' },
+  v3: { latest: stateKeys.latestV3, plan: 'v3OpeningPlan', owner: 'macro-core' },
 } as const
+const dailyOwner = 'daily'
+const openingReceiptKey = 'openingReceipt'
+
+interface OpeningReceipt {
+  readonly executionDate: string
+  readonly planSha256: string
+  readonly record: SleeveReceiptRecord
+}
+
+const requestOpening = (planned: OpeningPlan, sleeve: OpeningSleeve): RunOpeningInput => ({
+  sleeve,
+  executionDate: planned.window.executionDate,
+  planSha256: planned.planSha256,
+})
+
+const currentSleeveReceipt = async (
+  ctx: restate.ObjectSharedContext,
+  sleeve: OpeningSleeve,
+): Promise<SleeveReceiptRecord | null> => {
+  const { latest, plan, owner } = openingStateKeys[sleeve]
+  const record = await ctx.get<SleeveReceiptRecord>(latest)
+  if (record?.phase !== 'planned') return record
+  const planned = await ctx.get<OpeningPlan>(plan)
+  if (planned === null) return record
+  const opening = await ctx.genericCall<RunOpeningInput, SleeveReceiptRecord | null>({
+    service: baynDailySleevesName,
+    method: 'openingReceipt',
+    key: owner,
+    parameter: requestOpening(planned, sleeve),
+    inputSerde: openingInputSerde,
+    outputSerde: restate.serde.json.schema<SleeveReceiptRecord | null>({ type: ['object', 'null'] }),
+  })
+  if (opening === null) return record
+  return record.error === undefined ? opening : { ...opening, error: record.error }
+}
 
 const stagePaperOpening = async (
   ctx: restate.ObjectContext,
@@ -269,8 +304,8 @@ const stagePaperOpening = async (
   bootstrapEmptyBook: boolean,
   signal: AbortSignal,
 ): Promise<SleeveReceiptRecord> => {
-  const { latest: stateKey, pending: pendingKey } = openingStateKeys[sleeve]
-  const prior = (await ctx.get<SleeveReceiptRecord>(stateKey)) ?? null
+  const { latest: stateKey, plan: planKey, owner } = openingStateKeys[sleeve]
+  const prior = await currentSleeveReceipt(ctx, sleeve)
   const planned = await ctx.run(`plan-${sleeve}`, () => ops.plan(bootstrapEmptyBook, signal), {
     maxRetryAttempts: 1,
   })
@@ -342,17 +377,13 @@ const stagePaperOpening = async (
     ctx.set(stateKey, failed)
     return failed
   }
-  ctx.set(pendingKey, planned)
+  ctx.set(planKey, planned)
   ctx.set(stateKey, record)
   ctx.genericSend({
     service: baynDailySleevesName,
     method: 'runOpening',
-    key: ctx.key,
-    parameter: {
-      sleeve,
-      executionDate: planned.window.executionDate,
-      planSha256: planned.planSha256,
-    } satisfies RunOpeningInput,
+    key: owner,
+    parameter: requestOpening(planned, sleeve),
     inputSerde: openingInputSerde,
     delay,
     idempotencyKey: `daily-sleeves-opening-${sleeve}-${planned.window.executionDate}`,
@@ -362,23 +393,24 @@ const stagePaperOpening = async (
 
 const dispatchPaperOpening = async (
   ctx: restate.ObjectContext,
-  { sleeve, executionDate, planSha256 }: RunOpeningInput,
+  input: RunOpeningInput,
   ops: PaperSleeveRuntimeOps,
 ): Promise<SleeveReceiptRecord | null> => {
-  const { latest: stateKey, pending: pendingKey } = openingStateKeys[sleeve]
-  const prior = await ctx.get<SleeveReceiptRecord>(stateKey)
-  const planned = await ctx.get<OpeningPlan>(pendingKey)
-  if (
-    prior?.phase !== 'planned' ||
-    planned?.window.executionDate !== executionDate ||
-    planned.planSha256 !== planSha256 ||
-    receiptSession(prior.receipt) !== executionDate ||
-    (await ctx.date.now()) < Date.parse(planned.window.executionOpenAt)
-  )
-    return null
+  const { sleeve, executionDate, planSha256 } = input
+  const prior = await ctx.get<OpeningReceipt>(openingReceiptKey)
+  if (prior !== null && prior.executionDate >= executionDate) return null
+  const planned = await ctx.genericCall<RunOpeningInput, OpeningPlan | null>({
+    service: baynDailySleevesName,
+    method: 'openingPlan',
+    key: dailyOwner,
+    parameter: input,
+    inputSerde: openingInputSerde,
+    outputSerde: restate.serde.json.schema<OpeningPlan | null>({ type: ['object', 'null'] }),
+  })
+  if (planned === null || (await ctx.date.now()) < Date.parse(planned.window.executionOpenAt)) return null
 
-  ctx.clear(pendingKey)
-  ctx.set(stateKey, { ...prior, phase: 'submitting' } satisfies SleeveReceiptRecord)
+  const retain = (record: SleeveReceiptRecord) => ctx.set(openingReceiptKey, { executionDate, planSha256, record })
+  retain({ ok: false, phase: 'submitting', ranAt: planned.ranAt, receipt: planned.receipt })
   const journal: SubmissionJournalEntry[] = []
   const signal = ctx.request().attemptCompletedSignal
 
@@ -394,7 +426,7 @@ const dispatchPaperOpening = async (
       journal,
       error: verified.error,
     }
-    ctx.set(stateKey, failed)
+    retain(failed)
     return failed
   }
 
@@ -404,7 +436,7 @@ const dispatchPaperOpening = async (
     at: new Date(await ctx.date.now()).toISOString(),
     orderCount: planned.orders.length,
   })
-  ctx.set(stateKey, {
+  retain({
     ok: false,
     phase: 'submitting',
     ranAt: planned.ranAt,
@@ -423,7 +455,7 @@ const dispatchPaperOpening = async (
         journal: [...journal],
         error: 'Opening window elapsed before the remaining orders could be sent',
       }
-      ctx.set(stateKey, failed)
+      retain(failed)
       return failed
     }
     // Commit the dispatching intent durably in Restate state before sending the broker POST.
@@ -434,7 +466,7 @@ const dispatchPaperOpening = async (
       clientOrderId: request.client_order_id,
       request,
     })
-    ctx.set(stateKey, {
+    retain({
       ok: false,
       phase: 'submitting',
       ranAt: planned.ranAt,
@@ -464,7 +496,7 @@ const dispatchPaperOpening = async (
         journal: [...journal],
         error: submitted.error,
       }
-      ctx.set(stateKey, uncertainRecord)
+      retain(uncertainRecord)
       return uncertainRecord
     }
 
@@ -475,7 +507,7 @@ const dispatchPaperOpening = async (
       clientOrderId: request.client_order_id,
       ack: submitted.ack,
     })
-    ctx.set(stateKey, {
+    retain({
       ok: false,
       phase: 'submitting',
       ranAt: planned.ranAt,
@@ -491,7 +523,7 @@ const dispatchPaperOpening = async (
     receipt: planned.receipt,
     journal: [...journal],
   }
-  ctx.set(stateKey, completed)
+  retain(completed)
   return completed
 }
 
@@ -545,6 +577,7 @@ const scheduledInputSerde = restate.serde.json.schema<RunScheduledInput>({
 })
 
 const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
+  if (ctx.key !== dailyOwner) throw new restate.TerminalError('The evening schedule requires the daily owner')
   const nowMs = await ctx.date.now()
   const next = nextWeekdayEveningRunMs(nowMs)
   const current = (await ctx.get<string>(stateKeys.nextScheduledFor)) ?? null
@@ -573,9 +606,29 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
   },
   ensureScheduled: async (ctx: restate.ObjectContext) => armNextWeekdayRun(ctx),
   runOpening: async (ctx: restate.ObjectContext, input: RunOpeningInput) => {
-    if (input?.sleeve !== 'canary' && input?.sleeve !== 'v3') return null
+    if ((input?.sleeve !== 'canary' && input?.sleeve !== 'v3') || ctx.key !== openingStateKeys[input.sleeve].owner)
+      return null
     return dispatchPaperOpening(ctx, input, runtime[input.sleeve])
   },
+  openingPlan: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext, input: RunOpeningInput) => {
+    if (ctx.key !== dailyOwner || (input?.sleeve !== 'canary' && input?.sleeve !== 'v3')) return null
+    const { latest, plan } = openingStateKeys[input.sleeve]
+    const record = await ctx.get<SleeveReceiptRecord>(latest)
+    const planned = await ctx.get<OpeningPlan>(plan)
+    return record?.phase === 'planned' &&
+      planned?.window.executionDate === input.executionDate &&
+      planned.planSha256 === input.planSha256
+      ? planned
+      : null
+  }),
+  openingReceipt: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext, input: RunOpeningInput) => {
+    if ((input?.sleeve !== 'canary' && input?.sleeve !== 'v3') || ctx.key !== openingStateKeys[input.sleeve].owner)
+      return null
+    const retained = await ctx.get<OpeningReceipt>(openingReceiptKey)
+    return retained?.executionDate === input.executionDate && retained.planSha256 === input.planSha256
+      ? retained.record
+      : null
+  }),
   runScheduled: async (ctx: restate.ObjectContext, input: RunScheduledInput) => {
     const lastScheduledRun = (await ctx.get<string>(stateKeys.lastScheduledRun)) ?? null
     const next = await armNextWeekdayRun(ctx)
@@ -589,8 +642,8 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       nextScheduledFor: (await ctx.get<string>(stateKeys.nextScheduledFor)) ?? null,
       lastRunAt: (await ctx.get<string>(stateKeys.lastRunAt)) ?? null,
       latestCore: (await ctx.get<SleeveReceiptRecord>(stateKeys.latestCore)) ?? null,
-      latestCanary: (await ctx.get<SleeveReceiptRecord>(stateKeys.latestCanary)) ?? null,
-      latestV3: (await ctx.get<SleeveReceiptRecord>(stateKeys.latestV3)) ?? null,
+      latestCanary: await currentSleeveReceipt(ctx, 'canary'),
+      latestV3: await currentSleeveReceipt(ctx, 'v3'),
       latestScorecard: (await ctx.get<ScorecardRecord>(stateKeys.latestScorecard)) ?? null,
     }),
   ),

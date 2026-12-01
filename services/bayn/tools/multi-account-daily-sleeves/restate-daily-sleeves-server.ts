@@ -337,6 +337,8 @@ export const bootstrapSchedule = (
 
 export const dailySleevesServerProgram = Effect.gen(function* () {
   const config = yield* dailySleevesServerConfig
+  if (config.macroCoreAccountId === config.macroCanaryAccountId)
+    return yield* new DailySleevesServerError({ message: 'Opening dispatch requires two distinct Paper accounts' })
   if (embeddedBuildMetadata !== undefined && embeddedBuildMetadata.sourceRevision !== config.sourceRevision) {
     return yield* new DailySleevesServerError({
       message: 'Daily sleeves server source revision differs from its immutable image',

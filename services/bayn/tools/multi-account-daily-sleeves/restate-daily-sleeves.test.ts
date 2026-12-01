@@ -22,20 +22,26 @@ import {
   type SleeveReceiptRecord,
 } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
 
-const createMockContext = (nowMs: number, initial: Record<string, unknown> = {}) => {
+type MockCall = {
+  readonly key: string
+  readonly method: 'openingPlan' | 'openingReceipt'
+  readonly parameter: { readonly sleeve: 'canary' | 'v3'; readonly executionDate: string; readonly planSha256: string }
+}
+
+const createMockContext = (nowMs: number, initial: Record<string, unknown> = {}, key = 'daily') => {
   const state = new Map<string, unknown>(Object.entries(initial))
   const sends: unknown[] = []
   const runCalls: { readonly name: string; readonly maxRetryAttempts: number | undefined }[] = []
   const controller = new AbortController()
   let now = nowMs
+  let call = async (_request: MockCall): Promise<unknown> => {
+    throw new Error('No Restate call router')
+  }
   const ctx = {
-    key: 'daily',
+    key,
     get: async <T>(name: string) => (state.has(name) ? (state.get(name) as T) : null),
     set: (name: string, value: unknown) => {
       state.set(name, value)
-    },
-    clear: (name: string) => {
-      state.delete(name)
     },
     date: {
       now: async () => now,
@@ -48,6 +54,7 @@ const createMockContext = (nowMs: number, initial: Record<string, unknown> = {})
     genericSend: (call: unknown) => {
       sends.push(call)
     },
+    genericCall: (request: MockCall) => call(request),
   }
   return {
     ctx,
@@ -56,6 +63,9 @@ const createMockContext = (nowMs: number, initial: Record<string, unknown> = {})
     runCalls,
     setNow: (value: number) => {
       now = value
+    },
+    routeCalls: (router: typeof call) => {
+      call = router
     },
   }
 }
@@ -142,9 +152,17 @@ describe('BaynDailySleeves virtual object', () => {
     const canaryOrder3 = mockOrder('GLD', 'canary-2026-11-30-GLD')
     const v3Order1 = mockOrder('SHY', 'v3-2026-11-30-SHY')
 
-    const { ctx, state, sends, runCalls, setNow } = createMockContext(Date.parse('2026-11-30T04:25:04.000Z'), {
+    const planningAt = Date.parse('2026-11-30T04:25:04.000Z')
+    const daily = createMockContext(planningAt, {
       latestCore: cleanCore,
     })
+    const canary = createMockContext(planningAt, {}, 'macro-canary')
+    const v3 = createMockContext(planningAt, {}, 'macro-core')
+    const owners = [daily, canary, v3]
+    const setNow = (value: number) => owners.forEach((owner) => owner.setNow(value))
+    const { sends } = daily
+    const canaryStarted = Promise.withResolvers<void>()
+    const releaseCanary = Promise.withResolvers<void>()
 
     const observedStateAtCanaryDispatch: unknown[] = []
     const canarySubmitted: string[] = []
@@ -178,12 +196,16 @@ describe('BaynDailySleeves virtual object', () => {
         submitOrder: async (request) => {
           canarySubmitted.push(request.client_order_id)
           // Verify durable dispatching intent is ALREADY persisted in Restate state BEFORE broker POST executes.
-          const current = state.get('latestCanary') as SleeveReceiptRecord
+          const { record: current } = canary.state.get('openingReceipt') as { record: SleeveReceiptRecord }
           observedStateAtCanaryDispatch.push(
             current.journal?.map((entry) => `${entry.outcome}:${entry.clientOrderId ?? ''}`),
           )
           if (request.client_order_id === canaryOrder2.client_order_id) {
             return { ok: false, error: 'No verified acknowledgement for canary-2026-11-30-IEF' }
+          }
+          if (request.client_order_id === canaryOrder1.client_order_id) {
+            canaryStarted.resolve()
+            await releaseCanary.promise
           }
           return { ok: true, ack: { id: 'ack-1', client_order_id: request.client_order_id, status: 'accepted' } }
         },
@@ -217,7 +239,15 @@ describe('BaynDailySleeves virtual object', () => {
 
     expect(makeBaynDailySleeves(runtime).name).toBe(baynDailySleevesName)
     const handlers = makeBaynDailySleevesHandlers(runtime)
-    const context = ctx as unknown as restate.ObjectContext
+    const context = daily.ctx as unknown as restate.ObjectContext
+    const canaryContext = canary.ctx as unknown as restate.ObjectContext
+    const v3Context = v3.ctx as unknown as restate.ObjectContext
+    const route = async ({ key, method, parameter }: MockCall) => {
+      const owner = owners.find(({ ctx }) => ctx.key === key)
+      if (owner === undefined) throw new Error('Unknown Restate owner')
+      return handlers[method](owner.ctx as unknown as restate.ObjectSharedContext, parameter)
+    }
+    owners.forEach((owner) => owner.routeCalls(route))
     const result = await handlers.runSession(context, { bootstrapEmptyBook: true })
 
     // Core preserved clean baseline.
@@ -228,19 +258,25 @@ describe('BaynDailySleeves virtual object', () => {
     expect(sends).toHaveLength(3)
     expect(sends[1]).toMatchObject({
       method: 'runOpening',
+      key: 'macro-canary',
       parameter: { sleeve: 'canary', executionDate: '2026-11-30' },
       delay: Date.parse('2026-11-30T14:30:02.000Z') - Date.parse('2026-11-30T04:25:04.000Z'),
     })
+    expect(sends[2]).toMatchObject({ method: 'runOpening', key: 'macro-core' })
     const canaryOpening = { sleeve: 'canary', executionDate: '2026-11-30', planSha256: 'a'.repeat(64) } as const
     const v3Opening = { sleeve: 'v3', executionDate: '2026-11-30', planSha256: 'b'.repeat(64) } as const
-    expect(await handlers.runOpening(context, canaryOpening)).toBeNull()
+    expect(await handlers.runOpening(canaryContext, canaryOpening)).toBeNull()
     setNow(Date.parse('2026-11-30T14:30:02.000Z'))
-    expect(await handlers.runOpening(context, { ...canaryOpening, executionDate: '2026-11-27' })).toBeNull()
-    expect(await handlers.runOpening(context, { ...canaryOpening, planSha256: '0'.repeat(64) })).toBeNull()
-    const openedCanary = await handlers.runOpening(context, canaryOpening)
-    const openedV3 = await handlers.runOpening(context, v3Opening)
-    if (openedCanary === null || openedV3 === null) throw new Error('Expected both opening plans to dispatch')
     expect(await handlers.runOpening(context, canaryOpening)).toBeNull()
+    expect(await handlers.runOpening(canaryContext, { ...canaryOpening, executionDate: '2026-11-27' })).toBeNull()
+    expect(await handlers.runOpening(canaryContext, { ...canaryOpening, planSha256: '0'.repeat(64) })).toBeNull()
+    const canaryRun = handlers.runOpening(canaryContext, canaryOpening)
+    await canaryStarted.promise
+    const openedV3 = await handlers.runOpening(v3Context, v3Opening)
+    releaseCanary.resolve()
+    const openedCanary = await canaryRun
+    if (openedCanary === null || openedV3 === null) throw new Error('Expected both opening plans to dispatch')
+    expect(await handlers.runOpening(canaryContext, canaryOpening)).toBeNull()
 
     // Canary halted after uncertain order #2 without submitting order #3, preserving full receipt & journal.
     expect(canarySubmitted).toEqual(['canary-2026-11-30-SHY', 'canary-2026-11-30-IEF'])
@@ -264,7 +300,8 @@ describe('BaynDailySleeves virtual object', () => {
     expect(openedV3.ok).toBe(true)
     expect(openedV3.journal?.map((entry) => entry.outcome)).toEqual(['prepared', 'dispatching', 'acknowledged'])
     // Every broker submission step uses maxRetryAttempts: 0.
-    expect(runCalls.filter((call) => call.name.startsWith('submit-') || call.name.startsWith('verify-'))).toEqual([
+    const brokerCalls = () => [...canary.runCalls, ...v3.runCalls]
+    expect(brokerCalls().filter((call) => call.name.startsWith('submit-') || call.name.startsWith('verify-'))).toEqual([
       { name: 'verify-canary-window', maxRetryAttempts: 0 },
       { name: 'submit-canary-canary-2026-11-30-SHY', maxRetryAttempts: 0 },
       { name: 'submit-canary-canary-2026-11-30-IEF', maxRetryAttempts: 0 },
@@ -274,21 +311,21 @@ describe('BaynDailySleeves virtual object', () => {
     // runSession also arms next weekday schedule.
     expect(result.next.scheduledFor).toBe('2026-12-01T01:20:00.000Z')
 
-    const status = await handlers.status(ctx as unknown as restate.ObjectSharedContext)
+    const status = await handlers.status(context)
     expect(status.latestCore).toEqual(cleanCore)
     expect(status.latestV3?.ok).toBe(true)
     expect(status.nextScheduledFor).toBe('2026-12-01T01:20:00.000Z')
 
     canaryPlanReadFailed = true
-    const unreadable = await handlers.runSession(ctx as unknown as restate.ObjectContext)
+    const unreadable = await handlers.runSession(context)
     expect(unreadable.canary).toEqual({ ...openedCanary, error: 'Broker read unavailable' })
 
     canaryPlanReadFailed = false
-    const repeated = await handlers.runSession(ctx as unknown as restate.ObjectContext)
+    const repeated = await handlers.runSession(context)
     expect(repeated.canary).toEqual(unreadable.canary)
     expect(repeated.v3).toEqual(openedV3)
     expect(canarySubmitted).toEqual([canaryOrder1.client_order_id, canaryOrder2.client_order_id])
-    expect(runCalls.filter(({ name }) => name.startsWith('submit-'))).toHaveLength(3)
+    expect(brokerCalls().filter(({ name }) => name.startsWith('submit-'))).toHaveLength(3)
 
     canaryWindow = {
       ...mockWindow,
@@ -302,7 +339,7 @@ describe('BaynDailySleeves virtual object', () => {
     const followingSession = await handlers.runSession(context)
     expect(followingSession.canary.phase).toBe('planned')
     setNow(Date.parse('2026-12-01T14:30:02.000Z'))
-    expect((await handlers.runOpening(context, { ...canaryOpening, executionDate: '2026-12-01' }))?.ok).toBe(true)
+    expect((await handlers.runOpening(canaryContext, { ...canaryOpening, executionDate: '2026-12-01' }))?.ok).toBe(true)
     expect(canarySubmitted).toEqual([
       canaryOrder1.client_order_id,
       canaryOrder2.client_order_id,
