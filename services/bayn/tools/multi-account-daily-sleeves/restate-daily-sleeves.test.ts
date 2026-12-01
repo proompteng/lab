@@ -22,6 +22,7 @@ import type { Snapshot } from '@/tools/macro-canary-runner/planner'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   baynDailySleevesName,
+  dailySleevesBootstrapProtocol,
   makeBaynDailySleeves,
   makeBaynDailySleevesHandlers,
   nextWeekdayEveningRunMs,
@@ -141,6 +142,13 @@ const mockOrder = (symbol: string, clientOrderId: string): OrderRequest => ({
 
 const unusedObservation = async (binding: PaperExecutionBinding) =>
   unresolvedPaperExecution(binding, '2026-11-30T14:40:00.000Z', 'unused')
+
+const bootstrapAcknowledgement = {
+  protocol: dailySleevesBootstrapProtocol,
+  scheduledFor: '2026-12-01T01:20:00.000Z',
+  delayMs: 1_000,
+  alreadyArmed: true,
+}
 
 describe('nextWeekdayEveningRunMs', () => {
   test('schedules Monday 20:20 EST on Sunday evening in winter (EST = UTC-5)', () => {
@@ -487,6 +495,7 @@ describe('BaynDailySleeves virtual object', () => {
     const { ctx, sends } = createMockContext(Date.parse('2026-11-30T04:15:00.000Z'))
 
     const first = await handlers.ensureScheduled(ctx as unknown as restate.ObjectContext)
+    expect(first.protocol).toBe(dailySleevesBootstrapProtocol)
     expect(first.alreadyArmed).toBe(false)
     expect(first.scheduledFor).toBe('2026-12-01T01:20:00.000Z')
     expect(
@@ -511,9 +520,9 @@ describe('BaynDailySleeves virtual object', () => {
   })
 })
 
-test.each([false, true])(
-  'schedule startup after the last attempt, armed=%s',
-  async (armed) => {
+test.each(['unavailable', 'legacy', 'compatible'] as const)(
+  'schedule startup after the last attempt, response=%s',
+  async (responseKind) => {
     let attempts = 0
     const outcome = await Effect.runPromise(
       Effect.gen(function* () {
@@ -521,7 +530,9 @@ test.each([false, true])(
           expect(url).toBe('http://ingress.test/BaynDailySleeves/daily/ensureScheduled')
           expect(init.method).toBe('POST')
           attempts++
-          return new Response('', { status: armed && attempts === 24 ? 200 : 503 })
+          if (responseKind === 'compatible' && attempts === 24) return Response.json(bootstrapAcknowledgement)
+          if (responseKind === 'legacy') return Response.json({ ...bootstrapAcknowledgement, protocol: undefined })
+          return new Response('', { status: 503 })
         })
         const fiber = yield* Effect.result(bootstrap).pipe(Effect.forkChild({ startImmediately: true }))
         for (let attempt = 1; attempt < 24; attempt++) yield* TestClock.adjust('5 seconds')
@@ -530,15 +541,114 @@ test.each([false, true])(
       }).pipe(Effect.provide(TestClock.layer())),
     )
     expect(attempts).toBe(24)
-    if (armed) expect(Result.isSuccess(outcome)).toBe(true)
+    if (responseKind === 'compatible') expect(Result.isSuccess(outcome)).toBe(true)
     else
       expect(outcome).toMatchObject({
         _tag: 'Failure',
-        failure: { message: 'BaynDailySleeves schedule could not be armed after 24 attempts: HTTP 503: ' },
+        failure: {
+          message:
+            responseKind === 'legacy'
+              ? `BaynDailySleeves schedule could not be armed after 24 attempts: HTTP 200: missing compatible ${dailySleevesBootstrapProtocol} acknowledgement`
+              : 'BaynDailySleeves schedule could not be armed after 24 attempts: HTTP 503: ',
+        },
       })
   },
   7_000,
 )
+
+describe('versioned schedule bootstrap', () => {
+  const noWork = async (): Promise<never> => {
+    throw new Error('Bootstrap attempted trading or planning work')
+  }
+  const ops = { plan: noWork, verifyWindow: noWork, submitOrder: noWork, observeExecution: noWork }
+  const handlers = makeBaynDailySleevesHandlers({ runCore: noWork, canary: ops, v3: ops, runScorecard: noWork })
+
+  test('retries old HTTP 200 and malformed acknowledgements until registered recovery code responds', async () => {
+    const { ctx, sends } = createMockContext(Date.parse('2026-11-30T23:30:00.000Z'))
+    const incompatible = [
+      Response.json({ ...bootstrapAcknowledgement, protocol: undefined }),
+      new Response('not-json'),
+      Response.json({ ...bootstrapAcknowledgement, protocol: 'bayn.daily-sleeves-bootstrap.v0' }),
+      Response.json({ ...bootstrapAcknowledgement, scheduledFor: 'not-a-timestamp' }),
+    ]
+    let attempts = 0
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* bootstrapSchedule('http://ingress.test', async (_url, init) => {
+          expect(new Headers(init.headers).has('idempotency-key')).toBe(false)
+          const old = incompatible[attempts++]
+          if (old !== undefined) return old
+          const acknowledgement = await handlers.ensureScheduled(ctx as unknown as restate.ObjectContext)
+          expect(sends).toEqual([
+            expect.objectContaining({ method: 'runScheduled' }),
+            expect.objectContaining({ method: 'ensurePaperObservations', key: 'macro-canary' }),
+            expect.objectContaining({ method: 'ensurePaperObservations', key: 'macro-core' }),
+          ])
+          return Response.json(acknowledgement)
+        }).pipe(Effect.forkChild({ startImmediately: true }))
+        for (const _response of incompatible) yield* TestClock.adjust('5 seconds')
+        yield* Fiber.join(fiber)
+        // @effect-diagnostics-next-line strictEffectProvide:off -- test entry point owns the virtual retry clock
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(attempts).toBe(5)
+  })
+
+  test.each(['restore', 'owner-send'] as const)('withholds acknowledgement when %s fails', async (failure) => {
+    const { ctx } = createMockContext(Date.parse('2026-11-30T23:30:00.000Z'))
+    const failing = {
+      ...ctx,
+      get: async <T>(name: string) => {
+        if (failure === 'restore' && name === 'latestCanary') throw new Error('Recovery failed')
+        return ctx.get<T>(name)
+      },
+      genericSend: (call: unknown) => {
+        if (
+          failure === 'owner-send' &&
+          typeof call === 'object' &&
+          call !== null &&
+          'key' in call &&
+          call.key === 'macro-core'
+        )
+          throw new Error('Recovery failed')
+        ctx.genericSend(call)
+      },
+    }
+    await expect(handlers.ensureScheduled(failing as unknown as restate.ObjectContext)).rejects.toThrow(
+      'Recovery failed',
+    )
+  })
+
+  test('interruption aborts the in-flight bootstrap request without another attempt', async () => {
+    const started = Promise.withResolvers<void>()
+    let attempts = 0
+    let aborted = false
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* bootstrapSchedule('http://ingress.test', async (_url, init) => {
+          attempts++
+          return new Promise<Response>((_resolve, reject) => {
+            init.signal?.addEventListener(
+              'abort',
+              () => {
+                aborted = true
+                reject(new Error('Request aborted'))
+              },
+              { once: true },
+            )
+            started.resolve()
+          })
+        }).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Effect.promise(() => started.promise)
+        yield* Fiber.interrupt(fiber)
+        yield* TestClock.adjust('5 seconds')
+        // @effect-diagnostics-next-line strictEffectProvide:off -- test entry point owns interruption and the retry clock
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(aborted).toBe(true)
+    expect(attempts).toBe(1)
+  })
+})
 
 test('bundled restate-daily-sleeves-server executes only its own server startup without triggering imported CLI entrypoints', () => {
   const dir = mkdtempSync(join(tmpdir(), 'bayn-restate-daily-sleeves-bundle-'))
