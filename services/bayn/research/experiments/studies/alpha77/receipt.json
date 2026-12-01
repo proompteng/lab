@@ -1,0 +1,45 @@
+{
+  "artifact_sha256": "e1c95b895eace393cff2fe1251c052ce174ddeb9c1d8f65fd284b2164bf17f2a",
+  "compute_target": "colab-tesla-t4-fit-and-host-ordered-nasdaq-replay",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-12-01",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-77",
+  "git_commit": "a06c0961158e8baf64ded547d5cb1cef173c359a",
+  "holdout_cost_surface": {
+    "development": {
+      "calibration_completed_round_trips": 0,
+      "calibration_max_predicted_net_bps": -3.355701816944592,
+      "development_evaluation_days": 2,
+      "fit_rows": 343938,
+      "raw_events": 2170394493,
+      "sessions": 6
+    },
+    "development_stress_2bp_per_side": {
+      "flow_complete_pnl_usd": null,
+      "flow_completed_round_trips": 682,
+      "flow_resolved_prefix_pnl_usd": -634.827596,
+      "flow_unpriced_exits": 2,
+      "immediate_completed_round_trips": 0,
+      "ranker_completed_round_trips": 0
+    },
+    "development_stress_5bp_per_side": {
+      "flow_complete_pnl_usd": null,
+      "flow_completed_round_trips": 683,
+      "flow_resolved_prefix_pnl_usd": -1365.259945,
+      "flow_unpriced_exits": 2,
+      "immediate_completed_round_trips": 0,
+      "ranker_completed_round_trips": 0
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "An ordered seconds-scale stock selector can clear delayed execution costs and maintain repeated intraday turnover.",
+  "notes": "Rejected in development. Sealed looks and JEV calls were zero. artifact_sha256 binds the checked-in Markdown report.",
+  "universe": ["AAPL", "AMD", "AMZN", "AVGO", "MSFT", "MU", "NVDA", "TSLA"],
+  "verdict": "NO_PROMOTION"
+}
