@@ -58,6 +58,7 @@ export const nativeAlphaDecisionFixture = async (
     readonly snapshot?: Omit<Parameters<typeof makeAlphaStreamingSnapshot>[0], 'snapshotCalendar'>
     readonly baselinePreparation?: RecordedAlphaBaselinePreparation
     readonly heldSymbol?: 'QQQ' | 'SMH'
+    readonly decisionFinalizationHeadroomMs?: number
   } = {},
 ) => {
   const accountId = options.accountId ?? 'alpha-test-account'
@@ -277,7 +278,7 @@ export const nativeAlphaDecisionFixture = async (
                   )
                 : Effect.succeed(snapshot),
           },
-          decisionFinalizationHeadroomMs: 0,
+          decisionFinalizationHeadroomMs: options.decisionFinalizationHeadroomMs ?? 0,
         }),
       ),
       Effect.provide(
