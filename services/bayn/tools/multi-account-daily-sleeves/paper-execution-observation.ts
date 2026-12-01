@@ -14,6 +14,7 @@ import {
 } from '@/tools/macro-canary-runner/alpaca'
 import { TimeInForce } from '@/tools/macro-canary-runner/contract'
 import { nyTime, type Window } from '@/tools/macro-canary-runner/market'
+import type { PaperOpeningWindow } from '@/tools/macro-canary-runner/paper-rebalance'
 import type { Snapshot } from '@/tools/macro-canary-runner/planner'
 
 const Decimal = Schema.String.check(Schema.isPattern(/^-?(?:0|[1-9]\d{0,9})(?:\.\d{1,18})?$/))
@@ -105,12 +106,18 @@ export const makePaperExecutionBinding = (input: {
   readonly planSha256: string
   readonly orders: readonly OrderRequest[]
   readonly snapshot: Snapshot
-  readonly window: Window
+  readonly window: PaperOpeningWindow & { readonly sessions?: Window['sessions']; readonly executionCloseAt?: string }
 }): PaperExecutionBinding | null => {
   const { window } = input
-  const execution = window.sessions.find(({ date }) => date === window.executionDate)
-  if (execution === undefined) return null
+  const execution = window.sessions?.find(({ date }) => date === window.executionDate)
   const open = Date.parse(window.executionOpenAt)
+  const close =
+    window.executionCloseAt === undefined
+      ? execution === undefined
+        ? undefined
+        : nyTime(execution.date, execution.close)
+      : Date.parse(window.executionCloseAt)
+  if (close !== undefined && (!Number.isFinite(close) || close <= open)) return null
   return decodePaperExecutionBinding({
     schemaVersion: 'bayn.paper-execution-binding.v1',
     accountId: input.snapshot.account.id,
@@ -121,7 +128,7 @@ export const makePaperExecutionBinding = (input: {
     observationTimes: [
       open + 10 * 60_000,
       open + 30 * 60_000,
-      nyTime(execution.date, execution.close) + 15 * 60_000,
+      ...(close === undefined ? [] : [close + 15 * 60_000]),
     ].map((time) => new Date(time).toISOString()),
     orders: input.orders,
     initialPositions: input.snapshot.positions.map(({ symbol, qty }) => ({ symbol, qty })),
@@ -342,7 +349,9 @@ export const observePaperExecution = (
     observedAt,
     state,
     plannedOrders: binding.orders.length,
-    filledOrders: orders.filter((order) => order.state === PaperExecutionState.Filled).length,
+    filledOrders: orders.some((order) => order.state === PaperExecutionState.Unresolved)
+      ? null
+      : orders.filter((order) => order.state === PaperExecutionState.Filled).length,
     outstandingOrders: snapshot.openOrders.length,
     orders,
     ...(reason === undefined ? {} : { reason }),

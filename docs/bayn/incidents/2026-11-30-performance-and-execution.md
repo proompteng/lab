@@ -6,6 +6,9 @@ This investigation covers the November 30, 2026 regular equity session and the s
 The initial source and deployed runtime were `7cd4726d908d6da4c08ad77a4b29761f50f3d561`. The existing reviewed
 daily-scheduler repair, [PR #16771](https://github.com/proompteng/lab/pull/16771), was merged during the investigation
 as `e69b18b8b1a4f4f7a170510553f9f65c3127ffd6` after its CI and exact-commit review passed.
+The separately reviewed regular-open dispatch change, [PR #16772](https://github.com/proompteng/lab/pull/16772),
+subsequently merged as `4350cc1213624b1fb30b92779353b7395c74f94c`. This investigation's execution observation
+repair is integrated with that dispatch ownership and retains compatibility with the November 30 auction receipts.
 
 Evidence comes from read-only PostgreSQL on the standby, current PAPER broker account/order/position GETs,
 Restate status, Kubernetes state, Mimir histograms and Loki operational logs. Research tapes and sealed holdouts
@@ -76,12 +79,25 @@ Persisted Restate callbacks provide bounded observations after the regular open 
 The result must survive subsequent sessions and process restarts. Existing receipts require a verified plan hash
 before their bindings can be recovered for a read-only observation.
 
+The integrated opening path stages plans on `daily` and dispatches independently on `macro-canary` and `macro-core`.
+Execution bindings, callbacks and retained observations belong to the actual dispatch object. Daily shared reads
+resolve the exact session and plan hash, including after a later planning failure, and retain a local fallback for
+legacy receipts. This avoids both cross-object exclusive-handler deadlocks and hiding newer execution evidence.
+Newly staged plans retain the verified session close for three bounded observations. Already staged opening plans
+without that close receive only the two open-relative checks; the worker does not invent a close timestamp.
+Missing or contradictory order evidence leaves the total filled-order count unknown (`null`).
+
 Alpaca documents opening orders as eligible for the opening auction only and PAPER fills as quote-based simulations.
 Some November 30 buy limits were above the corresponding first-minute opening trade price. That comparison does
 not prove a fillable ask at the simulator's evaluation instant. The evidence therefore supports reporting all 22
 expired orders; it does not support widening the price limits or claiming that a different policy would have filled.
 See [order semantics](https://docs.alpaca.markets/us/reference/postorder) and
 [PAPER simulation rules](https://docs.alpaca.markets/us/docs/paper-trading).
+
+PR #16772 changes future submissions to IOC limit orders during the first minute of the regular session, retaining
+the frozen share quantities and prior-close price limits. The observer validates those exact IOC terms as well as
+the legacy auction terms. Account, funds, inventory, order occupancy, broker-clock and dispatch-deadline checks
+remain prerequisites. This policy change has not yet established that the next session will fill or be profitable.
 
 ## Priority 3: preserve daily dispatch ownership and the recurring schedule
 

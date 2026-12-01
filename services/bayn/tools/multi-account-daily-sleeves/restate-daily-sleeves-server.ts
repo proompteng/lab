@@ -18,19 +18,22 @@ import { GitSourceRevisionSchema } from '@/src/schemas'
 import { utcInstantFromEpochMillis } from '@/src/time'
 import { makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '@/src/telemetry'
 import { AccountId, makeRunnerAlpaca } from '@/tools/macro-canary-runner/alpaca'
-import { Mode } from '@/tools/macro-canary-runner/contract'
-import { readSnapshot } from '@/tools/macro-canary-runner/paper-rebalance'
+import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
+import {
+  readSnapshot,
+  verifyPaperOpeningWindow,
+  type PaperOpeningWindow,
+} from '@/tools/macro-canary-runner/paper-rebalance'
+import { nyTime, type Window } from '@/tools/macro-canary-runner/market'
 import {
   observePaperExecution,
   unresolvedPaperExecution,
   type PaperExecutionBinding,
   type PaperExecutionObservation,
 } from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
-import {
-  planMacroCanaryRebalance,
-  submitMacroCanaryOrder,
-  verifyMacroCanarySubmission,
-} from '@/tools/macro-canary-runner/runner'
+
+import { cents } from '@/tools/macro-canary-runner/planner'
+import { planMacroCanaryRebalance, submitMacroCanaryOrder } from '@/tools/macro-canary-runner/runner'
 import { runRebalance as runMacroCoreRebalance } from '@/tools/macro-etf-core-runner/runner'
 import {
   baynDailySleevesName,
@@ -42,11 +45,7 @@ import {
   type SubmittedOrderResult,
   type VerifiedWindowResult,
 } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
-import {
-  planMacroV3RebalanceRun,
-  submitMacroV3Order,
-  verifyMacroV3Submission,
-} from '@/tools/multi-account-daily-sleeves/runner'
+import { planMacroV3RebalanceRun, submitMacroV3Order } from '@/tools/multi-account-daily-sleeves/runner'
 import { runScorecard } from '@/tools/reports/scorecard/runner'
 
 export class DailySleevesServerError extends Data.TaggedError('DailySleevesServerError')<{
@@ -92,6 +91,43 @@ const runWithLayer = <A, E>(
   return Effect.runPromise(parent === undefined ? provided : provided.pipe(Effect.withParentSpan(parent)), { signal })
 }
 
+const sleeveBudgetUsd = '10000'
+const paperOpeningWindow = (window: Window): PaperOpeningWindow & { readonly executionCloseAt?: string } => {
+  const session = window.sessions.find(({ date }) => date === window.executionDate)
+  return {
+    executionDate: window.executionDate,
+    executionOpenAt: window.executionOpenAt,
+    lastCloseAt: window.lastCloseAt,
+    ...(session === undefined
+      ? {}
+      : { executionCloseAt: utcInstantFromEpochMillis(nyTime(session.date, session.close)) }),
+  }
+}
+
+const verifyOpening = (
+  sleeve: 'CORE' | 'CANARY',
+  accountId: string,
+  planned: Extract<PlannedSleeveResult, { readonly ok: true }>,
+  signal: AbortSignal,
+): Promise<VerifiedWindowResult> =>
+  runWithLayer(
+    makeRunnerAlpaca(sleeve, Mode.PaperSubmit, true, accountId).pipe(
+      Effect.flatMap(({ alpaca }) =>
+        verifyPaperOpeningWindow({
+          alpaca,
+          snapshot: planned.snapshot,
+          window: planned.window,
+          orders: planned.orders,
+          capitalBudgetCents: cents(sleeveBudgetUsd),
+        }),
+      ),
+    ),
+    signal,
+  ).then(
+    ({ dispatchDeadline }) => ({ ok: true, dispatchDeadline }),
+    (cause: unknown) => ({ ok: false, error: formatError(cause) }),
+  )
+
 export const readPaperExecution = (
   sleeve: 'CORE' | 'CANARY',
   expectedAccountId: string,
@@ -110,6 +146,12 @@ export const readPaperExecution = (
     const snapshot = yield* readSnapshot(alpaca, expectedAccountId)
     return observePaperExecution(binding, snapshot, history, utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
   }).pipe(
+    Effect.timeout('12 seconds'),
+    Effect.catchTag('TimeoutError', () =>
+      Effect.fail(
+        new DailySleevesServerError({ message: 'Paper execution observation exceeded its 12-second deadline' }),
+      ),
+    ),
     Effect.catch((cause) =>
       Clock.currentTimeMillis.pipe(
         Effect.map((now) => unresolvedPaperExecution(binding, utcInstantFromEpochMillis(now), formatError(cause))),
@@ -134,7 +176,7 @@ const makeLiveDailySleevesRuntime = (accounts: {
           '--exclude-symbols',
           '',
           '--capital-budget-usd',
-          '10000',
+          sleeveBudgetUsd,
           '--output',
           join(dir, 'receipt.json'),
         ]),
@@ -154,17 +196,20 @@ const makeLiveDailySleevesRuntime = (accounts: {
       const ranAt = new Date().toISOString()
       try {
         const planned = await runWithLayer(
-          planMacroCanaryRebalance([
-            '--mode',
-            'paper-submit',
-            '--confirm-paper-account',
-            accounts.macroCanaryAccountId,
-            ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
-            '--capital-budget-usd',
-            '10000',
-            '--output',
-            'restate-state',
-          ]),
+          planMacroCanaryRebalance(
+            [
+              '--mode',
+              'paper-submit',
+              '--confirm-paper-account',
+              accounts.macroCanaryAccountId,
+              ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
+              '--capital-budget-usd',
+              sleeveBudgetUsd,
+              '--output',
+              'restate-state',
+            ],
+            TimeInForce.ImmediateOrCancel,
+          ),
           signal,
         )
         return {
@@ -175,29 +220,13 @@ const makeLiveDailySleevesRuntime = (accounts: {
           blocked: planned.receipt.plan.blocked,
           orders: planned.receipt.plan.orders.map(({ request }) => request),
           snapshot: planned.snapshot,
-          window: planned.window,
-          journalPrefix: planned.journalPrefix,
+          window: paperOpeningWindow(planned.window),
         }
       } catch (cause) {
         return { ok: false, ranAt, error: formatError(cause) }
       }
     },
-    verifyWindow: async (planned, signal): Promise<VerifiedWindowResult> => {
-      try {
-        const verified = await runWithLayer(
-          verifyMacroCanarySubmission({
-            snapshot: planned.snapshot,
-            window: planned.window,
-            confirmPaperAccount: accounts.macroCanaryAccountId,
-            journalPrefix: planned.journalPrefix,
-          }),
-          signal,
-        )
-        return { ok: true, dispatchDeadline: verified.dispatchDeadline }
-      } catch (cause) {
-        return { ok: false, error: formatError(cause) }
-      }
-    },
+    verifyWindow: (planned, signal) => verifyOpening('CANARY', accounts.macroCanaryAccountId, planned, signal),
     submitOrder: async (request, dispatchDeadline, signal): Promise<SubmittedOrderResult> => {
       try {
         const ack = await runWithLayer(
@@ -221,19 +250,22 @@ const makeLiveDailySleevesRuntime = (accounts: {
       const ranAt = new Date().toISOString()
       try {
         const planned = await runWithLayer(
-          planMacroV3RebalanceRun([
-            '--mode',
-            'paper-submit',
-            '--confirm-paper-account',
-            accounts.macroCoreAccountId,
-            ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
-            '--exclude-symbols',
-            '',
-            '--capital-budget-usd',
-            '10000',
-            '--output',
-            'restate-state',
-          ]),
+          planMacroV3RebalanceRun(
+            [
+              '--mode',
+              'paper-submit',
+              '--confirm-paper-account',
+              accounts.macroCoreAccountId,
+              ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
+              '--exclude-symbols',
+              '',
+              '--capital-budget-usd',
+              sleeveBudgetUsd,
+              '--output',
+              'restate-state',
+            ],
+            TimeInForce.ImmediateOrCancel,
+          ),
           signal,
         )
         return {
@@ -244,28 +276,13 @@ const makeLiveDailySleevesRuntime = (accounts: {
           blocked: planned.receipt.plan.blocked,
           orders: planned.receipt.plan.orders.map(({ request }) => request),
           snapshot: planned.snapshot,
-          window: planned.window,
-          journalPrefix: planned.journalPrefix,
+          window: paperOpeningWindow(planned.window),
         }
       } catch (cause) {
         return { ok: false, ranAt, error: formatError(cause) }
       }
     },
-    verifyWindow: async (planned, signal): Promise<VerifiedWindowResult> => {
-      try {
-        const verified = await runWithLayer(
-          verifyMacroV3Submission({
-            snapshot: planned.snapshot,
-            window: planned.window,
-            confirmPaperAccount: accounts.macroCoreAccountId,
-          }),
-          signal,
-        )
-        return { ok: true, dispatchDeadline: verified.dispatchDeadline }
-      } catch (cause) {
-        return { ok: false, error: formatError(cause) }
-      }
-    },
+    verifyWindow: (planned, signal) => verifyOpening('CORE', accounts.macroCoreAccountId, planned, signal),
     submitOrder: async (request, dispatchDeadline, signal): Promise<SubmittedOrderResult> => {
       try {
         const ack = await runWithLayer(
@@ -370,6 +387,8 @@ export const bootstrapSchedule = (
 
 export const dailySleevesServerProgram = Effect.gen(function* () {
   const config = yield* dailySleevesServerConfig
+  if (config.macroCoreAccountId === config.macroCanaryAccountId)
+    return yield* new DailySleevesServerError({ message: 'Opening dispatch requires two distinct Paper accounts' })
   if (embeddedBuildMetadata !== undefined && embeddedBuildMetadata.sourceRevision !== config.sourceRevision) {
     return yield* new DailySleevesServerError({
       message: 'Daily sleeves server source revision differs from its immutable image',

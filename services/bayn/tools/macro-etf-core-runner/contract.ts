@@ -4,7 +4,7 @@ import { Data, Result, Schema } from 'effect'
 
 import { Profile } from '@/src/strategy/macro-etf-core/policy'
 import { AccountId } from '@/tools/macro-canary-runner/alpaca'
-import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
+import { isQueuedTimeInForce, Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
 import { cents, overnightCapCents } from '@/tools/macro-canary-runner/planner'
 
 export enum RunnerProfile {
@@ -15,7 +15,6 @@ export enum RunnerProfile {
 
 const isProfile = Schema.is(Schema.Enum(RunnerProfile))
 const isMode = Schema.is(Schema.Enum(Mode))
-const isTif = Schema.is(Schema.Enum(TimeInForce))
 const isAccountId = Schema.is(AccountId)
 
 export const intradaySymbols = ['QQQ', 'SMH'] as const
@@ -64,7 +63,7 @@ export const parseOptions = (args: readonly string[]) =>
       new Set(tokens.map((token) => (token.kind === 'option' ? token.name : ''))).size !== tokens.length ||
       !isProfile(profile) ||
       !isMode(mode) ||
-      !isTif(tif) ||
+      !isQueuedTimeInForce(tif) ||
       output === undefined ||
       output.trim().length === 0 ||
       exclusions.some((symbol) => !/^[A-Z][A-Z0-9.-]{0,14}$/.test(symbol)) ||

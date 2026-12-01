@@ -155,6 +155,51 @@ describe('paper execution observations', () => {
     ).toBe(PaperExecutionState.Incomplete)
   })
 
+  test('unknown or contradictory order history never reports an exact filled-order total', () => {
+    const binding = makeBinding()
+    expect(observePaperExecution(binding, snapshot, [], observedAt)).toMatchObject({
+      state: PaperExecutionState.Unresolved,
+      filledOrders: null,
+    })
+    expect(observePaperExecution(binding, filledSnapshot, [{ ...filled, qty: '11' }], observedAt)).toMatchObject({
+      state: PaperExecutionState.Unresolved,
+      filledOrders: null,
+    })
+    const second = { ...request, symbol: 'IEF', client_order_id: 'bayn-test-2026-11-30-IEF' }
+    const partialEvidence = observePaperExecution(makeBinding([request, second]), filledSnapshot, [filled], observedAt)
+    expect(partialEvidence).toMatchObject({ state: PaperExecutionState.Unresolved, filledOrders: null })
+    expect(partialEvidence.orders.map(({ state }) => state)).toEqual([
+      PaperExecutionState.Filled,
+      PaperExecutionState.Unresolved,
+    ])
+  })
+
+  test('retains IOC terms and the verified close through the opening-owner window projection', () => {
+    const projected = {
+      executionDate: window.executionDate,
+      executionOpenAt: window.executionOpenAt,
+      lastCloseAt: window.lastCloseAt,
+    }
+    const ioc = { ...request, time_in_force: TimeInForce.ImmediateOrCancel }
+    const binding = makePaperExecutionBinding({
+      planSha256: 'a'.repeat(64),
+      orders: [ioc],
+      snapshot,
+      window: { ...projected, executionCloseAt: '2026-11-30T21:00:00.000Z' },
+    })
+    expect(binding?.orders).toEqual([ioc])
+    expect(binding?.observationTimes).toEqual([
+      '2026-11-30T14:40:00.000Z',
+      '2026-11-30T15:00:00.000Z',
+      '2026-11-30T21:15:00.000Z',
+    ])
+    // A pre-upgrade staged window has no corroborated close; retain only known open-relative reads.
+    expect(
+      makePaperExecutionBinding({ planSha256: 'a'.repeat(64), orders: [ioc], snapshot, window: projected })
+        ?.observationTimes,
+    ).toEqual(['2026-11-30T14:40:00.000Z', '2026-11-30T15:00:00.000Z'])
+  })
+
   test('schedules bounded observations against the verified early close and rejects invalid stored bindings', () => {
     const binding = makePaperExecutionBinding({
       planSha256: 'a'.repeat(64),

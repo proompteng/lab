@@ -21,22 +21,28 @@ explicit target configuration; the research service's scoped database identity i
 ## Daily paper sleeves and scorecard
 
 `bayn-daily-sleeves` is a dedicated `RestateDeployment` running `dist/restate-daily-sleeves-server.js` from the
-`bayn-research` image alias selected by the Bayn Kargo Stage. It serves the `BaynDailySleeves` Restate Virtual Object
-(keyed by `daily`), which serializes daily sleeve execution, durably stores the latest receipts, submission journals,
-and scorecard JSON in Restate state (without any CronJobs or RBD PVC), and self-schedules weekdays at 20:20
+`bayn-research` image alias selected by the Bayn Kargo Stage. It serves the `BaynDailySleeves` Restate Virtual Object:
+`daily` owns planning and scorecards, while `macro-canary` and `macro-core` independently own opening dispatch and
+execution observations. It durably stores receipts, submission journals and scorecard JSON in Restate state
+(without any CronJobs or RBD PVC), and self-schedules weekdays at 20:20
 `America/New_York` (after the SIP embargo) via idempotent Restate delayed sends (`ensureScheduled` / `runScheduled`).
 
 Each daily run executes four durable steps in order:
 1. Standalone F4 (`macro-core`) in `--mode shadow` on Account #2 (`bayn-alpaca-macro-core-auth`) to capture a clean
-   pre-dispatch baseline snapshot before any orders are placed (preserving an existing clean same-session baseline on
+   pre-dispatch baseline snapshot before planning the opening orders (preserving an existing clean same-session baseline on
    retries).
-2. `O1` (`macro-canary`) in `--mode paper-submit --bootstrap-empty-book` on isolated Account #3
-   (`bayn-alpaca-macro-canary-auth`, `maxRetryAttempts: 0`) with a $10,000 budget.
-3. Promoted Macro V3 (`ALPHA-5A`, coordinated F4+O1) in `--mode paper-submit --bootstrap-empty-book` on isolated
-   Account #2 (`bayn-alpaca-macro-core-auth`, `maxRetryAttempts: 0`) with a $10,000 budget and full QQQ eligibility.
+2. Prepare `O1` (`macro-canary`) for isolated Paper Account #3 (`bayn-alpaca-macro-canary-auth`) with a $10,000
+   budget and empty-book bootstrap.
+3. Prepare promoted Macro V3 (`ALPHA-5A`, coordinated F4+O1) for isolated Paper Account #2
+   (`bayn-alpaca-macro-core-auth`) with a $10,000 budget, empty-book bootstrap and full QQQ eligibility.
 4. Daily scorecard (`runScorecard --postgres`) reading Paper Account #1's intraday audit (`BAYN_AUDIT_ACCOUNT_ID`) from
    the TLS-verified PostgreSQL standby via the SELECT-only `bayn_audit_ro` login (`bayn-audit-ro-db`) alongside the
    Restate-persisted sleeve receipts.
+
+The plans retain their prior-close price limits and quantities and schedule an independent durable dispatch for each
+account two seconds after the provider's regular open. During the first minute, the worker verifies the account,
+available inventory, buying power, gross, broker clock and account-wide order occupancy before sending IOC limit orders.
+Dispatch stops at the window deadline or on an uncertain broker write. An acknowledged order can expire with zero fills.
 
 `bayn-daily-sleeves` never mounts `bayn-alpaca-auth` (Account #1) or `bayn-db-app` and verifies incoming Restate
 requests using `RESTATE_REQUEST_IDENTITY_KEYS`. Query current receipts and schedule state via the read-only shared
@@ -46,14 +52,16 @@ The recurring handler arms the following weekday before current-session work. Sa
 dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
 produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
 
-Before dispatch, Restate binds the plan hash, account, session, original requests and initial positions and schedules
-read-only execution observations at the regular open plus 10 and 30 minutes and the verified close plus 15 minutes.
-There are at most three observations, using only PAPER broker GETs with a cancellable 12-second deadline. `filled`
+Before dispatch, the owning Restate object binds the plan hash, account, session, original requests and initial
+positions and schedules read-only execution observations at the regular open plus 10 and 30 minutes and the verified
+close plus 15 minutes. Previously staged opening plans without a verified close retain only the two open-relative
+observations. There are at most three observations, using only PAPER broker GETs with a cancellable 12-second deadline. `filled`
 requires exact order terms, complete quantities, in-limit fill prices in the bound session, matching final positions
 and zero open orders. Terminal unfilled plans are `incomplete`; missing or contradictory evidence is `unresolved`,
 with unknown counts represented as `null`. These observations cannot submit replacement orders or qualify capital.
 
-Status exposes `latestCanaryExecution` and `latestV3Execution`. Read a retained plan through
+Daily status resolves each dispatch owner's receipt by exact session and plan hash and exposes
+`latestCanaryExecution` and `latestV3Execution`. Read a retained plan through
 `POST /BaynDailySleeves/daily/paperExecution` with `{ "sleeve": "canary", "planSha256": "<retained hash>" }`
 (use `v3` for Macro V3). Results are archived by sleeve and plan hash. Startup verifies the canonical hashes of legacy
 dispatch receipts and schedules a read-only observation when due; their old `completed` phase is displayed as
