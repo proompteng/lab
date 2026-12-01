@@ -28,5 +28,19 @@
   "paired_score_sha256": "8e1ed48e8b5ec779ca14af7609b2cadf3d00989785e3370f2772085f1e089848",
   "schema": "bayn.research.alpha67.development-evidence.v1",
   "sealed_looks": 0,
-  "session": "2023-12-05"
+  "session": "2023-12-05",
+  "terminal_replay_recovery": {
+    "engine_failure": "V8_HEAP_EXHAUSTED_AFTER_CLOSE_RECONCILIATION",
+    "exact_close_at": "2023-12-05T21:00:00.094+00:00",
+    "journal_sha256": "d12f8051d4b4a03f063acff68d0d7f62fd0e611d1eaab35b44ba023a62a82aee",
+    "recovered_evidence_sha256": "8e0bb4b686b89090e7a7eff533c61491c7cbf5cacfbdb08e8d20adfaf0dd1f77",
+    "registered_qualification": "INELIGIBLE",
+    "report_sha256": "b6ef58aa29265da168fb95b137a8022cb91faee159d8cf02ef661a9f8f32c4ff",
+    "reproduction_archive": {
+      "bucket": "agents-artifacts",
+      "bytes": 361748480,
+      "key": "bayn-research-results/ALPHA-67/383b3e857f628757edbe28bf4ab1a843de8029227cf8eb4fdce80f7b5a717c1d.tar",
+      "sha256": "383b3e857f628757edbe28bf4ab1a843de8029227cf8eb4fdce80f7b5a717c1d"
+    }
+  }
 }

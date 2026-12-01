@@ -772,10 +772,11 @@ registration binds the existing approved request and build lineage to its physic
 that saved binding when the reporting worker is later upgraded, preserving late-fee evidence. An unknown or different
 worker build cannot establish correctly completed controller work or supported reporting provenance. Current qualification
 uses `bayn.qualification-runtime.v3` with `decisionTrigger: streaming` and an explicit complete strategy binding.
-Retained v1/v2 registrations remain readable. Old polling latency/replay studies cannot qualify this runtime;
-a new prospective v6 registration and independently witnessed live evidence are required. Candidate and incumbent
-are comparison roles; either can bind the native Jev v44 or a versioned intraday alpha engine. The incumbent must still match
-its independently witnessed serving generation and retain separate account, store and authority identity.
+New economic attempts require a prospective `bayn.system-registration.v7` registration. Prepared alpha policies also
+require independent evidence of production source preparation. The frozen B0 polling replay belongs to its retained
+comparison. Qualification of the streaming runtime requires a separately serving, independently witnessed incumbent
+and a forward Paper cohort. The candidate and incumbent can each bind native Jev v44 or a versioned intraday alpha
+engine and must retain separate account, store and authority identities.
 
 This hard migration changes handler and journal shapes. Roll out immutable `RestateDeployment` revisions so in-flight
 invocations retain their pinned old deployment. Do not force-repin an old invocation onto this revision. The controller
@@ -2683,9 +2684,11 @@ same receipt as the execution tape. It retains the coverage rules for regular an
 Use `bayn.backtest.v14` with that receipt, the same strategy binding and exact regular execution sessions, and
 `latencyStress: null`. The normal backtest command recomputes each trailing baseline from strictly earlier
 sessions and makes it available at the modeled session open. Missing coverage remains visible in the replay.
-Reports use `bayn.backtest-report.v12` and cite the source receipt as modeled evidence. Registered latency
-assessments continue to use original observation or preparation witnesses. Keep captures and receipts in the
-existing private research storage.
+Reports use `bayn.backtest-report.v13` and cite the source receipt as modeled evidence. Each order includes its
+final execution evaluation count. Read the full evaluation history from the hash-bound `passes.ndjson.gz`
+journal, which stores the append-only deltas per order. Registered latency assessments retain their
+restorable broker checkpoints and require original observation or preparation witnesses. Keep captures and
+receipts in the existing private research storage.
 
 Historical tables retain dataset versions without the live archive TTL. Each row carries dataset/query identity,
 provider, feed, event time, and retrieval time. REST is explicitly `REST_AS_OF_RETRIEVAL` and original stream
