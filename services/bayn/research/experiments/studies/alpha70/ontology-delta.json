@@ -5,7 +5,9 @@
       "key": "alpha70-isolated-sale-bid-recovery",
       "kind": "rule",
       "searchTerm": "research_experiments",
-      "sources": ["https://docs.alpaca.markets/us/reference/stockquotes-1"]
+      "sources": [
+        "https://github.com/proompteng/lab/blob/ff1f0a9f18ae11ebe5c814e0397105b72eaddd57/services/bayn/research/experiments/studies/alpha70/report.md"
+      ]
     }
   ],
   "referencedTables": ["public.research_experiments"],
