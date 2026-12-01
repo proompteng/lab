@@ -1,0 +1,64 @@
+{
+  "artifact_sha256": "fe8daf867240644ec0eb3e43dbdf68faee1db4aed7a681bc266d840369b09380",
+  "compute_target": "galactic-read-only-archive-metadata",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-12-01",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-74",
+  "git_commit": "aa535e560fedec1c9d3c60cf7903dd30d15e3bf2",
+  "holdout_cost_surface": {
+    "archive_source": {
+      "admissible_original_sources": 0,
+      "complete_session_coverage": "INCOMPLETE",
+      "last_native_available_at": "2026-10-24T09:39:10.186Z",
+      "native_archive_chunk_count": 8,
+      "original_native_epochs": 1,
+      "retired_backup_base_groups": 0,
+      "retired_backup_metadata": "NO_SUCH_KEY",
+      "retired_backup_retention": "14d",
+      "unqualified_native_evaluation_manifests": 5,
+      "verified_end_witnesses": 0,
+      "verified_legacy_export_receipts": 1
+    },
+    "legacy_capture_source": {
+      "legacy_capture_groups": 25,
+      "legacy_group_starts_through_development_cut": 0,
+      "legacy_groups_with_local_seal": 4,
+      "legacy_unqualified_seals": 13,
+      "oldest_legacy_group_started_at": "2026-10-07T01:26:31.814+00:00"
+    },
+    "legacy_identity": {
+      "economic_registrations": 0,
+      "legacy_bucket_listing": "DENIED",
+      "legacy_exact_object_read": "VERIFIED_SYNTHETIC_FIXTURE",
+      "replay_execution_receipts": 0
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "An archived native prefix or retired database backup can supply the original arrivals required by frozen B0.",
+  "notes": "Source admission only. The readable archive is incomplete and the retired Barman backup metadata is absent. No replay economics or sealed holdout outcomes were read. artifact_sha256 binds the checked-in report.",
+  "universe": [
+    "AAPL",
+    "AMD",
+    "AMZN",
+    "AVGO",
+    "COHR",
+    "CRDO",
+    "IWM",
+    "LITE",
+    "MRVL",
+    "MU",
+    "NVDA",
+    "QQQ",
+    "SMH",
+    "SNDK",
+    "SPY",
+    "WDC"
+  ],
+  "verdict": "NO_PROMOTION"
+}

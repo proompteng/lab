@@ -44,5 +44,55 @@
       "bytes": 33403
     }
   },
-  "sealed_looks": 0
+  "sealed_looks": 0,
+  "archive_source_readback": {
+    "observed_at": "2026-12-01T18:33:57.696923+00:00",
+    "source_revision": "aa535e560fedec1c9d3c60cf7903dd30d15e3bf2",
+    "original_native_epochs": 1,
+    "verified_legacy_export_receipts": 1,
+    "native_archive_chunk_count": 8,
+    "last_native_available_at": "2026-10-24T09:39:10.186Z",
+    "complete_session_coverage": false,
+    "verified_end_witnesses": 0,
+    "unqualified_native_evaluation_manifests": 5,
+    "retired_backup_base_groups": 0,
+    "retired_backup_metadata": "NO_SUCH_KEY",
+    "retired_backup_retention": "14d",
+    "admissible_original_sources": 0,
+    "artifact": {
+      "bucket": "agents-artifacts",
+      "key": "bayn-research-results/ALPHA-74/810cff1350d9b2ce386fddf47915a31ee2aef36595033e9208b5d250f1f4ad32.tar.gz",
+      "sha256": "810cff1350d9b2ce386fddf47915a31ee2aef36595033e9208b5d250f1f4ad32",
+      "bytes": 7092
+    },
+    "legacy_capture_readback": {
+      "observed_at": "2026-12-01T18:41:24.335151+00:00",
+      "legacy_capture_groups": 25,
+      "legacy_group_starts_through_development_cut": 0,
+      "oldest_legacy_group_started_at": "2026-10-07T01:26:31.814+00:00",
+      "legacy_groups_with_local_seal": 4,
+      "legacy_unqualified_seals": 13,
+      "artifact": {
+        "bucket": "agents-artifacts",
+        "key": "bayn-research-results/ALPHA-74/c6200aa1ff2e4d712c2f0deb2f2b6695b85e60c7e48f1670dd6236a30eaf3126.tar.gz",
+        "sha256": "c6200aa1ff2e4d712c2f0deb2f2b6695b85e60c7e48f1670dd6236a30eaf3126",
+        "bytes": 1115
+      }
+    },
+    "legacy_identity_readback": {
+      "observed_at": "2026-12-01T18:44:53.478630+00:00",
+      "registry_observed_at": "2026-12-01T18:46:41.678907+00:00",
+      "fixture_sha256": "858db03f7c635a3b38ee14f7a1b079d037356363afb7dec57a4dac6a5519adcc",
+      "legacy_exact_object_read": "VERIFIED_SYNTHETIC_FIXTURE",
+      "legacy_bucket_listing": "DENIED",
+      "economic_registrations": 0,
+      "replay_execution_receipts": 0,
+      "artifact": {
+        "bucket": "agents-artifacts",
+        "key": "bayn-research-results/ALPHA-74/3d67bf1a21949220d343b4eb12655c934ad0869cc5c9b23b0d7149f0ebdf704d.tar.gz",
+        "sha256": "3d67bf1a21949220d343b4eb12655c934ad0869cc5c9b23b0d7149f0ebdf704d",
+        "bytes": 882
+      }
+    }
+  }
 }
