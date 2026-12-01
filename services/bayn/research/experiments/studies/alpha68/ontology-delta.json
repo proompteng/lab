@@ -1,0 +1,17 @@
+{
+  "changes": [
+    {
+      "description": "The tested five-minute market-adjusted reversal and continuation ranks lost at 5 bp per side across all 54 development policy-periods. Treat these fixed rules as no-promotion results. Retain missing marks in the denominator and use training days shared by all policies for selection.",
+      "key": "alpha68-five-minute-cross-sectional-cost-screen",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/8458629bdaff328508da8705ccd88a9ac262b6bb/docs/bayn/evidence/2026-11-27-8yr-unseen-intraday-oos/blind-archive.json"
+      ]
+    }
+  ],
+  "referencedTables": ["public.research_experiments"],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "8458629bdaff328508da8705ccd88a9ac262b6bb",
+  "verificationNote": "Tesla T4 output and a separate CPU run matched 54 policy-period trade and coverage counts and 162 net statistics. The bundle was verified by SHA-256 readback."
+}
