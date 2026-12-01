@@ -28,15 +28,20 @@ and scorecard JSON in Restate state (without any CronJobs or RBD PVC), and self-
 
 Each daily run executes four durable steps in order:
 1. Standalone F4 (`macro-core`) in `--mode shadow` on Account #2 (`bayn-alpaca-macro-core-auth`) to capture a clean
-   pre-dispatch baseline snapshot before any orders are placed (preserving an existing clean same-session baseline on
+   pre-dispatch baseline snapshot before planning the opening orders (preserving an existing clean same-session baseline on
    retries).
-2. `O1` (`macro-canary`) in `--mode paper-submit --bootstrap-empty-book` on isolated Account #3
-   (`bayn-alpaca-macro-canary-auth`, `maxRetryAttempts: 0`) with a $10,000 budget.
-3. Promoted Macro V3 (`ALPHA-5A`, coordinated F4+O1) in `--mode paper-submit --bootstrap-empty-book` on isolated
-   Account #2 (`bayn-alpaca-macro-core-auth`, `maxRetryAttempts: 0`) with a $10,000 budget and full QQQ eligibility.
+2. Prepare `O1` (`macro-canary`) for isolated Paper Account #3 (`bayn-alpaca-macro-canary-auth`) with a $10,000
+   budget and empty-book bootstrap.
+3. Prepare promoted Macro V3 (`ALPHA-5A`, coordinated F4+O1) for isolated Paper Account #2
+   (`bayn-alpaca-macro-core-auth`) with a $10,000 budget, empty-book bootstrap and full QQQ eligibility.
 4. Daily scorecard (`runScorecard --postgres`) reading Paper Account #1's intraday audit (`BAYN_AUDIT_ACCOUNT_ID`) from
    the TLS-verified PostgreSQL standby via the SELECT-only `bayn_audit_ro` login (`bayn-audit-ro-db`) alongside the
    Restate-persisted sleeve receipts.
+
+The plans retain their prior-close price limits and quantities and schedule an independent durable dispatch for each
+account two seconds after the provider's regular open. During the first minute, the worker verifies the account,
+available inventory, buying power, gross, broker clock and account-wide order occupancy before sending IOC limit orders.
+Dispatch stops at the window deadline or on an uncertain broker write. An acknowledged order can expire with zero fills.
 
 `bayn-daily-sleeves` never mounts `bayn-alpaca-auth` (Account #1) or `bayn-db-app` and verifies incoming Restate
 requests using `RESTATE_REQUEST_IDENTITY_KEYS`. Query current receipts and schedule state via the read-only shared
