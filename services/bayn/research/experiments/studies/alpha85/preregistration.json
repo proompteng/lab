@@ -1,0 +1,40 @@
+{
+  "frozenProtocolSha256": "c9bebb5d5703609cad2bd63c28d41a10c4aa7d9a6656a17035759ba08b4cea61",
+  "protocol": {
+    "arms": {
+      "iex": "Use the fixed IEX rule when all four symbols carry its complete causal window.",
+      "iex_with_sip_fallback": "Match IEX exactly on complete windows. Use the same rule on the separate SIP feed only when at least one IEX bar is missing."
+    },
+    "claimBoundary": "Historical SIP is used for modeled execution in both arms so selection effects and fill assumptions are matched. Quotes are displayed depth only. Event-time normalization is counterfactual. This is a development falsifier on independent dates, with no JEV calls and no trading authorization.",
+    "decisionTimesEt": ["10:10", "10:50", "11:30", "12:10", "12:50", "13:30", "14:10", "14:50"],
+    "execution": {
+      "availabilityMs": 100,
+      "delaysSeconds": [3, 6],
+      "entryLimitBpAboveDecisionAsk": 10,
+      "exitGraceSeconds": 30,
+      "feeAndSlippageStressBpPerSide": [2, 5],
+      "holdSeconds": 900,
+      "maxQuoteAgeMs": 1000,
+      "maxSpreadBp": 5,
+      "rule": "At the entry cut all arms use the same signed price limit and one marketable IOC at a strictly prior valid quote. The actual simulated fill may be smaller in any arm under the same contemporaneous visible-depth budget. Use event-time SIP prints validated against strictly prior fresh quotes to elect stops. Targets require executable bids at or above target. Marketable exits consume displayed size and can require retries. Use whole shares, charge explicit costs on executed notional, and fail the affected scenario on unresolved exits or incomplete pagination. Mark all unfilled entries and rejected quotes with their reasons.",
+      "stopBpBelowFill": 40,
+      "stopStressExtraBp": 5,
+      "targetBpAboveFill": 60,
+      "visibleDepthPpmAtFill": [500000, 1000000]
+    },
+    "firstBlock": ["2023-12-18", "2023-12-19", "2023-12-20", "2023-12-21", "2023-12-22"],
+    "gates": {
+      "incrementalNetPnlMustBePositiveBothBlocksAllScenarios": true,
+      "minimumIncrementalCompletedTradesInEachBlock": 3,
+      "observedDrawdownIncreaseMaximumUsd": 0,
+      "unpricedRiskDoesNotQualify": true,
+      "unresolvedExitsMaximum": 0
+    },
+    "hypothesis": "The additional opportunities persist through a fixed quote gate, execution delay, visible depth, and two explicit costs.",
+    "name": "IEX missing-bar fallback with historical SIP",
+    "parentProtocolSha256": "031130b13983f8f3bb4fc9814aff6aa2da56cac141ae5158cf5c64da387f86b5",
+    "secondBlock": ["2023-12-26", "2023-12-27", "2023-12-28", "2023-12-29"],
+    "signal": "At each fixed cut require all four symbols to have completed bars opened 7 through 2 minutes before the cut, leaving a full one-minute arrival buffer. Select the largest positive return between the first and last of those six closes; break ties by symbol. Require at least 15 bp. No short trades or dependence on a later quote for candidate selection.",
+    "symbols": ["AMD", "INTC", "MU", "NVDA"]
+  }
+}
