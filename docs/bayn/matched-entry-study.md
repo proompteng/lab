@@ -6,9 +6,10 @@ never calls a provider, places orders, changes safeguards or promotes a strategy
 
 This frozen experiment evaluates long entries. A reproduced native short selection is rejected with its symbol,
 signed target weight and batch identity before simulation; it is never simulated as a long or counted as an
-abstention. A v41 batch which selects a long remains eligible even when other funded proposals are short. The
-signal and capital study callers share this guard. Evaluating the current long/short strategy requires a separate
-frozen definition with signed entry/cover management and witnessed borrow, margin and cost assumptions.
+abstention. Unselected short proposals do not by themselves disqualify a long selection. The signal and capital
+study callers share this guard. Native v44 equity entries use LIMIT/DAY, not the study's IOC. Evaluating the full
+v44 lifecycle requires a separate frozen definition with signed entry/cover management and witnessed borrow,
+margin and cost assumptions.
 
 The definition is TypeScript in `src/intraday-replay/matched-entry-study.ts`. It fixes five consecutive exchange sessions or continuous UTC observation days,
 at least twenty different selections, a USD 10,000 budget quantized by frozen broker instrument increments per opportunity, five-second management polls,
@@ -61,6 +62,28 @@ Inference and acknowledged persistence are measured separately. The immediate ar
 the delayed and Jev arms use the same witnessed commitment clock.
 Nominal API duration is insufficient. Supplied latency without a calibration witness remains incomplete.
 Quote size units, source timing and executable capacity need separate evidence; paper fills do not prove capacity.
+
+## Check source admission before exporting a session
+
+Start with an independently pinned source receipt for the exact dates and universe. A valid REST or archive
+reconstruction receipt can identify the bytes and partition cuts while still declaring `NOT_OBSERVED` original
+availability. The matched study reports `original-stream-arrivals-not-observed` for these sources. Changing the
+manifest's transport to `captured-kafka` fails the receipt check. Kafka event timestamps and offset order do not
+establish the trading worker's cross-stream receipt times or delivery sequence. A successful native session export
+does not recover those facts either: it reproduces retained observations, not all deliveries before or after them.
+
+Live v44 equity entry observations are candidate-only. The frozen numerical control requires the observed SPY
+reference, and the study's batch preparation rejects a candidate-only snapshot when it needs that reference. Check
+for separately witnessed benchmark data at the same pre-decision cut before planning a v44 comparison. Do not add
+SPY to a stored Jev observation or substitute a later reference; neither preserves the native request identity.
+
+Keep IEX signal and order admission separate from simulated broker fills. Alpaca Paper evaluates marketable orders
+against the national best bid and offer (NBBO), not the IEX touch. See [Alpaca's Paper rules](https://docs.alpaca.markets/us/docs/paper-trading#rules-and-assumptions).
+The [unregistered native backtest](../../services/bayn/README.md#replay-and-backtesting) accepts a separately pinned
+`--equity-execution-tape` with SIP quotes and trades. Keep the native limit, time in force and protection terms.
+The simulated broker needs a trade inside a fresh, preceding NBBO to elect a stop on this tape. Treat missing or
+stale execution evidence as unknown, without substituting IEX or assuming no fill. Historical SIP event time models
+broker availability; it does not witness Bayn's IEX arrival time. The three-arm matched study does not consume this tape.
 
 ## Private input
 
@@ -129,11 +152,11 @@ path is unavailable. The [market-data archive boundary](market-data-archive.md) 
 an independent Kafka archive cannot reconstruct the trading worker's original arrival or decision-commit clocks.
 
 The native `bayn.jev.batch-plan` trace span now carries `bayn.entry_timing.batch_id`, `observation_hash`,
-`snapshot_hash`, and the worker's actual `input_available_at`. For current momentum-first entry batch v6, it also carries
-`deterministic_selected_at`, observed after the existing ranking and batch construction finish and before inference
-admission. This includes the actual observation-persistence delay; it is not a hypothetical earlier computation.
-The selected control symbol must be reproduced from the same retained snapshot with `jevMomentumEntryCandidates`.
-No extra ranking, database write, archive upload, or research RPC is added to execution.
+`snapshot_hash`, and the worker's actual `input_available_at`. Entry plan v8 and the entry ablation plan also carry
+`deterministic_selected_at`, sampled after native batch preparation and before inference admission. This marker is
+not a separate online momentum decision or a per-record arrival witness. The timing exporter reproduces the
+frozen relative-momentum selection from the same verified snapshot, including its benchmark. No extra ranking,
+database write, archive upload, or research RPC is added to execution.
 
 The native `bayn.jev.entry-decision-binding` span identifies the decision and exact batch completion. Its PostgreSQL
 children inherit those identities. Cycle-pass, planning, binding, writer-fence and COMMIT stages also carry
@@ -237,6 +260,10 @@ Historical sessions remain development. Passing command tests does not complete 
 Every opportunity has three arms, including abstentions and known unfilled entries. An evidenced abstention or unfilled entry has zero execution P&L.
 Unavailable answers, missing entry tasks or stop observations, residual inventory, partial exits and unknown costs
 remain missing. Jev pays inference even when it abstains; all arms pay the same shared allocation.
+For a comparison that also cites the realized incumbent, keep that outcome separate from the three simulated
+arms. Bind it to the same observation, broker account and authority generation, and retain the committed native
+decision, intent, broker order and fill joins from the session export. An empty fill join alone proves neither
+no-trade nor abstention. Expired or uncommitted inference stays unavailable, not a zero-return observation.
 Returns use the fixed budget. Each arm owns its lifecycle even when symbols match, because entry fills, stops and hold deadlines can differ.
 Selection is `Jev - delayed momentum`; delay is `delayed momentum - immediate momentum`; total is
 `Jev - immediate momentum`. The three net micro-USD differences satisfy selection plus delay equals total.
