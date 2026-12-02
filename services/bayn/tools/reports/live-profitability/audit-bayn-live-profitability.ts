@@ -4,7 +4,7 @@ import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Config, ConfigProvider, Console, Data, Effect, FileSystem, Option, Redacted, Result, Schema } from 'effect'
 
-import { BrokerEnvironment } from '@/src/broker/identity'
+import { type BrokerEnvironment, BrokerEnvironmentSchema } from '@/src/broker/identity'
 import { IsoDateSchema, StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { AuditInput, MarketEvidence } from '@/tools/reports/live-profitability/evidence'
@@ -12,8 +12,16 @@ import { renderAuditJson, renderAuditMarkdown } from '@/tools/reports/live-profi
 import { readProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
 
 const usage =
-  'Usage: bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts (--session YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD) [--format markdown|json] [--fixture path] [--market-evidence path]'
-const flags = new Set(['--session', '--from', '--to', '--format', '--fixture', '--market-evidence'])
+  'Usage: bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts (--session YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD) (--broker-environment <sandbox|live> | --fixture path) [--format markdown|json] [--market-evidence path]'
+const flags = new Set([
+  '--session',
+  '--from',
+  '--to',
+  '--format',
+  '--broker-environment',
+  '--fixture',
+  '--market-evidence',
+])
 const dayMs = 86_400_000
 
 class AuditUsageError extends Data.TaggedError('AuditUsageError')<{ readonly message: string }> {}
@@ -22,13 +30,17 @@ class AuditDatabaseError extends Data.TaggedError('AuditDatabaseError')<{
   readonly cause: Redacted.Redacted<unknown>
 }> {}
 
+type AuditSource =
+  | { readonly kind: 'postgres'; readonly environment: BrokerEnvironment }
+  | { readonly kind: 'fixture'; readonly path: string }
+
 type AuditOptions =
   | { readonly kind: 'help' }
   | {
       readonly kind: 'audit'
       readonly format: 'json' | 'markdown'
       readonly dates: readonly string[]
-      readonly fixture: string | undefined
+      readonly source: AuditSource
       readonly marketEvidence: string | undefined
     }
 export const parseAuditArguments = (args: readonly string[]): Result.Result<AuditOptions, AuditUsageError> => {
@@ -61,11 +73,22 @@ export const parseAuditArguments = (args: readonly string[]): Result.Result<Audi
   const [from, to] = bounds.success
   const count = (Date.parse(to) - Date.parse(from)) / dayMs + 1
   if (count < 1 || count > 31) return fail('Select an ascending range of at most 31 calendar dates.')
+  const fixture = values.get('--fixture')
+  const rawEnvironment = values.get('--broker-environment')
+  let source: AuditSource
+  if (fixture === undefined) {
+    const environment = Schema.decodeUnknownResult(BrokerEnvironmentSchema)(rawEnvironment)
+    if (Result.isFailure(environment)) return fail('Select the broker environment for the configured account.')
+    source = { kind: 'postgres', environment: environment.success }
+  } else {
+    if (rawEnvironment !== undefined) return fail('A fixture and a database broker environment are mutually exclusive.')
+    source = { kind: 'fixture', path: fixture }
+  }
   return Result.succeed({
     kind: 'audit',
     format,
     dates: Array.from({ length: count }, (_, i) => new Date(Date.parse(from) + i * dayMs).toISOString().slice(0, 10)),
-    fixture: values.get('--fixture'),
+    source,
     marketEvidence: values.get('--market-evidence'),
   } as const)
 }
@@ -105,11 +128,11 @@ const auditPostgres = PgClient.layerFrom(
   }),
 )
 
-const loadDatabase = (dates: readonly string[]) =>
+const loadDatabase = (dates: readonly string[], environment: BrokerEnvironment) =>
   Effect.gen(function* () {
     const account = yield* Config.schema(StrictNonEmptyStringSchema, 'BAYN_AUDIT_ACCOUNT_ID')
     const sql = yield* PgClient.PgClient
-    return yield* readProfitability(sql, account, dates, BrokerEnvironment.Live)
+    return yield* readProfitability(sql, account, dates, environment)
   }).pipe(
     // @effect-diagnostics-next-line strictEffectProvide:off -- the CLI owns the short-lived read-only pool
     Effect.provide(auditPostgres),
@@ -132,12 +155,12 @@ export const runAudit = (args: readonly string[]) =>
     if (options.kind === 'help') return yield* Console.log(usage)
     const fs = yield* FileSystem.FileSystem
     const input =
-      options.fixture === undefined
-        ? yield* loadDatabase(options.dates).pipe(
+      options.source.kind === 'postgres'
+        ? yield* loadDatabase(options.dates, options.source.environment).pipe(
             Effect.flatMap(Schema.decodeUnknownEffect(AuditInput, strictParseOptions)),
           )
         : yield* fs
-            .readFileString(options.fixture)
+            .readFileString(options.source.path)
             .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(AuditInput), strictParseOptions)))
     const market =
       options.marketEvidence === undefined

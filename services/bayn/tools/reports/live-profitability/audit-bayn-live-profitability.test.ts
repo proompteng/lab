@@ -2,7 +2,38 @@ import { rootCertificates } from 'node:tls'
 import { expect, test } from 'bun:test'
 import { ConfigProvider, Effect, FileSystem, Result } from 'effect'
 
-import { loadAuditPostgresTls } from '@/tools/reports/live-profitability/audit-bayn-live-profitability'
+import { BrokerEnvironment } from '@/src/broker/identity'
+import {
+  loadAuditPostgresTls,
+  parseAuditArguments,
+} from '@/tools/reports/live-profitability/audit-bayn-live-profitability'
+
+test.each([BrokerEnvironment.Sandbox, BrokerEnvironment.Live])(
+  'selects the requested broker environment %s',
+  (environment) => {
+    expect(
+      Result.getOrThrow(parseAuditArguments(['--session', '2026-11-25', '--broker-environment', environment])),
+    ).toMatchObject({
+      kind: 'audit',
+      source: { kind: 'postgres', environment },
+    })
+  },
+)
+
+test('requires a known broker environment for database audits', () => {
+  const args = ['--session', '2026-11-25']
+  expect(Result.isFailure(parseAuditArguments(args))).toBe(true)
+  expect(Result.isFailure(parseAuditArguments([...args, '--broker-environment', 'paper']))).toBe(true)
+})
+
+test('selects a fixture without overriding its account environment', () => {
+  const args = ['--session', '2026-11-25', '--fixture', '/private/paper.json']
+  expect(Result.getOrThrow(parseAuditArguments(args))).toMatchObject({
+    kind: 'audit',
+    source: { kind: 'fixture', path: '/private/paper.json' },
+  })
+  expect(Result.isFailure(parseAuditArguments([...args, '--broker-environment', 'live']))).toBe(true)
+})
 
 const ca = rootCertificates[0]
 if (ca === undefined) throw new Error('Missing bundled test CA')
