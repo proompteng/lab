@@ -8,7 +8,7 @@ import { replayTestInstruments } from '../testing/replay-instruments'
 import { cryptoMarketProfile, currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { ReconciliationStatus } from '../execution/contracts'
 import { expect, test } from 'bun:test'
-import { Effect, FileSystem, Layer, Result, Schema } from 'effect'
+import { Effect, FileSystem, Layer, Result, Schema, Stream } from 'effect'
 import { NodeServices } from '@effect/platform-node'
 import { TestClock } from 'effect/testing'
 import { JevProtocolSchema } from '../jev/protocol'
@@ -48,7 +48,8 @@ import { nativeReplayPolicyIdentity } from './native-policy'
 import { loadSharedJevProtocol, isIntradayAlphaRuntime } from '../strategy'
 import { alphaReplayBaselineFixture } from './alpha-replay.test-support'
 import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.test-support'
-import { decodeEquityExecutionTape } from './equity-execution-tape'
+import { readEquityExecutionTape } from './equity-execution-tape'
+import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 import { alpacaRestArrivalNormalization, alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
 const fixture = () => {
   const source = currentJevReplayFixture()
@@ -933,7 +934,7 @@ test('normalized asset attributes determine identity independent of response rep
 
 const prepareBacktest = (input: unknown) => prepareWithCapture(input, retainedReplayCaptureFixture(fixture().source))
 
-test('REST replay binds the SIP execution tape to acquired equities without changing the strategy universe', () => {
+test('REST replay binds the SIP execution tape to acquired equities without changing the strategy universe', async () => {
   const base = fixture()
   const acquiredSymbols = ['AAPL', 'AMZN']
   const source = {
@@ -962,11 +963,10 @@ test('REST replay binds the SIP execution tape to acquired equities without chan
     positions: source.positions,
   })
   const receipt = Result.getOrThrow(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
-  const tape = (symbols: readonly string[]) => {
-    const text = JSON.stringify({
-      schemaVersion: 'bayn.historical-sip-execution-tape.v1',
-      ...base.interval,
-      events: symbols.map((symbol) => ({
+  const tape = (symbols: readonly string[]) =>
+    equityExecutionTapeFixture(
+      base.interval,
+      symbols.map((symbol) => ({
         kind: 'quote',
         at: base.interval.startAt,
         symbol,
@@ -975,26 +975,36 @@ test('REST replay binds the SIP execution tape to acquired equities without chan
         bidSize: 100,
         askSize: 100,
       })),
-    })
-    return { text, reference: { ...base.interval, sha256: sha256(text) } }
-  }
+    )
   const sample = tape(acquiredSymbols)
   const prepared = Result.getOrThrow(
     prepareWithCapture({ ...base, source, equityExecutionTape: sample.reference }, receipt),
   )
   const scope = prepared.equityExecutionTapeScope
   expect(scope.universeSymbolHash).toBe(equityMarketProfile.universeSymbolHash)
-  const decoded = Result.getOrThrow(decodeEquityExecutionTape(sample.text, sample.reference, scope))
+  const decoded = await Effect.runPromise(readEquityExecutionTape(Stream.make(sample.bytes), sample.reference, scope))
   expect(decoded.symbols).toEqual(acquiredSymbols)
   expect(decoded.quoteAt('NVDA', prepared.openMs, null)).toBeUndefined()
 
   for (const symbols of [['AAPL'], ['AAPL', 'AMZN', 'NVDA']]) {
     const changed = tape(symbols)
-    expect(Result.isFailure(decodeEquityExecutionTape(changed.text, changed.reference, scope))).toBe(true)
+    expect(
+      Result.isFailure(
+        await Effect.runPromise(
+          Effect.result(readEquityExecutionTape(Stream.make(changed.bytes), changed.reference, scope)),
+        ),
+      ),
+    ).toBe(true)
   }
   const captured = Result.getOrThrow(prepareBacktest(base))
   expect(
-    Result.isFailure(decodeEquityExecutionTape(sample.text, sample.reference, captured.equityExecutionTapeScope)),
+    Result.isFailure(
+      await Effect.runPromise(
+        Effect.result(
+          readEquityExecutionTape(Stream.make(sample.bytes), sample.reference, captured.equityExecutionTapeScope),
+        ),
+      ),
+    ),
   ).toBe(true)
 })
 
