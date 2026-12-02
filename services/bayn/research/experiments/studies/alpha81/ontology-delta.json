@@ -1,0 +1,17 @@
+{
+  "changes": [
+    {
+      "description": "The learned six-second SIP quote filter failed its minimum precision gain on all four development dates. Keep the tested filter out of Paper. A quoted opportunity requires a separate execution and net-value test.",
+      "key": "alpha81-quote-survival-filter-below-execution-gate",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/da8521947933ba8079b2dfc727e0315682d12966/services/bayn/research/experiments/studies/alpha81/report.md"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "e397da143e0768019432d03a198dbfd5bf46eaf3",
+  "verificationNote": "Four Colab A100 evaluations reconciled to the independent quote control across all twelve session-delay combinations. The private object passed byte-for-byte S3 readback."
+}
