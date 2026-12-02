@@ -1,0 +1,38 @@
+{
+  "experiment_id": "ALPHA-80",
+  "date": "2026-12-02",
+  "git_commit": "87c6a5fd00f0752776364d75d6e72f28f5560969",
+  "compute_target": "colab-l4-supervisor",
+  "hypothesis": "A durable upward move of both touch prices against robust selling (and its downward/buying mirror) survives spread and costs better than raw-quote and single-input controls.",
+  "universe": ["AAPL", "AMZN", "CSCO", "GOOGL", "INTC", "MSFT", "NVDA"],
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "holdout_cost_surface": {
+    "development": {
+      "causal_prefix_checks": 168,
+      "matched_controls": "failed",
+      "reported_cuda_receipt_sha256": "6fb3da34935fe3def4fd1c8e074d775d9398f7915a66dd34e53cab6a9faf1d59",
+      "sessions": 6,
+      "stable_repeat_date": "2019-10-30",
+      "unpriced_exits": "observed",
+      "verification": "supervisor_verified"
+    },
+    "development_entry_1000ms": {
+      "closed_round_trips": 19,
+      "liquidation_mark_coverage_pct": 46.38
+    },
+    "development_entry_3000ms": {
+      "closed_round_trips": 14,
+      "liquidation_mark_coverage_pct": 38.25
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "verdict": "NO_PROMOTION",
+  "artifact_sha256": "84165e18900170ad1bf03108e7430cfda04954c997e9d04535a1984106ba2288",
+  "notes": "Supervisor observed the frozen L4 replay. Some exits had no price. The archive contains the supervisor summary and full frozen source. The raw CUDA receipt is pending readback. The artifact hash binds the published report."
+}
