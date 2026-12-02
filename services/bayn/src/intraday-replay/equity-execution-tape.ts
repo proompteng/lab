@@ -147,6 +147,7 @@ export const decodeEquityExecutionTape = (
       endAt: reference.endAt,
       universeId: universe.universeId,
       universeSymbolHash: universe.universeSymbolHash,
+      symbols: Object.freeze([...quotes.keys()].sort()),
       entry: (index: number): Entry | undefined => entries[index],
       quoteAt: (symbol: string, nowMs: number, source: ObservedQuoteSource | null): Quote | undefined => {
         if (source !== null) {
