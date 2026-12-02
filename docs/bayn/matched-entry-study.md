@@ -77,6 +77,14 @@ reference, and the study's batch preparation rejects a candidate-only snapshot w
 for separately witnessed benchmark data at the same pre-decision cut before planning a v44 comparison. Do not add
 SPY to a stored Jev observation or substitute a later reference; neither preserves the native request identity.
 
+Keep IEX signal and order admission separate from simulated broker fills. Alpaca Paper evaluates marketable orders
+against the national best bid and offer (NBBO), not the IEX touch. See [Alpaca's Paper rules](https://docs.alpaca.markets/us/docs/paper-trading#rules-and-assumptions).
+The [unregistered native backtest](../../services/bayn/README.md#replay-and-backtesting) accepts a separately pinned
+`--equity-execution-tape` with SIP quotes and trades. Keep the native limit, time in force and protection terms.
+The simulated broker needs a trade inside a fresh, preceding NBBO to elect a stop on this tape. Treat missing or
+stale execution evidence as unknown, without substituting IEX or assuming no fill. Historical SIP event time models
+broker availability; it does not witness Bayn's IEX arrival time. The three-arm matched study does not consume this tape.
+
 ## Private input
 
 `MatchedStudyInputSchema` defines `bayn.matched-entry-input.v2`:
