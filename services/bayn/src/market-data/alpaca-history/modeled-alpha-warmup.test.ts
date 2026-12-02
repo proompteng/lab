@@ -20,7 +20,7 @@ import { JevResearchPolicy } from '../../jev/acceptance'
 import { jevModel } from '../../jev/contract'
 import { jevInstructions } from '../../jev/instructions'
 import { defaultJevProtocolDocument } from '../../jev/protocol'
-import { loadActiveStrategyProtocol } from '../../strategy'
+import { loadPureEtfPolicy } from '../../strategy'
 import { makeOwnedIntradayAlphaObservation } from '../../strategy/intraday-alpha/observation'
 import { intradayAlphaEquityMarketProfile } from '../../strategy/intraday-alpha/policy'
 import { makeAlphaStreamingSnapshot, makeFlatAlphaPortfolio } from '../../strategy/intraday-alpha/test-support'
@@ -118,7 +118,7 @@ test('REST warm-up uses verified prior IEX bars and binds gaps to the developmen
         directory,
       )
       const dataset = yield* readHistoricalDataset(directory, archive.datasetId)
-      const policy = yield* Effect.fromResult(loadActiveStrategyProtocol())
+      const policy = yield* Effect.fromResult(loadPureEtfPolicy())
       const binding = yield* Effect.fromResult(
         makeResearchStrategyBinding({
           engine: ResearchStrategyEngine.PureEtf,

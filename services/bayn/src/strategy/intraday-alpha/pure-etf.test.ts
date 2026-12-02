@@ -23,7 +23,7 @@ import { pureEtfCheckpointMinutes } from '../../market-data/intraday/trailing-ba
 import { executionCycleCloseSchedule } from '../../observe-composition/execution-window'
 import { advancePositionProtection } from '../../observe-composition/position-protection-interpreter'
 import { DecisionReadinessReason } from '../../cycle/runner/readiness'
-import { loadActiveStrategyProtocol } from '../../strategy'
+import { loadPureEtfPolicy } from '../../strategy'
 import { nativeAlphaDecisionFixture } from './alpha-decision.test-support'
 import { actualAlphaProtectionPrices } from './exit-plan'
 import { makeOwnedIntradayAlphaObservation, reproduceIntradayAlphaObservation } from './observation'
@@ -31,7 +31,7 @@ import { makeIntradayAlphaEntryQuery } from './runtime'
 import { extractIntradayAlphaCandidates, selectIntradayAlphaLegs } from './signals'
 import { makeAlphaStreamingSnapshot, makeFlatAlphaPortfolio, makeTestTrailingBaseline } from './test-support'
 
-const policy = Result.getOrThrow(loadActiveStrategyProtocol())
+const policy = Result.getOrThrow(loadPureEtfPolicy())
 const regular = {
   QQQ: { basePrice: 500, endReturnBps: 200 },
   SMH: { basePrice: 250, endReturnBps: 180 },
