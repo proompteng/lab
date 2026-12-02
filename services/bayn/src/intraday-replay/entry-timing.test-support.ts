@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import { sha256 } from '../hash'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
+import { ObservedStageOutcome, observedStageOutcomeAttribute } from '../telemetry'
 
 const ms = 1_000_000n
 type Attribute = { key: string; value: Record<string, unknown> }
@@ -49,9 +50,10 @@ export const nativeEntryTimingFixture = (decision: ExecutionDecisionDocument, so
       attribute('bayn.native_wall.clock', 'effect.Clock.currentTimeMillis'),
       attribute('bayn.native_wall.started_at', instant(start)),
       attribute('bayn.native_wall.finished_at', instant(end)),
+      attribute(observedStageOutcomeAttribute, ObservedStageOutcome.Succeeded),
       ...attributes,
     ],
-    status: { code: 'STATUS_CODE_OK' },
+    status: {},
   })
   const spans = [
     span('bayn.execution.cycle-pass', 1, undefined, observed - ms, commitNanos + 300n),
