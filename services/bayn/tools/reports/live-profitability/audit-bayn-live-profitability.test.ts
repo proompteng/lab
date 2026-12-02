@@ -6,6 +6,7 @@ import { BrokerEnvironment } from '@/src/broker/identity'
 import {
   loadAuditPostgresTls,
   parseAuditArguments,
+  runAudit,
 } from '@/tools/reports/live-profitability/audit-bayn-live-profitability'
 
 test.each([BrokerEnvironment.Sandbox, BrokerEnvironment.Live])(
@@ -33,6 +34,16 @@ test('selects a fixture without overriding its account environment', () => {
     source: { kind: 'fixture', path: '/private/paper.json' },
   })
   expect(Result.isFailure(parseAuditArguments([...args, '--broker-environment', 'live']))).toBe(true)
+})
+
+test('rejects a database audit under Bun before loading database credentials', async () => {
+  const failure = await Effect.runPromise(
+    runAudit(['--session', '2026-11-25', '--broker-environment', BrokerEnvironment.Sandbox]).pipe(
+      Effect.provideService(FileSystem.FileSystem, FileSystem.makeNoop({})),
+      Effect.flip,
+    ),
+  )
+  expect(failure).toMatchObject({ _tag: 'AuditUsageError', message: expect.stringContaining('shared zlib') })
 })
 
 const ca = rootCertificates[0]
