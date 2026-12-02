@@ -2,8 +2,11 @@ import { Buffer } from 'node:buffer'
 import { Data, Effect, FileSystem, Option, Path, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
+import { jevBenchmarkSymbol } from '../jev/markets'
+import { reproduceJevCandidateObservation } from '../jev/observation'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import { ExecutionDecisionDocumentSchema } from '../shadow-decision-contract'
+import { momentumControlCandidates } from '../strategy/repeated-momentum/signals'
 import { nativeWallClock, utcInstantFromEpochMillisResult } from '../time'
 import {
   Sha256Schema,
@@ -13,7 +16,6 @@ import {
   strictParseOptions,
 } from '../schemas'
 import { EntryTimingReceiptSchema } from './entry-timing'
-import { prepareSignalStudyBatch, SignalScreenRule } from './signal-study'
 
 export class EntryTimingExportFailure extends Data.TaggedError('EntryTimingExportFailure')<{
   readonly message: string
@@ -239,13 +241,10 @@ export const buildEntryTimingExport = (input: {
     const target = decision.strategyDecision
     if (target?.schemaVersion !== 'bayn.jev-entry-target.v7')
       return yield* fail('Timing requires the current native committed Jev entry decision')
-    const batch = yield* prepareSignalStudyBatch({
-      observation: target.evidence.observation,
-      batchPlan: target.evidence.batchPlan,
-      batchResult: target.evidence.batchResult,
-    })
+    const { observation, batchPlan, batchResult } = target.evidence
+    const { snapshot } = yield* reproduceJevCandidateObservation(observation)
     const batchMatches = ({ span }: RetainedSpan) =>
-      hasString(span.attributes, 'bayn.entry_timing.batch_id', batch.plan.batchId)
+      hasString(span.attributes, 'bayn.entry_timing.batch_id', batchPlan.batchId)
     const planning = yield* unique(
       planningTrace.spans.filter((value) => value.span.name === 'bayn.jev.batch-plan' && batchMatches(value)),
       'Require exactly one native batch planning span',
@@ -320,17 +319,13 @@ export const buildEntryTimingExport = (input: {
       if (
         !batchMatches(value) ||
         !hasString(value.span.attributes, 'bayn.entry_timing.decision_hash', decision.contentHash) ||
-        !hasString(
-          value.span.attributes,
-          'bayn.entry_timing.batch_completed_at',
-          target.evidence.batchResult.completedAt,
-        )
+        !hasString(value.span.attributes, 'bayn.entry_timing.batch_completed_at', batchResult.completedAt)
       )
         return yield* fail('Entry timing spans differ from the exact committed native decision and result')
     }
     if (
-      !hasString(planning.span.attributes, 'bayn.entry_timing.observation_hash', batch.plan.observationHash) ||
-      !hasString(planning.span.attributes, 'bayn.entry_timing.snapshot_hash', batch.snapshot.manifest.contentHash)
+      !hasString(planning.span.attributes, 'bayn.entry_timing.observation_hash', batchPlan.observationHash) ||
+      !hasString(planning.span.attributes, 'bayn.entry_timing.snapshot_hash', snapshot.manifest.contentHash)
     )
       return yield* fail('Planning span differs from the retained observation or snapshot')
     const inputAvailableAt = yield* Schema.decodeUnknownResult(UtcInstantSchema)(
@@ -341,7 +336,7 @@ export const buildEntryTimingExport = (input: {
     )
     const inputAt = intradayInstantNanos(inputAvailableAt)
     const selectedAt = intradayInstantNanos(deterministicSelectedAt)
-    const completedAt = intradayInstantNanos(target.evidence.batchResult.completedAt)
+    const completedAt = intradayInstantNanos(batchResult.completedAt)
     const createdAt = intradayInstantNanos(decision.createdAt)
     const planningPassWall = yield* nativeWallInterval(planningPass)
     const bindingPassWall = yield* nativeWallInterval(bindingPass)
@@ -360,7 +355,7 @@ export const buildEntryTimingExport = (input: {
     // Effect's Unix-nanosecond projection may drift from currentTimeMillis. Compare
     // domain timestamps only to explicit markers from that same native clock.
     if (
-      inputAt < intradayInstantNanos(batch.observation.observedAt) ||
+      inputAt < intradayInstantNanos(observation.observedAt) ||
       inputAt > planningWall.start ||
       inputAt < planningPassWall.start ||
       selectedAt < inputAt ||
@@ -377,6 +372,10 @@ export const buildEntryTimingExport = (input: {
     const decisionCommittedAt = yield* utcInstantFromEpochMillisResult(
       Number(commitWall.end / nanosPerMillisecond + 1n),
     )
+    const benchmarkInScope = (snapshot.manifest.candidateSymbols ?? []).every((symbol) =>
+      snapshot.manifest.symbols.includes(jevBenchmarkSymbol(symbol)),
+    )
+    const momentumSymbol = benchmarkInScope ? ((yield* momentumControlCandidates(snapshot))[0]?.symbol ?? null) : null
     const timing = yield* Schema.decodeUnknownResult(
       EntryTimingReceiptSchema,
       strictParseOptions,
@@ -384,13 +383,13 @@ export const buildEntryTimingExport = (input: {
       schemaVersion: 'bayn.jev-entry-timing.v2',
       clock: nativeWallClock,
       sourceRevision: input.sourceRevision,
-      batchId: batch.plan.batchId,
-      observationHash: batch.plan.observationHash,
-      snapshotHash: batch.snapshot.manifest.contentHash,
+      batchId: batchPlan.batchId,
+      observationHash: batchPlan.observationHash,
+      snapshotHash: snapshot.manifest.contentHash,
       inputAvailableAt,
       deterministicSelectedAt,
-      deterministicSymbol: batch.selected[SignalScreenRule.RelativeMomentum],
-      batchCompletedAt: target.evidence.batchResult.completedAt,
+      deterministicSymbol: momentumSymbol,
+      batchCompletedAt: batchResult.completedAt,
       decisionHash: decision.contentHash,
       decisionCommittedAt,
     })
@@ -411,7 +410,7 @@ export const buildEntryTimingExport = (input: {
         file: 'timing.json',
         sha256: sha256(timingText),
         decisionHash: decision.contentHash,
-        batchId: batch.plan.batchId,
+        batchId: batchPlan.batchId,
       },
       resource: { serviceName, instanceId, sourceRevision: input.sourceRevision },
       spans: {
@@ -442,6 +441,9 @@ export const buildEntryTimingExport = (input: {
         'The v2 receipt uses the upper bound of the native millisecond bucket observed after COMMIT ACK; trace nanoseconds are a separate clock and remain retained.',
         'No complete source, session or controller coverage, capacity, latency calibration, cost allocation or profitability qualification is established.',
         'Only current native decision schemas are accepted; historical protocols are not rewritten or supplied by fallback.',
+        ...(benchmarkInScope
+          ? []
+          : ['The native snapshot excludes a required momentum benchmark. Control selection is unavailable.']),
       ],
     } as const
     return { timing, timingText, receipt: { ...material, receiptHash: yield* canonicalHashV1Result(material) } }

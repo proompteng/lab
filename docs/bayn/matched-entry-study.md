@@ -128,12 +128,11 @@ The in-process recorder and its interval replay API have been removed. Producing
 path is unavailable. The [market-data archive boundary](market-data-archive.md) keeps its replacement outside trading;
 an independent Kafka archive cannot reconstruct the trading worker's original arrival or decision-commit clocks.
 
-The native `bayn.jev.batch-plan` trace span now carries `bayn.entry_timing.batch_id`, `observation_hash`,
-`snapshot_hash`, and the worker's actual `input_available_at`. For current momentum-first entry batch v8, it also carries
-`deterministic_selected_at`, observed after the existing ranking and batch construction finish and before inference
-admission. This includes the actual observation-persistence delay; it is not a hypothetical earlier computation.
-The selected control symbol must be reproduced from the same retained snapshot with `jevMomentumEntryCandidates`.
-No extra ranking, database write, archive upload, or research RPC is added to execution.
+The native `bayn.jev.batch-plan` trace span carries `bayn.entry_timing.batch_id`, `observation_hash`,
+`snapshot_hash`, and the worker's actual `input_available_at`. Entry batch v8 also carries
+`deterministic_selected_at`, observed after batch construction and before inference admission. This includes
+the actual observation-persistence delay. The exporter runs `momentumControlCandidates` offline when the
+same retained snapshot includes the required benchmark scope.
 
 The native `bayn.jev.entry-decision-binding` span identifies the decision and exact batch completion. Its PostgreSQL
 children inherit those identities. Cycle-pass, planning, binding, writer-fence and COMMIT stages also carry
@@ -210,6 +209,11 @@ without a complete receipt is an incomplete attempt. The command prints only out
 Pin the raw `timing.json` hash as the matched input's `evidenceHash`, and the original native-decision file hash as
 `decisionEvidenceHash`; copy the timing fields from that verified receipt into the inline witness.
 System assessment uses `planningTraceHash` and `bindingTraceHash` in each `entryTimingSources` descriptor.
+
+The exporter accepts verified native long, short, and abstaining decisions. A snapshot outside the required
+benchmark scope can supply native timing with `deterministicSymbol: null`. The export receipt records that
+control selection is unavailable. The long-only matched study still requires original benchmark evidence
+and rejects selected shorts.
 
 An export establishes only observed entry timing. It remains `UNQUALIFIED` and does not provide complete source,
 session or controller coverage, latency/capacity calibration, cost allocations or profitability evidence. Every
