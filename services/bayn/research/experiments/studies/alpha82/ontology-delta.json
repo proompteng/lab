@@ -1,0 +1,17 @@
+{
+  "changes": [
+    {
+      "description": "The frozen prior-bid bracket admitted none of 468 positive-direction signals on five December 2023 SIP sessions.",
+      "key": "alpha82-prior-bid-range-fails-economic-admission",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/bd192edde9367deee86e1334ec5a06f7ec9a1db8/services/bayn/research/experiments/studies/alpha82/report.md"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "96f43140cea18d8ef9b1f671044a9d756c1583bf",
+  "verificationNote": "An independent exact quote-geometry check and verified private archive establish the admission result."
+}
