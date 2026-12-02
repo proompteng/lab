@@ -11,7 +11,7 @@ import { EntryInferenceJournal } from '../jev/entry-inference'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { CandidateObservationStore, type CandidateObservation } from '../observe-composition/candidate-observation'
-import { loadActiveStrategyProtocol } from '../strategy'
+import { loadPureEtfPolicy } from '../strategy'
 import { makeIntradayAlphaRuntime } from './strategy'
 import { makeAlphaStreamingSnapshot, makeFlatAlphaPortfolio } from '../strategy/intraday-alpha/test-support'
 import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
@@ -49,7 +49,7 @@ const run = async (
     ? Result.getOrThrow(
         makeResearchStrategyBinding({
           engine: ResearchStrategyEngine.PureEtf,
-          parameters: Result.getOrThrow(loadActiveStrategyProtocol()),
+          parameters: Result.getOrThrow(loadPureEtfPolicy()),
         }),
       )
     : retained.binding

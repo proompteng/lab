@@ -35,6 +35,7 @@ import {
 import {
   activeStrategyBehaviorHash,
   loadActiveStrategyProtocol,
+  loadPureEtfPolicy,
   loadSharedJevProtocol,
   makeJevStrategyRuntime,
 } from '../strategy'
@@ -373,7 +374,7 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
             JevResearchPolicy.Candidate,
             yield* makeResearchStrategyBinding({
               engine: ResearchStrategyEngine.PureEtf,
-              parameters: activePolicy,
+              parameters: yield* loadPureEtfPolicy(),
             }),
             baselineProtocol,
           )

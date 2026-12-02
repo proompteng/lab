@@ -1,3 +1,4 @@
+import intradayAlphaV3PaperSettlement from '../../migrations/0236_intraday_alpha_v3_paper_settlement'
 import alphaBaselineRegularSession from '../../migrations/0235_alpha_baseline_regular_session'
 import researchWriterRole from '../../migrations/0234_research_writer_role'
 import researchExperiments from '../../migrations/0233_research_experiments'
@@ -237,6 +238,7 @@ import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
   '235_alpha_baseline_regular_session': alphaBaselineRegularSession,
+  '236_intraday_alpha_v3_paper_settlement': intradayAlphaV3PaperSettlement,
   '234_research_writer_role': researchWriterRole,
   '233_research_experiments': researchExperiments,
   '232_execution_decision_reference_targets': executionDecisionReferenceTargets,

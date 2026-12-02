@@ -15,7 +15,7 @@ import { unusedEntryExpiresAt } from '../entry-admission'
 import { continuousMarketHours } from '../../market-hours'
 import { makeIntradayCycleDraft, selectIntradayExecutionSession } from './calendar-decisions'
 import { CycleDecisionBuildError, type CycleRunContext, type EntryWindowReadiness } from './model'
-import { loadActiveStrategyProtocol } from '../../strategy'
+import { loadPureEtfPolicy } from '../../strategy'
 import { CandidateObservationStore } from '../../observe-composition/candidate-observation'
 import { nextEntryWindowReadiness } from '../../observe-composition/entry-window'
 import { discoverAutonomousCyclePass } from './program'
@@ -159,7 +159,7 @@ describe('unbound pre-submission cycle recovery', () => {
       terminalAt: '2026-09-18T14:01:03.000Z',
       terminalReason: CycleTerminalReason.UnusedEntryExpired,
     })
-    const alpha = Result.getOrThrow(loadActiveStrategyProtocol())
+    const alpha = Result.getOrThrow(loadPureEtfPolicy())
     const candidate: CycleRunContext = {
       ...context,
       nextEntryWindowReadiness: (cycleId, window) =>
