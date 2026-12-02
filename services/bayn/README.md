@@ -2495,7 +2495,10 @@ An unregistered equity backtest can pass `--equity-execution-tape execution.json
 `equityExecutionTape` with the file's `sha256`, `startAt`, and `endAt` in its input. The tape uses
 `bayn.historical-sip-execution-tape.v1` and supplies a time-ordered `events` array covering the replay interval.
 Each event has a `symbol`, a UTC source timestamp `at`, and a `kind`. Quotes supply `bid`, `ask`,
-`bidSize`, and `askSize`. Trades supply `price`. Include quotes for every symbol in the configured equity universe.
+`bidSize`, and `askSize`. Trades supply `price`. A verified Alpaca REST source receipt requires tape quotes for
+exactly its acquired equity symbols. Other source types require quotes for every symbol in the configured equity
+universe. The tape retains the full strategy universe identity, and unacquired symbols remain excluded from the
+decision source.
 
 The controller reads its original recorded arrivals for decisions. The simulated equity broker prices fills on
 the separate SIP tape and elects stops from trades that reach the stop inside a fresh preceding NBBO. The

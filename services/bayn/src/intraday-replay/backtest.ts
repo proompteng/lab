@@ -2,6 +2,7 @@ import { registeredReplayInferenceTariff, registeredStrategyReplayInferenceTarif
 import { InferenceRateCardSchema } from '../inference-costs'
 import { ReplayInstrumentsSchema } from './execution-core'
 import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
+import { alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { decodeJevBatchPlan, decodeJevBatchResult } from '../jev/batch'
@@ -441,10 +442,22 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
     const openMs = Date.parse(decoded.interval.startAt)
     const closeMs = Date.parse(decoded.interval.endAt)
     const equityTape = decoded.equityExecutionTape
+    const acquiredSymbols =
+      sourceReceipt.value.schemaVersion === alpacaRestReplayReceiptVersion
+        ? new Set(sourceReceipt.value.acquiredSymbols)
+        : null
+    const equityExecutionTapeScope = {
+      universeId: equityMarketProfile.universeId,
+      universeSymbolHash: equityMarketProfile.universeSymbolHash,
+      symbols: equityMarketProfile.universe
+        .filter((symbol) => acquiredSymbols === null || acquiredSymbols.has(symbol))
+        .sort(),
+    }
     if (
       equityTape !== undefined &&
       (decoded.latencyStress !== null ||
         !decoded.source.marketSources.some((source) => source.universeId === equityMarketProfile.universeId) ||
+        equityExecutionTapeScope.symbols.length === 0 ||
         Date.parse(equityTape.startAt) > openMs ||
         Date.parse(equityTape.endAt) < closeMs)
     )
@@ -536,6 +549,7 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
     return {
       input: decoded,
       sourceReceipt,
+      equityExecutionTapeScope,
       runId,
       protocol,
       policyIdentity,
@@ -655,13 +669,15 @@ export const runBacktest = (
   equityExecutionTape?: EquityExecutionTape,
 ) =>
   Effect.gen(function* () {
+    const tapeScope = prepared.equityExecutionTapeScope
     if (
       prepared.input.equityExecutionTape?.sha256 !== equityExecutionTape?.hash ||
       (equityExecutionTape !== undefined &&
         (prepared.input.equityExecutionTape?.startAt !== equityExecutionTape.startAt ||
           prepared.input.equityExecutionTape.endAt !== equityExecutionTape.endAt ||
-          equityExecutionTape.universeId !== equityMarketProfile.universeId ||
-          equityExecutionTape.universeSymbolHash !== equityMarketProfile.universeSymbolHash))
+          equityExecutionTape.universeId !== tapeScope.universeId ||
+          equityExecutionTape.universeSymbolHash !== tapeScope.universeSymbolHash ||
+          equityExecutionTape.symbols.join(',') !== tapeScope.symbols.join(',')))
     )
       return yield* new ReplayBrokerFailure({
         message: 'Replay equity execution tape differs from its declared content',
