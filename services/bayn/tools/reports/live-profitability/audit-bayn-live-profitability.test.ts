@@ -1,5 +1,4 @@
 import { rootCertificates } from 'node:tls'
-import { NodeServices } from '@effect/platform-node'
 import { expect, test } from 'bun:test'
 import { ConfigProvider, Effect, FileSystem, Result } from 'effect'
 
@@ -40,7 +39,7 @@ test('selects a fixture without overriding its account environment', () => {
 test('rejects a database audit under Bun before loading database credentials', async () => {
   const failure = await Effect.runPromise(
     runAudit(['--session', '2026-11-25', '--broker-environment', BrokerEnvironment.Sandbox]).pipe(
-      Effect.provide(NodeServices.layer),
+      Effect.provideService(FileSystem.FileSystem, FileSystem.makeNoop({})),
       Effect.flip,
     ),
   )
