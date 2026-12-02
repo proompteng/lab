@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "de8112f4c147eb63d86e0c3d17884bd348923f43",
+  "verificationNote": "CUDA replay on L4, immutable input digest checks, 32 independent control-by-block checks and private bucket readback.",
+  "referencedTables": [],
+  "changes": [
+    {
+      "key": "alpha86-early-stall-exit-loses-after-costs",
+      "kind": "rule",
+      "description": "On paired historical four-equity momentum episodes, cutting exposure after a two-minute no-progress check reduced time-weighted inventory by 43\u201367% and lowered net results versus the fixed 15-minute bracket at both tested costs in every delay and visible-depth scenario.",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/main/services/bayn/research/experiments/studies/alpha86/report.md"
+      ]
+    }
+  ]
+}
