@@ -6,11 +6,16 @@ import { Effect, Exit, FileSystem, Result, Schema } from 'effect'
 import { parseEntryTimingExportArgs } from '@/tools/research/execution/entry-timing-export'
 import { sha256, canonicalHashV1Result } from '../hash'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
+import { jevPricingQuery } from '../jev/runtime'
+import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
+import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import { type ExecutionDecisionDocument } from '../shadow-decision-contract'
+import { makeJevMarketTestSnapshot } from '../testing/jev-market-fixture'
+import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { EntryTimingReceiptSchema } from './entry-timing'
 import { buildEntryTimingExport, entryTimingMaximumInputBytes, exportEntryTiming } from './entry-timing-export'
-import { matchedCommittedDecisionFixture } from './matched-entry.test-support'
+import { matchedCommittedDecisionFixture, matchedCommittedTargetFixture } from './matched-entry.test-support'
 import { nativeEntryTimingFixture } from './entry-timing.test-support'
 
 const sourceRevision = 'a'.repeat(40)
@@ -67,6 +72,32 @@ test.each([false, true])('exports exact native timing with a conservative commit
   expect(receiptHash).toBe(Result.getOrThrow(canonicalHashV1Result(material)))
   expect(result.receipt.qualification).toBe('UNQUALIFIED')
   expect(result.receipt.scope).toBe('OBSERVED_ENTRY_TIMING_ONLY')
+})
+
+test.each([true, false])('exports a native short with benchmark in scope=%s', async (momentum) => {
+  const short = Result.getOrThrow(shortNativeEntryFixture(undefined, undefined, momentum))
+  const query = Result.getOrThrow(
+    jevPricingQuery(
+      short.draft,
+      short.protocol,
+      short.snapshot.manifest.calendar,
+      short.decision.decidedAt,
+      short.decision.selectedSymbols,
+      IntradaySnapshotPurpose.EntryPricing,
+    ),
+  )
+  const raw = makeJevMarketTestSnapshot(short.protocol, { ...query, archiveWatermarks: [] }, { AAPL: 0.02 })
+  const pricing = streamingFixtureFromRaw(raw, query).snapshot
+  const decision = await Effect.runPromise(
+    matchedCommittedTargetFixture({ ...short, observation: short.ownedObservation }, short.decision, '1', pricing),
+  )
+  const f = nativeEntryTimingFixture(decision, sourceRevision)
+  expect(f.target.targetWeights['AAPL']).toBe(-0.2)
+  expect(short.snapshot.manifest.symbols.includes('SPY')).toBe(momentum)
+  const result = Result.getOrThrow(buildEntryTimingExport(f.deferred().input()))
+  expect(result.timing.decisionHash).toBe(decision.contentHash)
+  expect(result.timing.deterministicSymbol).toBe(momentum ? 'AAPL' : null)
+  expect(result.receipt.qualification).toBe('UNQUALIFIED')
 })
 
 test('binds the original planning pass to a later durable decision pass on the same worker', () => {
