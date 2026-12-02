@@ -2273,6 +2273,59 @@ const bracketTerms = {
   profitLimitPriceMicros: '103000000',
 } as const
 
+test('consolidated replay bounds resting limit misses and restores the exact later fill', async () => {
+  const at = (ms: number) => new Date(startMs + ms).toISOString()
+  const miss = { kind: 'quote', symbol: 'AAPL', bid: 100.95, ask: 101, bidSize: 100, askSize: 100 } as const
+  const retainedMissCount = 1_000
+  const lastMissMs = 100 + retainedMissCount
+  const fillMs = lastMissMs + 1
+  const { bytes, reference } = equityExecutionTapeFixture({ startAt: at(0), endAt: at(2_000) }, [
+    { ...miss, at: at(0) },
+    ...Array.from({ length: retainedMissCount }, (_, index) => ({ ...miss, at: at(101 + index) })),
+    { ...miss, at: at(fillMs), bid: 98.95, ask: 99 },
+  ])
+  const equityExecutionTape = await Effect.runPromise(
+    readEquityExecutionTape(Stream.make(bytes), reference, {
+      universeId: quote.universeId,
+      universeSymbolHash: quote.universeSymbolHash,
+      symbols: ['AAPL'],
+    }),
+  )
+  const tapeConfig = { ...config, equityExecutionTape }
+  await run(
+    Effect.gen(function* () {
+      const broker = yield* setup(tapeConfig)
+      yield* broker.observeEquityExecution(0)
+      const submission = yield* submit(
+        broker,
+        intent({ limitPriceMicros: '100000000', notionalLimitMicros: '500000000' }),
+      )
+      for (let index = 1; index <= retainedMissCount; index++) yield* broker.observeEquityExecution(index)
+      yield* TestClock.setTime(startMs + lastMissMs)
+      const resting = yield* broker.checkpoint
+      expect(resting.state.orders[0]?.executions.map(({ arrivedAt }) => arrivedAt)).toEqual([at(100), at(101)])
+      expect(resting.state.orders[0]?.order.updatedAt).toBe(at(lastMissMs))
+      expect(resting.state.ledger.fills).toEqual([])
+
+      const restored = yield* restore(resting, tapeConfig)
+      yield* TestClock.setTime(startMs + fillMs)
+      for (const instance of [broker, restored]) yield* instance.observeEquityExecution(retainedMissCount + 1)
+      const filled = yield* broker.checkpoint
+      expect((yield* restored.checkpoint).checkpointHash).toBe(filled.checkpointHash)
+      expect(filled.state.ledger.fills).toEqual([
+        expect.objectContaining({
+          brokerOrderId: submission.order.brokerOrderId,
+          executionIndex: 3,
+          priceMicros: '99000000',
+          quantityAtoms: '5000000000',
+          observedAt: at(fillMs),
+        }),
+      ])
+      expect((yield* (yield* restore(filled, tapeConfig)).checkpoint).checkpointHash).toBe(filled.checkpointHash)
+    }),
+  )
+})
+
 test('consolidated replay binds stop election to a causal print inside its own quote', async () => {
   const at = (ms: number) => new Date(startMs + ms).toISOString()
   const scope = {
