@@ -842,7 +842,7 @@ describe('durable broker observations', () => {
 
 describe('complete open broker order capture', () => {
   const at = '2026-11-13T18:00:00.000Z'
-  const protectionFixture = () => {
+  const protectionFixture = (stopStatus = OrderStatus.New) => {
     const template = observedBrokerSnapshotFixture(accountId, at, '2026-11-13T17:59:00.000Z')
     const original = template.snapshot.history.orders.rows[0]?.value
     if (original === undefined) throw new Error('Missing parent order fixture')
@@ -864,6 +864,7 @@ describe('complete open broker order capture', () => {
       brokerOrderId: 'stop',
       clientOrderId: 'broker-stop',
       orderType: OrderType.StopLimit,
+      status: stopStatus,
       stopPriceMicros: '198000000',
       limitPriceMicros: '197900000',
     }
@@ -1048,6 +1049,89 @@ describe('complete open broker order capture', () => {
           f.pending,
         ])
         expect(f.source.calls.length).toBe(requests)
+      }),
+    )
+  })
+
+  test('retains a held bracket stop omitted from the open list only after an exact individual readback', async () => {
+    const f = protectionFixture(OrderStatus.Held)
+    f.setOpen([f.standalone(f.profit), f.pending])
+    const confirmedAt = '2026-11-13T18:00:00.001Z'
+    const individual = { ...f.standalone(f.stop), observedAt: confirmedAt }
+    const requested: string[] = []
+    const read: BrokerReadShape = {
+      ...f.read,
+      orderById: (id) =>
+        Effect.gen(function* () {
+          requested.push(id)
+          yield* TestClock.setTime(Date.parse(confirmedAt))
+          return {
+            value: individual,
+            evidence: {
+              requestId: 'confirmed-held-stop',
+              status: 200,
+              observedAt: confirmedAt,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(individual)),
+            },
+          }
+        }),
+    }
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(at))
+        const capture = yield* makeBrokerObservationCapture
+        const value = yield* capture(read, { generation: 1, startedAt: at }, 15_000)
+        expect(requested).toEqual([f.stop.brokerOrderId])
+        expect(value.completedAt).toBe(confirmedAt)
+        expect(value.openOrders.value).toEqual([f.profit, f.pending, { ...f.stop, observedAt: confirmedAt }])
+      }),
+    )
+  })
+
+  test.each([
+    { status: OrderStatus.New },
+    { limitPriceMicros: '197800000' },
+    { parentBrokerOrderId: 'different-parent' },
+  ])('rejects a changed held stop readback: %j', async (change) => {
+    const f = protectionFixture(OrderStatus.Held)
+    f.setOpen([f.standalone(f.profit), f.pending])
+    const individual = { ...f.standalone(f.stop), ...change }
+    const read: BrokerReadShape = {
+      ...f.read,
+      orderById: () =>
+        Effect.succeed({
+          value: individual,
+          evidence: {
+            requestId: 'changed-held-stop',
+            status: 200,
+            observedAt: at,
+            contentHash: Result.getOrThrow(canonicalHashV1Result(individual)),
+          },
+        }),
+    }
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(at))
+        const capture = yield* makeBrokerObservationCapture
+        const result = yield* capture(read, { generation: 1, startedAt: at }, 15_000).pipe(Effect.result)
+        expect(Result.isFailure(result) && result.failure.pollFailureReason).toBe(
+          BrokerPollFailureReason.SnapshotRejected,
+        )
+      }),
+    )
+  })
+
+  test('does not read a held stop individually when its sibling is also missing', async () => {
+    const f = protectionFixture(OrderStatus.Held)
+    f.setOpen([f.pending])
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(at))
+        const capture = yield* makeBrokerObservationCapture
+        const result = yield* capture(f.read, { generation: 1, startedAt: at }, 15_000).pipe(Effect.result)
+        expect(Result.isFailure(result) && result.failure.pollFailureReason).toBe(
+          BrokerPollFailureReason.SnapshotRejected,
+        )
       }),
     )
   })

@@ -6,11 +6,17 @@ import { Effect, Exit, FileSystem, Result, Schema } from 'effect'
 import { parseEntryTimingExportArgs } from '@/tools/research/execution/entry-timing-export'
 import { sha256, canonicalHashV1Result } from '../hash'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
+import { jevPricingQuery } from '../jev/runtime'
+import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
+import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import { type ExecutionDecisionDocument } from '../shadow-decision-contract'
+import { ObservedStageOutcome, observedStageOutcomeAttribute } from '../telemetry'
+import { makeJevMarketTestSnapshot } from '../testing/jev-market-fixture'
+import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { EntryTimingReceiptSchema } from './entry-timing'
 import { buildEntryTimingExport, entryTimingMaximumInputBytes, exportEntryTiming } from './entry-timing-export'
-import { matchedCommittedDecisionFixture } from './matched-entry.test-support'
+import { matchedCommittedDecisionFixture, matchedCommittedTargetFixture } from './matched-entry.test-support'
 import { nativeEntryTimingFixture } from './entry-timing.test-support'
 
 const sourceRevision = 'a'.repeat(40)
@@ -67,6 +73,32 @@ test.each([false, true])('exports exact native timing with a conservative commit
   expect(receiptHash).toBe(Result.getOrThrow(canonicalHashV1Result(material)))
   expect(result.receipt.qualification).toBe('UNQUALIFIED')
   expect(result.receipt.scope).toBe('OBSERVED_ENTRY_TIMING_ONLY')
+})
+
+test.each([true, false])('exports a native short with benchmark in scope=%s', async (momentum) => {
+  const short = Result.getOrThrow(shortNativeEntryFixture(undefined, undefined, momentum))
+  const query = Result.getOrThrow(
+    jevPricingQuery(
+      short.draft,
+      short.protocol,
+      short.snapshot.manifest.calendar,
+      short.decision.decidedAt,
+      short.decision.selectedSymbols,
+      IntradaySnapshotPurpose.EntryPricing,
+    ),
+  )
+  const raw = makeJevMarketTestSnapshot(short.protocol, { ...query, archiveWatermarks: [] }, { AAPL: 0.02 })
+  const pricing = streamingFixtureFromRaw(raw, query).snapshot
+  const decision = await Effect.runPromise(
+    matchedCommittedTargetFixture({ ...short, observation: short.ownedObservation }, short.decision, '1', pricing),
+  )
+  const f = nativeEntryTimingFixture(decision, sourceRevision)
+  expect(f.target.targetWeights['AAPL']).toBe(-0.2)
+  expect(short.snapshot.manifest.symbols.includes('SPY')).toBe(momentum)
+  const result = Result.getOrThrow(buildEntryTimingExport(f.deferred().input()))
+  expect(result.timing.decisionHash).toBe(decision.contentHash)
+  expect(result.timing.deterministicSymbol).toBe(momentum ? 'AAPL' : null)
+  expect(result.receipt.qualification).toBe('UNQUALIFIED')
 })
 
 test('binds the original planning pass to a later durable decision pass on the same worker', () => {
@@ -132,9 +164,24 @@ test.each([
   expect(Result.isFailure(buildEntryTimingExport(f.input()))).toBeTrue()
 })
 
-test.each(['STATUS_CODE_ERROR', 'STATUS_CODE_UNSET', undefined])('rejects commit without success: %s', (code) => {
+test.each([ObservedStageOutcome.Failed, ObservedStageOutcome.Pending, ObservedStageOutcome.Interrupted, undefined])(
+  'rejects a commit without an explicit successful outcome: %s',
+  (outcome) => {
+    const f = fixture()
+    const commit = f.byName('bayn.postgres.commit')
+    if (outcome === undefined) {
+      commit.status = { code: 'STATUS_CODE_OK' }
+      commit.attributes = commit.attributes.filter(({ key }) => key !== observedStageOutcomeAttribute)
+    } else {
+      f.set(commit, observedStageOutcomeAttribute, { stringValue: outcome })
+    }
+    expect(Result.isFailure(buildEntryTimingExport(f.input()))).toBeTrue()
+  },
+)
+
+test('rejects a commit whose OTLP error contradicts the success annotation', () => {
   const f = fixture()
-  f.byName('bayn.postgres.commit').status = code === undefined ? {} : { code }
+  f.byName('bayn.postgres.commit').status = { code: 'STATUS_CODE_ERROR' }
   expect(Result.isFailure(buildEntryTimingExport(f.input()))).toBeTrue()
 })
 

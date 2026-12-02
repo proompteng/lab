@@ -1,0 +1,29 @@
+{
+  "artifact_sha256": "b78f7800bb696fa192f4d60bd40ef705b2011dfab213f6eb4ff26925ef41a3ed",
+  "compute_target": "colab-nvidia-a100-sxm4-40gb",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-12-02",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-81",
+  "git_commit": "e397da143e0768019432d03a198dbfd5bf46eaf3",
+  "holdout_cost_surface": {
+    "development_quote_eligibility": {
+      "dates_passing": 0,
+      "evaluation_dates": 4,
+      "fit_candidate_sides": 620838,
+      "maximum_precision_gain_pp": 1.9715527315320447,
+      "minimum_precision_gain_pp": 1.458523014194768,
+      "net_pnl_usd": null
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "Recent depth and touch changes identify candidates that still meet the original SIP limit after an inference delay.",
+  "notes": "The preregistered comparison measured delayed quote eligibility with no orders, no Jev calls and no qualification. Exact CUDA receipt and source inputs passed private S3 readback. artifact_sha256 binds the checked-in Markdown report.",
+  "universe": ["AMD", "AVGO", "INTC", "MU", "NVDA"],
+  "verdict": "NO_PROMOTION"
+}
