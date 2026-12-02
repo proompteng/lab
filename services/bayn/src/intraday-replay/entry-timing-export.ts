@@ -124,7 +124,6 @@ const hasString = (attributes: Resource | undefined, key: string, expected: stri
 }
 const unique = (spans: readonly RetainedSpan[], message: string) =>
   spans.length === 1 && spans[0] !== undefined ? Result.succeed(spans[0]) : fail(message)
-const spanKey = (span: Pick<Span, 'traceId' | 'spanId'>) => `${span.traceId}:${span.spanId}`
 const childOf = (child: Span, parent: Span) => child.traceId === parent.traceId && child.parentSpanId === parent.spanId
 const containedBy = (child: Span, parent: Span) =>
   BigInt(child.startTimeUnixNano) >= BigInt(parent.startTimeUnixNano) &&
@@ -159,9 +158,35 @@ const retainedWallInterval = (interval: { readonly startedAt: string; readonly f
   finishedAt: interval.finishedAt,
 })
 
+const indexTrace = (trace: typeof TempoTrace.Type) =>
+  Result.gen(function* () {
+    const spans = trace.batches.flatMap(({ resource, scopeSpans }) =>
+      scopeSpans.flatMap(({ spans }) => spans.map((span) => ({ span, resource: resource.attributes }))),
+    )
+    if (spans.length > maximumSpans) return yield* fail('Entry timing trace exceeded its 10000-span bound')
+    const traceId = spans[0]?.span.traceId
+    if (traceId === undefined || spans.some(({ span }) => span.traceId !== traceId))
+      return yield* fail('Each Tempo response must contain one original trace')
+    const byId = new Map<string, RetainedSpan>()
+    for (const value of spans) {
+      const key = value.span.spanId
+      if (byId.has(key)) return yield* fail('Tempo trace contains duplicate span identities')
+      if (value.span.parentSpanId === value.span.spanId) return yield* fail('Tempo span cannot parent itself')
+      if (BigInt(value.span.endTimeUnixNano) < BigInt(value.span.startTimeUnixNano))
+        return yield* fail('Tempo span clock moved backwards')
+      for (const attributes of [value.resource, value.span.attributes ?? []])
+        if (new Set(attributes.map(({ key }) => key)).size !== attributes.length)
+          return yield* fail('Tempo trace contains duplicate attribute keys')
+      byId.set(key, value)
+    }
+    return { traceId, spans, byId }
+  })
+
 export const buildEntryTimingExport = (input: {
-  readonly traceBytes: Uint8Array
-  readonly traceSha256: string
+  readonly planningTraceBytes: Uint8Array
+  readonly planningTraceSha256: string
+  readonly bindingTraceBytes: Uint8Array
+  readonly bindingTraceSha256: string
   readonly decisionBytes: Uint8Array
   readonly decisionSha256: string
   readonly sourceRevision: string
@@ -169,28 +194,44 @@ export const buildEntryTimingExport = (input: {
   Result.gen(function* () {
     yield* Schema.decodeUnknownResult(
       Schema.Struct({
-        traceSha256: Sha256Schema,
+        planningTraceSha256: Sha256Schema,
+        bindingTraceSha256: Sha256Schema,
         decisionSha256: Sha256Schema,
         sourceRevision: SourceRevisionSchema,
       }),
       strictParseOptions,
-    )({ traceSha256: input.traceSha256, decisionSha256: input.decisionSha256, sourceRevision: input.sourceRevision })
-    if (
-      input.traceBytes.length > entryTimingMaximumInputBytes ||
-      input.decisionBytes.length > entryTimingMaximumInputBytes
-    )
+    )({
+      planningTraceSha256: input.planningTraceSha256,
+      bindingTraceSha256: input.bindingTraceSha256,
+      decisionSha256: input.decisionSha256,
+      sourceRevision: input.sourceRevision,
+    })
+    const sources = [
+      [input.planningTraceBytes, input.planningTraceSha256],
+      [input.bindingTraceBytes, input.bindingTraceSha256],
+      [input.decisionBytes, input.decisionSha256],
+    ] as const
+    if (sources.some(([bytes]) => bytes.length > entryTimingMaximumInputBytes))
       return yield* fail('Entry timing input exceeded its 16 MiB byte bound')
-    if (sha256(input.traceBytes) !== input.traceSha256 || sha256(input.decisionBytes) !== input.decisionSha256)
+    if (sources.some(([bytes, digest]) => sha256(bytes) !== digest))
       return yield* fail('Entry timing input SHA-256 differs')
     const text = (bytes: Uint8Array) =>
       Result.try({
         try: () => new TextDecoder('utf-8', { fatal: true }).decode(bytes),
         catch: (cause) => new EntryTimingExportFailure({ message: 'Entry timing input is not valid UTF-8', cause }),
       })
-    const trace = yield* Schema.decodeUnknownResult(
-      Schema.fromJsonString(TempoTrace),
-      strictParseOptions,
-    )(yield* text(input.traceBytes))
+    const decodeTrace = (bytes: Uint8Array) =>
+      text(bytes).pipe(
+        Result.flatMap(Schema.decodeUnknownResult(Schema.fromJsonString(TempoTrace), strictParseOptions)),
+        Result.flatMap(indexTrace),
+      )
+    const planningTrace = yield* decodeTrace(input.planningTraceBytes)
+    const bindingTrace =
+      input.planningTraceSha256 === input.bindingTraceSha256
+        ? planningTrace
+        : yield* decodeTrace(input.bindingTraceBytes)
+    if (planningTrace !== bindingTrace && planningTrace.traceId === bindingTrace.traceId)
+      return yield* fail('One trace ID cannot be joined across different Tempo responses')
     const decision = yield* Schema.decodeUnknownResult(
       Schema.fromJsonString(ExecutionDecisionDocumentSchema),
       strictParseOptions,
@@ -203,76 +244,68 @@ export const buildEntryTimingExport = (input: {
       batchPlan: target.evidence.batchPlan,
       batchResult: target.evidence.batchResult,
     })
-    const spans = trace.batches.flatMap(({ resource, scopeSpans }) =>
-      scopeSpans.flatMap(({ spans }) => spans.map((span) => ({ span, resource: resource.attributes }))),
-    )
-    if (spans.length > maximumSpans) return yield* fail('Entry timing trace exceeded its 10000-span bound')
-    const byId = new Map<string, RetainedSpan>()
-    for (const value of spans) {
-      const key = spanKey(value.span)
-      if (byId.has(key)) return yield* fail('Tempo trace contains duplicate span identities')
-      if (value.span.parentSpanId === value.span.spanId) return yield* fail('Tempo span cannot parent itself')
-      if (BigInt(value.span.endTimeUnixNano) < BigInt(value.span.startTimeUnixNano))
-        return yield* fail('Tempo span clock moved backwards')
-      for (const attributes of [value.resource, value.span.attributes ?? []])
-        if (new Set(attributes.map(({ key }) => key)).size !== attributes.length)
-          return yield* fail('Tempo trace contains duplicate attribute keys')
-      byId.set(key, value)
-    }
     const batchMatches = ({ span }: RetainedSpan) =>
       hasString(span.attributes, 'bayn.entry_timing.batch_id', batch.plan.batchId)
     const planning = yield* unique(
-      spans.filter((value) => value.span.name === 'bayn.jev.batch-plan' && batchMatches(value)),
+      planningTrace.spans.filter((value) => value.span.name === 'bayn.jev.batch-plan' && batchMatches(value)),
       'Require exactly one native batch planning span',
     )
     const binding = yield* unique(
-      spans.filter((value) => value.span.name === 'bayn.jev.entry-decision-binding' && batchMatches(value)),
+      bindingTrace.spans.filter(
+        (value) => value.span.name === 'bayn.jev.entry-decision-binding' && batchMatches(value),
+      ),
       'Require exactly one native entry binding span',
     )
-    const parent = byId.get(`${binding.span.traceId}:${binding.span.parentSpanId ?? ''}`)
+    const planningPass = planningTrace.byId.get(planning.span.parentSpanId ?? '')
+    const bindingPass = bindingTrace.byId.get(binding.span.parentSpanId ?? '')
     if (
-      parent === undefined ||
-      parent.span.name !== 'bayn.execution.cycle-pass' ||
-      !childOf(planning.span, parent.span)
+      planningPass?.span.name !== 'bayn.execution.cycle-pass' ||
+      bindingPass?.span.name !== 'bayn.execution.cycle-pass'
     )
-      return yield* fail('Planning and decision binding must share their retained native cycle pass')
+      return yield* fail('Planning and decision binding must each belong to a retained native cycle pass')
     const fence = yield* unique(
-      spans.filter(({ span }) => span.name === 'bayn.postgres.writer-fence' && childOf(span, binding.span)),
+      bindingTrace.spans.filter(
+        ({ span }) => span.name === 'bayn.postgres.writer-fence' && childOf(span, binding.span),
+      ),
       'Require exactly one writer fence under the accepted entry binding',
     )
     const commit = yield* unique(
-      spans.filter(({ span }) => span.name === 'bayn.postgres.commit' && childOf(span, fence.span)),
+      bindingTrace.spans.filter(({ span }) => span.name === 'bayn.postgres.commit' && childOf(span, fence.span)),
       'Require exactly one acknowledged commit under the entry writer fence',
     )
-    if (spans.some(({ span }) => span.name === 'bayn.postgres.rollback' && childOf(span, fence.span)))
+    if (bindingTrace.spans.some(({ span }) => span.name === 'bayn.postgres.rollback' && childOf(span, fence.span)))
       return yield* fail('An entry writer fence with rollback cannot supply commitment timing')
     const serviceName = yield* stringAttribute(binding.resource, 'service.name')
     const instanceId = yield* stringAttribute(binding.resource, 'service.instance.id')
-    const selected = [parent, planning, binding, fence, commit]
-    for (const value of selected) {
-      if (
-        value.span.status.code !== TempoStatusCode.Ok ||
-        value.span.traceId !== binding.span.traceId ||
-        !hasString(value.resource, 'service.version', input.sourceRevision) ||
-        !hasString(value.resource, 'service.namespace', 'bayn') ||
-        !hasString(value.resource, 'service.name', serviceName) ||
-        !hasString(value.resource, 'service.instance.id', instanceId)
-      )
-        return yield* fail('Selected timing spans must succeed in the same native source and process')
-      const visited = new Set<string>()
-      let ancestor: RetainedSpan | undefined = value
-      while (ancestor !== undefined) {
-        const key = spanKey(ancestor.span)
-        if (visited.has(key)) return yield* fail('Selected timing ancestry contains a cycle')
-        visited.add(key)
-        ancestor = byId.get(`${ancestor.span.traceId}:${ancestor.span.parentSpanId ?? ''}`)
+    const selected = [
+      [planningTrace, [planningPass, planning]],
+      [bindingTrace, [bindingPass, binding, fence, commit]],
+    ] as const
+    for (const [trace, spans] of selected) {
+      for (const value of spans) {
+        if (
+          value.span.status.code !== TempoStatusCode.Ok ||
+          !hasString(value.resource, 'service.version', input.sourceRevision) ||
+          !hasString(value.resource, 'service.namespace', 'bayn') ||
+          !hasString(value.resource, 'service.name', serviceName) ||
+          !hasString(value.resource, 'service.instance.id', instanceId)
+        )
+          return yield* fail('Selected timing spans must succeed in the same native source and process')
+        const visited = new Set<string>()
+        let ancestor: RetainedSpan | undefined = value
+        while (ancestor !== undefined) {
+          const key = ancestor.span.spanId
+          if (visited.has(key)) return yield* fail('Selected timing ancestry contains a cycle')
+          visited.add(key)
+          ancestor = trace.byId.get(ancestor.span.parentSpanId ?? '')
+        }
       }
     }
     if (serviceName !== 'bayn-execution-controller')
       return yield* fail('Timing requires a native execution-controller resource')
     for (const [child, ancestor] of [
-      [planning, parent],
-      [binding, parent],
+      [planning, planningPass],
+      [binding, bindingPass],
       [fence, binding],
       [commit, fence],
     ] as const)
@@ -310,14 +343,15 @@ export const buildEntryTimingExport = (input: {
     const selectedAt = intradayInstantNanos(deterministicSelectedAt)
     const completedAt = intradayInstantNanos(target.evidence.batchResult.completedAt)
     const createdAt = intradayInstantNanos(decision.createdAt)
-    const cycleWall = yield* nativeWallInterval(parent)
+    const planningPassWall = yield* nativeWallInterval(planningPass)
+    const bindingPassWall = yield* nativeWallInterval(bindingPass)
     const planningWall = yield* nativeWallInterval(planning)
     const bindingWall = yield* nativeWallInterval(binding)
     const fenceWall = yield* nativeWallInterval(fence)
     const commitWall = yield* nativeWallInterval(commit)
     for (const [child, ancestor] of [
-      [planningWall, cycleWall],
-      [bindingWall, cycleWall],
+      [planningWall, planningPassWall],
+      [bindingWall, bindingPassWall],
       [fenceWall, bindingWall],
       [commitWall, fenceWall],
     ] as const)
@@ -328,7 +362,7 @@ export const buildEntryTimingExport = (input: {
     if (
       inputAt < intradayInstantNanos(batch.observation.observedAt) ||
       inputAt > planningWall.start ||
-      inputAt < cycleWall.start ||
+      inputAt < planningPassWall.start ||
       selectedAt < inputAt ||
       selectedAt < planningWall.start ||
       selectedAt > planningWall.end ||
@@ -362,14 +396,15 @@ export const buildEntryTimingExport = (input: {
     })
     const timingText = `${JSON.stringify(timing, null, 2)}\n`
     const material = {
-      schemaVersion: 'bayn.jev-entry-timing-export.v2',
+      schemaVersion: 'bayn.jev-entry-timing-export.v3',
       sourceFormat: 'TEMPO_QUERY_JSON',
       scope: 'OBSERVED_ENTRY_TIMING_ONLY',
       qualification: 'UNQUALIFIED',
       sourceRevision: input.sourceRevision,
       protocolHash: decision.bindings.strategyProtocolHash,
       inputs: {
-        trace: { sha256: input.traceSha256, bytes: input.traceBytes.length },
+        planningTrace: { sha256: input.planningTraceSha256, bytes: input.planningTraceBytes.length },
+        bindingTrace: { sha256: input.bindingTraceSha256, bytes: input.bindingTraceBytes.length },
         decision: { sha256: input.decisionSha256, bytes: input.decisionBytes.length },
       },
       timing: {
@@ -380,14 +415,16 @@ export const buildEntryTimingExport = (input: {
       },
       resource: { serviceName, instanceId, sourceRevision: input.sourceRevision },
       spans: {
-        cyclePass: retainedSpan(parent),
+        planningPass: retainedSpan(planningPass),
+        bindingPass: retainedSpan(bindingPass),
         planning: retainedSpan(planning),
         binding: retainedSpan(binding),
         writerFence: retainedSpan(fence),
         commit: retainedSpan(commit),
       },
       nativeWall: {
-        cyclePass: retainedWallInterval(cycleWall),
+        planningPass: retainedWallInterval(planningPassWall),
+        bindingPass: retainedWallInterval(bindingPassWall),
         planning: retainedWallInterval(planningWall),
         binding: retainedWallInterval(bindingWall),
         writerFence: retainedWallInterval(fenceWall),
@@ -401,7 +438,7 @@ export const buildEntryTimingExport = (input: {
         addedMilliseconds: 1,
       },
       limitations: [
-        'Original trace and native decision bytes must be retained and independently verified; hashes identify bytes, not capture provenance.',
+        'Original traces and native decision bytes must be retained and independently verified; hashes identify bytes, not capture provenance.',
         'The v2 receipt uses the upper bound of the native millisecond bucket observed after COMMIT ACK; trace nanoseconds are a separate clock and remain retained.',
         'No complete source, session or controller coverage, capacity, latency calibration, cost allocation or profitability qualification is established.',
         'Only current native decision schemas are accepted; historical protocols are not rewritten or supplied by fallback.',
@@ -440,17 +477,22 @@ const readBounded = (path: string) =>
   }).pipe(Effect.scoped, Effect.timeout('10 seconds'))
 
 export const exportEntryTiming = (input: {
-  readonly tracePath: string
-  readonly traceSha256: string
+  readonly planningTracePath: string
+  readonly planningTraceSha256: string
+  readonly bindingTracePath: string
+  readonly bindingTraceSha256: string
   readonly decisionPath: string
   readonly decisionSha256: string
   readonly sourceRevision: string
   readonly outputPath: string
 }) =>
   Effect.gen(function* () {
-    const traceBytes = yield* readBounded(input.tracePath)
+    const planningTraceBytes = yield* readBounded(input.planningTracePath)
+    const bindingTraceBytes = yield* readBounded(input.bindingTracePath)
     const decisionBytes = yield* readBounded(input.decisionPath)
-    const result = yield* Effect.fromResult(buildEntryTimingExport({ ...input, traceBytes, decisionBytes }))
+    const result = yield* Effect.fromResult(
+      buildEntryTimingExport({ ...input, planningTraceBytes, bindingTraceBytes, decisionBytes }),
+    )
     const fs = yield* FileSystem.FileSystem
     const path = yield* Path.Path
     yield* fs.makeDirectory(input.outputPath, { mode: 0o700 })

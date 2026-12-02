@@ -43,7 +43,7 @@ test.each([-500n, 500n])('keeps native wall timing independent of a %sms trace-c
   expect(result.timing.decisionCommittedAt).toBe(new Date(Number(f.commitNanos / ms + 1n)).toISOString())
 })
 
-test.each([false, true])('exports exact native timing and a conservative v2 receipt, abstention=%s', (abstain) => {
+test.each([false, true])('exports exact native timing with a conservative commit bound, abstention=%s', (abstain) => {
   const f = fixture(abstain)
   const result = Result.getOrThrow(buildEntryTimingExport(f.input()))
   expect(Result.isSuccess(Schema.decodeUnknownResult(EntryTimingReceiptSchema)(result.timing))).toBeTrue()
@@ -67,6 +67,34 @@ test.each([false, true])('exports exact native timing and a conservative v2 rece
   expect(receiptHash).toBe(Result.getOrThrow(canonicalHashV1Result(material)))
   expect(result.receipt.qualification).toBe('UNQUALIFIED')
   expect(result.receipt.scope).toBe('OBSERVED_ENTRY_TIMING_ONLY')
+})
+
+test('binds the original planning pass to a later durable decision pass on the same worker', () => {
+  const f = fixture()
+  const deferred = f.deferred()
+  const input = deferred.input()
+  const result = Result.getOrThrow(buildEntryTimingExport(input))
+  expect(result.timing).toEqual(Result.getOrThrow(buildEntryTimingExport(f.input())).timing)
+  expect(result.receipt.inputs.planningTrace.sha256).toBe(input.planningTraceSha256)
+  expect(result.receipt.inputs.bindingTrace.sha256).toBe(input.bindingTraceSha256)
+  expect(result.receipt.spans.planningPass.traceId).not.toBe(result.receipt.spans.bindingPass.traceId)
+  expect(result.receipt.schemaVersion).toBe('bayn.jev-entry-timing-export.v3')
+  const resource = deferred.planningTrace.batches[0]?.resource
+  const instance = resource?.attributes.find((value) => value.key === 'service.instance.id')
+  if (instance === undefined) throw new Error('Missing deferred worker')
+  instance.value = { stringValue: 'another-worker' }
+  expect(Result.isFailure(buildEntryTimingExport(deferred.input()))).toBeTrue()
+})
+
+test('rejects two different payloads for the same Tempo trace ID', () => {
+  const f = fixture()
+  const input = f.input()
+  const differentCut = new TextEncoder().encode(JSON.stringify(f.trace, null, 2))
+  expect(
+    Result.isFailure(
+      buildEntryTimingExport({ ...input, bindingTraceBytes: differentCut, bindingTraceSha256: sha256(differentCut) }),
+    ),
+  ).toBeTrue()
 })
 
 test('bounds the entire native millisecond bucket even when the trace end is exact', () => {
@@ -270,7 +298,7 @@ test('rejects clock reversals and a selection annotation outside its actual plan
 test('rejects changed bytes, changed native identities and old protocols without fallback', () => {
   const f = fixture()
   expect(Result.isFailure(buildEntryTimingExport({ ...f.input(), decisionSha256: 'f'.repeat(64) }))).toBeTrue()
-  expect(Result.isFailure(buildEntryTimingExport({ ...f.input(), traceSha256: 'f'.repeat(64) }))).toBeTrue()
+  expect(Result.isFailure(buildEntryTimingExport({ ...f.input(), planningTraceSha256: 'f'.repeat(64) }))).toBeTrue()
   expect(Result.isFailure(buildEntryTimingExport(f.input({ ...f.decision, contentHash: 'f'.repeat(64) })))).toBeTrue()
   const old = {
     ...f.decision,
@@ -294,15 +322,19 @@ test('writes private new outputs only after verifying bounded pinned input bytes
       const fs = yield* FileSystem.FileSystem
       const directory = yield* fs.makeTempDirectoryScoped()
       const f = fixture()
-      const input = f.input()
-      const tracePath = `${directory}/trace.json`
+      const input = f.deferred().input()
+      const planningTracePath = `${directory}/planning-trace.json`
+      const bindingTracePath = `${directory}/binding-trace.json`
       const decisionPath = `${directory}/decision.json`
-      yield* fs.writeFile(tracePath, input.traceBytes)
+      yield* fs.writeFile(planningTracePath, input.planningTraceBytes)
+      yield* fs.writeFile(bindingTracePath, input.bindingTraceBytes)
       yield* fs.writeFile(decisionPath, input.decisionBytes)
       const args = {
-        tracePath,
+        planningTracePath,
+        bindingTracePath,
         decisionPath,
-        traceSha256: input.traceSha256,
+        planningTraceSha256: input.planningTraceSha256,
+        bindingTraceSha256: input.bindingTraceSha256,
         decisionSha256: input.decisionSha256,
         sourceRevision,
         outputPath: `${directory}/new-output`,
@@ -316,11 +348,13 @@ test('writes private new outputs only after verifying bounded pinned input bytes
       const invalidOutput = `${directory}/invalid-output`
       expect(
         Exit.isFailure(
-          yield* Effect.exit(exportEntryTiming({ ...args, outputPath: invalidOutput, traceSha256: 'f'.repeat(64) })),
+          yield* Effect.exit(
+            exportEntryTiming({ ...args, outputPath: invalidOutput, bindingTraceSha256: 'f'.repeat(64) }),
+          ),
         ),
       ).toBeTrue()
       expect(yield* fs.exists(invalidOutput)).toBeFalse()
-      yield* fs.writeFile(tracePath, new Uint8Array(entryTimingMaximumInputBytes + 1))
+      yield* fs.writeFile(planningTracePath, new Uint8Array(entryTimingMaximumInputBytes + 1))
       expect(Exit.isFailure(yield* Effect.exit(exportEntryTiming({ ...args, outputPath: invalidOutput })))).toBeTrue()
       expect(yield* fs.exists(invalidOutput)).toBeFalse()
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -329,10 +363,14 @@ test('writes private new outputs only after verifying bounded pinned input bytes
 
 test('command requires unique flags, pinned inputs and an explicit source', () => {
   const args = [
-    '--trace',
-    '/private/trace.json',
-    '--trace-sha256',
+    '--planning-trace',
+    '/private/planning-trace.json',
+    '--planning-trace-sha256',
     'a'.repeat(64),
+    '--binding-trace',
+    '/private/binding-trace.json',
+    '--binding-trace-sha256',
+    'c'.repeat(64),
     '--decision',
     '/private/decision.json',
     '--decision-sha256',
@@ -347,7 +385,7 @@ test('command requires unique flags, pinned inputs and an explicit source', () =
   for (const invalid of [
     [],
     args.slice(0, -2),
-    [...args, '--trace', '/other'],
+    [...args, '--binding-trace', '/other'],
     [...args, '--unknown', 'value'],
     ['--help', 'extra'],
     args.map((value) => (value === sourceRevision ? 'development' : value)),
