@@ -11,6 +11,7 @@ import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import { type ExecutionDecisionDocument } from '../shadow-decision-contract'
+import { ObservedStageOutcome, observedStageOutcomeAttribute } from '../telemetry'
 import { makeJevMarketTestSnapshot } from '../testing/jev-market-fixture'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { EntryTimingReceiptSchema } from './entry-timing'
@@ -163,9 +164,24 @@ test.each([
   expect(Result.isFailure(buildEntryTimingExport(f.input()))).toBeTrue()
 })
 
-test.each(['STATUS_CODE_ERROR', 'STATUS_CODE_UNSET', undefined])('rejects commit without success: %s', (code) => {
+test.each([ObservedStageOutcome.Failed, ObservedStageOutcome.Pending, ObservedStageOutcome.Interrupted, undefined])(
+  'rejects a commit without an explicit successful outcome: %s',
+  (outcome) => {
+    const f = fixture()
+    const commit = f.byName('bayn.postgres.commit')
+    if (outcome === undefined) {
+      commit.status = { code: 'STATUS_CODE_OK' }
+      commit.attributes = commit.attributes.filter(({ key }) => key !== observedStageOutcomeAttribute)
+    } else {
+      f.set(commit, observedStageOutcomeAttribute, { stringValue: outcome })
+    }
+    expect(Result.isFailure(buildEntryTimingExport(f.input()))).toBeTrue()
+  },
+)
+
+test('rejects a commit whose OTLP error contradicts the success annotation', () => {
   const f = fixture()
-  f.byName('bayn.postgres.commit').status = code === undefined ? {} : { code }
+  f.byName('bayn.postgres.commit').status = { code: 'STATUS_CODE_ERROR' }
   expect(Result.isFailure(buildEntryTimingExport(f.input()))).toBeTrue()
 })
 

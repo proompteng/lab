@@ -7,6 +7,7 @@ import { reproduceJevCandidateObservation } from '../jev/observation'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import { ExecutionDecisionDocumentSchema } from '../shadow-decision-contract'
 import { momentumControlCandidates } from '../strategy/repeated-momentum/signals'
+import { ObservedStageOutcome, observedStageOutcomeAttribute } from '../telemetry'
 import { nativeWallClock, utcInstantFromEpochMillisResult } from '../time'
 import {
   Sha256Schema,
@@ -283,7 +284,8 @@ export const buildEntryTimingExport = (input: {
     for (const [trace, spans] of selected) {
       for (const value of spans) {
         if (
-          value.span.status.code !== TempoStatusCode.Ok ||
+          value.span.status.code === TempoStatusCode.Error ||
+          !hasString(value.span.attributes, observedStageOutcomeAttribute, ObservedStageOutcome.Succeeded) ||
           !hasString(value.resource, 'service.version', input.sourceRevision) ||
           !hasString(value.resource, 'service.namespace', 'bayn') ||
           !hasString(value.resource, 'service.name', serviceName) ||
