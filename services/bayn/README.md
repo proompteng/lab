@@ -2491,9 +2491,11 @@ both clocks and exact source hashes in the report. An unwitnessed first baseline
 remains an explicit gap and prevents complete economics. Historical observation timestamps and refreshed snapshots
 cannot be substituted for independent availability.
 
-An unregistered equity backtest can pass `--equity-execution-tape execution.json` and include
+An unregistered equity backtest can pass `--equity-execution-tape execution.ndjson.gz` and include
 `equityExecutionTape` with the file's `sha256`, `startAt`, and `endAt` in its input. The tape uses
-`bayn.historical-sip-execution-tape.v1` and supplies a time-ordered `events` array covering the replay interval.
+gzip-compressed NDJSON. The first line supplies `schemaVersion: "bayn.historical-sip-execution-tape.v2"`,
+`startAt`, and `endAt`. The remaining lines supply time-ordered events covering the replay interval. Each
+line is at most 4,096 bytes. The declared hash covers the compressed bytes.
 Each event has a `symbol`, a UTC source timestamp `at`, and a `kind`. Quotes supply `bid`, `ask`,
 `bidSize`, and `askSize`. Trades supply `price`. A verified Alpaca REST source receipt requires tape quotes for
 exactly its acquired equity symbols. Other source types require quotes for every symbol in the configured equity
@@ -2503,7 +2505,8 @@ decision source.
 The controller reads its original recorded arrivals for decisions. The simulated equity broker prices fills on
 the separate SIP tape and elects stops from trades that reach the stop inside a fresh preceding NBBO. The
 checkpoint binds the tape digest and the electing trade and quote. Historical event timestamps model broker
-availability at millisecond resolution. The CLI loads the complete tape into memory. Broker liquidity and
+availability at millisecond resolution. The CLI streams and verifies the complete tape before replay. It retains
+compact event and quote indexes in memory for execution and checkpoint verification. Broker liquidity and
 partial-fill assumptions remain part of the experiment. Registered latency assessments use their sealed source.
 
 The provider uses an independent live clock. Replay retains original provider requests, responses and timestamps

@@ -768,10 +768,10 @@ export const runBacktest = (
     yield* source.observeBroker((atMs, quote) =>
       Effect.gen(function* () {
         // The strategy clock advances both sources, while the broker's equity fills consume only its own tape.
-        let entry = equityExecutionTape?.entry(equityTapeIndex)
-        while (entry !== undefined && entry.atMs <= atMs) {
+        let equityEventTime = equityExecutionTape?.timeAt(equityTapeIndex)
+        while (equityEventTime !== undefined && equityEventTime <= atMs) {
           yield* broker.observeEquityExecution(equityTapeIndex)
-          entry = equityExecutionTape?.entry(++equityTapeIndex)
+          equityEventTime = equityExecutionTape?.timeAt(++equityTapeIndex)
         }
         yield* broker.observeMarket(atMs, quote)
       }).pipe(
