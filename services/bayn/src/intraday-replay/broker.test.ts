@@ -4,7 +4,7 @@ import { chartProviderFixture } from '../jev/entry-inference.test-support'
 import { equityMarketProfile } from '../jev/markets'
 
 import { expect, test } from 'bun:test'
-import { Chunk, Clock, Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect'
+import { Chunk, Clock, Deferred, Effect, Exit, Fiber, Result, Scope, Stream } from 'effect'
 import { TestClock } from 'effect/testing'
 import {
   AssetClass,
@@ -21,7 +21,7 @@ import { normalizeAssetResult } from '../broker/alpaca/normalizers'
 import { prepareAccounting } from '../accounting/domain'
 import { IntentState, OrderSide, OrderType, TimeInForce, type Intent } from '../execution/contracts'
 import { streamingFixture } from '../testing/streaming-market-fixture'
-import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../hash'
+import { canonicalHashV1Result, canonicalJsonV1Result } from '../hash'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import {
   makeReplayBroker,
@@ -33,7 +33,8 @@ import {
 import { fillObservation, orderObservation, positionSnapshot } from '../broker/observations'
 import { restoreReplayBrokerCheckpoint, type ReplayBrokerCheckpoint } from './broker-checkpoint'
 import { ReplayQuoteRejection } from './broker-execution-evidence'
-import { decodeEquityExecutionTape } from './equity-execution-tape'
+import { readEquityExecutionTape } from './equity-execution-tape'
+import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 import { makeReplayInferenceTiming } from './inference-timing'
 import {
   emptyStreamingProjection,
@@ -2279,22 +2280,14 @@ test('consolidated replay binds stop election to a causal print inside its own q
     universeSymbolHash: quote.universeSymbolHash,
     symbols: ['AAPL'],
   }
-  const tapeDocument = {
-    schemaVersion: 'bayn.historical-sip-execution-tape.v1',
-    startAt: at(0),
-    endAt: at(1000),
-    events: [
-      { kind: 'quote', symbol: 'AAPL', at: at(0), bid: 99.95, ask: 100, bidSize: 100, askSize: 100 },
-      { kind: 'quote', symbol: 'AAPL', at: at(300), bid: 98.95, ask: 99.1, bidSize: 100, askSize: 100 },
-      { kind: 'trade', symbol: 'AAPL', at: at(350), price: 98.9 },
-      { kind: 'trade', symbol: 'AAPL', at: at(400), price: 99.02 },
-      { kind: 'trade', symbol: 'AAPL', at: at(450), price: 98.99 },
-    ],
-  }
-  const text = JSON.stringify(tapeDocument)
-  const reference = { sha256: sha256(text), startAt: tapeDocument.startAt, endAt: tapeDocument.endAt }
-  expect(Result.isFailure(decodeEquityExecutionTape(`${text}\n`, reference, scope))).toBe(true)
-  const equityExecutionTape = Result.getOrThrow(decodeEquityExecutionTape(text, reference, scope))
+  const { bytes, reference } = equityExecutionTapeFixture({ startAt: at(0), endAt: at(1000) }, [
+    { kind: 'quote', symbol: 'AAPL', at: at(0), bid: 99.95, ask: 100, bidSize: 100, askSize: 100 },
+    { kind: 'quote', symbol: 'AAPL', at: at(300), bid: 98.95, ask: 99.1, bidSize: 100, askSize: 100 },
+    { kind: 'trade', symbol: 'AAPL', at: at(350), price: 98.9 },
+    { kind: 'trade', symbol: 'AAPL', at: at(400), price: 99.02 },
+    { kind: 'trade', symbol: 'AAPL', at: at(450), price: 98.99 },
+  ])
+  const equityExecutionTape = await Effect.runPromise(readEquityExecutionTape(Stream.make(bytes), reference, scope))
   const tapeConfig = { ...config, equityExecutionTape }
   await run(
     Effect.gen(function* () {
