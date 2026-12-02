@@ -25,11 +25,6 @@
   },
   "hypothesis": "With the directional stream held fixed, waiting for an executable pullback to repair reward-to-risk sustains positive net P&L and meaningful turnover.",
   "notes": "Frozen quote admission falsified the mechanism. Colab reported no GPU capacity. Private evidence passed byte-for-byte S3 readback. artifact_sha256 binds the checked-in Markdown report.",
-  "universe": [
-    "AMD",
-    "INTC",
-    "MU",
-    "NVDA"
-  ],
+  "universe": ["AMD", "INTC", "MU", "NVDA"],
   "verdict": "NO_PROMOTION"
 }

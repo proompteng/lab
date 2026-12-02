@@ -25,11 +25,6 @@
   },
   "hypothesis": "Earlier executable bid extrema improve funded long-bracket net economics on a fixed directional stream.",
   "notes": "Frozen quote admission falsified the mechanism. Colab reported no GPU capacity. Private evidence passed byte-for-byte S3 readback. artifact_sha256 binds the checked-in Markdown report.",
-  "universe": [
-    "AMD",
-    "INTC",
-    "MU",
-    "NVDA"
-  ],
+  "universe": ["AMD", "INTC", "MU", "NVDA"],
   "verdict": "NO_PROMOTION"
 }
