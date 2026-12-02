@@ -1,0 +1,27 @@
+{
+  "experiment_id": "ALPHA-81",
+  "private_archive": {
+    "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-81/22d0b263b474042a058c26ec969b3250f1da60149ccc5464dcd2221a51d60599.tar.gz",
+    "sha256": "22d0b263b474042a058c26ec969b3250f1da60149ccc5464dcd2221a51d60599",
+    "bytes": 7032978,
+    "files": [
+      "protocol.json",
+      "evaluate.py",
+      "design-quotes.npz",
+      "evaluation-quotes.npz",
+      "run_colab.py",
+      "transport.json",
+      "fixed-comparator.json",
+      "allowance-sensitivity.json",
+      "receipt.json",
+      "runtime-receipt.json",
+      "verify_receipt.py",
+      "verification.json"
+    ],
+    "cudaReceiptSha256": "022d3b7a7de0feb5bb1909d8c893fc5b2a8fdead7c3174d380c96b0bd6ae856a"
+  },
+  "protocol_sha256": "5c520fdb50d2f71635b0d037d426f02f5305dc805e8ed40ba452b60ab68b395a",
+  "code_sha256": "00c4bed8935dac0d8840817c3343f5a84ec5e01e7332ba86984b97299597171c",
+  "verified_comparisons": 12,
+  "status": "verified_no_promotion"
+}
