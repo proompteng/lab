@@ -1,0 +1,17 @@
+{
+  "changes": [
+    {
+      "description": "The historical SIP fallback recovered 14 signals at checkpoints with missing IEX bars, but lost money in both development blocks at 5 bp per side in every delay and displayed-depth scenario.",
+      "key": "alpha85-sip-fallback-fails-after-costs",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/main/services/bayn/research/experiments/studies/alpha85/report.md"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "c9f6475fcb56d19e73a64dba324f39460ec22014",
+  "verificationNote": "Paired dates, CUDA replay, independent entry-share and aggregation checks, and private bucket readback."
+}
