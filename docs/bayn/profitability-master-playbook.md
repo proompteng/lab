@@ -40,7 +40,7 @@ These are handoff steps, not actions performed or scheduled by this change. A bl
 2. **Verify flat on that same PAPER account.** Follow the [read-only auditor runbook](live-profitability-audit-runbook.md)
    ([#16392](https://github.com/proompteng/lab/pull/16392)) with its approved SELECT-only standby credentials and the
    verified PAPER account ID. Run
-   `bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts --session 2026-11-30 --broker-environment sandbox --format markdown`.
+   `nix develop --command node services/bayn/dist/research/audit-bayn-live-profitability.js --session 2026-11-30 --broker-environment sandbox --format markdown`.
    Check latest broker and ledger quantities, exact reconciliation after the last mutation, terminal orders and
    intents, accounted fills and costs, and no unresolved claims. Retain the opening carry separately from the latest flat
    cut. An early audit is not a settlement certificate; independently verify the broker/accounting cut.
