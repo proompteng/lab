@@ -185,6 +185,9 @@ original files, capture and review seals, and exporter code revision to establis
 
 The planning span and accepted binding must each descend from a successful native cycle pass and share the same
 source revision, worker instance and batch identity. Deferred inference typically records them in separate passes.
+Bayn records `bayn.stage.outcome=succeeded` on each successful stage. The timing exporter requires that outcome
+on each selected span and rejects an OTLP error. Effect uses the default OTLP status for successful stages, so
+captures without the Bayn outcome marker cannot establish success.
 If both spans appear in one trace, provide the same original file and hash for both inputs. Different responses for
 one trace ID are rejected. The command requires exactly one successful direct writer-fence child of the binding and one successful
 COMMIT child of the fence, matching the exact native decision, batch and result. Replays, rejected bindings, rollback,
