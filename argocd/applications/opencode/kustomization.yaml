@@ -13,4 +13,4 @@ configMapGenerator:
 images:
 - name: opencode-main
   newName: registry.ide-newton.ts.net/lab/opencode
-  digest: sha256:2e947919c4b23ed2f1079478d8b68e20ab010022cff999887b6dc253f8a8e7c7
+  digest: sha256:9d9ea26765185cf4bee386ebc9fc3cfbae2bdab67497e8fc0405a0da342447ad
