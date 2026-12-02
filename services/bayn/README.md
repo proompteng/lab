@@ -2427,7 +2427,7 @@ quotes in availability order, including brief crossings between controller polls
 after trading ends cannot mutate the broker. Crypto LIMIT/IOC orders evaluate their arrival once and cancel any
 remainder through the same quote economics and accounting. Displayed liquidity is shared across orders and retries.
 
-Replay checkpoint v10 and broker state v6 retain every quote execution and uniquely identify partial-fill and fee
+Replay checkpoint v10 and broker state v6 retain quote execution evidence and uniquely identify partial-fill and fee
 activities and the first broker arrival. Routing quotes cannot execute queued orders or children before activation. Native bracket children remain held until a complete parent fill. OCO groups reduce stop quantity after
 a partial target, cancel remaining siblings, and retain stop-limit trigger state through restart. Crypto GTC stops
 persist across UTC dates. This sequential quote model cannot qualify venue cancellation races. Restoration reconstructs cumulative order quantities, average prices, cash, inventory, fees and native
@@ -2491,9 +2491,11 @@ both clocks and exact source hashes in the report. An unwitnessed first baseline
 remains an explicit gap and prevents complete economics. Historical observation timestamps and refreshed snapshots
 cannot be substituted for independent availability.
 
-An unregistered equity backtest can pass `--equity-execution-tape execution.json` and include
+An unregistered equity backtest can pass `--equity-execution-tape execution.ndjson.gz` and include
 `equityExecutionTape` with the file's `sha256`, `startAt`, and `endAt` in its input. The tape uses
-`bayn.historical-sip-execution-tape.v1` and supplies a time-ordered `events` array covering the replay interval.
+gzip-compressed NDJSON. The first line supplies `schemaVersion: "bayn.historical-sip-execution-tape.v2"`,
+`startAt`, and `endAt`. The remaining lines supply time-ordered events covering the replay interval. Each
+line is at most 4,096 bytes. The declared hash covers the compressed bytes.
 Each event has a `symbol`, a UTC source timestamp `at`, and a `kind`. Quotes supply `bid`, `ask`,
 `bidSize`, and `askSize`. Trades supply `price`. A verified Alpaca REST source receipt requires tape quotes for
 exactly its acquired equity symbols. Other source types require quotes for every symbol in the configured equity
@@ -2502,8 +2504,11 @@ decision source.
 
 The controller reads its original recorded arrivals for decisions. The simulated equity broker prices fills on
 the separate SIP tape and elects stops from trades that reach the stop inside a fresh preceding NBBO. The
-checkpoint binds the tape digest and the electing trade and quote. Historical event timestamps model broker
-availability at millisecond resolution. The CLI loads the complete tape into memory. Broker liquidity and
+checkpoint binds the tape digest and the electing trade and quote. The equity broker evaluates every quote and
+keeps the initial arrival and the first resting quote in each consecutive run of limit-price misses.
+All fills, stop elections, and other outcomes retain their individual receipts. Historical event timestamps model broker
+availability at millisecond resolution. The CLI streams and verifies the complete tape before replay. It retains
+compact event and quote indexes in memory for execution and checkpoint verification. Broker liquidity and
 partial-fill assumptions remain part of the experiment. Registered latency assessments use their sealed source.
 
 The provider uses an independent live clock. Replay retains original provider requests, responses and timestamps
