@@ -11,7 +11,8 @@ import v42ObserveCutover from '../../migrations/0216_stop_floor_reward_risk_obse
 import v43ObserveCutover from '../../migrations/0218_v43_paper_settlement'
 import v44ObserveCutover from '../../migrations/0221_v44_paper_settlement'
 import v2PaperSettlement from '../../migrations/0229_intraday_alpha_v2_paper_settlement'
-import { loadSharedJevProtocol } from '../strategy'
+import v3PaperSettlement from '../../migrations/0236_intraday_alpha_v3_paper_settlement'
+import { loadPureEtfPolicy, loadSharedJevProtocol } from '../strategy'
 import { intradayAlphaStrategyIdentity, makeIntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { Authority } from '../execution/contracts'
@@ -26,6 +27,7 @@ const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_t
 const retainedV2 = Result.getOrThrow(
   intradayAlphaStrategyIdentity(makeIntradayAlphaPolicy(Result.getOrThrow(loadSharedJevProtocol()))),
 )
+const retainedV3 = Result.getOrThrow(intradayAlphaStrategyIdentity(Result.getOrThrow(loadPureEtfPolicy())))
 for (const {
   behaviorHash = '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
   schemaVersion,
@@ -111,6 +113,18 @@ for (const {
     freshnessSeconds: 120,
     rejectionMessage:
       'intraday-alpha v2 PAPER settlement requires terminal cycles, flat positions, settled orders, fresh exact reconciliation, complete accounting and no unexpired inference claims',
+  },
+  {
+    schemaVersion: retainedV3.strategy.parameterSchemaVersion,
+    migrationId: 236,
+    effectiveEntryObserveCutover: v3PaperSettlement,
+    behaviorHash: retainedV3.strategy.behaviorHash,
+    parameterHash: retainedV3.strategy.parameterHash,
+    protocolHash: retainedV3.protocolHash,
+    requiresFreshPositionSnapshot: true,
+    freshnessSeconds: 120,
+    rejectionMessage:
+      'intraday-alpha v3 PAPER settlement requires terminal cycles, flat positions, settled orders, fresh exact reconciliation, complete accounting and no unexpired inference claims',
   },
 ]) {
   const hash = (value: string) => Result.getOrThrow(canonicalHashV1Result({ value }))

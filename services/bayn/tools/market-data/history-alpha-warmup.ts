@@ -14,7 +14,7 @@ import {
 } from '@/src/market-data/alpaca-history/modeled-alpha-warmup'
 import { pureEtfCheckpointMinutes, pureEtfFullSessionMinimumBars } from '@/src/market-data/intraday/trailing-baseline'
 import { IsoDateSchema, type IsoDate } from '@/src/schemas'
-import { loadActiveStrategyProtocol } from '@/src/strategy'
+import { loadPureEtfPolicy } from '@/src/strategy'
 import { intradayAlphaStrategyIdentity } from '@/src/strategy/intraday-alpha/policy'
 
 /** Only the independently verified historical bar chunks enter the reduced warm-up. */
@@ -24,7 +24,7 @@ export const exportModeledAlphaWarmup = (
   protocolHash: string,
 ) =>
   Effect.gen(function* () {
-    const policy = yield* Effect.fromResult(loadActiveStrategyProtocol())
+    const policy = yield* Effect.fromResult(loadPureEtfPolicy())
     const identity = yield* Effect.fromResult(intradayAlphaStrategyIdentity(policy))
     const first = targetSessions[0]
     const last = targetSessions.at(-1)

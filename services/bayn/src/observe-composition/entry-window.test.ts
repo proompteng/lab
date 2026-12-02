@@ -6,12 +6,12 @@ import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { operationalError } from '../errors'
 import { JevPurpose } from '../jev/portfolio'
-import { loadActiveStrategyProtocol } from '../strategy'
+import { loadPureEtfPolicy } from '../strategy'
 import { IsoDateSchema } from '../schemas'
 import { CandidateObservationStore } from './candidate-observation'
 import { nextEntryWindowReadiness, nextJevEntryWindowDueAt } from './entry-window'
 
-const policy = Result.getOrThrow(loadActiveStrategyProtocol())
+const policy = Result.getOrThrow(loadPureEtfPolicy())
 const calendar = (date: typeof IsoDateSchema.Type, close = '16:00') =>
   Schema.decodeUnknownSync(MarketCalendarObservationSchema)(
     Result.getOrThrow(
