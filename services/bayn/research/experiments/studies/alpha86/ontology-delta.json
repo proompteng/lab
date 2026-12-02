@@ -1,6 +1,6 @@
 {
   "schemaVersion": "bayn.ontology.knowledge-delta.v1",
-  "sourceCommit": "de8112f4c147eb63d86e0c3d17884bd348923f43",
+  "sourceCommit": "0cd4dec0be2502e7c7bb46a83511ff41e960fdcf",
   "verificationNote": "CUDA replay on L4, immutable input digest checks, 32 independent control-by-block checks and private bucket readback.",
   "referencedTables": [],
   "changes": [
@@ -10,7 +10,7 @@
       "description": "On paired historical four-equity momentum episodes, cutting exposure after a two-minute no-progress check reduced time-weighted inventory by 43\u201367% and lowered net results versus the fixed 15-minute bracket at both tested costs in every delay and visible-depth scenario.",
       "searchTerm": "research_experiments",
       "sources": [
-        "https://github.com/proompteng/lab/blob/main/services/bayn/research/experiments/studies/alpha86/report.md"
+        "https://github.com/proompteng/lab/blob/e32e4b5be2f9c969efca6b26cdb64d7e752f52ca/services/bayn/research/experiments/studies/alpha86/report.md"
       ]
     }
   ]
