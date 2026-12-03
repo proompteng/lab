@@ -308,6 +308,62 @@ it('joins the Pod owner UID and Argo member to current Kargo Freight by requeste
   expect(read).toHaveBeenCalledTimes(5)
 })
 
+it('follows namespaced runner owners and cluster-scoped node owners without opening unlisted APIs', async () => {
+  const pod = '/api/v1/namespaces/arc/pods/runner'
+  const runnerApi = '/apis/actions.github.com/v1alpha1/namespaces/arc'
+  const owner = (apiVersion: string, kind: string, name: string, uid: string) => ({
+    apiVersion,
+    kind,
+    name,
+    uid,
+    controller: true,
+  })
+  const actions = 'actions.github.com/v1alpha1'
+  const resource = (name: string, uid: string, parent?: ReturnType<typeof owner>) => ({
+    metadata: { namespace: 'arc', name, uid, ownerReferences: parent ? [parent] : [] },
+  })
+  const resources = new Map<string, unknown>([
+    [pod, resource('runner', 'pod-uid', owner(actions, 'EphemeralRunner', 'runner', 'runner-uid'))],
+    [
+      `${runnerApi}/ephemeralrunners/runner`,
+      resource('runner', 'runner-uid', owner(actions, 'EphemeralRunnerSet', 'runners', 'ephemeral-uid')),
+    ],
+    [
+      `${runnerApi}/ephemeralrunnersets/runners`,
+      resource('runners', 'ephemeral-uid', owner(actions, 'AutoscalingRunnerSet', 'scale-set', 'scale-uid')),
+    ],
+    [`${runnerApi}/autoscalingrunnersets/scale-set`, resource('scale-set', 'scale-uid')],
+    ['/api/v1/nodes/turin', { metadata: { name: 'turin', uid: 'node-uid' } }],
+    ['/apis/discovery.k8s.io/v1/namespaces/arc/endpointslices?limit=30', { metadata: {}, items: [] }],
+  ])
+  const read = vi.fn(async (path: string) => {
+    const value = resources.get(path)
+    if (!value) throw new Error(`Unexpected request ${path}`)
+    return value
+  })
+  const args = { resource: 'pods', namespace: 'arc', name: 'runner' }
+  const signal = new AbortController().signal
+  await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
+    chain: [
+      { resource: 'pods', owners: [{ apiVersion: actions, uid: 'runner-uid' }] },
+      { resource: 'ephemeralrunners', identity: { uid: 'runner-uid' } },
+      { resource: 'ephemeralrunnersets', identity: { uid: 'ephemeral-uid' } },
+      { resource: 'autoscalingrunnersets', identity: { uid: 'scale-uid' } },
+    ],
+  })
+
+  resources.set(pod, resource('runner', 'pod-uid', owner('v1', 'Node', 'turin', 'node-uid')))
+  await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
+    chain: [{ resource: 'pods' }, { resource: 'nodes', identity: { uid: 'node-uid' } }],
+  })
+
+  resources.set(pod, resource('runner', 'pod-uid', owner('v1', 'Secret', 'opaque', 'unlisted-uid')))
+  await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
+    chain: [{ resource: 'pods', owners: [{ apiVersion: 'v1', kind: 'Secret', uid: 'unlisted-uid' }] }],
+    owner_issue: 'owner_kind_unavailable',
+  })
+})
+
 it('reads Service backends across endpoint pages and ignores a stale Service owner', async () => {
   const namespace = 'jangar'
   const name = 'jangar-db-r'
