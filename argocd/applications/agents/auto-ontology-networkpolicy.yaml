@@ -9,6 +9,13 @@ spec:
   policyTypes: [Egress]
   egress:
     - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-observability-query
+      ports:
+        - port: 8080
+          protocol: TCP
+    - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: auto-ontology

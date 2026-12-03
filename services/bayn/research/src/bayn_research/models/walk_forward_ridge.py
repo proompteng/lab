@@ -149,6 +149,11 @@ class FittedPredictor:
     linear: Tensor
     hidden: tuple[Tensor, Tensor, Tensor] | None
 
+    def __post_init__(self) -> None:
+        # JSON restores these coefficients in row-major order. Keep the fitted path on
+        # the same GEMM layout so serialization does not change its rounding.
+        object.__setattr__(self, "linear", self.linear.contiguous())
+
     def predict(self, values: Tensor) -> Tensor:
         x = (values - self.mean) / self.scale
         pred = x @ self.linear + self.bias
@@ -188,7 +193,9 @@ def _fit(values: Tensor, labels: Tensor, spec: ModelSpec) -> FittedPredictor:
     bias = labels.mean(dim=0)
     y = labels - bias
     identity = torch.eye(x.shape[-1], dtype=x.dtype, device=x.device)
-    ridge = torch.linalg.solve(x.T @ x / len(x) + spec.l2 * identity, x.T @ y / len(x))
+    # JSON restores row-major coefficients. Keep the live fit's layout identical so
+    # GEMM does not choose a different accumulation order after checkpoint restore.
+    ridge = torch.linalg.solve(x.T @ x / len(x) + spec.l2 * identity, x.T @ y / len(x)).contiguous()
     if spec.family == "ridge":
         return FittedPredictor(mean, scale, bias, ridge, None)
 

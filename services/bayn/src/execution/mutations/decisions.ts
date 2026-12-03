@@ -1,5 +1,5 @@
 import { Result, Schema } from 'effect'
-import { getNextSnapshot, initialTransition } from 'xstate'
+import { getNextSnapshot, initialTransition, setup } from 'xstate'
 
 import {
   MutationOperation,
@@ -252,6 +252,53 @@ export const expiredEntryCancellationAdmissionIsCurrent = (
   )
 }
 
+type AuthorityEvent =
+  | { readonly type: 'SUBMIT'; readonly authority: MutationAuthoritySnapshot; readonly closeOnly: boolean }
+  | { readonly type: 'CANCEL'; readonly authority: MutationAuthoritySnapshot }
+
+export const mutationPermissionMachine = setup({
+  types: { events: {} as AuthorityEvent },
+  guards: {
+    observeCeiling: ({ event }) => event.authority.maximum !== Authority.Execution,
+    trading: ({ event: { authority } }) =>
+      authority.effective === Authority.Execution && authority.killState === KillState.Clear,
+    systemClose: ({ event }) =>
+      event.type === 'SUBMIT' &&
+      event.closeOnly &&
+      event.authority.effective === Authority.Observe &&
+      event.authority.killState === KillState.Active &&
+      isExecutionMandateRecoveryRestriction(event.authority.reason),
+    cancellation: ({ event: { authority } }) =>
+      authority.effective === Authority.Execution || authority.killState === KillState.Active,
+  },
+}).createMachine({
+  id: 'mutationPermission',
+  initial: 'Checking',
+  states: {
+    Checking: {
+      on: {
+        SUBMIT: [
+          { guard: 'observeCeiling', target: 'ReadOnly' },
+          { guard: 'trading', target: 'Trading' },
+          { guard: 'systemClose', target: 'RecoveryClose' },
+          { target: 'Halted' },
+        ],
+        CANCEL: [
+          { guard: 'observeCeiling', target: 'ReadOnly' },
+          { guard: 'cancellation', target: 'Cancellation' },
+          { target: 'ReadOnlyCancellation' },
+        ],
+      },
+    },
+    ReadOnly: { type: 'final' },
+    Trading: { type: 'final' },
+    RecoveryClose: { type: 'final' },
+    Halted: { type: 'final' },
+    Cancellation: { type: 'final' },
+    ReadOnlyCancellation: { type: 'final' },
+  },
+})
+
 export const decideMutationAuthority = (
   operation: MutationOperation,
   authority: MutationAuthoritySnapshot | undefined,
@@ -267,7 +314,10 @@ export const decideMutationAuthority = (
       }),
     )
   }
-  if (authority.maximum !== Authority.Execution) {
+  const event: AuthorityEvent =
+    operation === MutationOperation.Submit ? { type: 'SUBMIT', authority, closeOnly } : { type: 'CANCEL', authority }
+  const { value } = getNextSnapshot(mutationPermissionMachine, initialTransition(mutationPermissionMachine)[0], event)
+  if (value === 'ReadOnly') {
     return Result.fail(
       storeError({
         operation: storeOperation,
@@ -276,12 +326,7 @@ export const decideMutationAuthority = (
       }),
     )
   }
-  const ordinarySubmit = authority.effective === Authority.Execution && authority.killState === KillState.Clear
-  const boundedCloseSubmit =
-    closeOnly &&
-    (authority.effective === Authority.Execution || authority.effective === Authority.Observe) &&
-    (authority.killState === KillState.Clear || authority.killState === KillState.Active)
-  if (operation === MutationOperation.Submit && !ordinarySubmit && !boundedCloseSubmit) {
+  if (event.type === 'SUBMIT' && value !== 'Trading' && value !== 'RecoveryClose') {
     return Result.fail(
       storeError({
         operation: 'begin-submit',
@@ -290,11 +335,7 @@ export const decideMutationAuthority = (
       }),
     )
   }
-  if (
-    operation === MutationOperation.Cancel &&
-    authority.killState === KillState.Clear &&
-    authority.effective !== Authority.Execution
-  ) {
+  if (event.type === 'CANCEL' && value !== 'Cancellation') {
     return Result.fail(
       storeError({
         operation: 'begin-cancel',

@@ -124,6 +124,8 @@ apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: rook-cephfs
+  annotations:
+    argocd.argoproj.io/sync-options: Force=true,Replace=true
 provisioner: rook-ceph.cephfs.csi.ceph.com
 allowVolumeExpansion: true
 reclaimPolicy: Delete
@@ -131,6 +133,7 @@ volumeBindingMode: Immediate
 mountOptions:
   - noatime
   - ms_mode=crc
+  - read_from_replica=balance
 parameters:
   clusterID: rook-ceph
   fsName: cephfs

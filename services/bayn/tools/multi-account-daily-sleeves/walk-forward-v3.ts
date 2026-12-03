@@ -1,5 +1,5 @@
 import { withShyCarry, wholeShareCost } from '@/src/strategy/macro-etf-core/planner'
-import { asset, emptyWeights, universe } from '@/src/strategy/macro-etf-core/policy'
+import { asset, emptyWeights, parameters, universe } from '@/src/strategy/macro-etf-core/policy'
 import {
   cashV3PriceAt,
   cashV3Rules,
@@ -20,6 +20,14 @@ const micro = 1_000_000
 const bpsScale = 10_000n
 const carry = asset[cashV3Rules.carry]
 const allCarry = withShyCarry(emptyWeights())
+const overlayWindow = 20
+const overlayVolatility = 0.1
+const overlayDriftBand = 0.15
+
+type ResearchReplay = {
+  readonly volManaged?: boolean
+  readonly onOpenShares?: (date: string, shares: readonly (readonly bigint[])[]) => void
+}
 
 const marks = (frame: DailyFrame, side: 'open' | 'close'): Marks => ({
   date: frame.date,
@@ -40,12 +48,25 @@ const value = (shares: readonly bigint[], marks: Marks) =>
 const desiredShares = (weight: number, nav: bigint, marks: Marks, i: number) =>
   weight === 0 ? 0n : BigInt(Math.floor((weight * Number(nav)) / Number(priceAt(marks, i))))
 
-const targetsAtClose = (frozen: Weights, closes: readonly Marks[], f4Share: number) => {
-  const { f4, o1 } = computeCashV3Targets(frozen, closes, f4Share)
-  return [f4, o1]
+const targetsAtClose = (frozen: Weights, closes: readonly Marks[], f4Share: number, volManaged: boolean) => {
+  const { f4, o1, combined } = computeCashV3Targets(frozen, closes, f4Share)
+  if (!volManaged) return [f4, o1]
+
+  const completed = closes.slice(-overlayWindow - 1)
+  let squares = 0
+  for (let t = 1; t < completed.length; t++) {
+    const projected = combined.reduce((total, weight, i) => {
+      if (weight === 0) return total
+      return total + weight * (Number(priceAt(completed[t], i)) / Number(priceAt(completed[t - 1], i)) - 1)
+    }, 0)
+    squares += projected ** 2
+  }
+  const variance = (parameters.annualSessions * squares) / overlayWindow
+  const scale = variance > overlayVolatility ** 2 ? overlayVolatility ** 2 / variance : 1
+  return [f4, o1].map((target) => withShyCarry(target.map((weight) => weight * scale)))
 }
 
-const outsideBand = (book: Book, target: Weights, prior: Marks, nav: bigint) => {
+const outsideBand = (book: Book, target: Weights, prior: Marks, nav: bigint, band: number) => {
   let buys = 0
   let sells = 0
   for (const [i, weight] of target.entries()) {
@@ -54,7 +75,7 @@ const outsideBand = (book: Book, target: Weights, prior: Marks, nav: bigint) => 
     buys += Math.max(0, drift)
     sells += Math.max(0, -drift)
   }
-  return Math.max(buys, sells) >= cashV3Rules.driftBand
+  return Math.max(buys, sells) >= band
 }
 
 const sellOverweights = (book: Book, target: Weights, open: Marks, bps: Cost) => {
@@ -102,9 +123,16 @@ const buyUnderweights = (book: Book, target: Weights, open: Marks, bps: Cost) =>
 }
 
 /** Research fills only. A review sells at the next open, then buys at the following open on modeled T+1 cash. */
-export const replayCashV3 = (frames: readonly DailyFrame[], frozen: readonly DailySession[], bps: Cost) => {
+export const replayCashV3 = (
+  frames: readonly DailyFrame[],
+  frozen: readonly DailySession[],
+  bps: Cost,
+  research: ResearchReplay = {},
+) => {
   requireAlignedSessions(frames, frozen)
   const { firstO1OpenIndex, reviewSessions, covarianceSessions } = cashV3Rules
+  const volManaged = research.volManaged === true
+  const band = volManaged ? overlayDriftBand : cashV3Rules.driftBand
   const books: Book[] = [start.f4, start.o1].map((usd) => ({
     cash: BigInt(usd * micro),
     shares: universe.map(() => 0n),
@@ -124,9 +152,9 @@ export const replayCashV3 = (frames: readonly DailyFrame[], frozen: readonly Dai
     if (prior !== undefined && reviews.some(Boolean)) {
       if (f4 === undefined) throw new Error(`Missing frozen F4 signal before cash v3 review: ${frame.date}`)
       const nav = books.map((book) => book.cash + value(book.shares, prior))
-      const proposed = targetsAtClose(f4, closes, Number(nav[0]) / Number(nav[0] + nav[1]))
+      const proposed = targetsAtClose(f4, closes, Number(nav[0]) / Number(nav[0] + nav[1]), volManaged)
       targets = proposed.map((target, j) =>
-        reviews[j] && outsideBand(books[j], target, prior, nav[j]) ? target : undefined,
+        reviews[j] && outsideBand(books[j], target, prior, nav[j], band) ? target : undefined,
       )
     }
 
@@ -142,6 +170,10 @@ export const replayCashV3 = (frames: readonly DailyFrame[], frozen: readonly Dai
       if (book.cash < 0n || book.cash + gross <= 0n) throw new Error(`Unfunded cash v3 open: ${frame.date}`)
       openingGross = Math.max(openingGross, Number(gross) / Number(book.cash + gross))
     }
+    research.onOpenShares?.(
+      frame.date,
+      books.map(({ shares }) => shares.slice()),
+    )
     const close = marks(frame, 'close')
     closes.push(close)
     const nav = books.map((book) => Number(book.cash + value(book.shares, close)) / micro)

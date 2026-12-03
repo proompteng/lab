@@ -1,16 +1,44 @@
 adminUser: admin
 adminPassword: changeme
 grafana.ini:
+  server:
+    root_url: https://grafana.ide-newton.ts.net
   database:
     # Reduce reader/writer contention and bound retries for transient SQLite locks.
     wal: true
     query_retries: 5
   users:
     home_page: /d/ci-build-performance
+  auth:
+    login_maximum_inactive_lifetime_duration: 30d
+    login_maximum_lifetime_duration: 90d
+    oauth_allow_insecure_email_lookup: true
+  auth.generic_oauth:
+    enabled: true
+    name: proompteng
+    allow_sign_up: true
+    auto_login: false
+    scopes: openid profile email
+    auth_url: https://auth.proompteng.ai/realms/platform/protocol/openid-connect/auth
+    token_url: https://auth.proompteng.ai/realms/platform/protocol/openid-connect/token
+    api_url: https://auth.proompteng.ai/realms/platform/protocol/openid-connect/userinfo
+    role_attribute_path: "contains(realm_access.roles[*], 'platform-admin') && 'GrafanaAdmin' || 'Viewer'"
+    allow_assign_grafana_admin: true
+    use_pkce: true
+    use_refresh_token: true
   auth.anonymous:
     enabled: true
     org_name: Main Org.
     org_role: Viewer
+envValueFrom:
+  GF_AUTH_GENERIC_OAUTH_CLIENT_ID:
+    secretKeyRef:
+      name: grafana-oidc
+      key: client-id
+  GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET:
+    secretKeyRef:
+      name: grafana-oidc
+      key: client-secret
 replicas: 1
 image:
   tag: 13.3.2

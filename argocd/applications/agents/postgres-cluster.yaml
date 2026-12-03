@@ -13,6 +13,10 @@ spec:
       effective_cache_size: 3GB
       work_mem: 16MB
       wal_buffers: 16MB
+      wal_compression: lz4
+      max_wal_size: 4GB
+      checkpoint_timeout: 15min
+      checkpoint_completion_target: "0.9"
   instances: 1
   managed:
     roles:
@@ -24,6 +28,14 @@ spec:
         createrole: false
         passwordSecret:
           name: agents-audit-ro-db
+      - name: ci_audit_writer
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        passwordSecret:
+          name: agents-ci-audit-writer-db
   resources:
     requests:
       cpu: "2"

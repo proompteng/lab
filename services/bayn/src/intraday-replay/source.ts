@@ -4,6 +4,13 @@ import { NodeStream } from '@effect/platform-node'
 import { Cause, Data, Effect, Exit, FileSystem, Option, Pull, Result, Schema, Semaphore, Stream } from 'effect'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { cryptoMarketProfile } from '../jev/markets'
+import { ModeledAlphaWarmupSchema } from '../market-data/alpaca-history/modeled-alpha-warmup'
+import {
+  alpacaRestArrivalNormalization,
+  alpacaRestReplayReceiptVersion,
+  LegacyQuoteLotSizesSchema,
+  matchesLegacyQuoteLotSizes,
+} from '../market-data/alpaca-history/model'
 import { MarketSourcesSchema, marketSourceForTopic, type MarketSource } from '../market-data/streaming/raw-events'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import type { ObservedMarketValue } from '../market-data/streaming/projection'
@@ -16,7 +23,11 @@ import {
   type HistoricalMarketArrival,
   type HistoricalMarketCursor,
 } from '../market-data/streaming/historical'
-import { OriginalCaptureDeliverySchema, SimulatedSnapshotSourceSchema } from '../market-data/streaming/evidence-schema'
+import {
+  OriginalCaptureDeliverySchema,
+  SimulatedSnapshotSourceSchema,
+  type StreamingSnapshotEvidenceSchema,
+} from '../market-data/streaming/evidence-schema'
 import {
   NonNegativeIntegerSchema,
   PositiveIntegerSchema,
@@ -65,6 +76,28 @@ export class ReplaySourceFailure extends Data.TaggedError('ReplaySourceFailure')
 const fail = (message: string, cause?: unknown) => new ReplaySourceFailure({ message, cause })
 const partitionKey = (topic: string, partition: number) => `${topic}:${partition}`
 
+type NativeCut = Pick<typeof StreamingSnapshotEvidenceSchema.Type, 'bootstrap' | 'positions' | 'sequence'>
+
+const verifyNativeCut = (
+  bounds: ReadonlyMap<string, typeof SourcePositionSchema.Type>,
+  cursor: HistoricalMarketCursor,
+  cut: NativeCut,
+) => {
+  if (cursor.projection.sequence !== cut.sequence) return false
+  const starts = new Map(cut.bootstrap.partitions.map((p) => [partitionKey(p.topic, p.partition), p.startOffset]))
+  const checked = new Set<string>()
+  for (const position of cut.positions) {
+    const key = partitionKey(position.topic, position.partition)
+    const start = starts.get(key)
+    if (checked.has(key) || start === undefined || bounds.get(key)?.startOffset !== start) return false
+    checked.add(key)
+    const supplied = cursor.suppliedOffsets.get(key)
+    const next = supplied === undefined ? start : String(BigInt(supplied) + 1n)
+    if (position.offset !== next) return false
+  }
+  return checked.size === starts.size && checked.size > 0
+}
+
 const CapturedKafkaSourceReceiptSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.replay-source-capture.v2'),
   capturedAt: UtcInstantSchema,
@@ -107,7 +140,7 @@ export const BacktestSourceReceiptSchema = Schema.Union([
     positions: BacktestSourceManifestSchema.fields.positions,
   }),
   Schema.Struct({
-    schemaVersion: Schema.Literal('bayn.alpaca-rest-replay-receipt.v3'),
+    schemaVersion: Schema.Literal(alpacaRestReplayReceiptVersion),
     recordedAt: UtcInstantSchema,
     origin: StrictNonEmptyStringSchema,
     datasetId: Sha256Schema,
@@ -116,7 +149,9 @@ export const BacktestSourceReceiptSchema = Schema.Union([
     rawChunkHashes: Schema.Array(Sha256Schema).check(Schema.isMinLength(1), Schema.isUnique()),
     featureReceiptHash: Sha256Schema,
     sourceDataSha256: Sha256Schema,
-    normalization: Schema.Literal('bayn.alpaca-rest-arrivals.v2'),
+    normalization: Schema.Literal(alpacaRestArrivalNormalization),
+    legacyQuoteLotSizes: Schema.optionalKey(LegacyQuoteLotSizesSchema),
+    modeledAlphaWarmup: Schema.optionalKey(ModeledAlphaWarmupSchema),
     coordinates: Schema.Literal('virtual-topic-partition-zero-offset-order'),
     originalStreamAvailability: Schema.Literal('NOT_OBSERVED'),
     coverageStartMs: NonNegativeIntegerSchema,
@@ -143,7 +178,7 @@ export const validateBacktestSourceReceipt = (text: string, expectedHash: string
     )
       return yield* Result.fail(fail('Source capture must observe the complete export interval'))
     if (
-      value.schemaVersion === 'bayn.alpaca-rest-replay-receipt.v3' &&
+      value.schemaVersion === alpacaRestReplayReceiptVersion &&
       (value.acquiredSymbols.join(',') !== [...value.acquiredSymbols].sort().join(',') ||
         value.acquiredSymbols.some(
           (symbol) => !value.marketSources.some((source) => source.symbols.includes(symbol)),
@@ -157,6 +192,11 @@ export const validateBacktestSourceReceipt = (text: string, expectedHash: string
       return yield* Result.fail(
         fail('REST receipt must distinguish acquired symbols from unacquired strategy candidates'),
       )
+    if (
+      value.schemaVersion === alpacaRestReplayReceiptVersion &&
+      !matchesLegacyQuoteLotSizes(value.coverageStartMs, value.acquiredSymbols, value.legacyQuoteLotSizes)
+    )
+      return yield* Result.fail(fail('REST receipt quote lot sizes must match the acquired symbols and covered dates'))
     return { value, contentHash: expectedHash }
   })
 export type BacktestSourceReceipt = Result.Result.Success<ReturnType<typeof validateBacktestSourceReceipt>>
@@ -168,7 +208,7 @@ export const validateBacktestSourceCuts = (manifest: BacktestSourceManifest, cap
         ? 'original-capture'
         : capture.value.schemaVersion === 'bayn.replay-source-capture.v2'
           ? 'captured-kafka'
-          : capture.value.schemaVersion === 'bayn.alpaca-rest-replay-receipt.v3'
+          : capture.value.schemaVersion === alpacaRestReplayReceiptVersion
             ? 'alpaca-rest'
             : 'archive-reconstruction'
     if (manifest.transport !== expectedTransport)
@@ -505,16 +545,29 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
       atMs: number,
       publishBroker: boolean,
       readSource: <E>(work: Effect.Effect<void, E>) => Effect.Effect<void, E | ReplaySourceFailure>,
+      cut?: NativeCut,
     ) =>
       permit.withPermit(
         Effect.gen(function* () {
           if (advanceFailure !== undefined) return yield* advanceFailure
           if (!Number.isSafeInteger(atMs) || atMs < advancedToMs)
             return yield* fail('Source clock cannot move backwards')
+          if (cut !== undefined) {
+            const delivery = manifest.deliveryModel
+            if (
+              manifest.transport !== 'original-capture' ||
+              delivery.schemaVersion !== 'bayn.original-capture-arrivals.v1' ||
+              delivery.consumerEpoch !== cut.bootstrap.epoch ||
+              cut.sequence < cursor.projection.sequence ||
+              brokerObserver !== undefined
+            )
+              return yield* fail('Native cut requires its original epoch and an unpassed replay frontier')
+          }
           const next = pending[pendingIndex]
-          const consumesSource = !ended && (next === undefined || next.availableAtMs <= atMs)
+          const beforeCut = () => cut === undefined || cursor.projection.sequence < cut.sequence
+          const consumesSource = beforeCut() && !ended && (next === undefined || next.availableAtMs <= atMs)
           const consume = Effect.gen(function* () {
-            while (true) {
+            while (beforeCut()) {
               const next = yield* peek
               if (next === undefined || next.availableAtMs > atMs) break
               const previous = cursor.projection
@@ -534,6 +587,10 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
           })
           // Empty time advances do no fixture I/O. Broker deadline work still runs on the measured clock.
           yield* consumesSource ? readSource(consume) : consume
+          if (cut !== undefined && !verifyNativeCut(bounds, cursor, cut))
+            return yield* fail(
+              'Original arrivals do not reproduce the native projection sequence and partition offsets',
+            )
           if (publishBroker && brokerObserver !== undefined) yield* brokerObserver(atMs, null)
           advancedToMs = atMs
         }).pipe(
@@ -564,6 +621,7 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
       ),
       sourceRevision: Effect.sync(() => arrivalRevision),
       advanceTo: (atMs: number, readSource: Parameters<typeof advanceTo>[2]) => advanceTo(atMs, true, readSource),
+      advanceToNativeCut: (atMs: number, cut: NativeCut) => advanceTo(atMs, false, (work) => work, cut),
       observeBroker: (observer: NonNullable<typeof brokerObserver>) =>
         Effect.acquireRelease(
           Effect.gen(function* () {

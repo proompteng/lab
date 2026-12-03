@@ -24,7 +24,7 @@ import type {
   ControllerStatus,
   HeartbeatAuthoritySource,
   RuntimeAdapterStatus,
-} from './control-plane-status-contract'
+} from '@proompteng/agent-contracts'
 import { getLeaderElectionStatus, type LeaderElectionStatus } from './leader-election'
 import { getOrchestrationControllerHealth } from './orchestration-controller'
 import { resolveRuntimeServiceName } from './runtime-identity'
@@ -51,7 +51,7 @@ export type {
   ControllerStatus,
   HeartbeatAuthoritySource,
   RuntimeAdapterStatus,
-} from './control-plane-status-contract'
+} from '@proompteng/agent-contracts'
 
 export class AgentsControlPlaneStatusError extends Data.TaggedError('AgentsControlPlaneStatusError')<{
   readonly operation: string
@@ -112,7 +112,7 @@ export type AgentsControlPlaneStatusDependencies = {
   }) => Effect.Effect<ControlPlaneWatchReliability, AgentsControlPlaneStatusError>
 }
 
-export type AgentsControlPlaneStatusService = {
+type AgentsControlPlaneStatusService = {
   get: (
     input: GetAgentsControlPlaneStatusInput,
   ) => Effect.Effect<AgentsControlPlaneStatus, AgentsControlPlaneStatusError>
@@ -481,11 +481,6 @@ export const createAgentsControlPlaneStatusService = (
       })
     }),
 })
-
-export const AgentsControlPlaneStatusApiLive = Layer.succeed(
-  AgentsControlPlaneStatusApi,
-  createAgentsControlPlaneStatusService(),
-)
 
 export const makeAgentsControlPlaneStatusLayer = (deps: AgentsControlPlaneStatusDependencies = {}) =>
   Layer.succeed(AgentsControlPlaneStatusApi, createAgentsControlPlaneStatusService(deps))

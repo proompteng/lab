@@ -26,8 +26,6 @@ const parseUrl = (value: string, name: string, options: { allowClusterHttp?: boo
   return url
 }
 
-export type LinearMcpGatewayConfig = ReturnType<typeof resolveLinearMcpGatewayConfig>
-
 export const resolveLinearMcpGatewayConfig = (env: NodeJS.ProcessEnv = process.env) => ({
   port: parseInteger(env.LINEAR_MCP_GATEWAY_PORT, 8080, 'LINEAR_MCP_GATEWAY_PORT', 1, 65_535),
   namespace: env.LINEAR_MCP_NAMESPACE?.trim() || 'agents',

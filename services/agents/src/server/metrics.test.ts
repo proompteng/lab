@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   __private,
+  clearAgentsControllerGauges,
   configureAgentsMetricsSink,
   recordAgentQueueDepth,
   recordAgentRateLimitRejection,
@@ -9,6 +10,7 @@ import {
   recordAgentRunPhaseSnapshot,
   recordAgentRunTerminalMetrics,
   recordAgentRunUntouchedBacklog,
+  recordColabMcpToolCall,
   recordReconcileDurationMs,
   recordRunnerCompletion,
   recordSseConnection,
@@ -104,6 +106,63 @@ describe('Agents metrics', () => {
     recordAgentRunUntouchedBacklog(20, { namespace: 'synthesis' })
     recordAgentRunUntouchedBacklog(0, { namespace: 'synthesis' })
     expect(renderAgentsPrometheusMetrics()).toContain('agents_agentrun_untouched_backlog{namespace="synthesis"} 0\n')
+  })
+
+  it('exports current running ages as gauge buckets and drops stale observations', () => {
+    const active = (namespace: string, provider: string, upperBound: string) =>
+      `agents_agentrun_active_age_distribution{namespace="${namespace}",provider="${provider}",upper_bound="${upperBound}"}`
+    recordAgentRunPhaseSnapshot(
+      'agents',
+      [
+        { provider: 'codex', phase: 'Running', startedAtMs: now - 20_000 },
+        { provider: 'codex', phase: 'Running', startedAtMs: now - 29_000 },
+        { provider: 'codex', phase: 'Running', startedAtMs: now - 320_000 },
+        { provider: 'codex', phase: 'Running' },
+        { provider: 'codex', phase: 'Running', startedAtMs: now + 120_000 },
+        { provider: 'codex', phase: 'Queued', startedAtMs: now - 2000 },
+      ],
+      now,
+    )
+    recordAgentRunPhaseSnapshot('synthesis', [{ provider: 'google', phase: 'Running', startedAtMs: now }], now)
+
+    const rendered = renderAgentsPrometheusMetrics(now)
+    expect(rendered).toContain('# TYPE agents_agentrun_active_age_distribution gauge')
+    for (const [le, count] of [
+      ['10', 0],
+      ['30', 2],
+      ['300', 2],
+      ['600', 3],
+      ['+Inf', 3],
+    ] as const) {
+      expect(rendered).toContain(`${active('agents', 'codex', le)} ${count}\n`)
+    }
+    expect(rendered).toContain(`${active('synthesis', 'google', '+Inf')} 1\n`)
+
+    recordAgentRunPhaseSnapshot('agents', [], now)
+    const drained = renderAgentsPrometheusMetrics(now)
+    expect(drained).not.toContain(active('agents', 'codex', '+Inf'))
+    expect(drained).toContain(`${active('synthesis', 'google', '+Inf')} 1\n`)
+    clearAgentsControllerGauges()
+    expect(renderAgentsPrometheusMetrics(now)).not.toContain('agents_agentrun_active_age_distribution')
+  })
+
+  it('counts Colab outcomes by tool, status and allowlisted error code', () => {
+    recordColabMcpToolCall('create_runtime', 'tool_error', 'FAILED_PRECONDITION', 0)
+    recordColabMcpToolCall('create_runtime', 'tool_error', 'FAILED_PRECONDITION')
+    recordColabMcpToolCall('create_runtime', 'tool_error', 'FAILED_PRECONDITION')
+    recordColabMcpToolCall('create_runtime', 'rpc_error', 'DEADLINE_EXCEEDED')
+    recordColabMcpToolCall('list_runtimes', 'ok', 'NONE')
+    const rendered = renderAgentsPrometheusMetrics(now)
+    expect(rendered).toContain('# TYPE agents_colab_mcp_tool_calls_total counter')
+    expect(rendered).toContain(
+      'agents_colab_mcp_tool_calls_total{error_code="FAILED_PRECONDITION",status="tool_error",tool="create_runtime"} 2\n',
+    )
+    expect(rendered).toContain(
+      'agents_colab_mcp_tool_calls_total{error_code="DEADLINE_EXCEEDED",status="rpc_error",tool="create_runtime"} 1\n',
+    )
+    expect(rendered).toContain(
+      'agents_colab_mcp_tool_calls_total{error_code="NONE",status="ok",tool="list_runtimes"} 1\n',
+    )
   })
 
   it('aggregates completed-run telemetry without exposing run, pod or thread identifiers', () => {

@@ -44,6 +44,14 @@ test('one pending Bayn release can be replaced without cancelling an active publ
   expect(resolveGroup('workflow_dispatch', 'refs/heads/feature', sha)).not.toBe('bayn-build-push-main')
 })
 
+test('one image decision starts both validations and all platform preparations in parallel', () => {
+  for (const job of ['validation', 'broker-feed-validation', 'image', 'research-image', 'broker-feed-image']) {
+    const selected = workflow.jobs[job]
+    expect([selected.needs].flat()).toEqual(['changes'])
+    expect(selected.if).toBe("needs.changes.outputs.image == 'true'")
+  }
+})
+
 const runHistory = (id: number, sha: string, conclusion = 'success') => ({
   id,
   head_sha: sha,
@@ -175,6 +183,22 @@ test('offline research and docs do not publish when there are no unreleased imag
     history([runHistory(1, initial)])
     publisher(1, initial, 'success')
     expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+  })
+})
+
+test('experiment evidence does not publish a cohort or hide unreleased research commands', () => {
+  withRepository(({ initial, commit, history, publisher, plan }) => {
+    commit({
+      'services/bayn/research/experiments/ledger.jsonl': '{}\n',
+      'services/bayn/research/experiments/studies/alpha77/evidence-index.json': '{}\n',
+    })
+    history([runHistory(1, initial)])
+    publisher(1, initial, 'success')
+    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+
+    commit({ 'services/bayn/gepa/native.py': 'new packaged command' })
+    commit({ 'services/bayn/research/experiments/studies/alpha77/ontology-delta.json': '{}\n' })
+    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
   })
 })
 

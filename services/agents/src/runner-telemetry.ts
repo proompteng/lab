@@ -30,7 +30,7 @@ export const runnerQuotaSchema = z.object({
   secondary: quotaWindow.nullable(),
 })
 
-export const recentRunnerEventSchema = z.object({
+const recentRunnerEventSchema = z.object({
   at: timestamp,
   type: z.enum(['reasoning', 'tool']),
   text: z.string().max(400),
@@ -42,7 +42,7 @@ export const runnerDiffSchema = z.object({
   truncated: z.boolean(),
 })
 
-export const mcpToolCountSchema = z.object({
+const mcpToolCountSchema = z.object({
   server: identifier,
   calls: count,
   errors: count,

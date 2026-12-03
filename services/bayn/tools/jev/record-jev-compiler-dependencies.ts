@@ -67,7 +67,7 @@ await writeFile(
     compilerFiles: compilerDependencies.files(),
     applicationStrategyBinding: Result.getOrThrow(
       Result.flatMap(loadActiveStrategyProtocol(), (parameters) =>
-        makeResearchStrategyBinding({ engine: ResearchStrategyEngine.PureEtf, parameters }),
+        makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters }),
       ),
     ),
     compiledReplayStrategies: Result.getOrThrow(Result.flatMap(loadSharedJevProtocol(), nativeReplayStrategyManifest)),

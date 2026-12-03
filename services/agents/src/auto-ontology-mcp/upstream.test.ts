@@ -17,14 +17,14 @@ const ask = (response: Response) => upstreamWith(async () => response).askQuesti
 const sse = (body: string) => new Response(body, { headers: { 'content-type': 'text/event-stream' } })
 
 describe('Auto Ontology upstream limits', () => {
-  it('fails answerability at the shorter deadline when the frontend never sends headers', async () => {
+  it('uses the chat deadline for answerability checks when the frontend never sends headers', async () => {
     const fetch = vi.fn<FetchLike>(async (_, init) => {
       return new Promise<Response>((_, reject) => {
         init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
       })
     })
     await expect(
-      upstreamWith(fetch, 250, 25).checkAnswerable({ question: 'Count rows' }, signal),
+      upstreamWith(fetch, 25, 250).checkAnswerable({ question: 'Count rows' }, signal),
     ).rejects.toMatchObject({
       code: 'upstream_timeout',
       message: expect.stringContaining('waiting for headers (25ms)'),

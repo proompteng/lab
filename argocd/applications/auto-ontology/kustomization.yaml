@@ -12,6 +12,7 @@ configMapGenerator:
       - sql-routing.patch
       - non-reasoning-thinking.patch
       - entity-coverage-non-reasoning.patch
+      - glitchtip-postgres.py
   - name: auto-ontology-oauth-discovery
     files:
       - haproxy.cfg=oauth-discovery.cfg
@@ -28,7 +29,7 @@ patches:
   # Helm emits this Deployment without a namespace. Match the generated ConfigMap for hash rewriting.
   - target:
       kind: Deployment
-      name: auto-ontology
+      name: auto-ontology|ingestion
     patch: |-
       - op: add
         path: /metadata/namespace
@@ -83,3 +84,22 @@ replacements:
           name: auto-ontology
         fieldPaths:
           - spec.template.spec.initContainers.[name=copy-sql-runtime].image
+  - source:
+      kind: SealedSecret
+      name: auto-ontology-secrets
+      fieldPath: spec.template.data.DEFAULT_MODELS_MODEL
+    targets:
+      - select:
+          kind: Deployment
+          name: auto-ontology
+        fieldPaths:
+          - spec.template.metadata.annotations.[auto-ontology.proompteng.ai/default-models-model]
+        options:
+          create: true
+      - select:
+          kind: Deployment
+          name: ingestion
+        fieldPaths:
+          - spec.template.metadata.annotations.[auto-ontology.proompteng.ai/default-models-model]
+        options:
+          create: true

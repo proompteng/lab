@@ -3,7 +3,7 @@ import { Result } from 'effect'
 
 import { cryptoMaximumTakerFeeBps } from '../../broker/crypto-fees'
 import { intradayExecutionModel, retainedIntradayExecutionModel } from '../intraday-market'
-import { calculateSessionFees, equityTafRate } from './fees'
+import { calculateSessionFees, equityFeeScheduleAt } from './fees'
 
 const sale = [
   { symbol: 'AAPL', side: 'sell' as const, quantityAtoms: 1000_000_000_000n, notionalMicros: 100_000_000_000n },
@@ -36,6 +36,30 @@ test('retained fixed schedules reproduce original fees during the pause', () => 
   ).toBe(200000n)
 })
 
+test.each([
+  ['2023-02-26', 2_290_000n],
+  ['2023-02-27', 800_000n],
+  ['2023-12-05', 800_000n],
+])('2023 equity fees reproduce the documented session-date tariff %s', (at, secMicros) => {
+  const fees = Result.getOrThrow(
+    calculateSessionFees(sale, intradayExecutionModel, 1_000_000n, cryptoMaximumTakerFeeBps, at),
+  )
+  expect(fees).toMatchObject({ secMicros, tafMicros: 150_000n, catMicros: 0n })
+})
+
+test('2023 equity fees use the historical TAF cap and omit CAT from buys', () => {
+  const largeSell = { ...sale[0]!, quantityAtoms: 100_000_000_000_000n }
+  const fees = Result.getOrThrow(
+    calculateSessionFees([largeSell], intradayExecutionModel, 1_000_000n, cryptoMaximumTakerFeeBps, '2023-12-05'),
+  )
+  expect(fees.tafMicros).toBe(7_270_000n)
+  const buy = { ...largeSell, side: 'buy' as const }
+  const buyFees = Result.getOrThrow(
+    calculateSessionFees([buy], intradayExecutionModel, 1_000_000n, cryptoMaximumTakerFeeBps, '2023-12-05'),
+  )
+  expect(buyFees.totalMicros).toBe(0n)
+})
+
 test('mixed fills preserve capped equity fees and distinct crypto cash and coin debits', () => {
   const fees = Result.getOrThrow(
     calculateSessionFees(
@@ -62,9 +86,9 @@ test('mixed fills preserve capped equity fees and distinct crypto cash and coin 
   })
 })
 
-test.each(['2026-06-30', '2029-01-01', '2026-09-31', 'not-a-date'])(
+test.each(['2022-12-31', '2024-01-01', '2026-06-30', '2029-01-01', '2026-09-31', 'not-a-date'])(
   'unverified equity dates %s fail instead of inventing a tariff',
   (at) => {
-    expect(Result.isFailure(equityTafRate(intradayExecutionModel, at))).toBe(true)
+    expect(Result.isFailure(equityFeeScheduleAt(intradayExecutionModel, at))).toBe(true)
   },
 )

@@ -6,7 +6,7 @@ smoke() (
   temporary="$(mktemp -d)"
   trap 'rm -rf "$temporary"' EXIT
   test -x /usr/bin/env
-  for command in bun node codex python3 uv git gh jq rg apply_patch openssl uuidgen buf cargo rustc rustfmt clippy-driver cc cmake protoc initdb postgres spicedb agentrun-chromium; do
+  for command in bun node codex python3 uv ruff git gh jq rg apply_patch openssl uuidgen buf cargo rustc rustfmt clippy-driver cc cmake protoc initdb postgres spicedb agentrun-chromium; do
     command -v "$command" >/dev/null
   done
   /usr/bin/env node --version

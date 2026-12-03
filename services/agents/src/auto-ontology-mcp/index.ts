@@ -1,9 +1,11 @@
 import { createMcpRunIdentityVerifier } from '../server/mcp-run-identity'
 import { resolveAutoOntologyGatewayConfig } from './config'
+import { createObservabilityClient } from './observability'
 import { createAutoOntologyGatewayHandler, GATEWAY_NAME } from './server'
 import { createAutoOntologyUpstream } from './upstream'
 
 const config = resolveAutoOntologyGatewayConfig()
+const triageAccounts = { codex: config.expectedServiceAccount, google: 'google-triage-runner' }
 const server = Bun.serve({
   port: config.port,
   idleTimeout: Math.ceil(Math.max(config.upstream.chatTimeoutMs, config.upstream.timeoutMs * 2) / 1000) + 10,
@@ -13,12 +15,13 @@ const server = Bun.serve({
       namespace: config.namespace,
       audience: config.audience,
       serviceAccountsByProvider: {
-        codex: config.expectedServiceAccount,
-        google: 'google-triage-runner',
+        ...triageAccounts,
         anypi: 'anypi-auto-ontology-runner',
       },
     }),
     upstream: createAutoOntologyUpstream(config.upstream),
+    observability: createObservabilityClient(),
+    observabilityAccounts: new Set(Object.values(triageAccounts)),
     maxRequestBytes: config.maxRequestBytes,
     observeQuestionCall: (call) => console.log(JSON.stringify({ event: { type: 'auto_ontology_mcp_call', ...call } })),
   }),

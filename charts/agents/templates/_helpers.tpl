@@ -186,6 +186,14 @@ url
 {{- join "," $namespaces -}}
 {{- end -}}
 
+{{- define "agents.memoryMcpNamespaces" -}}
+{{- if .Values.memoryMcpGateway.namespaces -}}
+{{- join "," .Values.memoryMcpGateway.namespaces -}}
+{{- else -}}
+{{- include "agents.controllerNamespaces" . -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "agents.supportingNamespaces" -}}
 {{- $namespaces := .Values.supportingController.namespaces | default (list) -}}
 {{- if or (not $namespaces) (eq (len $namespaces) 0) -}}

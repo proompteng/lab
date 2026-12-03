@@ -448,6 +448,7 @@ export const readFinalExecutionRiskContext = (
   sql: PgClient.PgClient,
   accountId: string,
   observedAt: string,
+  replayOpeningPeakMicros?: string,
 ): Effect.Effect<FinalExecutionRiskContext, ReconciliationStoreError> =>
   runStore(
     'risk-context',
@@ -464,7 +465,7 @@ export const readFinalExecutionRiskContext = (
             AND (transaction.occurred_at AT TIME ZONE 'America/New_York')::date = boundary.trading_date
         ), '0') AS daily_traded_notional_micros,
         (
-          ${peakEquityQuery(sql, accountId, observedAt)}
+          ${peakEquityQuery(sql, accountId, observedAt, replayOpeningPeakMicros)}
         ) AS peak_equity_micros
         FROM boundary
       `.pipe(Effect.flatMap(decodeFinalExecutionRiskContext))
@@ -599,6 +600,7 @@ export const readReconciliationRiskContext = (
   accountId: string,
   reconciledAt: string,
   unknownMutationCount: number,
+  replayOpeningPeakMicros?: string,
 ): Effect.Effect<ReconciliationRiskContext, ReconciliationStoreError> =>
   runStore(
     'reconcile',
@@ -629,7 +631,7 @@ export const readReconciliationRiskContext = (
             ${firstSessionEquityQuery(sql, accountId, reconciledAt)}
           ) AS day_start_equity_micros,
           (
-            ${peakEquityQuery(sql, accountId, reconciledAt)}
+            ${peakEquityQuery(sql, accountId, reconciledAt, replayOpeningPeakMicros)}
           ) AS peak_equity_micros
         FROM boundary
         LEFT JOIN authority_state AS authority ON authority.singleton
@@ -672,6 +674,7 @@ export const makeReconciliation = (
   config: Pick<RuntimeConfig, 'tigerBeetle'>,
   writerFence: WriterFenceService,
   clock: DatabaseClock = postgresWallClock(sql),
+  replayOpeningPeakMicros?: string,
 ) => {
   const verifyAccountingHistory = makeAccountingHistoryVerifier(config.tigerBeetle.ledger)
 
@@ -987,6 +990,7 @@ export const makeReconciliation = (
           accountId,
           snapshot.reconciledAt,
           accounting.unknownMutationCount,
+          replayOpeningPeakMicros,
         ).pipe(withObservedStage('bayn.reconciliation.risk-context', { dependency: 'postgresql' }))
         return { reconciliation, metrics: comparison.metrics, accountingHash, riskContext }
       }),

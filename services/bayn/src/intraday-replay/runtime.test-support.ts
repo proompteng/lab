@@ -4,6 +4,7 @@ import { buildResearchMutationCycleDecision } from './decision-builder'
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { reproduceJevCandidateObservation } from '../jev/observation'
 import { makeRepeatedMomentumPolicy, repeatedMomentumStrategyIdentity } from '../strategy/repeated-momentum/policy'
+import { intradayAlphaStrategyIdentity, makePureEtfPolicy } from '../strategy/intraday-alpha/policy'
 import { RepeatedMomentumTargetSchema } from '../strategy/repeated-momentum/decision'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
 import { JevBatchPlanVersion } from '../jev/batch'
@@ -80,7 +81,8 @@ import { canonicalHashV1Result } from '../hash'
 import { baynTestPostgresUrl, baynTestTigerBeetleAddress } from '../test-environment.test-support'
 import { config as baseConfig, fixtureProtocol, fixtureRuntime } from '../testing/runtime-fixtures'
 import { makeJevStrategyRuntime } from '../strategy'
-import { makeEntryAblationRuntime, makeRepeatedMomentumRuntime } from './strategy'
+import { makeEntryAblationRuntime, makeIntradayAlphaRuntime, makeRepeatedMomentumRuntime } from './strategy'
+import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { entryAblationStrategyIdentity, makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { JevClient, JevError } from '../jev/client'
 import { nativeJevInference } from '../jev/native.test-support'
@@ -146,6 +148,7 @@ const runtimeScenarios = {
   fill: 2,
   'ablation-fill': 2,
   'momentum-fill': 1,
+  'pure-etf-sandbox-bootstrap': 1,
   'momentum-latency-valid': 1,
   'momentum-latency-expired': 2,
   'momentum-partial-exit-reentry': 1,
@@ -405,17 +408,25 @@ export const testReplayRuntime = registerRuntimeScenarios(
     const ablationIdentity = Result.getOrThrow(entryAblationStrategyIdentity(ablationParameters))
     const momentumParameters = makeRepeatedMomentumPolicy(protocol)
     const momentumIdentity = Result.getOrThrow(repeatedMomentumStrategyIdentity(momentumParameters))
-    const strategyRuntime = momentum
-      ? makeRepeatedMomentumRuntime(momentumParameters, {
+    const pureEtfBootstrap = scenario === 'pure-etf-sandbox-bootstrap'
+    const strategyRuntime = (() => {
+      if (pureEtfBootstrap) {
+        const parameters = makePureEtfPolicy(protocol)
+        const { strategy } = Result.getOrThrow(intradayAlphaStrategyIdentity(parameters))
+        return makeIntradayAlphaRuntime(parameters, { ...fixtureRuntime.provenance, strategy })
+      }
+      if (momentum)
+        return makeRepeatedMomentumRuntime(momentumParameters, {
           ...fixtureRuntime.provenance,
           strategy: momentumIdentity.strategy,
         })
-      : ablation
-        ? makeEntryAblationRuntime(ablationParameters, {
-            ...fixtureRuntime.provenance,
-            strategy: ablationIdentity.strategy,
-          })
-        : candidateRuntime
+      if (ablation)
+        return makeEntryAblationRuntime(ablationParameters, {
+          ...fixtureRuntime.provenance,
+          strategy: ablationIdentity.strategy,
+        })
+      return candidateRuntime
+    })()
     const closeAtMs = sessionCloseLifecycle
       ? Date.parse('2026-09-04T20:00:00Z') - protocol.flattenBeforeCloseMinutes * 60_000 + 2_000
       : Date.parse('2026-09-04T19:59:02Z')
@@ -884,6 +895,16 @@ export const testReplayRuntime = registerRuntimeScenarios(
           })),
         )
         const runtime = yield* createRuntime
+        if (pureEtfBootstrap) {
+          const generation = yield* runtime.store.authorityGeneration.readResearchAuthorityGeneration(
+            runtime.authorityGenerationHash,
+          )
+          const policy = Result.getOrThrow(
+            makeExecutionRiskPolicy(accountId, protocol.universe, BrokerEnvironment.Sandbox, true),
+          )
+          expect(generation?.riskPolicyHash).toBe(Result.getOrThrow(canonicalHashV1Result(policy)))
+          return { _tag: 'PureEtfSandbox' as const }
+        }
         const expectConsumedEntryWindowWait = (
           advance: typeof runtime.advance,
           terminalState: 'COMPLETED' | 'NO_TRADE' | 'BLOCKED',

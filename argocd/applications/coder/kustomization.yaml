@@ -4,6 +4,7 @@ resources:
   - postgres-upgrade-backup.yaml
   - server-upgrade-backup.yaml
   - coder-cluster.yaml
+  - coder-oidc-sealedsecret.yaml
   - github-token.yaml
   - rbac.yaml
   - ingressroute-coder-k8s-private.yaml

@@ -4,6 +4,7 @@ import { quantityToScalar } from '@kubernetes/client-node/dist/util.js'
 
 import {
   MEMORY_MCP_AUDIENCE,
+  MEMORY_ACCESS_ANNOTATION,
   MEMORY_MCP_MOUNT_PATH,
   MEMORY_MCP_SERVER,
   MEMORY_MCP_TOKEN_PATH,
@@ -223,6 +224,25 @@ const buildJobResources = (
   }
 }
 
+const isPositiveIntegerQuantity = (quantity: string | undefined) =>
+  typeof quantity === 'string' && /^[1-9]\d*$/.test(quantity.trim())
+
+const requestsNvidiaGpu = (resources: { requests?: Record<string, string>; limits?: Record<string, string> }) =>
+  isPositiveIntegerQuantity(resources.limits?.['nvidia.com/gpu']) ||
+  isPositiveIntegerQuantity(resources.requests?.['nvidia.com/gpu'])
+
+const ensureNvidiaGpuToleration = (tolerations: unknown[] | null) => {
+  const existing = tolerations ? [...tolerations] : []
+  const hasGpuToleration = existing.some((entry) => {
+    const record = asRecord(entry)
+    return record?.key === 'nvidia.com/gpu' && (record.effect === undefined || record.effect === 'NoSchedule')
+  })
+  if (!hasGpuToleration) {
+    existing.push({ effect: 'NoSchedule', key: 'nvidia.com/gpu', operator: 'Exists' })
+  }
+  return existing
+}
+
 const buildProviderSecretEnv = (providerSpec: Record<string, unknown>): EnvVar[] => {
   const secretEnv = resolveProviderSecretEnv(providerSpec)
   return secretEnv
@@ -307,8 +327,12 @@ export const buildRunSpec = (
   }
 }
 
-const buildVolumeSpecs = (workload: Record<string, unknown>) => {
-  const volumes = Array.isArray(workload.volumes) ? (workload.volumes as Record<string, unknown>[]) : []
+const buildVolumeSpecs = (workload: Record<string, unknown>, provider: Record<string, unknown>) => {
+  const providerVolumes = readNested(provider, ['spec', 'workload', 'volumes'])
+  const volumes = [
+    ...(Array.isArray(providerVolumes) ? providerVolumes : []),
+    ...(Array.isArray(workload.volumes) ? workload.volumes : []),
+  ]
   const volumeSpecs: Array<{ name: string; spec: Record<string, unknown> }> = []
   const volumeMounts: Array<Record<string, unknown>> = []
 
@@ -529,6 +553,7 @@ const buildCodexAppServerAdapterForRunner = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -569,7 +594,7 @@ const buildCodexAppServerAdapterForRunner = (
       bootstrapTimeoutMs,
       baseInstructions: renderedBaseInstructions,
       developerInstructions: renderOptionalString(codex.developerInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt) : prompt,
+      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
       goal: asRecord(codex.goal) ?? undefined,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
@@ -585,6 +610,7 @@ const buildAgyCliAdapterForRunner = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -610,7 +636,7 @@ const buildAgyCliAdapterForRunner = (
       disableSlashCommands: copyBoolean(agy.disableSlashCommands),
       settings,
       baseInstructions: renderOptionalString(agy.baseInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt) : prompt,
+      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
       adcAuth: copyBoolean(agy.adcAuth) ?? true,
@@ -632,6 +658,7 @@ const buildAgentRunnerSpec = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter)
@@ -818,8 +845,12 @@ export const submitJobRun = async (
   const binary = asString(providerSpec.binary) ?? '/usr/local/bin/agent-runner'
   const providerName = asString(readNested(provider, ['metadata', 'name'])) ?? ''
   const configuredMemoryUrl = process.env.AGENTS_MEMORY_MCP_URL?.trim()
+  const memoryReadOnly =
+    implementation.memoryReadOnly === true ||
+    readNested(agentRun, ['metadata', 'annotations', MEMORY_ACCESS_ANNOTATION]) === 'read-only'
+  const memoryAllowed = process.env.AGENTS_MEMORY_MCP_NAMESPACES?.split(',').some((name) => name.trim() === namespace)
   const memoryUrl =
-    configuredMemoryUrl && asString(readNested(agentRun, ['metadata', 'uid']))
+    configuredMemoryUrl && memoryAllowed && asString(readNested(agentRun, ['metadata', 'uid']))
       ? memoryMcpUrl(configuredMemoryUrl).href
       : undefined
   if (
@@ -866,14 +897,16 @@ export const submitJobRun = async (
     ? {
         ...baseRunSpec,
         mcpServers: { [MEMORY_MCP_SERVER]: memoryMcpDescriptor(memoryUrl) },
-        ...(adapterType === 'exec' && { prompt: withMemoryProtocol(resolveCodexPrompt({}, baseRunSpec, {})) }),
+        ...(adapterType === 'exec' && {
+          prompt: withMemoryProtocol(resolveCodexPrompt({}, baseRunSpec, {}), memoryReadOnly),
+        }),
       }
     : baseRunSpec
   const runSecrets = parseStringList(readNested(agentRun, ['spec', 'secrets']))
   const envFrom = runSecrets.map((name) => ({ secretRef: { name } }))
   const usesControllerAuthSecret = providerUsesControllerAuthSecret(provider)
   const authSecret = usesControllerAuthSecret ? resolveAuthSecretConfig() : null
-  const { volumeSpecs, volumeMounts } = buildVolumeSpecs(workload)
+  const { volumeSpecs, volumeMounts } = buildVolumeSpecs(workload, provider)
   const blockedSecrets = collectBlockedSecrets(
     [
       ...runSecrets,
@@ -931,6 +964,7 @@ export const submitJobRun = async (
         ...(options.systemPromptRef ? { systemPromptPath: '/workspace/.codex/system-prompt.txt' } : {}),
         systemPromptExpectedHash: options.systemPromptHash,
         memoryMcpUrl: memoryUrl,
+        memoryReadOnly,
       })
     : null
   const serviceAccount = resolveRunnerServiceAccount(runtimeConfig, provider)
@@ -982,12 +1016,20 @@ export const submitJobRun = async (
   const usesStandardRunner = workloadImage === runnerDefaultsConfig.defaultRunnerImage
   const runnerAdapterType = asString(readNested(agentRunnerSpec, ['adapter', 'type']))
   const usesManagedRunnerAdapter = runnerAdapterType === 'codex-app-server' || runnerAdapterType === 'agy-cli'
+  const explicitVcsPolicyNone = asString(readNested(agentRun, ['spec', 'vcsPolicy', 'mode'])) === 'none'
+  const effectiveVcsRepository =
+    asString(vcsContext?.repository) ??
+    (explicitVcsPolicyNone || asString(vcsContext?.mode) === 'none' ? null : asString(parameters.repository))
+  const effectiveVcsCloneBaseUrl =
+    asString(vcsContext?.cloneBaseUrl) ??
+    env.find((entry) => entry.name === 'VCS_CLONE_BASE_URL')?.value ??
+    'https://github.com'
   const usesStandardLabRunner =
     usesStandardRunner &&
     usesManagedRunnerAdapter &&
     swarm?.workspaceMode !== 'branch' &&
-    vcsContext?.repository === LAB_REPOSITORY &&
-    isGitHubCloneBaseUrl(asString(vcsContext.cloneBaseUrl))
+    effectiveVcsRepository === LAB_REPOSITORY &&
+    isGitHubCloneBaseUrl(effectiveVcsCloneBaseUrl)
   const nodeSelector =
     asRecord(runtimeConfig.nodeSelector) ??
     runnerDefaultsConfig.nodeSelector ??
@@ -1073,6 +1115,8 @@ export const submitJobRun = async (
   if (existingJobRef) return existingJobRef
 
   const resources = buildJobResources(workload, provider, runtimeConfig)
+  const usesNvidiaGpu = requestsNvidiaGpu(resources)
+  const effectiveTolerations = usesNvidiaGpu ? ensureNvidiaGpuToleration(tolerations) : tolerations
   const memoryLimit = resources.limits?.memory
   const memoryLimitBytes = usesStandardRunner ? resourceQuantityBytes(memoryLimit) : 0
   const tmpfs = (sizeGiB: number) => ({
@@ -1092,9 +1136,15 @@ export const submitJobRun = async (
   const diskScratch: string[] = []
 
   if (usesStandardRunner) {
+    const workspaceScratchGiB =
+      usesNvidiaGpu &&
+      useDiskScratch &&
+      resourceQuantityBytes(resources.limits?.['ephemeral-storage']) >= 48 * GIB_BYTES
+        ? 24
+        : 16
     const declaredMounts = [...volumeMounts, ...(vcsRuntime?.volumeMounts ?? [])]
     for (const [suffix, mountPath, sizeGiB] of [
-      ['scratch-workspace', '/workspace', 16],
+      ['scratch-workspace', '/workspace', workspaceScratchGiB],
       ['scratch-tmp', '/tmp', 6],
       ['scratch-bun-cache', '/opt/bun/install/cache', 8],
     ] as const) {
@@ -1361,6 +1411,24 @@ export const submitJobRun = async (
   }
 
   const sharedCacheHostPath = runnerDefaultsConfig.sharedCacheHostPath
+  const cacheEnv: EnvVar[] = []
+  const packageCache = '/var/cache/agents-runner'
+  if (
+    usesStandardRunner &&
+    resourceQuantityBytes(resources.requests?.['ephemeral-storage']) >= 8 * GIB_BYTES &&
+    resourceQuantityBytes(resources.limits?.['ephemeral-storage']) >= 48 * GIB_BYTES &&
+    !hasVolumeMountAtPath([...volumeMounts, ...configVolumeMounts], packageCache)
+  ) {
+    const name = makeName(runName, 'package-cache')
+    volumes.push({ name, spec: { emptyDir: { sizeLimit: '8Gi' } } })
+    volumeMounts.push({ name, mountPath: packageCache })
+    cacheEnv.push(
+      { name: 'UV_CACHE_DIR', value: `${packageCache}/uv` },
+      { name: 'PIP_CACHE_DIR', value: `${packageCache}/pip` },
+      { name: 'HF_HOME', value: `${packageCache}/hf` },
+      { name: 'BAYN_RESEARCH_CACHE_DIR', value: `${packageCache}/bayn` },
+    )
+  }
   if (sharedCacheHostPath && usesStandardLabRunner) {
     const name = makeName(runName, 'shared-workspace-cache')
     if (
@@ -1371,6 +1439,7 @@ export const submitJobRun = async (
       // On nodes without the refresher, kubelet can mount an empty cache instead of blocking the Job.
       volumes.push({ name, spec: { hostPath: { path: sharedCacheHostPath, type: 'DirectoryOrCreate' } } })
       volumeMounts.push({ name, mountPath: SHARED_WORKSPACE_CACHE_MOUNT_PATH, readOnly: true })
+      cacheEnv.push({ name: 'BAYN_RESEARCH_SHARED_CACHE_DIR', value: `${SHARED_WORKSPACE_CACHE_MOUNT_PATH}/bayn` })
     }
   }
 
@@ -1395,6 +1464,15 @@ export const submitJobRun = async (
     : []
   const ephemeralLimit = resourceQuantityBytes(resources.limits?.['ephemeral-storage'])
   const otlpEndpoint = process.env.AGENTS_CODEX_RUNNER_OTLP_ENDPOINT?.trim()
+  const tracePodEnv: EnvVar[] =
+    runnerAdapterType === 'codex-app-server' && usesStandardRunner
+      ? [
+          { name: 'AGENTS_POD_NAMESPACE', valueFrom: { fieldRef: { fieldPath: 'metadata.namespace' } } },
+          { name: 'AGENTS_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+          { name: 'AGENTS_POD_UID', valueFrom: { fieldRef: { fieldPath: 'metadata.uid' } } },
+        ]
+      : []
+  const tracePodEnvNames = new Set(tracePodEnv.map(({ name }) => name))
   const trajectoryEnv: EnvVar[] =
     runnerAdapterType === 'codex-app-server'
       ? (
@@ -1425,9 +1503,11 @@ export const submitJobRun = async (
           ...runIdentityEnv,
           ...trajectoryEnv,
           ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
-          ...env,
+          ...cacheEnv.filter((entry) => !providerEnvNames.has(entry.name)),
+          ...env.filter(({ name }) => !tracePodEnvNames.has(name)),
           ...steeringEnv,
-          ...swarmEnv,
+          ...swarmEnv.filter(({ name }) => !tracePodEnvNames.has(name)),
+          ...tracePodEnv,
           ...(systemPromptRef
             ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }]
             : []),
@@ -1448,11 +1528,14 @@ export const submitJobRun = async (
     volumes: volumes.map((volume) => ({ name: volume.name, ...volume.spec })),
   }
 
+  if (usesNvidiaGpu) {
+    jobPodSpec.runtimeClassName = 'nvidia'
+  }
   if (nodeSelector && Object.keys(nodeSelector).length > 0) {
     jobPodSpec.nodeSelector = nodeSelector
   }
-  if (tolerations && tolerations.length > 0) {
-    jobPodSpec.tolerations = tolerations
+  if (effectiveTolerations && effectiveTolerations.length > 0) {
+    jobPodSpec.tolerations = effectiveTolerations
   }
   if (topologySpreadConstraints && topologySpreadConstraints.length > 0) {
     jobPodSpec.topologySpreadConstraints = topologySpreadConstraints
@@ -1483,6 +1566,7 @@ export const submitJobRun = async (
       labels: mergedLabels,
       annotations: {
         [AGENT_RUN_SPEC_HASH_ANNOTATION]: acceptanceSpecHash,
+        ...(memoryReadOnly ? { [MEMORY_ACCESS_ANNOTATION]: 'read-only' } : {}),
       },
       ...(runUid
         ? {

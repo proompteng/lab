@@ -67,7 +67,7 @@ it('retains the OSD memory and scrub profile rollout annotation', () => {
   expect(kustomization).toContain('kind: CephCluster')
   expect(kustomization).toContain('name: rook-ceph')
   expect(rolloutPatch).toContain('spec:\n  annotations:\n    osd:')
-  expect(rolloutPatch).toContain('ops.proompteng.ai/osd-config-revision: osd-ram-48g-scrub2-v1')
+  expect(rolloutPatch).toContain('ops.proompteng.ai/osd-config-revision: osd-discard-bg2-shards3-v1')
   expect(YAML.parse(rolloutPatch)).not.toHaveProperty([
     'metadata',
     'annotations',
@@ -77,19 +77,47 @@ it('retains the OSD memory and scrub profile rollout annotation', () => {
 
 it('protects clients while allowing all-day scrub progress without overcommitting mClock', () => {
   const values = YAML.parse(readFileSync(join(repoRoot, 'argocd/applications/rook-ceph/cluster-values.yaml'), 'utf8'))
+  const csiAddonsConfig = YAML.parse(
+    readFileSync(join(repoRoot, 'argocd/applications/rook-ceph/csi-addons/csi-addons-config.yaml'), 'utf8'),
+  )
   const osd: Record<string, string> = values.cephClusterSpec.cephConfig.osd
+  const rgw: Record<string, string> = values.cephClusterSpec.cephConfig.rgw
 
   expect(osd.osd_mclock_profile).toBe('high_client_ops')
   expect(osd.osd_scrub_begin_hour).toBe('0')
   expect(osd.osd_scrub_end_hour).toBe('0')
   expect(osd.osd_max_scrubs).toBe('2')
   expect(osd.osd_memory_target).toBe('51539607552')
+  expect(osd.bdev_enable_discard).toBe('true')
+  expect(osd.bdev_async_discard_threads).toBe('1')
+  expect(osd.bluestore_rocksdb_options_annex).toBe('max_background_jobs=2')
+  expect(osd.bluestore_cache_kv_onode_ratio).toBe('0.10')
+  expect(osd.osd_op_num_shards_hdd).toBe('3')
+  expect(osd.osd_op_num_threads_per_shard_hdd).toBe('2')
+  expect(osd.ms_async_op_threads).toBe('5')
   expect(osd.rocksdb_pin_l0_filter_and_index_blocks_in_cache).toBe('true')
   expect(osd.rocksdb_cache_index_and_filter_blocks_with_high_priority).toBe('true')
   expect(osd.osd_scrub_chunk_min).toBe('5')
   expect(osd.osd_scrub_chunk_max).toBe('5')
   expect(osd.osd_deep_scrub_stride).toBe('4194304')
   expect(osd).not.toHaveProperty('osd_scrub_sleep')
+  expect(csiAddonsConfig.data).toMatchObject({
+    'reclaim-space-timeout': '20m',
+    'max-concurrent-reconciles': '4',
+    'cronjob-stagger-window': '12',
+  })
+  expect(rgw.rgw_cache_lru_size).toBe('200000')
+  expect(rgw.rgw_thread_pool_size).toBe('256')
+  expect(rgw.rgw_log_nonexistent_bucket).toBe('false')
+  expect(rgw.rgw_override_bucket_index_max_shards).toBe('32')
+  expect(values.cephObjectStores[0].spec.metadataPool.parameters).toMatchObject({ pg_num_min: '16' })
+  expect(values.cephObjectStores[0].spec.dataPool.parameters).toMatchObject({
+    bulk: 'true',
+    pg_num_min: '128',
+    compression_mode: 'aggressive',
+    compression_algorithm: 'lz4',
+  })
+  expect(values.cephObjectStores[0].spec.gateway.rgwConfig.rgw_override_bucket_index_max_shards).toBe('32')
   // The built-in profile owns all scheduler shares; retained custom overrides prevent the migration.
   expect(Object.keys(osd).filter((key) => key.startsWith('osd_mclock_scheduler_'))).toEqual([])
 })

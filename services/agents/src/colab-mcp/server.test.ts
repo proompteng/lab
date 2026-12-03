@@ -6,14 +6,15 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js'
 import { CallToolResultSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 
 import { McpRunIdentityError } from '../server/mcp-run-identity'
+import { __private } from '../server/metrics'
 import { connectColabBridge } from './bridge'
 import { resolveColabGatewayConfig } from './config'
 import { createColabTokenProvider } from './oauth'
 import { ownerPrefix } from './policy'
-import { createColabGatewayHandler } from './server'
+import { COLAB_MAX_REQUEST_BYTES, createColabGatewayHandler } from './server'
 import { COLAB_TOOLS, createColabUpstream } from './upstream'
 
 const identity = {
@@ -30,6 +31,7 @@ const recreatedRunCaller = `${identity.namespace}/${identity.agentRun}/recreated
 const recreatedRunPrefix = ownerPrefix(recreatedRunCaller)
 const ownedRuntime = (suffix: string, prefix = runPrefix) => `runtimes/${prefix}${suffix}`
 const url = new URL('http://agents-colab-mcp-gateway.agents.svc.cluster.local:8080/mcp')
+const metricsUrl = new URL('/metrics', url)
 const toolResult = (structuredContent: Record<string, unknown>): CallToolResult => ({ content: [], structuredContent })
 type GoogleRequest = {
   id: string
@@ -38,7 +40,7 @@ type GoogleRequest = {
 }
 
 const fixture = (
-  options: { credentials?: boolean; callTool?: (rpc: GoogleRequest) => Promise<CallToolResult> } = {},
+  options: { credentials?: boolean; callTool?: (rpc: GoogleRequest) => Promise<CallToolResult | Response> } = {},
 ) => {
   let projectedToken = 'projected-runner-token'
   const readAdc = vi.fn(async () => {
@@ -76,6 +78,7 @@ const fixture = (
       )
     }
     const result = options.callTool ? await options.callTool(rpc) : toolResult({ stdout: '42\n' })
+    if (result instanceof Response) return result
     if (rpc.params.name === 'execute_code') {
       const envelope = JSON.stringify(response(result), null, 2)
         .split('\n')
@@ -116,6 +119,7 @@ const fixture = (
     )
   return {
     handle,
+    getMetrics: async () => (await handle(new Request(metricsUrl))).text(),
     rpc,
     call: async (name: string, args = {}, token = projectedToken) =>
       (await rpc('tools/call', { name, arguments: args }, token)).json(),
@@ -129,8 +133,10 @@ const fixture = (
   }
 }
 
+afterEach(__private.resetMetricsForTest)
+
 it('proxies discovery and JSON/SSE tool results with only approved tools and redacted audit fields', async () => {
-  const { rpc, call, google, exchange, audit } = fixture()
+  const { rpc, call, google, exchange, audit, getMetrics } = fixture()
   const initialize = await rpc('initialize', {
     protocolVersion: '2025-06-18',
     clientInfo: { name: 'test-client', version: '1' },
@@ -157,12 +163,19 @@ it('proxies discovery and JSON/SSE tool results with only approved tools and red
     ...identity,
     tool: 'execute_code',
     status: 'ok',
+    errorCode: 'NONE',
     durationMs: expect.any(Number),
   })
   expect(JSON.stringify(audit.mock.calls)).not.toMatch(/private notebook|access-token|adc-secret|stdout/)
   expect(await call('unexpected_new_tool')).toMatchObject({ error: { code: -32602 } })
   expect((await rpc('tools/call', { name: 'execute_code' }, 'wrong-audience-token')).status).toBe(401)
   expect(google).toHaveBeenCalledTimes(4)
+  const metrics = await getMetrics()
+  expect(metrics).toContain('agents_colab_mcp_tool_calls_total{error_code="NONE",status="ok",tool="execute_code"} 1\n')
+  expect(metrics).toContain(
+    'agents_colab_mcp_tool_calls_total{error_code="INVALID_ARGUMENT",status="invalid_params",tool="tools/call"} 1\n',
+  )
+  expect(metrics).not.toMatch(/unexpected_new_tool|example-run|projected-runner-token/)
 })
 
 it('stays reachable without ADC, and fails closed before any backend tool or OAuth request', async () => {
@@ -179,7 +192,8 @@ it('stays reachable without ADC, and fails closed before any backend tool or OAu
   expect(audit).toHaveBeenLastCalledWith({
     ...identity,
     tool: 'create_runtime',
-    status: 'colab_credentials_unavailable',
+    status: 'rpc_error',
+    errorCode: 'UNAUTHENTICATED',
     durationMs: expect.any(Number),
   })
   expect((await rpc('tools/list')).status).toBe(200)
@@ -192,6 +206,104 @@ const fourRuntimes = () => [
   { name: 'runtimes/personal-three' },
   { name: 'runtimes/personal-four' },
 ]
+
+const privateProxy = 'https://private-proxy.example/?token=never-log'
+it.each([
+  ['FAILED_PRECONDITION', JSON.stringify({ error: { status: 'FAILED_PRECONDITION', message: privateProxy } })],
+  ['FAILED_PRECONDITION', `No available backend with accelerator L4 at ${privateProxy}`],
+  ['RESOURCE_EXHAUSTED', JSON.stringify({ status: 'RESOURCE_EXHAUSTED', message: privateProxy })],
+  ['DEADLINE_EXCEEDED', `Google returned DEADLINE_EXCEEDED: ${privateProxy}`],
+  ['UPSTREAM_ERROR', JSON.stringify({ error: { status: privateProxy } })],
+])('audits only the bounded Colab tool error code %s', async (errorCode, text) => {
+  const { call, audit, getMetrics } = fixture({
+    callTool: async ({ params }) =>
+      params.name === 'list_runtimes'
+        ? toolResult({ runtimes: [] })
+        : {
+            isError: true,
+            content: [{ type: 'text', text }],
+          },
+  })
+  const series = `agents_colab_mcp_tool_calls_total{error_code="${errorCode}",status="tool_error",tool="create_runtime"}`
+  expect(await getMetrics()).toContain(`${series} 0\n`)
+  expect(await call('create_runtime', { runtime: {} })).toMatchObject({ result: { isError: true } })
+  expect(audit).toHaveBeenLastCalledWith({
+    ...identity,
+    tool: 'create_runtime',
+    status: 'tool_error',
+    errorCode,
+    durationMs: expect.any(Number),
+  })
+  expect(JSON.stringify(audit.mock.calls)).not.toMatch(/private-proxy|never-log/)
+  const metrics = await getMetrics()
+  expect(metrics).toContain(`${series} 1\n`)
+  expect(metrics).not.toMatch(/private-proxy|never-log/)
+})
+
+it.each([
+  [401, 'UNAUTHENTICATED', 'colab_upstream_error'],
+  [429, 'RATE_LIMITED', 'colab_upstream_error'],
+  [504, 'DEADLINE_EXCEEDED', 'colab_runtime_creation_unconfirmed'],
+  [502, 'UPSTREAM_ERROR', 'colab_runtime_creation_unconfirmed'],
+])('records HTTP %i as %s without changing create reservation semantics', async (httpStatus, errorCode, rpcCode) => {
+  const { call, audit, getMetrics } = fixture({
+    callTool: async ({ params }) =>
+      params.name === 'list_runtimes'
+        ? toolResult({ runtimes: [] })
+        : new Response(privateProxy, { status: httpStatus }),
+  })
+  await expect(call('create_runtime', { runtime: {} })).resolves.toMatchObject({
+    error: { data: { code: rpcCode, errorCode } },
+  })
+  expect(audit).toHaveBeenLastCalledWith(
+    expect.objectContaining({ tool: 'create_runtime', status: 'rpc_error', errorCode }),
+  )
+  const metrics = await getMetrics()
+  expect(metrics).toContain(
+    `agents_colab_mcp_tool_calls_total{error_code="${errorCode}",status="rpc_error",tool="create_runtime"} 1\n`,
+  )
+  expect(JSON.stringify(audit.mock.calls) + metrics).not.toContain(privateProxy)
+})
+
+it('accepts multi-megabyte execute_code payloads up to 4 MiB and rejects payloads above 4 MiB with 413', async () => {
+  const { rpc } = fixture({
+    callTool: async ({ params }) => {
+      if (params.name === 'execute_code') return toolResult({ stdout: 'ok\n' })
+      return toolResult({ runtimes: [] })
+    },
+  })
+  const send = (codeBytes: number) =>
+    rpc('tools/call', {
+      name: 'execute_code',
+      arguments: { session: `${ownedRuntime('gpu')}/sessions/s1`, code: 'a'.repeat(codeBytes) },
+    })
+
+  const accepted = await send(1024 * 1024)
+  expect(accepted.status).toBe(200)
+  await expect(accepted.json()).resolves.toMatchObject({ result: { structuredContent: { stdout: 'ok\n' } } })
+
+  const rejected = await send(COLAB_MAX_REQUEST_BYTES + 1024)
+  expect(rejected.status).toBe(413)
+  await expect(rejected.json()).resolves.toEqual({ error: 'request_too_large' })
+})
+
+it('keeps the Google quota code when the HTTP error has a structured body', async () => {
+  const { call, audit, getMetrics } = fixture({
+    callTool: async ({ params }) =>
+      params.name === 'list_runtimes'
+        ? toolResult({ runtimes: [] })
+        : Response.json({ error: { status: 'RESOURCE_EXHAUSTED', message: privateProxy } }, { status: 429 }),
+  })
+  expect(await call('create_runtime', { runtime: {} })).toMatchObject({
+    error: { data: { code: 'colab_upstream_error' } },
+  })
+  expect(audit).toHaveBeenLastCalledWith(
+    expect.objectContaining({ tool: 'create_runtime', status: 'rpc_error', errorCode: 'RESOURCE_EXHAUSTED' }),
+  )
+  expect(await getMetrics()).toContain(
+    'agents_colab_mcp_tool_calls_total{error_code="RESOURCE_EXHAUSTED",status="rpc_error",tool="create_runtime"} 1\n',
+  )
+})
 const runtimeLimit = { error: { data: { code: 'colab_runtime_limit_reached' } } }
 const runtimeAlreadyReserved = { error: { data: { code: 'colab_runtime_already_reserved' } } }
 const runtimeForbidden = { error: { data: { code: 'colab_runtime_forbidden' } } }

@@ -3,6 +3,7 @@ import { Result, Schema } from 'effect'
 import { canonicalHashV1Result } from '../hash'
 import { preparedAlphaBaselineFixture } from '../observe-composition/alpha-baseline-preparation.test-support'
 import type { IntradayAlphaObservation } from '../strategy/intraday-alpha/observation'
+import { isPureEtfPolicy, type IntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
 import {
   derivePreparedAlphaBaselineSources,
   type PreparedAlphaBaselineSource,
@@ -11,15 +12,18 @@ import { makeResearchStrategyBinding, ResearchStrategyEngine } from '../system-a
 import { PreparedReplayAlphaObservationSchema } from './alpha-report'
 
 /** Synthetic, unqualified preparation and witness; never an operational source acquisition. */
-export const preparedReplayAlphaBaselineFixture = (availableAt = '2026-09-04T12:01:04.000Z') => {
-  const record = preparedAlphaBaselineFixture()
-  const { policy } = record.payload
-  if (policy.schemaVersion !== 'bayn.intraday-alpha-policy.v2') throw new Error('Expected retained v2 fixture')
+export const preparedReplayAlphaBaselineFixture = (
+  availableAt = '2026-09-04T12:01:04.000Z',
+  policy?: IntradayAlphaPolicy,
+) => {
+  const record = preparedAlphaBaselineFixture(undefined, policy)
+  const parameters = record.payload.policy
   const binding = Result.getOrThrow(
-    makeResearchStrategyBinding({
-      engine: ResearchStrategyEngine.IntradayAlpha,
-      parameters: policy,
-    }),
+    makeResearchStrategyBinding(
+      isPureEtfPolicy(parameters)
+        ? { engine: ResearchStrategyEngine.PureEtf, parameters }
+        : { engine: ResearchStrategyEngine.IntradayAlpha, parameters },
+    ),
   )
   const sources = Result.getOrThrow(
     derivePreparedAlphaBaselineSources({

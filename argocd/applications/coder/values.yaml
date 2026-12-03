@@ -2,10 +2,34 @@ coder:
   coder:
     replicaCount: 1
     image:
-      tag: v2.38.10@sha256:f94f80a3bcc002b9a4e32b551d18e5331a0b9c936e0663412e8a9894339e94cf
+      tag: v2.39.5@sha256:40fade40473a8a143d762f8ba0be07c0239be9932651f22046c0c0b21800552d
     env:
       - name: CODER_ACCESS_URL
         value: "https://coder.proompteng.ai"
+      - name: CODER_SESSION_DURATION
+        value: "720h"
+      - name: CODER_DEFAULT_OAUTH_REFRESH_LIFETIME
+        value: "2160h"
+      - name: CODER_OIDC_ISSUER_URL
+        value: "https://auth.proompteng.ai/realms/platform"
+      - name: CODER_OIDC_CLIENT_ID
+        valueFrom:
+          secretKeyRef:
+            name: coder-oidc
+            key: client-id
+      - name: CODER_OIDC_CLIENT_SECRET
+        valueFrom:
+          secretKeyRef:
+            name: coder-oidc
+            key: client-secret
+      - name: CODER_OIDC_SIGN_IN_TEXT
+        value: "Sign in with proompteng"
+      - name: CODER_OIDC_SCOPES
+        value: "openid,profile,email"
+      - name: CODER_OIDC_EMAIL_DOMAIN
+        value: "proompteng.ai"
+      - name: CODER_OIDC_ALLOW_SIGNUPS
+        value: "true"
       - name: CODER_PG_CONNECTION_URL
         valueFrom:
           secretKeyRef:
