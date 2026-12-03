@@ -157,7 +157,8 @@ class Projection:
     inverse_vol: Tensor  # zero for ineligible stocks
     basis: Tensor  # orthonormal basis in inverse-vol risk space
 
-    def weights(self, score: Tensor, rows: slice = slice(None)) -> Tensor:
+    def weights(self, score: Tensor, rows: slice | None = None) -> Tensor:
+        rows = slice(None) if rows is None else rows
         q, inv = self.basis[rows], self.inverse_vol[rows]
         raw = score.to(q.dtype).unsqueeze(-1)
         neutral = (raw - q @ (q.transpose(1, 2) @ raw)).squeeze(-1) * inv

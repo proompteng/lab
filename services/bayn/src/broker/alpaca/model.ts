@@ -147,6 +147,11 @@ export enum AssetStatus {
   Inactive = 'inactive',
 }
 
+export enum AssetBorrowStatus {
+  EasyToBorrow = 'easy_to_borrow',
+  HardToBorrow = 'hard_to_borrow',
+}
+
 export type AssetObservationExchange = Exclude<AssetExchange, AssetExchange.Empty>
 
 export enum PositionSide {
@@ -604,11 +609,16 @@ export const AssetResponseSchema = Schema.Struct({
   fractionable: Schema.Boolean,
   marginable: Schema.optionalKey(Schema.Boolean),
   shortable: Schema.optionalKey(Schema.Boolean),
-  easy_to_borrow: Schema.optionalKey(Schema.Boolean),
+  borrow_status: Schema.optionalKey(Schema.NullOr(Schema.String)),
   min_order_size: Schema.optionalKey(Decimal),
   min_trade_increment: Schema.optionalKey(Decimal),
   price_increment: Schema.optionalKey(Decimal),
   attributes: Schema.optionalKey(Schema.NullOr(Schema.Array(NonEmptyString))),
+})
+
+export const RetainedAssetResponseSchema = Schema.Struct({
+  ...AssetResponseSchema.fields,
+  easy_to_borrow: Schema.optionalKey(Schema.Boolean),
 })
 
 const OrderLeafResponseSchema = Schema.Struct({

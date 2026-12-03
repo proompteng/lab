@@ -98,6 +98,7 @@ export const makeMutationStartPostgres = (
       generation_account_id: string | null
       generation_maximum: string | null
       kill_state: string
+      reason: string | null
       maximum: string
       unresolved: boolean
     }>`
@@ -105,6 +106,7 @@ export const makeMutationStartPostgres = (
         authority.maximum,
         authority.effective,
         authority.kill_state,
+        authority.reason,
         authority.generation_hash,
         generation.maximum AS generation_maximum,
         generation.account_id AS generation_account_id,

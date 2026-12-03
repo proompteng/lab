@@ -5,7 +5,7 @@ import type { FetchLike, Transport } from '@modelcontextprotocol/sdk/shared/tran
 import { CallToolRequestSchema, CallToolResultSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 
 import { createProjectedIdentityFetch } from '../linear-mcp/bridge-auth'
-import { COLAB_TOOL_TIMEOUT_MS } from './config'
+import { COLAB_QUOTA_WAIT_TIMEOUT_MS, COLAB_TOOL_TIMEOUT_MS } from './config'
 
 export const connectColabBridge = async (
   stdio: Transport,
@@ -23,7 +23,10 @@ export const connectColabBridge = async (
   const bridge = new Server(info, { capabilities: { tools: {} } })
   bridge.setRequestHandler(ListToolsRequestSchema, (request) => gateway.listTools(request.params, { timeout: 25_000 }))
   bridge.setRequestHandler(CallToolRequestSchema, (request, { signal }) =>
-    gateway.callTool(request.params, CallToolResultSchema, { signal, timeout: COLAB_TOOL_TIMEOUT_MS + 30_000 }),
+    gateway.callTool(request.params, CallToolResultSchema, {
+      signal,
+      timeout: COLAB_TOOL_TIMEOUT_MS + COLAB_QUOTA_WAIT_TIMEOUT_MS + 30_000,
+    }),
   )
   bridge.onclose = () => void gateway.close().catch(() => undefined)
   const stop = () => Promise.allSettled([bridge.close(), gateway.close()])

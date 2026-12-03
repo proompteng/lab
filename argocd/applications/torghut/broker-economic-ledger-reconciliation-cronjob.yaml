@@ -92,11 +92,11 @@ spec:
                 - name: TRADING_ACCOUNT_LABEL
                   value: PA3SX7FYNUTF
                 - name: TORGHUT_VERSION
-                  value: kargo-sha-1814e87725b108fc424e0fe5a8b247e894a8ff78
+                  value: kargo-sha-134457b4ac1ae1ca2760cf0546145e32fbf2740b
                 - name: TORGHUT_COMMIT
-                  value: 1814e87725b108fc424e0fe5a8b247e894a8ff78
+                  value: 134457b4ac1ae1ca2760cf0546145e32fbf2740b
                 - name: TORGHUT_IMAGE_DIGEST
-                  value: sha256:0bd14353d2c9634d97d247177c1c3f76fb82a5189c40dd5dda6635543bdfb863
+                  value: sha256:82789db4605a2aee91745c4eaded7678c96abab256be3b85580c2a2de0715ac4
                 - name: TORGHUT_REQUIRED_IMAGE_PLATFORMS
                   value: linux/amd64,linux/arm64
                 - name: TORGHUT_OBSERVED_IMAGE_PLATFORMS

@@ -1,0 +1,32 @@
+{
+  "artifact_sha256": "cbb1e4cbb3bb9395e4c3b55c934052afe1100ab0e113b690b6b8aa0e0a54e189",
+  "compute_target": "google-colab-nvidia-l4",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-12-01",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-73",
+  "git_commit": "c638c0105a8fbf42aa2823af11f85d6372fe7791",
+  "holdout_cost_surface": {
+    "development": {
+      "delayed_10m_hindsight_slots_positive_10bp_side_2022_2023": 11834,
+      "delayed_10m_hindsight_slots_positive_5bp_side_2022_2023": 14407,
+      "delayed_10m_hindsight_slots_resolved_2022_2023": 17982,
+      "evaluation_sessions": 753,
+      "finite_feature_slots": 18024,
+      "maximum_predicted_return_bps_2021": 7.077237824,
+      "maximum_predicted_return_bps_2022_2023": 8.063910063,
+      "selected_trades": 0,
+      "training_rows": 298995
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "A fixed causal broad-stock ridge can select enough short-horizon opportunities above 10 bp gross to support higher turnover.",
+  "notes": "artifact_sha256 binds report.md. Hindsight ceilings and actual fixed ridge trades are separate bar-proxy results. No JEV economics or broker fills were modeled.",
+  "universe": ["AAPL", "AMD", "AMZN", "AVGO", "COHR", "CRDO", "LITE", "MRVL", "MU", "NVDA", "SNDK", "SPY", "WDC"],
+  "verdict": "NO_PROMOTION"
+}

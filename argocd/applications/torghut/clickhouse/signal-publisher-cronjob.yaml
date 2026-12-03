@@ -41,7 +41,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: publish
-              image: registry.ide-newton.ts.net/lab/signal-publisher@sha256:cc9983729d58e55ffcb511c69cd1d488b15dce437592b236f83dd674feb1bd9b
+              image: registry.ide-newton.ts.net/lab/signal-publisher@sha256:57127fdf4d1ad1ac5dba81a2f03e80991882e844b6e1ab523bdafdaa8a4e72b3
               imagePullPolicy: IfNotPresent
               args:
                 - daily
@@ -72,11 +72,11 @@ spec:
                       name: bayn-universe-v2
                       key: HISTORY_FEED
                 - name: SIGNAL_CODE_REVISION
-                  value: 1814e87725b108fc424e0fe5a8b247e894a8ff78
+                  value: 134457b4ac1ae1ca2760cf0546145e32fbf2740b
                 - name: SIGNAL_IMAGE_REPOSITORY
                   value: registry.ide-newton.ts.net/lab/signal-publisher
                 - name: SIGNAL_IMAGE_DIGEST
-                  value: sha256:cc9983729d58e55ffcb511c69cd1d488b15dce437592b236f83dd674feb1bd9b
+                  value: sha256:57127fdf4d1ad1ac5dba81a2f03e80991882e844b6e1ab523bdafdaa8a4e72b3
                 - name: SIGNAL_CLICKHOUSE_URL
                   value: http://torghut-clickhouse.torghut.svc.cluster.local:8123
                 - name: SIGNAL_CLICKHOUSE_USERNAME
@@ -92,12 +92,12 @@ spec:
                 - name: APCA_API_KEY_ID
                   valueFrom:
                     secretKeyRef:
-                      name: torghut-alpaca
+                      name: signal-publisher-alpaca
                       key: APCA_API_KEY_ID
                 - name: APCA_API_SECRET_KEY
                   valueFrom:
                     secretKeyRef:
-                      name: torghut-alpaca
+                      name: signal-publisher-alpaca
                       key: APCA_API_SECRET_KEY
                 - name: SIGNAL_CALENDAR_VERSION
                   value: alpaca-us-equity-calendar-v1

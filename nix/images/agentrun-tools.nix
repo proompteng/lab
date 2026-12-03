@@ -78,8 +78,65 @@ let
 in
 {
   inherit browser fontConfig postgres spicedb playwrightVersion;
+  baynResearchPackages = ps: with ps; [
+    jsonschema pytest psycopg scipy scikit-learn statsmodels
+  ];
+
+  # Nix pins the image closure. Ordinary uv still uses its lock on another
+  # checkout, with GPU extras, or when asked to manage a project environment.
+  baynUv = { repoRoot, python }: pkgs.runCommand "agentrun-bayn-uv" { } ''
+    manifest=${repoRoot + "/services/bayn/research/pyproject.toml"}
+    lock=${repoRoot + "/services/bayn/research/uv.lock"}
+    ${python}/bin/python - "$manifest" "${pkgs.ruff.version}" <<'PY'
+    import sys
+    import tomllib
+    from importlib.metadata import version
+    from packaging.requirements import Requirement
+
+    import jsonschema, mcp, numpy, psycopg, pyarrow, pytest, scipy, sklearn, statsmodels
+
+    with open(sys.argv[1], "rb") as handle:
+        project = tomllib.load(handle)["project"]
+    for spec in project["dependencies"] + project["optional-dependencies"]["dev"]:
+        req = Requirement(spec)
+        actual = sys.argv[2] if req.name == "ruff" else version(req.name)
+        if actual not in req.specifier:
+            raise SystemExit(f"{req.name} {actual} does not satisfy {req.specifier}")
+    PY
+
+    torch_cache_key="$(${python}/bin/python - "$lock" <<'PY'
+    import sys
+    import tomllib
+
+    with open(sys.argv[1], "rb") as handle:
+        data = tomllib.load(handle)
+    versions = [
+        pkg["version"]
+        for pkg in data.get("package", [])
+        if pkg.get("name") == "torch" and isinstance(pkg.get("version"), str)
+    ]
+    if not versions:
+        raise SystemExit("torch version missing from uv.lock")
+    print(f"{sys.version_info.major}.{sys.version_info.minor} {versions[0]} cpu")
+    PY
+    )"
+
+    mkdir -p "$out/bin" "$out/share"
+    cp "$manifest" "$out/share/pyproject.toml"
+    cp "$lock" "$out/share/uv.lock"
+    substitute ${./agentrun-bayn-uv.sh} "$out/bin/uv" \
+      --replace-fail '#!/usr/bin/env bash' "#!${pkgs.bash}/bin/bash" \
+      --replace-fail @uv@ "${pkgs.uv}/bin/uv" \
+      --replace-fail @python@ "${python}/bin" \
+      --replace-fail @ruff@ "${pkgs.ruff}/bin" \
+      --replace-fail @coreutils@ "${pkgs.coreutils}/bin" \
+      --replace-fail @diffutils@ "${pkgs.diffutils}/bin" \
+      --replace-fail @inputs@ "$out/share" \
+      --replace-fail @torch_cache_key@ "$torch_cache_key"
+    chmod +x "$out/bin/uv"
+  '';
   contents = with pkgs; [
-    browser postgres spicedb openssl util-linux ripgrep buf rustc cargo rustfmt clippy
+    browser postgres spicedb openssl util-linux ripgrep ruff buf rustc cargo rustfmt clippy
     stdenv.cc pkg-config cmake protobuf gnumake gnugrep gnused gnutar gzip unzip
     file which
   ];

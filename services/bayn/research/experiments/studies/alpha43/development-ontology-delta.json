@@ -1,0 +1,28 @@
+{
+  "changes": [
+    {
+      "description": "Reserve warmup outside CPCV with maturity and purge accounted for. Only fit on contiguous admitted label intervals. Before reporting complete PBO, verify finite train and test Sharpes and actual trade sessions in every registered arm and split.",
+      "key": "reserve-warmup-outside-cpcv",
+      "kind": "rule",
+      "searchTerm": "backtest_overfitting",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/3c3e5e53de9ced94094cf2da8d465f764107bdcf/services/bayn/research/experiments/reports/alpha43-preregistration.md",
+        "https://github.com/proompteng/lab/blob/3c3e5e53de9ced94094cf2da8d465f764107bdcf/services/bayn/research/src/bayn_research/experiments/alpha43_gpu.py"
+      ]
+    },
+    {
+      "description": "A shifted execution mask is timing stress, not a rebuild of tranche state. Independently initialize, replay and verify every offset, and average matched daily net returns before computing Sharpe.",
+      "key": "rebuild-overlapping-cohort-phases",
+      "kind": "rule",
+      "searchTerm": "phase_average",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/3c3e5e53de9ced94094cf2da8d465f764107bdcf/services/bayn/research/src/bayn_research/models/alpha43_ensemble.py",
+        "https://github.com/proompteng/lab/blob/3c3e5e53de9ced94094cf2da8d465f764107bdcf/services/bayn/research/src/bayn_research/experiments/alpha43_gpu.py"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "3c3e5e53de9ced94094cf2da8d465f764107bdcf",
+  "verificationNote": "Live Colab ALPHA-43 reproduced the start-of-calendar warmup and phase isolation. CUDA and canonical replay agreed on each split's train winner and relative OOS rank, with actual trades. Private artifact checksums passed. No holdout or capital grant."
+}

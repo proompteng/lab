@@ -46,10 +46,16 @@ def readProtectionOwner (json : Json) : Except String ProtectionOwner := do
     symbol := ← json.getObjValAs? String "symbol"
   }
 
+def readOptionalBool (json : Json) (key : String) (default : Bool) : Except String Bool :=
+  match json.getObjVal? key with
+  | .ok value => value.getBool?
+  | .error _ => pure default
+
 def readProtectionEntry (json : Json) : Except String ProtectionEntry := do
   return {
     owner := ← readProtectionOwner (← json.getObjVal? "owner"),
     dispatchable := ← json.getObjValAs? Bool "dispatchable",
+    short := ← readOptionalBool json "short" false,
     maximumQuantity := ← readInteger json "maximumQuantity",
     stop := ← readInteger json "stop",
     stopLimit := ← readInteger json "stopLimit",
@@ -83,6 +89,7 @@ def readProtectionIntentEvidence (json : Json) : Except String ProtectionIntentE
     expectedReplan := ← json.getObjValAs? String "expectedReplan",
     side := ← json.getObjValAs? String "side",
     kind := ← json.getObjValAs? String "kind",
+    short := ← readOptionalBool json "short" false,
     orderType := ← json.getObjValAs? String "orderType",
     timeInForce := ← json.getObjValAs? String "timeInForce",
     quantity := ← readInteger json "quantity",
@@ -207,7 +214,8 @@ def readMutationAuthority (json : Json) : Except String MutationAuthoritySnapsho
     kill,
     generationHash := ← json.getObjValAs? String "generationHash",
     generationMaximum := ← readOptionalField json "generationMaximum" readAuthorityLevel,
-    generationAccountId := ← readOptionalField json "generationAccountId" Json.getStr?
+    generationAccountId := ← readOptionalField json "generationAccountId" Json.getStr?,
+    systemRecovery := ← json.getObjValAs? Bool "systemRecovery"
   }
 
 def readExecutionStrategy (json : Json) : Except String ExecutionStrategyIdentity := do
@@ -359,9 +367,12 @@ def readNativeOrderTarget (json : Json) : Except String NativeOrderTarget := do
   let p ← json.getObjVal? "protection"
   let protection : NativeProtectionTerms ← match ← p.getObjValAs? String "kind" with
     | "NONE" => pure .none
-    | "StopLimit" => pure (.stopLimit (← readInteger p "trigger"))
-    | "Bracket" => pure (.bracket (← readInteger p "trigger") (← readInteger p "limit") (← readInteger p "profit"))
-    | "Oco" => pure (.oco (← readInteger p "trigger") (← readInteger p "limit") (← readInteger p "profit"))
+    | "StopLimit" => pure (.stopLimit (← readInteger p "trigger") false)
+    | "EquityShortStopLimit" => pure (.stopLimit (← readInteger p "trigger") true)
+    | "Bracket" => pure (.bracket (← readInteger p "trigger") (← readInteger p "limit") (← readInteger p "profit") false)
+    | "EquityShortBracket" => pure (.bracket (← readInteger p "trigger") (← readInteger p "limit") (← readInteger p "profit") true)
+    | "Oco" => pure (.oco (← readInteger p "trigger") (← readInteger p "limit") (← readInteger p "profit") false)
+    | "EquityShortOco" => pure (.oco (← readInteger p "trigger") (← readInteger p "limit") (← readInteger p "profit") true)
     | _ => throw "unsupported native protection kind"
   return {
     owner := ← readNativeOrderOwner (← json.getObjVal? "owner"),
@@ -444,6 +455,31 @@ def evaluate (json : Json) : Except String Json := do
       | .null => pure none
       | _ => some <$> readInteger json "cashMicros"
     match bidMarkedValue cash positions with
+    | none => return Json.null
+    | some value => return Json.mkObj [
+        ("equityMicros", toJson (toString value.equity)),
+        ("unrealizedPnlMicros", toJson (toString value.unrealized)),
+        ("positionCount", toJson value.positionCount)]
+  | "signedMarkedValue" =>
+    let positions ← match ← json.getObjVal? "positions" with
+      | .null => pure none
+      | value => do
+        let rows ← value.getArr?
+        let positions ← rows.toList.mapM fun row => do
+          let askQuoted ← row.getObjValAs? Bool "askQuoted"
+          let position : SignedPosition := {
+            symbol := ← row.getObjValAs? String "symbol",
+            quantity := ← readInteger row "quantityAtoms",
+            priceMicros := ← readInteger row "priceMicros",
+            askQuoted,
+            costBasisMicros := ← readInteger row "costBasisMicros"
+          }
+          pure position
+        pure (some positions)
+    let cash ← match ← json.getObjVal? "cashMicros" with
+      | .null => pure none
+      | _ => some <$> readInteger json "cashMicros"
+    match signedMarkedValue cash positions with
     | none => return Json.null
     | some value => return Json.mkObj [
         ("equityMicros", toJson (toString value.equity)),
@@ -804,8 +840,8 @@ def evaluate (json : Json) : Except String Json := do
     let available ← readInteger source "availableAt"
     let pricing ← match ← source.getObjValAs? String "kind" with
       | "SpotQuote" => do pure (ExecutionPricingBasis.spotQuote hash available (← readInteger source "freshUntil"))
-      | "NativeProtection" => pure (ExecutionPricingBasis.nativeProtection hash available)
-      | "ReconciledLiquidation" => pure (ExecutionPricingBasis.reconciledLiquidation hash available)
+      | "NativeProtection" => do pure (ExecutionPricingBasis.nativeProtection hash available (← readOptionalBool source "short" false))
+      | "ReconciledLiquidation" => do pure (ExecutionPricingBasis.reconciledLiquidation hash available (← readOptionalBool source "short" false))
       | _ => throw "Unknown execution pricing kind"
     let t : ExecutionTiming := {
       decisionAt := ← readInteger json "decisionAt", persistedAt := ← readInteger json "persistedAt",
@@ -1047,6 +1083,203 @@ def evaluate (json : Json) : Except String Json := do
       ("expectedNetMicros", Json.mkObj [("numerator", toJson (toString numerator)), ("denominator", toJson (toString d))]),
       ("breakEvenWinProbability", Json.mkObj [("numerator", toJson (toString (loss + cost))), ("denominator", toJson (toString (gain + loss)))]),
       ("positive", toJson (decide (0 < numerator)))]
+  | "sequentialEProcess" =>
+    let scale ← readNatural json "scale"
+    let initialWealth ← readNatural json "initialWealth"
+    let promotionMultiplier ← readNatural json "promotionMultiplier"
+    let decayMultiplier ← readNatural json "decayMultiplier"
+    let steps ← (← (← json.getObjVal? "steps").getArr?).toList.mapM fun row => do
+      let diffMicros ← readInteger row "diffMicros"
+      let decayDiffMicros ← match row.getObjVal? "decayDiffMicros" with
+        | .ok _ => readInteger row "decayDiffMicros"
+        | .error _ => pure diffMicros
+      return {
+        betMicros := ← readNatural row "betMicros"
+        decayBetMicros := ← readNatural row "decayBetMicros"
+        diffMicros
+        decayDiffMicros
+      : SequentialStep }
+    let state := runEProcess scale initialWealth promotionMultiplier steps
+    return Json.mkObj [
+      ("wealth", toJson (toString state.wealth)),
+      ("peakWealth", toJson (toString state.peakWealth)),
+      ("selectorEValue", toJson (toString (selectorEValue state))),
+      ("adjustedPeakEValue", toJson (toString (adjustPeakToValidEValue initialWealth state.peakWealth))),
+      ("decayWealth", toJson (toString state.decayWealth)),
+      ("peakDecayWealth", toJson (toString state.peakDecayWealth)),
+      ("steps", toJson state.steps),
+      ("promoted", toJson (eProcessPromoted initialWealth promotionMultiplier state)),
+      ("decayed", toJson (eProcessDecayed initialWealth decayMultiplier state))
+    ]
+  | "directedReturnDiff" =>
+    let scale ← readInteger json "scale"
+    let candPnl ← readInteger json "candPnl"
+    let candEq ← readInteger json "candEq"
+    let benchPnl ← readInteger json "benchPnl"
+    let benchEq ← readInteger json "benchEq"
+    return Json.mkObj [
+      ("promotionDiffMicros", toJson (toString (directedPromotionDiffMicros scale candPnl candEq benchPnl benchEq))),
+      ("decayDiffMicros", toJson (toString (directedDecayDiffMicros scale candPnl candEq benchPnl benchEq)))
+    ]
+  | "eBhSelect" =>
+    let initialWealth ← readNatural json "initialWealth"
+    let alphaNum ← match json.getObjVal? "alphaNum" with
+      | .ok _ => readNatural json "alphaNum"
+      | .error _ => pure 1
+    let alphaDenom ← readNatural json "alphaDenom"
+    let wealths ← (← (← json.getObjVal? "wealths").getArr?).toList.mapM fun entry => do
+      let text ← entry.getStr?
+      match text.toNat? with
+      | some value => pure value
+      | none => throw "Expected natural wealth"
+    return Json.mkObj [
+      ("selectedCount", toJson (eBhSelectedCount initialWealth alphaNum alphaDenom wealths))
+    ]
+  | "eBhSelectNormalized" =>
+    let alphaNum ← match json.getObjVal? "alphaNum" with
+      | .ok _ => readNatural json "alphaNum"
+      | .error _ => pure 1
+    let alphaDenom ← readNatural json "alphaDenom"
+    let values ← (← (← json.getObjVal? "values").getArr?).toList.mapM fun row => do
+      return {
+        wealth := ← readNatural row "wealth"
+        initialWealth := ← readNatural row "initialWealth"
+      : NormalizedEValue }
+    return Json.mkObj [
+      ("selectedCount", toJson (eBhSelectedCountNormalized alphaNum alphaDenom values))
+    ]
+  | "compoundingKernel" =>
+    let scale ← readNatural json "scale"
+    let wealth ← readNatural json "wealth"
+    let peak ← readNatural json "peak"
+    let maxDrawdownMicros ← readNatural json "maxDrawdownMicros"
+    let maxStepLossMicros ← readNatural json "maxStepLossMicros"
+    let maxStepCostMicros ← match json.getObjVal? "maxStepCostMicros" with
+      | .ok _ => readNatural json "maxStepCostMicros"
+      | .error _ => pure 0
+    let costMicros ← match json.getObjVal? "costMicros" with
+      | .ok _ => readNatural json "costMicros"
+      | .error _ => pure 0
+    let maxLeverageMicros ← readNatural json "maxLeverageMicros"
+    let returnMicros ← readInteger json "returnMicros"
+    let floor := drawdownBarrierFloor scale peak maxDrawdownMicros
+    let cppiLev :=
+      if maxStepCostMicros = 0 then
+        cppiLeverageMicros scale wealth peak maxDrawdownMicros maxStepLossMicros maxLeverageMicros
+      else
+        cppiCostReservedLeverageMicros scale wealth peak maxDrawdownMicros maxStepLossMicros maxStepCostMicros maxLeverageMicros
+    let nextWealth := wealthStepNet scale wealth cppiLev costMicros returnMicros
+    return Json.mkObj [
+      ("barrierFloor", toJson (toString floor)),
+      ("cppiLeverageMicros", toJson (toString cppiLev)),
+      ("nextWealth", toJson (toString nextWealth)),
+      ("survivedBarrier", toJson (decide (floor ≤ nextWealth)))
+    ]
+  | "fractionalKelly" =>
+    let scale ← readNatural json "scale"
+    let meanMicros ← readInteger json "meanMicros"
+    let varianceMicros2 ← readNatural json "varianceMicros2"
+    let fractionMicros ← readNatural json "fractionMicros"
+    let maxLeverageMicros ← readNatural json "maxLeverageMicros"
+    return Json.mkObj [
+      ("leverageMicros", toJson (toString (fractionalKellyMicros scale meanMicros varianceMicros2 fractionMicros maxLeverageMicros)))
+    ]
+  | "marginalLogGrowth" =>
+    let scale ← readNatural json "scale"
+    let newMeanMicros ← readInteger json "newMeanMicros"
+    let newVolMicros ← readNatural json "newVolMicros"
+    let portfolioMeanMicros ← readInteger json "portfolioMeanMicros"
+    let portfolioVolMicros ← readNatural json "portfolioVolMicros"
+    let corrMicros ← readInteger json "corrMicros"
+    return Json.mkObj [
+      ("positive", toJson (hasPositiveMarginalLogGrowth scale newMeanMicros newVolMicros portfolioMeanMicros portfolioVolMicros corrMicros))
+    ]
+  | "activeStrategyInvariants" =>
+    let kind ← json.getObjValAs? String "kind"
+    match kind with
+    | "noiseAreaCollar" =>
+      let collar := noiseAreaAdaptiveCollarBpsScaled
+        (← readNatural json "stopPriceMicros")
+        (← readNatural json "atr14Micros")
+        (← readNatural json "minCollarBps")
+        (← readNatural json "maxCollarBps")
+        (← readNatural json "atrMultipleBps")
+      return Json.mkObj [("collarScaled", toJson (toString collar))]
+    | "noiseAreaQuantizedStopLimit" =>
+      let limit := noiseAreaQuantizedStopLimit
+        (← json.getObjValAs? Bool "long")
+        (← readNatural json "stopPriceMicros")
+        (← readNatural json "atr14Micros")
+        (← readNatural json "minCollarBps")
+        (← readNatural json "maxCollarBps")
+        (← readNatural json "atrMultipleBps")
+        (← readNatural json "bpsScale")
+        (← readNatural json "tickMicros")
+      return Json.mkObj [("stopLimitPriceMicros", toJson (toString limit))]
+    | "noiseAreaAlpacaStopLimit" =>
+      let limit := noiseAreaAlpacaStopLimit
+        (← json.getObjValAs? Bool "long")
+        (← readNatural json "stopPriceMicros")
+        (← readNatural json "atr14Micros")
+        (← readNatural json "minCollarBps")
+        (← readNatural json "maxCollarBps")
+        (← readNatural json "atrMultipleBps")
+        (← readNatural json "bpsScale")
+      return Json.mkObj [("stopLimitPriceMicros", toJson (toString limit))]
+    | "noiseAreaShares" =>
+      let shares := noiseAreaEntryShares
+        (← readNatural json "budget")
+        (← readNatural json "weight")
+        (← readNatural json "totalWeight")
+        (← readNatural json "remaining")
+        (← readNatural json "reservePrice")
+      return Json.mkObj [("shares", toJson (toString shares))]
+    | "macroRebalanceDue" =>
+      return Json.mkObj [("due", toJson (macroEtfRebalanceDue
+        (← readNatural json "buyDrift")
+        (← readNatural json "sellDrift")
+        (← readNatural json "equity")
+        (← readNatural json "weightScale")
+        (← readNatural json "deadbandBps")
+        (← readNatural json "bpsScale")))]
+    | "signedCloseReducesExposure" =>
+      let inventory ← readInteger json "inventory"
+      let side ← json.getObjValAs? String "side"
+      let quantity ← readInteger json "quantity"
+      return Json.mkObj [
+        ("reduces", toJson (signedCloseReducesExposure inventory side quantity)),
+        ("postInventory", toJson (toString (postCloseInventory inventory side quantity)))
+      ]
+    | _ => throw "unsupported activeStrategyInvariants kind"
+  | "metaAllocator" =>
+    let globalKill ← json.getObjValAs? Bool "globalKill"
+    let totalCapMicros ← readNatural json "totalCapMicros"
+    let aggregateExperimentCapMicros ← readNatural json "aggregateExperimentCapMicros"
+    let shadowMicroCapMicros ← readNatural json "shadowMicroCapMicros"
+    let sleeves ← (← (← json.getObjVal? "sleeves").getArr?).toList.mapM fun row => do
+      return {
+        sleeveId := ← row.getObjValAs? String "sleeveId"
+        scoreMicros := ← readNatural row "scoreMicros"
+        promoted := ← row.getObjValAs? Bool "promoted"
+        decayed := ← row.getObjValAs? Bool "decayed"
+        killed := ← row.getObjValAs? Bool "killed"
+        maxWeightMicros := ← readNatural row "maxWeightMicros"
+      : MetaSleeveInput }
+    let weights := allocateMetaWeights globalKill totalCapMicros aggregateExperimentCapMicros shadowMicroCapMicros sleeves
+    let carry := residualCarryWeight globalKill totalCapMicros aggregateExperimentCapMicros shadowMicroCapMicros sleeves
+    return Json.mkObj [
+      ("weightsMicros", toJson (weights.map toString)),
+      ("residualCarryMicros", toJson (toString carry))
+    ]
+  | "updateSleeveScore" =>
+    let score := updateSleeveScoreLogGradient
+      (← readNatural json "scale")
+      (← readNatural json "floorScore")
+      (← readNatural json "score")
+      (← readNatural json "learningRateMicros")
+      (← readInteger json "sleeveReturnMicros")
+      (← readInteger json "portfolioReturnMicros")
+    return Json.mkObj [("scoreMicros", toJson (toString score))]
   | _ => throw "unsupported model operation"
 
 def main : IO Unit := do

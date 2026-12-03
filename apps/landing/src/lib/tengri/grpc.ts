@@ -145,7 +145,14 @@ export async function listAgents(identity: PlatformIdentity): Promise<TengriAgen
   return (response.agents ?? []).map(normalizeAgent)
 }
 
-export async function createAgent(identity: PlatformIdentity, displayName: string, operationId: string) {
+export async function createAgent(
+  identity: PlatformIdentity,
+  displayName: string,
+  operationId: string,
+  signal?: AbortSignal,
+) {
+  const deadline = Date.now() + LIFECYCLE_GRPC_DEADLINE_MS
+  if (signal?.aborted) throw abortedRequestError()
   const intent: LifecycleIntent = { operationId, action: 'create', displayName }
   try {
     await lifecycleCommand(identity, intent, 'reserve', {
@@ -162,10 +169,24 @@ export async function createAgent(identity: PlatformIdentity, displayName: strin
     }
     throw error
   }
+  if (signal?.aborted) throw abortedRequestError()
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) {
+    throw new TengriUnavailableError(
+      'The workspace transition is still pending. Retry to recover its current state.',
+      504,
+    )
+  }
   const agent = normalizeAgent(
-    await unary<RawAgent>('createAgent', { displayName, reservationId: operationId }, identity),
+    await unary<RawAgent>(
+      'createAgent',
+      { displayName, reservationId: operationId },
+      identity,
+      Math.min(TENGRI_UNARY_TIMEOUT_MS, remaining),
+      signal,
+    ),
   )
-  return setRuntime(identity, agent.id, agent.uid, intent, true)
+  return setRuntime(identity, agent.id, agent.uid, intent, true, signal, deadline)
 }
 
 export async function connectorAgent(
@@ -182,16 +203,47 @@ export async function connectorAgent(
   return JSON.parse(response.rawJson) as unknown
 }
 
-export async function getAgent(identity: PlatformIdentity, id: string) {
-  return normalizeAgent(await unary<RawAgent>('getAgent', { id }, identity))
+export async function getAgent(
+  identity: PlatformIdentity,
+  id: string,
+  signal?: AbortSignal,
+  deadlineMs = TENGRI_UNARY_TIMEOUT_MS,
+) {
+  return normalizeAgent(await unary<RawAgent>('getAgent', { id }, identity, deadlineMs, signal))
 }
 
-export async function sleepAgent(identity: PlatformIdentity, id: string, workspaceUid: string, operationId: string) {
-  return setRuntime(identity, id, workspaceUid, { operationId, action: 'sleep', agentId: id, workspaceUid }, false)
+export async function sleepAgent(
+  identity: PlatformIdentity,
+  id: string,
+  workspaceUid: string,
+  operationId: string,
+  signal?: AbortSignal,
+) {
+  return setRuntime(
+    identity,
+    id,
+    workspaceUid,
+    { operationId, action: 'sleep', agentId: id, workspaceUid },
+    false,
+    signal,
+  )
 }
 
-export async function resumeAgent(identity: PlatformIdentity, id: string, workspaceUid: string, operationId: string) {
-  return setRuntime(identity, id, workspaceUid, { operationId, action: 'resume', agentId: id, workspaceUid }, true)
+export async function resumeAgent(
+  identity: PlatformIdentity,
+  id: string,
+  workspaceUid: string,
+  operationId: string,
+  signal?: AbortSignal,
+) {
+  return setRuntime(
+    identity,
+    id,
+    workspaceUid,
+    { operationId, action: 'resume', agentId: id, workspaceUid },
+    true,
+    signal,
+  )
 }
 
 async function setRuntime(
@@ -200,11 +252,22 @@ async function setRuntime(
   workspaceUid: string,
   intent: LifecycleIntent,
   running: boolean,
+  signal?: AbortSignal,
+  deadline = Date.now() + LIFECYCLE_GRPC_DEADLINE_MS,
 ) {
+  if (signal?.aborted) throw abortedRequestError()
   const phase = running ? 'resume' : 'sleep'
   let receipt = await recoverLifecycleCommand(identity, intent, phase, workspaceUid)
   if (!receipt) {
-    const agent = await getAgent(identity, id)
+    if (signal?.aborted) throw abortedRequestError()
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      throw new TengriUnavailableError(
+        'The workspace transition is still pending. Retry to recover its current state.',
+        504,
+      )
+    }
+    const agent = await getAgent(identity, id, signal, Math.min(TENGRI_UNARY_TIMEOUT_MS, remaining))
     if (agent.uid !== workspaceUid)
       throw new TengriUnavailableError('The workspace was replaced. Refresh before continuing.', 409)
     const epoch = running
@@ -232,13 +295,21 @@ async function setRuntime(
   ) {
     throw new TengriUnavailableError('Ofz returned an invalid workspace transition receipt.', 503)
   }
-  return waitForAgent(identity, id, receipt)
+  return waitForAgent(identity, id, receipt, deadline, signal)
 }
 
-async function waitForAgent(identity: PlatformIdentity, id: string, receipt: CommandReceipt) {
-  const deadline = Date.now() + LIFECYCLE_GRPC_DEADLINE_MS
+async function waitForAgent(
+  identity: PlatformIdentity,
+  id: string,
+  receipt: CommandReceipt,
+  deadline: number,
+  signal?: AbortSignal,
+) {
   do {
-    const agent = await getAgent(identity, id)
+    if (signal?.aborted) throw abortedRequestError()
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    const agent = await getAgent(identity, id, signal, Math.min(TENGRI_UNARY_TIMEOUT_MS, remaining))
     const intent = receipt.runtimeIntent!
     if (agent.uid !== intent.workspaceUid)
       throw new TengriUnavailableError('The workspace was replaced. Refresh before continuing.', 409)
@@ -255,12 +326,29 @@ async function waitForAgent(identity: PlatformIdentity, id: string, receipt: Com
           'lifecycle_superseded',
         )
     }
-    await new Promise((resolve) => setTimeout(resolve, 250))
+    const sleepMs = Math.min(250, Math.max(0, deadline - Date.now()))
+    if (sleepMs <= 0) break
+    await abortableDelay(sleepMs, signal)
   } while (Date.now() < deadline)
   throw new TengriUnavailableError(
     'The workspace transition is still pending. Retry to recover its current state.',
     504,
   )
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortedRequestError())
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(abortedRequestError())
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 export async function updatePowerSettings(identity: PlatformIdentity, id: string, power: TengriPowerSettings) {

@@ -127,6 +127,10 @@ spec:
               value: {{ $config.quotaProject | quote }}
             - name: COLAB_MAX_CONCURRENT_RUNTIMES
               value: {{ $config.maxConcurrentRuntimes | quote }}
+            - name: COLAB_CREATE_RUNTIME_PER_MINUTE
+              value: {{ $config.createRuntimePerMinute | quote }}
+            - name: COLAB_EXECUTE_CODE_PER_MINUTE
+              value: {{ $config.executeCodePerMinute | quote }}
           resources:
             {{- toYaml $config.resources | nindent 12 }}
           securityContext:

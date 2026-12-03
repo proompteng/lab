@@ -530,6 +530,14 @@ class CollectorTests(unittest.TestCase):
         )
         project.assert_not_called()  # The optional writer cannot overrun the cycle.
 
+    def test_audit_job_page_uses_an_index_before_projection_starts(self):
+        query_plan = self.store.db.execute(
+            """EXPLAIN QUERY PLAN SELECT job_id, record FROM jobs
+               WHERE run_id=? AND attempt=? AND job_id>? ORDER BY job_id LIMIT ?""",
+            (123, 1, 0, 100),
+        ).fetchone()
+        self.assertIn("USING INDEX ci_audit_attempt_jobs", query_plan[-1])
+
     def test_audit_projection_is_a_noop_without_a_url(self):
         observer = Collector(self.store, FakeGitHub({}, {}), {}, "http://unused")
         output = io.StringIO()

@@ -6,11 +6,12 @@ import { CallToolResultSchema, JSONRPCResponseSchema, type CallToolResult } from
 import { readBoundedText } from '../auto-ontology-mcp/body'
 import { asRecord, asString } from '../server/primitives'
 import { COLAB_DISCOVERY_TIMEOUT_MS, COLAB_TOOL_TIMEOUT_MS } from './config'
-import { ColabError } from './errors'
+import { classifyColabUpstreamError, ColabError, type ColabErrorCode } from './errors'
 import type { createColabTokenProvider } from './oauth'
 
 const ENDPOINT = 'https://colaboratory.googleapis.com/mcp'
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+const MAX_ERROR_BYTES = 64 * 1024
 
 export const COLAB_TOOLS = new Set([
   'list_runtime_specs',
@@ -49,11 +50,65 @@ const rejectedStatuses = new Set([
 
 const REJECTED_TEXT_PATTERNS = [
   /\b(?:INVALID_ARGUMENT|UNAUTHENTICATED|PERMISSION_DENIED|FAILED_PRECONDITION|RESOURCE_EXHAUSTED|ALREADY_EXISTS|UNIMPLEMENTED|NOT_FOUND)\b/,
-  /\b(?:cannot assign|no available (?:gpu|tpu|backend|runtime)|quota exceeded|insufficient compute units|usage limit)\b/i,
+  /\b(?:precondition check failed|cannot assign|no available (?:gpu|tpu|backend|runtime)|quota exceeded|insufficient compute units|usage limit|rate limit(?:ed| exceeded)?|too many requests)\b/i,
 ]
 
 export const upstreamErrorStatus = (result: unknown) =>
   asString(asRecord(asRecord(result)?.error)?.status) ?? asString(asRecord(result)?.status)
+
+const errorFromPayload = (payload: unknown) =>
+  classifyColabUpstreamError(
+    upstreamErrorStatus(payload),
+    asString(asRecord(asRecord(payload)?.error)?.message) ?? asString(asRecord(payload)?.message) ?? undefined,
+  )
+
+export const colabToolErrorCode = (result: CallToolResult): ColabErrorCode => {
+  const structured = errorFromPayload(toolPayload(result))
+  if (structured) return structured
+  for (const block of result.content) {
+    if (block.type !== 'text') continue
+    const code = classifyColabUpstreamError(null, block.text)
+    if (code) return code
+  }
+  return 'UPSTREAM_ERROR'
+}
+
+const httpErrorCode = (status: number): ColabErrorCode => {
+  switch (status) {
+    case 400:
+      return 'INVALID_ARGUMENT'
+    case 401:
+      return 'UNAUTHENTICATED'
+    case 403:
+      return 'PERMISSION_DENIED'
+    case 404:
+      return 'NOT_FOUND'
+    case 408:
+    case 504:
+      return 'DEADLINE_EXCEEDED'
+    case 429:
+      return 'RATE_LIMITED'
+    case 503:
+      return 'UNAVAILABLE'
+    default:
+      return 'UPSTREAM_ERROR'
+  }
+}
+
+const classifyHttpError = async (response: Response, signal: AbortSignal) => {
+  if (response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() === 'application/json') {
+    try {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(500)])
+      const body = await readBoundedText(response, MAX_ERROR_BYTES, deadline)
+      return errorFromPayload(JSON.parse(body)) ?? httpErrorCode(response.status)
+    } catch {
+      // An unreadable error body cannot override the transport-level status.
+    }
+  } else {
+    void response.body?.cancel().catch(() => undefined)
+  }
+  return httpErrorCode(response.status)
+}
 
 export const creationRejected = (result: unknown) => {
   const status = upstreamErrorStatus(result)
@@ -140,22 +195,35 @@ export const createColabUpstream = (options: {
       }
       const response = await fetchImpl(ENDPOINT, init)
       if (!response.ok) {
-        void response.body?.cancel().catch(() => undefined)
         if (token && response.status === 401) options.tokens.invalidate(token)
         const rejected = [400, 401, 403, 404, 429].includes(response.status)
-        throw new ColabError('colab_upstream_error', `Colab returned HTTP ${response.status}.`, rejected)
+        throw new ColabError(
+          'colab_upstream_error',
+          `Colab returned HTTP ${response.status}.`,
+          rejected,
+          await classifyHttpError(response, deadline),
+        )
       }
       const body = await readBoundedText(response, MAX_RESPONSE_BYTES, deadline)
       const result = responseFor(body, response.headers.get('content-type')?.split(';', 1)[0]?.trim(), id)
       if ('error' in result) {
         const rejected = [-32600, -32601, -32602].includes(result.error.code) || creationRejected(result.error.data)
-        throw new ColabError('colab_upstream_error', 'Colab rejected the MCP request.', rejected)
+        const errorCode =
+          errorFromPayload(result.error.data) ??
+          classifyColabUpstreamError(null, result.error.message) ??
+          ([-32600, -32601, -32602].includes(result.error.code) ? 'INVALID_ARGUMENT' : 'UPSTREAM_ERROR')
+        throw new ColabError('colab_upstream_error', 'Colab rejected the MCP request.', rejected, errorCode)
       }
       return result.result
     } catch (error) {
       if (error instanceof ColabError) throw error
       if (deadline.aborted) {
-        throw new ColabError('colab_upstream_timeout', 'Colab did not finish the request before the deadline.')
+        throw new ColabError(
+          'colab_upstream_timeout',
+          'Colab did not finish the request before the deadline.',
+          false,
+          deadline.reason?.name === 'TimeoutError' ? 'DEADLINE_EXCEEDED' : 'CANCELLED',
+        )
       }
       throw new ColabError('colab_upstream_error', 'Could not read a valid response from Colab.')
     }
