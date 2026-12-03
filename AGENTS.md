@@ -12,8 +12,8 @@ Complete the requested change, prove it at the requested boundary, and stop.
 - Prefer deletion and direct code. Future flexibility and hypothetical scale do not justify more complexity.
 - Optimize the core workflow for its users and maintainers. Extra options must improve that workflow.
 - Preserve correctness, security, accessibility, and data. Remove your temporary resources when finished.
-- Keep generated run output out of Git at any size. Store JSON, JSONL, datasets, logs, and reports in the owning
-  artifact store. Commit only the artifact URI and SHA-256 when the repository needs a reference.
+- Write run output outside the checkout. Keep JSON/JSONL dumps, datasets, logs, and reports from runs out of Git.
+  Upload retained output to the owning artifact bucket and verify SHA-256 on readback. Use the URI and digest in Git.
 
 ## Scope and authority
 
