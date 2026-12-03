@@ -21,9 +21,9 @@
       "sql": "WITH bounds AS (SELECT date_trunc('hour', CURRENT_TIMESTAMP, 'UTC') AS end_hour),\nevent_totals AS (\n  SELECT project_id, issue_id,\n    COALESCE(SUM(event_count) FILTER (WHERE hour_start >= end_hour - INTERVAL '168 hours'), 0) AS recent_events,\n    COALESCE(SUM(event_count) FILTER (WHERE hour_start < end_hour - INTERVAL '168 hours'), 0) AS prior_events\n  FROM glitchtip_audit.issue_hourly_events CROSS JOIN bounds\n  WHERE hour_start >= end_hour - INTERVAL '336 hours' AND hour_start < end_hour\n  GROUP BY project_id, issue_id\n)\nSELECT project_id, issue_id, recent_events, prior_events, recent_events - prior_events AS event_increase\nFROM event_totals\nWHERE recent_events > prior_events\nORDER BY event_increase DESC, project_id, issue_id\nLIMIT 25"
     },
     {
-      "description": "Compare four closed UTC hours either side of an independently verified Argo deployment. Bind project ID, exact Git source SHA and Argo applied timestamp. GlitchTip must have a matching project and source revision. The deployment hour is excluded. Counts cover observed events.",
-      "name": "GlitchTip release regression correlation",
-      "sql": "WITH deployment AS (\n  SELECT DISTINCT project_id, source_revision, date_trunc('hour', CAST($3 AS timestamptz), 'UTC') AS deployed_hour\n  FROM glitchtip_audit.project_release_revisions\n  WHERE project_id = CAST($1 AS bigint) AND source_revision = CAST($2 AS text)\n), release_counts AS (\n  SELECT d.project_id, d.source_revision, d.deployed_hour,\n    COALESCE(SUM(h.event_count) FILTER (WHERE h.hour_start < d.deployed_hour), 0) AS before_events,\n    COALESCE(SUM(h.event_count) FILTER (WHERE h.hour_start > d.deployed_hour), 0) AS after_events\n  FROM deployment AS d\n  LEFT JOIN glitchtip_audit.project_hourly_errors AS h\n    ON h.project_id = d.project_id\n    AND h.hour_start >= d.deployed_hour - INTERVAL '4 hours'\n    AND h.hour_start < d.deployed_hour + INTERVAL '5 hours'\n  WHERE d.deployed_hour + INTERVAL '5 hours' <= date_trunc('hour', CURRENT_TIMESTAMP, 'UTC')\n    AND d.deployed_hour >= CURRENT_TIMESTAMP - INTERVAL '30 days'\n  GROUP BY d.project_id, d.source_revision, d.deployed_hour\n)\nSELECT project_id, source_revision, deployed_hour, before_events, after_events, after_events - before_events AS event_delta\nFROM release_counts"
+      "description": "Find exact Git revisions observed for each GlitchTip project. The first recorded hour is an observation; deployment time comes from the verified Argo revision.",
+      "name": "GlitchTip observed release revisions",
+      "sql": "SELECT project_id, source_revision, MIN(first_recorded_hour) AS first_recorded_hour\nFROM glitchtip_audit.project_release_revisions\nWHERE first_recorded_hour >= CURRENT_TIMESTAMP - INTERVAL '30 days'\nGROUP BY project_id, source_revision\nORDER BY first_recorded_hour DESC, project_id, source_revision\nLIMIT 100"
     },
     {
       "description": "Counts currently unresolved issue groups by elapsed time since first seen: under seven, seven to under thirty, and at least thirty days. Includes the total non-deleted issue groups for each project with an unresolved issue, ranked by oldest backlog. Returns up to 100 projects.",
@@ -36,14 +36,14 @@
   "ruleTag": "glitchtip canonical rule",
   "rules": [
     {
-      "description": "Query only the six aggregate views in glitchtip_audit via glitchtip-pg-ro. Do not ingest the public schema, raw issue payloads, user data, billing, authentication, sessions, or tokens.",
+      "description": "Query only the five audit views in glitchtip_audit via glitchtip-pg-ro. Do not ingest the public schema, raw issue payloads, user data, billing, authentication, sessions, or tokens.",
       "name": "GlitchTip standby audit boundary",
       "searchTerm": "glitchtip_audit"
     },
     {
-      "description": "Use complete UTC hours for comparisons. Counter increases do not establish reopen status, and release-window comparisons do not establish cause. Consider retention, ingestion gaps and standby lag before drawing conclusions.",
+      "description": "Match the exact project and source revision. Use the verified Argo deployment time and compare four closed UTC hours on each side, excluding the deployment hour. First observation measures when GlitchTip saw the revision. Consider retention, ingestion gaps, standby lag and overlapping deployments. Event differences show temporal correlation.",
       "name": "GlitchTip regression evidence limits",
-      "searchTerm": "project_release_activity"
+      "searchTerm": "project_release_revisions"
     }
   ],
   "version": 1

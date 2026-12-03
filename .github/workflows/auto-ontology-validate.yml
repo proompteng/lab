@@ -8,6 +8,7 @@ on:
       - 'services/agents/src/server/migrations/**'
       - 'packages/scripts/src/agents/validate-ontology-bundles.ts'
       - 'packages/scripts/src/agents/ontology-*.ts'
+      - 'packages/scripts/src/agents/sync-auto-ontology-bundle*.ts'
       - 'packages/scripts/src/agents/__tests__/validate-ontology-bundles.test.ts'
       - '**/package.json'
       - 'bun.lock'
@@ -58,6 +59,7 @@ jobs:
             /services/bayn/migrations/
             /services/agents/src/server/migrations/
             /packages/scripts/src/agents/ontology-*.ts
+            /packages/scripts/src/agents/sync-auto-ontology-bundle*.ts
             /packages/scripts/src/agents/validate-ontology-bundles.ts
             /packages/scripts/src/agents/__tests__/validate-ontology-bundles.test.ts
 
@@ -69,4 +71,6 @@ jobs:
         run: |
           bun install --frozen-lockfile --ignore-scripts --production --filter @proompteng/scripts
           bun packages/scripts/src/agents/validate-ontology-bundles.ts
+          bun packages/scripts/src/agents/sync-auto-ontology-bundle.ts --bundle docs/ci/ontology/ci-release-knowledge.json
+          bun packages/scripts/src/agents/sync-auto-ontology-bundle.ts --bundle docs/glitchtip/ontology/glitchtip-knowledge.json
           bun test packages/scripts/src/agents/__tests__/validate-ontology-bundles.test.ts

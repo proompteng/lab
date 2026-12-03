@@ -34,12 +34,12 @@ join keys are used from the latter.
    access, disable the connection and have the database owner revoke the audit schema and view grants on the
    primary; removing the Job alone does not undo SQL.
 
-For `GlitchTip release regression correlation`, supply the numeric project ID, exact 40-character source SHA from
-the deployed image receipt, and the verified Argo deployment timestamp. The query requires the same project and SHA
-in GlitchTip. Blanks in the GlitchTip release timestamp are expected. Its first recorded hour measures observation,
-so use Argo's timestamp to anchor the four complete UTC buckets on each side. When there is no exact match or the
-second window is incomplete, the query returns no row. Counts cover recorded issue events. Report nearby deploys
-when they overlap the windows, and treat any change as temporal correlation.
+Use `GlitchTip observed release revisions` to find the exact project and Git source revision. Bind the numeric
+project ID, the image receipt's 40-character source SHA, and the verified Argo deployment timestamp to the
+[reviewed comparison query](release-regression.sql). GlitchTip's first recorded hour measures observation.
+Use Argo's timestamp to anchor the four complete UTC buckets on each side. The query requires a matching GlitchTip
+release and a complete second window. Counts cover recorded issue events. Report nearby deploys when they overlap
+the windows, and treat any change as temporal correlation.
 
 ## Validate locally
 
