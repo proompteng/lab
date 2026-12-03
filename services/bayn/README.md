@@ -2370,7 +2370,8 @@ Preparation validates the native policy before rebinding its account ID to the s
 `backtest.retainedOpeningRisk`, the study uses that historical Paper policy and requires the opening peak and any
 explicit policy to match. When neither policy is pinned, `riskEnvironment` selects the current native profile.
 The study retains the deterministic controls, optional frozen residual-shock candidate and Ridge pair.
-The mechanical controls price executions from their bound market source and reject `backtest.equityExecutionTape`.
+The mechanical controls and Ridge training price executions from their bound market source and reject
+`backtest.equityExecutionTape`.
 Older development input versions are rejected. See [control portfolios](../../docs/bayn/control-portfolios.md).
 
 `entry: "JEV"` adds a native Jev entry portfolio beside deterministic controls and requires mechanical exits and
