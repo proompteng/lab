@@ -30,6 +30,7 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
       status: 'success',
       data: { resultType: 'vector', result: rows.map(([metric, count]) => ({ metric, value: [0, count] })) },
     })
+  let tempoStatus: 'PARTIAL' | undefined
   const fetchQuery = vi.fn(async (url: URL) => {
     const query = url.searchParams.get('query') ?? ''
     if (url.pathname === '/loki/api/v1/query') return new Response('unavailable', { status: 503 })
@@ -45,6 +46,7 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
       ])
     if (url.pathname === '/api/metrics/query' && url.searchParams.get('q')?.includes('resource.k8s.pod.uid')) {
       return Response.json({
+        status: tempoStatus,
         metrics: {},
         series: [{ labels: [{ key: 'resource.k8s.pod.uid', value: { stringValue: uid } }], value: 3 }],
       })
@@ -94,4 +96,16 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
     ],
   })
   expect(kube).toHaveBeenLastCalledWith('/api/v1/pods?limit=25&fieldSelector=status.phase%3DRunning', signal)
+
+  tempoStatus = 'PARTIAL'
+  await expect(
+    readPodSignalInventory(
+      { namespace: 'example', start, end },
+      { kube, telemetry: createObservabilityClient(fetchQuery) },
+      signal,
+    ),
+  ).resolves.toMatchObject({
+    sources: { resource_tagged_spans: { error: 'telemetry_partial_response' } },
+    pods: [{ identity: { uid }, signals: { resource_tagged_spans: null, span_tagged_spans: 0 } }],
+  })
 })

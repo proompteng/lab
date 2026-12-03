@@ -19,6 +19,7 @@ const vector = z.object({
   }),
 })
 const traceMetrics = z.object({
+  status: z.union([z.literal('COMPLETE'), z.literal('PARTIAL'), z.literal(0), z.literal(1)]).optional(),
   metrics: z.record(z.string(), z.unknown()),
   series: z
     .array(
@@ -45,14 +46,15 @@ const vectorCounts = (result: unknown, scope: 'uid' | 'name') => {
 
 const traceCounts = (result: unknown, label: string) => {
   const parsed = traceMetrics.safeParse(result)
-  return parsed.success
-    ? new Map(
-        (parsed.data.series ?? []).map(({ labels, value }) => [
-          labels.find(({ key }) => key === label)?.value.stringValue,
-          value,
-        ]),
-      )
-    : null
+  if (!parsed.success) return null
+  if (parsed.data.status === 'PARTIAL' || parsed.data.status === 1)
+    throw new ObservabilityQueryError('telemetry_partial_response', 'Tempo returned incomplete span counts.')
+  return new Map(
+    (parsed.data.series ?? []).map(({ labels, value }) => [
+      labels.find(({ key }) => key === label)?.value.stringValue,
+      value,
+    ]),
+  )
 }
 
 const readCounts = async (
