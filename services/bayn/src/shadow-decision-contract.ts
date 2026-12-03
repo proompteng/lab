@@ -127,6 +127,7 @@ import {
 import { verifyIntradayMomentumDecisionEnvelope } from './strategy/intraday-momentum/decision'
 import { deriveIntradayMomentumSignalMetrics } from './strategy/intraday-momentum/decision-core'
 import { isFlatExecutionTarget, RuntimeStrategyDecisionSchema } from './strategy/runtime-decision'
+import { decodeJevPortfolio, JevPurpose } from './jev/portfolio'
 import {
   intradayMomentumSignalRejectionReasons,
   selectCanonicalIntradayMomentumSignals,
@@ -1574,8 +1575,21 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
       path: ['decisionMarketDataRows'],
       issue: 'Jev source rows and snapshot must exactly match the recorded observation',
     })
+  const validEntryBook =
+    plannerInput.executionTerms.executionPurpose === 'disjoint-entry'
+      ? isIntradayAlphaTarget(target) &&
+        observation.portfolio.purpose === JevPurpose.Entry &&
+        observation.portfolio.concurrentDisjointPositions === true &&
+        Result.isSuccess(
+          decodeJevPortfolio({
+            purpose: JevPurpose.Entry,
+            concurrentDisjointPositions: true,
+            brokerState: plannerInput.brokerState,
+          }),
+        )
+      : plannerInput.brokerState.positions.every((position) => BigInt(position.quantityAtoms) === 0n)
   if (
-    plannerInput.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n) ||
+    !validEntryBook ||
     plannerInput.brokerState.reconciliation.reconciledAt <
       observation.portfolio.brokerState.reconciliation.reconciledAt ||
     !equal(plannerInput.targetWeights, jevPlanningTargetWeights(target)) ||
@@ -1586,7 +1600,7 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
   )
     issues.push({
       path: ['plannerInput'],
-      issue: 'Jev entry requires fresh flat reconciliation and the exact model-selected weights',
+      issue: 'Jev entry requires fresh flat or authorized disjoint reconciliation and the exact strategy weights',
     })
   if (
     !isSnapshotExecutionMarketDataBinding(source) ||

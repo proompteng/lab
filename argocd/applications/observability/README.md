@@ -1,6 +1,8 @@
 # Observability object storage (Ceph RGW)
 
 For image-build timing, cache evidence, dashboards and alerts, see [CI performance observability](ci/README.md).
+For investigations that combine native signals with deployment and prior incident evidence, see
+[Galactic observability in Auto Ontology](../../../docs/agents/auto-ontology-mcp.md#galactic-observability).
 
 Observability uses Ceph RGW object storage, not MinIO.
 Loki, Mimir, and Tempo read S3 access credentials from secret `rook-ceph-rgw-loki` in the `observability`

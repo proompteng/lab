@@ -40,6 +40,7 @@ autoOntologyMcpGateway:
   enabled: true
 memoryMcpGateway:
   enabled: true
+  namespaces: [agents, synthesis]
   egress:
     - to:
         - podSelector:
@@ -390,6 +391,7 @@ controller:
   namespaces:
     - agents
     - synthesis
+    - agents-ultra
   concurrency:
     perNamespace: 112
     perAgent: 96

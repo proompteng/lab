@@ -267,20 +267,32 @@ describeClickhouse('Bayn ClickHouse market-data query contract', () => {
     await runtime.dispose()
   })
 
-  test('loads a Pure ETF baseline from regular sessions including a half-day', async () => {
+  test('loads a Pure ETF baseline from regular sessions including pre-cutover universe bars, quiet checkpoint minutes, and a half-day', async () => {
     const result = await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* ClickhouseClient.ClickhouseClient
         yield* sql.asCommand(sql`
           INSERT INTO signal.intraday_bars_1m_v2
             (symbol, universe_id, feed, source_topic, source_offset, event_ts, ingest_ts, open, high, low, close)
-          SELECT 'QQQ', 'baseline-test', 'iex', 'baseline-bars', number, bar_at, bar_at, 100, 102, 99, 101
+          SELECT
+            'QQQ',
+            if(session = toDateTime('2026-11-24 14:30:00', 'UTC'), 'baseline-legacy', 'baseline-test'),
+            'iex',
+            'baseline-bars',
+            number,
+            bar_at,
+            bar_at,
+            100,
+            102,
+            99,
+            101
           FROM (
             SELECT number, session + toIntervalMinute(number) AS bar_at,
               arrayJoin([toDateTime('2026-11-24 14:30:00', 'UTC'), toDateTime('2026-11-25 14:30:00', 'UTC'),
                 toDateTime('2026-11-27 14:30:00', 'UTC')]) AS session
             FROM numbers(390)
           )
+          WHERE NOT (session = toDateTime('2026-11-25 14:30:00', 'UTC') AND number = 29)
         `)
         const acquire = makeClickhouseTrailingBaseline(sql).acquire
         if (acquire === undefined) throw new Error('Missing baseline acquisition')
@@ -316,6 +328,11 @@ describeClickhouse('Bayn ClickHouse market-data query contract', () => {
       '2026-11-25',
       '2026-11-27',
     ])
+    expect(
+      result.inputs.checkpointRows.find(
+        ({ sessionDate, minuteFromOpen }) => sessionDate === '2026-11-25' && minuteFromOpen === 30,
+      )?.close,
+    ).toBe(101)
     expect(
       result.inputs.checkpointRows.filter(({ sessionDate }) => sessionDate === '2026-11-27').at(-1)?.minuteFromOpen,
     ).toBe(210)

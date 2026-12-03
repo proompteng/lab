@@ -43,7 +43,7 @@ from bayn_research.experiments.alpha47_protocol import (
     TEST_GROUPS,
     registration,
 )
-from bayn_research.experiments.layout import committed_study_bytes
+from bayn_research.experiments.layout import archived_revision, committed_study_bytes
 from bayn_research.experiments.run_alpha42 import LEASE_MINUTES
 from bayn_research.experiments.run_alpha47 import OUTPUTS, REGISTRATION, SRC, WORKER_SOURCES
 from bayn_research.models.alpha42_features import (
@@ -81,9 +81,9 @@ def verify_source(binding):
     def git_file(path):
         return subprocess.check_output(["git", "show", f"{commit}:{path}"], cwd=ROOT)
 
-    reg = committed_study_bytes(commit, REGISTRATION, cwd=ROOT)
+    reg = committed_study_bytes(archived_revision(), REGISTRATION, cwd=ROOT)
     if hashlib.sha256(reg).hexdigest() != binding["preregistration_sha256"] or json.loads(reg) != registration():
-        raise ValueError("scored commit does not bind the locked ALPHA-47 registration")
+        raise ValueError("CUDA evidence differs from the archived ALPHA-47 registration")
     digest = hashlib.sha256()
     for path in WORKER_SOURCES:
         name = f"{SRC}/bayn_research/{path}"

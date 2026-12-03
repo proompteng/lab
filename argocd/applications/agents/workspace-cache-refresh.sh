@@ -172,7 +172,13 @@ if pkgs:
           rm -rf -- "$version_dir"
           mv "$staging_dir" "$version_dir"
         fi
-        if [[ "$(readlink "$uv_torch_cpu" 2>/dev/null || true)" != "$torch_target" ]]; then
+        previous_target=$(readlink "$uv_torch_cpu" 2>/dev/null || true)
+        if [[ "$previous_target" != "$torch_target" ]]; then
+          # Start the grace period at retirement, even if the version has been live for days.
+          if [[ "$previous_target" =~ ^uv-torch-cpu-versions/py[A-Za-z0-9._-]+-cpu$ &&
+            -d "$root/$previous_target" ]]; then
+            touch -m -- "$root/$previous_target"
+          fi
           ln -sfn "$torch_target" "$uv_torch_cpu.next"
           bun -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$uv_torch_cpu.next" "$uv_torch_cpu"
         fi
