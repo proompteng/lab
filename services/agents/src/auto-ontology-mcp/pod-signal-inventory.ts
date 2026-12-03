@@ -1,0 +1,162 @@
+import { z } from 'zod'
+
+import { defineToolFor, describeTools } from './contract'
+import { type Read, readRunningPodPage } from './fleet'
+import { type ObservabilityClient, ObservabilityQueryError } from './observability'
+
+const grafana = 'https://grafana.ide-newton.ts.net/explore'
+const vector = z.object({
+  status: z.literal('success'),
+  warnings: z.array(z.string()).max(0).optional(),
+  data: z.object({
+    resultType: z.literal('vector'),
+    result: z.array(
+      z.object({
+        metric: z.record(z.string(), z.string()),
+        value: z.tuple([z.number(), z.string().regex(/^\d+$/)]),
+      }),
+    ),
+  }),
+})
+const traceMetrics = z.object({
+  metrics: z.record(z.string(), z.unknown()),
+  series: z
+    .array(
+      z.object({
+        labels: z.array(z.object({ key: z.string(), value: z.object({ stringValue: z.string().optional() }) })),
+        value: z.number().nonnegative(),
+      }),
+    )
+    .optional(),
+})
+
+const podKey = (namespace: string, name: string) => `${namespace}/${name}`
+const vectorCounts = (result: unknown, scope: 'uid' | 'name') => {
+  const parsed = vector.safeParse(result)
+  return parsed.success
+    ? new Map(
+        parsed.data.data.result.map(({ metric, value }) => [
+          scope === 'uid' ? metric.uid : podKey(metric.namespace ?? '', metric.pod ?? ''),
+          Number(value[1]),
+        ]),
+      )
+    : null
+}
+
+const traceCounts = (result: unknown, label: string) => {
+  const parsed = traceMetrics.safeParse(result)
+  return parsed.success
+    ? new Map(
+        (parsed.data.series ?? []).map(({ labels, value }) => [
+          labels.find(({ key }) => key === label)?.value.stringValue,
+          value,
+        ]),
+      )
+    : null
+}
+
+const readCounts = async (
+  pending: ReturnType<ObservabilityClient>,
+  parse: (result: unknown) => ReadonlyMap<string | undefined, number> | null,
+) => {
+  try {
+    const { source, observed_at, result } = await pending
+    const counts = parse(result)
+    return counts ? { source, observed_at, counts } : { source, error: 'telemetry_invalid_response' }
+  } catch (error) {
+    return { error: error instanceof ObservabilityQueryError ? error.code : 'telemetry_unavailable' }
+  }
+}
+
+const podSignalInventory = defineToolFor<{ kube: Read; telemetry: ObservabilityClient }>()(
+  'List running Galactic Pods with owner and image evidence and observed LGTM signal counts. Optionally scope to a namespace. Uses a closed UTC window of up to one hour. Follow snapshot.next_cursor for remaining Pods.',
+  z
+    .strictObject({
+      namespace: z
+        .string()
+        .max(63)
+        .regex(/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/)
+        .optional(),
+      start: z.iso.datetime(),
+      end: z.iso.datetime(),
+      limit: z.int().min(1).max(50).default(25),
+      cursor: z.string().min(1).max(4096).optional(),
+    })
+    .refine(({ start, end }) => {
+      const duration = Date.parse(end) - Date.parse(start)
+      return duration > 0 && duration <= 3_600_000 && Date.parse(end) <= Date.now()
+    }),
+  async ({ start, end, ...scope }, { kube, telemetry }, signal) => {
+    const { pods, ...snapshot } = await readRunningPodPage(scope, kube, signal)
+    const receipt = { start, end, namespace: scope.namespace, snapshot }
+    if (pods.length === 0) return { ...receipt, pods, sources: {} }
+
+    const duration = `${Date.parse(end) - Date.parse(start)}ms`
+    const namespace = scope.namespace ? `namespace="${scope.namespace}"` : 'namespace!=""'
+    const selector = `{${namespace},pod!=""}`
+    const metric = (query: string, attribution: 'uid' | 'name') =>
+      readCounts(
+        telemetry('mimir', '/prometheus/api/v1/query', { query, time: end, timeout: '10s' }, grafana, signal),
+        (result) => vectorCounts(result, attribution),
+      )
+    const traces = (attributeScope: 'resource' | 'span') => {
+      const label = `${attributeScope}.k8s.pod.uid`
+      const namespace = scope.namespace ? `${attributeScope}.k8s.namespace.name = "${scope.namespace}" && ` : ''
+      const q = `{ ${namespace}${label} != nil } | count_over_time() by(${label})`
+      return readCounts(telemetry('tempo', '/api/metrics/query', { q, start, end }, grafana, signal), (result) =>
+        traceCounts(result, label),
+      )
+    }
+    const [state, scrape, logs, resource, span] = await Promise.all([
+      metric(`sum by(uid) (count_over_time(kube_pod_info${selector}[${duration}]))`, 'uid'),
+      metric(`sum by(namespace,pod) (count_over_time(up${selector}[${duration}]))`, 'name'),
+      readCounts(
+        telemetry(
+          'loki',
+          '/loki/api/v1/query',
+          { query: `sum by(namespace,pod) (count_over_time(${selector}[${duration}]))`, time: end },
+          grafana,
+          signal,
+        ),
+        (result) => vectorCounts(result, 'name'),
+      ),
+      traces('resource'),
+      traces('span'),
+    ])
+    const observations = {
+      pod_state_samples: state,
+      scrape_target_samples_by_name: scrape,
+      log_lines_by_name: logs,
+      resource_tagged_spans: resource,
+      span_tagged_spans: span,
+    }
+    const sources = Object.fromEntries(
+      Object.entries(observations).map(([key, { counts: _counts, ...source }]) => [key, source]),
+    )
+    const count = (source: Awaited<ReturnType<typeof readCounts>>, key: string) =>
+      source.counts ? (source.counts.get(key) ?? 0) : null
+    return {
+      ...receipt,
+      sources,
+      pods: pods.map((pod) => {
+        const name = podKey(String(pod.identity.namespace), String(pod.identity.name))
+        const uid = String(pod.identity.uid)
+        return {
+          ...pod,
+          pod_existed_for_window: Date.parse(String(pod.identity.creationTimestamp)) <= Date.parse(start),
+          signals: {
+            pod_state_samples: count(state, uid),
+            scrape_target_samples_by_name: count(scrape, name),
+            log_lines_by_name: count(logs, name),
+            resource_tagged_spans: count(resource, uid),
+            span_tagged_spans: count(span, uid),
+          },
+        }
+      }),
+    }
+  },
+)
+
+export const podSignalInventoryName = 'list_pod_signal_coverage'
+export const podSignalInventoryDefinition = describeTools({ [podSignalInventoryName]: podSignalInventory })[0]!
+export const readPodSignalInventory = podSignalInventory.call

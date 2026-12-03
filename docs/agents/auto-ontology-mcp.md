@@ -47,6 +47,7 @@ The links describe the spans present in that trace and include Kubernetes namesp
 | `list_temporal_executions`                          | Paginated Temporal Visibility execution status, identities and task queues                                                                     |
 | `get_flink_job_evidence`                            | Active operator job, vertex record counts, checkpoints and optional Kafka partition offsets for `torghut-ta` and `market-data-archive`         |
 | `fleet_signal_coverage`                             | Namespace observations and Tempo service names for a closed window up to 24 hours                                                              |
+| `list_pod_signal_coverage`                          | Paginated running Pods with owner references, running images, and LGTM counts for a closed window up to one hour                               |
 | `pod_signal_coverage`                               | Namespace and Pod evidence for state metrics, scrape samples and Loki log counts, with optional Pod UID scoping for Tempo                      |
 | `pod_log_coverage`                                  | Recent Kubernetes container log sample counts for an exact Pod UID                                                                             |
 
@@ -64,6 +65,14 @@ OpenTelemetry resource. The AgentRun namespace remains on the span as `agentrun.
 Query Mimir's `ALERTS` series for historical firing state. A missing result requires checking collection, labels
 and time bounds. See the [observability runbook](../../argocd/applications/observability/README.md) for collection
 and retention details.
+
+Use `list_pod_signal_coverage` to enumerate Galactic's running Pods in one Kubernetes list snapshot, optionally
+scoped to a namespace. Reuse the same scope and time window with each `snapshot.next_cursor`.
+State samples and Tempo spans match the Pod UID.
+Scrape samples and Loki lines match namespace and Pod name. Check `pod_existed_for_window` before attributing
+name-scoped signals to a recently recreated Pod. A zero means the source returned no matching samples in the
+window. A null means the source read failed, with the error in `sources`. Tempo reports separate resource-tagged
+and span-tagged counts. A span can appear in both.
 
 `get_cluster_evidence` returns resource identities, controller references, image receipts and bounded status
 projections. List resources by type and follow `next_cursor`. Provide namespace and name for a specific object.
