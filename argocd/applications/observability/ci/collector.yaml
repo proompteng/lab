@@ -122,6 +122,12 @@ spec:
             httpGet:
               path: /readyz
               port: metrics
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 4
+            failureThreshold: 30
           livenessProbe:
             httpGet:
               path: /healthz
