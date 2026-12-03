@@ -13,8 +13,8 @@ import { utcInstantFromEpochMillis } from '../time'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
-import { AssetResponseSchema, MarketCalendarResponseSchema } from '../broker/alpaca/model'
-import { normalizeAssetResult, normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import { MarketCalendarResponseSchema, RetainedAssetResponseSchema } from '../broker/alpaca/model'
+import { normalizeMarketCalendarResult, normalizeRetainedAssetResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { EmbeddedBuildMetadataSchema, embeddedBuildMetadata } from '../build'
 import { BrokerAccess, ExecutionStrategyIdentitySchema, noCapitalAuthority } from '../execution/authority'
@@ -212,7 +212,7 @@ export const BacktestInputV11Schema = Schema.Struct({
     }),
   ),
   calendar: MarketCalendarResponseSchema,
-  assets: Schema.Array(AssetResponseSchema).check(Schema.isMinLength(1)),
+  assets: Schema.Array(RetainedAssetResponseSchema).check(Schema.isMinLength(1)),
   assetObservationAt: UtcInstantSchema,
   assetObservationPolicy: Schema.Literals(['retained-as-of-session', 'counterfactual-current-asset-eligibility']),
   build: Schema.Struct({ ...EmbeddedBuildMetadataSchema.fields, imageDigest: ImageDigestSchema }),
@@ -508,7 +508,7 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
         new ReplayBrokerFailure({ message: 'Replay asset metadata is duplicated or misses source symbols' }),
       )
     const assets = yield* Result.all(
-      decoded.assets.map((asset) => normalizeAssetResult(asset, asset.symbol, decoded.assetObservationAt)),
+      decoded.assets.map((asset) => normalizeRetainedAssetResult(asset, decoded.assetObservationAt)),
     )
     for (const asset of assets) {
       const instrument = decoded.assumptions.instruments[asset.symbol]
