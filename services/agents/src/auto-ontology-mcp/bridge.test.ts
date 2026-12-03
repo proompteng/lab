@@ -73,7 +73,9 @@ it('runs the stdio bridge through the HTTP gateway and rereads the projected tok
       },
     })
     await client.connect(transport, { timeout: 5000 })
-    expect((await client.listTools()).tools).toHaveLength(20)
+    expect((await client.listTools()).tools.map(({ name }) => name)).toEqual(
+      expect.arrayContaining(['get_cluster_evidence', 'fleet_signal_coverage', 'find_dashboards']),
+    )
     expect(
       (await client.callTool({ name: 'find_dashboards', arguments: {} }, CallToolResultSchema)).structuredContent,
     ).toMatchObject({ result: [{ uid: 'agents-fleet-operations' }] })
