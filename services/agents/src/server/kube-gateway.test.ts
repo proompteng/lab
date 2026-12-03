@@ -57,6 +57,19 @@ describe('kube gateway', () => {
     await expect(gateway.probeNamespacedResource('missing.example.com', 'agents')).resolves.toBe('missing')
   })
 
+  it('preserves API timeouts so controller startup can retry the probe', async () => {
+    const cause = new Error('the server was unable to return a response in the time allotted')
+    const list = vi.fn().mockRejectedValueOnce(cause).mockResolvedValueOnce({ items: [] })
+    const gateway = createKubeGateway(fakeClient({ list }))
+
+    await expect(gateway.probeNamespacedResource('tools.tools.proompteng.ai', 'agents')).rejects.toMatchObject({
+      kind: 'transport',
+      message: expect.stringContaining('tools.tools.proompteng.ai in agents'),
+      cause,
+    })
+    await expect(gateway.probeNamespacedResource('tools.tools.proompteng.ai', 'agents')).resolves.toBe('ok')
+  })
+
   it('keeps public gateway errors as Error instances', async () => {
     const gateway = createKubeGateway(
       fakeClient({
