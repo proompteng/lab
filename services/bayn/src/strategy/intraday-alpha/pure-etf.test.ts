@@ -17,11 +17,13 @@ import { jevPricingQuery } from '../../jev/runtime'
 import { IntradaySnapshotPurpose } from '../../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../../market-data/intraday/verification'
 import { constructStreamingSnapshot } from '../../market-data/streaming/snapshot'
+import { decodeExecutionDecisionDocument } from '../../shadow-decision-contract'
 import { reconciledStateHash } from '../../simulation-reconciliation/broker-model'
 import { pureEtfCheckpointMinutes } from '../../market-data/intraday/trailing-baseline'
 import { executionCycleCloseSchedule } from '../../observe-composition/execution-window'
 import { advancePositionProtection } from '../../observe-composition/position-protection-interpreter'
-import { loadActiveStrategyProtocol } from '../../strategy'
+import { DecisionReadinessReason } from '../../cycle/runner/readiness'
+import { loadPureEtfPolicy } from '../../strategy'
 import { nativeAlphaDecisionFixture } from './alpha-decision.test-support'
 import { actualAlphaProtectionPrices } from './exit-plan'
 import { makeOwnedIntradayAlphaObservation, reproduceIntradayAlphaObservation } from './observation'
@@ -29,7 +31,7 @@ import { makeIntradayAlphaEntryQuery } from './runtime'
 import { extractIntradayAlphaCandidates, selectIntradayAlphaLegs } from './signals'
 import { makeAlphaStreamingSnapshot, makeFlatAlphaPortfolio, makeTestTrailingBaseline } from './test-support'
 
-const policy = Result.getOrThrow(loadActiveStrategyProtocol())
+const policy = Result.getOrThrow(loadPureEtfPolicy())
 const regular = {
   QQQ: { basePrice: 500, endReturnBps: 200 },
   SMH: { basePrice: 250, endReturnBps: 180 },
@@ -48,7 +50,7 @@ const halfDay = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(
 test('native v3 decision funds only whole-share QQQ/SMH orders at 25 bp and preserves the exact policy identity', async () => {
   const { document, jevCalls, riskPolicy } = await nativeAlphaDecisionFixture({
     pureEtf: true,
-    snapshot: { minutesFromOpen: 30, profiles: regular, quoteSpreadBps: 6 },
+    snapshot: { minutesFromOpen: 30, profiles: regular, quoteSpreadBps: 6, nanosecondOpeningBarTimestamp: true },
   })
   const target = document.strategyDecision
   if (target?.schemaVersion !== 'bayn.intraday-alpha-target.v3') throw new Error('Missing v3 target')
@@ -93,6 +95,40 @@ test('native v3 decision funds only whole-share QQQ/SMH orders at 25 bp and pres
     profitLimitPriceMicros: '586730000',
   })
   expect(target.exitPolicy.plans['SMH']?.levels.fillAnchored?.collarBps).toBe(150)
+})
+
+test('a later checkpoint persists an SMH entry while QQQ is already held', async () => {
+  const { document } = await nativeAlphaDecisionFixture({
+    pureEtf: true,
+    heldSymbol: 'QQQ',
+    snapshot: { minutesFromOpen: 60, profiles: regular, quoteSpreadBps: 6 },
+  })
+
+  expect(document.strategyDecision).toMatchObject({ selectedSymbols: ['SMH'] })
+  expect(document.targetPlan.executionTerms?.executionPurpose).toBe('disjoint-entry')
+  expect(document.targetPlan.intentTargets.map(({ symbol, side }) => ({ symbol, side }))).toEqual([
+    { symbol: 'SMH', side: OrderSide.Buy },
+  ])
+  expect(Result.isSuccess(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(document))))).toBe(true)
+})
+
+test('a later checkpoint with no new signal leaves admission unbound while QQQ is protected', async () => {
+  await expect(
+    nativeAlphaDecisionFixture({
+      pureEtf: true,
+      heldSymbol: 'QQQ',
+      decisionFinalizationHeadroomMs: 60_000,
+      snapshot: {
+        minutesFromOpen: 60,
+        profiles: { ...regular, SMH: { basePrice: 250, endReturnBps: 0 } },
+        quoteSpreadBps: 6,
+      },
+    }),
+  ).rejects.toMatchObject({
+    _tag: 'ObserveDecisionAwaitingSignal',
+    readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+    entryAbstention: { selectedSymbols: [], reason: 'NO_ELIGIBLE_ALPHA_SIGNAL' },
+  })
 })
 
 test('30-minute slots enforce 1.4× gap-aware bands, do not fall back to single stocks and floor volatility', () => {
@@ -166,16 +202,16 @@ test('the half-day has a 12:30 ET last entry and a 12:58 ET mandatory flatten', 
   expect(new Date(Date.parse(schedule.executionCloseAt) - schedule.sessionCloseStartLeadMs).toISOString()).toBe(
     '2026-11-27T17:58:00.000Z',
   )
-  expect(
-    Result.isFailure(
-      makeIntradayAlphaEntryQuery({
-        policy,
-        calendar: halfDay,
-        sessionDate: '2026-11-27',
-        observedAtMs: Date.parse('2026-11-27T17:31:10.000Z'),
-      }),
-    ),
-  ).toBe(true)
+  const postCheckpoint = makeIntradayAlphaEntryQuery({
+    policy,
+    calendar: halfDay,
+    sessionDate: '2026-11-27',
+    observedAtMs: Date.parse('2026-11-27T17:31:10.000Z'),
+  })
+  expect(Result.isFailure(postCheckpoint) && postCheckpoint.failure).toMatchObject({
+    readiness: 'NO_ELIGIBLE_CANDIDATE',
+    availableAt: '2026-11-27T17:55:00.000Z',
+  })
 })
 
 test('a held long exits below the open/previous-close anchor even when checkpoint noise is zero', async () => {

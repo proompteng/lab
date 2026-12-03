@@ -471,7 +471,14 @@ describePostgres('PostgreSQL intraday cycle store', () => {
           strategyProtocolHash: candidate.identity.strategyProtocolHash,
           authorityGenerationHash: '7'.repeat(64),
           executionPolicy,
-          nextEntryWindowDueAt: () => Effect.succeed(Option.fromUndefinedOr(timing.nextWindowDueAt)),
+          nextEntryWindowReadiness: () =>
+            Effect.succeed(
+              Option.map(Option.fromUndefinedOr(timing.nextWindowDueAt), (availableAt) => ({
+                reason: DecisionReadinessReason.SignalWindowObserved as const,
+                message: 'The current entry window is already consumed',
+                availableAt,
+              })),
+            ),
           buildDecision: forbidden,
           buildDecisionEvidence: forbidden,
         })

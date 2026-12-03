@@ -8,7 +8,6 @@ import io
 import json
 import os
 import signal
-import subprocess
 import time
 import zipfile
 from contextlib import suppress
@@ -21,6 +20,7 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 
 from bayn_research.experiments.alpha42_eval import write_json
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, source_commit
 from bayn_research.models.alpha42_features import LABELS, MEMBERS, SEEDS, registration
 from bayn_research.playground.colab_runner import (
     ALLOCATION_REJECTIONS,
@@ -34,15 +34,17 @@ from bayn_research.playground.colab_runner import (
     _run_attempt,
     _shape_rank,
 )
-from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
+from bayn_research.playground.dev_pack import open_pack, sha256_file
 
 PACKAGE = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = Path("services/bayn/research/src")
-REGISTRATION = ROOT / "experiments" / "studies" / "alpha42" / "preregistration.json"
+REGISTRATION = EXPERIMENTS_DIR / "studies" / "alpha42" / "preregistration.json"
 SOURCES = (
     "data/alpha34_equities.py",
     "data/dev_cube.py",
     "experiments/alpha42_eval.py",
+    "experiments/layout.py",
+    "research_paths.py",
     "experiments/ledger.py",
     "experiments/ontology_bridge.py",
     "experiments/store.py",
@@ -71,21 +73,13 @@ LEASE_MINUTES = 60
 PAGE_BYTES = 24 * 1024
 
 
-def source_commit(paths: list[Path]) -> str:
-    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *paths], check=True, cwd=ROOT)
-    subprocess.run(
-        ["git", "ls-files", "--error-unmatch", "--", *paths], check=True, cwd=ROOT, stdout=subprocess.DEVNULL
-    )
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=ROOT).strip()
-
-
 def payload_for(pack_path: Path) -> tuple[Payload, dict, list[str]]:
     pack = open_pack(pack_path, pack_path.name)
     if pack.manifest["kind"] != "archive":
         raise ValueError("ALPHA-42 requires the verified registered development archive")
     if json.loads(REGISTRATION.read_bytes()) != registration():
-        raise ValueError("Checked-in preregistration differs from the executable ALPHA-42 protocol")
-    commit = source_commit([Path(__file__), REGISTRATION, *(PACKAGE / file for file in SOURCES)])
+        raise ValueError("Archived preregistration differs from the executable ALPHA-42 protocol")
+    commit = source_commit([Path(__file__), *(PACKAGE / file for file in SOURCES)], registration_path=REGISTRATION)
     # open_pack authenticated both calendars. Only these named equity fields are decoded.
     inputs = io.BytesIO()
     with np.load(pack.path / "daily.npz", allow_pickle=False) as original:

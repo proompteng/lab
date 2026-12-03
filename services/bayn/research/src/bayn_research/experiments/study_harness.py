@@ -22,6 +22,7 @@ from bayn_research.experiments.layout import (
     preregistration_path,
     receipt_path,
     report_path,
+    require_private_directory,
     study_dir,
 )
 from bayn_research.experiments.ledger import ExperimentRecord, canonical_json_dumps
@@ -207,6 +208,7 @@ def write_study_artifacts(
     experiments_dir: Path = EXPERIMENTS_DIR,
 ) -> dict[str, Any]:
     """Write canonical per-study artifacts, bind exact report SHA-256, and verify layout."""
+    require_private_directory(experiments_dir)
     target_dir = study_dir(experiment_id, experiments_dir=experiments_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -222,8 +224,8 @@ def write_study_artifacts(
     written[rep_path.name] = report_sha
 
     notes = str(record_fields.get("notes", "")).strip()
-    if "artifact_sha256 binds the checked-in Markdown report." not in notes:
-        notes = f"{notes} artifact_sha256 binds the checked-in Markdown report.".strip()
+    if "artifact_sha256 binds the archived Markdown report." not in notes:
+        notes = f"{notes} artifact_sha256 binds the archived Markdown report.".strip()
     record = ExperimentRecord.from_dict(
         {
             **record_fields,

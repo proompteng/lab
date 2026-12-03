@@ -16,9 +16,9 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF, assert_not_holdout
-from bayn_research.experiments.ledger import DEFAULT_LEDGER_PATH, canonical_json_dumps
+from bayn_research.experiments.ledger import canonical_json_dumps
+from bayn_research.research_paths import RESEARCH_ROOT as ROOT
 
-ROOT = DEFAULT_LEDGER_PATH.parents[1]
 SCHEMA = "bayn.playground.dev-pack.v1"
 SHA256 = re.compile(r"[a-f0-9]{64}")
 DAILY_KEYS = {

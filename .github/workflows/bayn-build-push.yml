@@ -24,6 +24,8 @@ on:
       - '!services/bayn/formal/**'
       - '!services/bayn/**/*.md'
       - '!services/bayn/.gitignore'
+      # Bayn research CI validates experiment evidence separately from image publication.
+      - '!services/bayn/research/experiments/**'
       - '!services/bayn/tools/research-*.ts'
       - '!services/bayn/tools/research/**/research-*.ts'
       - '!services/bayn/tools/control/test-frozen-control.ts'

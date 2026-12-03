@@ -18,7 +18,7 @@ const evidence = () => {
   const { input } = supportedAssessmentFixture()
   const candidate = input.registration.policies.find((p) => p.policy === 'JEV')
   if (candidate === undefined) throw new Error('Missing candidate')
-  const bytes = fixture.input()
+  const bytes = fixture.deferred().input()
   const cut: SystemSourceCut = {
     schemaVersion: 'bayn.system-source-cut.v4',
     protectionIntents: [],
@@ -52,12 +52,14 @@ const evidence = () => {
   const sources = [
     {
       decisionHash: fixture.decision.contentHash,
-      traceHash: bytes.traceSha256,
+      planningTraceHash: bytes.planningTraceSha256,
+      bindingTraceHash: bytes.bindingTraceSha256,
       decisionFileHash: bytes.decisionSha256,
     },
   ]
   const artifacts = new Map([
-    [bytes.traceSha256, bytes.traceBytes],
+    [bytes.planningTraceSha256, bytes.planningTraceBytes],
+    [bytes.bindingTraceSha256, bytes.bindingTraceBytes],
     [bytes.decisionSha256, bytes.decisionBytes],
   ])
   return { bytes, cut, sources, artifacts }
@@ -76,7 +78,7 @@ describe('assessment native commit timing', () => {
   test('rejects a missing source, altered bytes, foreign revision, duplicate receipt and future commit', () => {
     const { bytes, cut, sources, artifacts } = evidence()
     const altered = new Map(artifacts)
-    altered.set(bytes.traceSha256, new TextEncoder().encode('{}'))
+    altered.set(bytes.bindingTraceSha256, new TextEncoder().encode('{}'))
     for (const candidate of [new Map<string, Uint8Array>(), altered])
       expect(Result.isFailure(bindEntryTimings(sources, cut, bytes.sourceRevision, candidate))).toBe(true)
     expect(Result.isFailure(bindEntryTimings(sources, cut, 'b'.repeat(40), artifacts))).toBe(true)

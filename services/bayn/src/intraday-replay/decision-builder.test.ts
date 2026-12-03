@@ -10,13 +10,19 @@ import { JevBatchStore } from '../jev/batch-evaluation'
 import { EntryInferenceJournal } from '../jev/entry-inference'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
-import { CandidateObservationStore } from '../observe-composition/candidate-observation'
+import { CandidateObservationStore, type CandidateObservation } from '../observe-composition/candidate-observation'
+import { loadPureEtfPolicy } from '../strategy'
 import { makeIntradayAlphaRuntime } from './strategy'
 import { makeAlphaStreamingSnapshot, makeFlatAlphaPortfolio } from '../strategy/intraday-alpha/test-support'
 import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { currentUtcInstant } from '../time'
-import { ResearchStrategyEngine } from '../system-assessment/strategy-binding'
+import {
+  isAlphaBinding,
+  makeResearchStrategyBinding,
+  ResearchStrategyEngine,
+} from '../system-assessment/strategy-binding'
+import { PreparedReplayAlphaObservationSchema, verifyPreparedReplayAlphaEvidence } from './alpha-report'
 import { selectReplayAlphaBaselineSource } from './alpha-baseline'
 import { selectReplayAlphaBaselinePreparation } from './alpha-prepared-baseline'
 import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.test-support'
@@ -35,27 +41,45 @@ const run = async (
     readonly failAfterRecord?: boolean
     readonly failRelease?: boolean
     readonly preparedBaseline?: 'early' | 'late-before-admission'
+    readonly pureEtf?: boolean
   } = {},
 ) => {
   const retained = alphaReplayBaselineFixture()
-  const binding = retained.binding
-  if (binding.engine !== ResearchStrategyEngine.IntradayAlpha) throw new Error('Missing alpha policy')
-  const input = makeAlphaStreamingSnapshot({
-    minutesFromOpen: 121,
-    profiles: {
-      COHR: { basePrice: 100, endReturnBps: -350 },
-      LITE: { basePrice: 90, endReturnBps: -280 },
-      MU: { basePrice: 80, endReturnBps: 250 },
-      SNDK: { basePrice: 60, endReturnBps: 340 },
-    },
-  })
-  const portfolio = makeFlatAlphaPortfolio(input.observedAt, '100000000000', '100000000000', 'native-replay-clock-test')
+  const binding = options.pureEtf
+    ? Result.getOrThrow(
+        makeResearchStrategyBinding({
+          engine: ResearchStrategyEngine.PureEtf,
+          parameters: Result.getOrThrow(loadPureEtfPolicy()),
+        }),
+      )
+    : retained.binding
+  if (!isAlphaBinding(binding)) throw new Error('Missing alpha policy')
+  const input = makeAlphaStreamingSnapshot(
+    options.pureEtf
+      ? {
+          pureEtf: true,
+          minutesFromOpen: 30,
+          profiles: { QQQ: { basePrice: 500, endReturnBps: 200 }, SMH: { basePrice: 250, endReturnBps: 180 } },
+        }
+      : {
+          minutesFromOpen: 121,
+          profiles: {
+            COHR: { basePrice: 100, endReturnBps: -350 },
+            LITE: { basePrice: 90, endReturnBps: -280 },
+            MU: { basePrice: 80, endReturnBps: 250 },
+            SNDK: { basePrice: 60, endReturnBps: 340 },
+          },
+        },
+  )
+  const runId = 'f'.repeat(64)
+  const portfolio = makeFlatAlphaPortfolio(input.observedAt, '100000000000', '100000000000', `replay-${runId}`)
   const commandLeadMs = options.preparedBaseline === undefined ? 0 : 100
   const preparation =
     options.preparedBaseline === undefined
       ? null
       : preparedReplayAlphaBaselineFixture(
           options.preparedBaseline === 'early' ? undefined : new Date(Date.parse(input.observedAt) - 50).toISOString(),
+          binding.parameters,
         )
   const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(
     Result.getOrThrow(
@@ -68,7 +92,7 @@ const run = async (
   const reads: { kind: string; observedAt: string }[] = []
   const snapshots: string[] = []
   const baselineCuts: string[] = []
-  const recorded: unknown[] = []
+  const recorded: CandidateObservation[] = []
   const uses: AnyReplayAlphaBaselineAdmissionUse[] = []
   const latency = makeReplayDecisionLatency(
     currentUtcInstant,
@@ -209,8 +233,37 @@ const run = async (
       ),
     ),
   )
-  return { ...result, input, preparation, reads, snapshots, baselineCuts, recorded, uses }
+  return { ...result, input, binding, runId, preparation, reads, snapshots, baselineCuts, recorded, uses }
 }
+
+test('Pure ETF replay selects the half-hour baseline and verifies the resulting prepared observation', async () => {
+  const replay = await run({ pureEtf: true, preparedBaseline: 'early' })
+  const decision = Result.getOrThrow(replay.result).decision
+  if (decision.schemaVersion !== 'bayn.intraday-alpha-target.v3') throw new Error('Missing v3 decision')
+  expect(decision.selectedSymbols).toEqual(['QQQ', 'SMH'])
+  const preparation = replay.preparation?.source
+  const observed = replay.recorded[0]
+  const use = replay.uses[0]
+  const commandIssuedAt = replay.baselineCuts[0]
+  if (preparation === undefined || observed === undefined || use === undefined || commandIssuedAt === undefined)
+    throw new Error('Missing replay baseline evidence')
+  const row = Schema.decodeUnknownSync(PreparedReplayAlphaObservationSchema)({
+    contentHash: observed.contentHash,
+    payload: observed.payload,
+    baselineUse: { ...use, commandIssuedAt },
+  })
+  const evidence = {
+    binding: replay.binding,
+    preparations: [preparation],
+    observations: [row],
+    baselineGaps: [],
+    decisions: [],
+    runId: replay.runId,
+  }
+  expect(Result.getOrThrow(verifyPreparedReplayAlphaEvidence(evidence))).toHaveLength(1)
+  const late = { ...preparation, availableAt: new Date(Date.parse(commandIssuedAt) + 1).toISOString() }
+  expect(Result.isFailure(verifyPreparedReplayAlphaEvidence({ ...evidence, preparations: [late] }))).toBe(true)
+})
 
 test('prepared alpha executes four legs from its witnessed source and cannot acquire a baseline during command reconciliation', async () => {
   const early = await run({ preparedBaseline: 'early' })

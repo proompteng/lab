@@ -34,7 +34,9 @@ interface TelemetryEnvironment {
 
 type SpanAttributes = Readonly<Record<string, string | number | boolean>>
 
-enum ObservedStageOutcome {
+export const observedStageOutcomeAttribute = 'bayn.stage.outcome'
+
+export enum ObservedStageOutcome {
   Succeeded = 'succeeded',
   Pending = 'pending',
   Failed = 'failed',
@@ -367,7 +369,6 @@ export const withObservedStage =
           operationCurrentTimeMillis.pipe(
             Effect.flatMap((finishedAt) =>
               Effect.gen(function* () {
-                yield* Effect.annotateCurrentSpan('bayn.native_wall.finished_at', yield* currentUtcInstant)
                 const elapsedMs = Math.max(0, finishedAt - startedAt)
                 const outcome = Exit.isSuccess(exit)
                   ? ObservedStageOutcome.Succeeded
@@ -379,6 +380,11 @@ export const withObservedStage =
                         )
                       ? ObservedStageOutcome.Pending
                       : ObservedStageOutcome.Failed
+                // The Effect OTLP exporter uses Unset for successful and interrupted spans.
+                yield* Effect.annotateCurrentSpan({
+                  'bayn.native_wall.finished_at': yield* currentUtcInstant,
+                  [observedStageOutcomeAttribute]: outcome,
+                })
                 yield* Metric.update(
                   operationDuration.pipe(
                     Metric.withAttributes({

@@ -239,4 +239,4 @@ def test_write_study_artifacts_binds_exact_report_sha256_and_passes_layout_guard
     assert result["report_sha256"] == expected_sha
     receipt = json.loads((study_root / "receipt.json").read_bytes())
     assert receipt["artifact_sha256"] == expected_sha
-    assert "artifact_sha256 binds the checked-in Markdown report." in receipt["notes"]
+    assert "artifact_sha256 binds the archived Markdown report." in receipt["notes"]
