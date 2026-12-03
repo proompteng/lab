@@ -1,6 +1,7 @@
 import { beginRecordedJevBatch } from '../jev/batch-admission.test-support'
 import { defaultJevProtocolDocument } from '../jev/protocol'
-import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeExecutionRiskPolicy, resolveExecutionRiskPolicy } from '../execution/risk-policy'
+import { BrokerEnvironment } from '../broker/identity'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
 import { registeredReplayInferenceTariff } from './inference-costs'
 import { jevInstructions } from '../jev/instructions'
@@ -117,6 +118,84 @@ const fixture = () => {
     },
   }
 }
+
+test('original arrival replay binds the historical policy and carries its inherited equity peak', () => {
+  const input = fixture()
+  const protocol = Result.getOrThrow(loadSharedJevProtocol())
+  const accountId = 'historical-paper-account'
+  const policy = {
+    ...Result.getOrThrow(makeExecutionRiskPolicy(accountId, protocol.universe, BrokerEnvironment.Sandbox)),
+    schemaVersion: 'bayn.execution-risk-policy.v5' as const,
+    maxDailyTradedNotionalMicros: null,
+    maxGrossExposureMicros: '100000000000',
+  }
+  const retainedOpeningRisk = {
+    accountId,
+    policyHash: testHash(policy),
+    evidenceSha256: 'e'.repeat(64),
+    observedAt: '2026-09-04T13:29:59.999Z',
+    dayStartEquityMicros: input.openingCashMicros,
+    peakEquityMicros: '107000000000',
+    dailyTradedNotionalMicros: '0',
+  }
+  const source = {
+    ...input.source,
+    transport: 'original-capture',
+    nativeVisiblePartitions: input.source.positions.map(({ topic, partition }) => ({ topic, partition })),
+    deliveryModel: {
+      schemaVersion: 'bayn.original-capture-arrivals.v1',
+      description: 'Frozen fixture',
+      tieBreak: 'availability-receipt-sequence',
+      captureId: '1'.repeat(64),
+      consumerEpoch: 'fixture-epoch',
+      exportManifestHash: '2'.repeat(64),
+      intervalReceiptHash: '3'.repeat(64),
+      finalConsumerSequence: input.source.recordCount,
+    },
+  }
+  const receiptText = JSON.stringify({
+    schemaVersion: 'bayn.original-capture-replay-receipt.v2',
+    recordedAt: new Date(source.coverageEndMs).toISOString(),
+    origin: source.origin,
+    coverageStartMs: source.coverageStartMs,
+    coverageEndMs: source.coverageEndMs,
+    marketSources: source.marketSources,
+    positions: source.positions,
+    nativeVisiblePartitions: source.nativeVisiblePartitions,
+    deliveryModel: source.deliveryModel,
+    sourceDataSha256: source.dataSha256,
+  })
+  const receipt = Result.getOrThrow(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
+  const bound = Result.getOrThrow(prepareWithCapture({ ...input, source, retainedOpeningRisk }, receipt))
+  expect(bound.openingRisk).toEqual({
+    riskPolicyHash: testHash({ ...policy, accountId: bound.identity.accountId }),
+    peakEquityMicros: retainedOpeningRisk.peakEquityMicros,
+  })
+  const rebound = Result.getOrThrow(
+    resolveExecutionRiskPolicy(
+      bound.identity.accountId,
+      protocol.universe,
+      BrokerEnvironment.Sandbox,
+      bound.openingRisk?.riskPolicyHash,
+    ),
+  )
+  expect(rebound).toEqual({ ...policy, accountId: bound.identity.accountId })
+
+  for (const change of [
+    { observedAt: '2026-09-04T13:30:00.001Z' },
+    { dayStartEquityMicros: '1' },
+    { peakEquityMicros: '1' },
+    { dailyTradedNotionalMicros: '1' },
+    { policyHash: 'f'.repeat(64) },
+  ]) {
+    expect(
+      Result.isFailure(
+        prepareWithCapture({ ...input, source, retainedOpeningRisk: { ...retainedOpeningRisk, ...change } }, receipt),
+      ),
+    ).toBe(true)
+  }
+  expect(Result.isFailure(prepareBacktest({ ...input, retainedOpeningRisk }))).toBe(true)
+})
 test.each([JevResearchPolicy.Candidate, JevResearchPolicy.Incumbent])(
   'explicit %s alpha preparation selects the real engine and no provider capability',
   (policy) => {
