@@ -560,8 +560,8 @@ describe('enabled app inventory', () => {
       },
       {
         name: 'docker.elastic.co/elasticsearch/elasticsearch',
-        newTag: '8.19.21',
-        digest: 'sha256:cbf5cd6cfe5532a9c02d510c66d238bf329cd51fe3d57170a2a880aca7d47419',
+        newTag: '8.19.26',
+        digest: 'sha256:d71769f4e1145dca3794a04ddcd67e12f1299048b3232025e55feda799904a5d',
       },
       {
         name: 'mirror.gcr.io/temporalio/server',
