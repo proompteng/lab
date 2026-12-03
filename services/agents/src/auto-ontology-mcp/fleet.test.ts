@@ -6,6 +6,7 @@ import {
   inspectWorkload,
   readFleetEvidence,
   readFlinkEvidence,
+  readPodLogCoverage,
   readTemporalEvidence,
 } from './fleet'
 
@@ -177,6 +178,39 @@ it('joins the Pod owner UID and Argo member to current Kargo Freight by requeste
         { repoURL: 'registry.example:5000/agents', digest: 'sha256:old' },
       ],
     },
+    '/api/v1/namespaces/agents/persistentvolumeclaims/data': {
+      metadata: { ...meta('data', 'agents'), uid: 'claim' },
+      spec: { volumeName: 'volume', storageClassName: 'ceph-block' },
+      status: { phase: 'Bound' },
+    },
+    '/api/v1/persistentvolumes/volume': {
+      metadata: { name: 'volume', uid: 'volume-uid' },
+      spec: {
+        claimRef: { namespace: 'agents', name: 'data', uid: 'claim' },
+        csi: { driver: 'rook-ceph.rbd.csi.ceph.com', volumeHandle: 'private-storage-identifier' },
+      },
+    },
+    '/apis/discovery.k8s.io/v1/namespaces/agents/endpointslices?limit=30': {
+      metadata: {},
+      items: [
+        {
+          metadata: {
+            ...meta('agents-http-a', 'agents'),
+            labels: { 'kubernetes.io/service-name': 'agents-http' },
+            ownerReferences: [{ kind: 'Service', name: 'agents-http', uid: 'service' }],
+          },
+          endpoints: [
+            { targetRef: { kind: 'Pod', name: 'pod', namespace: 'agents', uid: 'stale' }, conditions: { ready: true } },
+            { targetRef: { kind: 'Pod', name: 'pod', namespace: 'other', uid: 'pod' }, conditions: { ready: true } },
+            {
+              targetRef: { kind: 'Pod', name: 'pod', namespace: 'agents', uid: 'pod' },
+              addresses: ['private-endpoint-address'],
+              conditions: { ready: false, serving: true, terminating: true },
+            },
+          ],
+        },
+      ],
+    },
   }
   const read = vi.fn(async (path: string) => {
     const resource = resources[path as keyof typeof resources]
@@ -185,7 +219,8 @@ it('joins the Pod owner UID and Argo member to current Kargo Freight by requeste
   })
   const args = { resource: 'pods', namespace: 'agents', name: 'pod' }
   const signal = new AbortController().signal
-  await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
+  const result = await inspectWorkload(args, read, signal)
+  expect(result).toMatchObject({
     chain: [
       {
         resource: 'pods',
@@ -211,17 +246,135 @@ it('joins the Pod owner UID and Argo member to current Kargo Freight by requeste
         },
       ],
     },
+    dependencies: {
+      endpoints: {
+        matches: [
+          {
+            service: 'agents-http',
+            service_uid: 'service',
+            target: { kind: 'Pod', name: 'pod', uid: 'pod' },
+            conditions: { ready: false, serving: true, terminating: true },
+          },
+        ],
+        truncated: false,
+      },
+      storage: {
+        claims: [
+          {
+            name: 'data',
+            pvc: { volume: { storageClassName: 'ceph-block' }, status: { phase: 'Bound' } },
+            pv: { csi: { driver: 'rook-ceph.rbd.csi.ceph.com' }, claim: { uid: 'claim' } },
+          },
+        ],
+        truncated: false,
+      },
+    },
   })
-  expect(read).toHaveBeenCalledTimes(5)
+  expect(JSON.stringify(result)).not.toContain('private-')
+  expect(read).toHaveBeenCalledTimes(8)
 
   resources['/apis/apps/v1/namespaces/agents/deployments/agents'].metadata.uid = 'recreated'
+  resources['/api/v1/persistentvolumes/volume'].spec.claimRef.uid = 'different-claim'
   read.mockClear()
   await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
     chain: [{ resource: 'pods' }],
     owner_issue: 'owner_uid_mismatch',
     delivery: null,
+    dependencies: { storage: { claims: [{ name: 'data', issue: 'volume_claim_mismatch' }] } },
   })
-  expect(read).toHaveBeenCalledTimes(2)
+  expect(read).toHaveBeenCalledTimes(5)
+})
+
+it('reads Service backends across endpoint pages and ignores a stale Service owner', async () => {
+  const namespace = 'jangar'
+  const name = 'jangar-db-r'
+  const endpoint = { targetRef: { kind: 'Pod', name: 'jangar-db-1', uid: 'pod' }, conditions: { ready: true } }
+  const read = vi.fn(async (path: string) => {
+    if (path === `/api/v1/namespaces/${namespace}/services/${name}`) {
+      return { metadata: { namespace, name, uid: 'current-service' } }
+    }
+    const url = new URL(path, 'https://kubernetes.default.svc')
+    expect(url.pathname).toBe(`/apis/discovery.k8s.io/v1/namespaces/${namespace}/endpointslices`)
+    expect(url.searchParams.get('labelSelector')).toBe(`kubernetes.io/service-name=${name}`)
+    const secondPage = url.searchParams.get('continue') === 'opaque+=token'
+    return {
+      metadata: secondPage ? {} : { continue: 'opaque+=token' },
+      items: [
+        {
+          metadata: {
+            namespace,
+            name: secondPage ? 'current' : 'stale',
+            labels: { 'kubernetes.io/service-name': name },
+            ownerReferences: [{ kind: 'Service', name, uid: secondPage ? 'current-service' : 'old-service' }],
+          },
+          endpoints: [endpoint],
+        },
+      ],
+    }
+  })
+  await expect(
+    inspectWorkload({ resource: 'services', namespace, name }, read, new AbortController().signal),
+  ).resolves.toMatchObject({
+    dependencies: {
+      endpoints: {
+        matches: [{ service: name, service_uid: 'current-service', slice: 'current', target: { uid: 'pod' } }],
+        truncated: false,
+      },
+    },
+  })
+  expect(read).toHaveBeenCalledTimes(3)
+})
+
+it('counts only timestamped lines in the current Pod log sample and discards a restarted container', async () => {
+  const now = Date.now()
+  const time = (secondsAgo: number) => new Date(now - secondsAgo * 1000).toISOString()
+  const args = {
+    namespace: 'temporal',
+    pod: 'frontend',
+    pod_uid: '2b93243e-9582-4b8c-968e-97312846d123',
+    container: 'frontend',
+    start: time(40),
+    end: time(10),
+  }
+  let containerId = 'containerd://first'
+  let restart = false
+  const read = vi.fn(async (path: string, _signal: AbortSignal, format?: 'text') => {
+    if (format === 'text') {
+      const url = new URL(path, 'https://kubernetes.default.svc')
+      expect(url.pathname).toBe('/api/v1/namespaces/temporal/pods/frontend/log')
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        container: 'frontend',
+        sinceTime: args.start,
+        timestamps: 'true',
+        tailLines: '50',
+        limitBytes: '16384',
+      })
+      if (restart) containerId = 'containerd://second'
+      return [
+        time(45) + ' too-old-payload',
+        time(37) + ' private-payload',
+        time(20) + ' more-private-payload',
+        time(4) + ' too-new-payload',
+        'untimestamped-payload',
+        '',
+      ].join('\n')
+    }
+    return {
+      metadata: { namespace: args.namespace, name: args.pod, uid: args.pod_uid },
+      status: { containerStatuses: [{ name: 'frontend', containerID: containerId }] },
+    }
+  })
+  const signal = new AbortController().signal
+  const result = await readPodLogCoverage(args, read, signal)
+  expect(result.sample).toMatchObject({ observed_lines: 2, first_observed_at: time(37), last_observed_at: time(20) })
+  expect(JSON.stringify(result)).not.toContain('payload')
+  restart = true
+  await expect(readPodLogCoverage(args, read, signal)).rejects.toMatchObject({ code: 'container_changed' })
+  read.mockClear()
+  await expect(
+    readPodLogCoverage({ ...args, pod_uid: '0bd56f13-0470-464b-9a79-e630d763be3c' }, read, signal),
+  ).rejects.toMatchObject({ code: 'pod_uid_mismatch' })
+  expect(read).toHaveBeenCalledTimes(1)
 })
 
 it('follows the operator job ID to the fixed Flink JobManager and projects checkpoint evidence', async () => {
