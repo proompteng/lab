@@ -109,6 +109,42 @@ describe('file tools', () => {
       }),
     )
     expect(pastEof).toMatchObject({ content: '', truncated: false, byteOffset: 9999 })
+
+    writeFileSync(join(workspaceRoot, 'lab', 'emoji.txt'), '😀x\n', 'utf8')
+    const tooSmallByteCap = await client.callTool({
+      name: 'read_file',
+      arguments: { path: 'lab/emoji.txt', byteOffset: 0, maxBytes: 3 },
+    })
+    expect(tooSmallByteCap.isError).toBe(true)
+    expect(JSON.stringify(tooSmallByteCap.content)).toContain('4-byte UTF-8 character')
+
+    const tooSmallLineCap = await client.callTool({
+      name: 'read_file',
+      arguments: { path: 'lab/emoji.txt', startLine: 1, endLine: 1, maxBytes: 3 },
+    })
+    expect(tooSmallLineCap.isError).toBe(true)
+    expect(JSON.stringify(tooSmallLineCap.content)).toContain('4-byte UTF-8 character')
+  })
+
+  it('slices line ranges in a streaming pass over many-line files', async () => {
+    const { client, workspaceRoot } = await connect()
+    const totalLines = 50_000
+    const lines = Array.from({ length: totalLines }, (_, i) => `row-${i + 1}`).join('\n') + '\n'
+    writeFileSync(join(workspaceRoot, 'lab', 'many-lines.txt'), lines, 'utf8')
+
+    const slice = readFileOutput(
+      await client.callTool({
+        name: 'read_file',
+        arguments: { path: 'lab/many-lines.txt', startLine: 25_000, endLine: 25_002 },
+      }),
+    )
+    expect(slice).toMatchObject({
+      content: 'row-25000\nrow-25001\nrow-25002\n',
+      truncated: false,
+      startLine: 25_000,
+      endLine: 25_002,
+      totalLines,
+    })
   })
 
   it('reads 1-based line ranges, handles maxBytes truncation, and validates bounds', async () => {
