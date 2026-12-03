@@ -30,8 +30,8 @@ The standard `agents-codex-runner` image already bakes Python 3.12, `uv`, `ruff`
 
 ## Research artifacts
 
-- Write run output outside the checkout. Upload retained output to private content-addressed S3 and verify its SHA-256
-  on readback.
+- Write all run output outside the checkout, including partial results and validation receipts. Upload retained output
+  to private content-addressed S3 and verify its SHA-256 on readback.
 - Record outcomes in the experiment ledger and verified lessons in shared memory and ontology.
 
 ## Compute & Research Guardrails
