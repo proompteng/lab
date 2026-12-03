@@ -179,6 +179,7 @@ test('restricts runner observability reads to the query proxy and preserves Kube
     matchExpressions: [{ key: providerLabel, operator: 'In', values: ['codex', 'google'] }],
   }
   const proxySelector = { matchLabels: { 'app.kubernetes.io/name': name } }
+  const gatewaySelector = { matchLabels: { 'app.kubernetes.io/name': 'agents-auto-ontology-mcp-gateway' } }
   const tcp = (port: number) => ({ port, protocol: 'TCP' })
   for (const namespace of ['agents', 'synthesis']) {
     const policy = agents.find(
@@ -255,6 +256,7 @@ test('restricts runner observability reads to the query proxy and preserves Kube
     ingress: [
       {
         from: [
+          { podSelector: gatewaySelector },
           {
             podSelector: {
               matchExpressions: [...runnerSelector.matchExpressions, { key: runLabel, operator: 'Exists' }],
@@ -316,6 +318,10 @@ test('restricts runner observability reads to the query proxy and preserves Kube
         ports: [{ port: 53, protocol: 'UDP' }, tcp(53)],
       },
     ],
+  })
+  expect(get(agents, 'NetworkPolicy', 'agents-auto-ontology-gateway-egress').spec).toMatchObject({
+    podSelector: gatewaySelector,
+    egress: expect.arrayContaining([{ to: [{ podSelector: proxySelector }], ports: [tcp(8080)] }]),
   })
   const safety = kubeRouter.find(
     (item) =>
@@ -385,7 +391,8 @@ test('renders a credential-free proxy with explicit GET query paths and a fixed 
   expect(config).toContain('proxy_pass_request_headers off;')
   expect(config).toContain('proxy_pass_request_body off;')
   expect(config).toContain('proxy_set_header X-Scope-OrgID anonymous;')
-  expect(config).toContain('proxy_pass http://$query_backend$uri$is_args$args;')
+  expect(config).toContain('proxy_pass http://$query_backend$query_path$is_args$args;')
+  expect(config).toMatch(/map \$uri \$query_path \{\s+default \$uri;\s+\/grafana\/api\/search \/api\/search;\s+\}/)
 
   const routes = [...config.matchAll(/^\s*~(\S+) (\w+);$/gm)].map(([, path, backend]) => ({
     path: new RegExp(path!),
@@ -396,6 +403,7 @@ test('renders a credential-free proxy with explicit GET query paths and a fixed 
   expect(backendFor('/prometheus/api/v1/alerts')).toBe('mimir')
   expect(backendFor('/loki/api/v1/query_range')).toBe('loki')
   expect(backendFor('/api/search')).toBe('tempo')
+  expect(backendFor('/grafana/api/search')).toBe('grafana')
   expect(backendFor('/alertmanager/api/v2/alerts')).toBe('alertmanager')
   expect(backendFor('/api/dashboards/uid/agents')).toBe('grafana')
   for (const path of [
@@ -406,6 +414,8 @@ test('renders a credential-free proxy with explicit GET query paths and a fixed 
     '/ingester/flush',
     '/multitenant_alertmanager/configs',
     '/api/admin/settings',
+    '/grafana/api/admin/settings',
+    '/grafana/api/search/admin',
   ]) {
     expect(backendFor(path), path).toBeUndefined()
   }
