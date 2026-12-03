@@ -276,13 +276,14 @@
     },
     {
       "key": "jev-v44-original-arrival-replay-admission",
-      "description": "Require verified original delivery, the committed worker frontier, and separate same-cut benchmark evidence. Limit both snapshots to arrivals visible at the recorded observation time and verify the recorded frontier independently. Separate order eligibility from valuation. Qualify marks with a fresh bid and size for longs or fresh ask and size for shorts. Report entry attempts, completed turnover, and full-cost net P&L. Advance only when completed turnover improves and net P&L is positive.",
+      "description": "Verify original deliveries, the committed worker frontier, and separate benchmark evidence visible at the same observation cut. Match the retained risk policy, opening broker equity peak, and accounting rules across arms. Qualify risk marks using a fresh bid and size for longs or ask and size for shorts. Apply entry eligibility separately. Report entry attempts, completed turnover, and full-cost net P&L. Advance only when completed turnover improves and net P&L is positive.",
       "searchTerm": "research_experiments",
       "sources": [
         "https://github.com/proompteng/lab/blob/da55aed12b4767755871aa636e9387254ed7c338/services/bayn/research/experiments/studies/alpha87/report.md",
         "https://github.com/proompteng/lab/blob/da55aed12b4767755871aa636e9387254ed7c338/docs/bayn/matched-entry-study.md",
         "https://github.com/proompteng/lab/blob/08fde449e1be61afd07014f307ad498598e6a3a9/docs/bayn/matched-entry-study.md",
-        "https://github.com/proompteng/lab/blob/08fde449e1be61afd07014f307ad498598e6a3a9/services/bayn/src/intraday-replay/broker.ts#L946"
+        "https://github.com/proompteng/lab/blob/08fde449e1be61afd07014f307ad498598e6a3a9/services/bayn/src/intraday-replay/broker.ts#L946",
+        "https://github.com/proompteng/lab/pull/16882"
       ]
     }
   ],
