@@ -310,3 +310,9 @@ def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(
     assert report["verdict"] == "NO_PROMOTION"
     assert not report["eligible_to_request_sealed"]
     assert report["cost_surface"]["5"]["sharpe"] is not None
+
+
+def test_formal_gate_rejects_a_mismatched_archive_pin(monkeypatch, tmp_path):
+    monkeypatch.setenv("BAYN_RESEARCH_COHORT_REGISTRY_SHA256", "0" * 64)
+    with pytest.raises(ValueError, match="configured archive SHA-256"):
+        formal_evaluate(tmp_path / "unopened-request.json")

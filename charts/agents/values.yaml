@@ -145,6 +145,8 @@ autoOntologyMcpGateway:
 memoryMcpGateway:
   enabled: false
   replicaCount: 2
+  # Empty scopes memory to the controller's namespaces.
+  namespaces: []
   # Optional Secret name and key for the dedicated research writer connection.
   researchWriterSecretRef: null
   # Restrict gateway egress to the database, embeddings, DNS and Kubernetes API.

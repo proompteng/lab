@@ -12,7 +12,6 @@ import json
 import os
 import random
 import signal
-import subprocess
 import sys
 import zipfile
 from datetime import timedelta
@@ -36,6 +35,7 @@ from bayn_research.experiments.alpha35_eval import (
     review_mask,
 )
 from bayn_research.experiments.alpha35_worker import evidence_bytes, filing_panel
+from bayn_research.experiments.layout import source_commit
 from bayn_research.kernels.xbrl_factor_ops import load_company_facts
 from bayn_research.models import sec_nlp_finbert_packet as finbert
 from bayn_research.models import sec_nlp_lazy_prices as sec
@@ -138,15 +138,11 @@ def bundle_for(directory: Path, registration: Path) -> tuple[Payload, dict, list
     decode_text(directory / "text", panel.symbols, manifest["text_sha256"])
     reg = registration.read_bytes()
     if reg != registration_bytes():
-        raise ValueError("Checked-in preregistration does not match ALPHA-35's executable protocol")
-    owned = [Path(__file__), registration, *(PACKAGE / name for name in SOURCES)]
-    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *map(str, owned)], check=True)
-    subprocess.run(
-        ["git", "ls-files", "--error-unmatch", "--", *map(str, owned)], check=True, stdout=subprocess.DEVNULL
-    )
+        raise ValueError("Archived preregistration does not match ALPHA-35's executable protocol")
+    commit = source_commit([Path(__file__), *(PACKAGE / name for name in SOURCES)], registration_path=registration)
     manifest |= {
         "preregistration_sha256": hashlib.sha256(reg).hexdigest(),
-        "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        "source_commit": commit,
     }
     members = ["panel.npz", "preregistration.json"]
     members.extend(f"text/{s}.json.gz" for s in panel.symbols)

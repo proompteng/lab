@@ -11,7 +11,7 @@ authorization. The shared store is not a place for secrets, personal data, raw l
    and follow its replacement chain. Confirm a relevant claim against the current source or evidence.
 2. **Check structured evidence in Auto Ontology and Git.** For Bayn, use the read-only `auto_ontology` tools for the
    catalog glossary, saved rules and analyses. Use the experiment analysis only through a verified read-only
-   standby connection. Otherwise use the [commit-pinned Bayn experiment ledger](../../services/bayn/research/experiments/ledger.jsonl)
+   standby connection. Otherwise use the [verified Bayn experiment archive](../../services/bayn/research/README.md#experiment-storage)
    and [reviewed catalog seed](../bayn/ontology/README.md). New canonical catalog entries come from reviewed Git
    changes, not memory writes. Neither catalog nor memory controls Bayn orders, readiness, reconciliation, or
    capital authority.
