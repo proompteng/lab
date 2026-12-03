@@ -174,6 +174,37 @@ describe('agents controller job-runtime module', () => {
     expect(resources.map(({ kind }) => kind)).not.toContain('RoleBinding')
   })
 
+  it('stamps read-only memory on the investigation Job and its runner prompt', async () => {
+    vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
+    const resources: Record<string, unknown>[] = []
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        resources.push(resource)
+        return { ...resource, metadata: { ...(resource.metadata as object), uid: 'job-uid' } }
+      }),
+    }
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'investigation', uid: 'run-uid', namespace: 'agents' }, spec: {} },
+      { metadata: { name: 'agent' }, spec: {} },
+      { metadata: { name: 'codex' }, spec: { adapter: { type: 'codex-app-server' } } },
+      { text: 'Inspect the rollout', memoryReadOnly: true },
+      null,
+      'agents',
+      'runner:test',
+      'job',
+    )
+    expect(resources.find(({ kind }) => kind === 'Job')).toMatchObject({
+      metadata: { annotations: { 'agents.proompteng.ai/memory-access': 'read-only' } },
+    })
+    const data = resources.find(({ data }) => Boolean((data as Record<string, string>)?.['agent-runner.json']))
+      ?.data as Record<string, string>
+    const prompt = JSON.parse(data['agent-runner.json']!).adapter.codex.prompt
+    expect(prompt).toContain('Memory access is read-only for this run.')
+    expect(prompt).not.toContain('persist_memory')
+  })
+
   it.each(['codex-app-server', 'agy-cli', 'exec'] as const)(
     'projects the current swarm assignment and preserves provider MCP configuration for %s',
     async (type) => {

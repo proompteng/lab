@@ -1,5 +1,5 @@
 import { createKubernetesTokenReviewer, isActiveAgentRunPhase, type TokenReviewer } from '../linear-mcp/identity'
-import { MEMORY_MCP_AUDIENCE, MEMORY_MCP_MOUNT_PATH } from '../memory-mcp/config'
+import { MEMORY_ACCESS_ANNOTATION, MEMORY_MCP_AUDIENCE, MEMORY_MCP_MOUNT_PATH } from '../memory-mcp/config'
 import { createKubernetesClient, RESOURCE_MAP, type KubernetesClient } from './kube-types'
 import { asRecord, asString, readNested } from './primitives'
 
@@ -38,7 +38,11 @@ export type McpRunIdentity = {
   serviceAccount: string
 }
 
-export type MemoryMcpRunIdentity = McpRunIdentity & { providerName: string; repository: string | null }
+export type MemoryMcpRunIdentity = McpRunIdentity & {
+  providerName: string
+  repository: string | null
+  memoryReadOnly: boolean
+}
 
 const isCurrentJob = (status: Record<string, unknown>, namespace: string, job: { name: string; uid: string }) => {
   const ref = asRecord(status.runtimeRef)
@@ -174,6 +178,7 @@ const createIdentityVerifier = (
       namespace,
       serviceAccount,
       providerName,
+      memoryReadOnly: readNested(job, ['metadata', 'annotations', MEMORY_ACCESS_ANNOTATION]) === 'read-only',
       repository: repository && repository.length <= 200 && /^[\w.-]+\/[\w.-]+$/.test(repository) ? repository : null,
     }
   }
