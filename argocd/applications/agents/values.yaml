@@ -390,6 +390,7 @@ controller:
   namespaces:
     - agents
     - synthesis
+    - agents-ultra
   concurrency:
     perNamespace: 112
     perAgent: 96
