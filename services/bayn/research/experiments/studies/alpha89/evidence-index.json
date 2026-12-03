@@ -1,0 +1,12 @@
+{
+  "experiment": "ALPHA-89",
+  "evaluation_archive": {
+    "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-89/cf89d94e8a96aae6571c9555b2acaab7514ae96b0d9dd690ed7417b04055f4c6.zip",
+    "sha256": "cf89d94e8a96aae6571c9555b2acaab7514ae96b0d9dd690ed7417b04055f4c6",
+    "bytes": 3188110
+  },
+  "frozen_protocol_sha256": "6a703f032fa86a026e9b37af3eeb96577410d365fbe0f26901a9654e4870bb18",
+  "colab_input_bundle_sha256": "411c4fdcc6435fa015907f4f2171e29534029afcf7da2b6350070272c07a36bc",
+  "colab_result_sha256": "f7ba54b6290801b1c60b4980873aa4b90cb4688f5cd9a4fcc53c05dc47835839",
+  "execution_source_sha256": "57122ba1538f569e52375e51376ce41c7363d1964ac25916e3758c013e7eb8a3"
+}

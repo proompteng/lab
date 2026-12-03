@@ -145,6 +145,8 @@ autoOntologyMcpGateway:
 memoryMcpGateway:
   enabled: false
   replicaCount: 2
+  # Optional Secret name and key for the dedicated research writer connection.
+  researchWriterSecretRef: null
   # Restrict gateway egress to the database, embeddings, DNS and Kubernetes API.
   egress: []
   # The chart allows the gateway and DNS. Add only the runner traffic your deployment needs.

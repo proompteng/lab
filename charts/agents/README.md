@@ -12,7 +12,7 @@ The chart is published on Artifact Hub:
 
 - Artifact Hub: <https://artifacthub.io/packages/helm/agents/agents>
 - OCI chart: `oci://ghcr.io/proompteng/charts/agents`
-- Current chart version: `0.11.1`
+- Current chart version: `0.11.3`
 
 ## AgentRun memory
 
@@ -22,6 +22,10 @@ database and embedding configuration. The gateway adds roles for those namespace
 Kubernetes permissions. The chart isolates runner egress to the memory gateway and DNS unless you add
 `memoryMcpGateway.runnerEgress` rules for your model and other approved services. Remove overlapping allow-all policies
 for AgentRun Pods, because NetworkPolicies are additive. See the [compounding memory runbook](../../docs/agents/compounding-memory.md).
+
+To enable experiment registration, set `memoryMcpGateway.researchWriterSecretRef.name` and `.key` to the approved
+writer URL Secret in the gateway namespace. The chart sends that Secret reference to the gateway container.
+Leave the setting unset until the writer login, function grant, and gateway-only database egress are in place.
 
 ## Start Here
 

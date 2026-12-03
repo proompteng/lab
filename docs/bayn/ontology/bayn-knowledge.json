@@ -269,6 +269,15 @@
       "description": "Persist structured alpha research facts in PostgreSQL public.research_experiments so concurrent agents query them via Auto Ontology without Git merge conflicts. Store heavy backtest receipts, curves, and tensors in S3 object storage referenced by artifact_s3_uri and artifact_sha256, and store cross-run semantic lessons in Agents pgvector memory.",
       "searchTerm": "research_experiments",
       "sources": ["https://github.com/proompteng/lab/pull/16613"]
+    },
+    {
+      "key": "jev-v44-original-arrival-replay-admission",
+      "description": "Require independently witnessed original delivery order, the exact committed native decision cut and separate same-cut benchmark evidence for a native Jev comparison. Exchange-event time and retrospective REST receipts cannot establish original worker availability. Record modeled selection ceilings as development evidence.",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/da55aed12b4767755871aa636e9387254ed7c338/services/bayn/research/experiments/studies/alpha87/report.md",
+        "https://github.com/proompteng/lab/blob/da55aed12b4767755871aa636e9387254ed7c338/docs/bayn/matched-entry-study.md"
+      ]
     }
   ],
   "analyses": [

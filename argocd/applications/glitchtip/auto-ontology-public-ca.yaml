@@ -1,0 +1,77 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: glitchtip-ontology-ca-publisher
+  namespace: glitchtip
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: glitchtip-ontology-ca-publisher
+  namespace: glitchtip
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [glitchtip-pg-ca]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: glitchtip-ontology-ca-publisher
+  namespace: glitchtip
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: glitchtip-ontology-ca-publisher
+subjects:
+  - kind: ServiceAccount
+    name: glitchtip-ontology-ca-publisher
+    namespace: glitchtip
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: glitchtip-ontology-ca-source
+  namespace: glitchtip
+spec:
+  provider:
+    kubernetes:
+      remoteNamespace: glitchtip
+      server:
+        url: https://kubernetes.default.svc
+        caProvider:
+          type: ConfigMap
+          name: kube-root-ca.crt
+          key: ca.crt
+      auth:
+        serviceAccount:
+          name: glitchtip-ontology-ca-publisher
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: glitchtip-ontology-ca
+  namespace: glitchtip
+spec:
+  refreshInterval: 1m
+  secretStoreRef:
+    kind: SecretStore
+    name: glitchtip-ontology-ca-source
+  target:
+    name: glitchtip-ontology-ca
+    template:
+      metadata:
+        annotations:
+          reflector.v1.k8s.emberstack.com/reflection-allowed: "true"
+          reflector.v1.k8s.emberstack.com/reflection-allowed-namespaces: auto-ontology
+          reflector.v1.k8s.emberstack.com/reflection-auto-enabled: "true"
+          reflector.v1.k8s.emberstack.com/reflection-auto-namespaces: auto-ontology
+      data:
+        ca.crt: '{{ index . "ca.crt" }}'
+  data:
+    - secretKey: ca.crt
+      remoteRef:
+        key: glitchtip-pg-ca
+        property: ca.crt

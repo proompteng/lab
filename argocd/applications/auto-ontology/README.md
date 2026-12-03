@@ -35,6 +35,13 @@ Flamingo serves `qwen38-flash-next-flamingo` with vLLM `--reasoning-parser qwen3
 
 The backend startup init containers also apply `non-reasoning-thinking.patch` onto `/app/auto_ontology/utils/llm_invoke.py` and mount the patched directory read-only at `/app/auto_ontology/utils`. It injects `"chat_template_kwargs": {"enable_thinking": false}` into `/chat/completions` POST payloads only for `get_non_reasoning_llm_client()` while leaving `get_llm_client()` untouched. Set `AUTO_ONTOLOGY_NON_REASONING_DISABLE_THINKING=false` to bypass this without removing the patch, or remove the patch once a dedicated non-reasoning model or upstream support is configured.
 
+## GlitchTip standby TLS
+
+The backend and ingestion init containers patch the pinned PostgreSQL connection factory for the
+`glitchtip-pg-ro.glitchtip.svc.cluster.local` endpoint. The factory sets `verify-full` and uses the GlitchTip public CA
+at `/etc/glitchtip-ca/ca.crt`. A missing CA prevents that connection from opening. Remove the patch when the
+upstream connection configuration can set the SSL mode and root CA. See the [GlitchTip onboarding procedure](../../../docs/glitchtip/ontology/README.md).
+
 ## PostgreSQL commit durability
 
 The single-instance catalog database uses [`synchronous_commit=off`](https://www.postgresql.org/docs/19/wal-async-commit.html)
