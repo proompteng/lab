@@ -321,7 +321,7 @@ export const createFleetReader =
         redirect: 'error',
         headers: {
           authorization: `Bearer ${token.trim()}`,
-          accept: format === 'text' ? 'text/plain' : 'application/json',
+          accept: 'application/json',
         },
         tls: { ca },
         signal,
