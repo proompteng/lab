@@ -6,6 +6,7 @@ import {
   inspectWorkload,
   readFleetEvidence,
   readFlinkEvidence,
+  readPodLogCoverage,
   readTemporalEvidence,
 } from './fleet'
 
@@ -322,6 +323,58 @@ it('reads Service backends across endpoint pages and ignores a stale Service own
     },
   })
   expect(read).toHaveBeenCalledTimes(3)
+})
+
+it('counts only timestamped lines in the current Pod log sample and discards a restarted container', async () => {
+  const now = Date.now()
+  const time = (secondsAgo: number) => new Date(now - secondsAgo * 1000).toISOString()
+  const args = {
+    namespace: 'temporal',
+    pod: 'frontend',
+    pod_uid: '2b93243e-9582-4b8c-968e-97312846d123',
+    container: 'frontend',
+    start: time(40),
+    end: time(10),
+  }
+  let containerId = 'containerd://first'
+  let restart = false
+  const read = vi.fn(async (path: string, _signal: AbortSignal, format?: 'text') => {
+    if (format === 'text') {
+      const url = new URL(path, 'https://kubernetes.default.svc')
+      expect(url.pathname).toBe('/api/v1/namespaces/temporal/pods/frontend/log')
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        container: 'frontend',
+        sinceTime: args.start,
+        timestamps: 'true',
+        tailLines: '50',
+        limitBytes: '16384',
+      })
+      if (restart) containerId = 'containerd://second'
+      return [
+        time(45) + ' too-old-payload',
+        time(37) + ' private-payload',
+        time(20) + ' more-private-payload',
+        time(4) + ' too-new-payload',
+        'untimestamped-payload',
+        '',
+      ].join('\n')
+    }
+    return {
+      metadata: { namespace: args.namespace, name: args.pod, uid: args.pod_uid },
+      status: { containerStatuses: [{ name: 'frontend', containerID: containerId }] },
+    }
+  })
+  const signal = new AbortController().signal
+  const result = await readPodLogCoverage(args, read, signal)
+  expect(result.sample).toMatchObject({ observed_lines: 2, first_observed_at: time(37), last_observed_at: time(20) })
+  expect(JSON.stringify(result)).not.toContain('payload')
+  restart = true
+  await expect(readPodLogCoverage(args, read, signal)).rejects.toMatchObject({ code: 'container_changed' })
+  read.mockClear()
+  await expect(
+    readPodLogCoverage({ ...args, pod_uid: '0bd56f13-0470-464b-9a79-e630d763be3c' }, read, signal),
+  ).rejects.toMatchObject({ code: 'pod_uid_mismatch' })
+  expect(read).toHaveBeenCalledTimes(1)
 })
 
 it('follows the operator job ID to the fixed Flink JobManager and projects checkpoint evidence', async () => {

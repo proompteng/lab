@@ -33,8 +33,9 @@ spec:
        definitions, and Alertmanager for current state and silences. Find the owning Grafana dashboards.
        Follow an exact trace ID between spans and structured log lines when both contain it. Check dependencies
        when an upstream or downstream symptom appears. For each source report observed, empty, unavailable,
-       or not instrumented only when configuration confirms that last state. Use retained Kubernetes pod logs
-       and events when appropriate and identify their shorter coverage. Never infer recovery from empty results.
+       or not instrumented only when configuration confirms that last state. Use pod_log_coverage to sample recent
+       Kubernetes logs when Loki is empty. Use events when appropriate and identify the shorter coverage of these
+       native sources. Never infer recovery from empty results.
     3. For a release hypothesis, match the running image digest to the owning Kargo Freight and applied
        Argo revision, then use the OCI source SHA and CI run ID to query the Auto Ontology CI catalog and
        verify against the original CI attempt. Use the catalog's reviewed analyses for relevant Agents, Bayn,

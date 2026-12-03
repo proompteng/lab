@@ -304,11 +304,11 @@ export class FleetReadError extends Error {
   }
 }
 
-type Read = (path: string, signal: AbortSignal) => Promise<unknown>
+type Read = (path: string, signal: AbortSignal, format?: 'text') => Promise<unknown>
 
 export const createFleetReader =
   (fetchResource: (url: URL, init: RequestInit) => Promise<Response> = fetch): Read =>
-  async (path, caller) => {
+  async (path, caller, format) => {
     const deadline = AbortSignal.timeout(8000)
     const signal = AbortSignal.any([deadline, caller])
     try {
@@ -319,7 +319,10 @@ export const createFleetReader =
       const response = await fetchResource(new URL(path, kubernetes), {
         method: 'GET',
         redirect: 'error',
-        headers: { authorization: `Bearer ${token.trim()}`, accept: 'application/json' },
+        headers: {
+          authorization: `Bearer ${token.trim()}`,
+          accept: format === 'text' ? 'text/plain' : 'application/json',
+        },
         tls: { ca },
         signal,
       } as RequestInit)
@@ -336,7 +339,8 @@ export const createFleetReader =
           `Kubernetes returned HTTP ${response.status} for this resource.`,
         )
       }
-      return JSON.parse(await readBoundedText(response, 4 * 1024 * 1024, signal))
+      const body = await readBoundedText(response, format === 'text' ? 64 * 1024 : 4 * 1024 * 1024, signal)
+      return format === 'text' ? body : JSON.parse(body)
     } catch (error) {
       if (deadline.aborted)
         throw new FleetReadError('fleet_timeout', 'Kubernetes did not respond within eight seconds.')
@@ -658,6 +662,90 @@ const workloadTool = defineTool(
 export const workloadToolName = 'inspect_workload'
 export const workloadToolDefinition = describeTools({ [workloadToolName]: workloadTool })[0]!
 export const inspectWorkload = workloadTool.call
+
+const containerStatuses = (pod: unknown) => {
+  const status = asRecord(readNested(pod, ['status']))
+  return [
+    ...list(status?.containerStatuses),
+    ...list(status?.initContainerStatuses),
+    ...list(status?.ephemeralContainerStatuses),
+  ]
+}
+
+const podLogCoverage = defineTool(
+  'Measure a bounded Kubernetes log sample for one exact Pod UID and container from the last hour. Returns observed timestamps and line counts. Use Loki separately for retained coverage.',
+  z
+    .strictObject({
+      namespace: namespaceName,
+      pod: resourceName,
+      pod_uid: z.uuid(),
+      container: namespaceName,
+      start: z.iso.datetime(),
+      end: z.iso.datetime(),
+    })
+    .refine(({ start, end }) => {
+      const from = Date.parse(start)
+      const to = Date.parse(end)
+      const now = Date.now()
+      return from >= now - 3600000 && from < to && to <= now
+    }),
+  async ({ namespace, pod, pod_uid, container, start, end }, read, caller) => {
+    const signal = AbortSignal.any([caller, AbortSignal.timeout(20000)])
+    const containerId = async () => {
+      const workload = await readObject('pods', namespace, pod, read, signal)
+      if (readNested(workload, ['metadata', 'uid']) !== pod_uid) {
+        throw new FleetReadError('pod_uid_mismatch', 'The Pod UID no longer matches the requested Pod.')
+      }
+      const status = containerStatuses(workload).find((status) => readNested(status, ['name']) === container)
+      return asString(readNested(status, ['containerID']))
+    }
+    const expected = await containerId()
+    if (!expected) throw new FleetReadError('container_unavailable', 'The requested container has no observed ID.')
+    const tailLines = 50
+    const limitBytes = 16384
+    const query = new URLSearchParams({
+      container,
+      sinceTime: start,
+      timestamps: 'true',
+      tailLines: String(tailLines),
+      limitBytes: String(limitBytes),
+    })
+    const output = await read(`${resourcePath('pods', namespace)}/${pod}/log?${query}`, signal, 'text')
+    if (typeof output !== 'string')
+      throw new FleetReadError('fleet_invalid_response', 'The Pod log response was not text.')
+    if ((await containerId()) !== expected) {
+      throw new FleetReadError('container_changed', 'The container restarted while sampling Pod logs.')
+    }
+    const from = Date.parse(start)
+    const to = Date.parse(end)
+    const timestamps = output.split('\n').flatMap((line) => {
+      const separator = line.indexOf(' ')
+      if (separator < 0) return []
+      const timestamp = Date.parse(line.slice(0, separator))
+      return timestamp >= from && timestamp <= to ? [timestamp] : []
+    })
+    return {
+      source: 'kubernetes_pod_log',
+      namespace,
+      pod,
+      pod_uid,
+      container,
+      start,
+      end,
+      sample: {
+        tail_lines: tailLines,
+        limit_bytes: limitBytes,
+        observed_lines: timestamps.length,
+        first_observed_at: timestamps.length ? new Date(Math.min(...timestamps)).toISOString() : null,
+        last_observed_at: timestamps.length ? new Date(Math.max(...timestamps)).toISOString() : null,
+      },
+    }
+  },
+)
+
+export const podLogCoverageToolName = 'pod_log_coverage'
+export const podLogCoverageToolDefinition = describeTools({ [podLogCoverageToolName]: podLogCoverage })[0]!
+export const readPodLogCoverage = podLogCoverage.call
 
 const createNativeReader =
   (source: string, base: string, fetchResource: (url: URL, init: RequestInit) => Promise<Response>): Read =>
