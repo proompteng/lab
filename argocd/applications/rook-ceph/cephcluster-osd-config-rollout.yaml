@@ -9,4 +9,4 @@ metadata:
 spec:
   annotations:
     osd:
-      ops.proompteng.ai/osd-config-revision: osd-shards5-onode10-v1
+      ops.proompteng.ai/osd-config-revision: osd-discard-bg2-shards3-v1

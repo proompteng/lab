@@ -115,31 +115,55 @@ def test_formal_cli_matches_exact_typescript_output_and_preserves_dev_only_witne
     assert result["dsr"]["hacDeflatedProbability"] > 0.85
     assert result["logGrowth"]["scalarOrthogonalityPassed"] is True
     assert result["logGrowth"]["netExpectedReturnAtTargetAum"] > 0
+    assert result["logGrowth"]["turnoverWeightedCosts"] is False
+    assert result["gates"]["capacityPassed"] is True
     assert result["prospectiveSelectorEValue"] is None
     assert result["prospectivePromoted"] is False
 
+    # Turnover-weighted round-trip through formal_gate -> run-recursive-discovery.ts
+    low_turnover = [0.5 if i % 21 == 0 else 0.0 for i in range(len(payload["developmentDates"]))]
+    weighted_payload = payload | {
+        "candidateDailyTurnover": low_turnover,
+        "familyDailyTurnoverMatrix": [low_turnover for _ in payload["familyReturnMatrix"]],
+    }
+    weighted = json.loads(formal_evaluate(_write(tmp_path / "weighted.json", weighted_payload)))
+    assert weighted["logGrowth"]["turnoverWeightedCosts"] is True
+    assert weighted["logGrowth"]["annualizedTurnover"] < 10.0
+    assert weighted["gates"]["capacityPassed"] is True
 
-def test_formal_stops_at_the_full_cohort_ebh_hurdle(tmp_path, evidence):
-    payload, _ = evidence
+
+@pytest.mark.parametrize("with_dates", [False, True])
+def test_file_inputs_cannot_qualify_an_unattested_candidate(tmp_path, evidence, with_dates):
+    payload, cohort = evidence
     birth = date.fromisoformat(payload["manifest"]["bornAt"][:10])
     start = (birth + timedelta(days=1)).isoformat()
-
-    def check(length):
-        payload["prospectiveDates"] = _dates(start, length)
-        payload["prospectiveReturnDiffsMicros"] = ["7500" if i % 2 == 0 else "-1500" for i in range(length)]
-        return json.loads(formal_evaluate(_write(tmp_path / "formal.json", payload)))
-
-    interim = check(130)
-    witness = interim["prospectiveSelectorEValue"]
-    wealth, initial = int(witness["wealth"]), int(witness["initialWealth"])
-    assert 40 * initial <= wealth < 160 * initial  # A singleton would select; the three absent peers still count.
-    assert not interim["prospectivePromoted"]
-    assert interim["verdict"] == "HOLD_PAPER_SHADOW"
-    qualified = check(280)
-    assert qualified["verdict"] == "QUALIFIED_FOR_AUTHORITY_REVIEW"
-    assert qualified["prospectivePromoted"] is True
-    assert qualified["prospectiveSelectorEValue"] == check(320)["prospectiveSelectorEValue"]
-    assert qualified["grantsLiveCapitalAuthority"] is False
+    payload["prospectiveReturnDiffsMicros"] = ["7500" if i % 2 == 0 else "-1500" for i in range(280)]
+    if with_dates:
+        payload["prospectiveDates"] = _dates(start, 280)
+    original = payload["manifest"]
+    changed = original | {"parameters": original["parameters"] | {"lookbackSessions": 63}}
+    for manifest in (original, changed):
+        attempted = payload | {"manifest": manifest}
+        with pytest.raises(ValueError, match="independently committed source"):
+            formal_evaluate(_write(tmp_path / "formal.json", attempted))
+        direct = attempted | {"registeredCohort": cohort}
+        direct.pop("developmentDates")
+        result = subprocess.run(
+            [
+                "bun",
+                "--no-install",
+                str(RUNNER),
+                str(_write(tmp_path / "direct.json", direct)),
+                "--registry",
+                str(COHORT_REGISTRY),
+            ],
+            cwd=REPOSITORY,
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert b"independently committed source" in result.stdout + result.stderr
+        assert b"QUALIFIED_FOR_AUTHORITY_REVIEW" not in result.stdout
 
 
 def test_formal_cli_uses_capacity_and_rejects_manifest_mismatches(tmp_path, evidence):
@@ -167,8 +191,22 @@ def test_formal_cli_uses_capacity_and_rejects_manifest_mismatches(tmp_path, evid
         (lambda p: p["incumbentSleeveReturns"][1].pop(), "one return per development session"),
         (lambda p: p["familyReturnMatrix"].pop(0), "include the selected candidate"),
         (lambda p: p.update(totalTrialsEvaluated=1), "count cannot be smaller"),
-        (lambda p: p.update(prospectiveReturnDiffsMicros=["100"]), "provided together"),
-        (lambda p: p.update(prospectiveDates=p["developmentDates"], prospectiveReturnDiffsMicros=["100"]), "after"),
+        (lambda p: p.update(prospectiveDates=p["developmentDates"]), "independently committed source"),
+        (lambda p: p.update(candidateDailyTurnover=[0.05] * len(p["developmentDates"])), "provided together"),
+        (
+            lambda p: p.update(
+                candidateDailyTurnover=[-0.01] * len(p["developmentDates"]),
+                familyDailyTurnoverMatrix=[[0.05] * len(p["developmentDates"]) for _ in p["familyReturnMatrix"]],
+            ),
+            "non-negative",
+        ),
+        (
+            lambda p: p.update(
+                candidateDailyTurnover=[0.01] * len(p["developmentDates"]),
+                familyDailyTurnoverMatrix=[[1.0] * len(p["developmentDates"]) for _ in p["familyReturnMatrix"]],
+            ),
+            "matching both candidateReturns and candidateDailyTurnover",
+        ),
         (lambda p: p.update(cohortPeerSelectorEValues=[]), "external e-values"),
         (lambda p: p.update(thresholds={}), "threshold overrides"),
     ],

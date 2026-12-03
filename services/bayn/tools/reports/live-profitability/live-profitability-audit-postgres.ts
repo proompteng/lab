@@ -13,7 +13,7 @@ import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import { AuditInput } from '@/tools/reports/live-profitability/evidence'
+import { AuditInput, jevV44Sleeve } from '@/tools/reports/live-profitability/evidence'
 
 const Session = AuditInput.fields.sessions.value
 const Calendar = Session.fields.calendar
@@ -28,10 +28,24 @@ const read = <S extends Schema.Constraint>(schema: S) =>
 const CutRow = Schema.Struct({
   startAt: Schema.Date,
   endAt: Schema.Date,
-
-  missingFillEvents: Session.fields.missingFillEvents,
 })
-const DecisionRow = Schema.Struct({ ...CycleDecisionJsonRow.fields, entry: Schema.Boolean })
+const DecisionRef = Schema.Struct({
+  source: Schema.Literals(['entry', 'closure', 'replan']),
+  key: Id,
+  cycle_id: Id,
+  decision_hash: Id,
+  created_at: Schema.Date,
+})
+const DecisionRow = Schema.Struct({ ...DecisionRef.fields, document_json: CycleDecisionJsonRow.fields.document_json })
+const ControllerRef = Schema.Struct({ id: Id, version: Id })
+const ControllerPass = Session.fields.controller.value
+const ControllerRow = Schema.Struct({
+  ...ControllerPass.fields,
+  id: nullableId,
+  at: Schema.NullOr(ControllerPass.fields.at),
+  observation: ControllerRef,
+  inWindow: Schema.Boolean,
+})
 const StoredOrder = Schema.Struct({
   ...Session.fields.orders.value.fields,
   intentId: nullableId,
@@ -45,124 +59,242 @@ type Calendar = NonNullable<typeof Calendar.Type>
 class AuditScopeError extends Data.TaggedError('AuditScopeError')<{ readonly message: string }> {}
 const readBrokerKeys = read(Schema.Struct({ key: Id }))
 
-const projectDecisions = (rows: readonly (typeof DecisionRow.Type)[], account: string, date: string) => {
-  const entries: (typeof Entry.Type)[] = []
-  const calendars: Calendar[] = []
-  const exits = new Map<string, string>()
-  const entryBindings = new Map<string, string | null>()
-  let unverifiedDecisions = 0
-  for (const row of rows) {
-    const document = verifyPerformanceDecisionJson(row).verifiedRows[0]?.document
-    if (
-      document?.mode !== legacyExecutionAuthorityToken ||
-      document.contentHash !== row.decision_hash ||
-      document.createdAt !== row.created_at.toISOString() ||
-      document.bindings.cycleId !== row.cycle_id ||
-      document.bindings.accountId !== account ||
-      (document.executionSession !== undefined && document.executionSession.executionSession.date !== date)
-    ) {
-      unverifiedDecisions++
-      continue
-    }
-    const calendar = document.executionSession?.calendar
-    if (calendar !== undefined && !isContinuousMarket(calendar)) {
-      const regular = regularEquitySessions(calendar).find((day) => day.date === date)
-      if (regular !== undefined) calendars.push({ openAt: regular.openAt, closeAt: regular.closeAt })
-    }
-
-    const target = document.strategyDecision
-    if (!row.entry) {
-      for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
-        const intentId = document.orderedIntentIds[index]
-        const reference = document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)
-        // Replans can retain the same strategy hash but quote a new reference for a distinct intent.
-        if (intentId !== undefined && reference !== undefined)
-          exits.set(
-            JSON.stringify([document.bindings.strategyDecisionHash, intentId, leg.symbol]),
-            reference.referencePriceMicros,
-          )
-      }
-      continue
-    }
-    if (
-      target === undefined ||
-      !('phase' in target) ||
-      !auditableTargetVersions.has(target.schemaVersion) ||
-      target.sessionDate !== date ||
-      !document.dispatchable ||
-      target.phase === IntradayAlphaPhase.OutsideWindow
+const auditSnapshot =
+  (sql: PgClient.PgClient) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    forwardPerformanceSnapshot(sql).withTransaction(
+      Effect.gen(function* () {
+        yield* sql`SET LOCAL statement_timeout = '25s'`
+        yield* sql`SET LOCAL lock_timeout = '2s'`
+        return yield* effect
+      }),
     )
-      continue
-    const observation = target.evidence.observation
-    const end = observation.manifest['rangeEndAt']
-    const bars = decodeIntradayBarRows(observation.rows.bars)
-    const signal = new Map<string, string>()
-    if (typeof end === 'string' && Result.isSuccess(bars)) {
-      for (const raw of bars.success) {
-        if (Date.parse(raw.event_at) !== Date.parse(end) - 60_000) continue
-        const bar = normalizeBar(raw)
-        if (Result.isFailure(bar)) continue
-        const price = priceNumberToMicros(bar.success.close, 'signal close', 'NEAREST')
-        if (Result.isSuccess(price)) signal.set(bar.success.symbol, price.success.toString())
-      }
-    }
-    for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
-      const id = document.orderedIntentIds[index]
-      if (id === undefined) {
-        unverifiedDecisions++
-        continue
-      }
-      const key = JSON.stringify([document.contentHash, leg.symbol])
-      entryBindings.set(key, entryBindings.has(key) ? null : id)
-      entries.push({
-        id,
-        sleeve: target.phase,
-        symbol: leg.symbol,
-        side: leg.side,
-        quantityAtoms: leg.quantityAtoms,
-        signalMicros: signal.get(leg.symbol) ?? null,
-        referenceMicros:
-          document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)?.referencePriceMicros ?? null,
-        holdMinutes: target.exitPolicy.plans[leg.symbol]?.levels.maximumHoldingMinutes ?? null,
-      })
-    }
-  }
-  return { entries, calendars, exits, unverifiedDecisions, entryBindings }
-}
 
-const readSession = (sql: PgClient.PgClient, account: string, date: string, controllerKeys: readonly string[]) =>
+const readCut = (sql: PgClient.PgClient, date: string) =>
+  sql`
+    WITH bounds AS (
+      SELECT ${date}::date::timestamp AT TIME ZONE 'America/New_York' AS start_at,
+        (${date}::date + 1)::timestamp AT TIME ZONE 'America/New_York' AS day_end
+    )
+    SELECT start_at AS "startAt", LEAST(transaction_timestamp(),day_end) AS "endAt" FROM bounds
+  `.pipe(read(CutRow))
+
+const readDecisionRefs = (sql: PgClient.PgClient, account: string, date: string, endAt: Date) =>
+  sql`
+    WITH cycles AS (
+      SELECT cycle_id,decision_hash FROM autonomous_cycles
+      WHERE account_id=${account} AND execution_session_date=${date}::date
+        AND execution_calendar_source='alpaca-v2-calendar'
+    )
+    SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at
+    FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
+    WHERE d.created_at<${endAt}
+    UNION ALL
+    SELECT 'closure',d.cycle_id,d.cycle_id,d.close_decision_hash,d.created_at
+    FROM cycles c JOIN autonomous_cycle_paper_closures d USING (cycle_id) WHERE d.created_at<${endAt}
+    UNION ALL
+    SELECT 'replan',d.content_hash,d.cycle_id,d.close_decision_hash,d.created_at
+    FROM cycles c JOIN autonomous_cycle_paper_close_replans d USING (cycle_id) WHERE d.created_at<${endAt}
+    ORDER BY source,key
+  `.pipe(read(DecisionRef))
+
+const decisionIdentity = ({ source, key, cycle_id, decision_hash, created_at }: typeof DecisionRef.Type) =>
+  JSON.stringify([source, key, cycle_id, decision_hash, created_at.toISOString()])
+
+const readDecisionBatch = (sql: PgClient.PgClient, refs: readonly (typeof DecisionRef.Type)[]) =>
+  sql`
+    SELECT 'entry' AS source,cycle_id AS key,cycle_id,decision_hash,created_at,document::text AS document_json
+    FROM autonomous_cycle_shadow_decisions
+    WHERE cycle_id=ANY(${refs.filter(({ source }) => source === 'entry').map(({ key }) => key)}::text[])
+    UNION ALL
+    SELECT 'closure',cycle_id,cycle_id,close_decision_hash,created_at,(document->'document')::text
+    FROM autonomous_cycle_paper_closures
+    WHERE cycle_id=ANY(${refs.filter(({ source }) => source === 'closure').map(({ key }) => key)}::text[])
+    UNION ALL
+    SELECT 'replan',content_hash,cycle_id,close_decision_hash,created_at,(document->'document')::text
+    FROM autonomous_cycle_paper_close_replans
+    WHERE content_hash=ANY(${refs.filter(({ source }) => source === 'replan').map(({ key }) => key)}::text[])
+  `.pipe(read(DecisionRow))
+
+const batchSize = 4
+const controllerBatchSize = 512
+
+const readDecisions = (
+  sql: PgClient.PgClient,
+  account: string,
+  date: string,
+  refs: readonly (typeof DecisionRef.Type)[],
+) =>
   Effect.gen(function* () {
-    const [cut] = yield* sql`
-      WITH bounds AS (
-        SELECT ${date}::date::timestamp AT TIME ZONE 'America/New_York' AS start_at,
-          (${date}::date + 1)::timestamp AT TIME ZONE 'America/New_York' AS day_end,
-          transaction_timestamp() AS observed_at
+    const entries: (typeof Entry.Type)[] = []
+    const calendars: Calendar[] = []
+    const exits = new Map<string, string>()
+    const entryBindings = new Map<string, string | null>()
+    let unverifiedDecisions = 0
+    for (let offset = 0; offset < refs.length; offset += batchSize) {
+      const batch = refs.slice(offset, offset + batchSize)
+      const rows = yield* auditSnapshot(sql)(readDecisionBatch(sql, batch))
+      const pending = new Set(batch.map(decisionIdentity))
+      for (const row of rows) {
+        if (!pending.delete(decisionIdentity(row)))
+          return yield* new AuditScopeError({ message: `Retained decision identity changed during audit for ${date}` })
+        const { cycle_id, decision_hash, document_json, created_at } = row
+        const document = verifyPerformanceDecisionJson({ cycle_id, decision_hash, document_json, created_at })
+          .verifiedRows[0]?.document
+        if (
+          document?.mode !== legacyExecutionAuthorityToken ||
+          document.contentHash !== row.decision_hash ||
+          document.createdAt !== row.created_at.toISOString() ||
+          document.bindings.cycleId !== row.cycle_id ||
+          document.bindings.accountId !== account ||
+          (document.executionSession !== undefined && document.executionSession.executionSession.date !== date)
+        ) {
+          unverifiedDecisions++
+          continue
+        }
+        const calendar = document.executionSession?.calendar
+        if (calendar !== undefined && !isContinuousMarket(calendar)) {
+          const regular = regularEquitySessions(calendar).find((day) => day.date === date)
+          if (regular !== undefined) calendars.push({ openAt: regular.openAt, closeAt: regular.closeAt })
+        }
+
+        const target = document.strategyDecision
+        if (row.source !== 'entry') {
+          for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
+            const intentId = document.orderedIntentIds[index]
+            const reference = document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)
+            // Replans can retain the same strategy hash but quote a new reference for a distinct intent.
+            if (intentId !== undefined && reference !== undefined)
+              exits.set(
+                JSON.stringify([document.bindings.strategyDecisionHash, intentId, leg.symbol]),
+                reference.referencePriceMicros,
+              )
+          }
+          continue
+        }
+        if (!document.dispatchable || target === undefined || !('sessionDate' in target) || target.sessionDate !== date)
+          continue
+        let sleeve: typeof Entry.fields.sleeve.Type
+        if (target.schemaVersion === 'bayn.jev-entry-target.v7') {
+          if (target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v44') continue
+          sleeve = jevV44Sleeve
+        } else {
+          if (
+            !('phase' in target) ||
+            !auditableTargetVersions.has(target.schemaVersion) ||
+            target.phase === IntradayAlphaPhase.OutsideWindow
+          )
+            continue
+          sleeve = target.phase
+        }
+        const observation = target.evidence.observation
+        const end = observation.manifest['rangeEndAt']
+        const bars = decodeIntradayBarRows(observation.rows.bars)
+        const signal = new Map<string, string>()
+        if (typeof end === 'string' && Result.isSuccess(bars)) {
+          for (const raw of bars.success) {
+            if (Date.parse(raw.event_at) !== Date.parse(end) - 60_000) continue
+            const bar = normalizeBar(raw)
+            if (Result.isFailure(bar)) continue
+            const price = priceNumberToMicros(bar.success.close, 'signal close', 'NEAREST')
+            if (Result.isSuccess(price)) signal.set(bar.success.symbol, price.success.toString())
+          }
+        }
+        for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
+          const id = document.orderedIntentIds[index]
+          if (id === undefined) {
+            unverifiedDecisions++
+            continue
+          }
+          const key = JSON.stringify([document.contentHash, leg.symbol])
+          entryBindings.set(key, entryBindings.has(key) ? null : id)
+          entries.push({
+            id,
+            sleeve,
+            symbol: leg.symbol,
+            side: leg.side,
+            quantityAtoms: leg.quantityAtoms,
+            signalMicros: signal.get(leg.symbol) ?? null,
+            referenceMicros:
+              document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)?.referencePriceMicros ?? null,
+            holdMinutes: target.exitPolicy.plans[leg.symbol]?.levels.maximumHoldingMinutes ?? null,
+          })
+        }
+      }
+      if (pending.size !== 0)
+        return yield* new AuditScopeError({ message: `Retained decisions disappeared during audit for ${date}` })
+    }
+    return { entries, calendars, exits, unverifiedDecisions, entryBindings }
+  })
+
+const readController = (
+  sql: PgClient.PgClient,
+  date: string,
+  { startAt, endAt }: typeof CutRow.Type,
+  refs: readonly (typeof ControllerRef.Type)[],
+) =>
+  Effect.gen(function* () {
+    const passes = new Map<string, Omit<typeof ControllerPass.Type, 'id'> | null>()
+    for (let offset = 0; offset < refs.length; offset += controllerBatchSize) {
+      const batch = refs.slice(offset, offset + controllerBatchSize)
+      const expected = new Map(batch.map(({ id, version }) => [id, version]))
+      const rows = yield* auditSnapshot(sql)(
+        sql`
+          WITH projected AS (
+            SELECT e.observation_id,e.xmin::text AS version,e.controller_key,r.last_receipt_hash AS receipt,r.last_pass,
+              CASE WHEN r.last_receipt_hash IS NOT NULL AND jsonb_typeof(r.last_pass)='object'
+                THEN r.completed_at::timestamptz END AS completed
+            FROM execution_controller_observations e
+            CROSS JOIN LATERAL jsonb_to_record(e.status) AS r(last_receipt_hash text,completed_at text,last_pass jsonb)
+            WHERE e.observation_id=ANY(${batch.map(({ id }) => id)}::bigint[])
+          )
+          SELECT jsonb_build_object('id',observation_id::text,'version',version) AS observation,
+            controller_key || ':' || receipt AS id,
+            to_char(completed AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
+            coalesce(completed>=${startAt} AND completed<${endAt},false) AS "inWindow",
+            coalesce(last_pass->>'brokerObservationFailure'='NO_ADMISSIBLE_CUT',false) AS "noAdmissibleCut",
+            coalesce(last_pass->>'waitReason'='CLOSE_MARKET_DATA_UNAVAILABLE',false) AS "closeMarketDataUnavailable",
+            coalesce(last_pass->>'waitReason'='CLOSE_WINDOW_EXPIRED',false) AS "closeWindowExpired"
+          FROM projected ORDER BY observation_id
+        `.pipe(read(ControllerRow)),
       )
-      SELECT start_at AS "startAt", LEAST(observed_at,day_end) AS "endAt",
-        (SELECT count(*)::integer FROM broker_events e LEFT JOIN fills f USING (event_id)
-         WHERE e.account_id=${account} AND e.event_kind='FILL' AND e.occurred_at>=start_at
-           AND e.occurred_at<LEAST(observed_at,day_end) AND f.event_id IS NULL) AS "missingFillEvents"
-      FROM bounds
-    `.pipe(read(CutRow))
-    if (cut === undefined || cut.endAt < cut.startAt) return null
-    const { startAt, endAt } = cut
-    const decisions = yield* sql`
-      WITH cycles AS (
-        SELECT cycle_id,decision_hash FROM autonomous_cycles
-        WHERE account_id=${account} AND execution_session_date=${date}::date
-          AND execution_calendar_source='alpaca-v2-calendar'
-      )
-      SELECT c.cycle_id,d.decision_hash,d.document::text AS document_json,d.created_at,true AS entry
-      FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
-      WHERE d.created_at<${endAt}
-      UNION ALL
-      SELECT c.cycle_id,d.close_decision_hash,(d.document->'document')::text,d.created_at,false
-      FROM cycles c JOIN autonomous_cycle_paper_closures d USING (cycle_id) WHERE d.created_at<${endAt}
-      UNION ALL
-      SELECT c.cycle_id,d.close_decision_hash,(d.document->'document')::text,d.created_at,false
-      FROM cycles c JOIN autonomous_cycle_paper_close_replans d USING (cycle_id) WHERE d.created_at<${endAt}
-    `.pipe(read(DecisionRow))
-    const { entries, calendars, exits, unverifiedDecisions, entryBindings } = projectDecisions(decisions, account, date)
+      for (const { observation, id, at, inWindow, ...pass } of rows) {
+        if (expected.get(observation.id) !== observation.version)
+          return yield* new AuditScopeError({ message: `Controller observation changed during audit for ${date}` })
+        expected.delete(observation.id)
+        if (id === null || at === null) continue
+        // Later copies take precedence, including a copy whose completion is outside the session cut.
+        passes.set(id, inWindow ? { at, ...pass } : null)
+      }
+      if (expected.size > 0)
+        return yield* new AuditScopeError({ message: `Controller observations disappeared during audit for ${date}` })
+    }
+    return [...passes].flatMap(([id, pass]) => (pass === null ? [] : [{ id, ...pass }]))
+  })
+
+const readSession = (
+  sql: PgClient.PgClient,
+  account: string,
+  date: string,
+  controllerKeys: readonly string[],
+  { startAt, endAt }: typeof CutRow.Type,
+  refs: readonly (typeof DecisionRef.Type)[],
+  { entries, calendars, exits, unverifiedDecisions, entryBindings }: Effect.Success<ReturnType<typeof readDecisions>>,
+) =>
+  Effect.gen(function* () {
+    // A delayed commit can add a decision stamped before the frozen cut. Do not mix that ledger with an older inventory.
+    const confirmedRefs = yield* readDecisionRefs(sql, account, date, endAt)
+    if (JSON.stringify(confirmedRefs.map(decisionIdentity)) !== JSON.stringify(refs.map(decisionIdentity)))
+      return yield* new AuditScopeError({ message: `Retained decision inventory changed during audit for ${date}` })
+
+    const [missing] = yield* sql`
+      SELECT count(*)::integer AS count FROM broker_events e LEFT JOIN fills f USING (event_id)
+      WHERE e.account_id=${account} AND e.event_kind='FILL' AND e.occurred_at>=${startAt}
+        AND e.occurred_at<${endAt} AND f.event_id IS NULL
+    `.pipe(read(Schema.Struct({ count: Session.fields.missingFillEvents })))
+    if (missing === undefined)
+      return yield* new AuditScopeError({ message: `Fill coverage was unavailable for ${date}` })
+
     const preparation = yield* sql`
       SELECT DISTINCT scope_text::jsonb #>> '{providerSession,regularOpenAt}' AS "openAt",
         scope_text::jsonb #>> '{providerSession,regularCloseAt}' AS "closeAt"
@@ -304,25 +436,13 @@ const readSession = (sql: PgClient.PgClient, account: string, date: string, cont
       reconciliation = { ...bound, positions }
     }
 
-    const controller = yield* sql`
-      WITH passes AS (
-        SELECT DISTINCT ON (controller_key,status->>'last_receipt_hash') controller_key,
-          status->>'last_receipt_hash' AS receipt,
-          (status->>'completed_at')::timestamptz AS completed,
-          status->'last_pass' AS pass
-        FROM execution_controller_observations
-        WHERE controller_key=ANY(${controllerKeys}::text[]) AND recorded_at>=${startAt} AND recorded_at<${endAt}
-          AND status->>'last_receipt_hash' IS NOT NULL AND status->>'completed_at' IS NOT NULL
-          AND jsonb_typeof(status->'last_pass')='object'
-        ORDER BY controller_key,status->>'last_receipt_hash',observation_id DESC
-      )
-      SELECT controller_key || ':' || receipt AS id,
-        to_char(completed AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
-        coalesce(pass->>'brokerObservationFailure'='NO_ADMISSIBLE_CUT',false) AS "noAdmissibleCut",
-        coalesce(pass->>'waitReason'='CLOSE_MARKET_DATA_UNAVAILABLE',false) AS "closeMarketDataUnavailable",
-        coalesce(pass->>'waitReason'='CLOSE_WINDOW_EXPIRED',false) AS "closeWindowExpired"
-      FROM passes WHERE completed>=${startAt} AND completed<${endAt}
-    `.pipe(read(Session.fields.controller.value))
+    // Controller payloads are large. Capture their row identities with the ledger before reading the payloads in batches.
+    const controllerRefs = yield* sql`
+      SELECT observation_id::text AS id,xmin::text AS version
+      FROM execution_controller_observations
+      WHERE controller_key=ANY(${controllerKeys}::text[]) AND recorded_at>=${startAt} AND recorded_at<${endAt}
+      ORDER BY observation_id
+    `.pipe(read(ControllerRef))
 
     const [fees] = yield* sql`
       SELECT coalesce(-sum(net_amount_micros) FILTER (WHERE posted_at IS NOT NULL),0)::text AS "postedFeeDebitMicros",
@@ -338,32 +458,12 @@ const readSession = (sql: PgClient.PgClient, account: string, date: string, cont
       ),
     )
 
-    // Project only completed regular-session evidence, not raw logs or whole historical candidate payloads.
-    const marketSymbols = [
-      ...new Set(['QQQ', 'SMH', ...entries.map(({ symbol }) => symbol), ...orders.map(({ symbol }) => symbol)]),
-    ]
-    const bars = yield* sql`
-      SELECT DISTINCT raw->>'symbol' AS symbol,substring(raw->>'event_at',1,23)||'Z' AS at,
-        raw->>'feed' AS feed, round((raw->>'close')::numeric * 1000000)::text AS "closeMicros"
+    const observations = yield* sql`
+      SELECT o.content_hash AS key
       FROM autonomous_cycles c JOIN intraday_candidate_observations o USING (cycle_id)
-      CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.payload #> '{rows,bars}','[]'::jsonb)) raw
       WHERE c.account_id=${account} AND c.execution_session_date=${date}::date AND o.observed_at<${endAt}
-        AND raw->>'symbol'=ANY(${marketSymbols}::text[]) AND raw->>'feed' IN ('iex','sip')
-        AND raw->>'market_session'='regular' AND raw->>'is_final' IN ('1','true')
-    `.pipe(read(Session.fields.market.fields.bars.value))
-    const quotes =
-      orders.length === 0
-        ? []
-        : yield* sql`
-      SELECT DISTINCT raw->>'symbol' AS symbol,raw->>'event_at' AS at,raw->>'feed' AS feed,
-        CASE WHEN (raw->>'bid_size')::numeric>0 THEN round((raw->>'bid_price')::numeric * 1000000)::text END AS "bidMicros",
-        CASE WHEN (raw->>'ask_size')::numeric>0 THEN round((raw->>'ask_price')::numeric * 1000000)::text END AS "askMicros"
-      FROM autonomous_cycles c JOIN intraday_candidate_observations o USING (cycle_id)
-      CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.payload #> '{rows,quotes}','[]'::jsonb)) raw
-      WHERE c.account_id=${account} AND c.execution_session_date=${date}::date AND o.observed_at<${endAt}
-        AND raw->>'symbol'=ANY(${marketSymbols}::text[]) AND raw->>'feed' IN ('iex','sip')
-        AND (raw->>'event_at')::timestamptz>=${startAt} AND (raw->>'event_at')::timestamptz<${endAt}
-    `.pipe(read(Session.fields.market.fields.quotes.value))
+      ORDER BY o.content_hash
+    `.pipe(readBrokerKeys)
 
     return {
       date,
@@ -377,25 +477,73 @@ const readSession = (sql: PgClient.PgClient, account: string, date: string, cont
       entries,
       orders,
       fills,
-      controller,
-      market: { bars, quotes },
+      controllerRefs,
+      observations: observations.map(({ key }) => key),
       postedFeeDebitMicros: fees?.postedFeeDebitMicros ?? '0',
       pendingFees: fees?.pendingFees ?? 0,
-      missingFillEvents: cut.missingFillEvents,
+      missingFillEvents: missing.count,
       unverifiedDecisions,
     }
   })
 
-export const readProfitability = (
+const Market = Session.fields.market
+
+const readMarket = (
   sql: PgClient.PgClient,
-  account: string,
-  dates: readonly string[],
-  environment: BrokerEnvironment,
+  date: string,
+  { startAt, endAt }: typeof CutRow.Type,
+  observations: readonly string[],
+  symbols: readonly string[],
+  includeQuotes: boolean,
 ) =>
-  forwardPerformanceSnapshot(sql).withTransaction(
+  Effect.gen(function* () {
+    const bars = new Map<string, typeof Market.fields.bars.value.Type>()
+    const quotes = new Map<string, typeof Market.fields.quotes.value.Type>()
+    for (let offset = 0; offset < observations.length; offset += batchSize) {
+      const batch = observations.slice(offset, offset + batchSize)
+      const market = yield* auditSnapshot(sql)(
+        Effect.gen(function* () {
+          const [observed] = yield* sql`
+            SELECT count(*)::integer AS count FROM intraday_candidate_observations
+            WHERE content_hash=ANY(${batch}::text[])
+          `.pipe(read(Schema.Struct({ count: Schema.Int })))
+          if (observed?.count !== batch.length)
+            return yield* new AuditScopeError({ message: `Retained market observations disappeared for ${date}` })
+          // Observation payloads are append-only. Read the exact inventory captured with the ledger.
+          const bars = yield* sql`
+      SELECT DISTINCT raw->>'symbol' AS symbol,substring(raw->>'event_at',1,23)||'Z' AS at,
+        raw->>'feed' AS feed, round((raw->>'close')::numeric * 1000000)::text AS "closeMicros"
+      FROM intraday_candidate_observations o
+      CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.payload #> '{rows,bars}','[]'::jsonb)) raw
+      WHERE o.content_hash=ANY(${batch}::text[])
+        AND raw->>'symbol'=ANY(${symbols}::text[]) AND raw->>'feed' IN ('iex','sip')
+        AND raw->>'market_session'='regular' AND raw->>'is_final' IN ('1','true')
+    `.pipe(read(Market.fields.bars.value))
+          const quotes = includeQuotes
+            ? yield* sql`
+      SELECT DISTINCT raw->>'symbol' AS symbol,raw->>'event_at' AS at,raw->>'feed' AS feed,
+        CASE WHEN (raw->>'bid_size')::numeric>0 THEN round((raw->>'bid_price')::numeric * 1000000)::text END AS "bidMicros",
+        CASE WHEN (raw->>'ask_size')::numeric>0 THEN round((raw->>'ask_price')::numeric * 1000000)::text END AS "askMicros"
+      FROM intraday_candidate_observations o
+      CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.payload #> '{rows,quotes}','[]'::jsonb)) raw
+      WHERE o.content_hash=ANY(${batch}::text[])
+        AND raw->>'symbol'=ANY(${symbols}::text[]) AND raw->>'feed' IN ('iex','sip')
+        AND (raw->>'event_at')::timestamptz>=${startAt} AND (raw->>'event_at')::timestamptz<${endAt}
+    `.pipe(read(Market.fields.quotes.value))
+            : []
+          return { bars, quotes }
+        }),
+      )
+      for (const row of market.bars) bars.set(JSON.stringify([row.symbol, row.at, row.feed, row.closeMicros]), row)
+      for (const row of market.quotes)
+        quotes.set(JSON.stringify([row.symbol, row.at, row.feed, row.bidMicros, row.askMicros]), row)
+    }
+    return { bars: [...bars.values()], quotes: [...quotes.values()] }
+  })
+
+const readControllerKeys = (sql: PgClient.PgClient, account: string, environment: BrokerEnvironment) =>
+  auditSnapshot(sql)(
     Effect.gen(function* () {
-      yield* sql`SET LOCAL statement_timeout = '25s'`
-      yield* sql`SET LOCAL lock_timeout = '2s'`
       const retained = yield* sql`
         SELECT DISTINCT broker_identity_hash AS key FROM authority_generations
         WHERE account_id=${account} AND broker_environment=${environment} AND broker_identity_hash IS NOT NULL
@@ -412,10 +560,49 @@ export const readProfitability = (
         return yield* new AuditScopeError({
           message: `No retained ${environment} broker binding for the configured account`,
         })
-      const sessions = yield* Effect.forEach(dates, (date) => readSession(sql, account, date, keys))
-      return {
-        schemaVersion: 'bayn.live-profitability-evidence.v1' as const,
-        sessions: sessions.filter((row) => row !== null),
-      }
+      return keys
     }),
   )
+
+export const readProfitability = (
+  sql: PgClient.PgClient,
+  account: string,
+  dates: readonly string[],
+  environment: BrokerEnvironment,
+) =>
+  Effect.gen(function* () {
+    const keys = yield* readControllerKeys(sql, account, environment)
+    const sessions = yield* Effect.forEach(dates, (date) =>
+      Effect.gen(function* () {
+        const initial = yield* auditSnapshot(sql)(
+          Effect.gen(function* () {
+            const [cut] = yield* readCut(sql, date)
+            if (cut === undefined || cut.endAt < cut.startAt) return null
+            const refs = yield* readDecisionRefs(sql, account, date, cut.endAt)
+            return { cut, refs }
+          }),
+        )
+        if (initial === null) return null
+        const { cut, refs } = initial
+        const decisions = yield* readDecisions(sql, account, date, refs)
+        const { observations, controllerRefs, ...session } = yield* auditSnapshot(sql)(
+          readSession(sql, account, date, keys, cut, refs, decisions),
+        )
+        const controller = yield* readController(sql, date, cut, controllerRefs)
+        const marketSymbols = [
+          ...new Set([
+            'QQQ',
+            'SMH',
+            ...session.entries.map(({ symbol }) => symbol),
+            ...session.orders.map(({ symbol }) => symbol),
+          ]),
+        ]
+        const market = yield* readMarket(sql, date, cut, observations, marketSymbols, session.orders.length > 0)
+        return { ...session, controller, market }
+      }),
+    )
+    return {
+      schemaVersion: 'bayn.live-profitability-evidence.v1' as const,
+      sessions: sessions.filter((row) => row !== null),
+    }
+  })

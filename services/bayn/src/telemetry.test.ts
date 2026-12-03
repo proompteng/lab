@@ -27,6 +27,8 @@ import {
   decodeOtlpMetricsEndpoint,
   makeMetricsRuntimeLayer,
   makeTelemetryRuntimeLayer,
+  ObservedStageOutcome,
+  observedStageOutcomeAttribute,
   telemetryRuntimeConfig,
   withObservedSpan,
   withObservedStage,
@@ -112,6 +114,13 @@ describe('Bayn telemetry', () => {
       expect(spans[0]?.attributes.get('bayn.native_wall.clock')).toBe('effect.Clock.currentTimeMillis')
       expect(spans[0]?.attributes.get('bayn.native_wall.started_at')).toBe('1970-01-01T00:00:00.000Z')
       expect(spans[0]?.attributes.get('bayn.native_wall.finished_at')).toBe('1970-01-01T00:00:00.025Z')
+      const expectedOutcome =
+        outcome === 'success'
+          ? ObservedStageOutcome.Succeeded
+          : outcome === 'interruption'
+            ? ObservedStageOutcome.Interrupted
+            : ObservedStageOutcome.Failed
+      expect(spans[0]?.attributes.get(observedStageOutcomeAttribute)).toBe(expectedOutcome)
     },
   )
 
@@ -441,7 +450,7 @@ describe('Bayn telemetry', () => {
     try {
       await Effect.runPromise(
         Effect.void.pipe(
-          withObservedSpan('bayn.test.export'),
+          withObservedStage('bayn.test.export'),
           Effect.provide(tracer),
           Effect.provideService(Console.Console, testConsole),
         ),
@@ -451,6 +460,8 @@ describe('Bayn telemetry', () => {
       expect(request.body.byteLength).toBeGreaterThan(0)
       expect(Buffer.from(request.body).includes(Buffer.from('bayn-telemetry-test'))).toBe(true)
       expect(Buffer.from(request.body).includes(Buffer.from('bayn.test.export'))).toBe(true)
+      expect(Buffer.from(request.body).includes(Buffer.from(observedStageOutcomeAttribute))).toBe(true)
+      expect(Buffer.from(request.body).includes(Buffer.from(ObservedStageOutcome.Succeeded))).toBe(true)
       expect(output).toHaveLength(0)
       expect(errors).toHaveLength(0)
     } finally {

@@ -1,0 +1,45 @@
+{
+  "frozenProtocolSha256": "5c520fdb50d2f71635b0d037d426f02f5305dc805e8ed40ba452b60ab68b395a",
+  "protocol": {
+    "advance": {
+      "minimumFillRecallEachDay": 0.8,
+      "minimumPrecisionGainVsSpreadEachDay": 0.02
+    },
+    "assumptions": [
+      "Historical quotes do not establish original Bayn arrival, market impact, actual order execution, queue position or stock borrow.",
+      "Short-side observations measure quote feasibility only.",
+      "Retain missing delayed quotes as unproven execution and report coverage.",
+      "The training label uses strictly future quotes. Features use only the decision prefix.",
+      "Neither this study nor its advance criterion establishes net trading alpha."
+    ],
+    "batchSize": 8192,
+    "calibration": "2023-12-22",
+    "calibrationKeepFraction": 0.85,
+    "depthHaircutPercent": 50,
+    "entryLimit": "Original side touch. Price at delayed past quote must remain marketable at that limit.",
+    "epochs": 12,
+    "evaluation": ["2023-12-26", "2023-12-27", "2023-12-28", "2023-12-29"],
+    "firstSecond": 900,
+    "fit": ["2023-12-18", "2023-12-19", "2023-12-20", "2023-12-21"],
+    "freezePurpose": "Forecast delayed displayed execution eligibility. No strategy, payoff or live authority qualification.",
+    "inputs": {
+      "design-quotes.npz": "ceea1153c9c176c2e34e17e8f72669443fd1dcad85c919f8d0691ccec784a6bc",
+      "evaluation-quotes.npz": "2bb3fd1044e3e6ec4b41e40a3d19cba46c80c3f93d1eeecb517744deca785539"
+    },
+    "lastSecond": 22500,
+    "learningRate": 0.002,
+    "lookbacksSeconds": [1, 3, 6, 15, 30],
+    "maxQuoteAgeMs": 1000,
+    "maxSpreadBps": 5,
+    "orderNotionalUSD": 2500,
+    "primaryDelaySeconds": 6,
+    "priorUse": "The nine development dates served other studies. This target and score are frozen before this evaluation.",
+    "quoteSource": "Alpaca historical SIP event time, one-second grid with 100ms simulated inbound delay and conflicting event ties suppressed",
+    "referencePaper": "https://arxiv.org/abs/2610.38442",
+    "routingSeconds": [1, 3, 6],
+    "seeds": [1787, 3089, 4057],
+    "study": "SIP quote survival before JEV submission",
+    "symbols": ["AMD", "AVGO", "INTC", "MU", "NVDA"],
+    "version": 1
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "changes": [
+    {
+      "description": "Use exact flat cash and dated fees for fixed-fill research diagnostics. Keep those metrics out of registered control admission when the input omits captured arrival timing or the control has failed decision cycles.",
+      "key": "alpha67-modeled-native-pair-eligibility",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": ["https://github.com/proompteng/lab/pull/16767", "https://github.com/proompteng/lab/pull/16768"]
+    }
+  ],
+  "referencedTables": ["public.research_experiments"],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "f1030e4cfaa25148e23b017cd91f7c18eb950d77",
+  "verificationNote": "The private artifacts reproduce terminal fill and fee evidence and retained stream coverage for the same development session."
+}

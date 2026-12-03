@@ -4,16 +4,11 @@ import { makeJevDefinition, type JevDecisionEvidence } from './jev/decision'
 import type { JevContractError } from './jev/contract'
 import type { StrategyDefinition } from './strategy/core'
 import type { ChartEntryTarget } from './strategy/runtime-decision'
-import { decodeJevProtocol, defaultJevProtocolDocument, type JevProtocol } from './jev/protocol'
+import { decodeJevProtocol, defaultJevProtocolDocument, jevBehaviorHash, type JevProtocol } from './jev/protocol'
 import { Result } from 'effect'
 import type { makeRepeatedMomentumDefinition } from './strategy/repeated-momentum/decision'
-import { makeIntradayAlphaDefinition } from './strategy/intraday-alpha/decision'
-import {
-  decodePureEtfPolicy,
-  intradayAlphaBehaviorHash,
-  makePureEtfPolicy,
-  type IntradayAlphaPolicy,
-} from './strategy/intraday-alpha/policy'
+import type { makeIntradayAlphaDefinition } from './strategy/intraday-alpha/decision'
+import { decodePureEtfPolicy, makePureEtfPolicy } from './strategy/intraday-alpha/policy'
 
 /** Shared Jev protocol supplying execution-model, market-profile, and session bounds. */
 export const loadSharedJevProtocol = () => decodeJevProtocol(defaultJevProtocolDocument)
@@ -24,17 +19,13 @@ export const makeJevStrategyRuntime = (protocol: JevProtocol, provenance: Runtim
     provenance,
   }) satisfies StrategyRuntime
 
-/** The application root composes exactly one reviewed strategy implementation. */
-export const activeStrategyName = 'jev' as const
-export const activeStrategyBehaviorHash = intradayAlphaBehaviorHash
-export const loadActiveStrategyProtocol = () =>
+export const loadPureEtfPolicy = () =>
   loadSharedJevProtocol().pipe(Result.flatMap((shared) => decodePureEtfPolicy(makePureEtfPolicy(shared))))
 
-export const makeActiveStrategyRuntime = (policy: IntradayAlphaPolicy, provenance: RuntimeProvenance) =>
-  ({
-    definition: makeIntradayAlphaDefinition(policy),
-    provenance,
-  }) satisfies StrategyRuntime
+/** The application root composes exactly one reviewed strategy implementation. */
+export const activeStrategyName = 'jev' as const
+export const activeStrategyBehaviorHash = jevBehaviorHash
+export const loadActiveStrategyProtocol = loadSharedJevProtocol
 
 interface ChartStrategyRuntime {
   readonly definition: StrategyDefinition<

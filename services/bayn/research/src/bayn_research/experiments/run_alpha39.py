@@ -18,13 +18,14 @@ import numpy as np
 from bayn_research.data.alpha28 import file_sha
 from bayn_research.data.alpha39 import CANONICAL_DEV_CUTOFF, Panel, json_bytes, read_pack
 from bayn_research.experiments.alpha39_protocol import COSTS, EXPERIMENT, PHASES, PRIMARY, TRIALS, trial_id
+from bayn_research.experiments.layout import committed_study_bytes
 from bayn_research.playground.dev_pack import ROOT
 from bayn_research.playground.store import _UPLOAD_RECEIPT, upload_receipt
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
 REPO = ROOT.parents[2]
-REGISTRY = ROOT / "experiments" / "alpha39-retrospective-cohort.json"
-PREREGISTRATION = ROOT / "experiments" / "reports" / "alpha39-preregistration.md"
+REGISTRY = ROOT / "experiments" / "studies" / "alpha39" / "cohort.json"
+PREREGISTRATION = ROOT / "experiments" / "studies" / "alpha39" / "preregistration.md"
 INCUMBENTS = ("B0", "Macro V3")
 
 
@@ -237,7 +238,7 @@ def _formal_packet(work: Path):
 def formal(work: Path) -> dict:
     panel, canonical, gpu, arrays, ids, registration = _formal_packet(work)
     revision = registration["commit"]
-    registry_bytes = _git("show", f"{revision}:{REGISTRY.relative_to(REPO)}")
+    registry_bytes = committed_study_bytes(revision, REGISTRY, repo_root=REPO)
     if registry_bytes != REGISTRY.read_bytes():
         raise ValueError("formal cohort no longer matches the scored source")
     (record,) = json.loads(registry_bytes)["records"]

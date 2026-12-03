@@ -390,7 +390,7 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
         ports: [{ port: 5432, protocol: 'TCP' }],
       },
       {
-        from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-daily-scorecard' } } }],
+        from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-daily-sleeves' } } }],
         ports: [{ port: 5432, protocol: 'TCP' }],
       },
       {
@@ -435,7 +435,7 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-execution-controller' } } },
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-research' } } },
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-broker-feed' } } },
-      { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-macro-daily-sleeves' } } },
+      { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-daily-sleeves' } } },
     ],
     ports: [{ port: 3128, protocol: 'TCP' }],
   })

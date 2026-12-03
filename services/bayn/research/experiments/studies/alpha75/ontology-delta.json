@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "58b1f6a5a67ed7d543990416b05ee767c435ce84",
+  "referencedTables": [],
+  "verificationNote": "Matched the exact Colab receipt hash, recomputed combined return from the two split receipts, and ran the independent verifier's four synthetic checks.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha75-measure-net-turnover-before-jev",
+      "description": "Increasing candidate evaluation to five-minute intervals and fitting net return did not achieve usable turnover or positive net returns in the frozen ALPHA-75 development screen. Measure completed round trips, compounded net portfolio return and matched timing before spending on Jev tuning. Evaluation cadence alone omits holdings and abstentions.",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/58b1f6a5a67ed7d543990416b05ee767c435ce84/services/bayn/research/experiments/studies/alpha75/report.md"
+      ]
+    }
+  ]
+}

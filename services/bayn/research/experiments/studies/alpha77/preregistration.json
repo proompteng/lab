@@ -1,0 +1,83 @@
+{
+  "schema": "bayn.research.ordered-stock-selector-preregistration.v1",
+  "experiment_definition_sha256": "8ad4b8081b7503f14de0463696a4f971eaf3606912bd042f53cdbeb5ee6930cf",
+  "protocol": {
+    "schema": "bayn.research.nasdaq-net-ranker.v1",
+    "source_plan_sha256": "ca98cf4279a9a7ac34302117378f6092ff7bfc41c2a09ff40dfbeecb08c47f22",
+    "candidate_universe": ["AAPL", "AMD", "AMZN", "AVGO", "MSFT", "MU", "NVDA", "TSLA"],
+    "decision_seconds": [36000, 55800],
+    "entry_quote_max_age_ms": 2000,
+    "decision_spread_max_bps": 5,
+    "startup_notional_usd": 10000,
+    "allocation": 0.2,
+    "exit_fresh_quote_wait_seconds": 5,
+    "predicted_net_label_cost_bps_per_side": 5,
+    "label_clip_bps": 100,
+    "ranker": {
+      "width": 32,
+      "epochs": 24,
+      "seeds": [42, 217, 4409],
+      "batch_size": 8192,
+      "optimizer": "AdamW",
+      "rate": 0.001,
+      "weight_decay": 0.01,
+      "sign_loss_weight": 0.15
+    },
+    "primary_metric": "All evaluation sessions clear 40 completed round trips, exact modeled bid-and-ask exits within the registered wait, and positive net at each stated cost. Prefer the calibration threshold with highest 5bp net among calibration passes.",
+    "failed_calibration": "Score threshold zero on the frozen evaluation dates diagnostically. No retuning.",
+    "comparison": "Preregistered three-second selector, paired one-second execution on the same schedule, independent 30s signed-flow baseline, and cash. Use the same cash allocation and holding limits and no overlapping inventory.",
+    "observed_model_limit": "Development economics and feature causality only. No provider calls or sealed data.",
+    "sealed_looks": 0
+  },
+  "source_plan": {
+    "schema": "bayn.research.itch-chronological-source.v1",
+    "universe": ["AAPL", "AMD", "AMZN", "AVGO", "MSFT", "MU", "NVDA", "QQQ", "SMH", "SPY", "TSLA"],
+    "days": [
+      {
+        "date": "2019-01-30",
+        "split": "fit",
+        "name": "01302019.NASDAQ_ITCH50.gz",
+        "bytes": 4764426091
+      },
+      {
+        "date": "2019-07-30",
+        "split": "fit",
+        "name": "07302019.NASDAQ_ITCH50.gz",
+        "bytes": 3662140094
+      },
+      {
+        "date": "2019-12-30",
+        "split": "fit",
+        "name": "12302019.NASDAQ_ITCH50.gz",
+        "bytes": 3524013057,
+        "existing_alpha76": true
+      },
+      {
+        "date": "2020-01-30",
+        "split": "calibrate",
+        "name": "01302020.NASDAQ_ITCH50.gz",
+        "bytes": 5597158940
+      },
+      {
+        "date": "2021-07-13",
+        "split": "development_evaluation",
+        "name": "S071321-v50.txt.gz",
+        "bytes": 5996745270
+      },
+      {
+        "date": "2021-08-13",
+        "split": "development_evaluation",
+        "name": "S081321-v50.txt.gz",
+        "bytes": 4889328604
+      }
+    ],
+    "entry_delay_seconds": 3,
+    "hold_seconds": 30,
+    "calibration_thresholds_predicted_net_bps": [0, 1, 2, 4],
+    "modeled_friction_bps_per_side": [2, 5],
+    "same_ranking_immediate_delay_seconds": 1,
+    "minimum_completed_round_trips_each_evaluation_day": 40,
+    "sealed_looks": 0,
+    "purpose": "Development feasibility with independent dates and both-side quotes. All Nasdaq data stays outside repository."
+  }
+}

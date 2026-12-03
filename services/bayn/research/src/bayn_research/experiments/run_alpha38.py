@@ -110,7 +110,7 @@ def payload_for(work: Path) -> tuple[Payload, dict]:
     repo = ROOT.parents[2]
     paths = [ROOT / "src" / "bayn_research" / name for name in REMOTE_SOURCES]
     strategy = ROOT / "scripts" / "alpha38-strategy.py"
-    prereg = ROOT / "experiments" / "reports" / "alpha38-preregistration.md"
+    prereg = ROOT / "experiments" / "studies" / "alpha38" / "preregistration.md"
     launchers = [
         ROOT / "src" / "bayn_research" / "experiments" / name for name in ("run_alpha38.py", "alpha38_colab.py")
     ]

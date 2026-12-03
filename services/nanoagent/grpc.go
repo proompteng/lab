@@ -116,6 +116,22 @@ func (server *guestRPCServer) GetInfo(context.Context, *pb.Empty) (*pb.GuestInfo
 	if server.api.codex != nil {
 		info.CodexActivity = server.api.codex.activitySnapshot()
 	}
+	if server.api.terminals != nil {
+		working, idleFor, hasWork, unknown := server.api.terminals.activitySnapshot(time.Now().UTC())
+		if unknown {
+			info.CodexActivity = nil
+		} else if info.CodexActivity != nil {
+			if working {
+				info.CodexActivity.Working = true
+				info.CodexActivity.IdleForMs = 0
+			} else if hasWork && !info.CodexActivity.Working {
+				terminalIdleMs := uint64(idleFor / time.Millisecond)
+				if terminalIdleMs < info.CodexActivity.IdleForMs {
+					info.CodexActivity.IdleForMs = terminalIdleMs
+				}
+			}
+		}
+	}
 	return info, nil
 }
 func (server *guestRPCServer) OpenBrowser(ctx context.Context, _ *pb.Empty) (*pb.Browser, error) {

@@ -42,11 +42,20 @@ export const PreparedReplayAlphaBaselineUseSchema = Schema.Struct({
   sourcePreparationHash: Sha256Schema,
 })
 export type PreparedReplayAlphaBaselineUse = typeof PreparedReplayAlphaBaselineUseSchema.Type
+const { sourceWitnessHash: _witness, ...modeledUseFields } = preparedUseFields
+export const ModeledReplayAlphaBaselineUseSchema = Schema.Struct({
+  ...modeledUseFields,
+  schemaVersion: Schema.Literal('bayn.replay-alpha-baseline-use.v3'),
+  sourceReceiptHash: Sha256Schema,
+})
+export type ModeledReplayAlphaBaselineUse = typeof ModeledReplayAlphaBaselineUseSchema.Type
 export const AnyReplayAlphaBaselineUseSchema = Schema.Union([
   ReplayAlphaBaselineUseSchema,
   PreparedReplayAlphaBaselineUseSchema,
+  ModeledReplayAlphaBaselineUseSchema,
 ])
 export type AnyReplayAlphaBaselineUse = typeof AnyReplayAlphaBaselineUseSchema.Type
 export type AnyReplayAlphaBaselineAdmissionUse =
   | ReplayAlphaBaselineAdmissionUse
   | Omit<PreparedReplayAlphaBaselineUse, 'commandIssuedAt'>
+  | Omit<ModeledReplayAlphaBaselineUse, 'commandIssuedAt'>

@@ -18,6 +18,7 @@ resources:
   - certificate.yaml
   - network-policy.yaml
   - pod-disruption-budget.yaml
+  - platform
   - tengri
 configMapGenerator:
   - name: keycloak-tengri-login-theme
@@ -38,6 +39,14 @@ configMapGenerator:
     files:
       - theme.properties=proompteng/theme/login/theme.properties
       - template.ftl=proompteng/theme/login/template.ftl
+      - login.ftl=proompteng/theme/login/login.ftl
+      - login-username.ftl=proompteng/theme/login/login-username.ftl
+      - login-password.ftl=proompteng/theme/login/login-password.ftl
+      - webauthn-register.ftl=proompteng/theme/login/webauthn-register.ftl
+      - webauthn-authenticate.ftl=proompteng/theme/login/webauthn-authenticate.ftl
+      - delete-credential.ftl=proompteng/theme/login/delete-credential.ftl
       - proompteng.css=proompteng/theme/login/resources/css/proompteng.css
+      - webauthnAuthenticate.js=proompteng/theme/login/resources/js/webauthnAuthenticate.js
+      - webauthnRegister.js=proompteng/theme/login/resources/js/webauthnRegister.js
       - messages_en.properties=proompteng/theme/login/messages/messages_en.properties
       - proompteng-mark.svg=proompteng/theme/login/resources/img/proompteng-mark.svg

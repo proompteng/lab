@@ -1,0 +1,40 @@
+{
+  "schema": "bayn.research.itch-flow-feasibility.v1",
+  "session": "2019-12-30",
+  "fit": "none",
+  "sample": "one exchange-ordered Nasdaq development session",
+  "source_archive_bytes": 3524013057,
+  "captured_universe": ["AAPL", "AMD", "AMZN", "AVGO", "MSFT", "MU", "NVDA", "QQQ", "SMH", "SPY", "TSLA"],
+  "entry_universe": ["AAPL", "AMD", "AMZN", "AVGO", "MSFT", "MU", "NVDA", "TSLA"],
+  "signal": {
+    "first_second": 36000,
+    "last_second": 55800,
+    "signed_flow_lookback_seconds": 2,
+    "minimum_executed_shares": 200,
+    "minimum_net_buy_share_fraction": 0.35,
+    "minimum_queue_imbalance": 0.1,
+    "maximum_prior_midpoint_change_bps": 0.1,
+    "maximum_spread_bps": 5,
+    "maximum_quote_age_ms": 2000,
+    "broken_trade_handling": "Suppress the affected symbol flow for two observed snapshots after each broken-trade message. Do not revise earlier observations.",
+    "ranking": "net_buy_share_fraction_times_queue_imbalance_then_symbol"
+  },
+  "round_trip": {
+    "entry_delays_seconds": [1, 3],
+    "hold_seconds": 10,
+    "portfolio_opening_cash_usd": 10000,
+    "max_allocation_fraction": 0.2,
+    "extra_cost_bps_per_side": [0, 2, 5],
+    "require_displayed_primary_venue_touch_size": true,
+    "matched_schedule_cooldown_seconds": 13,
+    "missing_exit": "stop portfolio scoring and retain the remaining scheduled opportunities as unexecuted"
+  },
+  "feasibility_gate": {
+    "minimum_completed_trips": 40,
+    "minimum_principal_net_gain": 0,
+    "required_extra_cost_bps_per_side": 5,
+    "requires_no_unpriced_exit": true
+  },
+  "secondary_estimand": "Each scheduled opportunity is marked separately at the displayed bid and ask without compounding, regardless of the portfolio stop. Missing two-sided marks are counted.",
+  "sealed_looks": 0
+}

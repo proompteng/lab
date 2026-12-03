@@ -4,10 +4,10 @@ metadata:
   name: csi-addons-config
   namespace: rook-ceph
 data:
-  "reclaim-space-timeout": "10m"
-  "max-concurrent-reconciles": "100"
+  "reclaim-space-timeout": "20m"
+  "max-concurrent-reconciles": "4"
   "max-group-pvcs": "100"
   "csi-addons-node-retry-delay": "5"
-  "cronjob-stagger-window": "2"
+  "cronjob-stagger-window": "12"
   "volume-health-cleanup-interval": "30m"
   "volume-health-stale-threshold": "2h"

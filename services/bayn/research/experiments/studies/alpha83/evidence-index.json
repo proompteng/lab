@@ -1,0 +1,38 @@
+{
+  "experiment_id": "ALPHA-83",
+  "status": "verified_no_promotion",
+  "protocol_sha256": "134b32722e286e0dae58f726d8d8527898455da944e6a419bf4e6cfc44e1dc76",
+  "private_archive": {
+    "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-83/aa6cb7c60d095ea4c429c8dc5708dcb29a0034b2c74fc001236db04ced757c44.zip",
+    "sha256": "aa6cb7c60d095ea4c429c8dc5708dcb29a0034b2c74fc001236db04ced757c44",
+    "bytes": 2647615,
+    "files": [
+      "protocol.json",
+      "admission.py",
+      "admission.json",
+      "verify-admission.py",
+      "admission-verification.json",
+      "admission-report.md",
+      "colab-admission-receipt.json",
+      "pack.py",
+      "evaluate.py",
+      "anchor_reference.py",
+      "run_colab.py",
+      "verify-result.py",
+      "panel.npz",
+      "transport.json",
+      "source-s3-readback.json"
+    ],
+    "quoteAdmissionSha256": "f59f56be31d187a5d602495948d3041dcf689f92525f7e5ddfbf9217c2d69bb8",
+    "readbackVerified": true
+  },
+  "archive_receipt_sha256": "6c08ade1d5bc5a088ae1b683ae4e19002b04f8dd177b564c937ab55da9105a6a",
+  "private_source_archive": {
+    "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-83/source/19dc3c319bade26917d32d8bad72d1516aea8f6293142b5a42417977177d7bba.tar",
+    "sha256": "19dc3c319bade26917d32d8bad72d1516aea8f6293142b5a42417977177d7bba",
+    "bytes": 70850560,
+    "sourceWindows": 112,
+    "sourcePrints": 4338238,
+    "readbackVerified": true
+  }
+}

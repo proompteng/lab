@@ -220,6 +220,7 @@ export const createAutoOntologyUpstream = (options: UpstreamOptions) => {
       request('/api/question-entity-coverage', readCatalog, {
         signal,
         body: { question, max_distance },
+        timeoutMs: options.chatTimeoutMs,
       }),
     askQuestion: ({ question, evidence }: ChatQuestion, signal: AbortSignal) =>
       // A conversation_id makes the API persist the turn. Never accept or send one.

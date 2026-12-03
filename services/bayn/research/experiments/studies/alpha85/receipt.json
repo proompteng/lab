@@ -1,0 +1,35 @@
+{
+  "artifact_sha256": "99243e5a3144eba302aeaad574e733fe7cde1a921261aab65922a242a2a2e63b",
+  "compute_target": "colab-nvidia-tesla-t4",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-12-02",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-85",
+  "git_commit": "c9f6475fcb56d19e73a64dba324f39460ec22014",
+  "holdout_cost_surface": {
+    "development_sip_fallback": {
+      "checkpoints": 72,
+      "development_sessions": 9,
+      "iex_signals": 0,
+      "incremental_signals": 14,
+      "maximum_completed_trades": 11,
+      "maximum_net_usd_2bp": 20.373572,
+      "maximum_net_usd_5bp": -55.20607,
+      "minimum_completed_trades": 10,
+      "minimum_net_usd_2bp": 14.508478,
+      "minimum_net_usd_5bp": -81.942295,
+      "scenario_count": 8,
+      "scenarios_passing": 0
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "The additional opportunities persist through a fixed quote gate, execution delay, visible depth, and two explicit costs.",
+  "notes": "The historical fallback used a fixed proxy with zero JEV calls. At 5 bp per side both blocks lost money in every scenario. Private source and exact CUDA result passed bucket readback.",
+  "universe": ["AMD", "INTC", "MU", "NVDA"],
+  "verdict": "NO_PROMOTION"
+}

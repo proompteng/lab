@@ -522,7 +522,7 @@ prometheus.relabel "bayn_broker_stream_metrics" {
 	rule {
 		action        = "keep"
 		source_labels = ["__name__"]
-		regex         = "up|dorvud_broker_feed_.*"
+		regex         = "up|dorvud_broker_(feed_(ready|publications_total|session_failures_total)|trade_updates_ready|activities_ready|activity_heartbeats_total)"
 	}
 }
 
@@ -1184,11 +1184,11 @@ prometheus.scrape "kube_state_metrics" {
 prometheus.relabel "scheduled_job_metrics" {
 	forward_to = [prometheus.remote_write.mimir.receiver]
 
-	// Bound Job history to these CronJob name prefixes. The rules verify controller ownership.
+	// Bound Job history to scheduled CronJob name prefixes. The rules verify controller ownership.
 	rule {
 		action        = "keep"
 		source_labels = ["__name__", "namespace", "cronjob", "job_name"]
-		regex         = "kube_job_(created|failed|owner|status_failed);bayn;;bayn-(macro-daily-sleeves|daily-scorecard)-.+|kube_cronjob_(next_schedule_time|spec_suspend);bayn;bayn-(macro-daily-sleeves|daily-scorecard);|kube_job_(created|failed|owner);agents;;auto-ontology-sync-[0-9]+"
+		regex         = "kube_job_(created|failed|owner);agents;;auto-ontology-sync-[0-9]+"
 	}
 }
 

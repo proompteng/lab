@@ -41,7 +41,7 @@ from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
 PACKAGE = Path(__file__).resolve().parents[1]
 SRC = "services/bayn/research/src"
-REGISTRATION = ROOT / "experiments" / "preregistrations" / "alpha44.json"
+REGISTRATION = ROOT / "experiments" / "studies" / "alpha44" / "preregistration.json"
 SOURCES = (
     "data/alpha34_equities.py",
     "data/alpha44.py",

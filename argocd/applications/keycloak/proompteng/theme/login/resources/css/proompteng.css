@@ -1,155 +1,812 @@
-/* Proompteng SSO extensions on top of the shared dark glass login theme */
+/* proompteng identity theme — quiet obsidian utility surface */
 
-.proompteng-brand img {
-  filter: none;
-  border-radius: 5px;
+@font-face {
+  font-family: "Geist";
+  src: url("../fonts/GeistSans.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
 }
 
-.proompteng-mark {
+:root {
+  --bg-canvas: #09090b;
+  --bg-surface: #111114;
+  --bg-well: #0b0b0e;
+  --bg-control: rgba(255, 255, 255, 0.045);
+  --bg-control-hover: rgba(255, 255, 255, 0.085);
+
+  --border-surface: rgba(255, 255, 255, 0.08);
+  --border-control: rgba(255, 255, 255, 0.11);
+  --border-control-hover: rgba(255, 255, 255, 0.2);
+  --border-focus: rgba(250, 250, 250, 0.45);
+  --focus-halo: rgba(250, 250, 250, 0.12);
+
+  --fg-primary: #fafafa;
+  --fg-secondary: #a1a1aa;
+  --fg-label: #d4d4d8;
+  --fg-muted: #8a8a96;
+  --fg-placeholder: #7e7e88;
+
+  --cta-bg: #fafafa;
+  --cta-bg-hover: #e4e4e7;
+  --cta-fg: #09090b;
+
+  --danger-bg: #dc2626;
+  --danger-bg-hover: #ef4444;
+  --danger-fg: #ffffff;
+  --danger-surface: rgba(220, 38, 38, 0.1);
+  --danger-border: rgba(248, 113, 113, 0.26);
+  --danger-text: #fecaca;
+
+  --info-surface: rgba(250, 250, 250, 0.05);
+  --info-border: rgba(255, 255, 255, 0.12);
+  --info-text: #e4e4e7;
+
+  --radius-card: 14px;
+  --radius-control: 8px;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+  color-scheme: dark;
+  font-family: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background-color: var(--bg-canvas);
+  color: var(--fg-primary);
+}
+
+body.pt-body {
+  min-height: 100svh;
+  background:
+    radial-gradient(65% 48% at 50% 0%, rgba(255, 255, 255, 0.036) 0%, transparent 72%),
+    var(--bg-canvas);
+  caret-color: var(--fg-primary);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: var(--fg-primary);
+  text-decoration: underline;
+  text-decoration-color: rgba(250, 250, 250, 0.3);
+  text-underline-offset: 3px;
+  transition: color 150ms ease, text-decoration-color 150ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  a:hover {
+    color: #ffffff;
+    text-decoration-color: rgba(250, 250, 250, 0.72);
+  }
+}
+
+::selection {
+  background: rgba(250, 250, 250, 0.18);
+  color: var(--fg-primary);
+}
+
+:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* Viewport stage and primary surface */
+.pt-shell {
+  display: grid;
+  place-items: center;
+  min-height: 100svh;
+  padding: 24px 16px;
+}
+
+.pt-card {
+  width: 100%;
+  max-width: 396px;
+  padding: 28px;
+  border: 1px solid var(--border-surface);
+  border-radius: var(--radius-card);
+  background: var(--bg-surface);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.04),
+    0 20px 50px -12px rgba(0, 0, 0, 0.65);
+}
+
+/* Brand mark and wordmark */
+.pt-brand {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 56px;
-  height: 56px;
-  border-radius: 16px;
-  overflow: hidden;
-  box-shadow: 0 12px 32px #00000059;
+  gap: 9px;
+  margin-bottom: 22px;
+  color: var(--fg-primary);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  user-select: none;
 }
 
-.proompteng-mark img {
+.pt-brand img {
   display: block;
-  width: 56px;
-  height: 56px;
-  filter: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
 }
 
-.proompteng-login #kc-page-title > span {
-  display: inline;
+/* Header hierarchy */
+.pt-header {
+  margin-bottom: 22px;
 }
 
-/* Keycloak 26 field.ftl wraps <input> inside <span class="pf-c-form-control"> */
-.proompteng-login span.pf-c-form-control {
+#kc-page-title {
+  margin: 0;
+  color: var(--fg-primary);
+  font-size: 20px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+}
+
+.pt-subtitle,
+.pt-body-copy,
+.instruction {
+  margin: 6px 0 0;
+  color: var(--fg-secondary);
+  font-size: 14px;
+  line-height: 1.5;
+  letter-spacing: -0.005em;
+  text-wrap: pretty;
+}
+
+.pt-body-copy {
+  margin: 0;
+}
+
+.pt-required {
+  margin: 8px 0 0;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+/* Account identity & enrolled security key pills */
+.pt-account-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin: 0 0 18px;
+  padding: 6px 11px;
+  border: 1px solid var(--border-surface);
+  border-radius: 999px;
+  background: var(--bg-well);
+  color: var(--fg-label);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.pt-account-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pt-key-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 18px;
+  padding: 0;
+  list-style: none;
+}
+
+.pt-key-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-surface);
+  border-radius: var(--radius-control);
+  background: var(--bg-well);
+  color: var(--fg-primary);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.pt-key-chip .pt-icon {
+  color: var(--fg-secondary);
+}
+
+.pt-provider-mark {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  flex: 0 0 auto;
+}
+
+/* Alerts */
+.pt-alert {
+  margin: 0 0 18px;
+  padding: 11px 13px;
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-control);
+  background: var(--danger-surface);
+  color: var(--danger-text);
+  font-size: 13.5px;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+.pt-alert-info,
+.pt-alert-success,
+.pt-alert-warning {
+  border-color: var(--info-border);
+  background: var(--info-surface);
+  color: var(--info-text);
+}
+
+/* Divider */
+.pt-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 18px 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.pt-divider::before,
+.pt-divider::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--border-surface);
+}
+
+/* Forms & inputs (custom .pt-* and built-in Keycloak .pf-c-* fallback) */
+.pt-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.pt-field,
+.form-group {
+  margin: 0 0 16px;
+}
+
+.pt-field:last-of-type {
+  margin-bottom: 14px;
+}
+
+.pt-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.pt-label-row .pt-label {
+  margin-bottom: 0;
+}
+
+.pt-label,
+.pf-c-form__label,
+.control-label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--fg-label);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: -0.005em;
+}
+
+.pt-label-meta {
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.pt-input,
+input.pf-c-form-control,
+span.pf-c-form-control {
+  display: block;
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--bg-well);
+  color: var(--fg-primary);
+  font-size: 14px;
+  line-height: 1.4;
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+
+span.pf-c-form-control {
   display: flex;
   align-items: center;
   padding: 0;
   overflow: hidden;
-  transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 
-.proompteng-login span.pf-c-form-control:focus-within {
-  border-color: #7aa2f7;
-  box-shadow: 0 0 0 2px #7aa2f733;
-}
-
-.proompteng-login span.pf-c-form-control > input {
+span.pf-c-form-control > input {
   width: 100%;
-  min-height: 42px;
-  padding: 10px 12px;
+  height: 100%;
+  padding: 0 12px;
   border: 0;
   background: transparent;
-  color: #fff;
+  color: var(--fg-primary);
   font-size: 14px;
   outline: none;
 }
 
-.proompteng-login span.pf-c-form-control > input::placeholder {
-  color: #ffffff66;
+.pt-input::placeholder,
+input.pf-c-form-control::placeholder,
+span.pf-c-form-control > input::placeholder {
+  color: var(--fg-placeholder);
 }
 
-.proompteng-login span.pf-c-form-control > input:-webkit-autofill,
-.proompteng-login span.pf-c-form-control > input:-webkit-autofill:hover,
-.proompteng-login span.pf-c-form-control > input:-webkit-autofill:focus {
-  -webkit-text-fill-color: #fff;
-  -webkit-box-shadow: 0 0 0 1000px #1b1c22 inset;
+@media (hover: hover) and (pointer: fine) {
+  .pt-input:hover,
+  input.pf-c-form-control:hover,
+  span.pf-c-form-control:hover {
+    border-color: var(--border-control-hover);
+  }
+}
+
+.pt-input:focus,
+input.pf-c-form-control:focus,
+span.pf-c-form-control:focus-within {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+  outline: none;
+}
+
+.pt-input[aria-invalid="true"],
+input.pf-c-form-control[aria-invalid="true"] {
+  border-color: rgba(248, 113, 113, 0.6);
+}
+
+.pt-input:-webkit-autofill,
+.pt-input:-webkit-autofill:hover,
+.pt-input:-webkit-autofill:focus,
+input.pf-c-form-control:-webkit-autofill,
+input.pf-c-form-control:-webkit-autofill:hover,
+input.pf-c-form-control:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--fg-primary);
+  -webkit-box-shadow: 0 0 0 1000px var(--bg-well) inset;
   transition: background-color 9999s ease-out 0s;
 }
 
-/* Password field + visibility toggle button */
-.proompteng-login .pf-c-input-group {
-  display: flex;
-  align-items: stretch;
-  gap: 8px;
+.pt-hint {
+  margin: 6px 0 0;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  line-height: 1.45;
 }
 
-.proompteng-login .pf-c-input-group > div:first-child {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.proompteng-login button[data-password-toggle] {
-  flex: 0 0 auto;
-  width: 44px;
-  min-width: 44px;
-  padding: 0;
-  border-radius: 12px;
-  background: #ffffff0d;
-  border: 1px solid #ffffff24;
-}
-
-.proompteng-login button[data-password-toggle]:hover {
-  background: #ffffff1a;
-}
-
-.proompteng-login button[data-password-toggle] i {
+.pt-field-error,
+.pf-c-form__helper-text.pf-m-error,
+#input-error,
+#input-error-password,
+#input-error-password-confirm {
   display: block;
-  width: 18px;
-  height: 18px;
-  background-color: #d4d4d8;
+  margin-top: 6px;
+  color: var(--danger-text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+/* Embedded password visibility toggle (both custom .pt-password-wrap and built-in .pf-c-input-group) */
+.pt-password-wrap,
+.pf-c-input-group {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.pt-input-password,
+.pf-c-input-group > input.pf-c-form-control {
+  padding-right: 42px;
+}
+
+.pt-password-toggle,
+button[data-password-toggle] {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-secondary);
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease, transform 150ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pt-password-toggle:hover,
+  button[data-password-toggle]:hover {
+    background: var(--bg-control-hover);
+    color: var(--fg-primary);
+  }
+}
+
+.pt-password-toggle:active,
+button[data-password-toggle]:active {
+  transform: translateY(-50%) scale(0.94);
+}
+
+.pt-password-toggle i,
+button[data-password-toggle] i {
+  display: block;
+  width: 16px;
+  height: 16px;
+  background-color: currentColor;
   -webkit-mask: center / contain no-repeat;
   mask: center / contain no-repeat;
 }
 
-.proompteng-login button[data-password-toggle] i.fa-eye {
-  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
+.pt-password-toggle i.fa-eye,
+button[data-password-toggle] i.fa-eye {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
 }
 
-.proompteng-login button[data-password-toggle] i.fa-eye-slash {
-  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.88 9.88a3 3 0 1 0 4.24 4.24'/%3E%3Cpath d='M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68'/%3E%3Cpath d='M6.61 6.61A13.526 13.526 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61'/%3E%3Cline x1='2' y1='2' x2='22' y2='22'/%3E%3C/svg%3E");
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.88 9.88a3 3 0 1 0 4.24 4.24'/%3E%3Cpath d='M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68'/%3E%3Cpath d='M6.61 6.61A13.526 13.526 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61'/%3E%3Cline x1='2' y1='2' x2='22' y2='22'/%3E%3C/svg%3E");
+.pt-password-toggle i.fa-eye-slash,
+button[data-password-toggle] i.fa-eye-slash {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.88 9.88a3 3 0 1 0 4.24 4.24'/%3E%3Cpath d='M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68'/%3E%3Cpath d='M6.61 6.61A13.526 13.526 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61'/%3E%3Cline x1='2' y1='2' x2='22' y2='22'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.88 9.88a3 3 0 1 0 4.24 4.24'/%3E%3Cpath d='M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68'/%3E%3Cpath d='M6.61 6.61A13.526 13.526 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61'/%3E%3Cline x1='2' y1='2' x2='22' y2='22'/%3E%3C/svg%3E");
 }
 
-/* Helper text, remember-me checkbox, and inline validation errors */
-.proompteng-login .pf-c-form__helper-text {
-  margin-top: 8px;
-  font-size: 13px;
-  line-height: 20px;
+/* Checkboxes & form option rows */
+.pt-options {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 2px 0 18px;
 }
 
-.proompteng-login .pf-c-check {
+.pt-check,
+.checkbox label,
+.pf-c-check {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  margin-top: 4px;
-  color: #ffffffc2;
-  font-size: 13px;
+  min-height: 28px;
+  color: var(--fg-secondary);
+  font-size: 13.5px;
+  line-height: 1.35;
   cursor: pointer;
+  user-select: none;
 }
 
-.proompteng-login .pf-c-check__input {
+.pt-check input[type="checkbox"],
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-content: center;
   width: 16px;
   height: 16px;
   margin: 0;
-  accent-color: #7aa2f7;
+  border: 1px solid var(--border-control-hover);
+  border-radius: 4px;
+  background: var(--bg-well);
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 140ms var(--ease-out);
 }
 
-.proompteng-login .pf-c-form__label-text {
-  display: block;
+input[type="checkbox"]::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  transform: scale(0.75);
+  opacity: 0;
+  background-color: var(--cta-fg);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5 6.5 11.5 12.5 4.5'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5 6.5 11.5 12.5 4.5'/%3E%3C/svg%3E") center / contain no-repeat;
+  transition: transform 140ms var(--ease-out), opacity 120ms ease;
 }
 
-.proompteng-login #kc-login {
+input[type="checkbox"]:checked {
+  border-color: var(--cta-bg);
+  background: var(--cta-bg);
+}
+
+input[type="checkbox"]:checked::before {
+  transform: scale(1);
+  opacity: 1;
+}
+
+input[type="checkbox"]:active {
+  transform: scale(0.92);
+}
+
+.pt-link {
+  font-size: 13px;
+  color: var(--fg-secondary);
+}
+
+/* Action rows & buttons */
+.pt-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+.pt-form .pt-actions {
   margin-top: 4px;
 }
 
-/* Social / broker identity providers */
-.proompteng-login #kc-social-providers {
-  margin-top: 20px;
-  padding-top: 20px;
-  border-top: 1px solid #ffffff1a;
+.pt-actions-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
 }
 
-.proompteng-login .kc-social-links {
+.pt-btn,
+.pf-c-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    transform 150ms var(--ease-out),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    opacity 150ms ease;
+}
+
+.pt-btn-passkey {
+  min-height: 42px;
+}
+
+.pt-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+}
+
+.pt-btn-primary,
+.pf-c-button.pf-m-primary {
+  background: var(--cta-bg);
+  color: var(--cta-fg);
+  font-weight: 600;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pt-btn-primary:hover:not(:disabled),
+  .pf-c-button.pf-m-primary:hover:not(:disabled) {
+    background: var(--cta-bg-hover);
+    color: var(--cta-fg);
+  }
+}
+
+.pt-btn-secondary,
+.pf-c-button.pf-m-default,
+.pf-c-button.pf-m-control:not([data-password-toggle]) {
+  border-color: var(--border-control);
+  background: var(--bg-control);
+  color: var(--fg-primary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pt-btn-secondary:hover:not(:disabled),
+  .pf-c-button.pf-m-default:hover:not(:disabled) {
+    border-color: var(--border-control-hover);
+    background: var(--bg-control-hover);
+    color: #ffffff;
+  }
+}
+
+.pt-btn-danger {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+  font-weight: 600;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pt-btn-danger:hover:not(:disabled) {
+    background: var(--danger-bg-hover);
+    color: var(--danger-fg);
+  }
+}
+
+.pt-btn:active:not(:disabled),
+.pf-c-button:active:not(:disabled):not([data-password-toggle]) {
+  transform: scale(0.975);
+}
+
+.pt-btn:disabled,
+.pf-c-button:disabled,
+.pt-btn[aria-busy="true"] {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.pt-secondary-form {
+  margin-top: 10px;
+}
+
+/* Built-in Keycloak fallback views: update-password, logout-confirm, info, error, webauthn-error, select-authenticator */
+#kc-passwd-update-form #kc-form-options {
+  margin: 4px 0 18px;
+}
+
+#kc-passwd-update-form #kc-form-buttons {
+  display: flex;
+  flex-direction: row-reverse;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+#kc-passwd-update-form #kc-form-buttons > * {
+  flex: 1 1 0;
+}
+
+#kc-logout-confirm .instruction {
+  margin: 0 0 22px;
+}
+
+#kc-logout-confirm .form-group {
+  margin: 0;
+}
+
+#kc-info-message,
+#kc-error-message {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+#kc-info-message p,
+#kc-error-message p {
+  margin: 0;
+}
+
+#kc-info-message a,
+#kc-error-message a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 16px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--bg-control);
+  color: var(--fg-primary);
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: transform 150ms var(--ease-out), background-color 150ms ease, border-color 150ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  #kc-info-message a:hover,
+  #kc-error-message a:hover {
+    border-color: var(--border-control-hover);
+    background: var(--bg-control-hover);
+  }
+}
+
+#kc-info-message a:active,
+#kc-error-message a:active {
+  transform: scale(0.975);
+}
+
+#kc-logout-confirm #kc-info-message {
+  margin-top: 12px;
+}
+
+#kc-error-credential-form + #kc-try-again {
+  margin-top: 4px;
+}
+
+#kc-webauthn-settings-form {
+  margin-top: 10px;
+}
+
+#kc-select-credential-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.select-auth-box-parent {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 13px 14px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--bg-control);
+  color: var(--fg-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: transform 150ms var(--ease-out), background-color 150ms ease, border-color 150ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .select-auth-box-parent:hover {
+    border-color: var(--border-control-hover);
+    background: var(--bg-control-hover);
+  }
+}
+
+.select-auth-box-parent:active {
+  transform: scale(0.98);
+}
+
+.select-auth-box-headline {
+  color: var(--fg-primary);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.select-auth-box-desc {
+  margin-top: 2px;
+  color: var(--fg-secondary);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.pt-social-list {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -158,11 +815,60 @@
   list-style: none;
 }
 
-.proompteng-login .kc-social-item {
+.pt-locale {
+  display: flex;
+  flex-wrap: wrap;
   gap: 10px;
+  margin-bottom: 16px;
+  font-size: 12.5px;
 }
 
-.proompteng-login .kc-social-item img {
-  width: 18px;
-  height: 18px;
+.pt-info,
+.pt-footer {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-surface);
+  color: var(--fg-secondary);
+  font-size: 13px;
+  text-align: center;
+}
+
+@media (max-width: 440px) {
+  .pt-shell {
+    padding: 16px 12px;
+  }
+
+  .pt-card {
+    padding: 24px 20px;
+  }
+
+  .pt-input,
+  input.pf-c-form-control,
+  span.pf-c-form-control {
+    height: 44px;
+    font-size: 16px;
+  }
+
+  .pt-btn,
+  .pf-c-button {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-property: background-color, border-color, color, opacity !important;
+  }
+
+  .pt-btn:active,
+  .pf-c-button:active,
+  .pt-password-toggle:active,
+  input[type="checkbox"]:active,
+  .select-auth-box-parent:active {
+    transform: none !important;
+  }
 }
