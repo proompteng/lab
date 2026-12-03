@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest'
 
 import {
+  createFleetReader,
   createFlinkReaders,
   createTemporalReader,
   inspectWorkload,
@@ -9,6 +10,28 @@ import {
   readPodLogCoverage,
   readTemporalEvidence,
 } from './fleet'
+
+it('negotiates the Kubernetes log endpoint like a Pod read and keeps its plain-text response', async () => {
+  vi.stubGlobal('Bun', { file: () => ({ text: async () => 'projected-fixture' }) })
+  try {
+    const fetchResource = vi.fn(async (url: URL, init: RequestInit) => {
+      expect(url.pathname).toBe('/api/v1/namespaces/kargo/pods/controller/log')
+      if (new Headers(init.headers).get('accept') !== 'application/json') {
+        return Response.json({ reason: 'NotAcceptable' }, { status: 406 })
+      }
+      return new Response('2026-12-03T14:38:00Z sample\n', { headers: { 'content-type': 'text/plain' } })
+    })
+    await expect(
+      createFleetReader(fetchResource)(
+        '/api/v1/namespaces/kargo/pods/controller/log?container=controller',
+        new AbortController().signal,
+        'text',
+      ),
+    ).resolves.toBe('2026-12-03T14:38:00Z sample\n')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
 
 it('paginates Kubernetes API metadata without returning workload variables, arguments or arbitrary annotations', async () => {
   const read = vi.fn(async () => ({
