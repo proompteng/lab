@@ -455,6 +455,8 @@ class Store:
                 completed REAL, record TEXT
             );
             CREATE INDEX IF NOT EXISTS jobs_completed ON jobs(completed);
+            -- Build the index on startup. The projection worker's five-second budget cannot build it on retained data.
+            CREATE INDEX IF NOT EXISTS ci_audit_attempt_jobs ON jobs(run_id, attempt, job_id);
             CREATE TABLE IF NOT EXISTS pending_jobs (
                 job_id INTEGER PRIMARY KEY, priority REAL NOT NULL, record TEXT NOT NULL
             );
@@ -935,7 +937,6 @@ def ci_audit_batch(db, cutoff):
         CREATE INDEX IF NOT EXISTS ci_audit_checkpoints_expiry ON ci_audit_checkpoints(priority);
         CREATE INDEX IF NOT EXISTS ci_audit_completed_attempts ON attempts(priority DESC, run_id, attempt)
           WHERE state='complete';
-        CREATE INDEX IF NOT EXISTS ci_audit_attempt_jobs ON jobs(run_id, attempt, job_id);
     """)
     workflows, jobs, checkpoints = {}, [], []
     pending = db.execute(
