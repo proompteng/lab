@@ -57,9 +57,9 @@ test('keeps the Rook v1.21 operator, CSI, and cluster charts aligned', () => {
   const kustomization = readYaml<Kustomization>('argocd/applications/rook-ceph/kustomization.yaml')
 
   expect(kustomization.helmCharts).toMatchObject([
-    { name: 'rook-ceph', version: '1.21.1' },
+    { name: 'rook-ceph', version: '1.21.3' },
     { name: 'ceph-csi-drivers', version: '1.0.4' },
-    { name: 'rook-ceph-cluster', version: '1.21.1' },
+    { name: 'rook-ceph-cluster', version: '1.21.3' },
   ])
   expect(kustomization.resources).not.toContain('csi-legacy-service-account-bridge.yaml')
 
@@ -176,11 +176,21 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
     }
   }>('argocd/applications/rook-ceph/csi-driver-values.yaml')
 
-  expect(operatorValues.image).toMatchObject({ repository: 'docker.io/rook/ceph', tag: 'v1.21.1' })
+  expect(operatorValues.image).toMatchObject({
+    repository: 'docker.io/rook/ceph',
+    tag: 'v1.21.3@sha256:3956e9b95a3c1803e5ae5db12d28b61f937faba753fcc50c3d068e08a1f0ecbe',
+  })
   expect(clusterValues.cephClusterSpec.security.cephx.allowedCiphers).toEqual(['aes256k'])
   expect(operatorValues.csi).toMatchObject({
     installCsiOperator: true,
-    snapshotter: { tag: 'v8.6.0' },
+    cephcsi: {
+      repository: 'quay.io/cephcsi/cephcsi',
+      tag: 'v3.18.2@sha256:55eac6e7afc3e48c545bb4f4686ddd068a9db9528726e1aed2babd85de861544',
+    },
+    snapshotter: {
+      repository: 'registry.k8s.io/sig-storage/csi-snapshotter',
+      tag: 'v8.7.1@sha256:b534b99edb61a5f95e297da8e2a133d36e27ad098e2f643393986e86f093d425',
+    },
   })
   expect(operatorValues.monitoring?.enabled ?? false).toBe(false)
   expect(operatorValues['ceph-csi-operator']).toBeUndefined()
