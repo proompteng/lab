@@ -32,20 +32,21 @@ Large responses fail explicitly instead of returning partial data.
 Codex and Google AgentRuns with the existing triage identities can investigate any Galactic workload with
 observable signals. Discover the following tools under the same `auto_ontology` MCP server.
 
-| Tool | Evidence |
-| --- | --- |
-| `discover_telemetry` | Mimir and Loki labels and their values, or Tempo TraceQL attributes and their values |
-| `query_metrics` | Mimir PromQL instant or range queries |
-| `query_logs` | Loki LogQL range queries |
-| `search_traces`, `get_trace`, `query_trace_metrics` | Tempo TraceQL search, trace-by-ID lookup, and span-derived metrics |
-| `inspect_alerting` | Alertmanager alerts, groups and silences, or evaluated Mimir rules |
-| `find_dashboards` | Grafana dashboard discovery and exact definitions |
-| `get_cluster_evidence` | Paginated workload, routing, delivery, streaming, storage, workflow and certificate metadata through the runner's existing Kubernetes identity |
-| `inspect_workload` | Exact workload, controller UID chain, Pod image IDs and PVC references, and matching Argo and current Kargo receipts |
-| `list_temporal_executions` | Paginated Temporal Visibility execution status, identities and task queues |
-| `get_flink_job_evidence` | Active operator job, native vertices and checkpoint receipts for `torghut-ta` and `market-data-archive` |
-| `fleet_signal_coverage` | Namespace observations and Tempo service names for a closed window up to 24 hours |
-| `pod_signal_coverage` | Namespace and Pod evidence for state metrics, scrape samples and Loki log counts, with optional Pod UID scoping for Tempo |
+| Tool                                                | Evidence                                                                                                                                       |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `discover_telemetry`                                | Mimir and Loki labels and their values, or Tempo TraceQL attributes and their values                                                           |
+| `query_metrics`                                     | Mimir PromQL instant or range queries                                                                                                          |
+| `query_logs`                                        | Loki LogQL range queries                                                                                                                       |
+| `search_traces`, `get_trace`, `query_trace_metrics` | Tempo TraceQL search, trace-by-ID lookup, and span-derived metrics                                                                             |
+| `inspect_alerting`                                  | Alertmanager alerts, groups and silences, or evaluated Mimir rules                                                                             |
+| `find_dashboards`                                   | Grafana dashboard discovery and exact definitions                                                                                              |
+| `get_cluster_evidence`                              | Paginated workload, routing, delivery, streaming, storage, workflow and certificate metadata through the runner's existing Kubernetes identity |
+| `inspect_workload`                                  | Exact workload, controller UID chain, Pod image IDs, Service endpoints, PVC bindings, and matching Argo and current Kargo receipts             |
+| `list_temporal_executions`                          | Paginated Temporal Visibility execution status, identities and task queues                                                                     |
+| `get_flink_job_evidence`                            | Active operator job, native vertices and checkpoint receipts for `torghut-ta` and `market-data-archive`                                        |
+| `fleet_signal_coverage`                             | Namespace observations and Tempo service names for a closed window up to 24 hours                                                              |
+| `pod_signal_coverage`                               | Namespace and Pod evidence for state metrics, scrape samples and Loki log counts, with optional Pod UID scoping for Tempo                      |
+| `pod_log_coverage`                                  | Recent Kubernetes container log sample counts for an exact Pod UID                                                                             |
 
 Start a [fleet-observability-evidence AgentRun](../../argocd/applications/agents/fleet-observability-evidence-implspec.yaml)
 with `namespace`, `subject`, `start`, `end` and `symptom`. `subject` is a workload, service or Argo Application
@@ -67,6 +68,13 @@ projections. List resources by type and follow `next_cursor`. Provide namespace 
 For running image evidence, use `inspect_workload` on a live Pod. It reports Kargo matches for the requested image
 and the observed image ID separately, using the repository and digest. Flink checkpoint
 receipts establish job progress. Verify persisted records against the destination when investigating delivery.
+For a Service, inspect its EndpointSlice targets and readiness conditions. For a Pod, see the Services that list its UID
+as a backend. The storage lookup follows named claims and validates that each bound volume's claim reference matches
+the live PVC UID. Check outbound dependencies at the application or trace source. An issue or truncation flag marks
+incomplete dependency evidence.
+Use `pod_log_coverage` to distinguish recent container activity from missing Loki evidence. It samples up to 50 lines
+and 16 KiB from the current container log with the existing triage identity. It returns timestamps and counts. Sample
+limits, log rotation, and container restarts can affect the coverage. Use Loki for retained logs.
 The fleet investigation ImplementationSpec marks its Job for read-only memory. The memory gateway uses that
 verified Job annotation for discovery and tool calls.
 

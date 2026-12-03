@@ -18,6 +18,7 @@ import { normalizeMarketCalendarResult, normalizeRetainedAssetResult } from '../
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { EmbeddedBuildMetadataSchema, embeddedBuildMetadata } from '../build'
 import { BrokerAccess, ExecutionStrategyIdentitySchema, noCapitalAuthority } from '../execution/authority'
+import { resolveExecutionRiskPolicy } from '../execution/risk-policy'
 import { causeSummary } from '../broker/alpaca-mutations/model'
 import { makeRuntimeProvenanceResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
@@ -181,6 +182,17 @@ const inferenceFields = {
   costs: InferenceRateCardSchema,
   maximumCalls: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(1_000_000)),
 }
+
+const RetainedReplayOpeningRiskSchema = Schema.Struct({
+  accountId: StrictNonEmptyStringSchema,
+  policyHash: Sha256Schema,
+  evidenceSha256: Sha256Schema,
+  observedAt: UtcInstantSchema,
+  dayStartEquityMicros: PositiveMicrosSchema,
+  peakEquityMicros: PositiveMicrosSchema,
+  dailyTradedNotionalMicros: Schema.Literal('0'),
+})
+
 export const BacktestInputV11Schema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.backtest.v11'),
   policy: NativeReplayPolicySchema,
@@ -201,6 +213,7 @@ export const BacktestInputV11Schema = Schema.Struct({
   source: BacktestSourceManifestSchema,
   equityExecutionTape: Schema.optionalKey(EquityExecutionTapeReferenceSchema),
   openingCashMicros: PositiveMicrosSchema,
+  retainedOpeningRisk: Schema.optionalKey(RetainedReplayOpeningRiskSchema),
   fractionalTrading: Schema.Boolean,
   equityShortAccount: Schema.optionalKey(
     Schema.Struct({
@@ -541,6 +554,32 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       environment: BrokerEnvironment.Sandbox,
       accountId: `replay-${runId}`,
     })
+    const retained = decoded.retainedOpeningRisk
+    if (
+      retained !== undefined &&
+      (decoded.source.transport !== 'original-capture' ||
+        latencyStress !== null ||
+        brokerSessions[0] === undefined ||
+        Date.parse(brokerSessions[0].openAt) !== openMs ||
+        Date.parse(retained.observedAt) > openMs ||
+        retained.dayStartEquityMicros !== decoded.openingCashMicros ||
+        BigInt(retained.peakEquityMicros) < BigInt(retained.dayStartEquityMicros))
+    )
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Retained opening risk does not match the replay opening' }),
+      )
+    const openingRisk =
+      retained === undefined
+        ? undefined
+        : yield* resolveExecutionRiskPolicy(
+            retained.accountId,
+            protocol.universe,
+            BrokerEnvironment.Sandbox,
+            retained.policyHash,
+          ).pipe(
+            Result.flatMap((policy) => canonicalHashV1Result({ ...policy, accountId: identity.accountId })),
+            Result.map((riskPolicyHash) => ({ riskPolicyHash, peakEquityMicros: retained.peakEquityMicros })),
+          )
     const provenance = yield* makeRuntimeProvenanceResult({
       sourceRevision: decoded.build.sourceRevision,
       image: { repository: decoded.build.imageRepository, digest: decoded.build.imageDigest },
@@ -555,6 +594,7 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       policyIdentity,
       assets,
       identity,
+      openingRisk,
       reportingWindows: registeredWindows ?? sessions,
       latencyStress,
       strategyBinding,
@@ -805,6 +845,7 @@ export const runBacktest = (
             }))
     const runtime = yield* makeReplayExecutionRuntime({
       decisionTrigger: prepared.input.schemaVersion === 'bayn.backtest.v11' ? 'polling' : 'streaming',
+      ...(prepared.openingRisk === undefined ? {} : { openingRisk: prepared.openingRisk }),
       ...(strategyBinding === null
         ? {}
         : {
@@ -912,9 +953,10 @@ export const runBacktest = (
       elapsedMs: initializationCompletedAtMs - initializationStartedAtMs,
       firstSessionOpenAt: utcInstantFromEpochMillis(prepared.openMs),
     }
-    let peakEquity = BigInt(prepared.input.openingCashMicros)
-    let maximumObservedDrawdown = 0n
-    let previousClosingEquity = peakEquity
+    let previousClosingEquity = BigInt(prepared.input.openingCashMicros)
+    let peakEquity =
+      prepared.openingRisk === undefined ? previousClosingEquity : BigInt(prepared.openingRisk.peakEquityMicros)
+    let maximumObservedDrawdown = peakEquity - previousClosingEquity
     let accruedKnownDataCost = 0n
     const allocatedDataCost = prepared.input.allocatedDataCostPerSessionMicros
     const equityAfterKnownCosts = (equityMicros: string) =>

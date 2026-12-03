@@ -15,7 +15,7 @@ import { matchedCommittedDecisionFixture } from './matched-entry.test-support'
 import { exportNativeArrivalPrefix } from './native-arrival-export'
 import { validateBacktestSourceManifest, validateBacktestSourceReceipt } from './source'
 
-const fixture = (lateBenchmarkQuote: boolean) =>
+const fixture = (lateBenchmarkQuote: boolean, frontierDelayMs = 0) =>
   Effect.gen(function* () {
     const base = nativeJevFixture()
     const market = base.cut.projection.sources.get(base.query.universeId)
@@ -68,6 +68,38 @@ const fixture = (lateBenchmarkQuote: boolean) =>
         assignmentInvalidated: false,
       })
     })
+    const appendBenchmarkQuote = (availableAtMs: number) => {
+      const benchmarkQuote = base.snapshot.latestQuotes['SPY']
+      if (benchmarkQuote === undefined) throw new Error('Missing synthetic SPY quote')
+      const [quote] = historicalRawArrivals({ bars: [], trades: [], quotes: [benchmarkQuote] }, at)
+      if (quote === undefined) throw new Error('Missing synthetic SPY quote')
+      const prior = projection
+      const key = `${quote.record.topic}:${quote.record.partition}`
+      const payload = {
+        ...quote.record,
+        offset: String(BigInt(projection.offsets.get(key) ?? '-1') + 1n),
+        timestampMs: Date.parse(benchmarkQuote.ingestedAt),
+      }
+      projection = incorporateMarketRecord(projection, payload, market, availableAtMs)
+      const rawValue = Buffer.from(payload.value)
+      records.push(
+        nativeArrival(epoch, {
+          record: {
+            ...payload,
+            leaderEpoch: 0,
+            rawValue,
+            rawValueSha256: sha256(rawValue),
+            rawByteLength: rawValue.length,
+          },
+          availableAtMs,
+          consumerSequence: records.length + 1,
+          projectionSequence: projection.sequence,
+          disposition: kafkaCaptureDisposition(prior, projection),
+          assignmentInvalidated: false,
+        }),
+      )
+    }
+    if (frontierDelayMs > 0) appendBenchmarkQuote(at + frontierDelayMs)
     const positions = bootstrap.partitions.map(({ topic, partition, startOffset }) => {
       const last = projection.offsets.get(`${topic}:${partition}`)
       return { topic, partition, offset: last === undefined ? startOffset : String(BigInt(last) + 1n) }
@@ -89,38 +121,7 @@ const fixture = (lateBenchmarkQuote: boolean) =>
     )
     const native = { ...base, snapshot, observation }
     const decision = yield* matchedCommittedDecisionFixture(native, nativeJevDecisionEvidence(native))
-
-    if (lateBenchmarkQuote) {
-      const benchmarkQuote = base.snapshot.latestQuotes['SPY']
-      if (benchmarkQuote === undefined) return yield* Effect.die('Missing synthetic SPY quote')
-      const [quote] = historicalRawArrivals({ bars: [], trades: [], quotes: [benchmarkQuote] }, at)
-      if (quote === undefined) return yield* Effect.die('Missing synthetic SPY quote')
-      const prior = projection
-      const key = `${quote.record.topic}:${quote.record.partition}`
-      const payload = {
-        ...quote.record,
-        offset: String(BigInt(projection.offsets.get(key) ?? '-1') + 1n),
-        timestampMs: Date.parse(benchmarkQuote.ingestedAt),
-      }
-      projection = incorporateMarketRecord(projection, payload, market, at)
-      const rawValue = Buffer.from(payload.value)
-      records.push(
-        nativeArrival(epoch, {
-          record: {
-            ...payload,
-            leaderEpoch: 0,
-            rawValue,
-            rawValueSha256: sha256(rawValue),
-            rawByteLength: rawValue.length,
-          },
-          availableAtMs: at,
-          consumerSequence: records.length + 1,
-          projectionSequence: projection.sequence,
-          disposition: kafkaCaptureDisposition(prior, projection),
-          assignmentInvalidated: false,
-        }),
-      )
-    }
+    if (lateBenchmarkQuote && frontierDelayMs === 0) appendBenchmarkQuote(at)
     const fs = yield* FileSystem.FileSystem
     const root = yield* fs.makeTempDirectoryScoped()
     const outputPath = `${root}/capture`
@@ -187,6 +188,40 @@ test('a benchmark quote delivered after the native cut in the same millisecond d
           message: 'SPY comparator cannot be reproduced at the native observation cut',
         })
       }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+})
+
+test('an archived frontier can follow the observation without exposing the later quote to the benchmark', async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const data = yield* fixture(false, 2)
+      const result = yield* runEntryBenchmarkExport(data.input, data.arrivals, data.capture)
+      expect(result.qualification).toBe('UNQUALIFIED')
+      expect(result.decisions[0]).toMatchObject({
+        projectionSequence: data.snapshot.manifest.streaming.sequence,
+        visibleProjectionSequence: data.snapshot.manifest.streaming.sequence - 1,
+        frontierAvailableAtMs: Date.parse(data.snapshot.manifest.observedAt) + 2,
+        momentumSymbol: 'AAPL',
+      })
+
+      const withoutEarlySpy = yield* fixture(true, 2)
+      const missingSpy = yield* Effect.result(
+        runEntryBenchmarkExport(withoutEarlySpy.input, withoutEarlySpy.arrivals, withoutEarlySpy.capture),
+      )
+      expect(Result.isFailure(missingSpy)).toBe(true)
+      if (Result.isFailure(missingSpy)) {
+        expect(missingSpy.failure).toMatchObject({
+          _tag: 'EntryBenchmarkExportFailure',
+          message: 'SPY comparator cannot be reproduced at the native observation cut',
+        })
+      }
+
+      const afterResult = yield* fixture(false, 101)
+      const unconfirmed = yield* Effect.result(
+        runEntryBenchmarkExport(afterResult.input, afterResult.arrivals, afterResult.capture),
+      )
+      expect(Result.isFailure(unconfirmed)).toBe(true)
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 })

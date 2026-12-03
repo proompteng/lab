@@ -48,6 +48,10 @@ spec:
             configMapKeyRef:
               name: tengri-observability
               key: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+        - name: TENGRI_POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
         - name: OFZ_GRPC_ENDPOINT
           value: ofz-api.ofz.svc.cluster.local:9443
         - name: TENGRI_INTERNAL_HMAC_KEY_FILE
