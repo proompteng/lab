@@ -23,7 +23,11 @@ import {
   type HistoricalMarketArrival,
   type HistoricalMarketCursor,
 } from '../market-data/streaming/historical'
-import { OriginalCaptureDeliverySchema, SimulatedSnapshotSourceSchema } from '../market-data/streaming/evidence-schema'
+import {
+  OriginalCaptureDeliverySchema,
+  SimulatedSnapshotSourceSchema,
+  type StreamingSnapshotEvidenceSchema,
+} from '../market-data/streaming/evidence-schema'
 import {
   NonNegativeIntegerSchema,
   PositiveIntegerSchema,
@@ -71,6 +75,28 @@ export class ReplaySourceFailure extends Data.TaggedError('ReplaySourceFailure')
 }> {}
 const fail = (message: string, cause?: unknown) => new ReplaySourceFailure({ message, cause })
 const partitionKey = (topic: string, partition: number) => `${topic}:${partition}`
+
+type NativeCut = Pick<typeof StreamingSnapshotEvidenceSchema.Type, 'bootstrap' | 'positions' | 'sequence'>
+
+const verifyNativeCut = (
+  bounds: ReadonlyMap<string, typeof SourcePositionSchema.Type>,
+  cursor: HistoricalMarketCursor,
+  cut: NativeCut,
+) => {
+  if (cursor.projection.sequence !== cut.sequence) return false
+  const starts = new Map(cut.bootstrap.partitions.map((p) => [partitionKey(p.topic, p.partition), p.startOffset]))
+  const checked = new Set<string>()
+  for (const position of cut.positions) {
+    const key = partitionKey(position.topic, position.partition)
+    const start = starts.get(key)
+    if (checked.has(key) || start === undefined || bounds.get(key)?.startOffset !== start) return false
+    checked.add(key)
+    const supplied = cursor.suppliedOffsets.get(key)
+    const next = supplied === undefined ? start : String(BigInt(supplied) + 1n)
+    if (position.offset !== next) return false
+  }
+  return checked.size === starts.size && checked.size > 0
+}
 
 const CapturedKafkaSourceReceiptSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.replay-source-capture.v2'),
@@ -519,16 +545,29 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
       atMs: number,
       publishBroker: boolean,
       readSource: <E>(work: Effect.Effect<void, E>) => Effect.Effect<void, E | ReplaySourceFailure>,
+      cut?: NativeCut,
     ) =>
       permit.withPermit(
         Effect.gen(function* () {
           if (advanceFailure !== undefined) return yield* advanceFailure
           if (!Number.isSafeInteger(atMs) || atMs < advancedToMs)
             return yield* fail('Source clock cannot move backwards')
+          if (cut !== undefined) {
+            const delivery = manifest.deliveryModel
+            if (
+              manifest.transport !== 'original-capture' ||
+              delivery.schemaVersion !== 'bayn.original-capture-arrivals.v1' ||
+              delivery.consumerEpoch !== cut.bootstrap.epoch ||
+              cut.sequence < cursor.projection.sequence ||
+              brokerObserver !== undefined
+            )
+              return yield* fail('Native cut requires its original epoch and an unpassed replay frontier')
+          }
           const next = pending[pendingIndex]
-          const consumesSource = !ended && (next === undefined || next.availableAtMs <= atMs)
+          const beforeCut = () => cut === undefined || cursor.projection.sequence < cut.sequence
+          const consumesSource = beforeCut() && !ended && (next === undefined || next.availableAtMs <= atMs)
           const consume = Effect.gen(function* () {
-            while (true) {
+            while (beforeCut()) {
               const next = yield* peek
               if (next === undefined || next.availableAtMs > atMs) break
               const previous = cursor.projection
@@ -548,6 +587,10 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
           })
           // Empty time advances do no fixture I/O. Broker deadline work still runs on the measured clock.
           yield* consumesSource ? readSource(consume) : consume
+          if (cut !== undefined && !verifyNativeCut(bounds, cursor, cut))
+            return yield* fail(
+              'Original arrivals do not reproduce the native projection sequence and partition offsets',
+            )
           if (publishBroker && brokerObserver !== undefined) yield* brokerObserver(atMs, null)
           advancedToMs = atMs
         }).pipe(
@@ -578,6 +621,7 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
       ),
       sourceRevision: Effect.sync(() => arrivalRevision),
       advanceTo: (atMs: number, readSource: Parameters<typeof advanceTo>[2]) => advanceTo(atMs, true, readSource),
+      advanceToNativeCut: (atMs: number, cut: NativeCut) => advanceTo(atMs, false, (work) => work, cut),
       observeBroker: (observer: NonNullable<typeof brokerObserver>) =>
         Effect.acquireRelease(
           Effect.gen(function* () {
