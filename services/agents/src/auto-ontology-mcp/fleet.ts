@@ -220,6 +220,11 @@ const summarize = (source: Resource, value: unknown) => {
         postgres: fields(status, ['currentPrimary', 'lastSuccessfulBackup', 'lastFailedBackup']),
       }
     case 'postgres_backups':
+      return {
+        ...summary,
+        cluster: fields(spec.cluster, ['name']),
+        backup: fields(status, ['backupId', 'serverName', 'beginWal', 'endWal']),
+      }
     case 'postgres_scheduled_backups':
       return { ...summary, cluster: fields(spec.cluster, ['name']), schedule: fields(spec, ['schedule', 'suspend']) }
     case 'cephclusters':
@@ -238,7 +243,8 @@ const summarize = (source: Resource, value: unknown) => {
     case 'persistentvolumes':
       return {
         ...summary,
-        volume: fields(spec, ['storageClassName']),
+        volume: fields(spec, ['storageClassName', 'persistentVolumeReclaimPolicy']),
+        csi: fields(spec.csi, ['driver']),
         claim: fields(spec.claimRef, ['namespace', 'name', 'uid']),
       }
     case 'volumesnapshots':
@@ -343,6 +349,10 @@ export const createFleetReader =
   }
 
 const defineTool = defineToolFor<Read>()
+const resourcePage = z.object({
+  metadata: z.object({ continue: z.string().optional(), resourceVersion: z.string().optional() }),
+  items: z.array(z.unknown()).max(50),
+})
 const fleet = defineTool(
   'Read bounded Kubernetes, GitOps, release, storage or workload evidence using this triage run’s existing identity. List resources across namespaces or scope to one namespace. Pass name for an exact object and cursor for the next list page.',
   z
@@ -367,12 +377,7 @@ const fleet = defineTool(
     }
     const query = new URLSearchParams({ limit: String(limit ?? 15) })
     if (cursor) query.set('continue', cursor)
-    const page = z
-      .object({
-        metadata: z.object({ continue: z.string().optional(), resourceVersion: z.string().optional() }),
-        items: z.array(z.unknown()).max(50),
-      })
-      .parse(await read(`${path}?${query}`, signal))
+    const page = resourcePage.parse(await read(`${path}?${query}`, signal))
     return {
       source: 'kubernetes',
       observed_at: observedAt,
@@ -410,9 +415,9 @@ type Workload = keyof typeof workloadKinds
 const workloadTypes = Object.keys(workloadKinds) as [Workload, ...Workload[]]
 const apiVersion = (resource: Resource) => sources[resource].api.replace(/^\/apis?\//, '')
 
-const readNamespaceObject = async (
+const readObject = async (
   resource: Resource,
-  namespace: string,
+  namespace: string | undefined,
   name: string,
   read: Read,
   signal: AbortSignal,
@@ -420,12 +425,83 @@ const readNamespaceObject = async (
   const value = asRecord(await read(`${resourcePath(resource, namespace)}/${name}`, signal))
   if (
     !value ||
-    readNested(value, ['metadata', 'namespace']) !== namespace ||
+    readNested(value, ['metadata', 'namespace']) !== (namespace ?? null) ||
     readNested(value, ['metadata', 'name']) !== name
   ) {
     throw new FleetReadError('fleet_identity_mismatch', 'The Kubernetes response did not match the requested object.')
   }
   return value
+}
+
+const readClaimBindings = async (namespace: string, names: string[], read: Read, signal: AbortSignal) => {
+  const claims = [...new Set(names)].filter((name) => resourceName.safeParse(name).success)
+  const results = await Promise.all(
+    claims.slice(0, 12).map(async (name) => {
+      try {
+        const claim = await readObject('persistentvolumeclaims', namespace, name, read, signal)
+        const pvc = summarize('persistentvolumeclaims', claim)
+        const volumeName = resourceName.safeParse(readNested(claim, ['spec', 'volumeName']))
+        if (!volumeName.success || pvc.status.phase !== 'Bound') return { name, pvc }
+        try {
+          const volume = await readObject('persistentvolumes', undefined, volumeName.data, read, signal)
+          const claimRef = asRecord(readNested(volume, ['spec', 'claimRef']))
+          const uid = readNested(claim, ['metadata', 'uid'])
+          if (!asString(uid) || claimRef?.uid !== uid || claimRef.namespace !== namespace || claimRef.name !== name) {
+            return { name, pvc, issue: 'volume_claim_mismatch' }
+          }
+          return { name, pvc, pv: summarize('persistentvolumes', volume) }
+        } catch (error) {
+          if (!(error instanceof FleetReadError)) throw error
+          return { name, pvc, issue: error.code }
+        }
+      } catch (error) {
+        if (!(error instanceof FleetReadError)) throw error
+        return { name, issue: error.code }
+      }
+    }),
+  )
+  return { claims: results, truncated: claims.length > results.length }
+}
+
+const readServiceEndpoints = async (
+  scope: { resource: 'pods' | 'services'; namespace: string; name: string; uid: string },
+  read: Read,
+  signal: AbortSignal,
+) => {
+  const { resource, namespace, name, uid } = scope
+  const matches = []
+  const query = new URLSearchParams({ limit: '30' })
+  if (resource === 'services') query.set('labelSelector', `kubernetes.io/service-name=${name}`)
+  const path = resourcePath('endpointslices', namespace)
+  for (let pageIndex = 0; pageIndex < 4; pageIndex++) {
+    try {
+      const page = resourcePage.parse(await read(`${path}?${query}`, signal))
+      for (const item of page.items) {
+        const slice = summarize('endpointslices', item)
+        if (!('endpoints' in slice) || slice.identity.namespace !== namespace || slice.identity.deletionTimestamp)
+          continue
+        const service = slice.labels['kubernetes.io/service-name']
+        if (typeof service !== 'string' || (resource === 'services' && service !== name)) continue
+        const serviceOwner = slice.owners.find((owner) => owner.kind === 'Service')
+        if (serviceOwner && (serviceOwner.name !== service || (resource === 'services' && serviceOwner.uid !== uid))) {
+          continue
+        }
+        for (const endpoint of slice.endpoints) {
+          const target = endpoint.target
+          if (resource === 'pods' && (target.kind !== 'Pod' || target.name !== name || target.uid !== uid)) continue
+          if (resource === 'pods' && target.namespace && target.namespace !== namespace) continue
+          if (matches.length === 32) return { matches, truncated: true }
+          matches.push({ service, service_uid: serviceOwner?.uid, slice: slice.identity.name, ...endpoint })
+        }
+      }
+      if (!page.metadata.continue) return { matches, truncated: false }
+      query.set('continue', page.metadata.continue)
+    } catch (error) {
+      if (!(error instanceof FleetReadError)) throw error
+      return { matches, truncated: true, issue: error.code }
+    }
+  }
+  return { matches, truncated: true }
 }
 
 const imageReferences = (containers: unknown[], key: 'image' | 'imageID') =>
@@ -447,7 +523,7 @@ const resolveDelivery = async (
   const appSuffix = `:${member.group}/${member.kind}:${member.namespace}/${member.name}`
   const appName = resourceName.safeParse(tracking.endsWith(appSuffix) ? tracking.slice(0, -appSuffix.length) : null)
   if (!appName.success) return null
-  const app = await readNamespaceObject('applications', 'argocd', appName.data, read, signal)
+  const app = await readObject('applications', 'argocd', appName.data, read, signal)
   const inventoryMember = list(readNested(app, ['status', 'resources'])).find((entry) =>
     Object.entries(member).every(([key, value]) => (readNested(entry, [key]) ?? '') === value),
   )
@@ -459,7 +535,7 @@ const resolveDelivery = async (
   if (!stageKey.success) return { argo, member: memberStatus }
   const [namespace, name] = stageKey.data
   try {
-    const stage = await readNamespaceObject('stages', namespace, name, read, signal)
+    const stage = await readObject('stages', namespace, name, read, signal)
     const [freightCollection] = list(readNested(stage, ['status', 'freightHistory']))
     const selected = Object.values(asRecord(readNested(freightCollection, ['items'])) ?? {})
     const freightNames = [
@@ -472,7 +548,7 @@ const resolveDelivery = async (
     ]
     const receipts = await Promise.all(
       freightNames.slice(0, 8).map(async (freightName) => {
-        const freight = await readNamespaceObject('freights', namespace, freightName, read, signal)
+        const freight = await readObject('freights', namespace, freightName, read, signal)
         const releases = list(freight.images).map(releaseImage)
         const matching = (references: Set<string>) =>
           releases.filter(({ repoURL, digest }) => references.has(`${repoURL}@${digest}`))
@@ -497,11 +573,11 @@ const resolveDelivery = async (
 }
 
 const workloadTool = defineTool(
-  'Inspect an exact workload. Follow controller owner UIDs, read requested and running Pod images and PVC references, and resolve a matching Argo inventory member and current Kargo image receipt when present.',
+  'Inspect an exact workload. Follow controller owner UIDs and Argo/Kargo delivery. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes.',
   z.strictObject({ resource: z.enum(workloadTypes), namespace: namespaceName, name: resourceName }),
   async ({ resource, namespace, name }, read, caller) => {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(20000)])
-    let object = await readNamespaceObject(resource, namespace, name, read, signal)
+    let object = await readObject(resource, namespace, name, read, signal)
     const workload = summarize(resource, object)
     const chain = [{ resource, ...workload }]
     const images = {
@@ -549,7 +625,7 @@ const workloadTool = defineTool(
         break
       }
       try {
-        object = await readNamespaceObject(type, namespace, ownerName.data, read, signal)
+        object = await readObject(type, namespace, ownerName.data, read, signal)
       } catch (error) {
         if (!(error instanceof FleetReadError)) throw error
         ownerIssue = error.code
@@ -561,7 +637,21 @@ const workloadTool = defineTool(
       }
       chain.push({ resource: type, ...summarize(type, object) })
     }
-    return { source: 'kubernetes', observed_at: new Date().toISOString(), chain, owner_issue: ownerIssue, delivery }
+    const uid = workload.identity.uid
+    const [endpointSlices, storage] = await Promise.all([
+      (resource === 'pods' || resource === 'services') && typeof uid === 'string'
+        ? readServiceEndpoints({ resource, namespace, name, uid }, read, signal)
+        : undefined,
+      'claims' in workload ? readClaimBindings(namespace, workload.claims, read, signal) : undefined,
+    ])
+    return {
+      source: 'kubernetes',
+      observed_at: new Date().toISOString(),
+      chain,
+      owner_issue: ownerIssue,
+      delivery,
+      dependencies: { endpoints: endpointSlices, storage },
+    }
   },
 )
 
@@ -656,7 +746,7 @@ const flinkTool = defineToolFor<FlinkReaders>()(
   'Read the active Torghut Flink job, its operator vertices and its latest checkpoint receipts from the JobManager REST API.',
   z.strictObject({ deployment: z.enum(flinkDeployments) }),
   async ({ deployment }, { kube, flink }, signal) => {
-    const object = await readNamespaceObject('flinkdeployments', 'torghut', deployment, kube, signal)
+    const object = await readObject('flinkdeployments', 'torghut', deployment, kube, signal)
     const job = summarize('flinkdeployments', object)
     const id = z
       .string()
