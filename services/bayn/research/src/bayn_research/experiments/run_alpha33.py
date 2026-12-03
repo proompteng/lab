@@ -15,13 +15,14 @@ import numpy as np
 
 from bayn_research.experiments import alpha33_supply_chain_leadlag_gpu as model
 from bayn_research.experiments import alpha33_workload as workload
+from bayn_research.experiments.layout import EXPERIMENTS_DIR
 from bayn_research.playground.colab_runner import Payload, run_workload_on_bridge
 from bayn_research.playground.dev_pack import open_pack, sha256_file
 
 RESEARCH = Path(__file__).resolve().parents[3]
 ROOT = RESEARCH.parents[2]
 SOURCE = Path(model.__file__).parent.parent
-REGISTRATION = RESEARCH / "experiments" / "studies" / "alpha33" / "preregistration.json"
+REGISTRATION = EXPERIMENTS_DIR / "studies" / "alpha33" / "preregistration.json"
 GPU_FILES = (
     "experiments/alpha33_supply_chain_leadlag_gpu.py",
     "experiments/alpha33_workload.py",

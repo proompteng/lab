@@ -12,6 +12,8 @@ Complete the requested change, prove it at the requested boundary, and stop.
 - Prefer deletion and direct code. Future flexibility and hypothetical scale do not justify more complexity.
 - Optimize the core workflow for its users and maintainers. Extra options must improve that workflow.
 - Preserve correctness, security, accessibility, and data. Remove your temporary resources when finished.
+- Keep datasets, generated reports, logs, and experiment receipts in the owning artifact store. Commit only source,
+  reviewed configuration, and the small references needed to reproduce the work.
 
 ## Scope and authority
 

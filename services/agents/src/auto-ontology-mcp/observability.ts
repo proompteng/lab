@@ -80,6 +80,8 @@ const isoTime = z.iso
   .refine((time) => Number.isFinite(Date.parse(time)))
   .describe('UTC RFC 3339 timestamp')
 const bounds = { start: isoTime, end: isoTime }
+const namespacesResponse = z.object({ data: z.array(z.string()) })
+const traceTagsResponse = z.object({ tagValues: z.array(z.object({ value: z.string() })).optional() })
 const maxWindow = (start: string, end: string, days: number) => {
   const duration = Date.parse(end) - Date.parse(start)
   return duration > 0 && duration <= day * days
@@ -122,6 +124,53 @@ const explore = (
 }
 
 const tools = {
+  fleet_signal_coverage: defineTool(
+    'Find which namespaces have observed pod metrics, scrape targets, logs, or standard trace namespace tags over a closed UTC window of up to 24 hours. Returns the actual Tempo service names as well. Missing evidence does not establish a lack of instrumentation.',
+    z.strictObject(bounds).refine(({ start, end }) => maxWindow(start, end, 1)),
+    async ({ start, end }, read, signal) => {
+      const exploreUrl = `${grafana}/explore`
+      const range = { start, end }
+      const traceRange = { start: startSeconds(start), end: endSeconds(end), limit: 120 }
+      const responses = await Promise.allSettled([
+        read(
+          'mimir',
+          '/prometheus/api/v1/label/namespace/values',
+          { ...range, 'match[]': 'kube_pod_info' },
+          exploreUrl,
+          signal,
+        ),
+        read('mimir', '/prometheus/api/v1/label/namespace/values', { ...range, 'match[]': 'up' }, exploreUrl, signal),
+        read('loki', '/loki/api/v1/label/namespace/values', range, exploreUrl, signal),
+        read('tempo', '/api/v2/search/tag/resource.k8s.namespace.name/values', traceRange, exploreUrl, signal),
+        read('tempo', '/api/v2/search/tag/resource.service.name/values', traceRange, exploreUrl, signal),
+      ])
+      const labels = ['pod_metrics', 'scrape_targets', 'log_namespaces', 'trace_namespaces', 'trace_services'] as const
+      const parsed = responses.map((response, index) => {
+        if (response.status === 'rejected') {
+          return {
+            error: response.reason instanceof ObservabilityQueryError ? response.reason.code : 'telemetry_unavailable',
+          }
+        }
+        const { result, source, observed_at, grafana_url } = response.value
+        const values =
+          index < 3
+            ? namespacesResponse.safeParse(result)
+            : traceTagsResponse
+                .transform(({ tagValues }) => ({ data: (tagValues ?? []).map(({ value }) => value) }))
+                .safeParse(result)
+        return values.success
+          ? {
+              source,
+              observed_at,
+              grafana_url,
+              values: [...new Set(values.data.data)].sort(),
+              limit_reached: index >= 3 && values.data.data.length >= traceRange.limit,
+            }
+          : { source, error: 'telemetry_invalid_response' }
+      })
+      return { ...range, observations: Object.fromEntries(labels.map((label, index) => [label, parsed[index]])) }
+    },
+  ),
   query_metrics: defineTool(
     'Run PromQL against Mimir at a UTC instant (at), or provide start, end and step_seconds for at most 600 points per series over up to 7 days.',
     z

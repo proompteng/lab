@@ -27,14 +27,19 @@ from bayn_research.experiments.alpha36_pca import (
     risk_inputs,
     solve_paths,
 )
-from bayn_research.experiments.layout import committed_study_bytes
+from bayn_research.experiments.layout import (
+    EXPERIMENTS_DIR,
+    archived_repo_path,
+    archived_revision,
+    committed_study_bytes,
+)
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.experiments.run_alpha36 import PREREGISTRATION, SOURCES
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 from bayn_research.validation.cpcv import compute_pbo
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
-REGISTRY = ROOT / "experiments/studies/alpha36/cohort.json"
+REGISTRY = EXPERIMENTS_DIR / "studies/alpha36/cohort.json"
 IDS = ("B0", "Macro V3", "ALPHA-36")
 ADMISSION = PCA_WINDOW + 1 + 43
 MICROS = 1_000_000
@@ -48,10 +53,6 @@ def _cli(name: str, *args: Path | str) -> bytes:
     return subprocess.check_output(["bun", "--no-install", str(ROOT.parent / "tools" / name), *map(str, args)])
 
 
-def _committed_bytes(commit: str, path: Path) -> bytes:
-    return committed_study_bytes(commit, path, cwd=ROOT)
-
-
 def _bound_source(commit: str) -> str:
     files = (
         PREREGISTRATION,
@@ -60,11 +61,13 @@ def _bound_source(commit: str) -> str:
         *(ROOT / "src/bayn_research" / x for x in SOURCES),
     )
     values = {}
+    archive_commit = archived_revision()
     for path in files:
+        revision = archive_commit if path in (PREREGISTRATION, REGISTRY) else commit
         digest = sha256_file(path)
-        if hashlib.sha256(_committed_bytes(commit, path)).hexdigest() != digest:
-            raise ValueError(f"registered source changed after canonical replay: {path}")
-        values[path.relative_to(ROOT).as_posix()] = digest
+        if hashlib.sha256(committed_study_bytes(revision, path, cwd=ROOT)).hexdigest() != digest:
+            raise ValueError(f"source or registration changed after canonical replay: {path}")
+        values[archived_repo_path(path).relative_to(ROOT.relative_to(ROOT.parents[2])).as_posix()] = digest
     return hashlib.sha256(canonical_json_dumps(values).encode()).hexdigest()
 
 

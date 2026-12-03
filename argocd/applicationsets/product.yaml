@@ -202,6 +202,8 @@ spec:
               - name: agents-ultra
                 path: argocd/applications/agents-ultra
                 namespace: agents-ultra
+                annotations:
+                  argocd.argoproj.io/sync-wave: "6"
                 renderWithLovely: false
                 managedNamespaceMetadata:
                   labels:
