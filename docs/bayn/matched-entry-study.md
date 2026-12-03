@@ -235,11 +235,15 @@ as `source`, and `decisions` in native cutoff order. Each decision entry contain
 and `sha256`. Supply the original journal of the same worker epoch. Producer-time archives and delayed SIP cannot
 establish IEX availability at that cut.
 
-The exporter verifies the original snapshot, then reconstructs a separate snapshot with SPY from the same cutoff.
-It checks the benchmark's quote, lookback trade, rolling feature, and ending bar. The receipt binds both snapshots,
-the original decision and observation hashes, and the exact consumer sequence. `momentumSymbol: null` records an
-abstention after a valid comparison. Missing evidence fails the export. Keep the receipt separate from `timing.json`
-and the original decision. It carries `UNQUALIFIED` because it covers selection only, without execution or costs.
+The exporter reproduces the original market inputs and constructs the SPY comparator using arrivals visible at the
+native observation time and sequence. It checks the benchmark's quote, lookback trade, rolling feature, and ending bar.
+The archived worker frontier can include later arrivals. The exporter verifies its exact sequence and partition
+offsets before the retained inference completion and keeps those later arrivals out of both snapshots.
+
+The `bayn.jev-entry-benchmark-export.v2` receipt binds the two snapshots, the original decision and observation,
+the visible consumer and projection sequences, and the verified worker frontier. `momentumSymbol: null` records an
+abstention after a valid comparison. Missing evidence fails the export. Keep the `UNQUALIFIED` selection receipt
+with the `timing.json` receipt and original decision as separate immutable inputs.
 
 The exporter accepts verified native long, short, and abstaining decisions. A snapshot outside the required
 benchmark scope can supply native timing with `deterministicSymbol: null`. The export receipt records that
