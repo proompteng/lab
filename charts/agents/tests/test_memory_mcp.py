@@ -7,6 +7,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 GATEWAY = "agents-memory-mcp-gateway"
 RUN_LABEL = "agents.proompteng.ai/run-uid"
+RESEARCH_WRITER_URL = "BAYN_RESEARCH_WRITER_DATABASE_URL"
 
 
 class MemoryMcpRenderTest(unittest.TestCase):
@@ -47,6 +48,7 @@ class MemoryMcpRenderTest(unittest.TestCase):
             container["command"], ["bun", "run", "src/memory-mcp/index.ts"]
         )
         env = {item["name"]: item for item in container["env"]}
+        self.assertNotIn(RESEARCH_WRITER_URL, env)
         self.assertEqual(
             env["DATABASE_URL"]["valueFrom"]["secretKeyRef"],
             {"name": "agents-db-app", "key": "uri"},
@@ -174,6 +176,48 @@ class MemoryMcpRenderTest(unittest.TestCase):
             "https://api.openai.com/v1",
         )
         self.assertNotIn("GITHUB_TOKEN", env)
+
+    def test_research_writer_secret_reference_is_gateway_only(self):
+        rendered = subprocess.check_output(
+            [
+                "helm",
+                "template",
+                "agents",
+                str(ROOT / "charts/agents"),
+                "--namespace",
+                "agents",
+                "--set",
+                "memoryMcpGateway.enabled=true",
+                "--set",
+                "memoryMcpGateway.researchWriterSecretRef.name=research-writer",
+                "--set",
+                "memoryMcpGateway.researchWriterSecretRef.key=uri",
+            ],
+            text=True,
+        )
+        matching = [
+            (doc["metadata"]["name"], container["name"], env)
+            for doc in yaml.safe_load_all(rendered)
+            if doc and doc["kind"] in ("Deployment", "StatefulSet", "Job")
+            for container in doc["spec"]["template"]["spec"]["containers"]
+            for env in container.get("env", [])
+            if env["name"] == RESEARCH_WRITER_URL
+        ]
+        self.assertEqual(
+            matching,
+            [
+                (
+                    GATEWAY,
+                    "gateway",
+                    {
+                        "name": RESEARCH_WRITER_URL,
+                        "valueFrom": {
+                            "secretKeyRef": {"name": "research-writer", "key": "uri"},
+                        },
+                    },
+                )
+            ],
+        )
 
 
 if __name__ == "__main__":

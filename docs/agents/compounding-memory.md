@@ -56,7 +56,9 @@ If memory is unavailable, report the gap instead of claiming that retrieval or a
 revert the coordinated GitOps and image change together, retaining the scoped egress for all other traffic.
 
 The five memory tools require no Bayn connection. The optional research write tool uses the same AgentRun
-authentication. See [Bayn research setup](../../services/bayn/research/README.md#3-record-experiment-outcome-in-postgresql-publicresearch_experiments)
+authentication. With an approved writer login, set `memoryMcpGateway.researchWriterSecretRef` to the Secret
+`name` and `key` for its URL. Configure gateway-only database egress before enabling the reference. See
+[Bayn research setup](../../services/bayn/research/README.md#3-record-experiment-outcome-in-postgresql-publicresearch_experiments)
 for the credential boundary and retry behavior.
 
 ## Bayn catalog publication
