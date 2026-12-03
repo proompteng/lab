@@ -1001,12 +1001,20 @@ export const submitJobRun = async (
   const usesStandardRunner = workloadImage === runnerDefaultsConfig.defaultRunnerImage
   const runnerAdapterType = asString(readNested(agentRunnerSpec, ['adapter', 'type']))
   const usesManagedRunnerAdapter = runnerAdapterType === 'codex-app-server' || runnerAdapterType === 'agy-cli'
+  const explicitVcsPolicyNone = asString(readNested(agentRun, ['spec', 'vcsPolicy', 'mode'])) === 'none'
+  const effectiveVcsRepository =
+    asString(vcsContext?.repository) ??
+    (explicitVcsPolicyNone || asString(vcsContext?.mode) === 'none' ? null : asString(parameters.repository))
+  const effectiveVcsCloneBaseUrl =
+    asString(vcsContext?.cloneBaseUrl) ??
+    env.find((entry) => entry.name === 'VCS_CLONE_BASE_URL')?.value ??
+    'https://github.com'
   const usesStandardLabRunner =
     usesStandardRunner &&
     usesManagedRunnerAdapter &&
     swarm?.workspaceMode !== 'branch' &&
-    vcsContext?.repository === LAB_REPOSITORY &&
-    isGitHubCloneBaseUrl(asString(vcsContext.cloneBaseUrl))
+    effectiveVcsRepository === LAB_REPOSITORY &&
+    isGitHubCloneBaseUrl(effectiveVcsCloneBaseUrl)
   const nodeSelector =
     asRecord(runtimeConfig.nodeSelector) ??
     runnerDefaultsConfig.nodeSelector ??

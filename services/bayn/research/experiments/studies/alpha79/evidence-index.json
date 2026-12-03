@@ -1,0 +1,32 @@
+{
+  "schema": "bayn.research.alpha79-evidence.v1",
+  "experiment": "ALPHA-79",
+  "repository_base_commit": "1d30f8ec8ac466ae42e0f5557d0a762b0b5f5708",
+  "protocol_sha256": "e196d273e5048123d458ed170f90bfa379d9b95f6eb1682cf433e41c600bd114",
+  "normalized_panel_sha256": "2bb3fd1044e3e6ec4b41e40a3d19cba46c80c3f93d1eeecb517744deca785539",
+  "result_sha256": "e426e8df4dd092427b92e3f03451495790584870b5db9d8f88877743343f3373",
+  "crosscheck_sha256": "ae6fa4ccd516e1c76ea35c215a6504b2be095a5426777075a54d3e7a83a23af9",
+  "quote_window_count": 168,
+  "quote_count": 18761533,
+  "original_quote_manifests": {
+    "2023-12-26": "052e462d2c81bfbbabd32f0b18eb9b9b8c8d87d38b9990bed0cca4aa34d5dd50",
+    "2023-12-27": "95c583cf73910d2378220c0350b52f2260fd0829b4f3690e7c87eec211f2c19b",
+    "2023-12-28": "3cf049d26a75a46f7ab5cf992b6a3945fe31f2234cbb62264bd623c1096811de",
+    "2023-12-29": "a1239da0e1a325609a6d2c847aa91f39a75fc425e0499e84e167cbe172c246a8"
+  },
+  "reproduction_archive": {
+    "bucket": "agents-artifacts",
+    "key": "bayn-research-results/ALPHA-79/reproduction/9551660d5df78c9260f447528ab64a3ccd3785b420b6e399a5cb1b0373e75a6b.zip",
+    "bytes": 3156050,
+    "sha256": "9551660d5df78c9260f447528ab64a3ccd3785b420b6e399a5cb1b0373e75a6b"
+  },
+  "raw_sip_archive": {
+    "bucket": "agents-artifacts",
+    "key": "bayn-research-results/ALPHA-79/sip-source/18312f2fdb8e332c358ca283df15a9f060ae63199a7f0e4476d34ab0215fdc7e.tar",
+    "bytes": 215060480,
+    "sha256": "18312f2fdb8e332c358ca283df15a9f060ae63199a7f0e4476d34ab0215fdc7e"
+  },
+  "sealed_looks": 0,
+  "jev_calls": 0,
+  "forward_paper": "INELIGIBLE"
+}

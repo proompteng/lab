@@ -948,9 +948,14 @@ const compileObserveStrategyDecision = <R>(
       admissionExpiresAt,
       loadSnapshot,
     })
+    const hasCoHeldPositions =
+      isIntradayAlphaRuntime(input.strategy) &&
+      portfolio.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
+    // The observation is durable. An empty concurrent attempt can expire without settling another cycle's protection.
     if (
       decision.selectedSymbols.length === 0 &&
-      admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0)
+      (hasCoHeldPositions ||
+        admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0))
     )
       return yield* new JevAwaitingEvidence({
         message: 'Jev entry remains armed for a qualifying fresh signal',

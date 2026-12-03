@@ -34,14 +34,14 @@ resources:
 helmCharts:
   - name: open-webui
     repo: https://helm.openwebui.com
-    version: 18.4.0
+    version: 18.5.0
     releaseName: jangar-openwebui
     namespace: jangar
     valuesFile: openwebui-values.yaml
 images:
   - name: ghcr.io/open-webui/open-webui
-    newTag: v0.13.4
-    digest: sha256:d5168bfbc28609eff5bea1b438dd864cf64d185cf6582c02244865e18385b901
+    newTag: v0.13.5
+    digest: sha256:e0dc5a8bf5c71cadf339d1e7b9408b357da75fb2854f82cad57a1609fadf2a22
   - name: registry.ide-newton.ts.net/lab/jangar
-    newTag: kargo-sha-30eae1df99a99686e89872d0aaa01e84d9f01465-run-46243764785
-    digest: sha256:4330ec9a93f0138945cc0d0256a1157c62d0e5a3c8dbe1740448e42203ec592f
+    newTag: kargo-sha-aba2c8710c23331f94c60437c47c780d02742164-run-47085894761
+    digest: sha256:5f0cb57543c6cf8868c55d36f218b660e82850906336b5cde9350480dc0cfb3b

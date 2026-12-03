@@ -459,11 +459,11 @@ describe('enabled app inventory', () => {
   })
 
   it('pins the Argo control-plane upgrade wave and applies its large CRD server-side', () => {
-    expect(argoCdKustomization).toContain('argo-cd/v3.6.3/manifests/ha/install.yaml')
+    expect(argoCdKustomization).toContain('argo-cd/v3.6.4/manifests/ha/install.yaml')
     expect(argoCdKustomization).not.toContain('argo-cd/v3.4.6/')
-    expect(applicationSetsReadme.split('argo-cd/v3.6.3/manifests/crds/applicationset-crd.yaml')).toHaveLength(3)
+    expect(applicationSetsReadme.split('argo-cd/v3.6.4/manifests/crds/applicationset-crd.yaml')).toHaveLength(3)
     expect(applicationSetsReadme).not.toContain('argo-cd/v3.4.6/')
-    expect(argoCdReadme).toContain('## Argo CD v3.6.3 upgrade')
+    expect(argoCdReadme).toContain('## Argo CD v3.6.4 upgrade')
     expect(argoCdReadme).toContain('argocd login argocd.proompteng.ai --username admin --grpc-web')
     expect(argoCdReadme).not.toContain('argocd login argocd.proompteng.ai --sso')
     expect(argoCdReadme).toContain('kargo login https://kargo.ide-newton.ts.net --sso')
@@ -486,11 +486,11 @@ describe('enabled app inventory', () => {
     expect(kubeVirtKustomization).toContain('kubevirt/releases/download/v1.10.0/')
     expect(kubeVirtKustomization).not.toContain('MultiArchitecture')
     expect(cdiKustomization).toContain('containerized-data-importer/releases/download/v1.66.1/')
-    expect(knativeKustomization).toContain('knative/operator/releases/download/knative-v1.24.1/operator.yaml')
+    expect(knativeKustomization).toContain('knative/operator/releases/download/knative-v1.24.2/operator.yaml')
     expect(knativeKustomization).toContain('$patch: delete')
     expect(knativeKustomization).not.toContain('argocd.argoproj.io/sync-options: Prune=false')
-    expect(knativeServingManifest).toContain('version: 1.24.0')
-    expect(knativeEventingManifest).toContain('version: 1.24.0')
+    expect(knativeServingManifest).toContain('version: 1.24.1')
+    expect(knativeEventingManifest).toContain('version: 1.24.1')
     expect(knativeEventingKustomization).toContain('eventing-kafka-controller.yaml')
     expect(knativeEventingKustomization).toContain('eventing-kafka-source.yaml')
     expect(knativeEventingKustomization).toContain('knative-v1.24.0')
@@ -508,7 +508,7 @@ describe('enabled app inventory', () => {
       'sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189',
     )
     expect(natsKustomization).toContain('newTag: v1.22.0')
-    expect(observabilityKustomization).toContain('version: 9.1.0')
+    expect(observabilityKustomization).toContain('version: 9.1.1')
   })
 
   it('pins the enabled service image upgrade wave', () => {
@@ -586,14 +586,14 @@ describe('enabled app inventory', () => {
 
   it('pins the Open WebUI migration wave to its immutable image', () => {
     expect(jangarKustomization.helmCharts?.find((chart) => chart.name === 'open-webui')).toMatchObject({
-      version: '18.4.0',
+      version: '18.5.0',
     })
     expect(jangarKustomization.images?.find((image) => image.name === 'ghcr.io/open-webui/open-webui')).toEqual({
       name: 'ghcr.io/open-webui/open-webui',
-      newTag: 'v0.13.4',
-      digest: 'sha256:d5168bfbc28609eff5bea1b438dd864cf64d185cf6582c02244865e18385b901',
+      newTag: 'v0.13.5',
+      digest: 'sha256:e0dc5a8bf5c71cadf339d1e7b9408b357da75fb2854f82cad57a1609fadf2a22',
     })
-    expect(openWebUIValues.image?.tag).toBe('v0.13.4')
+    expect(openWebUIValues.image?.tag).toBe('v0.13.5')
   })
 
   it('decouples Open WebUI scheduling requests from streaming burst limits', () => {
@@ -658,14 +658,14 @@ describe('enabled app inventory', () => {
 
   it('pins Coder to the immutable multi-architecture stable release', () => {
     expect(coderChart).toMatchObject({
-      appVersion: '2.38.10',
-      version: '2.38.10',
+      appVersion: '2.39.5',
+      version: '2.39.5',
     })
-    expect(coderChart.dependencies?.find((dependency) => dependency.name === 'coder')?.version).toBe('2.38.10')
+    expect(coderChart.dependencies?.find((dependency) => dependency.name === 'coder')?.version).toBe('2.39.5')
     expect(coderValues.coder?.coder).toMatchObject({
       replicaCount: 1,
       image: {
-        tag: 'v2.38.10@sha256:f94f80a3bcc002b9a4e32b551d18e5331a0b9c936e0663412e8a9894339e94cf',
+        tag: 'v2.39.5@sha256:40fade40473a8a143d762f8ba0be07c0239be9932651f22046c0c0b21800552d',
       },
     })
   })

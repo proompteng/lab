@@ -198,7 +198,8 @@ const kubeContext = args.get('context') ?? process.env.KUBE_CONTEXT ?? 'galactic
 const namespace = args.get('namespace') ?? process.env.FLAMINGO_NAMESPACE ?? 'flamingo'
 const deployment = args.get('deployment') ?? process.env.FLAMINGO_DEPLOYMENT ?? 'flamingo'
 const model = args.get('model') ?? process.env.FLAMINGO_MODEL ?? 'qwen38-flash-next-flamingo'
-const tokenizer = args.get('tokenizer') ?? process.env.FLAMINGO_BENCH_TOKENIZER ?? 'nvidia/Qwen3.8-Flash-Next-NVFP4'
+const tokenizer =
+  args.get('tokenizer') ?? process.env.FLAMINGO_BENCH_TOKENIZER ?? 'local-inference-lab/Qwen3.8-Flash-Next-NVFP4'
 const baseUrl = (
   args.get('base-url') ??
   process.env.FLAMINGO_BASE_URL ??

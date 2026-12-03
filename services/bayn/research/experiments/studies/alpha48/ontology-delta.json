@@ -1,0 +1,28 @@
+{
+  "changes": [
+    {
+      "description": "At fixed feasible basis and anchor, smooth discretionary trading keeps derivative lambda in feasible directions even at zero proposed change. Risk and eligibility gates can still suppress exposure. Require actual trades and finite scores across all arms, offsets and purged folds before reporting complete PBO.",
+      "key": "check-projected-smooth-trade-gradients-separately-from-folds",
+      "kind": "rule",
+      "searchTerm": "backtest_overfitting",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/93cc0ff3c8f3501d8bf1f1ff19cd4e62a3bb5e08/services/bayn/research/src/bayn_research/models/alpha48_cuda.py",
+        "https://github.com/proompteng/lab/blob/93cc0ff3c8f3501d8bf1f1ff19cd4e62a3bb5e08/services/bayn/research/src/bayn_research/experiments/alpha48_gpu.py"
+      ]
+    },
+    {
+      "description": "For slow review of fixed filing displacement, keep separate last-admitted 10-K and 10-Q states so an intervening quarterly filing does not erase the annual comparison. Let one full following session pass and verify future text shocks against both prior embedding bytes and submitted target prefixes.",
+      "key": "keep-annual-quarterly-displacement-release-states-separate",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/93cc0ff3c8f3501d8bf1f1ff19cd4e62a3bb5e08/services/bayn/research/src/bayn_research/models/alpha48_pillars.py",
+        "https://github.com/proompteng/lab/blob/93cc0ff3c8f3501d8bf1f1ff19cd4e62a3bb5e08/services/bayn/research/src/bayn_research/experiments/alpha48_gpu.py"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "93cc0ff3c8f3501d8bf1f1ff19cd4e62a3bb5e08",
+  "verificationNote": "ALPHA-48 executed on NVIDIA L4, 30 policy variants, 20 CPCV splits, 10 native phases, and 20000 shared bootstrap draws. Primary phase-averaged 5/10 bp Sharpe +0.471/+0.336; 5 bp PBO 0.4, DSR 0.48019560163462693; shadow change -4.255 bp/year. Price/XBRL/SEC parity True/True/True. No live authority or sealed looks."
+}

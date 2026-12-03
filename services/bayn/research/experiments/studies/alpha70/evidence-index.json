@@ -1,0 +1,21 @@
+{
+  "experiment": "ALPHA-70",
+  "reproduction_bundle": {
+    "bucket": "agents-artifacts",
+    "bytes": 4062969,
+    "file_count": 16,
+    "key": "bayn-research-results/ALPHA-70/bd5e359d235abf35ba0f587f48d9a40b09600b381bb0596d1b7e09147df251a4.tar.gz",
+    "sha256": "bd5e359d235abf35ba0f587f48d9a40b09600b381bb0596d1b7e09147df251a4"
+  },
+  "schema": "bayn.research.alpha70-evidence.v1",
+  "sealed_looks": 0,
+  "sha256_by_name": {
+    "costed-touch-marks.json": "59d9d71e7805c03278c01c57f70d4a2ddeeb715202d9cbc4df276c6d33ef3b11",
+    "earlier-cohort/frozen-extension.md": "03d41657d56ffc8c0a311e0584b4fa83252737f52698482b9f1dac47af5fbb93",
+    "events.ndjson": "24b5ec0e6641bc03fd9f532f24c002de366f3a2c6f184dff3c2161da62a0c091",
+    "protocol.md": "6ac69148489e87bbd57797e30bb25dcf79ddfb7d06e5adcc4c702023999e5a40",
+    "quotes/quotes.ndjson.gz": "0a0b3d384b80c7a077c584bae95ab6d3efe9ffe3695a20599ff966119a8f55e7",
+    "quotes/source-receipt.json": "cc766fe1eb9a103712cbb6706f18566bdf8e189700715419e4dd52d28e320e96"
+  },
+  "source_commit": "2bbf0c37c1a8462d917a7cbd6c64a2e381b0909c"
+}

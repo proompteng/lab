@@ -1,0 +1,31 @@
+{
+  "barsComparisonSha256": "77291204503668fcdad619fd6071483ae6975bcbc9393f72a1559644053a603e",
+  "cudaReceiptSha256": "e5abda392402e8137d4c825d73b8320fca5fccb8dea42df67d5d5c89f01187b4",
+  "inputs": {
+    "bytes": 10608709,
+    "files": 47,
+    "readbackVerified": true,
+    "sha256": "bc4201d68b9422818b309eb22c72edde2a0f34fb8088892e311249e063b1eaef",
+    "uri": "s3://agents-artifacts/bayn-research-results/DEPTH-SIZED-ENTRY/source/bc4201d68b9422818b309eb22c72edde2a0f34fb8088892e311249e063b1eaef.zip"
+  },
+  "protocolSha256": "031130b13983f8f3bb4fc9814aff6aa2da56cac141ae5158cf5c64da387f86b5",
+  "results": {
+    "bytes": 466769,
+    "files": 24,
+    "readbackVerified": true,
+    "sha256": "657fe248ac8fb41ba47aad68281cf4417d649910112e29603a9ca2ca3dabe9d2",
+    "uri": "s3://agents-artifacts/bayn-research-results/DEPTH-SIZED-ENTRY/result/657fe248ac8fb41ba47aad68281cf4417d649910112e29603a9ca2ca3dabe9d2.zip"
+  },
+  "schemaVersion": "bayn.research.evidence-index.v1",
+  "sourceManifestSha256": "f296c81394ed6b3d1f0cffef71f435334219541dfa5b97d6a0899bc149e870b2",
+  "transport": {
+    "bundleBytes": 473640,
+    "bundleSha256": "ad50295c9f6b704bafa63f79b69907075f0c271c21a62b2c62c50fa6d2d4086e",
+    "files": {
+      "evaluate.py": "ed94ce631708d596f3a23bed9d77b09132e0653b2e6b46c0030e271e72136dc8",
+      "panel.npz": "bce58aec822ee8c9d1b0e07606e91ecf51822832e534f48ae806f118de5d5344",
+      "protocol.json": "031130b13983f8f3bb4fc9814aff6aa2da56cac141ae5158cf5c64da387f86b5"
+    }
+  },
+  "verificationSha256": "c91221b222bad2892ab4d117fc0da0614e2e8b86225c8140aedd1b29c1e2e6fa"
+}

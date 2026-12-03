@@ -23,6 +23,7 @@ from bayn_research.experiments.alpha34_bab_semibeta import (
     replay,
     target,
 )
+from bayn_research.experiments.layout import committed_study_bytes
 from bayn_research.experiments.run_alpha34 import CHECKPOINT, REPORT, _payload, _write_json
 from bayn_research.kernels.bab_semibeta_ops import rolling_features
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
@@ -32,13 +33,17 @@ from bayn_research.validation.portfolio import OpeningReplay
 
 REPO = ROOT.parents[2]
 REGISTRY = ROOT / "experiments" / "cohort-registry.json"
-PROTOCOL = ROOT / "experiments" / "reports" / "alpha34-protocol.md"
+PROTOCOL = ROOT / "experiments" / "studies" / "alpha34" / "protocol.md"
 INCUMBENTS = ("B0", "Macro V3")
 SLEEVES = (*INCUMBENTS, "ALPHA-34")
 
 
 def _git(*args: str) -> bytes:
     return subprocess.check_output(["git", *args], cwd=REPO)
+
+
+def _committed_protocol_bytes(commit: str) -> bytes:
+    return committed_study_bytes(commit, PROTOCOL, repo_root=REPO)
 
 
 def _run(tool: str, input_path: Path, output_path: Path, *args: str) -> dict:
@@ -221,8 +226,7 @@ def evaluate(pack_path: Path, panel_path: Path, canonical_path: Path, cuda: Path
     panel = load_panel(panel_path)
     canonical = json.loads(canonical_path.read_bytes())
     gpu = json.loads((cuda / REPORT).read_bytes())
-    protocol = PROTOCOL.relative_to(REPO).as_posix()
-    if _git("show", f"{commit}:{protocol}") != PROTOCOL.read_bytes():
+    if _committed_protocol_bytes(commit) != PROTOCOL.read_bytes():
         raise ValueError("working protocol differs from the preregistered bytes")
     if (
         canonical["experiment_id"] != "ALPHA-34"

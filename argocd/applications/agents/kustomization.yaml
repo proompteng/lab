@@ -5,6 +5,9 @@ transformers:
 resources:
   - postgres-upgrade-backup.yaml
   - agents-audit-ro-db-sealedsecret.yaml
+  - agents-ci-audit-writer-db-sealedsecret.yaml
+  - ci-audit-db-access.yaml
+  - ci-audit-public-ca.yaml
   - postgres-cluster.yaml
   - codex-auth-master-externalsecret.yaml
   - codex-auth-externalsecret.yaml
@@ -66,8 +69,10 @@ resources:
   - colab-mcp-networkpolicy.yaml
   - auto-ontology-db-networkpolicy.yaml
   - auto-ontology-sync-cronjob.yaml
+  - ci-release-evidence-implspec.yaml
   - health-probe-networkpolicy.yaml
   - alloy-rbac.yaml
+  - agentrun-cluster-reader.yaml
   - alloy-configmap.yaml
   - alloy-deployment.yaml
 replacements:

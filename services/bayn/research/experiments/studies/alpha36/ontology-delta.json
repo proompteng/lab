@@ -1,0 +1,28 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "409afa1cc96443fb915696486818d8938d32a7c0",
+  "referencedTables": [],
+  "verificationNote": "Verified the no-trade sufficient condition against an analytic optimum, all 12 canonical trials with 23 bitwise causal prefix probes, and the matched shadow counterfactual. Read back the full NVIDIA L4 checkpoint, bound its paths to the canonical returns, and verified the live GPU statistics and 20,000 bootstrap draws by private SHA-256 readback. No arm met the turnover target or had positive Sharpe at 5 bp. All evidence is development-only.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "residual-pca-turnover-neutrality",
+      "description": "A residual equity portfolio's transaction-cost no-trade certificate requires the prior portfolio to remain feasible under the current neutrality constraints. Report all-legs turnover consistently and distinguish constraints on targets from exposures in the drifted executed book.",
+      "searchTerm": "residual_pca_turnover",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/409afa1cc96443fb915696486818d8938d32a7c0/services/bayn/research/src/bayn_research/kernels/cost_aware_mpc.py",
+        "https://github.com/proompteng/lab/pull/16666"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "residual-pca-cpcv-undefined-sharpe",
+      "description": "An undefined in-sample or out-of-sample Sharpe leaves the registered CPCV family's PBO undefined. Report the failed gate; do not replace undefined Sharpes with zero or drop a trial or fold after scoring.",
+      "searchTerm": "cpcv_pbo",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/409afa1cc96443fb915696486818d8938d32a7c0/services/bayn/research/src/bayn_research/playground/evaluate.py",
+        "https://github.com/proompteng/lab/blob/409afa1cc96443fb915696486818d8938d32a7c0/services/bayn/research/experiments/reports/alpha36-preregistration.md"
+      ]
+    }
+  ]
+}
