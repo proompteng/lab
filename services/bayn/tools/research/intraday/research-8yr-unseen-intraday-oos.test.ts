@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import { rejects } from 'node:assert/strict'
 
+import { ConfigProvider, Effect } from 'effect'
+
+import { sha256 } from '@/src/hash'
 import {
   admitUniverse,
   compareUniverse,
@@ -8,45 +11,108 @@ import {
   readArchiveMetadata,
   replacementBlindSource,
 } from '@/tools/research/intraday/8yr-unseen-intraday-data'
-import { baselineNames, blind, listingDates, noiseNames, stocks, universe } from '@/tools/8yr-unseen-intraday-protocol'
+import {
+  baselineNames,
+  blind,
+  evidence,
+  listingDates,
+  noiseNames,
+  stocks,
+  universe,
+} from '@/tools/8yr-unseen-intraday-protocol'
 import { createPreparation, exitPath, netAt, replayDay } from '@/tools/research/intraday/8yr-unseen-intraday-replay'
 import { stationaryP, stationaryPlan } from '@/tools/research/intraday/8yr-unseen-intraday-statistics'
 import { Field, makeSeries, price, readTape } from '@/tools/research/intraday/8yr-unseen-intraday-tape'
 import { verifyScorePublication } from '@/tools/research/intraday/research-8yr-unseen-intraday-oos'
 
-describe('Wave 5A score publication', () => {
+describe('Wave 4E score publication', () => {
   const freeze = '0ade8141ccba92cd20346579676ee2ca04e62a97'
   const binding = 'a'.repeat(64)
   const refs = 'study\trefs/heads/codex/bayn-w4e-8yr-unseen-intraday-oos\nmain\trefs/heads/main\n'
+  const freezeSha256 = '0fe346561ed3610336a82e812e4f1e4fe873cd60967c1d6af03a0e301f649d33'
+  const score = (frozenDigest = freezeSha256) =>
+    JSON.stringify({
+      schema: 'bayn.research.wave-4e.results.v1',
+      freezeSha256: frozenDigest,
+      inputs: { blind: { bindingSha256: binding } },
+    })
+  const study = '2026-11-27-8yr-unseen-intraday-oos'
+  const key = (contents: string, studyId = study) =>
+    `bayn-research-results/docs-evidence/${studyId}/${sha256(contents)}.json`
+  const reference = (contents: string, studyId = study) =>
+    JSON.stringify({
+      schema: 'bayn.docs-evidence-artifact.v1',
+      uri: `s3://agents-artifacts/${key(contents, studyId)}`,
+      sha256: sha256(contents),
+      bytes: Buffer.byteLength(contents),
+      filename: 'results.json',
+      gitRevision: 'c'.repeat(40),
+    })
   const reader =
-    (ancestors: readonly (readonly string[])[], bindingSha256 = binding) =>
+    (ancestors: readonly (readonly string[])[], committed = reference(score())) =>
     (command: string, ...args: string[]) => {
       if (command === 'ls-remote') return refs
       if (command === 'merge-base' && ancestors.some(([from, to]) => args[1] === from && args[2] === to)) {
         return ''
       }
-      if (command === 'show' && args[0].startsWith('squashed:') && args[0].endsWith('/results.json')) {
-        return JSON.stringify({
-          schema: 'bayn.research.wave-4e.results.v1',
-          freezeSha256: '0fe346561ed3610336a82e812e4f1e4fe873cd60967c1d6af03a0e301f649d33',
-          inputs: { blind: { bindingSha256 } },
-        })
-      }
+      if (command === 'show' && args[0] === `squashed:${evidence}/results.artifact.json`) return committed
       throw new Error(`Unpublished evidence: ${command} ${args.join(' ')}`)
     }
 
-  test('requires the original preregistration for the exact study branch tip', () => {
-    expect(() => verifyScorePublication('study', binding, reader([[freeze, 'study']]))).not.toThrow()
-    expect(() => verifyScorePublication('study', binding, reader([]))).toThrow('Unpublished evidence')
+  const onMain = [['squashed', 'main']]
+  const config = Effect.provideService(
+    ConfigProvider.ConfigProvider,
+    ConfigProvider.fromUnknown({ AWS_ACCESS_KEY_ID: 'fixture', AWS_SECRET_ACCESS_KEY: 'fixture' }),
+  )
+  const request =
+    (response: Response, registered = score()) =>
+    (url: string) => {
+      expect(new URL(url).pathname).toBe(`/agents-artifacts/${key(registered)}`)
+      return Promise.resolve(response)
+    }
+
+  test('requires the original preregistration for the exact study branch tip', async () => {
+    expect(
+      await Effect.runPromise(verifyScorePublication('study', binding, reader([[freeze, 'study']]))),
+    ).toBeUndefined()
+    await rejects(Effect.runPromise(verifyScorePublication('study', binding, reader([]))), /Unpublished evidence/)
+    await rejects(
+      Effect.runPromise(verifyScorePublication('squashed', binding, reader([]))),
+      /Unpublished evidence: merge-base/,
+    )
   })
 
-  test('allows a published squash without study ancestry only for the published archive binding', () => {
-    const onMain = [['squashed', 'main']]
-    expect(() => verifyScorePublication('squashed', binding, reader(onMain))).not.toThrow()
-    expect(() => verifyScorePublication('squashed', binding, reader(onMain, 'b'.repeat(64)))).toThrow(
-      'archive binding does not match',
+  test('admits a verified main scorecard only with the registered archive and freeze', async () => {
+    const run = (actualBinding: string, body: string) =>
+      Effect.runPromise(
+        verifyScorePublication(
+          'squashed',
+          actualBinding,
+          reader(onMain, reference(body)),
+          request(new Response(body), body),
+        ).pipe(config),
+      )
+    expect(await run(binding, score())).toBeUndefined()
+    await rejects(run('b'.repeat(64), score()), /archive binding does not match/)
+    await rejects(run(binding, score('1'.repeat(64))), /freezeSha256/)
+  })
+
+  test('rejects an absent, truncated, or corrupted scorecard at the replay boundary', async () => {
+    const run = (response: Response) =>
+      Effect.runPromise(verifyScorePublication('squashed', binding, reader(onMain), request(response)).pipe(config))
+    await rejects(run(new Response(null, { status: 404 })), /S3 read failed \(HTTP 404\)/)
+    await rejects(run(new Response(score().slice(1))), /Byte count mismatch/)
+    await rejects(run(new Response(score() + ' ')), /Byte count mismatch/)
+    await rejects(run(new Response(score().replace(binding, 'b'.repeat(64)))), /SHA-256 mismatch/)
+  })
+
+  test('rejects a valid reference for another study without requesting the object', async () => {
+    const other = reader(onMain, reference(score(), 'different-study'))
+    const noDownload = () => Promise.reject(new Error('Unexpected S3 request'))
+    await rejects(
+      Effect.runPromise(verifyScorePublication('squashed', binding, other, noDownload).pipe(config)),
+      /different study or file/,
     )
-    expect(() => verifyScorePublication('squashed', binding, reader([]))).toThrow('Unpublished evidence: merge-base')
   })
 })
 

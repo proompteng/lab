@@ -4,7 +4,7 @@
 
 Prioritize prospective execution and basket attribution before changing the three-engine policy. The supported midday trades remain positive across the existing cost scenarios, while the morning and noise results are sensitive to costs and which orders fill. That is a research priority, not established positive expectancy or authority to increase capital.
 
-This diagnostic is tied to production source revision **36d31d6575062cad8d37d2c622955b988e8c788f**, policy **bayn.intraday-alpha-policy.v2**, and the unchanged [audited v2 evidence](../2026-11-26-alpha-v2-replay/results.json). It does not alter that evidence, rerun a parameter search, change the strategy, or register a prospective evaluation.
+This diagnostic is tied to production source revision **36d31d6575062cad8d37d2c622955b988e8c788f**, policy **bayn.intraday-alpha-policy.v2**, and the unchanged [audited v2 evidence](../2026-11-26-alpha-v2-replay/results.artifact.json). It does not alter that evidence, rerun a parameter search, change the strategy, or register a prospective evaluation.
 
 All 66 August 25–November 25, 2026 calendar sessions remain. November 17 remains unavailable because QQQ's required 16:30 UTC mark is absent; the previously supported position and eventual exit remain. Every complete-window modeled net is still null. Candidate baseline coverage is still partial on 63 sessions. Morning and noise require symbol baselines; midday uses its separate observed-bar eligibility rules. No missing bar or baseline is invented.
 
@@ -12,7 +12,7 @@ All 66 August 25–November 25, 2026 calendar sessions remain. November 17 remai
 
 [The tool](../../../../services/bayn/tools/analyze-intraday-alpha-cost-cohorts.ts) validates the replay fields consumed by this diagnostic, unique ordered calendar, scenario counts, checkpoint availability, modeled fee/price/quantity arithmetic, and ownership of every closed or unresolved leg by a committed attempt. Duplicate entry identities, orphan outcomes and silently dropped dates are rejected.
 
-An entry identity is (sessionDate, phase, symbol, direction, entryAt). Cost-altered quantity, prices and exit outcomes are deliberately excluded from the join key and compared separately. The intersection contains 261 supported closed entries: 45 morning, 168 midday and 48 noise. All 261 preserve quantity, exit timestamp and exit reason across the three scenarios. The tool retains those invariants, membership hashes, every calendar row and unavailable observations in [results.json](results.json).
+An entry identity is (sessionDate, phase, symbol, direction, entryAt). Cost-altered quantity, prices and exit outcomes are deliberately excluded from the join key and compared separately. The intersection contains 261 supported closed entries: 45 morning, 168 midday and 48 noise. All 261 preserve quantity, exit timestamp and exit reason across the three scenarios. The tool retains those invariants, membership hashes, every calendar row and unavailable observations in [results.json](results.artifact.json).
 
 **The intersection is selected using modeled fill outcomes.** It is an in-sample diagnostic, not an unbiased portfolio, a causal comparison of executable policies or a new holdout. It cannot be traded by knowing in advance which orders would fill under all scenarios.
 
@@ -75,6 +75,9 @@ At the pinned production revision:
 
 ## Frozen inputs and reproduction
 
+Use the [verified downloader](../README.md) to inspect the [stored diagnostic](results.artifact.json).
+Its reference is not an input to the cost-cohort analyzer.
+
 | Material                         | SHA-256                                                          |
 | -------------------------------- | ---------------------------------------------------------------- |
 | Audited replay source            | bf54605f799011694b7803d64d6bb03bbe44f4a36659030cb00de5825dfb9caa |
@@ -89,16 +92,16 @@ The [pinned replay source](https://github.com/proompteng/lab/blob/36d31d6575062c
 From a checkout containing the pinned replay implementation and these diagnostic files:
 
 ```sh
-bun services/bayn/tools/verify-intraday-alpha-replay.ts \
+bun services/bayn/tools/research/intraday/verify-intraday-alpha-replay.ts \
   --calendar docs/bayn/evidence/2026-11-26-alpha-v2-replay/calendar.json \
   --evaluation-start 2026-08-25 \
   /tmp/bayn-alpha-warmup-20261126.tsv \
   /tmp/bayn-alpha-strategy-20261126.tsv > /tmp/alpha-v2-full.json
 
-bun services/bayn/tools/analyze-intraday-alpha-cost-cohorts.ts \
+bun services/bayn/tools/reports/intraday-alpha/analyze-intraday-alpha-cost-cohorts.ts \
   /tmp/alpha-v2-full.json > /tmp/alpha-cost-cohorts.json
 
-bun test services/bayn/tools/analyze-intraday-alpha-cost-cohorts.test.ts
+bun test services/bayn/tools/reports/intraday-alpha/analyze-intraday-alpha-cost-cohorts.test.ts
 ```
 
 Renaming the full-report file does not change its content hash. Changing the TSV path strings or JSON formatting can change the raw full-report hash even when the source file hashes and economic records are unchanged; verify those differences explicitly. Never substitute a different source cut silently. The diagnostic records the exact input report hash and original export hashes and normalizes only displayed input basenames.

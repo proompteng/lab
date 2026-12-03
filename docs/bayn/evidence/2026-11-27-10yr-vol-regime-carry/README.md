@@ -28,9 +28,9 @@ No strategy policy, capital authority, or deployment changes.
 
 The [protocol](protocol.md) and runner were pushed in
 [`a17abe4eb`](https://github.com/proompteng/lab/commit/a17abe4eb8e85a438a10caea4bd288ac2b24804a).
-The [Train/Validation receipt](freeze.json) was pushed in
+The [Train/Validation receipt](freeze.artifact.json) was pushed in
 [`f38e5ce65`](https://github.com/proompteng/lab/commit/f38e5ce654d22e9119a1f0b2beb63e29a49dcccf)
-and reproduced byte-for-byte **before** opening Holdout. [Results](results.json) bind that commit and
+and reproduced byte-for-byte **before** opening Holdout. [Results](results.artifact.json) bind that commit and
 receipt digest. The matched, authenticated SIP total-return panel contains **2,741 sessions**, **29 ETFs
 actually traded** including DIA and UUP, and no synthetic XLC or XLRE bars. The 2026 window ends November 25.
 Train / Validation / Holdout have 1,511 / 501 / 729 sessions. Passive SHY returns were
@@ -175,7 +175,7 @@ Qualification adds the plateau and Holdout p/DSR thresholds at all four costs.
 | F4     | 10 bp |      16/16 |   0/16 |          0.00% |               2/16 |              0/16 |
 | F4     | 20 bp |      16/16 |   0/16 |          0.00% |               1/16 |              0/16 |
 
-## Read or reproduce the ledger
+## Read the retained ledger
 
 - Read `metrics[trial][cost][window]` with `trials`, `costs`, `windows`, and `columns`. There are
   **3,720** scorecards. Each contains both books' metrics and the SHY-idle p-value, cumulative DSR and
@@ -186,16 +186,10 @@ Qualification adds the plateau and Holdout p/DSR thresholds at all four costs.
   passing every tier. In `freeze.json`, `development[trial][cost][split][book]` has only the two
   development folds and no Holdout results.
 
-Install the pinned repository dependencies with `bun install --frozen-lockfile`. With authorized
-read access, download the four pinned object files under the two `sources[].prefix` paths into a
-local directory, keeping object-key-relative paths (`MANIFEST.json` and `sources[].file` per prefix).
-Run from the repository root with the Wave 5C branch fetched from `origin`:
-
-```sh
-bun services/bayn/tools/research-10yr-vol-regime-carry.ts \
-  --score "$archive_dir" f38e5ce654d22e9119a1f0b2beb63e29a49dcccf
-git diff --exit-code -- docs/bayn/evidence/2026-11-27-10yr-vol-regime-carry/results.json
-```
+Download the [results](results.artifact.json) and [development receipt](freeze.artifact.json) using the
+[verified downloader](../README.md). Both files retain the original bytes. The original `--score` required the
+freeze commit to be reachable from the Wave 5C branch on `origin`. That branch is no longer advertised; the
+download does not replace the publication check or require the four source archive objects.
 
 This is a daily-bars simulation with modeled costs, not a quote replay. A future study would need previously
 unseen sessions and executable opening prices before reassessing the concentration and implementation risks.

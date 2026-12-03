@@ -3,7 +3,7 @@
 **Retrospective research only.** The six specified mixes are scored on 2,741 official U.S. regular sessions
 from the 2016-01-04 open through the 2026-11-25 close (10.894132 annualization years; 11 calendar buckets).
 No single stock trades, sleeve retuning, mix search, live policy change, or authorization to trade.
-[Machine-readable results](results.json) cover both sizing modes, both carry treatments, all four friction tiers,
+[Machine-readable results](results.artifact.json) cover both sizing modes, both carry treatments, all four friction tiers,
 each calendar year and split, benchmark comparisons, reconciliation totals, and per-ledger SHA-256 receipts.
 
 At 2 bp round trip with SHY carry, **M4** grew $100,000 to **$217,388** (**7.39% CAGR**,
@@ -261,9 +261,9 @@ and their 10,000-trial results are in the JSON; the table highlights compounded 
 
 ## Reproduce the evidence
 
-Download these objects from the authorized `agents-artifacts` bucket. The exact prefixes, file names, byte
-counts and checksums are listed in [the input receipt](results.json). Supply the local names below; the CLI
-uses no credentials and does not contact S3 or market data services.
+Use the [verified download](../README.md) of the archived [results](results.artifact.json) to inspect the input
+prefixes, file names, byte counts and checksums. For an authorized replay, supply the local names below; the
+scoring CLI itself uses no credentials and does not contact S3 or market data services.
 
 | Local filename                            | Source                                                                                           |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------ |
@@ -276,10 +276,15 @@ uses no credentials and does not contact S3 or market data services.
 From the repository root:
 
 ```sh
-bun services/bayn/tools/research-10yr-pure-etf-dual-horizon.ts \
-  --data-dir /path/to/frozen-inputs --output /tmp/wave6c-results.json --ledger-dir /tmp/wave6c-ledgers
-bunx oxfmt --write /tmp/wave6c-results.json
-cmp /tmp/wave6c-results.json docs/bayn/evidence/2026-11-27-10yr-pure-etf-dual-horizon/results.json
+set -e
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+bun services/bayn/tools/research-lib/evidence-artifact.ts \
+  docs/bayn/evidence/2026-11-27-10yr-pure-etf-dual-horizon/results.artifact.json "$scratch/published.json"
+bun services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts \
+  --data-dir /path/to/frozen-inputs --output "$scratch/replay.json" --ledger-dir "$scratch/ledgers"
+bunx oxfmt --write "$scratch/replay.json"
+cmp "$scratch/replay.json" "$scratch/published.json"
 ```
 
 The optional ledger directory retains every date, gross cap, maintenance-derived DTBP, attributed P&L, opening

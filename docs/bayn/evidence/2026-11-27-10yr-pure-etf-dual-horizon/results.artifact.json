@@ -1,0 +1,13 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-10yr-pure-etf-dual-horizon/89247137ab43e849c63a90d69603bcdb5f82d82cc5b31f7805565594d8e8148e.json",
+  "sha256": "89247137ab43e849c63a90d69603bcdb5f82d82cc5b31f7805565594d8e8148e",
+  "bytes": 1860193,
+  "filename": "results.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "O1": "06e85b0e59f70c8b09181266a883179c8c90b498",
+    "O2": "1731c7ede32f22306aaf55e101fc8354978b0445",
+    "I1": "73b26d5ad6875064fe4df4dcdc5bf1a844949112"
+  }
+}

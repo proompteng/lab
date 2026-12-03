@@ -32,7 +32,7 @@ controls; do not adopt either combined architecture based on this replay.
 
 The [protocol](protocol.md) was published at
 [`d8b364b97`](https://github.com/proompteng/lab/commit/d8b364b97b36e83b9d27a6cc673583043bd2fe6a).
-The [Train/Validation freeze](freeze.json) was published at
+The [Train/Validation freeze](freeze.artifact.json) was published at
 [`5266509f1`](https://github.com/proompteng/lab/commit/5266509f14b4eaaf2a4384784b72530a17aa2fdb).
 The scorer verified the published commit, rederived the freeze **byte for byte** before opening the Holdout
 intraday object, then verified that extending the tape did not alter any development ledger. No winner
@@ -54,7 +54,8 @@ at 5 bp in Full. This report's Sharpe divides dollar P&L by each actual prior NA
 denominator; the 2 bp B0 Sharpe is **1.07** rather than the original fixed-reference **1.11**. The 2 bp Full
 B0 dollar drawdown is still **$8,702.36**.
 
-To reproduce from the repo root in the [archived checkout][study-revision], configure read-only S3 access. If the
+To inspect the original [freeze](freeze.artifact.json), use the [verified downloader](../README.md) without replaying.
+For an authorized replay from the repo root in the [archived checkout][study-revision], configure read-only S3 access. If the
 original publication objects are missing locally after a squash or in a shallow checkout, fetch them by
 their recorded commits first:
 

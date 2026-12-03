@@ -1,0 +1,8 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-execution-microstructure/0822e44cca556b6ba1f1ff48315605a1c41d479c51f8159fc971c3bf489edbd8.json",
+  "sha256": "0822e44cca556b6ba1f1ff48315605a1c41d479c51f8159fc971c3bf489edbd8",
+  "bytes": 481145,
+  "filename": "results.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031"
+}

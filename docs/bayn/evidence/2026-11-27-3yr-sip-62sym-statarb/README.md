@@ -1,6 +1,6 @@
 # Wave 2C — SIP breadth did not clear execution costs
 
-**No promotion.** Across 729 sessions, none of the 347 registered trials was net positive at 10 bp round trip plus the 0.21 bp sell fee in Train, Validation, or the full sample. At 5 bp, **no** trial had positive Validation net after removing its five best days. The development [freeze](freeze.json) nominated no trial. The holdout in [results.json][archived-results] is therefore descriptive, not a new selection round. No v3 candidate, live-policy change, or migration is warranted.
+**No promotion.** Across 729 sessions, none of the 347 registered trials was net positive at 10 bp round trip plus the 0.21 bp sell fee in Train, Validation, or the full sample. At 5 bp, **no** trial had positive Validation net after removing its five best days. The development [freeze](freeze.artifact.json) nominated no trial. The holdout in [results.json][archived-results] is therefore descriptive, not a new selection round. No v3 candidate, live-policy change, or migration is warranted.
 
 The exact 18-vs-50 **stock-only** experiment cannot be run on the supplied tape. Bayn's 18-name Midday control includes IWM. The manifest's 50-name comparison also includes QQQ, SMH and SPY, for **46 stocks total**. The 17-vs-46 comparison below keeps ETFs out of orders; the separately labeled 18-vs-50 control retains the manifest names. Closing the stock-only evidence gap requires an amended, checksummed tape with at least four more predeclared equities and an explicit 18-stock baseline (including an equity replacement for IWM).
 
@@ -72,6 +72,9 @@ The fixed comparison is 46 stocks, four pairs, noon ET, at 10 bp RT. Rows change
 The 75 bp gate reduced active days from 715 to 450 and reduced losses; it did not produce positive trimmed P&L. Inverse-vol legs slightly reduced net losses but did not improve Sharpe. The tested VWAP exit and staggered entries both worsened this matched control. None of the other registered variants passed the full set of gates.
 
 ## Data and reproduction
+
+Use the [verified downloader](../README.md) to read the [development freeze](freeze.artifact.json) without
+replaying. The historical scorer still requires the tracked freeze at its published revision.
 
 - SHA-256 and byte counts authenticate the supplied S3 archive. Of **3,923,737** validly routed rows, **3,480,548** were regular-way RTH bars, **442,813** were outside RTH, and **376** were SNDK RTH bars predating regular-way listing. The calendar has six early closes. The scorecard preserves per-symbol coverage; baseline trials did not backfill or shift timestamps. Across main ledgers the maximum was 42 missing in-position bar slots and one partial basket in a trial; every main-trial position resolved. No missing exit was zero-filled.
 - Train had 374 sessions, Validation 189 and Holdout 166. Freeze receipt: first [published before scoring](https://github.com/proompteng/lab/commit/aab9cde11fede48f25b70e6ede9ab75d7d27b09a), then reworded to `b04836d1794791fb324936a0b1085fc3b49589e5` to pass the conventional-commit gate. The receipt bytes were unchanged, SHA-256 `13b661961625f2b3b03d75e788610a7b52bc214ee7787faa7435efde782fc949`. Score SHA-256: `0fc94bdf6ea1195a692d9167c63e089de06421e79e545a62d3941ae761fa7c3b`. The score command reproduced the exact development bytes **before** generating holdout trades. Re-scoring after the reword changed only the recorded receipt commit ID.

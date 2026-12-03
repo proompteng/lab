@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
+import { basename } from 'node:path'
 
 import { NodeRuntime } from '@effect/platform-node'
 import { Effect, Schema } from 'effect'
@@ -28,7 +29,8 @@ import {
 } from '@/tools/8yr-unseen-intraday-protocol'
 import { evaluate } from '@/tools/research/intraday/8yr-unseen-intraday-statistics'
 import { sha256 } from '@/src/hash'
-import { withS3Archive } from '@/tools/research-lib/s3-archive'
+import { downloadEvidenceArtifact } from '@/tools/research-lib/evidence-artifact'
+import { type ArchiveRequest, withS3Archive } from '@/tools/research-lib/s3-archive'
 
 export const freezeReceipt = () => ({
   schema: 'bayn.research.wave-4e.freeze.v1',
@@ -53,12 +55,15 @@ const freezePath = `${evidence}/freeze.json`
 const studyHead = 'refs/heads/codex/bayn-w4e-8yr-unseen-intraday-oos'
 const mainHead = 'refs/heads/main'
 const resultsSchema = 'bayn.research.wave-4e.results.v1'
-const decodeScoreReceipt = Schema.decodeUnknownSync(
-  Schema.Struct({
-    schema: Schema.Literal(resultsSchema),
-    freezeSha256: Schema.Literal(frozenDigest),
-    inputs: Schema.Struct({ blind: Schema.Struct({ bindingSha256: Schema.String }) }),
-  }),
+const decodeScoreReceipt = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      schema: Schema.Literal(resultsSchema),
+      freezeSha256: Schema.Literal(frozenDigest),
+      inputs: Schema.Struct({ blind: Schema.Struct({ bindingSha256: Schema.String }) }),
+    }),
+  ),
+  { reportInput: false },
 )
 
 const committedBlindSource = (revision: string) => {
@@ -67,32 +72,51 @@ const committedBlindSource = (revision: string) => {
   return { binding: replacementBlindSource(JSON.parse(bytes) as unknown), bindingSha256: sha256(bytes) }
 }
 
-export const verifyScorePublication = (revision: string, bindingSha256: string | undefined, readGit: typeof git) => {
-  const refs = new Map(
-    readGit('ls-remote', '--refs', 'origin', studyHead, mainHead)
-      .trim()
-      .split('\n')
-      .map((line) => {
-        const [sha, ref] = line.split('\t')
-        return [ref, sha]
-      }),
-  )
-  if (refs.get(studyHead) === revision) {
-    // The original blind run must still be the exact published descendant of the preregistration.
-    readGit('merge-base', '--is-ancestor', freezeCommit, revision)
-    return
-  }
-  const main = refs.get(mainHead)
-  if (main === undefined || bindingSha256 === undefined) {
-    throw new Error('Push the exact scoring revision or reproduce the published scorecard from origin/main')
-  }
-  // Squash merges cannot retain the preregistration commit as an ancestor.
-  readGit('merge-base', '--is-ancestor', revision, main)
-  const published = decodeScoreReceipt(JSON.parse(readGit('show', `${revision}:${evidence}/results.json`)) as unknown)
-  if (published.inputs.blind.bindingSha256 !== bindingSha256) {
-    throw new Error('The archive binding does not match the published scorecard')
-  }
-}
+const provenance = <A>(read: () => A) =>
+  Effect.try({
+    try: read,
+    catch: (cause) => new ArchiveError({ message: `Cannot prove archive provenance: ${String(cause)}` }),
+  })
+
+export const verifyScorePublication = (
+  revision: string,
+  bindingSha256: string | undefined,
+  readGit: typeof git,
+  request?: ArchiveRequest,
+) =>
+  Effect.gen(function* () {
+    const reference = yield* provenance(() => {
+      const refs = new Map(
+        readGit('ls-remote', '--refs', 'origin', studyHead, mainHead)
+          .trim()
+          .split('\n')
+          .map((line) => {
+            const [sha, ref] = line.split('\t')
+            return [ref, sha]
+          }),
+      )
+      if (refs.get(studyHead) === revision) {
+        // The original blind run must still be the exact published descendant of the preregistration.
+        readGit('merge-base', '--is-ancestor', freezeCommit, revision)
+        return undefined
+      }
+      const main = refs.get(mainHead)
+      if (main === undefined || bindingSha256 === undefined)
+        throw new Error('Push the exact scoring revision or reproduce the published scorecard from origin/main')
+      // Squash merges cannot retain the preregistration commit as an ancestor.
+      readGit('merge-base', '--is-ancestor', revision, main)
+      return readGit('show', `${revision}:${evidence}/results.artifact.json`)
+    })
+    if (reference === undefined) return
+    const bytes = yield* downloadEvidenceArtifact(
+      reference,
+      { study: basename(evidence), filename: 'results.json' },
+      request,
+    )
+    const published = yield* decodeScoreReceipt(new TextDecoder().decode(bytes))
+    if (published.inputs.blind.bindingSha256 !== bindingSha256)
+      return yield* new ArchiveError({ message: 'The archive binding does not match the published scorecard' })
+  })
 
 const publishedRevision = () => {
   const revision = git('rev-parse', 'HEAD').trim()
@@ -106,15 +130,8 @@ const publishedRevision = () => {
     throw new Error('Committed strategy freeze does not match')
   git('diff', '--quiet', 'HEAD', '--')
   const source = committedBlindSource(revision)
-  verifyScorePublication(revision, source?.bindingSha256, git)
   return { publication: { revision, freezeSha256 }, source }
 }
-
-const provenance = <A>(read: () => A) =>
-  Effect.try({
-    try: read,
-    catch: (cause) => new ArchiveError({ message: `Cannot prove archive provenance: ${String(cause)}` }),
-  })
 
 if (import.meta.main) {
   NodeRuntime.runMain(
@@ -130,6 +147,7 @@ if (import.meta.main) {
         )
       } else if (command === '--score' && remaining.length === 2 && remaining[0] === '--output') {
         const { publication, source } = yield* provenance(publishedRevision)
+        yield* verifyScorePublication(publication.revision, source?.bindingSha256, git)
         yield* withS3Archive(async (archive, signal) => {
           const { blind: blindTape, prior } = await loadTapes(archive, source?.binding)
           const study = evaluate([...blindTape.days, ...prior.days], signal)

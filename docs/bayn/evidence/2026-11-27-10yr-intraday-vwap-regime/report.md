@@ -64,7 +64,7 @@ available trailing features and holds it fixed during the fold. A value at the m
 Returns are cumulative net P&L as a percentage of fixed starting capital, not annualized returns.
 Sharpe is annualized over all official sessions (including zero-trade days). Sharpe, drawdown and
 Pearson daily return correlation with B0 are at **5 bp**. Complete non-headline variants, blends and
-all cost-level statistics are in [results.json](results.json).
+all cost-level statistics are in [results.json](results.artifact.json).
 
 | Book                     | Net 0 bp | Net 2.5 bp | Net 5 bp | Net 10 bp | Sharpe |  MaxDD | Breakeven bp | Daily r vs B0 |
 | ------------------------ | -------: | ---------: | -------: | --------: | -----: | -----: | -----------: | ------------: |
@@ -106,7 +106,7 @@ The unrestricted high-RV fade also lost net at 0 bp (**−13.46%**).
 
 Each cell is **5 bp net return / annualized Sharpe**. The table shows the two confirmations, B0's high-RV
 stress alternative, and the best fully priced blend at 5 bp. [All ten folds and four costs for every
-book](results.json) retain the fitting cutoffs and exact session bounds.
+book](results.artifact.json) retain the fitting cutoffs and exact session bounds.
 
 | Fold ends  | Sessions |             B0 | B0/VWAP-aligned | B0/opening-break |     B0/high RV | B0 + Fade/inside/low RV |
 | ---------- | -------: | -------------: | --------------: | ---------------: | -------------: | ----------------------: |
@@ -150,8 +150,10 @@ correlation < 0.30 and higher Sharpe and lower drawdown for its 50/50 blend vs B
 
 ## Reproduce
 
-Run from the repository root in the [archived checkout][study-revision], with the pinned Bun toolchain and the existing read-only artifact credentials.
-The command writes a new file only. Raw prices are not part of the committed evidence.
+Use the [verified downloader](../README.md) to inspect the retained results without replaying. For an authorized
+replay, run from the repository root in the [archived checkout][study-revision], with the pinned Bun toolchain
+and existing read-only artifact credentials. The command writes a new file only. Raw prices are not part of the
+committed evidence.
 
 ```sh
 scratch=$(mktemp -d)

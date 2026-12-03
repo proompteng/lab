@@ -1,0 +1,12 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-10yr-qqq-smh-conditioning/46c2c58f6b987b1448fa372e8be40516c476fc5800b755e2bf0930a250f51533.json",
+  "sha256": "46c2c58f6b987b1448fa372e8be40516c476fc5800b755e2bf0930a250f51533",
+  "bytes": 334852,
+  "filename": "results.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "freeze": "405c783b49b53cdec68338f682e73e73814326ce"
+  },
+  "freezeSha256": "9e0422d954418a52becba5962270b17005c38cb06809a72d76eec558755fd1c0"
+}

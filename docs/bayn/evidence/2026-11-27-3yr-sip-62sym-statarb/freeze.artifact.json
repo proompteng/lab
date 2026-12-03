@@ -1,0 +1,11 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-3yr-sip-62sym-statarb/13b661961625f2b3b03d75e788610a7b52bc214ee7787faa7435efde782fc949.json",
+  "sha256": "13b661961625f2b3b03d75e788610a7b52bc214ee7787faa7435efde782fc949",
+  "bytes": 5914674,
+  "filename": "freeze.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "freeze": "b04836d1794791fb324936a0b1085fc3b49589e5"
+  }
+}

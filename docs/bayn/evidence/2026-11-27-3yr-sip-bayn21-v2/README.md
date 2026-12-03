@@ -57,7 +57,7 @@ This corroborates completeness relative to the frozen provider aggregation, not 
 trade completeness, or historical NBBO execution.
 
 See [results.json][archived-results] for the full engine, portfolio, execution and coverage matrices, and
-[freeze.json](freeze.json) for the development-only design ranking and bindings. No raw data is committed.
+[freeze.json](freeze.artifact.json) for the development-only design ranking and bindings. No raw data is committed.
 
 ## Live v2: 10 bp entry / 10 bp stop limit
 
@@ -143,7 +143,7 @@ Holdout. The study uses today's live symbol list retrospectively, not an ex ante
 ### Development-only sleeve, sizing, pair, and bracket comparisons
 
 All rows use the 25/50 bp execution anchor and the primary clock/cost. The full 116-design matrix, including
-the other sleeve combinations and cases, is in the original [freeze.json](freeze.json). Review found that the
+the other sleeve combinations and cases, is in the original [freeze.json](freeze.artifact.json). Review found that the
 three-pair implementation could pick the alphabetically first remaining legs instead of the third-ranked pair.
 The fix and [development-only correction receipt](development-correction.json) supersede the 16 three-pair rows.
 The other 100 designs reproduced exactly; the nominee and its failed development gate did not change. The
@@ -217,7 +217,9 @@ itself proof of a data-delivery failure, nor is it an executable price.
 
 ## Reproduction
 
-The commands below use the runner and results from the [archived checkout][study-revision].
+To inspect the original development ranking, [download the verified freeze](../README.md) using its
+[reference](freeze.artifact.json). The commands below use the runner and tracked evidence from the
+[archived checkout][study-revision].
 
 Use exact [freeze commit `391406f88`](https://github.com/proompteng/lab/commit/391406f88) in a clean checkout with the
 read-only Agents artifacts S3 endpoint and credentials. Scoring intentionally refuses a different source tree,

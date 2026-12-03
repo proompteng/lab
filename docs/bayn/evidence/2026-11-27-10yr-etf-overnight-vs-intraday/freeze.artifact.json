@@ -1,0 +1,12 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-10yr-etf-overnight-vs-intraday/e5c7b3d8c654f16f4065b0865771157d11db463307567ca694af0a53b3b466f9.json",
+  "sha256": "e5c7b3d8c654f16f4065b0865771157d11db463307567ca694af0a53b3b466f9",
+  "bytes": 817845,
+  "filename": "freeze.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "freeze": "5266509f14b4eaaf2a4384784b72530a17aa2fdb",
+    "protocol": "d8b364b97b36e83b9d27a6cc673583043bd2fe6a"
+  }
+}

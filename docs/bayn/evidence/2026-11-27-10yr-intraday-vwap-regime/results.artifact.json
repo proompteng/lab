@@ -1,0 +1,11 @@
+{
+  "schema": "bayn.docs-evidence-artifact.v1",
+  "uri": "s3://agents-artifacts/bayn-research-results/docs-evidence/2026-11-27-10yr-intraday-vwap-regime/75eb94d09874965b50671fe5c8e327ce354907ca15e376ec6478b5ef55c208f0.json",
+  "sha256": "75eb94d09874965b50671fe5c8e327ce354907ca15e376ec6478b5ef55c208f0",
+  "bytes": 272738,
+  "filename": "results.json",
+  "gitRevision": "621ad45be10efbcfbab5095780a4b5de05491031",
+  "frozenSourceRevisions": {
+    "protocol": "056922ef21ae9ec9265ad35b8dd4a81698aab10e"
+  }
+}

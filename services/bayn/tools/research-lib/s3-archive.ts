@@ -11,10 +11,13 @@ export class S3ArchiveError extends Data.TaggedError('S3ArchiveError')<{
   readonly cause?: Redacted.Redacted<unknown>
 }> {}
 
-export interface GzipReceipt {
+interface ByteReceipt {
   readonly key: string
   readonly bytes: number
   readonly sha256: string
+}
+
+export interface GzipReceipt extends ByteReceipt {
   readonly memberBytes?: number
   readonly raw?: { readonly bytes: number; readonly sha256: string }
 }
@@ -126,12 +129,15 @@ export const countArchiveLines =
     return rows
   }
 
-type RequestObject = (url: string, init: BunFetchRequestInit) => Promise<Response>
+export type ArchiveRequest = (url: string, init: BunFetchRequestInit) => Promise<Response>
 const objectKey = /^(?:[\w-]+(?:\.[\w-]+)*\/)*[\w-]+(?:\.[\w-]+)*$/
 
 export const withS3Archive = <A>(
-  use: (archive: ArchiveReader, signal: AbortSignal) => Promise<A>,
-  request: RequestObject = fetch,
+  use: (
+    archive: ArchiveReader & { readonly readBytes: (receipt: ByteReceipt) => Promise<Uint8Array> },
+    signal: AbortSignal,
+  ) => Promise<A>,
+  request: ArchiveRequest = fetch,
 ) =>
   Effect.gen(function* () {
     const config = yield* Config.all({
@@ -180,6 +186,26 @@ export const withS3Archive = <A>(
         }
         return use(
           {
+            readBytes: async ({ key, bytes, sha256: expected }) => {
+              if (!Number.isSafeInteger(bytes) || bytes <= 0)
+                throw new S3ArchiveError({ message: `Invalid byte count: ${key}` })
+              const { body } = await open(key)
+              const chunks: Uint8Array[] = []
+              let total = 0
+              try {
+                for await (const chunk of body) {
+                  total += chunk.byteLength
+                  if (total > bytes) throw new S3ArchiveError({ message: `Byte count mismatch: ${key}` })
+                  chunks.push(chunk)
+                }
+              } catch (cause) {
+                throw cause instanceof S3ArchiveError ? cause : archiveError(`Unable to read S3 body: ${key}`, cause)
+              }
+              if (total !== bytes) throw new S3ArchiveError({ message: `Byte count mismatch: ${key}` })
+              const buffer = Buffer.concat(chunks, total)
+              if (sha256(buffer) !== expected) throw new S3ArchiveError({ message: `SHA-256 mismatch: ${key}` })
+              return buffer
+            },
             readJson: async (key, digest) => {
               const { response } = await open(key)
               const bytes = await response.bytes().catch((cause) => {
