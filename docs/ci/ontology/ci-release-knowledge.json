@@ -47,6 +47,11 @@
   ],
   "customAnalyses": [
     {
+      "description": "Counts captured completed main push runs and failed outcomes by GitHub creation day for the seven closed UTC days. Shows latest source and projection timestamps. Missing days can mean missing projection coverage.",
+      "name": "CI release: Daily main push outcomes",
+      "sql": "SELECT CAST(created_at AT TIME ZONE 'UTC' AS date) AS utc_day,\n  COUNT(*) AS completed_runs,\n  COUNT(*) FILTER (WHERE conclusion IN ('failure', 'timed_out', 'startup_failure')) AS failed_runs,\n  MAX(updated_at) AS latest_github_update, MAX(synced_at) AS latest_projection_sync\nFROM ci_audit.workflow_runs\nWHERE repository = 'proompteng/lab' AND head_branch = 'main' AND event = 'push' AND status = 'completed'\n  AND created_at >= date_trunc('day', CURRENT_TIMESTAMP, 'UTC') - interval '168 hours'\n  AND created_at < date_trunc('day', CURRENT_TIMESTAMP, 'UTC')\nGROUP BY utc_day\nORDER BY utc_day"
+    },
+    {
       "description": "Shows the latest collected completed attempt for recent main workflow runs. A workflow conclusion does not prove image publication, Kargo promotion, or deployment.",
       "name": "CI release: Recent main workflow runs",
       "sql": "SELECT run_id, workflow_name, head_sha, event, conclusion, updated_at, duration_seconds, synced_at\nFROM ci_audit.workflow_runs\nWHERE head_branch = 'main' AND status = 'completed' AND updated_at >= now() - interval '7 days'\nORDER BY updated_at DESC, run_id DESC\nLIMIT 100"

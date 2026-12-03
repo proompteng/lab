@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "58796f91c6a2b783c079770c63cece4cac977f1b",
+  "verificationNote": "Native replay source admission documented in the matched-entry study. The retrospective diagnostic receipt records zero original-arrival epochs and zero sealed holdout looks.",
+  "referencedTables": [],
+  "changes": [
+    {
+      "key": "jev-v44-original-arrival-replay-admission",
+      "kind": "rule",
+      "description": "A native Jev comparison requires independently witnessed delivery order and the exact committed decision cut. Exchange timestamps or retrospective REST receipts cannot establish original worker availability. Keep modeled selection ceilings separate from prospective admission evidence.",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/0c76ef02f58184c483996dc85c8e27e2f9471275/docs/bayn/matched-entry-study.md"
+      ]
+    }
+  ]
+}
