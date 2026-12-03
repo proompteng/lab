@@ -1,0 +1,24 @@
+{
+  "experiment": "ALPHA-73",
+  "prior_experiment": "ALPHA-68",
+  "reproduction_bundle": {
+    "bucket": "agents-artifacts",
+    "bytes": 21297931,
+    "file_count": 12,
+    "key": "bayn-research-results/ALPHA-73/bbd5b89889dc98f161ff2c5462a50eea000cbda6f4d01ce7ba1c8f5bf2abde2c.tar.gz",
+    "sha256": "bbd5b89889dc98f161ff2c5462a50eea000cbda6f4d01ce7ba1c8f5bf2abde2c"
+  },
+  "schema": "bayn.research.alpha73-evidence.v1",
+  "sealed_looks": 0,
+  "sha256_by_name": {
+    "bayn-turnover-equity-pack.npz": "c5289aa3e42d71a18e5ced233fa19047da919d3808ae1863b33e70e5cb53f881",
+    "causal-ridge.json": "abe9596bec23ef0b7fe8ab0f50cfbf4b29f219dccf514353f02a62b6e24b5ac0",
+    "cpu-verified-gpu-results.json": "571668a08ba488c9b50ccf72160bac76d39ff78ecd8f3b9c8c27a69b34a9b9d5",
+    "gpu-equity-bundle.json": "8b11e5ac8d0314da84e7df4151e3863b3319b65ef9d8cf4d909898adc1b55005",
+    "gpu_ceiling_equity.py": "4999eb3b2accae279e1df44283194af7c38741e8008cb67d5ffea8b7216a15f3",
+    "opportunity-ceiling.json": "dee5f3d2f888d224ce7dac568d0b6609a5125ffd873d60cb4cd31b1bae10d204",
+    "tasks/causal-ridge/causal_ridge.py": "0e2b8595df5f1b98476ea962cbbb7d73da2424b023aa096ddcfd83cb8ec79b8e",
+    "verify-gpu.py": "347c4e005d468bf43feb6692fa35add3e5dc380c92e189f456142e88150b1607"
+  },
+  "source_commit": "c638c0105a8fbf42aa2823af11f85d6372fe7791"
+}

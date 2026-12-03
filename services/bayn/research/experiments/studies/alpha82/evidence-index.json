@@ -1,0 +1,25 @@
+{
+  "experiment_id": "ALPHA-82",
+  "status": "verified_no_promotion",
+  "protocol_sha256": "e7c3712eec56249d88d8556a6448adcd95a24e09053731905d05b724dff04f4d",
+  "private_archive": {
+    "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-82/54ba99e3a161e09d6ad55ba18f055cd0b8b3e8559e9217342c5bcd63e50b8be2.zip",
+    "sha256": "54ba99e3a161e09d6ad55ba18f055cd0b8b3e8559e9217342c5bcd63e50b8be2",
+    "bytes": 3370207,
+    "files": [
+      "pack.py",
+      "evaluate.py",
+      "protocol.json",
+      "panel.npz",
+      "run_colab.py",
+      "transport.json",
+      "verify.py",
+      "record_admission.py",
+      "geometry-attribution.json",
+      "admission-receipt.json"
+    ],
+    "resultSha256": "738ca32a56b2c21056b31a31d978556e82746afbb42344ae6dcc1c7f68d8eac0",
+    "readbackVerified": true
+  },
+  "archive_receipt_sha256": "db22097f4c2c41cfe14d9a074939d6eba374f3a8e846b79f3ab7df5822e244a7"
+}

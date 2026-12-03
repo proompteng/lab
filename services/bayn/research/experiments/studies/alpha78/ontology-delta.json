@@ -1,0 +1,17 @@
+{
+  "changes": [
+    {
+      "description": "The fixed same-price bid depth rule closed 145 round trips across six reused development sessions. It lost money on all six at 5 bp per side. None combined positive net P&L at both stresses with the 40-trip floor. Keep this exact rule out of the sealed holdout and forward Paper.",
+      "key": "alpha78-reject-same-price-replenishment-rule",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/f303ed4c131093a2edfa7d61c0e73d89384e367d/services/bayn/research/experiments/studies/alpha78/report.md"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "297cab7b8a561866e83e05a702a6310aea37dc62",
+  "verificationNote": "The independent signal and execution calculations agreed on 48 replay combinations. Restore reproduced the result, candidate coordinates, and cross-check bytes. Both private archive objects passed SHA-256 readback."
+}

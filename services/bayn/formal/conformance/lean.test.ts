@@ -217,7 +217,7 @@ import {
   decisionAdmissionWitnesses,
   indexDecisionAdmissionMutations,
 } from '../../src/system-assessment/decision-admissions'
-import { equityTafRate } from '../../src/strategy/execution-model/fees'
+import { equityFeeScheduleAt } from '../../src/strategy/execution-model/fees'
 import { intradayExecutionModel, retainedIntradayExecutionModel } from '../../src/strategy/intraday-market'
 import { registrationBuildFixture } from '../../src/system-assessment/registration-build.test-support'
 
@@ -645,6 +645,10 @@ formal('pinned Lean executable conformance', () => {
 
   test('dated fees and retained rates agree with Lean at every effective boundary', () => {
     const cases = [
+      { at: '2022-12-31', day: '20221231', retained: false },
+      { at: '2023-01-01', day: '20230101', retained: false },
+      { at: '2023-12-31', day: '20231231', retained: false },
+      { at: '2024-01-01', day: '20240101', retained: false },
       { at: '2026-06-30', day: '20260630', retained: false },
       { at: '2026-09-30', day: '20260930', retained: false },
       { at: '2026-10-01T03:59:59.000Z', day: '20260930', retained: false },
@@ -665,9 +669,9 @@ formal('pinned Lean executable conformance', () => {
       ),
     ).toEqual(
       cases.map((c) =>
-        Result.match(equityTafRate(c.retained ? retainedIntradayExecutionModel : intradayExecutionModel, c.at), {
+        Result.match(equityFeeScheduleAt(c.retained ? retainedIntradayExecutionModel : intradayExecutionModel, c.at), {
           onFailure: () => null,
-          onSuccess: (rate) => String(rate),
+          onSuccess: (fees) => fees.tafSellPerShareMicros,
         }),
       ),
     )

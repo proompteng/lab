@@ -1,0 +1,30 @@
+{
+  "artifact_sha256": "98ca01589f12ecb1e1956244d83f9f1ad70e8eefda15bf79117b8eae77bdfe31",
+  "compute_target": "local-deterministic-quote-admission",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-12-02",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-82",
+  "git_commit": "96f43140cea18d8ef9b1f671044a9d756c1583bf",
+  "holdout_cost_surface": {
+    "development_admission": {
+      "colab_gpu_shapes_denied": 7,
+      "directional_signals": 468,
+      "discovery_dates": 5,
+      "economic_interval_signals": 0,
+      "joint_stop_and_target_geometry": 18,
+      "modeled_entries_before_portfolio": 0,
+      "net_pnl_usd": null
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "Earlier executable bid extrema improve funded long-bracket net economics on a fixed directional stream.",
+  "notes": "Frozen quote admission falsified the mechanism. Colab reported no GPU capacity. Private evidence passed byte-for-byte S3 readback. artifact_sha256 binds the checked-in Markdown report.",
+  "universe": ["AMD", "INTC", "MU", "NVDA"],
+  "verdict": "NO_PROMOTION"
+}

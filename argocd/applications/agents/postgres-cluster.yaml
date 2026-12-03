@@ -28,6 +28,14 @@ spec:
         createrole: false
         passwordSecret:
           name: agents-audit-ro-db
+      - name: ci_audit_writer
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        passwordSecret:
+          name: agents-ci-audit-writer-db
   resources:
     requests:
       cpu: "2"

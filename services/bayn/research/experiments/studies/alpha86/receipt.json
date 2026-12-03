@@ -1,0 +1,34 @@
+{
+  "artifact_sha256": "be5b6f3112e1207c9c92dfb461ad02d2de8546a27dde029a1b82cfb5a6dd8e93",
+  "compute_target": "colab-nvidia-l4",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-12-02",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-86",
+  "git_commit": "de8112f4c147eb63d86e0c3d17884bd348923f43",
+  "holdout_cost_surface": {
+    "development_stalled_exit": {
+      "control_blocks_reproduced": 32,
+      "paired_opportunities": 27,
+      "development_sessions": 19,
+      "minimum_fills": 23,
+      "maximum_fills": 24,
+      "minimum_net_usd_5bp": -280.1039,
+      "maximum_net_usd_5bp": -65.645095,
+      "minimum_delta_usd_5bp": -289.29528,
+      "maximum_delta_usd_5bp": -83.87804,
+      "scenario_count": 8,
+      "scenarios_passing_5bp": 0
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "A causal no-progress check can reduce inventory time while preserving positive after-cost results.",
+  "notes": "The paired stall exit reduced exposure but trailed the 15-minute bracket in every execution and fee scenario. Risk marks were incomplete. The replay made no JEV calls.",
+  "universe": ["AMD", "INTC", "MU", "NVDA"],
+  "verdict": "NO_PROMOTION"
+}

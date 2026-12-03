@@ -14,8 +14,12 @@ The protocol hash binds that string and the fixed question policy; compiled vari
 Question editing does not train Jev's weights.
 
 GEPA receives an explicit numeric objective and native failure diagnostics. Its evaluator uses the ordinary
-portfolio executable with a compiled data-only instruction replacement. Every execution pass is retained losslessly in `passes.ndjson.gz` as concatenated gzip members. Its byte hash,
-encoding and record count are bound into the native report. Full provider records remain separately retained.
+portfolio executable with a compiled data-only instruction replacement. Every execution pass is retained losslessly in
+`passes.ndjson.gz` as concatenated gzip members. For `gzip-members-json-lines-order-execution-deltas-v1`, each
+`bayn.backtest-pass.v1` row keeps the current order state and appends each order's `executions` to its previously decoded
+history. Key the history by `order.brokerOrderId` and check that `executionStart` equals its current length, starting
+at zero. Remove `executionStart` and the row's `schemaVersion` to recover the original pass. The native report binds
+the log's byte hash, encoding and record count. Full provider records remain separately retained.
 Native request/response hashes, rejected
 responses, costs, fills, cash, inventory, reconciliation and the compiler receipt are checked before fitness.
 A different choice, concentrated probability or plausible explanation is not financial improvement.

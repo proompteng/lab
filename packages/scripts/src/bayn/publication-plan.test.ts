@@ -186,6 +186,22 @@ test('offline research and docs do not publish when there are no unreleased imag
   })
 })
 
+test('experiment evidence does not publish a cohort or hide unreleased research commands', () => {
+  withRepository(({ initial, commit, history, publisher, plan }) => {
+    commit({
+      'services/bayn/research/experiments/ledger.jsonl': '{}\n',
+      'services/bayn/research/experiments/studies/alpha77/evidence-index.json': '{}\n',
+    })
+    history([runHistory(1, initial)])
+    publisher(1, initial, 'success')
+    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+
+    commit({ 'services/bayn/gepa/native.py': 'new packaged command' })
+    commit({ 'services/bayn/research/experiments/studies/alpha77/ontology-delta.json': '{}\n' })
+    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+  })
+})
+
 test('missing history builds conservatively, but a failed history request is not an empty history', () => {
   withRepository(({ history, plan }) => {
     expect(plan()).toMatchObject({ status: 1, output: '' })

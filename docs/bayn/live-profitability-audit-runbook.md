@@ -1,12 +1,22 @@
 # Bayn live profitability and execution audit
 
-Use this read-only audit to investigate an equity session on one live Bayn account. It is not a strategy qualification,
+Use this read-only audit to investigate an equity session on one Bayn account. It is not a strategy qualification,
 capital authorization, broker settlement certificate, or instruction to trade. It makes no calls to the broker.
 
 ## Connect to the standby
 
 From the repository root, install dependencies with `bun install --frozen-lockfile`. Verify the Kubernetes context and
 identity using the [cluster access runbook](../runbooks/galactic-kubernetes-access.md).
+
+Build the auditor with the repository toolchain:
+
+```sh
+nix develop --command bun run --filter @proompteng/bayn build:research
+```
+
+Run database audits with the Nix Node and shared zlib used for Bayn's production chart renderer.
+Both Bun and Node builds with a bundled zlib can generate different chart bytes and reject the original
+Jev inference receipts.
 
 Use the CNPG-managed `bayn_audit_ro` login, not the application writer or `bayn_research`. Before rollout, provision
 `bayn/bayn-audit-ro-db` through the approved secret-sync path as a `kubernetes.io/basic-auth` Secret with username
@@ -26,7 +36,8 @@ kubectl -n bayn port-forward --address 127.0.0.1 service/bayn-db-ro 55432:5432
 Through the approved credential path, export `BAYN_POSTGRES_URL` for user `bayn_audit_ro`, database `bayn`, and
 host/port `127.0.0.1:55432`. Use a PostgreSQL URI with URL-encoded credentials and no TLS query options. Do not put
 the URI or password in CLI arguments, shell history, or an incident report. Export `BAYN_AUDIT_ACCOUNT_ID` for the
-verified live Alpaca account. Use an approved copy of the CNPG server CA, or extract only the public `ca.crt` if
+verified Alpaca account. Select `--broker-environment sandbox` for Paper or `--broker-environment live` for a live
+account. Use an approved copy of the CNPG server CA, or extract only the public `ca.crt` if
 authorized to read the CA Secret:
 
 ```sh
@@ -42,15 +53,16 @@ connection, leave `BAYN_POSTGRES_TLS_SERVERNAME` unset if the URL host matches t
 port-forwarding, the URL still dials localhost, but the TLS name must be a DNS SAN on the CNPG certificate, not
 `127.0.0.1`. An unreadable or invalid CA file, an untrusted chain, or a mismatched name fails the audit; never
 disable TLS or verification to work around it. If the standby or the audit login is unavailable, stop or replay an
-approved offline fixture. The command uses one repeatable-read, read-only transaction in addition to the role's
-SELECT-only grants.
+approved offline fixture. Each read uses a bounded repeatable-read, read-only transaction.
+The audit freezes each session cut, rechecks the decision inventory in the ledger snapshot, and reads the
+exact retained controller and market observations by their recorded identities.
 
 ## Monday 2026-11-30: verify the opening cut
 
 Shortly after 09:30 ET, after the first Monday reconciliation and before interpreting any new entries:
 
 ```sh
-bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts --session 2026-11-30 --format markdown
+nix develop --command node services/bayn/dist/research/audit-bayn-live-profitability.js --session 2026-11-30 --broker-environment sandbox --format markdown
 ```
 
 - Compare Monday's **opening ledger quantity** (start of the New York date) and latest ledger/broker quantities for
@@ -60,7 +72,7 @@ bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability
   order/fill evidence invalidates it. The scorecard includes the reconciliation timestamp, working orders, and
   unresolved fill counts. A verified zero broker position count means there are no equity positions in that snapshot. An early or missing cut normally yields `INSUFFICIENT_EVIDENCE`, not an EOD failure.
 - Rerun Friday independently to check for late fee posting or retained evidence before closing the incident:
-  `bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts --session 2026-11-27 --format markdown`.
+  `nix develop --command node services/bayn/dist/research/audit-bayn-live-profitability.js --session 2026-11-27 --broker-environment sandbox --format markdown`.
   Friday's regular close was 13:00 ET (18:00Z). Check for `NON_FLAT_EOD`, `REGULAR_CLOSE_BREACH`, the GOOGL
   $275.31 stop / $275.58 limit, and the controller counts. The
   [recorded Black Friday incident](incidents/2026-11-27-black-friday-googl-unclosed-exit.md) occurred on Alpaca Paper.
@@ -76,7 +88,7 @@ Wait for a post-close exact reconciliation covering that day's fills and order e
 Set `SESSION` to the New York session date (not the invoking machine's UTC date):
 
 ```sh
-bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts --session "${SESSION:?set YYYY-MM-DD}" --format markdown
+nix develop --command node services/bayn/dist/research/audit-bayn-live-profitability.js --session "${SESSION:?set YYYY-MM-DD}" --broker-environment sandbox --format markdown
 ```
 
 Use `--from 2026-11-27 --to 2026-11-30 --format json` for per-date machine-readable results (inclusive, up to 31
@@ -105,8 +117,12 @@ broker trigger, cash settlement event, or code path without retained receipts wa
 ## Offline replay and optional market data
 
 ```sh
-bun services/bayn/tools/reports/live-profitability/audit-bayn-live-profitability.ts --session 2026-11-27 --format json --fixture /secure/session-evidence.json
+nix develop --command node services/bayn/dist/research/audit-bayn-live-profitability.js --session 2026-11-27 --format json --fixture /secure/session-evidence.json
 ```
+
+Verified v44 long and short entry legs are reported as `JEV_V44`. Their execution costs and
+timed exits use the same signed accounting as the equity alpha entries. The B0 slippage gate applies to
+its registered QQQ and SMH cohort.
 
 The input schema is `bayn.live-profitability-evidence.v1` in
 [`live-profitability-audit-core.ts`](../../services/bayn/tools/reports/live-profitability/live-profitability-audit-core.ts). Supply normalized
