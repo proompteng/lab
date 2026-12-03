@@ -63,8 +63,8 @@ The [CI release ontology](../../../../docs/ci/ontology/README.md) reads a subset
 rolling out the collector change. The init container installs the hash-pinned Psycopg wheels for the collector's
 pinned Python image. Collector connections verify the primary Service hostname against the mounted CA and
 authenticate as `ci_audit_writer` with its sealed password. The collector reads the CA on each new connection.
-On first startup with retained data, the collector builds the job lookup index before starting the bounded projection
-worker. Collection readiness waits for the index. Subsequent starts reuse it.
+On first startup with retained data, the collector uses its writable `/tmp` for the job lookup index sort before
+starting the bounded projection worker. Collection readiness waits for the index. Subsequent starts reuse it.
 
 Projection runs only after the Loki drain and metric refresh, if the cycle still has time. A separate process
 gets at most five seconds (including connect and commit); the collector kills a timed-out worker and continues

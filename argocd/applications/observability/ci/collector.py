@@ -455,8 +455,6 @@ class Store:
                 completed REAL, record TEXT
             );
             CREATE INDEX IF NOT EXISTS jobs_completed ON jobs(completed);
-            -- Build the index on startup. The projection worker's five-second budget cannot build it on retained data.
-            CREATE INDEX IF NOT EXISTS ci_audit_attempt_jobs ON jobs(run_id, attempt, job_id);
             CREATE TABLE IF NOT EXISTS pending_jobs (
                 job_id INTEGER PRIMARY KEY, priority REAL NOT NULL, record TEXT NOT NULL
             );
@@ -475,6 +473,10 @@ class Store:
                 reason TEXT, rejected_at REAL
             );
         """)
+        # Build the index before starting the projection worker, which has a five-second budget.
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS ci_audit_attempt_jobs ON jobs(run_id, attempt, job_id)"
+        )
         with self.db:
             self.db.execute(
                 "INSERT OR IGNORE INTO metadata VALUES ('installed_at', ?)",
