@@ -22,8 +22,11 @@ import {
   flinkToolDefinition,
   flinkToolName,
   inspectWorkload,
+  podLogCoverageToolDefinition,
+  podLogCoverageToolName,
   readFleetEvidence,
   readFlinkEvidence,
+  readPodLogCoverage,
   readTemporalEvidence,
   temporalToolDefinition,
   temporalToolName,
@@ -65,6 +68,13 @@ const localTools = new Map([
     {
       definition: workloadToolDefinition,
       call: (args: unknown, signal: AbortSignal) => inspectWorkload(args, readFleet, signal),
+    },
+  ],
+  [
+    podLogCoverageToolName,
+    {
+      definition: podLogCoverageToolDefinition,
+      call: (args: unknown, signal: AbortSignal) => readPodLogCoverage(args, readFleet, signal),
     },
   ],
   [
