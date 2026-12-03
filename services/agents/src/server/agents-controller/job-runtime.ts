@@ -326,8 +326,12 @@ export const buildRunSpec = (
   }
 }
 
-const buildVolumeSpecs = (workload: Record<string, unknown>) => {
-  const volumes = Array.isArray(workload.volumes) ? (workload.volumes as Record<string, unknown>[]) : []
+const buildVolumeSpecs = (workload: Record<string, unknown>, provider: Record<string, unknown>) => {
+  const providerVolumes = readNested(provider, ['spec', 'workload', 'volumes'])
+  const volumes = [
+    ...(Array.isArray(providerVolumes) ? providerVolumes : []),
+    ...(Array.isArray(workload.volumes) ? workload.volumes : []),
+  ]
   const volumeSpecs: Array<{ name: string; spec: Record<string, unknown> }> = []
   const volumeMounts: Array<Record<string, unknown>> = []
 
@@ -837,8 +841,9 @@ export const submitJobRun = async (
   const binary = asString(providerSpec.binary) ?? '/usr/local/bin/agent-runner'
   const providerName = asString(readNested(provider, ['metadata', 'name'])) ?? ''
   const configuredMemoryUrl = process.env.AGENTS_MEMORY_MCP_URL?.trim()
+  const memoryAllowed = process.env.AGENTS_MEMORY_MCP_NAMESPACES?.split(',').some((name) => name.trim() === namespace)
   const memoryUrl =
-    configuredMemoryUrl && asString(readNested(agentRun, ['metadata', 'uid']))
+    configuredMemoryUrl && memoryAllowed && asString(readNested(agentRun, ['metadata', 'uid']))
       ? memoryMcpUrl(configuredMemoryUrl).href
       : undefined
   if (
@@ -892,7 +897,7 @@ export const submitJobRun = async (
   const envFrom = runSecrets.map((name) => ({ secretRef: { name } }))
   const usesControllerAuthSecret = providerUsesControllerAuthSecret(provider)
   const authSecret = usesControllerAuthSecret ? resolveAuthSecretConfig() : null
-  const { volumeSpecs, volumeMounts } = buildVolumeSpecs(workload)
+  const { volumeSpecs, volumeMounts } = buildVolumeSpecs(workload, provider)
   const blockedSecrets = collectBlockedSecrets(
     [
       ...runSecrets,

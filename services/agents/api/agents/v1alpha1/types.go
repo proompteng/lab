@@ -336,6 +336,10 @@ type AgentProviderWorkloadSpec struct {
 	Image string `json:"image,omitempty"`
 	// Resources are provider-owned default resource requirements for AgentRun Jobs.
 	Resources *WorkloadResources `json:"resources,omitempty"`
+	// Volumes mount provider-owned persistent volume claims into AgentRun Jobs.
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:XValidation:rule="self.all(volume, volume.type == 'pvc' && has(volume.claimName) && volume.claimName != '')",message="Provider volumes must reference persistent volume claims"
+	Volumes []WorkloadVolume `json:"volumes,omitempty"`
 	// ServiceAccountName is the provider-owned default service account for AgentRun Jobs.
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 	// AutomountServiceAccountToken controls the Kubernetes API token when the Job uses

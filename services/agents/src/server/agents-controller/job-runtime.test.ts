@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { parse } from 'yaml'
+import { parse, parseAllDocuments } from 'yaml'
 
 import {
   AGENT_RUN_SPEC_HASH_ANNOTATION,
@@ -40,6 +40,7 @@ describe('agents controller job-runtime module', () => {
   beforeEach(() => {
     vi.stubEnv('AGENTS_STEERING_RUNNER_URL', undefined)
     vi.stubEnv('AGENTS_MEMORY_MCP_URL', undefined)
+    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', 'agents')
     vi.stubEnv('AGENTS_SWARM_RUNNER_URL', undefined)
   })
 
@@ -1104,7 +1105,41 @@ describe('agents controller job-runtime module', () => {
     ])
   })
 
+  it('mounts the private agy session claim for an AgentRun without workload volumes', async () => {
+    const { kube, applied } = captureJobManifests()
+    const manifests = readFileSync(
+      new URL('../../../../../argocd/applications/agents-ultra/agent.yaml', import.meta.url),
+      'utf8',
+    )
+    const provider = parseAllDocuments(manifests)
+      .map((document) => document.toJS())
+      .find(({ kind }) => kind === 'AgentProvider')
+    const namespace = 'agents-ultra'
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },
+      { metadata: { name: 'agy-ultra' }, spec: {} },
+      provider,
+      { text: 'Reply OK' },
+      null,
+      namespace,
+      'registry.example/agents-codex-runner:standard',
+      'job',
+    )
+    const pod = readJobPodSpec(applied.find(({ kind }) => kind === 'Job'))
+    const [runner] = pod.containers as { volumeMounts: { mountPath: string }[] }[]
+    const mounts = runner?.volumeMounts ?? []
+    expect(pod.volumes).toContainEqual({
+      name: 'agy-home',
+      persistentVolumeClaim: { claimName: 'agy-ultra-home', readOnly: false },
+    })
+    expect(mounts).toContainEqual({ name: 'agy-home', mountPath: '/root/.gemini', readOnly: false })
+    expect(mounts.filter(({ mountPath }) => mountPath === '/root/.gemini')).toHaveLength(1)
+  })
+
   it('mounts the real Google provider MCP config and both audience-bound tokens without Colab ADC', async () => {
+    vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
+    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', 'synthesis')
     vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', 'codex-auth')
     vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_KEY', 'auth.json')
     vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', '/root/.codex')
