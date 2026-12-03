@@ -837,8 +837,9 @@ export const submitJobRun = async (
   const binary = asString(providerSpec.binary) ?? '/usr/local/bin/agent-runner'
   const providerName = asString(readNested(provider, ['metadata', 'name'])) ?? ''
   const configuredMemoryUrl = process.env.AGENTS_MEMORY_MCP_URL?.trim()
+  const memoryAllowed = process.env.AGENTS_MEMORY_MCP_NAMESPACES?.split(',').some((name) => name.trim() === namespace)
   const memoryUrl =
-    configuredMemoryUrl && asString(readNested(agentRun, ['metadata', 'uid']))
+    configuredMemoryUrl && memoryAllowed && asString(readNested(agentRun, ['metadata', 'uid']))
       ? memoryMcpUrl(configuredMemoryUrl).href
       : undefined
   if (

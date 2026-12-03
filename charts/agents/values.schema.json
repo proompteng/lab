@@ -434,6 +434,11 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 1 },
+        "namespaces": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63 },
+          "uniqueItems": true
+        },
         "researchWriterSecretRef": {
           "type": ["object", "null"],
           "properties": {

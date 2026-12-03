@@ -40,6 +40,7 @@ autoOntologyMcpGateway:
   enabled: true
 memoryMcpGateway:
   enabled: true
+  namespaces: [agents, synthesis]
   egress:
     - to:
         - podSelector:
