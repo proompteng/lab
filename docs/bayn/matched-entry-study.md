@@ -216,6 +216,30 @@ Pin the raw `timing.json` hash as the matched input's `evidenceHash`, and the or
 `decisionEvidenceHash`; copy the timing fields from that verified receipt into the inline witness.
 System assessment uses `planningTraceHash` and `bindingTraceHash` in each `entryTimingSources` descriptor.
 
+## Independent SPY benchmark for v44
+
+The v44 equity observation can contain only its candidates. To recover the SPY-relative selection from an original
+arrival journal, use the benchmark exporter on a clean checkout with the pinned Node runtime.
+
+```sh
+node services/bayn/dist/research/entry-benchmark-export.js \
+  --input /private/benchmark-input.json --input-sha256 <input-hash> \
+  --arrivals /private/capture/arrivals.ndjson.gz \
+  --source-receipt /private/capture/source-receipt.json --source-receipt-sha256 <receipt-hash> \
+  --output /private/benchmark-receipt.json
+```
+
+The `bayn.jev-entry-benchmark-input.v1` file contains `replayRevision`, the verified capture's `source.json` object
+as `source`, and `decisions` in native cutoff order. Each decision entry contains the original private file's `path`
+and `sha256`. Supply the original journal of the same worker epoch. Producer-time archives and delayed SIP cannot
+establish IEX availability at that cut.
+
+The exporter verifies the original snapshot, then reconstructs a separate snapshot with SPY from the same cutoff.
+It checks the benchmark's quote, lookback trade, rolling feature, and ending bar. The receipt binds both snapshots,
+the original decision and observation hashes, and the exact consumer sequence. `momentumSymbol: null` records an
+abstention after a valid comparison. Missing evidence fails the export. Keep the receipt separate from `timing.json`
+and the original decision. It carries `UNQUALIFIED` because it covers selection only, without execution or costs.
+
 The exporter accepts verified native long, short, and abstaining decisions. A snapshot outside the required
 benchmark scope can supply native timing with `deterministicSymbol: null`. The export receipt records that
 control selection is unavailable. The long-only matched study still requires original benchmark evidence
