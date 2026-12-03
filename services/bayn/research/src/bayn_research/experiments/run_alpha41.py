@@ -11,7 +11,6 @@ import json
 import os
 import re
 import signal
-import subprocess
 import zipfile
 from datetime import timedelta
 from pathlib import Path
@@ -21,6 +20,7 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 
 from bayn_research.experiments.alpha41_spec import DRAWS, LABELS, PRIMARY, SEEDS, WARMUP, registration_bytes
+from bayn_research.experiments.layout import source_commit
 from bayn_research.models.alpha41_panel import SESSIONS, prepare, read_panel
 from bayn_research.playground.colab_runner import (
     CHUNK_BYTES,
@@ -56,6 +56,8 @@ SOURCES = (
     "experiments/alpha35_eval.py",
     "experiments/alpha41_spec.py",
     "experiments/alpha41_worker.py",
+    "experiments/layout.py",
+    "research_paths.py",
     "experiments/ledger.py",
     "experiments/ontology_bridge.py",
     "experiments/store.py",
@@ -83,17 +85,13 @@ def bundle(inputs: Path, registration: Path):
     read_panel(inputs / "panel.npz", manifest["panel_sha256"])
     reg = registration.read_bytes()
     if json.loads(reg) != json.loads(registration_bytes()):
-        raise ValueError("The executable ALPHA-41 protocol must match the checked-in preregistration")
-    paths = [registration, Path(__file__), *(PACKAGE / name for name in SOURCES)]
-    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *map(str, paths)], check=True)
-    subprocess.run(
-        ["git", "ls-files", "--error-unmatch", "--", *map(str, paths)], check=True, stdout=subprocess.DEVNULL
-    )
+        raise ValueError("The executable ALPHA-41 protocol must match the archived preregistration")
+    commit = source_commit([Path(__file__), *(PACKAGE / name for name in SOURCES)], registration_path=registration)
     sources = {name: (PACKAGE / name).read_bytes() for name in SOURCES}
     digests = {name: hashlib.sha256(raw).hexdigest() for name, raw in sources.items()}
     manifest |= {
         "preregistration_sha256": hashlib.sha256(reg).hexdigest(),
-        "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        "source_commit": commit,
         "source_sha256": hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest(),
         "source_files": digests,
     }
