@@ -55,6 +55,9 @@ const sources = {
   brokers: { api: '/apis/eventing.knative.dev/v1' },
   triggers: { api: '/apis/eventing.knative.dev/v1' },
   ingresses: { api: '/apis/networking.k8s.io/v1' },
+  traefik_ingress_routes: { api: '/apis/traefik.io/v1alpha1', plural: 'ingressroutes' },
+  istio_virtual_services: { api: '/apis/networking.istio.io/v1', plural: 'virtualservices' },
+  istio_gateways: { api: '/apis/networking.istio.io/v1', plural: 'gateways' },
   externalsecrets: { api: '/apis/external-secrets.io/v1' },
   certificates: { api: '/apis/cert-manager.io/v1' },
   virtualmachines: { api: '/apis/kubevirt.io/v1' },
@@ -64,6 +67,7 @@ const sources = {
 type Resource = keyof typeof sources
 
 const list = (value: unknown) => (Array.isArray(value) ? value : [])
+const strings = (value: unknown) => list(value).filter((item): item is string => typeof item === 'string')
 const fields = (value: unknown, keys: readonly string[]) => {
   const record = asRecord(value)
   return Object.fromEntries(
@@ -73,6 +77,12 @@ const fields = (value: unknown, keys: readonly string[]) => {
     }),
   )
 }
+
+const ingressBackend = (backend: unknown) => ({
+  service: fields(readNested(backend, ['service']), ['name']),
+  port: fields(readNested(backend, ['service', 'port']), ['name', 'number']),
+  resource: fields(readNested(backend, ['resource']), ['apiGroup', 'kind', 'name']),
+})
 
 const releaseImage = (image: unknown) => ({
   ...fields(image, ['repoURL', 'tag', 'digest']),
@@ -181,6 +191,72 @@ const summarize = (source: Resource, value: unknown) => {
           conditions: fields(readNested(endpoint, ['conditions']), ['ready', 'serving', 'terminating']),
         })),
       }
+    case 'ingresses':
+      return {
+        ...summary,
+        routing: {
+          ...fields(spec, ['ingressClassName']),
+          default_backend: spec.defaultBackend ? ingressBackend(spec.defaultBackend) : undefined,
+          rules: list(spec.rules).map((rule) => ({
+            ...fields(rule, ['host']),
+            paths: list(readNested(rule, ['http', 'paths'])).map((path) => ({
+              ...fields(path, ['path', 'pathType']),
+              backend: ingressBackend(readNested(path, ['backend'])),
+            })),
+          })),
+          tls: list(spec.tls).map((tls) => ({
+            ...fields(tls, ['secretName']),
+            hosts: strings(readNested(tls, ['hosts'])),
+          })),
+        },
+      }
+    case 'traefik_ingress_routes':
+      return {
+        ...summary,
+        routing: {
+          entry_points: strings(spec.entryPoints),
+          routes: list(spec.routes).map((route) => ({
+            ...fields(route, ['kind', 'priority']),
+            services: list(readNested(route, ['services'])).map((service) =>
+              fields(service, ['name', 'namespace', 'kind', 'port', 'scheme', 'weight']),
+            ),
+            middlewares: list(readNested(route, ['middlewares'])).map((middleware) =>
+              fields(middleware, ['name', 'namespace']),
+            ),
+          })),
+          tls: fields(spec.tls, ['secretName', 'certResolver']),
+        },
+      }
+    case 'istio_virtual_services':
+      return {
+        ...summary,
+        routing: {
+          hosts: strings(spec.hosts),
+          gateways: strings(spec.gateways),
+          destinations: (['http', 'tls', 'tcp'] as const).flatMap((protocol) =>
+            list(spec[protocol]).flatMap((rule) =>
+              list(readNested(rule, ['route'])).map((target) => ({
+                protocol,
+                ...fields(target, ['weight']),
+                ...fields(readNested(target, ['destination']), ['host', 'subset']),
+                port: fields(readNested(target, ['destination', 'port']), ['number']),
+              })),
+            ),
+          ),
+        },
+      }
+    case 'istio_gateways':
+      return {
+        ...summary,
+        routing: {
+          selector: fields(spec.selector, ['app', 'istio', 'app.kubernetes.io/name']),
+          servers: list(spec.servers).map((server) => ({
+            hosts: strings(readNested(server, ['hosts'])),
+            port: fields(readNested(server, ['port']), ['name', 'number', 'protocol']),
+            tls: fields(readNested(server, ['tls']), ['mode', 'credentialName']),
+          })),
+        },
+      }
     case 'applications':
       return {
         ...summary,
@@ -280,7 +356,20 @@ const summarize = (source: Resource, value: unknown) => {
     case 'triggers':
       return { ...summary, broker: fields(spec, ['broker']) }
     case 'certificates':
-      return { ...summary, certificate: fields(status, ['notBefore', 'notAfter', 'renewalTime', 'revision']) }
+      return {
+        ...summary,
+        certificate: {
+          ...fields(status, ['notBefore', 'notAfter', 'renewalTime', 'revision']),
+          ...fields(spec, ['secretName']),
+          issuer: fields(spec.issuerRef, ['group', 'kind', 'name']),
+          secret_reflection: fields(readNested(spec, ['secretTemplate', 'annotations']), [
+            'reflector.v1.k8s.emberstack.com/reflection-allowed',
+            'reflector.v1.k8s.emberstack.com/reflection-allowed-namespaces',
+            'reflector.v1.k8s.emberstack.com/reflection-auto-enabled',
+            'reflector.v1.k8s.emberstack.com/reflection-auto-namespaces',
+          ]),
+        },
+      }
     case 'virtualmachines':
     case 'virtualmachineinstances':
       return { ...summary, machine: fields(status, ['ready', 'created', 'printableStatus', 'nodeName']) }
@@ -405,6 +494,10 @@ const workloadKinds = {
   jobs: 'Job',
   cronjobs: 'CronJob',
   services: 'Service',
+  ingresses: 'Ingress',
+  traefik_ingress_routes: 'IngressRoute',
+  istio_virtual_services: 'VirtualService',
+  istio_gateways: 'Gateway',
   rollouts: 'Rollout',
   workflows: 'Workflow',
   flinkdeployments: 'FlinkDeployment',

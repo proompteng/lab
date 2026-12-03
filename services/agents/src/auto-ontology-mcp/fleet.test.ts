@@ -114,6 +114,116 @@ it('reads exact release evidence via the fixed Kargo API and rejects paths, secr
   expect(read).toHaveBeenCalledTimes(1)
 })
 
+it('projects route-to-backend and certificate references without returning arbitrary routing rules', async () => {
+  const metadata = { namespace: 'example', name: 'entry' }
+  const specs = {
+    '/apis/networking.k8s.io/v1/namespaces/example/ingresses/entry': {
+      ingressClassName: 'tailscale',
+      rules: [
+        {
+          host: 'example.test',
+          http: {
+            paths: [
+              { path: '/', pathType: 'Prefix', backend: { service: { name: 'frontend', port: { name: 'http' } } } },
+            ],
+          },
+        },
+      ],
+      tls: [{ hosts: ['example.test'], secretName: 'example-tls' }],
+    },
+    '/apis/traefik.io/v1alpha1/namespaces/example/ingressroutes/entry': {
+      entryPoints: ['websecure'],
+      routes: [
+        {
+          match: 'private-match-value',
+          services: [{ name: 'frontend', namespace: 'application', port: 3000 }],
+          middlewares: [{ name: 'require-sign-in' }],
+        },
+      ],
+    },
+    '/apis/networking.istio.io/v1/namespaces/example/virtualservices/entry': {
+      hosts: ['example.test'],
+      gateways: ['istio-system/edge'],
+      http: [
+        {
+          match: [{ headers: { 'x-ignored': { exact: 'private-match-value' } } }],
+          route: [{ destination: { host: 'frontend.example.svc.cluster.local', port: { number: 3000 } }, weight: 100 }],
+        },
+      ],
+    },
+    '/apis/networking.istio.io/v1/namespaces/example/gateways/entry': {
+      selector: { istio: 'ingressgateway' },
+      servers: [
+        {
+          hosts: ['example.test'],
+          port: { number: 443, protocol: 'HTTPS' },
+          tls: { mode: 'SIMPLE', credentialName: 'example-tls', privateKey: 'private-key-path' },
+        },
+      ],
+    },
+    '/apis/cert-manager.io/v1/namespaces/example/certificates/entry': {
+      secretName: 'example-tls',
+      issuerRef: { name: 'cluster-issuer', kind: 'ClusterIssuer' },
+      secretTemplate: { annotations: { 'reflector.v1.k8s.emberstack.com/reflection-auto-namespaces': 'application' } },
+    },
+  }
+  const read = async (path: string) => {
+    const spec = specs[path as keyof typeof specs]
+    if (!spec) throw new Error(`Unexpected request ${path}`)
+    return { metadata, spec }
+  }
+  const signal = new AbortController().signal
+  const get = (resource: string) => readFleetEvidence({ resource, namespace: 'example', name: 'entry' }, read, signal)
+  await expect(get('ingresses')).resolves.toMatchObject({
+    result: {
+      routing: {
+        ingressClassName: 'tailscale',
+        rules: [
+          { host: 'example.test', paths: [{ backend: { service: { name: 'frontend' }, port: { name: 'http' } } }] },
+        ],
+        tls: [{ secretName: 'example-tls' }],
+      },
+    },
+  })
+  const traefik = await get('traefik_ingress_routes')
+  expect(traefik).toMatchObject({
+    result: {
+      routing: {
+        entry_points: ['websecure'],
+        routes: [{ services: [{ name: 'frontend', namespace: 'application', port: 3000 }] }],
+      },
+    },
+  })
+  const istio = await get('istio_virtual_services')
+  expect(istio).toMatchObject({
+    result: {
+      routing: {
+        gateways: ['istio-system/edge'],
+        destinations: [{ protocol: 'http', host: 'frontend.example.svc.cluster.local', port: { number: 3000 } }],
+      },
+    },
+  })
+  const gateway = await get('istio_gateways')
+  expect(gateway).toMatchObject({
+    result: {
+      routing: {
+        selector: { istio: 'ingressgateway' },
+        servers: [{ port: { number: 443 }, tls: { credentialName: 'example-tls' } }],
+      },
+    },
+  })
+  expect(JSON.stringify([traefik, istio, gateway])).not.toContain('private-')
+  await expect(get('certificates')).resolves.toMatchObject({
+    result: {
+      certificate: {
+        secretName: 'example-tls',
+        issuer: { name: 'cluster-issuer' },
+        secret_reflection: { 'reflector.v1.k8s.emberstack.com/reflection-auto-namespaces': 'application' },
+      },
+    },
+  })
+})
+
 it('uses the fixed Temporal Visibility read and returns execution metadata without private attributes', async () => {
   const fetchResource = vi.fn(async (_url: URL, _init: RequestInit) =>
     Response.json({
