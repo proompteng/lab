@@ -43,6 +43,16 @@ helmCharts:
     valuesFile: cluster-values.yaml
 
 patches:
+  # The CSI operator watches Driver and OperatorConfig changes. Version this
+  # image set whenever the images change so all consumers reconcile.
+  - target:
+      version: v1
+      kind: ConfigMap
+      name: rook-csi-operator-image-set-configmap
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: rook-csi-operator-images-cephcsi-3-18-2-snapshotter-8-7-1
   # Authorize the normalized CSI identities before the v1.20 operator can
   # reconcile the Driver resources.
   - target:

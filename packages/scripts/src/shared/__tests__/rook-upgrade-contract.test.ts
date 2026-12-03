@@ -33,6 +33,7 @@ type ResourceRequirements = {
 type Driver = {
   name: string
   enabled: boolean
+  imageSet: { name: string }
   grpcTimeout: number
   snapshotPolicy: string
   cephFsClientType: string
@@ -63,6 +64,12 @@ test('keeps the Rook v1.21 operator, CSI, and cluster charts aligned', () => {
   ])
   expect(kustomization.resources).not.toContain('csi-legacy-service-account-bridge.yaml')
 
+  const imageSetPatch = kustomization.patches.find(
+    ({ target }) => target.kind === 'ConfigMap' && target.name === 'rook-csi-operator-image-set-configmap',
+  )
+  expect(YAML.parse(imageSetPatch?.patch ?? '')).toEqual([
+    { op: 'replace', path: '/metadata/name', value: 'rook-csi-operator-images-cephcsi-3-18-2-snapshotter-8-7-1' },
+  ])
   const csiOwnershipPatches = kustomization.patches.filter(
     ({ target }) => target.group === 'csi.ceph.io' && target.version === 'v1',
   )
@@ -162,6 +169,7 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
   const driverValues = readYaml<{
     operatorConfig: {
       driverSpecDefaults: {
+        imageSet: { name: string }
         clusterName: string
         cephFsClientType: string
         grpcTimeout: number
@@ -219,6 +227,7 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
   expect(clusterValues.cephClusterSpec.upgradeOSDRequiresHealthyPGs).toBe(true)
   expect(clusterValues.cephClusterSpec.csi.cephfs.kernelMountOptions).toBe('ms_mode=crc,read_from_replica=balance')
   expect(driverValues.operatorConfig.driverSpecDefaults).toMatchObject({
+    imageSet: { name: 'rook-csi-operator-images-cephcsi-3-18-2-snapshotter-8-7-1' },
     clusterName: 'rook-ceph',
     cephFsClientType: 'autodetect',
     grpcTimeout: 150,
@@ -227,6 +236,7 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
 
   for (const driver of [driverValues.drivers.rbd, driverValues.drivers.cephfs]) {
     expect(driver.enabled).toBe(true)
+    expect(driver.imageSet.name).toBe(driverValues.operatorConfig.driverSpecDefaults.imageSet.name)
     expect(driver.grpcTimeout).toBe(150)
     expect(driver.cephFsClientType).toBe('autodetect')
     expect(driver.nodePlugin.updateStrategy).toEqual({
