@@ -101,6 +101,10 @@ const traceId = z
   .string()
   .regex(/^[a-fA-F0-9]{32}$/)
   .transform((id) => id.toLowerCase())
+const tempoSearchTraceId = z
+  .string()
+  .regex(/^[a-fA-F0-9]{1,32}$/)
+  .transform((id) => id.toLowerCase().padStart(32, '0'))
 const podName = z
   .string()
   .max(253)
@@ -117,8 +121,8 @@ const vectorSamples = z.object({
   }),
 })
 const traceMatches = z
-  .object({
-    traces: z.array(z.object({ traceID: traceId })).optional(),
+  .looseObject({
+    traces: z.array(z.looseObject({ traceID: tempoSearchTraceId })).optional(),
     metrics: z.record(z.string(), z.unknown()).optional(),
   })
   .refine(({ traces, metrics }) => traces !== undefined || metrics !== undefined)
@@ -201,14 +205,16 @@ const tools = {
     },
   ),
   pod_signal_coverage: defineTool(
-    'Check actual metric samples, scrape target samples, log counts and traces tagged for an exact Kubernetes namespace and Pod name over a closed UTC window of up to 24 hours. Empty results describe these labels and this window.',
+    'Check metric samples, scrape target samples, log counts and tagged traces for a Kubernetes namespace and Pod name over a closed UTC window of up to 24 hours. Supply the Kubernetes pod_uid to scope traces to that exact Pod instance.',
     z
-      .strictObject({ ...bounds, namespace: namespaceName, pod: podName })
+      .strictObject({ ...bounds, namespace: namespaceName, pod: podName, pod_uid: z.uuid().toLowerCase().optional() })
       .refine(({ start, end }) => maxWindow(start, end, 1)),
-    async ({ start, end, namespace, pod }, read, signal) => {
+    async ({ start, end, namespace, pod, pod_uid }, read, signal) => {
       const duration = `${Date.parse(end) - Date.parse(start)}ms`
       const selector = `{namespace="${namespace}",pod="${pod}"}`
-      const traces = `{ (resource.k8s.namespace.name = "${namespace}" && resource.k8s.pod.name = "${pod}") || (span.k8s.namespace.name = "${namespace}" && span.k8s.pod.name = "${pod}") }`
+      const matchedPod = (scope: 'resource' | 'span') =>
+        `(${scope}.k8s.namespace.name = "${namespace}" && ${scope}.k8s.pod.name = "${pod}"${pod_uid ? ` && ${scope}.k8s.pod.uid = "${pod_uid}"` : ''})`
+      const traces = `{ ${matchedPod('resource')} || ${matchedPod('span')} }`
       const metrics = (metric: string) => {
         const query = `sum(count_over_time(${metric}${selector}[${duration}]))`
         return read(
@@ -263,6 +269,7 @@ const tools = {
         end,
         namespace,
         pod,
+        ...(pod_uid ? { pod_uid } : {}),
         observations: Object.fromEntries(
           ['pod_state_samples', 'scrape_target_samples', 'log_lines', 'pod_tagged_traces'].map((label, index) => [
             label,
@@ -327,14 +334,19 @@ const tools = {
         limit: z.int().min(1).max(30).default(10),
       })
       .refine(({ start, end }) => maxWindow(start, end, 1)),
-    ({ start, end, query, limit }, read, signal) =>
-      read(
+    async ({ start, end, query, limit }, read, signal) => {
+      const response = await read(
         'tempo',
         '/api/search',
         { start: startSeconds(start), end: endSeconds(end), q: query, limit },
         explore('tempo', 'tempo', { query, queryType: 'traceql' }, start, end),
         signal,
-      ),
+      )
+      const result = traceMatches.safeParse(response.result)
+      if (!result.success)
+        throw new ObservabilityQueryError('telemetry_invalid_response', 'Tempo returned invalid trace search results.')
+      return { ...response, result: result.data }
+    },
   ),
   get_trace: defineTool(
     'Read a Tempo trace by its full 32-hex-character trace ID. Pass the time window containing the trace to bound lookup.',

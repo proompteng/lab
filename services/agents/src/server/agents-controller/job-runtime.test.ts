@@ -599,7 +599,10 @@ describe('agents controller job-runtime module', () => {
         },
       },
       { metadata: { name: 'codex-agent' } },
-      { metadata: { name: 'codex' }, spec: { adapter: { type: 'codex-app-server' } } },
+      {
+        metadata: { name: 'codex' },
+        spec: { adapter: { type: 'codex-app-server' }, env: [{ name: 'AGENTS_POD_UID', value: 'provider-value' }] },
+      },
       { summary: 'Run summary' },
       null,
       'agents',
@@ -633,6 +636,11 @@ describe('agents controller job-runtime module', () => {
     const env = Object.fromEntries(container.env.map(({ name, value }) => [name, value]))
     expect(env.AGENT_RUN_NAME).toBe('lab-run')
     expect(env.OTEL_EXPORTER_OTLP_ENDPOINT).toBe(endpoint)
+    expect(container.env.filter(({ name }) => name.startsWith('AGENTS_POD_'))).toEqual([
+      { name: 'AGENTS_POD_NAMESPACE', valueFrom: { fieldRef: { fieldPath: 'metadata.namespace' } } },
+      { name: 'AGENTS_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+      { name: 'AGENTS_POD_UID', valueFrom: { fieldRef: { fieldPath: 'metadata.uid' } } },
+    ])
     expect(env.AGENTS_RUNNER_DISK_SCRATCH).toBe(testCase.disk ? '/workspace,/opt/bun/install/cache' : undefined)
     if (testCase.disk) {
       expect(env.AGENTS_RUNNER_DISK_LIMIT_BYTES).toBe(String((testCase.storageLimit ? 16 : 48) * 1024 ** 3))
