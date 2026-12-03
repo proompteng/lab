@@ -4,5 +4,11 @@
   "files": 336,
   "sourceCommit": "154e84b0221e1e1a24d820bacb3b1a56c9af8ece",
   "archiveBytes": 821966,
-  "membersSha256": "aa33821442136bf965676c5f6c6132cc7c00ad8766068346083038d66a016035"
+  "membersSha256": "aa33821442136bf965676c5f6c6132cc7c00ad8766068346083038d66a016035",
+  "historicalPublications": {
+    "uri": "s3://agents-artifacts/bayn-research-results/legacy-archive/40f12fbf65df6fd3217771b1c73ab8fb2df518248f09d4fa5858ece5ca6daf9d.zip",
+    "sha256": "40f12fbf65df6fd3217771b1c73ab8fb2df518248f09d4fa5858ece5ca6daf9d",
+    "bytes": 42167,
+    "files": 12
+  }
 }
