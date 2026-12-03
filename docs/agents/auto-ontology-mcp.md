@@ -40,7 +40,7 @@ observable signals. Discover the following tools under the same `auto_ontology` 
 | `search_traces`, `get_trace`, `query_trace_metrics` | Tempo TraceQL search, trace-by-ID lookup, and span-derived metrics |
 | `inspect_alerting` | Alertmanager alerts, groups and silences, or evaluated Mimir rules |
 | `find_dashboards` | Grafana dashboard discovery and exact definitions |
-| `get_cluster_evidence` | Paginated Kubernetes, Argo CD, Kargo, Ceph, CNPG, Flink, ClickHouse and Restate evidence through the runner's existing Kubernetes identity |
+| `get_cluster_evidence` | Paginated workload, routing, delivery, streaming, storage, workflow and certificate metadata through the runner's existing Kubernetes identity |
 | `fleet_signal_coverage` | Namespace observations and Tempo service names for a closed window up to 24 hours |
 
 Start a [fleet-observability-evidence AgentRun](../../argocd/applications/agents/fleet-observability-evidence-implspec.yaml)

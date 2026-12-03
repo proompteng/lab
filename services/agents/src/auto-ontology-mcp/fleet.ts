@@ -20,7 +20,10 @@ const sources = {
   nodes: { api: '/api/v1', cluster: true },
   pods: { api: '/api/v1' },
   services: { api: '/api/v1' },
+  endpointslices: { api: '/apis/discovery.k8s.io/v1' },
   persistentvolumeclaims: { api: '/api/v1' },
+  persistentvolumes: { api: '/api/v1', cluster: true },
+  volumesnapshots: { api: '/apis/snapshot.storage.k8s.io/v1' },
   deployments: { api: '/apis/apps/v1' },
   replicasets: { api: '/apis/apps/v1' },
   statefulsets: { api: '/apis/apps/v1' },
@@ -28,6 +31,8 @@ const sources = {
   jobs: { api: '/apis/batch/v1' },
   cronjobs: { api: '/apis/batch/v1' },
   applications: { api: '/apis/argoproj.io/v1alpha1' },
+  rollouts: { api: '/apis/argoproj.io/v1alpha1' },
+  workflows: { api: '/apis/argoproj.io/v1alpha1' },
   stages: { api: '/apis/kargo.akuity.io/v1alpha1' },
   freights: { api: '/apis/kargo.akuity.io/v1alpha1' },
   promotions: { api: '/apis/kargo.akuity.io/v1alpha1' },
@@ -41,8 +46,19 @@ const sources = {
   clickhouseinstallations: { api: '/apis/clickhouse.altinity.com/v1' },
   flinkdeployments: { api: '/apis/flink.apache.org/v1beta1' },
   restatedeployments: { api: '/apis/restate.dev/v1beta1' },
+  kafkas: { api: '/apis/kafka.strimzi.io/v1' },
+  kafkatopics: { api: '/apis/kafka.strimzi.io/v1' },
+  kafkaconnects: { api: '/apis/kafka.strimzi.io/v1' },
+  jetstream_streams: { api: '/apis/jetstream.nats.io/v1beta2', plural: 'streams' },
+  jetstream_consumers: { api: '/apis/jetstream.nats.io/v1beta2', plural: 'consumers' },
+  knative_services: { api: '/apis/serving.knative.dev/v1', plural: 'services' },
+  brokers: { api: '/apis/eventing.knative.dev/v1' },
+  triggers: { api: '/apis/eventing.knative.dev/v1' },
   ingresses: { api: '/apis/networking.k8s.io/v1' },
   externalsecrets: { api: '/apis/external-secrets.io/v1' },
+  certificates: { api: '/apis/cert-manager.io/v1' },
+  virtualmachines: { api: '/apis/kubevirt.io/v1' },
+  virtualmachineinstances: { api: '/apis/kubevirt.io/v1' },
 } satisfies Record<string, { api: string; cluster?: boolean; plural?: string }>
 
 type Resource = keyof typeof sources
@@ -86,6 +102,7 @@ const summarize = (source: Resource, value: unknown) => {
     'app.kubernetes.io/name',
     'app.kubernetes.io/instance',
     'app.kubernetes.io/component',
+    'kubernetes.io/service-name',
   ])
   const summary = {
     identity: fields(meta, ['namespace', 'name', 'uid', 'generation', 'creationTimestamp', 'deletionTimestamp']),
@@ -95,6 +112,7 @@ const summarize = (source: Resource, value: unknown) => {
     status: fields(status, [
       'phase',
       'observedGeneration',
+      'replicas',
       'readyReplicas',
       'availableReplicas',
       'updatedReplicas',
@@ -129,6 +147,7 @@ const summarize = (source: Resource, value: unknown) => {
     case 'replicasets':
     case 'statefulsets':
     case 'daemonsets':
+    case 'rollouts':
     case 'jobs':
     case 'cronjobs':
       return {
@@ -142,6 +161,14 @@ const summarize = (source: Resource, value: unknown) => {
         service: fields(spec, ['type']),
         selector: Object.keys(asRecord(spec.selector) ?? {}),
         ports: list(spec.ports).map((port) => fields(port, ['name', 'port', 'targetPort', 'protocol'])),
+      }
+    case 'endpointslices':
+      return {
+        ...summary,
+        endpoints: list(resource.endpoints).map((endpoint) => ({
+          target: fields(readNested(endpoint, ['targetRef']), ['namespace', 'kind', 'name', 'uid']),
+          conditions: fields(readNested(endpoint, ['conditions']), ['ready', 'serving', 'terminating']),
+        })),
       }
     case 'applications':
       return {
@@ -176,7 +203,11 @@ const summarize = (source: Resource, value: unknown) => {
     case 'promotions':
       return { ...summary, release: fields(spec, ['stage', 'freight']) }
     case 'postgres_clusters':
-      return { ...summary, postgres: fields(status, ['currentPrimary', 'lastSuccessfulBackup', 'lastFailedBackup']) }
+      return {
+        ...summary,
+        storage: fields(spec.storage, ['storageClass', 'size']),
+        postgres: fields(status, ['currentPrimary', 'lastSuccessfulBackup', 'lastFailedBackup']),
+      }
     case 'postgres_backups':
     case 'postgres_scheduled_backups':
       return { ...summary, cluster: fields(spec.cluster, ['name']), schedule: fields(spec, ['schedule', 'suspend']) }
@@ -193,6 +224,18 @@ const summarize = (source: Resource, value: unknown) => {
       }
     case 'persistentvolumeclaims':
       return { ...summary, volume: fields(spec, ['storageClassName', 'volumeName']) }
+    case 'persistentvolumes':
+      return {
+        ...summary,
+        volume: fields(spec, ['storageClassName']),
+        claim: fields(spec.claimRef, ['namespace', 'name', 'uid']),
+      }
+    case 'volumesnapshots':
+      return {
+        ...summary,
+        volume: fields(spec.source, ['persistentVolumeClaimName']),
+        snapshot: fields(status, ['readyToUse', 'creationTime', 'restoreSize']),
+      }
     case 'flinkdeployments':
       return {
         ...summary,
@@ -201,6 +244,27 @@ const summarize = (source: Resource, value: unknown) => {
       }
     case 'clickhouseinstallations':
       return { ...summary, clickhouse: fields(status, ['status', 'hosts', 'hostsCompleted', 'hostsFailed']) }
+    case 'kafkas':
+    case 'kafkaconnects':
+      return { ...summary, kafka: fields(status, ['kafkaVersion', 'replicas']) }
+    case 'kafkatopics':
+      return {
+        ...summary,
+        topic: fields(spec, ['topicName', 'partitions', 'replicas']),
+        observed: fields(status, ['topicName', 'topicId']),
+      }
+    case 'jetstream_streams':
+    case 'jetstream_consumers':
+      return { ...summary, jetstream: fields(spec, ['name', 'streamName', 'durableName', 'storage', 'replicas']) }
+    case 'knative_services':
+      return { ...summary, revision: fields(status, ['latestReadyRevisionName', 'latestCreatedRevisionName']) }
+    case 'triggers':
+      return { ...summary, broker: fields(spec, ['broker']) }
+    case 'certificates':
+      return { ...summary, certificate: fields(status, ['notBefore', 'notAfter', 'renewalTime', 'revision']) }
+    case 'virtualmachines':
+    case 'virtualmachineinstances':
+      return { ...summary, machine: fields(status, ['ready', 'created', 'printableStatus', 'nodeName']) }
     case 'nodes':
       return {
         ...summary,
