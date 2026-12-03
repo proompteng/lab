@@ -1,6 +1,13 @@
 import { expect, it, vi } from 'vitest'
 
-import { createTemporalReader, readFleetEvidence, readTemporalEvidence } from './fleet'
+import {
+  createFlinkReaders,
+  createTemporalReader,
+  inspectWorkload,
+  readFleetEvidence,
+  readFlinkEvidence,
+  readTemporalEvidence,
+} from './fleet'
 
 it('paginates Kubernetes API metadata without returning workload variables, arguments or arbitrary annotations', async () => {
   const read = vi.fn(async () => ({
@@ -115,4 +122,150 @@ it('uses the fixed Temporal Visibility read and returns execution metadata witho
     result: [{ execution: { workflowId: 'atlas-index' }, taskQueue: 'bumba' }],
   })
   expect(JSON.stringify(result)).not.toMatch(/hidden|unprojected/)
+})
+
+it('joins the Pod owner UID and Argo member to current Kargo Freight by requested image digest', async () => {
+  const image = 'registry.example:5000/agents:published@sha256:new'
+  const owner = { apiVersion: 'apps/v1', kind: 'Deployment', name: 'agents', uid: 'owner', controller: true }
+  const meta = (name: string, namespace: string) => ({ name, namespace })
+  const resources = {
+    '/api/v1/namespaces/agents/pods/pod': {
+      metadata: { ...meta('pod', 'agents'), uid: 'pod', ownerReferences: [owner] },
+      spec: { containers: [{ name: 'app', image }], volumes: [{ persistentVolumeClaim: { claimName: 'data' } }] },
+      status: {
+        containerStatuses: [
+          { name: 'app', imageID: 'registry.example:5000/agents@sha256:new', ready: true },
+          { name: 'other', imageID: 'containerd://sha256:platform', ready: true },
+        ],
+      },
+    },
+    '/apis/apps/v1/namespaces/agents/deployments/agents': {
+      metadata: {
+        ...meta('agents', 'agents'),
+        uid: 'owner',
+        annotations: {
+          'argocd.argoproj.io/tracking-id': 'agents:apps/Deployment:agents/agents',
+        },
+      },
+    },
+    '/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/agents': {
+      metadata: {
+        ...meta('agents', 'argocd'),
+        annotations: { 'kargo.akuity.io/authorized-stage': 'agents-release:agents' },
+      },
+      status: {
+        resources: [{ namespace: 'agents', name: 'agents', group: 'apps', kind: 'Deployment', status: 'Synced' }],
+        operationState: { phase: 'Succeeded', syncResult: { revision: 'applied-commit' } },
+      },
+    },
+    '/apis/kargo.akuity.io/v1alpha1/namespaces/agents-release/stages/agents': {
+      metadata: meta('agents', 'agents-release'),
+      status: {
+        freightHistory: [{ items: { 'Warehouse/agents': { name: 'current' } } }],
+        lastPromotion: { freight: { name: 'failed-attempt' } },
+      },
+    },
+    '/apis/kargo.akuity.io/v1alpha1/namespaces/agents-release/freights/current': {
+      metadata: meta('current', 'agents-release'),
+      images: [
+        {
+          repoURL: 'registry.example:5000/agents',
+          digest: 'sha256:new',
+          annotations: { 'ai.proompteng.github-actions-run-id': '123' },
+        },
+        { repoURL: 'registry.example/unrelated', digest: 'sha256:new' },
+        { repoURL: 'registry.example:5000/agents', digest: 'sha256:old' },
+      ],
+    },
+  }
+  const read = vi.fn(async (path: string) => {
+    const resource = resources[path as keyof typeof resources]
+    if (!resource) throw new Error(`Unexpected request ${path}`)
+    return resource
+  })
+  const args = { resource: 'pods', namespace: 'agents', name: 'pod' }
+  const signal = new AbortController().signal
+  await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
+    chain: [
+      {
+        resource: 'pods',
+        containers: [
+          { imageID: 'registry.example:5000/agents@sha256:new' },
+          { imageID: 'containerd://sha256:platform' },
+        ],
+        claims: ['data'],
+      },
+      { resource: 'deployments', identity: { uid: 'owner' } },
+    ],
+    delivery: {
+      argo: { applied: { revision: 'applied-commit' } },
+      receipts: [
+        {
+          name: 'current',
+          matching_requested_images: [
+            { repoURL: 'registry.example:5000/agents', 'ai.proompteng.github-actions-run-id': '123' },
+          ],
+          matching_running_images: [
+            { repoURL: 'registry.example:5000/agents', 'ai.proompteng.github-actions-run-id': '123' },
+          ],
+        },
+      ],
+    },
+  })
+  expect(read).toHaveBeenCalledTimes(5)
+
+  resources['/apis/apps/v1/namespaces/agents/deployments/agents'].metadata.uid = 'recreated'
+  read.mockClear()
+  await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
+    chain: [{ resource: 'pods' }],
+    owner_issue: 'owner_uid_mismatch',
+    delivery: null,
+  })
+  expect(read).toHaveBeenCalledTimes(2)
+})
+
+it('follows the operator job ID to the fixed Flink JobManager and projects checkpoint evidence', async () => {
+  const id = '1060cd3b6220f49dbc43b0c47360f5f3'
+  const kube = vi.fn(async () => ({
+    metadata: { namespace: 'torghut', name: 'market-data-archive' },
+    status: { jobStatus: { jobId: id } },
+  }))
+  const fetchResource = vi.fn(async (url: URL, _init: RequestInit) =>
+    Response.json(
+      url.pathname.endsWith('/checkpoints')
+        ? {
+            counts: { completed: 31, failed: 2 },
+            latest: { completed: { id: 45, external_path: 'private-state-path' } },
+          }
+        : {
+            jid: id,
+            name: 'archive',
+            state: 'RUNNING',
+            vertices: [{ id: 'v1', name: 'Kafka source', status: 'RUNNING', description: 'private-operator-details' }],
+          },
+    ),
+  )
+  const readers = createFlinkReaders(kube, fetchResource)
+  const signal = new AbortController().signal
+  const result = await readFlinkEvidence({ deployment: 'market-data-archive' }, readers, signal)
+  expect(kube).toHaveBeenCalledExactlyOnceWith(
+    '/apis/flink.apache.org/v1beta1/namespaces/torghut/flinkdeployments/market-data-archive',
+    signal,
+  )
+  expect(fetchResource.mock.calls.map(([url]) => url.href)).toEqual([
+    `http://market-data-archive-rest.torghut.svc.cluster.local:8081/jobs/${id}`,
+    `http://market-data-archive-rest.torghut.svc.cluster.local:8081/jobs/${id}/checkpoints`,
+  ])
+  expect(fetchResource.mock.calls[0]?.[1]).toMatchObject({
+    method: 'GET',
+    redirect: 'error',
+    headers: { accept: 'application/json' },
+  })
+  expect(result).toMatchObject({
+    job: { jid: id, state: 'RUNNING' },
+    vertices: [{ name: 'Kafka source' }],
+    checkpoints: { counts: { completed: 31, failed: 2 }, latest_completed: { id: 45 } },
+  })
+  expect(JSON.stringify(result)).not.toContain('private-')
+  expect(() => readFlinkEvidence({ deployment: 'other-host' }, readers, signal)).toThrow()
 })

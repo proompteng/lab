@@ -101,6 +101,31 @@ const traceId = z
   .string()
   .regex(/^[a-fA-F0-9]{32}$/)
   .transform((id) => id.toLowerCase())
+const tempoSearchTraceId = z
+  .string()
+  .regex(/^[a-fA-F0-9]{1,32}$/)
+  .transform((id) => id.toLowerCase().padStart(32, '0'))
+const podName = z
+  .string()
+  .max(253)
+  .regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/)
+const namespaceName = z
+  .string()
+  .max(63)
+  .regex(/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/)
+const vectorSamples = z.object({
+  status: z.literal('success'),
+  data: z.object({
+    resultType: z.literal('vector'),
+    result: z.array(z.object({ value: z.tuple([z.number(), z.string().regex(/^\d+$/)]) })),
+  }),
+})
+const traceMatches = z
+  .looseObject({
+    traces: z.array(z.looseObject({ traceID: tempoSearchTraceId })).optional(),
+    metrics: z.record(z.string(), z.unknown()).optional(),
+  })
+  .refine(({ traces, metrics }) => traces !== undefined || metrics !== undefined)
 const explore = (
   uid: 'prom' | 'loki' | 'tempo',
   type: 'prometheus' | 'loki' | 'tempo',
@@ -125,7 +150,7 @@ const explore = (
 
 const tools = {
   fleet_signal_coverage: defineTool(
-    'Find which namespaces have observed pod metrics, scrape targets, logs, or standard trace namespace tags over a closed UTC window of up to 24 hours. Returns the actual Tempo service names as well. Missing evidence does not establish a lack of instrumentation.',
+    'Find which namespaces have observed pod metrics, scrape targets, logs, or Kubernetes namespace tags in Tempo resources and spans over a closed UTC window of up to 24 hours. Returns the actual Tempo service names as well.',
     z.strictObject(bounds).refine(({ start, end }) => maxWindow(start, end, 1)),
     async ({ start, end }, read, signal) => {
       const exploreUrl = `${grafana}/explore`
@@ -142,9 +167,17 @@ const tools = {
         read('mimir', '/prometheus/api/v1/label/namespace/values', { ...range, 'match[]': 'up' }, exploreUrl, signal),
         read('loki', '/loki/api/v1/label/namespace/values', range, exploreUrl, signal),
         read('tempo', '/api/v2/search/tag/resource.k8s.namespace.name/values', traceRange, exploreUrl, signal),
+        read('tempo', '/api/v2/search/tag/span.k8s.namespace.name/values', traceRange, exploreUrl, signal),
         read('tempo', '/api/v2/search/tag/resource.service.name/values', traceRange, exploreUrl, signal),
       ])
-      const labels = ['pod_metrics', 'scrape_targets', 'log_namespaces', 'trace_namespaces', 'trace_services'] as const
+      const labels = [
+        'pod_metrics',
+        'scrape_targets',
+        'log_namespaces',
+        'trace_namespaces',
+        'trace_span_namespaces',
+        'trace_services',
+      ] as const
       const parsed = responses.map((response, index) => {
         if (response.status === 'rejected') {
           return {
@@ -169,6 +202,81 @@ const tools = {
           : { source, error: 'telemetry_invalid_response' }
       })
       return { ...range, observations: Object.fromEntries(labels.map((label, index) => [label, parsed[index]])) }
+    },
+  ),
+  pod_signal_coverage: defineTool(
+    'Check metric samples, scrape target samples, log counts and tagged traces for a Kubernetes namespace and Pod name over a closed UTC window of up to 24 hours. Supply the Kubernetes pod_uid to scope traces to that exact Pod instance.',
+    z
+      .strictObject({ ...bounds, namespace: namespaceName, pod: podName, pod_uid: z.uuid().toLowerCase().optional() })
+      .refine(({ start, end }) => maxWindow(start, end, 1)),
+    async ({ start, end, namespace, pod, pod_uid }, read, signal) => {
+      const duration = `${Date.parse(end) - Date.parse(start)}ms`
+      const selector = `{namespace="${namespace}",pod="${pod}"}`
+      const matchedPod = (scope: 'resource' | 'span') =>
+        `(${scope}.k8s.namespace.name = "${namespace}" && ${scope}.k8s.pod.name = "${pod}"${pod_uid ? ` && ${scope}.k8s.pod.uid = "${pod_uid}"` : ''})`
+      const traces = `{ ${matchedPod('resource')} || ${matchedPod('span')} }`
+      const metrics = (metric: string) => {
+        const query = `sum(count_over_time(${metric}${selector}[${duration}]))`
+        return read(
+          'mimir',
+          '/prometheus/api/v1/query',
+          { query, time: end, timeout: '10s' },
+          explore('prom', 'prometheus', { expr: query, instant: true, range: false }, start, end),
+          signal,
+        )
+      }
+      const query = `sum(count_over_time(${selector}[${duration}]))`
+      const responses = await Promise.allSettled([
+        metrics('kube_pod_info'),
+        metrics('up'),
+        read(
+          'loki',
+          '/loki/api/v1/query',
+          { query, time: end },
+          explore('loki', 'loki', { expr: query }, start, end),
+          signal,
+        ),
+        read(
+          'tempo',
+          '/api/search',
+          { start: startSeconds(start), end: endSeconds(end), q: traces, limit: 3 },
+          explore('tempo', 'tempo', { query: traces, queryType: 'traceql' }, start, end),
+          signal,
+        ),
+      ])
+      const observations = responses.map((response, index) => {
+        if (response.status === 'rejected') {
+          return {
+            state: 'unavailable',
+            error: response.reason instanceof ObservabilityQueryError ? response.reason.code : 'telemetry_unavailable',
+          }
+        }
+        const { source, result, grafana_url, observed_at } = response.value
+        const receipt = { source, grafana_url, observed_at }
+        if (index === 3) {
+          const parsed = traceMatches.safeParse(result)
+          if (!parsed.success) return { ...receipt, state: 'unavailable', error: 'telemetry_invalid_response' }
+          const trace_ids = (parsed.data.traces ?? []).map(({ traceID }) => traceID)
+          return { ...receipt, state: trace_ids.length ? 'observed' : 'empty', trace_ids }
+        }
+        const parsed = vectorSamples.safeParse(result)
+        if (!parsed.success) return { ...receipt, state: 'unavailable', error: 'telemetry_invalid_response' }
+        const count = parsed.data.data.result.reduce((total, { value: [, sample] }) => total + Number(sample), 0)
+        return { ...receipt, state: count > 0 ? 'observed' : 'empty', count }
+      })
+      return {
+        start,
+        end,
+        namespace,
+        pod,
+        ...(pod_uid ? { pod_uid } : {}),
+        observations: Object.fromEntries(
+          ['pod_state_samples', 'scrape_target_samples', 'log_lines', 'pod_tagged_traces'].map((label, index) => [
+            label,
+            observations[index],
+          ]),
+        ),
+      }
     },
   ),
   query_metrics: defineTool(
@@ -226,14 +334,19 @@ const tools = {
         limit: z.int().min(1).max(30).default(10),
       })
       .refine(({ start, end }) => maxWindow(start, end, 1)),
-    ({ start, end, query, limit }, read, signal) =>
-      read(
+    async ({ start, end, query, limit }, read, signal) => {
+      const response = await read(
         'tempo',
         '/api/search',
         { start: startSeconds(start), end: endSeconds(end), q: query, limit },
         explore('tempo', 'tempo', { query, queryType: 'traceql' }, start, end),
         signal,
-      ),
+      )
+      const result = traceMatches.safeParse(response.result)
+      if (!result.success)
+        throw new ObservabilityQueryError('telemetry_invalid_response', 'Tempo returned invalid trace search results.')
+      return { ...response, result: result.data }
+    },
   ),
   get_trace: defineTool(
     'Read a Tempo trace by its full 32-hex-character trace ID. Pass the time window containing the trace to bound lookup.',

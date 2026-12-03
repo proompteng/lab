@@ -1464,6 +1464,15 @@ export const submitJobRun = async (
     : []
   const ephemeralLimit = resourceQuantityBytes(resources.limits?.['ephemeral-storage'])
   const otlpEndpoint = process.env.AGENTS_CODEX_RUNNER_OTLP_ENDPOINT?.trim()
+  const tracePodEnv: EnvVar[] =
+    runnerAdapterType === 'codex-app-server' && usesStandardRunner
+      ? [
+          { name: 'AGENTS_POD_NAMESPACE', valueFrom: { fieldRef: { fieldPath: 'metadata.namespace' } } },
+          { name: 'AGENTS_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+          { name: 'AGENTS_POD_UID', valueFrom: { fieldRef: { fieldPath: 'metadata.uid' } } },
+        ]
+      : []
+  const tracePodEnvNames = new Set(tracePodEnv.map(({ name }) => name))
   const trajectoryEnv: EnvVar[] =
     runnerAdapterType === 'codex-app-server'
       ? (
@@ -1495,9 +1504,10 @@ export const submitJobRun = async (
           ...trajectoryEnv,
           ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
           ...cacheEnv.filter((entry) => !providerEnvNames.has(entry.name)),
-          ...env,
+          ...env.filter(({ name }) => !tracePodEnvNames.has(name)),
           ...steeringEnv,
-          ...swarmEnv,
+          ...swarmEnv.filter(({ name }) => !tracePodEnvNames.has(name)),
+          ...tracePodEnv,
           ...(systemPromptRef
             ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }]
             : []),

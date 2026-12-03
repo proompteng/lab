@@ -7,6 +7,8 @@ import { PreparedReplayAlphaObservationSchema, ReplayAlphaObservationSchema } fr
 import { IntradayAlphaPhase, intradayAlphaEquityMarketProfile } from '../strategy/intraday-alpha/policy'
 import { decodeExecutionDecisionDocument } from '../shadow-decision-contract'
 import { activeStrategyBehaviorHash, loadActiveStrategyProtocol, loadSharedJevProtocol } from '../strategy'
+import { BrokerEnvironment } from '../broker/identity'
+import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { chartProviderFixture } from '../jev/entry-inference.test-support'
 import { makeReplayInferenceBudget } from './inference-timing'
 import { replayTestInstruments } from '../testing/replay-instruments'
@@ -244,6 +246,7 @@ durableTest(
 
 durableTest.each([
   'opening',
+  'retained-opening-risk',
   'UTC-midnight',
   'unknown-data-cost',
   'retained-responses',
@@ -455,8 +458,27 @@ durableTest.each([
         yield* sql`DROP SCHEMA public CASCADE`
         yield* sql`CREATE SCHEMA public`
         const passes: BacktestPass[] = []
+        const openingRisk =
+          boundary === 'retained-opening-risk'
+            ? {
+                riskPolicyHash: Result.getOrThrow(
+                  canonicalHashV1Result({
+                    ...Result.getOrThrow(
+                      makeExecutionRiskPolicy(
+                        prepared.identity.accountId,
+                        prepared.protocol.universe,
+                        BrokerEnvironment.Sandbox,
+                      ),
+                    ),
+                    schemaVersion: 'bayn.execution-risk-policy.v5',
+                    maxGrossExposureMicros: '100000000000',
+                  }),
+                ),
+                peakEquityMicros: '107000000000',
+              }
+            : undefined
         const report = yield* runBacktest(
-          prepared,
+          { ...prepared, openingRisk },
           path,
           databases,
           (pass) =>
@@ -560,6 +582,15 @@ durableTest.each([
         expect(Date.parse(report.initialization.completedAt)).toBeLessThan(openMs)
         expect(report.initialization.elapsedMs).toBeGreaterThanOrEqual(25)
         expect(report.brokerState.ledger.openingCashMicros).toBe('100000000000')
+        if (openingRisk !== undefined) {
+          expect(report.peakEquityMicros).toBe(openingRisk.peakEquityMicros)
+          expect(report.maximumObservedDrawdownMicros).toBe('7000000000')
+          expect(report.netEquityChangeMicros).toBe('0')
+          expect(report.sessions[0]?.reconciliation.riskContext.peakEquityMicros).toBe(openingRisk.peakEquityMicros)
+          expect(
+            yield* sql`SELECT DISTINCT risk_policy_hash FROM authority_generations WHERE account_id=${prepared.identity.accountId} AND maximum='PAPER'`,
+          ).toEqual([{ risk_policy_hash: openingRisk.riskPolicyHash }])
+        }
         expect(report.brokerState.ledger.positions).toEqual([])
         if (report.schemaVersion === 'bayn.backtest-report.v13')
           throw new Error('Expected a restorable checkpoint from original replay evidence')
