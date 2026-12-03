@@ -87,7 +87,7 @@ Use `storageclasses` to check desired provisioning separately. An issue or trunc
 dependency evidence.
 For PostgreSQL, read the cluster and its completed backup receipt. The backup's `archive_service` identifies an
 in-cluster S3 endpoint when configured. Inspect that Service for the CephObjectStore owner and live backends.
-Record the backup ID, last recoverability point and WAL range. Verify recovered data in an isolated restore
+Record the backup ID, first recoverability point and WAL range. Verify recovered data in an isolated restore
 before recording a successful recovery. [PostgreSQL restore runbook](../runbooks/cnpg-postgres-restore.md)
 Workload inspection can follow controller UIDs through GitHub runner sets, Strimzi PodSets, Knative configurations,
 Ceph, ClickHouse, KubeVirt, and cluster-scoped owners such as Nodes. If the runner cannot resolve an owner, it still
