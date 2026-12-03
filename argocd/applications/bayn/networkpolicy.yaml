@@ -132,7 +132,7 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: bayn-daily-scorecard
+              app.kubernetes.io/name: bayn-daily-sleeves
       ports:
         - port: 5432
           protocol: TCP
@@ -201,6 +201,15 @@ spec:
   ingress:
     - from:
         - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [torghut-ws, torghut-ws-sip]
+      ports:
+        - port: 3130
+          protocol: TCP
+    - from:
+        - podSelector:
             matchLabels:
               app.kubernetes.io/name: bayn
         - podSelector:
@@ -214,7 +223,7 @@ spec:
               app.kubernetes.io/name: bayn-broker-feed
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: bayn-macro-daily-sleeves
+              app.kubernetes.io/name: bayn-daily-sleeves
       ports:
         - port: 3128
           protocol: TCP

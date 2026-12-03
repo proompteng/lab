@@ -1,3 +1,4 @@
+import { isIntradayAlphaObservation } from '../strategy/intraday-alpha/observation'
 import { Effect } from 'effect'
 
 import { Authority } from '../execution/contracts'
@@ -10,6 +11,7 @@ import {
   type EntryObservation,
 } from '../observe-composition/entry-observation'
 import { isIntradayAlphaRuntime, isRepeatedMomentumRuntime } from '../strategy'
+import { makeIntradayAlphaTrailingBaselineQuery } from '../strategy/intraday-alpha/policy'
 import { evaluateRepeatedMomentumFromSnapshot } from '../strategy/repeated-momentum/runtime'
 import type { TrailingBaselineQuery } from '../market-data/intraday/trailing-baseline'
 import { operationalError, type OperationalError } from '../errors'
@@ -19,9 +21,17 @@ import { canonicalHashV1Result } from '../hash'
 import { utcInstantFromEpochMillis } from '../time'
 import type { AlphaBaselineSource } from '../system-assessment/alpha-observation-witness'
 import type { PreparedAlphaBaselineSource } from '../system-assessment/alpha-baseline-witness'
+import type { ModeledReplayAlphaBaseline } from './alpha-modeled-baseline'
 import { ReplayAlphaObservationCommit, type AnyReplayAlphaBaselineAdmissionUse } from './alpha-baseline-use'
 
-export type ResearchAlphaBaselineSource = AlphaBaselineSource | PreparedAlphaBaselineSource
+export type ResearchAlphaBaselineSource = AlphaBaselineSource | PreparedAlphaBaselineSource | ModeledReplayAlphaBaseline
+
+const selectedAlphaBaseline = (source: ResearchAlphaBaselineSource) =>
+  'sourceReceiptHash' in source
+    ? source.trailingBaseline
+    : 'preparationHash' in source
+      ? source.payload.acquisition.trailingBaseline
+      : source.payload.trailingBaseline
 
 export type ResearchAlphaBaselineLoader = (
   query: TrailingBaselineQuery,
@@ -49,7 +59,7 @@ export const observeResearchEntry =
             const selection = selected
             if (
               selection === undefined ||
-              observation.payload.schemaVersion !== 'bayn.intraday-alpha-observation.v2' ||
+              !isIntradayAlphaObservation(observation.payload) ||
               observation.payload.cycleId !== context.observation.cycleId ||
               observation.payload.authorityGenerationHash !== context.observation.authorityGenerationHash
             )
@@ -59,11 +69,7 @@ export const observeResearchEntry =
                 message: 'Alpha observation has no exact original admission and selected baseline',
               })
             const baselineHash = yield* Effect.fromResult(
-              canonicalHashV1Result(
-                'preparationHash' in selection.source
-                  ? selection.source.payload.acquisition.trailingBaseline
-                  : selection.source.payload.trailingBaseline,
-              ),
+              canonicalHashV1Result(selectedAlphaBaseline(selection.source)),
             )
             if (
               baselineHash !== (yield* Effect.fromResult(canonicalHashV1Result(observation.payload.trailingBaseline)))
@@ -75,15 +81,22 @@ export const observeResearchEntry =
               })
             if (recordAlphaBaselineUse !== undefined)
               yield* recordAlphaBaselineUse({
-                ...('preparationHash' in selection.source
+                ...('sourceReceiptHash' in selection.source
                   ? {
-                      schemaVersion: 'bayn.replay-alpha-baseline-use.v2' as const,
-                      sourcePreparationHash: selection.source.preparationHash,
+                      schemaVersion: 'bayn.replay-alpha-baseline-use.v3' as const,
+                      sourceReceiptHash: selection.source.sourceReceiptHash,
                     }
-                  : {
-                      schemaVersion: 'bayn.replay-alpha-baseline-use.v1' as const,
-                      sourceObservationHash: selection.source.observationHash,
-                    }),
+                  : 'preparationHash' in selection.source
+                    ? {
+                        schemaVersion: 'bayn.replay-alpha-baseline-use.v2' as const,
+                        sourcePreparationHash: selection.source.preparationHash,
+                        sourceWitnessHash: selection.source.witnessSourceHash,
+                      }
+                    : {
+                        schemaVersion: 'bayn.replay-alpha-baseline-use.v1' as const,
+                        sourceObservationHash: selection.source.observationHash,
+                        sourceWitnessHash: selection.source.witnessSourceHash,
+                      }),
                 observationHash: observation.contentHash,
                 cycleId: context.observation.cycleId,
                 authorityGenerationHash: context.observation.authorityGenerationHash,
@@ -91,7 +104,6 @@ export const observeResearchEntry =
                 windowEndAt: selection.windowEndAt,
                 admissionObservedAt: context.observedAt,
                 admissionExpiresAt: utcInstantFromEpochMillis(context.admissionExpiresAt),
-                sourceWitnessHash: selection.source.witnessSourceHash,
                 baselineHash,
               })
           }).pipe(
@@ -106,26 +118,12 @@ export const observeResearchEntry =
           )
         return yield* observeNativeAlphaEntry(context, (query) =>
           loadAlphaBaseline(
-            {
-              sessionDate: context.sessionDate,
-              symbols: policy.candidateSymbols,
-              noiseAreaSymbols: policy.noiseAreaSymbols,
-              lookbackSessions: policy.trailingBaseline.lookbackSessions,
-              minimumSessions: policy.trailingBaseline.minimumSessions,
-              sourceContract: {
-                provider: 'alpaca',
-                feed: query.feed,
-                sourceTopic: query.sourceTopics.bars,
-                universeId: query.universeId,
-              },
-            },
+            makeIntradayAlphaTrailingBaselineQuery(policy, context.sessionDate, query),
             context.observedAt,
           ).pipe(
             Effect.map((source) => {
               selected = { source, windowEndAt: query.rangeEndAt }
-              return 'preparationHash' in source
-                ? source.payload.acquisition.trailingBaseline
-                : source.payload.trailingBaseline
+              return selectedAlphaBaseline(source)
             }),
             Effect.mapError((cause) =>
               cause.retryable && cause.operation === 'replay-alpha-baseline'

@@ -18,22 +18,62 @@ report command rejects them. Both artifacts publish as one commit- and run-bound
 workload credentials and network policies remain separate. Operator qualification commands need their existing
 explicit target configuration; the research service's scoped database identity is not a financial-report credential.
 
-## Daily shadow sleeves and scorecard
+## Daily paper sleeves and scorecard
 
-`bayn-macro-daily-sleeves` runs weekdays at 20:20 New York time, after the SIP embargo. Its two containers each
-verify the account ID from their own paper Secret and run only in shadow, capped at $10,000 per sleeve. F4 keeps its
-full allocation because it does not share the intraday account. Only the plan hash, mode and hypothetical order count
-are logged. The private receipts volume retains the latest complete JSON per sleeve; each writer publishes its file
-atomically.
+`bayn-daily-sleeves` is a dedicated `RestateDeployment` running `dist/restate-daily-sleeves-server.js` from the
+`bayn-research` image alias selected by the Bayn Kargo Stage. It serves the `BaynDailySleeves` Restate Virtual Object:
+`daily` owns planning and scorecards, while `macro-canary` and `macro-core` independently own opening dispatch and
+execution observations. It durably stores receipts, submission journals and scorecard JSON in Restate state
+(without any CronJobs or RBD PVC), and self-schedules weekdays at 20:20
+`America/New_York` (after the SIP embargo) via idempotent Restate delayed sends (`ensureScheduled` / `runScheduled`).
 
-`bayn-daily-scorecard` is scheduled for 20:35 New York time. It reads the current PAPER intraday audit from the
-TLS-verified PostgreSQL standby and the latest same-day shadow receipts from a read-only mount. Delayed or missing
-sleeve runs are reported as missing evidence, not filled in with stale receipts. This scorecard cannot qualify the
-shared-account strategy or submit orders. The CronJob is suspended until the approved SELECT-only audit identity is
-bound to `bayn-scorecard-db-ro` (keys `username`, `password`, and the verified intraday `account-id`); do not substitute the
-execution database credentials or broker Secret. Both jobs use the research image digest selected by the Bayn Kargo Stage.
-On promotion, Argo reconciles the receipts claim and network policies before the jobs. To stop either schedule,
-suspend that CronJob through GitOps; leave the claim in place so recovery does not discard the last receipts.
+Each daily run executes four durable steps in order:
+1. Standalone F4 (`macro-core`) in `--mode shadow` on Account #2 (`bayn-alpaca-macro-core-auth`) to capture a clean
+   pre-dispatch baseline snapshot before planning the opening orders (preserving an existing clean same-session baseline on
+   retries).
+2. Prepare `O1` (`macro-canary`) for isolated Paper Account #3 (`bayn-alpaca-macro-canary-auth`) with a $10,000
+   budget and empty-book bootstrap.
+3. Prepare promoted Macro V3 (`ALPHA-5A`, coordinated F4+O1) for isolated Paper Account #2
+   (`bayn-alpaca-macro-core-auth`) with a $10,000 budget, empty-book bootstrap and full QQQ eligibility.
+4. Daily scorecard (`runScorecard --postgres`) reading Paper Account #1's intraday audit (`BAYN_AUDIT_ACCOUNT_ID`) from
+   the TLS-verified PostgreSQL standby via the SELECT-only `bayn_audit_ro` login (`bayn-audit-ro-db`) alongside the
+   Restate-persisted sleeve receipts.
+
+The plans retain their prior-close price limits and quantities and schedule an independent durable dispatch for each
+account two seconds after the provider's regular open. During the first minute, the worker verifies the account,
+available inventory, buying power, gross, broker clock and account-wide order occupancy before sending IOC limit orders.
+Dispatch stops at the window deadline or on an uncertain broker write. An acknowledged order can expire with zero fills.
+
+`bayn-daily-sleeves` never mounts `bayn-alpaca-auth` (Account #1) or `bayn-db-app` and verifies incoming Restate
+requests using `RESTATE_REQUEST_IDENTITY_KEYS`. Query current receipts and schedule state via the read-only shared
+handler `POST /BaynDailySleeves/daily/status` on Restate ingress.
+
+The recurring handler arms the following weekday before current-session work. Same-session retries preserve the
+dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
+produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
+
+Startup accepts `ensureScheduled` only when its JSON response confirms `bayn.daily-sleeves-bootstrap.v1` and a valid
+schedule. That acknowledgement is returned after legacy observation recovery and both opening-owner recovery sends
+are durably requested. During a rollout, HTTP 200 from an older registered implementation is retried within the
+existing bounded startup budget; HTTP success alone cannot complete bootstrap. The marker proves compatible
+recovery behavior, not an exact source revision or trading authority.
+
+Before dispatch, the owning Restate object binds the plan hash, account, session, original requests and initial
+positions and schedules read-only execution observations at the regular open plus 10 and 30 minutes and the verified
+close plus 15 minutes. Previously staged opening plans without a verified close retain only the two open-relative
+observations. There are at most three observations, using only PAPER broker GETs with a cancellable 12-second deadline. `filled`
+requires exact order terms, complete quantities, in-limit fill prices in the bound session, matching final positions
+and zero open orders. Terminal unfilled plans are `incomplete`; missing or contradictory evidence is `unresolved`,
+with unknown counts represented as `null`. These observations cannot submit replacement orders or qualify capital.
+
+Daily status resolves each dispatch owner's receipt by exact session and plan hash and exposes
+`latestCanaryExecution` and `latestV3Execution`. Read a retained plan through
+`POST /BaynDailySleeves/daily/paperExecution` with `{ "sleeve": "canary", "planSha256": "<retained hash>" }`
+(use `v3` for Macro V3). Results are archived by sleeve and plan hash. Startup verifies the canonical hashes of legacy
+dispatch receipts and schedules a read-only observation when due; their old `completed` phase is displayed as
+`submitted` until verified. A legacy receipt provides one post-open observation because it lacks a verified close.
+See the [November 30 investigation](../../../docs/bayn/incidents/2026-11-30-performance-and-execution.md) for the
+expired-order regression and release acceptance boundary.
 
 ## Streaming broker delivery
 
@@ -103,7 +143,7 @@ reconciliation and deadline timers retain their specific purpose.
 
 The feed can reach only DNS, the existing egress proxy and Restate ingress 8080. Restate can reach the registered Bayn
 execution endpoint through its existing policy. HMAC authentication remains necessary even inside those network
-boundaries. Torghut's collector, account, credentials, topics and consumer groups are independent.
+boundaries. The shared market-data collector uses the primary provider entitlement through the market-data-only proxy listener. Its Kafka producer identity, topics and consumer groups stay independent of the private broker feed.
 
 The feed is the third member of Bayn's atomic image cohort. The main-only workflow tests and publishes
 `lab/bayn`, `lab/bayn-research` and `lab/bayn-broker-feed` under the same successful source/run receipt, withholding
@@ -138,7 +178,7 @@ source and account key, then proves each old call's source from its retained jou
 Run from `services/bayn`, using the exact deployed source and prior source revisions recorded before rollout:
 
 ```sh
-bun tools/retire-broker-polls.ts \
+bun tools/operations/retire-broker-polls.ts \
   --admin-url <approved-restate-admin-url> \
   --controller-key <configured-broker-identity-sha256> \
   --source-revision <current-deployed-git-sha> \
@@ -674,7 +714,7 @@ trace at Tempo and inspect accepted, failed and sent span counters. Do not resta
 The standalone regression uses the same configuration with only local endpoints and a deliberately rejecting sink:
 
 ```sh
-python3 services/bayn/tools/verify-telemetry-relay.py --binary /path/to/pinned/alloy \
+python3 services/bayn/tools/operations/verify-telemetry-relay.py --binary /path/to/pinned/alloy \
   --config argocd/applications/bayn/telemetry.alloy
 ```
 

@@ -6,7 +6,7 @@ import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.te
 import { PreparedReplayAlphaObservationSchema, ReplayAlphaObservationSchema } from './alpha-report'
 import { IntradayAlphaPhase, intradayAlphaEquityMarketProfile } from '../strategy/intraday-alpha/policy'
 import { decodeExecutionDecisionDocument } from '../shadow-decision-contract'
-import { loadSharedJevProtocol } from '../strategy'
+import { activeStrategyBehaviorHash, loadActiveStrategyProtocol, loadSharedJevProtocol } from '../strategy'
 import { chartProviderFixture } from '../jev/entry-inference.test-support'
 import { makeReplayInferenceBudget } from './inference-timing'
 import { replayTestInstruments } from '../testing/replay-instruments'
@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Effect, FileSystem, Layer, Redacted, Result, Schema } from 'effect'
+import { Clock, Effect, FileSystem, Layer, Redacted, Result, Schema, Stream } from 'effect'
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 import { TestClock } from 'effect/testing'
 
@@ -59,7 +59,8 @@ import { makeReplayInferenceTiming } from './inference-timing'
 import { makeReplayTimeline } from './session'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { writeCompiledReplayCommand } from './replay-cli.test-support'
-import { decodeEquityExecutionTape, EquityExecutionTapeReferenceSchema } from './equity-execution-tape'
+import { readEquityExecutionTape, EquityExecutionTapeReferenceSchema } from './equity-execution-tape'
+import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 
 const durableTest = baynTestPostgresUrl === undefined || baynTestTigerBeetleAddress === undefined ? test.skip : test
 
@@ -278,12 +279,11 @@ durableTest.each([
     const closeMs = openMs + (alphaFixture !== null ? 55_000 : trading ? 40_000 : 60_000)
     const tapeRange = { startAt: new Date(openMs).toISOString(), endAt: new Date(closeMs).toISOString() }
     const fixtureQuotes = new Map(retained.input.snapshot.quotes.map((quote) => [quote.symbol, quote]))
-    const tapeText =
+    const tapeFixture =
       boundary === 'momentum-trading-sip'
-        ? JSON.stringify({
-            schemaVersion: 'bayn.historical-sip-execution-tape.v1',
-            ...tapeRange,
-            events: Array.from({ length: 41 }, (_, second) =>
+        ? equityExecutionTapeFixture(
+            tapeRange,
+            Array.from({ length: 41 }, (_, second) =>
               equityMarketProfile.universe.map((symbol) => {
                 const quote = fixtureQuotes.get(symbol)
                 const mark = symbol === 'AAPL' && second >= 10 ? 1.04 : 1
@@ -298,14 +298,14 @@ durableTest.each([
                 }
               }),
             ).flat(),
-          })
+          )
         : undefined
-    const tapeReference = tapeText === undefined ? undefined : { sha256: sha256(tapeText), ...tapeRange }
+    const tapeReference = tapeFixture?.reference
     const tape =
-      tapeReference === undefined || tapeText === undefined
+      tapeFixture === undefined
         ? undefined
-        : Result.getOrThrow(
-            decodeEquityExecutionTape(tapeText, tapeReference, {
+        : await Effect.runPromise(
+            readEquityExecutionTape(Stream.make(tapeFixture.bytes), tapeFixture.reference, {
               universeId: equityMarketProfile.universeId,
               universeSymbolHash: equityMarketProfile.universeSymbolHash,
               symbols: equityMarketProfile.universe,
@@ -561,6 +561,8 @@ durableTest.each([
         expect(report.initialization.elapsedMs).toBeGreaterThanOrEqual(25)
         expect(report.brokerState.ledger.openingCashMicros).toBe('100000000000')
         expect(report.brokerState.ledger.positions).toEqual([])
+        if (report.schemaVersion === 'bayn.backtest-report.v13')
+          throw new Error('Expected a restorable checkpoint from original replay evidence')
         expect(Result.getOrThrow(canonicalHashV1Result(report.brokerCheckpoint.state))).toBe(
           Result.getOrThrow(canonicalHashV1Result(report.brokerState)),
         )
@@ -686,19 +688,27 @@ durableTest.each([
           const inputPath = `${directory}/input.json`
           const receiptPath = `${directory}/source-receipt.json`
           const outputPath = `${directory}/command-output`
-          const tapePath = `${directory}/execution-tape.json`
+          const tapePath = `${directory}/execution-tape.ndjson.gz`
           const commandPath = trading ? `${directory}/backtest-command.js` : `${import.meta.dir}/../backtest-command.ts`
           const commandRuntime = trading ? Bun.which('node') : process.execPath
           if (commandRuntime === null) throw new Error('Compiled replay acceptance requires the pinned Node runtime')
-          if (trading)
-            yield* writeCompiledReplayCommand(commandPath, undefined, alphaFixture === null ? undefined : build)
+          if (trading) {
+            const activeBuild = {
+              ...rootBuild,
+              strategyBehaviorHash: activeStrategyBehaviorHash,
+              strategyParameterHash: Result.getOrThrow(
+                canonicalHashV1Result(Result.getOrThrow(loadActiveStrategyProtocol())),
+              ),
+            }
+            yield* writeCompiledReplayCommand(commandPath, undefined, alphaFixture === null ? undefined : activeBuild)
+          }
           const receipt = JSON.stringify(prepared.sourceReceipt.value)
           yield* fs.writeFileString(
             inputPath,
             JSON.stringify({ ...prepared.input, replicate: `${prepared.input.replicate}-cli` }),
           )
           yield* fs.writeFileString(receiptPath, receipt)
-          if (tapeText !== undefined) yield* fs.writeFileString(tapePath, tapeText)
+          if (tapeFixture !== undefined) yield* fs.writeFile(tapePath, tapeFixture.bytes)
           const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
           const child = yield* spawner.spawn(
             ChildProcess.make(
@@ -715,7 +725,7 @@ durableTest.each([
                 sha256(receipt),
                 '--output',
                 outputPath,
-                ...(tapeText === undefined ? [] : ['--equity-execution-tape', tapePath]),
+                ...(tapeFixture === undefined ? [] : ['--equity-execution-tape', tapePath]),
               ],
               {
                 env: {

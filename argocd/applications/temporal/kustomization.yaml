@@ -245,8 +245,8 @@ helmCharts:
       elasticsearchTool: false
 images:
 - name: docker.elastic.co/elasticsearch/elasticsearch
-  newTag: 8.19.21
-  digest: sha256:cbf5cd6cfe5532a9c02d510c66d238bf329cd51fe3d57170a2a880aca7d47419
+  newTag: 8.19.26
+  digest: sha256:d71769f4e1145dca3794a04ddcd67e12f1299048b3232025e55feda799904a5d
 - name: mirror.gcr.io/temporalio/admin-tools
   newName: mirror.gcr.io/temporalio/admin-tools
   newTag: 1.32.2
@@ -261,7 +261,7 @@ images:
   digest: sha256:ac3c13eddb4547d830991bb5eee93a5d97140134522b7297fdb2be1fe25ef925
 - name: temporal-worker-runtime
   newName: registry.ide-newton.ts.net/lab/temporal-worker
-  digest: sha256:2d8d32b8684acad289deaa0247dc21e745f5275ad1f1945e9f1cb45b2ae7e2e7
+  digest: sha256:856e87344280d2ba80cd6cdd2daacd1060bcece34d15765576c46c4777eec0d6
 configMapGenerator:
 - name: temporal-cassandra-upgrade-scripts
   files:

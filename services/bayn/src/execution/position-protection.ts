@@ -1,3 +1,10 @@
+import { Result } from 'effect'
+import { getNextSnapshot, setup } from 'xstate'
+
+import { JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
+import { decodeIntradayQuoteRows } from '../market-data/intraday/rows'
+import { compareIntradayInstants } from '../market-data/intraday/time'
+import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { equityClockSession } from '../equity-hours'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
@@ -17,6 +24,8 @@ export const alpacaEntryProtectionMethod = (
 
 export type ProtectionOrderState =
   | { readonly _tag: 'Absent' }
+  | { readonly _tag: 'Overlapping' }
+  | { readonly _tag: 'Orphaned'; readonly intentId: string; readonly bracketOwner: boolean }
   | { readonly _tag: 'Unknown'; readonly intentId: string }
   | { readonly _tag: 'Canceling'; readonly intentId: string }
   | {
@@ -32,65 +41,259 @@ export type ProtectionOrderState =
 export type ProtectedEntryState = { readonly _tag: 'Working'; readonly intentId: string } | { readonly _tag: 'Settled' }
 
 export type PositionProtectionAction =
-  | { readonly _tag: 'Wait'; readonly reason: 'ENTRY_UNFILLED' | 'CANCEL_PENDING' | 'PROTECTED' | 'APPLICATION_ONLY' }
+  | {
+      readonly _tag: 'Wait'
+      readonly reason: 'ENTRY_UNFILLED' | 'CANCEL_PENDING' | 'PROTECTED' | 'APPLICATION_ONLY' | 'IEX_STOP_UNCONFIRMED'
+    }
   | { readonly _tag: 'Recover'; readonly intentId: string }
   | { readonly _tag: 'CancelEntry'; readonly intentId: string }
   | { readonly _tag: 'CancelProtection'; readonly intentId: string }
+  | { readonly _tag: 'ReanchorProtection'; readonly intentId: string }
   | { readonly _tag: 'Arm'; readonly method: 'OCO' | 'STOP_LIMIT'; readonly quantityAtoms: bigint }
   | { readonly _tag: 'Liquidate'; readonly quantityAtoms: bigint }
   | { readonly _tag: 'Block'; readonly reason: 'NEGATIVE_POSITION' | 'UNBOUND_POSITION' }
   | { readonly _tag: 'Complete' }
 
-export const decidePositionProtection = (input: {
+export interface PositionProtectionObservation {
   readonly plan: FundedEntryExitPlan
   readonly entry: ProtectedEntryState
   readonly quantityAtoms: bigint
   readonly protection: ProtectionOrderState
   readonly exitDue: boolean
+  readonly exitTarget?: JevExitTarget
+  readonly fillAnchored?: boolean
   readonly observedAt: string
-}): PositionProtectionAction => {
-  const { plan, entry, protection } = input
-  const quantityAtoms = isShortExitPlan(plan) ? -input.quantityAtoms : input.quantityAtoms
-  if (protection._tag === 'Unknown') return { _tag: 'Recover', intentId: protection.intentId }
-  if (protection._tag === 'Canceling') return { _tag: 'Wait', reason: 'CANCEL_PENDING' }
-  if (entry._tag === 'Working')
-    return quantityAtoms > 0n || input.exitDue
-      ? { _tag: 'CancelEntry', intentId: entry.intentId }
-      : { _tag: 'Wait', reason: 'ENTRY_UNFILLED' }
-  if (quantityAtoms <= 0n)
-    return protection._tag === 'Armed'
-      ? { _tag: 'CancelProtection', intentId: protection.intentId }
-      : quantityAtoms < 0n
-        ? { _tag: 'Block', reason: 'NEGATIVE_POSITION' }
-        : { _tag: 'Complete' }
-  if (quantityAtoms > BigInt(plan.maximumQuantityAtoms)) return { _tag: 'Block', reason: 'UNBOUND_POSITION' }
-  const available = alpacaEntryProtectionMethod(plan.levels.symbol, quantityAtoms, input.observedAt)
-  if (protection._tag === 'Armed') {
-    // A whole-share native parent can retain fractional inventory after a partial fill.
-    // New-order sizing restrictions do not invalidate its already verified children.
-    const methodMatches =
-      protection.method === 'STOP_LIMIT'
-        ? available === 'STOP_LIMIT'
-        : instrumentMarket(plan.levels.symbol) === MarketKind.Equity &&
-          equityClockSession(input.observedAt) === 'regular'
-    const targetMatches =
-      protection.method === 'STOP_LIMIT'
-        ? protection.profitLimitPriceMicros === null
-        : protection.profitLimitPriceMicros === BigInt(plan.levels.profitLimitPriceMicros)
-    const exact =
-      methodMatches &&
-      protection.quantityAtoms === quantityAtoms &&
-      protection.stopPriceMicros === BigInt(plan.levels.stopPriceMicros) &&
-      protection.stopLimitPriceMicros === BigInt(plan.levels.stopLimitPriceMicros) &&
-      targetMatches
-    if (input.exitDue || !exact || available === 'APPLICATION')
-      return { _tag: 'CancelProtection', intentId: protection.intentId }
-    return { _tag: 'Wait', reason: 'PROTECTED' }
-  }
-  if (input.exitDue) return { _tag: 'Liquidate', quantityAtoms }
-  if (available === 'APPLICATION') return { _tag: 'Wait', reason: 'APPLICATION_ONLY' }
-  return { _tag: 'Arm', method: available === 'BRACKET' ? 'OCO' : 'STOP_LIMIT', quantityAtoms }
+  readonly prices?: Pick<
+    FundedEntryExitPlan['levels'],
+    'stopPriceMicros' | 'stopLimitPriceMicros' | 'profitLimitPriceMicros'
+  >
 }
+
+/**
+ * Single-exchange IEX quotes frequently widen one side past stop while Alpaca's already-armed consolidated
+ * STOP_LIMIT/OCO/BRACKET remains valid. Only cancel healthy native broker protection for ProtectiveStop when
+ * non-IEX evidence or the opposite side of the quote also crosses stop (indicating a genuine market break/gap).
+ */
+export const armedNativeProtectionRequiresStopCancellation = (
+  target: JevExitTarget,
+  plan: FundedEntryExitPlan,
+): boolean => {
+  if (target.reason !== JevExitReason.ProtectiveStop) return true
+  const trigger = target.evidence.trigger
+  if (trigger.reason !== JevExitReason.ProtectiveStop) return false
+  if (trigger.manifest['feed'] !== 'iex') return true
+  const decodedQuotes = decodeIntradayQuoteRows(trigger.rows.quotes)
+  if (Result.isFailure(decodedQuotes)) return false
+  const quotes = decodedQuotes.success.filter((row) => row.symbol === plan.levels.symbol)
+  if (quotes.length === 0 || quotes.some((row) => row.feed !== 'iex')) return false
+  let latest = quotes[0]
+  if (latest === undefined) return false
+  for (const row of quotes) {
+    if (compareIntradayInstants(row.event_at, latest.event_at) >= 0) latest = row
+  }
+  const short = isShortExitPlan(plan)
+  const oppositeSize = Number(short ? latest.bid_size : latest.ask_size)
+  if (!Number.isFinite(oppositeSize) || oppositeSize <= 0) return false
+  const oppositePrice = Number(short ? latest.bid_price : latest.ask_price)
+  const oppositeMicros = priceNumberToMicros(oppositePrice, short ? 'bid' : 'ask', short ? 'DOWN' : 'UP')
+  return Result.isSuccess(oppositeMicros) && jevProtectiveStopCrossed(oppositeMicros.success, plan.levels)
+}
+
+type ProtectionEvent =
+  | {
+      readonly type: 'OBSERVE'
+      readonly facts: PositionProtectionObservation
+      readonly exposure: bigint
+      readonly method: ReturnType<typeof alpacaEntryProtectionMethod>
+    }
+  | { readonly type: 'CHECK_LOOKUP'; readonly due: boolean }
+
+const exitRequested = (facts: PositionProtectionObservation): boolean => facts.exitDue || facts.exitTarget !== undefined
+const unconfirmedIexStop = (facts: PositionProtectionObservation): boolean =>
+  !facts.exitDue &&
+  facts.exitTarget !== undefined &&
+  !armedNativeProtectionRequiresStopCancellation(facts.exitTarget, facts.plan)
+
+const coverageMatches = ({
+  facts,
+  exposure,
+  method,
+}: Extract<ProtectionEvent, { readonly type: 'OBSERVE' }>): boolean => {
+  const { protection, plan, prices = plan.levels } = facts
+  if (protection._tag !== 'Armed') return false
+  // A native group can retain fractional inventory after a partial fill even if new orders cannot use it.
+  const methodMatches =
+    protection.method === 'STOP_LIMIT'
+      ? method === 'STOP_LIMIT'
+      : instrumentMarket(plan.levels.symbol) === MarketKind.Equity && equityClockSession(facts.observedAt) === 'regular'
+  return (
+    methodMatches &&
+    protection.quantityAtoms === exposure &&
+    protection.stopPriceMicros === BigInt(prices.stopPriceMicros) &&
+    protection.stopLimitPriceMicros === BigInt(prices.stopLimitPriceMicros) &&
+    protection.profitLimitPriceMicros ===
+      (protection.method === 'STOP_LIMIT' ? null : BigInt(prices.profitLimitPriceMicros))
+  )
+}
+
+const entryTransitions = [
+  { guard: 'shouldCancelEntry', target: 'CancelEntry' },
+  { guard: 'entryWorking', target: 'WaitEntry' },
+] as const
+
+export const positionProtectionMachine = setup({
+  types: { events: {} as ProtectionEvent },
+  guards: {
+    recoveryDue: ({ event }) => event.type === 'CHECK_LOOKUP' && event.due,
+    shouldCancelEntry: ({ event }) =>
+      event.type === 'OBSERVE' &&
+      event.facts.entry._tag === 'Working' &&
+      (event.exposure !== 0n || exitRequested(event.facts)),
+    entryWorking: ({ event }) => event.type === 'OBSERVE' && event.facts.entry._tag === 'Working',
+    reversed: ({ event }) => event.type === 'OBSERVE' && event.exposure < 0n,
+    flat: ({ event }) => event.type === 'OBSERVE' && event.exposure === 0n,
+    flatOrReversed: ({ event }) => event.type === 'OBSERVE' && event.exposure <= 0n,
+    exceedsPlan: ({ event }) =>
+      event.type === 'OBSERVE' && event.exposure > BigInt(event.facts.plan.maximumQuantityAtoms),
+    exitRequested: ({ event }) => event.type === 'OBSERVE' && exitRequested(event.facts),
+    reanchorBracket: ({ event }) => {
+      if (event.type !== 'OBSERVE') return false
+      const { facts, exposure } = event
+      return (
+        facts.fillAnchored === true &&
+        !exitRequested(facts) &&
+        exposure > 0n &&
+        exposure <= BigInt(facts.plan.maximumQuantityAtoms) &&
+        (facts.protection._tag === 'Orphaned'
+          ? facts.protection.bracketOwner
+          : facts.protection._tag === 'Armed' && facts.protection.method === 'BRACKET' && !coverageMatches(event))
+      )
+    },
+    cancelForDriftOrConfirmedExit: ({ event }) =>
+      event.type === 'OBSERVE' &&
+      (!coverageMatches(event) || (exitRequested(event.facts) && !unconfirmedIexStop(event.facts))),
+    unconfirmedIexStop: ({ event }) => event.type === 'OBSERVE' && unconfirmedIexStop(event.facts),
+    applicationOnly: ({ event }) => event.type === 'OBSERVE' && event.method === 'APPLICATION',
+    nativePairAvailable: ({ event }) => event.type === 'OBSERVE' && event.method === 'BRACKET',
+  },
+}).createMachine({
+  id: 'positionProtection',
+  initial: 'Absent',
+  states: {
+    Absent: {
+      on: {
+        OBSERVE: [
+          ...entryTransitions,
+          { guard: 'reversed', target: 'BlockReversed' },
+          { guard: 'flat', target: 'Complete' },
+          { guard: 'exceedsPlan', target: 'BlockUnbound' },
+          { guard: 'exitRequested', target: 'LiquidateResidual' },
+          { guard: 'applicationOnly', target: 'WaitApplication' },
+          { guard: 'nativePairAvailable', target: 'ArmOco' },
+          { target: 'ArmStop' },
+        ],
+      },
+    },
+    Armed: {
+      on: {
+        OBSERVE: [
+          ...entryTransitions,
+          { guard: 'flatOrReversed', target: 'CancelProtection' },
+          { guard: 'exceedsPlan', target: 'BlockUnbound' },
+          { guard: 'reanchorBracket', target: 'ReanchorProtection' },
+          { guard: 'cancelForDriftOrConfirmedExit', target: 'CancelProtection' },
+          { guard: 'unconfirmedIexStop', target: 'WaitIex' },
+          { target: 'WaitProtected' },
+        ],
+      },
+    },
+    Orphaned: {
+      on: {
+        OBSERVE: [
+          ...entryTransitions,
+          { guard: 'reanchorBracket', target: 'ReanchorProtection' },
+          { target: 'CancelProtection' },
+        ],
+      },
+    },
+    Overlapping: { on: { OBSERVE: 'BlockUnbound' } },
+    Unknown: {
+      on: { OBSERVE: 'Recover', CHECK_LOOKUP: [{ guard: 'recoveryDue', target: 'Recover' }, { target: 'WaitCancel' }] },
+    },
+    Canceling: {
+      on: {
+        OBSERVE: 'WaitCancel',
+        CHECK_LOOKUP: [{ guard: 'recoveryDue', target: 'Recover' }, { target: 'WaitCancel' }],
+      },
+    },
+    Recover: { type: 'final' },
+    WaitCancel: { type: 'final' },
+    WaitProtected: { type: 'final' },
+    WaitIex: { type: 'final' },
+    WaitApplication: { type: 'final' },
+    WaitEntry: { type: 'final' },
+    CancelEntry: { type: 'final' },
+    CancelProtection: { type: 'final' },
+    ReanchorProtection: { type: 'final' },
+    ArmOco: { type: 'final' },
+    ArmStop: { type: 'final' },
+    LiquidateResidual: { type: 'final' },
+    BlockReversed: { type: 'final' },
+    BlockUnbound: { type: 'final' },
+    Complete: { type: 'final' },
+  },
+})
+
+export const decidePositionProtection = (facts: PositionProtectionObservation): PositionProtectionAction => {
+  const { plan, protection, entry } = facts
+  const exposure = isShortExitPlan(plan) ? -facts.quantityAtoms : facts.quantityAtoms
+  const current = positionProtectionMachine.resolveState({ value: protection._tag })
+  const next = getNextSnapshot(positionProtectionMachine, current, {
+    type: 'OBSERVE',
+    facts,
+    exposure,
+    method: alpacaEntryProtectionMethod(plan.levels.symbol, exposure, facts.observedAt),
+  })
+  switch (next.value) {
+    case 'Recover':
+      if (protection._tag === 'Unknown') return { _tag: 'Recover', intentId: protection.intentId }
+      break
+    case 'CancelEntry':
+      if (entry._tag === 'Working') return { _tag: 'CancelEntry', intentId: entry.intentId }
+      break
+    case 'CancelProtection':
+    case 'ReanchorProtection':
+      if (protection._tag === 'Armed' || protection._tag === 'Orphaned')
+        return { _tag: next.value, intentId: protection.intentId }
+      break
+    case 'WaitCancel':
+      return { _tag: 'Wait', reason: 'CANCEL_PENDING' }
+    case 'WaitProtected':
+      return { _tag: 'Wait', reason: 'PROTECTED' }
+    case 'WaitIex':
+      return { _tag: 'Wait', reason: 'IEX_STOP_UNCONFIRMED' }
+    case 'WaitApplication':
+      return { _tag: 'Wait', reason: 'APPLICATION_ONLY' }
+    case 'WaitEntry':
+      return { _tag: 'Wait', reason: 'ENTRY_UNFILLED' }
+    case 'ArmOco':
+    case 'ArmStop':
+      return { _tag: 'Arm', method: next.value === 'ArmOco' ? 'OCO' : 'STOP_LIMIT', quantityAtoms: exposure }
+    case 'LiquidateResidual':
+      return { _tag: 'Liquidate', quantityAtoms: exposure }
+    case 'BlockReversed':
+      return { _tag: 'Block', reason: 'NEGATIVE_POSITION' }
+    case 'Complete':
+      return { _tag: 'Complete' }
+  }
+  return { _tag: 'Block', reason: 'UNBOUND_POSITION' }
+}
+
+export const protectionLookupAllowed = (state: 'Unknown' | 'Canceling', due: boolean): boolean =>
+  getNextSnapshot(positionProtectionMachine, positionProtectionMachine.resolveState({ value: state }), {
+    type: 'CHECK_LOOKUP',
+    due,
+  }).matches('Recover')
 
 export const entryBracketProtection = (
   symbol: string,

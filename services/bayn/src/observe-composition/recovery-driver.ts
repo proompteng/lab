@@ -18,7 +18,7 @@ import {
   type CycleRunResult,
 } from '../cycle/runner/model'
 import { cyclePassLogFacts } from '../cycle/runner/pass-decisions'
-import { nextJevEntryWindowDueAt } from './entry-window'
+import { nextEntryWindowReadiness } from './entry-window'
 import {
   decideIdleReconciliationCadence,
   validateCyclePassTimeout,
@@ -878,12 +878,19 @@ const makeRecoveryFirstCycleDriverEffect = (
           accountId: input.accountId,
           authorityGenerationHash: input.authorityGenerationHash,
           executionPolicy: preparation.executionPolicy,
-          nextEntryWindowDueAt: (cycleId) =>
-            nextJevEntryWindowDueAt(
+          nextEntryWindowReadiness: (cycleId, context) =>
+            nextEntryWindowReadiness(
               cycleId,
               strategyTradingProtocol(input.strategy),
-              isIntradayAlphaRuntime(input.strategy) ? 'bayn.intraday-alpha-observation.v2' : undefined,
-            ).pipe(Effect.mapError(decisionBuildError)),
+              context,
+              isIntradayAlphaRuntime(input.strategy) ? input.strategy.definition.parameters : undefined,
+            ).pipe(
+              Effect.mapError((cause) =>
+                cause._tag === 'JevContractError'
+                  ? new CycleDecisionBuildError({ failure: 'contract', message: cause.message, cause })
+                  : decisionBuildError(cause),
+              ),
+            ),
           buildDecision: (cycle) => buildDecision(cycle, reconcileForAdvance, readForPricing),
           buildDecisionEvidence: (document) => verifyDecisionBindingEvidence(input.intradayMarketData, document),
         }

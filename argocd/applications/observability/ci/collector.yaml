@@ -19,6 +19,7 @@ metadata:
     app.kubernetes.io/name: ci-observability
 spec:
   replicas: 1
+  revisionHistoryLimit: 2
   strategy:
     type: Recreate
   selector:
@@ -45,6 +46,38 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: postgres-driver
+          image: docker.io/library/python:3.14.7-alpine@sha256:c6ead215bfd31f1e433d968853b7a769989117115b728874824e6c0a27cb96fc
+          command: [python3, -m, pip, install]
+          args:
+            - --disable-pip-version-check
+            - --no-cache-dir
+            - '--only-binary=:all:'
+            - --require-hashes
+            - --timeout=10
+            - --retries=2
+            - --target=/postgres-driver
+            - --requirement=/app/postgres-requirements.txt
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+              readOnly: true
+            - name: postgres-driver
+              mountPath: /postgres-driver
+            - name: scratch
+              mountPath: /tmp
       containers:
         - name: collector
           image: docker.io/library/python:3.14.7-alpine@sha256:c6ead215bfd31f1e433d968853b7a769989117115b728874824e6c0a27cb96fc
@@ -64,6 +97,15 @@ spec:
               value: "1"
             - name: PYTHONUNBUFFERED
               value: "1"
+            - name: PYTHONPATH
+              value: /postgres-driver
+            - name: CI_AUDIT_DATABASE_URL
+              value: postgresql://ci_audit_writer@agents-db-next-rw.agents.svc.cluster.local:5432/agents?sslmode=verify-full&sslrootcert=/etc/ci-audit-ca/ca.crt
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ci-audit-writer-db
+                  key: password
           resources:
             requests:
               cpu: 50m
@@ -80,6 +122,12 @@ spec:
             httpGet:
               path: /readyz
               port: metrics
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 4
+            failureThreshold: 30
           livenessProbe:
             httpGet:
               path: /healthz
@@ -90,6 +138,14 @@ spec:
               readOnly: true
             - name: data
               mountPath: /data
+            - name: postgres-driver
+              mountPath: /postgres-driver
+              readOnly: true
+            - name: ci-audit-ca
+              mountPath: /etc/ci-audit-ca
+              readOnly: true
+            - name: scratch
+              mountPath: /tmp
       volumes:
         - name: app
           configMap:
@@ -97,6 +153,15 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: ci-observability
+        - name: postgres-driver
+          emptyDir:
+            sizeLimit: 32Mi
+        - name: scratch
+          emptyDir:
+            sizeLimit: 32Mi
+        - name: ci-audit-ca
+          secret:
+            secretName: ci-audit-db-ca
 ---
 apiVersion: v1
 kind: Service

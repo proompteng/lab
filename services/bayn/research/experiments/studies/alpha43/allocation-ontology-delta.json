@@ -1,0 +1,18 @@
+{
+  "changes": [
+    {
+      "description": "Do not multiply prices adjusted for later splits and dividends by original share counts to infer market capitalization. When using an original annual filing's nonaffiliate USD public float instead, label it as public-float yield; require explicit same-period payout legs, and leave omissions missing.",
+      "key": "separate-disclosed-public-float-from-market-cap",
+      "kind": "rule",
+      "searchTerm": "public_float_yield",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/a59b787f02501e057c5920f56a36582ae460e441/services/bayn/research/src/bayn_research/data/alpha43.py",
+        "https://github.com/proompteng/lab/blob/a59b787f02501e057c5920f56a36582ae460e441/services/bayn/research/experiments/reports/alpha43-preregistration.md"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "a59b787f02501e057c5920f56a36582ae460e441",
+  "verificationNote": "The authenticated ALPHA-43 input pack and supplement passed cutoff and roster validation and private object-store checksum readback. Roster and payout unit tests passed. No GPU strategy result or sealed look."
+}

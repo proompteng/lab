@@ -10,6 +10,10 @@ import v41ObserveCutover from '../../migrations/0212_risk_symmetry_observe_cutov
 import v42ObserveCutover from '../../migrations/0216_stop_floor_reward_risk_observe_cutover'
 import v43ObserveCutover from '../../migrations/0218_v43_paper_settlement'
 import v44ObserveCutover from '../../migrations/0221_v44_paper_settlement'
+import v2PaperSettlement from '../../migrations/0229_intraday_alpha_v2_paper_settlement'
+import v3PaperSettlement from '../../migrations/0236_intraday_alpha_v3_paper_settlement'
+import { loadPureEtfPolicy, loadSharedJevProtocol } from '../strategy'
+import { intradayAlphaStrategyIdentity, makeIntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { Authority } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
@@ -20,13 +24,20 @@ import { migrationLoader } from './migrations'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
+const retainedV2 = Result.getOrThrow(
+  intradayAlphaStrategyIdentity(makeIntradayAlphaPolicy(Result.getOrThrow(loadSharedJevProtocol()))),
+)
+const retainedV3 = Result.getOrThrow(intradayAlphaStrategyIdentity(Result.getOrThrow(loadPureEtfPolicy())))
 for (const {
+  behaviorHash = '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
   schemaVersion,
   migrationId,
   effectiveEntryObserveCutover,
   parameterHash,
   protocolHash,
   rejectionMessage,
+  requiresFreshPositionSnapshot = false,
+  freshnessSeconds = 60,
 } of [
   {
     schemaVersion: 'bayn.jev.protocol.v38',
@@ -91,8 +102,31 @@ for (const {
     rejectionMessage:
       'v44 PAPER settlement requires terminal cycles, flat positions, settled orders, fresh exact reconciliation, complete accounting and no unexpired inference claims',
   },
+  {
+    schemaVersion: retainedV2.strategy.parameterSchemaVersion,
+    migrationId: 229,
+    effectiveEntryObserveCutover: v2PaperSettlement,
+    behaviorHash: retainedV2.strategy.behaviorHash,
+    parameterHash: retainedV2.strategy.parameterHash,
+    protocolHash: retainedV2.protocolHash,
+    requiresFreshPositionSnapshot: true,
+    freshnessSeconds: 120,
+    rejectionMessage:
+      'intraday-alpha v2 PAPER settlement requires terminal cycles, flat positions, settled orders, fresh exact reconciliation, complete accounting and no unexpired inference claims',
+  },
+  {
+    schemaVersion: retainedV3.strategy.parameterSchemaVersion,
+    migrationId: 236,
+    effectiveEntryObserveCutover: v3PaperSettlement,
+    behaviorHash: retainedV3.strategy.behaviorHash,
+    parameterHash: retainedV3.strategy.parameterHash,
+    protocolHash: retainedV3.protocolHash,
+    requiresFreshPositionSnapshot: true,
+    freshnessSeconds: 120,
+    rejectionMessage:
+      'intraday-alpha v3 PAPER settlement requires terminal cycles, flat positions, settled orders, fresh exact reconciliation, complete accounting and no unexpired inference claims',
+  },
 ]) {
-  const behaviorHash = '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67'
   const hash = (value: string) => Result.getOrThrow(canonicalHashV1Result({ value }))
 
   const postgres = PgClient.layer({ url: Redacted.make(url), maxConnections: 1 }).pipe(
@@ -131,6 +165,8 @@ for (const {
   END $fixture$`)
     yield* sql`INSERT INTO authority_generations VALUES
     ('current','account','jev',${schemaVersion},${behaviorHash},${parameterHash},${protocolHash})`
+    if (requiresFreshPositionSnapshot)
+      yield* sql`INSERT INTO position_snapshots VALUES ('account',0,clock_timestamp(),'initial-flat')`
   })
 
   const withGuardFixture = <A, E, R>(seed: string, body: Effect.Effect<A, E, R>) =>
@@ -185,6 +221,15 @@ for (const {
   })
 
   const blockers = [
+    ...(requiresFreshPositionSnapshot
+      ? [
+          { name: 'no broker position snapshot', seed: 'DELETE FROM position_snapshots' },
+          {
+            name: 'stale broker position snapshot',
+            seed: `UPDATE position_snapshots SET observed_at=clock_timestamp()-interval '${freshnessSeconds + 1} seconds'`,
+          },
+        ]
+      : []),
     { name: 'nonterminal intent', seed: "INSERT INTO intents VALUES ('intent','PLANNED','account')" },
     ...['PENDING', 'ACTIVE'].map((state) => ({
       name: `${state} cycle`,
@@ -225,7 +270,7 @@ for (const {
     { name: 'null reconciliation time', seed: 'UPDATE reconciliations SET reconciled_at=NULL' },
     {
       name: 'stale reconciliation',
-      seed: "UPDATE reconciliations SET reconciled_at=clock_timestamp()-interval '61 seconds'",
+      seed: `UPDATE reconciliations SET reconciled_at=clock_timestamp()-interval '${freshnessSeconds + 1} seconds'`,
     },
     {
       name: 'future reconciliation',

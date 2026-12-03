@@ -433,7 +433,7 @@ See the [statistical procedure](../../../../docs/bayn/jev-migration-validation.m
 Stored `RESEARCH_EVIDENCE_V5` assessments retain `STATISTICAL_COVERAGE_NOT_ESTABLISHED`, their original bootstrap outputs
 and policy hash. Earlier registration versions retain their original rules. New admission uses the current policy
 identities and extends the immutable attempt history. The private reporting
-command owns current assessment. `tools/jev-acceptance.ts --retained-input` reproduces the retained v5 numerical research
+command owns current assessment. `tools/jev/jev-acceptance.ts --retained-input` reproduces the retained v5 numerical research
 checker and is not a current qualification route.
 
 A complete failed window and an incomplete window retain distinct outcomes. Source calendar evidence must support

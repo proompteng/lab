@@ -1,0 +1,34 @@
+{
+  "experiment_id": "ALPHA-87",
+  "date": "2026-12-03",
+  "git_commit": "0c76ef02f58184c483996dc85c8e27e2f9471275",
+  "compute_target": "colab-nvidia-tesla-t4",
+  "hypothesis": "A hindsight selection ceiling can determine whether fixed signed candidate paths permit both positive higher net and more completed trades than the numerical control.",
+  "universe": ["AAPL", "AMZN", "GOOGL", "INTC", "META", "MSFT", "MU", "NFLX", "NVDA", "TSLA"],
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "holdout_cost_surface": {
+    "development_signed_selection_ceiling": {
+      "development_dates": 5,
+      "date_phase_cells": 10,
+      "candidate_rows": 659,
+      "cost_depth_scenarios": 16,
+      "half_depth_positive_higher_net_and_count_cells_5bp": 3,
+      "half_depth_positive_higher_net_and_count_cells_10bp": 1
+    },
+    "native_rank_diagnostic": {
+      "reproduced_native_selections": 78,
+      "selections_with_supported_alternative": 10,
+      "original_arrival_epochs": 0
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "verdict": "NO_PROMOTION",
+  "artifact_sha256": "369192dc5a3b731fea26e076239c088a5ae9b125d64b952945882b9a6cad733c",
+  "notes": "artifact_sha256 binds the checked-in Markdown report. The signed selection ceiling reuses a numerical development panel and resolves modeled paths only. Exact incumbent arrival evidence remains unavailable."
+}

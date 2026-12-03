@@ -1,6 +1,8 @@
+import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { setTimeout as delay } from 'node:timers/promises'
+import { mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -13,7 +15,7 @@ import {
   type Turn,
 } from '@proompteng/codex'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { extractRunnerStatusFromJobPods } from '../server/agents-controller/runner-status'
+import { observeJobRunner } from '../server/agents-controller/runner-status'
 import { RUNNER_STATUS_EVENT, RUNNER_TERMINATION_BYTES } from '../runner-status'
 import { resolveWorkspaceMirrorPath } from '../workspace-cache'
 
@@ -25,12 +27,18 @@ import {
   CodexRunnerTurnError,
   CodexRunnerWorkspaceError,
   DEFAULT_CODEX_BINARY_PATH,
+  describeRunnerError,
   readRunnerWorkspaceTmpfsBytes,
   resolveCodexBinaryPath,
   runCodexAppServerAdapter,
   type CodexAppServerRunnerClient,
   type RunCodexAppServerAdapterOptions,
 } from './codex-app-server'
+
+vi.mock('node:timers/promises', async (importOriginal) => {
+  const timers = await importOriginal<typeof import('node:timers/promises')>()
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) }
+})
 
 it('omits tmpfs usage when the workspace mount is unavailable', async () => {
   expect(await readRunnerWorkspaceTmpfsBytes('/dev/null/not-a-workspace')).toBeUndefined()
@@ -65,13 +73,28 @@ const deferred = <T = void>() => {
   return { promise, resolve, reject }
 }
 
+const makeRunFiles = async (prefix = 'agents-codex-runner-') => {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  onTestFinished(() => rm(dir, { recursive: true, force: true }))
+  return { dir, runPath: join(dir, 'run.json'), statusPath: join(dir, 'status.json'), logPath: join(dir, 'runner.log') }
+}
+
 const NORMALIZED_PROMPT = 'run the normalized Codex adapter contract'
 const runnerEnvKeys = [
+  'AGENT_RUN_NAME',
   'AGENT_RUN_UID', // Unit tests must not write telemetry to the enclosing AgentRun's object.
   'AGENTS_FAKE_CODEX_APP_SERVER_ARTIFACT',
+  'AGENTS_RUNNER_DISK_SCRATCH', // Do not scan the enclosing AgentRun's scratch volumes.
+  'CODEX_AUTH',
   'CODEX_SYSTEM_PROMPT_PATH',
   'CODEX_SYSTEM_PROMPT_EXPECTED_HASH',
   'CODEX_SYSTEM_PROMPT_REQUIRED',
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GIT_ASKPASS',
+  'GIT_TERMINAL_PROMPT',
+  'OTEL_EXPORTER_OTLP_ENDPOINT', // Never export synthetic runs to the enclosing AgentRun's collector.
+  'VCS_TOKEN',
 ]
 const originalRunnerEnv = Object.fromEntries(runnerEnvKeys.map((key) => [key, process.env[key]]))
 
@@ -88,12 +111,130 @@ describe('codex app-server runner adapter', () => {
     }
   })
 
+  it.each([
+    { name: 'VCS without a workspace', vcs: { repository: 'example/repo' }, message: 'adapter.codex.cwd is required' },
+    {
+      name: 'invalid remote',
+      vcs: { repository: 'example/repo', cloneBaseUrl: 'https://url-secret@example.test?query' },
+      cwd: 'checkout',
+      message: 'Invalid VCS clone URL',
+    },
+    {
+      name: 'missing Git auth',
+      vcs: { repository: 'example/repo', mode: 'read-write' },
+      cwd: 'checkout',
+      message: 'Read-write VCS checkout requires Git credentials',
+    },
+    { name: 'workspace is a file', cwd: 'run.json', message: 'is not a directory' },
+  ])('fails $name before starting a client or running Git', async ({ vcs, cwd, message }) => {
+    const { dir, runPath, statusPath } = await makeRunFiles('agents-preflight-')
+    const createClient = vi.fn()
+    const runCommand = vi.fn()
+    await writeFile(runPath, JSON.stringify({ vcs }))
+    await expect(
+      runCodexAppServerAdapter(
+        { provider: 'codex', payloads: { eventFilePath: runPath }, artifacts: { statusPath } },
+        { prompt: NORMALIZED_PROMPT, cwd: cwd ? join(dir, cwd) : undefined },
+        { createClient, runCommand },
+      ),
+    ).rejects.toBeInstanceOf(CodexRunnerWorkspaceError)
+    expect(createClient).not.toHaveBeenCalled()
+    expect(runCommand).not.toHaveBeenCalled()
+    const status = await readFile(statusPath, 'utf8')
+    expect(JSON.parse(status)).toMatchObject({ status: 'failed', error: expect.stringContaining(message) })
+    expect(status).not.toContain('url-secret')
+  })
+
+  it('fails with an actionable error for a checkout with no origin', async () => {
+    const { dir, runPath, statusPath } = await makeRunFiles('agents-preflight-origin-')
+    expect(spawnSync('git', ['init', dir]).status).toBe(0)
+    await writeFile(runPath, JSON.stringify({ vcs: { repository: 'example/repo' } }))
+    const createClient = vi.fn()
+    await expect(
+      runCodexAppServerAdapter(
+        { provider: 'codex', payloads: { eventFilePath: runPath }, artifacts: { statusPath } },
+        { cwd: dir, prompt: NORMALIZED_PROMPT },
+        { createClient },
+      ),
+    ).rejects.toBeInstanceOf(CodexRunnerWorkspaceError)
+    expect(createClient).not.toHaveBeenCalled()
+    expect(JSON.parse(await readFile(statusPath, 'utf8'))).toMatchObject({
+      status: 'failed',
+      error: expect.stringContaining('the workspace must be a valid checkout with an origin remote'),
+    })
+  })
+
+  it('does not fall back to base on head fetch auth failures and redacts Git diagnostics', async () => {
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles('agents-preflight-remote-')
+    await mkdir(join(dir, '.git'))
+    await writeFile(runPath, JSON.stringify({ vcs: { repository: 'example/repo', headBranch: 'feature' } }))
+    const controller = new AbortController()
+    const createClient = vi.fn()
+    const runCommand = vi.fn<NonNullable<RunCodexAppServerAdapterOptions['runCommand']>>(async (_, args) => {
+      const denied = args[0] === 'fetch' && args.at(-1)?.includes('feature')
+      return {
+        exitCode: denied ? 128 : 0,
+        stdout: '',
+        stderr: denied
+          ? '403 https://secret-user:secret-pass@example.test/repo\nAuthorization: Bearer sample-secret'
+          : '',
+      }
+    })
+    const failure = await runCodexAppServerAdapter(
+      { provider: 'codex', payloads: { eventFilePath: runPath }, artifacts: { statusPath, logPath } },
+      { cwd: dir, prompt: NORMALIZED_PROMPT },
+      { createClient, runCommand, abortSignal: controller.signal },
+    ).catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(CodexRunnerWorkspaceError)
+    expect(createClient).not.toHaveBeenCalled()
+    expect(runCommand.mock.calls.map(([, args]) => args[0])).toEqual(['remote', 'fetch', 'fetch'])
+    expect(runCommand).toHaveBeenLastCalledWith(
+      'git',
+      expect.any(Array),
+      expect.objectContaining({
+        signal: controller.signal,
+        timeoutMs: 45_000,
+        env: expect.objectContaining({ GIT_TERMINAL_PROMPT: '0' }),
+      }),
+    )
+    for (const output of [
+      describeRunnerError(failure),
+      await readFile(logPath, 'utf8'),
+      await readFile(statusPath, 'utf8'),
+    ]) {
+      expect(output).toContain('check the remote, branch, and VCS credentials')
+      expect(output).toContain('https://[REDACTED]@example.test/repo')
+      expect(output).not.toMatch(/secret-user|secret-pass|sample-secret/)
+    }
+  })
+
+  it('checks executable and mounted Codex auth before app-server spawn', async () => {
+    const { dir, runPath } = await makeRunFiles('agents-preflight-codex-')
+    await writeFile(runPath, '{}')
+    const spec = { provider: 'codex', payloads: { eventFilePath: runPath } }
+    await expect(
+      runCodexAppServerAdapter(spec, { binaryPath: join(dir, 'missing'), prompt: NORMALIZED_PROMPT }),
+    ).rejects.toMatchObject({
+      operation: 'check-executable',
+      cause: expect.objectContaining({ message: expect.stringContaining('AGENTS_CODEX_BINARY') }),
+    })
+    const authPath = join(dir, 'auth.json')
+    await writeFile(authPath, 'invalid auth JSON with unprefixed-secret')
+    process.env.CODEX_AUTH = authPath
+    const failure = await runCodexAppServerAdapter(spec, {
+      binaryPath: process.execPath,
+      prompt: NORMALIZED_PROMPT,
+    }).catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(CodexRunnerInputError)
+    expect(describeRunnerError(failure)).toContain(`mount a readable Codex auth.json at ${authPath}`)
+    expect(describeRunnerError(failure)).not.toContain('unprefixed-secret')
+  })
+
   it('retains a completed structured log and telemetry when workspace preparation fails', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'runner-failed-log-'))
-    onTestFinished(() => rm(dir, { recursive: true, force: true }))
-    const runPath = join(dir, 'run.json')
-    const logPath = join(dir, 'runner.log')
-    const statusPath = join(dir, 'status.json')
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles('runner-failed-log-')
+    const authPath = join(dir, 'auth.json')
+    await writeFile(authPath, JSON.stringify({ tokens: { access_token: 'fixture' } }))
+    process.env.CODEX_AUTH = authPath
     await writeFile(
       runPath,
       JSON.stringify({ implementation: { text: 'task' }, parameters: { repository: 'proompteng/lab', base: 'main' } }),
@@ -143,16 +284,14 @@ describe('codex app-server runner adapter', () => {
         ],
       },
     })
-    expect(await readFile(logPath, 'utf8')).toContain('checkout unavailable')
+    const log = await readFile(logPath, 'utf8')
+    expect(log).toContain('checkout unavailable')
+    expect(log).toContain('"phase":"git_checkout","outcome":"failed"')
   })
 
   it('keeps long artifact references and Unicode previews within the termination byte limit', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'runner-status-budget-'))
-    onTestFinished(() => rm(dir, { recursive: true, force: true }))
-    const runPath = join(dir, 'run.json')
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles('runner-status-budget-')
     await writeFile(runPath, JSON.stringify({ implementation: { text: 'task' } }))
-    const statusPath = join(dir, 'status.json')
-    const logPath = join(dir, 'runner.log')
     const stdout = vi.spyOn(process.stdout, 'write')
     onTestFinished(() => stdout.mockRestore())
     await runCodexAppServerAdapter(
@@ -200,10 +339,10 @@ describe('codex app-server runner adapter', () => {
       })),
       logs: vi.fn(async () => `${logs}later diagnostic\n`),
     }
-    const retained = await extractRunnerStatusFromJobPods(kube, 'agents', 'job')
+    const { status: retained } = await observeJobRunner(kube, 'agents', 'job')
     expect(retained).toMatchObject({
       status: 'succeeded',
-      telemetry: { state: 'finished' },
+      telemetry: { state: 'finished', trajectory: { commandTotal: 0, commandFailed: 0, inferredTurns: 0 } },
       result: { text: '界'.repeat(256) },
     })
     expect(retained?.artifacts?.outputArtifacts).toHaveLength(3)
@@ -211,6 +350,29 @@ describe('codex app-server runner adapter', () => {
     expect(kube.logs).toHaveBeenCalledWith(
       expect.objectContaining({ pod: 'pod', namespace: 'agents', container: 'agent-runner', limitBytes: 1_048_576 }),
     )
+  })
+
+  it('does not turn a transient steering poll failure into an execution error', async () => {
+    const { runPath, statusPath, logPath } = await makeRunFiles('runner-steering-')
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'task' } }))
+    const list = vi.fn(async () => []).mockRejectedValueOnce(new Error('transient queue timeout'))
+    await expect(
+      runCodexAppServerAdapter(
+        { provider: 'codex', payloads: { eventFilePath: runPath }, artifacts: { logPath, statusPath } },
+        { prompt: 'task' },
+        {
+          steeringTransport: { list, ack: vi.fn() },
+          createClient: () => ({
+            runTurnStream: async () => ({ threadId: 'thread', turnId: 'turn', stream: makeStream() }),
+          }),
+        },
+      ),
+    ).resolves.toBe(0)
+    expect(list).toHaveBeenCalledTimes(2)
+    const { telemetry } = JSON.parse(await readFile(statusPath, 'utf8'))
+    expect(telemetry).toMatchObject({ state: 'finished', errors: 0 })
+    expect(telemetry).not.toHaveProperty('lastError')
+    expect(await readFile(logPath, 'utf8')).not.toMatch(/Steering queue temporarily unavailable|steering_unavailable/)
   })
 
   it('uses an absolute Codex binary path by default for Bun child-process spawning', () => {
@@ -225,9 +387,8 @@ describe('codex app-server runner adapter', () => {
   describe('app-server bootstrap', () => {
     let runPath: string
     beforeEach(async () => {
-      const dir = await mkdtemp(join(tmpdir(), 'agents-codex-bootstrap-'))
-      onTestFinished(() => rm(dir, { recursive: true, force: true }))
-      runPath = join(dir, 'run.json')
+      const files = await makeRunFiles()
+      runPath = files.runPath
       await writeFile(runPath, '{}')
     })
 
@@ -238,7 +399,23 @@ describe('codex app-server runner adapter', () => {
         options,
       )
 
+    const holdRetryBackoff = () => {
+      const started = deferred<number | undefined>()
+      const elapsed = deferred()
+      vi.mocked(delay).mockImplementationOnce(async (ms, value) => {
+        started.resolve(ms)
+        await elapsed.promise
+        return value
+      })
+      onTestFinished(() => {
+        elapsed.resolve()
+        vi.mocked(delay).mockReset()
+      })
+      return { started: started.promise, release: elapsed.resolve }
+    }
+
     it('stops the timed-out child before creating a replacement and starts exactly one turn', async () => {
+      const backoff = holdRetryBackoff()
       const stopStarted = deferred()
       const shutdown = deferred()
       const runUnreadyTurn = vi.fn()
@@ -264,6 +441,9 @@ describe('codex app-server runner adapter', () => {
       expect(createClient).toHaveBeenCalledTimes(1)
       expect(createClient).toHaveBeenCalledWith(expect.objectContaining({ bootstrapTimeoutMs: 123 }))
       shutdown.resolve()
+      expect(await Promise.race([backoff.started, result])).toBe(2_000)
+      expect(createClient).toHaveBeenCalledTimes(1)
+      backoff.release()
 
       await expect(result).resolves.toBe(0)
       expect(createClient).toHaveBeenCalledTimes(2)
@@ -277,6 +457,7 @@ describe('codex app-server runner adapter', () => {
       { description: 'two initialize timeouts', cause: new CodexAppServerBootstrapTimeoutError(123), attempts: 2 },
       { description: 'a non-timeout initialize failure', cause: new Error('initialize request rejected'), attempts: 1 },
     ])('fails after $description without starting a turn', async ({ cause, attempts }) => {
+      const backoff = attempts === 2 ? holdRetryBackoff() : null
       const stop = vi.fn()
       const runTurnStream = vi.fn()
       const createClient = vi.fn(() => ({
@@ -287,7 +468,12 @@ describe('codex app-server runner adapter', () => {
         stop,
       }))
 
-      await expect(run({ createClient })).rejects.toMatchObject({ operation: 'create-client', cause })
+      const result = expect(run({ createClient })).rejects.toMatchObject({ operation: 'create-client', cause })
+      if (backoff) {
+        expect(await Promise.race([backoff.started, result])).toBe(2_000)
+        backoff.release()
+      }
+      await result
       expect(createClient).toHaveBeenCalledTimes(attempts)
       expect(stop).toHaveBeenCalledTimes(attempts)
       expect(runTurnStream).not.toHaveBeenCalled()
@@ -351,10 +537,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('maps run.json and runner adapter config into a Codex app-server turn', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
-    const logPath = join(dir, 'runner.log')
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles()
     const cwd = join(dir, 'lab')
     await writeFile(
       runPath,
@@ -488,9 +671,7 @@ describe('codex app-server runner adapter', () => {
   it.each(['full', 'notLoaded'] as const)(
     'retains the settled continuation result with %s items',
     async (itemsView) => {
-      const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-      const runPath = join(dir, 'run.json')
-      const statusPath = join(dir, 'status.json')
+      const { dir, runPath, statusPath } = await makeRunFiles()
       await writeFile(
         runPath,
         `${JSON.stringify({
@@ -587,9 +768,7 @@ describe('codex app-server runner adapter', () => {
   )
 
   it('fails when an automatic app-server continuation fails before the thread settles', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(
       runPath,
       `${JSON.stringify({
@@ -646,8 +825,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('renders threadConfig string templates from runtime environment before creating the Codex client', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
+    const { runPath } = await makeRunFiles()
     await writeFile(
       runPath,
       `${JSON.stringify({
@@ -732,10 +910,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('runs the deterministic fake app-server binary through the real Codex client protocol', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
-    const logPath = join(dir, 'runner.log')
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles()
     const artifactPath = join(dir, 'smoke', 'result.md')
     await writeFile(
       runPath,
@@ -786,9 +961,49 @@ describe('codex app-server runner adapter', () => {
     })
   })
 
+  it('keeps credentials split across reasoning notifications out of retained logs and stdout', async () => {
+    const { runPath, logPath } = await makeRunFiles()
+    await writeFile(runPath, '{}')
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    onTestFinished(() => stdout.mockRestore())
+    const publishTelemetry = vi.fn(async () => {})
+    const method = 'item/reasoning/summaryTextDelta'
+
+    await expect(
+      runCodexAppServerAdapter(
+        { provider: 'codex', payloads: { eventFilePath: runPath }, artifacts: { logPath } },
+        { prompt: NORMALIZED_PROMPT },
+        {
+          createClient: ({ logger, onNotification }) => ({
+            runTurnStream: async () => {
+              for (const delta of ['https://private-user:private-password', '@github.com/org/repo']) {
+                const params = { threadId: 'thread-1', turnId: 'turn-1', itemId: 'reasoning-1', delta }
+                onNotification?.({ method, params })
+                logger?.('info', 'agent reasoning delta', { method, params })
+              }
+              return { stream: makeStream(), threadId: 'thread-1', turnId: 'turn-1' }
+            },
+          }),
+          publishTelemetry,
+        },
+      ),
+    ).resolves.toBe(0)
+
+    for (const output of [await readFile(logPath, 'utf8'), stdout.mock.calls.map(([line]) => String(line)).join('')]) {
+      expect(output).not.toMatch(/private-user|private-password/)
+      expect(output).toContain('"type":"reasoning","delta":"https://[REDACTED]@github.com/org/repo"')
+      expect(output).toContain(`"method":"${method}"`)
+      expect(output).not.toContain('"params":')
+    }
+    expect(publishTelemetry).toHaveBeenCalledWith(
+      expect.objectContaining({ state: 'finished' }),
+      expect.any(AbortSignal),
+    )
+    expect(JSON.stringify(publishTelemetry.mock.calls)).not.toMatch(/private-user|private-password/)
+  })
+
   it('requires the versioned payload eventFilePath contract', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const statusPath = join(dir, 'status.json')
+    const { statusPath } = await makeRunFiles()
 
     await expect(
       runCodexAppServerAdapter(
@@ -815,9 +1030,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('requires a normalized Codex prompt in the runner contract', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'legacy prompt' } })}\n`, 'utf8')
 
     await expect(
@@ -842,8 +1055,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('reads and hash-checks mounted system prompts from the runner contract', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
+    const { dir, runPath } = await makeRunFiles()
     const systemPromptPath = join(dir, 'system-prompt.txt')
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'run' } })}\n`, 'utf8')
     await writeFile(systemPromptPath, 'mounted system prompt', 'utf8')
@@ -877,8 +1089,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('preserves inline system prompt bytes before validating the controller hash', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
+    const { runPath } = await makeRunFiles()
     const baseInstructions = 'system instructions with newline\n'
     await writeFile(
       runPath,
@@ -915,9 +1126,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('rejects unsupported app-server approval modes before starting Codex', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'run' } })}\n`, 'utf8')
 
     const createClient = vi.fn(() => ({
@@ -945,8 +1154,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('creates a non-VCS cwd before starting Codex app-server', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
+    const { dir, runPath } = await makeRunFiles()
     const cwd = join(dir, 'workspace')
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'check startup' } })}\n`, 'utf8')
 
@@ -1004,12 +1212,12 @@ describe('codex app-server runner adapter', () => {
   it.each(['missing', 'stale', 'invalid', 'escaped', 'current', 'clone failure'] as const)(
     'checks out VCS-backed runs with a %s shared mirror before starting Codex',
     async (mirrorState) => {
-      const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-      onTestFinished(() => rm(dir, { recursive: true, force: true }))
-      const runPath = join(dir, 'run.json')
+      const { dir, runPath } = await makeRunFiles()
       const cwd = join(dir, 'lab')
       const cacheRoot = join(dir, 'shared-cache')
       const mirror = join(cacheRoot, 'git/proompteng/lab.git')
+      process.env.GIT_ASKPASS = process.execPath
+      const slot = `${mirror}.0`
       if (mirrorState !== 'missing') {
         // A ready stamp does not override a stale snapshot, invalid Git repo, or escaped symlink.
         if (mirrorState === 'escaped') {
@@ -1018,7 +1226,8 @@ describe('codex app-server runner adapter', () => {
           await mkdir(join(cacheRoot, 'git/proompteng'), { recursive: true })
           await symlink(outside, mirror)
         } else {
-          await mkdir(mirror, { recursive: true })
+          await mkdir(slot, { recursive: true })
+          await symlink('lab.git.0', mirror)
         }
         const stamp = join(mirror, '.refreshed')
         await writeFile(stamp, '')
@@ -1065,7 +1274,7 @@ describe('codex app-server runner adapter', () => {
               cloneArgs.push(args)
               freshCloneDestination &&= !existsSync(join(cwd, '.git'))
               await mkdir(join(cwd, '.git'), { recursive: true })
-              if (mirrorState === 'clone failure' && args.includes('--reference-if-able')) {
+              if (mirrorState === 'clone failure' && args.includes('--reference')) {
                 return { exitCode: 128, stdout: '', stderr: 'missing alternate object' }
               }
             }
@@ -1088,8 +1297,8 @@ describe('codex app-server runner adapter', () => {
         '--depth=1',
         '--branch',
         'main',
-        '--reference-if-able',
-        mirror,
+        '--reference',
+        mirrorState === 'current' || mirrorState === 'clone failure' ? await realpath(slot) : slot,
         '--dissociate',
         ...normalClone.slice(3),
       ]
@@ -1100,21 +1309,105 @@ describe('codex app-server runner adapter', () => {
             ? [cachedClone, normalClone]
             : [normalClone],
       )
-      expect(commands).toContain('git fetch --prune --depth=1 origin +refs/heads/main:refs/remotes/origin/main')
-      expect(commands).toContain(
-        'git fetch --prune --depth=1 origin +refs/heads/codex/test:refs/remotes/origin/codex/test',
+      expect(commands.filter((command) => command.startsWith('git fetch '))).toEqual(
+        mirrorState === 'current'
+          ? ['git fetch --prune --depth=1 origin +refs/heads/codex/test:refs/remotes/origin/codex/test']
+          : [],
       )
       expect(commands).toContain('git checkout -B codex/test refs/remotes/origin/codex/test')
     },
   )
 
+  it.each([
+    { name: 'warm with a stale upstream tip in the mirror', warm: true, head: 'codex/existing', fetches: 1 },
+    { name: 'cold with an existing head', warm: false, head: 'codex/existing', fetches: 0 },
+    { name: 'cold with a new head', warm: false, head: 'codex/new', fetches: 0 },
+    { name: 'cold with only a symbolic origin/HEAD', warm: false, head: 'HEAD', readOnly: true, fetches: 0 },
+    { name: 'reused checkout with an updated head', warm: false, head: 'codex/existing', reused: true, fetches: 2 },
+    { name: 'reused checkout with a new head', warm: false, head: 'codex/new', reused: true, fetches: 2 },
+  ])('uses authoritative Git refs and an independent checkout when $name', async (testCase) => {
+    const { warm, head, reused, readOnly, fetches } = testCase
+    if (!readOnly) process.env.GIT_ASKPASS = process.execPath
+    const { dir, runPath } = await makeRunFiles('agents-codex-git-')
+    const upstream = join(dir, 'upstream')
+    const cwd = join(dir, 'lab')
+    const cacheRoot = join(dir, 'shared')
+    const mirror = join(cacheRoot, 'git/proompteng/lab.git')
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' }
+    const git = (args: string[], path = dir) =>
+      spawnSync('git', ['-c', `url.file://${upstream}.insteadOf=https://github.com/proompteng/lab.git`, ...args], {
+        cwd: path,
+        env,
+        encoding: 'utf8',
+      })
+    const ok = (args: string[], path?: string) => {
+      const result = git(args, path)
+      expect(result.status, result.stderr).toBe(0)
+      return result.stdout.trim()
+    }
+    ok(['init', '-b', 'main', upstream])
+    ok(['config', 'uploadpack.allowFilter', 'true'], upstream)
+    const commit = async (value: string) => {
+      await writeFile(join(upstream, 'tip.txt'), value)
+      ok(['add', 'tip.txt'], upstream)
+      ok(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', value], upstream)
+      return ok(['rev-parse', 'HEAD'], upstream)
+    }
+    await writeFile(join(upstream, 'stable.txt'), 'present in the mirror')
+    ok(['add', 'stable.txt'], upstream)
+    await commit('old base')
+    if (warm) {
+      await mkdir(join(cacheRoot, 'git/proompteng'), { recursive: true })
+      ok(['clone', '--mirror', upstream, `${mirror}.0`])
+      await writeFile(join(`${mirror}.0`, '.refreshed'), '')
+      await symlink('lab.git.0', mirror)
+    }
+    if (reused) ok(['clone', `file://${upstream}`, cwd])
+    const base = await commit('new base')
+    ok(['switch', '-c', 'codex/existing'], upstream)
+    const existing = await commit('existing head')
+
+    await writeFile(
+      runPath,
+      JSON.stringify({ vcs: { repository: 'proompteng/lab', headBranch: head, writeEnabled: !readOnly } }),
+    )
+    const commands: string[] = []
+    expect(
+      await runCodexAppServerAdapter(
+        { provider: 'codex', payloads: { eventFilePath: runPath } },
+        { cwd, prompt: NORMALIZED_PROMPT },
+        {
+          sharedCachePath: cacheRoot,
+          runCommand: async (command, args, options) => {
+            expect(command).toBe('git')
+            commands.push(args[0])
+            const result = git(args, options?.cwd)
+            return { exitCode: result.status ?? 1, stdout: result.stdout, stderr: result.stderr }
+          },
+          createClient: () => ({
+            runTurnStream: async () => ({ stream: makeStream(), turnId: 'turn-1', threadId: 'thread-1' }),
+          }),
+        },
+      ),
+    ).toBe(0)
+    await rm(`${mirror}.0`, { recursive: true, force: true })
+    expect(existsSync(join(cwd, '.git/objects/info/alternates'))).toBe(false)
+    expect(ok(['rev-parse', 'refs/remotes/origin/main'], cwd)).toBe(base)
+    expect(ok(['rev-parse', 'HEAD'], cwd)).toBe(head === 'codex/existing' ? existing : base)
+    expect(ok(['branch', '--show-current'], cwd)).toBe(readOnly ? '' : head)
+    expect(await readFile(join(cwd, 'tip.txt'), 'utf8')).toBe(head === 'codex/existing' ? 'existing head' : 'new base')
+    expect(ok(['-c', 'protocol.file.allow=never', 'show', 'HEAD:tip.txt'], cwd)).toBe(
+      head === 'codex/existing' ? 'existing head' : 'new base',
+    )
+    expect(ok(['-c', 'protocol.file.allow=never', 'show', 'HEAD:stable.txt'], cwd)).toBe('present in the mirror')
+    expect(commands.filter((command) => command === 'fetch')).toHaveLength(fetches)
+  })
+
   it.each(['hit', 'miss', 'cold', 'timeout', 'already installed'] as const)(
     'bootstraps the memories workspace before turn one on a Bun cache %s',
     async (cacheState) => {
-      const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-      onTestFinished(() => rm(dir, { recursive: true, force: true }))
+      const { dir, runPath, logPath } = await makeRunFiles()
       const cwd = join(dir, 'lab')
-      const runPath = join(dir, 'run.json')
       const cacheRoot = join(dir, 'shared')
       const bunCache = join(cacheRoot, 'bun-cache')
       await mkdir(cacheState === 'cold' ? cacheRoot : bunCache, { recursive: true })
@@ -1127,12 +1420,12 @@ describe('codex app-server runner adapter', () => {
         JSON.stringify({ vcs: { repository: 'proompteng/lab', cloneBaseUrl: 'https://github.com' } }),
       )
 
-      const installs: { args: string[]; cacheDir?: string }[] = []
+      const installs: { args: string[]; cacheDir?: string; timeoutMs?: number }[] = []
       let cachedPackageTarget: string | undefined
       let linkedTmpDir = false
       let installsBeforeClient = -1
       await runCodexAppServerAdapter(
-        { provider: 'codex-runner', payloads: { eventFilePath: runPath } },
+        { provider: 'codex-runner', payloads: { eventFilePath: runPath }, artifacts: { logPath } },
         { cwd, prompt: NORMALIZED_PROMPT },
         {
           sharedCachePath: cacheRoot,
@@ -1143,14 +1436,14 @@ describe('codex app-server runner adapter', () => {
               await writeFile(join(cwd, 'services/memories/package.json'), '{"name":"memories"}')
               if (cacheState === 'already installed') await mkdir(join(cwd, 'node_modules'))
             }
-            if (command === 'timeout') {
+            if (command === 'bun') {
               expect(options?.cwd).toBe(cwd)
               const cacheDir = options?.env?.BUN_INSTALL_CACHE_DIR
               if (cacheDir) {
                 cachedPackageTarget = await readlink(join(cacheDir, 'cached-package'))
                 linkedTmpDir = existsSync(join(cacheDir, '.tmp'))
               }
-              installs.push({ args, cacheDir })
+              installs.push({ args, cacheDir, timeoutMs: options?.timeoutMs })
               const exitCode =
                 cacheState === 'timeout' ? 124 : cacheState === 'miss' && args.includes('--offline') ? 1 : 0
               return { exitCode, stdout: '', stderr: '' }
@@ -1167,7 +1460,6 @@ describe('codex app-server runner adapter', () => {
       )
 
       const install = [
-        'bun',
         'install',
         '--frozen-lockfile',
         '--production',
@@ -1177,10 +1469,11 @@ describe('codex app-server runner adapter', () => {
         'memories',
       ]
       const offline = {
-        args: ['-k', '5s', '20s', ...install, '--offline', '--backend=copyfile'],
+        args: [...install, '--offline', '--backend=copyfile'],
+        timeoutMs: 20_000,
         cacheDir: expect.stringContaining('agents-bun-cache-'),
       }
-      const local = { args: ['-k', '5s', '30s', ...install, '--prefer-offline'] }
+      const local = { args: [...install, '--prefer-offline'], timeoutMs: 30_000 }
       expect(installs).toEqual(
         cacheState === 'already installed'
           ? []
@@ -1196,13 +1489,108 @@ describe('codex app-server runner adapter', () => {
         expect(existsSync(installs[0]?.cacheDir ?? '')).toBe(false)
       }
       expect(installsBeforeClient).toBe(installs.length)
+      const phases = (await readFile(logPath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line).event)
+        .filter((event) => event.type === 'startup_phase')
+      const bunOutcome = {
+        hit: 'shared',
+        miss: 'local',
+        cold: 'local',
+        timeout: 'failed',
+        'already installed': 'skipped',
+      }
+      expect(phases.map(({ phase, outcome }) => [phase, outcome])).toEqual([
+        ['git_checkout', 'origin'],
+        ['bun_bootstrap', bunOutcome[cacheState]],
+        ['app_server_ready', 'ok'],
+        ['first_turn_started', 'ok'],
+      ])
+      for (const { durationMs, elapsedMs } of phases) {
+        expect(durationMs).toBeGreaterThanOrEqual(0)
+        expect(elapsedMs).toBeGreaterThanOrEqual(durationMs)
+      }
     },
   )
 
+  it('copies version-matched shared ox-tools per job without clobbering existing binaries or linking mismatches', async () => {
+    const { dir, runPath, logPath } = await makeRunFiles()
+    const cwd = join(dir, 'lab')
+    const cacheRoot = join(dir, 'shared')
+    const oxSlot = join(cacheRoot, 'ox-tools.0')
+    await mkdir(join(oxSlot, 'node_modules/oxfmt/bin'), { recursive: true })
+    await mkdir(join(oxSlot, 'node_modules/oxlint/bin'), { recursive: true })
+    await writeFile(join(oxSlot, 'node_modules/oxfmt/bin/oxfmt'), '#!/usr/bin/env node\n// shared-oxfmt\n')
+    await writeFile(join(oxSlot, 'node_modules/oxlint/bin/oxlint'), '#!/usr/bin/env node\n// shared-oxlint\n')
+    await writeFile(join(oxSlot, '.key'), '0.48.0 1.63.0\n')
+    await symlink('ox-tools.0', join(cacheRoot, 'ox-tools'))
+    await writeFile(
+      runPath,
+      JSON.stringify({ vcs: { repository: 'proompteng/lab', cloneBaseUrl: 'https://github.com' } }),
+    )
+
+    await runCodexAppServerAdapter(
+      { provider: 'codex-runner', payloads: { eventFilePath: runPath }, artifacts: { logPath } },
+      { cwd, prompt: NORMALIZED_PROMPT },
+      {
+        sharedCachePath: cacheRoot,
+        runCommand: async (command, args) => {
+          if (command === 'git' && args[0] === 'checkout') {
+            await mkdir(join(cwd, 'node_modules/.bin'), { recursive: true })
+            await writeFile(
+              join(cwd, 'bun.lock'),
+              '{"packages":{"oxfmt":["oxfmt@0.48.0"],"oxlint":["oxlint@1.63.0"]}}\n',
+            )
+            await writeFile(join(cwd, 'node_modules/.bin/oxlint'), '#!/usr/bin/env node\n// workspace-local\n')
+          }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+        createClient: () => ({
+          runTurnStream: async () => ({ stream: makeStream(), turnId: 'turn-1', threadId: 'thread-1' }),
+        }),
+      },
+    )
+
+    // Deleting the shared DaemonSet slot must not break the running job's private copy.
+    await rm(oxSlot, { recursive: true, force: true })
+    expect(await readlink(join(cwd, 'node_modules/.bin/oxfmt'))).toBe(
+      join(cwd, 'node_modules/.agents-ox-tools/oxfmt/bin/oxfmt'),
+    )
+    expect(await readFile(join(cwd, 'node_modules/.bin/oxfmt'), 'utf8')).toContain('shared-oxfmt')
+    expect(await readFile(join(cwd, 'node_modules/.bin/oxlint'), 'utf8')).toContain('workspace-local')
+
+    // Mismatched lockfile versions must stay unlinked so bunx resolves the workspace version.
+    const mismatchCwd = join(dir, 'lab-mismatch')
+    await mkdir(join(oxSlot, 'node_modules/oxfmt/bin'), { recursive: true })
+    await writeFile(join(oxSlot, 'node_modules/oxfmt/bin/oxfmt'), '#!/usr/bin/env node\n// shared-oxfmt\n')
+    await writeFile(join(oxSlot, '.key'), '0.48.0 1.63.0\n')
+    await runCodexAppServerAdapter(
+      { provider: 'codex-runner', payloads: { eventFilePath: runPath }, artifacts: { logPath } },
+      { cwd: mismatchCwd, prompt: NORMALIZED_PROMPT },
+      {
+        sharedCachePath: cacheRoot,
+        runCommand: async (command, args) => {
+          if (command === 'git' && args[0] === 'checkout') {
+            await mkdir(mismatchCwd, { recursive: true })
+            await writeFile(
+              join(mismatchCwd, 'bun.lock'),
+              '{"packages":{"oxfmt":["oxfmt@0.49.0"],"oxlint":["oxlint@1.64.0"]}}\n',
+            )
+          }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+        createClient: () => ({
+          runTurnStream: async () => ({ stream: makeStream(), turnId: 'turn-1', threadId: 'thread-1' }),
+        }),
+      },
+    )
+    expect(existsSync(join(mismatchCwd, 'node_modules/.bin/oxfmt'))).toBe(false)
+    expect(existsSync(join(mismatchCwd, 'node_modules/.agents-ox-tools'))).toBe(false)
+  })
+
   it('writes failed status and throws a typed input error when run payload JSON is invalid', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, '{bad-json', 'utf8')
 
     await expect(
@@ -1233,9 +1621,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('categorizes client construction failures and writes failed status', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'start client' } })}\n`, 'utf8')
 
     await expect(
@@ -1264,9 +1650,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('categorizes stream failures and still stops the app-server client', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'fail during stream' } })}\n`, 'utf8')
 
     const stop = vi.fn()
@@ -1309,9 +1693,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('fails the runner when the app-server stream returns a failed final turn', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'final turn fails' } })}\n`, 'utf8')
 
     const stream = async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
@@ -1357,9 +1739,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('classifies artifact upload failures after a successful app-server turn', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'upload artifact' } })}\n`, 'utf8')
 
     const stream = async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
@@ -1406,9 +1786,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('marks app-server interrupted final turns as cancelled without sending a second interrupt', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'server interrupts' } })}\n`, 'utf8')
 
     const interruptTurn = vi.fn().mockResolvedValue(undefined)
@@ -1451,9 +1829,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('interrupts the app-server turn and writes cancelled status when the runner is terminated', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'cancel me' } })}\n`, 'utf8')
 
     const abortController = new AbortController()
@@ -1462,7 +1838,7 @@ describe('codex app-server runner adapter', () => {
     const stop = vi.fn()
     const stream = async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
       streamEntered.resolve()
-      await new Promise<never>(() => undefined)
+      yield await new Promise<StreamDelta>(() => undefined)
       return null
     }
 
@@ -1495,7 +1871,7 @@ describe('codex app-server runner adapter', () => {
     expect(stop).toHaveBeenCalledTimes(1)
     const status = JSON.parse(await readFile(statusPath, 'utf8')) as Record<string, unknown>
     expect(status).toMatchObject({
-      exitCode: 130,
+      exitCode: 143,
       status: 'cancelled',
       threadId: 'thread-cancel',
       turnId: 'turn-cancel',
@@ -1505,9 +1881,7 @@ describe('codex app-server runner adapter', () => {
   })
 
   it('honors cancellation before starting the app-server client', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-runner-'))
-    const runPath = join(dir, 'run.json')
-    const statusPath = join(dir, 'status.json')
+    const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'do not start' } })}\n`, 'utf8')
 
     const abortController = new AbortController()

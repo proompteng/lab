@@ -1,0 +1,161 @@
+{
+  "arms": ["dist_q9_cvar_k4", "dist_q9_dyn_decay_k4", "dist_q9_sleeve4_ortho_k4"],
+  "authority_state": "OBSERVE",
+  "book": {
+    "audit_limits": {
+      "max_beta_error": 1e-10,
+      "max_diagonal_share": 0.1,
+      "max_dollar_error": 1e-10,
+      "max_forecast_vol": 0.10000000000100001,
+      "max_gross": 1.000000000001,
+      "max_macro_beta_error": 1e-10,
+      "max_sector_net": 0.15,
+      "max_unavailable_weight": 0
+    },
+    "cadence_sessions": 10,
+    "certainty_equivalent": "Q50 + 0.25 * (Q90 + Q10 - 2*Q50) - 0.25 * (Q50 - Q05).",
+    "dynamic_gate": "Four staggered tranches, conditioned on SPY volatility and dispersion only.",
+    "execution": "Next open, defer the whole rebalance if any required open is missing, calendar-day borrow.",
+    "freshest_weight_bounds": [0.15, 0.45],
+    "phase_offsets": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    "projection": "ALPHA-58 causal FP64 {1, beta_SPY, beta_MacroV3}, sector net <= 0.15, 10% cap on diagonal risk share and 10% annualized forecast vol, before and after overlap.",
+    "tranche_weight_bounds": [0.1, 0.45],
+    "tranches": 4
+  },
+  "compute": {
+    "accelerator_order": ["H100", "G4", "A100 HIGHMEM", "A100", "L4", "T4 HIGHMEM", "T4"],
+    "chunk_kib": 180,
+    "lease_minutes": 60,
+    "poll_seconds": 60,
+    "precision": "Native BF16 where supported; FP16 with loss scaling on T4; no CPU training fallback.",
+    "result_zip_bytes_exclusive": 450000,
+    "slot_budget_seconds": 3000,
+    "slot_retry_seconds": 90,
+    "step_budget": "Measured warmup throughput, calculated once before scoring.",
+    "target": "Google Colab NVIDIA CUDA",
+    "training_bounds_seconds": [1200, 1920],
+    "training_target_seconds": 1550
+  },
+  "experiment": "ALPHA-63",
+  "features": {
+    "macro": "23 ETF returns and volatility, SPY realized vol, and daily/trailing cross-sectional dispersion.",
+    "normalization": "Same-close stock cross-section, fixed macro scales, explicit missingness.",
+    "return_horizons": [1, 5, 10, 21, 63, 126, 252],
+    "stock": "Returns, summed log overnight and intraday returns, VWAP pressure, upside/downside semivol, Amihud, SPY beta and residual vol, Macro V3 beta, and original quarterly levels and YoY growth."
+  },
+  "hypothesis": "Nine return quantiles and a causal, bounded K4 decay policy improve development net log-growth over equal K4, with a separate peer-orthogonal arm for incremental MetaAllocator lift.",
+  "model": {
+    "architecture": "Scalar variable embeddings gated by stock-local VSN, pre-LN SiLU GRNs, FiLM macro conditioning and masked cross-stock attention.",
+    "attention_layers": 2,
+    "dropout": 0.15,
+    "grn_layers": 4,
+    "head": "Median-centered cumulative positive softplus steps; FP32 monotonic output.",
+    "heads": 8,
+    "parameters": [2000000, 2800000],
+    "quantiles": [0.05, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9, 0.95],
+    "width": 256
+  },
+  "primary": "dist_q9_dyn_decay_k4",
+  "review": {
+    "bootstrap": {
+      "draws": 20000,
+      "mean_block": 20,
+      "seed": 6363
+    },
+    "canonical_gate_names": [
+      "causality",
+      "distinct_trials",
+      "dsr",
+      "ex_top_1",
+      "inverse_vol_20",
+      "marginal_sharpe_lift",
+      "one_day_execution_lag",
+      "pbo",
+      "phase_average",
+      "positive_folds",
+      "rho_B0",
+      "rho_MacroV3",
+      "sharpe_10bp",
+      "sharpe_5bp"
+    ],
+    "canonical_thresholds": {
+      "abs_rho_b0_lt": 0.2,
+      "abs_rho_macro_v3_lt": 0.2,
+      "dsr_min": 0.95,
+      "pbo_lt": 0.25,
+      "positive_test_fraction_min": 0.8,
+      "sharpe_10bp_min": 1.0,
+      "sharpe_5bp_min": 1.1
+    },
+    "costs_bp": [0, 2, 5, 10, 15],
+    "cpcv": {
+      "embargo": 5,
+      "groups": 6,
+      "purge": 20,
+      "splits": 20,
+      "test_groups": 3
+    },
+    "prefix_probes": "3 quartiles and all 20 held-out midpoints; canonical stock perturbation plus independent SPY/ETF, Macro V3 and original filing perturbations.",
+    "rho_alpha50_abs_max": 0.35,
+    "rho_macro_v3_abs_max": 0.2,
+    "shadow": [
+      "B0+MacroV3",
+      "primary alone",
+      "primary + ALPHA-50",
+      "primary + ALPHA-58",
+      "primary + ALPHA-50 + ALPHA-58"
+    ],
+    "turnover_target_multiple": [6, 9]
+  },
+  "schema": "bayn.research.alpha63.preregistration.v1",
+  "source": {
+    "alpha54_market_export_sha256": "2f49f1527c07171fb9c250273cae74cad6b25edfb581f0a832614f8fb2a30def",
+    "conditioning_etfs": [
+      "SPY",
+      "QQQ",
+      "IWM",
+      "SMH",
+      "XLK",
+      "XLF",
+      "XLV",
+      "XLY",
+      "XLC",
+      "XLI",
+      "XLP",
+      "XLE",
+      "XLU",
+      "XLRE",
+      "XLB",
+      "TLT",
+      "IEF",
+      "SHY",
+      "HYG",
+      "LQD",
+      "GLD",
+      "SLV",
+      "USO"
+    ],
+    "crypto_observations": 0,
+    "dev": ["2016-01-04", "2023-12-29"],
+    "sealed_looks": 0,
+    "sec": "Original filing accession, filed date and period, available after one full exchange session.",
+    "sector_manifest_sha256": "ffaa9d30d69d38307f69ec77f07c12cdd82c7407131a110bc3b88421b0f1676e",
+    "stock_count": 138
+  },
+  "training": {
+    "adamw_weight_decay": 0.01,
+    "combination": "Equal mean of all ten quantile surfaces and tranche gates before sizing each arm. The primary and the complete three-arm family are fixed; seeds are not selectable.",
+    "consecutive_decisions": 6,
+    "ema_decay": 0.98,
+    "first_feature_index": 252,
+    "learning_rate": 0.0003,
+    "max_gradient_norm": 1.0,
+    "minimum_label_maturity_gap_sessions": 20,
+    "objective": "Pinball + 9-node quadrature CRPS, minus net next-open log wealth at 5 bp plus empirical CVaR-5% on daily portfolio loss. Warm up 10% then cosine decay. Fit sizing is exact forward with a continuous nullspace-sizing derivative. Arm C adds past ALPHA-50/58 rank decorrelation.",
+    "refit_interval_sessions": 365,
+    "seeds": [42, 217, 441, 809, 1301, 2017, 3023, 4001, 5003, 6011],
+    "trajectory_batch": 2,
+    "walk_forward": "Cold, deterministic expanding-window refits; reuse an identical admitted fit population without using later labels. Labels and the entire portfolio trajectory must lie inside one admitted span.",
+    "warmup_sessions": 555
+  }
+}

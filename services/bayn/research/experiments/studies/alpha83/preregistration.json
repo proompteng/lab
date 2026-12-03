@@ -1,0 +1,56 @@
+{
+  "frozenProtocolSha256": "134b32722e286e0dae58f726d8d8527898455da944e6a419bf4e6cfc44e1dc76",
+  "protocol": {
+    "anchor": {
+      "costStressBpPerSide": 5,
+      "maxDiscountBp": 20,
+      "maxStopBp": 40,
+      "minDiscountBp": 5,
+      "minNetRewardRisk": 1.2,
+      "minStopBp": 15,
+      "rule": "Use previous 15-minute minimum and maximum fresh executable bid, before the decision. Find the maximum cent price that retains at least 1.2 net reward-risk with 5 bp per-side fees and 5 bp additional stop-fill slip. Require the realized modeled ask to remain above the stop floor and within the frozen stop, reward and discount bands.",
+      "stopSlipStressBp": 5,
+      "targetCeilingBp": 60
+    },
+    "arms": {
+      "discount-fixed": "Wait up to 45 seconds after the same delay for a fresh marketable IOC at 10 bp below the decision ask. Derive the same fixed exits at the filled price.",
+      "immediate-fixed": "At the first decision-ready quote after the frozen delay, use ask plus original 10 bp cap, 40 bp stop and 60 bp target.",
+      "pullback-anchored": "Wait the same 45 seconds for a fresh IOC with its cap determined by the past bid range and frozen economic geometry. Keep the original past bid boundaries.",
+      "pullback-matched-fixed": "Take the same anchored-arm candidate entries and waiting window, with fixed 40 bp stop and 60 bp target for the observed entry price."
+    },
+    "data": "Alpaca historical SIP public exchange event time. Reused quote windows from prior studies. New print archives for the evaluation dates. All raw pages hashed and fully exhausted.",
+    "designDates": ["2023-12-18", "2023-12-19", "2023-12-20", "2023-12-21", "2023-12-22"],
+    "evaluationDates": ["2023-12-26", "2023-12-27", "2023-12-28", "2023-12-29"],
+    "execution": {
+      "additionalBpPerSide": [2, 5],
+      "depthFraction": 0.5,
+      "exitGraceSeconds": 30,
+      "fixedStopBp": 40,
+      "fixedTargetBp": 60,
+      "freshMaxMs": 1000,
+      "holdSeconds": 900,
+      "latencyScenariosSeconds": [3, 6],
+      "model": "Each quote or eligible stop print incurs 100ms event availability when forming the 1s grid. A quote-triggered IOC is checked on the next second; no fill at a resting bid or with an unproven queue. A fixed delay arm uses the decision-ready quote. A stop enters a one-second-later stop-limit execution window. Missing exits invalidate the affected results.",
+      "onePosition": true,
+      "perTradeUsd": 2000,
+      "stopLimitCollarBp": 50,
+      "waitSeconds": 45
+    },
+    "falsifier": "The pullback anchor must price every episode on the four evaluation dates, complete at least three trades per date and scenario, record greater positive net P&L than both unmatched controls and the matched fixed control, keep at least 50% of immediate turnover, and have drawdown no worse than the immediate arm for both delay/cost settings. The sample is development only and cannot establish production qualification.",
+    "frozenAt": "2026-12-02T18:53:47.638058+00:00",
+    "hypothesis": "With the directional stream held fixed, waiting for an executable pullback to repair reward-to-risk sustains positive net P&L and meaningful turnover.",
+    "productionRole": "Mechanism disconfirmation only. No saved JEV decisions, no native order replay, no modeled short borrow and no capital or account changes.",
+    "references": ["https://arxiv.org/abs/2611.20348", "https://arxiv.org/abs/2609.18019"],
+    "sealedHoldoutStart": "2024-01-02",
+    "signal": {
+      "decisionCadenceSeconds": 60,
+      "decisionMaxSpreadBp": 5,
+      "lookbackSeconds": 900,
+      "minimumFiveMinuteMoveBp": 15,
+      "minimumFreshPriorSeconds": 720,
+      "warmupSeconds": 1800
+    },
+    "study": "ALPHA-83",
+    "symbols": ["AMD", "INTC", "MU", "NVDA"]
+  }
+}

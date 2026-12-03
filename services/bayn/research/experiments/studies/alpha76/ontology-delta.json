@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "1766b28d48f0326f865a093b745be861ccfcac0b",
+  "referencedTables": [],
+  "verificationNote": "Verified a complete single Nasdaq session, replayed displayed stock orders and executions, and checked the cost decomposition and expiry behavior in six tests.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha76-price-seconds-scale-stock-entry-at-touch",
+      "description": "Require executable-side marks when evaluating seconds-scale stock signals. The ALPHA-76 three-second arm had a small positive average midpoint move and a negative displayed ask-to-bid markout before added fees. Preserve missing exits and distinguish exchange event time from Bayn receive timing.",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/1766b28d48f0326f865a093b745be861ccfcac0b/services/bayn/research/experiments/studies/alpha76/report.md"
+      ]
+    }
+  ]
+}

@@ -5,6 +5,11 @@ catalog. Its links pin each definition and analysis to merged evidence. This cat
 it for execution, readiness, risk, reconciliation, or capital authority. A replay benchmark, catalog tag, or audit
 result cannot authorize an order.
 
+The Agents ontology CronJob does not publish this seed. Migration 0233 defines `public.research_experiments`
+and grants SELECT to `bayn_audit_ro` if the role exists. Use the saved `Bayn: Alpha research experiment ledger`
+analysis after verifying the table and its grants on the registered standby. If it is unavailable, use the
+reviewed [Git ledger](../../../services/bayn/research/experiments/ledger.jsonl).
+
 ## Onboard the standby and mint a token
 
 1. After the [reviewed Bayn GitOps rollout](../../release-automation.md), verify the [cluster identity and context](../../runbooks/galactic-kubernetes-access.md).
@@ -42,7 +47,7 @@ relations or columns, unqualified relations, writes, and mismatched dependency l
 The scratch cluster and files are removed on exit; it never reads a configured Bayn database URL.
 
 ```sh
-bun services/bayn/tools/sync-auto-ontology.ts --mode dry-run
+bun services/bayn/tools/ontology/sync-auto-ontology.ts --mode dry-run
 ```
 
 Dry-run is the default. It prints checked entry counts; it does not read the remote catalog or require credentials.
@@ -50,7 +55,7 @@ For an approved apply, inject `AUTO_ONTOLOGY_API_TOKEN` from the secret manager 
 
 ```sh
 export AUTO_ONTOLOGY_API_URL=https://auto-ontology.ide-newton.ts.net
-bun services/bayn/tools/sync-auto-ontology.ts --mode apply
+bun services/bayn/tools/ontology/sync-auto-ontology.ts --mode apply
 ```
 
 Use the authenticated HTTPS gateway, not the internal backend or MCP port. The sync lists the existing catalog,
@@ -67,7 +72,7 @@ Seed acronym names and `Bayn:` analysis names are reserved keys for this sync. U
 
 ### SQL parameters and limits
 
-All five analyses bind `$1` as the verified account ID (`text`), `$2` as the inclusive start, and `$3` as the exclusive
+All analyses bind `$1` as the verified account ID (`text`), `$2` as the inclusive start, and `$3` as the exclusive
 end (both `timestamptz`). Use driver bind parameters, never interpolation. Use an increasing bounded window and
 America/New_York midnights for a full execution date. Cash fee settlement uses the corresponding half-open range
 of New York economic dates, with `$3` also the posting cutoff. Pass account identity only at query time; never store
@@ -81,10 +86,36 @@ snapshots, not a post-close certification. For the B0 live gate use the [live au
 PDT refers to the legacy research assumption and [FINRA's transition](https://syndication.finra.org/content/understanding-new-intraday-margin-requirements),
 not a live account-capability decision. Auction cutoffs refer to [Alpaca's order contract](https://docs.alpaca.markets/us/reference/getorderforaccount).
 
+### Execution quality through MCP
+
+After migration 0230 reaches the standby, verify both views appear in the Bayn catalog and sync the seed. Use
+`list_custom_analyses` in Auto Ontology MCP to find `Bayn: Daily execution order churn`,
+`Bayn: Daily execution fill slippage`, and `Bayn: Session fill fee drag`.
+Use `check_answerable` and `ask_question` with the `bayn` datasource and the relevant view below. For direct SQL,
+bind the verified live account and an inclusive/exclusive pair of New York midnights. Daily rows cannot answer an
+intraday range.
+
+- `public.execution_order_churn_daily` groups orders by the New York date of their first retained broker update and
+  uses their latest status. This is not an as-of snapshot or a count of cancel requests or actual replacements.
+  An order can be canceled after a partial execution. Zero eligible denominators produce null, not zero.
+- `public.execution_fill_slippage_daily` groups fills by New York execution date and side. Both views separate the
+  intent's strategy and its authority generation's strategy parameter schema version. Unbound fills and orders
+  remain visible with a null strategy. Child orders can inherit the parent intent for attribution, not its price
+  reference. Limit improvement and decision-reference slippage have separate coverage counts and opposite signs.
+  Neither is an observed submit-time arrival quote or the B0 round-trip slippage verdict. After migration 0231,
+  use the saved fill-slippage analysis's signed numerators and benchmark notionals for rollups. For adverse
+  reference slippage, divide the sum of `reference_slippage_micros` by the sum of
+  `reference_benchmark_notional_micros` and multiply by 10,000. A zero denominator is unknown. Do not average
+  grouped basis points or weight them by total executed notional.
+- Fill fee basis points use recorded fill fees and executed notional, in USD micros. A zero recorded fee does not
+  prove an execution incurred no cost. Account-level cash fees have no fill or strategy key in
+  `broker_cash_fee_deltas`; do not allocate them by guess or add them to the fill-level metric. Read the separately
+  saved cash fee settlement analysis for those.
+
 ## AgentRun knowledge deltas
 
 Emit a proposal for review, not a catalog write. Use [knowledge-delta.schema.json](knowledge-delta.schema.json) and
-the matching [TypeScript Effect Schema](../../../services/bayn/tools/auto-ontology-knowledge.ts) (`KnowledgeDelta`
+the matching [TypeScript Effect Schema](../../../services/bayn/tools/ontology/auto-ontology-knowledge.ts) (`KnowledgeDelta`
 with `strictKnowledge`). Each proposal contains the actual 40-character `sourceCommit`, `referencedTables` (all
 analysis relations plus any other relations used to verify the claim; `[]` when none), a short `verificationNote`,
 and one or more changes with `kind: acronym`, `rule` or `analysis`. Include pinned `proompteng/lab` evidence for
@@ -101,6 +132,6 @@ every change. The Effect decoder also checks that analysis references are covere
 To regenerate the JSON Schema after changing the TypeScript contract:
 
 ```sh
-(cd services/bayn && bun -e 'import { knowledgeDeltaJsonSchema } from "./tools/auto-ontology-knowledge"; console.log(JSON.stringify(knowledgeDeltaJsonSchema(), null, 2))') > docs/bayn/ontology/knowledge-delta.schema.json
+(cd services/bayn && bun -e 'import { knowledgeDeltaJsonSchema } from "./tools/ontology/auto-ontology-knowledge"; console.log(JSON.stringify(knowledgeDeltaJsonSchema(), null, 2))') > docs/bayn/ontology/knowledge-delta.schema.json
 bunx oxfmt --write docs/bayn/ontology/knowledge-delta.schema.json
 ```

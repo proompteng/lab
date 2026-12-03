@@ -11,6 +11,7 @@ let
   kubectl = exact.kubectl or pkgs.kubectl;
   yq = exact.yq or pkgs.yq;
   pythonPackages = pkgs.python312Packages;
+  antigravityCli = import ./antigravity-cli.nix { inherit pkgs; };
   openaiCodexCli = import ./openai-codex-cli.nix { inherit pkgs; };
   runnerTools = import ./agentrun-tools.nix { inherit pkgs lib; };
   pstackVersion = "0.9.159";
@@ -239,8 +240,10 @@ let
       ps.pyarrow
       ps.pydantic
       ps.tenacity
-    ]
+    ] ++ runnerTools.baynResearchPackages ps
   );
+
+  runnerUv = runnerTools.baynUv { inherit repoRoot; python = runnerPython; };
 
   natsCliVersion = "0.4.0";
   natsCliArch =
@@ -292,31 +295,50 @@ let
     "@proompteng/temporal-bun-sdk"
   ];
 
+  # Package only the sync CLI's WASM parser and its dependency, not the scripts workspace.
+  # Keep the archive hashes aligned with bun.lock. Zod is already in the Agents runtime.
+  libpgQueryVersion = (lib.importJSON (repoRoot + "/packages/scripts/package.json")).dependencies.libpg-query;
+  libpgQueryArchive = pkgs.fetchurl {
+    url = "https://registry.npmjs.org/libpg-query/-/libpg-query-${libpgQueryVersion}.tgz";
+    hash = "sha512-JHoTTsuDC85VBQj74iUo61+k74dNU/ef/s3nTPnld7wX+jPUq8oNrAPi1g+CNtj0TK8YoRTQn9ROPGN4/RGVsQ==";
+  };
+  pgsqlTypesArchive = pkgs.fetchurl {
+    url = "https://registry.npmjs.org/@pgsql/types/-/types-18.0.0.tgz";
+    hash = "sha512-jtAY4JU7jdVYZ/Vv3zlZqVP+FRWZokyCLKPPCnAApiaJAElpyyiMC3HRiquBu29kSrVs+rkqZD50SUIb/zyEGw==";
+  };
+
   serviceSourcePaths = [
     "charts/agents/crds"
+    "docs/agents/ontology/agents-knowledge.json"
     "packages/agent-contracts"
     "packages/codex"
     "packages/cx-tools"
     "packages/otel"
+    "packages/scripts/src/agents"
     "packages/temporal-bun-sdk"
     "services/agents"
   ];
 
   runnerSourcePaths = [
     "packages/codex"
+    "packages/otel"
     "services/agents/package.json"
     "services/agents/scripts/codex"
     "services/agents/scripts/codex-config-container.toml"
     "services/agents/scripts/apply_patch.py"
-    "services/agents/src/auto-ontology-mcp/config.ts"
-    "services/agents/src/auto-ontology-mcp/contract.ts"
+    "services/agents/src/auto-ontology-mcp"
+    "services/agents/src/colab-mcp/bridge.ts"
+    "services/agents/src/colab-mcp/config.ts"
+    "services/agents/src/memory-mcp/config.ts"
     "services/agents/src/linear-mcp/bridge-auth.ts"
     "services/agents/src/linear-mcp/config.ts"
     "services/agents/src/linear-mcp/contract.ts"
     "services/agents/src/runner"
     "services/agents/src/runner-result.ts"
+    "services/agents/src/runner-redact.ts"
     "services/agents/src/runner-status.ts"
     "services/agents/src/runner-telemetry.ts"
+    "services/agents/src/steering/schema.ts"
     "services/agents/src/workspace-cache.ts"
     "services/agents/src/artifact-storage.ts"
     "services/agents/tsconfig.json"
@@ -356,9 +378,12 @@ let
   runnerBuildCommands = [
     "patchShebangs --build node_modules"
     "bun --cwd=packages/codex run build"
+    "bun --cwd=packages/otel run build"
     ''mkdir -p "$TMPDIR/agents-runner"''
     ''bun build services/agents/scripts/codex/agent-runner.ts --target bun --outfile "$TMPDIR/agents-runner/agent-runner.js"''
     ''bun build services/agents/scripts/codex/auto-ontology-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/auto-ontology-mcp-bridge.js"''
+    ''bun build services/agents/scripts/codex/memory-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/memory-mcp-bridge.js"''
+    ''bun build services/agents/scripts/codex/colab-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/colab-mcp-bridge.js"''
     ''bun build services/agents/scripts/codex/linear-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/linear-mcp-bridge.js"''
     ''bun build services/agents/scripts/codex/fake-app-server.ts --target bun --outfile "$TMPDIR/agents-runner/fake-app-server.js"''
   ];
@@ -407,6 +432,15 @@ let
     cp -R "$TMPDIR/work/services/agents/scripts" "$out/app/services/agents/scripts"
     cp -R "$TMPDIR/work/services/agents/.output" "$out/app/services/agents/.output"
     copyWorkspaceNodeModules "$TMPDIR/work/services/agents/node_modules" "$out/app/services/agents/node_modules"
+
+    syncDir="$out/app/services/agents/scripts/auto-ontology-sync"
+    mkdir -p "$syncDir/node_modules/libpg-query" "$syncDir/node_modules/@pgsql/types"
+    tar -xzf ${libpgQueryArchive} --strip-components=1 -C "$syncDir/node_modules/libpg-query"
+    tar -xzf ${pgsqlTypesArchive} --strip-components=1 -C "$syncDir/node_modules/@pgsql/types"
+    bun build "$TMPDIR/work/packages/scripts/src/agents/sync-auto-ontology-bundle.ts" --target bun \
+      --external libpg-query --external zod --outfile "$syncDir/sync-auto-ontology-bundle.js"
+    bun --no-install "$syncDir/sync-auto-ontology-bundle.js" \
+      --bundle "$TMPDIR/work/docs/agents/ontology/agents-knowledge.json" --mode dry-run
 
     chmod +x \
       "$out/app/services/agents/scripts/agents-shell-entrypoint.sh" \
@@ -463,6 +497,14 @@ let
     "$out/usr/bin/env" --version >/dev/null
   '';
 
+  # uv-managed Python and other manylinux executables request the FHS glibc interpreter.
+  runnerDynamicLinker = pkgs.stdenv.cc.bintools.dynamicLinker;
+  runnerLinkerDir = if pkgs.stdenv.hostPlatform.isx86_64 then "lib64" else "lib";
+  runnerInterpreterCompat = pkgs.runCommand "agentrun-interpreter-compat" { } ''
+    mkdir -p "$out/${runnerLinkerDir}"
+    ln -s ${runnerDynamicLinker} "$out/${runnerLinkerDir}/${builtins.baseNameOf runnerDynamicLinker}"
+  '';
+
   runnerIdentity = pkgs.runCommand "agentrun-fixture-identity" { } ''
     mkdir -p "$out/etc"
     printf 'root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:Disposable fixture:/tmp:/bin/sh\n' > "$out/etc/passwd"
@@ -496,11 +538,14 @@ let
   runnerRuntimeContents = runnerTools.contents ++ [
     runnerAcceptance
     agentsShellInterpreterCompat
+    runnerInterpreterCompat
     runnerIdentity
     applyPatch
     bun
     nodejs
+    antigravityCli
     openaiCodexCli
+    pstackBundle
     pkgs.bash
     pkgs.cacert
     pkgs.coreutils
@@ -509,7 +554,7 @@ let
     pkgs.git
     pkgs.jq
     pkgs.openssh
-    pkgs.uv
+    runnerUv
     runnerPython
   ];
 
@@ -579,6 +624,7 @@ let
       "$out/app/services/agents/scripts/codex" \
       "$out/app/services/agents/scripts" \
       "$out/root/.codex" \
+      "$out/root/.gemini/antigravity-cli" \
       "$out/workspace" \
       "$out/usr/bin" \
       "$out/usr/local/bin"
@@ -587,6 +633,8 @@ let
     cp -R "$TMPDIR/work/packages/codex/dist" "$out/app/node_modules/@proompteng/codex/dist"
     cp "$TMPDIR/agents-runner/agent-runner.js" "$out/app/services/agents/scripts/codex/agent-runner.js"
     cp "$TMPDIR/agents-runner/auto-ontology-mcp-bridge.js" "$out/app/services/agents/scripts/codex/auto-ontology-mcp-bridge.js"
+    cp "$TMPDIR/agents-runner/memory-mcp-bridge.js" "$out/app/services/agents/scripts/codex/memory-mcp-bridge.js"
+    cp "$TMPDIR/agents-runner/colab-mcp-bridge.js" "$out/app/services/agents/scripts/codex/colab-mcp-bridge.js"
     cp "$TMPDIR/agents-runner/linear-mcp-bridge.js" "$out/app/services/agents/scripts/codex/linear-mcp-bridge.js"
     cp "$TMPDIR/agents-runner/fake-app-server.js" "$out/app/services/agents/scripts/codex/fake-app-server.js"
     cp "$TMPDIR/work/services/agents/scripts/codex-config-container.toml" "$out/root/.codex/config.toml"
@@ -610,16 +658,30 @@ let
     #!${pkgs.bash}/bin/bash
     exec ${bun}/bin/bun /app/services/agents/scripts/codex/auto-ontology-mcp-bridge.js "$@"
     EOF
+    cat > "$out/usr/local/bin/agents-memory-mcp-bridge" <<'EOF'
+    #!${pkgs.bash}/bin/bash
+    exec ${bun}/bin/bun /app/services/agents/scripts/codex/memory-mcp-bridge.js "$@"
+    EOF
+    cat > "$out/usr/local/bin/colab-mcp-bridge" <<'EOF'
+    #!${pkgs.bash}/bin/bash
+    exec ${bun}/bin/bun /app/services/agents/scripts/codex/colab-mcp-bridge.js "$@"
+    EOF
+    ln -s ${antigravityCli}/bin/agy "$out/usr/local/bin/agy"
+    ln -s ${antigravityCli}/bin/agy "$out/usr/bin/agy"
     ln -s ${openaiCodexCli}/bin/codex "$out/usr/local/bin/codex"
     ln -s ${openaiCodexCli}/bin/codex "$out/usr/bin/codex"
     ln -s ${runnerPython}/bin/alpaca-mcp-server "$out/usr/local/bin/alpaca-mcp-server"
     chmod +x \
       "$out/usr/local/bin/agent-runner" \
       "$out/usr/local/bin/auto-ontology-mcp-bridge" \
+      "$out/usr/local/bin/agents-memory-mcp-bridge" \
+      "$out/usr/local/bin/colab-mcp-bridge" \
       "$out/usr/local/bin/linear-mcp-bridge" \
       "$out/usr/local/bin/agents-fake-codex-app-server" \
       "$out/app/services/agents/scripts/codex/agent-runner.js" \
       "$out/app/services/agents/scripts/codex/auto-ontology-mcp-bridge.js" \
+      "$out/app/services/agents/scripts/codex/memory-mcp-bridge.js" \
+      "$out/app/services/agents/scripts/codex/colab-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/linear-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/fake-app-server.js"
 
@@ -663,10 +725,13 @@ let
       command = [ "bash" ];
       workingDir = "/workspace";
       extraContents = runnerRuntimeContents;
+      runtimePathPrefix = [ "/usr/local/bin" ];
       env = [
         "WORKSPACE=/workspace"
         "WORKTREE=/workspace/lab"
         "GIT_TERMINAL_PROMPT=0"
+        "AGENTS_AGY_BINARY=/usr/local/bin/agy"
+        "AGY_CLI_DISABLE_AUTO_UPDATE=true"
         "AGENTS_CODEX_BINARY=/usr/local/bin/codex"
         "CODEX_BINARY=/usr/local/bin/codex"
         "BUN_INSTALL=/usr/local"
@@ -679,7 +744,50 @@ let
         "FONTCONFIG_FILE=${runnerTools.fontConfig}"
         "CC=${pkgs.stdenv.cc}/bin/cc"
         "CXX=${pkgs.stdenv.cc}/bin/c++"
+        "LD_LIBRARY_PATH=${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ]}"
       ];
+    };
+
+  # Kind lifecycle smoke uses the real runner with a deterministic app-server,
+  # without the production runner's development toolchain or workspace cache.
+  mkSmokeRunnerImage =
+    import ./bun-workspace-service.nix {
+      inherit
+        pkgs
+        lib
+        repoRoot
+        bun
+        nodejs
+        depsHash
+        installFilters
+        runtimeSourceFilter
+        ;
+      sourcePaths = runnerSourcePaths;
+      depsName = "agents-controller";
+      packageName = "@proompteng/agents-smoke-runner";
+      serviceName = "agents-smoke-runner";
+      dependencyClosure = "bunCache";
+      buildCommands = [
+        "patchShebangs --build node_modules"
+        "bun --cwd=packages/codex run build"
+        ''bun build --target bun --outdir "$TMPDIR/smoke-runner" services/agents/scripts/codex/{agent-runner,fake-app-server}.ts''
+      ];
+      runtimeInstallPhase = ''
+        mkdir -p "$out/app" "$out/workspace" "$out/usr/local/bin"
+        cp "$TMPDIR/smoke-runner/"{agent-runner,fake-app-server}.js "$out/app/"
+
+        cat > "$out/usr/local/bin/agent-runner" <<'EOF'
+        #!/bin/sh
+        exec ${bun}/bin/bun /app/agent-runner.js "$@"
+        EOF
+        cat > "$out/usr/local/bin/agents-fake-codex-app-server" <<'EOF'
+        #!/bin/sh
+        exec ${bun}/bin/bun /app/fake-app-server.js "$@"
+        EOF
+        chmod +x "$out/usr/local/bin/"{agent-runner,agents-fake-codex-app-server}
+      '';
+      command = [ "/usr/local/bin/agent-runner" ];
+      workingDir = "/workspace";
     };
 in
 {
@@ -751,5 +859,7 @@ in
   };
 
   "agents-codex-runner-image" = mkRunnerImage;
+  "agentrun-bayn-uv" = runnerUv;
+  "agents-smoke-runner-image" = mkSmokeRunnerImage;
   "ofz-fixture-tools" = import ./ofz-fixture-tools.nix { inherit pkgs lib runnerTools; };
 }

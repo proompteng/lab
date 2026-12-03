@@ -1,0 +1,17 @@
+{
+  "changes": [
+    {
+      "description": "Historical SIP quote and trade endpoints do not establish original quote\u2013trade ordering and correction availability. Event-time signing coverage is a diagnostic. This source cannot evaluate the exact signed-flow exhaustion rule.",
+      "key": "alpha72-signed-flow-original-ordering-required",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/b4167471184de792893e1996a474b1f3a1f0f22a/services/bayn/research/experiments/studies/alpha72/report.md"
+      ]
+    }
+  ],
+  "referencedTables": [],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "7ff03ddea559147422c0eb2bebf3674567de3309",
+  "verificationNote": "Two independent classifiers agreed in both halves of 64 development windows. An alternate event-time midpoint join exceeded the coverage floor in four of 40 sell-event windows."
+}

@@ -24,12 +24,16 @@ on:
       - '!services/bayn/formal/**'
       - '!services/bayn/**/*.md'
       - '!services/bayn/.gitignore'
+      # Bayn research CI validates experiment evidence separately from image publication.
+      - '!services/bayn/research/experiments/**'
       - '!services/bayn/tools/research-*.ts'
-      - '!services/bayn/tools/test-*.ts'
-      - '!services/bayn/tools/postgres-file-preload.ts'
-      - '!services/bayn/tools/postgres-test-databases.ts'
-      - '!services/bayn/tools/ci-*-timings.json'
-      - '!services/bayn/tools/verify-image-metadata.ts'
+      - '!services/bayn/tools/research/**/research-*.ts'
+      - '!services/bayn/tools/control/test-frozen-control.ts'
+      - '!services/bayn/tools/ci/test-*.ts'
+      - '!services/bayn/tools/ci/postgres-file-preload.ts'
+      - '!services/bayn/tools/ci/postgres-test-databases.ts'
+      - '!services/bayn/tools/ci/ci-*-timings.json'
+      - '!services/bayn/tools/ci/verify-image-metadata.ts'
       - '!services/bayn/scripts/test-streaming-integrations.sh'
       - '!services/bayn/scripts/test_verify_integration_results.py'
       - '!services/bayn/scripts/verify-integration-results.py'
@@ -63,7 +67,8 @@ on:
       - 'flake.nix'
       - 'flake.lock'
       - 'bun.lock'
-      - '**/package.json'
+      # services/bayn/** covers the only non-root workspace in Bayn's Bun install closure.
+      - 'package.json'
       - '.npmrc'
       - 'bunfig.toml'
       - 'patches/**'
@@ -116,7 +121,8 @@ jobs:
     uses: ./.github/workflows/bayn-broker-feed-validation.yml
 
   image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn
@@ -133,7 +139,8 @@ jobs:
     secrets: inherit
 
   research-image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn-research
@@ -149,7 +156,8 @@ jobs:
     secrets: inherit
 
   broker-feed-image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn-broker-feed
@@ -165,13 +173,18 @@ jobs:
     secrets: inherit
 
   publish-cohort:
-    needs: [image, research-image, broker-feed-image]
+    needs: [validation, broker-feed-validation, image, research-image, broker-feed-image]
     runs-on: arc-amd64
     timeout-minutes: 15
     env:
       KARGO_TAG: kargo-sha-${{ github.sha }}-run-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            .github/actions/setup-nix-toolchain
+            packages/scripts/src/bayn
+            packages/scripts/src/shared
       - uses: ./.github/actions/setup-nix-toolchain
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

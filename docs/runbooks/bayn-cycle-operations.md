@@ -16,6 +16,12 @@ Bayn remains fail-closed. A healthy pod, a clear alert, or a terminal cycle does
    ownership, not session readiness. `RECOVERY_ONLY`, `BLOCKED`, `INPUT_UNAVAILABLE`, `EVALUATION_UNAVAILABLE` and
    `DECISION_LAGGING` require investigation; ordinary `ABSTAINING` does not imply a system failure.
 
+For the Pure ETF strategy, distinguish an expired unused-entry lease from a missed signal. The 60-second lease still
+expires on its original deadline. Successor admission reuses the strategy's eligible checkpoint and the fresh broker
+calendar, so `ALREADY_TERMINAL` with `NO_ELIGIBLE_CANDIDATE` can wait until the next checkpoint without creating
+another minute-long attempt. `SIGNAL_WINDOW_OBSERVED` specifically identifies retained consumption. Source arrival
+is verified again when a new decision is built; this admission wait does not defer order, position or mutation recovery.
+
 ## Bounded session-opening verification
 
 Resolve the broker calendar's exact session date and opening instant in `America/New_York`, then convert each
@@ -350,6 +356,12 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynRuntimeDegraded`: inspect `operational`, all `dependencies` (including `cycleRunner`), `autonomousCycleLoop`,
   and the broker read/account-binding facts in `GET /v1/status`. Restore the failed dependency or the existing scoped
   loop; do not bypass OBSERVE or create a replacement scheduler.
+- `CASH_FEES_PENDING`: Alpaca's stream can report cash fees before REST provides the authoritative records.
+  When this is the only blocker, Bayn reports `cycle.condition=WAITING` and `executionSession.condition=BLOCKED`
+  without a cycle-failed or runtime-degraded page. A fresh broker cut with settled fees and exact reconciliation
+  are still required to resume submissions. The execution-window alert still checks readiness for a verified
+  submission window. If the wait persists, inspect the broker observation and the account activities; never
+  bypass the fee gate. A broker-snapshot wait is recorded as `outcome="pending"`, not a failure.
 - `BaynRepeatedEntryExpiry`: inspect the last ten minutes of durable cycle outcomes and their original deadlines.
   This alert observes at least five changes to a replica's latest terminal timestamp while all sampled terminal
   reasons remain `BLOCKED_UNUSED_ENTRY_EXPIRED`, within its current submission window and with fresh projection

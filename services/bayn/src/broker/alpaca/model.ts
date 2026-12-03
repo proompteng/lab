@@ -147,6 +147,11 @@ export enum AssetStatus {
   Inactive = 'inactive',
 }
 
+export enum AssetBorrowStatus {
+  EasyToBorrow = 'easy_to_borrow',
+  HardToBorrow = 'hard_to_borrow',
+}
+
 export type AssetObservationExchange = Exclude<AssetExchange, AssetExchange.Empty>
 
 export enum PositionSide {
@@ -266,6 +271,7 @@ export interface Account {
   readonly buyingPowerMicros: string
   readonly accountBlocked: boolean
   readonly tradingBlocked: boolean
+  readonly transfersBlocked?: boolean
   readonly tradeSuspendedByUser: boolean
   readonly shortingEnabled?: boolean
   readonly observedAt: string
@@ -555,6 +561,7 @@ export const AccountResponseSchema = Schema.Struct({
   crypto_tier: Schema.optionalKey(Schema.NullOr(CryptoFeeTierSchema)),
   account_blocked: Schema.Boolean,
   trading_blocked: Schema.Boolean,
+  transfers_blocked: Schema.optionalKey(Schema.Boolean),
   trade_suspended_by_user: Schema.Boolean,
   shorting_enabled: Schema.optionalKey(Schema.Boolean),
 })
@@ -602,11 +609,16 @@ export const AssetResponseSchema = Schema.Struct({
   fractionable: Schema.Boolean,
   marginable: Schema.optionalKey(Schema.Boolean),
   shortable: Schema.optionalKey(Schema.Boolean),
-  easy_to_borrow: Schema.optionalKey(Schema.Boolean),
+  borrow_status: Schema.optionalKey(Schema.NullOr(Schema.String)),
   min_order_size: Schema.optionalKey(Decimal),
   min_trade_increment: Schema.optionalKey(Decimal),
   price_increment: Schema.optionalKey(Decimal),
   attributes: Schema.optionalKey(Schema.NullOr(Schema.Array(NonEmptyString))),
+})
+
+export const RetainedAssetResponseSchema = Schema.Struct({
+  ...AssetResponseSchema.fields,
+  easy_to_borrow: Schema.optionalKey(Schema.Boolean),
 })
 
 const OrderLeafResponseSchema = Schema.Struct({

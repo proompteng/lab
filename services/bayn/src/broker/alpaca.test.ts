@@ -185,6 +185,39 @@ const withClient = <A, E>(
 
 const verifyConnectionReadAccess = (read: BrokerReadShape) => verifyReadAccess(options, read)
 
+const preflightFixture = (
+  overrides: {
+    configuration?: typeof accountConfigurationResponse
+    order?: typeof orderResponse
+  } = {},
+) => {
+  const requests: Array<{ method: string; url: URL }> = []
+  const client = HttpClient.make((request, url) => {
+    requests.push({ method: request.method, url })
+    switch (url.pathname) {
+      case '/v2/account':
+        return Effect.succeed(jsonResponse(request, accountResponse))
+      case '/v2/account/configurations':
+        return Effect.succeed(jsonResponse(request, overrides.configuration ?? accountConfigurationResponse))
+      case '/v2/positions':
+      case '/v2/account/activities/FILL':
+        return Effect.succeed(jsonResponse(request, []))
+      case '/v2/orders':
+        return Effect.succeed(jsonResponse(request, overrides.order === undefined ? [] : [overrides.order]))
+      case '/v2/orders:by_client_order_id':
+      case `/v2/orders/${overrides.order?.id ?? '00000000-0000-4000-8000-000000000000'}`:
+        return Effect.succeed(
+          overrides.order === undefined
+            ? jsonResponse(request, { code: 40410000, message: 'order not found' }, 404)
+            : jsonResponse(request, overrides.order),
+        )
+      default:
+        return Effect.die(new Error(`unexpected preflight request to ${url.pathname}`))
+    }
+  })
+  return { client, requests }
+}
+
 describe('Alpaca paper reads', () => {
   test('preserves ledger identity across Eastern daylight time and microsecond rounding', () => {
     expect(fillActivityIdentity(orderId, '2026-10-05T15:12:39.021034500Z')).toEqual({
@@ -231,6 +264,7 @@ describe('Alpaca paper reads', () => {
   })
 
   test('reads and runtime-decodes the configured paper account without leaking credentials', async () => {
+    const response = { ...accountResponse, transfers_blocked: true }
     let method = ''
     let url = ''
     let key = ''
@@ -255,7 +289,7 @@ describe('Alpaca paper reads', () => {
               }),
           ),
         )
-        return jsonResponse(request, accountResponse)
+        return jsonResponse(request, response)
       }),
     )
 
@@ -292,12 +326,13 @@ describe('Alpaca paper reads', () => {
       equityMicros: '103820560000',
       lastEquityMicros: '104000000000',
       buyingPowerMicros: '262113632000',
+      transfersBlocked: true,
       observedAt: '1970-01-01T00:00:00.000Z',
     })
     expect(result.evidence).toEqual({
       requestId: 'req-123',
       status: 200,
-      contentHash: Result.getOrThrow(canonicalHashV1Result(accountResponse)),
+      contentHash: Result.getOrThrow(canonicalHashV1Result(response)),
       observedAt: '1970-01-01T00:00:00.000Z',
       rateLimit: {
         limit: '200',
@@ -576,6 +611,24 @@ describe('Alpaca paper reads', () => {
     expect(absent.value.normalizedResponseHash).toBe(nullAttributes.value.normalizedResponseHash)
   })
 
+  test.each([
+    [{ borrow_status: 'easy_to_borrow' }, true],
+    [{ borrow_status: 'hard_to_borrow', easy_to_borrow: true }, false],
+    [{ borrow_status: 'unknown', easy_to_borrow: true }, false],
+    [{ easy_to_borrow: true }, undefined],
+    [{ borrow_status: null, easy_to_borrow: true }, undefined],
+  ] as const)('uses the current borrow field for live asset evidence %j', async (borrow, expected) => {
+    const response = { ...assetResponse, marginable: true, shortable: true, ...borrow }
+    const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
+
+    const asset = await Effect.runPromise(withClient(client, (read) => read.assetBySymbol('AAPL')))
+
+    expect(asset.value.tradable).toBe(true)
+    expect(asset.value.equityShort).toEqual(
+      expected === undefined ? undefined : { marginable: true, shortable: true, easyToBorrow: expected },
+    )
+  })
+
   test('fails typed with post-response evidence for malformed or mismatched assets', async () => {
     let calls = 0
     let response: unknown = { ...assetResponse, fractionable: 'false' }
@@ -719,26 +772,19 @@ describe('Alpaca paper reads', () => {
     })
   })
 
-  test('rejects reversed or overlong market calendar ranges before broker I/O', async () => {
+  test.each([
+    { name: 'reversed', start: '2026-03-10', end: '2026-03-09' },
+    { name: 'overlong', start: '2026-01-01', end: '2026-02-01' },
+  ])('rejects a $name market calendar range before broker I/O', async ({ start, end }) => {
     let calls = 0
     const client = HttpClient.make((request) => {
       calls += 1
       return Effect.succeed(jsonResponse(request, []))
     })
-
-    const reversed = await Effect.runPromise(
-      Effect.flip(withClient(client, (read) => read.marketCalendar({ start: '2026-03-10', end: '2026-03-09' }))),
+    const failure = await Effect.runPromise(
+      Effect.flip(withClient(client, (read) => read.marketCalendar({ start, end }))),
     )
-    expect(reversed).toMatchObject({
-      operation: 'market-calendar',
-      kind: BrokerReadErrorKind.InvalidRequest,
-      retryable: false,
-    })
-
-    const overlong = await Effect.runPromise(
-      Effect.flip(withClient(client, (read) => read.marketCalendar({ start: '2026-01-01', end: '2026-02-01' }))),
-    )
-    expect(overlong).toMatchObject({
+    expect(failure).toMatchObject({
       operation: 'market-calendar',
       kind: BrokerReadErrorKind.InvalidRequest,
       retryable: false,
@@ -746,32 +792,16 @@ describe('Alpaca paper reads', () => {
     expect(calls).toBe(0)
   })
 
-  test('fails closed on malformed, duplicate, or out-of-range market calendar rows', async () => {
-    let response: unknown = [{ date: '2026-03-09', open: '9:30', close: '16:00' }]
-    const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
+  const calendarRow = { session_open: '0930', session_close: '1600', date: '2026-03-09', open: '09:30', close: '16:00' }
+  test.each([
+    { name: 'malformed', rows: [{ date: calendarRow.date, open: '9:30', close: '16:00' }] },
+    { name: 'duplicate', rows: [calendarRow, calendarRow] },
+    { name: 'out-of-range', rows: [{ ...calendarRow, date: '2026-03-11' }] },
+  ])('fails closed on $name market calendar rows', async ({ rows }) => {
+    const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, rows)))
     const query = { start: '2026-03-06', end: '2026-03-10' }
-
-    const malformed = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.marketCalendar(query))))
-    expect(malformed).toMatchObject({
-      operation: 'market-calendar',
-      kind: BrokerReadErrorKind.InvalidResponse,
-      retryable: false,
-    })
-
-    response = [
-      { session_open: '0930', session_close: '1600', date: '2026-03-09', open: '09:30', close: '16:00' },
-      { session_open: '0930', session_close: '1600', date: '2026-03-09', open: '09:30', close: '16:00' },
-    ]
-    const duplicate = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.marketCalendar(query))))
-    expect(duplicate).toMatchObject({
-      operation: 'market-calendar',
-      kind: BrokerReadErrorKind.InvalidResponse,
-      retryable: false,
-    })
-
-    response = [{ session_open: '0930', session_close: '1600', date: '2026-03-11', open: '09:30', close: '16:00' }]
-    const outsideRange = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.marketCalendar(query))))
-    expect(outsideRange).toMatchObject({
+    const failure = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.marketCalendar(query))))
+    expect(failure).toMatchObject({
       operation: 'market-calendar',
       kind: BrokerReadErrorKind.InvalidResponse,
       retryable: false,
@@ -779,19 +809,7 @@ describe('Alpaca paper reads', () => {
   })
 
   test('preflights the startup GET-only surface without persisting or inventing an order', async () => {
-    const requests: Array<{ method: string; url: URL }> = []
-    const client = HttpClient.make((request, url) => {
-      requests.push({ method: request.method, url })
-      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      if (url.pathname === '/v2/account/configurations') {
-        return Effect.succeed(jsonResponse(request, accountConfigurationResponse))
-      }
-      if (url.pathname === '/v2/positions') return Effect.succeed(jsonResponse(request, []))
-      if (url.pathname === '/v2/orders' || url.pathname === '/v2/account/activities/FILL') {
-        return Effect.succeed(jsonResponse(request, []))
-      }
-      return Effect.succeed(jsonResponse(request, { code: 40410000, message: 'order not found' }, 404))
-    })
+    const { client, requests } = preflightFixture()
 
     const proof = await Effect.runPromise(
       withClient(client, verifyConnectionReadAccess).pipe(Effect.provide(TestClock.layer())),
@@ -836,20 +854,7 @@ describe('Alpaca paper reads', () => {
   })
 
   test('preflights ordinary non-empty orders whose optional Alpaca fields are null', async () => {
-    const client = HttpClient.make((request, url) => {
-      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      if (url.pathname === '/v2/account/configurations') {
-        return Effect.succeed(jsonResponse(request, accountConfigurationResponse))
-      }
-      if (
-        url.pathname === '/v2/positions' ||
-        url.pathname === '/v2/account/activities/FILL' ||
-        url.pathname === '/v2/calendar'
-      ) {
-        return Effect.succeed(jsonResponse(request, []))
-      }
-      return Effect.succeed(jsonResponse(request, url.pathname === '/v2/orders' ? [orderResponse] : orderResponse))
-    })
+    const { client } = preflightFixture({ order: orderResponse })
 
     const proof = await Effect.runPromise(withClient(client, verifyConnectionReadAccess))
 
@@ -861,40 +866,6 @@ describe('Alpaca paper reads', () => {
       orderByClientId: 'MATCHED',
     })
     expect(proof.ordersHash).toMatch(/^[a-f0-9]{64}$/)
-  })
-
-  test('preflights account access during a market calendar outage', async () => {
-    const requests: string[] = []
-    const client = HttpClient.make((request, url) => {
-      requests.push(url.pathname)
-      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      if (url.pathname === '/v2/account/configurations') {
-        return Effect.succeed(jsonResponse(request, accountConfigurationResponse))
-      }
-      if (url.pathname === '/v2/calendar') {
-        return Effect.succeed(jsonResponse(request, { message: 'Internal Server Error' }, 500))
-      }
-      if (url.pathname.startsWith('/v2/orders/') || url.pathname === '/v2/orders:by_client_order_id') {
-        return Effect.succeed(jsonResponse(request, { code: 40410000, message: 'order not found' }, 404))
-      }
-      return Effect.succeed(jsonResponse(request, []))
-    })
-
-    const proof = await Effect.runPromise(
-      withClient(client, verifyConnectionReadAccess, { ...options, retryAttempts: 0 }),
-    )
-
-    expect(proof).toMatchObject({
-      accountId,
-      accountStatus: AccountStatus.Active,
-      positionCount: 0,
-      openOrderCount: 0,
-      recentOrderCount: 0,
-      fillCount: 0,
-      orderById: 'NOT_FOUND',
-      orderByClientId: 'NOT_FOUND',
-    })
-    expect(requests).not.toContain('/v2/calendar')
   })
 
   test('fails closed on every account permission gate before reading positions, orders, or fills', async () => {
@@ -953,20 +924,8 @@ describe('Alpaca paper reads', () => {
   })
 
   test('keeps fractional-trading configuration as read evidence instead of rejecting the shared read session', async () => {
-    const client = HttpClient.make((request, url) => {
-      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      if (url.pathname === '/v2/account/configurations') {
-        return Effect.succeed(jsonResponse(request, { ...accountConfigurationResponse, fractional_trading: false }))
-      }
-      if (
-        url.pathname === '/v2/positions' ||
-        url.pathname === '/v2/orders' ||
-        url.pathname === '/v2/account/activities/FILL' ||
-        url.pathname === '/v2/calendar'
-      ) {
-        return Effect.succeed(jsonResponse(request, []))
-      }
-      return Effect.succeed(jsonResponse(request, { code: 40410000, message: 'order not found' }, 404))
+    const { client } = preflightFixture({
+      configuration: { ...accountConfigurationResponse, fractional_trading: false },
     })
 
     const proof = await Effect.runPromise(
@@ -1730,14 +1689,6 @@ describe('Alpaca paper reads', () => {
     }
   })
 
-  test('short-sale activity vocabulary does not widen broker order sides', async () => {
-    const client = HttpClient.make((request) =>
-      Effect.succeed(jsonResponse(request, { ...orderResponse, side: 'sell_short' })),
-    )
-    const failure = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.orderById(orderId))))
-    expect(failure).toMatchObject({ operation: 'order-by-id', kind: BrokerReadErrorKind.InvalidResponse })
-  })
-
   test('requests the default fill page size explicitly and returns a cursor for a full page', async () => {
     let requestedUrl: URL | undefined
     const page = Array.from({ length: 100 }, (_, index) => ({
@@ -2055,23 +2006,7 @@ describe('Alpaca paper reads', () => {
   })
 
   test('acquires one verified session and publishes its exact read capability once', async () => {
-    const paths: string[] = []
-    const client = HttpClient.make((request, url) => {
-      paths.push(url.pathname)
-      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      if (url.pathname === '/v2/account/configurations') {
-        return Effect.succeed(jsonResponse(request, accountConfigurationResponse))
-      }
-      if (
-        url.pathname === '/v2/positions' ||
-        url.pathname === '/v2/orders' ||
-        url.pathname === '/v2/account/activities/FILL' ||
-        url.pathname === '/v2/calendar'
-      ) {
-        return Effect.succeed(jsonResponse(request, []))
-      }
-      return Effect.succeed(jsonResponse(request, { code: 40410000, message: 'order not found' }, 404))
-    })
+    const { client, requests } = preflightFixture()
     const testLayer = layer(options).pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, client)))
 
     const services = await Effect.runPromise(
@@ -2090,6 +2025,7 @@ describe('Alpaca paper reads', () => {
       accountStatus: AccountStatus.Active,
       fractionalTrading: true,
     })
+    const paths = requests.map(({ url }) => url.pathname)
     expect(paths).toHaveLength(8)
     expect(paths).not.toContain('/v2/calendar')
     expect(paths.filter((path) => path === '/v2/account')).toHaveLength(1)

@@ -3,19 +3,10 @@ import { Result } from 'effect'
 import { Authority } from '../../execution/contracts'
 
 import type { CycleDecisionDocument } from '../../shadow-decision-contract'
-import { TargetPlanStatus } from '../../target-planner/index'
 import type { AutonomousCycle } from '../model'
-import {
-  selectRecoveryFailure,
-  validateDecisionFailure,
-  type CycleRecoveryFailure,
-  type CycleRecoverySelection,
-} from './recovery-model'
-import { cycleCompletionStateForTargetPlan, cycleTerminalReasonForBlockedTargetPlan } from '../recovery-decisions'
+import { validateDecisionFailure, type CycleRecoveryFailure } from './recovery-model'
 
-export { cycleCompletionStateForTargetPlan, cycleTerminalReasonForBlockedTargetPlan } from '../recovery-decisions'
-
-const validateDecisionBinding = (
+export const validateDecisionBinding = (
   cycle: AutonomousCycle,
   document: CycleDecisionDocument,
 ): Result.Result<void, CycleRecoveryFailure> => {
@@ -62,53 +53,4 @@ const validateDecisionBinding = (
         }),
       )
     : Result.succeed(undefined)
-}
-
-export const selectBoundDecision = (
-  cycle: AutonomousCycle,
-  document: CycleDecisionDocument | null | undefined,
-  observedAt: string,
-): Result.Result<CycleRecoverySelection, CycleRecoveryFailure> => {
-  if (document === undefined) return Result.succeed({ action: 'READ_DECISION', cycle })
-  if (document === null) {
-    return Result.fail(
-      selectRecoveryFailure({
-        reason: 'decision-missing',
-        message: 'decision-bound cycle is missing its durable document',
-        facts: {
-          cycleId: cycle.identity.cycleId,
-        },
-      }),
-    )
-  }
-  return Result.flatMap(
-    validateDecisionBinding(cycle, document),
-    (): Result.Result<CycleRecoverySelection, CycleRecoveryFailure> => {
-      switch (document.targetPlan.status) {
-        case TargetPlanStatus.Planned:
-          return document.mode === Authority.Execution
-            ? Result.succeed({ action: 'WAIT', cycle, observedAt })
-            : Result.succeed({
-                action: 'FINISH',
-                cycleId: cycle.identity.cycleId,
-                observedAt,
-                state: cycleCompletionStateForTargetPlan(document.targetPlan.status),
-              })
-        case TargetPlanStatus.NoTrade:
-          return Result.succeed({
-            action: 'FINISH',
-            cycleId: cycle.identity.cycleId,
-            observedAt,
-            state: cycleCompletionStateForTargetPlan(document.targetPlan.status),
-          })
-        case TargetPlanStatus.Blocked:
-          return Result.succeed({
-            action: 'BLOCK',
-            cycleId: cycle.identity.cycleId,
-            observedAt,
-            reason: cycleTerminalReasonForBlockedTargetPlan(document.targetPlan.reason),
-          })
-      }
-    },
-  )
 }

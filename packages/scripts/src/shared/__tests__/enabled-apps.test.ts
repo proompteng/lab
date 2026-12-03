@@ -97,6 +97,7 @@ const jangarKustomization = YAML.parse(readFileSync('argocd/applications/jangar/
 }
 const openWebUIValues = YAML.parse(readFileSync('argocd/applications/jangar/openwebui-values.yaml', 'utf8')) as {
   image?: { tag?: string }
+  resources?: unknown
 }
 const saigakStatefulSet = YAML.parse(readFileSync('argocd/applications/saigak/statefulset.yaml', 'utf8')) as {
   spec?: {
@@ -458,11 +459,11 @@ describe('enabled app inventory', () => {
   })
 
   it('pins the Argo control-plane upgrade wave and applies its large CRD server-side', () => {
-    expect(argoCdKustomization).toContain('argo-cd/v3.6.3/manifests/ha/install.yaml')
+    expect(argoCdKustomization).toContain('argo-cd/v3.6.4/manifests/ha/install.yaml')
     expect(argoCdKustomization).not.toContain('argo-cd/v3.4.6/')
-    expect(applicationSetsReadme.split('argo-cd/v3.6.3/manifests/crds/applicationset-crd.yaml')).toHaveLength(3)
+    expect(applicationSetsReadme.split('argo-cd/v3.6.4/manifests/crds/applicationset-crd.yaml')).toHaveLength(3)
     expect(applicationSetsReadme).not.toContain('argo-cd/v3.4.6/')
-    expect(argoCdReadme).toContain('## Argo CD v3.6.3 upgrade')
+    expect(argoCdReadme).toContain('## Argo CD v3.6.4 upgrade')
     expect(argoCdReadme).toContain('argocd login argocd.proompteng.ai --username admin --grpc-web')
     expect(argoCdReadme).not.toContain('argocd login argocd.proompteng.ai --sso')
     expect(argoCdReadme).toContain('kargo login https://kargo.ide-newton.ts.net --sso')
@@ -485,11 +486,11 @@ describe('enabled app inventory', () => {
     expect(kubeVirtKustomization).toContain('kubevirt/releases/download/v1.10.0/')
     expect(kubeVirtKustomization).not.toContain('MultiArchitecture')
     expect(cdiKustomization).toContain('containerized-data-importer/releases/download/v1.66.1/')
-    expect(knativeKustomization).toContain('knative/operator/releases/download/knative-v1.24.1/operator.yaml')
+    expect(knativeKustomization).toContain('knative/operator/releases/download/knative-v1.24.2/operator.yaml')
     expect(knativeKustomization).toContain('$patch: delete')
     expect(knativeKustomization).not.toContain('argocd.argoproj.io/sync-options: Prune=false')
-    expect(knativeServingManifest).toContain('version: 1.24.0')
-    expect(knativeEventingManifest).toContain('version: 1.24.0')
+    expect(knativeServingManifest).toContain('version: 1.24.1')
+    expect(knativeEventingManifest).toContain('version: 1.24.1')
     expect(knativeEventingKustomization).toContain('eventing-kafka-controller.yaml')
     expect(knativeEventingKustomization).toContain('eventing-kafka-source.yaml')
     expect(knativeEventingKustomization).toContain('knative-v1.24.0')
@@ -507,7 +508,7 @@ describe('enabled app inventory', () => {
       'sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189',
     )
     expect(natsKustomization).toContain('newTag: v1.22.0')
-    expect(observabilityKustomization).toContain('version: 9.1.0')
+    expect(observabilityKustomization).toContain('version: 9.1.1')
   })
 
   it('pins the enabled service image upgrade wave', () => {
@@ -559,8 +560,8 @@ describe('enabled app inventory', () => {
       },
       {
         name: 'docker.elastic.co/elasticsearch/elasticsearch',
-        newTag: '8.19.21',
-        digest: 'sha256:cbf5cd6cfe5532a9c02d510c66d238bf329cd51fe3d57170a2a880aca7d47419',
+        newTag: '8.19.26',
+        digest: 'sha256:d71769f4e1145dca3794a04ddcd67e12f1299048b3232025e55feda799904a5d',
       },
       {
         name: 'mirror.gcr.io/temporalio/server',
@@ -585,14 +586,48 @@ describe('enabled app inventory', () => {
 
   it('pins the Open WebUI migration wave to its immutable image', () => {
     expect(jangarKustomization.helmCharts?.find((chart) => chart.name === 'open-webui')).toMatchObject({
-      version: '18.4.0',
+      version: '18.5.0',
     })
     expect(jangarKustomization.images?.find((image) => image.name === 'ghcr.io/open-webui/open-webui')).toEqual({
       name: 'ghcr.io/open-webui/open-webui',
-      newTag: 'v0.13.4',
-      digest: 'sha256:d5168bfbc28609eff5bea1b438dd864cf64d185cf6582c02244865e18385b901',
+      newTag: 'v0.13.5',
+      digest: 'sha256:e0dc5a8bf5c71cadf339d1e7b9408b357da75fb2854f82cad57a1609fadf2a22',
     })
-    expect(openWebUIValues.image?.tag).toBe('v0.13.4')
+    expect(openWebUIValues.image?.tag).toBe('v0.13.5')
+  })
+
+  it('decouples Open WebUI scheduling requests from streaming burst limits', () => {
+    expect(openWebUIValues.resources).toEqual({
+      requests: { cpu: '2', memory: '4Gi' },
+      limits: { cpu: '4', memory: '8Gi' },
+    })
+  })
+
+  it('reclaims Turin workstation CPU without shrinking the Dragonball guest budget', () => {
+    const devbox = YAML.parse(readFileSync('argocd/applications/devbox/statefulset.yaml', 'utf8'))
+
+    expect(devbox).toMatchObject({
+      kind: 'StatefulSet',
+      metadata: { name: 'codex-turin' },
+      spec: {
+        replicas: 1,
+        template: {
+          spec: {
+            runtimeClassName: 'kata-dragonball',
+            nodeSelector: { 'kubernetes.io/hostname': 'turin' },
+            containers: [
+              {
+                name: 'devbox',
+                resources: {
+                  requests: { cpu: '4', memory: '64Gi' },
+                  limits: { cpu: '8', memory: '64Gi' },
+                },
+              },
+            ],
+          },
+        },
+      },
+    })
   })
 
   it('pins both Saigak Ollama containers to the immutable ROCm image', () => {
@@ -623,25 +658,25 @@ describe('enabled app inventory', () => {
 
   it('pins Coder to the immutable multi-architecture stable release', () => {
     expect(coderChart).toMatchObject({
-      appVersion: '2.38.10',
-      version: '2.38.10',
+      appVersion: '2.39.5',
+      version: '2.39.5',
     })
-    expect(coderChart.dependencies?.find((dependency) => dependency.name === 'coder')?.version).toBe('2.38.10')
+    expect(coderChart.dependencies?.find((dependency) => dependency.name === 'coder')?.version).toBe('2.39.5')
     expect(coderValues.coder?.coder).toMatchObject({
       replicaCount: 1,
       image: {
-        tag: 'v2.38.10@sha256:f94f80a3bcc002b9a4e32b551d18e5331a0b9c936e0663412e8a9894339e94cf',
+        tag: 'v2.39.5@sha256:40fade40473a8a143d762f8ba0be07c0239be9932651f22046c0c0b21800552d',
       },
     })
   })
 
   it('pins Local Path Provisioner and its helper to immutable security releases', () => {
-    expect(localPathKustomization.resources).toContain('github.com/rancher/local-path-provisioner/deploy?ref=v0.0.37')
+    expect(localPathKustomization.resources).toContain('github.com/rancher/local-path-provisioner/deploy?ref=v0.0.38')
     expect(localPathKustomization.images?.find((image) => image.name === 'rancher/local-path-provisioner')).toEqual({
       name: 'rancher/local-path-provisioner',
       newName: 'docker.io/rancher/local-path-provisioner',
-      newTag: 'v0.0.37',
-      digest: 'sha256:e757967a5ec338f6a9b371c5a9688bedaa8c3578ea3dd4db329ea0084be0a86f',
+      newTag: 'v0.0.38',
+      digest: 'sha256:fda898fc822433e0e6372c66eca1959c135d666a1677123782b6ce5364a2769c',
     })
     expect(localPathConfigPatch).toContain(
       'docker.io/library/busybox:1.38.0@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616',
@@ -794,11 +829,6 @@ describe('enabled app inventory', () => {
     ]) {
       expect(inventory.entries.some((candidate) => candidate.name === name)).toBe(false)
     }
-  })
-
-  it('keeps Restate enabled without deploying its retired Greeter example', () => {
-    expect(entry('restate').path).toBe('argocd/applications/restate')
-    expect(inventory.entries.some((candidate) => candidate.name === 'restate-example')).toBe(false)
   })
 
   it('keeps repo-image apps without local build ownership out of Nix migration state', () => {

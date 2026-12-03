@@ -6,7 +6,7 @@ import { JevPurpose } from '../../jev/portfolio'
 import { MutationOperation, type CancelReceipt } from '../../broker/alpaca-mutations/model'
 import { canonicalHashV1Result } from '../../hash'
 
-import { IntentState, RiskOutcome, TerminalOutcome, type Intent, type RiskDecision } from '../contracts'
+import { type Intent, type RiskDecision } from '../contracts'
 import { Sha256Schema as Sha256, strictParseOptions } from '../../schemas'
 import { WriterFence, WriterFenceError } from '../writer-fence'
 import { expiredRiskClockRejection } from '../risk-clock'
@@ -19,6 +19,7 @@ import {
   decideIntentInsert,
   decideIntentTransition,
   decideRiskCommit,
+  decideRiskTransition,
   decodeAuthorityBindingRows,
   decodeStoredIntentRows,
   validateCommitIdentity,
@@ -582,20 +583,22 @@ const insertRiskDecision = (sql: PgClient.PgClient, decision: RiskDecision) =>
   )
 
 const transitionIntent = (sql: PgClient.PgClient, intent: Intent, decision: RiskDecision) => {
-  const approved = decision.outcome === RiskOutcome.Approved
+  const next = decideRiskTransition(intent, decision)
+  if (next === undefined)
+    return Effect.fail(storeError('invariant', 'commit', 'only a planned intent can accept a risk decision'))
   return sql`
     UPDATE intents
     SET
       risk_decision_id = ${decision.decisionId},
-      state = ${approved ? IntentState.Approved : IntentState.Terminal},
-      terminal_outcome = ${approved ? null : TerminalOutcome.Blocked},
+      state = ${next.state},
+      terminal_outcome = ${next.terminalOutcome},
       state_version = state_version + 1,
       updated_at = CASE
         WHEN ${decision.decidedAt}::timestamptz = created_at
           THEN created_at + interval '1 millisecond'
         ELSE ${decision.decidedAt}::timestamptz
       END
-    WHERE intent_id = ${intent.intentId} AND state = ${IntentState.Planned}
+    WHERE intent_id = ${intent.intentId} AND state = ${intent.state}
     RETURNING intent_id
   `.pipe(
     Effect.mapError((cause) => {
@@ -733,7 +736,7 @@ const makeStore = Effect.gen(function* () {
           Effect.flatMap((rows) => decodeStoredEffect('read', rows)),
         ),
       ),
-    beginProtectionCancel: (intentId, brokerOrderId, observedAt, exitTarget) =>
+    beginProtectionCancel: (intentId, brokerOrderId, observedAt, exitTarget, reanchor = false) =>
       runProtectionCancel(
         fence.transaction(
           Effect.gen(function* () {
@@ -745,9 +748,9 @@ const makeStore = Effect.gen(function* () {
           -- The account clock includes measured replay work. Lock acquisition precedes this sample.
           SELECT intent_id, execution_account_commit_now(account_id) AS admitted_at FROM locked_intent
         )
-        INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, exit_target)
+        INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, exit_target, reanchor)
         SELECT i.intent_id, i.account_id, latest.broker_order_id, date_trunc('milliseconds', clock.admitted_at),
-          ${exitTarget === undefined ? null : JSON.stringify(exitTarget)}::jsonb
+          ${exitTarget === undefined ? null : JSON.stringify(exitTarget)}::jsonb, ${reanchor}
         FROM intents i JOIN admission_clock clock USING (intent_id) JOIN LATERAL (
           SELECT o.broker_order_id, o.side, o.status, o.parent_broker_order_id, e.observed_at
           FROM orders o JOIN broker_events e USING (event_id)
@@ -769,6 +772,13 @@ const makeStore = Effect.gen(function* () {
             AND i.symbol = ${exitTarget?.symbols[0] ?? null}
             AND ${exitTarget?.observedAt ?? observedAt}::timestamptz <= ${observedAt}::timestamptz
             AND clock.admitted_at < ${exitTarget?.commitDeadlineAt ?? observedAt}::timestamptz))
+          AND (NOT ${reanchor} OR (${exitTarget === undefined}
+            AND i.state = 'TERMINAL' AND i.protection ->> '_tag' IN ('Bracket','EquityShortBracket')
+            AND latest.parent_broker_order_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
+                AND d.document -> 'orderedIntentIds' ? i.intent_id
+                AND d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v3'
+            )))
           AND latest.status IN ('NEW','PENDING','PARTIALLY_FILLED')
           AND NOT EXISTS (SELECT 1 FROM native_protection_cancel_commands c WHERE c.broker_order_id = latest.broker_order_id
             AND (c.requested_at > clock.admitted_at - interval '5 seconds' OR c.requested_at > latest.observed_at))

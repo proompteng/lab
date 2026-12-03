@@ -15,25 +15,31 @@ type Ingress = Resource & {
     rules: { host: string; http: { paths: { path: string; pathType: string; backend: ServiceBackend }[] } }[]
   }
 }
-type Deployment = Resource & {
+type Workload = Resource & {
   spec: {
     template: {
       metadata: { labels: Record<string, string> }
       spec: {
         automountServiceAccountToken?: boolean
         containers: {
+          name: string
+          image: string
+          command?: string[]
           args?: string[]
           env?: { name: string; value?: string }[]
-          readinessProbe?: { httpGet: { path: string; port: string } }
-          volumeMounts?: { name: string; mountPath: string; readOnly: boolean }[]
+          readinessProbe?: { httpGet?: { path: string; port: string } }
+          volumeMounts?: { name: string; mountPath: string; subPath?: string; readOnly?: boolean }[]
         }[]
-        volumes?: { name: string; configMap: { name: string } }[]
+        volumes?: { name: string; configMap?: { name: string } }[]
       }
     }
   }
 }
 type Service = Resource & {
   spec: { ports: { port: number; targetPort: string }[]; selector: Record<string, string> }
+}
+type WithInitContainers = {
+  spec: { template: { spec: { initContainers: { name: string; image: string; args?: string[] }[] } } }
 }
 
 let manifests: Resource[]
@@ -68,10 +74,10 @@ const prefix = (path: string, name: string, number: number) => ({
 })
 
 test('the RFC 8414 path for the advertised issuer is routed on the web host without moving existing routes', () => {
-  const frontend = resource<Deployment>('Deployment', 'frontend').spec.template.spec.containers[0]
+  const frontend = resource<Workload>('Deployment', 'frontend').spec.template.spec.containers[0]
   expect(frontend.env?.find((entry) => entry.name === 'APP_URL')?.value).toBe(issuer.origin)
 
-  const mcp = resource<Deployment>('Deployment', 'auto-ontology-mcp').spec.template.spec.containers[0]
+  const mcp = resource<Workload>('Deployment', 'auto-ontology-mcp').spec.template.spec.containers[0]
   const advertisedOrigin = mcp.env?.find((entry) => entry.name === 'AUTO_ONTOLOGY_API_URL')?.value
   expect(`${advertisedOrigin}/api/auth`).toBe(issuer.href)
   expect(mcp.args?.join('\n')).toContain('auth.authorization_servers = [AnyHttpUrl(f"{settings.api_url}/api/auth")]')
@@ -88,7 +94,7 @@ test('only the exact discovery path reaches the existing metadata handler withou
 
   const { spec } = resource<Service>('Service', proxyName)
   expect(spec.ports).toMatchObject([{ port: 8080, targetPort: 'http' }])
-  const { template } = resource<Deployment>('Deployment', proxyName).spec
+  const { template } = resource<Workload>('Deployment', proxyName).spec
   expect(template.metadata.labels).toMatchObject(spec.selector)
   expect(template.spec.automountServiceAccountToken).toBe(false)
   const [proxy] = template.spec.containers
@@ -96,7 +102,7 @@ test('only the exact discovery path reaches the existing metadata handler withou
   expect(Object.hasOwn(proxy, 'envFrom')).toBe(false)
   expect(proxy.readinessProbe?.httpGet).toEqual({ path: discoveryPath, port: 'http' })
   expect(proxy.volumeMounts).toEqual([{ name: 'config', mountPath: '/usr/local/etc/haproxy', readOnly: true }])
-  const configName = template.spec.volumes?.find((volume) => volume.name === 'config')?.configMap.name
+  const configName = template.spec.volumes?.find((volume) => volume.name === 'config')?.configMap?.name
   if (!configName) throw new Error('The discovery proxy is missing its configuration volume')
   expect(template.spec.volumes).toEqual([{ name: 'config', configMap: { name: configName } }])
 
@@ -110,4 +116,95 @@ test('only the exact discovery path reaches the existing metadata handler withou
   expect(directives).toContain(`http-request set-uri ${metadataPath}`)
   expect(directives).toContain('default_backend frontend')
   expect(directives.filter((line) => line.startsWith('server '))).toEqual(['server frontend frontend:3000'])
+})
+
+test('catalog Postgres uses asynchronous commits without replacing its entrypoint or storage', () => {
+  const { spec } = resource<Workload>('StatefulSet', 'postgres').spec.template
+  const postgres = spec.containers.find(({ name }) => name === 'postgres')
+
+  expect(postgres?.args).toEqual(['-c', 'synchronous_commit=off'])
+  expect(postgres?.command).toBeUndefined()
+  expect(postgres?.image).toMatch(/^pgvector\/pgvector:/)
+  expect(postgres?.env).toContainEqual({
+    name: 'POSTGRES_PASSWORD',
+    valueFrom: { secretKeyRef: { name: 'auto-ontology-secrets', key: 'POSTGRES_PASSWORD' } },
+  })
+  expect(postgres?.env?.map(({ name }) => name)).not.toContain('PGDATA')
+  expect(postgres?.volumeMounts).toEqual([{ name: 'data', mountPath: '/var/lib/postgresql' }])
+  expect(spec.volumes).toContainEqual({ name: 'data', persistentVolumeClaim: { claimName: 'postgres-data' } })
+})
+
+test('SQL routing and non-reasoning thinking are patched on the backend image from a versioned ConfigMap', () => {
+  const { spec } = resource<Workload & WithInitContainers>('Deployment', 'auto-ontology').spec.template
+  const backend = spec.containers.find(({ name }) => name === 'backend')
+  expect(spec.initContainers.slice(0, 2).map(({ name }) => name)).toEqual(['copy-sql-runtime', 'apply-sql-routing'])
+  expect(spec.initContainers[0].image).toBe(backend?.image)
+  expect(spec.initContainers[0].args?.join('\n')).toContain('cp -R /app/auto_ontology/utils/. /work/original-utils/')
+  expect(spec.initContainers[0].args?.join('\n')).toContain(
+    'cp -R /app/auto_ontology/retrieval/entity_coverage/. /work/original-entity-coverage/',
+  )
+  expect(spec.initContainers[1].args?.join('\n')).toContain('patch -p1 -i /config/non-reasoning-thinking.patch')
+  expect(spec.initContainers[1].args?.join('\n')).toContain('patch -p1 -i /config/entity-coverage-non-reasoning.patch')
+  expect(backend?.volumeMounts).toContainEqual({
+    name: 'sql-runtime',
+    mountPath: '/app/auto_ontology/retrieval/text_to_sql',
+    subPath: 'patched',
+    readOnly: true,
+  })
+  expect(backend?.volumeMounts).toContainEqual({
+    name: 'sql-runtime',
+    mountPath: '/app/auto_ontology/utils',
+    subPath: 'patched-utils',
+    readOnly: true,
+  })
+  expect(backend?.volumeMounts).toContainEqual({
+    name: 'sql-runtime',
+    mountPath: '/app/auto_ontology/retrieval/entity_coverage',
+    subPath: 'patched-entity-coverage',
+    readOnly: true,
+  })
+  const name = spec.volumes?.find((v) => v.name === 'sql-routing')?.configMap?.name
+  expect(name).toMatch(/^auto-ontology-sql-routing-[a-z0-9]+$/)
+  const configMap = resource<Resource & { data: Record<string, string> }>('ConfigMap', name!)
+  expect(configMap.data['sql-routing.patch']).toContain('def resolve_connector_for_sql(')
+  expect(configMap.data['non-reasoning-thinking.patch']).toContain('def _with_thinking_disabled(')
+  expect(configMap.data['non-reasoning-thinking.patch']).toContain('AUTO_ONTOLOGY_NON_REASONING_DISABLE_THINKING')
+  expect(configMap.data['entity-coverage-non-reasoning.patch']).toContain('get_non_reasoning_llm_client()')
+})
+
+test('ingestion loads the corrected client from its own pinned image', () => {
+  const { spec } = resource<Workload & WithInitContainers>('Deployment', 'ingestion').spec.template
+  const worker = spec.containers.find(({ name }) => name === 'ingestion')
+  const init = spec.initContainers.find(({ name }) => name === 'configure-nvidia-timeout')
+  expect(init?.image).toMatch(/@sha256:[0-9a-f]{64}$/)
+  expect(init?.image).toBe(worker?.image)
+  expect(worker?.env).toContainEqual({ name: 'LLM_INVOKE_TIMEOUT_S', value: '180' })
+  expect(worker?.volumeMounts).toContainEqual({
+    name: 'ingestion-client',
+    mountPath: '/app/auto_ontology/utils/llm_invoke.py',
+    subPath: 'llm_invoke.py',
+    readOnly: true,
+  })
+})
+
+test.each([
+  ['auto-ontology', 'backend', 'copy-sql-runtime', 'sql-runtime'],
+  ['ingestion', 'ingestion', 'configure-nvidia-timeout', 'ingestion-client'],
+])('%s uses the patched PostgreSQL connector and GlitchTip public CA', (deployment, container, init, volume) => {
+  const { spec } = resource<Workload & WithInitContainers>('Deployment', deployment).spec.template
+  expect(spec.initContainers.find(({ name }) => name === init)?.args?.join('\n')).toContain(
+    '/config/glitchtip-postgres.py',
+  )
+  const mount = spec.containers.find(({ name }) => name === container)?.volumeMounts
+  expect(mount).toContainEqual({
+    name: volume,
+    mountPath: '/app/auto_ontology/connectors/connection_string_factory.py',
+    subPath: 'connection_string_factory.py',
+    readOnly: true,
+  })
+  expect(mount).toContainEqual({ name: 'glitchtip-ca', mountPath: '/etc/glitchtip-ca', readOnly: true })
+  expect(spec.volumes).toContainEqual({
+    name: 'glitchtip-ca',
+    secret: { secretName: 'glitchtip-ontology-ca', optional: true },
+  })
 })

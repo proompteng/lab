@@ -1,13 +1,19 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: agents
+transformers:
+  - namespace-transformer.yaml
 resources:
   - postgres-upgrade-backup.yaml
   - agents-audit-ro-db-sealedsecret.yaml
+  - agents-ci-audit-writer-db-sealedsecret.yaml
+  - ci-audit-db-access.yaml
+  - ci-audit-public-ca.yaml
   - postgres-cluster.yaml
   - codex-auth-master-externalsecret.yaml
   - codex-auth-externalsecret.yaml
   - codex-auth-refresher.yaml
+  - google-adc-externalsecret.yaml
+  - colab-mcp-adc-externalsecret.yaml
   - workspace-cache-daemonset.yaml
   - hf-router-token-sealedsecret.yaml
   - agents-shell-tunnel-runtime-sealedsecret.yaml
@@ -24,7 +30,14 @@ resources:
   - codex-smoke-implspec.yaml
   - anypi-agentprovider.yaml
   - anypi-agent.yaml
+  - google-secretbinding.yaml
+  - google-agentprovider.yaml
+  - google-agent.yaml
   - codex-agentprovider.yaml
+  - runner-steering-service.yaml
+  - agentrun-triage-rbac.yaml
+  - agentrun-triage-networkpolicy.yaml
+  - observability-query.yaml
   - codex-agent-system-prompt-configmap.yaml
   - codex-versioncontrolprovider.yaml
   - codex-orchestrations.yaml
@@ -51,9 +64,16 @@ resources:
   - tailscale-service.yaml
   - tailscale-networkpolicy.yaml
   - auto-ontology-mcp-token-sealedsecret.yaml
+  - ../../../docs/agents/ontology
   - auto-ontology-networkpolicy.yaml
+  - colab-mcp-networkpolicy.yaml
   - auto-ontology-db-networkpolicy.yaml
+  - auto-ontology-sync-cronjob.yaml
+  - ci-release-evidence-implspec.yaml
+  - fleet-observability-evidence-implspec.yaml
+  - health-probe-networkpolicy.yaml
   - alloy-rbac.yaml
+  - agentrun-cluster-reader.yaml
   - alloy-configmap.yaml
   - alloy-deployment.yaml
 replacements:
@@ -67,6 +87,16 @@ replacements:
           name: agents-workspace-cache
         fieldPaths:
           - spec.template.spec.containers.[name=refresh].image
+  - source:
+      kind: Deployment
+      name: agents-controllers
+      fieldPath: spec.template.spec.containers.[name=agents-controllers].image
+    targets:
+      - select:
+          kind: CronJob
+          name: auto-ontology-sync
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.containers.[name=sync].image
   - source:
       kind: SealedSecret
       name: agents-shell-tunnel-runtime
@@ -129,6 +159,9 @@ helmCharts:
     includeCRDs: true
 
 configMapGenerator:
+  - name: agents-observability-query
+    files:
+      - nginx.conf=observability-query.nginx.conf
   - name: agents-workspace-cache-refresh
     files:
       - refresh.sh=workspace-cache-refresh.sh

@@ -194,27 +194,28 @@ export const discoverAutonomousCyclePass = <R>(
       Option.isSome(existing) &&
       matchesIntradayEntryWindowLineage(existing.value, candidate, hours, executionSession)
     ) {
-      const nextWindow = yield* context.nextEntryWindowDueAt(existing.value.identity.cycleId).pipe(
-        Effect.mapError((cause) =>
-          runnerError({
-            operation: 'build-decision',
-            failure: cause.failure === 'not-ready' ? 'contract' : cause.failure,
-            message: 'durable entry-window consumption could not be read before successor admission',
-            cause,
-          }),
-        ),
-      )
-      if (Option.isSome(nextWindow) && Date.parse(nextWindow.value) > Date.parse(observedAt))
+      const nextWindow = yield* context
+        .nextEntryWindowReadiness(existing.value.identity.cycleId, {
+          calendar: hours,
+          sessionDate,
+          observedAt,
+        })
+        .pipe(
+          Effect.mapError((cause) =>
+            runnerError({
+              operation: 'build-decision',
+              failure: cause.failure === 'not-ready' ? 'contract' : cause.failure,
+              message: 'durable entry-window consumption could not be read before successor admission',
+              cause,
+            }),
+          ),
+        )
+      if (Option.isSome(nextWindow) && Date.parse(nextWindow.value.availableAt) > Date.parse(observedAt))
         return {
           outcome: 'ALREADY_TERMINAL',
           observedAt,
           cycle: existing.value,
-          readiness: {
-            reason: DecisionReadinessReason.SignalWindowObserved,
-            message:
-              'The current entry signal window is already consumed; successor admission awaits the next due window',
-            availableAt: nextWindow.value,
-          },
+          readiness: nextWindow.value,
         } as const
     }
     const draft =

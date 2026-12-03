@@ -3,14 +3,20 @@ import { NodeServices } from '@effect/platform-node'
 import { Buffer } from 'node:buffer'
 import { Effect, Exit, FileSystem, Result, Schema } from 'effect'
 
-import { parseEntryTimingExportArgs } from '../../tools/entry-timing-export'
+import { parseEntryTimingExportArgs } from '@/tools/research/execution/entry-timing-export'
 import { sha256, canonicalHashV1Result } from '../hash'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
+import { jevPricingQuery } from '../jev/runtime'
+import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
+import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import { type ExecutionDecisionDocument } from '../shadow-decision-contract'
+import { ObservedStageOutcome, observedStageOutcomeAttribute } from '../telemetry'
+import { makeJevMarketTestSnapshot } from '../testing/jev-market-fixture'
+import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { EntryTimingReceiptSchema } from './entry-timing'
 import { buildEntryTimingExport, entryTimingMaximumInputBytes, exportEntryTiming } from './entry-timing-export'
-import { matchedCommittedDecisionFixture } from './matched-entry.test-support'
+import { matchedCommittedDecisionFixture, matchedCommittedTargetFixture } from './matched-entry.test-support'
 import { nativeEntryTimingFixture } from './entry-timing.test-support'
 
 const sourceRevision = 'a'.repeat(40)
@@ -43,7 +49,7 @@ test.each([-500n, 500n])('keeps native wall timing independent of a %sms trace-c
   expect(result.timing.decisionCommittedAt).toBe(new Date(Number(f.commitNanos / ms + 1n)).toISOString())
 })
 
-test.each([false, true])('exports exact native timing and a conservative v2 receipt, abstention=%s', (abstain) => {
+test.each([false, true])('exports exact native timing with a conservative commit bound, abstention=%s', (abstain) => {
   const f = fixture(abstain)
   const result = Result.getOrThrow(buildEntryTimingExport(f.input()))
   expect(Result.isSuccess(Schema.decodeUnknownResult(EntryTimingReceiptSchema)(result.timing))).toBeTrue()
@@ -67,6 +73,60 @@ test.each([false, true])('exports exact native timing and a conservative v2 rece
   expect(receiptHash).toBe(Result.getOrThrow(canonicalHashV1Result(material)))
   expect(result.receipt.qualification).toBe('UNQUALIFIED')
   expect(result.receipt.scope).toBe('OBSERVED_ENTRY_TIMING_ONLY')
+})
+
+test.each([true, false])('exports a native short with benchmark in scope=%s', async (momentum) => {
+  const short = Result.getOrThrow(shortNativeEntryFixture(undefined, undefined, momentum))
+  const query = Result.getOrThrow(
+    jevPricingQuery(
+      short.draft,
+      short.protocol,
+      short.snapshot.manifest.calendar,
+      short.decision.decidedAt,
+      short.decision.selectedSymbols,
+      IntradaySnapshotPurpose.EntryPricing,
+    ),
+  )
+  const raw = makeJevMarketTestSnapshot(short.protocol, { ...query, archiveWatermarks: [] }, { AAPL: 0.02 })
+  const pricing = streamingFixtureFromRaw(raw, query).snapshot
+  const decision = await Effect.runPromise(
+    matchedCommittedTargetFixture({ ...short, observation: short.ownedObservation }, short.decision, '1', pricing),
+  )
+  const f = nativeEntryTimingFixture(decision, sourceRevision)
+  expect(f.target.targetWeights['AAPL']).toBe(-0.2)
+  expect(short.snapshot.manifest.symbols.includes('SPY')).toBe(momentum)
+  const result = Result.getOrThrow(buildEntryTimingExport(f.deferred().input()))
+  expect(result.timing.decisionHash).toBe(decision.contentHash)
+  expect(result.timing.deterministicSymbol).toBe(momentum ? 'AAPL' : null)
+  expect(result.receipt.qualification).toBe('UNQUALIFIED')
+})
+
+test('binds the original planning pass to a later durable decision pass on the same worker', () => {
+  const f = fixture()
+  const deferred = f.deferred()
+  const input = deferred.input()
+  const result = Result.getOrThrow(buildEntryTimingExport(input))
+  expect(result.timing).toEqual(Result.getOrThrow(buildEntryTimingExport(f.input())).timing)
+  expect(result.receipt.inputs.planningTrace.sha256).toBe(input.planningTraceSha256)
+  expect(result.receipt.inputs.bindingTrace.sha256).toBe(input.bindingTraceSha256)
+  expect(result.receipt.spans.planningPass.traceId).not.toBe(result.receipt.spans.bindingPass.traceId)
+  expect(result.receipt.schemaVersion).toBe('bayn.jev-entry-timing-export.v3')
+  const resource = deferred.planningTrace.batches[0]?.resource
+  const instance = resource?.attributes.find((value) => value.key === 'service.instance.id')
+  if (instance === undefined) throw new Error('Missing deferred worker')
+  instance.value = { stringValue: 'another-worker' }
+  expect(Result.isFailure(buildEntryTimingExport(deferred.input()))).toBeTrue()
+})
+
+test('rejects two different payloads for the same Tempo trace ID', () => {
+  const f = fixture()
+  const input = f.input()
+  const differentCut = new TextEncoder().encode(JSON.stringify(f.trace, null, 2))
+  expect(
+    Result.isFailure(
+      buildEntryTimingExport({ ...input, bindingTraceBytes: differentCut, bindingTraceSha256: sha256(differentCut) }),
+    ),
+  ).toBeTrue()
 })
 
 test('bounds the entire native millisecond bucket even when the trace end is exact', () => {
@@ -104,9 +164,24 @@ test.each([
   expect(Result.isFailure(buildEntryTimingExport(f.input()))).toBeTrue()
 })
 
-test.each(['STATUS_CODE_ERROR', 'STATUS_CODE_UNSET', undefined])('rejects commit without success: %s', (code) => {
+test.each([ObservedStageOutcome.Failed, ObservedStageOutcome.Pending, ObservedStageOutcome.Interrupted, undefined])(
+  'rejects a commit without an explicit successful outcome: %s',
+  (outcome) => {
+    const f = fixture()
+    const commit = f.byName('bayn.postgres.commit')
+    if (outcome === undefined) {
+      commit.status = { code: 'STATUS_CODE_OK' }
+      commit.attributes = commit.attributes.filter(({ key }) => key !== observedStageOutcomeAttribute)
+    } else {
+      f.set(commit, observedStageOutcomeAttribute, { stringValue: outcome })
+    }
+    expect(Result.isFailure(buildEntryTimingExport(f.input()))).toBeTrue()
+  },
+)
+
+test('rejects a commit whose OTLP error contradicts the success annotation', () => {
   const f = fixture()
-  f.byName('bayn.postgres.commit').status = code === undefined ? {} : { code }
+  f.byName('bayn.postgres.commit').status = { code: 'STATUS_CODE_ERROR' }
   expect(Result.isFailure(buildEntryTimingExport(f.input()))).toBeTrue()
 })
 
@@ -270,7 +345,7 @@ test('rejects clock reversals and a selection annotation outside its actual plan
 test('rejects changed bytes, changed native identities and old protocols without fallback', () => {
   const f = fixture()
   expect(Result.isFailure(buildEntryTimingExport({ ...f.input(), decisionSha256: 'f'.repeat(64) }))).toBeTrue()
-  expect(Result.isFailure(buildEntryTimingExport({ ...f.input(), traceSha256: 'f'.repeat(64) }))).toBeTrue()
+  expect(Result.isFailure(buildEntryTimingExport({ ...f.input(), planningTraceSha256: 'f'.repeat(64) }))).toBeTrue()
   expect(Result.isFailure(buildEntryTimingExport(f.input({ ...f.decision, contentHash: 'f'.repeat(64) })))).toBeTrue()
   const old = {
     ...f.decision,
@@ -294,15 +369,19 @@ test('writes private new outputs only after verifying bounded pinned input bytes
       const fs = yield* FileSystem.FileSystem
       const directory = yield* fs.makeTempDirectoryScoped()
       const f = fixture()
-      const input = f.input()
-      const tracePath = `${directory}/trace.json`
+      const input = f.deferred().input()
+      const planningTracePath = `${directory}/planning-trace.json`
+      const bindingTracePath = `${directory}/binding-trace.json`
       const decisionPath = `${directory}/decision.json`
-      yield* fs.writeFile(tracePath, input.traceBytes)
+      yield* fs.writeFile(planningTracePath, input.planningTraceBytes)
+      yield* fs.writeFile(bindingTracePath, input.bindingTraceBytes)
       yield* fs.writeFile(decisionPath, input.decisionBytes)
       const args = {
-        tracePath,
+        planningTracePath,
+        bindingTracePath,
         decisionPath,
-        traceSha256: input.traceSha256,
+        planningTraceSha256: input.planningTraceSha256,
+        bindingTraceSha256: input.bindingTraceSha256,
         decisionSha256: input.decisionSha256,
         sourceRevision,
         outputPath: `${directory}/new-output`,
@@ -316,11 +395,13 @@ test('writes private new outputs only after verifying bounded pinned input bytes
       const invalidOutput = `${directory}/invalid-output`
       expect(
         Exit.isFailure(
-          yield* Effect.exit(exportEntryTiming({ ...args, outputPath: invalidOutput, traceSha256: 'f'.repeat(64) })),
+          yield* Effect.exit(
+            exportEntryTiming({ ...args, outputPath: invalidOutput, bindingTraceSha256: 'f'.repeat(64) }),
+          ),
         ),
       ).toBeTrue()
       expect(yield* fs.exists(invalidOutput)).toBeFalse()
-      yield* fs.writeFile(tracePath, new Uint8Array(entryTimingMaximumInputBytes + 1))
+      yield* fs.writeFile(planningTracePath, new Uint8Array(entryTimingMaximumInputBytes + 1))
       expect(Exit.isFailure(yield* Effect.exit(exportEntryTiming({ ...args, outputPath: invalidOutput })))).toBeTrue()
       expect(yield* fs.exists(invalidOutput)).toBeFalse()
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -329,10 +410,14 @@ test('writes private new outputs only after verifying bounded pinned input bytes
 
 test('command requires unique flags, pinned inputs and an explicit source', () => {
   const args = [
-    '--trace',
-    '/private/trace.json',
-    '--trace-sha256',
+    '--planning-trace',
+    '/private/planning-trace.json',
+    '--planning-trace-sha256',
     'a'.repeat(64),
+    '--binding-trace',
+    '/private/binding-trace.json',
+    '--binding-trace-sha256',
+    'c'.repeat(64),
     '--decision',
     '/private/decision.json',
     '--decision-sha256',
@@ -347,7 +432,7 @@ test('command requires unique flags, pinned inputs and an explicit source', () =
   for (const invalid of [
     [],
     args.slice(0, -2),
-    [...args, '--trace', '/other'],
+    [...args, '--binding-trace', '/other'],
     [...args, '--unknown', 'value'],
     ['--help', 'extra'],
     args.map((value) => (value === sourceRevision ? 'development' : value)),

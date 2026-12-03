@@ -1,0 +1,38 @@
+{
+  "artifact_sha256": "0b5bcb83301a2fecd8f605c1c7611880ff34d0d9cda955e9058eaf6833ae0363",
+  "compute_target": "sip-historical-independent-development-quote-markout",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-12-01",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-71",
+  "git_commit": "ff1f0a9f18ae11ebe5c814e0397105b72eaddd57",
+  "holdout_cost_surface": {
+    "development": {
+      "all_mean_bps_extra_10bp_side": -23.477319405,
+      "all_mean_bps_extra_5bp_side": -13.477319405,
+      "all_mean_touch_bps": -3.477319405,
+      "all_observed_marks": 228,
+      "evaluation_sessions": 230,
+      "events": 248,
+      "rejected_mean_bps_extra_10bp_side": -22.951419381,
+      "rejected_mean_bps_extra_5bp_side": -12.951419381,
+      "rejected_mean_touch_bps": -2.951419381,
+      "rejected_observed_marks": 146,
+      "retained_event_days": 60,
+      "retained_mean_bps_extra_10bp_side": -26.124074762,
+      "retained_mean_bps_extra_5bp_side": -16.124074762,
+      "retained_mean_touch_bps": -6.124074762,
+      "retained_observed_marks": 77
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "The frozen ALPHA-70 bid-recovery rule retains positive ten-minute marks in a separate 230-session development cohort.",
+  "notes": "artifact_sha256 binds report.md. At the primary cost the retained mean and upper day-bootstrap bound were negative. No native replay or Paper group was opened for this rule.",
+  "universe": ["AMD", "AVGO", "INTC", "MRVL", "MU", "NVDA", "SMH", "SPY"],
+  "verdict": "NO_PROMOTION"
+}

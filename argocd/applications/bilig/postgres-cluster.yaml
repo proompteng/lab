@@ -74,7 +74,13 @@ spec:
   postgresql:
     parameters:
       archive_mode: "on"
+      shared_buffers: 256MB
+      effective_cache_size: 768MB
       wal_buffers: 16MB
+      wal_compression: lz4
+      max_wal_size: 2GB
+      checkpoint_timeout: 15min
+      checkpoint_completion_target: "0.9"
       archive_timeout: 5min
       dynamic_shared_memory_type: posix
       full_page_writes: "on"

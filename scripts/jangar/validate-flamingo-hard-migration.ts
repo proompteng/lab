@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises'
 
 export const requiredTerms = [
-  'nvidia/Qwen3.8-27B-NVFP4',
-  'qwen38-flamingo',
-  '482ca0f3832238542f8f5295dde86b5f22711d80',
+  'local-inference-lab/Qwen3.8-Flash-Next-NVFP4',
+  'qwen38-flash-next-flamingo',
+  '6c01ac378d22f6652c9f392c87700496eca8e5dc',
   'qwen3',
   'qwen3_coder',
   '262144',
@@ -19,6 +19,11 @@ export const requiredTerms = [
 ]
 
 export const forbiddenTerms = [
+  'nvidia/Qwen3.8-Flash-Next-NVFP4',
+  'fc694b54fb0174e0913e6adf86691ef85a4ead47',
+  'nvidia/Qwen3.8-27B-NVFP4',
+  'qwen38-flamingo',
+  '482ca0f3832238542f8f5295dde86b5f22711d80',
   'Qwen/Qwen3.8-27B-FP8',
   '017b9c7af6b5689d5dd426a76e0bc077eb5ca20a',
   'unsloth/Qwen3.6-35B-A3B-NVFP4',
@@ -36,11 +41,16 @@ export const targetFiles = [
   'argocd/applications/flamingo/README.md',
   'argocd/applications/flamingo/docs/large-model-multigpu.md',
   'argocd/applications/agents/anypi-agentprovider.yaml',
+  'argocd/applications/auto-ontology/sealedsecret.yaml',
+  'argocd/applications/auto-ontology/README.md',
   'argocd/applications/jangar/openwebui-values.yaml',
   'argocd/applications/jangar/deployment.yaml',
   'argocd/applications/bumba/deployment.yaml',
   'argocd/applications/bayn/research-worker.yaml',
   'argocd/applications/opencode/opencode.json',
+  'argocd/applications/paperless/paperless.yaml',
+  'argocd/applications/paperless/README.md',
+  'argocd/applications/paperless/validate.py',
   'argocd/applications/hermes/config.yaml',
   'argocd/applications/hermes/bootstrap/TOOLS.md',
   'docs/agents/anypi.md',

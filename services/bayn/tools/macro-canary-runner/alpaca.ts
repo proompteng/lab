@@ -1,4 +1,4 @@
-import { Config, Effect, Option, Redacted, Result, Schema } from 'effect'
+import { Config, Effect, Option, Redacted, Result, Schedule, Schema } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
 
 import {
@@ -8,9 +8,9 @@ import {
   StrictNonEmptyStringSchema,
   SymbolSchema,
   UtcSourceTimestampSchema,
-} from '../../src/schemas'
-import { redactedHeaders } from '../../src/broker/alpaca/model'
-import { failure, Mode, TimeInForce } from './contract'
+} from '@/src/schemas'
+import { redactedHeaders } from '@/src/broker/alpaca/model'
+import { failure, Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
 
 export const paperOrigin = 'https://paper-api.alpaca.markets'
 const dataOrigin = 'https://data.alpaca.markets'
@@ -50,21 +50,31 @@ export const Positions = Schema.Array(
     market_value: Decimal,
   }),
 )
+export enum Side {
+  Buy = 'buy',
+  Sell = 'sell',
+}
 const OrderIdentity = Schema.Struct({
   id: AccountId,
   symbol: SymbolSchema,
   client_order_id: StrictNonEmptyStringSchema,
   status: StrictNonEmptyStringSchema,
+  side: Schema.optionalKey(Schema.Enum(Side)),
+  qty: Schema.optionalKey(Decimal),
+  filled_qty: Schema.optionalKey(Decimal),
+  type: Schema.optionalKey(StrictNonEmptyStringSchema),
+  time_in_force: Schema.optionalKey(StrictNonEmptyStringSchema),
+  limit_price: Schema.optionalKey(Schema.NullOr(Decimal)),
+  extended_hours: Schema.optionalKey(Schema.Boolean),
+  filled_avg_price: Schema.optionalKey(Schema.NullOr(Decimal)),
+  filled_at: Schema.optionalKey(Schema.NullOr(Instant)),
 })
 export const Orders = Schema.Array(OrderIdentity)
-export enum Side {
-  Buy = 'buy',
-  Sell = 'sell',
-}
 const Acknowledgement = Schema.Struct({
   ...OrderIdentity.fields,
   side: Schema.Enum(Side),
   qty: Decimal,
+  filled_qty: Schema.optionalKey(Decimal),
   type: Schema.Literal('limit'),
   time_in_force: Schema.Enum(TimeInForce),
   limit_price: Decimal,
@@ -112,6 +122,8 @@ export type Calendar = typeof Calendar.Type
 export type MarketClock = typeof Clock.Type
 
 const requestTimeout = '12 seconds'
+const readTransportRetryTimes = 3
+const readTransportRetrySchedule = Schedule.spaced('2 seconds')
 const orderLimit = 500
 export const makeAlpaca = Effect.fn('macro-canary.alpaca')(function* (
   configuredOrigin: string,
@@ -139,9 +151,19 @@ export const makeAlpaca = Effect.fn('macro-canary.alpaca')(function* (
         HttpClientRequest.setHeader('APCA-API-KEY-ID', Redacted.value(key)),
         HttpClientRequest.setHeader('APCA-API-SECRET-KEY', Redacted.value(secret)),
       )
-      const response = yield* http
-        .execute(req)
-        .pipe(Effect.mapError((cause) => failure(operation, 'Alpaca HTTP transport failed', cause.reason._tag)))
+      const execute = http.execute(req).pipe(
+        // Short-lived CronJob pods can hit kube-router NetworkPolicy ipset sync for 1-3s at startup.
+        // Retry only idempotent GET transport errors; never retry POST dispatches or non-200 HTTP.
+        order === undefined
+          ? Effect.retry({
+              times: readTransportRetryTimes,
+              schedule: readTransportRetrySchedule,
+              while: (cause) => cause.reason._tag === 'TransportError',
+            })
+          : (effect) => effect,
+        Effect.mapError((cause) => failure(operation, 'Alpaca HTTP transport failed', cause.reason._tag)),
+      )
+      const response = yield* execute
       if (response.status !== 200)
         return yield* failure(operation, `Alpaca returned HTTP ${response.status}; no automatic retry`, {
           status: response.status,
@@ -217,12 +239,16 @@ export const makeAlpaca = Effect.fn('macro-canary.alpaca')(function* (
             ack.symbol === order.symbol &&
             ack.side === order.side &&
             Number(ack.qty) === Number(order.qty) &&
+            (ack.filled_qty === undefined ||
+              (Number(ack.filled_qty) >= 0 && Number(ack.filled_qty) <= Number(order.qty))) &&
             ack.type === order.type &&
             ack.time_in_force === order.time_in_force &&
             Number(ack.limit_price) === Number(order.limit_price) &&
-            ['accepted', 'pending_new', 'new', 'partially_filled', 'filled', 'accepted_for_bidding'].includes(
+            (['accepted', 'pending_new', 'new', 'partially_filled', 'filled', 'accepted_for_bidding'].includes(
               ack.status,
-            ),
+            ) ||
+              (order.time_in_force === TimeInForce.ImmediateOrCancel &&
+                (ack.status === 'canceled' || ack.status === 'expired'))),
           () => failure('paper-submit', `Unverified acknowledgement for ${order.client_order_id}`),
         ),
       ),
@@ -235,16 +261,20 @@ export const makeRunnerAlpaca = Effect.fn('macro-rebalance.credentials')(functio
   sleeve: 'CORE' | 'CANARY',
   mode: Mode,
   requireIsolated: boolean = false,
+  confirmPaperAccount?: string,
 ) {
   const scopedPrefix = `BAYN_MACRO_${sleeve}_ALPACA`
   const binding = yield* Config.option(Config.Redacted(`${scopedPrefix}_ACCOUNT_ID`))
   const expectedAccountId = Option.isSome(binding) ? Redacted.value(binding.value) : undefined
   if (expectedAccountId === undefined && requireIsolated)
-    return yield* failure('config', 'Empty exclusions require a verified isolated shadow account')
+    return yield* failure('config', 'Empty exclusions require a verified isolated paper account')
   if (expectedAccountId !== undefined && !Schema.is(AccountId)(expectedAccountId))
     return yield* failure('config', 'Isolated Alpaca account ID must be a UUID')
-  if (expectedAccountId !== undefined && mode !== Mode.Shadow)
-    return yield* failure('config', 'The isolated credentials can only run in shadow mode')
+  if (expectedAccountId !== undefined && mode === Mode.PaperSubmit && confirmPaperAccount !== expectedAccountId)
+    return yield* failure(
+      'config',
+      'Isolated paper-submit requires --confirm-paper-account to match the bound sleeve account ID',
+    )
 
   const prefix = expectedAccountId === undefined ? 'BAYN_ALPACA' : scopedPrefix
   const origin =

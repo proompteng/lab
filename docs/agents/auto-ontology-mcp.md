@@ -1,10 +1,10 @@
-# Auto Ontology MCP for Codex AgentRuns
+# Auto Ontology MCP for AgentRuns
 
-The optional Agents gateway exposes 12 read-only tools over Streamable HTTP. The Codex runner starts
-`/usr/local/bin/auto-ontology-mcp-bridge` over stdio. The bridge sends a rotating projected Kubernetes
-token; the gateway checks the token's audience, service account, Pod/Job/AgentRun ownership and
-active phase, and the Agent's `codex` provider. Non-Codex providers and other namespaces are not
-authorized. The runner never receives the Auto Ontology API key.
+The Agents gateway exposes read-only catalog and observability tools over Streamable HTTP. Codex and Google use
+`/usr/local/bin/auto-ontology-mcp-bridge` over stdio. AnyPi discovers the 12 catalog tools directly through MCP
+and registers the tools in Pi with the `auto_ontology_` prefix. Each runner sends a rotating projected
+Kubernetes token. The gateway checks the token's audience, provider-specific service account, Pod/Job/AgentRun
+ownership, and active phase. The runner never receives the Auto Ontology API key.
 
 ## API boundary
 
@@ -18,12 +18,52 @@ on port 3003 has its own sign-in flow.
 The gateway exposes `check_readiness`, `search_terms`, `get_term`, `get_term_columns`,
 `get_term_sql_attributes`, `get_sql_attribute`, `describe_table`, `list_acronyms`, `list_rules`,
 `list_custom_analyses`, `check_answerable`, and `ask_question`. It has no generic HTTP or SQL tool.
-Use `check_readiness` to check compilation and catalog ingestion (not database connectivity) and
-`check_answerable` before an expensive question. The chat POST omits all conversation fields, so it
+Use `check_readiness` to check compilation and catalog ingestion (not database connectivity).
+For an exact glossary definition, pass only `term_id` from `search_terms` to either question tool.
+This path reads one authenticated catalog record and runs no model, embeddings, or SQL. It reports
+whether a definition exists, not whether a data query is possible. Use `question` for natural-language
+data questions and `check_answerable` when semantic coverage is uncertain. The chat POST omits all conversation fields, so it
 does not persist a conversation or run the chart step. Source database credentials must be read-only:
-the upstream service, not this gateway, executes generated SQL. Chat is limited to 60 seconds by
-default and returns at most 100 rows. Large responses fail explicitly instead of returning partial
-data.
+the upstream service, not this gateway, executes generated SQL. Chat returns at most 100 rows.
+Large responses fail explicitly instead of returning partial data.
+
+## Galactic observability
+
+Codex and Google AgentRuns with the existing triage identities can investigate any Galactic workload with
+observable signals. Discover the following tools under the same `auto_ontology` MCP server.
+
+| Tool | Evidence |
+| --- | --- |
+| `discover_telemetry` | Mimir and Loki labels and their values, or Tempo TraceQL attributes and their values |
+| `query_metrics` | Mimir PromQL instant or range queries |
+| `query_logs` | Loki LogQL range queries |
+| `search_traces`, `get_trace`, `query_trace_metrics` | Tempo TraceQL search, trace-by-ID lookup, and span-derived metrics |
+| `inspect_alerting` | Alertmanager alerts, groups and silences, or evaluated Mimir rules |
+| `find_dashboards` | Grafana dashboard discovery and exact definitions |
+
+Start a [fleet-observability-evidence AgentRun](../../argocd/applications/agents/fleet-observability-evidence-implspec.yaml)
+with `namespace`, `subject`, `start`, `end` and `symptom`. `subject` is a workload, service or Argo Application
+name. Use a closed UTC RFC 3339 window up to 24 hours. It correlates native observability evidence with Kubernetes,
+GitOps, Auto Ontology catalog analyses and Agents engineering memory. Read the
+[AgentRun creation guide](agentrun-creation-guide.md) for the Job and repository configuration.
+
+Results include the backend, effective query parameters, observation time and a private Grafana URL. Use exact trace
+IDs, real label values, and immutable release IDs to correlate evidence. Current Alertmanager state is a snapshot.
+Query Mimir's `ALERTS` series for historical firing state. A missing result requires checking collection, labels
+and time bounds. See the [observability runbook](../../argocd/applications/observability/README.md) for collection
+and retention details.
+
+The gateway reads these signals through the existing GET-only observability proxy with its fixed tenant, no caller
+credentials or user-supplied destination, a 12-second deadline and a 256 KiB response limit. Narrow large queries
+or open the result in Grafana. Live logs, spans, and metrics stay in their source backends. AnyPi and the separate
+NVIDIA MCP and browser endpoints retain their existing catalog access. Use sanitized summaries in retained reports.
+
+The upstream deadlines are 10 seconds for `check_answerable` and 25 seconds for text-to-SQL.
+`ask_question` returns as soon as it reads the terminal result frame and closes the upstream stream;
+it does not wait for EOF. The gateway returns `upstream_timeout` with the timed-out stage and does not
+retry. The stdio bridge allows 35 seconds for the gateway and returns `gateway_timeout` if it cannot
+get a response. Codex allows 40 seconds. Keep the outer deadlines above the upstream deadlines
+when configuring overrides.
 
 The Bayn and OpenCode **research** policies permit TCP to the authenticated frontend and NVIDIA MCP
 pods on ports 3000 and 3003 only. Kubernetes NetworkPolicy does not enforce HTTP methods; allowing
@@ -63,17 +103,18 @@ gateway API key with them. Bayn execution policy and identities are unchanged.
    the Deployment reads `AUTO_ONTOLOGY_API_TOKEN` only from the SealedSecret's resulting Secret.
    Once this revision is synced, verify both gateway Pods are Ready. The pod probe checks API access;
    compilation or ingestion status is reported only by the tool.
-4. Add `spec.workload` and replace the empty `threadConfig.mcp_servers` in
+4. Configure `spec.workload` and the `auto_ontology` entry in `threadConfig.mcp_servers` in
    [the standard Codex AgentProvider](../../argocd/applications/agents/codex-agentprovider.yaml) as
    shown below. Merge these fields into the existing manifest; keep the existing model, `effort: max`,
-   and remaining settings. The AgentRun controller adds the token projection and disables default
-   API token automount. If a run overrides the workload service account, it must use the configured
-   account to access this MCP server.
+   and remaining settings. Keep the separate Kubernetes API token opt-in for [read-only triage](runbooks.md#agentrun-triage-access).
+   The AgentRun controller projects the MCP token with its own audience. The MCP server accepts only the configured
+   service account.
 
    ```yaml
    spec:
      workload:
        serviceAccountName: codex-auto-ontology-runner
+       automountServiceAccountToken: true
        serviceAccountToken:
          audience: agents.proompteng.ai/auto-ontology-mcp
          expirationSeconds: 600
@@ -86,22 +127,28 @@ gateway API key with them. Bayn execution policy and identities are unchanged.
                command: /usr/local/bin/auto-ontology-mcp-bridge
                required: false
                startup_timeout_sec: 15
-               tool_timeout_sec: 100
+               tool_timeout_sec: 40
                env_vars: [AGENTS_MCP_IDENTITY_TOKEN_PATH]
                env:
                  AUTO_ONTOLOGY_MCP_GATEWAY_URL: http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/mcp
    ```
 
+   The [Google AgentProvider](../../argocd/applications/agents/google-agentprovider.yaml) uses
+   `google-triage-runner` and mounts the equivalent stdio configuration at
+   `/root/.gemini/config/mcp_config.json`.
+   The [AnyPi AgentProvider](../../argocd/applications/agents/anypi-agentprovider.yaml) uses
+   `anypi-auto-ontology-runner` and points the Pi client at the projected token file.
+   AnyPi disables the default Kubernetes API token.
+
 ## Verify and roll back
 
-Launch a new [canary AgentRun](agentrun-creation-guide.md) using `codex-agent`. Confirm its Job has
+Launch a new [canary AgentRun](agentrun-creation-guide.md) for each enabled provider. Confirm its Job has
 the projected token with the expected audience but not the Auto Ontology token. In the run, list
 the tools, call `check_readiness` and `search_terms`, and use `check_answerable` then `ask_question`
 for one known fixture when the catalog is ready. Confirm the expected answer and no saved
 conversation. The HTTP gateway must reject anonymous requests and requests with a different token
-audience. Do not remove the namespace's existing traffic-neutral runner policy as part of this
-activation; a separate egress migration must first cover the other runner dependencies.
+audience. Preserve the MCP gateway egress rules when updating the separate AgentRun triage policy.
 
-To roll back, first revert the Codex provider changes so new runs do not start the bridge. Then
+To roll back, first remove the Auto Ontology configuration from the enabled providers. Then
 disable the Helm gateway. Rotate a compromised API token at the issuer and recreate the SealedSecret;
 the gateway reads the Secret at startup, so roll the Deployment through GitOps after rotation.

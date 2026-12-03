@@ -1,0 +1,55 @@
+{
+  "experiment": "ALPHA-86",
+  "question": "Does a protected early exit after a no-progress check improve after-cost results while shortening time in inventory?",
+  "evidenceScope": "Previously observed December 2023 development episodes. Fixed pre-existing directional entries and brackets. No retrospective JEV decisions and no sealed holdout.",
+  "source": {
+    "iexSignal": {
+      "blocks": [
+        ["2023-12-04", "2023-12-05", "2023-12-06", "2023-12-07", "2023-12-08"],
+        ["2023-12-11", "2023-12-12", "2023-12-13", "2023-12-14", "2023-12-15"]
+      ],
+      "protocolSha256": "031130b13983f8f3bb4fc9814aff6aa2da56cac141ae5158cf5c64da387f86b5",
+      "panelSha256": "bce58aec822ee8c9d1b0e07606e91ecf51822832e534f48ae806f118de5d5344",
+      "baselineReceiptSha256": "e5abda392402e8137d4c825d73b8320fca5fccb8dea42df67d5d5c89f01187b4"
+    },
+    "sipFallbackSignal": {
+      "blocks": [
+        ["2023-12-18", "2023-12-19", "2023-12-20", "2023-12-21", "2023-12-22"],
+        ["2023-12-26", "2023-12-27", "2023-12-28", "2023-12-29"]
+      ],
+      "protocolSha256": "c9bebb5d5703609cad2bd63c28d41a10c4aa7d9a6656a17035759ba08b4cea61",
+      "panelSha256": "3a66c77042b134d9c395f5898ceb6b9228631ce27b23ed71232fc32cc6ccf8ed",
+      "baselineReceiptSha256": "d0937de9537dcdc1e2c7328802b88d5dbe35ac8a3e02f9c27ae06bd734835b04"
+    }
+  },
+  "baselineSetSeconds": 900,
+  "fixedComparisonSeconds": 300,
+  "progressCheckSeconds": 120,
+  "progressReferenceCostBpPerSide": 5,
+  "earlyExitArrivalMs": 500,
+  "execution": {
+    "availabilityMs": 100,
+    "maxQuoteAgeMs": 1000,
+    "maxSpreadBp": 5,
+    "delaysSeconds": [3, 6],
+    "entryLimitBpAboveDecisionAsk": 10,
+    "visibleDepthPpmAtFill": [500000, 1000000],
+    "feeAndSlippageStressBpPerSide": [2, 5],
+    "stopBpBelowFill": 40,
+    "targetBpAboveFill": 60,
+    "stopStressExtraBp": 5,
+    "holdSeconds": 900,
+    "exitGraceSeconds": 30,
+    "rule": "At the entry cut all arms use the same signed price limit and one marketable IOC at a strictly prior valid quote. The actual simulated fill may be smaller in any arm under the same contemporaneous visible-depth budget. Use event-time SIP prints validated against strictly prior fresh quotes to elect stops. Targets require executable bids at or above target. Marketable exits consume displayed size and can require retries. Use whole shares, charge explicit costs on executed notional, and fail the affected scenario on unresolved exits or incomplete pagination. Mark all unfilled entries and rejected quotes with their reasons."
+  },
+  "paper": "https://concretumgroup.com/wp-content/uploads/2026/02/Improving-Performance-with-Fast-Alphas-A-Tactical-Overlay-for-Intraday-Trend-Trading.pdf",
+  "interpretation": "Apply the note\u2019s idea of a fast overlay to the exit after a slower signal has been filled. This is a separate hypothesis.",
+  "gates": {
+    "positiveAt5BpInEachOfFourBlocks": true,
+    "betterThanBothControlsPerBlockAt5Bp": true,
+    "deterministicArmsShareEntryFills": true,
+    "allExitsResolved": true,
+    "riskMarksComplete": true,
+    "inventoryTimeReduced": true
+  }
+}

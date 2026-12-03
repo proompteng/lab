@@ -3,10 +3,10 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
 export const historyFixtureRequest = {
   schemaVersion: 'bayn.alpaca-backfill.v1',
-  startDate: '2026-09-10',
-  endDate: '2026-09-11',
+  startDate: '2023-09-07',
+  endDate: '2023-09-08',
   symbols: ['AAPL', 'SPY'],
-  executionSessions: ['2026-09-10', '2026-09-11'],
+  executionSessions: ['2023-09-07', '2023-09-08'],
 }
 export const historyFixtureCredentials = ConfigProvider.fromUnknown({
   BAYN_ALPACA_KEY_ID: 'fixture-key',
@@ -15,7 +15,7 @@ export const historyFixtureCredentials = ConfigProvider.fromUnknown({
 export const historyFixtureHttp = HttpClient.make((request) => {
   const url = Option.getOrThrow(HttpClientRequest.toUrl(request))
   const symbols = (url.searchParams.get('symbols') ?? '').split(',')
-  const date = (url.searchParams.get('start') ?? '2026-09-11').slice(0, 10)
+  const date = (url.searchParams.get('start') ?? historyFixtureRequest.endDate).slice(0, 10)
   const sessionStart = Date.parse(`${date}T13:30:00Z`)
   const start = Date.parse(url.searchParams.get('start') ?? `${date}T00:00:00Z`)
   const end = Date.parse(url.searchParams.get('end') ?? `${date}T23:59:59.999Z`)
@@ -24,13 +24,13 @@ export const historyFixtureHttp = HttpClient.make((request) => {
     index,
   })).filter(({ t }) => Date.parse(t) >= start && Date.parse(t) <= end)
   const response = url.pathname.endsWith('/calendar')
-    ? ['2026-09-10', '2026-09-11'].map((date) => ({
+    ? historyFixtureRequest.executionSessions.map((date) => ({
         date,
         open: '09:30',
         close: '10:05',
         session_open: '0400',
         session_close: '2000',
-        settlement_date: '2026-09-14',
+        settlement_date: '2023-09-12',
       }))
     : url.pathname.endsWith('/bars')
       ? {

@@ -12,6 +12,7 @@ type Outcome = Result<String, Status>;
 struct Submission {
     receipt: AuditReceipt,
     target: String,
+    renew_session: bool,
     response: oneshot::Sender<Outcome>,
     span: tracing::Span,
     queued_at: Instant,
@@ -31,6 +32,15 @@ impl AuditWriter {
     }
 
     pub(super) async fn record(&self, receipt: &AuditReceipt, target: &str) -> Outcome {
+        self.record_with_activity(receipt, target, true).await
+    }
+
+    pub(super) async fn record_with_activity(
+        &self,
+        receipt: &AuditReceipt,
+        target: &str,
+        renew_session: bool,
+    ) -> Outcome {
         let sender = self
             .sender
             .get_or_init(|| async {
@@ -44,6 +54,7 @@ impl AuditWriter {
             .try_send(Submission {
                 receipt: receipt.clone(),
                 target: target.into(),
+                renew_session,
                 response,
                 span: tracing::Span::current(),
                 queued_at: Instant::now(),
@@ -118,7 +129,9 @@ async fn commit(pool: &Pool, batch: &[Submission]) -> Result<Vec<Outcome>, Statu
         let savepoint = transaction.transaction().await.map_err(super::sql_error)?;
         let outcome = async {
             super::record_audit(&*savepoint, &submission.receipt, &submission.target).await?;
-            if !super::record_activity(&*savepoint, &submission.receipt).await? {
+            if submission.renew_session
+                && !super::record_activity(&*savepoint, &submission.receipt).await?
+            {
                 return Err(Status::unauthenticated("session expired or revoked"));
             }
             Ok(submission.receipt.id.clone())
