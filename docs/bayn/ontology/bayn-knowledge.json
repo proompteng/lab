@@ -191,9 +191,13 @@
     },
     {
       "key": "feed-separation",
-      "description": "Keep IEX and SIP labeled and separate. Compare only like-for-like completed regular-session minutes. Missing or stale IEX input remains an exclusion; no SIP substitution or live cutover from a shadow read.",
+      "description": "Label IEX and SIP separately. Compare bars by completed regular-session minute and entry quotes at the same recorded observation cut. Keep missing or stale IEX excluded. Historical SIP exchange time supports diagnostics. SIP entry requires witnessed arrival and live entitlement.",
       "searchTerm": "intraday_candidate_observations",
-      "sources": ["https://github.com/proompteng/lab/pull/16390", "https://github.com/proompteng/lab/pull/16399"]
+      "sources": [
+        "https://github.com/proompteng/lab/pull/16390",
+        "https://github.com/proompteng/lab/pull/16399",
+        "https://github.com/proompteng/lab/blob/08fde449e1be61afd07014f307ad498598e6a3a9/docs/bayn/matched-entry-study.md"
+      ]
     },
     {
       "key": "standby-only",
