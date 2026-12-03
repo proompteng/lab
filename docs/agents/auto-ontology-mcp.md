@@ -82,8 +82,13 @@ returned no matching metric, and `-1` represents an unset offset. Checkpoint rec
 counts describe Flink progress. Verify persisted records against the destination when investigating delivery.
 For a Service, inspect its EndpointSlice targets and readiness conditions. For a Pod, see the Services that list its UID
 as a backend. The storage lookup follows named claims and validates that each bound volume's claim reference matches
-the live PVC UID. Check outbound dependencies at the application or trace source. An issue or truncation flag marks
-incomplete dependency evidence.
+the live PVC UID. For Rook RBD it follows the bound volume's pool reference and reports the live CephBlockPool.
+Use `storageclasses` to check desired provisioning separately. An issue or truncation flag marks incomplete
+dependency evidence.
+For PostgreSQL, read the cluster and its completed backup receipt. The backup's `archive_service` identifies an
+in-cluster S3 endpoint when configured. Inspect that Service for the CephObjectStore owner and live backends.
+Record the backup ID, first recoverability point and WAL range. Verify recovered data in an isolated restore
+before recording a successful recovery. [PostgreSQL restore runbook](../runbooks/cnpg-postgres-restore.md)
 Workload inspection can follow controller UIDs through GitHub runner sets, Strimzi PodSets, Knative configurations,
 Ceph, ClickHouse, KubeVirt, and cluster-scoped owners such as Nodes. If the runner cannot resolve an owner, it still
 reports the declared API version, kind, name and UID. Strimzi cluster labels and GitHub listener runner-set

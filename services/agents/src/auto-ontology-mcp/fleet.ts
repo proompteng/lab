@@ -23,6 +23,7 @@ const sources = {
   endpointslices: { api: '/apis/discovery.k8s.io/v1' },
   persistentvolumeclaims: { api: '/api/v1' },
   persistentvolumes: { api: '/api/v1', cluster: true },
+  storageclasses: { api: '/apis/storage.k8s.io/v1', cluster: true },
   volumesnapshots: { api: '/apis/snapshot.storage.k8s.io/v1' },
   deployments: { api: '/apis/apps/v1' },
   replicasets: { api: '/apis/apps/v1' },
@@ -98,6 +99,16 @@ const ingressBackend = (backend: unknown) => ({
   port: fields(readNested(backend, ['service', 'port']), ['name', 'number']),
   resource: fields(readNested(backend, ['resource']), ['apiGroup', 'kind', 'name']),
 })
+
+const serviceEndpoint = (endpoint: unknown) => {
+  const url = URL.parse(asString(endpoint) ?? '')
+  if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) return undefined
+  const [name, namespace, ...domain] = url.hostname.split('.')
+  const suffix = domain.join('.')
+  if (!namespaceName.safeParse(name).success || !namespaceName.safeParse(namespace).success) return undefined
+  if (suffix !== 'svc' && suffix !== 'svc.cluster.local') return undefined
+  return { name, namespace, port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) }
+}
 
 const releaseImage = (image: unknown) => ({
   ...fields(image, ['repoURL', 'tag', 'digest']),
@@ -306,17 +317,38 @@ const summarize = (source: Resource, value: unknown) => {
       }
     case 'promotions':
       return { ...summary, release: fields(spec, ['stage', 'freight']) }
-    case 'postgres_clusters':
+    case 'postgres_clusters': {
+      const archive = readNested(spec, ['backup', 'barmanObjectStore'])
+      const recovery = asRecord(readNested(spec, ['bootstrap', 'recovery']))
       return {
         ...summary,
         storage: fields(spec.storage, ['storageClass', 'size']),
-        postgres: fields(status, ['currentPrimary', 'lastSuccessfulBackup', 'lastFailedBackup']),
+        postgres: fields(status, [
+          'currentPrimary',
+          'lastSuccessfulBackup',
+          'lastFailedBackup',
+          'firstRecoverabilityPoint',
+        ]),
+        archive: {
+          ...fields(archive, ['serverName']),
+          service: serviceEndpoint(readNested(archive, ['endpointURL'])),
+        },
+        recovery: recovery
+          ? {
+              ...fields(recovery, ['source']),
+              target: fields(recovery.recoveryTarget, ['backupID', 'targetTime', 'targetLSN', 'targetImmediate']),
+            }
+          : undefined,
       }
+    }
     case 'postgres_backups':
       return {
         ...summary,
         cluster: fields(spec.cluster, ['name']),
-        backup: fields(status, ['backupId', 'serverName', 'beginWal', 'endWal']),
+        backup: {
+          ...fields(status, ['backupId', 'serverName', 'beginWal', 'endWal', 'majorVersion', 'method']),
+          archive_service: serviceEndpoint(status.endpointURL),
+        },
       }
     case 'postgres_scheduled_backups':
       return { ...summary, cluster: fields(spec.cluster, ['name']), schedule: fields(spec, ['schedule', 'suspend']) }
@@ -331,14 +363,34 @@ const summarize = (source: Resource, value: unknown) => {
           'lastUpdated',
         ]),
       }
+    case 'cephblockpools':
+      return {
+        ...summary,
+        pool: {
+          ...fields(status, ['poolID']),
+          ...fields(spec, ['name', 'failureDomain']),
+          replicated: fields(spec.replicated, ['size']),
+        },
+      }
+    case 'cephobjectstores':
+      return { ...summary, archive_service: serviceEndpoint(readNested(status, ['info', 'endpoint'])) }
     case 'persistentvolumeclaims':
       return { ...summary, volume: fields(spec, ['storageClassName', 'volumeName']) }
     case 'persistentvolumes':
       return {
         ...summary,
         volume: fields(spec, ['storageClassName', 'persistentVolumeReclaimPolicy']),
-        csi: fields(spec.csi, ['driver']),
+        csi: {
+          ...fields(spec.csi, ['driver']),
+          ...fields(readNested(spec.csi, ['volumeAttributes']), ['clusterID', 'pool', 'dataPool', 'fsName']),
+        },
         claim: fields(spec.claimRef, ['namespace', 'name', 'uid']),
+      }
+    case 'storageclasses':
+      return {
+        ...summary,
+        provisioner: fields(resource, ['provisioner', 'reclaimPolicy', 'volumeBindingMode', 'allowVolumeExpansion']),
+        backend: fields(resource.parameters, ['clusterID', 'pool', 'dataPool', 'fsName']),
       }
     case 'volumesnapshots':
       return {
@@ -572,6 +624,26 @@ const readObject = async (
   return value
 }
 
+const rbdPoolReference = z.object({
+  driver: z.string().endsWith('.rbd.csi.ceph.com'),
+  volumeAttributes: z.object({ clusterID: namespaceName, pool: resourceName }),
+})
+const readRbdPool = async (volume: unknown, read: Read, signal: AbortSignal) => {
+  const parsed = rbdPoolReference.safeParse(readNested(volume, ['spec', 'csi']))
+  if (!parsed.success) return undefined
+  const { clusterID: namespace, pool: name } = parsed.data.volumeAttributes
+  const reference = { namespace, name }
+  try {
+    const pool = await readObject('cephblockpools', namespace, name, read, signal)
+    const configuredName = asString(readNested(pool, ['spec', 'name']))
+    if (configuredName && configuredName !== name) return { reference, issue: 'pool_name_mismatch' }
+    return { reference, resource: summarize('cephblockpools', pool) }
+  } catch (error) {
+    if (!(error instanceof FleetReadError)) throw error
+    return { reference, issue: error.code }
+  }
+}
+
 const readClaimBindings = async (namespace: string, names: string[], read: Read, signal: AbortSignal) => {
   const claims = [...new Set(names)].filter((name) => resourceName.safeParse(name).success)
   const results = await Promise.all(
@@ -588,7 +660,12 @@ const readClaimBindings = async (namespace: string, names: string[], read: Read,
           if (!asString(uid) || claimRef?.uid !== uid || claimRef.namespace !== namespace || claimRef.name !== name) {
             return { name, pvc, issue: 'volume_claim_mismatch' }
           }
-          return { name, pvc, pv: summarize('persistentvolumes', volume) }
+          return {
+            name,
+            pvc,
+            pv: summarize('persistentvolumes', volume),
+            rbd_pool: await readRbdPool(volume, read, signal),
+          }
         } catch (error) {
           if (!(error instanceof FleetReadError)) throw error
           return { name, pvc, issue: error.code }
