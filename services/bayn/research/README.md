@@ -327,6 +327,8 @@ uv run --directory services/bayn/research python -m bayn_research.experiments.ar
 Pass `--archive "$ARCHIVE_ZIP"` to use a predownloaded ZIP. The command verifies the ZIP and all member bytes before creating the private cache at
 `~/.cache/bayn-research/experiments`. Set `BAYN_RESEARCH_EXPERIMENTS_DIR` to use another directory outside Git.
 Research tests use the materialized archive when checking historical contracts.
+For a newer cohort registry, materialize the reviewed snapshot and set `BAYN_RESEARCH_COHORT_REGISTRY_SHA256`
+to its published digest before running formal evaluation.
 
 ## Local Validation
 

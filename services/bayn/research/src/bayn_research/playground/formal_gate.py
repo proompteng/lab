@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import subprocess
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from bayn_research.data.dev_cube import assert_not_holdout
-from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_revision, committed_study_bytes
 from bayn_research.playground.dev_pack import ROOT
+from bayn_research.research_paths import ARCHIVE_POINTER, EXPERIMENTS_DIR
 
 REPOSITORY = ROOT.parents[2]
 RUNNER = ROOT.parent / "tools" / "run-recursive-discovery.ts"
@@ -105,8 +107,12 @@ def _discovery_input(payload: object, records: list[dict]) -> dict:
 def formal_evaluate(path: Path) -> bytes:
     """Return the exact RecursiveCandidateEvaluation JSON emitted by the TypeScript CLI."""
     snapshot = COHORT_REGISTRY.read_bytes()
-    if snapshot != committed_study_bytes(archived_revision(), COHORT_REGISTRY):
-        raise ValueError("cohort registry differs from the archived registration")
+    expected = (
+        os.environ.get("BAYN_RESEARCH_COHORT_REGISTRY_SHA256")
+        or json.loads(ARCHIVE_POINTER.read_bytes())["cohortRegistrySha256"]
+    )
+    if hashlib.sha256(snapshot).hexdigest() != expected:
+        raise ValueError("cohort registry does not match the configured archive SHA-256")
     registry = json.loads(snapshot)
     payload = _discovery_input(json.loads(path.read_bytes()), registry["records"])
     with TemporaryDirectory(prefix="bayn-formal-eval-") as directory:
