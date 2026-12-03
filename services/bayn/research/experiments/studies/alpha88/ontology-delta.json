@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "3c392b5ca31fbf47e0b998850c0e0586f9625d74",
+  "referencedTables": [],
+  "verificationNote": "ALPHA-88 reproduced the original signed cap on the verified development panel. Both phases of the first block had zero possible retry openings.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "entry-retry-eligibility-bound",
+      "searchTerm": "research_experiments",
+      "description": "Before pricing a retry policy, count feasible new openings under the original price cap in every evaluation block. A required improvement in completed turnover is impossible in a block with zero feasible retries.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/3c392b5ca31fbf47e0b998850c0e0586f9625d74/services/bayn/research/src/bayn_research/studies/alpha88/eligibility.py"
+      ]
+    }
+  ]
+}
