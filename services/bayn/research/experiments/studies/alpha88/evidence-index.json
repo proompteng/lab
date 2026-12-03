@@ -1,0 +1,10 @@
+{
+  "experiment": "ALPHA-88",
+  "eligibility_archive": {
+    "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-88/bccc985d0aafc2f377b8ad848dd2db0e57657928d13ca543304210319480b98d.zip",
+    "sha256": "bccc985d0aafc2f377b8ad848dd2db0e57657928d13ca543304210319480b98d",
+    "bytes": 3172287
+  },
+  "frozen_protocol_sha256": "f4dbdceed43842e62f74835fbabc4cfca37ff19b8e42df94991a388c3e42012f",
+  "eligibility_result_sha256": "9e37d6abdfe2b247bbba80196d43ae9e4c1135e32ce76f71c8805f1a14a65c87"
+}
