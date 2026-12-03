@@ -14,10 +14,14 @@ import { z } from 'zod'
 import { resolveAutoOntologyBridgeConfig } from '../../src/auto-ontology-mcp/config'
 import {
   createFleetReader,
+  createTemporalReader,
   FleetReadError,
   fleetToolDefinition,
   fleetToolName,
   readFleetEvidence,
+  readTemporalEvidence,
+  temporalToolDefinition,
+  temporalToolName,
 } from '../../src/auto-ontology-mcp/fleet'
 import { createProjectedIdentityFetch } from '../../src/linear-mcp/bridge-auth'
 
@@ -32,19 +36,24 @@ await gateway.connect(transport, { timeout: config.timeoutMs })
 
 const bridge = new Server({ name, version: '1.0.0' }, { capabilities: { tools: {} } })
 const readFleet = createFleetReader()
+const readTemporal = createTemporalReader()
 // The gateway advertises observability only after verifying the existing triage AgentRun identity.
 const hasTriageAccess = (tools: { name: string }[]) => tools.some(({ name: toolName }) => toolName === 'query_metrics')
 bridge.setRequestHandler(ListToolsRequestSchema, async (message, { signal }) => {
   const result = await gateway.listTools(message.params, { signal, timeout: config.timeoutMs })
-  if (hasTriageAccess(result.tools)) result.tools.push(fleetToolDefinition)
+  if (hasTriageAccess(result.tools)) result.tools.push(fleetToolDefinition, temporalToolDefinition)
   return result
 })
 bridge.setRequestHandler(CallToolRequestSchema, async (message, { signal }) => {
   try {
-    if (message.params.name === fleetToolName) {
+    if (message.params.name === fleetToolName || message.params.name === temporalToolName) {
       const { tools } = await gateway.listTools(undefined, { signal, timeout: config.timeoutMs })
       if (!hasTriageAccess(tools)) throw new FleetReadError('tool_not_exposed', 'Requested tool is not exposed.')
-      const data = await readFleetEvidence(message.params.arguments ?? {}, readFleet, signal)
+      const args = message.params.arguments ?? {}
+      const data =
+        message.params.name === fleetToolName
+          ? await readFleetEvidence(args, readFleet, signal)
+          : await readTemporalEvidence(args, readTemporal, signal)
       const content = JSON.stringify(data)
       if (Buffer.byteLength(content) > 128 * 1024) {
         throw new FleetReadError('fleet_response_too_large', 'Narrow the selection to a namespace or lower page size.')

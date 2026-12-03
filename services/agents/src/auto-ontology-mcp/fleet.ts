@@ -244,6 +244,8 @@ const summarize = (source: Resource, value: unknown) => {
       }
     case 'clickhouseinstallations':
       return { ...summary, clickhouse: fields(status, ['status', 'hosts', 'hostsCompleted', 'hostsFailed']) }
+    case 'restatedeployments':
+      return { ...summary, restate: fields(status, ['deploymentId', 'desiredReplicas', 'unavailableReplicas']) }
     case 'kafkas':
     case 'kafkaconnects':
       return { ...summary, kafka: fields(status, ['kafkaVersion', 'replicas']) }
@@ -375,3 +377,70 @@ const fleet = defineTool(
 export const fleetToolName = 'get_cluster_evidence'
 export const fleetToolDefinition = describeTools({ [fleetToolName]: fleet })[0]!
 export const readFleetEvidence = fleet.call
+
+const temporal = 'http://temporal-frontend.temporal.svc.cluster.local:7243'
+
+export const createTemporalReader =
+  (fetchResource: (url: URL, init: RequestInit) => Promise<Response> = fetch): Read =>
+  async (path, caller) => {
+    const deadline = AbortSignal.timeout(8000)
+    const signal = AbortSignal.any([deadline, caller])
+    try {
+      const result = await fetchResource(new URL(path, temporal), {
+        method: 'GET',
+        redirect: 'error',
+        headers: { accept: 'application/json' },
+        signal,
+      })
+      if (!result.ok) {
+        void result.body?.cancel().catch(() => undefined)
+        throw new FleetReadError('temporal_http_error', `Temporal Visibility returned HTTP ${result.status}.`)
+      }
+      return JSON.parse(await readBoundedText(result, 1024 * 1024, signal))
+    } catch (error) {
+      if (error instanceof FleetReadError) throw error
+      if (deadline.aborted)
+        throw new FleetReadError('fleet_timeout', 'Temporal Visibility did not respond within eight seconds.')
+      if (error instanceof BodyTooLargeError)
+        throw new FleetReadError('fleet_response_too_large', 'Lower the Temporal page size.')
+      throw new FleetReadError('temporal_unavailable', 'Temporal Visibility is unavailable from this runner.')
+    }
+  }
+
+const temporalTool = defineTool(
+  'Read paginated Temporal Visibility execution metadata for an exact namespace. Supports an optional status filter. Does not return workflow inputs, histories, memo or custom search attributes.',
+  z.strictObject({
+    namespace: namespaceName,
+    status: z
+      .enum(['Running', 'Completed', 'Failed', 'Canceled', 'Terminated', 'ContinuedAsNew', 'TimedOut'])
+      .optional(),
+    limit: z.int().min(1).max(30).default(15),
+    cursor: z.string().min(1).max(4096).optional(),
+  }),
+  async ({ namespace, status, cursor, limit }, read, signal) => {
+    const params = new URLSearchParams({ pageSize: String(limit) })
+    if (status) params.set('query', `ExecutionStatus = "${status}"`)
+    if (cursor) params.set('nextPageToken', cursor)
+    const page = z
+      .object({
+        executions: z.array(z.record(z.string(), z.unknown())).max(30).default([]),
+        nextPageToken: z.string().optional(),
+      })
+      .parse(await read(`/api/v1/namespaces/${namespace}/workflows?${params}`, signal))
+    return {
+      source: 'temporal_visibility',
+      namespace,
+      observed_at: new Date().toISOString(),
+      next_cursor: page.nextPageToken || null,
+      result: page.executions.map((execution) => ({
+        execution: fields(execution.execution, ['workflowId', 'runId']),
+        type: fields(execution.type, ['name']),
+        ...fields(execution, ['status', 'taskQueue', 'startTime', 'closeTime', 'executionTime']),
+      })),
+    }
+  },
+)
+
+export const temporalToolName = 'list_temporal_executions'
+export const temporalToolDefinition = describeTools({ [temporalToolName]: temporalTool })[0]!
+export const readTemporalEvidence = temporalTool.call

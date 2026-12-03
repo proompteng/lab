@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest'
 
-import { readFleetEvidence } from './fleet'
+import { createTemporalReader, readFleetEvidence, readTemporalEvidence } from './fleet'
 
 it('paginates Kubernetes API metadata without returning workload variables, arguments or arbitrary annotations', async () => {
   const read = vi.fn(async () => ({
@@ -81,4 +81,38 @@ it('reads exact release evidence via the fixed Kargo API and rejects paths, secr
     expect(() => readFleetEvidence(args, read, signal)).toThrow()
   }
   expect(read).toHaveBeenCalledTimes(1)
+})
+
+it('uses the fixed Temporal Visibility read and returns execution metadata without private attributes', async () => {
+  const fetchResource = vi.fn(async (_url: URL, _init: RequestInit) =>
+    Response.json({
+      nextPageToken: 'cursor+/',
+      executions: [
+        {
+          execution: { workflowId: 'atlas-index', runId: 'run-identifier' },
+          type: { name: 'reconcileAtlasRepository' },
+          status: 'WORKFLOW_EXECUTION_STATUS_FAILED',
+          taskQueue: 'bumba',
+          memo: { secret: 'hidden' },
+          searchAttributes: { private: 'unprojected' },
+        },
+      ],
+    }),
+  )
+  const result = await readTemporalEvidence(
+    { namespace: 'default', status: 'Failed', limit: 2 },
+    createTemporalReader(fetchResource),
+    new AbortController().signal,
+  )
+  const [url, init] = fetchResource.mock.calls[0]!
+  expect(url.origin).toBe('http://temporal-frontend.temporal.svc.cluster.local:7243')
+  expect(url.pathname).toBe('/api/v1/namespaces/default/workflows')
+  expect(url.searchParams.get('query')).toBe('ExecutionStatus = "Failed"')
+  expect(init).toMatchObject({ method: 'GET', redirect: 'error', headers: { accept: 'application/json' } })
+  expect(result).toMatchObject({
+    source: 'temporal_visibility',
+    next_cursor: 'cursor+/',
+    result: [{ execution: { workflowId: 'atlas-index' }, taskQueue: 'bumba' }],
+  })
+  expect(JSON.stringify(result)).not.toMatch(/hidden|unprojected/)
 })

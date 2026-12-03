@@ -41,6 +41,7 @@ observable signals. Discover the following tools under the same `auto_ontology` 
 | `inspect_alerting` | Alertmanager alerts, groups and silences, or evaluated Mimir rules |
 | `find_dashboards` | Grafana dashboard discovery and exact definitions |
 | `get_cluster_evidence` | Paginated workload, routing, delivery, streaming, storage, workflow and certificate metadata through the runner's existing Kubernetes identity |
+| `list_temporal_executions` | Paginated Temporal Visibility execution status, identities and task queues |
 | `fleet_signal_coverage` | Namespace observations and Tempo service names for a closed window up to 24 hours |
 
 Start a [fleet-observability-evidence AgentRun](../../argocd/applications/agents/fleet-observability-evidence-implspec.yaml)
