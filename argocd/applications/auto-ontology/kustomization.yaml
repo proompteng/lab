@@ -12,6 +12,7 @@ configMapGenerator:
       - sql-routing.patch
       - non-reasoning-thinking.patch
       - entity-coverage-non-reasoning.patch
+      - glitchtip-postgres.py
   - name: auto-ontology-oauth-discovery
     files:
       - haproxy.cfg=oauth-discovery.cfg
@@ -28,7 +29,7 @@ patches:
   # Helm emits this Deployment without a namespace. Match the generated ConfigMap for hash rewriting.
   - target:
       kind: Deployment
-      name: auto-ontology
+      name: auto-ontology|ingestion
     patch: |-
       - op: add
         path: /metadata/namespace
