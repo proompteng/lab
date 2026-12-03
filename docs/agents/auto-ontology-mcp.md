@@ -45,7 +45,7 @@ The links describe the spans present in that trace and include Kubernetes namesp
 | `get_cluster_evidence`                              | Paginated workload, routing, delivery, streaming, storage, workflow and certificate metadata through the runner's existing Kubernetes identity |
 | `inspect_workload`                                  | Exact workload, controller UID chain, Pod image IDs, Service endpoints, PVC bindings, and matching Argo and current Kargo receipts             |
 | `list_temporal_executions`                          | Paginated Temporal Visibility execution status, identities and task queues                                                                     |
-| `get_flink_job_evidence`                            | Active operator job, native vertices and checkpoint receipts for `torghut-ta` and `market-data-archive`                                        |
+| `get_flink_job_evidence`                            | Active operator job, vertex record counts, checkpoints and optional Kafka partition offsets for `torghut-ta` and `market-data-archive`         |
 | `fleet_signal_coverage`                             | Namespace observations and Tempo service names for a closed window up to 24 hours                                                              |
 | `pod_signal_coverage`                               | Namespace and Pod evidence for state metrics, scrape samples and Loki log counts, with optional Pod UID scoping for Tempo                      |
 | `pod_log_coverage`                                  | Recent Kubernetes container log sample counts for an exact Pod UID                                                                             |
@@ -68,8 +68,13 @@ and retention details.
 `get_cluster_evidence` returns resource identities, controller references, image receipts and bounded status
 projections. List resources by type and follow `next_cursor`. Provide namespace and name for a specific object.
 For running image evidence, use `inspect_workload` on a live Pod. It reports Kargo matches for the requested image
-and the observed image ID separately, using the repository and digest. Flink checkpoint
-receipts establish job progress. Verify persisted records against the destination when investigating delivery.
+and the observed image ID separately, using the repository and digest.
+For Flink streaming, use the active job's source vertex ID in `kafka_partition.vertex_id`. Pass the partition
+number and its Flink metric label in `topic_label`, such as `torghut_quotes_v1` for Kafka's `torghut.quotes.v1`.
+Check that the label maps to the intended Kafka topic in the source configuration. Flink normalizes metric labels,
+which can collapse distinct topic names. Offsets are returned as decimal strings. An empty result means the vertex
+returned no matching metric, and `-1` represents an unset offset. Checkpoint receipts, offsets and sink record
+counts describe Flink progress. Verify persisted records against the destination when investigating delivery.
 For a Service, inspect its EndpointSlice targets and readiness conditions. For a Pod, see the Services that list its UID
 as a backend. The storage lookup follows named claims and validates that each bound volume's claim reference matches
 the live PVC UID. Check outbound dependencies at the application or trace source. An issue or truncation flag marks

@@ -817,6 +817,48 @@ export const readTemporalEvidence = temporalTool.call
 const flinkDeployments = ['torghut-ta', 'market-data-archive'] as const
 type FlinkDeployment = (typeof flinkDeployments)[number]
 type FlinkReaders = { kube: Read; flink: Record<FlinkDeployment, Read> }
+const flinkId = z.string().regex(/^[a-f0-9]{32}$/)
+const kafkaPartition = z.strictObject({
+  vertex_id: flinkId.describe('Source vertex ID returned for the active job'),
+  topic_label: z
+    .string()
+    .max(249)
+    .regex(/^[A-Za-z0-9_-]+$/)
+    .describe('Topic label in the Flink metric scope, e.g. torghut_quotes_v1'),
+  partition: z.int().min(0).max(2_147_483_647),
+})
+const flinkMetricIds = z.array(z.object({ id: z.string() }))
+const flinkOffsetMetrics = z.array(z.object({ id: z.string(), value: z.string().regex(/^(?:-1|\d{1,19})$/) }))
+
+const readFlinkKafkaOffsets = async (
+  path: string,
+  { topic_label, partition }: z.output<typeof kafkaPartition>,
+  read: Read,
+  signal: AbortSignal,
+) => {
+  const metrics = flinkMetricIds.safeParse(await read(path, signal))
+  if (!metrics.success) throw new FleetReadError('flink_invalid_response', 'Flink returned an invalid metric list.')
+
+  const scope = `.KafkaSourceReader.topic.${topic_label}.partition.${partition}.`
+  const ids = new Set(
+    metrics.data
+      .map(({ id }) => id)
+      .filter(
+        (id) =>
+          /^[0-9]+\.[A-Za-z0-9_.-]{1,500}$/.test(id) &&
+          (id.endsWith(scope + 'currentOffset') || id.endsWith(scope + 'committedOffset')),
+      ),
+  )
+  if (ids.size === 0) return []
+  if (ids.size > 8)
+    throw new FleetReadError('flink_metric_limit', 'More than eight offset metrics matched the requested partition.')
+
+  const query = new URLSearchParams({ get: [...ids].join(',') })
+  const offsets = flinkOffsetMetrics.safeParse(await read(`${path}?${query}`, signal))
+  if (!offsets.success) throw new FleetReadError('flink_invalid_response', 'Flink returned invalid Kafka offsets.')
+  return offsets.data.filter(({ id }) => ids.has(id))
+}
+
 export const createFlinkReaders = (
   kube: Read,
   fetchResource: (url: URL, init: RequestInit) => Promise<Response> = fetch,
@@ -831,20 +873,18 @@ export const createFlinkReaders = (
 })
 
 const flinkTool = defineToolFor<FlinkReaders>()(
-  'Read the active Torghut Flink job, its operator vertices and its latest checkpoint receipts from the JobManager REST API.',
-  z.strictObject({ deployment: z.enum(flinkDeployments) }),
-  async ({ deployment }, { kube, flink }, signal) => {
+  'Read the active Torghut Flink job, vertex I/O, checkpoint receipts and optional Kafka partition offsets from the JobManager.',
+  z.strictObject({ deployment: z.enum(flinkDeployments), kafka_partition: kafkaPartition.optional() }),
+  async ({ deployment, kafka_partition }, { kube, flink }, signal) => {
     const object = await readObject('flinkdeployments', 'torghut', deployment, kube, signal)
     const job = summarize('flinkdeployments', object)
-    const id = z
-      .string()
-      .regex(/^[a-f0-9]{32}$/)
-      .safeParse(readNested(object, ['status', 'jobStatus', 'jobId']))
+    const id = flinkId.safeParse(readNested(object, ['status', 'jobStatus', 'jobId']))
     if (!id.success)
       throw new FleetReadError('flink_job_unavailable', 'The operator did not report a valid active job ID.')
+    const read = flink[deployment]
     const [details, checkpoints] = await Promise.all([
-      flink[deployment](`/jobs/${id.data}`, signal),
-      flink[deployment](`/jobs/${id.data}/checkpoints`, signal),
+      read(`/jobs/${id.data}`, signal),
+      read(`/jobs/${id.data}/checkpoints`, signal),
     ])
     if (readNested(details, ['jid']) !== id.data)
       throw new FleetReadError('fleet_identity_mismatch', 'The Flink response did not match the active job ID.')
@@ -852,13 +892,33 @@ const flinkTool = defineToolFor<FlinkReaders>()(
     const counts = asRecord(readNested(checkpoints, ['counts']))
     if (!Array.isArray(readNested(details, ['vertices'])) || !counts)
       throw new FleetReadError('flink_invalid_response', 'Flink returned incomplete job or checkpoint data.')
+
+    let kafkaEvidence
+    if (kafka_partition) {
+      if (!vertices.some((vertex) => readNested(vertex, ['id']) === kafka_partition.vertex_id))
+        throw new FleetReadError(
+          'fleet_identity_mismatch',
+          'The source vertex does not belong to the active Flink job.',
+        )
+      const path = `/jobs/${id.data}/vertices/${kafka_partition.vertex_id}/metrics`
+      kafkaEvidence = { ...kafka_partition, offsets: await readFlinkKafkaOffsets(path, kafka_partition, read, signal) }
+    }
     return {
       source: 'flink_jobmanager',
       observed_at: new Date().toISOString(),
       deployment: job,
       job: fields(details, ['jid', 'name', 'state', 'start-time', 'end-time']),
-      vertices: vertices.slice(0, 64).map((vertex) => fields(vertex, ['id', 'name', 'status', 'parallelism'])),
+      vertices: vertices.slice(0, 64).map((vertex) => ({
+        ...fields(vertex, ['id', 'name', 'status', 'parallelism']),
+        io: fields(readNested(vertex, ['metrics']), [
+          'read-records',
+          'read-records-complete',
+          'write-records',
+          'write-records-complete',
+        ]),
+      })),
       vertices_truncated: vertices.length > 64,
+      ...(kafkaEvidence && { kafka_partition: kafkaEvidence }),
       checkpoints: {
         counts: fields(counts, ['restored', 'total', 'in_progress', 'completed', 'failed']),
         latest_completed: fields(readNested(checkpoints, ['latest', 'completed']), [
