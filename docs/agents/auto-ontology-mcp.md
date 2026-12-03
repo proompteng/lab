@@ -41,7 +41,9 @@ observable signals. Discover the following tools under the same `auto_ontology` 
 | `inspect_alerting` | Alertmanager alerts, groups and silences, or evaluated Mimir rules |
 | `find_dashboards` | Grafana dashboard discovery and exact definitions |
 | `get_cluster_evidence` | Paginated workload, routing, delivery, streaming, storage, workflow and certificate metadata through the runner's existing Kubernetes identity |
+| `inspect_workload` | Exact workload, controller UID chain, Pod image IDs and PVC references, and matching Argo and current Kargo receipts |
 | `list_temporal_executions` | Paginated Temporal Visibility execution status, identities and task queues |
+| `get_flink_job_evidence` | Active operator job, native vertices and checkpoint receipts for `torghut-ta` and `market-data-archive` |
 | `fleet_signal_coverage` | Namespace observations and Tempo service names for a closed window up to 24 hours |
 
 Start a [fleet-observability-evidence AgentRun](../../argocd/applications/agents/fleet-observability-evidence-implspec.yaml)
@@ -58,6 +60,9 @@ and retention details.
 
 `get_cluster_evidence` returns resource identities, controller references, image receipts and bounded status
 projections. List resources by type and follow `next_cursor`. Provide namespace and name for a specific object.
+For running image evidence, use `inspect_workload` on a live Pod. It reports Kargo matches for the requested image
+and the observed image ID separately, using the repository and digest. Flink checkpoint
+receipts establish job progress. Verify persisted records against the destination when investigating delivery.
 The fleet investigation ImplementationSpec marks its Job for read-only memory. The memory gateway uses that
 verified Job annotation for discovery and tool calls.
 
