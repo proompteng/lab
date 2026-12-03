@@ -145,11 +145,13 @@ def verify_audit_day(day):
         ):
             continue
         if run["status"] == "completed":
+            # GitHub can report different timestamps for the run and the exact attempt.
+            attempt = api.get(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}")
             expected[run["id"]] = (
                 workflow,
-                run["head_sha"],
-                run["conclusion"],
-                dt.datetime.fromisoformat(run["updated_at"]),
+                attempt["head_sha"],
+                attempt["conclusion"],
+                dt.datetime.fromisoformat(attempt["updated_at"]),
             )
         else:
             running.append(run["id"])
