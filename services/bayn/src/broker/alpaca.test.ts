@@ -611,6 +611,24 @@ describe('Alpaca paper reads', () => {
     expect(absent.value.normalizedResponseHash).toBe(nullAttributes.value.normalizedResponseHash)
   })
 
+  test.each([
+    [{ borrow_status: 'easy_to_borrow' }, true],
+    [{ borrow_status: 'hard_to_borrow', easy_to_borrow: true }, false],
+    [{ borrow_status: 'unknown', easy_to_borrow: true }, false],
+    [{ easy_to_borrow: true }, undefined],
+    [{ borrow_status: null, easy_to_borrow: true }, undefined],
+  ] as const)('uses the current borrow field for live asset evidence %j', async (borrow, expected) => {
+    const response = { ...assetResponse, marginable: true, shortable: true, ...borrow }
+    const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
+
+    const asset = await Effect.runPromise(withClient(client, (read) => read.assetBySymbol('AAPL')))
+
+    expect(asset.value.tradable).toBe(true)
+    expect(asset.value.equityShort).toEqual(
+      expected === undefined ? undefined : { marginable: true, shortable: true, easyToBorrow: expected },
+    )
+  })
+
   test('fails typed with post-response evidence for malformed or mismatched assets', async () => {
     let calls = 0
     let response: unknown = { ...assetResponse, fractionable: 'false' }
