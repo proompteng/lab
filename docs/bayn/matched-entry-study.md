@@ -168,6 +168,10 @@ The [incremental-value audit](jev-incremental-audit.md) explains why selection a
 Tempo responses for planning and binding and the exact committed native execution-decision document. It runs offline, reproduces
 the current native decision and momentum selection, and has no database, broker or model client.
 
+Use the Node build pinned by the repository's `nix develop` shell for the compiled timing, benchmark, and
+matched-study commands. Box request hashes include compressed PNG bytes, so reproducing them requires the pinned
+zlib build even when another distribution reports the same Node version.
+
 ```sh
 bun run --filter @proompteng/bayn build:research
 node services/bayn/dist/research/entry-timing-export.js \
@@ -177,9 +181,6 @@ node services/bayn/dist/research/entry-timing-export.js \
   --source-revision <instrumented-worker-source-revision> \
   --output /private/new-timing-directory
 ```
-
-Run the compiled exporter with the pinned Node runtime that produces native chart receipts. Bun's PNG compression
-produces different image bytes, so direct Bun execution cannot reproduce retained production request hashes.
 
 Each file must contain the original JSON for one trace from Tempo's `/api/traces/<traceId>` query endpoint. The
 `batches` envelope uses canonical protobuf base64 identifiers and string enums. The command validates all three
@@ -219,7 +220,7 @@ System assessment uses `planningTraceHash` and `bindingTraceHash` in each `entry
 ## Independent SPY benchmark for v44
 
 The v44 equity observation can contain only its candidates. To recover the SPY-relative selection from an original
-arrival journal, use the benchmark exporter on a clean checkout with the pinned Node runtime.
+arrival journal, use the benchmark exporter on a clean checkout.
 
 ```sh
 node services/bayn/dist/research/entry-benchmark-export.js \
