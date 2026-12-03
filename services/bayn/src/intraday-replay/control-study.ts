@@ -90,7 +90,11 @@ export const ControlStudyInputSchema = Schema.Struct({
   costObjective: Schema.Literals(['ALL_COSTS', 'KNOWN_COST_DIAGNOSTIC']),
   entry: Schema.Enum(ControlEntryMode),
   management: Schema.Enum(ControlManagementMode),
-  backtest: BacktestInputSchema,
+  backtest: BacktestInputSchema.check(
+    Schema.makeFilter((input) => input.equityExecutionTape === undefined, {
+      expected: 'a control-study backtest without a separate equity execution tape',
+    }),
+  ),
   decisionLatencyMs: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(60_000)),
   repeatedTargetWeightPpm: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(200_000)),
   turnoverPolicy: Schema.Enum(EntryTurnoverPolicy),
