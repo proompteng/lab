@@ -22,7 +22,7 @@ over SHY and turnover below the cap in all three splits; they do not establish s
 The unchanged [protocol](protocol.md) fixes the trial grid, accounting, and decision gates.
 The [development receipt](freeze.json) was pushed in
 [`e68746f50`](https://github.com/proompteng/lab/commit/e68746f50fa0a1f83762b8fd053d2ea5c14f9e1c)
-before the single Holdout score. [The complete score](results.json) binds that commit and freeze
+before the single Holdout score. [The complete score](../archived-results.md#2026-11-27-etf-canary-macro-v2) binds that commit and freeze
 digest; it contains every trial × cost × window and every omission, without development filtering.
 
 ## Executive results
@@ -56,7 +56,7 @@ Frictionless SHY buy-and-hold returned 8.25% in Train, 0.12% in Validation, and 
 
 ## Split metrics and robustness
 
-Ranges cover every configuration in the stated family. The tables here use the SHY-idle book unless otherwise indicated; the exact split, full-sample and annual values for **both** books are in [results.json](results.json). Positive drawdown denotes a loss from peak. Ex-5/10 cells show net (%) / excess over SHY (pp) on retained dates; Down-SPY shows net (%) / excess (pp) using just sessions when SPY fell. An em dash means undefined; † means the range excludes undefined values. Summaries are rounded only for display. A change in modeled costs can change drift-triggered trades, so a higher-cost row is not the same path with an extra fee deducted.
+Ranges cover every configuration in the stated family. The tables here use the SHY-idle book unless otherwise indicated; the exact split, full-sample and annual values for **both** books are in [results.json](../archived-results.md#2026-11-27-etf-canary-macro-v2). Positive drawdown denotes a loss from peak. Ex-5/10 cells show net (%) / excess over SHY (pp) on retained dates; Down-SPY shows net (%) / excess (pp) using just sessions when SPY fell. An em dash means undefined; † means the range excludes undefined values. Summaries are rounded only for display. A change in modeled costs can change drift-triggered trades, so a higher-cost row is not the same path with an extra fee deducted.
 
 ### Canary DAA/BAA (96 trials)
 
@@ -268,7 +268,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 bun "$study" --freeze "$scratch/freeze.json" --supplement "$source_id" "$bars_gz"
 cmp "$scratch/freeze.json" "$evidence/freeze.json"
 bun "$study" --score "$evidence/freeze.json" "$scratch/results.json" --supplement "$source_id" "$bars_gz"
-cmp "$scratch/results.json" "$evidence/results.json"
+printf '%s  %s\n' 'e51569162f01b5de5f7b03de4f09172dda48d4f4632c8053499aaf94ca869564' "$scratch/results.json" | shasum -a 256 -c -
 ```
 
 Published SHA-256 digests:
