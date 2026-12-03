@@ -13,7 +13,12 @@ import { utcInstantFromEpochMillis } from '../time'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
-import { MarketCalendarResponseSchema, RetainedAssetResponseSchema } from '../broker/alpaca/model'
+import {
+  AssetClass,
+  MarketCalendarResponseSchema,
+  OrderType,
+  RetainedAssetResponseSchema,
+} from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult, normalizeRetainedAssetResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { EmbeddedBuildMetadataSchema, embeddedBuildMetadata } from '../build'
@@ -104,6 +109,7 @@ import {
   replayBrokerNotificationHash,
   summarizeReplayBrokerState,
   type ReplayBrokerPassState,
+  type ReplayOrder,
   type ReplayValuationEvidence,
 } from './broker'
 import type { CycleRunResult } from '../cycle/runner/model'
@@ -135,12 +141,29 @@ export enum BacktestIssue {
   MissingValuation = 'missing-valuation',
   MissingDecisionData = 'missing-decision-data',
   MissingCausalAlphaBaseline = 'missing-causal-alpha-baseline',
+  MissingEquityStopEvidence = 'missing-equity-stop-evidence',
   UnresolvedModelCost = 'unresolved-model-cost',
   UnresolvedExecutionCost = 'unresolved-execution-cost',
   UnresolvedDataCost = 'unresolved-data-cost',
   UnreleasedLatencyBatch = 'unreleased-latency-batch',
   UnreleasedLatencyObservation = 'unreleased-latency-observation',
 }
+
+export const equityStopEvidenceIssues = (
+  orders: readonly { readonly order: Pick<ReplayOrder, 'assetClass' | 'orderType' | 'firstArrivedAt'> }[],
+  hasEquityExecutionTape: boolean,
+  through?: string,
+): BacktestIssue[] =>
+  !hasEquityExecutionTape &&
+  orders.some(
+    ({ order }) =>
+      order.assetClass === AssetClass.UsEquity &&
+      order.orderType === OrderType.StopLimit &&
+      order.firstArrivedAt !== undefined &&
+      (through === undefined || order.firstArrivedAt <= through),
+  )
+    ? [BacktestIssue.MissingEquityStopEvidence]
+    : []
 
 export const assessBacktestSession = (input: {
   readonly finalWindow: boolean
@@ -1057,6 +1080,7 @@ export const runBacktest = (
           })
           const issues = [
             ...assessed.issues,
+            ...equityStopEvidenceIssues(state.orders, equityExecutionTape !== undefined, session.closeAt),
             ...(modelCosts.unresolvedCallCount === 0 ? [] : [BacktestIssue.UnresolvedModelCost]),
             ...(allocatedDataCost === null ? [BacktestIssue.UnresolvedDataCost] : []),
           ]
@@ -1088,6 +1112,7 @@ export const runBacktest = (
       allocatedDataCost === null ? null : (BigInt(allocatedDataCost) * BigInt(sessions.length)).toString()
     const executionPnl = brokerState.ledger.netRealizedPnlAfterCostsMicros
     const issues = [
+      ...equityStopEvidenceIssues(brokerState.orders, equityExecutionTape !== undefined),
       ...(alphaBaselineGaps.length === 0 ? [] : [BacktestIssue.MissingCausalAlphaBaseline]),
       ...(modelCosts.unresolvedCallCount === 0 ? [] : [BacktestIssue.UnresolvedModelCost]),
       ...(executionPnl === null ? [BacktestIssue.UnresolvedExecutionCost] : []),
