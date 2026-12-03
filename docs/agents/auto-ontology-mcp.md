@@ -47,6 +47,7 @@ The links describe the spans present in that trace and include Kubernetes namesp
 | `list_temporal_executions`                          | Paginated Temporal Visibility execution status, identities and task queues                                                                     |
 | `get_flink_job_evidence`                            | Active operator job, vertex record counts, checkpoints and optional Kafka partition offsets for `torghut-ta` and `market-data-archive`         |
 | `fleet_signal_coverage`                             | Namespace observations and Tempo service names for a closed window up to 24 hours                                                              |
+| `list_pod_signal_coverage`                          | Paginated running Pods with owner references, running images, and LGTM counts for a closed window up to one hour                               |
 | `pod_signal_coverage`                               | Namespace and Pod evidence for state metrics, scrape samples and Loki log counts, with optional Pod UID scoping for Tempo                      |
 | `pod_log_coverage`                                  | Recent Kubernetes container log sample counts for an exact Pod UID                                                                             |
 
@@ -65,6 +66,14 @@ Query Mimir's `ALERTS` series for historical firing state. A missing result requ
 and time bounds. See the [observability runbook](../../argocd/applications/observability/README.md) for collection
 and retention details.
 
+Use `list_pod_signal_coverage` to enumerate Galactic's running Pods in one Kubernetes list snapshot, optionally
+scoped to a namespace. Reuse the same scope and time window with each `snapshot.next_cursor`.
+State samples and Tempo spans match the Pod UID.
+Scrape samples and Loki lines match namespace and Pod name. Check `pod_existed_for_window` before attributing
+name-scoped signals to a recently recreated Pod. A zero means the source returned no matching samples in the
+window. A null means the source read failed, with the error in `sources`. Tempo reports separate resource-tagged
+and span-tagged counts. A span can appear in both.
+
 `get_cluster_evidence` returns resource identities, controller references, image receipts and bounded status
 projections. List resources by type and follow `next_cursor`. Provide namespace and name for a specific object.
 For external traffic, start with `ingresses`, `traefik_ingress_routes`, or `istio_virtual_services`.
@@ -82,8 +91,13 @@ returned no matching metric, and `-1` represents an unset offset. Checkpoint rec
 counts describe Flink progress. Verify persisted records against the destination when investigating delivery.
 For a Service, inspect its EndpointSlice targets and readiness conditions. For a Pod, see the Services that list its UID
 as a backend. The storage lookup follows named claims and validates that each bound volume's claim reference matches
-the live PVC UID. Check outbound dependencies at the application or trace source. An issue or truncation flag marks
-incomplete dependency evidence.
+the live PVC UID. For Rook RBD it follows the bound volume's pool reference and reports the live CephBlockPool.
+Use `storageclasses` to check desired provisioning separately. An issue or truncation flag marks incomplete
+dependency evidence.
+For PostgreSQL, read the cluster and its completed backup receipt. The backup's `archive_service` identifies an
+in-cluster S3 endpoint when configured. Inspect that Service for the CephObjectStore owner and live backends.
+Record the backup ID, first recoverability point and WAL range. Verify recovered data in an isolated restore
+before recording a successful recovery. [PostgreSQL restore runbook](../runbooks/cnpg-postgres-restore.md)
 Workload inspection can follow controller UIDs through GitHub runner sets, Strimzi PodSets, Knative configurations,
 Ceph, ClickHouse, KubeVirt, and cluster-scoped owners such as Nodes. If the runner cannot resolve an owner, it still
 reports the declared API version, kind, name and UID. Strimzi cluster labels and GitHub listener runner-set

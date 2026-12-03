@@ -23,6 +23,7 @@ const sources = {
   endpointslices: { api: '/apis/discovery.k8s.io/v1' },
   persistentvolumeclaims: { api: '/api/v1' },
   persistentvolumes: { api: '/api/v1', cluster: true },
+  storageclasses: { api: '/apis/storage.k8s.io/v1', cluster: true },
   volumesnapshots: { api: '/apis/snapshot.storage.k8s.io/v1' },
   deployments: { api: '/apis/apps/v1' },
   replicasets: { api: '/apis/apps/v1' },
@@ -98,6 +99,16 @@ const ingressBackend = (backend: unknown) => ({
   port: fields(readNested(backend, ['service', 'port']), ['name', 'number']),
   resource: fields(readNested(backend, ['resource']), ['apiGroup', 'kind', 'name']),
 })
+
+const serviceEndpoint = (endpoint: unknown) => {
+  const url = URL.parse(asString(endpoint) ?? '')
+  if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) return undefined
+  const [name, namespace, ...domain] = url.hostname.split('.')
+  const suffix = domain.join('.')
+  if (!namespaceName.safeParse(name).success || !namespaceName.safeParse(namespace).success) return undefined
+  if (suffix !== 'svc' && suffix !== 'svc.cluster.local') return undefined
+  return { name, namespace, port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) }
+}
 
 const releaseImage = (image: unknown) => ({
   ...fields(image, ['repoURL', 'tag', 'digest']),
@@ -306,17 +317,38 @@ const summarize = (source: Resource, value: unknown) => {
       }
     case 'promotions':
       return { ...summary, release: fields(spec, ['stage', 'freight']) }
-    case 'postgres_clusters':
+    case 'postgres_clusters': {
+      const archive = readNested(spec, ['backup', 'barmanObjectStore'])
+      const recovery = asRecord(readNested(spec, ['bootstrap', 'recovery']))
       return {
         ...summary,
         storage: fields(spec.storage, ['storageClass', 'size']),
-        postgres: fields(status, ['currentPrimary', 'lastSuccessfulBackup', 'lastFailedBackup']),
+        postgres: fields(status, [
+          'currentPrimary',
+          'lastSuccessfulBackup',
+          'lastFailedBackup',
+          'firstRecoverabilityPoint',
+        ]),
+        archive: {
+          ...fields(archive, ['serverName']),
+          service: serviceEndpoint(readNested(archive, ['endpointURL'])),
+        },
+        recovery: recovery
+          ? {
+              ...fields(recovery, ['source']),
+              target: fields(recovery.recoveryTarget, ['backupID', 'targetTime', 'targetLSN', 'targetImmediate']),
+            }
+          : undefined,
       }
+    }
     case 'postgres_backups':
       return {
         ...summary,
         cluster: fields(spec.cluster, ['name']),
-        backup: fields(status, ['backupId', 'serverName', 'beginWal', 'endWal']),
+        backup: {
+          ...fields(status, ['backupId', 'serverName', 'beginWal', 'endWal', 'majorVersion', 'method']),
+          archive_service: serviceEndpoint(status.endpointURL),
+        },
       }
     case 'postgres_scheduled_backups':
       return { ...summary, cluster: fields(spec.cluster, ['name']), schedule: fields(spec, ['schedule', 'suspend']) }
@@ -331,14 +363,34 @@ const summarize = (source: Resource, value: unknown) => {
           'lastUpdated',
         ]),
       }
+    case 'cephblockpools':
+      return {
+        ...summary,
+        pool: {
+          ...fields(status, ['poolID']),
+          ...fields(spec, ['name', 'failureDomain']),
+          replicated: fields(spec.replicated, ['size']),
+        },
+      }
+    case 'cephobjectstores':
+      return { ...summary, archive_service: serviceEndpoint(readNested(status, ['info', 'endpoint'])) }
     case 'persistentvolumeclaims':
       return { ...summary, volume: fields(spec, ['storageClassName', 'volumeName']) }
     case 'persistentvolumes':
       return {
         ...summary,
         volume: fields(spec, ['storageClassName', 'persistentVolumeReclaimPolicy']),
-        csi: fields(spec.csi, ['driver']),
+        csi: {
+          ...fields(spec.csi, ['driver']),
+          ...fields(readNested(spec.csi, ['volumeAttributes']), ['clusterID', 'pool', 'dataPool', 'fsName']),
+        },
         claim: fields(spec.claimRef, ['namespace', 'name', 'uid']),
+      }
+    case 'storageclasses':
+      return {
+        ...summary,
+        provisioner: fields(resource, ['provisioner', 'reclaimPolicy', 'volumeBindingMode', 'allowVolumeExpansion']),
+        backend: fields(resource.parameters, ['clusterID', 'pool', 'dataPool', 'fsName']),
       }
     case 'volumesnapshots':
       return {
@@ -415,7 +467,7 @@ export class FleetReadError extends Error {
   }
 }
 
-type Read = (path: string, signal: AbortSignal, format?: 'text') => Promise<unknown>
+export type Read = (path: string, signal: AbortSignal, format?: 'text') => Promise<unknown>
 
 export const createFleetReader =
   (fetchResource: (url: URL, init: RequestInit) => Promise<Response> = fetch): Read =>
@@ -468,6 +520,37 @@ const resourcePage = z.object({
   metadata: z.object({ continue: z.string().optional(), resourceVersion: z.string().optional() }),
   items: z.array(z.unknown()).max(50),
 })
+const readResourcePage = async (path: string, query: URLSearchParams, read: Read, signal: AbortSignal) =>
+  resourcePage.parse(await read(`${path}?${query}`, signal))
+
+export const readRunningPodPage = async (
+  scope: { namespace?: string; limit: number; cursor?: string },
+  read: Read,
+  signal: AbortSignal,
+) => {
+  const { namespace, limit, cursor } = scope
+  const query = new URLSearchParams({ limit: String(limit), fieldSelector: 'status.phase=Running' })
+  if (cursor) query.set('continue', cursor)
+  const page = await readResourcePage(resourcePath('pods', namespace), query, read, signal)
+  const pods = page.items.flatMap((item) => {
+    const pod = summarize('pods', item)
+    if (
+      typeof pod.identity.namespace !== 'string' ||
+      (namespace && pod.identity.namespace !== namespace) ||
+      typeof pod.identity.uid !== 'string'
+    )
+      throw new FleetReadError('fleet_identity_mismatch', 'The Kubernetes response did not match the requested Pods.')
+    if (pod.status.phase !== 'Running' || pod.identity.deletionTimestamp || !('containers' in pod)) return []
+    return [{ identity: pod.identity, owners: pod.owners, containers: pod.containers }]
+  })
+  return {
+    observed_at: new Date().toISOString(),
+    resource_version: page.metadata.resourceVersion,
+    next_cursor: page.metadata.continue || null,
+    pods,
+  }
+}
+
 const fleet = defineTool(
   'Read bounded Kubernetes, GitOps, release, storage or workload evidence using this triage run’s existing identity. List resources across namespaces or scope to one namespace. Pass name for an exact object and cursor for the next list page.',
   z
@@ -492,7 +575,7 @@ const fleet = defineTool(
     }
     const query = new URLSearchParams({ limit: String(limit ?? 15) })
     if (cursor) query.set('continue', cursor)
-    const page = resourcePage.parse(await read(`${path}?${query}`, signal))
+    const page = await readResourcePage(path, query, read, signal)
     return {
       source: 'kubernetes',
       observed_at: observedAt,
@@ -572,6 +655,26 @@ const readObject = async (
   return value
 }
 
+const rbdPoolReference = z.object({
+  driver: z.string().endsWith('.rbd.csi.ceph.com'),
+  volumeAttributes: z.object({ clusterID: namespaceName, pool: resourceName }),
+})
+const readRbdPool = async (volume: unknown, read: Read, signal: AbortSignal) => {
+  const parsed = rbdPoolReference.safeParse(readNested(volume, ['spec', 'csi']))
+  if (!parsed.success) return undefined
+  const { clusterID: namespace, pool: name } = parsed.data.volumeAttributes
+  const reference = { namespace, name }
+  try {
+    const pool = await readObject('cephblockpools', namespace, name, read, signal)
+    const configuredName = asString(readNested(pool, ['spec', 'name']))
+    if (configuredName && configuredName !== name) return { reference, issue: 'pool_name_mismatch' }
+    return { reference, resource: summarize('cephblockpools', pool) }
+  } catch (error) {
+    if (!(error instanceof FleetReadError)) throw error
+    return { reference, issue: error.code }
+  }
+}
+
 const readClaimBindings = async (namespace: string, names: string[], read: Read, signal: AbortSignal) => {
   const claims = [...new Set(names)].filter((name) => resourceName.safeParse(name).success)
   const results = await Promise.all(
@@ -588,7 +691,12 @@ const readClaimBindings = async (namespace: string, names: string[], read: Read,
           if (!asString(uid) || claimRef?.uid !== uid || claimRef.namespace !== namespace || claimRef.name !== name) {
             return { name, pvc, issue: 'volume_claim_mismatch' }
           }
-          return { name, pvc, pv: summarize('persistentvolumes', volume) }
+          return {
+            name,
+            pvc,
+            pv: summarize('persistentvolumes', volume),
+            rbd_pool: await readRbdPool(volume, read, signal),
+          }
         } catch (error) {
           if (!(error instanceof FleetReadError)) throw error
           return { name, pvc, issue: error.code }
