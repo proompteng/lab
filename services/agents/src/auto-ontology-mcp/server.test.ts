@@ -119,6 +119,7 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
       expect((await client.listTools()).tools.map(({ name }) => name)).toEqual([
         ...exposedTools,
         'fleet_signal_coverage',
+        'pod_signal_coverage',
         'query_metrics',
         'query_logs',
         'search_traces',
@@ -244,6 +245,9 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
       if (url.pathname === '/api/v2/search/tag/resource.k8s.namespace.name/values') {
         return Response.json({ metrics: {}, tagValues: [{ value: 'bayn' }] })
       }
+      if (url.pathname === '/api/v2/search/tag/span.k8s.namespace.name/values') {
+        return Response.json({ metrics: {}, tagValues: [{ value: 'agents' }] })
+      }
       if (url.pathname === '/api/v2/search/tag/resource.service.name/values') return Response.json({ metrics: {} })
       return Response.json({ status: 'success', data: ['torghut', 'agents', 'agents'] })
     })
@@ -258,6 +262,7 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
           scrape_targets: { source: 'mimir', values: ['agents', 'torghut'] },
           log_namespaces: { error: 'telemetry_http_error' },
           trace_namespaces: { source: 'tempo', values: ['bayn'] },
+          trace_span_namespaces: { source: 'tempo', values: ['agents'] },
           trace_services: { source: 'tempo', values: [] },
         },
       })
@@ -265,6 +270,52 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
         'kube_pod_info',
         'up',
       ])
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('checks exact Pod telemetry while keeping empty, failed and observed signals distinct', async () => {
+    const { client, transport, query } = fixture({}, 'codex-triage')
+    const trace = 'dbd8c9492baf43f7a16961c7b3ffe54b'
+    const args = {
+      namespace: 'agents',
+      pod: 'agents-controller-123',
+      start: '2026-12-03T00:00:00Z',
+      end: '2026-12-03T00:12:00Z',
+    }
+    query.mockImplementation(async (url) => {
+      if (url.pathname === '/api/search')
+        return Response.json({ traces: [{ traceID: trace, rootTraceName: 'private' }] })
+      if (url.pathname === '/loki/api/v1/query') return new Response('private', { status: 503 })
+      const sample = url.searchParams.get('query')?.includes('kube_pod_info') ? [{ value: [0, '24'] }] : []
+      return Response.json({ status: 'success', data: { resultType: 'vector', result: sample } })
+    })
+    await client.connect(transport)
+    try {
+      const call = (argumentsValue: Record<string, unknown>) =>
+        client.callTool({ name: 'pod_signal_coverage', arguments: argumentsValue }, CallToolResultSchema)
+      const result = await call(args)
+      expect(result.structuredContent).toMatchObject({
+        ...args,
+        observations: {
+          pod_state_samples: { source: 'mimir', state: 'observed', count: 24 },
+          scrape_target_samples: { source: 'mimir', state: 'empty', count: 0 },
+          log_lines: { state: 'unavailable', error: 'telemetry_http_error' },
+          pod_tagged_traces: { source: 'tempo', state: 'observed', trace_ids: [trace] },
+        },
+      })
+      expect(JSON.stringify(result)).not.toContain('private')
+      const queries = query.mock.calls.map(([url]) => url.searchParams.get('query') ?? url.searchParams.get('q'))
+      expect(queries).toContain(
+        'sum(count_over_time(kube_pod_info{namespace="agents",pod="agents-controller-123"}[720000ms]))',
+      )
+      expect(queries[3]).toContain('span.k8s.namespace.name = "agents" && span.k8s.pod.name = "agents-controller-123"')
+      expect(await call({ ...args, pod: 'unsafe"}' })).toMatchObject({
+        isError: true,
+        structuredContent: { error: 'argument_denied' },
+      })
+      expect(query).toHaveBeenCalledTimes(4)
     } finally {
       await client.close()
     }

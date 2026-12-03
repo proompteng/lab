@@ -272,7 +272,7 @@
     },
     {
       "key": "jev-v44-original-arrival-replay-admission",
-      "description": "Require independently witnessed original delivery order, the exact committed native decision cut and separate same-cut benchmark evidence for a native Jev comparison. Exchange-event time and retrospective REST receipts cannot establish original worker availability. Record modeled selection ceilings as development evidence.",
+      "description": "Require independently witnessed original delivery order, the exact committed native decision cut and separate same-cut benchmark evidence for a native Jev comparison. Exchange-event time and retrospective REST receipts cannot establish original worker availability. Report entry attempts and completed turnover alongside modeled net P&L. Advance a turnover challenger only when both net P&L is positive and completed turnover improves.",
       "searchTerm": "research_experiments",
       "sources": [
         "https://github.com/proompteng/lab/blob/da55aed12b4767755871aa636e9387254ed7c338/services/bayn/research/experiments/studies/alpha87/report.md",
@@ -302,7 +302,7 @@
     },
     {
       "name": "Bayn: Cash fee settlement by economic date",
-      "description": "Non-crypto cash fee observations first seen before the upper bound. Select the half-open range of New York dates from the bounds; the upper timestamp also decides posted versus not yet posted. Amounts are signed USD micros from retained fee rows, not a reconstruction of all fees or immutable historical corrections.",
+      "description": "Non-crypto cash fees by New York economic date. The upper timestamp limits both observations and postings. Read the target date again after broker fee collection to include late postings. Reconcile the signed USD micros against broker activity before reporting net P&L.",
       "sql": "SELECT fee_date, count(*) AS observed_fees,\n  count(*) FILTER (WHERE posted_at < $3::timestamptz) AS posted_fees,\n  count(*) FILTER (WHERE posted_at IS NULL OR posted_at >= $3::timestamptz) AS not_posted_at_cut,\n  sum(net_amount_micros) FILTER (WHERE posted_at < $3::timestamptz) AS signed_posted_micros\nFROM public.broker_fee_accounting_evidence\nWHERE account_id = $1::text\n  AND fee_date >= ($2::timestamptz AT TIME ZONE 'America/New_York')::date\n  AND fee_date < ($3::timestamptz AT TIME ZONE 'America/New_York')::date\n  AND first_observed_at < $3::timestamptz\n  AND NOT (data ? 'coinDebit') AND data->>'cryptoCashFee' IS DISTINCT FROM 'true'\nGROUP BY fee_date ORDER BY fee_date",
       "referencedTables": ["public.broker_fee_accounting_evidence"],
       "sources": [

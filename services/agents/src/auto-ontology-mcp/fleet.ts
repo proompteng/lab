@@ -91,6 +91,12 @@ const requestedImages = (resource: Record<string, unknown>) => {
   return list(readNested(podSpec, ['containers'])).map((container) => fields(container, ['name', 'image']))
 }
 
+const resourcePath = (resource: Resource, namespace?: string) => {
+  const config = sources[resource]
+  const plural = 'plural' in config ? config.plural : resource
+  return `${config.api}${namespace ? `/namespaces/${namespace}` : ''}/${plural}`
+}
+
 const summarize = (source: Resource, value: unknown) => {
   const resource = z.record(z.string(), z.unknown()).parse(value)
   const meta = asRecord(resource.metadata)
@@ -138,7 +144,12 @@ const summarize = (source: Resource, value: unknown) => {
     case 'pods':
       return {
         ...summary,
+        images: requestedImages(resource),
         placement: fields(spec, ['nodeName']),
+        claims: list(spec.volumes).flatMap((volume) => {
+          const name = asString(readNested(volume, ['persistentVolumeClaim', 'claimName']))
+          return name ? [name] : []
+        }),
         containers: list(status.containerStatuses).map((container) =>
           fields(container, ['name', 'image', 'imageID', 'ready', 'restartCount']),
         ),
@@ -348,9 +359,7 @@ const fleet = defineTool(
       return (!cluster || !namespace) && (!name || (!cursor && !limit && (cluster || Boolean(namespace))))
     }),
   async ({ resource, namespace, name, limit, cursor }, read, signal) => {
-    const config = sources[resource]
-    const plural = 'plural' in config ? config.plural : resource
-    const path = `${config.api}${namespace ? `/namespaces/${namespace}` : ''}/${plural}`
+    const path = resourcePath(resource, namespace)
     const observedAt = new Date().toISOString()
     if (name) {
       const result = summarize(resource, await read(`${path}/${name}`, signal))
@@ -378,15 +387,195 @@ export const fleetToolName = 'get_cluster_evidence'
 export const fleetToolDefinition = describeTools({ [fleetToolName]: fleet })[0]!
 export const readFleetEvidence = fleet.call
 
-const temporal = 'http://temporal-frontend.temporal.svc.cluster.local:7243'
+const workloadKinds = {
+  pods: 'Pod',
+  deployments: 'Deployment',
+  replicasets: 'ReplicaSet',
+  statefulsets: 'StatefulSet',
+  daemonsets: 'DaemonSet',
+  jobs: 'Job',
+  cronjobs: 'CronJob',
+  services: 'Service',
+  rollouts: 'Rollout',
+  workflows: 'Workflow',
+  flinkdeployments: 'FlinkDeployment',
+  postgres_clusters: 'Cluster',
+  clickhouseinstallations: 'ClickHouseInstallation',
+  restatedeployments: 'RestateDeployment',
+  knative_services: 'Service',
+  virtualmachines: 'VirtualMachine',
+  virtualmachineinstances: 'VirtualMachineInstance',
+} satisfies Partial<Record<Resource, string>>
+type Workload = keyof typeof workloadKinds
+const workloadTypes = Object.keys(workloadKinds) as [Workload, ...Workload[]]
+const apiVersion = (resource: Resource) => sources[resource].api.replace(/^\/apis?\//, '')
 
-export const createTemporalReader =
-  (fetchResource: (url: URL, init: RequestInit) => Promise<Response> = fetch): Read =>
+const readNamespaceObject = async (
+  resource: Resource,
+  namespace: string,
+  name: string,
+  read: Read,
+  signal: AbortSignal,
+) => {
+  const value = asRecord(await read(`${resourcePath(resource, namespace)}/${name}`, signal))
+  if (
+    !value ||
+    readNested(value, ['metadata', 'namespace']) !== namespace ||
+    readNested(value, ['metadata', 'name']) !== name
+  ) {
+    throw new FleetReadError('fleet_identity_mismatch', 'The Kubernetes response did not match the requested object.')
+  }
+  return value
+}
+
+const imageReferences = (containers: unknown[], key: 'image' | 'imageID') =>
+  new Set(
+    containers.flatMap((container) => {
+      const reference = asString(readNested(container, [key]))
+      const [repo, digest] = reference?.replace(/^docker-pullable:\/\//, '').split('@') ?? []
+      return repo && digest ? [`${repo.replace(/:[^/:]+$/, '')}@${digest}`] : []
+    }),
+  )
+
+const resolveDelivery = async (
+  tracking: string,
+  member: { group: string; kind: string; namespace: string; name: string },
+  images: { requested: Set<string>; running: Set<string> },
+  read: Read,
+  signal: AbortSignal,
+) => {
+  const appSuffix = `:${member.group}/${member.kind}:${member.namespace}/${member.name}`
+  const appName = resourceName.safeParse(tracking.endsWith(appSuffix) ? tracking.slice(0, -appSuffix.length) : null)
+  if (!appName.success) return null
+  const app = await readNamespaceObject('applications', 'argocd', appName.data, read, signal)
+  const inventoryMember = list(readNested(app, ['status', 'resources'])).find((entry) =>
+    Object.entries(member).every(([key, value]) => (readNested(entry, [key]) ?? '') === value),
+  )
+  if (!inventoryMember) return { application: appName.data, issue: 'argo_inventory_member_missing' }
+  const argo = summarize('applications', app)
+  const memberStatus = fields(inventoryMember, ['group', 'kind', 'namespace', 'name', 'status'])
+  const stageRef = asString(readNested(app, ['metadata', 'annotations', 'kargo.akuity.io/authorized-stage']))
+  const stageKey = z.tuple([namespaceName, resourceName]).safeParse(stageRef?.split(':'))
+  if (!stageKey.success) return { argo, member: memberStatus }
+  const [namespace, name] = stageKey.data
+  try {
+    const stage = await readNamespaceObject('stages', namespace, name, read, signal)
+    const [freightCollection] = list(readNested(stage, ['status', 'freightHistory']))
+    const selected = Object.values(asRecord(readNested(freightCollection, ['items'])) ?? {})
+    const freightNames = [
+      ...new Set(
+        selected.flatMap((item) => {
+          const parsed = resourceName.safeParse(readNested(item, ['name']))
+          return parsed.success ? [parsed.data] : []
+        }),
+      ),
+    ]
+    const receipts = await Promise.all(
+      freightNames.slice(0, 8).map(async (freightName) => {
+        const freight = await readNamespaceObject('freights', namespace, freightName, read, signal)
+        const releases = list(freight.images).map(releaseImage)
+        const matching = (references: Set<string>) =>
+          releases.filter(({ repoURL, digest }) => references.has(`${repoURL}@${digest}`))
+        return {
+          name: freightName,
+          matching_requested_images: matching(images.requested),
+          matching_running_images: matching(images.running),
+        }
+      }),
+    )
+    return {
+      argo,
+      member: memberStatus,
+      stage: summarize('stages', stage),
+      receipts,
+      truncated: freightNames.length > receipts.length,
+    }
+  } catch (error) {
+    if (!(error instanceof FleetReadError)) throw error
+    return { argo, member: memberStatus, issue: error.code }
+  }
+}
+
+const workloadTool = defineTool(
+  'Inspect an exact workload. Follow controller owner UIDs, read requested and running Pod images and PVC references, and resolve a matching Argo inventory member and current Kargo image receipt when present.',
+  z.strictObject({ resource: z.enum(workloadTypes), namespace: namespaceName, name: resourceName }),
+  async ({ resource, namespace, name }, read, caller) => {
+    const signal = AbortSignal.any([caller, AbortSignal.timeout(20000)])
+    let object = await readNamespaceObject(resource, namespace, name, read, signal)
+    const workload = summarize(resource, object)
+    const chain = [{ resource, ...workload }]
+    const images = {
+      requested: imageReferences(requestedImages(object), 'image'),
+      running: imageReferences(list(readNested(object, ['status', 'containerStatuses'])), 'imageID'),
+    }
+    let delivery = null
+    let ownerIssue: string | undefined
+    for (let depth = 0; depth < 5; depth++) {
+      const current = chain.at(-1)!
+      const tracking = asString(readNested(object, ['metadata', 'annotations', 'argocd.argoproj.io/tracking-id']))
+      if (tracking && !delivery) {
+        try {
+          delivery = await resolveDelivery(
+            tracking,
+            {
+              group: apiVersion(current.resource).split('/').slice(0, -1).join('/'),
+              kind: workloadKinds[current.resource],
+              namespace,
+              name: String(current.identity.name),
+            },
+            images,
+            read,
+            signal,
+          )
+        } catch (error) {
+          if (!(error instanceof FleetReadError)) throw error
+          delivery = { issue: error.code }
+        }
+      }
+      const owner = list(readNested(object, ['metadata', 'ownerReferences']))
+        .map(asRecord)
+        .find((ref) => ref?.controller === true)
+      if (!owner) break
+      const type = workloadTypes.find(
+        (key) => workloadKinds[key] === owner.kind && apiVersion(key) === owner.apiVersion,
+      )
+      const ownerName = resourceName.safeParse(owner.name)
+      if (!type || !ownerName.success) {
+        ownerIssue = 'owner_kind_unavailable'
+        break
+      }
+      if (depth === 4 || chain.some((entry) => entry.identity.uid === owner.uid)) {
+        ownerIssue = 'owner_chain_limit'
+        break
+      }
+      try {
+        object = await readNamespaceObject(type, namespace, ownerName.data, read, signal)
+      } catch (error) {
+        if (!(error instanceof FleetReadError)) throw error
+        ownerIssue = error.code
+        break
+      }
+      if (!asString(owner.uid) || readNested(object, ['metadata', 'uid']) !== owner.uid) {
+        ownerIssue = 'owner_uid_mismatch'
+        break
+      }
+      chain.push({ resource: type, ...summarize(type, object) })
+    }
+    return { source: 'kubernetes', observed_at: new Date().toISOString(), chain, owner_issue: ownerIssue, delivery }
+  },
+)
+
+export const workloadToolName = 'inspect_workload'
+export const workloadToolDefinition = describeTools({ [workloadToolName]: workloadTool })[0]!
+export const inspectWorkload = workloadTool.call
+
+const createNativeReader =
+  (source: string, base: string, fetchResource: (url: URL, init: RequestInit) => Promise<Response>): Read =>
   async (path, caller) => {
     const deadline = AbortSignal.timeout(8000)
     const signal = AbortSignal.any([deadline, caller])
     try {
-      const result = await fetchResource(new URL(path, temporal), {
+      const result = await fetchResource(new URL(path, base), {
         method: 'GET',
         redirect: 'error',
         headers: { accept: 'application/json' },
@@ -394,18 +583,20 @@ export const createTemporalReader =
       })
       if (!result.ok) {
         void result.body?.cancel().catch(() => undefined)
-        throw new FleetReadError('temporal_http_error', `Temporal Visibility returned HTTP ${result.status}.`)
+        throw new FleetReadError(`${source}_http_error`, `${source} returned HTTP ${result.status}.`)
       }
       return JSON.parse(await readBoundedText(result, 1024 * 1024, signal))
     } catch (error) {
       if (error instanceof FleetReadError) throw error
-      if (deadline.aborted)
-        throw new FleetReadError('fleet_timeout', 'Temporal Visibility did not respond within eight seconds.')
+      if (deadline.aborted) throw new FleetReadError('fleet_timeout', `${source} did not respond within eight seconds.`)
       if (error instanceof BodyTooLargeError)
-        throw new FleetReadError('fleet_response_too_large', 'Lower the Temporal page size.')
-      throw new FleetReadError('temporal_unavailable', 'Temporal Visibility is unavailable from this runner.')
+        throw new FleetReadError('fleet_response_too_large', `${source} response exceeded one MiB.`)
+      throw new FleetReadError(`${source}_unavailable`, `${source} is unavailable from this runner.`)
     }
   }
+
+export const createTemporalReader = (fetchResource: (url: URL, init: RequestInit) => Promise<Response> = fetch) =>
+  createNativeReader('temporal', 'http://temporal-frontend.temporal.svc.cluster.local:7243', fetchResource)
 
 const temporalTool = defineTool(
   'Read paginated Temporal Visibility execution metadata for an exact namespace. Supports an optional status filter. Does not return workflow inputs, histories, memo or custom search attributes.',
@@ -444,3 +635,73 @@ const temporalTool = defineTool(
 export const temporalToolName = 'list_temporal_executions'
 export const temporalToolDefinition = describeTools({ [temporalToolName]: temporalTool })[0]!
 export const readTemporalEvidence = temporalTool.call
+
+const flinkDeployments = ['torghut-ta', 'market-data-archive'] as const
+type FlinkDeployment = (typeof flinkDeployments)[number]
+type FlinkReaders = { kube: Read; flink: Record<FlinkDeployment, Read> }
+export const createFlinkReaders = (
+  kube: Read,
+  fetchResource: (url: URL, init: RequestInit) => Promise<Response> = fetch,
+): FlinkReaders => ({
+  kube,
+  flink: Object.fromEntries(
+    flinkDeployments.map((name) => [
+      name,
+      createNativeReader('flink', `http://${name}-rest.torghut.svc.cluster.local:8081`, fetchResource),
+    ]),
+  ) as FlinkReaders['flink'],
+})
+
+const flinkTool = defineToolFor<FlinkReaders>()(
+  'Read the active Torghut Flink job, its operator vertices and its latest checkpoint receipts from the JobManager REST API.',
+  z.strictObject({ deployment: z.enum(flinkDeployments) }),
+  async ({ deployment }, { kube, flink }, signal) => {
+    const object = await readNamespaceObject('flinkdeployments', 'torghut', deployment, kube, signal)
+    const job = summarize('flinkdeployments', object)
+    const id = z
+      .string()
+      .regex(/^[a-f0-9]{32}$/)
+      .safeParse(readNested(object, ['status', 'jobStatus', 'jobId']))
+    if (!id.success)
+      throw new FleetReadError('flink_job_unavailable', 'The operator did not report a valid active job ID.')
+    const [details, checkpoints] = await Promise.all([
+      flink[deployment](`/jobs/${id.data}`, signal),
+      flink[deployment](`/jobs/${id.data}/checkpoints`, signal),
+    ])
+    if (readNested(details, ['jid']) !== id.data)
+      throw new FleetReadError('fleet_identity_mismatch', 'The Flink response did not match the active job ID.')
+    const vertices = list(readNested(details, ['vertices']))
+    const counts = asRecord(readNested(checkpoints, ['counts']))
+    if (!Array.isArray(readNested(details, ['vertices'])) || !counts)
+      throw new FleetReadError('flink_invalid_response', 'Flink returned incomplete job or checkpoint data.')
+    return {
+      source: 'flink_jobmanager',
+      observed_at: new Date().toISOString(),
+      deployment: job,
+      job: fields(details, ['jid', 'name', 'state', 'start-time', 'end-time']),
+      vertices: vertices.slice(0, 64).map((vertex) => fields(vertex, ['id', 'name', 'status', 'parallelism'])),
+      vertices_truncated: vertices.length > 64,
+      checkpoints: {
+        counts: fields(counts, ['restored', 'total', 'in_progress', 'completed', 'failed']),
+        latest_completed: fields(readNested(checkpoints, ['latest', 'completed']), [
+          'id',
+          'status',
+          'trigger_timestamp',
+          'latest_ack_timestamp',
+          'end_to_end_duration',
+        ]),
+        latest_failed: fields(readNested(checkpoints, ['latest', 'failed']), [
+          'id',
+          'status',
+          'trigger_timestamp',
+          'failure_timestamp',
+        ]),
+        latest_restore: fields(readNested(checkpoints, ['latest', 'restored']), ['id', 'restore_timestamp']),
+      },
+    }
+  },
+)
+
+export const flinkToolName = 'get_flink_job_evidence'
+export const flinkToolDefinition = describeTools({ [flinkToolName]: flinkTool })[0]!
+export const readFlinkEvidence = flinkTool.call

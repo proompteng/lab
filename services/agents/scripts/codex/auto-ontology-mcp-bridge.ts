@@ -14,14 +14,21 @@ import { z } from 'zod'
 import { resolveAutoOntologyBridgeConfig } from '../../src/auto-ontology-mcp/config'
 import {
   createFleetReader,
+  createFlinkReaders,
   createTemporalReader,
   FleetReadError,
   fleetToolDefinition,
   fleetToolName,
+  flinkToolDefinition,
+  flinkToolName,
+  inspectWorkload,
   readFleetEvidence,
+  readFlinkEvidence,
   readTemporalEvidence,
   temporalToolDefinition,
   temporalToolName,
+  workloadToolDefinition,
+  workloadToolName,
 } from '../../src/auto-ontology-mcp/fleet'
 import { createProjectedIdentityFetch } from '../../src/linear-mcp/bridge-auth'
 
@@ -37,23 +44,52 @@ await gateway.connect(transport, { timeout: config.timeoutMs })
 const bridge = new Server({ name, version: '1.0.0' }, { capabilities: { tools: {} } })
 const readFleet = createFleetReader()
 const readTemporal = createTemporalReader()
+const readFlink = createFlinkReaders(readFleet)
+const localTools = new Map([
+  [
+    fleetToolName,
+    {
+      definition: fleetToolDefinition,
+      call: (args: unknown, signal: AbortSignal) => readFleetEvidence(args, readFleet, signal),
+    },
+  ],
+  [
+    temporalToolName,
+    {
+      definition: temporalToolDefinition,
+      call: (args: unknown, signal: AbortSignal) => readTemporalEvidence(args, readTemporal, signal),
+    },
+  ],
+  [
+    workloadToolName,
+    {
+      definition: workloadToolDefinition,
+      call: (args: unknown, signal: AbortSignal) => inspectWorkload(args, readFleet, signal),
+    },
+  ],
+  [
+    flinkToolName,
+    {
+      definition: flinkToolDefinition,
+      call: (args: unknown, signal: AbortSignal) => readFlinkEvidence(args, readFlink, signal),
+    },
+  ],
+])
 // The gateway advertises observability only after verifying the existing triage AgentRun identity.
 const hasTriageAccess = (tools: { name: string }[]) => tools.some(({ name: toolName }) => toolName === 'query_metrics')
 bridge.setRequestHandler(ListToolsRequestSchema, async (message, { signal }) => {
   const result = await gateway.listTools(message.params, { signal, timeout: config.timeoutMs })
-  if (hasTriageAccess(result.tools)) result.tools.push(fleetToolDefinition, temporalToolDefinition)
+  if (hasTriageAccess(result.tools))
+    result.tools.push(...Array.from(localTools.values(), ({ definition }) => definition))
   return result
 })
 bridge.setRequestHandler(CallToolRequestSchema, async (message, { signal }) => {
   try {
-    if (message.params.name === fleetToolName || message.params.name === temporalToolName) {
+    const local = localTools.get(message.params.name)
+    if (local) {
       const { tools } = await gateway.listTools(undefined, { signal, timeout: config.timeoutMs })
       if (!hasTriageAccess(tools)) throw new FleetReadError('tool_not_exposed', 'Requested tool is not exposed.')
-      const args = message.params.arguments ?? {}
-      const data =
-        message.params.name === fleetToolName
-          ? await readFleetEvidence(args, readFleet, signal)
-          : await readTemporalEvidence(args, readTemporal, signal)
+      const data = await local.call(message.params.arguments ?? {}, signal)
       const content = JSON.stringify(data)
       if (Buffer.byteLength(content) > 128 * 1024) {
         throw new FleetReadError('fleet_response_too_large', 'Narrow the selection to a namespace or lower page size.')
