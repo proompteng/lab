@@ -118,6 +118,7 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
     try {
       expect((await client.listTools()).tools.map(({ name }) => name)).toEqual([
         ...exposedTools,
+        'fleet_signal_coverage',
         'query_metrics',
         'query_logs',
         'search_traces',
@@ -231,6 +232,39 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
         isError: true,
         structuredContent: { error: 'telemetry_response_too_large' },
       })
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('reports fleet coverage using the real labels and preserves source errors', async () => {
+    const { client, transport, query } = fixture({}, 'codex-triage')
+    query.mockImplementation(async (url) => {
+      if (url.pathname.startsWith('/loki/')) return new Response('Unavailable', { status: 503 })
+      if (url.pathname === '/api/v2/search/tag/resource.k8s.namespace.name/values') {
+        return Response.json({ metrics: {}, tagValues: [{ value: 'bayn' }] })
+      }
+      if (url.pathname === '/api/v2/search/tag/resource.service.name/values') return Response.json({ metrics: {} })
+      return Response.json({ status: 'success', data: ['torghut', 'agents', 'agents'] })
+    })
+    await client.connect(transport)
+    try {
+      const args = { start: '2026-12-03T00:00:00Z', end: '2026-12-03T02:00:00Z' }
+      const result = await client.callTool({ name: 'fleet_signal_coverage', arguments: args }, CallToolResultSchema)
+      expect(result.structuredContent).toMatchObject({
+        ...args,
+        observations: {
+          pod_metrics: { source: 'mimir', values: ['agents', 'torghut'] },
+          scrape_targets: { source: 'mimir', values: ['agents', 'torghut'] },
+          log_namespaces: { error: 'telemetry_http_error' },
+          trace_namespaces: { source: 'tempo', values: ['bayn'] },
+          trace_services: { source: 'tempo', values: [] },
+        },
+      })
+      expect(query.mock.calls.map(([url]) => url.searchParams.get('match[]')).filter(Boolean)).toEqual([
+        'kube_pod_info',
+        'up',
+      ])
     } finally {
       await client.close()
     }

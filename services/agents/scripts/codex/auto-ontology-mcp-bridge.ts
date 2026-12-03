@@ -9,8 +9,16 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js'
+import { z } from 'zod'
 
 import { resolveAutoOntologyBridgeConfig } from '../../src/auto-ontology-mcp/config'
+import {
+  createFleetReader,
+  FleetReadError,
+  fleetToolDefinition,
+  fleetToolName,
+  readFleetEvidence,
+} from '../../src/auto-ontology-mcp/fleet'
 import { createProjectedIdentityFetch } from '../../src/linear-mcp/bridge-auth'
 
 const config = resolveAutoOntologyBridgeConfig()
@@ -23,17 +31,41 @@ const transport = new StreamableHTTPClientTransport(config.gatewayUrl, {
 await gateway.connect(transport, { timeout: config.timeoutMs })
 
 const bridge = new Server({ name, version: '1.0.0' }, { capabilities: { tools: {} } })
-bridge.setRequestHandler(ListToolsRequestSchema, async (message, { signal }) =>
-  gateway.listTools(message.params, { signal, timeout: config.timeoutMs }),
-)
+const readFleet = createFleetReader()
+// The gateway advertises observability only after verifying the existing triage AgentRun identity.
+const hasTriageAccess = (tools: { name: string }[]) => tools.some(({ name: toolName }) => toolName === 'query_metrics')
+bridge.setRequestHandler(ListToolsRequestSchema, async (message, { signal }) => {
+  const result = await gateway.listTools(message.params, { signal, timeout: config.timeoutMs })
+  if (hasTriageAccess(result.tools)) result.tools.push(fleetToolDefinition)
+  return result
+})
 bridge.setRequestHandler(CallToolRequestSchema, async (message, { signal }) => {
   try {
+    if (message.params.name === fleetToolName) {
+      const { tools } = await gateway.listTools(undefined, { signal, timeout: config.timeoutMs })
+      if (!hasTriageAccess(tools)) throw new FleetReadError('tool_not_exposed', 'Requested tool is not exposed.')
+      const data = await readFleetEvidence(message.params.arguments ?? {}, readFleet, signal)
+      const content = JSON.stringify(data)
+      if (Buffer.byteLength(content) > 128 * 1024) {
+        throw new FleetReadError('fleet_response_too_large', 'Narrow the selection to a namespace or lower page size.')
+      }
+      return { content: [{ type: 'text', text: content }], structuredContent: data }
+    }
     return await gateway.callTool(message.params, CallToolResultSchema, {
       signal,
       timeout: config.timeoutMs,
       maxTotalTimeout: config.timeoutMs,
     })
   } catch (error) {
+    if (error instanceof FleetReadError || error instanceof z.ZodError) {
+      return {
+        isError: true,
+        content: [
+          { type: 'text', text: error instanceof FleetReadError ? error.message : 'Tool arguments are not allowed.' },
+        ],
+        structuredContent: { error: error instanceof FleetReadError ? error.code : 'argument_denied' },
+      }
+    }
     if (!signal.aborted && error instanceof McpError && error.code === ErrorCode.RequestTimeout) {
       return {
         isError: true,

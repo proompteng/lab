@@ -1,7 +1,16 @@
-import { asRecord, asString } from '../primitives'
+import { MEMORY_ACCESS_ANNOTATION } from '../../memory-mcp/config'
+import { asRecord, asString, readNested } from '../primitives'
 import { renderTemplate, resolvePath } from './template-hash'
 
 export type ImplementationContractMapping = { from: string; to: string }
+
+export const referencedImplementation = (resource: Record<string, unknown> | null) => {
+  const spec = asRecord(resource?.spec)
+  if (!spec) return null
+  return readNested(resource, ['metadata', 'annotations', MEMORY_ACCESS_ANNOTATION]) === 'read-only'
+    ? { ...spec, memoryReadOnly: true }
+    : spec
+}
 
 const DEFAULT_METADATA_MAPPINGS: ImplementationContractMapping[] = [
   { from: 'repo', to: 'repository' },

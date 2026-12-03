@@ -1,0 +1,313 @@
+import { z } from 'zod'
+
+import { asRecord, asString, readNested } from '../server/primitives'
+import { BodyTooLargeError, readBoundedText } from './body'
+import { defineToolFor, describeTools } from './contract'
+
+const kubernetes = 'https://kubernetes.default.svc'
+const projection = '/var/run/secrets/kubernetes.io/serviceaccount'
+const namespaceName = z
+  .string()
+  .max(63)
+  .regex(/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/)
+const resourceName = z
+  .string()
+  .max(253)
+  .regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/)
+
+const sources = {
+  namespaces: { api: '/api/v1', cluster: true },
+  nodes: { api: '/api/v1', cluster: true },
+  pods: { api: '/api/v1' },
+  services: { api: '/api/v1' },
+  persistentvolumeclaims: { api: '/api/v1' },
+  deployments: { api: '/apis/apps/v1' },
+  replicasets: { api: '/apis/apps/v1' },
+  statefulsets: { api: '/apis/apps/v1' },
+  daemonsets: { api: '/apis/apps/v1' },
+  jobs: { api: '/apis/batch/v1' },
+  cronjobs: { api: '/apis/batch/v1' },
+  applications: { api: '/apis/argoproj.io/v1alpha1' },
+  stages: { api: '/apis/kargo.akuity.io/v1alpha1' },
+  freights: { api: '/apis/kargo.akuity.io/v1alpha1' },
+  promotions: { api: '/apis/kargo.akuity.io/v1alpha1' },
+  postgres_clusters: { api: '/apis/postgresql.cnpg.io/v1', plural: 'clusters' },
+  postgres_backups: { api: '/apis/postgresql.cnpg.io/v1', plural: 'backups' },
+  postgres_scheduled_backups: { api: '/apis/postgresql.cnpg.io/v1', plural: 'scheduledbackups' },
+  cephclusters: { api: '/apis/ceph.rook.io/v1' },
+  cephblockpools: { api: '/apis/ceph.rook.io/v1' },
+  cephfilesystems: { api: '/apis/ceph.rook.io/v1' },
+  cephobjectstores: { api: '/apis/ceph.rook.io/v1' },
+  clickhouseinstallations: { api: '/apis/clickhouse.altinity.com/v1' },
+  flinkdeployments: { api: '/apis/flink.apache.org/v1beta1' },
+  restatedeployments: { api: '/apis/restate.dev/v1beta1' },
+  ingresses: { api: '/apis/networking.k8s.io/v1' },
+  externalsecrets: { api: '/apis/external-secrets.io/v1' },
+} satisfies Record<string, { api: string; cluster?: boolean; plural?: string }>
+
+type Resource = keyof typeof sources
+
+const list = (value: unknown) => (Array.isArray(value) ? value : [])
+const fields = (value: unknown, keys: readonly string[]) => {
+  const record = asRecord(value)
+  return Object.fromEntries(
+    keys.flatMap((key) => {
+      const field = record?.[key]
+      return typeof field === 'string' || typeof field === 'number' || typeof field === 'boolean' ? [[key, field]] : []
+    }),
+  )
+}
+
+const releaseImage = (image: unknown) => ({
+  ...fields(image, ['repoURL', 'tag', 'digest']),
+  ...fields(readNested(image, ['annotations']), [
+    'org.opencontainers.image.revision',
+    'ai.proompteng.github-actions-run-id',
+    'ai.proompteng.github-actions-build-conclusion',
+  ]),
+})
+
+const requestedImages = (resource: Record<string, unknown>) => {
+  const podSpec =
+    readNested(resource, ['spec', 'template', 'spec']) ??
+    readNested(resource, ['spec', 'jobTemplate', 'spec', 'template', 'spec']) ??
+    resource.spec
+  return list(readNested(podSpec, ['containers'])).map((container) => fields(container, ['name', 'image']))
+}
+
+const summarize = (source: Resource, value: unknown) => {
+  const resource = z.record(z.string(), z.unknown()).parse(value)
+  const meta = asRecord(resource.metadata)
+  if (!asString(meta?.name)) throw new Error('Missing Kubernetes resource name')
+  const status = asRecord(resource.status) ?? {}
+  const spec = asRecord(resource.spec) ?? {}
+  const tracking = fields(meta?.annotations, ['argocd.argoproj.io/tracking-id'])
+  const labels = fields(meta?.labels, [
+    'app.kubernetes.io/name',
+    'app.kubernetes.io/instance',
+    'app.kubernetes.io/component',
+  ])
+  const summary = {
+    identity: fields(meta, ['namespace', 'name', 'uid', 'generation', 'creationTimestamp', 'deletionTimestamp']),
+    owners: list(meta?.ownerReferences).map((owner) => fields(owner, ['kind', 'name', 'uid', 'controller'])),
+    tracking,
+    labels,
+    status: fields(status, [
+      'phase',
+      'observedGeneration',
+      'readyReplicas',
+      'availableReplicas',
+      'updatedReplicas',
+      'numberReady',
+      'desiredNumberScheduled',
+      'readyInstances',
+      'instances',
+      'active',
+      'succeeded',
+      'failed',
+      'currentRevision',
+      'updateRevision',
+      'lastSuccessfulTime',
+      'lastScheduleTime',
+      'startedAt',
+      'stoppedAt',
+    ]),
+    conditions: list(status.conditions).map((condition) =>
+      fields(condition, ['type', 'status', 'reason', 'lastTransitionTime', 'observedGeneration']),
+    ),
+  }
+  switch (source) {
+    case 'pods':
+      return {
+        ...summary,
+        placement: fields(spec, ['nodeName']),
+        containers: list(status.containerStatuses).map((container) =>
+          fields(container, ['name', 'image', 'imageID', 'ready', 'restartCount']),
+        ),
+      }
+    case 'deployments':
+    case 'replicasets':
+    case 'statefulsets':
+    case 'daemonsets':
+    case 'jobs':
+    case 'cronjobs':
+      return {
+        ...summary,
+        images: requestedImages(resource),
+        desired: fields(spec, ['replicas', 'suspend', 'schedule']),
+      }
+    case 'services':
+      return {
+        ...summary,
+        service: fields(spec, ['type']),
+        selector: Object.keys(asRecord(spec.selector) ?? {}),
+        ports: list(spec.ports).map((port) => fields(port, ['name', 'port', 'targetPort', 'protocol'])),
+      }
+    case 'applications':
+      return {
+        ...summary,
+        target: fields(spec.destination, ['namespace']),
+        source: fields(spec.source, ['path', 'targetRevision', 'chart']),
+        sync: fields(status.sync, ['status', 'revision']),
+        applied: fields(readNested(status, ['operationState', 'syncResult']), ['revision']),
+        operation: fields(status.operationState, ['phase', 'finishedAt']),
+        health: fields(status.health, ['status']),
+        resources: list(status.resources)
+          .filter((resource) => {
+            const entry = asRecord(resource)
+            return ['Deployment', 'StatefulSet', 'DaemonSet', 'Job', 'CronJob', 'Service', 'Rollout'].includes(
+              asString(entry?.kind) ?? '',
+            )
+          })
+          .map((resource) => fields(resource, ['kind', 'namespace', 'name', 'status'])),
+      }
+    case 'stages':
+      return {
+        ...summary,
+        freight: fields(status, ['freightSummary']),
+        promotion: fields(status.lastPromotion, ['name', 'finishedAt']),
+      }
+    case 'freights':
+      return {
+        ...summary,
+        images: list(resource.images).map(releaseImage),
+        commits: list(resource.commits).map((commit) => fields(commit, ['id', 'branch'])),
+      }
+    case 'promotions':
+      return { ...summary, release: fields(spec, ['stage', 'freight']) }
+    case 'postgres_clusters':
+      return { ...summary, postgres: fields(status, ['currentPrimary', 'lastSuccessfulBackup', 'lastFailedBackup']) }
+    case 'postgres_backups':
+    case 'postgres_scheduled_backups':
+      return { ...summary, cluster: fields(spec.cluster, ['name']), schedule: fields(spec, ['schedule', 'suspend']) }
+    case 'cephclusters':
+      return {
+        ...summary,
+        ceph: fields(status.ceph, ['health', 'lastChecked']),
+        capacity: fields(readNested(status, ['ceph', 'capacity']), [
+          'bytesTotal',
+          'bytesUsed',
+          'bytesAvailable',
+          'lastUpdated',
+        ]),
+      }
+    case 'persistentvolumeclaims':
+      return { ...summary, volume: fields(spec, ['storageClassName', 'volumeName']) }
+    case 'flinkdeployments':
+      return {
+        ...summary,
+        job: fields(status.jobStatus, ['state', 'jobId', 'startTime', 'updateTime']),
+        reconciliation: fields(status.reconciliationStatus, ['state']),
+      }
+    case 'clickhouseinstallations':
+      return { ...summary, clickhouse: fields(status, ['status', 'hosts', 'hostsCompleted', 'hostsFailed']) }
+    case 'nodes':
+      return {
+        ...summary,
+        node: fields(status.nodeInfo, ['architecture', 'kernelVersion', 'osImage', 'kubeletVersion']),
+        allocatable: fields(status.allocatable, ['cpu', 'memory', 'pods', 'nvidia.com/gpu', 'amd.com/gpu']),
+      }
+    default:
+      return summary
+  }
+}
+
+export class FleetReadError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+type Read = (path: string, signal: AbortSignal) => Promise<unknown>
+
+export const createFleetReader =
+  (fetchResource: (url: URL, init: RequestInit) => Promise<Response> = fetch): Read =>
+  async (path, caller) => {
+    const deadline = AbortSignal.timeout(8000)
+    const signal = AbortSignal.any([deadline, caller])
+    try {
+      const [token, ca] = await Promise.all([
+        Bun.file(`${projection}/token`).text(),
+        Bun.file(`${projection}/ca.crt`).text(),
+      ])
+      const response = await fetchResource(new URL(path, kubernetes), {
+        method: 'GET',
+        redirect: 'error',
+        headers: { authorization: `Bearer ${token.trim()}`, accept: 'application/json' },
+        tls: { ca },
+        signal,
+      } as RequestInit)
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => undefined)
+        throw new FleetReadError(
+          response.status === 403
+            ? 'fleet_access_denied'
+            : response.status === 404
+              ? 'fleet_not_found'
+              : response.status === 410
+                ? 'fleet_cursor_expired'
+                : 'fleet_http_error',
+          `Kubernetes returned HTTP ${response.status} for this resource.`,
+        )
+      }
+      return JSON.parse(await readBoundedText(response, 4 * 1024 * 1024, signal))
+    } catch (error) {
+      if (deadline.aborted)
+        throw new FleetReadError('fleet_timeout', 'Kubernetes did not respond within eight seconds.')
+      if (error instanceof FleetReadError) throw error
+      if (error instanceof BodyTooLargeError) {
+        throw new FleetReadError('fleet_response_too_large', 'Narrow the selection to a namespace or lower page size.')
+      }
+      throw new FleetReadError('fleet_unavailable', 'Kubernetes evidence is unavailable from this runner.')
+    }
+  }
+
+const defineTool = defineToolFor<Read>()
+const fleet = defineTool(
+  'Read bounded Kubernetes, GitOps, release, storage or workload evidence using this triage run’s existing identity. List resources across namespaces or scope to one namespace. Pass name for an exact object and cursor for the next list page.',
+  z
+    .strictObject({
+      resource: z.enum(Object.keys(sources) as [Resource, ...Resource[]]),
+      namespace: namespaceName.optional(),
+      name: resourceName.optional(),
+      limit: z.int().min(1).max(50).optional(),
+      cursor: z.string().min(1).max(4096).optional(),
+    })
+    .refine(({ resource, namespace, name, cursor, limit }) => {
+      const scope = sources[resource]
+      const cluster = 'cluster' in scope
+      return (!cluster || !namespace) && (!name || (!cursor && !limit && (cluster || Boolean(namespace))))
+    }),
+  async ({ resource, namespace, name, limit, cursor }, read, signal) => {
+    const config = sources[resource]
+    const plural = 'plural' in config ? config.plural : resource
+    const path = `${config.api}${namespace ? `/namespaces/${namespace}` : ''}/${plural}`
+    const observedAt = new Date().toISOString()
+    if (name) {
+      const result = summarize(resource, await read(`${path}/${name}`, signal))
+      return { source: 'kubernetes', observed_at: observedAt, result }
+    }
+    const query = new URLSearchParams({ limit: String(limit ?? 15) })
+    if (cursor) query.set('continue', cursor)
+    const page = z
+      .object({
+        metadata: z.object({ continue: z.string().optional(), resourceVersion: z.string().optional() }),
+        items: z.array(z.unknown()).max(50),
+      })
+      .parse(await read(`${path}?${query}`, signal))
+    return {
+      source: 'kubernetes',
+      observed_at: observedAt,
+      resource_version: page.metadata.resourceVersion,
+      next_cursor: page.metadata.continue || null,
+      result: page.items.map((item) => summarize(resource, item)),
+    }
+  },
+)
+
+export const fleetToolName = 'get_cluster_evidence'
+export const fleetToolDefinition = describeTools({ [fleetToolName]: fleet })[0]!
+export const readFleetEvidence = fleet.call

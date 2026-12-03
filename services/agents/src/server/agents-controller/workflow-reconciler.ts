@@ -5,6 +5,7 @@ import { extractAllowedImplementationSourceProviders, extractImplementationSourc
 import { type createKubernetesClient, RESOURCE_MAP } from '../kube-types'
 
 import { type Condition, upsertCondition } from './conditions'
+import { referencedImplementation } from './implementation-contract'
 import { parseStringList } from './env-config'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
 import type { verifyJobConfigMaps } from './job-runtime'
@@ -314,7 +315,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
       const implRefName = asString(readNested(spec, ['implementationSpecRef', 'name']))
       if (implRefName) {
         const impl = await kube.get(RESOURCE_MAP.ImplementationSpec, implRefName, namespace)
-        implResource = asRecord(impl?.spec) ?? null
+        implResource = referencedImplementation(impl)
       }
     }
     if (!implResource) {
