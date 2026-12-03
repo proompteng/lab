@@ -417,7 +417,15 @@ it('follows the operator job ID to the fixed Flink JobManager and projects check
             jid: id,
             name: 'archive',
             state: 'RUNNING',
-            vertices: [{ id: 'v1', name: 'Kafka source', status: 'RUNNING', description: 'private-operator-details' }],
+            vertices: [
+              {
+                id: 'v1',
+                name: 'Kafka source',
+                status: 'RUNNING',
+                description: 'private-operator-details',
+                metrics: { 'read-records': 713, 'read-records-complete': true, ignored: 'private-metric' },
+              },
+            ],
           },
     ),
   )
@@ -439,9 +447,67 @@ it('follows the operator job ID to the fixed Flink JobManager and projects check
   })
   expect(result).toMatchObject({
     job: { jid: id, state: 'RUNNING' },
-    vertices: [{ name: 'Kafka source' }],
+    vertices: [{ name: 'Kafka source', io: { 'read-records': 713, 'read-records-complete': true } }],
     checkpoints: { counts: { completed: 31, failed: 2 }, latest_completed: { id: 45 } },
   })
   expect(JSON.stringify(result)).not.toContain('private-')
   expect(() => readFlinkEvidence({ deployment: 'other-host' }, readers, signal)).toThrow()
+})
+
+it('reads exact Kafka partition offsets from a registered vertex and preserves their integer strings', async () => {
+  const jobId = '1060cd3b6220f49dbc43b0c47360f5f3'
+  const vertexId = 'd618a97df21bbd4bb61c79cdeca965b4'
+  const path = `/jobs/${jobId}/vertices/${vertexId}/metrics`
+  const scope = '0.Source__archive.KafkaSourceReader.topic.torghut_quotes_v1.partition'
+  const current = `${scope}.11.currentOffset`
+  const committed = `${scope}.11.committedOffset`
+  const unrelated = `${scope}.1.committedOffset`
+  const kube = async () => ({
+    metadata: { namespace: 'torghut', name: 'market-data-archive' },
+    status: { jobStatus: { jobId } },
+  })
+  const fetchResource = vi.fn(async (url: URL) => {
+    if (url.pathname === path) {
+      if (!url.search) return Response.json([current, committed, unrelated].map((id) => ({ id })))
+      expect(url.searchParams.get('get')).toBe(`${current},${committed}`)
+      return Response.json([
+        { id: current, value: '-1' },
+        { id: committed, value: '9007199254740993' },
+        { id: unrelated, value: '100' },
+      ])
+    }
+    return Response.json(
+      url.pathname.endsWith('/checkpoints')
+        ? { counts: { completed: 31 } }
+        : { jid: jobId, vertices: [{ id: vertexId }] },
+    )
+  })
+  const readers = createFlinkReaders(kube, fetchResource)
+  const signal = new AbortController().signal
+  const partition = { vertex_id: vertexId, topic_label: 'torghut_quotes_v1', partition: 11 }
+  const args = { deployment: 'market-data-archive', kafka_partition: partition }
+
+  await expect(readFlinkEvidence(args, readers, signal)).resolves.toMatchObject({
+    kafka_partition: {
+      ...partition,
+      offsets: [
+        { id: current, value: '-1' },
+        { id: committed, value: '9007199254740993' },
+      ],
+    },
+  })
+  fetchResource.mockClear()
+  await expect(
+    readFlinkEvidence({ ...args, kafka_partition: { ...partition, partition: 12 } }, readers, signal),
+  ).resolves.toMatchObject({ kafka_partition: { offsets: [] } })
+  expect(fetchResource.mock.calls.filter(([url]) => url.pathname === path).map(([url]) => url.search)).toEqual([''])
+
+  fetchResource.mockClear()
+  await expect(
+    readFlinkEvidence({ ...args, kafka_partition: { ...partition, vertex_id: 'a'.repeat(32) } }, readers, signal),
+  ).rejects.toMatchObject({ code: 'fleet_identity_mismatch' })
+  expect(fetchResource.mock.calls.map(([url]) => url.pathname)).toEqual([
+    `/jobs/${jobId}`,
+    `/jobs/${jobId}/checkpoints`,
+  ])
 })
