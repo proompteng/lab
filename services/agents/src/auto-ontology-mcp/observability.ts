@@ -126,6 +126,75 @@ const traceMatches = z
     metrics: z.record(z.string(), z.unknown()).optional(),
   })
   .refine(({ traces, metrics }) => traces !== undefined || metrics !== undefined)
+const traceSpan = z.object({ spanId: z.string(), parentSpanId: z.string().optional() })
+const traceResources = z.object({
+  trace: z.object({
+    resourceSpans: z.array(
+      z.object({
+        resource: z
+          .object({
+            attributes: z
+              .array(z.object({ key: z.string(), value: z.object({ stringValue: z.string().optional() }) }))
+              .optional(),
+          })
+          .optional(),
+        scopeSpans: z.array(z.object({ spans: z.array(traceSpan).optional() })).optional(),
+      }),
+    ),
+  }),
+})
+
+const observedServiceLinks = (trace: unknown) => {
+  const parsed = traceResources.safeParse(trace)
+  if (!parsed.success) return null
+
+  type Service = { name: string; namespace: string | null }
+  const spans = new Map<string, { service: Service; parent?: string } | null>()
+  for (const entry of parsed.data.trace.resourceSpans) {
+    const attributes = entry.resource?.attributes ?? []
+    const serviceName = attributes.find(({ key }) => key === 'service.name')?.value.stringValue
+    if (!serviceName || serviceName.length > 200) continue
+    const namespace = namespaceName.safeParse(
+      attributes.find(({ key }) => key === 'k8s.namespace.name')?.value.stringValue,
+    )
+    const service = { name: serviceName, namespace: namespace.success ? namespace.data : null }
+    for (const scope of entry.scopeSpans ?? []) {
+      for (const span of scope.spans ?? []) {
+        if (!span.spanId) continue
+        const existing = spans.get(span.spanId)
+        if (existing === undefined) {
+          spans.set(span.spanId, { service, parent: span.parentSpanId })
+        } else if (
+          existing &&
+          (existing.service.name !== service.name ||
+            existing.service.namespace !== service.namespace ||
+            existing.parent !== span.parentSpanId)
+        ) {
+          // A conflicting ID cannot identify either end of a dependency.
+          spans.set(span.spanId, null)
+        }
+      }
+    }
+  }
+
+  const links = new Map<string, { source: Service; target: Service; linked_spans: number }>()
+  for (const span of spans.values()) {
+    if (!span?.parent) continue
+    const source = spans.get(span.parent)?.service
+    const target = span.service
+    if (
+      !source ||
+      (source.name === target.name && (!source.namespace || !target.namespace || source.namespace === target.namespace))
+    )
+      continue
+    const key = JSON.stringify([source, target])
+    const link = links.get(key)
+    if (link) link.linked_spans++
+    else links.set(key, { source, target, linked_spans: 1 })
+  }
+  return { links: [...links.values()].slice(0, 32), truncated: links.size > 32 }
+}
+
 const explore = (
   uid: 'prom' | 'loki' | 'tempo',
   type: 'prometheus' | 'loki' | 'tempo',
@@ -349,16 +418,18 @@ const tools = {
     },
   ),
   get_trace: defineTool(
-    'Read a Tempo trace by its full 32-hex-character trace ID. Pass the time window containing the trace to bound lookup.',
+    'Read a Tempo trace and its observed cross-service parent-child links by the full 32-hex-character trace ID. Pass the containing time window to bound lookup.',
     z.strictObject({ ...bounds, trace_id: traceId }).refine(({ start, end }) => maxWindow(start, end, 1)),
-    ({ trace_id, start, end }, read, signal) =>
-      read(
+    async ({ trace_id, start, end }, read, signal) => {
+      const response = await read(
         'tempo',
         `/api/v2/traces/${trace_id}`,
         { start: startSeconds(start), end: endSeconds(end) },
         explore('tempo', 'tempo', { query: trace_id, queryType: 'traceId' }, start, end),
         signal,
-      ),
+      )
+      return { ...response, observed_service_dependencies: observedServiceLinks(response.result) }
+    },
   ),
   query_trace_metrics: defineTool(
     'Run a TraceQL metrics range query grouped by span attributes over at most 1 hour and 300 points per series.',
