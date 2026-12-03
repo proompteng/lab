@@ -31,6 +31,8 @@ Large responses fail explicitly instead of returning partial data.
 
 Codex and Google AgentRuns with the existing triage identities can investigate any Galactic workload with
 observable signals. Discover the following tools under the same `auto_ontology` MCP server.
+`get_trace` reports observed service dependencies when a child span and its parent belong to different services.
+The links describe the spans present in that trace and include Kubernetes namespaces when available.
 
 | Tool                                                | Evidence                                                                                                                                       |
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
