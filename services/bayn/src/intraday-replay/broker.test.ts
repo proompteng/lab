@@ -2421,7 +2421,7 @@ test.each(['target', 'stop'] as const)(
                   fractionable: true,
                   marginable: true,
                   shortable: true,
-                  easy_to_borrow: true,
+                  borrow_status: 'easy_to_borrow',
                 },
                 'AAPL',
                 observedAt,
