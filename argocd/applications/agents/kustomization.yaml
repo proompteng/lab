@@ -70,6 +70,7 @@ resources:
   - auto-ontology-db-networkpolicy.yaml
   - auto-ontology-sync-cronjob.yaml
   - ci-release-evidence-implspec.yaml
+  - fleet-observability-evidence-implspec.yaml
   - health-probe-networkpolicy.yaml
   - alloy-rbac.yaml
   - agentrun-cluster-reader.yaml

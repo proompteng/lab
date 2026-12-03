@@ -8,7 +8,7 @@ result cannot authorize an order.
 The Agents ontology CronJob does not publish this seed. Migration 0233 defines `public.research_experiments`
 and grants SELECT to `bayn_audit_ro` if the role exists. Use the saved `Bayn: Alpha research experiment ledger`
 analysis after verifying the table and its grants on the registered standby. If it is unavailable, use the
-reviewed [Git ledger](../../../services/bayn/research/experiments/ledger.jsonl).
+verified [private experiment archive](../../../services/bayn/research/README.md#experiment-storage).
 
 ## Onboard the standby and mint a token
 

@@ -21,6 +21,7 @@ from bayn_research.experiments.alpha39_colab import (
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import register
 from bayn_research.experiments.alpha48_protocol import COHORT, LABELS, MEMBERS, PHASES, registration
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_revision, committed_study_bytes
 from bayn_research.experiments.run_alpha39 import REPO, _git, _write_worker_archive
 from bayn_research.models.alpha42_features import BOOTSTRAP_DRAWS, SEEDS
 from bayn_research.playground.colab_runner import (
@@ -33,7 +34,7 @@ from bayn_research.playground.colab_runner import (
 )
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 
-REGISTRATION = ROOT / "experiments" / "studies" / "alpha48" / "preregistration.json"
+REGISTRATION = EXPERIMENTS_DIR / "studies" / "alpha48" / "preregistration.json"
 PACKETS = ("worker.zip", "study.zip", SUPPLEMENT)
 FILES = ("gpu.json", "canonical.json", "checkpoint.npz", "returns.npz", "progress.log")
 SOURCE = "src/lab/services/bayn/research/src"
@@ -46,7 +47,7 @@ def stage(pack: Path, facts: Path, work: Path):
     rel_src = (ROOT / "src").relative_to(REPO)
     if (
         json.loads(REGISTRATION.read_bytes()) != json.loads(json.dumps(registration()))
-        or _git("show", f"{commit}:{REGISTRATION.relative_to(REPO)}") != REGISTRATION.read_bytes()
+        or committed_study_bytes(archived_revision(), REGISTRATION) != REGISTRATION.read_bytes()
         or _git("status", "--porcelain", "--", str(rel_src))
     ):
         raise ValueError("commit the ALPHA-48 preregistration and worker before scoring")

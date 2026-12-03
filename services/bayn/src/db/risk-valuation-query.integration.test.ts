@@ -72,8 +72,15 @@ describePostgres('native risk valuation index coverage', () => {
             for (const query of [opening, peak]) expect(yield* explain(query)).toBeLessThan(32)
             expect(yield* opening).toEqual([{ equity_micros: '200' }])
             expect(yield* peak).toEqual([{ equity_micros: '700' }])
+            const inheritedPeak = peakEquityQuery(sql, 'fixture-account', observedAt, '800')
+            expect(yield* explain(inheritedPeak)).toBeLessThan(32)
+            expect(yield* inheritedPeak).toEqual([{ equity_micros: '800' }])
+            expect(yield* peakEquityQuery(sql, 'fixture-account', observedAt, '500')).toEqual([
+              { equity_micros: '700' },
+            ])
             expect(yield* firstSessionEquityQuery(sql, 'missing-account', observedAt)).toEqual([])
             expect(yield* peakEquityQuery(sql, 'missing-account', observedAt)).toEqual([{ equity_micros: null }])
+            expect(yield* peakEquityQuery(sql, 'missing-account', observedAt, '800')).toEqual([{ equity_micros: null }])
 
             // New York midnight changes offset across DST; UTC calendar dates are not substitutes.
             yield* sql`INSERT INTO valuations VALUES

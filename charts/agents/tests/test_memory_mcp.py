@@ -60,6 +60,15 @@ class MemoryMcpRenderTest(unittest.TestCase):
         self.assertEqual(
             env["AGENTS_MEMORY_MCP_NAMESPACES"]["value"], "agents,synthesis"
         )
+        controller = docs["Deployment", "agents", "agents-controllers"]
+        (controller_container,) = controller["spec"]["template"]["spec"]["containers"]
+        controller_env = {item["name"]: item for item in controller_container["env"]}
+        namespaces = controller_env["AGENTS_CONTROLLER_NAMESPACES"]["value"].split(",")
+        self.assertIn("agents-ultra", namespaces)
+        self.assertEqual(
+            controller_env["AGENTS_MEMORY_MCP_NAMESPACES"]["value"], "agents,synthesis"
+        )
+        self.assertNotIn(("RoleBinding", "agents-ultra", GATEWAY), docs)
         self.assertNotIn(("IngressRoute", "agents", GATEWAY), docs)
         self.assertNotIn(("NetworkPolicy", "agents", "agentrun-triage-egress"), docs)
         for namespace in ["agents", "synthesis"]:

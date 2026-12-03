@@ -1,4 +1,4 @@
-"""Build reviewable Auto Ontology proposals and bounded prompt context from Git evidence.
+"""Build reviewable Auto Ontology proposals and bounded prompt context from verified experiment evidence.
 
 This bridge cannot write to the catalog. It consumes the checked-in JSON Schema
 generated from the TypeScript contract; SQL semantics still require Bayn dry-run.
@@ -14,15 +14,15 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from bayn_research.experiments.layout import REPO_ROOT
 from bayn_research.experiments.ledger import (
     _UNSET,
-    DEFAULT_LEDGER_PATH,
     ExperimentRecord,
     LedgerValidationError,
     load_ledger,
 )
 
-ONTOLOGY_DIR = DEFAULT_LEDGER_PATH.parents[4] / "docs" / "bayn" / "ontology"
+ONTOLOGY_DIR = REPO_ROOT / "docs" / "bayn" / "ontology"
 DEFAULT_SCHEMA = ONTOLOGY_DIR / "knowledge-delta.schema.json"
 DEFAULT_KNOWLEDGE = ONTOLOGY_DIR / "bayn-knowledge.json"
 _KINDS = (("acronyms", "acronym"), ("rules", "rule"), ("analyses", "analysis"))

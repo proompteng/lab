@@ -266,6 +266,11 @@ func (in *AgentProviderWorkloadSpec) DeepCopyInto(out *AgentProviderWorkloadSpec
 		*out = new(WorkloadResources)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.Volumes != nil {
+		in, out := &in.Volumes, &out.Volumes
+		*out = make([]WorkloadVolume, len(*in))
+		copy(*out, *in)
+	}
 	if in.AutomountServiceAccountToken != nil {
 		in, out := &in.AutomountServiceAccountToken, &out.AutomountServiceAccountToken
 		*out = new(bool)

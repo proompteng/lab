@@ -113,6 +113,25 @@ Notes:
   `agents.proompteng.ai/agent-run=<run-name>` labels, so names longer than 63 characters can fail reconciliation.
 - Prefer omitting `spec.workload.image` unless you intentionally pin a known-good runner image.
 
+## Run Antigravity With Personal Google AI
+
+Use Kubernetes mode for the owner-only `agy-ultra` Agent in the `agents-ultra` namespace. The shared `run google`
+command selects Google Cloud ADC. Submit directly to the personal Agent to use the Antigravity sign-in.
+
+```bash
+agentctl --kube --context galactic-tailscale -n agents-ultra run submit \
+  --agent agy-ultra --runtime job --vcs-mode none \
+  --inline-prompt 'Reply with exactly AGY_READY. Do not use tools.' --wait
+```
+
+The `agy-ultra-home` claim gives `agy` a writable home for its personal OAuth session. One pod can mount the claim at
+a time. After a one-time sign-in or session transfer, later jobs use the same file and let `agy` refresh the access token.
+If Google revokes the session, restore it through an owner-controlled terminal with the same claim mounted and run
+`agy acp --login`. Treat the token file as a credential and keep it out of logs, run specifications, and Git.
+
+For rollout acceptance, verify a new Job uses the `agy-ultra` workload service account, mounts the claim, and answers a
+prompt without Cloud ADC or a Gemini API key. Repeat in a new pod and verify that `agy` can refresh an expired access token.
+
 ## Create An AgentRun With A Codex Goal
 
 Use `spec.goal` when the run should carry a persistent Codex goal in addition to the task prompt. The prompt still comes

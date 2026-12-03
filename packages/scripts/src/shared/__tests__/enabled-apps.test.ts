@@ -560,8 +560,8 @@ describe('enabled app inventory', () => {
       },
       {
         name: 'docker.elastic.co/elasticsearch/elasticsearch',
-        newTag: '8.19.21',
-        digest: 'sha256:cbf5cd6cfe5532a9c02d510c66d238bf329cd51fe3d57170a2a880aca7d47419',
+        newTag: '8.19.26',
+        digest: 'sha256:d71769f4e1145dca3794a04ddcd67e12f1299048b3232025e55feda799904a5d',
       },
       {
         name: 'mirror.gcr.io/temporalio/server',
@@ -671,12 +671,12 @@ describe('enabled app inventory', () => {
   })
 
   it('pins Local Path Provisioner and its helper to immutable security releases', () => {
-    expect(localPathKustomization.resources).toContain('github.com/rancher/local-path-provisioner/deploy?ref=v0.0.37')
+    expect(localPathKustomization.resources).toContain('github.com/rancher/local-path-provisioner/deploy?ref=v0.0.38')
     expect(localPathKustomization.images?.find((image) => image.name === 'rancher/local-path-provisioner')).toEqual({
       name: 'rancher/local-path-provisioner',
       newName: 'docker.io/rancher/local-path-provisioner',
-      newTag: 'v0.0.37',
-      digest: 'sha256:e757967a5ec338f6a9b371c5a9688bedaa8c3578ea3dd4db329ea0084be0a86f',
+      newTag: 'v0.0.38',
+      digest: 'sha256:fda898fc822433e0e6372c66eca1959c135d666a1677123782b6ce5364a2769c',
     })
     expect(localPathConfigPatch).toContain(
       'docker.io/library/busybox:1.38.0@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616',

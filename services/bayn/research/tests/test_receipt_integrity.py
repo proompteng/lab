@@ -1,9 +1,14 @@
 import hashlib
+import json
+import subprocess
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
+from bayn_research.experiments.archive import materialize
 from bayn_research.experiments.layout import (
+    archived_revision,
     cohort_path,
     committed_study_bytes,
     legacy_study_relpaths,
@@ -134,7 +139,83 @@ def test_layout_helpers_match_checked_in_study_paths():
         "services/bayn/research/experiments/preregistrations/alpha50.json",
         "services/bayn/research/experiments/alpha50-preregistration.json",
     )
-    assert committed_study_bytes("HEAD", cohort_path("ALPHA-29")) == cohort_path("ALPHA-29").read_bytes()
-    assert committed_study_bytes("HEAD", protocol_path("ALPHA-34")) == protocol_path("ALPHA-34").read_bytes()
+    assert committed_study_bytes(archived_revision(), cohort_path("ALPHA-29")) == cohort_path("ALPHA-29").read_bytes()
+    assert (
+        committed_study_bytes(archived_revision(), protocol_path("ALPHA-34")) == protocol_path("ALPHA-34").read_bytes()
+    )
     with pytest.raises(ValueError, match="Invalid Bayn study identifier"):
         study_slug("../escape")
+
+
+def test_archive_is_verified_before_materialization(tmp_path):
+    name = "services/bayn/research/experiments/studies/alpha99/report.md"
+    payload = b"# Private result\n"
+    archive = tmp_path / "archive.zip"
+    with ZipFile(archive, "w") as packed:
+        packed.writestr(name, payload)
+    wire = archive.read_bytes()
+    members = {name: hashlib.sha256(payload).hexdigest()}
+    pointer = {
+        "archiveBytes": len(wire),
+        "sha256": hashlib.sha256(wire).hexdigest(),
+        "files": 1,
+        "membersSha256": hashlib.sha256(json.dumps(members, separators=(",", ":")).encode()).hexdigest(),
+    }
+    destination = tmp_path / "experiments"
+    with pytest.raises(ValueError, match="pinned inventory"):
+        materialize(archive, destination, {**pointer, "files": 2})
+    assert not destination.exists()
+
+    materialize(archive, destination, pointer)
+    assert (destination / "studies/alpha99/report.md").read_bytes() == payload
+    with pytest.raises(FileExistsError, match="new private destination"):
+        materialize(archive, destination, pointer)
+
+
+def test_archived_registration_is_verified_separately_from_git_source(monkeypatch, tmp_path):
+    from bayn_research.experiments import layout, run_alpha42
+    from bayn_research.research_paths import RESEARCH_ROOT
+
+    checkout_source = RESEARCH_ROOT / "pyproject.toml"
+    assert layout.source_commit([checkout_source], registration_path=run_alpha42.REGISTRATION)
+
+    forged = tmp_path / "studies" / "alpha42" / "preregistration.json"
+    forged.parent.mkdir(parents=True)
+    forged.write_bytes(run_alpha42.REGISTRATION.read_bytes() + b" ")
+    monkeypatch.setattr(layout, "EXPERIMENTS_DIR", tmp_path)
+    with pytest.raises(ValueError, match="Preregistration differs from the verified archive"):
+        layout.source_commit([checkout_source], registration_path=forged)
+
+
+@pytest.mark.parametrize("study_id", ["ALPHA-44", "ALPHA-47", "ALPHA-49"])
+def test_formal_replay_binds_archive_registration_and_current_git_source(study_id):
+    from bayn_research.experiments import alpha44_formal, alpha47_formal
+    from bayn_research.experiments.run_alpha49 import ALPHA49
+
+    if study_id == "ALPHA-47":
+        verify = alpha47_formal.verify_source
+        sources = alpha47_formal.WORKER_SOURCES
+    else:
+        study = alpha44_formal.ALPHA44 if study_id == "ALPHA-44" else ALPHA49
+        sources = study.sources
+
+        def verify(binding):
+            alpha44_formal.verify_source(binding, study=study)
+
+    root = alpha44_formal.ROOT
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    source_digest = hashlib.sha256()
+    for source in sources:
+        path = f"{alpha44_formal.SRC}/bayn_research/{source}"
+        raw = subprocess.check_output(["git", "show", f"{commit}:{path}"], cwd=root)
+        source_digest.update(path.encode() + b"\0" + hashlib.sha256(raw).digest())
+    binding = {
+        "source_commit": commit,
+        "source_bundle_sha256": source_digest.hexdigest(),
+        "preregistration_sha256": hashlib.sha256(preregistration_path(study_id).read_bytes()).hexdigest(),
+    }
+
+    verify(binding)
+    for digest in ("source_bundle_sha256", "preregistration_sha256"):
+        with pytest.raises(ValueError):
+            verify({**binding, digest: "0" * 64})
