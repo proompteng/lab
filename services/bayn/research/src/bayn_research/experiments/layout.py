@@ -1,4 +1,4 @@
-"""Canonical per-study artifact paths under ``services/bayn/research/experiments/``."""
+"""Canonical per-study artifact paths in the private research cache."""
 
 from __future__ import annotations
 
@@ -6,9 +6,25 @@ import re
 import subprocess
 from pathlib import Path
 
-RESEARCH_ROOT = Path(__file__).resolve().parents[3]
-REPO_ROOT = RESEARCH_ROOT.parents[2]
-EXPERIMENTS_DIR = RESEARCH_ROOT / "experiments"
+from bayn_research.research_paths import (
+    ARCHIVE_POINTER as ARCHIVE_POINTER,
+)
+from bayn_research.research_paths import (
+    ARCHIVED_RESEARCH_PATH as ARCHIVED_RESEARCH_PATH,
+)
+from bayn_research.research_paths import (
+    EXPERIMENTS_DIR as EXPERIMENTS_DIR,
+)
+from bayn_research.research_paths import (
+    REPO_ROOT as REPO_ROOT,
+)
+from bayn_research.research_paths import (
+    archived_revision as archived_revision,
+)
+from bayn_research.research_paths import (
+    require_private_directory as require_private_directory,
+)
+
 STUDIES_DIR = EXPERIMENTS_DIR / "studies"
 COHORT_REGISTRY_PATH = EXPERIMENTS_DIR / "cohort-registry.json"
 
@@ -88,7 +104,7 @@ def committed_study_bytes(
     cwd: Path | None = None,
 ) -> bytes:
     """Read a study artifact from Git at ``commit``, falling back to its pre-migration path."""
-    rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
+    rel = archived_repo_path(path, repo_root=repo_root).as_posix()
     run_cwd = cwd or repo_root
     first_error: subprocess.CalledProcessError | None = None
     for candidate in (rel, *legacy_study_relpaths(rel)):
@@ -103,3 +119,21 @@ def committed_study_bytes(
                 first_error = error
     assert first_error is not None
     raise first_error
+
+
+def archived_repo_path(path: Path, *, repo_root: Path = REPO_ROOT) -> Path:
+    """Translate a materialized record to its historical Git pathname."""
+    target = path.resolve()
+    if target.is_relative_to(EXPERIMENTS_DIR):
+        return ARCHIVED_RESEARCH_PATH / target.relative_to(EXPERIMENTS_DIR)
+    return target.relative_to(repo_root.resolve())
+
+
+def source_commit(paths: list[Path], *, registration_path: Path) -> str:
+    if registration_path.read_bytes() != committed_study_bytes(archived_revision(), registration_path):
+        raise ValueError("Preregistration differs from the verified archive")
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *paths], check=True, cwd=REPO_ROOT)
+    subprocess.run(
+        ["git", "ls-files", "--error-unmatch", "--", *paths], check=True, cwd=REPO_ROOT, stdout=subprocess.DEVNULL
+    )
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=REPO_ROOT).strip()
