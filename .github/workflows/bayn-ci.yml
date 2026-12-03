@@ -258,6 +258,16 @@ jobs:
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - name: Verify historical research fixture bytes
+        run: |
+          archive_revision=$(jq -r '.sourceCommit' services/bayn/research/experiment-archive.json)
+          git fetch --no-tags --depth=1 origin "$archive_revision"
+          bayn_test_root=$(mktemp -d "$RUNNER_TEMP/bayn-research.XXXXXX")
+          git archive "$archive_revision" services/bayn/research/experiments | tar -x -C "$bayn_test_root"
+          bayn_test_experiments="$bayn_test_root/services/bayn/research/experiments"
+          uv run --directory services/bayn/research python -m bayn_research.experiments.archive \
+            --verify-tree --destination "$bayn_test_experiments"
+          echo "BAYN_RESEARCH_EXPERIMENTS_DIR=$bayn_test_experiments" >> "$GITHUB_ENV"
       - name: Lint and test Bayn ML research package and Colab CPCV engine
         run: |
           uv run --directory services/bayn/research --extra dev ruff check .
@@ -541,12 +551,23 @@ jobs:
           set -euo pipefail
           shopt -s inherit_errexit
           replay_tb_image='ghcr.io/tigerbeetle/tigerbeetle:0.17.9@sha256:48f623f9c1e9b6cc44d77ca93634595ae99cce3246ded418763eb1a62eee45e9'
+          if ! docker image inspect "$replay_tb_image" >/dev/null 2>&1; then
+            for attempt in 1 2 3; do
+              if docker pull "$replay_tb_image"; then
+                break
+              fi
+              if [[ "$attempt" == 3 ]]; then
+                exit 1
+              fi
+              sleep "$((attempt * 2))"
+            done
+          fi
           start_tigerbeetle() {
             local name="$1" directory="${RUNNER_TEMP}/$1" address
             mkdir -p "$directory"
-            docker run --rm --security-opt seccomp=unconfined -v "$directory:/data" "$replay_tb_image" \
+            docker run --pull=never --rm --security-opt seccomp=unconfined -v "$directory:/data" "$replay_tb_image" \
               format --cluster=20912 --replica=0 --replica-count=1 --development /data/0_0.tigerbeetle >&2
-            docker run -d --name "$name" --security-opt seccomp=unconfined --memory 2g --cpus 2 \
+            docker run --pull=never -d --name "$name" --security-opt seccomp=unconfined --memory 2g --cpus 2 \
               -p 127.0.0.1::3000 -v "$directory:/data" "$replay_tb_image" \
               start --addresses=0.0.0.0:3000 --development /data/0_0.tigerbeetle >&2
             for _attempt in {1..30}; do

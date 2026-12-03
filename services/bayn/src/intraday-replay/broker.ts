@@ -3,7 +3,7 @@ import { replayFeeActivity } from './broker-fees'
 import { instrumentMarket, instrumentQuantityTerms, MarketKind } from '../instruments'
 import { jevMarketForSymbol } from '../jev/markets'
 import { readStableBrokerSnapshot } from '../simulation-reconciliation/broker-history'
-import { Cause, Clock, Data, Effect, Exit, Fiber, Ref, Result, Schema, SynchronizedRef } from 'effect'
+import { Cause, Chunk, Clock, Data, Effect, Exit, Fiber, Option, Ref, Result, Schema, SynchronizedRef } from 'effect'
 
 import {
   AccountStatus,
@@ -147,6 +147,37 @@ export interface ReplayBrokerState {
   }[]
 }
 
+type ReplayBrokerPassOrder = Omit<ReplayBrokerOrder, 'executions'> & {
+  readonly executions: Chunk.Chunk<ReplayOrderExecution>
+}
+
+export type ReplayBrokerPassState = Omit<ReplayBrokerState, 'orders'> & {
+  readonly orders: readonly ReplayBrokerPassOrder[]
+}
+
+export const replayBrokerNotificationHash = (state: ReplayBrokerPassState) =>
+  canonicalHashV1Result({
+    // A missed quote advances the evidence timestamps without changing the broker order lifecycle.
+    orders: state.orders.map(({ order: { observedAt: _observedAt, updatedAt: _updatedAt, ...order } }) => order),
+    fills: state.fills,
+    fees: state.fees,
+    ledger: state.ledger,
+  })
+
+export const summarizeReplayBrokerState = (state: ReplayBrokerPassState) => ({
+  ...state,
+  schemaVersion: 'bayn.simulated-broker-summary.v1' as const,
+  orders: state.orders.map(({ executions, ...entry }) => ({
+    ...entry,
+    executionCount: executions.length,
+  })),
+})
+
+const toBrokerState = (state: ReplayBrokerPassState): ReplayBrokerState => ({
+  ...state,
+  orders: state.orders.map((entry) => ({ ...entry, executions: Chunk.toReadonlyArray(entry.executions) })),
+})
+
 export interface ReplayValuationEvidence {
   readonly model: 'last-observed-bid' | 'last-observed-executable-side'
   readonly observedAt: string
@@ -182,7 +213,7 @@ const publicOrder = (order: ReplayOrder, observedAt: string): Order => {
   const { nativeProtection: _terms, stopTriggeredAt: _trigger, firstArrivedAt: _arrival, ...value } = order
   return { ...value, observedAt }
 }
-const groupOrder = (order: ReplayOrder, orders: readonly ReplayBrokerOrder[], observedAt: string): Order => {
+const groupOrder = (order: ReplayOrder, orders: readonly ReplayBrokerPassOrder[], observedAt: string): Order => {
   const legs = orders.filter((entry) => entry.order.parentBrokerOrderId === order.brokerOrderId)
   return {
     ...publicOrder(order, observedAt),
@@ -190,7 +221,10 @@ const groupOrder = (order: ReplayOrder, orders: readonly ReplayBrokerOrder[], ob
   }
 }
 /** Sequential quote model: this deliberately does not qualify venue cancellation races. */
-const reconcileProtectionGroups = (orders: readonly ReplayBrokerOrder[], at: string): readonly ReplayBrokerOrder[] => {
+const reconcileProtectionGroups = (
+  orders: readonly ReplayBrokerPassOrder[],
+  at: string,
+): readonly ReplayBrokerPassOrder[] => {
   let result = orders
   for (const { order: parent } of orders) {
     const terms = parent.nativeProtection
@@ -297,18 +331,26 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
     const brokerScope = yield* Effect.scope
     const accountId = `replay-${config.runId}`
     const ledger = yield* Effect.fromResult(createReplayLedger<ReplayBrokerFill>(config.openingCashMicros))
-    const state = yield* SynchronizedRef.make<ReplayBrokerState>(
-      restored?.state ?? {
-        schemaVersion: 'bayn.simulated-broker-state.v7',
-        createdAt: accountCreatedAt,
-        runId: config.runId,
-        accountId,
-        ledger,
-        orders: [],
-        fills: [],
-        fees: [],
-        sessionCloses: [],
-      },
+    const state = yield* SynchronizedRef.make<ReplayBrokerPassState>(
+      restored === undefined
+        ? {
+            schemaVersion: 'bayn.simulated-broker-state.v7',
+            createdAt: accountCreatedAt,
+            runId: config.runId,
+            accountId,
+            ledger,
+            orders: [],
+            fills: [],
+            fees: [],
+            sessionCloses: [],
+          }
+        : {
+            ...restored.state,
+            orders: restored.state.orders.map((entry) => ({
+              ...entry,
+              executions: Chunk.fromIterable(entry.executions),
+            })),
+          },
     )
     const retentionFailure = yield* Ref.make<ReplayBrokerFailure | undefined>(undefined)
     const readState = Effect.gen(function* () {
@@ -317,12 +359,12 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
       yield* expireOrders(yield* Clock.currentTimeMillis)
       return yield* SynchronizedRef.get(state)
     })
-    const retainState = (next: ReplayBrokerState, observedAt: string) =>
+    const retainState = (next: ReplayBrokerPassState, observedAt: string) =>
       Effect.gen(function* () {
         const previousFailure = yield* Ref.get(retentionFailure)
         if (previousFailure !== undefined) return yield* previousFailure
         if (config.retainSettlement === undefined) return
-        const checkpoint = yield* Effect.fromResult(makeReplayBrokerCheckpoint(config, next, observedAt))
+        const checkpoint = yield* Effect.fromResult(makeReplayBrokerCheckpoint(config, toBrokerState(next), observedAt))
         yield* config.retainSettlement(checkpoint)
       }).pipe(
         Effect.tapCause((cause) =>
@@ -335,7 +377,10 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
           ),
         ),
       )
-    const updateCommittedState = (observedAt: string, update: (current: ReplayBrokerState) => ReplayBrokerState) =>
+    const updateCommittedState = (
+      observedAt: string,
+      update: (current: ReplayBrokerPassState) => ReplayBrokerPassState,
+    ) =>
       SynchronizedRef.updateEffect(state, (current) =>
         Effect.succeed(update(current)).pipe(Effect.tap((next) => retainState(next, observedAt))),
       )
@@ -484,7 +529,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
               (!initialArrival && record.order.firstArrivedAt === undefined)
             )
               return current
-            const latest = record.executions.at(-1)
+            const latest = Option.getOrUndefined(Chunk.last(record.executions))
             if (
               quote !== undefined &&
               latest?.quote !== null &&
@@ -690,6 +735,20 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                 })
               }
             }
+            // The bound SIP tape retains intervening quotes. Keep the first arrival and
+            // one receipt for each run of limit-price misses in the append-only journal.
+            const repeatedRestingMiss =
+              usesEquityTape(previous.symbol) &&
+              day &&
+              record.executions.length > 1 &&
+              latest !== undefined &&
+              latest.stopTradeIndex === undefined &&
+              latest.outcome.status === 'unfilled' &&
+              latest.outcome.reason === 'adverse-price-exceeds-limit' &&
+              execution.stopTradeIndex === undefined &&
+              execution.outcome.status === 'unfilled' &&
+              execution.outcome.reason === latest.outcome.reason
+            const executions = repeatedRestingMiss ? record.executions : Chunk.append(record.executions, execution)
             return {
               ...current,
               ledger: nextLedger,
@@ -697,9 +756,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
               fills,
               orders: reconcileProtectionGroups(
                 current.orders.map((entry) =>
-                  entry.order.brokerOrderId === brokerOrderId
-                    ? { ...entry, order, executions: [...entry.executions, execution] }
-                    : entry,
+                  entry.order.brokerOrderId === brokerOrderId ? { ...entry, order, executions } : entry,
                 ),
                 arrivedAt,
               ),
@@ -731,7 +788,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
         const current = yield* SynchronizedRef.get(state)
         for (const record of current.orders) {
           const order = record.order
-          const previous = record.executions.at(-1)
+          const previous = Option.getOrUndefined(Chunk.last(record.executions))
           if (
             order.timeInForce === TimeInForce.ImmediateOrCancel ||
             order.firstArrivedAt === undefined ||
@@ -739,6 +796,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
             !isOpen(order) ||
             order.symbol !== quote.value.symbol ||
             (previous !== undefined && Date.parse(previous.arrivedAt) > atMs) ||
+            (usesEquityTape(order.symbol) && Date.parse(order.updatedAt) > atMs) ||
             (previous?.quote?.sourceTopic === quote.value.sourceTopic &&
               previous.quote.sourcePartition === quote.value.sourcePartition &&
               previous.quote.sourceOffset === quote.value.sourceOffset &&
@@ -782,7 +840,10 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
             )
         }
       })
-    const closingEquity = (current: ReplayBrokerState, closeAt: string) =>
+    const closingEquity = (
+      current: Pick<ReplayBrokerState, 'ledger'> & { readonly orders: readonly Pick<ReplayBrokerOrder, 'order'>[] },
+      closeAt: string,
+    ) =>
       Effect.gen(function* () {
         let closingLedger = yield* Effect.fromResult(createReplayLedger<ReplayBrokerFill>(config.openingCashMicros))
         for (const fill of current.ledger.fills) {
@@ -1254,7 +1315,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
               extendedHours: request.extended_hours,
               observedAt,
             }
-            const children: ReplayBrokerOrder[] = []
+            const children: ReplayBrokerPassOrder[] = []
             if (intent.protection !== undefined && !isStopProtection(intent.protection)) {
               const terms = intent.protection
               for (const kind of isBracketProtection(terms) ? ['profit', 'stop'] : ['stop']) {
@@ -1263,7 +1324,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                 const { nativeProtection: _terms, ...base } = pending
                 children.push({
                   requestHash: prepared.requestHash,
-                  executions: [],
+                  executions: Chunk.empty(),
                   order: {
                     ...base,
                     clientOrderId,
@@ -1288,7 +1349,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                       ...current,
                       orders: [
                         ...current.orders,
-                        { requestHash: prepared.requestHash, order: pending, executions: [] },
+                        { requestHash: prepared.requestHash, order: pending, executions: Chunk.empty() },
                         ...children,
                       ],
                     }
@@ -1485,7 +1546,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
       })
     const checkpoint = Effect.gen(function* () {
       const observedAt = yield* now
-      return yield* Effect.fromResult(makeReplayBrokerCheckpoint(config, yield* readState, observedAt))
+      return yield* Effect.fromResult(makeReplayBrokerCheckpoint(config, toBrokerState(yield* readState), observedAt))
     })
     const advanceToArrival = config.advanceToArrival
     const waitForSnapshotRetry = (milliseconds: number) =>
@@ -1521,7 +1582,8 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
       observeEquityExecution,
       valuationAt,
       valuation: markedPositions.pipe(Effect.map(({ valuation }) => valuation)),
-      snapshot: readState,
+      passSnapshot: readState,
+      snapshot: readState.pipe(Effect.map(toBrokerState)),
       checkpoint,
     }
   })

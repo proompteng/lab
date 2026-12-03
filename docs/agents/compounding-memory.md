@@ -11,7 +11,7 @@ authorization. The shared store is not a place for secrets, personal data, raw l
    and follow its replacement chain. Confirm a relevant claim against the current source or evidence.
 2. **Check structured evidence in Auto Ontology and Git.** For Bayn, use the read-only `auto_ontology` tools for the
    catalog glossary, saved rules and analyses. Use the experiment analysis only through a verified read-only
-   standby connection. Otherwise use the [commit-pinned Bayn experiment ledger](../../services/bayn/research/experiments/ledger.jsonl)
+   standby connection. Otherwise use the [verified Bayn experiment archive](../../services/bayn/research/README.md#experiment-storage)
    and [reviewed catalog seed](../bayn/ontology/README.md). New canonical catalog entries come from reviewed Git
    changes, not memory writes. Neither catalog nor memory controls Bayn orders, readiness, reconciliation, or
    capital authority.
@@ -56,7 +56,9 @@ If memory is unavailable, report the gap instead of claiming that retrieval or a
 revert the coordinated GitOps and image change together, retaining the scoped egress for all other traffic.
 
 The five memory tools require no Bayn connection. The optional research write tool uses the same AgentRun
-authentication. See [Bayn research setup](../../services/bayn/research/README.md#3-record-experiment-outcome-in-postgresql-publicresearch_experiments)
+authentication. With an approved writer login, set `memoryMcpGateway.researchWriterSecretRef` to the Secret
+`name` and `key` for its URL. Configure gateway-only database egress before enabling the reference. See
+[Bayn research setup](../../services/bayn/research/README.md#3-record-experiment-outcome-in-postgresql-publicresearch_experiments)
 for the credential boundary and retry behavior.
 
 ## Bayn catalog publication

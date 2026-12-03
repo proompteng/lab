@@ -24,6 +24,7 @@ from mcp.shared.exceptions import McpError
 
 from bayn_research.experiments.alpha36_gpu import read_panel
 from bayn_research.experiments.alpha36_pca import DEV_END, GRID, SECTORS, SYMBOLS, check_calendar
+from bayn_research.experiments.layout import EXPERIMENTS_DIR
 from bayn_research.playground.colab_runner import (
     ALLOCATION_REJECTIONS,
     CHUNK_BYTES,
@@ -40,7 +41,7 @@ from bayn_research.playground.colab_runner import (
 )
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
-PREREGISTRATION = ROOT / "experiments/studies/alpha36/preregistration.md"
+PREREGISTRATION = EXPERIMENTS_DIR / "studies/alpha36/preregistration.md"
 SOURCES = (
     "experiments/alpha36_gpu.py",
     "experiments/alpha36_pca.py",

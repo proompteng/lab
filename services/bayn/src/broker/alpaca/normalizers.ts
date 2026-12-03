@@ -6,6 +6,7 @@ import { contractFailure, type BrokerReadContractFailure } from './failures'
 import {
   AccountConfigurationResponseSchema,
   AccountResponseSchema,
+  AssetBorrowStatus,
   AssetClass,
   AssetResponseSchema,
   FillActivityResponseSchema,
@@ -21,6 +22,7 @@ import {
   OrderType,
   PositionResponseSchema,
   PositionSide,
+  type RetainedAssetResponseSchema,
   TradeActivitySide,
   TradeActivityType,
   U128_MAX,
@@ -396,8 +398,14 @@ export const normalizeAssetResult = (
       ...(raw.class === AssetClass.UsEquity &&
       raw.marginable !== undefined &&
       raw.shortable !== undefined &&
-      raw.easy_to_borrow !== undefined
-        ? { equityShort: { marginable: raw.marginable, shortable: raw.shortable, easyToBorrow: raw.easy_to_borrow } }
+      raw.borrow_status != null
+        ? {
+            equityShort: {
+              marginable: raw.marginable,
+              shortable: raw.shortable,
+              easyToBorrow: raw.borrow_status === AssetBorrowStatus.EasyToBorrow,
+            },
+          }
         : {}),
       minimumQuantityAtoms: instrument.minimumQuantityAtoms.toString(),
       quantityIncrementAtoms: instrument.quantityIncrementAtoms.toString(),
@@ -407,6 +415,20 @@ export const normalizeAssetResult = (
     const normalizedResponseHash = yield* hashResult(normalized, 'asset response')
     return { ...normalized, observedAt, normalizedResponseHash }
   })
+}
+
+export const normalizeRetainedAssetResult = (
+  raw: typeof RetainedAssetResponseSchema.Type,
+  observedAt: string,
+): Result.Result<AssetObservation, BrokerReadContractFailure> => {
+  const { easy_to_borrow, ...asset } = raw
+  return normalizeAssetResult(
+    asset.borrow_status !== undefined || easy_to_borrow === undefined
+      ? asset
+      : { ...asset, borrow_status: easy_to_borrow ? AssetBorrowStatus.EasyToBorrow : AssetBorrowStatus.HardToBorrow },
+    asset.symbol,
+    observedAt,
+  )
 }
 
 export const normalizeOrderResult = (

@@ -21,7 +21,8 @@ from bayn_research.data.alpha34_equities import DEV_END
 from bayn_research.data.alpha44 import load_panel
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha47_protocol import COHORT, LABELS, MEMBERS, PRIMARY, STUDY_SCHEMA, registration
-from bayn_research.experiments.run_alpha42 import LEASE_MINUTES, PAGE_BYTES, STATUS_CELL, allocate, source_commit
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, source_commit
+from bayn_research.experiments.run_alpha42 import LEASE_MINUTES, PAGE_BYTES, STATUS_CELL, allocate
 from bayn_research.experiments.run_alpha44 import PACKAGE, SOURCES, SRC
 from bayn_research.playground.colab_runner import (
     AUTO_ACCELERATORS,
@@ -34,7 +35,7 @@ from bayn_research.playground.colab_runner import (
 )
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 
-REGISTRATION = ROOT / "experiments" / "studies" / "alpha47" / "preregistration.json"
+REGISTRATION = EXPERIMENTS_DIR / "studies" / "alpha47" / "preregistration.json"
 WORKER_SOURCES = (
     *SOURCES,
     "experiments/alpha42_eval.py",
@@ -65,7 +66,8 @@ def bundle(inputs, registry):
     if sha256_file(inputs / "calendar.parquet") != binding["calendar_sha256"]:
         raise ValueError("calendar witness changed after preparation")
     commit = source_commit(
-        [Path(__file__), REGISTRATION, PACKAGE / "experiments/run_alpha42.py", *(PACKAGE / p for p in WORKER_SOURCES)]
+        [Path(__file__), PACKAGE / "experiments/run_alpha42.py", *(PACKAGE / p for p in WORKER_SOURCES)],
+        registration_path=REGISTRATION,
     )
     members = {
         "panel.npz": (inputs / "panel.npz").read_bytes(),

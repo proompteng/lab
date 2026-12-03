@@ -4,9 +4,9 @@ from pathlib import Path
 
 from bayn_research.experiments import run_alpha44
 from bayn_research.experiments.alpha49_protocol import EXPERIMENT, LABELS, PRIMARY, registration
+from bayn_research.experiments.layout import EXPERIMENTS_DIR
 from bayn_research.experiments.run_alpha44 import Study
 from bayn_research.models.alpha42_features import WARMUP
-from bayn_research.playground.dev_pack import ROOT
 
 ALPHA49 = Study(
     experiment=EXPERIMENT,
@@ -14,7 +14,7 @@ ALPHA49 = Study(
     labels=LABELS,
     warmup=WARMUP,
     protocol=registration,
-    registration_path=ROOT / "experiments" / "studies" / "alpha49" / "preregistration.json",
+    registration_path=EXPERIMENTS_DIR / "studies" / "alpha49" / "preregistration.json",
     runner_path=Path(__file__),
     sources=tuple(
         sorted(

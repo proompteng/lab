@@ -10,6 +10,8 @@ configMapGenerator:
       - collector.py
       - verify.py
       - workflows.json
+      - postgres-requirements.txt
 
 resources:
   - collector.yaml
+  - ci-audit-writer-db-sealedsecret.yaml
