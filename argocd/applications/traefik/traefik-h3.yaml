@@ -1,0 +1,201 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: traefik-h3-config
+  namespace: traefik
+data:
+  dynamic.yaml: |
+    tls:
+      certificates:
+        - certFile: /etc/traefik/tls.crt
+          keyFile: /etc/traefik/tls.key
+      stores:
+        default:
+          defaultCertificate:
+            certFile: /etc/traefik/tls.crt
+            keyFile: /etc/traefik/tls.key
+    http:
+      serversTransports:
+        traefik-stash:
+          serverName: stash.k8s.proompteng.ai
+          disableHTTP2: true
+          maxIdleConnsPerHost: 64
+          forwardingTimeouts:
+            dialTimeout: 5s
+            idleConnTimeout: 90s
+        traefik-k8s-lan:
+          serverName: k8s.proompteng.ai
+          maxIdleConnsPerHost: 64
+          forwardingTimeouts:
+            dialTimeout: 5s
+            idleConnTimeout: 90s
+      routers:
+        stash-h3:
+          entryPoints:
+            - websecure
+          rule: Host(`stash.k8s.proompteng.ai`)
+          priority: 20
+          service: traefik-stash
+          tls: {}
+        k8s-lan-h3:
+          entryPoints:
+            - websecure
+          rule: HostRegexp(`^.+\.k8s\.proompteng\.ai$`)
+          priority: 10
+          service: traefik-k8s-lan
+          tls: {}
+      services:
+        traefik-stash:
+          loadBalancer:
+            passHostHeader: true
+            serversTransport: traefik-stash
+            responseForwarding:
+              flushInterval: "-1ms"
+            servers:
+              - url: https://traefik.traefik.svc.cluster.local:443
+        traefik-k8s-lan:
+          loadBalancer:
+            passHostHeader: true
+            serversTransport: traefik-k8s-lan
+            responseForwarding:
+              flushInterval: "-1ms"
+            servers:
+              - url: https://traefik.traefik.svc.cluster.local:443
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: traefik-h3
+  namespace: traefik
+  labels:
+    app.kubernetes.io/name: traefik-h3
+    app.kubernetes.io/part-of: traefik
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: traefik-h3
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: traefik-h3
+        app.kubernetes.io/part-of: traefik
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      automountServiceAccountToken: false
+      tolerations:
+        - key: workload.proompteng.ai/compute-local
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: traefik-h3
+          image: docker.io/traefik:v3.8.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --global.checkNewVersion=false
+            - --global.sendAnonymousUsage=false
+            - --entryPoints.websecure.address=:8444/tcp
+            - --entryPoints.websecure.http3
+            - --entryPoints.websecure.http3.advertisedPort=443
+            - --entryPoints.websecure.transport.lifeCycle.requestAcceptGraceTimeout=5s
+            - --entryPoints.ping.address=127.0.0.1:8082/tcp
+            - --ping=true
+            - --ping.entryPoint=ping
+            - --providers.file.directory=/etc/traefik
+            - --providers.file.watch=true
+            - --log.level=INFO
+          ports:
+            - name: websecure-http3
+              containerPort: 8444
+              hostPort: 8444
+              protocol: UDP
+            - name: websecure-h3tcp
+              containerPort: 8444
+              hostPort: 8444
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /ping
+              port: 8082
+              scheme: HTTP
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /ping
+              port: 8082
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config-and-certs
+              mountPath: /etc/traefik
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config-and-certs
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: traefik-h3-config
+              - secret:
+                  name: wildcard-k8s-proompteng-ai-tls
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: traefik-udp
+  namespace: traefik
+  annotations:
+    metallb.io/address-pool: metallb-ip-pool
+    metallb.io/allow-shared-ip: ingress-edge
+    metallb.io/loadBalancerIPs: 100.100.244.181
+  labels:
+    app.kubernetes.io/name: traefik-h3
+    app.kubernetes.io/part-of: traefik
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Cluster
+  trafficDistribution: PreferSameNode
+  selector:
+    app.kubernetes.io/name: traefik-h3
+  ports:
+    - name: websecure-http3
+      port: 443
+      protocol: UDP
+      targetPort: websecure-http3

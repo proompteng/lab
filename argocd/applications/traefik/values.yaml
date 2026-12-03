@@ -2,9 +2,9 @@ deployment:
   replicas: 2
 
 service:
-  # Use separate TCP and UDP LoadBalancer Services sharing the MetalLB VIP so
-  # HTTP/3 (UDP 443) rolls out without recreating the existing TCP Service.
-  single: false
+  # Keep the chart-managed LoadBalancer Service TCP-only. HTTP/3 (UDP 443) is
+  # terminated on the hostNetwork MTU-1500 traefik-h3 DaemonSet via traefik-udp
+  # so 1452-byte DF=1 LAN QUIC datagrams do not hit Flannel cni0's MTU 1400 cliff.
   annotations:
     metallb.io/address-pool: metallb-ip-pool
     metallb.io/allow-shared-ip: ingress-edge
@@ -18,8 +18,7 @@ ports:
   websecure:
     asDefault: true
     http3:
-      enabled: true
-      advertisedPort: 443
+      enabled: false
   rgws3:
     # The chart omits an explicit false flag; the two true defaults above keep
     # this entrypoint out of routers that do not name their entrypoint.
