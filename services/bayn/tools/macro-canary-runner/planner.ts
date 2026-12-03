@@ -142,17 +142,20 @@ export const planRebalance = (
       strategic.push({ symbol, weight, inSleeve, referenceMicros, position, held, currentWeight })
     }
     const excludedTargetWeight = strategic.reduce((sum, input) => sum + (input.inSleeve ? 0 : input.weight), 0)
+    const bootstrap = options.bootstrapEmptyBook === true && managedGross === 0 && budgetCents > 0
     const rebalanceDue =
-      reviewDue &&
-      strategic.some(
-        ({ inSleeve, weight, currentWeight, held }) => inSleeve && outsideDriftBand(weight, currentWeight, held),
-      )
+      (reviewDue &&
+        strategic.some(
+          ({ inSleeve, weight, currentWeight, held }) => inSleeve && outsideDriftBand(weight, currentWeight, held),
+        )) ||
+      (bootstrap && strategic.some(({ inSleeve, weight }) => inSleeve && weight > 0))
     // Once a review calls for a rebalance, sweep what the band leaves idle. Retained shares and excluded
     // allocations are not available for the sweep. SHY's strategic allocation and sweep net to one order.
     const intendedNonShyWeight = strategic.reduce((sum, input) => {
       if (!input.inSleeve || input.symbol === 'SHY') return sum
       const current = input.currentWeight ?? 0
-      return sum + (outsideDriftBand(input.weight, input.currentWeight, input.held) ? input.weight : current)
+      const trade = bootstrap ? input.weight > 0 : outsideDriftBand(input.weight, input.currentWeight, input.held)
+      return sum + (trade ? input.weight : current)
     }, 0)
     const sweepTargetWeight = Math.max(0, 1 - excludedTargetWeight - intendedNonShyWeight)
 
@@ -168,7 +171,8 @@ export const planRebalance = (
         Math.ceil(referenceMicros / microsPerCent),
         held > 0 ? Math.ceil((positionGrossCents.get(symbol) ?? 0) / held) : 0,
       )
-      const outsideBand = inSleeve && outsideDriftBand(targetWeight, currentWeight, held)
+      const outsideBand =
+        inSleeve && (bootstrap ? targetWeight > 0 : outsideDriftBand(targetWeight, currentWeight, held))
       const desiredQuantity =
         side === Side.Buy
           ? Math.max(0, Math.floor(targetCents / riskUnitCents - held))

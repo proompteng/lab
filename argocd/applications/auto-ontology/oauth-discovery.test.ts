@@ -186,3 +186,25 @@ test('ingestion loads the corrected client from its own pinned image', () => {
     readOnly: true,
   })
 })
+
+test.each([
+  ['auto-ontology', 'backend', 'copy-sql-runtime', 'sql-runtime'],
+  ['ingestion', 'ingestion', 'configure-nvidia-timeout', 'ingestion-client'],
+])('%s uses the patched PostgreSQL connector and GlitchTip public CA', (deployment, container, init, volume) => {
+  const { spec } = resource<Workload & WithInitContainers>('Deployment', deployment).spec.template
+  expect(spec.initContainers.find(({ name }) => name === init)?.args?.join('\n')).toContain(
+    '/config/glitchtip-postgres.py',
+  )
+  const mount = spec.containers.find(({ name }) => name === container)?.volumeMounts
+  expect(mount).toContainEqual({
+    name: volume,
+    mountPath: '/app/auto_ontology/connectors/connection_string_factory.py',
+    subPath: 'connection_string_factory.py',
+    readOnly: true,
+  })
+  expect(mount).toContainEqual({ name: 'glitchtip-ca', mountPath: '/etc/glitchtip-ca', readOnly: true })
+  expect(spec.volumes).toContainEqual({
+    name: 'glitchtip-ca',
+    secret: { secretName: 'glitchtip-ontology-ca', optional: true },
+  })
+})

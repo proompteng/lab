@@ -7,7 +7,8 @@ import type { SystemSourceCut } from './source-cut'
 export const EntryTimingSourcesSchema = Schema.Array(
   Schema.Struct({
     decisionHash: Sha256Schema,
-    traceHash: Sha256Schema,
+    planningTraceHash: Sha256Schema,
+    bindingTraceHash: Sha256Schema,
     decisionFileHash: Sha256Schema,
   }),
 )
@@ -23,21 +24,25 @@ export const bindEntryTimings = (
       return yield* Result.fail(new SystemAssessmentError({ message: 'Duplicate native entry timing evidence' }))
     const receipts = []
     for (const source of descriptors) {
-      const traceBytes = artifacts.get(source.traceHash)
+      const planningTraceBytes = artifacts.get(source.planningTraceHash)
+      const bindingTraceBytes = artifacts.get(source.bindingTraceHash)
       const decisionBytes = artifacts.get(source.decisionFileHash)
       if (
-        traceBytes === undefined ||
+        planningTraceBytes === undefined ||
+        bindingTraceBytes === undefined ||
         decisionBytes === undefined ||
         !cut.decisions.some((d) => d.document.contentHash === source.decisionHash)
       )
         return yield* Result.fail(
           new SystemAssessmentError({
-            message: 'Entry timing requires the original trace and captured decision bytes',
+            message: 'Entry timing requires both original traces and captured decision bytes',
           }),
         )
       const verified = yield* buildEntryTimingExport({
-        traceBytes,
-        traceSha256: source.traceHash,
+        planningTraceBytes,
+        planningTraceSha256: source.planningTraceHash,
+        bindingTraceBytes,
+        bindingTraceSha256: source.bindingTraceHash,
         decisionBytes,
         decisionSha256: source.decisionFileHash,
         sourceRevision,

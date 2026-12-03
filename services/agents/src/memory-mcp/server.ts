@@ -26,7 +26,6 @@ export const createMemoryMcpHandler = (options: {
   upsertExperiment?: ResearchExperimentUpsert
 }) => {
   const tools = createMemoryMcpTools(options.upsertExperiment)
-  const definitions = tools.map(({ definition }) => definition)
   return async (request: Request) => {
     const path = new URL(request.url).pathname
     if (request.method === 'GET' && path === '/healthz') return json(200, { status: 'ok' })
@@ -65,9 +64,14 @@ export const createMemoryMcpHandler = (options: {
     if (Array.isArray(parsedBody)) return json(400, { error: 'batch_not_supported' })
 
     const server = new Server({ name: MEMORY_MCP_GATEWAY, version: '1.0.0' }, { capabilities: { tools: {} } })
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: definitions }))
+    const available = identity.memoryReadOnly
+      ? tools.filter(({ definition }) => definition.annotations?.readOnlyHint === true)
+      : tools
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: available.map(({ definition }) => definition),
+    }))
     server.setRequestHandler(CallToolRequestSchema, async (message, { signal }) => {
-      const tool = tools.find(({ definition }) => definition.name === message.params.name)
+      const tool = available.find(({ definition }) => definition.name === message.params.name)
       if (!tool) return toolError('tool_not_exposed', 'Requested tool is not exposed.')
       try {
         const result = await tool.call(message.params.arguments ?? {}, {

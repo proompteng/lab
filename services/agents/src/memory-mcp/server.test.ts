@@ -13,7 +13,7 @@ import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { expect, it, vi } from 'vitest'
 
 import { memoryIdentityFixture } from './__tests__/identity'
-import { baynResearchWriterDatabaseUrl } from './config'
+import { baynResearchWriterDatabaseUrl, MEMORY_ACCESS_ANNOTATION } from './config'
 import { createResearchExperimentUpsert, type ResearchExperimentUpsert } from './research-experiments'
 import { createMemoryMcpHandler, maxMemoryMcpRequestBytes } from './server'
 
@@ -49,6 +49,22 @@ const request = (method: string, params?: object, token = 'test-projected-token'
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
   })
 const toolCall = (name: string, args: object) => request('tools/call', { name, arguments: args })
+
+it('exposes only lookup tools and rejects writes with the verified Job read-only annotation', async () => {
+  const { job, handle, store } = setup()
+  Object.assign(job.metadata, { annotations: { [MEMORY_ACCESS_ANNOTATION]: 'read-only' } })
+  const tools = await (await handle(request('tools/list'))).json()
+  expect(tools.result.tools.map((tool: { name: string }) => tool.name)).toEqual([
+    'retrieve_memory',
+    'memory_list',
+    'memory_get',
+  ])
+  const denied = await (await handle(toolCall('persist_memory', validNote))).json()
+  expect(denied.result).toMatchObject({ isError: true, structuredContent: { error: 'tool_not_exposed' } })
+  expect(store.persist).not.toHaveBeenCalled()
+  const lookup = await (await handle(toolCall('retrieve_memory', { query: 'release evidence' }))).json()
+  expect(lookup.result.structuredContent).toEqual({ memories: [] })
+})
 
 const experimentTool = 'record_research_experiment'
 const experiment = {

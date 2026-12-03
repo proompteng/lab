@@ -12,7 +12,7 @@ import {
 } from '@/src/schemas'
 import { macroCanaryEtfs, MacroCanaryEtfSchema } from '@/src/strategy/macro-canary-etf/policy'
 import { universe } from '@/src/strategy/macro-etf-core/policy'
-import { EquityKTrancheShadowReceiptSchema } from '@/tools/equity-ktranche-runner/run-equity-ktranche-shadow'
+import { EquityKTrancheShadowReceiptSchema } from '@/tools/equity-ktranche-runner/receipt'
 import { AccountId, Bar, Positions } from '@/tools/macro-canary-runner/alpaca'
 import { orderPrefix as canaryOrderPrefix } from '@/tools/macro-canary-runner/planner'
 import { intradaySymbols, RunnerProfile } from '@/tools/macro-etf-core-runner/contract'

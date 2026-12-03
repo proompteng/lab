@@ -27,6 +27,7 @@ let
     "tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts"
     "tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts"
     "tools/multi-account-daily-sleeves/run-macro-v3-rebalance.ts"
+    "tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts"
     "tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts"
     "tools/reports/scorecard/bayn-daily-scorecard.ts"
   ] else [
@@ -70,14 +71,14 @@ let
     "control-opening-command"
     "valkey-command"
   ];
-  # SHA-256 identity for bayn.intraday-alpha.behavior.v4, verified by the production executable.
-  strategyBehaviorHash = "35534271edfc916e5a2801b31cfb3fc4b3d2640209666fc22c831401040fb58b";
-  # Canonical hash of the compiled bayn.intraday-alpha-policy.v3 document.
-  strategyParameterHash = "40d0643d63c368dd207d0f6a55b3feadb673dbd74b7c8b82bd7ee8d52e256eb5";
+  # SHA-256 identity for bayn.candidate-chart-entry.behavior.v1, verified by the production executable.
+  strategyBehaviorHash = "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67";
+  # Canonical hash of the compiled bayn.jev.protocol.v44 document.
+  strategyParameterHash = "ba1bf25a3c184102bb0243ee2311cd76406a952f48533d7e4bfe1dd04c80e2b3";
   strategyName = "jev";
   # Canonical bayn.strategy-protocol.v1 identity: name, behavior, parameters, and parameter schema.
-  strategyProtocolHash = "91fab8597a5a70b8aed72c5d709040a775f4718905293bc2f438ec5124a4d100";
-  # Canonical pure ETF sandbox policy (bayn.execution-risk-policy.v6) for the build-contract sentinel.
+  strategyProtocolHash = "a6b1d3f53ffefeb407e82c2821c7843f4ff0c952ff66ebf714d30aa24f6257f1";
+  # Canonical existing sandbox risk envelope (bayn.execution-risk-policy.v6) for the build-contract sentinel.
   # This records availability; runtime separately selects and verifies the account-bound activation policy.
   executionRiskPolicyHash = "c2aba157b7956d1f5a739928c7d6b8de3973de6868a25760fbc528d7aa1a8b1c";
   forwardPerformanceCommand = pkgs.writeShellScriptBin "bayn-forward-performance" ''
@@ -203,6 +204,7 @@ let
     "rm services/bayn/dist/verify-build-contract.js"
   ] ++ map (command: "node services/bayn/dist/${command}.js --help") helpCommands ++ (if research then [
     "grep -F -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-research-server.js"
+    "grep -F -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-daily-sleeves-server.js"
   ] else [
     "node --check services/bayn/dist/market-projection-worker.js"
     "node --check services/bayn/dist/decision-construction-worker.js"

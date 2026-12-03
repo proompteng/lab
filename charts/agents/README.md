@@ -12,16 +12,20 @@ The chart is published on Artifact Hub:
 
 - Artifact Hub: <https://artifacthub.io/packages/helm/agents/agents>
 - OCI chart: `oci://ghcr.io/proompteng/charts/agents`
-- Current chart version: `0.11.1`
+- Current chart version: `0.11.3`
 
 ## AgentRun memory
 
-Enable `memoryMcpGateway.enabled` with matching controller and runner images to project memory into every Job-backed
-AgentRun. This requires an explicit `controller.namespaces` list (or the release namespace), and an existing memory
-database and embedding configuration. The gateway adds roles for those namespaces; runner service accounts gain no
-Kubernetes permissions. The chart isolates runner egress to the memory gateway and DNS unless you add
+Enable `memoryMcpGateway.enabled` with matching controller and runner images to project memory into Job-backed runs in
+`memoryMcpGateway.namespaces`. The scope defaults to the controller's namespaces. The gateway needs an existing memory
+database and embedding configuration and gets read-only roles in its configured namespaces. The chart isolates runner
+egress to the memory gateway and DNS unless you add
 `memoryMcpGateway.runnerEgress` rules for your model and other approved services. Remove overlapping allow-all policies
 for AgentRun Pods, because NetworkPolicies are additive. See the [compounding memory runbook](../../docs/agents/compounding-memory.md).
+
+To enable experiment registration, set `memoryMcpGateway.researchWriterSecretRef.name` and `.key` to the approved
+writer URL Secret in the gateway namespace. The chart sends that Secret reference to the gateway container.
+Leave the setting unset until the writer login, function grant, and gateway-only database egress are in place.
 
 ## Start Here
 

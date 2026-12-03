@@ -16,6 +16,12 @@ Bayn remains fail-closed. A healthy pod, a clear alert, or a terminal cycle does
    ownership, not session readiness. `RECOVERY_ONLY`, `BLOCKED`, `INPUT_UNAVAILABLE`, `EVALUATION_UNAVAILABLE` and
    `DECISION_LAGGING` require investigation; ordinary `ABSTAINING` does not imply a system failure.
 
+For the Pure ETF strategy, distinguish an expired unused-entry lease from a missed signal. The 60-second lease still
+expires on its original deadline. Successor admission reuses the strategy's eligible checkpoint and the fresh broker
+calendar, so `ALREADY_TERMINAL` with `NO_ELIGIBLE_CANDIDATE` can wait until the next checkpoint without creating
+another minute-long attempt. `SIGNAL_WINDOW_OBSERVED` specifically identifies retained consumption. Source arrival
+is verified again when a new decision is built; this admission wait does not defer order, position or mutation recovery.
+
 ## Bounded session-opening verification
 
 Resolve the broker calendar's exact session date and opening instant in `America/New_York`, then convert each

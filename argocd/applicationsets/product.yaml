@@ -199,6 +199,20 @@ spec:
                     pod-security.kubernetes.io/warn: baseline
                 automation: manual
                 enabled: "true"
+              - name: agents-ultra
+                path: argocd/applications/agents-ultra
+                namespace: agents-ultra
+                annotations:
+                  argocd.argoproj.io/sync-wave: "6"
+                renderWithLovely: false
+                managedNamespaceMetadata:
+                  labels:
+                    # The standard lab runner mounts the node-local workspace cache.
+                    pod-security.kubernetes.io/enforce: privileged
+                    pod-security.kubernetes.io/audit: baseline
+                    pod-security.kubernetes.io/warn: baseline
+                automation: auto
+                enabled: "true"
               - name: agents-ci
                 path: argocd/applications/agents-ci
                 namespace: agents-ci

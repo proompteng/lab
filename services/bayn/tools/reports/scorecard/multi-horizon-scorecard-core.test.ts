@@ -16,7 +16,7 @@ import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
 import {
   type EquityKTrancheShadowReceipt,
   equityKTrancheShadowReceiptSchemaVersion,
-} from '@/tools/equity-ktranche-runner/run-equity-ktranche-shadow'
+} from '@/tools/equity-ktranche-runner/receipt'
 import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
@@ -456,11 +456,10 @@ test('daily diagnostics report isolated next-open shadow plans without qualifyin
   expect(score(isolated).QUALIFICATION_GATE).toBe(Gate.Fail)
   expect(Result.isFailure(buildScorecard(isolated, { ...scope, intradayAccountId: coreAccount }))).toBe(true)
   expect(Result.isFailure(buildScorecard({ ...isolated, qualification }, scope))).toBe(true)
-  expect(
-    Result.isFailure(
-      buildScorecard({ ...isolated, macroCore: [{ ...isolated.macroCore[0], mode: Mode.PaperSubmit }] }, scope),
-    ),
-  ).toBe(true)
+  const paperCore = Result.getOrThrow(
+    buildScorecard({ ...isolated, macroCore: [{ ...isolated.macroCore[0], mode: Mode.PaperSubmit }] }, scope),
+  )
+  expect(paperCore.sessions.find((row) => row.date === next)?.macroCore?.mode).toBe(Mode.PaperSubmit)
 })
 
 test('shared inventory is counted once without netting independent plans', () => {
@@ -852,13 +851,41 @@ test('reports Macro V3 shadow attribution, handles missing and stale receipts gr
     latest: null,
   })
 
-  // Safety invariants: non-shadow mode, intraday account collision, and tampered planSha256 are rejected.
+  // Isolated paper-submit on Macro V3 (with shadow macro-core on the same account) succeeds cleanly and
+  // uses Macro V3's executing projected gross (not shadow F4) for overnight exposure calculations,
+  // while colliding dual paper-submit on the same account, intraday account collision, and tampered planSha256 fail closed.
+  const v3Submitting = resign({
+    ...macroV3Receipt(next, date, coreAccount, v3Positions),
+    timestamp: at(date, '22:00:00'),
+    plan: {
+      ...freshV3.plan,
+      maximumProjectedGrossCents: 12_000_000,
+    },
+  })
+  const paperV3 = Result.getOrThrow(
+    buildScorecard(
+      {
+        intraday: [intraday[0]],
+        macroCore: [core],
+        macroCanary: [{ ...canary, mode: Mode.PaperSubmit }],
+        macroV3: [{ ...v3Submitting, mode: Mode.PaperSubmit }],
+      },
+      scope,
+    ),
+  )
+  expect(paperV3.macroV3?.latest?.mode).toBe(Mode.PaperSubmit)
+  expect(paperV3.sessions.find((row) => row.date === next)?.macroV3?.mode).toBe(Mode.PaperSubmit)
+  expect(paperV3.sessions.find((row) => row.date === next)?.macroCanary?.mode).toBe(Mode.PaperSubmit)
+  // Shadow core has $50k projected gross, canary has $50k, while executing Macro V3 has $120k -> $170k (> $150k cap).
+  expect(paperV3.sessions.find((row) => row.date === next)?.overnightGrossMicros).toBe(dollars(170_000).toString())
+  expect(paperV3.blockingReasons.join('\n')).toContain('Combined overnight gross exceeds $150,000')
+
   expect(
     Result.isFailure(
       buildScorecard(
         {
           intraday: [intraday[0]],
-          macroCore: [core],
+          macroCore: [{ ...core, mode: Mode.PaperSubmit }],
           macroCanary: [canary],
           macroV3: [{ ...freshV3, mode: Mode.PaperSubmit }],
         },
@@ -1651,6 +1678,67 @@ test('CLI --equity-ktranche-dir handles a missing directory gracefully and loads
       freshSessions: 1,
       latest: { experimentId: 'ALPHA-58', trancheState: 'STEADY_K4', planSha256: receipt.planSha256 },
     })
+  } finally {
+    await rm(root, { force: true, recursive: true })
+  }
+})
+
+test('bundled bayn-daily-scorecard executes only its own CLI entrypoint without imported import.meta.main side effects', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bayn-scorecard-bundle-'))
+  try {
+    const cli = fileURLToPath(new URL('./bayn-daily-scorecard.ts', import.meta.url))
+    const built = await Bun.build({ entrypoints: [cli], outdir: root, target: 'node' })
+    expect(built.success).toBe(true)
+    const bundle = join(root, 'bayn-daily-scorecard.js')
+
+    const help = Bun.spawn([process.execPath, bundle, '--help'], { stdout: 'pipe', stderr: 'pipe' })
+    const [helpCode, helpOut, helpErr] = await Promise.all([
+      help.exited,
+      new Response(help.stdout).text(),
+      new Response(help.stderr).text(),
+    ])
+    expect(helpCode).toBe(0)
+    expect(helpOut).toContain('bayn-daily-scorecard.ts')
+    expect(helpOut).not.toContain('run-equity-ktranche-shadow')
+    expect(helpErr).not.toContain('EquityKTrancheShadowError')
+
+    const intraday = join(root, 'intraday')
+    const macroCore = join(root, 'core')
+    const macroCanary = join(root, 'canary')
+    const output = join(root, 'scorecard.json')
+    const bundleData = campaign(1)
+    await Promise.all([intraday, macroCore, macroCanary].map((directory) => mkdir(directory)))
+    await Promise.all([
+      writeFile(join(intraday, 'sessions.json'), JSON.stringify(bundleData.intraday)),
+      writeFile(join(macroCore, 'sessions.json'), JSON.stringify(bundleData.macroCore)),
+      writeFile(join(macroCanary, 'sessions.json'), JSON.stringify(bundleData.macroCanary)),
+    ])
+
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        bundle,
+        '--intraday-dir',
+        intraday,
+        '--macro-core-dir',
+        macroCore,
+        '--macro-canary-dir',
+        macroCanary,
+        '--format',
+        'json',
+        '--output',
+        output,
+      ],
+      { stdout: 'pipe', stderr: 'pipe' },
+    )
+    const [code, _stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ])
+    expect(code).toBe(0)
+    expect(stderr).not.toContain('EquityKTrancheShadowError')
+    expect(JSON.parse(await readFile(output, 'utf8'))).toHaveProperty('QUALIFICATION_GATE')
   } finally {
     await rm(root, { force: true, recursive: true })
   }

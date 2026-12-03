@@ -1,0 +1,155 @@
+apiVersion: restate.dev/v1beta1
+kind: RestateDeployment
+metadata:
+  name: bayn-daily-sleeves
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    app.kubernetes.io/name: bayn-daily-sleeves
+    app.kubernetes.io/part-of: bayn
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  restate:
+    register:
+      service:
+        name: restate
+        namespace: restate
+        port: 9070
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bayn-daily-sleeves
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bayn-daily-sleeves
+        app.kubernetes.io/part-of: bayn
+    spec:
+      serviceAccountName: bayn
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+      nodeSelector:
+        network.proompteng.ai/100g: "true"
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: daily-sleeves
+          image: bayn-research
+          command: [node, dist/restate-daily-sleeves-server.js]
+          ports:
+            - name: restate
+              containerPort: 9080
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: NODE_USE_ENV_PROXY
+              value: "1"
+            - name: HTTPS_PROXY
+              value: http://bayn-egress-proxy.bayn.svc.cluster.local:3128
+            - name: NO_PROXY
+              value: .svc,.svc.cluster.local,localhost,127.0.0.1
+            - name: RESTATE_INGRESS_ORIGIN
+              value: http://restate.restate.svc.cluster.local:8080
+            - name: RESTATE_REQUEST_IDENTITY_KEYS
+              value: publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL
+            - name: BAYN_MACRO_CORE_ALPACA_ACCOUNT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bayn-alpaca-macro-core-auth
+                  key: account-id
+            - name: BAYN_MACRO_CORE_ALPACA_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bayn-alpaca-macro-core-auth
+                  key: key-id
+            - name: BAYN_MACRO_CORE_ALPACA_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bayn-alpaca-macro-core-auth
+                  key: secret-key
+            - name: BAYN_MACRO_CANARY_ALPACA_ACCOUNT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bayn-alpaca-macro-canary-auth
+                  key: account-id
+            - name: BAYN_MACRO_CANARY_ALPACA_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: bayn-alpaca-macro-canary-auth
+                  key: key-id
+            - name: BAYN_MACRO_CANARY_ALPACA_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bayn-alpaca-macro-canary-auth
+                  key: secret-key
+            - name: BAYN_SCORECARD_POSTGRES_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: bayn-audit-ro-db
+                  key: username
+            - name: BAYN_SCORECARD_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bayn-audit-ro-db
+                  key: password
+            - name: BAYN_AUDIT_ACCOUNT_ID
+              value: "c0111180-21b2-4d7e-aef0-48e7abb9ad6d"
+            - name: BAYN_GLITCHTIP_DSN
+              valueFrom:
+                configMapKeyRef:
+                  name: bayn-glitchtip-dsns
+                  key: bayn-research
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              value: http://bayn-telemetry.bayn.svc.cluster.local:4318/v1/traces
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          startupProbe:
+            tcpSocket:
+              port: restate
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            tcpSocket:
+              port: restate
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: restate
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: postgres-ca
+              mountPath: /var/run/secrets/bayn/postgres
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: postgres-ca
+          secret:
+            secretName: bayn-db-ca
+            defaultMode: 0444
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

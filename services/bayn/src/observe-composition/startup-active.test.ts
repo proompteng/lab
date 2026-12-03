@@ -9,7 +9,7 @@ import {
   activeStrategyBehaviorHash,
   activeStrategyName,
   loadActiveStrategyProtocol,
-  makeActiveStrategyRuntime,
+  makeJevStrategyRuntime,
   type StrategyRuntime,
 } from '../strategy'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
@@ -24,9 +24,9 @@ const prepare = (strategy: StrategyRuntime) =>
     strategy,
   })
 
-test('autonomous startup admits the exact source-selected intraday-alpha active identity', () => {
+test('autonomous startup admits the exact source-selected JEV active identity', () => {
   const activePolicy = Result.getOrThrow(loadActiveStrategyProtocol())
-  expect(activePolicy.schemaVersion).toBe('bayn.intraday-alpha-policy.v3')
+  expect(activePolicy.schemaVersion).toBe('bayn.jev.protocol.v44')
   const provenance = Result.getOrThrow(
     makeRuntimeProvenanceResult({
       ...fixtureRuntime.provenance,
@@ -38,18 +38,9 @@ test('autonomous startup admits the exact source-selected intraday-alpha active 
       },
     }),
   )
-  const activeRuntime = makeActiveStrategyRuntime(activePolicy, provenance)
+  const activeRuntime = makeJevStrategyRuntime(activePolicy, provenance)
   const result = Result.getOrThrow(prepare(activeRuntime))
   expect(result.strategyProtocolHash).toBe(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy)))
-  expect(result.strategyProtocolHash).toBe('91fab8597a5a70b8aed72c5d709040a775f4718905293bc2f438ec5124a4d100')
-})
-
-test('autonomous startup also admits retained shared v44 protocol evidence', () => {
-  expect(fixtureRuntime.definition.parameters.schemaVersion).toBe('bayn.jev.protocol.v44')
-  const result = Result.getOrThrow(prepare(fixtureRuntime))
-  expect(result.strategyProtocolHash).toBe(
-    Result.getOrThrow(makeStrategyProtocolHashResult(fixtureRuntime.provenance.strategy)),
-  )
   expect(result.strategyProtocolHash).toBe('a6b1d3f53ffefeb407e82c2821c7843f4ff0c952ff66ebf714d30aa24f6257f1')
 })
 
