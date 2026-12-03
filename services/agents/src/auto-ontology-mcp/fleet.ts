@@ -467,7 +467,7 @@ export class FleetReadError extends Error {
   }
 }
 
-type Read = (path: string, signal: AbortSignal, format?: 'text') => Promise<unknown>
+export type Read = (path: string, signal: AbortSignal, format?: 'text') => Promise<unknown>
 
 export const createFleetReader =
   (fetchResource: (url: URL, init: RequestInit) => Promise<Response> = fetch): Read =>
@@ -520,6 +520,37 @@ const resourcePage = z.object({
   metadata: z.object({ continue: z.string().optional(), resourceVersion: z.string().optional() }),
   items: z.array(z.unknown()).max(50),
 })
+const readResourcePage = async (path: string, query: URLSearchParams, read: Read, signal: AbortSignal) =>
+  resourcePage.parse(await read(`${path}?${query}`, signal))
+
+export const readRunningPodPage = async (
+  scope: { namespace?: string; limit: number; cursor?: string },
+  read: Read,
+  signal: AbortSignal,
+) => {
+  const { namespace, limit, cursor } = scope
+  const query = new URLSearchParams({ limit: String(limit), fieldSelector: 'status.phase=Running' })
+  if (cursor) query.set('continue', cursor)
+  const page = await readResourcePage(resourcePath('pods', namespace), query, read, signal)
+  const pods = page.items.flatMap((item) => {
+    const pod = summarize('pods', item)
+    if (
+      typeof pod.identity.namespace !== 'string' ||
+      (namespace && pod.identity.namespace !== namespace) ||
+      typeof pod.identity.uid !== 'string'
+    )
+      throw new FleetReadError('fleet_identity_mismatch', 'The Kubernetes response did not match the requested Pods.')
+    if (pod.status.phase !== 'Running' || pod.identity.deletionTimestamp || !('containers' in pod)) return []
+    return [{ identity: pod.identity, owners: pod.owners, containers: pod.containers }]
+  })
+  return {
+    observed_at: new Date().toISOString(),
+    resource_version: page.metadata.resourceVersion,
+    next_cursor: page.metadata.continue || null,
+    pods,
+  }
+}
+
 const fleet = defineTool(
   'Read bounded Kubernetes, GitOps, release, storage or workload evidence using this triage run’s existing identity. List resources across namespaces or scope to one namespace. Pass name for an exact object and cursor for the next list page.',
   z
@@ -544,7 +575,7 @@ const fleet = defineTool(
     }
     const query = new URLSearchParams({ limit: String(limit ?? 15) })
     if (cursor) query.set('continue', cursor)
-    const page = resourcePage.parse(await read(`${path}?${query}`, signal))
+    const page = await readResourcePage(path, query, read, signal)
     return {
       source: 'kubernetes',
       observed_at: observedAt,
