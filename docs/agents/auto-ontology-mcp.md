@@ -67,6 +67,11 @@ and retention details.
 
 `get_cluster_evidence` returns resource identities, controller references, image receipts and bounded status
 projections. List resources by type and follow `next_cursor`. Provide namespace and name for a specific object.
+For external traffic, start with `ingresses`, `traefik_ingress_routes`, or `istio_virtual_services`.
+Follow the declared backend to its Kubernetes Service and use `inspect_workload` to verify live endpoints,
+owner UIDs and delivery receipts. Use `istio_gateways` for configured listeners. Match a TLS reference to the
+owning Certificate to find its issuer and readiness when cert-manager manages the certificate. Check the
+Certificate's declared reflection namespaces when a route uses a replicated TLS Secret.
 For running image evidence, use `inspect_workload` on a live Pod. It reports Kargo matches for the requested image
 and the observed image ID separately, using the repository and digest.
 For Flink streaming, use the active job's source vertex ID in `kafka_partition.vertex_id`. Pass the partition
