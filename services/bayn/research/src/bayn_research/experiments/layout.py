@@ -127,3 +127,13 @@ def archived_repo_path(path: Path, *, repo_root: Path = REPO_ROOT) -> Path:
     if target.is_relative_to(EXPERIMENTS_DIR):
         return ARCHIVED_RESEARCH_PATH / target.relative_to(EXPERIMENTS_DIR)
     return target.relative_to(repo_root.resolve())
+
+
+def source_commit(paths: list[Path], *, registration_path: Path) -> str:
+    if registration_path.read_bytes() != committed_study_bytes(archived_revision(), registration_path):
+        raise ValueError("Preregistration differs from the verified archive")
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *paths], check=True, cwd=REPO_ROOT)
+    subprocess.run(
+        ["git", "ls-files", "--error-unmatch", "--", *paths], check=True, cwd=REPO_ROOT, stdout=subprocess.DEVNULL
+    )
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=REPO_ROOT).strip()

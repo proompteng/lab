@@ -1,5 +1,6 @@
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -173,13 +174,48 @@ def test_archive_is_verified_before_materialization(tmp_path):
 
 def test_archived_registration_is_verified_separately_from_git_source(monkeypatch, tmp_path):
     from bayn_research.experiments import layout, run_alpha42
+    from bayn_research.research_paths import RESEARCH_ROOT
 
-    checkout_source = run_alpha42.ROOT / "pyproject.toml"
-    assert run_alpha42.source_commit([checkout_source], registration_path=run_alpha42.REGISTRATION)
+    checkout_source = RESEARCH_ROOT / "pyproject.toml"
+    assert layout.source_commit([checkout_source], registration_path=run_alpha42.REGISTRATION)
 
     forged = tmp_path / "studies" / "alpha42" / "preregistration.json"
     forged.parent.mkdir(parents=True)
     forged.write_bytes(run_alpha42.REGISTRATION.read_bytes() + b" ")
     monkeypatch.setattr(layout, "EXPERIMENTS_DIR", tmp_path)
     with pytest.raises(ValueError, match="Preregistration differs from the verified archive"):
-        run_alpha42.source_commit([checkout_source], registration_path=forged)
+        layout.source_commit([checkout_source], registration_path=forged)
+
+
+@pytest.mark.parametrize("study_id", ["ALPHA-44", "ALPHA-47", "ALPHA-49"])
+def test_formal_replay_binds_archive_registration_and_current_git_source(study_id):
+    from bayn_research.experiments import alpha44_formal, alpha47_formal
+    from bayn_research.experiments.run_alpha49 import ALPHA49
+
+    if study_id == "ALPHA-47":
+        verify = alpha47_formal.verify_source
+        sources = alpha47_formal.WORKER_SOURCES
+    else:
+        study = alpha44_formal.ALPHA44 if study_id == "ALPHA-44" else ALPHA49
+        sources = study.sources
+
+        def verify(binding):
+            alpha44_formal.verify_source(binding, study=study)
+
+    root = alpha44_formal.ROOT
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    source_digest = hashlib.sha256()
+    for source in sources:
+        path = f"{alpha44_formal.SRC}/bayn_research/{source}"
+        raw = subprocess.check_output(["git", "show", f"{commit}:{path}"], cwd=root)
+        source_digest.update(path.encode() + b"\0" + hashlib.sha256(raw).digest())
+    binding = {
+        "source_commit": commit,
+        "source_bundle_sha256": source_digest.hexdigest(),
+        "preregistration_sha256": hashlib.sha256(preregistration_path(study_id).read_bytes()).hexdigest(),
+    }
+
+    verify(binding)
+    for digest in ("source_bundle_sha256", "preregistration_sha256"):
+        with pytest.raises(ValueError):
+            verify({**binding, digest: "0" * 64})

@@ -8,7 +8,6 @@ import io
 import json
 import os
 import signal
-import subprocess
 import time
 import zipfile
 from contextlib import suppress
@@ -21,7 +20,7 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 
 from bayn_research.experiments.alpha42_eval import write_json
-from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_revision, committed_study_bytes
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, source_commit
 from bayn_research.models.alpha42_features import LABELS, MEMBERS, SEEDS, registration
 from bayn_research.playground.colab_runner import (
     ALLOCATION_REJECTIONS,
@@ -35,7 +34,7 @@ from bayn_research.playground.colab_runner import (
     _run_attempt,
     _shape_rank,
 )
-from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
+from bayn_research.playground.dev_pack import open_pack, sha256_file
 
 PACKAGE = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = Path("services/bayn/research/src")
@@ -72,16 +71,6 @@ GPU_ORDER = (
 )
 LEASE_MINUTES = 60
 PAGE_BYTES = 24 * 1024
-
-
-def source_commit(paths: list[Path], *, registration_path: Path) -> str:
-    if registration_path.read_bytes() != committed_study_bytes(archived_revision(), registration_path):
-        raise ValueError("Preregistration differs from the verified archive")
-    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *paths], check=True, cwd=ROOT)
-    subprocess.run(
-        ["git", "ls-files", "--error-unmatch", "--", *paths], check=True, cwd=ROOT, stdout=subprocess.DEVNULL
-    )
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=ROOT).strip()
 
 
 def payload_for(pack_path: Path) -> tuple[Payload, dict, list[str]]:

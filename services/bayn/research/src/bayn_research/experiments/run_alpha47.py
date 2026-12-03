@@ -21,8 +21,8 @@ from bayn_research.data.alpha34_equities import DEV_END
 from bayn_research.data.alpha44 import load_panel
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha47_protocol import COHORT, LABELS, MEMBERS, PRIMARY, STUDY_SCHEMA, registration
-from bayn_research.experiments.layout import EXPERIMENTS_DIR
-from bayn_research.experiments.run_alpha42 import LEASE_MINUTES, PAGE_BYTES, STATUS_CELL, allocate, source_commit
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, source_commit
+from bayn_research.experiments.run_alpha42 import LEASE_MINUTES, PAGE_BYTES, STATUS_CELL, allocate
 from bayn_research.experiments.run_alpha44 import PACKAGE, SOURCES, SRC
 from bayn_research.playground.colab_runner import (
     AUTO_ACCELERATORS,

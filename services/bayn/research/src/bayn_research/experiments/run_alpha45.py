@@ -15,8 +15,8 @@ from bayn_research.experiments.alpha39_colab import UNKNOWN_OUTCOME, bridge, rea
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import _matches_accelerator
 from bayn_research.experiments.alpha45_protocol import LABELS, registration
-from bayn_research.experiments.layout import EXPERIMENTS_DIR
-from bayn_research.experiments.run_alpha42 import PACKAGE, SOURCE_ROOT, SOURCES, source_commit
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, source_commit
+from bayn_research.experiments.run_alpha42 import PACKAGE, SOURCE_ROOT, SOURCES
 from bayn_research.models.alpha42_features import BOOTSTRAP_DRAWS, SEEDS
 from bayn_research.playground.colab_runner import (
     AUTO_ACCELERATORS,
