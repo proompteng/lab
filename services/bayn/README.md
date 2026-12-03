@@ -2519,6 +2519,8 @@ All fills, stop elections, and other outcomes retain their individual receipts. 
 availability at millisecond resolution. The CLI streams and verifies the complete tape before replay. It retains
 compact event and quote indexes in memory for execution and checkpoint verification. Broker liquidity and
 partial-fill assumptions remain part of the experiment. Registered latency assessments use their sealed source.
+If an equity stop becomes active without a verified SIP tape, the replay retains its modeled fills for diagnosis
+and marks its economics incomplete.
 
 The provider uses an independent live clock. Replay retains original provider requests, responses and timestamps
 in `inference-calls.ndjson` before advancing market and database time. Each call identifies its provider stage
