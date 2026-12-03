@@ -11,6 +11,7 @@ resources:
   - sealed-secret.yaml
   - bayn-sealed-secret.yaml
   - signal-publisher-sealed-secret.yaml
+  - signal-publisher-alpaca-sealed-secret.yaml
   - clickhouse-cluster.yaml
   - clickhouse-service.yaml
   - auto-ontology-networkpolicy.yaml

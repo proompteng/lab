@@ -1,0 +1,54 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agy-ultra
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agy-ultra-home
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteOncePod]
+  storageClassName: rook-ceph-block
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: agents.proompteng.ai/v1alpha1
+kind: AgentProvider
+metadata:
+  name: agy-ultra
+spec:
+  binary: /usr/local/bin/agent-runner
+  workload:
+    serviceAccountName: agy-ultra
+    automountServiceAccountToken: false
+    volumes:
+      - name: agy-home
+        type: pvc
+        claimName: agy-ultra-home
+        mountPath: /root/.gemini
+  adapter:
+    type: agy-cli
+    agy:
+      model: gemini-4-neon
+      effort: high
+      cwd: /workspace/lab
+      adcAuth: false
+  envTemplate:
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+---
+apiVersion: agents.proompteng.ai/v1alpha1
+kind: Agent
+metadata:
+  name: agy-ultra
+spec:
+  providerRef:
+    name: agy-ultra
+  defaults:
+    systemPrompt: Implement the requested task following the repository instructions. Validate changes and report the results.
+  security:
+    allowedServiceAccounts: [agy-ultra]
