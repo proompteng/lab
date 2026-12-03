@@ -19,28 +19,6 @@ resources:
   - signal-schema-job.yaml
   - bayn-universe-v2-configmap.yaml
   - signal-publisher-cronjob.yaml
-  - signal-publisher-recovery-job.yaml
-replacements:
-  - source:
-      kind: CronJob
-      name: signal-adjusted-daily-publisher
-      fieldPath: spec.jobTemplate.spec.template.spec.containers.[name=publish].image
-    targets:
-      - select:
-          kind: Job
-          name: signal-adjusted-daily-recovery-20261203
-        fieldPaths:
-          - spec.template.spec.containers.[name=publish].image
-  - source:
-      kind: CronJob
-      name: signal-adjusted-daily-publisher
-      fieldPath: spec.jobTemplate.spec.template.spec.containers.[name=publish].env
-    targets:
-      - select:
-          kind: Job
-          name: signal-adjusted-daily-recovery-20261203
-        fieldPaths:
-          - spec.template.spec.containers.[name=publish].env
 configMapGenerator:
   - name: signal-schema
     files:
