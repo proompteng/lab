@@ -23,6 +23,7 @@ const sources = {
   endpointslices: { api: '/apis/discovery.k8s.io/v1' },
   persistentvolumeclaims: { api: '/api/v1' },
   persistentvolumes: { api: '/api/v1', cluster: true },
+  storageclasses: { api: '/apis/storage.k8s.io/v1', cluster: true },
   volumesnapshots: { api: '/apis/snapshot.storage.k8s.io/v1' },
   deployments: { api: '/apis/apps/v1' },
   replicasets: { api: '/apis/apps/v1' },
@@ -33,6 +34,10 @@ const sources = {
   applications: { api: '/apis/argoproj.io/v1alpha1' },
   rollouts: { api: '/apis/argoproj.io/v1alpha1' },
   workflows: { api: '/apis/argoproj.io/v1alpha1' },
+  autoscalinglisteners: { api: '/apis/actions.github.com/v1alpha1' },
+  autoscalingrunnersets: { api: '/apis/actions.github.com/v1alpha1' },
+  ephemeralrunners: { api: '/apis/actions.github.com/v1alpha1' },
+  ephemeralrunnersets: { api: '/apis/actions.github.com/v1alpha1' },
   stages: { api: '/apis/kargo.akuity.io/v1alpha1' },
   freights: { api: '/apis/kargo.akuity.io/v1alpha1' },
   promotions: { api: '/apis/kargo.akuity.io/v1alpha1' },
@@ -43,27 +48,42 @@ const sources = {
   cephblockpools: { api: '/apis/ceph.rook.io/v1' },
   cephfilesystems: { api: '/apis/ceph.rook.io/v1' },
   cephobjectstores: { api: '/apis/ceph.rook.io/v1' },
+  ceph_csi_drivers: { api: '/apis/csi.ceph.io/v1', plural: 'drivers' },
   clickhouseinstallations: { api: '/apis/clickhouse.altinity.com/v1' },
+  clickhousekeeperinstallations: { api: '/apis/clickhouse-keeper.altinity.com/v1' },
   flinkdeployments: { api: '/apis/flink.apache.org/v1beta1' },
   restatedeployments: { api: '/apis/restate.dev/v1beta1' },
   kafkas: { api: '/apis/kafka.strimzi.io/v1' },
   kafkatopics: { api: '/apis/kafka.strimzi.io/v1' },
   kafkaconnects: { api: '/apis/kafka.strimzi.io/v1' },
+  strimzipodsets: { api: '/apis/core.strimzi.io/v1' },
   jetstream_streams: { api: '/apis/jetstream.nats.io/v1beta2', plural: 'streams' },
   jetstream_consumers: { api: '/apis/jetstream.nats.io/v1beta2', plural: 'consumers' },
   knative_services: { api: '/apis/serving.knative.dev/v1', plural: 'services' },
+  knative_configurations: { api: '/apis/serving.knative.dev/v1', plural: 'configurations' },
+  knative_revisions: { api: '/apis/serving.knative.dev/v1', plural: 'revisions' },
+  knativeeventings: { api: '/apis/operator.knative.dev/v1beta1' },
+  knativeservings: { api: '/apis/operator.knative.dev/v1beta1' },
   brokers: { api: '/apis/eventing.knative.dev/v1' },
   triggers: { api: '/apis/eventing.knative.dev/v1' },
   ingresses: { api: '/apis/networking.k8s.io/v1' },
+  traefik_ingress_routes: { api: '/apis/traefik.io/v1alpha1', plural: 'ingressroutes' },
+  istio_virtual_services: { api: '/apis/networking.istio.io/v1', plural: 'virtualservices' },
+  istio_gateways: { api: '/apis/networking.istio.io/v1', plural: 'gateways' },
   externalsecrets: { api: '/apis/external-secrets.io/v1' },
   certificates: { api: '/apis/cert-manager.io/v1' },
   virtualmachines: { api: '/apis/kubevirt.io/v1' },
   virtualmachineinstances: { api: '/apis/kubevirt.io/v1' },
+  cdis: { api: '/apis/cdi.kubevirt.io/v1beta1', cluster: true },
+  gpu_clusterpolicies: { api: '/apis/nvidia.com/v1', plural: 'clusterpolicies', cluster: true },
+  redis: { api: '/apis/redis.redis.opstreelabs.in/v1beta2' },
+  tigerbeetleclusters: { api: '/apis/tigerbeetle.proompteng.ai/v1alpha1' },
 } satisfies Record<string, { api: string; cluster?: boolean; plural?: string }>
 
 type Resource = keyof typeof sources
 
 const list = (value: unknown) => (Array.isArray(value) ? value : [])
+const strings = (value: unknown) => list(value).filter((item): item is string => typeof item === 'string')
 const fields = (value: unknown, keys: readonly string[]) => {
   const record = asRecord(value)
   return Object.fromEntries(
@@ -72,6 +92,22 @@ const fields = (value: unknown, keys: readonly string[]) => {
       return typeof field === 'string' || typeof field === 'number' || typeof field === 'boolean' ? [[key, field]] : []
     }),
   )
+}
+
+const ingressBackend = (backend: unknown) => ({
+  service: fields(readNested(backend, ['service']), ['name']),
+  port: fields(readNested(backend, ['service', 'port']), ['name', 'number']),
+  resource: fields(readNested(backend, ['resource']), ['apiGroup', 'kind', 'name']),
+})
+
+const serviceEndpoint = (endpoint: unknown) => {
+  const url = URL.parse(asString(endpoint) ?? '')
+  if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) return undefined
+  const [name, namespace, ...domain] = url.hostname.split('.')
+  const suffix = domain.join('.')
+  if (!namespaceName.safeParse(name).success || !namespaceName.safeParse(namespace).success) return undefined
+  if (suffix !== 'svc' && suffix !== 'svc.cluster.local') return undefined
+  return { name, namespace, port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) }
 }
 
 const releaseImage = (image: unknown) => ({
@@ -112,7 +148,9 @@ const summarize = (source: Resource, value: unknown) => {
   ])
   const summary = {
     identity: fields(meta, ['namespace', 'name', 'uid', 'generation', 'creationTimestamp', 'deletionTimestamp']),
-    owners: list(meta?.ownerReferences).map((owner) => fields(owner, ['kind', 'name', 'uid', 'controller'])),
+    owners: list(meta?.ownerReferences).map((owner) =>
+      fields(owner, ['apiVersion', 'kind', 'name', 'uid', 'controller']),
+    ),
     tracking,
     labels,
     status: fields(status, [
@@ -181,6 +219,72 @@ const summarize = (source: Resource, value: unknown) => {
           conditions: fields(readNested(endpoint, ['conditions']), ['ready', 'serving', 'terminating']),
         })),
       }
+    case 'ingresses':
+      return {
+        ...summary,
+        routing: {
+          ...fields(spec, ['ingressClassName']),
+          default_backend: spec.defaultBackend ? ingressBackend(spec.defaultBackend) : undefined,
+          rules: list(spec.rules).map((rule) => ({
+            ...fields(rule, ['host']),
+            paths: list(readNested(rule, ['http', 'paths'])).map((path) => ({
+              ...fields(path, ['path', 'pathType']),
+              backend: ingressBackend(readNested(path, ['backend'])),
+            })),
+          })),
+          tls: list(spec.tls).map((tls) => ({
+            ...fields(tls, ['secretName']),
+            hosts: strings(readNested(tls, ['hosts'])),
+          })),
+        },
+      }
+    case 'traefik_ingress_routes':
+      return {
+        ...summary,
+        routing: {
+          entry_points: strings(spec.entryPoints),
+          routes: list(spec.routes).map((route) => ({
+            ...fields(route, ['kind', 'priority']),
+            services: list(readNested(route, ['services'])).map((service) =>
+              fields(service, ['name', 'namespace', 'kind', 'port', 'scheme', 'weight']),
+            ),
+            middlewares: list(readNested(route, ['middlewares'])).map((middleware) =>
+              fields(middleware, ['name', 'namespace']),
+            ),
+          })),
+          tls: fields(spec.tls, ['secretName', 'certResolver']),
+        },
+      }
+    case 'istio_virtual_services':
+      return {
+        ...summary,
+        routing: {
+          hosts: strings(spec.hosts),
+          gateways: strings(spec.gateways),
+          destinations: (['http', 'tls', 'tcp'] as const).flatMap((protocol) =>
+            list(spec[protocol]).flatMap((rule) =>
+              list(readNested(rule, ['route'])).map((target) => ({
+                protocol,
+                ...fields(target, ['weight']),
+                ...fields(readNested(target, ['destination']), ['host', 'subset']),
+                port: fields(readNested(target, ['destination', 'port']), ['number']),
+              })),
+            ),
+          ),
+        },
+      }
+    case 'istio_gateways':
+      return {
+        ...summary,
+        routing: {
+          selector: fields(spec.selector, ['app', 'istio', 'app.kubernetes.io/name']),
+          servers: list(spec.servers).map((server) => ({
+            hosts: strings(readNested(server, ['hosts'])),
+            port: fields(readNested(server, ['port']), ['name', 'number', 'protocol']),
+            tls: fields(readNested(server, ['tls']), ['mode', 'credentialName']),
+          })),
+        },
+      }
     case 'applications':
       return {
         ...summary,
@@ -213,17 +317,38 @@ const summarize = (source: Resource, value: unknown) => {
       }
     case 'promotions':
       return { ...summary, release: fields(spec, ['stage', 'freight']) }
-    case 'postgres_clusters':
+    case 'postgres_clusters': {
+      const archive = readNested(spec, ['backup', 'barmanObjectStore'])
+      const recovery = asRecord(readNested(spec, ['bootstrap', 'recovery']))
       return {
         ...summary,
         storage: fields(spec.storage, ['storageClass', 'size']),
-        postgres: fields(status, ['currentPrimary', 'lastSuccessfulBackup', 'lastFailedBackup']),
+        postgres: fields(status, [
+          'currentPrimary',
+          'lastSuccessfulBackup',
+          'lastFailedBackup',
+          'firstRecoverabilityPoint',
+        ]),
+        archive: {
+          ...fields(archive, ['serverName']),
+          service: serviceEndpoint(readNested(archive, ['endpointURL'])),
+        },
+        recovery: recovery
+          ? {
+              ...fields(recovery, ['source']),
+              target: fields(recovery.recoveryTarget, ['backupID', 'targetTime', 'targetLSN', 'targetImmediate']),
+            }
+          : undefined,
       }
+    }
     case 'postgres_backups':
       return {
         ...summary,
         cluster: fields(spec.cluster, ['name']),
-        backup: fields(status, ['backupId', 'serverName', 'beginWal', 'endWal']),
+        backup: {
+          ...fields(status, ['backupId', 'serverName', 'beginWal', 'endWal', 'majorVersion', 'method']),
+          archive_service: serviceEndpoint(status.endpointURL),
+        },
       }
     case 'postgres_scheduled_backups':
       return { ...summary, cluster: fields(spec.cluster, ['name']), schedule: fields(spec, ['schedule', 'suspend']) }
@@ -238,14 +363,34 @@ const summarize = (source: Resource, value: unknown) => {
           'lastUpdated',
         ]),
       }
+    case 'cephblockpools':
+      return {
+        ...summary,
+        pool: {
+          ...fields(status, ['poolID']),
+          ...fields(spec, ['name', 'failureDomain']),
+          replicated: fields(spec.replicated, ['size']),
+        },
+      }
+    case 'cephobjectstores':
+      return { ...summary, archive_service: serviceEndpoint(readNested(status, ['info', 'endpoint'])) }
     case 'persistentvolumeclaims':
       return { ...summary, volume: fields(spec, ['storageClassName', 'volumeName']) }
     case 'persistentvolumes':
       return {
         ...summary,
         volume: fields(spec, ['storageClassName', 'persistentVolumeReclaimPolicy']),
-        csi: fields(spec.csi, ['driver']),
+        csi: {
+          ...fields(spec.csi, ['driver']),
+          ...fields(readNested(spec.csi, ['volumeAttributes']), ['clusterID', 'pool', 'dataPool', 'fsName']),
+        },
         claim: fields(spec.claimRef, ['namespace', 'name', 'uid']),
+      }
+    case 'storageclasses':
+      return {
+        ...summary,
+        provisioner: fields(resource, ['provisioner', 'reclaimPolicy', 'volumeBindingMode', 'allowVolumeExpansion']),
+        backend: fields(resource.parameters, ['clusterID', 'pool', 'dataPool', 'fsName']),
       }
     case 'volumesnapshots':
       return {
@@ -260,6 +405,7 @@ const summarize = (source: Resource, value: unknown) => {
         reconciliation: fields(status.reconciliationStatus, ['state']),
       }
     case 'clickhouseinstallations':
+    case 'clickhousekeeperinstallations':
       return { ...summary, clickhouse: fields(status, ['status', 'hosts', 'hostsCompleted', 'hostsFailed']) }
     case 'restatedeployments':
       return { ...summary, restate: fields(status, ['deploymentId', 'desiredReplicas', 'unavailableReplicas']) }
@@ -272,6 +418,10 @@ const summarize = (source: Resource, value: unknown) => {
         topic: fields(spec, ['topicName', 'partitions', 'replicas']),
         observed: fields(status, ['topicName', 'topicId']),
       }
+    case 'strimzipodsets':
+      return { ...summary, kafka: fields(meta?.labels, ['strimzi.io/cluster', 'strimzi.io/pool-name']) }
+    case 'autoscalinglisteners':
+      return { ...summary, runner_set: fields(spec, ['autoscalingRunnerSetNamespace', 'autoscalingRunnerSetName']) }
     case 'jetstream_streams':
     case 'jetstream_consumers':
       return { ...summary, jetstream: fields(spec, ['name', 'streamName', 'durableName', 'storage', 'replicas']) }
@@ -280,7 +430,20 @@ const summarize = (source: Resource, value: unknown) => {
     case 'triggers':
       return { ...summary, broker: fields(spec, ['broker']) }
     case 'certificates':
-      return { ...summary, certificate: fields(status, ['notBefore', 'notAfter', 'renewalTime', 'revision']) }
+      return {
+        ...summary,
+        certificate: {
+          ...fields(status, ['notBefore', 'notAfter', 'renewalTime', 'revision']),
+          ...fields(spec, ['secretName']),
+          issuer: fields(spec.issuerRef, ['group', 'kind', 'name']),
+          secret_reflection: fields(readNested(spec, ['secretTemplate', 'annotations']), [
+            'reflector.v1.k8s.emberstack.com/reflection-allowed',
+            'reflector.v1.k8s.emberstack.com/reflection-allowed-namespaces',
+            'reflector.v1.k8s.emberstack.com/reflection-auto-enabled',
+            'reflector.v1.k8s.emberstack.com/reflection-auto-namespaces',
+          ]),
+        },
+      }
     case 'virtualmachines':
     case 'virtualmachineinstances':
       return { ...summary, machine: fields(status, ['ready', 'created', 'printableStatus', 'nodeName']) }
@@ -304,7 +467,7 @@ export class FleetReadError extends Error {
   }
 }
 
-type Read = (path: string, signal: AbortSignal, format?: 'text') => Promise<unknown>
+export type Read = (path: string, signal: AbortSignal, format?: 'text') => Promise<unknown>
 
 export const createFleetReader =
   (fetchResource: (url: URL, init: RequestInit) => Promise<Response> = fetch): Read =>
@@ -357,6 +520,37 @@ const resourcePage = z.object({
   metadata: z.object({ continue: z.string().optional(), resourceVersion: z.string().optional() }),
   items: z.array(z.unknown()).max(50),
 })
+const readResourcePage = async (path: string, query: URLSearchParams, read: Read, signal: AbortSignal) =>
+  resourcePage.parse(await read(`${path}?${query}`, signal))
+
+export const readRunningPodPage = async (
+  scope: { namespace?: string; limit: number; cursor?: string },
+  read: Read,
+  signal: AbortSignal,
+) => {
+  const { namespace, limit, cursor } = scope
+  const query = new URLSearchParams({ limit: String(limit), fieldSelector: 'status.phase=Running' })
+  if (cursor) query.set('continue', cursor)
+  const page = await readResourcePage(resourcePath('pods', namespace), query, read, signal)
+  const pods = page.items.flatMap((item) => {
+    const pod = summarize('pods', item)
+    if (
+      typeof pod.identity.namespace !== 'string' ||
+      (namespace && pod.identity.namespace !== namespace) ||
+      typeof pod.identity.uid !== 'string'
+    )
+      throw new FleetReadError('fleet_identity_mismatch', 'The Kubernetes response did not match the requested Pods.')
+    if (pod.status.phase !== 'Running' || pod.identity.deletionTimestamp || !('containers' in pod)) return []
+    return [{ identity: pod.identity, owners: pod.owners, containers: pod.containers }]
+  })
+  return {
+    observed_at: new Date().toISOString(),
+    resource_version: page.metadata.resourceVersion,
+    next_cursor: page.metadata.continue || null,
+    pods,
+  }
+}
+
 const fleet = defineTool(
   'Read bounded Kubernetes, GitOps, release, storage or workload evidence using this triage run’s existing identity. List resources across namespaces or scope to one namespace. Pass name for an exact object and cursor for the next list page.',
   z
@@ -381,7 +575,7 @@ const fleet = defineTool(
     }
     const query = new URLSearchParams({ limit: String(limit ?? 15) })
     if (cursor) query.set('continue', cursor)
-    const page = resourcePage.parse(await read(`${path}?${query}`, signal))
+    const page = await readResourcePage(path, query, read, signal)
     return {
       source: 'kubernetes',
       observed_at: observedAt,
@@ -397,6 +591,7 @@ export const fleetToolDefinition = describeTools({ [fleetToolName]: fleet })[0]!
 export const readFleetEvidence = fleet.call
 
 const workloadKinds = {
+  nodes: 'Node',
   pods: 'Pod',
   deployments: 'Deployment',
   replicasets: 'ReplicaSet',
@@ -405,18 +600,41 @@ const workloadKinds = {
   jobs: 'Job',
   cronjobs: 'CronJob',
   services: 'Service',
+  ingresses: 'Ingress',
+  traefik_ingress_routes: 'IngressRoute',
+  istio_virtual_services: 'VirtualService',
+  istio_gateways: 'Gateway',
   rollouts: 'Rollout',
   workflows: 'Workflow',
+  autoscalinglisteners: 'AutoscalingListener',
+  autoscalingrunnersets: 'AutoscalingRunnerSet',
+  ephemeralrunners: 'EphemeralRunner',
+  ephemeralrunnersets: 'EphemeralRunnerSet',
   flinkdeployments: 'FlinkDeployment',
   postgres_clusters: 'Cluster',
+  cephclusters: 'CephCluster',
+  cephfilesystems: 'CephFilesystem',
+  cephobjectstores: 'CephObjectStore',
+  ceph_csi_drivers: 'Driver',
   clickhouseinstallations: 'ClickHouseInstallation',
+  clickhousekeeperinstallations: 'ClickHouseKeeperInstallation',
+  strimzipodsets: 'StrimziPodSet',
   restatedeployments: 'RestateDeployment',
   knative_services: 'Service',
+  knative_configurations: 'Configuration',
+  knative_revisions: 'Revision',
+  knativeeventings: 'KnativeEventing',
+  knativeservings: 'KnativeServing',
   virtualmachines: 'VirtualMachine',
   virtualmachineinstances: 'VirtualMachineInstance',
+  cdis: 'CDI',
+  gpu_clusterpolicies: 'ClusterPolicy',
+  redis: 'Redis',
+  tigerbeetleclusters: 'TigerBeetleCluster',
 } satisfies Partial<Record<Resource, string>>
 type Workload = keyof typeof workloadKinds
 const workloadTypes = Object.keys(workloadKinds) as [Workload, ...Workload[]]
+const namespacedWorkloadTypes = workloadTypes.filter((type) => !('cluster' in sources[type]))
 const apiVersion = (resource: Resource) => sources[resource].api.replace(/^\/apis?\//, '')
 
 const readObject = async (
@@ -437,6 +655,26 @@ const readObject = async (
   return value
 }
 
+const rbdPoolReference = z.object({
+  driver: z.string().endsWith('.rbd.csi.ceph.com'),
+  volumeAttributes: z.object({ clusterID: namespaceName, pool: resourceName }),
+})
+const readRbdPool = async (volume: unknown, read: Read, signal: AbortSignal) => {
+  const parsed = rbdPoolReference.safeParse(readNested(volume, ['spec', 'csi']))
+  if (!parsed.success) return undefined
+  const { clusterID: namespace, pool: name } = parsed.data.volumeAttributes
+  const reference = { namespace, name }
+  try {
+    const pool = await readObject('cephblockpools', namespace, name, read, signal)
+    const configuredName = asString(readNested(pool, ['spec', 'name']))
+    if (configuredName && configuredName !== name) return { reference, issue: 'pool_name_mismatch' }
+    return { reference, resource: summarize('cephblockpools', pool) }
+  } catch (error) {
+    if (!(error instanceof FleetReadError)) throw error
+    return { reference, issue: error.code }
+  }
+}
+
 const readClaimBindings = async (namespace: string, names: string[], read: Read, signal: AbortSignal) => {
   const claims = [...new Set(names)].filter((name) => resourceName.safeParse(name).success)
   const results = await Promise.all(
@@ -453,7 +691,12 @@ const readClaimBindings = async (namespace: string, names: string[], read: Read,
           if (!asString(uid) || claimRef?.uid !== uid || claimRef.namespace !== namespace || claimRef.name !== name) {
             return { name, pvc, issue: 'volume_claim_mismatch' }
           }
-          return { name, pvc, pv: summarize('persistentvolumes', volume) }
+          return {
+            name,
+            pvc,
+            pv: summarize('persistentvolumes', volume),
+            rbd_pool: await readRbdPool(volume, read, signal),
+          }
         } catch (error) {
           if (!(error instanceof FleetReadError)) throw error
           return { name, pvc, issue: error.code }
@@ -578,7 +821,7 @@ const resolveDelivery = async (
 
 const workloadTool = defineTool(
   'Inspect an exact workload. Follow controller owner UIDs and Argo/Kargo delivery. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes.',
-  z.strictObject({ resource: z.enum(workloadTypes), namespace: namespaceName, name: resourceName }),
+  z.strictObject({ resource: z.enum(namespacedWorkloadTypes), namespace: namespaceName, name: resourceName }),
   async ({ resource, namespace, name }, read, caller) => {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(20000)])
     let object = await readObject(resource, namespace, name, read, signal)
@@ -590,7 +833,7 @@ const workloadTool = defineTool(
     }
     let delivery = null
     let ownerIssue: string | undefined
-    for (let depth = 0; depth < 5; depth++) {
+    for (;;) {
       const current = chain.at(-1)!
       const tracking = asString(readNested(object, ['metadata', 'annotations', 'argocd.argoproj.io/tracking-id']))
       if (tracking && !delivery) {
@@ -600,7 +843,7 @@ const workloadTool = defineTool(
             {
               group: apiVersion(current.resource).split('/').slice(0, -1).join('/'),
               kind: workloadKinds[current.resource],
-              namespace,
+              namespace: asString(current.identity.namespace) ?? '',
               name: String(current.identity.name),
             },
             images,
@@ -624,12 +867,17 @@ const workloadTool = defineTool(
         ownerIssue = 'owner_kind_unavailable'
         break
       }
-      if (depth === 4 || chain.some((entry) => entry.identity.uid === owner.uid)) {
+      if (chain.length >= 6 || chain.some((entry) => entry.identity.uid === owner.uid)) {
         ownerIssue = 'owner_chain_limit'
         break
       }
       try {
-        object = await readObject(type, namespace, ownerName.data, read, signal)
+        const ownerNamespace = 'cluster' in sources[type] ? undefined : asString(current.identity.namespace)
+        if (ownerNamespace === null) {
+          ownerIssue = 'owner_namespace_unavailable'
+          break
+        }
+        object = await readObject(type, ownerNamespace, ownerName.data, read, signal)
       } catch (error) {
         if (!(error instanceof FleetReadError)) throw error
         ownerIssue = error.code
@@ -817,6 +1065,48 @@ export const readTemporalEvidence = temporalTool.call
 const flinkDeployments = ['torghut-ta', 'market-data-archive'] as const
 type FlinkDeployment = (typeof flinkDeployments)[number]
 type FlinkReaders = { kube: Read; flink: Record<FlinkDeployment, Read> }
+const flinkId = z.string().regex(/^[a-f0-9]{32}$/)
+const kafkaPartition = z.strictObject({
+  vertex_id: flinkId.describe('Source vertex ID returned for the active job'),
+  topic_label: z
+    .string()
+    .max(249)
+    .regex(/^[A-Za-z0-9_-]+$/)
+    .describe('Topic label in the Flink metric scope, e.g. torghut_quotes_v1'),
+  partition: z.int().min(0).max(2_147_483_647),
+})
+const flinkMetricIds = z.array(z.object({ id: z.string() }))
+const flinkOffsetMetrics = z.array(z.object({ id: z.string(), value: z.string().regex(/^(?:-1|\d{1,19})$/) }))
+
+const readFlinkKafkaOffsets = async (
+  path: string,
+  { topic_label, partition }: z.output<typeof kafkaPartition>,
+  read: Read,
+  signal: AbortSignal,
+) => {
+  const metrics = flinkMetricIds.safeParse(await read(path, signal))
+  if (!metrics.success) throw new FleetReadError('flink_invalid_response', 'Flink returned an invalid metric list.')
+
+  const scope = `.KafkaSourceReader.topic.${topic_label}.partition.${partition}.`
+  const ids = new Set(
+    metrics.data
+      .map(({ id }) => id)
+      .filter(
+        (id) =>
+          /^[0-9]+\.[A-Za-z0-9_.-]{1,500}$/.test(id) &&
+          (id.endsWith(scope + 'currentOffset') || id.endsWith(scope + 'committedOffset')),
+      ),
+  )
+  if (ids.size === 0) return []
+  if (ids.size > 8)
+    throw new FleetReadError('flink_metric_limit', 'More than eight offset metrics matched the requested partition.')
+
+  const query = new URLSearchParams({ get: [...ids].join(',') })
+  const offsets = flinkOffsetMetrics.safeParse(await read(`${path}?${query}`, signal))
+  if (!offsets.success) throw new FleetReadError('flink_invalid_response', 'Flink returned invalid Kafka offsets.')
+  return offsets.data.filter(({ id }) => ids.has(id))
+}
+
 export const createFlinkReaders = (
   kube: Read,
   fetchResource: (url: URL, init: RequestInit) => Promise<Response> = fetch,
@@ -831,20 +1121,18 @@ export const createFlinkReaders = (
 })
 
 const flinkTool = defineToolFor<FlinkReaders>()(
-  'Read the active Torghut Flink job, its operator vertices and its latest checkpoint receipts from the JobManager REST API.',
-  z.strictObject({ deployment: z.enum(flinkDeployments) }),
-  async ({ deployment }, { kube, flink }, signal) => {
+  'Read the active Torghut Flink job, vertex I/O, checkpoint receipts and optional Kafka partition offsets from the JobManager.',
+  z.strictObject({ deployment: z.enum(flinkDeployments), kafka_partition: kafkaPartition.optional() }),
+  async ({ deployment, kafka_partition }, { kube, flink }, signal) => {
     const object = await readObject('flinkdeployments', 'torghut', deployment, kube, signal)
     const job = summarize('flinkdeployments', object)
-    const id = z
-      .string()
-      .regex(/^[a-f0-9]{32}$/)
-      .safeParse(readNested(object, ['status', 'jobStatus', 'jobId']))
+    const id = flinkId.safeParse(readNested(object, ['status', 'jobStatus', 'jobId']))
     if (!id.success)
       throw new FleetReadError('flink_job_unavailable', 'The operator did not report a valid active job ID.')
+    const read = flink[deployment]
     const [details, checkpoints] = await Promise.all([
-      flink[deployment](`/jobs/${id.data}`, signal),
-      flink[deployment](`/jobs/${id.data}/checkpoints`, signal),
+      read(`/jobs/${id.data}`, signal),
+      read(`/jobs/${id.data}/checkpoints`, signal),
     ])
     if (readNested(details, ['jid']) !== id.data)
       throw new FleetReadError('fleet_identity_mismatch', 'The Flink response did not match the active job ID.')
@@ -852,13 +1140,33 @@ const flinkTool = defineToolFor<FlinkReaders>()(
     const counts = asRecord(readNested(checkpoints, ['counts']))
     if (!Array.isArray(readNested(details, ['vertices'])) || !counts)
       throw new FleetReadError('flink_invalid_response', 'Flink returned incomplete job or checkpoint data.')
+
+    let kafkaEvidence
+    if (kafka_partition) {
+      if (!vertices.some((vertex) => readNested(vertex, ['id']) === kafka_partition.vertex_id))
+        throw new FleetReadError(
+          'fleet_identity_mismatch',
+          'The source vertex does not belong to the active Flink job.',
+        )
+      const path = `/jobs/${id.data}/vertices/${kafka_partition.vertex_id}/metrics`
+      kafkaEvidence = { ...kafka_partition, offsets: await readFlinkKafkaOffsets(path, kafka_partition, read, signal) }
+    }
     return {
       source: 'flink_jobmanager',
       observed_at: new Date().toISOString(),
       deployment: job,
       job: fields(details, ['jid', 'name', 'state', 'start-time', 'end-time']),
-      vertices: vertices.slice(0, 64).map((vertex) => fields(vertex, ['id', 'name', 'status', 'parallelism'])),
+      vertices: vertices.slice(0, 64).map((vertex) => ({
+        ...fields(vertex, ['id', 'name', 'status', 'parallelism']),
+        io: fields(readNested(vertex, ['metrics']), [
+          'read-records',
+          'read-records-complete',
+          'write-records',
+          'write-records-complete',
+        ]),
+      })),
       vertices_truncated: vertices.length > 64,
+      ...(kafkaEvidence && { kafka_partition: kafkaEvidence }),
       checkpoints: {
         counts: fields(counts, ['restored', 'total', 'in_progress', 'completed', 'failed']),
         latest_completed: fields(readNested(checkpoints, ['latest', 'completed']), [
