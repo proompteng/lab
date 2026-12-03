@@ -519,7 +519,7 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
     yield* snapshot.seek(0n, 'start')
     const replay = read()
     const pull = yield* Stream.toPull(replay.stream)
-    let pending: readonly HistoricalMarketArrival[] = []
+    const pending: HistoricalMarketArrival[] = []
     let pendingIndex = 0
     let ended = false
     let advancedToMs = 0
@@ -529,23 +529,30 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
       | ((atMs: number, quote: ObservedMarketValue<IntradayQuote> | null) => Effect.Effect<void, ReplaySourceFailure>)
       | undefined
     const permit = yield* Semaphore.make(1)
-    const peek = Effect.gen(function* () {
-      if (pendingIndex === pending.length && !ended) {
-        const chunk = yield* pull.pipe(Pull.catchDone(() => Effect.void))
-        if (chunk === undefined) {
-          ended = true
-          yield* replay.verify
-          pending = []
-        } else pending = chunk
-        pendingIndex = 0
-      }
-      return pending[pendingIndex]
-    })
+    const peek = (ahead = 0) =>
+      Effect.gen(function* () {
+        while (pendingIndex + ahead >= pending.length && !ended) {
+          const chunk = yield* pull.pipe(Pull.catchDone(() => Effect.void))
+          if (chunk === undefined) {
+            ended = true
+            yield* replay.verify
+          } else {
+            if (pendingIndex > 0) {
+              pending.splice(0, pendingIndex)
+              pendingIndex = 0
+            }
+            pending.push(...chunk)
+          }
+        }
+        return pending[pendingIndex + ahead]
+      })
+    const peekNext = peek()
     const advanceTo = (
       atMs: number,
       publishBroker: boolean,
       readSource: <E>(work: Effect.Effect<void, E>) => Effect.Effect<void, E | ReplaySourceFailure>,
       cut?: NativeCut,
+      inferenceCompletedAtMs?: number,
     ) =>
       permit.withPermit(
         Effect.gen(function* () {
@@ -563,12 +570,17 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
             )
               return yield* fail('Native cut requires its original epoch and an unpassed replay frontier')
           }
+          if (
+            inferenceCompletedAtMs !== undefined &&
+            (!Number.isSafeInteger(inferenceCompletedAtMs) || inferenceCompletedAtMs < atMs)
+          )
+            return yield* fail('Benchmark inference completion precedes its market observation')
           const next = pending[pendingIndex]
           const beforeCut = () => cut === undefined || cursor.projection.sequence < cut.sequence
-          const consumesSource = beforeCut() && !ended && (next === undefined || next.availableAtMs <= atMs)
+          const consumesSource = beforeCut() && (next === undefined ? !ended : next.availableAtMs <= atMs)
           const consume = Effect.gen(function* () {
             while (beforeCut()) {
-              const next = yield* peek
+              const next = yield* peekNext
               if (next === undefined || next.availableAtMs > atMs) break
               const previous = cursor.projection
               cursor = yield* Effect.fromResult(advanceHistoricalMarketCursor(cursor, next))
@@ -587,12 +599,23 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
           })
           // Empty time advances do no fixture I/O. Broker deadline work still runs on the measured clock.
           yield* consumesSource ? readSource(consume) : consume
-          if (cut !== undefined && !verifyNativeCut(bounds, cursor, cut))
+          let frontier = cursor
+          if (cut !== undefined && inferenceCompletedAtMs !== undefined) {
+            // The recorded worker frontier can advance after the query's observation time.
+            // Verify that frontier without making its later arrivals visible to the comparator or subsequent reads.
+            for (let ahead = 0; frontier.projection.sequence < cut.sequence; ahead++) {
+              const next = yield* peek(ahead)
+              if (next === undefined || next.availableAtMs >= inferenceCompletedAtMs) break
+              frontier = yield* Effect.fromResult(advanceHistoricalMarketCursor(frontier, next))
+            }
+          }
+          if (cut !== undefined && !verifyNativeCut(bounds, frontier, cut))
             return yield* fail(
               'Original arrivals do not reproduce the native projection sequence and partition offsets',
             )
           if (publishBroker && brokerObserver !== undefined) yield* brokerObserver(atMs, null)
           advancedToMs = atMs
+          return frontier
         }).pipe(
           Effect.mapError((cause) => fail('Replay source or broker observation failed', cause)),
           Effect.onExit((exit) =>
@@ -615,13 +638,17 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
       nextAvailableAtMs: permit.withPermit(
         Effect.suspend(() =>
           advanceFailure === undefined
-            ? peek.pipe(Effect.map((arrival) => arrival?.availableAtMs ?? null))
+            ? peekNext.pipe(Effect.map((arrival) => arrival?.availableAtMs ?? null))
             : Effect.fail(advanceFailure),
         ),
       ),
       sourceRevision: Effect.sync(() => arrivalRevision),
-      advanceTo: (atMs: number, readSource: Parameters<typeof advanceTo>[2]) => advanceTo(atMs, true, readSource),
-      advanceToNativeCut: (atMs: number, cut: NativeCut) => advanceTo(atMs, false, (work) => work, cut),
+      advanceTo: (atMs: number, readSource: Parameters<typeof advanceTo>[2]) =>
+        advanceTo(atMs, true, readSource).pipe(Effect.asVoid),
+      advanceToNativeCut: (atMs: number, cut: NativeCut) =>
+        advanceTo(atMs, false, (work) => work, cut).pipe(Effect.asVoid),
+      advanceToBenchmarkCut: (atMs: number, cut: NativeCut, inferenceCompletedAtMs: number) =>
+        advanceTo(atMs, false, (work) => work, cut, inferenceCompletedAtMs),
       observeBroker: (observer: NonNullable<typeof brokerObserver>) =>
         Effect.acquireRelease(
           Effect.gen(function* () {
