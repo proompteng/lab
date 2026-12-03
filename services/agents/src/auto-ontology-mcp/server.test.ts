@@ -65,7 +65,11 @@ const fixture = (
     ...overrides,
   })
   const observeQuestionCall = vi.fn()
-  const query = vi.fn(async (_input: URL, _init?: RequestInit) => Response.json({ status: 'success', data: [] }))
+  const query = vi.fn(async (input: URL, _init?: RequestInit) =>
+    Response.json(
+      input.pathname === '/api/search' ? { traces: [{ traceID: 'BCD' }] } : { status: 'success', data: [] },
+    ),
+  )
   const handler = createAutoOntologyGatewayHandler({
     verify,
     upstream,
@@ -202,7 +206,7 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
             source,
             path,
             grafana_url: expect.stringContaining('https://grafana.ide-newton.ts.net/'),
-            result: { data: [] },
+            result: name === 'search_traces' ? { traces: [{ traceID: 'bcd'.padStart(32, '0') }] } : { data: [] },
           },
         })
         const [url, init] = query.mock.lastCall!
@@ -281,6 +285,7 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
     const args = {
       namespace: 'agents',
       pod: 'agents-controller-123',
+      pod_uid: '30593454-a2df-4b21-a94b-f97d0b89305b',
       start: '2026-12-03T00:00:00Z',
       end: '2026-12-03T00:12:00Z',
     }
@@ -302,7 +307,7 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
           pod_state_samples: { source: 'mimir', state: 'observed', count: 24 },
           scrape_target_samples: { source: 'mimir', state: 'empty', count: 0 },
           log_lines: { state: 'unavailable', error: 'telemetry_http_error' },
-          pod_tagged_traces: { source: 'tempo', state: 'observed', trace_ids: [trace] },
+          pod_tagged_traces: { source: 'tempo', state: 'observed', trace_ids: [trace.padStart(32, '0')] },
         },
       })
       expect(JSON.stringify(result)).not.toContain('private')
@@ -311,6 +316,8 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
         'sum(count_over_time(kube_pod_info{namespace="agents",pod="agents-controller-123"}[720000ms]))',
       )
       expect(queries[3]).toContain('span.k8s.namespace.name = "agents" && span.k8s.pod.name = "agents-controller-123"')
+      expect(queries[3]).toContain(`resource.k8s.pod.uid = "${args.pod_uid}"`)
+      expect(queries[3]).toContain(`span.k8s.pod.uid = "${args.pod_uid}"`)
       expect(await call({ ...args, pod: 'unsafe"}' })).toMatchObject({
         isError: true,
         structuredContent: { error: 'argument_denied' },
