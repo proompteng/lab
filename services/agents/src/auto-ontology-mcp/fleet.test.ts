@@ -308,7 +308,7 @@ it('joins the Pod owner UID and Argo member to current Kargo Freight by requeste
   expect(read).toHaveBeenCalledTimes(5)
 })
 
-it('follows namespaced runner owners and cluster-scoped node owners without opening unlisted APIs', async () => {
+it('follows runner, Knative and node owners without opening unlisted APIs', async () => {
   const pod = '/api/v1/namespaces/arc/pods/runner'
   const runnerApi = '/apis/actions.github.com/v1alpha1/namespaces/arc'
   const owner = (apiVersion: string, kind: string, name: string, uid: string) => ({
@@ -355,6 +355,37 @@ it('follows namespaced runner owners and cluster-scoped node owners without open
   resources.set(pod, resource('runner', 'pod-uid', owner('v1', 'Node', 'turin', 'node-uid')))
   await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
     chain: [{ resource: 'pods' }, { resource: 'nodes', identity: { uid: 'node-uid' } }],
+  })
+
+  const knative = 'serving.knative.dev/v1'
+  resources.set(pod, resource('runner', 'pod-uid', owner('apps/v1', 'ReplicaSet', 'replica', 'replica-uid')))
+  resources.set(
+    '/apis/apps/v1/namespaces/arc/replicasets/replica',
+    resource('replica', 'replica-uid', owner('apps/v1', 'Deployment', 'deployment', 'deployment-uid')),
+  )
+  resources.set(
+    '/apis/apps/v1/namespaces/arc/deployments/deployment',
+    resource('deployment', 'deployment-uid', owner(knative, 'Revision', 'revision', 'revision-uid')),
+  )
+  resources.set(
+    '/apis/serving.knative.dev/v1/namespaces/arc/revisions/revision',
+    resource('revision', 'revision-uid', owner(knative, 'Configuration', 'config', 'config-uid')),
+  )
+  resources.set(
+    '/apis/serving.knative.dev/v1/namespaces/arc/configurations/config',
+    resource('config', 'config-uid', owner(knative, 'Service', 'service', 'service-uid')),
+  )
+  resources.set('/apis/serving.knative.dev/v1/namespaces/arc/services/service', resource('service', 'service-uid'))
+  await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
+    chain: [
+      { resource: 'pods' },
+      { resource: 'replicasets' },
+      { resource: 'deployments' },
+      { resource: 'knative_revisions' },
+      { resource: 'knative_configurations' },
+      { resource: 'knative_services' },
+    ],
+    owner_issue: undefined,
   })
 
   resources.set(pod, resource('runner', 'pod-uid', owner('v1', 'Secret', 'opaque', 'unlisted-uid')))

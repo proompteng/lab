@@ -632,7 +632,7 @@ const workloadTool = defineTool(
     }
     let delivery = null
     let ownerIssue: string | undefined
-    for (let depth = 0; depth < 5; depth++) {
+    for (;;) {
       const current = chain.at(-1)!
       const tracking = asString(readNested(object, ['metadata', 'annotations', 'argocd.argoproj.io/tracking-id']))
       if (tracking && !delivery) {
@@ -666,7 +666,7 @@ const workloadTool = defineTool(
         ownerIssue = 'owner_kind_unavailable'
         break
       }
-      if (depth === 4 || chain.some((entry) => entry.identity.uid === owner.uid)) {
+      if (chain.length >= 6 || chain.some((entry) => entry.identity.uid === owner.uid)) {
         ownerIssue = 'owner_chain_limit'
         break
       }
