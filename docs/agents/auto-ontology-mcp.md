@@ -45,6 +45,7 @@ observable signals. Discover the following tools under the same `auto_ontology` 
 | `list_temporal_executions` | Paginated Temporal Visibility execution status, identities and task queues |
 | `get_flink_job_evidence` | Active operator job, native vertices and checkpoint receipts for `torghut-ta` and `market-data-archive` |
 | `fleet_signal_coverage` | Namespace observations and Tempo service names for a closed window up to 24 hours |
+| `pod_signal_coverage` | Exact namespace and Pod evidence for state metrics, scrape samples, Loki log counts and Pod-tagged trace IDs |
 
 Start a [fleet-observability-evidence AgentRun](../../argocd/applications/agents/fleet-observability-evidence-implspec.yaml)
 with `namespace`, `subject`, `start`, `end` and `symptom`. `subject` is a workload, service or Argo Application
