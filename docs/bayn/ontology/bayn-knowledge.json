@@ -276,14 +276,14 @@
     },
     {
       "key": "jev-v44-original-arrival-replay-admission",
-      "description": "Verify original deliveries and the committed worker frontier independently. Use separate benchmark evidence and cap both snapshots at the recorded observation cut. Match the retained risk policy, opening broker peak, and accounting rules. Separate entry eligibility from valuation. Require fresh bid and size for long marks, fresh ask and size for short marks. Report entry attempts, completed turnover, and full-cost net P&L. Advance only with higher completed turnover and positive net P&L.",
+      "description": "Verify original deliveries and worker frontier separately. Align independent benchmark snapshots to the recorded cut. Match signed side, requested shares, order terms, horizon, risk policy, opening peak, and accounting. Verify quote-size units by source and date. Separate entry eligibility from valuation. Mark longs at fresh bids with size, shorts at fresh asks with size. Report attempts, completed turnover, and full-cost net P&L. Advance only with higher completed turnover and positive net P&L.",
       "searchTerm": "research_experiments",
       "sources": [
         "https://github.com/proompteng/lab/blob/da55aed12b4767755871aa636e9387254ed7c338/services/bayn/research/experiments/studies/alpha87/report.md",
-        "https://github.com/proompteng/lab/blob/da55aed12b4767755871aa636e9387254ed7c338/docs/bayn/matched-entry-study.md",
         "https://github.com/proompteng/lab/blob/08fde449e1be61afd07014f307ad498598e6a3a9/docs/bayn/matched-entry-study.md",
         "https://github.com/proompteng/lab/blob/08fde449e1be61afd07014f307ad498598e6a3a9/services/bayn/src/intraday-replay/broker.ts#L946",
-        "https://github.com/proompteng/lab/pull/16882"
+        "https://github.com/proompteng/lab/pull/16882",
+        "https://github.com/proompteng/lab/blob/9cf92ddedcdfd1cf97159e39419f992703cd71a6/services/bayn/src/market-data/alpaca-history/arrivals.ts#L57-L66"
       ]
     }
   ],
