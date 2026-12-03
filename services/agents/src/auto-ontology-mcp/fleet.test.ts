@@ -114,6 +114,116 @@ it('reads exact release evidence via the fixed Kargo API and rejects paths, secr
   expect(read).toHaveBeenCalledTimes(1)
 })
 
+it('projects route-to-backend and certificate references without returning arbitrary routing rules', async () => {
+  const metadata = { namespace: 'example', name: 'entry' }
+  const specs = {
+    '/apis/networking.k8s.io/v1/namespaces/example/ingresses/entry': {
+      ingressClassName: 'tailscale',
+      rules: [
+        {
+          host: 'example.test',
+          http: {
+            paths: [
+              { path: '/', pathType: 'Prefix', backend: { service: { name: 'frontend', port: { name: 'http' } } } },
+            ],
+          },
+        },
+      ],
+      tls: [{ hosts: ['example.test'], secretName: 'example-tls' }],
+    },
+    '/apis/traefik.io/v1alpha1/namespaces/example/ingressroutes/entry': {
+      entryPoints: ['websecure'],
+      routes: [
+        {
+          match: 'private-match-value',
+          services: [{ name: 'frontend', namespace: 'application', port: 3000 }],
+          middlewares: [{ name: 'require-sign-in' }],
+        },
+      ],
+    },
+    '/apis/networking.istio.io/v1/namespaces/example/virtualservices/entry': {
+      hosts: ['example.test'],
+      gateways: ['istio-system/edge'],
+      http: [
+        {
+          match: [{ headers: { 'x-ignored': { exact: 'private-match-value' } } }],
+          route: [{ destination: { host: 'frontend.example.svc.cluster.local', port: { number: 3000 } }, weight: 100 }],
+        },
+      ],
+    },
+    '/apis/networking.istio.io/v1/namespaces/example/gateways/entry': {
+      selector: { istio: 'ingressgateway' },
+      servers: [
+        {
+          hosts: ['example.test'],
+          port: { number: 443, protocol: 'HTTPS' },
+          tls: { mode: 'SIMPLE', credentialName: 'example-tls', privateKey: 'private-key-path' },
+        },
+      ],
+    },
+    '/apis/cert-manager.io/v1/namespaces/example/certificates/entry': {
+      secretName: 'example-tls',
+      issuerRef: { name: 'cluster-issuer', kind: 'ClusterIssuer' },
+      secretTemplate: { annotations: { 'reflector.v1.k8s.emberstack.com/reflection-auto-namespaces': 'application' } },
+    },
+  }
+  const read = async (path: string) => {
+    const spec = specs[path as keyof typeof specs]
+    if (!spec) throw new Error(`Unexpected request ${path}`)
+    return { metadata, spec }
+  }
+  const signal = new AbortController().signal
+  const get = (resource: string) => readFleetEvidence({ resource, namespace: 'example', name: 'entry' }, read, signal)
+  await expect(get('ingresses')).resolves.toMatchObject({
+    result: {
+      routing: {
+        ingressClassName: 'tailscale',
+        rules: [
+          { host: 'example.test', paths: [{ backend: { service: { name: 'frontend' }, port: { name: 'http' } } }] },
+        ],
+        tls: [{ secretName: 'example-tls' }],
+      },
+    },
+  })
+  const traefik = await get('traefik_ingress_routes')
+  expect(traefik).toMatchObject({
+    result: {
+      routing: {
+        entry_points: ['websecure'],
+        routes: [{ services: [{ name: 'frontend', namespace: 'application', port: 3000 }] }],
+      },
+    },
+  })
+  const istio = await get('istio_virtual_services')
+  expect(istio).toMatchObject({
+    result: {
+      routing: {
+        gateways: ['istio-system/edge'],
+        destinations: [{ protocol: 'http', host: 'frontend.example.svc.cluster.local', port: { number: 3000 } }],
+      },
+    },
+  })
+  const gateway = await get('istio_gateways')
+  expect(gateway).toMatchObject({
+    result: {
+      routing: {
+        selector: { istio: 'ingressgateway' },
+        servers: [{ port: { number: 443 }, tls: { credentialName: 'example-tls' } }],
+      },
+    },
+  })
+  expect(JSON.stringify([traefik, istio, gateway])).not.toContain('private-')
+  await expect(get('certificates')).resolves.toMatchObject({
+    result: {
+      certificate: {
+        secretName: 'example-tls',
+        issuer: { name: 'cluster-issuer' },
+        secret_reflection: { 'reflector.v1.k8s.emberstack.com/reflection-auto-namespaces': 'application' },
+      },
+    },
+  })
+})
+
 it('uses the fixed Temporal Visibility read and returns execution metadata without private attributes', async () => {
   const fetchResource = vi.fn(async (_url: URL, _init: RequestInit) =>
     Response.json({
@@ -308,6 +418,93 @@ it('joins the Pod owner UID and Argo member to current Kargo Freight by requeste
   expect(read).toHaveBeenCalledTimes(5)
 })
 
+it('follows runner, Knative and node owners without opening unlisted APIs', async () => {
+  const pod = '/api/v1/namespaces/arc/pods/runner'
+  const runnerApi = '/apis/actions.github.com/v1alpha1/namespaces/arc'
+  const owner = (apiVersion: string, kind: string, name: string, uid: string) => ({
+    apiVersion,
+    kind,
+    name,
+    uid,
+    controller: true,
+  })
+  const actions = 'actions.github.com/v1alpha1'
+  const resource = (name: string, uid: string, parent?: ReturnType<typeof owner>) => ({
+    metadata: { namespace: 'arc', name, uid, ownerReferences: parent ? [parent] : [] },
+  })
+  const resources = new Map<string, unknown>([
+    [pod, resource('runner', 'pod-uid', owner(actions, 'EphemeralRunner', 'runner', 'runner-uid'))],
+    [
+      `${runnerApi}/ephemeralrunners/runner`,
+      resource('runner', 'runner-uid', owner(actions, 'EphemeralRunnerSet', 'runners', 'ephemeral-uid')),
+    ],
+    [
+      `${runnerApi}/ephemeralrunnersets/runners`,
+      resource('runners', 'ephemeral-uid', owner(actions, 'AutoscalingRunnerSet', 'scale-set', 'scale-uid')),
+    ],
+    [`${runnerApi}/autoscalingrunnersets/scale-set`, resource('scale-set', 'scale-uid')],
+    ['/api/v1/nodes/turin', { metadata: { name: 'turin', uid: 'node-uid' } }],
+    ['/apis/discovery.k8s.io/v1/namespaces/arc/endpointslices?limit=30', { metadata: {}, items: [] }],
+  ])
+  const read = vi.fn(async (path: string) => {
+    const value = resources.get(path)
+    if (!value) throw new Error(`Unexpected request ${path}`)
+    return value
+  })
+  const args = { resource: 'pods', namespace: 'arc', name: 'runner' }
+  const signal = new AbortController().signal
+  await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
+    chain: [
+      { resource: 'pods', owners: [{ apiVersion: actions, uid: 'runner-uid' }] },
+      { resource: 'ephemeralrunners', identity: { uid: 'runner-uid' } },
+      { resource: 'ephemeralrunnersets', identity: { uid: 'ephemeral-uid' } },
+      { resource: 'autoscalingrunnersets', identity: { uid: 'scale-uid' } },
+    ],
+  })
+
+  resources.set(pod, resource('runner', 'pod-uid', owner('v1', 'Node', 'turin', 'node-uid')))
+  await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
+    chain: [{ resource: 'pods' }, { resource: 'nodes', identity: { uid: 'node-uid' } }],
+  })
+
+  const knative = 'serving.knative.dev/v1'
+  resources.set(pod, resource('runner', 'pod-uid', owner('apps/v1', 'ReplicaSet', 'replica', 'replica-uid')))
+  resources.set(
+    '/apis/apps/v1/namespaces/arc/replicasets/replica',
+    resource('replica', 'replica-uid', owner('apps/v1', 'Deployment', 'deployment', 'deployment-uid')),
+  )
+  resources.set(
+    '/apis/apps/v1/namespaces/arc/deployments/deployment',
+    resource('deployment', 'deployment-uid', owner(knative, 'Revision', 'revision', 'revision-uid')),
+  )
+  resources.set(
+    '/apis/serving.knative.dev/v1/namespaces/arc/revisions/revision',
+    resource('revision', 'revision-uid', owner(knative, 'Configuration', 'config', 'config-uid')),
+  )
+  resources.set(
+    '/apis/serving.knative.dev/v1/namespaces/arc/configurations/config',
+    resource('config', 'config-uid', owner(knative, 'Service', 'service', 'service-uid')),
+  )
+  resources.set('/apis/serving.knative.dev/v1/namespaces/arc/services/service', resource('service', 'service-uid'))
+  await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
+    chain: [
+      { resource: 'pods' },
+      { resource: 'replicasets' },
+      { resource: 'deployments' },
+      { resource: 'knative_revisions' },
+      { resource: 'knative_configurations' },
+      { resource: 'knative_services' },
+    ],
+    owner_issue: undefined,
+  })
+
+  resources.set(pod, resource('runner', 'pod-uid', owner('v1', 'Secret', 'opaque', 'unlisted-uid')))
+  await expect(inspectWorkload(args, read, signal)).resolves.toMatchObject({
+    chain: [{ resource: 'pods', owners: [{ apiVersion: 'v1', kind: 'Secret', uid: 'unlisted-uid' }] }],
+    owner_issue: 'owner_kind_unavailable',
+  })
+})
+
 it('reads Service backends across endpoint pages and ignores a stale Service owner', async () => {
   const namespace = 'jangar'
   const name = 'jangar-db-r'
@@ -417,7 +614,15 @@ it('follows the operator job ID to the fixed Flink JobManager and projects check
             jid: id,
             name: 'archive',
             state: 'RUNNING',
-            vertices: [{ id: 'v1', name: 'Kafka source', status: 'RUNNING', description: 'private-operator-details' }],
+            vertices: [
+              {
+                id: 'v1',
+                name: 'Kafka source',
+                status: 'RUNNING',
+                description: 'private-operator-details',
+                metrics: { 'read-records': 713, 'read-records-complete': true, ignored: 'private-metric' },
+              },
+            ],
           },
     ),
   )
@@ -439,9 +644,67 @@ it('follows the operator job ID to the fixed Flink JobManager and projects check
   })
   expect(result).toMatchObject({
     job: { jid: id, state: 'RUNNING' },
-    vertices: [{ name: 'Kafka source' }],
+    vertices: [{ name: 'Kafka source', io: { 'read-records': 713, 'read-records-complete': true } }],
     checkpoints: { counts: { completed: 31, failed: 2 }, latest_completed: { id: 45 } },
   })
   expect(JSON.stringify(result)).not.toContain('private-')
   expect(() => readFlinkEvidence({ deployment: 'other-host' }, readers, signal)).toThrow()
+})
+
+it('reads exact Kafka partition offsets from a registered vertex and preserves their integer strings', async () => {
+  const jobId = '1060cd3b6220f49dbc43b0c47360f5f3'
+  const vertexId = 'd618a97df21bbd4bb61c79cdeca965b4'
+  const path = `/jobs/${jobId}/vertices/${vertexId}/metrics`
+  const scope = '0.Source__archive.KafkaSourceReader.topic.torghut_quotes_v1.partition'
+  const current = `${scope}.11.currentOffset`
+  const committed = `${scope}.11.committedOffset`
+  const unrelated = `${scope}.1.committedOffset`
+  const kube = async () => ({
+    metadata: { namespace: 'torghut', name: 'market-data-archive' },
+    status: { jobStatus: { jobId } },
+  })
+  const fetchResource = vi.fn(async (url: URL) => {
+    if (url.pathname === path) {
+      if (!url.search) return Response.json([current, committed, unrelated].map((id) => ({ id })))
+      expect(url.searchParams.get('get')).toBe(`${current},${committed}`)
+      return Response.json([
+        { id: current, value: '-1' },
+        { id: committed, value: '9007199254740993' },
+        { id: unrelated, value: '100' },
+      ])
+    }
+    return Response.json(
+      url.pathname.endsWith('/checkpoints')
+        ? { counts: { completed: 31 } }
+        : { jid: jobId, vertices: [{ id: vertexId }] },
+    )
+  })
+  const readers = createFlinkReaders(kube, fetchResource)
+  const signal = new AbortController().signal
+  const partition = { vertex_id: vertexId, topic_label: 'torghut_quotes_v1', partition: 11 }
+  const args = { deployment: 'market-data-archive', kafka_partition: partition }
+
+  await expect(readFlinkEvidence(args, readers, signal)).resolves.toMatchObject({
+    kafka_partition: {
+      ...partition,
+      offsets: [
+        { id: current, value: '-1' },
+        { id: committed, value: '9007199254740993' },
+      ],
+    },
+  })
+  fetchResource.mockClear()
+  await expect(
+    readFlinkEvidence({ ...args, kafka_partition: { ...partition, partition: 12 } }, readers, signal),
+  ).resolves.toMatchObject({ kafka_partition: { offsets: [] } })
+  expect(fetchResource.mock.calls.filter(([url]) => url.pathname === path).map(([url]) => url.search)).toEqual([''])
+
+  fetchResource.mockClear()
+  await expect(
+    readFlinkEvidence({ ...args, kafka_partition: { ...partition, vertex_id: 'a'.repeat(32) } }, readers, signal),
+  ).rejects.toMatchObject({ code: 'fleet_identity_mismatch' })
+  expect(fetchResource.mock.calls.map(([url]) => url.pathname)).toEqual([
+    `/jobs/${jobId}`,
+    `/jobs/${jobId}/checkpoints`,
+  ])
 })
