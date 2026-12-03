@@ -112,17 +112,20 @@ offset and full producer payload must agree. Timestamp spellings are compared as
 integer nanoseconds; one-nanosecond changes still fail. Native receipt sequence and provenance are preserved.
 Reconstructed/REST sources remain development diagnostics and cannot complete the experiment because original stream
 availability is unobserved. The full source is hash/cut/order validated and consumed before writing a report.
-Both captured-Kafka and original-capture sources retain their own independently pinned receipt and arrival contracts;
-recognizing either transport does not waive source verification, session coverage or any other completeness witness.
+Native observations need the original worker capture from the same consumer epoch. The study advances to the
+retained projection sequence and checks the next offsets of the snapshot's partitions, including untouched partitions
+at their bootstrap offsets. It records which consumer sequence reproduced each original cut. An ordinary replay poll
+can consume later arrivals from the same millisecond. Native observation checks run before those polls. A partition
+watermark that advanced beyond what the journal can prove leaves the cut unresolved. Other captured sources can
+still support diagnostics when the native frontier is unavailable.
 Candidate exclusions remain in the report; omitted entire batches fail the independent inventory gate.
 
 ### Timing and report versions
 
-Definition and report are `bayn.matched-entry-definition.v9` and `bayn.matched-entry-study.v9`. Input is v2;
-registration is v2 with the new definition hash, native millisecond timing contract and frozen profit-target lifecycle. Old input contracts and registrations are rejected.
+Definition and report are `bayn.matched-entry-definition.v10` and `bayn.matched-entry-study.v10`. Input and
+registration are v2. Freeze the new definition hash and reviewed source revision before evaluating a new study.
 Historical reports retain their original identities and must not be relabeled as prospective evidence.
-Version 9 corrects the native cycle identity comparison; it does not change entry selection, execution, costs or
-acceptance thresholds. Freeze the new definition hash and reviewed source revision before a new evaluation.
+Version 10 requires reproducible native observation cuts and records their original consumer sequences.
 
 The in-process recorder and its interval replay API have been removed. Producing new timing witnesses through that
 path is unavailable. The [market-data archive boundary](market-data-archive.md) keeps its replacement outside trading;
