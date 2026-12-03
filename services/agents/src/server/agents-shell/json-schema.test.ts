@@ -2,7 +2,7 @@ import { Effect, Schema } from 'effect'
 import { describe, expect, it } from 'vitest'
 
 import { effectSchemaToJsonSchema } from './json-schema'
-import { EmptyInputSchema, ExecInputSchema } from './schemas'
+import { EmptyInputSchema, ExecInputSchema, ReadFileInputSchema, SearchInputSchema } from './schemas'
 
 describe('MCP JSON schemas', () => {
   it('publishes constrained optional arguments without allowing null', () => {
@@ -65,5 +65,44 @@ describe('MCP JSON schemas', () => {
       additionalProperties: false,
     })
     expect(Schema.decodeUnknownSync(schema)({})).toEqual({ name: 'anonymous' })
+  })
+
+  it('publishes constrained search globs and read_file paging arguments', () => {
+    expect(effectSchemaToJsonSchema(SearchInputSchema)).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+      required: ['query'],
+      properties: {
+        globs: {
+          type: 'array',
+          maxItems: 20,
+          items: { type: 'string', minLength: 1, maxLength: 200 },
+        },
+      },
+    })
+    expect(effectSchemaToJsonSchema(ReadFileInputSchema)).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+      required: ['path'],
+      properties: {
+        maxBytes: { type: 'integer', minimum: 1 },
+        startLine: { type: 'integer', minimum: 1 },
+        endLine: { type: 'integer', minimum: 1 },
+        byteOffset: { type: 'integer', minimum: 0 },
+      },
+    })
+    const decodeSearch = Schema.decodeUnknownSync(SearchInputSchema, { onExcessProperty: 'error' })
+    expect(decodeSearch({ query: 'foo', globs: ['*.ts', '!*.test.ts'] })).toEqual({
+      query: 'foo',
+      globs: ['*.ts', '!*.test.ts'],
+    })
+    expect(() => decodeSearch({ query: 'foo', globs: [''] })).toThrow()
+    expect(() => decodeSearch({ query: 'foo', globs: Array.from({ length: 21 }, () => '*.ts') })).toThrow()
+
+    const decodeRead = Schema.decodeUnknownSync(ReadFileInputSchema, { onExcessProperty: 'error' })
+    expect(decodeRead({ path: 'a.ts', startLine: 1, endLine: 10 })).toEqual({ path: 'a.ts', startLine: 1, endLine: 10 })
+    expect(decodeRead({ path: 'a.ts', byteOffset: 0 })).toEqual({ path: 'a.ts', byteOffset: 0 })
+    expect(() => decodeRead({ path: 'a.ts', startLine: 0 })).toThrow()
+    expect(() => decodeRead({ path: 'a.ts', byteOffset: -1 })).toThrow()
   })
 })
