@@ -33,6 +33,10 @@ const sources = {
   applications: { api: '/apis/argoproj.io/v1alpha1' },
   rollouts: { api: '/apis/argoproj.io/v1alpha1' },
   workflows: { api: '/apis/argoproj.io/v1alpha1' },
+  autoscalinglisteners: { api: '/apis/actions.github.com/v1alpha1' },
+  autoscalingrunnersets: { api: '/apis/actions.github.com/v1alpha1' },
+  ephemeralrunners: { api: '/apis/actions.github.com/v1alpha1' },
+  ephemeralrunnersets: { api: '/apis/actions.github.com/v1alpha1' },
   stages: { api: '/apis/kargo.akuity.io/v1alpha1' },
   freights: { api: '/apis/kargo.akuity.io/v1alpha1' },
   promotions: { api: '/apis/kargo.akuity.io/v1alpha1' },
@@ -43,15 +47,22 @@ const sources = {
   cephblockpools: { api: '/apis/ceph.rook.io/v1' },
   cephfilesystems: { api: '/apis/ceph.rook.io/v1' },
   cephobjectstores: { api: '/apis/ceph.rook.io/v1' },
+  ceph_csi_drivers: { api: '/apis/csi.ceph.io/v1', plural: 'drivers' },
   clickhouseinstallations: { api: '/apis/clickhouse.altinity.com/v1' },
+  clickhousekeeperinstallations: { api: '/apis/clickhouse-keeper.altinity.com/v1' },
   flinkdeployments: { api: '/apis/flink.apache.org/v1beta1' },
   restatedeployments: { api: '/apis/restate.dev/v1beta1' },
   kafkas: { api: '/apis/kafka.strimzi.io/v1' },
   kafkatopics: { api: '/apis/kafka.strimzi.io/v1' },
   kafkaconnects: { api: '/apis/kafka.strimzi.io/v1' },
+  strimzipodsets: { api: '/apis/core.strimzi.io/v1' },
   jetstream_streams: { api: '/apis/jetstream.nats.io/v1beta2', plural: 'streams' },
   jetstream_consumers: { api: '/apis/jetstream.nats.io/v1beta2', plural: 'consumers' },
   knative_services: { api: '/apis/serving.knative.dev/v1', plural: 'services' },
+  knative_configurations: { api: '/apis/serving.knative.dev/v1', plural: 'configurations' },
+  knative_revisions: { api: '/apis/serving.knative.dev/v1', plural: 'revisions' },
+  knativeeventings: { api: '/apis/operator.knative.dev/v1beta1' },
+  knativeservings: { api: '/apis/operator.knative.dev/v1beta1' },
   brokers: { api: '/apis/eventing.knative.dev/v1' },
   triggers: { api: '/apis/eventing.knative.dev/v1' },
   ingresses: { api: '/apis/networking.k8s.io/v1' },
@@ -59,6 +70,10 @@ const sources = {
   certificates: { api: '/apis/cert-manager.io/v1' },
   virtualmachines: { api: '/apis/kubevirt.io/v1' },
   virtualmachineinstances: { api: '/apis/kubevirt.io/v1' },
+  cdis: { api: '/apis/cdi.kubevirt.io/v1beta1', cluster: true },
+  gpu_clusterpolicies: { api: '/apis/nvidia.com/v1', plural: 'clusterpolicies', cluster: true },
+  redis: { api: '/apis/redis.redis.opstreelabs.in/v1beta2' },
+  tigerbeetleclusters: { api: '/apis/tigerbeetle.proompteng.ai/v1alpha1' },
 } satisfies Record<string, { api: string; cluster?: boolean; plural?: string }>
 
 type Resource = keyof typeof sources
@@ -112,7 +127,9 @@ const summarize = (source: Resource, value: unknown) => {
   ])
   const summary = {
     identity: fields(meta, ['namespace', 'name', 'uid', 'generation', 'creationTimestamp', 'deletionTimestamp']),
-    owners: list(meta?.ownerReferences).map((owner) => fields(owner, ['kind', 'name', 'uid', 'controller'])),
+    owners: list(meta?.ownerReferences).map((owner) =>
+      fields(owner, ['apiVersion', 'kind', 'name', 'uid', 'controller']),
+    ),
     tracking,
     labels,
     status: fields(status, [
@@ -260,6 +277,7 @@ const summarize = (source: Resource, value: unknown) => {
         reconciliation: fields(status.reconciliationStatus, ['state']),
       }
     case 'clickhouseinstallations':
+    case 'clickhousekeeperinstallations':
       return { ...summary, clickhouse: fields(status, ['status', 'hosts', 'hostsCompleted', 'hostsFailed']) }
     case 'restatedeployments':
       return { ...summary, restate: fields(status, ['deploymentId', 'desiredReplicas', 'unavailableReplicas']) }
@@ -272,6 +290,10 @@ const summarize = (source: Resource, value: unknown) => {
         topic: fields(spec, ['topicName', 'partitions', 'replicas']),
         observed: fields(status, ['topicName', 'topicId']),
       }
+    case 'strimzipodsets':
+      return { ...summary, kafka: fields(meta?.labels, ['strimzi.io/cluster', 'strimzi.io/pool-name']) }
+    case 'autoscalinglisteners':
+      return { ...summary, runner_set: fields(spec, ['autoscalingRunnerSetNamespace', 'autoscalingRunnerSetName']) }
     case 'jetstream_streams':
     case 'jetstream_consumers':
       return { ...summary, jetstream: fields(spec, ['name', 'streamName', 'durableName', 'storage', 'replicas']) }
@@ -397,6 +419,7 @@ export const fleetToolDefinition = describeTools({ [fleetToolName]: fleet })[0]!
 export const readFleetEvidence = fleet.call
 
 const workloadKinds = {
+  nodes: 'Node',
   pods: 'Pod',
   deployments: 'Deployment',
   replicasets: 'ReplicaSet',
@@ -407,16 +430,35 @@ const workloadKinds = {
   services: 'Service',
   rollouts: 'Rollout',
   workflows: 'Workflow',
+  autoscalinglisteners: 'AutoscalingListener',
+  autoscalingrunnersets: 'AutoscalingRunnerSet',
+  ephemeralrunners: 'EphemeralRunner',
+  ephemeralrunnersets: 'EphemeralRunnerSet',
   flinkdeployments: 'FlinkDeployment',
   postgres_clusters: 'Cluster',
+  cephclusters: 'CephCluster',
+  cephfilesystems: 'CephFilesystem',
+  cephobjectstores: 'CephObjectStore',
+  ceph_csi_drivers: 'Driver',
   clickhouseinstallations: 'ClickHouseInstallation',
+  clickhousekeeperinstallations: 'ClickHouseKeeperInstallation',
+  strimzipodsets: 'StrimziPodSet',
   restatedeployments: 'RestateDeployment',
   knative_services: 'Service',
+  knative_configurations: 'Configuration',
+  knative_revisions: 'Revision',
+  knativeeventings: 'KnativeEventing',
+  knativeservings: 'KnativeServing',
   virtualmachines: 'VirtualMachine',
   virtualmachineinstances: 'VirtualMachineInstance',
+  cdis: 'CDI',
+  gpu_clusterpolicies: 'ClusterPolicy',
+  redis: 'Redis',
+  tigerbeetleclusters: 'TigerBeetleCluster',
 } satisfies Partial<Record<Resource, string>>
 type Workload = keyof typeof workloadKinds
 const workloadTypes = Object.keys(workloadKinds) as [Workload, ...Workload[]]
+const namespacedWorkloadTypes = workloadTypes.filter((type) => !('cluster' in sources[type]))
 const apiVersion = (resource: Resource) => sources[resource].api.replace(/^\/apis?\//, '')
 
 const readObject = async (
@@ -578,7 +620,7 @@ const resolveDelivery = async (
 
 const workloadTool = defineTool(
   'Inspect an exact workload. Follow controller owner UIDs and Argo/Kargo delivery. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes.',
-  z.strictObject({ resource: z.enum(workloadTypes), namespace: namespaceName, name: resourceName }),
+  z.strictObject({ resource: z.enum(namespacedWorkloadTypes), namespace: namespaceName, name: resourceName }),
   async ({ resource, namespace, name }, read, caller) => {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(20000)])
     let object = await readObject(resource, namespace, name, read, signal)
@@ -590,7 +632,7 @@ const workloadTool = defineTool(
     }
     let delivery = null
     let ownerIssue: string | undefined
-    for (let depth = 0; depth < 5; depth++) {
+    for (;;) {
       const current = chain.at(-1)!
       const tracking = asString(readNested(object, ['metadata', 'annotations', 'argocd.argoproj.io/tracking-id']))
       if (tracking && !delivery) {
@@ -600,7 +642,7 @@ const workloadTool = defineTool(
             {
               group: apiVersion(current.resource).split('/').slice(0, -1).join('/'),
               kind: workloadKinds[current.resource],
-              namespace,
+              namespace: asString(current.identity.namespace) ?? '',
               name: String(current.identity.name),
             },
             images,
@@ -624,12 +666,17 @@ const workloadTool = defineTool(
         ownerIssue = 'owner_kind_unavailable'
         break
       }
-      if (depth === 4 || chain.some((entry) => entry.identity.uid === owner.uid)) {
+      if (chain.length >= 6 || chain.some((entry) => entry.identity.uid === owner.uid)) {
         ownerIssue = 'owner_chain_limit'
         break
       }
       try {
-        object = await readObject(type, namespace, ownerName.data, read, signal)
+        const ownerNamespace = 'cluster' in sources[type] ? undefined : asString(current.identity.namespace)
+        if (ownerNamespace === null) {
+          ownerIssue = 'owner_namespace_unavailable'
+          break
+        }
+        object = await readObject(type, ownerNamespace, ownerName.data, read, signal)
       } catch (error) {
         if (!(error instanceof FleetReadError)) throw error
         ownerIssue = error.code

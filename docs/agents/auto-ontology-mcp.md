@@ -79,6 +79,10 @@ For a Service, inspect its EndpointSlice targets and readiness conditions. For a
 as a backend. The storage lookup follows named claims and validates that each bound volume's claim reference matches
 the live PVC UID. Check outbound dependencies at the application or trace source. An issue or truncation flag marks
 incomplete dependency evidence.
+Workload inspection can follow controller UIDs through GitHub runner sets, Strimzi PodSets, Knative configurations,
+Ceph, ClickHouse, KubeVirt, and cluster-scoped owners such as Nodes. If the runner cannot resolve an owner, it still
+reports the declared API version, kind, name and UID. Strimzi cluster labels and GitHub listener runner-set
+references are separate from verified controller links.
 Use `pod_log_coverage` to distinguish recent container activity from missing Loki evidence. It samples up to 50 lines
 and 16 KiB from the current container log with the existing triage identity. It returns timestamps and counts. Sample
 limits, log rotation, and container restarts can affect the coverage. Use Loki for retained logs.
