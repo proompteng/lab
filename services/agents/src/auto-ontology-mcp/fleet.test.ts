@@ -224,6 +224,51 @@ it('projects route-to-backend and certificate references without returning arbit
   })
 })
 
+it('links PostgreSQL backup metadata to an in-cluster archive Service without projecting credentials', async () => {
+  const endpointURL = 'http://private-user:private-key@archive.storage.svc.cluster.local:8080?secret=private-query'
+  const signal = new AbortController().signal
+  const cluster = await readFleetEvidence(
+    { resource: 'postgres_clusters', namespace: 'db', name: 'source' },
+    async () => ({
+      metadata: { namespace: 'db', name: 'source' },
+      spec: {
+        backup: { barmanObjectStore: { serverName: 'pg18', endpointURL, s3Credentials: { private: 'private-s3' } } },
+        bootstrap: {
+          recovery: { source: 'original', recoveryTarget: { backupID: 'backup-1', targetImmediate: true } },
+        },
+      },
+    }),
+    signal,
+  )
+  const backup = await readFleetEvidence(
+    { resource: 'postgres_backups', namespace: 'db', name: 'completed-copy' },
+    async () => ({
+      metadata: { namespace: 'db', name: 'completed-copy' },
+      spec: { cluster: { name: 'source' } },
+      status: { phase: 'completed', backupId: 'backup-1', beginWal: 'start-wal', endWal: 'end-wal', endpointURL },
+    }),
+    signal,
+  )
+  expect(cluster).toMatchObject({
+    result: {
+      archive: { serverName: 'pg18', service: { name: 'archive', namespace: 'storage', port: 8080 } },
+      recovery: { source: 'original', target: { backupID: 'backup-1', targetImmediate: true } },
+    },
+  })
+  expect(backup).toMatchObject({
+    result: {
+      status: { phase: 'completed' },
+      backup: {
+        backupId: 'backup-1',
+        beginWal: 'start-wal',
+        endWal: 'end-wal',
+        archive_service: { name: 'archive', namespace: 'storage', port: 8080 },
+      },
+    },
+  })
+  expect(JSON.stringify([cluster, backup])).not.toContain('private-')
+})
+
 it('uses the fixed Temporal Visibility read and returns execution metadata without private attributes', async () => {
   const fetchResource = vi.fn(async (_url: URL, _init: RequestInit) =>
     Response.json({
@@ -320,8 +365,17 @@ it('joins the Pod owner UID and Argo member to current Kargo Freight by requeste
       metadata: { name: 'volume', uid: 'volume-uid' },
       spec: {
         claimRef: { namespace: 'agents', name: 'data', uid: 'claim' },
-        csi: { driver: 'rook-ceph.rbd.csi.ceph.com', volumeHandle: 'private-storage-identifier' },
+        csi: {
+          driver: 'rook-ceph.rbd.csi.ceph.com',
+          volumeHandle: 'private-storage-identifier',
+          volumeAttributes: { clusterID: 'rook-ceph', pool: 'replicapool', imageName: 'private-image-name' },
+        },
       },
+    },
+    '/apis/ceph.rook.io/v1/namespaces/rook-ceph/cephblockpools/replicapool': {
+      metadata: { name: 'replicapool', namespace: 'rook-ceph', uid: 'pool-uid' },
+      spec: { replicated: { size: 2 } },
+      status: { phase: 'Ready', poolID: 1 },
     },
     '/apis/discovery.k8s.io/v1/namespaces/agents/endpointslices?limit=30': {
       metadata: {},
@@ -396,7 +450,11 @@ it('joins the Pod owner UID and Argo member to current Kargo Freight by requeste
           {
             name: 'data',
             pvc: { volume: { storageClassName: 'ceph-block' }, status: { phase: 'Bound' } },
-            pv: { csi: { driver: 'rook-ceph.rbd.csi.ceph.com' }, claim: { uid: 'claim' } },
+            pv: { csi: { driver: 'rook-ceph.rbd.csi.ceph.com', pool: 'replicapool' }, claim: { uid: 'claim' } },
+            rbd_pool: {
+              reference: { namespace: 'rook-ceph', name: 'replicapool' },
+              resource: { identity: { uid: 'pool-uid' }, pool: { poolID: 1, replicated: { size: 2 } } },
+            },
           },
         ],
         truncated: false,
@@ -404,7 +462,7 @@ it('joins the Pod owner UID and Argo member to current Kargo Freight by requeste
     },
   })
   expect(JSON.stringify(result)).not.toContain('private-')
-  expect(read).toHaveBeenCalledTimes(8)
+  expect(read).toHaveBeenCalledTimes(9)
 
   resources['/apis/apps/v1/namespaces/agents/deployments/agents'].metadata.uid = 'recreated'
   resources['/api/v1/persistentvolumes/volume'].spec.claimRef.uid = 'different-claim'
