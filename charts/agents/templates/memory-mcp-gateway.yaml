@@ -127,6 +127,13 @@ spec:
                 secretKeyRef:
                   name: {{ include "agents.databaseSecretName" . }}
                   key: {{ include "agents.databaseSecretKey" . }}
+            {{- with $config.researchWriterSecretRef }}
+            - name: BAYN_RESEARCH_WRITER_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name | quote }}
+                  key: {{ .key | quote }}
+            {{- end }}
             {{- $embeddingSecretNames := dict }}
             {{- range .Values.env.secrets }}
             {{- if or (eq .name "OPENAI_API_KEY") (eq .name "OPENAI_API_BASE_URL") (eq .name "OPENAI_API_BASE") (hasPrefix "OPENAI_EMBEDDING_" .name) }}
