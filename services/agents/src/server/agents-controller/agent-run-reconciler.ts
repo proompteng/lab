@@ -5,6 +5,7 @@ import { type createKubernetesClient, isKubeConflict, RESOURCE_MAP } from '../ku
 import { type Condition, upsertCondition } from './conditions'
 import { parseStringList } from './env-config'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
+import { referencedImplementation } from './implementation-contract'
 import {
   buildRunSpecContext,
   getJobAcceptanceSpecHash,
@@ -902,7 +903,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         const implRefName = asString(readNested(spec, ['implementationSpecRef', 'name']))
         if (implRefName) {
           const impl = await kube.get(RESOURCE_MAP.ImplementationSpec, implRefName, namespace)
-          implResource = asRecord(impl?.spec) ?? null
+          implResource = referencedImplementation(impl)
         }
       }
 

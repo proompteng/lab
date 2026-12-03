@@ -4,6 +4,7 @@ import { quantityToScalar } from '@kubernetes/client-node/dist/util.js'
 
 import {
   MEMORY_MCP_AUDIENCE,
+  MEMORY_ACCESS_ANNOTATION,
   MEMORY_MCP_MOUNT_PATH,
   MEMORY_MCP_SERVER,
   MEMORY_MCP_TOKEN_PATH,
@@ -552,6 +553,7 @@ const buildCodexAppServerAdapterForRunner = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -592,7 +594,7 @@ const buildCodexAppServerAdapterForRunner = (
       bootstrapTimeoutMs,
       baseInstructions: renderedBaseInstructions,
       developerInstructions: renderOptionalString(codex.developerInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt) : prompt,
+      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
       goal: asRecord(codex.goal) ?? undefined,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
@@ -608,6 +610,7 @@ const buildAgyCliAdapterForRunner = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -633,7 +636,7 @@ const buildAgyCliAdapterForRunner = (
       disableSlashCommands: copyBoolean(agy.disableSlashCommands),
       settings,
       baseInstructions: renderOptionalString(agy.baseInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt) : prompt,
+      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
       adcAuth: copyBoolean(agy.adcAuth) ?? true,
@@ -655,6 +658,7 @@ const buildAgentRunnerSpec = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter)
@@ -841,6 +845,9 @@ export const submitJobRun = async (
   const binary = asString(providerSpec.binary) ?? '/usr/local/bin/agent-runner'
   const providerName = asString(readNested(provider, ['metadata', 'name'])) ?? ''
   const configuredMemoryUrl = process.env.AGENTS_MEMORY_MCP_URL?.trim()
+  const memoryReadOnly =
+    implementation.memoryReadOnly === true ||
+    readNested(agentRun, ['metadata', 'annotations', MEMORY_ACCESS_ANNOTATION]) === 'read-only'
   const memoryAllowed = process.env.AGENTS_MEMORY_MCP_NAMESPACES?.split(',').some((name) => name.trim() === namespace)
   const memoryUrl =
     configuredMemoryUrl && memoryAllowed && asString(readNested(agentRun, ['metadata', 'uid']))
@@ -890,7 +897,9 @@ export const submitJobRun = async (
     ? {
         ...baseRunSpec,
         mcpServers: { [MEMORY_MCP_SERVER]: memoryMcpDescriptor(memoryUrl) },
-        ...(adapterType === 'exec' && { prompt: withMemoryProtocol(resolveCodexPrompt({}, baseRunSpec, {})) }),
+        ...(adapterType === 'exec' && {
+          prompt: withMemoryProtocol(resolveCodexPrompt({}, baseRunSpec, {}), memoryReadOnly),
+        }),
       }
     : baseRunSpec
   const runSecrets = parseStringList(readNested(agentRun, ['spec', 'secrets']))
@@ -955,6 +964,7 @@ export const submitJobRun = async (
         ...(options.systemPromptRef ? { systemPromptPath: '/workspace/.codex/system-prompt.txt' } : {}),
         systemPromptExpectedHash: options.systemPromptHash,
         memoryMcpUrl: memoryUrl,
+        memoryReadOnly,
       })
     : null
   const serviceAccount = resolveRunnerServiceAccount(runtimeConfig, provider)
@@ -1546,6 +1556,7 @@ export const submitJobRun = async (
       labels: mergedLabels,
       annotations: {
         [AGENT_RUN_SPEC_HASH_ANNOTATION]: acceptanceSpecHash,
+        ...(memoryReadOnly ? { [MEMORY_ACCESS_ANNOTATION]: 'read-only' } : {}),
       },
       ...(runUid
         ? {

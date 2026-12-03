@@ -40,6 +40,9 @@ observable signals. Discover the following tools under the same `auto_ontology` 
 | `search_traces`, `get_trace`, `query_trace_metrics` | Tempo TraceQL search, trace-by-ID lookup, and span-derived metrics |
 | `inspect_alerting` | Alertmanager alerts, groups and silences, or evaluated Mimir rules |
 | `find_dashboards` | Grafana dashboard discovery and exact definitions |
+| `get_cluster_evidence` | Paginated workload, routing, delivery, streaming, storage, workflow and certificate metadata through the runner's existing Kubernetes identity |
+| `list_temporal_executions` | Paginated Temporal Visibility execution status, identities and task queues |
+| `fleet_signal_coverage` | Namespace observations and Tempo service names for a closed window up to 24 hours |
 
 Start a [fleet-observability-evidence AgentRun](../../argocd/applications/agents/fleet-observability-evidence-implspec.yaml)
 with `namespace`, `subject`, `start`, `end` and `symptom`. `subject` is a workload, service or Argo Application
@@ -52,6 +55,11 @@ IDs, real label values, and immutable release IDs to correlate evidence. Current
 Query Mimir's `ALERTS` series for historical firing state. A missing result requires checking collection, labels
 and time bounds. See the [observability runbook](../../argocd/applications/observability/README.md) for collection
 and retention details.
+
+`get_cluster_evidence` returns resource identities, controller references, image receipts and bounded status
+projections. List resources by type and follow `next_cursor`. Provide namespace and name for a specific object.
+The fleet investigation ImplementationSpec marks its Job for read-only memory. The memory gateway uses that
+verified Job annotation for discovery and tool calls.
 
 The gateway reads these signals through the existing GET-only observability proxy with its fixed tenant, no caller
 credentials or user-supplied destination, a 12-second deadline and a 256 KiB response limit. Narrow large queries
