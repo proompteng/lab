@@ -1,0 +1,8 @@
+{
+  "uri": "s3://agents-artifacts/bayn-research-results/legacy-archive/10128af5fafcaa7931094786aaa1a08cb1dc76801e65cc8eb85d55beee9ff2b8.zip",
+  "sha256": "10128af5fafcaa7931094786aaa1a08cb1dc76801e65cc8eb85d55beee9ff2b8",
+  "files": 336,
+  "sourceCommit": "154e84b0221e1e1a24d820bacb3b1a56c9af8ece",
+  "archiveBytes": 821966,
+  "membersSha256": "aa33821442136bf965676c5f6c6132cc7c00ad8766068346083038d66a016035"
+}

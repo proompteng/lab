@@ -1,9 +1,13 @@
 import hashlib
+import json
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
+from bayn_research.experiments.archive import materialize
 from bayn_research.experiments.layout import (
+    archived_revision,
     cohort_path,
     committed_study_bytes,
     legacy_study_relpaths,
@@ -134,7 +138,34 @@ def test_layout_helpers_match_checked_in_study_paths():
         "services/bayn/research/experiments/preregistrations/alpha50.json",
         "services/bayn/research/experiments/alpha50-preregistration.json",
     )
-    assert committed_study_bytes("HEAD", cohort_path("ALPHA-29")) == cohort_path("ALPHA-29").read_bytes()
-    assert committed_study_bytes("HEAD", protocol_path("ALPHA-34")) == protocol_path("ALPHA-34").read_bytes()
+    assert committed_study_bytes(archived_revision(), cohort_path("ALPHA-29")) == cohort_path("ALPHA-29").read_bytes()
+    assert (
+        committed_study_bytes(archived_revision(), protocol_path("ALPHA-34")) == protocol_path("ALPHA-34").read_bytes()
+    )
     with pytest.raises(ValueError, match="Invalid Bayn study identifier"):
         study_slug("../escape")
+
+
+def test_archive_is_verified_before_materialization(tmp_path):
+    name = "services/bayn/research/experiments/studies/alpha99/report.md"
+    payload = b"# Private result\n"
+    archive = tmp_path / "archive.zip"
+    with ZipFile(archive, "w") as packed:
+        packed.writestr(name, payload)
+    wire = archive.read_bytes()
+    members = {name: hashlib.sha256(payload).hexdigest()}
+    pointer = {
+        "archiveBytes": len(wire),
+        "sha256": hashlib.sha256(wire).hexdigest(),
+        "files": 1,
+        "membersSha256": hashlib.sha256(json.dumps(members, separators=(",", ":")).encode()).hexdigest(),
+    }
+    destination = tmp_path / "experiments"
+    with pytest.raises(ValueError, match="pinned inventory"):
+        materialize(archive, destination, {**pointer, "files": 2})
+    assert not destination.exists()
+
+    materialize(archive, destination, pointer)
+    assert (destination / "studies/alpha99/report.md").read_bytes() == payload
+    with pytest.raises(FileExistsError, match="new private destination"):
+        materialize(archive, destination, pointer)

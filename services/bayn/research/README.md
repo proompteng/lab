@@ -116,7 +116,7 @@ writable by job containers. Outside an AgentRun, use the default user cache or s
 Galactic S3 archive (2016-01-04 .. 2023-12-29)
   -> export-dev-cube.ts (bayn.colab-dev-cube.v1, SHA-256 MANIFEST.json)
   -> bayn_research kernels & models on Colab H100/A100/L4/G4 or Galactic 8x Blackwell GPUs
-  -> versioned experiment receipt in services/bayn/research/experiments/ledger.jsonl
+  -> verified receipt in private object storage
   -> single-shot sealed holdout check on Galactic (--develop -> --score <receipt>)
   -> compile winning deterministic strategy into services/bayn/src/strategy/<sleeve>/
 ```
@@ -222,7 +222,7 @@ catalog. Verify and review the proposal, then update the Git seed and run the on
 
 ### Reproduce ALPHA-14
 
-Start at the study revision cited in the [report](experiments/studies/alpha14/report.md).
+Start at the study revision cited in the archived ALPHA-14 report.
 On Galactic, with the read-only archive identity and the `gpu` extra installed:
 
 ```sh
@@ -259,18 +259,18 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
 
 ## Reproduce ALPHA-39 on Colab
 
-Read the [preregistration](experiments/studies/alpha39/preregistration.md) first. Use an authorized Colab bridge and
+Read the archived ALPHA-39 preregistration first. Use an authorized Colab bridge and
 the registered SIP development export and EDGAR collector. Do not use the generic multi-asset pack for this study:
 the stock-only input contains all 138 equity columns, no crypto rows, and two aligned incumbent return streams.
-The separate sealed tape is not an input. The initial [Colab conformance](experiments/studies/alpha39/colab-conformance-report.md)
-records input and encoder checks. The [development report](experiments/studies/alpha39/colab-development-report.md)
+The separate sealed tape is not an input. The initial archived Colab conformance report
+records input and encoder checks. The archived development report
 records the complete L4 fallback sweep and the no-promotion decision.
 
 1. From the Bayn service directory run
    `bun --no-install research/scripts/alpha14-inputs.ts alpha28 "$WORK/market.json.gz" "$WORK/rth.tsv"`.
    The daily export includes the exact RTX gap. The exporter requires a dev RTH output path, but ALPHA-39 does not
    read that output. Retain the registered SIP daily manifest and build the compact SEC cache as in the
-   [ALPHA-18 reproduction instructions](experiments/studies/alpha18/report.md#reproduce).
+   archived ALPHA-18 reproduction instructions.
 2. Run the following in `services/bayn/research` using a private, fresh working directory:
 
    ```sh
@@ -291,9 +291,9 @@ next-open fee, borrow, and deferral policy and compare their selected paths. No 
 
 ## Reproduce ALPHA-43 on Colab
 
-Follow the [preregistration](experiments/studies/alpha43/preregistration.md). Use a private scratch directory
+Follow the archived ALPHA-43 preregistration. Use a private scratch directory
 `$WORK`, the registered SIP daily manifest as `$WORK/daily-manifest.json`, and the cutoff-checked
-[ALPHA-18 SEC collector](experiments/studies/alpha18/report.md#reproduce) with output `$WORK/sec`.
+archived ALPHA-18 SEC collector instructions with output `$WORK/sec`.
 The exporter authenticates the development SIP inputs and omits crypto, sealed and intraday data from its output.
 Keep the market, filing and weight artifacts out of Git.
 
@@ -312,20 +312,28 @@ fresh CPCV fold paths and the stationary bootstrap require CUDA. The canonical e
 the CUDA targets with `defer_unquoted=True`. The recursive discovery and shadow allocator receipts are
 retrospective, not capital authority. Do not open the sealed holdout.
 
+## Experiment storage
+
+Store generated results in private content-addressed S3. Hash the final report bytes and verify the uploaded
+artifact by reading it back. Use the experiment ledger for structured results and shared memory for findings.
+
+[The archive pointer](experiment-archive.json) locates the historical study records, ledger, and cohort registry.
+Use the existing artifact-store connection to materialize the archive:
+
+```sh
+uv run --directory services/bayn/research python -m bayn_research.experiments.archive --fetch
+```
+
+Pass `--archive "$ARCHIVE_ZIP"` to use a predownloaded ZIP. The command verifies the ZIP and all member bytes before creating the private cache at
+`~/.cache/bayn-research/experiments`. Set `BAYN_RESEARCH_EXPERIMENTS_DIR` to use another directory outside Git.
+Research tests use the materialized archive when checking historical contracts.
+
 ## Local Validation
 
 Use `assert_strict_causality` with a time-major synthetic panel and a strategy callback that returns actual sized
 share/unit orders before the close. A fixed target weight does not prove causality: translating it into shares using
 the execution close leaks the print. Exercise dates with nonzero orders and let the verifier perturb future bars and
 the close at each decision independently. Fill prices and realized returns may change; order quantities must not.
-
-Store experiment artifacts inside `experiments/studies/<study-id>/` (see [experiments/README.md](experiments/README.md))
-with receipts as strict `ExperimentRecord` JSON (`receipt.json`, or `<phase>-receipt.json` for multi-phase studies).
-When the artifact is the checked-in Markdown report, use `artifact_sha256 binds the checked-in Markdown report.` in
-`notes`, place it beside the receipt as `report.md` (or `<phase>-report.md`), and hash its final bytes **after**
-formatting. The pytest gate validates that layout and binding. Bayn's lint gate runs the same check without research
-dependencies so a Markdown-only edit cannot leave a stale hash or stray file. The three historical ALPHA-14 auxiliary
-artifacts in `experiments/studies/alpha14/` are not experiment records; pytest checks their original byte digests instead.
 
 ```sh
 uv run --directory services/bayn/research --extra dev ruff check .

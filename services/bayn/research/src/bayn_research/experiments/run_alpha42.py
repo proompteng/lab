@@ -21,6 +21,7 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 
 from bayn_research.experiments.alpha42_eval import write_json
+from bayn_research.experiments.layout import EXPERIMENTS_DIR
 from bayn_research.models.alpha42_features import LABELS, MEMBERS, SEEDS, registration
 from bayn_research.playground.colab_runner import (
     ALLOCATION_REJECTIONS,
@@ -38,11 +39,13 @@ from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
 PACKAGE = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = Path("services/bayn/research/src")
-REGISTRATION = ROOT / "experiments" / "studies" / "alpha42" / "preregistration.json"
+REGISTRATION = EXPERIMENTS_DIR / "studies" / "alpha42" / "preregistration.json"
 SOURCES = (
     "data/alpha34_equities.py",
     "data/dev_cube.py",
     "experiments/alpha42_eval.py",
+    "experiments/layout.py",
+    "research_paths.py",
     "experiments/ledger.py",
     "experiments/ontology_bridge.py",
     "experiments/store.py",

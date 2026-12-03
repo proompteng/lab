@@ -27,14 +27,14 @@ from bayn_research.experiments.alpha36_pca import (
     risk_inputs,
     solve_paths,
 )
-from bayn_research.experiments.layout import committed_study_bytes
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_repo_path, committed_study_bytes
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.experiments.run_alpha36 import PREREGISTRATION, SOURCES
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 from bayn_research.validation.cpcv import compute_pbo
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
-REGISTRY = ROOT / "experiments/studies/alpha36/cohort.json"
+REGISTRY = EXPERIMENTS_DIR / "studies/alpha36/cohort.json"
 IDS = ("B0", "Macro V3", "ALPHA-36")
 ADMISSION = PCA_WINDOW + 1 + 43
 MICROS = 1_000_000
@@ -64,7 +64,7 @@ def _bound_source(commit: str) -> str:
         digest = sha256_file(path)
         if hashlib.sha256(_committed_bytes(commit, path)).hexdigest() != digest:
             raise ValueError(f"registered source changed after canonical replay: {path}")
-        values[path.relative_to(ROOT).as_posix()] = digest
+        values[archived_repo_path(path).relative_to(ROOT.relative_to(ROOT.parents[2])).as_posix()] = digest
     return hashlib.sha256(canonical_json_dumps(values).encode()).hexdigest()
 
 

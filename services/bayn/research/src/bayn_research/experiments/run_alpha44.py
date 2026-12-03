@@ -27,6 +27,7 @@ from bayn_research.data.alpha34_equities import DEV_END
 from bayn_research.data.alpha44 import fetch_facts, load_panel, prepare
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha44_protocol import LABELS, PRIMARY, WARMUP, registration
+from bayn_research.experiments.layout import EXPERIMENTS_DIR
 from bayn_research.experiments.run_alpha42 import LEASE_MINUTES, PAGE_BYTES, STATUS_CELL, allocate, source_commit
 from bayn_research.playground.colab_runner import (
     AUTO_ACCELERATORS,
@@ -41,13 +42,15 @@ from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
 PACKAGE = Path(__file__).resolve().parents[1]
 SRC = "services/bayn/research/src"
-REGISTRATION = ROOT / "experiments" / "studies" / "alpha44" / "preregistration.json"
+REGISTRATION = EXPERIMENTS_DIR / "studies" / "alpha44" / "preregistration.json"
 SOURCES = (
     "data/alpha34_equities.py",
     "data/alpha44.py",
     "data/dev_cube.py",
     "experiments/alpha44_protocol.py",
     "experiments/alpha44_worker.py",
+    "experiments/layout.py",
+    "research_paths.py",
     "experiments/ledger.py",
     "experiments/ontology_bridge.py",
     "experiments/store.py",

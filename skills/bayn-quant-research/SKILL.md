@@ -64,7 +64,7 @@ Do not mine a linear factor zoo or run one-variable univariate sorts. Synthesize
 
 ## 4. Mandatory 4-Layer Compounding Output (Every Run)
 
-1. **Git Codebase (`services/bayn/research/`):** Clean PyTorch/Triton GPU kernels (`kernels/`), reusable models (`models/`), self-contained per-study Python subpackages (`src/bayn_research/studies/<study-id>/`), canonical per-study artifacts (`experiments/studies/<study-id>/{preregistration.json,receipt.json,report.md,ontology-delta.json}` + appended `experiments/ledger.jsonl`), and regression unit tests (`tests/`).
-2. **Object Storage (`s3://agents-artifacts/`):** Upload canonical receipts, formal evidence, GPU checkpoints, and benchmark logs with verified SHA-256 readback.
+1. **Git:** Keep research source, tests and verified archive references in Git.
+2. **Private S3:** Store preregistrations, reports, receipts, datasets, and CUDA outputs under content-addressed keys. Verify the uploaded bytes.
 3. **Structured Experiment Ledger (`bayn-db` `public.research_experiments`):** Record verdict, cost surface, PBO/DSR, correlations, compute target, and S3 URIs (via `record_research_experiment` MCP when configured).
 4. **Memory & Ontology:** Persist durable scientific takeaways (`agents_memory` namespace `bayn-research`) and validated `auto_ontology` deltas so the next wave builds strictly on proven mechanism knowledge.

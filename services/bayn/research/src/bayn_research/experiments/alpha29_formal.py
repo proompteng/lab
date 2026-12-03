@@ -26,7 +26,7 @@ from bayn_research.experiments.alpha29_statarb import (
     Study,
     check_calendar,
 )
-from bayn_research.experiments.layout import committed_study_bytes
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, committed_study_bytes
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.experiments.run_alpha29 import SOURCES, equity_panel
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
@@ -34,7 +34,7 @@ from bayn_research.playground.evaluate import BORROW, COSTS, EMBARGO, PURGE
 from bayn_research.validation.cpcv import ANNUAL_SESSIONS
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
-REGISTRY = ROOT / "experiments" / "studies" / "alpha29" / "cohort.json"
+REGISTRY = EXPERIMENTS_DIR / "studies" / "alpha29" / "cohort.json"
 INCUMBENTS = ("B0", "Macro V3")
 SCALE = 1_000_000
 

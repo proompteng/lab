@@ -56,6 +56,8 @@ SOURCES = (
     "experiments/alpha35_eval.py",
     "experiments/alpha41_spec.py",
     "experiments/alpha41_worker.py",
+    "experiments/layout.py",
+    "research_paths.py",
     "experiments/ledger.py",
     "experiments/ontology_bridge.py",
     "experiments/store.py",
