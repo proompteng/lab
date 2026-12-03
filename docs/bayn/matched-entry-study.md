@@ -112,17 +112,20 @@ offset and full producer payload must agree. Timestamp spellings are compared as
 integer nanoseconds; one-nanosecond changes still fail. Native receipt sequence and provenance are preserved.
 Reconstructed/REST sources remain development diagnostics and cannot complete the experiment because original stream
 availability is unobserved. The full source is hash/cut/order validated and consumed before writing a report.
-Both captured-Kafka and original-capture sources retain their own independently pinned receipt and arrival contracts;
-recognizing either transport does not waive source verification, session coverage or any other completeness witness.
+Native observations need the original worker capture from the same consumer epoch. The study advances to the
+retained projection sequence and checks the next offsets of the snapshot's partitions, including untouched partitions
+at their bootstrap offsets. It records which consumer sequence reproduced each original cut. An ordinary replay poll
+can consume later arrivals from the same millisecond. Native observation checks run before those polls. A partition
+watermark that advanced beyond what the journal can prove leaves the cut unresolved. Other captured sources can
+still support diagnostics when the native frontier is unavailable.
 Candidate exclusions remain in the report; omitted entire batches fail the independent inventory gate.
 
 ### Timing and report versions
 
-Definition and report are `bayn.matched-entry-definition.v9` and `bayn.matched-entry-study.v9`. Input is v2;
-registration is v2 with the new definition hash, native millisecond timing contract and frozen profit-target lifecycle. Old input contracts and registrations are rejected.
+Definition and report are `bayn.matched-entry-definition.v10` and `bayn.matched-entry-study.v10`. Input and
+registration are v2. Freeze the new definition hash and reviewed source revision before evaluating a new study.
 Historical reports retain their original identities and must not be relabeled as prospective evidence.
-Version 9 corrects the native cycle identity comparison; it does not change entry selection, execution, costs or
-acceptance thresholds. Freeze the new definition hash and reviewed source revision before a new evaluation.
+Version 10 requires reproducible native observation cuts and records their original consumer sequences.
 
 The in-process recorder and its interval replay API have been removed. Producing new timing witnesses through that
 path is unavailable. The [market-data archive boundary](market-data-archive.md) keeps its replacement outside trading;
@@ -212,6 +215,30 @@ without a complete receipt is an incomplete attempt. The command prints only out
 Pin the raw `timing.json` hash as the matched input's `evidenceHash`, and the original native-decision file hash as
 `decisionEvidenceHash`; copy the timing fields from that verified receipt into the inline witness.
 System assessment uses `planningTraceHash` and `bindingTraceHash` in each `entryTimingSources` descriptor.
+
+## Independent SPY benchmark for v44
+
+The v44 equity observation can contain only its candidates. To recover the SPY-relative selection from an original
+arrival journal, use the benchmark exporter on a clean checkout with the pinned Node runtime.
+
+```sh
+node services/bayn/dist/research/entry-benchmark-export.js \
+  --input /private/benchmark-input.json --input-sha256 <input-hash> \
+  --arrivals /private/capture/arrivals.ndjson.gz \
+  --source-receipt /private/capture/source-receipt.json --source-receipt-sha256 <receipt-hash> \
+  --output /private/benchmark-receipt.json
+```
+
+The `bayn.jev-entry-benchmark-input.v1` file contains `replayRevision`, the verified capture's `source.json` object
+as `source`, and `decisions` in native cutoff order. Each decision entry contains the original private file's `path`
+and `sha256`. Supply the original journal of the same worker epoch. Producer-time archives and delayed SIP cannot
+establish IEX availability at that cut.
+
+The exporter verifies the original snapshot, then reconstructs a separate snapshot with SPY from the same cutoff.
+It checks the benchmark's quote, lookback trade, rolling feature, and ending bar. The receipt binds both snapshots,
+the original decision and observation hashes, and the exact consumer sequence. `momentumSymbol: null` records an
+abstention after a valid comparison. Missing evidence fails the export. Keep the receipt separate from `timing.json`
+and the original decision. It carries `UNQUALIFIED` because it covers selection only, without execution or costs.
 
 The exporter accepts verified native long, short, and abstaining decisions. A snapshot outside the required
 benchmark scope can supply native timing with `deterministicSymbol: null`. The export receipt records that

@@ -12,8 +12,8 @@ Complete the requested change, prove it at the requested boundary, and stop.
 - Prefer deletion and direct code. Future flexibility and hypothetical scale do not justify more complexity.
 - Optimize the core workflow for its users and maintainers. Extra options must improve that workflow.
 - Preserve correctness, security, accessibility, and data. Remove your temporary resources when finished.
-- Keep datasets, generated reports, logs, and experiment receipts in the owning artifact store. Commit only source,
-  reviewed configuration, and the small references needed to reproduce the work.
+- Store generated run output, including JSON, JSONL, datasets, logs, and reports, in the owning artifact store.
+  Commit only the artifact URI and SHA-256 when the repository needs a reference.
 
 ## Scope and authority
 
