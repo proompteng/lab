@@ -76,7 +76,7 @@ spec:
               readOnly: true
             - name: postgres-driver
               mountPath: /postgres-driver
-            - name: driver-tmp
+            - name: scratch
               mountPath: /tmp
       containers:
         - name: collector
@@ -144,6 +144,8 @@ spec:
             - name: ci-audit-ca
               mountPath: /etc/ci-audit-ca
               readOnly: true
+            - name: scratch
+              mountPath: /tmp
       volumes:
         - name: app
           configMap:
@@ -154,7 +156,7 @@ spec:
         - name: postgres-driver
           emptyDir:
             sizeLimit: 32Mi
-        - name: driver-tmp
+        - name: scratch
           emptyDir:
             sizeLimit: 32Mi
         - name: ci-audit-ca
