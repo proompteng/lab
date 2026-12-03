@@ -150,10 +150,10 @@ def bundle(directory: Path, *, study=ALPHA44) -> tuple[Payload, dict, list[str]]
         [
             Path(__file__),
             study.runner_path,
-            study.registration_path,
             *study.local_sources,
             *(PACKAGE / name for name in study.sources),
-        ]
+        ],
+        registration_path=study.registration_path,
     )
     members = {
         "panel.npz": (directory / "panel.npz").read_bytes(),

@@ -169,3 +169,17 @@ def test_archive_is_verified_before_materialization(tmp_path):
     assert (destination / "studies/alpha99/report.md").read_bytes() == payload
     with pytest.raises(FileExistsError, match="new private destination"):
         materialize(archive, destination, pointer)
+
+
+def test_archived_registration_is_verified_separately_from_git_source(monkeypatch, tmp_path):
+    from bayn_research.experiments import layout, run_alpha42
+
+    checkout_source = run_alpha42.ROOT / "pyproject.toml"
+    assert run_alpha42.source_commit([checkout_source], registration_path=run_alpha42.REGISTRATION)
+
+    forged = tmp_path / "studies" / "alpha42" / "preregistration.json"
+    forged.parent.mkdir(parents=True)
+    forged.write_bytes(run_alpha42.REGISTRATION.read_bytes() + b" ")
+    monkeypatch.setattr(layout, "EXPERIMENTS_DIR", tmp_path)
+    with pytest.raises(ValueError, match="Preregistration differs from the verified archive"):
+        run_alpha42.source_commit([checkout_source], registration_path=forged)

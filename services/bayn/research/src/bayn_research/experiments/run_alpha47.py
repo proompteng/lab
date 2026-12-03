@@ -66,7 +66,8 @@ def bundle(inputs, registry):
     if sha256_file(inputs / "calendar.parquet") != binding["calendar_sha256"]:
         raise ValueError("calendar witness changed after preparation")
     commit = source_commit(
-        [Path(__file__), REGISTRATION, PACKAGE / "experiments/run_alpha42.py", *(PACKAGE / p for p in WORKER_SOURCES)]
+        [Path(__file__), PACKAGE / "experiments/run_alpha42.py", *(PACKAGE / p for p in WORKER_SOURCES)],
+        registration_path=REGISTRATION,
     )
     members = {
         "panel.npz": (inputs / "panel.npz").read_bytes(),

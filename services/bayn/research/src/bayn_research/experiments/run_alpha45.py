@@ -56,10 +56,10 @@ def stage(inputs: Path, registry: Path, output: Path) -> dict:
     commit = source_commit(
         [
             Path(__file__),
-            REGISTRATION,
             PACKAGE / "experiments/alpha39_colab.py",
             *(PACKAGE / name for name in WORKER_SOURCES),
-        ]
+        ],
+        registration_path=REGISTRATION,
     )
     data = json.loads((inputs / "inputs.json").read_bytes())
     panel = inputs / "panel.npz"
