@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import {
-  extractRunnerStatusFromJobPods,
+  observeJobRunner,
   mergeAgentRunArtifacts,
   parseRunnerTerminalStatus,
   runnerStatusForAgentRunStatus,
@@ -84,13 +84,11 @@ describe('runner status extraction', () => {
       })),
     }
 
-    await expect(extractRunnerStatusFromJobPods(kube, 'agents', 'job-1', ['succeeded'])).resolves.toMatchObject({
-      status: 'succeeded',
-      threadId: 'thread-2',
+    await expect(observeJobRunner(kube, 'agents', 'job-1', ['succeeded'])).resolves.toMatchObject({
+      status: { status: 'succeeded', threadId: 'thread-2' },
     })
-    await expect(extractRunnerStatusFromJobPods(kube, 'agents', 'job-1', ['failed'])).resolves.toMatchObject({
-      status: 'failed',
-      error: 'first attempt failed',
+    await expect(observeJobRunner(kube, 'agents', 'job-1', ['failed'])).resolves.toMatchObject({
+      status: { status: 'failed', error: 'first attempt failed' },
     })
   })
 
@@ -113,7 +111,7 @@ describe('runner status extraction', () => {
         ],
       })),
     }
-    await expect(extractRunnerStatusFromJobPods(kube, 'agents', 'job')).rejects.toThrow(
+    await expect(observeJobRunner(kube, 'agents', 'job')).rejects.toThrow(
       'runner status log reference could not be resolved',
     )
   })

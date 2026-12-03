@@ -12,6 +12,7 @@ spec:
           args:
             - |
               from pathlib import Path
+              import runpy
               module = Path("/app/auto_ontology/utils/llm_invoke.py")
               source = module.read_text()
               constructor = "    client = ChatNVIDIA(\n"
@@ -20,6 +21,7 @@ spec:
               source = source.replace(constructor, constructor + "        timeout=LLM_INVOKE_TIMEOUT_S,\n")
               compile(source, str(module), "exec")
               Path("/work/llm_invoke.py").write_text(source)
+              runpy.run_path("/config/glitchtip-postgres.py", run_name="__main__")
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000
@@ -30,6 +32,9 @@ spec:
           volumeMounts:
             - name: ingestion-client
               mountPath: /work
+            - name: sql-routing
+              mountPath: /config
+              readOnly: true
       containers:
         - name: ingestion
           env:
@@ -40,6 +45,20 @@ spec:
               mountPath: /app/auto_ontology/utils/llm_invoke.py
               subPath: llm_invoke.py
               readOnly: true
+            - name: ingestion-client
+              mountPath: /app/auto_ontology/connectors/connection_string_factory.py
+              subPath: connection_string_factory.py
+              readOnly: true
+            - name: glitchtip-ca
+              mountPath: /etc/glitchtip-ca
+              readOnly: true
       volumes:
         - name: ingestion-client
           emptyDir: {sizeLimit: 1Mi}
+        - name: sql-routing
+          configMap:
+            name: auto-ontology-sql-routing
+        - name: glitchtip-ca
+          secret:
+            secretName: glitchtip-ontology-ca
+            optional: true

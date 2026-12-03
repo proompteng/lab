@@ -1,0 +1,88 @@
+{
+  "calibration_sha256": "3b74daa32e2f6aafaf475ac9f3549446b523488626c894a1841021999ea21cf0",
+  "canonical_receipt_archive": {
+    "bucket": "agents-artifacts",
+    "bytes": 1704,
+    "key": "bayn-research-results/ALPHA-77/347736eeb1e45561fba7b6766a15c27110b02deebcab00c6f2752c2a0467564d.json",
+    "sha256": "347736eeb1e45561fba7b6766a15c27110b02deebcab00c6f2752c2a0467564d"
+  },
+  "evaluation_archive": {
+    "bucket": "agents-artifacts",
+    "bytes": 15810589,
+    "key": "bayn-research-results/ALPHA-77/a3fe53bdd40da0b53f5c5290d076c71f95533ae7d403ff4335c0fede0137b1b9.tar.gz",
+    "sha256": "a3fe53bdd40da0b53f5c5290d076c71f95533ae7d403ff4335c0fede0137b1b9"
+  },
+  "exchange_sessions": {
+    "2019-01-30": {
+      "normalized_sha256": "57d1864a4fd4f752efca0d30c535e3fa5b5160af5fd390dd5e8d85af3fe98e24",
+      "observed_messages": 368366634,
+      "source_sha256": "8c97b5b13bc451c012c2466fb7e258da134dab29aa47b67fe7b0088c78e870be",
+      "split": "fit"
+    },
+    "2019-07-30": {
+      "normalized_sha256": "52bcf10f817d0dd1e86c776f9e53eea5f1641da1864ee9229cd15306bbbc49c3",
+      "observed_messages": 282229684,
+      "source_sha256": "c65784c48c28735901ae442dc00e215834218a359bc12a139ab4eec209bc2d4a",
+      "split": "fit"
+    },
+    "2019-12-30": {
+      "normalized_sha256": "8f8b03924a87d5e969341c306656479476a067dbe68c3fb09871661efe8dd056",
+      "observed_messages": 268744780,
+      "source_sha256": "ef03df46a27e6bda4dead017f84c2e3979df7211f02c7868b51d53fceb99c689",
+      "split": "fit"
+    },
+    "2020-01-30": {
+      "normalized_sha256": "cd5441fd8f29195afc4f2d9d3be6aaf224bf9dfb323c64b0744497849a2c6fbb",
+      "observed_messages": 423285709,
+      "source_sha256": "8f5399155242f8d84338c36fdd78a47c0b0aa3df5707829b20c5158c258364c6",
+      "split": "calibrate"
+    },
+    "2021-07-13": {
+      "independent_execution_sha256": "2863862c34cf7efd5d973fe67a68a45fed5c90c0a1fddcf6e0c47d780ad42b81",
+      "normalized_sha256": "87b05b8ae9dbb7ca4e2d73be891b8dd0a09e01815274034210cb300c47fe4171",
+      "observed_messages": 459781103,
+      "source_sha256": "b39b72621a8bc3ff92601701e0e9bd93afbdf30fea2fd68cdbe83c6b0bfb8ccd",
+      "split": "development_evaluation"
+    },
+    "2021-08-13": {
+      "independent_execution_sha256": "63e1c1a313e2bdca9121928624e31bc0a59fb970ebd86b204d6dd5ceef5494ed",
+      "normalized_sha256": "d809629b3eb91d23184e673f160b46ccf1ad36881cbe3d009b7aeed2b3f747ab",
+      "observed_messages": 367986583,
+      "source_sha256": "64f4f1b076164ee72971d87fb548ae73cb924e2e45a73de059cc77328bcde4e7",
+      "split": "development_evaluation"
+    }
+  },
+  "experiment": "ALPHA-77",
+  "forward_paper": "INELIGIBLE",
+  "frozen_inputs_archive": {
+    "bucket": "agents-artifacts",
+    "bytes": 17390304,
+    "key": "bayn-research-results/ALPHA-77/e2ba2ae0f1dfb646c7e2f0e830fb4c2c020d29de8a4731e97e674cde7d31614d.tar.gz",
+    "sha256": "e2ba2ae0f1dfb646c7e2f0e830fb4c2c020d29de8a4731e97e674cde7d31614d"
+  },
+  "frozen_model_sha256": "3d9464d44182521b404da55e66178a57b617986f72034da5ea8ceed7016a8c65",
+  "full_evaluation_sha256": "cf65c58a59feea9d31d6874b3f4d21e8a499ca2b13efaf4d26af1f1fae73e628",
+  "posthoc_fixed_trade_cost_bounds": {
+    "artifact": {
+      "bucket": "agents-artifacts",
+      "bytes": 21184,
+      "key": "bayn-research-results/ALPHA-77/aa58786eb7c86ac745e8e19534269ba754bfd856f1048e2f1b299db2735867fc.tar.gz",
+      "sha256": "aa58786eb7c86ac745e8e19534269ba754bfd856f1048e2f1b299db2735867fc"
+    },
+    "closed_trades": 683,
+    "hindsight_best_at_least_40_trades_5bp_per_side_usd": {
+      "2021-07-13": "-28.049530",
+      "2021-08-13": "-31.554085"
+    },
+    "local_independent_check": "MATCHED_BOTH_DATES",
+    "new_jev_calls": 0,
+    "optimistic_best_prices_net_2bp_per_side_usd": "-332.424616",
+    "optimistic_best_prices_net_5bp_per_side_usd": "-1072.051540",
+    "scope": "Conditions on the resolved signed-flow trades from the original 5 bp stress with fixed symbols, times and share counts. Each session had one unpriced exit. The price bound assumes a bid entry and ask exit without queue constraints. The hindsight subset uses observed ask entries and bid exits.",
+    "sealed_looks": 0,
+    "touch_net_before_friction_usd": "-132.550000"
+  },
+  "schema": "bayn.research.alpha77-evidence.v1",
+  "sealed_looks": 0,
+  "source_commit": "a06c0961158e8baf64ded547d5cb1cef173c359a"
+}

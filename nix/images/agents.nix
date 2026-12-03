@@ -240,8 +240,10 @@ let
       ps.pyarrow
       ps.pydantic
       ps.tenacity
-    ]
+    ] ++ runnerTools.baynResearchPackages ps
   );
+
+  runnerUv = runnerTools.baynUv { inherit repoRoot; python = runnerPython; };
 
   natsCliVersion = "0.4.0";
   natsCliArch =
@@ -319,12 +321,12 @@ let
 
   runnerSourcePaths = [
     "packages/codex"
+    "packages/otel"
     "services/agents/package.json"
     "services/agents/scripts/codex"
     "services/agents/scripts/codex-config-container.toml"
     "services/agents/scripts/apply_patch.py"
-    "services/agents/src/auto-ontology-mcp/config.ts"
-    "services/agents/src/auto-ontology-mcp/contract.ts"
+    "services/agents/src/auto-ontology-mcp"
     "services/agents/src/colab-mcp/bridge.ts"
     "services/agents/src/colab-mcp/config.ts"
     "services/agents/src/memory-mcp/config.ts"
@@ -376,6 +378,7 @@ let
   runnerBuildCommands = [
     "patchShebangs --build node_modules"
     "bun --cwd=packages/codex run build"
+    "bun --cwd=packages/otel run build"
     ''mkdir -p "$TMPDIR/agents-runner"''
     ''bun build services/agents/scripts/codex/agent-runner.ts --target bun --outfile "$TMPDIR/agents-runner/agent-runner.js"''
     ''bun build services/agents/scripts/codex/auto-ontology-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/auto-ontology-mcp-bridge.js"''
@@ -494,6 +497,14 @@ let
     "$out/usr/bin/env" --version >/dev/null
   '';
 
+  # uv-managed Python and other manylinux executables request the FHS glibc interpreter.
+  runnerDynamicLinker = pkgs.stdenv.cc.bintools.dynamicLinker;
+  runnerLinkerDir = if pkgs.stdenv.hostPlatform.isx86_64 then "lib64" else "lib";
+  runnerInterpreterCompat = pkgs.runCommand "agentrun-interpreter-compat" { } ''
+    mkdir -p "$out/${runnerLinkerDir}"
+    ln -s ${runnerDynamicLinker} "$out/${runnerLinkerDir}/${builtins.baseNameOf runnerDynamicLinker}"
+  '';
+
   runnerIdentity = pkgs.runCommand "agentrun-fixture-identity" { } ''
     mkdir -p "$out/etc"
     printf 'root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:Disposable fixture:/tmp:/bin/sh\n' > "$out/etc/passwd"
@@ -527,6 +538,7 @@ let
   runnerRuntimeContents = runnerTools.contents ++ [
     runnerAcceptance
     agentsShellInterpreterCompat
+    runnerInterpreterCompat
     runnerIdentity
     applyPatch
     bun
@@ -542,7 +554,7 @@ let
     pkgs.git
     pkgs.jq
     pkgs.openssh
-    pkgs.uv
+    runnerUv
     runnerPython
   ];
 
@@ -713,6 +725,7 @@ let
       command = [ "bash" ];
       workingDir = "/workspace";
       extraContents = runnerRuntimeContents;
+      runtimePathPrefix = [ "/usr/local/bin" ];
       env = [
         "WORKSPACE=/workspace"
         "WORKTREE=/workspace/lab"
@@ -731,6 +744,7 @@ let
         "FONTCONFIG_FILE=${runnerTools.fontConfig}"
         "CC=${pkgs.stdenv.cc}/bin/cc"
         "CXX=${pkgs.stdenv.cc}/bin/c++"
+        "LD_LIBRARY_PATH=${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ]}"
       ];
     };
 
@@ -845,6 +859,7 @@ in
   };
 
   "agents-codex-runner-image" = mkRunnerImage;
+  "agentrun-bayn-uv" = runnerUv;
   "agents-smoke-runner-image" = mkSmokeRunnerImage;
   "ofz-fixture-tools" = import ./ofz-fixture-tools.nix { inherit pkgs lib runnerTools; };
 }

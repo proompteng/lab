@@ -51,6 +51,10 @@
           "type": "string",
           "pattern": "^(|https?://[^\\s]+)$",
           "description": "Optional OTLP/HTTP protobuf base URL. Leave empty to disable AgentRun lifecycle trace export."
+        },
+        "runnerTracingEnabled": {
+          "type": "boolean",
+          "description": "Also forward the OTLP endpoint to standard Codex Job runners for trajectory tracing."
         }
       },
       "additionalProperties": false
@@ -430,6 +434,20 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 1 },
+        "namespaces": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63 },
+          "uniqueItems": true
+        },
+        "researchWriterSecretRef": {
+          "type": ["object", "null"],
+          "properties": {
+            "name": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" },
+            "key": { "type": "string", "pattern": "^[-._a-zA-Z0-9]+$" }
+          },
+          "required": ["name", "key"],
+          "additionalProperties": false
+        },
         "egress": { "type": "array", "items": { "type": "object" } },
         "runnerEgress": { "type": "array", "items": { "type": "object" } },
         "resources": { "type": "object" }
@@ -442,6 +460,8 @@
         "enabled": { "type": "boolean" },
         "quotaProject": { "type": "string", "minLength": 1 },
         "maxConcurrentRuntimes": { "type": "integer", "minimum": 1 },
+        "createRuntimePerMinute": { "type": "integer", "minimum": 1, "maximum": 1000 },
+        "executeCodePerMinute": { "type": "integer", "minimum": 1, "maximum": 10000 },
         "resources": {
           "type": "object",
           "properties": {

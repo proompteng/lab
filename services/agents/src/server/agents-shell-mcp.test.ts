@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream'
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import type { Tool } from '@modelcontextprotocol/sdk/types.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -26,6 +27,7 @@ import {
 } from './agents-shell-mcp'
 
 const tempRoots: string[] = []
+const connectedTransports = new Set<InMemoryTransport>()
 
 const collectTypeScriptFiles = (root: string): string[] => {
   const files: string[] = []
@@ -95,58 +97,47 @@ const connectServer = async (config: AgentsShellConfig, auth = makeAuth(), runne
   const server = createAgentsShellServer(config, runner, auth)
   const client = new Client({ name: 'agents-shell-test', version: '0.0.0' })
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  connectedTransports.add(clientTransport)
+  const close = async () => {
+    await client.close()
+    connectedTransports.delete(clientTransport)
+  }
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)])
-  return { client, server, clientTransport, serverTransport }
+  return { client, close }
 }
 
-const listToolsOnWire = async (config: AgentsShellConfig, auth = makeAuth()) => {
-  const runner = new AgentsShellRunner(config)
-  const server = createAgentsShellServer(config, runner, auth)
+type WireTool = Tool & { securitySchemes?: unknown }
+
+const listToolsOnWire = async (config: AgentsShellConfig) => {
+  const server = createAgentsShellServer(config, new AgentsShellRunner(config), makeAuth())
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  connectedTransports.add(clientTransport)
   await server.connect(serverTransport)
 
-  const response = await new Promise<{
-    result?: {
-      tools?: Array<{
-        name?: string
-        description?: string
-        inputSchema?: Record<string, unknown>
-        outputSchema?: Record<string, unknown>
-        securitySchemes?: unknown
-        _meta?: Record<string, unknown>
-      }>
-    }
-  }>((resolve, reject) => {
+  return await new Promise<WireTool[]>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('timed out waiting for tools/list response')), 1000)
     clientTransport.onmessage = (message) => {
       clearTimeout(timeout)
-      resolve(
-        message as {
-          result?: {
-            tools?: Array<{
-              name?: string
-              description?: string
-              inputSchema?: Record<string, unknown>
-              outputSchema?: Record<string, unknown>
-              securitySchemes?: unknown
-              _meta?: Record<string, unknown>
-            }>
-          }
-        },
-      )
+      const tools = (message as { result?: { tools?: WireTool[] } }).result?.tools
+      if (tools) resolve(tools)
+      else reject(new Error('tools/list did not return a tool catalog'))
     }
-    void clientTransport.send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    void clientTransport.send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }).catch((error) => {
+      clearTimeout(timeout)
+      reject(error)
+    })
   })
-
-  await clientTransport.close()
-  await serverTransport.close()
-  await server.close()
-  return response.result?.tools ?? []
 }
 
-afterEach(() => {
-  for (const root of tempRoots.splice(0)) {
-    rmSync(root, { recursive: true, force: true })
+afterEach(async () => {
+  try {
+    // Closing either in-memory endpoint closes its peer as well.
+    await Promise.all([...connectedTransports].map((transport) => transport.close()))
+  } finally {
+    connectedTransports.clear()
+    for (const root of tempRoots.splice(0)) {
+      rmSync(root, { recursive: true, force: true })
+    }
   }
 })
 
@@ -312,7 +303,7 @@ describe('agents-shell MCP tools', () => {
     const config = makeConfig()
     const runner = new AgentsShellRunner(config)
     const processCall = vi.spyOn(runner, 'runProcess')
-    const { client, server } = await connectServer(config, makeAuth(['agents-shell.read']), runner)
+    const { client } = await connectServer(config, makeAuth(['agents-shell.read']), runner)
     try {
       for (const args of [
         { node: 'altra', operation: 'power_cycle' },
@@ -328,17 +319,14 @@ describe('agents-shell MCP tools', () => {
     } finally {
       processCall.mockRestore()
       runner.shutdown()
-      await client.close()
-      await server.close()
     }
   })
 
   it('lists focused tools with annotations and OAuth metadata', async () => {
     const config = makeConfig()
-    const { client, server, clientTransport, serverTransport } = await connectServer(config)
-
-    const tools = await client.listTools()
-    expect(tools.tools.map((tool) => tool.name).sort()).toEqual(
+    const tools = await listToolsOnWire(config)
+    expect(Buffer.byteLength(JSON.stringify({ tools }))).toBeLessThan(45_000)
+    expect(tools.map((tool) => tool.name).sort()).toEqual(
       [
         'repo_session_open',
         'repo_session_status',
@@ -381,7 +369,7 @@ describe('agents-shell MCP tools', () => {
       ].sort(),
     )
 
-    const search = tools.tools.find((tool) => tool.name === 'search')
+    const search = tools.find((tool) => tool.name === 'search')
     expect(search?.annotations?.readOnlyHint).toBe(true)
     expect(search?._meta).toMatchObject({
       securitySchemes: linkedOauthScheme,
@@ -391,18 +379,18 @@ describe('agents-shell MCP tools', () => {
       'openai/toolInvocation/invoked': 'Tool complete',
     })
 
-    const shellRun = tools.tools.find((tool) => tool.name === 'exec')
+    const shellRun = tools.find((tool) => tool.name === 'exec')
     expect(shellRun?.annotations?.destructiveHint).toBe(false)
     expect(shellRun?.annotations?.openWorldHint).toBe(true)
 
-    const applyPatch = tools.tools.find((tool) => tool.name === 'apply_patch')
+    const applyPatch = tools.find((tool) => tool.name === 'apply_patch')
     expect(applyPatch?.annotations?.readOnlyHint).toBe(false)
     expect(applyPatch?.annotations?.destructiveHint).toBe(false)
     expect(applyPatch?._meta).toMatchObject({
       securitySchemes: linkedOauthScheme,
     })
 
-    const git = tools.tools.find((tool) => tool.name === 'git')
+    const git = tools.find((tool) => tool.name === 'git')
     expect(git?.annotations?.readOnlyHint).toBe(true)
     expect(git?.annotations?.destructiveHint).toBe(false)
     expect(git?.annotations?.openWorldHint).toBe(true)
@@ -410,13 +398,13 @@ describe('agents-shell MCP tools', () => {
       securitySchemes: linkedOauthScheme,
     })
 
-    const gitWrite = tools.tools.find((tool) => tool.name === 'git_write')
+    const gitWrite = tools.find((tool) => tool.name === 'git_write')
     expect(gitWrite?.annotations?.destructiveHint).toBe(true)
     expect(gitWrite?._meta).toMatchObject({
       securitySchemes: linkedOauthScheme,
     })
 
-    const kubectl = tools.tools.find((tool) => tool.name === 'kubectl')
+    const kubectl = tools.find((tool) => tool.name === 'kubectl')
     expect(kubectl?.annotations?.readOnlyHint).toBe(true)
     expect(kubectl?.annotations?.destructiveHint).toBe(false)
     expect(kubectl?.annotations?.openWorldHint).toBe(true)
@@ -424,7 +412,7 @@ describe('agents-shell MCP tools', () => {
       securitySchemes: linkedOauthScheme,
     })
 
-    const kubectlAdmin = tools.tools.find((tool) => tool.name === 'kubectl_admin')
+    const kubectlAdmin = tools.find((tool) => tool.name === 'kubectl_admin')
     expect(kubectlAdmin?.annotations?.destructiveHint).toBe(true)
     expect(kubectlAdmin?.annotations?.openWorldHint).toBe(true)
     expect(kubectlAdmin?._meta).toMatchObject({
@@ -432,56 +420,36 @@ describe('agents-shell MCP tools', () => {
     })
 
     for (const name of ['infrastructure', 'bmc']) {
-      const tool = tools.tools.find((candidate) => candidate.name === name)
+      const tool = tools.find((candidate) => candidate.name === name)
       expect(tool?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false, openWorldHint: true })
       expect(tool?._meta).toMatchObject({ securitySchemes: linkedOauthScheme })
     }
 
-    const agentStart = tools.tools.find((tool) => tool.name === 'create_agent_run')
+    const agentStart = tools.find((tool) => tool.name === 'create_agent_run')
     expect(agentStart?.annotations?.destructiveHint).toBe(false)
     expect(agentStart?.annotations?.openWorldHint).toBe(true)
     expect(agentStart?._meta).toMatchObject({
       securitySchemes: linkedOauthScheme,
     })
 
-    await clientTransport.close()
-    await serverTransport.close()
-    await client.close()
-    await server.close()
+    expect(search?.securitySchemes).toEqual(linkedOauthScheme)
+    expect(search?.inputSchema?.$schema).toBeUndefined()
+    expect(search?.inputSchema?.additionalProperties).toBe(false)
 
-    const rawTools = await listToolsOnWire(config)
-    expect(Buffer.byteLength(JSON.stringify({ tools: rawTools }))).toBeLessThan(45_000)
-
-    const rawSearch = rawTools.find((tool) => tool.name === 'search')
-    expect(rawSearch?.securitySchemes).toEqual(linkedOauthScheme)
-    expect(rawSearch?._meta).toMatchObject({
-      securitySchemes: linkedOauthScheme,
-      ui: { visibility: ['model'] },
-      'openai/visibility': 'public',
-      'openai/toolInvocation/invoking': 'Running tool',
-      'openai/toolInvocation/invoked': 'Tool complete',
-    })
-    expect(rawSearch?.inputSchema?.$schema).toBeUndefined()
-    expect(rawSearch?.inputSchema?.additionalProperties).toBe(false)
-
-    const rawShellRun = rawTools.find((tool) => tool.name === 'exec')
-    expect(rawShellRun).toBeDefined()
-    const rawShellRunInputProperties = rawShellRun?.inputSchema?.properties as Record<string, Record<string, unknown>>
-    expect(rawShellRunInputProperties.timeoutSeconds.maximum).toBeUndefined()
-    expect(rawShellRunInputProperties.maxBytes.maximum).toBe(1_048_576)
-    expect(rawShellRun?.inputSchema?.required).toContain('sessionId')
-    expect(rawShellRunInputProperties.timeoutSeconds.description).toBe(
-      'Timeout in seconds. Default: 60. Server cap: 1800.',
-    )
-    expect(rawShellRunInputProperties.maxBytes.description).toBe(
+    expect(shellRun).toBeDefined()
+    const shellInput = shellRun?.inputSchema.properties as Record<string, Record<string, unknown>>
+    expect(shellInput.timeoutSeconds.maximum).toBeUndefined()
+    expect(shellInput.maxBytes.maximum).toBe(1_048_576)
+    expect(shellRun?.inputSchema?.required).toContain('sessionId')
+    expect(shellInput.timeoutSeconds.description).toBe('Timeout in seconds. Default: 60. Server cap: 1800.')
+    expect(shellInput.maxBytes.description).toBe(
       'Total serialized MCP reply budget, including metadata and both streams. Default: 20000.',
     )
 
-    const rawKubectl = rawTools.find((tool) => tool.name === 'kubectl')
-    expect(rawKubectl?.securitySchemes).toEqual(linkedOauthScheme)
-    expect(rawKubectl?.inputSchema?.additionalProperties).toBe(false)
+    expect(kubectl?.securitySchemes).toEqual(linkedOauthScheme)
+    expect(kubectl?.inputSchema?.additionalProperties).toBe(false)
 
-    for (const tool of rawTools) {
+    for (const tool of tools) {
       expect(tool.description?.length ?? 0).toBeLessThanOrEqual(140)
       expect(tool.outputSchema).toBeUndefined()
       expect(tool.securitySchemes).toEqual(linkedOauthScheme)
@@ -513,7 +481,7 @@ describe('agents-shell MCP tools', () => {
 
   it('lists tools before OAuth but challenges protected tool calls', async () => {
     const config = makeConfig()
-    const { client, server, clientTransport, serverTransport } = await connectServer(config, makeAuth([]))
+    const { client } = await connectServer(config, makeAuth([]))
 
     const tools = await client.listTools()
     expect(tools.tools.some((tool) => tool.name === 'exec')).toBe(true)
@@ -526,11 +494,6 @@ describe('agents-shell MCP tools', () => {
     expect(result._meta?.['mcp/www_authenticate']).toEqual([
       'Bearer resource_metadata="https://agents-shell.example.test/.well-known/oauth-protected-resource", error="insufficient_scope", error_description="The requested agents-shell tool requires additional OAuth scopes."',
     ])
-
-    await clientTransport.close()
-    await serverTransport.close()
-    await client.close()
-    await server.close()
   })
 
   it('drains process output delivered after the child exit event', async () => {
@@ -599,7 +562,7 @@ printf '%s\\n' "$@"
     const previousPath = process.env.PATH
     process.env.PATH = `${bin}:${previousPath ?? ''}`
 
-    const { client, server, clientTransport, serverTransport } = await connectServer(config, makeAuth(), runner)
+    const { client } = await connectServer(config, makeAuth(), runner)
 
     try {
       const startedAt = Date.now()
@@ -623,11 +586,6 @@ printf '%s\\n' "$@"
       expect(content.stdout).toContain('fetched origin main')
       expect(elapsedMs).toBeLessThan(2_000)
     } finally {
-      await clientTransport.close()
-      await serverTransport.close()
-      await client.close()
-      await server.close()
-
       if (previousPath == null) {
         delete process.env.PATH
       } else {
@@ -640,7 +598,7 @@ printf '%s\\n' "$@"
     const config = makeConfig()
     initializeRepoFixture(config)
     writeFileSync(join(config.workspaceRoot, 'hello.txt'), 'hello from agents-shell\n')
-    const { client, server, clientTransport, serverTransport } = await connectServer(config)
+    const { client } = await connectServer(config)
 
     const opened = await client.callTool({ name: 'repo_session_open', arguments: { name: 'patch-escape-test' } })
     const sessionId = (opened.structuredContent as { sessionId: string }).sessionId
@@ -661,42 +619,32 @@ printf '%s\\n' "$@"
     const blockedContent = blocked.content as Array<{ type: string; text?: string }>
     expect(blockedContent[0]?.type).toBe('text')
     expect(blockedContent[0]?.text ?? '').toContain('patch path must stay under workspace')
-
-    await clientTransport.close()
-    await serverTransport.close()
-    await client.close()
-    await server.close()
   })
 
   it('inspects branches through the read-only tool without creating or deleting refs', async () => {
     const config = makeConfig()
     initializeRepoFixture(config)
     const repo = join(config.workspaceRoot, 'lab')
-    const { client, server } = await connectServer(config, makeAuth(['agents-shell.read']))
-    try {
-      for (const args of [
-        ['branch', '--all'],
-        ['branch', '--no-merged', 'origin/main'],
-        ['branch', 'unrequested-branch'],
-      ]) {
-        const result = await client.callTool({ name: 'git', arguments: { cwd: repo, args } })
-        expect(result.isError).not.toBe(true)
-        expect(result.structuredContent).toMatchObject({ ok: true, exitCode: 0 })
-      }
-      const denied = await client.callTool({
-        name: 'git',
-        arguments: { cwd: repo, args: ['branch', '--list', '-D', 'main'] },
-      })
-      expect(denied.isError).toBe(true)
-      expect(
-        execFileSync('git', ['-C', repo, 'for-each-ref', '--format=%(refname)', 'refs/heads'], {
-          encoding: 'utf8',
-        }).trim(),
-      ).toBe('refs/heads/main')
-    } finally {
-      await client.close()
-      await server.close()
+    const { client } = await connectServer(config, makeAuth(['agents-shell.read']))
+    for (const args of [
+      ['branch', '--all'],
+      ['branch', '--no-merged', 'origin/main'],
+      ['branch', 'unrequested-branch'],
+    ]) {
+      const result = await client.callTool({ name: 'git', arguments: { cwd: repo, args } })
+      expect(result.isError).not.toBe(true)
+      expect(result.structuredContent).toMatchObject({ ok: true, exitCode: 0 })
     }
+    const denied = await client.callTool({
+      name: 'git',
+      arguments: { cwd: repo, args: ['branch', '--list', '-D', 'main'] },
+    })
+    expect(denied.isError).toBe(true)
+    expect(
+      execFileSync('git', ['-C', repo, 'for-each-ref', '--format=%(refname)', 'refs/heads'], {
+        encoding: 'utf8',
+      }).trim(),
+    ).toBe('refs/heads/main')
   })
 
   it('requires an owned session for configured Git remote helpers', async () => {
@@ -733,132 +681,116 @@ process.exit(result.status ?? 1)
       { ...auth, subject: 'user-2', payload: { ...auth.payload, sub: 'user-2' } },
       runner,
     )
-    try {
-      for (const remote of ['origin', 'https://safe.example/repo']) {
-        const result = await inspector.client.callTool({
-          name: 'git',
-          arguments: { sessionId: session.sessionId, args: ['ls-remote', remote] },
-        })
-        expect(result.isError).toBe(true)
-        expect(JSON.stringify(result.content)).toContain('git_write')
-        expect(existsSync(marker)).toBe(false)
-      }
-      const missingSession = await inspector.client.callTool({
-        name: 'git_write',
-        arguments: { args: ['ls-remote', 'origin'] },
+    for (const remote of ['origin', 'https://safe.example/repo']) {
+      const result = await inspector.client.callTool({
+        name: 'git',
+        arguments: { sessionId: session.sessionId, args: ['ls-remote', remote] },
       })
-      expect(missingSession.isError).toBe(true)
+      expect(result.isError).toBe(true)
+      expect(JSON.stringify(result.content)).toContain('git_write')
       expect(existsSync(marker)).toBe(false)
-      const denied = await foreign.client.callTool({
-        name: 'git_write',
-        arguments: { sessionId: session.sessionId, args: ['ls-remote', 'origin'] },
-      })
-      expect(denied.isError).toBe(true)
-      expect(existsSync(marker)).toBe(false)
-      const allowed = await writer.client.callTool({
-        name: 'git_write',
-        arguments: { sessionId: session.sessionId, args: ['ls-remote', 'origin'] },
-      })
-      expect(allowed.isError).not.toBe(true)
-      expect(allowed.structuredContent).toMatchObject({ ok: true, taskId: session.sessionId })
-      expect((allowed.structuredContent as { stdout: string }).stdout).toContain('refs/heads/main')
-      expect(existsSync(marker)).toBe(true)
-    } finally {
-      for (const connection of [inspector, writer, foreign]) {
-        await connection.clientTransport.close()
-        await connection.serverTransport.close()
-        await connection.client.close()
-        await connection.server.close()
-      }
     }
+    const missingSession = await inspector.client.callTool({
+      name: 'git_write',
+      arguments: { args: ['ls-remote', 'origin'] },
+    })
+    expect(missingSession.isError).toBe(true)
+    expect(existsSync(marker)).toBe(false)
+    const denied = await foreign.client.callTool({
+      name: 'git_write',
+      arguments: { sessionId: session.sessionId, args: ['ls-remote', 'origin'] },
+    })
+    expect(denied.isError).toBe(true)
+    expect(existsSync(marker)).toBe(false)
+    const allowed = await writer.client.callTool({
+      name: 'git_write',
+      arguments: { sessionId: session.sessionId, args: ['ls-remote', 'origin'] },
+    })
+    expect(allowed.isError).not.toBe(true)
+    expect(allowed.structuredContent).toMatchObject({ ok: true, taskId: session.sessionId })
+    expect((allowed.structuredContent as { stdout: string }).stdout).toContain('refs/heads/main')
+    expect(existsSync(marker)).toBe(true)
   })
 
   it('opens an isolated repo session and routes repo tools through its worktree', async () => {
     const config = makeConfig()
     const baseSha = initializeRepoFixture(config)
-    const { client, server, clientTransport, serverTransport } = await connectServer(config)
+    const { client } = await connectServer(config)
 
-    try {
-      const opened = await client.callTool({
-        name: 'repo_session_open',
-        arguments: { name: 'session-test' },
-      })
+    const opened = await client.callTool({
+      name: 'repo_session_open',
+      arguments: { name: 'session-test' },
+    })
 
-      expect(opened.isError).not.toBe(true)
-      const session = opened.structuredContent as {
-        sessionId: string
-        branch: string
-        baseBranch: string
-        baseSha: string
-        headSha: string
-        worktree: string
-        dirty: boolean
-        ahead: number
-        behind: number
-      }
-      expect(opened.structuredContent).toMatchObject({ taskId: session.sessionId })
-      expect(session.sessionId).toMatch(/^repo-session-test-[0-9a-f]{8}$/)
-      expect(session.branch).toMatch(/^codex\/session-test-[0-9a-f]{8}$/)
-      expect(session.baseBranch).toBe('main')
-      expect(session.baseSha).toBe(baseSha)
-      expect(session.headSha).toBe(baseSha)
-      expect(session.dirty).toBe(false)
-      expect(session.ahead).toBe(0)
-      expect(session.behind).toBe(0)
-      expect(session.worktree).toContain(join('worktrees', 'lab', 'session-test-'))
-
-      const write = await client.callTool({
-        name: 'exec',
-        arguments: {
-          requestKey: crypto.randomUUID(),
-          sessionId: session.sessionId,
-          command: "printf '%s\\n' session-data > session.txt",
-        },
-      })
-      expect(write.isError).not.toBe(true)
-
-      const read = await client.callTool({
-        name: 'read_file',
-        arguments: { sessionId: session.sessionId, path: 'session.txt' },
-      })
-      expect((read.structuredContent as { content?: string }).content).toBe('session-data\n')
-
-      const gitStatus = await client.callTool({
-        name: 'git',
-        arguments: { sessionId: session.sessionId, args: ['status', '--short'] },
-      })
-      expect((gitStatus.structuredContent as { stdout?: string }).stdout).toContain('?? session.txt')
-
-      const status = await client.callTool({
-        name: 'repo_session_status',
-        arguments: { sessionId: session.sessionId },
-      })
-      expect((status.structuredContent as { dirty?: boolean }).dirty).toBe(true)
-
-      const blockedClose = await client.callTool({
-        name: 'repo_session_close',
-        arguments: { sessionId: session.sessionId },
-      })
-      expect(blockedClose.isError).toBe(true)
-      expect(JSON.stringify(blockedClose.content)).toContain('uncommitted changes')
-
-      const cleanupArgs = { requestKey: 'cleanup', sessionId: session.sessionId, command: 'rm session.txt' }
-      const cleaned = await client.callTool({ name: 'exec', arguments: cleanupArgs })
-      const closed = await client.callTool({
-        name: 'repo_session_close',
-        arguments: { sessionId: session.sessionId },
-      })
-      expect(closed.isError).not.toBe(true)
-      expect((closed.structuredContent as { closedAt?: string }).closedAt).toEqual(expect.any(String))
-      const replay = await client.callTool({ name: 'exec', arguments: cleanupArgs })
-      expect(replay.isError).not.toBe(true)
-      expect(replay.structuredContent).toEqual(cleaned.structuredContent)
-    } finally {
-      await clientTransport.close()
-      await serverTransport.close()
-      await client.close()
-      await server.close()
+    expect(opened.isError).not.toBe(true)
+    const session = opened.structuredContent as {
+      sessionId: string
+      branch: string
+      baseBranch: string
+      baseSha: string
+      headSha: string
+      worktree: string
+      dirty: boolean
+      ahead: number
+      behind: number
     }
+    expect(opened.structuredContent).toMatchObject({ taskId: session.sessionId })
+    expect(session.sessionId).toMatch(/^repo-session-test-[0-9a-f]{8}$/)
+    expect(session.branch).toMatch(/^codex\/session-test-[0-9a-f]{8}$/)
+    expect(session.baseBranch).toBe('main')
+    expect(session.baseSha).toBe(baseSha)
+    expect(session.headSha).toBe(baseSha)
+    expect(session.dirty).toBe(false)
+    expect(session.ahead).toBe(0)
+    expect(session.behind).toBe(0)
+    expect(session.worktree).toContain(join('worktrees', 'lab', 'session-test-'))
+
+    const write = await client.callTool({
+      name: 'exec',
+      arguments: {
+        requestKey: crypto.randomUUID(),
+        sessionId: session.sessionId,
+        command: "printf '%s\\n' session-data > session.txt",
+      },
+    })
+    expect(write.isError).not.toBe(true)
+
+    const read = await client.callTool({
+      name: 'read_file',
+      arguments: { sessionId: session.sessionId, path: 'session.txt' },
+    })
+    expect((read.structuredContent as { content?: string }).content).toBe('session-data\n')
+
+    const gitStatus = await client.callTool({
+      name: 'git',
+      arguments: { sessionId: session.sessionId, args: ['status', '--short'] },
+    })
+    expect((gitStatus.structuredContent as { stdout?: string }).stdout).toContain('?? session.txt')
+
+    const status = await client.callTool({
+      name: 'repo_session_status',
+      arguments: { sessionId: session.sessionId },
+    })
+    expect((status.structuredContent as { dirty?: boolean }).dirty).toBe(true)
+
+    const blockedClose = await client.callTool({
+      name: 'repo_session_close',
+      arguments: { sessionId: session.sessionId },
+    })
+    expect(blockedClose.isError).toBe(true)
+    expect(JSON.stringify(blockedClose.content)).toContain('uncommitted changes')
+
+    const cleanupArgs = { requestKey: 'cleanup', sessionId: session.sessionId, command: 'rm session.txt' }
+    const cleaned = await client.callTool({ name: 'exec', arguments: cleanupArgs })
+    const closed = await client.callTool({
+      name: 'repo_session_close',
+      arguments: { sessionId: session.sessionId },
+    })
+    expect(closed.isError).not.toBe(true)
+    expect((closed.structuredContent as { closedAt?: string }).closedAt).toEqual(expect.any(String))
+    const replay = await client.callTool({ name: 'exec', arguments: cleanupArgs })
+    expect(replay.isError).not.toBe(true)
+    expect(replay.structuredContent).toEqual(cleaned.structuredContent)
   })
 
   it('restores repo sessions after the agents-shell runner restarts', async () => {
@@ -877,83 +809,66 @@ process.exit(result.status ?? 1)
       expect(sessionId).not.toBe('')
       expect(session.baseSha).toBe(baseSha)
     } finally {
-      await first.clientTransport.close()
-      await first.serverTransport.close()
-      await first.client.close()
-      await first.server.close()
+      await first.close()
     }
 
     const second = await connectServer(config)
-    try {
-      const status = await second.client.callTool({
-        name: 'repo_session_status',
-        arguments: { sessionId },
-      })
-      expect(status.isError).not.toBe(true)
-      expect(status.structuredContent as { sessionId?: string; baseSha?: string }).toMatchObject({
-        sessionId,
-        baseSha,
-      })
+    const status = await second.client.callTool({
+      name: 'repo_session_status',
+      arguments: { sessionId },
+    })
+    expect(status.isError).not.toBe(true)
+    expect(status.structuredContent as { sessionId?: string; baseSha?: string }).toMatchObject({
+      sessionId,
+      baseSha,
+    })
 
-      const closed = await second.client.callTool({
-        name: 'repo_session_close',
-        arguments: { sessionId },
-      })
-      expect(closed.isError).not.toBe(true)
-    } finally {
-      await second.clientTransport.close()
-      await second.serverTransport.close()
-      await second.client.close()
-      await second.server.close()
-    }
+    const closed = await second.client.callTool({
+      name: 'repo_session_close',
+      arguments: { sessionId },
+    })
+    expect(closed.isError).not.toBe(true)
   })
 
   it('treats ignored files as dirty so safe close cannot delete them', async () => {
     const config = makeConfig()
     initializeRepoFixture(config)
-    const { client, server, clientTransport, serverTransport } = await connectServer(config)
+    const { client } = await connectServer(config)
 
-    try {
-      const opened = await client.callTool({
-        name: 'repo_session_open',
-        arguments: { name: 'ignored-file-test' },
-      })
-      const sessionId = (opened.structuredContent as { sessionId: string }).sessionId
-      await client.callTool({
-        name: 'exec',
-        arguments: { requestKey: crypto.randomUUID(), sessionId, command: "printf '%s\\n' secret > .env" },
-      })
+    const opened = await client.callTool({
+      name: 'repo_session_open',
+      arguments: { name: 'ignored-file-test' },
+    })
+    const sessionId = (opened.structuredContent as { sessionId: string }).sessionId
+    await client.callTool({
+      name: 'exec',
+      arguments: { requestKey: crypto.randomUUID(), sessionId, command: "printf '%s\\n' secret > .env" },
+    })
 
-      const ordinaryGitStatus = await client.callTool({
-        name: 'git',
-        arguments: { sessionId, args: ['status', '--short'] },
-      })
-      expect((ordinaryGitStatus.structuredContent as { stdout?: string }).stdout).toBe('')
+    const ordinaryGitStatus = await client.callTool({
+      name: 'git',
+      arguments: { sessionId, args: ['status', '--short'] },
+    })
+    expect((ordinaryGitStatus.structuredContent as { stdout?: string }).stdout).toBe('')
 
-      const status = await client.callTool({
-        name: 'repo_session_status',
-        arguments: { sessionId },
-      })
-      expect((status.structuredContent as { dirty?: boolean }).dirty).toBe(true)
+    const status = await client.callTool({
+      name: 'repo_session_status',
+      arguments: { sessionId },
+    })
+    expect((status.structuredContent as { dirty?: boolean }).dirty).toBe(true)
 
-      const safeClose = await client.callTool({
-        name: 'repo_session_close',
-        arguments: { sessionId },
-      })
-      expect(safeClose.isError).toBe(true)
-      expect(JSON.stringify(safeClose.content)).toContain('uncommitted changes')
+    const safeClose = await client.callTool({
+      name: 'repo_session_close',
+      arguments: { sessionId },
+    })
+    expect(safeClose.isError).toBe(true)
+    expect(JSON.stringify(safeClose.content)).toContain('uncommitted changes')
 
-      const forcedClose = await client.callTool({
-        name: 'repo_session_close',
-        arguments: { sessionId, force: true },
-      })
-      expect(forcedClose.isError).not.toBe(true)
-    } finally {
-      await clientTransport.close()
-      await serverTransport.close()
-      await client.close()
-      await server.close()
-    }
+    const forcedClose = await client.callTool({
+      name: 'repo_session_close',
+      arguments: { sessionId, force: true },
+    })
+    expect(forcedClose.isError).not.toBe(true)
   })
 
   it('marks a repo session as closing before asynchronous close checks', async () => {
@@ -1053,57 +968,50 @@ process.exit(result.status ?? 1)
   it('waits for stubborn session jobs to terminate before forced close', async () => {
     const config = makeConfig()
     initializeRepoFixture(config)
-    const { client, server, clientTransport, serverTransport } = await connectServer(config)
+    const { client } = await connectServer(config)
 
-    try {
-      const opened = await client.callTool({
-        name: 'repo_session_open',
-        arguments: { name: 'forced-close-test' },
-      })
-      const sessionId = (opened.structuredContent as { sessionId: string }).sessionId
-      const started = await client.callTool({
-        name: 'exec',
-        arguments: {
-          requestKey: crypto.randomUUID(),
-          waitMs: 0,
-          sessionId,
-          command: "trap '' TERM; printf '%s\\n' TRAP_READY; while :; do sleep 1; done",
-          timeoutSeconds: 30,
-        },
-      })
-      const jobId = (started.structuredContent as { jobId: string }).jobId
-      const cursor = encodeOutputCursor({ jobId, stdoutOffset: 0, stderrOffset: 0, outputEncoding: 'utf8' })
+    const opened = await client.callTool({
+      name: 'repo_session_open',
+      arguments: { name: 'forced-close-test' },
+    })
+    const sessionId = (opened.structuredContent as { sessionId: string }).sessionId
+    const started = await client.callTool({
+      name: 'exec',
+      arguments: {
+        requestKey: crypto.randomUUID(),
+        waitMs: 0,
+        sessionId,
+        command: "trap '' TERM; printf '%s\\n' TRAP_READY; while :; do sleep 1; done",
+        timeoutSeconds: 30,
+      },
+    })
+    const jobId = (started.structuredContent as { jobId: string }).jobId
+    const cursor = encodeOutputCursor({ jobId, stdoutOffset: 0, stderrOffset: 0, outputEncoding: 'utf8' })
 
-      let trapReady = false
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const progress = await client.callTool({ name: 'read', arguments: { jobId, cursor } })
-        if ((progress.structuredContent as { stdout?: string }).stdout?.includes('TRAP_READY')) {
-          trapReady = true
-          break
-        }
-        await new Promise((resolvePromise) => setTimeout(resolvePromise, 10))
+    let trapReady = false
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const progress = await client.callTool({ name: 'read', arguments: { jobId, cursor } })
+      if ((progress.structuredContent as { stdout?: string }).stdout?.includes('TRAP_READY')) {
+        trapReady = true
+        break
       }
-      expect(trapReady).toBe(true)
-
-      const closed = await client.callTool({
-        name: 'repo_session_close',
-        arguments: { sessionId, force: true },
-      })
-      expect(closed.isError).not.toBe(true)
-
-      const job = await client.callTool({ name: 'read', arguments: { jobId, cursor } })
-      expect(job.structuredContent).toMatchObject({
-        jobId,
-        state: 'cancelled',
-        finishedAt: expect.any(String),
-      })
-      expect((job.structuredContent as { signal?: string }).signal).toBe('SIGKILL')
-    } finally {
-      await clientTransport.close()
-      await serverTransport.close()
-      await client.close()
-      await server.close()
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10))
     }
+    expect(trapReady).toBe(true)
+
+    const closed = await client.callTool({
+      name: 'repo_session_close',
+      arguments: { sessionId, force: true },
+    })
+    expect(closed.isError).not.toBe(true)
+
+    const job = await client.callTool({ name: 'read', arguments: { jobId, cursor } })
+    expect(job.structuredContent).toMatchObject({
+      jobId,
+      state: 'cancelled',
+      finishedAt: expect.any(String),
+    })
+    expect((job.structuredContent as { signal?: string }).signal).toBe('SIGKILL')
   })
 
   it('applies Codex patch syntax through the apply_patch executable', async () => {
@@ -1122,7 +1030,7 @@ process.exit(result.status ?? 1)
     const previousPath = process.env.PATH
     process.env.PATH = `${bin}:${previousPath ?? ''}`
 
-    const { client, server, clientTransport, serverTransport } = await connectServer(config, makeAuth(), runner)
+    const { client } = await connectServer(config, makeAuth(), runner)
 
     try {
       const result = await client.callTool({
@@ -1138,11 +1046,6 @@ process.exit(result.status ?? 1)
       expect(content.changedFiles).toEqual(['src/example.ts'])
       expect(content.stdout).toContain('Success. Updated the following files')
     } finally {
-      await clientTransport.close()
-      await serverTransport.close()
-      await client.close()
-      await server.close()
-
       if (previousPath == null) {
         delete process.env.PATH
       } else {
@@ -1194,30 +1097,22 @@ process.exit(result.status ?? 1)
         idempotencyKey: args.deliveryId,
         body: { ...args.payload, policy: { secretBindingRef: 'codex-github-token' } },
       })
-      await first.client.close()
-      await first.server.close()
+      await first.close()
       const second = await connectServer(config)
-      try {
-        const replay = await second.client.callTool({ name: 'create_agent_run', arguments: args })
-        expect(replay.structuredContent).toMatchObject({ result: { agentRun: { id: record.id } } })
-        expect(apiCalls[1].idempotencyKey).toBe(args.deliveryId)
-        const status = await second.client.callTool({ name: 'get_agent_run', arguments: { id: record.id } })
-        expect(status.structuredContent).toMatchObject({ result: { agentRun: { status: 'Running' } } })
-        const logs = await second.client.callTool({
-          name: 'get_agent_run_logs',
-          arguments: { name: record.externalRunId, namespace: 'agents', tailLines: 5 },
-        })
-        expect(logs.structuredContent).toMatchObject({ result: { logs: 'delegated log line' } })
-        const legacy = await second.client.callTool({ name: 'agent_start', arguments: { task: 'legacy' } })
-        expect(legacy.isError).toBe(true)
-      } finally {
-        await second.client.close()
-        await second.server.close()
-      }
+      const replay = await second.client.callTool({ name: 'create_agent_run', arguments: args })
+      expect(replay.structuredContent).toMatchObject({ result: { agentRun: { id: record.id } } })
+      expect(apiCalls[1].idempotencyKey).toBe(args.deliveryId)
+      const status = await second.client.callTool({ name: 'get_agent_run', arguments: { id: record.id } })
+      expect(status.structuredContent).toMatchObject({ result: { agentRun: { status: 'Running' } } })
+      const logs = await second.client.callTool({
+        name: 'get_agent_run_logs',
+        arguments: { name: record.externalRunId, namespace: 'agents', tailLines: 5 },
+      })
+      expect(logs.structuredContent).toMatchObject({ result: { logs: 'delegated log line' } })
+      const legacy = await second.client.callTool({ name: 'agent_start', arguments: { task: 'legacy' } })
+      expect(legacy.isError).toBe(true)
     } finally {
       fetchMock.mockRestore()
-      await first.client.close()
-      await first.server.close()
     }
   })
 
@@ -1239,7 +1134,7 @@ process.exit(result.status ?? 1)
     const previousPath = process.env.PATH
     process.env.PATH = `${bin}:${previousPath ?? ''}`
 
-    const { client, server, clientTransport, serverTransport } = await connectServer(config)
+    const { client } = await connectServer(config)
 
     try {
       const result = await client.callTool({
@@ -1260,11 +1155,6 @@ process.exit(result.status ?? 1)
       expect(content.exitCode).toBe(0)
       expect(content.stdout).toContain('src/agents-shell.ts:1:export const createAgentsShellServer = true')
     } finally {
-      await clientTransport.close()
-      await serverTransport.close()
-      await client.close()
-      await server.close()
-
       if (previousPath == null) {
         delete process.env.PATH
       } else {
@@ -1277,68 +1167,54 @@ process.exit(result.status ?? 1)
     const config = makeConfig()
     mkdirSync(join(config.workspaceRoot, 'lab'), { recursive: true })
     writeFileSync(join(config.workspaceRoot, 'lab', 'example.txt'), 'first\n-needle\nlast\n')
-    const { client, server, clientTransport, serverTransport } = await connectServer(config)
-    try {
-      for (const path of ['lab/example.txt', 'lab']) {
-        const result = await client.callTool({
-          name: 'search',
-          arguments: { query: '-needle', path, fixedStrings: true },
-        })
-        expect(result.isError).not.toBe(true)
-        expect(result.structuredContent).toMatchObject({ ok: true, exitCode: 0 })
-        expect((result.structuredContent as { stdout?: string })?.stdout).toContain('-needle')
-      }
-      const empty = await client.callTool({
+    const { client } = await connectServer(config)
+    for (const path of ['lab/example.txt', 'lab']) {
+      const result = await client.callTool({
         name: 'search',
-        arguments: { query: 'not-present', path: 'lab/example.txt' },
+        arguments: { query: '-needle', path, fixedStrings: true },
       })
-      expect(empty.structuredContent).toMatchObject({ ok: true, exitCode: 1, stdout: '' })
-      const missing = await client.callTool({
-        name: 'search',
-        arguments: { query: 'needle', path: 'lab/missing.txt' },
-      })
-      expect(missing.isError).toBe(true)
-      const escape = await client.callTool({
-        name: 'search',
-        arguments: { query: 'needle', path: '../outside' },
-      })
-      expect(escape.isError).toBe(true)
-    } finally {
-      await clientTransport.close()
-      await serverTransport.close()
-      await client.close()
-      await server.close()
+      expect(result.isError).not.toBe(true)
+      expect(result.structuredContent).toMatchObject({ ok: true, exitCode: 0 })
+      expect((result.structuredContent as { stdout?: string })?.stdout).toContain('-needle')
     }
+    const empty = await client.callTool({
+      name: 'search',
+      arguments: { query: 'not-present', path: 'lab/example.txt' },
+    })
+    expect(empty.structuredContent).toMatchObject({ ok: true, exitCode: 1, stdout: '' })
+    const missing = await client.callTool({
+      name: 'search',
+      arguments: { query: 'needle', path: 'lab/missing.txt' },
+    })
+    expect(missing.isError).toBe(true)
+    const escape = await client.callTool({
+      name: 'search',
+      arguments: { query: 'needle', path: '../outside' },
+    })
+    expect(escape.isError).toBe(true)
   })
 
   it('returns Codex-style operating guidance for the current ChatGPT model', async () => {
     const config = makeConfig()
-    const { client, server, clientTransport, serverTransport } = await connectServer(config)
+    const { client } = await connectServer(config)
 
-    try {
-      const result = await client.callTool({ name: 'agent_guide', arguments: {} })
-      const content = result.structuredContent as { guide?: string }
-      expect(content.guide).toContain('current ChatGPT model')
-      expect(content.guide).toContain('AGENTS.md')
-      expect(content.guide).toContain('Respect dirty worktrees')
-      expect(content.guide).toContain('repo_session_open')
-      expect(content.guide).toContain('sessionId')
-      expect(content.guide).toContain('repo_session_close')
-      expect(content.guide).toContain('Delegated AgentRun work')
-      expect(content.guide).toContain('apply_patch')
-      expect(content.guide).toContain('Commit as Greg Konush')
-      expect(content.guide).toContain('create a pull request with gh')
-    } finally {
-      await clientTransport.close()
-      await serverTransport.close()
-      await client.close()
-      await server.close()
-    }
+    const result = await client.callTool({ name: 'agent_guide', arguments: {} })
+    const content = result.structuredContent as { guide?: string }
+    expect(content.guide).toContain('current ChatGPT model')
+    expect(content.guide).toContain('AGENTS.md')
+    expect(content.guide).toContain('Respect dirty worktrees')
+    expect(content.guide).toContain('repo_session_open')
+    expect(content.guide).toContain('sessionId')
+    expect(content.guide).toContain('repo_session_close')
+    expect(content.guide).toContain('Delegated AgentRun work')
+    expect(content.guide).toContain('apply_patch')
+    expect(content.guide).toContain('Commit as Greg Konush')
+    expect(content.guide).toContain('create a pull request with gh')
   })
 
   it('returns an OAuth challenge when auth lacks the linked agents-shell scope', async () => {
     const config = makeConfig()
-    const { client, server, clientTransport, serverTransport } = await connectServer(config, makeAuth(['openid']))
+    const { client } = await connectServer(config, makeAuth(['openid']))
 
     const result = await client.callTool({
       name: 'exec',
@@ -1348,11 +1224,6 @@ process.exit(result.status ?? 1)
     expect(result._meta?.['mcp/www_authenticate']).toEqual([
       'Bearer resource_metadata="https://agents-shell.example.test/.well-known/oauth-protected-resource", error="insufficient_scope", error_description="The requested agents-shell tool requires additional OAuth scopes."',
     ])
-
-    await clientTransport.close()
-    await serverTransport.close()
-    await client.close()
-    await server.close()
   })
 
   it('does not turn ordinary tool failures into OAuth reconnect challenges', async () => {
@@ -1360,7 +1231,7 @@ process.exit(result.status ?? 1)
     initializeRepoFixture(config)
     const runner = new AgentsShellRunner(config)
     const session = await runner.openRepoSession({ name: 'ordinary-failure' }, makeAuth())
-    const { client, server, clientTransport, serverTransport } = await connectServer(config, makeAuth(), runner)
+    const { client } = await connectServer(config, makeAuth(), runner)
 
     const result = await client.callTool({
       name: 'exec',
@@ -1375,16 +1246,11 @@ process.exit(result.status ?? 1)
     expect(result.isError).toBe(true)
     expect(JSON.stringify(result.content)).toContain('cwd does not exist')
     expect(result._meta?.['mcp/www_authenticate']).toBeUndefined()
-
-    await clientTransport.close()
-    await serverTransport.close()
-    await client.close()
-    await server.close()
   })
 
   it('returns readable Effect Schema validation errors without OAuth reconnect metadata', async () => {
     const config = makeConfig()
-    const { client, server, clientTransport, serverTransport } = await connectServer(config)
+    const { client } = await connectServer(config)
 
     const result = await client.callTool({
       name: 'exec',
@@ -1395,11 +1261,6 @@ process.exit(result.status ?? 1)
     expect(JSON.stringify(result.content)).toContain('Input validation error')
     expect(JSON.stringify(result.content)).toContain('exec')
     expect(result._meta?.['mcp/www_authenticate']).toBeUndefined()
-
-    await clientTransport.close()
-    await serverTransport.close()
-    await client.close()
-    await server.close()
   })
 
   it('forwards generic read-only kubectl argv without using the admin tool', async () => {
@@ -1414,11 +1275,7 @@ process.exit(result.status ?? 1)
 
     const runner = new AgentsShellRunner(config)
     const runProcess = vi.spyOn(runner, 'runProcess')
-    const { client, server, clientTransport, serverTransport } = await connectServer(
-      config,
-      makeAuth(['agents-shell.read', 'agents-shell.write']),
-      runner,
-    )
+    const { client } = await connectServer(config, makeAuth(['agents-shell.read', 'agents-shell.write']), runner)
 
     try {
       const result = await client.callTool({
@@ -1461,11 +1318,6 @@ process.exit(result.status ?? 1)
       expect((admin.structuredContent as { stdout?: string } | undefined)?.stdout).toBe(`${args.join('\n')}\n`)
       expect(runProcess).toHaveBeenCalledTimes(2)
     } finally {
-      await clientTransport.close()
-      await serverTransport.close()
-      await client.close()
-      await server.close()
-
       if (previousPath == null) {
         delete process.env.PATH
       } else {

@@ -40,6 +40,7 @@ autoOntologyMcpGateway:
   enabled: true
 memoryMcpGateway:
   enabled: true
+  namespaces: [agents, synthesis]
   egress:
     - to:
         - podSelector:
@@ -143,7 +144,9 @@ memoryMcpGateway:
 colabMcpGateway:
   enabled: true
   quotaProject: proompteng
-  maxConcurrentRuntimes: 5
+  maxConcurrentRuntimes: 10
+  createRuntimePerMinute: 2
+  executeCodePerMinute: 36
 linearMcpGateway:
   enabled: false
   replicaCount: 2
@@ -384,10 +387,11 @@ controller:
         ephemeral-storage: "8Gi"
       limits:
         memory: "32Gi"
-        ephemeral-storage: "16Gi"
+        ephemeral-storage: "48Gi"
   namespaces:
     - agents
     - synthesis
+    - agents-ultra
   concurrency:
     perNamespace: 112
     perAgent: 96
@@ -515,3 +519,4 @@ extraVolumeMounts:
 
 telemetry:
   otlpEndpoint: http://observability-tempo-distributor.observability.svc.cluster.local:4318
+  runnerTracingEnabled: true

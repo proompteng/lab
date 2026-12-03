@@ -30,7 +30,7 @@ export const runnerQuotaSchema = z.object({
   secondary: quotaWindow.nullable(),
 })
 
-export const recentRunnerEventSchema = z.object({
+const recentRunnerEventSchema = z.object({
   at: timestamp,
   type: z.enum(['reasoning', 'tool']),
   text: z.string().max(400),
@@ -42,10 +42,22 @@ export const runnerDiffSchema = z.object({
   truncated: z.boolean(),
 })
 
-export const mcpToolCountSchema = z.object({
+const mcpToolCountSchema = z.object({
   server: identifier,
   calls: count,
   errors: count,
+})
+
+const trajectorySchema = z.object({
+  diskUsedBytes: count.nullable(),
+  diskLimitBytes: count.nullable(),
+  diskWarnAt75Pct: z.boolean().nullable(),
+  commandTotal: count,
+  commandFailed: count,
+  mcpCallErrors: count,
+  slowestToolMs: count.nullable(),
+  tokenCacheHitRatio: z.number().min(0).max(1).nullable(),
+  inferredTurns: count,
 })
 
 export const runnerTelemetrySchema = z.object({
@@ -79,6 +91,11 @@ export const runnerTelemetrySchema = z.object({
   errors: count.optional(),
   lastError: z.string().max(400).optional(),
   diff: runnerDiffSchema.nullable().optional(),
+  trajectory: trajectorySchema.optional(),
+  traceId: z
+    .string()
+    .regex(/^[a-f0-9]{32}$/)
+    .optional(),
 })
 
 export type RunnerTelemetry = z.infer<typeof runnerTelemetrySchema>

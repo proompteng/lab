@@ -12,16 +12,20 @@ The chart is published on Artifact Hub:
 
 - Artifact Hub: <https://artifacthub.io/packages/helm/agents/agents>
 - OCI chart: `oci://ghcr.io/proompteng/charts/agents`
-- Current chart version: `0.11.0`
+- Current chart version: `0.11.3`
 
 ## AgentRun memory
 
-Enable `memoryMcpGateway.enabled` with matching controller and runner images to project memory into every Job-backed
-AgentRun. This requires an explicit `controller.namespaces` list (or the release namespace), and an existing memory
-database and embedding configuration. The gateway adds roles for those namespaces; runner service accounts gain no
-Kubernetes permissions. The chart isolates runner egress to the memory gateway and DNS unless you add
+Enable `memoryMcpGateway.enabled` with matching controller and runner images to project memory into Job-backed runs in
+`memoryMcpGateway.namespaces`. The scope defaults to the controller's namespaces. The gateway needs an existing memory
+database and embedding configuration and gets read-only roles in its configured namespaces. The chart isolates runner
+egress to the memory gateway and DNS unless you add
 `memoryMcpGateway.runnerEgress` rules for your model and other approved services. Remove overlapping allow-all policies
 for AgentRun Pods, because NetworkPolicies are additive. See the [compounding memory runbook](../../docs/agents/compounding-memory.md).
+
+To enable experiment registration, set `memoryMcpGateway.researchWriterSecretRef.name` and `.key` to the approved
+writer URL Secret in the gateway namespace. The chart sends that Secret reference to the gateway container.
+Leave the setting unset until the writer login, function grant, and gateway-only database egress are in place.
 
 ## Start Here
 
@@ -145,7 +149,7 @@ Install:
 
 ```bash
 helm upgrade --install agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.11.0 \
+  --version 0.11.1 \
   --namespace agents \
   --values agents-values.yaml \
   --wait
@@ -169,7 +173,7 @@ same HTTP port.
 Run the chart smoke examples from the published package:
 
 ```bash
-helm pull oci://ghcr.io/proompteng/charts/agents --version 0.11.0 --untar
+helm pull oci://ghcr.io/proompteng/charts/agents --version 0.11.1 --untar
 
 kubectl -n agents apply -f agents/examples/agentprovider-smoke.yaml
 kubectl -n agents apply -f agents/examples/agent-smoke.yaml
@@ -223,7 +227,7 @@ That is deliberate. The chart should be safe to install into a namespace and the
 
 ```bash
 helm template agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.11.0 \
+  --version 0.11.1 \
   --namespace agents \
   --values agents-values.yaml
 ```
@@ -234,7 +238,7 @@ The chart includes an opt-in test Pod that curls the in-cluster health endpoint 
 
 ```bash
 helm upgrade --install agents oci://ghcr.io/proompteng/charts/agents \
-  --version 0.11.0 \
+  --version 0.11.1 \
   --namespace agents \
   --values agents-values.yaml \
   --set tests.enabled=true \
@@ -419,6 +423,11 @@ metrics:
 
 The ServiceMonitor scrapes the control-plane metrics Service. With `controllers.enabled: true`, it also scrapes a
 separate controller-only ClusterIP Service so the dashboard receives controller metrics such as queue snapshots.
+
+Set `telemetry.otlpEndpoint` to export controller lifecycle spans over OTLP/HTTP. Set
+`telemetry.runnerTracingEnabled: true` to pass that endpoint to standard Codex Job runners as well.
+Allow egress from those Job pods only to the chosen trace receiver. The runner batches tool and turn spans
+and continues even if the receiver is unavailable.
 
 ### Network Policy
 

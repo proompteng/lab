@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "bayn.cohort-registry.v1",
+  "lifetimeAlphaNumerator": 1,
+  "lifetimeAlphaDenominator": 40,
+  "records": [
+    {
+      "schemaVersion": "bayn.committed-cohort-record.v1",
+      "cohortId": "bayn-alpha-research-01",
+      "cohortDigest": "143439a46e052750fd0ed910e27631131d1c404a70e1d3bbfa17151bcb3531a2",
+      "committedAt": "2026-11-29T04:29:51.472Z",
+      "cohort": {
+        "cohortId": "bayn-alpha-research-01",
+        "memberIds": ["ALPHA-18B-XBRL-C-R126", "ALPHA-25", "ALPHA-26", "ALPHA-27"],
+        "alphaNumerator": 1,
+        "alphaDenominator": 40
+      }
+    }
+  ]
+}

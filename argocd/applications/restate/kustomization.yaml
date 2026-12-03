@@ -4,7 +4,7 @@ namespace: restate
 images:
 - name: restate-runtime
   newName: registry.ide-newton.ts.net/lab/restate
-  digest: sha256:58e8fcc8a659ac95e15fc2f99627b5a21ddbfa730eb99e1e8e79e58e57fe5f9b
+  digest: sha256:521d8dd613df30b85e53dd9dd6a0af9e1009ce3ca3d728a68f75b7e49be52ebe
 resources:
 - serviceaccount.yaml
 - request-identity-sealedsecret.yaml

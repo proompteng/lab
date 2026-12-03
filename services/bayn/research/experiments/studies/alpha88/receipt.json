@@ -1,0 +1,29 @@
+{
+  "experiment_id": "ALPHA-88",
+  "date": "2026-12-03",
+  "git_commit": "3c392b5ca31fbf47e0b998850c0e0586f9625d74",
+  "compute_target": "local-deterministic-eligibility-bound",
+  "hypothesis": "Does one retry after a known unfilled IOC increase positive modeled net and completed turnover without changing the selected candidate, original limit, original expiry, or risk budget?",
+  "universe": ["AAPL", "AMZN", "GOOGL", "INTC", "META", "MSFT", "MU", "NFLX", "NVDA", "TSLA"],
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "holdout_cost_surface": {
+    "development_eligibility": {
+      "dates": 5,
+      "polling_phases": 2,
+      "first_block_possible_retry_opens": 0,
+      "second_block_possible_retry_opens_phase_0": 1,
+      "second_block_possible_retry_opens_phase_1": 2,
+      "pnl_status": "not measured"
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "verdict": "NO_PROMOTION",
+  "artifact_sha256": "74ea7d63470662961f839c5a109e0eebd068a206d17b118f1ccd33b35d6f19c4",
+  "notes": "An optimistic eligibility bound ruled out the turnover requirement in the first block without pricing exits."
+}

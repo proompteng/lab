@@ -145,6 +145,10 @@ autoOntologyMcpGateway:
 memoryMcpGateway:
   enabled: false
   replicaCount: 2
+  # Empty scopes memory to the controller's namespaces.
+  namespaces: []
+  # Optional Secret name and key for the dedicated research writer connection.
+  researchWriterSecretRef: null
   # Restrict gateway egress to the database, embeddings, DNS and Kubernetes API.
   egress: []
   # The chart allows the gateway and DNS. Add only the runner traffic your deployment needs.
@@ -162,6 +166,8 @@ colabMcpGateway:
   enabled: false
   quotaProject: proompteng
   maxConcurrentRuntimes: 5
+  createRuntimePerMinute: 2
+  executeCodePerMinute: 6
   resources:
     requests:
       cpu: 100m
@@ -374,6 +380,7 @@ metrics:
 telemetry:
   # Optional OTLP/HTTP protobuf base URL (the runtime appends /v1/traces).
   otlpEndpoint: ''
+  runnerTracingEnabled: false
 
 cors:
   allowedOrigins: []

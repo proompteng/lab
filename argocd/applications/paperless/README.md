@@ -24,7 +24,7 @@ Native Paperless AI is enabled using the `openai-like` backend:
 
 ```text
 PAPERLESS_AI_LLM_ENDPOINT=http://flamingo.flamingo.svc.cluster.local/v1
-PAPERLESS_AI_LLM_MODEL=qwen38-flamingo
+PAPERLESS_AI_LLM_MODEL=qwen38-flash-next-flamingo
 ```
 
 Flamingo supplies text generation for suggestions and chat; Paperless uses

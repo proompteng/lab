@@ -1,0 +1,35 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "3e8a9a69af4cc96b87804216bce579c2fcdd15b7",
+  "referencedTables": [],
+  "verificationNote": "Canonical Galactic development replay covered 138 stocks, 2,012 sessions and all 12 trials. Bitwise checks passed before open. The paired formal CPU diagnostic measured negative shadow log lift. CUDA results are not yet verified. Zero sealed looks. Proposal only.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "alpha30-original-filing-event",
+      "searchTerm": "post_filing_drift",
+      "description": "Use the original SEC accession as the filing impulse. Add earlier filed vintages to its history, but do not let a same-day other accession or a later amendment change its decision. A completed filing session is required before next-open execution.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/671d6c467628940fc1c08e855da720ee680aa003/services/bayn/research/src/bayn_research/experiments/alpha30_filings.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha30-cash-fold-rank",
+      "searchTerm": "cash_only_cpcv_fold",
+      "description": "A cash-only return slice has no Sharpe or comparable rank. Keep every registered candidate and split. An incomplete family PBO is missing rather than zero or recalculated on a smaller cohort.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/3e8a9a69af4cc96b87804216bce579c2fcdd15b7/services/bayn/research/src/bayn_research/experiments/alpha30_eval.py"
+      ]
+    },
+    {
+      "kind": "rule",
+      "key": "alpha30-matched-shadow-lift",
+      "searchTerm": "matched_shadow_log_growth",
+      "description": "Measure incremental candidate lift from terminal integer wealth with and without the candidate under the same shadow advisor policy, incumbent return tape and dates. A static allocation comparison also includes advisor timing and cannot isolate the effect of adding the candidate.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/3d186fa54603d37d8b9027a566d41984a362c2be/services/bayn/research/src/bayn_research/experiments/alpha30_formal.py"
+      ]
+    }
+  ]
+}

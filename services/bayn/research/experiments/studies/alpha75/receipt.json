@@ -1,0 +1,30 @@
+{
+  "artifact_sha256": "2f0bfa49d89cb77b2aa3d01f8e82822c34b7152db8b6c1ce81f732c051aa40b3",
+  "compute_target": "google-colab-nvidia-tesla-t4",
+  "corr_vs_b0": null,
+  "corr_vs_macro_v3": null,
+  "date": "2026-12-01",
+  "dev_cpcv_pbo": null,
+  "dev_dsr": null,
+  "experiment_id": "ALPHA-75",
+  "git_commit": "247dd6c953751edf6de423dfe080c325adf7eb5f",
+  "holdout_cost_surface": {
+    "development": {
+      "calibration_threshold": null,
+      "delayed_combined_return_10bp_per_side": -0.05204421301643103,
+      "delayed_combined_return_5bp_per_side": -0.02433655624845732,
+      "evaluation_sessions": 753,
+      "fit_rows": 675637,
+      "median_daily_round_trips": 0,
+      "selected_round_trips": 144
+    },
+    "sealed_holdout": {
+      "looks_consumed": 0,
+      "status": "untouched"
+    }
+  },
+  "hypothesis": "A nonlinear cost-aware cross-stock selector can deliver repeated five-minute entry decisions with positive net portfolio return.",
+  "notes": "No 2020 threshold passed. The frozen diagnostic lost at both cost stresses. No Jev inference or realized broker fills. The report hash binds report.md.",
+  "universe": ["AAPL", "AMD", "AMZN", "AVGO", "COHR", "CRDO", "LITE", "MRVL", "MU", "NVDA", "SNDK", "SPY", "WDC"],
+  "verdict": "NO_PROMOTION"
+}

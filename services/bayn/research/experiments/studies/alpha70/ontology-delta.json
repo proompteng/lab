@@ -1,0 +1,17 @@
+{
+  "changes": [
+    {
+      "description": "Wait for bid recovery after an isolated stock selloff. The frozen development comparison retained 27 of 95 candidates. The 26 evaluable retained marks averaged +4.56 bp after the spread and 5 bp per side, with twenty event days and a confidence interval crossing zero. The mean fell to -5.44 bp at 10 bp per side. Preserve the no-promotion result and test the same rule across the fixed earlier period.",
+      "key": "alpha70-isolated-sale-bid-recovery",
+      "kind": "rule",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/ff1f0a9f18ae11ebe5c814e0397105b72eaddd57/services/bayn/research/experiments/studies/alpha70/report.md"
+      ]
+    }
+  ],
+  "referencedTables": ["public.research_experiments"],
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "2bbf0c37c1a8462d917a7cbd6c64a2e381b0909c",
+  "verificationNote": "Independent quote lookup matched all ninety-five classifications, missing results and the measured markouts. The frozen sample and score are bound to the private evidence bundle."
+}

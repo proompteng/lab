@@ -1,0 +1,25 @@
+{
+  "canonical_receipt_archive": {
+    "bucket": "agents-artifacts",
+    "bytes": 1394,
+    "key": "bayn-research-results/ALPHA-78/e63d4dfcfb0611ac2520f157287ffcf4814cee63007fd5a0f0f31e36bcb726f4.json",
+    "sha256": "e63d4dfcfb0611ac2520f157287ffcf4814cee63007fd5a0f0f31e36bcb726f4"
+  },
+  "coordinates_sha256": "9c94c45d6118ff13b87c1a8c0a00d70499c102475f68dc4ec11d15df52fe6935",
+  "crosscheck_sha256": "bef5a3e22560ef882feff896654160d97b35b978c1f7c01db9f285414f8e70f0",
+  "experiment": "ALPHA-78",
+  "forward_paper": "INELIGIBLE",
+  "jev_calls": 0,
+  "protocol_sha256": "a5c87194747e35414c6fe957812242d8c6ab0ac6409dc3db0a270a837e52aeff",
+  "reproduction_archive": {
+    "bucket": "agents-artifacts",
+    "bytes": 19030280,
+    "key": "bayn-research-results/ALPHA-78/8805d67cf2fdcb36e31fb774aed065f769bd6f9b2c0a528ce6d7ff229f8953a0.tar.gz",
+    "sha256": "8805d67cf2fdcb36e31fb774aed065f769bd6f9b2c0a528ce6d7ff229f8953a0"
+  },
+  "result_sha256": "1cbea3f4939896e14f6c1ae70698d62c295d5b5f6318dff541a32c8eeb28d048",
+  "schema": "bayn.research.alpha78-evidence.v1",
+  "sealed_looks": 0,
+  "source_commit": "297cab7b8a561866e83e05a702a6310aea37dc62",
+  "source_study": "ALPHA-77"
+}

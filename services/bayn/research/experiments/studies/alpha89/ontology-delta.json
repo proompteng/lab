@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "bayn.ontology.knowledge-delta.v1",
+  "sourceCommit": "3c392b5ca31fbf47e0b998850c0e0586f9625d74",
+  "referencedTables": [],
+  "verificationNote": "ALPHA-89 reproduced the single-position control in every execution scenario. The two-position arm increased completed trades and reduced completed dollar turnover in every 5 or 10 bp comparison.",
+  "changes": [
+    {
+      "kind": "rule",
+      "key": "intraday-completed-dollar-turnover",
+      "searchTerm": "research_experiments",
+      "description": "At fixed gross exposure, measure completed dollar turnover alongside completed trade count. Compare a smaller-position policy with both the original allocation and a single-position control of the same smaller size.",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/main/services/bayn/research/experiments/studies/alpha89/report.md"
+      ]
+    }
+  ]
+}

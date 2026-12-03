@@ -1,7 +1,7 @@
 # Auto Ontology MCP for AgentRuns
 
-The Agents gateway exposes 12 read-only tools over Streamable HTTP. Codex and Google use
-`/usr/local/bin/auto-ontology-mcp-bridge` over stdio. AnyPi discovers the same catalog directly through MCP
+The Agents gateway exposes read-only catalog and observability tools over Streamable HTTP. Codex and Google use
+`/usr/local/bin/auto-ontology-mcp-bridge` over stdio. AnyPi discovers the 12 catalog tools directly through MCP
 and registers the tools in Pi with the `auto_ontology_` prefix. Each runner sends a rotating projected
 Kubernetes token. The gateway checks the token's audience, provider-specific service account, Pod/Job/AgentRun
 ownership, and active phase. The runner never receives the Auto Ontology API key.
@@ -18,16 +18,52 @@ on port 3003 has its own sign-in flow.
 The gateway exposes `check_readiness`, `search_terms`, `get_term`, `get_term_columns`,
 `get_term_sql_attributes`, `get_sql_attribute`, `describe_table`, `list_acronyms`, `list_rules`,
 `list_custom_analyses`, `check_answerable`, and `ask_question`. It has no generic HTTP or SQL tool.
-Use `check_readiness` to check compilation and catalog ingestion (not database connectivity) and
-`check_answerable` before an expensive question. The chat POST omits all conversation fields, so it
+Use `check_readiness` to check compilation and catalog ingestion (not database connectivity).
+For an exact glossary definition, pass only `term_id` from `search_terms` to either question tool.
+This path reads one authenticated catalog record and runs no model, embeddings, or SQL. It reports
+whether a definition exists, not whether a data query is possible. Use `question` for natural-language
+data questions and `check_answerable` when semantic coverage is uncertain. The chat POST omits all conversation fields, so it
 does not persist a conversation or run the chart step. Source database credentials must be read-only:
 the upstream service, not this gateway, executes generated SQL. Chat returns at most 100 rows.
 Large responses fail explicitly instead of returning partial data.
 
-`check_answerable` and `ask_question` share a 90-second upstream timeout by default. The stdio bridge
-defaults to 120 seconds, and the Codex tool timeout is 100 seconds. If you raise
-`AUTO_ONTOLOGY_MCP_CHAT_TIMEOUT_MS`, keep `AUTO_ONTOLOGY_MCP_BRIDGE_TIMEOUT_MS` and `tool_timeout_sec`
-above the upstream deadline to leave time for authorization and transport.
+## Galactic observability
+
+Codex and Google AgentRuns with the existing triage identities can investigate any Galactic workload with
+observable signals. Discover the following tools under the same `auto_ontology` MCP server.
+
+| Tool | Evidence |
+| --- | --- |
+| `discover_telemetry` | Mimir and Loki labels and their values, or Tempo TraceQL attributes and their values |
+| `query_metrics` | Mimir PromQL instant or range queries |
+| `query_logs` | Loki LogQL range queries |
+| `search_traces`, `get_trace`, `query_trace_metrics` | Tempo TraceQL search, trace-by-ID lookup, and span-derived metrics |
+| `inspect_alerting` | Alertmanager alerts, groups and silences, or evaluated Mimir rules |
+| `find_dashboards` | Grafana dashboard discovery and exact definitions |
+
+Start a [fleet-observability-evidence AgentRun](../../argocd/applications/agents/fleet-observability-evidence-implspec.yaml)
+with `namespace`, `subject`, `start`, `end` and `symptom`. `subject` is a workload, service or Argo Application
+name. Use a closed UTC RFC 3339 window up to 24 hours. It correlates native observability evidence with Kubernetes,
+GitOps, Auto Ontology catalog analyses and Agents engineering memory. Read the
+[AgentRun creation guide](agentrun-creation-guide.md) for the Job and repository configuration.
+
+Results include the backend, effective query parameters, observation time and a private Grafana URL. Use exact trace
+IDs, real label values, and immutable release IDs to correlate evidence. Current Alertmanager state is a snapshot.
+Query Mimir's `ALERTS` series for historical firing state. A missing result requires checking collection, labels
+and time bounds. See the [observability runbook](../../argocd/applications/observability/README.md) for collection
+and retention details.
+
+The gateway reads these signals through the existing GET-only observability proxy with its fixed tenant, no caller
+credentials or user-supplied destination, a 12-second deadline and a 256 KiB response limit. Narrow large queries
+or open the result in Grafana. Live logs, spans, and metrics stay in their source backends. AnyPi and the separate
+NVIDIA MCP and browser endpoints retain their existing catalog access. Use sanitized summaries in retained reports.
+
+The upstream deadlines are 10 seconds for `check_answerable` and 25 seconds for text-to-SQL.
+`ask_question` returns as soon as it reads the terminal result frame and closes the upstream stream;
+it does not wait for EOF. The gateway returns `upstream_timeout` with the timed-out stage and does not
+retry. The stdio bridge allows 35 seconds for the gateway and returns `gateway_timeout` if it cannot
+get a response. Codex allows 40 seconds. Keep the outer deadlines above the upstream deadlines
+when configuring overrides.
 
 The Bayn and OpenCode **research** policies permit TCP to the authenticated frontend and NVIDIA MCP
 pods on ports 3000 and 3003 only. Kubernetes NetworkPolicy does not enforce HTTP methods; allowing
@@ -91,7 +127,7 @@ gateway API key with them. Bayn execution policy and identities are unchanged.
                command: /usr/local/bin/auto-ontology-mcp-bridge
                required: false
                startup_timeout_sec: 15
-               tool_timeout_sec: 100
+               tool_timeout_sec: 40
                env_vars: [AGENTS_MCP_IDENTITY_TOKEN_PATH]
                env:
                  AUTO_ONTOLOGY_MCP_GATEWAY_URL: http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/mcp

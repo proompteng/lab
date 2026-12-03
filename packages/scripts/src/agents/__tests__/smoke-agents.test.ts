@@ -522,7 +522,7 @@ describe('scheduled AgentRun templates', () => {
         command: '/usr/local/bin/auto-ontology-mcp-bridge',
         required: false,
         startup_timeout_sec: 15,
-        tool_timeout_sec: 100,
+        tool_timeout_sec: 65,
         env_vars: ['AGENTS_MCP_IDENTITY_TOKEN_PATH'],
         env: {
           AUTO_ONTOLOGY_MCP_GATEWAY_URL: 'http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/mcp',
@@ -764,7 +764,7 @@ describe('scheduled AgentRun templates', () => {
     expect(objectAt(requests, 'memory')).toBe('4Gi')
     expect(objectAt(requests, 'ephemeral-storage')).toBe('8Gi')
     expect(objectAt(limits, 'memory')).toBe('32Gi')
-    expect(objectAt(limits, 'ephemeral-storage')).toBe('16Gi')
+    expect(objectAt(limits, 'ephemeral-storage')).toBe('48Gi')
     expect(objectAt(defaultWorkload, 'affinity')).toEqual({
       nodeAffinity: {
         requiredDuringSchedulingIgnoredDuringExecution: {

@@ -105,6 +105,8 @@ import {
 } from './decision-builder'
 import { prepareObserveStartup } from './startup'
 
+const decodeFixtureCycle = Schema.decodeUnknownSync(AutonomousCycleSchema, strictParseOptions)
+
 const generationHash = 'b'.repeat(64)
 // This suite exercises the active startup path; historical v1 fixtures stay v1 elsewhere.
 const activeNativeFixture = (purpose: JevPurpose = JevPurpose.Entry) =>
@@ -113,19 +115,14 @@ const native = activeNativeFixture()
 const managed = activeNativeFixture(JevPurpose.Manage).portfolio
 const accountId = native.portfolio.brokerState.account.accountId
 const at = native.query.observedAt
-const activeCycle = Effect.runSync(
-  Schema.decodeUnknownEffect(
-    AutonomousCycleSchema,
-    strictParseOptions,
-  )({
-    ...native.draft,
-    state: CycleState.Active,
-    bindings: {},
-    stateVersion: 1,
-    createdAt: at,
-    updatedAt: at,
-  }),
-)
+const activeCycle = decodeFixtureCycle({
+  ...native.draft,
+  state: CycleState.Active,
+  bindings: {},
+  stateVersion: 1,
+  createdAt: at,
+  updatedAt: at,
+})
 
 const factsAt = (observedAt: string, held = false): ReconciliationPassResult => {
   const source = held ? managed.brokerState : native.portfolio.brokerState
@@ -214,19 +211,14 @@ const marketWith = (loadSnapshot: IntradayMarketDataService['loadSnapshot']): In
 const unavailableMarket = marketWith(() => Effect.fail(marketFailure))
 
 const makeFixture = async (source: typeof native) => {
-  const selectedCycle = Effect.runSync(
-    Schema.decodeUnknownEffect(
-      AutonomousCycleSchema,
-      strictParseOptions,
-    )({
-      ...source.draft,
-      state: CycleState.Active,
-      bindings: {},
-      stateVersion: 1,
-      createdAt: at,
-      updatedAt: at,
-    }),
-  )
+  const selectedCycle = decodeFixtureCycle({
+    ...source.draft,
+    state: CycleState.Active,
+    bindings: {},
+    stateVersion: 1,
+    createdAt: at,
+    updatedAt: at,
+  })
   const input = {
     accountId,
     authorityGenerationHash: generationHash,
@@ -309,22 +301,31 @@ const makeFixture = async (source: typeof native) => {
     preparation,
     policy,
     entryDocument: document,
-    cycle: Effect.runSync(
-      Schema.decodeUnknownEffect(
-        AutonomousCycleSchema,
-        strictParseOptions,
-      )({
-        ...selectedCycle,
-        bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
-        stateVersion: 2,
-        updatedAt: document.createdAt,
-      }),
-    ),
+    cycle: decodeFixtureCycle({
+      ...selectedCycle,
+      bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
+      stateVersion: 2,
+      updatedAt: document.createdAt,
+    }),
     closeExpiresAt: selectedCycle.window.executionCloseAt,
   }
 }
 
 type ClosingFixture = Awaited<ReturnType<typeof makeFixture>>
+const closeAt = (
+  request: ClosingFixture,
+  time: number,
+  intradayMarketData: IntradayMarketDataService,
+  reconcile = currentUtcInstant.pipe(Effect.map((now) => factsAt(now, true))),
+) =>
+  atTestTime(time, () =>
+    prepareClosingExecutionCycleDecision({
+      ...request,
+      input: { ...request.input, intradayMarketData },
+      reconcile,
+    }),
+  ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer()))
+
 const fixtureCloseWindow = (request: ClosingFixture) =>
   Result.getOrThrow(
     resolveExecutionCycleCloseWindow({
@@ -340,6 +341,7 @@ const fixtureCloseWindow = (request: ClosingFixture) =>
 describe('closing market-data fallback boundaries', () => {
   let defaultFixture: ClosingFixture
   let shortEntry: Promise<ClosingFixture['entryDocument']> | undefined
+  let blackFridayEntry: ReturnType<typeof nativeAlphaDecisionFixture> | undefined
   beforeAll(async () => {
     defaultFixture = await makeFixture(native)
   })
@@ -360,23 +362,31 @@ describe('closing market-data fallback boundaries', () => {
           { start: date, end: date },
         ),
       )
-      const { document, cycle, strategy, prepared, riskPolicy, reconciliation, policy } =
-        await nativeAlphaDecisionFixture({
-          calendar: Schema.decodeUnknownSync(MarketCalendarObservationSchema)(calendar),
-          snapshot: {
-            minutesFromOpen: 32,
-            spyProfile: { basePrice: 550, endReturnBps: -55 },
-            profiles: {
-              GOOGL: {
-                basePrice: 274,
-                endReturnBps: -60,
-                openingRangeLow: 272,
-                overridePrevClose: 272.1,
-                overrideLatestClose: 271.08,
-              },
+      const {
+        strategy,
+        prepared,
+        document: entry,
+        cycle: entryCycle,
+        riskPolicy,
+        reconciliation,
+        policy,
+      } = await (blackFridayEntry ??= nativeAlphaDecisionFixture({
+        calendar: Schema.decodeUnknownSync(MarketCalendarObservationSchema)(calendar),
+        snapshot: {
+          minutesFromOpen: 32,
+          spyProfile: { basePrice: 550, endReturnBps: -55 },
+          profiles: {
+            GOOGL: {
+              basePrice: 274,
+              endReturnBps: -60,
+              openingRangeLow: 272,
+              overridePrevClose: 272.1,
+              overrideLatestClose: 271.08,
             },
           },
-        })
+        },
+      }))
+      const { document, cycle } = structuredClone({ document: entry, cycle: entryCycle })
       expect(document.strategyDecision).toMatchObject({
         phase: IntradayAlphaPhase.MorningOrb,
         selectedSymbols: ['GOOGL'],
@@ -1330,20 +1340,16 @@ describe('closing market-data fallback boundaries', () => {
     const stateHash = Result.getOrThrow(reconciledStateHash(state))
     const reconciliation = { ...state.reconciliation, expectedHash: stateHash, observedHash: stateHash }
     const result = await runWithConstruction(
-      atTestTime(Date.parse(observedAt), () =>
-        prepareClosingExecutionCycleDecision({
-          ...request,
-          reconcile: Effect.succeed({
-            ...facts,
-            brokerState: { ...state, reconciliation },
-            report: { ...facts.report, reconciliation },
-          }),
-          input: {
-            ...request.input,
-            intradayMarketData: marketWith(() => Effect.die('An external holding uses reconciled position evidence')),
-          },
+      closeAt(
+        request,
+        Date.parse(observedAt),
+        marketWith(() => Effect.die('An external holding uses reconciled position evidence')),
+        Effect.succeed({
+          ...facts,
+          brokerState: { ...state, reconciliation },
+          report: { ...facts.report, reconciliation },
         }),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      ),
     )
     expect(result.document.dispatchable).toBe(true)
     expect(result.document.targetPlan.intentTargets).toMatchObject([
@@ -1377,19 +1383,11 @@ describe('closing market-data fallback boundaries', () => {
     const expiry = executionCloseRecoveryExpiry(calendar, observedAt)
     if (expiry === null) throw new Error('Expected broker extended hours')
     const closed = await runWithConstruction(
-      atTestTime(Date.parse(observedAt), () =>
-        prepareClosingExecutionCycleDecision({
-          ...request,
-          closeExpiresAt: expiry,
-          reconcile: Effect.succeed(factsAt(observedAt, true)),
-          input: {
-            ...request.input,
-            intradayMarketData: marketWith(() =>
-              Effect.die('An expired IEX session cannot supply a fresh strategy quote'),
-            ),
-          },
-        }),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      closeAt(
+        { ...request, closeExpiresAt: expiry },
+        Date.parse(observedAt),
+        marketWith(() => Effect.die('An expired IEX session cannot supply a fresh strategy quote')),
+      ),
     )
     expect(closed.document.dispatchable).toBe(true)
     expect(closed.document.expiresAt).toBe(expiry)
@@ -2741,23 +2739,19 @@ describe('closing market-data fallback boundaries', () => {
     const request = await fixture()
     let reads = 0
     const failure = await runWithConstruction(
-      atTestTime(Date.parse(at) + 60_000, () =>
-        Effect.flip(
-          prepareClosingExecutionCycleDecision({
-            ...request,
-            input: {
-              ...request.input,
-              intradayMarketData: unavailableMarket,
-            },
-            reconcile: currentUtcInstant.pipe(
-              Effect.map((now) => {
-                reads += 1
-                return factsAt(now, true)
-              }),
-            ),
-          }),
+      Effect.flip(
+        closeAt(
+          request,
+          Date.parse(at) + 60_000,
+          unavailableMarket,
+          currentUtcInstant.pipe(
+            Effect.map((now) => {
+              reads += 1
+              return factsAt(now, true)
+            }),
+          ),
         ),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      ),
     )
     expect(reads).toBe(1)
     expect(failure).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
@@ -2777,20 +2771,15 @@ describe('closing market-data fallback boundaries', () => {
   test('an absent executable quote never receives the stale-quote continuation', async () => {
     const request = await fixture()
     const failure = await runWithConstruction(
-      atTestTime(Date.parse(at) + 60_000, () =>
-        Effect.flip(
-          prepareClosingExecutionCycleDecision({
-            ...request,
-            input: {
-              ...request.input,
-              intradayMarketData: marketWith((query) =>
-                freshMarket.loadSnapshot(query).pipe(Effect.map((snapshot) => ({ ...snapshot, latestQuotes: {} }))),
-              ),
-            },
-            reconcile: currentUtcInstant.pipe(Effect.map((now) => factsAt(now, true))),
-          }),
+      Effect.flip(
+        closeAt(
+          request,
+          Date.parse(at) + 60_000,
+          marketWith((query) =>
+            freshMarket.loadSnapshot(query).pipe(Effect.map((snapshot) => ({ ...snapshot, latestQuotes: {} }))),
+          ),
         ),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      ),
     )
     expect(failure).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
     expect(failure).toMatchObject({
@@ -2805,23 +2794,17 @@ describe('closing market-data fallback boundaries', () => {
     let reads = 0
     const start = Date.parse(request.cycle.window.executionCloseAt) - native.protocol.flattenBeforeCloseMinutes * 60_000
     const result = await runWithConstruction(
-      atTestTime(start + offset, () =>
-        prepareClosingExecutionCycleDecision({
-          ...request,
-          input: {
-            ...request.input,
-            intradayMarketData: marketWith(() =>
-              TestClock.setTime(start).pipe(Effect.andThen(Effect.fail(marketFailure))),
-            ),
-          },
-          reconcile: currentUtcInstant.pipe(
-            Effect.map((now) => {
-              reads += 1
-              return factsAt(now, true)
-            }),
-          ),
-        }),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      closeAt(
+        request,
+        start + offset,
+        marketWith(() => TestClock.setTime(start).pipe(Effect.andThen(Effect.fail(marketFailure)))),
+        currentUtcInstant.pipe(
+          Effect.map((now) => {
+            reads += 1
+            return factsAt(now, true)
+          }),
+        ),
+      ),
     )
     expect(reads).toBe(2)
     expect(result.document.bindings.executionMarketData?.schemaVersion).toBe(
@@ -2839,22 +2822,18 @@ describe('closing market-data fallback boundaries', () => {
     let reads = 0
     const close = Date.parse(request.closeExpiresAt)
     const failure = await runWithConstruction(
-      atTestTime(close - 1, () =>
-        Effect.flip(
-          prepareClosingExecutionCycleDecision({
-            ...request,
-            input: {
-              ...request.input,
-              intradayMarketData: unavailableMarket,
-            },
-            reconcile: Effect.gen(function* () {
-              reads += 1
-              if (reads === 2) yield* TestClock.setTime(close)
-              return factsAt(yield* currentUtcInstant, true)
-            }),
+      Effect.flip(
+        closeAt(
+          request,
+          close - 1,
+          unavailableMarket,
+          Effect.gen(function* () {
+            reads += 1
+            if (reads === 2) yield* TestClock.setTime(close)
+            return factsAt(yield* currentUtcInstant, true)
           }),
         ),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      ),
     )
     expect(reads).toBe(2)
     expect(failure).toBeInstanceOf(ExecutionCloseAwaitingMarketData)

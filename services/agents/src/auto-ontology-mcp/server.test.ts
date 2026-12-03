@@ -4,6 +4,7 @@ import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { describe, expect, it, vi } from 'vitest'
 
 import { McpRunIdentityError } from '../server/mcp-run-identity'
+import { createObservabilityClient } from './observability'
 import { createAutoOntologyGatewayHandler } from './server'
 import { createAutoOntologyUpstream } from './upstream'
 
@@ -11,7 +12,10 @@ const gatewayUrl = new URL('http://gateway.test/mcp')
 const apiUrl = new URL('http://frontend.auto-ontology.svc.cluster.local:3000')
 const apiToken = 'auto_ontology_test'
 
-const fixture = (overrides: Partial<Parameters<typeof createAutoOntologyUpstream>[0]> = {}) => {
+const fixture = (
+  overrides: Partial<Parameters<typeof createAutoOntologyUpstream>[0]> = {},
+  serviceAccount = 'catalog-only',
+) => {
   const calls: { method: string; path: string; body?: unknown }[] = []
   const fetch = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
     const url = new URL(String(input))
@@ -33,6 +37,9 @@ const fixture = (overrides: Partial<Parameters<typeof createAutoOntologyUpstream
     if (url.pathname === '/api/health') return Response.json({ status: 'ok', postgres: { status: 'ok' } })
     if (url.pathname === '/api/semantic-compilation/status') return Response.json({ calculated: true })
     if (url.pathname === '/api/datasources/dbs') return Response.json({ data: [{ id: 'db-1', name: 'warehouse' }] })
+    if (url.pathname === '/api/terms/revenue-v1') {
+      return Response.json({ data: { id: 'revenue-v1', name: 'Net Revenue', description: 'Revenue less refunds.' } })
+    }
     if (url.pathname === '/api/chat/completions') {
       expect(headers.get('accept')).toBe('text/event-stream')
       return new Response(
@@ -46,6 +53,7 @@ const fixture = (overrides: Partial<Parameters<typeof createAutoOntologyUpstream
   })
   const verify = vi.fn(async (token: string) => {
     if (token !== 'runner-token') throw new McpRunIdentityError(403, 'identity_denied')
+    return { agentRun: 'test-run', agentRunUid: 'test-uid', namespace: 'agents', serviceAccount }
   })
   const upstream = createAutoOntologyUpstream({
     url: apiUrl,
@@ -56,13 +64,22 @@ const fixture = (overrides: Partial<Parameters<typeof createAutoOntologyUpstream
     fetch,
     ...overrides,
   })
-  const handler = createAutoOntologyGatewayHandler({ verify, upstream, maxRequestBytes: 1024 })
+  const observeQuestionCall = vi.fn()
+  const query = vi.fn(async (_input: URL, _init?: RequestInit) => Response.json({ status: 'success', data: [] }))
+  const handler = createAutoOntologyGatewayHandler({
+    verify,
+    upstream,
+    observability: createObservabilityClient(query),
+    observabilityAccounts: new Set(['codex-triage', 'google-triage']),
+    maxRequestBytes: 1024,
+    observeQuestionCall,
+  })
   const client = new Client({ name: 'fixture', version: '1' })
   const transport = new StreamableHTTPClientTransport(gatewayUrl, {
     fetch: (input, init) => handler(new Request(input, init)),
     requestInit: { headers: { authorization: 'Bearer runner-token' } },
   })
-  return { calls, fetch, verify, handler, client, transport, upstream }
+  return { calls, fetch, verify, query, handler, client, transport, upstream, observeQuestionCall }
 }
 
 const mcpRequest = (body: string | ReadableStream<Uint8Array>, overrides: HeadersInit = {}) => {
@@ -92,6 +109,198 @@ const exposedTools = [
 ]
 
 describe('Auto Ontology Streamable HTTP gateway', () => {
+  it('joins the catalog and LGTM in one MCP session for an authorized triage identity', async () => {
+    const { client, transport, query } = fixture({}, 'codex-triage')
+    const start = '2026-12-03T00:00:00.000Z'
+    const end = '2026-12-03T00:10:00.000Z'
+    const window = { start, end }
+    await client.connect(transport)
+    try {
+      expect((await client.listTools()).tools.map(({ name }) => name)).toEqual([
+        ...exposedTools,
+        'query_metrics',
+        'query_logs',
+        'search_traces',
+        'get_trace',
+        'query_trace_metrics',
+        'discover_telemetry',
+        'inspect_alerting',
+        'find_dashboards',
+      ])
+      const call = (name: string, args: Record<string, unknown> = {}) =>
+        client.callTool({ name, arguments: args }, CallToolResultSchema)
+      expect((await call('check_readiness')).structuredContent).toMatchObject({ ready: true })
+      for (const [name, args, source, path, params] of [
+        ['query_metrics', { query: 'up', at: end }, 'mimir', '/prometheus/api/v1/query', { query: 'up', time: end }],
+        [
+          'query_metrics',
+          { query: 'up', ...window, step_seconds: 30 },
+          'mimir',
+          '/prometheus/api/v1/query_range',
+          { step: '30', start },
+        ],
+        [
+          'query_logs',
+          { query: '{namespace="kafka"} |= "x&end=0"', ...window },
+          'loki',
+          '/loki/api/v1/query_range',
+          { query: '{namespace="kafka"} |= "x&end=0"', end, limit: '25' },
+        ],
+        [
+          'search_traces',
+          { query: '{ resource.service.name = "Restate" }', ...window },
+          'tempo',
+          '/api/search',
+          { start: '1796256000', end: '1796256600' },
+        ],
+        ['get_trace', { trace_id: 'AB'.repeat(16), ...window }, 'tempo', '/api/v2/traces/' + 'ab'.repeat(16), {}],
+        [
+          'query_trace_metrics',
+          { query: '{} | rate()', ...window, step_seconds: 30 },
+          'tempo',
+          '/api/metrics/query_range',
+          { step: '30s' },
+        ],
+        [
+          'discover_telemetry',
+          { source: 'tempo', label: 'resource.service.name', ...window },
+          'tempo',
+          '/api/v2/search/tag/resource.service.name/values',
+          {},
+        ],
+        [
+          'discover_telemetry',
+          { source: 'mimir', label: 'job', selector: '{namespace="agents"}', ...window },
+          'mimir',
+          '/prometheus/api/v1/label/job/values',
+          { 'match[]': '{namespace="agents"}' },
+        ],
+        ['discover_telemetry', { source: 'loki', ...window }, 'loki', '/loki/api/v1/labels', { start, end }],
+        [
+          'inspect_alerting',
+          { view: 'rules', rule_group: 'ceph-performance.rules' },
+          'mimir',
+          '/prometheus/api/v1/rules',
+          { 'rule_group[]': 'ceph-performance.rules' },
+        ],
+        [
+          'inspect_alerting',
+          { view: 'alerts', label: 'namespace', value: 'rook-ceph' },
+          'alertmanager',
+          '/alertmanager/api/v2/alerts',
+          { filter: 'namespace="rook-ceph"' },
+        ],
+        ['inspect_alerting', { view: 'groups' }, 'alertmanager', '/alertmanager/api/v2/alerts/groups', {}],
+        ['inspect_alerting', { view: 'silences' }, 'alertmanager', '/alertmanager/api/v2/silences', {}],
+        ['find_dashboards', { title: 'CI Build' }, 'grafana', '/grafana/api/search', { query: 'CI Build' }],
+        ['find_dashboards', { uid: 'ci-build-performance' }, 'grafana', '/api/dashboards/uid/ci-build-performance', {}],
+      ] as const) {
+        expect(await call(name, args)).toMatchObject({
+          structuredContent: {
+            source,
+            path,
+            grafana_url: expect.stringContaining('https://grafana.ide-newton.ts.net/'),
+            result: { data: [] },
+          },
+        })
+        const [url, init] = query.mock.lastCall!
+        expect(url.origin).toBe('http://agents-observability-query.agents.svc.cluster.local:8080')
+        expect(url.pathname).toBe(path)
+        expect(init).toMatchObject({ method: 'GET', redirect: 'error' })
+        expect(init?.headers).toBeUndefined()
+        expect(Object.fromEntries(url.searchParams)).toMatchObject(params)
+      }
+      for (const [name, args] of [
+        ['get_trace', { trace_id: '../../../health', ...window }],
+        ['find_dashboards', { uid: '../search' }],
+        ['query_logs', { query: '{}', ...window, end: '2026-12-05T00:00:00Z' }],
+        ['query_metrics', { query: 'up', ...window, step_seconds: 1 }],
+        ['query_trace_metrics', { query: '{} | rate()', ...window, step_seconds: 1 }],
+        ['discover_telemetry', { source: 'tempo', label: '../search', ...window }],
+        ['inspect_alerting', { view: 'silences', label: 'namespace' }],
+      ] as const) {
+        expect(await call(name, args)).toMatchObject({ isError: true, structuredContent: { error: 'argument_denied' } })
+      }
+      expect(query).toHaveBeenCalledTimes(15)
+      query.mockResolvedValueOnce(new Response('private response', { status: 503 }))
+      const failure = await call('find_dashboards')
+      expect(failure).toMatchObject({ isError: true, structuredContent: { error: 'telemetry_http_error' } })
+      expect(JSON.stringify(failure)).not.toContain('private response')
+      query.mockResolvedValueOnce(Response.json({ oversized: 'x'.repeat(256 * 1024) }))
+      expect(await call('find_dashboards')).toMatchObject({
+        isError: true,
+        structuredContent: { error: 'telemetry_response_too_large' },
+      })
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('denies direct telemetry calls from a catalog-only identity', async () => {
+    const { client, transport, query } = fixture()
+    await client.connect(transport)
+    try {
+      expect((await client.listTools()).tools.map(({ name }) => name)).toEqual(exposedTools)
+      expect(await client.callTool({ name: 'find_dashboards', arguments: {} }, CallToolResultSchema)).toMatchObject({
+        isError: true,
+        structuredContent: { error: 'tool_not_exposed' },
+      })
+      expect(query).not.toHaveBeenCalled()
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('answers exact glossary definitions with one authenticated GET per call and no model request', async () => {
+    const { client, transport, calls, observeQuestionCall } = fixture()
+    await client.connect(transport)
+    try {
+      const call = (name: string, args: Record<string, unknown>) =>
+        client.callTool({ name, arguments: args }, CallToolResultSchema)
+      expect((await call('check_answerable', { term_id: 'revenue-v1' })).structuredContent).toMatchObject({
+        answerable: true,
+        source: 'catalog',
+        term: { id: 'revenue-v1' },
+      })
+      expect((await call('ask_question', { term_id: 'revenue-v1' })).structuredContent).toMatchObject({
+        answer: 'Revenue less refunds.',
+        sql: '',
+        rows: [],
+        source: 'catalog',
+      })
+      await expect(call('ask_question', { term_id: 'revenue-v1', question: 'ambiguous' })).resolves.toMatchObject({
+        isError: true,
+        structuredContent: { error: 'argument_denied' },
+      })
+      expect(calls).toEqual(Array(2).fill({ method: 'GET', path: '/api/terms/revenue-v1' }))
+      expect(observeQuestionCall.mock.calls.map(([event]) => event.outcome)).toEqual(['success', 'success'])
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('emits one timeout observation without retaining the question or token', async () => {
+    const { client, transport, observeQuestionCall } = fixture({
+      chatTimeoutMs: 20,
+      fetch: async () => new Response(new ReadableStream(), { headers: { 'content-type': 'text/event-stream' } }),
+    })
+    await client.connect(transport)
+    try {
+      const result = await client.callTool(
+        { name: 'ask_question', arguments: { question: 'private question' } },
+        CallToolResultSchema,
+      )
+      expect(result).toMatchObject({ isError: true, structuredContent: { error: 'upstream_timeout' } })
+      expect(observeQuestionCall).toHaveBeenCalledExactlyOnceWith({
+        tool: 'ask_question',
+        outcome: 'timeout',
+        durationMs: expect.any(Number),
+      })
+    } finally {
+      await client.close()
+    }
+  })
+
   it('advertises only curated read-only tools and uses the pinned REST paths and argument shapes', async () => {
     const { client, transport, calls, verify } = fixture()
     await client.connect(transport)

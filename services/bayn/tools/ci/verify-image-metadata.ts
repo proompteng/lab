@@ -19,7 +19,7 @@ const identity = Result.getOrThrow(
     })
     const riskPolicy = yield* makeExecutionRiskPolicy(
       'build-contract',
-      protocol.sharedProtocol.universe,
+      protocol.universe,
       BrokerEnvironment.Sandbox,
       true,
     )

@@ -16,6 +16,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+MANAGED_SESSION_TIMEOUTS = {
+    "ssoSessionIdleTimeout": (1800, 7200),
+    "ssoSessionMaxLifespan": (28800, 43200),
+    "clientSessionIdleTimeout": (1800, 7200),
+    "clientSessionMaxLifespan": (28800, 43200),
+}
+ALLOWED_LOA_MAX_AGES = {"0", "28800"}
+
+
 def required(name):
     value = os.environ.get(name, "").strip()
     if not value:
@@ -125,6 +134,13 @@ def bootstrap():
         if current.get("browserFlow") not in {"tengri-github", realm["browserFlow"]}:
             raise RuntimeError("Dedicated browser flow drift")
         current["browserFlow"] = realm["browserFlow"]
+        for key, (previous, desired) in MANAGED_SESSION_TIMEOUTS.items():
+            if realm.get(key) != desired:
+                raise RuntimeError("Dedicated session timeout specification drift")
+            if current.get(key) not in {previous, desired}:
+                raise RuntimeError(
+                    "Dedicated realm configuration drift; explicit repair required"
+                )
         scalar = {
             key: value
             for key, value in realm.items()
@@ -138,6 +154,7 @@ def bootstrap():
                 "clients",
                 "loginTheme",
                 "webAuthnPolicyUserVerificationRequirement",
+                *MANAGED_SESSION_TIMEOUTS,
             }
         }
         if not contains(current, scalar):
@@ -253,6 +270,7 @@ def bootstrap():
         webAuthnPolicyUserVerificationRequirement=realm[
             "webAuthnPolicyUserVerificationRequirement"
         ],
+        **{key: realm[key] for key in MANAGED_SESSION_TIMEOUTS},
     )
     request(
         "PUT",
@@ -361,11 +379,13 @@ def configure_browser_sso(request, path, token, realm):
         current.get("alias") != wanted["alias"]
         or current.get("config", {}).get("loa-condition-level") != "2"
         or current["config"].get("loa-max-age")
-        not in {"0", wanted["config"]["loa-max-age"]}
+        not in (*ALLOWED_LOA_MAX_AGES, wanted["config"]["loa-max-age"])
     ):
         raise RuntimeError("Dedicated passkey assurance drift")
     if not contains(current, wanted):
         request("PUT", config_path, token, wanted, expected=(204,))
+        if not contains(request("GET", config_path, token), wanted):
+            raise RuntimeError("Dedicated passkey assurance reconciliation failed")
 
 
 if __name__ == "__main__":

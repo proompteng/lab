@@ -24,7 +24,7 @@ import { buildRuntimeRef, parseRuntimeRef, type RuntimeRef } from './runtime-res
 import { resolveSystemPrompt } from './system-prompt'
 import { collectBlockedSecrets, resolveAuthSecretConfig, resolveVcsContext } from './vcs-context'
 import {
-  extractRunnerStatusFromJobPods,
+  observeJobRunner,
   mergeAgentRunArtifacts,
   runnerStatusOutputArtifacts,
   type RunnerTerminalStatus,
@@ -1210,7 +1210,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     for (const entry of completedJobs) {
       const jobName = asString(readNested(entry.job, ['metadata', 'name']))
       if (!jobName) continue
-      const runner = await extractRunnerStatusFromJobPods(kube, entry.namespace, jobName, [
+      const { status: runner } = await observeJobRunner(kube, entry.namespace, jobName, [
         'succeeded',
         'failed',
         'cancelled',

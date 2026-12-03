@@ -63,6 +63,7 @@ systemExtensions:
 patches:
   - file: tengri-runner-arm64.json
   - file: ceph-hdd-write-deadline.yaml
+  - file: cpu-performance-governor.yaml
   - idOverride: 35-12345678-9abc-deff-1234-56789abcdeff-workload-placement
     annotations:
       name: Advertise 100G workload capacity
@@ -193,6 +194,7 @@ patches:
           extraConfig:
             featureGates:
               RuntimeClassInImageCriApi: true
+            imageMaximumGCAge: 168h
             maxPods: 500
           nodeIP:
             validSubnets:
@@ -376,6 +378,14 @@ patches:
       ---
       cluster:
         allowSchedulingOnControlPlanes: true
+        apiServer:
+          extraArgs:
+            oidc-client-id: kubernetes
+            oidc-groups-claim: groups
+            oidc-groups-prefix: 'oidc:'
+            oidc-issuer-url: https://auth.proompteng.ai/realms/master
+            oidc-username-claim: preferred_username
+            oidc-username-prefix: 'oidc:'
         controlPlane: {}
         etcd:
           advertisedSubnets:
@@ -432,6 +442,9 @@ patches:
           extraConfig:
             featureGates:
               RuntimeClassInImageCriApi: true
+            imageGCHighThresholdPercent: 60
+            imageGCLowThresholdPercent: 45
+            imageMaximumGCAge: 168h
             maxPods: 500
           nodeIP:
             validSubnets:
@@ -533,6 +546,7 @@ systemExtensions:
   - proompteng/talos-kata-runtimes
 patches:
   - file: tengri-runner-amd64.json
+  - file: cpu-performance-governor.yaml
   - idOverride: 35-ff115a00-c307-11f0-a28f-648eab3e4100-workload-placement
     annotations:
       name: Reserve Ryzen for compute and local storage
@@ -670,6 +684,7 @@ patches:
           extraConfig:
             featureGates:
               RuntimeClassInImageCriApi: true
+            imageMaximumGCAge: 168h
             maxPods: 500
           nodeIP:
             validSubnets:
@@ -700,6 +715,16 @@ patches:
       auto: 'off'
       hostname: talos-192-168-1-194
       kind: HostnameConfig
+  - idOverride: 38-ff115a00-c307-11f0-a28f-648eab3e4100-storage-sysctls
+    annotations:
+      description: Bounded VM dirty writeback on Ryzen control-plane node
+      name: Ryzen VM writeback sysctls
+    inline: |
+      machine:
+        sysctls:
+          vm.dirty_background_bytes: "67108864"
+          vm.dirty_bytes: "268435456"
+          vm.swappiness: "1"
 kernelArgs:
   - amd_iommu=off
   - amdgpu.gttsize=131072

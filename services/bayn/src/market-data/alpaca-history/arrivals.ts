@@ -3,7 +3,13 @@ import { Sha256Schema } from '../../schemas'
 import { intradayInstantNanos } from '../intraday/time'
 import type { HistoricalMarketArrival } from '../streaming/historical'
 import type { StreamingUniverse } from '../streaming/raw-events'
-import type { StoredHistoricalCapture, VendorHistoricalRow } from './model'
+import {
+  alpacaHistoricalQuoteSharesCutoverMs,
+  alpacaRestArrivalNormalization,
+  type LegacyQuoteLotSizes,
+  type StoredHistoricalCapture,
+  type VendorHistoricalRow,
+} from './model'
 
 export class RestArrivalFailure extends Data.TaggedError('RestArrivalFailure')<{
   readonly message: string
@@ -18,6 +24,7 @@ export const restCaptureArrivals = (input: {
   readonly sessionCloseAt: string
   readonly rawDeliveryDelayMs: number
   readonly barFinalizationDelayMs: number
+  readonly legacyQuoteLotSizes?: LegacyQuoteLotSizes
 }) =>
   Result.gen(function* () {
     yield* Schema.decodeUnknownResult(Sha256Schema)(input.datasetId)
@@ -34,6 +41,7 @@ export const restCaptureArrivals = (input: {
         new RestArrivalFailure({ message: 'REST arrival normalization requires a valid session interval' }),
       )
     const capture = input.capture
+    const sizesAreInLots = openMs < alpacaHistoricalQuoteSharesCutoverMs
     const pending: { readonly availableAtMs: number; readonly ordinal: number; readonly row: VendorHistoricalRow }[] =
       []
     for (const [ordinal, row] of capture.rows.entries()) {
@@ -47,7 +55,24 @@ export const restCaptureArrivals = (input: {
         Number((nanos + 999_999n) / 1_000_000n) +
         input.rawDeliveryDelayMs +
         (capture.kind === 'bars' ? 60_000 + input.barFinalizationDelayMs : 0)
-      pending.push({ availableAtMs, ordinal, row })
+      if (sizesAreInLots && 'bidPrice' in row) {
+        const sharesPerLot = input.legacyQuoteLotSizes?.[row.symbol]
+        if (sharesPerLot === undefined)
+          return yield* Result.fail(
+            new RestArrivalFailure({ message: `REST quote requires the historical lot size for ${row.symbol}` }),
+          )
+        const bidSize = row.bidSize * sharesPerLot
+        const askSize = row.askSize * sharesPerLot
+        if (!Number.isSafeInteger(bidSize) || !Number.isSafeInteger(askSize))
+          return yield* Result.fail(
+            new RestArrivalFailure({
+              message: `REST quote size conversion exceeds whole-share precision for ${row.symbol}`,
+            }),
+          )
+        pending.push({ availableAtMs, ordinal, row: { ...row, bidSize, askSize } })
+      } else {
+        pending.push({ availableAtMs, ordinal, row })
+      }
     }
     pending.sort(
       (a, b) =>
@@ -109,7 +134,7 @@ export const restCaptureArrivals = (input: {
               payload,
               provenance: {
                 transport: 'historical-rest',
-                normalization: 'bayn.alpaca-rest-arrivals.v2',
+                normalization: alpacaRestArrivalNormalization,
                 datasetId: input.datasetId,
                 queryHash: capture.provenance.queryHash,
                 retrievedAt: capture.provenance.retrievedAt,

@@ -119,30 +119,52 @@ test('renders only the exact read-only cluster grants for both standard runner a
   })
 
   const roleName = 'agentrun-triage'
-  const bindings = agents.filter((item) =>
-    item.subjects?.some((subject) => {
-      if (subject.kind === 'Group')
-        return ['system:authenticated', 'system:serviceaccounts', 'system:serviceaccounts:agents'].includes(
-          subject.name,
+  const readerName = 'agentrun-cluster-reader'
+  const bindings = agents.filter(
+    (item) =>
+      item.kind === 'ClusterRoleBinding' &&
+      item.roleRef?.name &&
+      [roleName, readerName].includes(item.roleRef.name) &&
+      item.subjects?.some((subject) => {
+        if (subject.kind === 'Group')
+          return [
+            'system:authenticated',
+            'system:serviceaccounts',
+            'system:serviceaccounts:agents',
+            'system:serviceaccounts:synthesis',
+          ].includes(subject.name)
+        return subjects.some((runner) =>
+          subject.kind === 'ServiceAccount'
+            ? subject.name === runner.name && (subject.namespace ?? item.metadata.namespace) === runner.namespace
+            : subject.kind === 'User' && subject.name === `system:serviceaccount:agents:${runner.name}`,
         )
-      return subjects.some((runner) =>
-        subject.kind === 'ServiceAccount'
-          ? subject.name === runner.name && (subject.namespace ?? item.metadata.namespace) === runner.namespace
-          : subject.kind === 'User' && subject.name === `system:serviceaccount:agents:${runner.name}`,
-      )
-    }),
+      }),
   )
-  expect(bindings).toMatchObject([
+  const triageBindings = bindings.filter((item) => item.roleRef?.name === roleName)
+  expect(triageBindings).toMatchObject([
     {
       kind: 'ClusterRoleBinding',
       roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: roleName },
       subjects,
     },
   ])
-  expect(bindings[0]?.subjects).toEqual(subjects)
+  expect(triageBindings[0]?.subjects).toEqual(subjects)
+
+  // Every runner service account in the controller namespaces gets cluster-wide read.
+  expect(
+    bindings
+      .filter((item) => item.roleRef?.name === readerName)
+      .flatMap((item) => item.subjects ?? [])
+      .map((subject) => `${subject.kind}/${subject.name}`)
+      .sort(),
+  ).toEqual(['Group/system:serviceaccounts:agents', 'Group/system:serviceaccounts:synthesis'])
 
   // An exact allowlist also rejects forbidden subresources, wildcards, and non-resource URL rules.
   const rules = get(agents, 'ClusterRole', roleName).rules
+  const readerRules = get(agents, 'ClusterRole', readerName).rules ?? []
+  const forbidden = ['secrets', 'serviceaccounts/token', 'pods/exec', 'pods/attach', 'pods/portforward', 'pods/proxy']
+  expect(readerRules.flatMap((rule) => rule.resources).filter((resource) => forbidden.includes(resource))).toEqual([])
+  for (const rule of readerRules) expect(rule.verbs).toEqual(['get', 'list', 'watch'])
   expect(rules).toEqual(
     Object.entries(resources).map(([group, resources]) => ({
       apiGroups: [group],
@@ -152,11 +174,12 @@ test('renders only the exact read-only cluster grants for both standard runner a
   )
 })
 
-test('restricts runner observability traffic to the query proxy and preserves Kubernetes API reachability', () => {
+test('restricts runner observability reads to the query proxy and preserves Kubernetes API reachability', () => {
   const runnerSelector = {
     matchExpressions: [{ key: providerLabel, operator: 'In', values: ['codex', 'google'] }],
   }
   const proxySelector = { matchLabels: { 'app.kubernetes.io/name': name } }
+  const gatewaySelector = { matchLabels: { 'app.kubernetes.io/name': 'agents-auto-ontology-mcp-gateway' } }
   const tcp = (port: number) => ({ port, protocol: 'TCP' })
   for (const namespace of ['agents', 'synthesis']) {
     const policy = agents.find(
@@ -233,6 +256,7 @@ test('restricts runner observability traffic to the query proxy and preserves Ku
     ingress: [
       {
         from: [
+          { podSelector: gatewaySelector },
           {
             podSelector: {
               matchExpressions: [...runnerSelector.matchExpressions, { key: runLabel, operator: 'Exists' }],
@@ -295,6 +319,10 @@ test('restricts runner observability traffic to the query proxy and preserves Ku
       },
     ],
   })
+  expect(get(agents, 'NetworkPolicy', 'agents-auto-ontology-gateway-egress').spec).toMatchObject({
+    podSelector: gatewaySelector,
+    egress: expect.arrayContaining([{ to: [{ podSelector: proxySelector }], ports: [tcp(8080)] }]),
+  })
   const safety = kubeRouter.find(
     (item) =>
       item.kind === 'NetworkPolicy' &&
@@ -319,6 +347,39 @@ test('restricts runner observability traffic to the query proxy and preserves Ku
   })
 })
 
+test('allows only Codex AgentRun pods to send OTLP HTTP to the Tempo distributor', () => {
+  const policies = agents.filter(
+    ({ kind, metadata }) => kind === 'NetworkPolicy' && metadata.name === 'codex-runner-tempo-egress',
+  )
+  expect(policies.map(({ metadata }) => metadata.namespace).sort()).toEqual(['agents', 'synthesis'])
+  for (const { spec } of policies) {
+    expect(spec).toEqual({
+      podSelector: {
+        matchLabels: { [providerLabel]: 'codex' },
+        matchExpressions: [{ key: runUidLabel, operator: 'Exists' }],
+      },
+      policyTypes: ['Egress'],
+      egress: [
+        {
+          to: [
+            {
+              namespaceSelector: { matchLabels: { [nsLabel]: 'observability' } },
+              podSelector: {
+                matchLabels: {
+                  'app.kubernetes.io/name': 'tempo',
+                  'app.kubernetes.io/instance': 'observability-tempo-v3',
+                  'app.kubernetes.io/component': 'distributor',
+                },
+              },
+            },
+          ],
+          ports: [{ port: 4318, protocol: 'TCP' }],
+        },
+      ],
+    })
+  }
+})
+
 test('renders a credential-free proxy with explicit GET query paths and a fixed tenant', () => {
   const pod = get(agents, 'Deployment', name).spec?.template?.spec
   expect(pod?.automountServiceAccountToken).toBe(false)
@@ -330,7 +391,8 @@ test('renders a credential-free proxy with explicit GET query paths and a fixed 
   expect(config).toContain('proxy_pass_request_headers off;')
   expect(config).toContain('proxy_pass_request_body off;')
   expect(config).toContain('proxy_set_header X-Scope-OrgID anonymous;')
-  expect(config).toContain('proxy_pass http://$query_backend$uri$is_args$args;')
+  expect(config).toContain('proxy_pass http://$query_backend$query_path$is_args$args;')
+  expect(config).toMatch(/map \$uri \$query_path \{\s+default \$uri;\s+\/grafana\/api\/search \/api\/search;\s+\}/)
 
   const routes = [...config.matchAll(/^\s*~(\S+) (\w+);$/gm)].map(([, path, backend]) => ({
     path: new RegExp(path!),
@@ -341,6 +403,7 @@ test('renders a credential-free proxy with explicit GET query paths and a fixed 
   expect(backendFor('/prometheus/api/v1/alerts')).toBe('mimir')
   expect(backendFor('/loki/api/v1/query_range')).toBe('loki')
   expect(backendFor('/api/search')).toBe('tempo')
+  expect(backendFor('/grafana/api/search')).toBe('grafana')
   expect(backendFor('/alertmanager/api/v2/alerts')).toBe('alertmanager')
   expect(backendFor('/api/dashboards/uid/agents')).toBe('grafana')
   for (const path of [
@@ -351,6 +414,8 @@ test('renders a credential-free proxy with explicit GET query paths and a fixed 
     '/ingester/flush',
     '/multitenant_alertmanager/configs',
     '/api/admin/settings',
+    '/grafana/api/admin/settings',
+    '/grafana/api/search/admin',
   ]) {
     expect(backendFor(path), path).toBeUndefined()
   }

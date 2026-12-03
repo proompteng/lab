@@ -1,7 +1,21 @@
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createWriteStream } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readdir, realpath, rm, stat, statfs, symlink, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  cp,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  statfs,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { finished } from 'node:stream/promises'
@@ -34,11 +48,13 @@ import {
 
 import { uploadOutputArtifacts } from './artifact-upload'
 import { createCodexSteering } from './codex-steering'
+import { readRunnerDiskUsage } from './disk-usage'
 import { checkCodexAuth, checkCodexExecutable, checkWorkspaceDirectory, readRunnerInputFile } from './preflight'
 import { type CommandOptions, type CommandResult, type CommandRunner, runProcessCommand } from './process-command'
 import { redactCredentials, runnerErrorMessage, stringifyRunnerOutput } from '../runner-redact'
 import { createRemoteFlushDeadline, runnerSignalExitCode, waitWithSignal } from './shutdown'
 import { createRunnerTelemetry, createTelemetryPublisher } from './telemetry'
+import { createTrajectoryTracing } from './trajectory-tracing'
 import { createRunnerSteering, createSteeringTransport, steeringPrompt, type SteeringTransport } from './steering'
 import { createWorkspaceDiffReader } from './workspace-diff'
 import {
@@ -69,7 +85,7 @@ export const readRunnerWorkspaceTmpfsBytes = async (path = '/workspace') => {
   return stats?.type === TMPFS_MAGIC ? (stats.blocks - stats.bfree) * stats.bsize : undefined
 }
 
-export type CodexAppServerRunnerStatus = {
+type CodexAppServerRunnerStatus = {
   provider: string
   adapter: 'codex-app-server'
   exitCode: number
@@ -126,7 +142,7 @@ export type RunCodexAppServerAdapterOptions = {
 
 export type { CommandOptions, CommandResult, CommandRunner } from './process-command'
 
-export type StartupPhase = 'git_checkout' | 'bun_bootstrap' | 'app_server_ready' | 'first_turn_started'
+type StartupPhase = 'git_checkout' | 'bun_bootstrap' | 'app_server_ready' | 'first_turn_started'
 export type ReportStartupPhase = (phase: StartupPhase, started: number, outcome?: string) => void
 
 export class CodexRunnerInputError extends Data.TaggedError('CodexRunnerInputError')<{
@@ -388,7 +404,7 @@ const isDirectory = async (path: string): Promise<boolean> => {
   }
 }
 
-export const RunnerCommandLive = Layer.succeed(RunnerCommand, {
+const RunnerCommandLive = Layer.succeed(RunnerCommand, {
   run: (command, args, options) =>
     Effect.tryPromise({
       try: (signal) =>
@@ -793,6 +809,75 @@ const installWorkspaceContextDependencies = async (cwd: string, cacheRoot: strin
   return 'failed'
 }
 
+const SHARED_OX_TOOLS = ['oxfmt', 'oxlint'] as const
+
+const readLockedOxVersions = (lockfile: string): Record<(typeof SHARED_OX_TOOLS)[number], string | null> => ({
+  oxfmt: /"oxfmt":\s*\[\s*"oxfmt@([^"]+)"/.exec(lockfile)?.[1] ?? null,
+  oxlint: /"oxlint":\s*\[\s*"oxlint@([^"]+)"/.exec(lockfile)?.[1] ?? null,
+})
+
+const linkSharedOxTools = async (cwd: string, cacheRoot: string): Promise<void> => {
+  let oxRoot: string
+  let cachedVersions: Record<(typeof SHARED_OX_TOOLS)[number], string>
+  let lockedVersions: Record<(typeof SHARED_OX_TOOLS)[number], string | null>
+  try {
+    oxRoot = await realpath(join(cacheRoot, 'ox-tools'))
+    const keyTokens = (await readFile(join(oxRoot, '.key'), 'utf8')).trim().split(/\s+/)
+    if (keyTokens.length < 2 || !keyTokens[0] || !keyTokens[1]) return
+    cachedVersions = { oxfmt: keyTokens[0], oxlint: keyTokens[1] }
+    lockedVersions = readLockedOxVersions(await readFile(join(cwd, 'bun.lock'), 'utf8'))
+  } catch {
+    return
+  }
+
+  const binDir = join(cwd, 'node_modules', '.bin')
+  const needed: (typeof SHARED_OX_TOOLS)[number][] = []
+  for (const name of SHARED_OX_TOOLS) {
+    if (lockedVersions[name] !== cachedVersions[name]) continue
+    const existingBin = await lstat(join(binDir, name)).then(
+      () => true,
+      () => false,
+    )
+    if (existingBin) continue
+    try {
+      const info = await stat(join(oxRoot, 'node_modules', name, 'bin', name))
+      if (info.isFile()) needed.push(name)
+    } catch {
+      // Missing binary in the shared cache is non-fatal.
+    }
+  }
+  if (needed.length === 0) return
+
+  // Copy into a job-private directory inside gitignored node_modules so recyclable
+  // DaemonSet cache slots (.0/.1) can rotate without breaking running AgentRuns.
+  const privateOxModules = join(cwd, 'node_modules', '.agents-ox-tools')
+  try {
+    await mkdir(binDir, { recursive: true })
+    const alreadyCopied = await lstat(privateOxModules).then(
+      () => true,
+      () => false,
+    )
+    if (!alreadyCopied) {
+      try {
+        await cp(join(oxRoot, 'node_modules'), privateOxModules, { recursive: true, verbatimSymlinks: true })
+      } catch (error) {
+        await rm(privateOxModules, { recursive: true, force: true }).catch(() => {})
+        throw error
+      }
+    }
+    for (const name of needed) {
+      const linkPath = join(binDir, name)
+      const exists = await lstat(linkPath).then(
+        () => true,
+        () => false,
+      )
+      if (!exists) await symlink(join(privateOxModules, name, 'bin', name), linkPath)
+    }
+  } catch {
+    // Provisioning shared formatter/linter tools is best-effort and must never fail startup.
+  }
+}
+
 export const prepareRunnerWorkspace = async (
   adapter: Pick<CodexAppServerAdapterConfig, 'cwd'>,
   runPayload: AgentRunPayload,
@@ -819,6 +904,7 @@ export const prepareRunnerWorkspace = async (
     if (vcs.repository === LAB_REPOSITORY && isGitHubCloneBaseUrl(vcs.cloneBaseUrl)) {
       const bunStarted = performance.now()
       reportStartupPhase('bun_bootstrap', bunStarted, await installWorkspaceContextDependencies(cwd, cacheRoot, runner))
+      await linkSharedOxTools(cwd, cacheRoot)
     }
     return
   }
@@ -1229,7 +1315,7 @@ type CodexAppServerAdapterState = {
   readDiff?: Awaited<ReturnType<typeof createWorkspaceDiffReader>>
 }
 
-export const runCodexAppServerAdapterEffect = ({
+const runCodexAppServerAdapterEffect = ({
   spec,
   adapter,
   options,
@@ -1377,7 +1463,7 @@ ${steeringPrompt(directives)}`
           threadId: response.threadId,
           turnId: response.turnId,
         })
-        codexSteering?.turnCompleted(response.turnId)
+        codexSteering?.turnCompleted(response.threadId, response.turnId)
         state.finalTurn = completion.turn
         state.responseText = completion.responseText
         state.responseTruncated = completion.responseTruncated
@@ -1489,17 +1575,19 @@ export const runCodexAppServerAdapter = async (
     telemetry: null,
   }
   const remoteFlush = createRemoteFlushDeadline(options.abortSignal)
+  let tracing: ReturnType<typeof createTrajectoryTracing>
 
   try {
     state.logStream = await openLog(logPath).catch((cause: unknown) => {
       throw new CodexRunnerLogError({ operation: 'open-log', path: logPath, cause })
     })
-    const publishTelemetry = options.publishTelemetry ?? createTelemetryPublisher()
     const write = (line: string) => {
       state.logStream?.stream.write(line)
       process.stdout.write(line)
     }
+    const publishTelemetry = options.publishTelemetry ?? createTelemetryPublisher(process.env, fetch, write)
     const logger: NonNullable<CodexAppServerOptions['logger']> = (level, message, meta) => {
+      if (level === 'debug' && process.env.CODEX_LOG_LEVEL !== 'debug') return
       // Notification payloads must go through telemetry, which redacts across chunks.
       write(
         `${stringifyRunnerOutput({
@@ -1522,6 +1610,13 @@ export const runCodexAppServerAdapter = async (
         })}\n`,
       )
     }
+    const run = process.env.AGENT_RUN_NAME
+    if (run)
+      tracing = createTrajectoryTracing(process.env, (message) => {
+        write(
+          `${stringifyRunnerOutput({ ts: now().toISOString(), level: 'warn', component: 'runner-tracing', message })}\n`,
+        )
+      })
     const reportStartupPhase: ReportStartupPhase = (phase, started, outcome = 'ok') => {
       const finished = performance.now()
       write(
@@ -1538,12 +1633,26 @@ export const runCodexAppServerAdapter = async (
         })}\n`,
       )
     }
+    const diskLimit = Number(process.env.AGENTS_RUNNER_DISK_LIMIT_BYTES)
     state.telemetry = createRunnerTelemetry({
       model: adapter.model,
       effort: adapter.effort,
       now,
       podName: process.env.AGENT_RUN_POD_NAME,
+      run: run
+        ? {
+            name: run,
+            provider: spec.provider,
+            namespace: process.env.AGENT_RUN_NAMESPACE,
+            uid: process.env.AGENT_RUN_UID,
+          }
+        : undefined,
+      tracer: tracing?.tracer,
       signal: options.abortSignal,
+      trajectory: {
+        readDisk: (signal) => readRunnerDiskUsage(process.env.AGENTS_RUNNER_DISK_SCRATCH, signal),
+        diskLimitBytes: Number.isSafeInteger(diskLimit) && diskLimit > 0 ? diskLimit : null,
+      },
       readDiff: (signal) => state.readDiff?.(signal) ?? Promise.resolve(null),
       publish: async (snapshot, signal) => {
         const workspaceTmpfsUsedBytes = await readRunnerWorkspaceTmpfsBytes()
@@ -1564,8 +1673,7 @@ export const runCodexAppServerAdapter = async (
     const steeringTransport = options.steeringTransport ?? createSteeringTransport(process.env)
     if (steeringTransport) {
       state.steering = createRunnerSteering({
-        transport: steeringTransport,
-        telemetry: state.telemetry,
+        ...state.telemetry.forSteering(steeringTransport),
         signal: options.abortSignal,
         pollIntervalMs: options.steeringPollIntervalMs,
       })
@@ -1636,6 +1744,11 @@ export const runCodexAppServerAdapter = async (
       }
     }
     // The terminal heartbeat is queued synchronously before closing the log for upload.
+    if (!options.abortSignal?.aborted) {
+      await waitWithSignal(state.telemetry?.refreshDisk(signal) ?? Promise.resolve(), AbortSignal.timeout(800)).catch(
+        () => undefined,
+      )
+    }
     const [telemetry, stopError, artifactError] = await Promise.all([
       state.telemetry?.finish(signal),
       stopClient(),
@@ -1697,6 +1810,8 @@ export const runCodexAppServerAdapter = async (
         process.stderr.write(`failed to write Codex app-server runner status: ${describeRunnerError(statusError)}\n`)
       }
     }
+    state.telemetry?.finishTrace(cancelled ? 'cancelled' : exitCode === 0 ? 'succeeded' : 'failed')
+    await tracing?.close()
   }
 
   if (caughtError) {
