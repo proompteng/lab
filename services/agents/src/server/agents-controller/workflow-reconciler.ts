@@ -437,14 +437,16 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     step: WorkflowStepSpec,
     fallback: Record<string, unknown>,
   ) => {
-    if (step.implementationInline) return step.implementationInline
-    if (step.implementationSpecRefName) {
-      const impl = await kube.get(RESOURCE_MAP.ImplementationSpec, step.implementationSpecRefName, namespace)
-      return asRecord(impl?.spec) ?? null
-    }
-    const inline = resolveImplementation(agentRun)
-    if (inline) return inline
-    return fallback
+    const implementation =
+      step.implementationInline ??
+      (step.implementationSpecRefName
+        ? referencedImplementation(
+            await kube.get(RESOURCE_MAP.ImplementationSpec, step.implementationSpecRefName, namespace),
+          )
+        : (resolveImplementation(agentRun) ?? fallback))
+    return implementation && fallback.memoryReadOnly === true
+      ? { ...implementation, memoryReadOnly: true }
+      : implementation
   }
 
   const reconcileWorkflowRun = async (
