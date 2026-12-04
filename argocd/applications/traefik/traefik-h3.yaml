@@ -17,7 +17,6 @@ data:
     http:
       serversTransports:
         traefik-stash:
-          serverName: stash.k8s.proompteng.ai
           disableHTTP2: true
           maxIdleConnsPerHost: 64
           forwardingTimeouts:
@@ -52,7 +51,7 @@ data:
             responseForwarding:
               flushInterval: "-1ms"
             servers:
-              - url: https://traefik.traefik.svc.cluster.local:443
+              - url: http://traefik-internal.traefik.svc.cluster.local:8083
         traefik-k8s-lan:
           loadBalancer:
             passHostHeader: true
@@ -116,7 +115,7 @@ spec:
             - --entryPoints.ping.address=127.0.0.1:8082/tcp
             - --ping=true
             - --ping.entryPoint=ping
-            - --providers.file.directory=/etc/traefik
+            - --providers.file.filename=/etc/traefik/dynamic.yaml
             - --providers.file.watch=true
             - --log.level=INFO
           ports:
@@ -199,3 +198,23 @@ spec:
       port: 443
       protocol: UDP
       targetPort: websecure-http3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: traefik-internal
+  namespace: traefik
+  labels:
+    app.kubernetes.io/name: traefik-internal
+    app.kubernetes.io/part-of: traefik
+spec:
+  type: ClusterIP
+  trafficDistribution: PreferSameNode
+  selector:
+    app.kubernetes.io/instance: traefik-traefik
+    app.kubernetes.io/name: traefik
+  ports:
+    - name: webinternal
+      port: 8083
+      protocol: TCP
+      targetPort: webinternal

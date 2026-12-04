@@ -5,13 +5,15 @@ service:
   # Keep the chart-managed LoadBalancer Service TCP-only. HTTP/3 (UDP 443) is
   # terminated on the hostNetwork MTU-1500 traefik-h3 DaemonSet via traefik-udp
   # so 1452-byte DF=1 LAN QUIC datagrams do not hit Flannel cni0's MTU 1400 cliff.
+  spec:
+    trafficDistribution: PreferSameNode
   annotations:
     metallb.io/address-pool: metallb-ip-pool
     metallb.io/allow-shared-ip: ingress-edge
     metallb.io/loadBalancerIPs: 100.100.244.181
 
-# Keep the RGW entrypoint out of the chart-managed LoadBalancer Service. The
-# dedicated ClusterIP Service targets this named port.
+# Keep the RGW and webinternal entrypoints out of the chart-managed LoadBalancer
+# Service. Dedicated ClusterIP Services target those named ports.
 ports:
   web:
     asDefault: true
@@ -19,6 +21,20 @@ ports:
     asDefault: true
     http3:
       enabled: false
+  webinternal:
+    asDefault: false
+    port: 8083
+    expose:
+      default: false
+    exposedPort: 8083
+    protocol: TCP
+    forwardedHeaders:
+      trustedIPs:
+        - 100.100.244.128/25
+        - 10.244.0.0/16
+    transport:
+      lifeCycle:
+        requestAcceptGraceTimeout: 5s
   rgws3:
     # The chart omits an explicit false flag; the two true defaults above keep
     # this entrypoint out of routers that do not name their entrypoint.
