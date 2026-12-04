@@ -524,7 +524,7 @@ export const makeAlpacaHistoricalClient = (
     if (key.length === 0 || secret.length === 0) {
       return yield* failure('invalid-credentials', 'historical Alpaca credentials are empty', false)
     }
-    const requestSemaphore = yield* Semaphore.make(1)
+    const querySemaphores = new Map<string, Semaphore.Semaphore>()
     const recentRequests = yield* Ref.make<readonly number[]>([])
 
     const fetchPage = (
@@ -627,138 +627,146 @@ export const makeAlpacaHistoricalClient = (
     const capture = (
       input: AlpacaHistoricalQuery,
     ): Effect.Effect<VendorHistoricalCapture, VendorHistoricalFailure, FileSystem.FileSystem> =>
-      requestSemaphore.withPermit(
-        Effect.gen(function* () {
-          const decodedQuery = validateDecodedQuery(input)
-          if (Result.isFailure(decodedQuery)) return yield* decodedQuery.failure
-          const query = decodedQuery.success
-          const identity = queryIdentity(query)
-          const queryHash = yield* canonicalHash(identity, 'historical query identity')
-          const fs = yield* FileSystem.FileSystem
-          const queryDirectory = yield* ensureQueryCache(fs, query, queryHash, identity)
-          const rows: VendorHistoricalRow[] = []
-          const seen = new Map<string, VendorHistoricalRow>()
-          const pageReceipts: VendorHistoricalPageReceipt[] = []
-          const rowCountsBySymbol: Record<string, number> = Object.fromEntries(
-            query.symbols.map((symbol) => [symbol, 0]),
-          )
-          const lastSymbolEvent: { value: string | undefined } = { value: undefined }
-          const seenPageTokens = new Set<string>()
-          let requestPageToken: string | null = null
-          let pageIndex = 0
-          while (true) {
-            if (pageIndex >= config.maximumPages) {
-              return yield* failure('pagination', 'historical page chain exceeded its safety bound', false, {
-                pageIndex,
-              })
-            }
-            const cached = yield* readCachedPage(fs, query, queryHash, queryDirectory, pageIndex, requestPageToken)
-            let page: NormalizedHistoricalPage
-            let receipt: VendorHistoricalPageReceipt
-            if (Option.isSome(cached)) {
-              page = cached.value.normalized
-              receipt = toPublicReceipt(cached.value.receipt)
-            } else {
-              const raw = yield* fetchPage(query, pageIndex, requestPageToken)
-              const parsed = parseJson(raw, `Alpaca historical ${query.kind} page`, pageIndex)
-              if (Result.isFailure(parsed)) return yield* parsed.failure
-              const normalized = normalizeAlpacaHistoricalPage(query.kind, parsed.success, query, pageIndex)
-              if (Result.isFailure(normalized)) return yield* normalized.failure
-              const rawTextHash = sha256(raw)
-              const paths = pathForPage(queryDirectory, pageIndex)
-              const retrievedAt = utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
-              const cachedReceipt: PageCacheReceipt = {
-                schemaVersion: pageReceiptSchemaVersion,
-                queryHash,
-                kind: query.kind,
-                pageIndex,
-                requestPageToken,
-                status: 200,
-                retrievedAt,
-                rawTextHash,
-                normalizedHash: normalized.success.normalizedHash,
-                rowCount: normalized.success.rows.length,
-                nextPageToken: normalized.success.nextPageToken ?? null,
-                bodyPath: relativePagePath(pageIndex, 'body.json'),
-                receiptPath: relativePagePath(pageIndex, 'receipt.json'),
+      Effect.gen(function* () {
+        const decodedQuery = validateDecodedQuery(input)
+        if (Result.isFailure(decodedQuery)) return yield* decodedQuery.failure
+        const query = decodedQuery.success
+        const identity = queryIdentity(query)
+        const queryHash = yield* canonicalHash(identity, 'historical query identity')
+        let querySemaphore = querySemaphores.get(queryHash)
+        if (querySemaphore === undefined) {
+          querySemaphore = Semaphore.makeUnsafe(1)
+          querySemaphores.set(queryHash, querySemaphore)
+        }
+        // Identical queries share cache files. Independent query caches can use the shared API budget concurrently.
+        return yield* querySemaphore.withPermit(
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem
+            const queryDirectory = yield* ensureQueryCache(fs, query, queryHash, identity)
+            const rows: VendorHistoricalRow[] = []
+            const seen = new Map<string, VendorHistoricalRow>()
+            const pageReceipts: VendorHistoricalPageReceipt[] = []
+            const rowCountsBySymbol: Record<string, number> = Object.fromEntries(
+              query.symbols.map((symbol) => [symbol, 0]),
+            )
+            const lastSymbolEvent: { value: string | undefined } = { value: undefined }
+            const seenPageTokens = new Set<string>()
+            let requestPageToken: string | null = null
+            let pageIndex = 0
+            while (true) {
+              if (pageIndex >= config.maximumPages) {
+                return yield* failure('pagination', 'historical page chain exceeded its safety bound', false, {
+                  pageIndex,
+                })
               }
-              yield* writeAtomic(fs, paths.bodyPath, raw, pageIndex)
-              const serializedReceipt = yield* canonicalText(cachedReceipt, 'historical page receipt', pageIndex)
-              yield* writeAtomic(fs, paths.receiptPath, serializedReceipt, pageIndex)
-              page = normalized.success
-              receipt = toPublicReceipt(cachedReceipt)
+              const cached = yield* readCachedPage(fs, query, queryHash, queryDirectory, pageIndex, requestPageToken)
+              let page: NormalizedHistoricalPage
+              let receipt: VendorHistoricalPageReceipt
+              if (Option.isSome(cached)) {
+                page = cached.value.normalized
+                receipt = toPublicReceipt(cached.value.receipt)
+              } else {
+                const raw = yield* fetchPage(query, pageIndex, requestPageToken)
+                const parsed = parseJson(raw, `Alpaca historical ${query.kind} page`, pageIndex)
+                if (Result.isFailure(parsed)) return yield* parsed.failure
+                const normalized = normalizeAlpacaHistoricalPage(query.kind, parsed.success, query, pageIndex)
+                if (Result.isFailure(normalized)) return yield* normalized.failure
+                const rawTextHash = sha256(raw)
+                const paths = pathForPage(queryDirectory, pageIndex)
+                const retrievedAt = utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
+                const cachedReceipt: PageCacheReceipt = {
+                  schemaVersion: pageReceiptSchemaVersion,
+                  queryHash,
+                  kind: query.kind,
+                  pageIndex,
+                  requestPageToken,
+                  status: 200,
+                  retrievedAt,
+                  rawTextHash,
+                  normalizedHash: normalized.success.normalizedHash,
+                  rowCount: normalized.success.rows.length,
+                  nextPageToken: normalized.success.nextPageToken ?? null,
+                  bodyPath: relativePagePath(pageIndex, 'body.json'),
+                  receiptPath: relativePagePath(pageIndex, 'receipt.json'),
+                }
+                yield* writeAtomic(fs, paths.bodyPath, raw, pageIndex)
+                const serializedReceipt = yield* canonicalText(cachedReceipt, 'historical page receipt', pageIndex)
+                yield* writeAtomic(fs, paths.receiptPath, serializedReceipt, pageIndex)
+                page = normalized.success
+                receipt = toPublicReceipt(cachedReceipt)
+              }
+              yield* appendRows(query.kind, page.rows, rows, seen, lastSymbolEvent, pageIndex)
+              for (const symbol of query.symbols) {
+                rowCountsBySymbol[symbol] = (rowCountsBySymbol[symbol] ?? 0) + (page.rowCountsBySymbol[symbol] ?? 0)
+              }
+              pageReceipts.push(receipt)
+              const nextPageToken = page.nextPageToken
+              if (nextPageToken === undefined) break
+              if (seenPageTokens.has(nextPageToken) || nextPageToken === requestPageToken) {
+                return yield* failure('pagination', 'historical next_page_token loop detected', false, { pageIndex })
+              }
+              seenPageTokens.add(nextPageToken)
+              requestPageToken = nextPageToken
+              pageIndex += 1
             }
-            yield* appendRows(query.kind, page.rows, rows, seen, lastSymbolEvent, pageIndex)
-            for (const symbol of query.symbols) {
-              rowCountsBySymbol[symbol] = (rowCountsBySymbol[symbol] ?? 0) + (page.rowCountsBySymbol[symbol] ?? 0)
+            const normalizedHash = yield* Effect.fromResult(normalizedRowsHashResult(rows))
+            const firstPageReceipt = pageReceipts[0]
+            if (firstPageReceipt === undefined) {
+              return yield* failure('cache', 'historical capture has no page receipt', false)
             }
-            pageReceipts.push(receipt)
-            const nextPageToken = page.nextPageToken
-            if (nextPageToken === undefined) break
-            if (seenPageTokens.has(nextPageToken) || nextPageToken === requestPageToken) {
-              return yield* failure('pagination', 'historical next_page_token loop detected', false, { pageIndex })
+            const provenance: VendorHistoricalProvenance = {
+              schemaVersion: 'bayn.vendor-historical-provenance.v1',
+              source: 'alpaca-historical',
+              endpointPath: endpointPath(query.kind),
+              feed: alpacaHistoricalFeed,
+              asof: query.sessionDate,
+              marketSession: regularSession,
+              timeBasis,
+              completeness: 'complete',
+              sessionDate: query.sessionDate,
+              requestedSymbols: query.symbols,
+              queryHash,
+              normalizedHash,
+              rowCountsBySymbol,
+              pageReceipts,
+              cacheKey: queryHash,
+              retrievedAt: firstPageReceipt.retrievedAt,
             }
-            seenPageTokens.add(nextPageToken)
-            requestPageToken = nextPageToken
-            pageIndex += 1
-          }
-          const normalizedHash = yield* Effect.fromResult(normalizedRowsHashResult(rows))
-          const firstPageReceipt = pageReceipts[0]
-          if (firstPageReceipt === undefined) {
-            return yield* failure('cache', 'historical capture has no page receipt', false)
-          }
-          const provenance: VendorHistoricalProvenance = {
-            schemaVersion: 'bayn.vendor-historical-provenance.v1',
-            source: 'alpaca-historical',
-            endpointPath: endpointPath(query.kind),
-            feed: alpacaHistoricalFeed,
-            asof: query.sessionDate,
-            marketSession: regularSession,
-            timeBasis,
-            completeness: 'complete',
-            sessionDate: query.sessionDate,
-            requestedSymbols: query.symbols,
-            queryHash,
-            normalizedHash,
-            rowCountsBySymbol,
-            pageReceipts,
-            cacheKey: queryHash,
-            retrievedAt: firstPageReceipt.retrievedAt,
-          }
-          const provenanceHash = yield* canonicalHash(provenance, 'historical provenance')
-          const base = { query, queryHash, provenance, provenanceHash }
-          if (query.kind === 'bars') {
-            const barRows = rows.filter(isHistoricalBar)
-            if (barRows.length !== rows.length) {
-              return yield* failure('normalization', 'historical bars capture contains a non-bar row', false)
+            const provenanceHash = yield* canonicalHash(provenance, 'historical provenance')
+            const base = { query, queryHash, provenance, provenanceHash }
+            if (query.kind === 'bars') {
+              const barRows = rows.filter(isHistoricalBar)
+              if (barRows.length !== rows.length) {
+                return yield* failure('normalization', 'historical bars capture contains a non-bar row', false)
+              }
+              return {
+                ...base,
+                kind: 'bars' as const,
+                rows: barRows,
+              }
+            }
+            if (query.kind === 'quotes') {
+              const quoteRows = rows.filter(isHistoricalQuote)
+              if (quoteRows.length !== rows.length) {
+                return yield* failure('normalization', 'historical quotes capture contains a non-quote row', false)
+              }
+              return {
+                ...base,
+                kind: 'quotes' as const,
+                rows: quoteRows,
+              }
+            }
+            const tradeRows = rows.filter(isHistoricalTrade)
+            if (tradeRows.length !== rows.length) {
+              return yield* failure('normalization', 'historical trades capture contains a non-trade row', false)
             }
             return {
               ...base,
-              kind: 'bars',
-              rows: barRows,
+              kind: 'trades' as const,
+              rows: tradeRows,
             }
-          }
-          if (query.kind === 'quotes') {
-            const quoteRows = rows.filter(isHistoricalQuote)
-            if (quoteRows.length !== rows.length) {
-              return yield* failure('normalization', 'historical quotes capture contains a non-quote row', false)
-            }
-            return {
-              ...base,
-              kind: 'quotes',
-              rows: quoteRows,
-            }
-          }
-          const tradeRows = rows.filter(isHistoricalTrade)
-          if (tradeRows.length !== rows.length) {
-            return yield* failure('normalization', 'historical trades capture contains a non-trade row', false)
-          }
-          return {
-            ...base,
-            kind: 'trades',
-            rows: tradeRows,
-          }
-        }),
-      )
+          }),
+        )
+      })
     return { capture }
   })

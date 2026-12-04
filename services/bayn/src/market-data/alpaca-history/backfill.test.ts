@@ -144,7 +144,13 @@ test('history acquisition bounds event queries without dropping or repeating bou
         ).toEqual(times)
       }
       for (const kind of ['quotes', 'trades']) {
-        const urls = requests.filter((url) => url.pathname.endsWith(`/${kind}`))
+        const urls = requests
+          .filter((url) => url.pathname.endsWith(`/${kind}`))
+          .toSorted((a, b) =>
+            normalizeTime(a.searchParams.get('start') ?? '').localeCompare(
+              normalizeTime(b.searchParams.get('start') ?? ''),
+            ),
+          )
         expect(urls).toHaveLength(2)
         expect(urls[0]?.searchParams.get('end')).toBe('2026-09-11T14:29:59.999999999Z')
         expect(urls[1]?.searchParams.get('start')).toBe('2026-09-11T14:30:00.000Z')

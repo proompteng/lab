@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
 import { NodeFileSystem } from '@effect/platform-node'
-import { Duration, Effect, FileSystem, Redacted } from 'effect'
+import { Deferred, Duration, Effect, Fiber, FileSystem, Redacted } from 'effect'
 import { HttpClient, HttpClientError, HttpClientResponse } from 'effect/http'
 
 import { AlpacaHistoricalKind, decodeAlpacaHistoricalQuery, type AlpacaHistoricalQuery } from './model'
@@ -109,6 +109,42 @@ const credentials = {
 const json = (value: unknown): string => JSON.stringify(value)
 
 describe('Alpaca historical vendor capture', () => {
+  test('captures independent windows concurrently and shares an identical window through its cache', async () => {
+    await withTempDirectory((cacheDirectory) =>
+      runCapture(
+        Effect.gen(function* () {
+          const started = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const requests: string[] = []
+          const http = HttpClient.make((request, url) =>
+            Effect.gen(function* () {
+              const symbol = url.searchParams.get('symbols') ?? ''
+              requests.push(symbol)
+              if (requests.length === 2) yield* Deferred.succeed(started, undefined)
+              yield* Deferred.await(release)
+              const body = { bars: { [symbol]: [bar('2026-06-01T13:30:00Z', 100)] }, next_page_token: null }
+              return HttpClientResponse.fromWeb(request, new Response(json(body)))
+            }),
+          )
+          const client = yield* makeAlpacaHistoricalClient(http, credentials)
+          const base = sessionQuery(AlpacaHistoricalKind.Bars, cacheDirectory)
+          const aapl = { ...base, symbols: ['AAPL'] }
+          const msft = { ...base, symbols: ['MSFT'] }
+          const pending = yield* Effect.forkScoped(
+            Effect.all([client.capture(aapl), client.capture(aapl), client.capture(msft)], { concurrency: 3 }),
+          )
+          yield* Deferred.await(started).pipe(Effect.timeout('2 seconds'))
+          expect(requests.toSorted()).toEqual(['AAPL', 'MSFT'])
+          yield* Deferred.succeed(release, undefined)
+          const [first, repeated, independent] = yield* Fiber.join(pending)
+          expect(repeated).toEqual(first)
+          expect(independent.queryHash).not.toEqual(first.queryHash)
+          expect(requests).toHaveLength(2)
+        }).pipe(Effect.scoped),
+      ),
+    )
+  })
+
   test('orders millisecond and nanosecond query boundaries by instant', () => {
     const query = sessionQuery(AlpacaHistoricalKind.Quotes, '/tmp/unused-cache')
     expect(
