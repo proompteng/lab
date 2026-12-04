@@ -93,6 +93,8 @@ class Study:
     slot_wait_seconds: int = 150
     max_wait_seconds: int | None = None
     rank_all_gpu_specs: bool = False
+    allowed_specs: tuple[tuple[str, str], ...] = ()
+    fallback_pause_seconds: int = 0
     extra_inputs: tuple[tuple[str, str], ...] = ()
     panel_loader: Callable = load_panel
     result_compression: int = zipfile.ZIP_DEFLATED
@@ -307,10 +309,16 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
             try:
                 response = await client.call_tool(name, args, read_timeout_seconds=timedelta(seconds=665))
             except McpError as error:
-                raise _mcp_failure(error) from None
+                failure_ = _mcp_failure(error)
+                if name == "create_runtime" and study.allowed_specs:
+                    print(f"Colab create_runtime: {failure_.code}", flush=True)
+                raise failure_ from None
             data = response.structuredContent
             if response.isError:
-                raise ColabFailure(_colab_status(str(data or response.content)))
+                error = ColabFailure(_colab_status(str(data or response.content)))
+                if name == "create_runtime" and study.allowed_specs:
+                    print(f"Colab create_runtime: {error.code}", flush=True)
+                raise error
             if data is None and len(response.content) == 1 and response.content[0].type == "text":
                 data = json.loads(response.content[0].text)
             if not isinstance(data, dict):
@@ -331,7 +339,12 @@ async def run_colab(directory: Path, output: Path, *, study=ALPHA44) -> dict:
                 work,
                 call,
                 courtesy_seconds=study.slot_wait_seconds,
-                allowed_specs=None if study.rank_all_gpu_specs else set(product(AUTO_ACCELERATORS, AUTO_SHAPES)),
+                allowed_specs=(
+                    set(study.allowed_specs)
+                    if study.allowed_specs
+                    else (None if study.rank_all_gpu_specs else set(product(AUTO_ACCELERATORS, AUTO_SHAPES)))
+                ),
+                fallback_pause_seconds=study.fallback_pause_seconds,
                 max_wait_seconds=study.max_wait_seconds,
             )
         except ColabFailure as exc:

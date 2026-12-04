@@ -1,0 +1,68 @@
+{
+  "allocation_attempts": [
+    {
+      "accelerator": "H100",
+      "error": "FAILED_PRECONDITION",
+      "shape": "SHAPE_STANDARD",
+      "variant": "VARIANT_GPU"
+    },
+    {
+      "accelerator": "G4",
+      "error": "FAILED_PRECONDITION",
+      "shape": "SHAPE_STANDARD",
+      "variant": "VARIANT_GPU"
+    },
+    {
+      "accelerator": "A100",
+      "error": "FAILED_PRECONDITION",
+      "shape": "SHAPE_HIGHMEM",
+      "variant": "VARIANT_GPU"
+    },
+    {
+      "accelerator": "A100",
+      "error": "FAILED_PRECONDITION",
+      "shape": "SHAPE_STANDARD",
+      "variant": "VARIANT_GPU"
+    },
+    {
+      "accelerator": "L4",
+      "error": "FAILED_PRECONDITION",
+      "shape": "SHAPE_STANDARD",
+      "variant": "VARIANT_GPU"
+    }
+  ],
+  "authority_state": "OBSERVE",
+  "crypto_observations": 0,
+  "cuda_executed": false,
+  "development_last_date": "2023-12-29",
+  "experiment_id": "ALPHA-65",
+  "inventory_after_cleanup": [],
+  "private_readbacks": {
+    "allocation": {
+      "bytes": 840,
+      "sha256": "887ab4f3a57cd15d694f7e048cb93f5dabce0fbf616a7b813f0d77f6c60130af",
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-65/887ab4f3a57cd15d694f7e048cb93f5dabce0fbf616a7b813f0d77f6c60130af.allocation.json"
+    },
+    "execution_payload": {
+      "bytes": 7125414,
+      "sha256": "31f6b30a0fc683d8841fa53a4777f676fd6b61de439049044fe73d92e94dff5d",
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-65/31f6b30a0fc683d8841fa53a4777f676fd6b61de439049044fe73d92e94dff5d.cuda-inputs.zip"
+    },
+    "git_source_bundle": {
+      "bytes": 40216,
+      "sha256": "17bfb5bfba5ac09aa7b0a52ef7395850aca440134541ea06b94daa4f296f69d5",
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-65/17bfb5bfba5ac09aa7b0a52ef7395850aca440134541ea06b94daa4f296f69d5.source.bundle"
+    },
+    "preexecution": {
+      "bytes": 12236,
+      "sha256": "a25905e3c76c64e4fd43d82b031ff1f1fc50aab0c7425f6f8cb8c469d385fbac",
+      "uri": "s3://agents-artifacts/bayn-research-results/ALPHA-65/a25905e3c76c64e4fd43d82b031ff1f1fc50aab0c7425f6f8cb8c469d385fbac.preexecution.json"
+    }
+  },
+  "report": "alpha65-batch-fixed-neural-scaling-gpu.md",
+  "report_sha256": "8c7bf586e16956c4f5fb2fddbceef96651c86366a46d8cb252feb4d696607b45",
+  "schema": "bayn.research.alpha65.preexecution-receipt.v1",
+  "sealed_looks": 0,
+  "source_commit": "4c3be0d5d541166c20c8e2f5ef7fca68a08e8713",
+  "status": "BLOCKED_CUDA_ALLOCATION"
+}

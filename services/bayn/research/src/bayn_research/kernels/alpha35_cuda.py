@@ -112,7 +112,9 @@ def project_concentration(values: Tensor, eligible: Tensor, *, limit: float) -> 
     valid = eligible.expand_as(values).gather(-1, order)
     positions = torch.arange(values.shape[-1], device=values.device)
     saturated = positions[: min(choices, values.shape[-1])]
-    tail = ordered.square().flip((-1,)).cumsum(dim=-1).flip((-1,)).sqrt()
+    tail_sq = ordered.square().flip((-1,)).cumsum(dim=-1).flip((-1,))
+    # On zero-padded names the norm has a zero subgradient, not sqrt'(0).
+    tail = torch.where(tail_sq > 0, torch.where(tail_sq > 0, tail_sq, 1).sqrt(), 0)
     remaining = (1 - limit * saturated.to(values.dtype)).sqrt()
     peak = ordered[..., : len(saturated)] * remaining
     fits = peak <= cap * tail[..., : len(saturated)]

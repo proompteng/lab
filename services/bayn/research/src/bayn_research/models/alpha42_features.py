@@ -357,10 +357,12 @@ def build_features(raw, macro, available, beta, close_return, *, basis_dtype) ->
     return Features(x, macro, available, basis.astype(basis_dtype, copy=False), history, diag, beta)
 
 
-def training_trajectories(stocks, available, fit_mask, refit_day, *, cadence=CADENCE) -> list[list[int]]:
+def training_trajectories(
+    stocks, available, fit_mask, refit_day, *, cadence=CADENCE, history_sessions=FIT_HISTORY
+) -> list[list[int]]:
     """Decision labels end at the next rebalance open; never cross an unmarked date or quote gap."""
     quote = np.isfinite(stocks[..., 0])
-    earliest = max(FEATURE_START, refit_day - FIT_HISTORY)
+    earliest = max(FEATURE_START, refit_day - history_sessions)
     candidates = range(WARMUP % cadence, refit_day - cadence, cadence)
     groups: list[list[int]] = []
     current: list[int] = []

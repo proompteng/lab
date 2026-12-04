@@ -95,7 +95,6 @@ class MacroOrthogonalRisk:
             "max_unavailable_weight": (w * ~self.available[:, None]).abs().amax(dim=-1),
         }
 
-    @torch.no_grad()
     def size(self, raw: Tensor) -> Tensor:
         active = self.available[:, None]
         raw = torch.where(active, raw.double(), 0.0)
@@ -127,7 +126,7 @@ class MacroOrthogonalRisk:
         ceiling = GROSS_LIMIT - 4 * torch.finfo(w.dtype).eps
         scale = torch.minimum(ceiling / gross.clamp_min(1e-12), VOL_TARGET / vol.clamp_min(1e-12))
         w = w * scale[..., None]
-        valid &= gross > 1e-12
+        valid = valid & (gross > 1e-12)
         for key, observed in self.constraints(w).items():
             valid &= (observed >= 0) & (observed <= AUDIT_LIMITS[key])
         return torch.where(valid[..., None], w, 0.0)

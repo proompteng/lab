@@ -1,0 +1,117 @@
+{
+  "schema": "bayn.research.alpha65.preregistration.v1",
+  "experiment": "ALPHA-65",
+  "hypothesis": "Training larger cross-sectional encoders on the exact K=4 net log-growth objective, without resetting portfolio state at minibatch boundaries, improves out-of-sample lift over the matched frozen ALPHA-58.",
+  "authority_state": "OBSERVE",
+  "arms": ["ctrl_alpha58_frozen", "scale_small_mlp_k4", "scale_med_film_resnet_k4", "scale_large_xattn_k4"],
+  "scaling_architectures": {
+    "scale_small_mlp_k4": [128, 96, 2, 0, 0],
+    "scale_med_film_resnet_k4": [224, 224, 4, 24, 0],
+    "scale_large_xattn_k4": [256, 416, 4, 24, 8]
+  },
+  "architecture_columns": ["width", "swiglu_width", "blocks", "macro_embedding_width", "attention_heads"],
+  "source": {
+    "dev": ["2016-01-04", "2023-12-29"],
+    "stocks": 138,
+    "daily_sha256": "a332cf6c5e61e4c46a5a675b63380a9f3679c8ac44bcf3e78af12dee5f05195b",
+    "panel_sha256": "d1955c9bbd3ebe90206b15ed99c5915a3eb68f76b5dabfce8e37a908c6dda958",
+    "pack_sha256": "6db82cecc69585e2503c126855529944a9dad5baddd2970cdc18c2fcd8bc2f0c",
+    "alpha58_artifact_index_sha256": "7fe03c0514e8e543afbdf111e1672e328c117cc4c5a4e64180bfbd30d6ce2ebd",
+    "original_vintage_inputs_sha256": "43e02709a651b3171a8d35c9d2caeb52da5ededb91a0b20e033b537bd9dc14fd",
+    "sector_manifest_sha256": "ffaa9d30d69d38307f69ec77f07c12cdd82c7407131a110bc3b88421b0f1676e",
+    "conditioning_etfs": ["SPY", "TLT", "SHY", "HYG", "IEF"],
+    "crypto": 0,
+    "sealed_looks": 0
+  },
+  "control": {
+    "policy": "ALPHA-58 res_tug_xbrl:K4, unmodified expert recipe and seed aggregation",
+    "reference_path_daily_tolerance": 2e-5
+  },
+  "training": {
+    "seeds": [42, 217, 441, 809, 1301],
+    "warmup_decisions": 4,
+    "core_decisions": 16,
+    "warmup_gradient": "detached; pre-roll outside the rolling fit crop; reset only at a true gap",
+    "tail": "mask beyond the last admitted label; no trade or loss for padded core slots",
+    "fit_history_sessions": 504,
+    "refit_every_sessions": 100,
+    "first_training_feature_session_index": 252,
+    "first_review_session_index": 555,
+    "fit_phase": 0,
+    "epochs": {
+      "initial": 12,
+      "refit_with_new_labels": 4
+    },
+    "optimizer": "AdamW with per-origin cosine decay and global gradient clipping",
+    "learning_rate": 0.0003,
+    "weight_decay": 0.01,
+    "gradient_clip": 1.0,
+    "objective": "negative daily log growth, scored on core only",
+    "fee_bp": 5,
+    "stock_features": "ALPHA-42 26 close-known features + 5 original-vintage XBRL ranks + 5 availability flags",
+    "macro_features": [
+      "SPY trailing log return and realized vol",
+      "TLT minus SHY trailing log return",
+      "HYG minus IEF trailing log return",
+      "Macro V3 trailing log return and realized vol"
+    ],
+    "macro_window_sessions": 21
+  },
+  "replay": {
+    "tranches": 4,
+    "cadence": 10,
+    "phases": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    "pool": "equal mean of independent daily replays, not average Sharpe",
+    "sizing": "exact ALPHA-58 float64 risk projection on each tranche and after blending",
+    "risk_limits": {
+      "max_gross": 1.000000000001,
+      "max_forecast_vol": 0.10000000000100001,
+      "max_diagonal_share": 0.1,
+      "max_dollar_error": 1e-10,
+      "max_beta_error": 1e-10,
+      "max_macro_beta_error": 1e-10,
+      "max_sector_net": 0.15,
+      "max_unavailable_weight": 0
+    },
+    "daily_marking": "next open; defer whole book using the common available-name support, carry stale marks",
+    "impact_coefficient": 0.001,
+    "impact_formula": "coefficient times sum of squared per-name traded fractions of pre-cost NAV",
+    "execution_cost_basis": "actual trades to post-cost target weights",
+    "fees_bp": [0, 2, 5, 10, 15],
+    "zero_fee_formal_input": "borrow only; no fee or impact to avoid double charging",
+    "annual_short_borrow": 0.005
+  },
+  "cpcv": {
+    "groups": 6,
+    "test_groups": 3,
+    "folds": 20,
+    "purge": 20,
+    "embargo": 5
+  },
+  "causality": {
+    "probes": ["stock prices", "SPY", "Macro V3", "original XBRL filings"],
+    "cuts": "three full-development review quartiles and each fold at the review midpoint",
+    "prefix": "bitwise; fitting inputs and realized label windows verified before reusing prefix checkpoints"
+  },
+  "bootstrap": {
+    "draws": 20000,
+    "mean_block": 20,
+    "seed": 4421
+  },
+  "selection": "highest 5 bp phase-pooled Sharpe among the three seed ensembles; ties follow arm order",
+  "shadow": "B0 + Macro V3 against leader, frozen ALPHA-58, and both; paired stationary intervals",
+  "compute": {
+    "accelerators": [
+      ["H100", "SHAPE_STANDARD"],
+      ["G4", "SHAPE_STANDARD"],
+      ["A100", "SHAPE_HIGHMEM"],
+      ["A100", "SHAPE_STANDARD"],
+      ["L4", "SHAPE_STANDARD"]
+    ],
+    "training": "NVIDIA CUDA with native BF16; no CPU fallback",
+    "replay": "NVIDIA CUDA FP64",
+    "slot_wait_seconds": 90,
+    "minimum_fallback_pause_seconds": 15,
+    "lease_minutes": 60
+  }
+}
