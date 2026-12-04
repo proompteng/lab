@@ -1,0 +1,87 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bayn-arrival-recovery-20261124
+  annotations:
+    argocd.argoproj.io/sync-wave: "-6"
+    argocd.argoproj.io/sync-options: Prune=confirm,Delete=confirm
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: bayn-arrival-recovery-20261124
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: bayn-arrival-recovery-20261124
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cloudnative-pg
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cloudnative-pg
+      ports:
+        - port: 5432
+          protocol: TCP
+        - port: 8000
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: observability-cluster-metrics-alloy
+      ports:
+        - port: 9187
+          protocol: TCP
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: bayn-arrival-recovery-20261124
+  annotations:
+    argocd.argoproj.io/sync-wave: "-5"
+    argocd.argoproj.io/sync-options: Prune=confirm,Delete=confirm
+spec:
+  description: Isolated November 24 recovery of original Bayn market arrivals
+  instances: 1
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453
+  enableSuperuserAccess: false
+  affinity:
+    nodeSelector:
+      network.proompteng.ai/100g: 'true'
+      kubernetes.io/arch: arm64
+  resources:
+    requests:
+      cpu: 250m
+      memory: 2Gi
+    limits:
+      cpu: '2'
+      memory: 8Gi
+  storage:
+    storageClass: local-path
+    size: 500Gi
+    resizeInUseVolumes: false
+  walStorage:
+    storageClass: local-path
+    size: 32Gi
+    resizeInUseVolumes: false
+  bootstrap:
+    recovery:
+      source: bayn-db-source
+      database: bayn
+      owner: bayn_app
+      recoveryTarget:
+        backupID: '20261124T030001'
+        targetTime: '2026-11-24T21:15:00Z'
+        targetTLI: '38'
+  externalClusters:
+    - name: bayn-db-source
+      plugin:
+        name: barman-cloud.cloudnative-pg.io
+        parameters:
+          barmanObjectName: bayn-db
+          serverName: bayn-db-live

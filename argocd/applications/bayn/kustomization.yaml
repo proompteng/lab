@@ -14,6 +14,7 @@ resources:
   - research-objectbucket.yaml
   - postgres-objectstore.yaml
   - postgres-cluster.yaml
+  - arrival-recovery-20261124.yaml
   - postgres-monitoring.yaml
   - postgres-scheduled-backup.yaml
   - tigerbeetle-cluster.yaml
