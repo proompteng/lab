@@ -876,7 +876,43 @@ loki.process "bayn_pod_logs" {
 		}
 	}
 
+	// TCP readiness only proves that Squid is listening, not that Alpaca is reachable.
+	stage.match {
+		selector = `{namespace="bayn",service="bayn-egress-proxy",container="squid"} |~ "^[0-9]+[.][0-9]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+TCP_TUNNEL/503[[:space:]]+[0-9]+[[:space:]]+CONNECT[[:space:]]+(paper-api|api|data|stream[.]data)[.]alpaca[.]markets:443[[:space:]]"`
+
+		stage.metrics {
+			metric.counter {
+				name              = "egress_proxy_connect_failures_total"
+				prefix            = "bayn_"
+				description       = "Alpaca CONNECT requests returning TCP_TUNNEL/503"
+				match_all         = true
+				action            = "inc"
+				max_idle_duration = "1h"
+			}
+		}
+	}
+
 	forward_to = [loki.write.bayn.receiver]
+}
+
+prometheus.exporter.self "bayn_egress_metrics" {}
+
+prometheus.relabel "bayn_egress_metrics" {
+	forward_to = [prometheus.remote_write.mimir.receiver]
+
+	rule {
+		action        = "keep"
+		source_labels = ["__name__"]
+		regex         = "bayn_egress_proxy_connect_failures_total"
+	}
+}
+
+prometheus.scrape "bayn_egress_metrics" {
+	job_name        = "bayn-egress-log-metrics"
+	targets         = prometheus.exporter.self.bayn_egress_metrics.targets
+	scrape_interval = "30s"
+	scrape_timeout  = "10s"
+	forward_to      = [prometheus.relabel.bayn_egress_metrics.receiver]
 }
 
 discovery.relabel "bayn_valkey_logs" {

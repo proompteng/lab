@@ -265,6 +265,14 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynEgressProxyReplicaTargetMissed`: compare the `bayn-egress-proxy` Deployment's desired and available replicas.
   Preserve both stateless proxy replicas and their hostname spread so one node loss does not remove broker read
   connectivity. Do not bypass the proxy or broaden broker egress.
+- `BaynBrokerEgressTunnelFailures`: inspect `kubectl -n bayn logs -l app.kubernetes.io/name=bayn-egress-proxy -c squid --since=15m --tail=-1 --prefix`
+  for `TCP_TUNNEL/503` and compare the affected hosts and pods. TCP readiness does not prove upstream connectivity.
+  The Squid access log retains its native fields and appends `error` and `dns_ms` for DNS versus connection-error
+  investigation. Correlate with broker-feed and execution-controller logs and provider status; a 503 is not proof of a
+  particular upstream root cause. The log-derived counter resets on collector restart and is not a complete audit
+  ledger; compare event timestamps with collector restarts to distinguish replayed failures from fresh ones.
+  Verify fresh authenticated broker reads, exact reconciliation, and the next controller deadline after recovery.
+  Do not bypass egress restrictions or alter execution authority to recover connectivity.
 - `BaynBrokerFeedUnavailable`: verify the single `bayn-broker-feed` pod's account check, authenticated WebSocket,
   exact source revision, and `bayn.broker-source-projection.v1` acknowledgement. Readiness proves connection and
   durable source acceptance only; use PostgreSQL source/projection evidence and canonical reconciliation before
