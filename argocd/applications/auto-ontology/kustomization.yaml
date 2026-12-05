@@ -12,7 +12,10 @@ configMapGenerator:
       - sql-routing.patch
       - non-reasoning-thinking.patch
       - entity-coverage-non-reasoning.patch
-      - glitchtip-postgres.py
+      - postgres-standby-tls.py
+  - name: jangar-ontology-ca
+    files:
+      - ca.crt=jangar-db-ca.crt
   - name: auto-ontology-oauth-discovery
     files:
       - haproxy.cfg=oauth-discovery.cfg

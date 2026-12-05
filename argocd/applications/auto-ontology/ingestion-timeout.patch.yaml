@@ -21,7 +21,7 @@ spec:
               source = source.replace(constructor, constructor + "        timeout=LLM_INVOKE_TIMEOUT_S,\n")
               compile(source, str(module), "exec")
               Path("/work/llm_invoke.py").write_text(source)
-              runpy.run_path("/config/glitchtip-postgres.py", run_name="__main__")
+              runpy.run_path("/config/postgres-standby-tls.py", run_name="__main__")
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000
@@ -52,6 +52,9 @@ spec:
             - name: glitchtip-ca
               mountPath: /etc/glitchtip-ca
               readOnly: true
+            - name: jangar-ca
+              mountPath: /etc/jangar-ca
+              readOnly: true
       volumes:
         - name: ingestion-client
           emptyDir: {sizeLimit: 1Mi}
@@ -62,3 +65,6 @@ spec:
           secret:
             secretName: glitchtip-ontology-ca
             optional: true
+        - name: jangar-ca
+          configMap:
+            name: jangar-ontology-ca
