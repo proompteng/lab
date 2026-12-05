@@ -3691,6 +3691,22 @@ data:
               summary: Bayn broker egress proxy is below its replica target
               description: Bayn has lost broker-proxy redundancy for two minutes while the Deployment still expects multiple replicas.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
+          - alert: BaynBrokerEgressTunnelFailures
+            expr: |
+              sum by (namespace, service) (
+                max by (namespace, service, pod) (
+                  increase(bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid"}[5m])
+                )
+              ) >= 5
+            for: 1m
+            labels:
+              severity: critical
+              team: trading
+              notify: email
+            annotations:
+              summary: Bayn Alpaca egress tunnels repeatedly fail
+              description: Squid logged an estimated five or more Alpaca CONNECT 503 responses per five minutes for one minute. TCP-ready replicas may still fail upstream requests. Check proxy error codes, DNS, and upstream connectivity before intervening.
+              runbook_url: docs/runbooks/bayn-cycle-operations.md
           # Count updated workers only, never the retained ReplicaSet pool.
           # Missing/stale or inconsistent generations are UNKNOWN, not zero.
           - record: bayn:execution_worker_observed_ready_replicas

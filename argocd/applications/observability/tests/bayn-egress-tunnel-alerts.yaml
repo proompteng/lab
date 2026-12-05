@@ -1,0 +1,46 @@
+rule_files:
+  - rules.yaml
+evaluation_interval: 30s
+tests:
+  - name: repeated Alpaca CONNECT failures fire one alert even while both proxy pods are ready
+    interval: 30s
+    input_series:
+      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-a",instance="collector-a"}
+        values: '0+2x10 20+0x20'
+      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-b",instance="collector-a"}
+        values: '0+1x10 10+0x20'
+      - series: kube_deployment_status_replicas_available{namespace="bayn",deployment="bayn-egress-proxy"}
+        values: '2+0x30'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: BaynBrokerEgressTunnelFailures
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: BaynBrokerEgressTunnelFailures
+        exp_alerts:
+          - exp_labels:
+              namespace: bayn
+              service: bayn-egress-proxy
+              severity: critical
+              team: trading
+              notify: email
+            exp_annotations:
+              summary: Bayn Alpaca egress tunnels repeatedly fail
+              description: Squid logged an estimated five or more Alpaca CONNECT 503 responses per five minutes for one minute. TCP-ready replicas may still fail upstream requests. Check proxy error codes, DNS, and upstream connectivity before intervening.
+              runbook_url: docs/runbooks/bayn-cycle-operations.md
+      - eval_time: 15m
+        alertname: BaynBrokerEgressTunnelFailures
+        exp_alerts: []
+  - name: isolated failures and duplicate collector samples do not trigger
+    interval: 30s
+    input_series:
+      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-a",instance="collector-a"}
+        values: '0+0x3 3+0x26'
+      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-a",instance="collector-b"}
+        values: '0+0x3 3+0x26'
+      - series: bayn_egress_proxy_connect_failures_total{namespace="unrelated",service="bayn-egress-proxy",container="squid",pod="proxy-c"}
+        values: '0+100x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BaynBrokerEgressTunnelFailures
+        exp_alerts: []
