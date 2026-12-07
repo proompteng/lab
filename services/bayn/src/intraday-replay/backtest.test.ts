@@ -47,6 +47,8 @@ import { MarketSourcesSchema } from '../market-data/streaming/raw-events'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { nativeReplayPolicyIdentity } from './native-policy'
 import { loadSharedJevProtocol, isIntradayAlphaRuntime } from '../strategy'
+import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
+import { makeResearchStrategyBinding, ResearchStrategyEngine } from '../system-assessment/strategy-binding'
 import { alphaReplayBaselineFixture } from './alpha-replay.test-support'
 import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.test-support'
 import { readEquityExecutionTape } from './equity-execution-tape'
@@ -1309,3 +1311,95 @@ test('prepared replay admits a native control batch before any provider dispatch
       expect(yield* journal.calls).toEqual([])
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, TestClock.layer()))),
   ))
+
+test('unregistered Jev replay binds immutable timed entry sizing control and rejects registered or mismatched scopes', () => {
+  const base = fixture()
+  const control = {
+    schemaVersion: replayEntrySizingControlSchemaVersion,
+    timeZone: 'America/New_York',
+    sessions: [{ sessionDate: '2026-09-04' as const, effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+  }
+
+  // Unchanged Jev vs timed entry sizing control on identical opening risk keep JEV v44 hashes identical while binding distinct runId/comparisonInput.
+  const incumbent = Result.getOrThrow(prepareBacktest(base))
+  const controlled = Result.getOrThrow(prepareBacktest({ ...base, entrySizingControl: control }))
+  expect(controlled.input.entrySizingControl).toEqual(control)
+  expect(controlled.runId).not.toBe(incumbent.runId)
+  expect(controlled.policyIdentity.protocolHash).toBe(incumbent.policyIdentity.protocolHash)
+  expect(controlled.buildEvidence.strategyBehaviorHash).toBe(incumbent.buildEvidence.strategyBehaviorHash)
+  expect(controlled.buildEvidence.strategyParameterHash).toBe(incumbent.buildEvidence.strategyParameterHash)
+
+  // Streaming v13 JEV_V44 INCUMBENT arm also accepts immutable entrySizingControl.
+  const protocol = Result.getOrThrow(loadSharedJevProtocol())
+  const jevBinding = Result.getOrThrow(
+    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: protocol }),
+  )
+  const v13Controlled = Result.getOrThrow(
+    prepareBacktest({
+      ...base,
+      schemaVersion: 'bayn.backtest.v13',
+      policy: JevResearchPolicy.Incumbent,
+      strategyBinding: jevBinding,
+      alphaBaselinePreparations: [],
+      entrySizingControl: control,
+    }),
+  )
+  expect(v13Controlled.input.entrySizingControl).toEqual(control)
+
+  // Rejects rule sessionDate outside the replay's broker sessions.
+  expect(
+    Result.isFailure(
+      prepareBacktest({
+        ...base,
+        entrySizingControl: {
+          ...control,
+          sessions: [{ sessionDate: '2026-12-07' as const, effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+        },
+      }),
+    ),
+  ).toBe(true)
+
+  // Rejects non-Jev policies (Ablation, Momentum) and Alpha engines.
+  const ablation = Result.getOrThrow(nativeReplayPolicyIdentity(JevResearchPolicy.Ablation, protocol))
+  expect(
+    Result.isFailure(
+      prepareBacktest({
+        ...base,
+        policy: JevResearchPolicy.Ablation,
+        build: {
+          ...base.build,
+          strategyBehaviorHash: ablation.strategy.behaviorHash,
+          strategyParameterHash: ablation.strategy.parameterHash,
+        },
+        entrySizingControl: control,
+      }),
+    ),
+  ).toBe(true)
+  const alphaRetained = preparedReplayAlphaBaselineFixture()
+  expect(
+    Result.isFailure(
+      prepareBacktest({
+        ...base,
+        schemaVersion: 'bayn.backtest.v13',
+        strategyBinding: alphaRetained.binding,
+        alphaBaselinePreparations: [alphaRetained.source],
+        build: {
+          ...base.build,
+          strategyBehaviorHash: alphaRetained.binding.strategy.behaviorHash,
+          strategyParameterHash: alphaRetained.binding.strategy.parameterHash,
+        },
+        entrySizingControl: control,
+      }),
+    ),
+  ).toBe(true)
+
+  // Rejects registered latency-stress qualification inputs directly at bindLatencyReplayInput.
+  const parsed = Schema.decodeUnknownSync(
+    BacktestInputSchema,
+    strictParseOptions,
+  )({
+    ...base,
+    entrySizingControl: control,
+  })
+  expect(Result.isFailure(bindLatencyReplayInput(parsed, registrationFixture(), incumbent.identity))).toBe(true)
+})

@@ -46,8 +46,10 @@ export const resolveMcpRunnerBindings = (
   additional = '{}',
 ): RunnerBindings => {
   const bindings = runnerBindingsSchema.parse(JSON.parse(additional))
-  if (Object.hasOwn(bindings, namespace)) throw new Error('MCP additional runner bindings must use another namespace')
-  return { ...bindings, [namespace]: primary }
+  const extra = bindings[namespace] ?? {}
+  if (Object.keys(extra).some((provider) => Object.hasOwn(primary, provider)))
+    throw new Error('MCP additional runner bindings cannot replace a primary provider')
+  return { ...bindings, [namespace]: { ...primary, ...extra } }
 }
 
 export type McpRunIdentity = {

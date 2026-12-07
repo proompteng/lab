@@ -6,6 +6,7 @@ import { alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/mo
 import { defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { decodeJevBatchPlan, decodeJevBatchResult } from '../jev/batch'
+import { ReplayEntrySizingControlSchema } from '../target-planner/entry-sizing-control'
 import type { ReplayBrokerEvidenceConfig } from './broker-checkpoint'
 
 import { OperationDeadlineClock, operationTimeoutOrElse } from '../operation-timeout'
@@ -237,6 +238,7 @@ export const BacktestInputV11Schema = Schema.Struct({
   equityExecutionTape: Schema.optionalKey(EquityExecutionTapeReferenceSchema),
   openingCashMicros: PositiveMicrosSchema,
   retainedOpeningRisk: Schema.optionalKey(RetainedReplayOpeningRiskSchema),
+  entrySizingControl: Schema.optionalKey(ReplayEntrySizingControlSchema),
   fractionalTrading: Schema.Boolean,
   equityShortAccount: Schema.optionalKey(
     Schema.Struct({
@@ -540,6 +542,23 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
       return yield* Result.fail(
         new ReplayBrokerFailure({ message: 'Regular-session reporting requires the complete native equity window' }),
       )
+    const entrySizingControl = decoded.entrySizingControl
+    if (entrySizingControl !== undefined) {
+      const replaySessionDates = new Set(brokerSessions.map((session) => session.date))
+      if (
+        decoded.latencyStress !== null ||
+        decoded.schemaVersion === 'bayn.backtest.v14' ||
+        (decoded.policy !== JevResearchPolicy.Candidate && decoded.policy !== JevResearchPolicy.Incumbent) ||
+        (strategyBinding !== null && strategyBinding.engine !== ResearchStrategyEngine.Jev) ||
+        entrySizingControl.sessions.some((rule) => !replaySessionDates.has(rule.sessionDate))
+      )
+        return yield* Result.fail(
+          new ReplayBrokerFailure({
+            message:
+              'Replay entry sizing control requires an unregistered Jev replay and session rules inside its broker sessions',
+          }),
+        )
+    }
     const modeledAlpha =
       supplied.schemaVersion === 'bayn.backtest.v14'
         ? yield* prepareModeledReplayAlphaBaselines(supplied.strategyBinding, sourceReceipt, brokerSessions)
@@ -913,6 +932,9 @@ export const runBacktest = (
     const runtime = yield* makeReplayExecutionRuntime({
       decisionTrigger: prepared.input.schemaVersion === 'bayn.backtest.v11' ? 'polling' : 'streaming',
       ...(prepared.openingRisk === undefined ? {} : { openingRisk: prepared.openingRisk }),
+      ...(prepared.input.entrySizingControl === undefined
+        ? {}
+        : { entrySizingControl: prepared.input.entrySizingControl }),
       ...(strategyBinding === null
         ? {}
         : {

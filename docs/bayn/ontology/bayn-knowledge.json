@@ -296,6 +296,16 @@
         "https://github.com/proompteng/lab/blob/262ef0239e1893dd1aa221fa177139a9090290ec/services/bayn/src/cycle/store/observability.ts#L566-L581",
         "https://github.com/proompteng/lab/pull/16326"
       ]
+    },
+    {
+      "key": "verified-inference-cost-coverage",
+      "description": "Verify the posted inference ledger prefix, coverage of every inference stage, and the reconciled provider invoice independently. Report missing metering as unknown. Bind invoices and allocations to the account and session being evaluated. Keep fully costed P&L unresolved until each operating cost category has complete evidence.",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/e840eb215c76c8c05c754d8da365de36a4f195bb/services/bayn/src/inference-cost-command.ts#L109-L139",
+        "https://github.com/proompteng/lab/blob/e840eb215c76c8c05c754d8da365de36a4f195bb/services/bayn/src/inference-expense.ts#L758-L772",
+        "https://github.com/proompteng/lab/blob/e840eb215c76c8c05c754d8da365de36a4f195bb/services/bayn/src/operating-costs.ts#L274-L314"
+      ]
     }
   ],
   "analyses": [

@@ -1159,7 +1159,12 @@ it('counts only timestamped lines in the current Pod log sample and discards a r
   })
   const signal = new AbortController().signal
   const result = await readPodLogCoverage(args, read, signal)
-  expect(result.sample).toMatchObject({ observed_lines: 2, first_observed_at: time(37), last_observed_at: time(20) })
+  expect(result.sample).toMatchObject({
+    observed_lines: 2,
+    after_window_lines: 1,
+    first_observed_at: time(37),
+    last_observed_at: time(20),
+  })
   expect(JSON.stringify(result)).not.toContain('payload')
   restart = true
   await expect(readPodLogCoverage(args, read, signal)).rejects.toMatchObject({ code: 'container_changed' })

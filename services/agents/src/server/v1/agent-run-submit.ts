@@ -4,6 +4,7 @@ import { Context, Effect, Layer } from 'effect'
 
 import { resolveAgentRunAdmissionConfig } from '../agents-controller/controller-config'
 import { extractProviderSecretEnvNames } from '../agents-controller/policy'
+import { isUncappedAgent } from '../agents-controller/queue-state'
 import { resolveAgentRunnerDefaultsConfig } from '../agents-controller/runtime-config'
 import { resolveWorkloadImage } from '../agents-controller/workload-image'
 import { parseJsonBody, requireIdempotencyKey } from '../http'
@@ -81,6 +82,7 @@ type AgentRunKubernetesServiceDefinition = {
   readonly evaluateAdmissionLimits: (
     kube: KubernetesClient,
     namespace: string,
+    agent: string,
     repository: string | null,
     config: Pick<AgentRunSubmissionConfig, 'admissionNamespaces' | 'concurrency' | 'queue' | 'rate'>,
     now: number,
@@ -129,7 +131,7 @@ export type AgentRunSubmissionConfig = {
   readonly concurrency: {
     readonly perNamespace: number
     readonly cluster: number
-    readonly uncappedNamespaces: ReadonlySet<string>
+    readonly uncappedAgents: ReadonlySet<string>
   }
   readonly queue: {
     readonly perNamespace: number
@@ -649,6 +651,7 @@ const checkAdmissionRateLimits = (
 const evaluateAdmissionLimits = async (
   kube: KubernetesClient,
   namespace: string,
+  agent: string,
   repository: string | null,
   config: Pick<AgentRunSubmissionConfig, 'admissionNamespaces' | 'concurrency' | 'queue' | 'rate'>,
   now: number,
@@ -673,9 +676,10 @@ const evaluateAdmissionLimits = async (
   let queuedRepo = 0
 
   for (const result of results) {
-    const countsTowardConcurrency = !config.concurrency.uncappedNamespaces.has(result.namespace)
     const items = Array.isArray(result.list.items) ? (result.list.items as Record<string, unknown>[]) : []
     for (const run of items) {
+      const runAgent = asString(readNested(run, ['spec', 'agentRef', 'name']))
+      const countsTowardConcurrency = !isUncappedAgent(config.concurrency.uncappedAgents, result.namespace, runAgent)
       const phaseRaw = asString(readNested(run, ['status', 'phase'])) ?? 'Pending'
       const phase = phaseRaw.trim().toLowerCase()
       const isRunning = phase === RUNNING_PHASE
@@ -685,7 +689,7 @@ const evaluateAdmissionLimits = async (
       if (isQueued) queuedCluster += 1
 
       if (result.namespace === namespace) {
-        if (isRunning) runningNamespace += 1
+        if (isRunning && countsTowardConcurrency) runningNamespace += 1
         if (isQueued) queuedNamespace += 1
       }
 
@@ -706,7 +710,7 @@ const evaluateAdmissionLimits = async (
     recordQueueDepth(queuedRepo, { scope: 'repo', repository: normalizedRepo, namespace })
   }
 
-  const checkConcurrency = !config.concurrency.uncappedNamespaces.has(namespace)
+  const checkConcurrency = !isUncappedAgent(config.concurrency.uncappedAgents, namespace, agent)
   if (checkConcurrency && config.concurrency.perNamespace > 0 && runningNamespace >= config.concurrency.perNamespace) {
     return {
       ok: false,
@@ -802,9 +806,9 @@ const makeAgentRunSubmitLayer = (deps: AgentRunsApiDependencies) =>
         kubeEffect('get-vcs-provider', RESOURCE_MAP.VersionControlProvider, namespace, () =>
           kube.get(RESOURCE_MAP.VersionControlProvider, name, namespace),
         ),
-      evaluateAdmissionLimits: (kube, namespace, repository, config, now, recordQueueDepth) =>
+      evaluateAdmissionLimits: (kube, namespace, agent, repository, config, now, recordQueueDepth) =>
         kubeEffect('evaluate-admission-limits', RESOURCE_MAP.AgentRun, namespace, () =>
-          evaluateAdmissionLimits(kube, namespace, repository, config, now, recordQueueDepth),
+          evaluateAdmissionLimits(kube, namespace, agent, repository, config, now, recordQueueDepth),
         ),
       createAgentRun: (kube, resource, namespace) =>
         kubeEffect('create-agent-run', RESOURCE_MAP.AgentRun, namespace, () =>
@@ -1268,6 +1272,7 @@ const submitAgentRunWithServicesEffect = (
           const admission = yield* kubernetes.evaluateAdmissionLimits(
             kube,
             parsed.namespace,
+            parsed.agentRef.name,
             admissionRepository,
             submissionConfig,
             admissionNow,

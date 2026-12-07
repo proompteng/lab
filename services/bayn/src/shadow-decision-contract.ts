@@ -1860,6 +1860,20 @@ const executionMaterialIssues = (document: ExecutionDecisionValidationMaterial):
         issue: 'simulated input cuts require one source manifest, replay run, and its synthetic account',
       })
   }
+  if (
+    document.plannerInput?.entrySizingControl !== undefined &&
+    (isClosePlan ||
+      document.bindings.strategyName !== 'jev' ||
+      strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7' ||
+      decisionMarketData?.schemaVersion !== 'bayn.execution-market-data-binding.v4' ||
+      executionMarketData?.schemaVersion !== 'bayn.execution-market-data-binding.v4' ||
+      document.bindings.accountId !== `replay-${executionMarketData.streaming.runId}`)
+  ) {
+    issues.push({
+      path: ['plannerInput', 'entrySizingControl'],
+      issue: 'replay entry sizing control may bind only simulated replay Jev entry decisions',
+    })
+  }
   if (document.bindings.strategyName === 'jev' && !isClosePlan) issues.push(...jevEntryEvidenceIssues(document))
   issues.push(...jevExitEvidenceIssues(document))
   if (document.bindings.strategyName === 'intraday-momentum' && !isClosePlan) {
