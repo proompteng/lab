@@ -8,6 +8,7 @@ import {
   cadvisorPodSelector,
   type ObservabilityClient,
   ObservabilityQueryError,
+  parseTempoSpanCounts,
 } from './observability'
 
 const grafana = 'https://grafana.ide-newton.ts.net/explore'
@@ -27,18 +28,6 @@ const vector = z.object({
     ),
   }),
 })
-const traceMetrics = z.object({
-  status: z.union([z.literal('COMPLETE'), z.literal('PARTIAL'), z.literal(0), z.literal(1)]).optional(),
-  metrics: z.record(z.string(), z.unknown()),
-  series: z
-    .array(
-      z.object({
-        labels: z.array(z.object({ key: z.string(), value: z.object({ stringValue: z.string().optional() }) })),
-        value: z.number().nonnegative(),
-      }),
-    )
-    .optional(),
-})
 
 const podKey = (namespace: string, name: string) => `${namespace}/${name}`
 const cgroupKey = (name: string, cgroup: string) => `${name}/${cgroup}`
@@ -52,15 +41,10 @@ const vectorCounts = (result: unknown, key: (labels: Record<string, string>) => 
 }
 
 const traceCounts = (result: unknown, label: string) => {
-  const parsed = traceMetrics.safeParse(result)
-  if (!parsed.success) return null
-  if (parsed.data.status === 'PARTIAL' || parsed.data.status === 1)
-    throw new ObservabilityQueryError('telemetry_partial_response', 'Tempo returned incomplete span counts.')
-  return new Map(
-    (parsed.data.series ?? []).map(({ labels, value }) => [
-      labels.find(({ key }) => key === label)?.value.stringValue,
-      value,
-    ]),
+  const series = parseTempoSpanCounts(result)
+  return (
+    series &&
+    new Map(series.map(({ labels, value }) => [labels.find(({ key }) => key === label)?.value.stringValue, value]))
   )
 }
 

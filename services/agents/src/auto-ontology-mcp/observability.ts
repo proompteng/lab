@@ -92,6 +92,27 @@ const isoTime = z.iso
 const bounds = { start: isoTime, end: isoTime }
 const namespacesResponse = z.object({ data: z.array(z.string()) })
 const traceTagsResponse = z.object({ tagValues: z.array(z.object({ value: z.string() })).optional() })
+const tempoSpanCounts = z.object({
+  status: z.union([z.literal('COMPLETE'), z.literal('PARTIAL'), z.literal(0), z.literal(1)]).optional(),
+  metrics: z.record(z.string(), z.unknown()),
+  series: z
+    .array(
+      z.object({
+        labels: z.array(z.object({ key: z.string(), value: z.object({ stringValue: z.string().optional() }) })),
+        value: z.number().nonnegative(),
+      }),
+    )
+    .optional(),
+})
+
+export const parseTempoSpanCounts = (result: unknown) => {
+  const parsed = tempoSpanCounts.safeParse(result)
+  if (!parsed.success) return null
+  if (parsed.data.status === 'PARTIAL' || parsed.data.status === 1)
+    throw new ObservabilityQueryError('telemetry_partial_response', 'Tempo returned incomplete span counts.')
+  return parsed.data.series ?? []
+}
+
 const maxWindow = (start: string, end: string, days: number) => {
   const duration = Date.parse(end) - Date.parse(start)
   return duration > 0 && duration <= day * days
@@ -228,14 +249,67 @@ const explore = (
   return url.href
 }
 
+const readServiceTraceIdentity = async (
+  { start, end }: { start: string; end: string },
+  read: ObservabilityClient,
+  signal: AbortSignal,
+) => {
+  const groups = {
+    with_pod_uid: '(resource.k8s.pod.uid != nil || span.k8s.pod.uid != nil)',
+    without_pod_uid: 'resource.k8s.pod.uid = nil && span.k8s.pod.uid = nil',
+  }
+  const dimensions = ['resource.service.name', 'resource.service.namespace', 'resource.service.version'] as const
+  const results = await Promise.all(
+    Object.entries(groups).map(async ([group, selector]) => {
+      const q = `{ resource.service.name != nil && ${selector} } | count_over_time() by(${dimensions.join(',')})`
+      try {
+        const { source, result, observed_at, grafana_url } = await read(
+          'tempo',
+          '/api/metrics/query',
+          { q, start, end },
+          explore('tempo', 'tempo', { query: q, queryType: 'traceql' }, start, end),
+          signal,
+        )
+        const series = parseTempoSpanCounts(result)
+        if (!series) return [group, { source, error: 'telemetry_invalid_response' }] as const
+        const services = series
+          .map(({ labels, value }) => {
+            const attributes = new Map(labels.map(({ key, value }) => [key, value.stringValue]))
+            const service = attributes.get(dimensions[0])
+            if (!service)
+              throw new ObservabilityQueryError(
+                'telemetry_invalid_response',
+                'Tempo omitted a service name from span counts.',
+              )
+            return {
+              service,
+              service_namespace: attributes.get(dimensions[1]) ?? null,
+              service_version: attributes.get(dimensions[2]) ?? null,
+              spans: value,
+            }
+          })
+          .sort((a, b) => b.spans - a.spans || a.service.localeCompare(b.service))
+        return [group, { source, observed_at, grafana_url, services }] as const
+      } catch (error) {
+        return [
+          group,
+          { source: 'tempo', error: error instanceof ObservabilityQueryError ? error.code : 'telemetry_unavailable' },
+        ] as const
+      }
+    }),
+  )
+  return Object.fromEntries(results)
+}
+
 const tools = {
   fleet_signal_coverage: defineTool(
-    'Find which namespaces have observed pod metrics, scrape targets, logs, or Kubernetes namespace tags in Tempo resources and spans over a closed UTC window of up to 24 hours. Returns the actual Tempo service names as well.',
+    'Find namespaces with observed pod metrics, scrape targets, logs, and Tempo namespace tags over a closed UTC window of up to 24 hours. For windows up to one hour also report each Tempo service’s span counts with and without Pod UID tags.',
     z.strictObject(bounds).refine(({ start, end }) => maxWindow(start, end, 1)),
     async ({ start, end }, read, signal) => {
       const exploreUrl = `${grafana}/explore`
       const range = { start, end }
       const traceRange = { start: startSeconds(start), end: endSeconds(end), limit: 120 }
+      const traceIdentity = maxWindow(start, end, 1 / 24) ? readServiceTraceIdentity(range, read, signal) : undefined
       const responses = await Promise.allSettled([
         read(
           'mimir',
@@ -281,7 +355,11 @@ const tools = {
             }
           : { source, error: 'telemetry_invalid_response' }
       })
-      return { ...range, observations: Object.fromEntries(labels.map((label, index) => [label, parsed[index]])) }
+      return {
+        ...range,
+        observations: Object.fromEntries(labels.map((label, index) => [label, parsed[index]])),
+        ...(traceIdentity && { trace_identity: await traceIdentity }),
+      }
     },
   ),
   pod_signal_coverage: defineTool(
