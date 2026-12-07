@@ -95,9 +95,10 @@ returned no matching metric, and `-1` represents an unset offset. Checkpoint rec
 counts describe Flink progress. Verify persisted records against the destination when investigating delivery.
 For a Service, inspect its EndpointSlice targets and readiness conditions. For a Pod, see the Services that list its UID
 as a backend. `dependencies.declared_services` follows explicit `service.namespace.svc` or
-`service.namespace.svc.cluster.local` URLs in literal container environments to the Service UID and declared ports.
-It returns the names of the referencing containers and environment variables and any configured port. Use traces
-to establish which services received traffic. Inspect each Service by UID to check its live backends.
+`service.namespace.svc.cluster.local` URLs in literal and ConfigMap-backed environment settings to the Service UID
+and declared ports. It returns the container, variable, configured port, and ConfigMap key when applicable.
+An opaque import or unavailable required ConfigMap marks the environment evidence incomplete. Use traces to
+establish which services received traffic. Inspect each Service by UID to check its live backends.
 The storage lookup follows named claims and validates that each bound volume's claim reference matches
 the live PVC UID. For Rook RBD it follows the bound volume's pool reference and reports the live CephBlockPool.
 Use `storageclasses` to check desired provisioning separately. An issue or truncation flag marks incomplete

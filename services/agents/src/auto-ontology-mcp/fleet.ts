@@ -20,6 +20,7 @@ const sources = {
   namespaces: { api: '/api/v1', cluster: true },
   nodes: { api: '/api/v1', cluster: true },
   pods: { api: '/api/v1' },
+  configmaps: { api: '/api/v1' },
   services: { api: '/api/v1' },
   endpointslices: { api: '/apis/discovery.k8s.io/v1' },
   persistentvolumeclaims: { api: '/api/v1' },
@@ -734,46 +735,122 @@ const readClaimBindings = async (namespace: string, names: string[], read: Read,
   return { claims: results, truncated: claims.length > results.length }
 }
 
-const readDeclaredServices = async (workload: Record<string, unknown>, read: Read, signal: AbortSignal) => {
+type ConfigMapEnvironment = { data?: Record<string, unknown>; issue?: string }
+type ConfigMapKey = { name: string; key: string }
+
+const readEnvironmentConfigMaps = async (containers: unknown[], namespace: string, read: Read, signal: AbortSignal) => {
+  const names = new Set<string>()
+  for (const container of containers) {
+    const candidates = [
+      ...list(readNested(container, ['envFrom'])).map((item) => readNested(item, ['configMapRef', 'name'])),
+      ...list(readNested(container, ['env'])).map((item) => readNested(item, ['valueFrom', 'configMapKeyRef', 'name'])),
+    ]
+    for (const candidate of candidates) {
+      const name = resourceName.safeParse(candidate)
+      if (name.success) names.add(name.data)
+    }
+  }
+  const entries = await Promise.all(
+    [...names].slice(0, 12).map(async (name): Promise<[string, ConfigMapEnvironment]> => {
+      try {
+        const configMap = await readObject('configmaps', namespace, name, read, signal)
+        if (readNested(configMap, ['metadata', 'deletionTimestamp'])) return [name, { issue: 'fleet_not_found' }]
+        return [name, { data: asRecord(configMap.data) ?? {} }]
+      } catch (error) {
+        if (!(error instanceof FleetReadError)) throw error
+        return [name, { issue: error.code }]
+      }
+    }),
+  )
+  return { configs: new Map(entries), truncated: names.size > entries.length }
+}
+
+const declaredEnvironment = (container: unknown, configs: Map<string, ConfigMapEnvironment>) => {
+  const values = new Map<string, { value: unknown; config_map?: ConfigMapKey }>()
+  let incomplete = false
+  for (const source of list(readNested(container, ['envFrom']))) {
+    const ref = asRecord(readNested(source, ['configMapRef']))
+    const name = asString(ref?.name)
+    const config = name ? configs.get(name) : undefined
+    if (config?.issue === 'fleet_not_found' && ref?.optional === true) continue
+    if (!name || !config?.data) {
+      // An opaque import may shadow names from an earlier import.
+      values.clear()
+      incomplete = true
+      continue
+    }
+    const prefix = asString(readNested(source, ['prefix'])) ?? ''
+    for (const [key, value] of Object.entries(config.data)) {
+      values.set(prefix + key, { value, config_map: { name, key } })
+    }
+  }
+  for (const item of list(readNested(container, ['env']))) {
+    const environment = asString(readNested(item, ['name']))
+    if (!environment) continue
+    const ref = asRecord(readNested(item, ['valueFrom', 'configMapKeyRef']))
+    const name = asString(ref?.name)
+    const key = asString(ref?.key)
+    if (name && key) {
+      const config = configs.get(name)
+      if (config?.data && Object.hasOwn(config.data, key)) {
+        values.set(environment, { value: config.data[key], config_map: { name, key } })
+        continue
+      }
+      if (ref?.optional === true && (config?.data || config?.issue === 'fleet_not_found')) continue
+      incomplete = true
+    }
+    values.set(environment, { value: readNested(item, ['valueFrom']) ? undefined : readNested(item, ['value']) })
+  }
+  return { values, incomplete }
+}
+
+const readDeclaredServices = async (
+  workload: Record<string, unknown>,
+  namespace: string,
+  read: Read,
+  signal: AbortSignal,
+) => {
   const podSpec = workloadPodSpec(workload)
   const containers = [...list(readNested(podSpec, ['initContainers'])), ...list(readNested(podSpec, ['containers']))]
+  const configMaps = await readEnvironmentConfigMaps(containers, namespace, read, signal)
   const targets = new Map<
     string,
     {
       namespace: string
       name: string
-      references: { container: string; environment: string; port?: number }[]
+      references: { container: string; environment: string; port?: number; config_map?: ConfigMapKey }[]
     }
   >()
-  let truncated = false
+  let truncated = configMaps.truncated
+  let environmentIncomplete = false
   for (const container of containers) {
     const name = namespaceName.safeParse(readNested(container, ['name']))
     if (!name.success) continue
-    for (const item of list(readNested(container, ['env']))) {
-      const environment = asString(readNested(item, ['name']))
-      const value = asString(readNested(item, ['value']))
-      if (
-        !environment ||
-        !/^[a-zA-Z_][a-zA-Z0-9_.-]{0,127}$/.test(environment) ||
-        !value ||
-        !/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ||
-        readNested(item, ['valueFrom'])
-      )
+    const { values, incomplete } = declaredEnvironment(container, configMaps.configs)
+    environmentIncomplete ||= incomplete
+    for (const [environment, declaration] of values) {
+      const value = asString(declaration.value)?.replace(/^jdbc:/i, '')
+      if (!/^[a-zA-Z_][a-zA-Z0-9_.-]{0,127}$/.test(environment) || !value || !/^[a-z][a-z0-9+.-]*:\/\//i.test(value))
         continue
       const url = URL.parse(value)
       const address = url && serviceAddress(url)
       if (!url || !address) continue
-      const key = `${address.namespace}/${address.name}`
+      const key = address.namespace + '/' + address.name
       const target = targets.get(key) ?? { ...address, references: [] }
       if ((!targets.has(key) && targets.size >= 12) || target.references.length >= 12) {
         truncated = true
         continue
       }
-      target.references.push({ container: name.data, environment, port: serviceURLPort(url) })
+      target.references.push({
+        container: name.data,
+        environment,
+        port: serviceURLPort(url),
+        ...(declaration.config_map && { config_map: declaration.config_map }),
+      })
       targets.set(key, target)
     }
   }
-  if (!targets.size) return undefined
+  if (!targets.size && !environmentIncomplete && !truncated) return undefined
 
   const matches = await Promise.all(
     Array.from(targets.values(), async (target) => {
@@ -798,7 +875,7 @@ const readDeclaredServices = async (workload: Record<string, unknown>, read: Rea
       }
     }),
   )
-  return { matches, truncated }
+  return { matches, truncated, ...(environmentIncomplete && { environment_incomplete: true }) }
 }
 
 const readServiceEndpoints = async (
@@ -994,7 +1071,7 @@ const workloadTool = defineTool(
         ? readServiceEndpoints({ resource, namespace, name, uid }, read, signal)
         : undefined,
       'claims' in workload ? readClaimBindings(namespace, workload.claims, read, signal) : undefined,
-      readDeclaredServices(workloadObject, read, signal),
+      readDeclaredServices(workloadObject, namespace, read, signal),
     ])
     return {
       source: 'kubernetes',
