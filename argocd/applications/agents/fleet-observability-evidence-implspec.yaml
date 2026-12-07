@@ -55,7 +55,8 @@ spec:
     4. For Torghut streaming, use get_flink_job_evidence to read the active job, vertices and checkpoints.
        Match the Kafka topic, partition and offset to the persisted ClickHouse row in the Torghut catalog.
     5. Search Agents engineering memory by verified service, symptom and dependency. Retrieve relevant
-       active notes and check their cited commit or artifact before using a prior diagnosis. Cite note IDs.
+       active notes and check their cited commit or artifact before using a prior diagnosis. If the embedding
+       service is unavailable, use retrieve_memory with mode set to lexical. Cite note IDs.
        Avoid raw log lines, trace attributes containing payloads, credentials and personal data in the report.
 
     Return a time-ordered summary, coverage for metrics, logs, traces, dashboards and alerting, relevant
