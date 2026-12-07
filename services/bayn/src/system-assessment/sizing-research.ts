@@ -65,7 +65,11 @@ import {
 } from './execution-plans'
 import { ReplaySessionCostEvidenceSchema, reproduceScopedReplayEconomics } from './latency-economics'
 import { PreparedAlphaSystemRegistrationSchema } from './policy'
-import { ReplayExecutionReceiptSchema, sizingReplayImagePolicy } from './replay-execution'
+import {
+  ReplayExecutionReceiptSchema,
+  sizingReplayImagePolicy,
+  type SizingReplayObservationTarget,
+} from './replay-execution'
 import { RetainedSystemSourceCutSchema } from './source-cut'
 import {
   ResearchStrategyBindingSchema,
@@ -843,11 +847,15 @@ const verifyAttestedExecution = (input: {
   })
 
 /** Assess independently authenticated native replay artifacts without admitting a PAPER registration. */
-export const assessSizingResearch = (
+export type SizingReplayObserver<Dependencies = never> = (
+  target: SizingReplayObservationTarget,
+) => Effect.Effect<typeof ReplayExecutionReceiptSchema.Type, SystemAssessmentError, Dependencies>
+
+export const assessSizingResearch = <ObserverDependencies = never>(
   input: unknown,
   expectedRegistrationHash: string,
   artifacts: ReadonlyMap<string, Uint8Array>,
-  attestedExecutions?: ReadonlyMap<SizingPolicy, typeof ReplayExecutionReceiptSchema.Type>,
+  observeExecution?: SizingReplayObserver<ObserverDependencies>,
 ) =>
   Effect.gen(function* () {
     const data = yield* Schema.decodeUnknownEffect(EvidenceSchema, strictParseOptions)(input)
@@ -958,6 +966,8 @@ export const assessSizingResearch = (
     const verifiedSources = new Set([...artifacts.keys(), allocationRuleHash])
     const rows = []
     const runs = new Set<string>()
+    const observedContainers = new Set<string>()
+    let observedDaemon: string | undefined
     let commonCutHash: string | undefined
     let equityExecutionTape: EquityExecutionTape | undefined
     for (const policy of policies) {
@@ -1126,17 +1136,20 @@ export const assessSizingResearch = (
         }),
       )
       const executionAttestation =
-        attestedExecutions === undefined
+        observeExecution === undefined
           ? { status: 'UNATTESTED_OFFLINE_REPORT' as const, receiptHash: null }
-          : yield* Effect.suspend(() => {
-              const rawReceipt = attestedExecutions.get(policy)
-              if (rawReceipt === undefined || attestedExecutions.size !== policies.length)
-                return Effect.fail(
-                  new SystemAssessmentError({
-                    message: `${policy} execution attestation is missing from the trusted container observer set`,
-                  }),
-                )
-              return Effect.fromResult(
+          : yield* Effect.gen(function* () {
+              const target = {
+                registrationHash,
+                sourceReceiptHash: data.sourceReceiptHash,
+                usesEquityExecutionTape: registration.scenario.usesEquityExecutionTape,
+                strategyBinding: binding,
+                build: arm.build,
+              }
+              const rawReceipt = yield* observeExecution(
+                policy === SizeOnly ? { ...target, policy, entrySizingControl: control } : { ...target, policy },
+              )
+              const attestation = yield* Effect.fromResult(
                 verifyAttestedExecution({
                   policy,
                   arm,
@@ -1150,6 +1163,16 @@ export const assessSizingResearch = (
                   rawReceipt,
                 }),
               )
+              if (
+                observedContainers.has(rawReceipt.containerId) ||
+                (observedDaemon !== undefined && rawReceipt.daemonIdentityHash !== observedDaemon)
+              )
+                return yield* new SystemAssessmentError({
+                  message: 'Sizing replay observations require distinct containers from one trusted daemon',
+                })
+              observedContainers.add(rawReceipt.containerId)
+              observedDaemon = rawReceipt.daemonIdentityHash
+              return attestation
             })
       const economics = yield* Effect.fromResult(
         reproduceScopedReplayEconomics(
