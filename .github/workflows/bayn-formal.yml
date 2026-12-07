@@ -15,10 +15,20 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
+      - name: Download pinned Temurin 21.0.9 archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 \
+            --output "$RUNNER_TEMP/temurin-21.0.9.tar.gz" \
+            https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.9%2B10/OpenJDK21U-jdk_x64_linux_hotspot_21.0.9_10.tar.gz
+          echo "810d3773df7e0d6c4394e4e244b264c8b30e0b05a0acf542d065fd78a6b65c2f  $RUNNER_TEMP/temurin-21.0.9.tar.gz" | sha256sum --check
       - uses: actions/setup-java@v5
         with:
-          distribution: temurin
+          distribution: jdkfile
+          jdk-file: ${{ runner.temp }}/temurin-21.0.9.tar.gz
           java-version: 21.0.9
+          architecture: x64
       - name: Install TypeScript dependencies
         run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/bayn
       - name: Check TLA+ safety, liveness, fault detection and production conformance
@@ -34,6 +44,9 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      LEAN_VERSION: 4.35.0
+      LEAN_SHA256: 7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
     services:
       postgres:
         image: postgres:18-alpine
@@ -53,6 +66,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lean-${{ env.LEAN_VERSION }}-linux.tar.zst
+          key: bayn-lean-toolchain-linux-${{ env.LEAN_VERSION }}-${{ env.LEAN_SHA256 }}
       - name: Install pinned Lean and sandbox checker
         shell: bash
         run: |
@@ -60,15 +77,20 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y bubblewrap zstd
           sudo chmod u+s "$(command -v bwrap)"
-          curl --fail --location --retry 3 -o "$RUNNER_TEMP/lean.tar.zst" \
-            https://github.com/leanprover/lean4/releases/download/v4.35.0/lean-4.35.0-linux.tar.zst
-          echo "7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d  $RUNNER_TEMP/lean.tar.zst" | sha256sum --check
-          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/lean-4.35.0-linux/bin" >> "$GITHUB_PATH"
+          toolchain="lean-${LEAN_VERSION}-linux"
+          archive="$RUNNER_TEMP/$toolchain.tar.zst"
+          if [[ ! -f "$archive" ]]; then
+            curl --fail --location --retry 3 -o "$archive" \
+              "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/$toolchain.tar.zst"
+          fi
+          echo "$LEAN_SHA256  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$toolchain/bin" >> "$GITHUB_PATH"
       - uses: actions/cache@v4
         with:
           path: services/bayn/formal/.lake
-          key: bayn-lean-linux-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}
+          key: bayn-lean-linux-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-${{ hashFiles('services/bayn/formal/**/*.lean') }}
+          restore-keys: bayn-lean-linux-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-
       - name: Install TypeScript dependencies
         run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/bayn
       - name: Check isolated formal TypeScript
@@ -82,7 +104,7 @@ jobs:
       - name: Build, independently recheck proofs, and verify production conformance
         working-directory: services/bayn/formal
         run: |
-          lake exe cache get Mathlib.Probability.Moments.SubGaussian
+          lake exe cache get Mathlib.Probability.Moments.SubGaussian Mathlib.Probability.Martingale.OptionalStopping
           bun run --filter @proompteng/bayn verify:formal
       - name: Verify committed visual stage claims and inference handoffs against Lean
         env:

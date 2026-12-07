@@ -1,6 +1,6 @@
 # Inspect retained Jev entry signals
 
-`services/bayn/tools/jev-signal-study.ts` tests the 15-minute outcomes following retained Jev entry observations.
+`services/bayn/tools/jev/jev-signal-study.ts` tests the 15-minute outcomes following retained Jev entry observations.
 It reproduces the model's selection and compares two fixed rules using the same candidate evidence and execution
 times. The rules are deterministic breakout and positive benchmark-relative momentum. The definition and thresholds
 are hashed in the output.

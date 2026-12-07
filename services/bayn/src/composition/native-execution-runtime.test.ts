@@ -22,7 +22,21 @@ import { nativeActivationPreflight, NativeActivationPreflightError } from './nat
 
 import type { ApplicationPlan } from '../app'
 import type { NativeExecutionRuntime } from '../restate/restate-execution-controller'
-import { config, fixtureRuntime } from '../testing/runtime-fixtures'
+import { config, fixtureRuntime, readyState } from '../testing/runtime-fixtures'
+import { Logger } from 'effect'
+import { InvocationIdParser, type ObjectContext, type ObjectSharedContext } from '@restatedev/restate-sdk'
+import { readinessResponseDecision } from '../http'
+import { deriveHealthTransition } from '../health/decisions'
+import type { ExecutionControllerHealth } from '../execution/controller-health'
+import {
+  decodeExecutionControllerTick,
+  type ExecutionControllerState,
+  type ExecutionControllerTick,
+} from '../execution/controller'
+import {
+  executionActivationAuthorizationHash,
+  makeBaynExecutionController,
+} from '../restate/restate-execution-controller'
 import { alpacaSandboxBaseUrl } from '../broker/connection'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import {
@@ -30,6 +44,7 @@ import {
   ExecutionControllerStatusStore,
   executionControllerStatusHasCompletion,
   type ExecutionControllerStatus,
+  type ExecutionControllerStatusWithCompletion,
   type ExecutionControllerStatusProjection,
   ExecutionControllerStatusStoreError,
   type ExecutionControllerStatusStoreShape,
@@ -40,10 +55,15 @@ import type { RecoveryFirstRuntime } from '../observe-composition/model'
 import type { CycleRunnerError } from '../cycle/runner/model'
 import { CandidateObservationStore, type CandidateObservation } from '../observe-composition/candidate-observation'
 import { JevBatchStore, type JevBatchEvidence } from '../jev/batch-evaluation'
-import { operationalError } from '../errors'
+import { JevInferenceWorkStore, type JevInferenceJob } from '../jev/inference-work'
+import { AuthorityGenerationStore } from '../db/execution-store/contract'
+import { Authority, KillState } from '../execution/contracts'
+import { operationalError, type OperationalError } from '../errors'
+import { runInferenceExpensePass } from '../inference-expense-runtime'
 import { makeRebindingCycleDriver } from './generation-cycle'
 import { makeRepeatedMomentumPolicy } from '../strategy/repeated-momentum/policy'
-import { completeExecutionControllerTick, executionControllerPlanHash } from '../execution/controller'
+import { completeExecutionControllerTick } from '../execution/controller'
+import { executionControllerPlanHash } from '../execution/controller-plan'
 import {
   bindRecoveryFirstCycleDriver,
   executeNativeExecutionAdvance,
@@ -73,7 +93,6 @@ type PlanOverrides = {
   readonly brokerAccess?: 'mutation' | 'read-only'
   readonly capitalAuthorityKind?: 'granted-capital' | 'none'
   readonly imageDigest?: string
-  readonly cyclePollIntervalMs?: number
   readonly reconciliationStaleThresholdMs?: number
   readonly persistedGrantHash?: string
   readonly tigerBeetleClusterId?: bigint
@@ -98,33 +117,33 @@ const command: AdvanceExecutionCommand = {
   sourceRevision,
 }
 
-const driver = {
-  timeoutMs: 30_000,
-  onTimeout: (error: CycleRunnerError) => Effect.fail(error),
-  advance: Effect.succeed({
-    observation: {
-      result: 'SUCCESS' as const,
-      observedAt: completedAt,
-      outcome: 'WINDOW_CLOSED' as const,
-    },
-  }),
-  nextDelayMs: 30_000,
-}
-
 const windowClosedObservation = {
   result: 'SUCCESS' as const,
   observedAt: completedAt,
   outcome: 'WINDOW_CLOSED' as const,
 }
 
-const windowClosedDriver = {
+const driver = {
   timeoutMs: 30_000,
   onTimeout: (error: CycleRunnerError) => Effect.fail(error),
   advance: Effect.succeed({ observation: windowClosedObservation }),
   nextDelayMs: 30_000,
 }
 
-const status = (overrides: Partial<ExecutionControllerStatus> = {}): ExecutionControllerStatus => ({
+const controllerState = (overrides: Partial<ExecutionControllerState> = {}): ExecutionControllerState => ({
+  schemaVersion: 1,
+  active: true,
+  epoch: command.epoch,
+  planHash: controllerPlanHash,
+  sourceRevision,
+  initialSequence: command.sequence,
+  nextSequence: command.sequence,
+  ...overrides,
+})
+
+const status = (
+  overrides: Partial<ExecutionControllerStatusWithCompletion> = {},
+): ExecutionControllerStatusWithCompletion => ({
   schemaVersion: 1,
   controllerKey: command.controllerKey,
   planHash: controllerPlanHash,
@@ -146,6 +165,89 @@ const statusStore = (
   read: () => Effect.succeed(null),
 })
 
+const completionFrom = ({
+  lastSequence,
+  lastOutcome,
+  lastReceiptHash,
+  completedAt,
+}: ExecutionControllerStatusWithCompletion): NonNullable<ExecutionControllerState['lastCompletion']> => ({
+  sequence: lastSequence,
+  outcome: lastOutcome,
+  receiptHash: lastReceiptHash,
+  completedAt,
+})
+
+const captureProjection = (
+  retained: ExecutionControllerStatus | null = null,
+  tag: 'Applied' | 'Replayed' = 'Applied',
+) => {
+  let projected: ExecutionControllerStatus | undefined
+  const store: ExecutionControllerStatusStoreShape = {
+    read: () => Effect.succeed(retained),
+    project: (candidate) =>
+      Effect.sync(() => {
+        projected = candidate
+        return { _tag: tag, status: candidate }
+      }),
+  }
+  return { store, projected: () => projected }
+}
+
+const appliedStatusLayer = Layer.succeed(
+  ExecutionControllerStatusStore,
+  statusStore((candidate) => ({ _tag: 'Applied', status: candidate })),
+)
+
+const managedInScope = <R, E>(layer: Layer.Layer<R, E>) =>
+  Effect.acquireRelease(
+    Effect.sync(() => ManagedRuntime.make(layer)),
+    (runtime) => runtime.disposeEffect,
+  )
+
+const pendingJob = (expiresAt: string): JevInferenceJob => ({
+  schemaVersion: 'bayn.jev-inference-job.v1',
+  jobId: hash('1'),
+  batchId: hash('1'),
+  cycleId: hash('2'),
+  authorityGenerationHash: hash('4'),
+  expiresAt,
+  status: 'Prepared',
+})
+
+const bindPendingDriver = (
+  source: Parameters<typeof bindRecoveryFirstCycleDriver>[0],
+  pending: Effect.Effect<readonly JevInferenceJob[], OperationalError>,
+) => {
+  const forbidden = () => Effect.die('financial advance must not dispatch or settle provider work')
+  const captured = Context.make(AuthorityGenerationStore, {
+    readAuthorityState: Effect.succeed({
+      schemaVersion: 'bayn.paper-authority.v1' as const,
+      generationHash: hash('4'),
+      maximum: Authority.Execution,
+      effective: Authority.Execution,
+      kill: KillState.Clear,
+      version: 1,
+      updatedAt: completedAt,
+    }),
+    ensureAuthorityGeneration: forbidden,
+    readOrInitializeObserveAuthority: forbidden,
+    readResearchAuthorityGeneration: forbidden,
+    readAuthorityGenerationLineage: forbidden,
+  }).pipe(
+    Context.add(JevInferenceWorkStore, {
+      pending: (generation) => {
+        expect(generation).toBe(hash('4'))
+        return pending
+      },
+      settleExpired: forbidden,
+      resume: forbidden,
+      read: forbidden,
+      claim: forbidden,
+    }),
+  ) as Context.Context<RecoveryFirstRuntime>
+  return bindRecoveryFirstCycleDriver(source, executionBuild).pipe(Effect.provideContext(captured))
+}
+
 const withExecutionRuntime = (
   prepare: Effect.Effect<BoundRecoveryFirstCycleDriver, never, Scope.Scope>,
   use: (runtime: NativeExecutionRuntime) => Promise<void>,
@@ -153,19 +255,8 @@ const withExecutionRuntime = (
   Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const resources = Layer.merge(
-          Layer.effect(ExecutionCycleDriver, prepare),
-          Layer.succeed(
-            ExecutionControllerStatusStore,
-            statusStore((candidate) => ({ _tag: 'Applied', status: candidate })),
-          ),
-        )
-        const managed = yield* ScopedRef.fromAcquire(
-          Effect.acquireRelease(
-            Effect.sync(() => ManagedRuntime.make(resources)),
-            (runtime) => runtime.disposeEffect,
-          ),
-        )
+        const resources = Layer.merge(Layer.effect(ExecutionCycleDriver, prepare), appliedStatusLayer)
+        const managed = yield* ScopedRef.fromAcquire(managedInScope(resources))
         const runtime = makeRecoveringManagedNativeExecutionRuntimeAdapter(
           managed,
           resources,
@@ -226,7 +317,6 @@ const plan = (overrides: PlanOverrides = {}): ApplicationPlan => {
         ledger: overrides.tigerBeetleLedger ?? 7_001,
       },
       capitalActivationRequestJson: '{"schemaVersion":"test"}',
-      cyclePollIntervalMs: overrides.cyclePollIntervalMs ?? 30_000,
       reconciliationStaleThresholdMs: overrides.reconciliationStaleThresholdMs ?? config.reconciliationStaleThresholdMs,
       operationTimeoutMs: 30_000,
     },
@@ -237,6 +327,432 @@ const plan = (overrides: PlanOverrides = {}): ApplicationPlan => {
 }
 
 describe('native execution runtime', () => {
+  test.each([
+    { protectionAt: undefined, expiresAt: '2026-08-13T18:00:07.000Z', dueAt: '2026-08-13T18:00:07.000Z' },
+    {
+      protectionAt: '2026-08-13T18:00:05.000Z',
+      expiresAt: '2026-08-13T18:00:20.000Z',
+      dueAt: '2026-08-13T18:00:05.000Z',
+    },
+    {
+      protectionAt: '2026-08-13T18:00:30.000Z',
+      expiresAt: '2026-08-13T18:00:07.000Z',
+      dueAt: '2026-08-13T18:00:07.000Z',
+    },
+  ])(
+    'one pending query preserves the original expiry and protection timer: $dueAt',
+    async ({ protectionAt, expiresAt, dueAt }) => {
+      let reads = 0
+      let advances = 0
+      let projected: ExecutionControllerStatus | undefined
+      const job = pendingJob(expiresAt)
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(completedAt))
+          const bound = yield* bindPendingDriver(
+            {
+              nextDelayMs: 30_000,
+              advance: Effect.sync(() => {
+                advances++
+                return {
+                  observation: windowClosedObservation,
+                  ...(protectionAt === undefined ? {} : { nextWakeAt: protectionAt }),
+                }
+              }),
+            },
+            Effect.suspend(() =>
+              ++reads === 1 ? Effect.succeed([job]) : Effect.die('fresh completion repeated its pending query'),
+            ),
+          )
+          return yield* executeNativeExecutionAdvance(
+            command,
+            bound,
+            statusStore((candidate) => {
+              projected = candidate
+              return { _tag: 'Applied', status: candidate }
+            }),
+            controllerPlanHash,
+          )
+        }).pipe(Effect.provide(TestClock.layer())),
+      )
+      expect(reads).toBe(1)
+      expect(advances).toBe(1)
+      expect(result.outcome.nextWakeAt).toBe(dueAt)
+      expect(projected).toMatchObject({ nextDueAt: dueAt })
+    },
+  )
+
+  test('pending lookup failure cannot publish a successful financial completion', async () => {
+    let projects = 0
+    const failure = operationalError({ component: 'database', operation: 'jev-batch', message: 'pending query failed' })
+    const bound = await Effect.runPromise(bindPendingDriver(driver, Effect.fail(failure)))
+    const result = await Effect.runPromise(
+      executeNativeExecutionAdvance(
+        command,
+        bound,
+        statusStore((candidate) => {
+          projects++
+          return { _tag: 'Applied', status: candidate }
+        }),
+        controllerPlanHash,
+      ).pipe(Effect.result),
+    )
+    expect(projects).toBe(0)
+    expect(result).toMatchObject({ _tag: 'Failure', failure: { _tag: 'TransientExecutionFailure', cause: failure } })
+  })
+
+  test.each(['pending lookup', 'completion projection'] as const)(
+    'accepted work exposes 120 %s failures, then recovers to genuinely idle health',
+    async (fault) => {
+      let now = Date.parse(completedAt)
+      let invocation = 0
+      let projects = 0
+      let projectionAttempts = 0
+      let pendingReads = 0
+      let healthy = false
+      const { nextDueAt: _, ...priorStatus } = status({
+        lastSequence: command.sequence - 1,
+        nextSequence: command.sequence,
+      })
+      let projected: ExecutionControllerStatus = priorStatus
+      let state: ExecutionControllerState = {
+        schemaVersion: 1,
+        active: true,
+        epoch: command.epoch,
+        planHash: controllerPlanHash,
+        sourceRevision,
+        initialSequence: 0,
+        nextSequence: command.sequence,
+        lastCompletion: {
+          sequence: command.sequence - 1,
+          outcome: ExecutionControllerOutcome.Blocked,
+          receiptHash: hash('2'),
+          completedAt,
+        },
+      }
+      const failure = operationalError({
+        component: 'database',
+        operation: 'jev-batch',
+        message: 'pending query failed',
+      })
+      const bound = await Effect.runPromise(
+        bindPendingDriver(
+          driver,
+          Effect.suspend(() => {
+            pendingReads++
+            return healthy || fault === 'completion projection' ? Effect.succeed([]) : Effect.fail(failure)
+          }),
+        ),
+      )
+      const store: ExecutionControllerStatusStoreShape = {
+        read: () => Effect.succeed(projected),
+        project: (candidate) =>
+          Effect.suspend(() => {
+            projectionAttempts++
+            if (!healthy && fault === 'completion projection')
+              return Effect.fail(
+                new ExecutionControllerStatusStoreError({
+                  operation: 'project',
+                  failure: 'query',
+                  message: 'completion write failed',
+                }),
+              )
+            projects++
+            projected = candidate
+            return Effect.succeed({ _tag: 'Applied' as const, status: candidate })
+          }),
+      }
+      const controller = makeBaynExecutionController(
+        {
+          controllerKey: command.controllerKey,
+          operationTimeoutMs: 30_000,
+          planHash: controllerPlanHash,
+          sourceRevision,
+          activationAuthorizationHash: Result.getOrThrow(
+            executionActivationAuthorizationHash(Buffer.alloc(32, 7).toString('base64url')),
+          ),
+        },
+        {
+          prepareActivation: async () => undefined,
+          projectState: async () => undefined,
+          log: async () => undefined,
+          advance: (advanceCommand, signal) =>
+            Effect.runPromise(
+              Effect.gen(function* () {
+                yield* TestClock.setTime(now)
+                return yield* executeNativeExecutionAdvance(advanceCommand, bound, store, controllerPlanHash)
+              }).pipe(Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
+              { signal },
+            ),
+        },
+        undefined,
+        { currentTimeMillisUnsafe: () => now },
+      )
+      type ControllerContext = ObjectContext<{ readonly controller: ExecutionControllerState }>
+      const object = (
+        controller as unknown as {
+          readonly object: {
+            readonly wake: (ctx: ControllerContext, candidate: unknown) => Promise<void>
+            readonly tick: (ctx: ControllerContext, candidate: unknown) => Promise<void>
+            readonly health: (ctx: ObjectSharedContext, candidate: unknown) => Promise<ExecutionControllerHealth | null>
+          }
+        }
+      ).object
+      const queued: Array<{ readonly parameter: ExecutionControllerTick; readonly delay: number }> = []
+      const privateState = new Map<string, unknown>()
+      const context = {
+        key: command.controllerKey,
+        get: async (key: string) => (key === 'controller' ? state : (privateState.get(key) ?? null)),
+        set: (key: string, value: ExecutionControllerState) => {
+          if (key === 'controller') state = value
+          else privateState.set(key, value)
+        },
+        clear: (key: string) => privateState.delete(key),
+        run: async <A>(_name: string, work: () => Promise<A>) => work(),
+        date: { now: async () => now },
+        request: () => ({ id: `inv_idlefailure${invocation}`, attemptCompletedSignal: new AbortController().signal }),
+        genericSend: (delivery: { readonly parameter: unknown; readonly delay?: number }) => {
+          queued.push({
+            parameter: Result.getOrThrow(decodeExecutionControllerTick(delivery.parameter)),
+            delay: delivery.delay ?? 0,
+          })
+          return { invocationId: Promise.resolve(InvocationIdParser.fromString(`inv_idlehealth${queued.length}`)) }
+        },
+        invocation: () => ({ cancel: () => undefined }),
+      } as unknown as ControllerContext
+      const readiness = async () => {
+        const current = readyState()
+        const operational = await object.health(context as unknown as ObjectSharedContext, {})
+        const transition = deriveHealthTransition(
+          {
+            ...current,
+            executionController: {
+              configured: true,
+              controllerKey: command.controllerKey,
+              planHash: controllerPlanHash,
+              status: null,
+              readAvailable: true,
+              checkedAt: new Date(now).toISOString(),
+              error: null,
+            },
+          },
+          {
+            config,
+            results: {
+              postgresql: { _tag: 'Available', value: undefined },
+              tigerBeetle: { _tag: 'Available', value: undefined },
+              broker: null,
+              executionController: { _tag: 'Available', value: { operational, status: projected } },
+              cycle: {
+                _tag: 'Available',
+                value: {
+                  current: null,
+                  last: null,
+                  unfinishedCycleCount: 0,
+                  authority: null,
+                  reconciliation: null,
+                  mutations: {
+                    eventCount: 0,
+                    recoveryFoundCount: 0,
+                    approvedIntentCount: 0,
+                    acknowledgedIntentCount: 0,
+                    unresolvedCount: 0,
+                    oldestUnresolvedAt: null,
+                    latestOccurredAt: null,
+                  },
+                },
+              },
+            },
+            broker: undefined,
+            cycleFiber: { _tag: 'NotProvided' },
+            clock: { _tag: 'Available', checkedAt: new Date(now).toISOString(), checkedAtMs: now },
+          },
+        )
+        return readinessResponseDecision(transition.next, { nowMs: now, leaseMs: 1_000 })
+      }
+      expect((await readiness()).status).toBe(200)
+      await object.wake(context, {
+        schemaVersion: 'bayn.execution-wakeup.v1',
+        _tag: 'BrokerObservation',
+        sourceRevision,
+        eventId: hash('e'),
+        snapshotHash: hash('e'),
+        observedAt: completedAt,
+      })
+      const acceptedAt = state.wakeAcceptedAt
+      expect(acceptedAt).toBe(completedAt)
+      for (invocation = 1; invocation <= 120; invocation++) {
+        const delivery = queued.shift()
+        if (delivery === undefined) throw new Error('failed execution did not retain its recovery delivery')
+        now += delivery.delay
+        await object.tick(context, delivery.parameter)
+        expect(state.wakeAcceptedAt).toBe(acceptedAt)
+      }
+      expect(now - Date.parse(completedAt)).toBeGreaterThan(config.cycleStallThresholdMs)
+      expect(pendingReads).toBe(120)
+      expect(projects).toBe(0)
+      expect(projectionAttempts).toBe(fault === 'completion projection' ? 120 : 0)
+      expect(state.nextSequence).toBe(command.sequence)
+      expect((await readiness()).status).toBe(503)
+      healthy = true
+      const delivery = queued.shift()
+      if (delivery === undefined) throw new Error('recovery delivery disappeared')
+      now += delivery.delay
+      await object.tick(context, delivery.parameter)
+      expect(projects).toBe(1)
+      expect(state.nextSequence).toBe(command.sequence + 1)
+      expect(state.wakeAcceptedAt).toBeUndefined()
+      expect(state.wakeScheduledSequence).toBeUndefined()
+      now += config.cycleStallThresholdMs * 2
+      expect((await readiness()).status).toBe(200)
+    },
+  )
+
+  test('an uncertain projection replays the original expiry without reloading the committed jobs', async () => {
+    const job = pendingJob('2026-08-13T18:00:07.000Z')
+    let reads = 0
+    let advances = 0
+    let projects = 0
+    let persisted: ExecutionControllerStatus | null = null
+    const makeBound = bindPendingDriver(
+      {
+        ...driver,
+        advance: Effect.sync(() => {
+          advances++
+          return { observation: windowClosedObservation }
+        }),
+      },
+      Effect.sync(() => {
+        reads++
+        return [job]
+      }),
+    )
+    const store: ExecutionControllerStatusStoreShape = {
+      read: () => Effect.sync(() => persisted),
+      project: (candidate) =>
+        Effect.sync(() => {
+          projects++
+          persisted = candidate
+        }).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new ExecutionControllerStatusStoreError({
+                operation: 'project',
+                failure: 'query',
+                message: 'commit acknowledgement lost',
+              }),
+            ),
+          ),
+        ),
+    }
+    const [first, replay] = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(completedAt))
+        const bound = yield* makeBound
+        const first = yield* executeNativeExecutionAdvance(command, bound, store, controllerPlanHash)
+        expect(reads).toBe(1)
+        const replay = yield* executeNativeExecutionAdvance(command, bound, store, controllerPlanHash)
+        return [first, replay] as const
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(reads).toBe(1)
+    expect(advances).toBe(1)
+    expect(projects).toBe(1)
+    expect(first.outcome.nextWakeAt).toBe(job.expiresAt)
+    expect(replay.outcome).toEqual(first.outcome)
+  })
+
+  test('blocked historical expense cleanup cannot delay serialized protection advances', async () => {
+    let cleanupStarts = 0
+    let cleanupFinalizers = 0
+    let advances = 0
+    const nextWakeAt = '2026-08-13T18:00:05.000Z'
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const entered = yield* Deferred.make<void>()
+          const cleanup = Effect.gen(function* () {
+            cleanupStarts += 1
+            yield* Deferred.succeed(entered, undefined)
+            return yield* Effect.never
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                cleanupFinalizers += 1
+              }),
+            ),
+          )
+          const forbidden = () => Effect.die('blocked cleanup must not reach other expense or provider work')
+          const work = {
+            pending: () => Effect.succeed([]),
+            settleExpired: (_accountId: string) => cleanup,
+            resume: forbidden,
+            read: forbidden,
+            claim: forbidden,
+          } satisfies typeof JevInferenceWorkStore.Service
+          const expense = yield* runInferenceExpensePass(
+            {
+              newSources: forbidden(),
+              freeze: forbidden,
+              pending: forbidden(),
+              acknowledge: forbidden,
+              settleExpiredTerminalBatches: forbidden(),
+              settleExpiredInferenceWork: work.settleExpired(brokerAccountId),
+            },
+            { request: forbidden },
+          ).pipe(Effect.forkScoped)
+          yield* Deferred.await(entered)
+          const captured = Context.make(AuthorityGenerationStore, {
+            readAuthorityState: Effect.succeed({
+              schemaVersion: 'bayn.paper-authority.v1' as const,
+              generationHash: hash('1'),
+              maximum: Authority.Execution,
+              effective: Authority.Execution,
+              kill: KillState.Clear,
+              version: 1,
+              updatedAt: completedAt,
+            }),
+            ensureAuthorityGeneration: forbidden,
+            readOrInitializeObserveAuthority: forbidden,
+            readResearchAuthorityGeneration: forbidden,
+            readAuthorityGenerationLineage: forbidden,
+          }).pipe(Context.add(JevInferenceWorkStore, work)) as Context.Context<RecoveryFirstRuntime>
+          const bound = yield* bindRecoveryFirstCycleDriver(
+            {
+              nextDelayMs: 30_000,
+              advance: Effect.sync(() => {
+                advances += 1
+                return {
+                  nextWakeAt,
+                  observation: {
+                    result: 'SUCCESS' as const,
+                    outcome: 'RECOVERED' as const,
+                    recoveryAction: 'WAITING' as const,
+                    waitReason: 'JEV_POSITION_HELD' as const,
+                    observedAt: completedAt,
+                  },
+                }
+              }),
+            },
+            executionBuild,
+          ).pipe(Effect.provideContext(captured))
+          const protection = yield* Effect.all([bound.advance, bound.advance], { concurrency: 1 }).pipe(
+            Effect.timeout('1 second'),
+            Effect.forkChild({ startImmediately: true }),
+          )
+          yield* TestClock.adjust('1 second')
+          const results = yield* Fiber.join(protection)
+          expect(results.map((result) => result.nextWakeAt)).toEqual([nextWakeAt, nextWakeAt])
+          expect(advances).toBe(2)
+          expect(cleanupStarts).toBe(1)
+          expect(cleanupFinalizers).toBe(0)
+          yield* Fiber.interrupt(expense)
+          expect(cleanupFinalizers).toBe(1)
+        }),
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
   const observePreflight = <E>(read: Effect.Effect<readonly unknown[], E>) => {
     const original = plan({ brokerAccess: 'read-only' })
     const { capitalActivationRequestJson: _request, ...config } = original.config
@@ -253,6 +769,7 @@ describe('native execution runtime', () => {
     version: '1',
     updated_at: '2026-11-05T18:00:00.000Z',
     observed_at: new Date('2026-11-05T18:01:00.000Z'),
+    replaces_account: false,
   }
 
   test.each([{ rows: [] }, { rows: [authorityRow] }])(
@@ -271,11 +788,21 @@ describe('native execution runtime', () => {
     },
   )
 
+  test('authority preflight recognizes a different configured account', async () => {
+    const result = await Effect.runPromise(
+      observePreflight(
+        Effect.succeed([{ ...authorityRow, maximum: 'PAPER', effective: 'PAPER', replaces_account: true }]),
+      ).pipe(Effect.result),
+    )
+    expect(Result.isSuccess(result)).toBe(true)
+  })
+
   test.each([
     { ...authorityRow, maximum: 'PAPER', effective: 'PAPER' },
     { ...authorityRow, maximum: 'invalid' },
     { ...authorityRow, version: '0' },
     { ...authorityRow, updated_at: '2026-11-05T18:02:00.000Z' },
+    { ...authorityRow, replaces_account: null },
   ])('authority preflight rejects incompatible or invalid durable state: %j', async (row) => {
     const result = await Effect.runPromise(observePreflight(Effect.succeed([row])).pipe(Effect.result))
     expect(Result.isFailure(result)).toBe(true)
@@ -331,14 +858,25 @@ describe('native execution runtime', () => {
     } as CandidateObservation
     const batch = { plan: { observationHash: recoveredHash }, result: null } as JevBatchEvidence
     const momentum = makeRepeatedMomentumPolicy(fixtureRuntime.definition.parameters)
-    const retainedPolicies: Array<typeof momentum | undefined> = []
+    const retainedPolicies: Array<Parameters<CandidateObservationStore['Service']['record']>[1]> = []
+    const sessionState = { morningOrbTakenSymbols: ['COHR'], middayReversionCompleted: true }
     let advances = 0
     const currentDriver = {
       ...driver,
       advance: Effect.gen(function* () {
         if (++advances === 1) {
-          yield* (yield* CandidateObservationStore).record(candidate, momentum).pipe(Effect.orDie)
-          yield* (yield* CandidateObservationStore).record(candidate).pipe(Effect.orDie)
+          const observations = yield* CandidateObservationStore
+          const readSessionState = observations.readIntradayAlphaSessionState
+          if (readSessionState === undefined) return yield* Effect.die('Wrapped store lost session history')
+          const history = yield* readSessionState({
+            cycleId: hash('d'),
+            accountId: 'paper-fixture',
+            sessionDate: '2026-09-04',
+            strategyProtocolHash: hash('e'),
+          }).pipe(Effect.orDie)
+          expect(history).toEqual(sessionState)
+          yield* observations.record(candidate, momentum).pipe(Effect.orDie)
+          yield* observations.record(candidate).pipe(Effect.orDie)
           yield* (yield* JevBatchStore).finish(hash('c')).pipe(Effect.orDie)
         }
         return { observation: windowClosedObservation }
@@ -350,6 +888,7 @@ describe('native execution runtime', () => {
           retainedPolicies.push(policy)
         }),
       latestJevWindowEnd: () => Effect.succeed(Option.none()),
+      readIntradayAlphaSessionState: () => Effect.succeed(sessionState),
     }).pipe(
       Context.add(JevBatchStore, {
         read: () => Effect.succeed(batch),
@@ -373,11 +912,13 @@ describe('native execution runtime', () => {
       ...windowClosedObservation,
       executionBuild,
       jevObservationReferences: { hashes: [recoveredHash, firstHash], complete: true },
+      alphaObservationReferences: { hashes: [], complete: true },
     })
     expect(results[1]?.observation).toEqual({
       ...windowClosedObservation,
       executionBuild,
       jevObservationReferences: { hashes: [], complete: true },
+      alphaObservationReferences: { hashes: [], complete: true },
     })
     expect(retainedPolicies).toEqual([momentum, undefined])
   })
@@ -494,7 +1035,66 @@ describe('native execution runtime', () => {
               : [],
           complete: false,
         },
+        alphaObservationReferences: { hashes: [], complete: true },
       })
+    },
+  )
+
+  test.each(['complete', 'failure', 'overflow', 'malformed', 'instrumentation-failure'] as const)(
+    'retains independent alpha references with %s source evidence and no Jev batch store',
+    async (mode) => {
+      const failure = operationalError({ component: 'database', operation: 'fixture', message: 'record failed' })
+      let writes = 0
+      const context = Context.make(CandidateObservationStore, {
+        record: () =>
+          Effect.suspend(() => {
+            writes++
+            return mode === 'failure' && writes > 1 ? Effect.fail(failure) : Effect.void
+          }),
+        latestJevWindowEnd: () => Effect.succeed(Option.none()),
+      }) as Context.Context<RecoveryFirstRuntime>
+      const results = await Effect.runPromise(
+        Effect.gen(function* () {
+          let pass = 0
+          const bound = yield* bindRecoveryFirstCycleDriver(
+            {
+              ...driver,
+              advance: Effect.gen(function* () {
+                if (pass++ === 0) {
+                  const store = yield* CandidateObservationStore
+                  for (let index = 0; index < (mode === 'overflow' ? 20 : 2); index++) {
+                    const candidate = {
+                      payload: { schemaVersion: 'bayn.intraday-alpha-observation.v2' },
+                      get contentHash() {
+                        if (mode === 'instrumentation-failure') throw new Error('reference unavailable')
+                        return mode === 'malformed' ? 'invalid' : index.toString(16).padStart(64, '0')
+                      },
+                    } as CandidateObservation
+                    yield* store.record(candidate).pipe(Effect.ignore)
+                    // A duplicate successful reference must not consume the bounded inventory.
+                    if (mode === 'complete') yield* store.record(candidate).pipe(Effect.orDie)
+                  }
+                }
+                return { observation: windowClosedObservation, nextDelayMs: 1000 }
+              }),
+            },
+            executionBuild,
+          ).pipe(Effect.provideContext(context))
+          return [yield* bound.advance, yield* bound.advance]
+        }),
+      )
+      const expectedCount = mode === 'overflow' ? 16 : mode === 'complete' ? 2 : mode === 'failure' ? 1 : 0
+      expect(results[0]?.observation).toMatchObject({
+        ...windowClosedObservation,
+        alphaObservationReferences: {
+          hashes: Array.from({ length: expectedCount }, (_, index) => index.toString(16).padStart(64, '0')),
+          complete: mode === 'complete',
+        },
+        jevObservationReferences: { hashes: [], complete: false },
+      })
+      expect(results[0]?.nextDelayMs).toBe(1000)
+      expect(results[1]?.observation.alphaObservationReferences).toEqual({ hashes: [], complete: true })
+      expect(writes).toBe(mode === 'overflow' ? 20 : mode === 'complete' ? 4 : 2)
     },
   )
 
@@ -568,10 +1168,7 @@ describe('native execution runtime', () => {
               }),
           ),
         ),
-        Layer.succeed(
-          ExecutionControllerStatusStore,
-          statusStore((candidate) => ({ _tag: 'Applied', status: candidate })),
-        ),
+        appliedStatusLayer,
       ),
     )
 
@@ -653,7 +1250,6 @@ describe('native execution runtime', () => {
     const replay = executionControllerConfig(plan())
     const changedPlans = [
       plan({ imageDigest: `sha256:${hash('a')}` }),
-      plan({ cyclePollIntervalMs: 60_000 }),
       plan({ reconciliationStaleThresholdMs: 180_000 }),
       plan({ persistedGrantHash: hash('d') }),
       plan({ brokerAccess: 'read-only' }),
@@ -720,10 +1316,7 @@ describe('native execution runtime', () => {
           Effect.andThen(bindRecoveryFirstCycleDriver(driver, executionBuild).pipe(Effect.provideContext(context))),
         ),
       ),
-      Layer.succeed(
-        ExecutionControllerStatusStore,
-        statusStore((candidate) => ({ _tag: 'Applied', status: candidate })),
-      ),
+      appliedStatusLayer,
     )
     const hostRunner = {
       runPromise: <A, E>(effect: Effect.Effect<A, E>, options?: { readonly signal?: AbortSignal }) =>
@@ -732,23 +1325,8 @@ describe('native execution runtime', () => {
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const managed = yield* ScopedRef.fromAcquire(
-            Effect.acquireRelease(
-              Effect.succeed(ManagedRuntime.make(executionResources)),
-              (runtime) => runtime.disposeEffect,
-            ),
-          )
-          const projectionManaged = yield* Effect.acquireRelease(
-            Effect.succeed(
-              ManagedRuntime.make(
-                Layer.succeed(
-                  ExecutionControllerStatusStore,
-                  statusStore((candidate) => ({ _tag: 'Applied', status: candidate })),
-                ),
-              ),
-            ),
-            (runtime) => runtime.disposeEffect,
-          )
+          const managed = yield* ScopedRef.fromAcquire(managedInScope(executionResources))
+          const projectionManaged = yield* managedInScope(appliedStatusLayer)
           const runtime = makeRecoveringManagedNativeExecutionRuntimeAdapter(
             managed,
             executionResources,
@@ -873,10 +1451,7 @@ describe('native execution runtime', () => {
             }),
         ).pipe(Effect.flatMap((attempt) => (attempt === 1 ? Effect.fail(failure) : Effect.succeed(driver)))),
       ),
-      Layer.succeed(
-        ExecutionControllerStatusStore,
-        statusStore((candidate) => ({ _tag: 'Applied', status: candidate })),
-      ),
+      appliedStatusLayer,
     )
     const hostRunner = {
       runPromise: <A, E>(effect: Effect.Effect<A, E>, options?: { readonly signal?: AbortSignal }) =>
@@ -886,23 +1461,8 @@ describe('native execution runtime', () => {
     const result = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const managed = yield* ScopedRef.fromAcquire(
-            Effect.acquireRelease(
-              Effect.succeed(ManagedRuntime.make(executionResources)),
-              (runtime) => runtime.disposeEffect,
-            ),
-          )
-          const projectionManaged = yield* Effect.acquireRelease(
-            Effect.succeed(
-              ManagedRuntime.make(
-                Layer.succeed(
-                  ExecutionControllerStatusStore,
-                  statusStore((candidate) => ({ _tag: 'Applied', status: candidate })),
-                ),
-              ),
-            ),
-            (runtime) => runtime.disposeEffect,
-          )
+          const managed = yield* ScopedRef.fromAcquire(managedInScope(executionResources))
+          const projectionManaged = yield* managedInScope(appliedStatusLayer)
           const runtime = makeRecoveringManagedNativeExecutionRuntimeAdapter(
             managed,
             executionResources,
@@ -924,7 +1484,7 @@ describe('native execution runtime', () => {
     )
 
     expect(result.first).toBe(failure)
-    expect(result.second.outcome).toMatchObject({ _tag: 'Waiting', nextDelayMs: 30_000 })
+    expect(result.second.outcome).toMatchObject({ _tag: 'Waiting', nextDelayMs: 1 })
     expect(acquired).toBe(2)
     expect(released).toBe(2)
   })
@@ -958,7 +1518,7 @@ describe('native execution runtime', () => {
     const result = await Effect.runPromise(
       executeNativeExecutionAdvance(
         command,
-        windowClosedDriver,
+        driver,
         statusStore((candidate) => {
           projected = candidate
           return { _tag: 'Applied', status: candidate }
@@ -967,7 +1527,7 @@ describe('native execution runtime', () => {
       ),
     )
 
-    expect(result.outcome).toMatchObject({ _tag: 'Waiting', nextDelayMs: 30_000 })
+    expect(result.outcome).toMatchObject({ _tag: 'Waiting', nextDelayMs: 1 })
     expect(result.observation).toEqual({ ...windowClosedObservation, executionIssuedAt: command.issuedAt })
     expect(projected).toMatchObject({
       controllerKey: command.controllerKey,
@@ -982,9 +1542,8 @@ describe('native execution runtime', () => {
     if (projected === undefined || !executionControllerStatusHasCompletion(projected)) {
       throw new Error('completed execution did not project completion evidence')
     }
-    expect(projected.nextDueAt).toBe(
-      new Date(Date.parse(result.completedAt) + result.outcome.nextDelayMs).toISOString(),
-    )
+    expect(projected.nextDueAt).toBeUndefined()
+    expect(result.outcome).not.toHaveProperty('nextWakeAt')
   })
 
   test.each([
@@ -993,6 +1552,7 @@ describe('native execution runtime', () => {
     [30_000, 2_000],
     [31_000, 2_000],
     [100_000, 2_000],
+    [259_200_000, 2_000],
   ])('preserves an absolute wake %dms ahead across %dms of work and projected replay', async (dueMs, elapsedMs) => {
     const start = Date.parse(completedAt)
     const nextWakeAt = new Date(start + dueMs).toISOString()
@@ -1011,7 +1571,7 @@ describe('native execution runtime', () => {
       Effect.gen(function* () {
         yield* TestClock.adjust(start)
         const boundedDriver = {
-          ...windowClosedDriver,
+          ...driver,
           advance: Effect.gen(function* () {
             advances += 1
             yield* TestClock.adjust(elapsedMs)
@@ -1021,15 +1581,7 @@ describe('native execution runtime', () => {
         const first = yield* executeNativeExecutionAdvance(command, boundedDriver, store, controllerPlanHash)
         const completed = Result.getOrThrow(
           completeExecutionControllerTick(
-            {
-              schemaVersion: 1,
-              active: true,
-              epoch: command.epoch,
-              planHash: controllerPlanHash,
-              sourceRevision,
-              initialSequence: command.sequence,
-              nextSequence: command.sequence,
-            },
+            controllerState(),
             { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: command.epoch, sequence: command.sequence },
             first,
             sourceRevision,
@@ -1043,51 +1595,33 @@ describe('native execution runtime', () => {
       }).pipe(Effect.provide(TestClock.layer())),
     )
     expect(advances).toBe(1)
-    const expectedDelay = Math.min(delay, Math.max(1, dueMs - elapsedMs))
+    const expectedDelay = Math.min(86_400_000, Math.max(1, dueMs - elapsedMs))
     expect(result.outcome.nextDelayMs).toBe(expectedDelay)
     expect(result.outcome.nextWakeAt).toBe(nextWakeAt)
     expect(projected).toMatchObject({
-      nextDueAt: new Date(start + elapsedMs + expectedDelay).toISOString(),
+      nextDueAt: nextWakeAt,
       lastPass: { nextWakeAt },
     })
   })
 
-  test('old persisted completions do not opt into absolute-wake journal commands', async () => {
+  test('a retained completion replays its persisted absolute deadline without another pass', async () => {
     const retained = status({ lastPass: windowClosedObservation })
     const result = await Effect.runPromise(
       executeNativeExecutionAdvance(
         command,
-        { ...windowClosedDriver, advance: Effect.die('old completion must replay without a new pass') },
+        { ...driver, advance: Effect.die('old completion must replay without a new pass') },
         { read: () => Effect.succeed(retained), project: () => Effect.die('old completion must not be rewritten') },
         controllerPlanHash,
       ),
     )
-    expect(result.outcome).not.toHaveProperty('nextWakeAt')
+    expect(result.outcome.nextWakeAt).toBe(retained.nextDueAt)
     expect(result.outcome.nextDelayMs).toBe(30_000)
   })
 
   test('projects active controller state before its first completion without inventing evidence', async () => {
-    let projected: ExecutionControllerStatus | undefined
-    await Effect.runPromise(
-      projectExecutionControllerState(
-        command.controllerKey,
-        {
-          schemaVersion: 1,
-          active: true,
-          epoch: command.epoch,
-          planHash: controllerPlanHash,
-          sourceRevision,
-          initialSequence: command.sequence,
-          nextSequence: command.sequence,
-        },
-        statusStore((candidate) => {
-          projected = candidate
-          return { _tag: 'Applied', status: candidate }
-        }),
-      ),
-    )
-
-    expect(projected).toEqual({
+    const capture = captureProjection()
+    await Effect.runPromise(projectExecutionControllerState(command.controllerKey, controllerState(), capture.store))
+    expect(capture.projected()).toEqual({
       schemaVersion: 1,
       controllerKey: command.controllerKey,
       planHash: controllerPlanHash,
@@ -1097,44 +1631,22 @@ describe('native execution runtime', () => {
     })
   })
 
-  test('keeps retained pass evidence in PostgreSQL while Restate state remains rollback-compatible', async () => {
+  test('keeps retained pass evidence in PostgreSQL while projecting its compact Restate state', async () => {
     const retained = status({ lastPass: windowClosedObservation })
-    if (!executionControllerStatusHasCompletion(retained)) {
-      throw new Error('retained projection fixture must contain completion evidence')
-    }
     if (retained.nextDueAt === undefined) throw new Error('retained projection fixture must contain a next due time')
-    let projected: ExecutionControllerStatus | undefined
+    const capture = captureProjection(retained, 'Replayed')
     await Effect.runPromise(
       projectExecutionControllerState(
         command.controllerKey,
-        {
-          schemaVersion: 1,
-          active: true,
-          epoch: command.epoch,
-          planHash: controllerPlanHash,
-          sourceRevision,
-          initialSequence: command.sequence,
+        controllerState({
           nextSequence: command.sequence + 1,
-          lastCompletion: {
-            sequence: command.sequence,
-            outcome: retained.lastOutcome,
-            receiptHash: retained.lastReceiptHash,
-            completedAt: retained.completedAt,
-          },
+          lastCompletion: completionFrom(retained),
           nextDueAt: retained.nextDueAt,
-        },
-        {
-          read: () => Effect.succeed(retained),
-          project: (candidate) =>
-            Effect.sync(() => {
-              projected = candidate
-              return { _tag: 'Replayed' as const, status: candidate }
-            }),
-        },
+        }),
+        capture.store,
       ),
     )
-
-    expect(projected).toMatchObject({
+    expect(capture.projected()).toMatchObject({
       lastSequence: command.sequence,
       lastPass: windowClosedObservation,
     })
@@ -1148,70 +1660,41 @@ describe('native execution runtime', () => {
         active: !storedInactive,
         epoch: storedInactive ? command.epoch + 1 : command.epoch,
       })
-      if (!executionControllerStatusHasCompletion(retained)) throw new Error('Expected a retained completion')
-      let projected: ExecutionControllerStatus | undefined
+      const capture = captureProjection(retained)
       await Effect.runPromise(
         projectExecutionControllerState(
           command.controllerKey,
-          {
-            schemaVersion: 1,
+          controllerState({
             active: false,
             epoch: command.epoch + 1,
-            planHash: controllerPlanHash,
-            sourceRevision,
-            initialSequence: command.sequence,
             nextSequence: command.sequence + 1,
-            lastCompletion: {
-              sequence: retained.lastSequence,
-              outcome: retained.lastOutcome,
-              receiptHash: retained.lastReceiptHash,
-              completedAt: retained.completedAt,
-            },
-          },
-          {
-            read: () => Effect.succeed(retained),
-            project: (candidate) =>
-              Effect.sync(() => {
-                projected = candidate
-                return { _tag: 'Applied' as const, status: candidate }
-              }),
-          },
+            lastCompletion: completionFrom(retained),
+          }),
+          capture.store,
         ),
       )
-      expect(projected).toMatchObject({ epoch: command.epoch + 1, lastReceiptHash: retained.lastReceiptHash })
-      if (storedInactive) expect(projected).toHaveProperty('lastPass', windowClosedObservation)
-      else expect(projected).not.toHaveProperty('lastPass')
+      expect(capture.projected()).toMatchObject({ epoch: command.epoch + 1, lastReceiptHash: retained.lastReceiptHash })
+      if (storedInactive) expect(capture.projected()).toHaveProperty('lastPass', windowClosedObservation)
+      else expect(capture.projected()).not.toHaveProperty('lastPass')
     },
   )
 
   test('projects durable deactivation from the last real completion without fabricating another tick', async () => {
-    let projected: ExecutionControllerStatus | undefined
+    const capture = captureProjection()
     await Effect.runPromise(
       projectExecutionControllerState(
         command.controllerKey,
-        {
-          schemaVersion: 1,
+        controllerState({
           active: false,
           epoch: command.epoch + 1,
           planHash: hash('3'),
-          sourceRevision,
-          initialSequence: command.sequence,
           nextSequence: command.sequence + 1,
-          lastCompletion: {
-            sequence: command.sequence,
-            outcome: ExecutionControllerOutcome.Blocked,
-            receiptHash: hash('2'),
-            completedAt,
-          },
-        },
-        statusStore((candidate) => {
-          projected = candidate
-          return { _tag: 'Applied', status: candidate }
+          lastCompletion: completionFrom(status()),
         }),
+        capture.store,
       ),
     )
-
-    expect(projected).toEqual({
+    expect(capture.projected()).toEqual({
       schemaVersion: 1,
       controllerKey: command.controllerKey,
       planHash: hash('3'),
@@ -1255,7 +1738,7 @@ describe('native execution runtime', () => {
         ...(jevObservationReferences === undefined ? {} : { jevObservationReferences }),
       }
       const replayDriver = {
-        ...windowClosedDriver,
+        ...driver,
         advance: Effect.sync(() => {
           advanceCount += 1
           return { observation: retainedObservation }
@@ -1305,7 +1788,7 @@ describe('native execution runtime', () => {
         outcome: {
           _tag: committed.lastOutcome,
           receiptHash: committed.lastReceiptHash,
-          nextDelayMs: 30_000,
+          nextDelayMs: 1,
         },
       })
       expect(first).toEqual(replay)
@@ -1320,9 +1803,7 @@ describe('native execution runtime', () => {
       lastReceiptHash: hash('a'),
       lastPass: { ...windowClosedObservation, executionIssuedAt: command.issuedAt },
     })
-    if (!executionControllerStatusHasCompletion(authoritative)) {
-      throw new Error('projection-race fixture requires completion evidence')
-    }
+    if (authoritative.nextDueAt === undefined) throw new Error('projection-race fixture requires its retained deadline')
     const racingStore: ExecutionControllerStatusStoreShape = {
       read: () =>
         Effect.sync(() => {
@@ -1341,7 +1822,7 @@ describe('native execution runtime', () => {
       },
     }
     const replayDriver = {
-      ...windowClosedDriver,
+      ...driver,
       advance: Effect.sync(() => {
         advanceCount += 1
         return { observation: windowClosedObservation }
@@ -1367,6 +1848,7 @@ describe('native execution runtime', () => {
         _tag: authoritative.lastOutcome,
         receiptHash: authoritative.lastReceiptHash,
         nextDelayMs: 30_000,
+        nextWakeAt: authoritative.nextDueAt,
       },
     })
   })
@@ -1406,22 +1888,23 @@ describe('native execution runtime', () => {
     expect(failure.message).toBe('execution controller status projection did not complete')
   })
 
-  test('rejects a retired unbound plan without advancing execution or rebinding its projection', async () => {
+  test.each([
+    {
+      name: 'a retired unbound plan',
+      retained: status({
+        planHash: hash('0'),
+        nextSequence: command.sequence,
+        lastSequence: command.sequence - 1,
+        lastReceiptHash: hash('1'),
+        completedAt: '2026-08-13T17:59:30.000Z',
+        nextDueAt: completedAt,
+      }),
+    },
+    { name: 'an ahead reserved-legacy completion', retained: status({ planHash: hash('0') }) },
+    { name: 'a same-epoch projection from a different deployment plan', retained: status({ planHash: hash('8') }) },
+  ])('rejects $name without advancing execution or changing its projection', async ({ retained }) => {
     let advanceCount = 0
-    let projected: ExecutionControllerStatus | undefined
-    const legacyStatus: ExecutionControllerStatus = {
-      schemaVersion: 1,
-      controllerKey: command.controllerKey,
-      planHash: hash('0'),
-      active: true,
-      epoch: command.epoch,
-      nextSequence: command.sequence,
-      lastSequence: command.sequence - 1,
-      lastOutcome: ExecutionControllerOutcome.Blocked,
-      lastReceiptHash: hash('1'),
-      completedAt: '2026-08-13T17:59:30.000Z',
-      nextDueAt: completedAt,
-    }
+    const capture = captureProjection(retained)
     const failure = await Effect.runPromise(
       executeNativeExecutionAdvance(
         command,
@@ -1429,82 +1912,16 @@ describe('native execution runtime', () => {
           ...driver,
           advance: Effect.sync(() => {
             advanceCount += 1
-            return {
-              observation: {
-                result: 'SUCCESS' as const,
-                observedAt: completedAt,
-                outcome: 'WINDOW_CLOSED' as const,
-              },
-            }
+            return { observation: windowClosedObservation }
           }),
         },
-        {
-          read: () => Effect.succeed(legacyStatus),
-          project: (candidate) =>
-            Effect.sync(() => {
-              projected = candidate
-              return { _tag: 'Applied' as const, status: candidate }
-            }),
-        },
+        capture.store,
         controllerPlanHash,
       ).pipe(Effect.flip),
     )
-
     expect(failure).toBeInstanceOf(TransientExecutionFailure)
     expect(advanceCount).toBe(0)
-    expect(projected).toBeUndefined()
-  })
-
-  test('does not attribute an ahead reserved-legacy completion to the current plan', async () => {
-    let advanceCount = 0
-    const failure = await Effect.runPromise(
-      executeNativeExecutionAdvance(
-        command,
-        {
-          ...driver,
-          advance: Effect.sync(() => {
-            advanceCount += 1
-            return driver.advance
-          }).pipe(Effect.flatten),
-        },
-        {
-          read: () => Effect.succeed(status({ planHash: hash('0') })),
-          project: () => Effect.die('must not project'),
-        },
-        controllerPlanHash,
-      ).pipe(Effect.flip),
-    )
-
-    expect(failure).toBeInstanceOf(TransientExecutionFailure)
-    expect(advanceCount).toBe(0)
-  })
-
-  test('rejects a same-epoch projection from a different deployment plan without advancing execution', async () => {
-    let advanceCount = 0
-    const mismatched = status({ planHash: hash('8') })
-    const failure = await Effect.runPromise(
-      executeNativeExecutionAdvance(
-        command,
-        {
-          ...driver,
-          advance: Effect.sync(() => {
-            advanceCount += 1
-            return {
-              observation: {
-                result: 'SUCCESS' as const,
-                observedAt: completedAt,
-                outcome: 'WINDOW_CLOSED' as const,
-              },
-            }
-          }),
-        },
-        { read: () => Effect.succeed(mismatched), project: () => Effect.die('must not project') },
-        controllerPlanHash,
-      ).pipe(Effect.flip),
-    )
-
-    expect(failure).toBeInstanceOf(TransientExecutionFailure)
-    expect(advanceCount).toBe(0)
+    expect(capture.projected()).toBeUndefined()
   })
 
   test('execution spans retain the native Restate parent across the Effect runtime boundary', async () => {
@@ -1535,12 +1952,7 @@ describe('native execution runtime', () => {
               Layer.succeed(ExecutionCycleDriver, tracedDriver),
               Layer.succeed(ExecutionControllerStatusStore, store),
             )
-            const managed = yield* ScopedRef.fromAcquire(
-              Effect.acquireRelease(
-                Effect.sync(() => ManagedRuntime.make(resources)),
-                (runtime) => runtime.disposeEffect,
-              ),
-            )
+            const managed = yield* ScopedRef.fromAcquire(managedInScope(resources))
             const runner = { runPromise: Effect.runPromise }
             const runtime = makeRecoveringManagedNativeExecutionRuntimeAdapter(
               managed,

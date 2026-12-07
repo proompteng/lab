@@ -4,4 +4,12 @@ metadata:
   name: knative-eventing
   namespace: knative-eventing
 spec:
-  version: 1.23.0
+  version: 1.24.1
+  # The Operator bundles 1.24.0. Use the complete upstream patch manifests.
+  manifests:
+    - URL: https://github.com/knative/eventing/releases/download/knative-v${VERSION}/eventing-crds.yaml
+    - URL: https://github.com/knative/eventing/releases/download/knative-v${VERSION}/eventing-core.yaml
+    - URL: https://github.com/knative/eventing/releases/download/knative-v${VERSION}/eventing-tls-networking.yaml
+    - URL: https://github.com/knative/eventing/releases/download/knative-v${VERSION}/in-memory-channel.yaml
+    - URL: https://github.com/knative/eventing/releases/download/knative-v${VERSION}/mt-channel-broker.yaml
+    - URL: https://github.com/knative/eventing/releases/download/knative-v${VERSION}/eventing-post-install.yaml

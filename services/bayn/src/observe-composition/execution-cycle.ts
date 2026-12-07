@@ -1,3 +1,5 @@
+import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
+import type { DecisionConstruction } from '../decision-construction'
 import { advancePositionProtection } from './position-protection-interpreter'
 import { executionCloseRecoveryExpiry } from '../market-hours'
 import type { ReconciliationRuntime } from './model'
@@ -5,7 +7,7 @@ import { Effect, Option, Result } from 'effect'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../cycle/model'
 import { runAutonomousCyclePass } from '../cycle/runner/program'
 import { CycleRunnerError, type CycleRunContext, type CycleRunResult } from '../cycle/runner/model'
-import { selectCyclePassContinuation, type CyclePassProgress } from '../cycle/runner/pass-continuation'
+import { advanceCyclePass, startCyclePass } from '../cycle/runner/pass-continuation'
 import { CycleStore } from '../cycle/store/model'
 import { hasExpiredUnusedEntryAdmission } from '../cycle/entry-admission'
 import { cycleDecisionStoreEvidence } from '../cycle/store/decision-contract'
@@ -14,30 +16,35 @@ import {
   type ExecutionCycleClosure,
   type ExecutionCycleClosureStoreShape,
 } from '../db/execution-cycle-closure'
-import { AuthorityRestrictionStore } from '../db/execution-store'
+import { AuthorityGenerationStore, AuthorityRestrictionStore } from '../db/execution-store/contract'
 import { WriterFence } from '../execution/writer-fence'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { withPassMarketCalendarRead } from '../broker/alpaca/calendar-cache'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { recover as recoverMutation } from '../execution/coordinator'
+import type { PreparedProtectionClose } from '../execution/coordinator'
+import type { ProtectionReleaseReference } from '../execution/events'
+import { BrokerEnvironment } from '../broker/identity'
 import { BrokerAccess } from '../execution/authority'
 import { IntentStore } from '../execution/intents/domain'
 import { type BlockedCycleIntentStoreShape } from '../execution/intents/blocked-cycle'
-import { MutationStore } from '../execution/mutations/model'
+import { MutationStore, MutationStoreError } from '../execution/mutations/model'
 import { OperationalError, operationalError } from '../errors'
 import {
   decideExecutionMandateCycleTerminalization,
   executionCycleRestrictionSubject,
   executionMandateFailureRestrictionPrefix,
+  isExecutionMandateRecoveryRestriction,
 } from '../execution/mandate'
 import { legacyCycleClosureSchemaVersion } from '../execution/legacy-wire'
-import { IntentState, OrderStatus, ReconciliationStatus } from '../execution/contracts'
+import { Authority, IntentState, KillState, OrderStatus, ReconciliationStatus } from '../execution/contracts'
 import { type ReconciliationPassResult } from '../reconciler'
 import { type Policy } from '../risk'
 import type { CycleDecisionDocument, ExecutionDecisionDocument } from '../shadow-decision-contract'
-import { currentUtcInstant } from '../time'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { TargetPlanReason, TargetPlanStatus } from '../target-planner/index'
-import { loadStrategyTradingProtocol, strategyDefinition } from '../strategy'
+import { isIntradayAlphaRuntime, strategyTradingProtocol } from '../strategy'
+import { isBrokerManagedAlphaTarget } from '../strategy/runtime-decision'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import type { JevExitTarget } from '../jev/exit'
 import { canonicalHashV1Result } from '../hash'
@@ -45,6 +52,7 @@ import { makeStrategyProtocolHashResult } from '../contracts'
 import {
   countOpenPositions,
   decideExecutionIntentTerminalDisposition,
+  executionSubmitExpiresAt,
   mutationIntentReconciliationDelayMs,
   type BoundMutationCycleOutcome,
   type PreparedMutationCycleStep,
@@ -52,11 +60,14 @@ import {
 import {
   executeMutationIntent,
   executeMutationIntentWithExecutor,
+  isUnresolvedMutationRecovery,
   mutationRunnerError,
   restrictMutationAuthority,
 } from './mutation-interpreter'
 import {
   prepareMutationIntent,
+  prepareExpiredEntryCancellation,
+  readPreparedExecutionIntents,
   type MutationPreparationFacts,
   type MutationPreparationFactsRequest,
 } from './mutation-intent-interpreter'
@@ -75,6 +86,7 @@ import type {
 import { executionDecisionFinalizationHeadroomMs } from './model'
 import {
   prepareClosingExecutionCycleDecision,
+  prepareProtectionClosingExecutionCycleDecision,
   executionCloseMarketDataDiagnostics,
   reconciliationRunnerError,
   requireMutationAuthorityGeneration,
@@ -83,10 +95,13 @@ import {
 } from './decision-builder'
 import {
   boundExecutionCycleCloseWindow,
+  executionCycleCloseSchedule,
   resolveExecutionCycleCloseWindow,
   type ExecutionCycleCloseWindow,
 } from './execution-window'
 import { protectedAccountAdmission } from './account-admission'
+import { withObservedStage } from '../telemetry'
+import { SubmissionDenialReason } from '../execution/submission-denial'
 
 type RecoveredExecutionContext = {
   readonly preparation: ObserveStartupPreparation
@@ -143,7 +158,7 @@ const runtimeStrategyMatchesCycle = (input: ObserveAutonomousCycleInput, cycle: 
   return (
     Result.isSuccess(runtimeProtocolHash) &&
     runtimeProtocolHash.success === cycle.identity.strategyProtocolHash &&
-    strategyDefinition(input.strategy).name === cycle.identity.strategyName
+    input.strategy.definition.name === cycle.identity.strategyName
   )
 }
 
@@ -267,6 +282,7 @@ const readTerminalCloseReconciliation = <R>(
   document: ExecutionDecisionDocument,
   reconcile: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, R>,
   refreshReconciliation: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, R>,
+  ownedSymbols?: ReadonlySet<string>,
 ): Effect.Effect<TerminalCloseEvidence, CycleRunnerError, R | IntentStore> =>
   Effect.gen(function* () {
     const intentStore = yield* IntentStore
@@ -294,7 +310,7 @@ const readTerminalCloseReconciliation = <R>(
       document.createdAt,
     )
     let refreshed = yield* Effect.result(reconcile)
-    if (Result.isSuccess(refreshed) && !isTerminalCloseReconciliationReady(refreshed.success, settledAt))
+    if (Result.isSuccess(refreshed) && !isTerminalCloseReconciliationReady(refreshed.success, settledAt, ownedSymbols))
       refreshed = yield* Effect.result(refreshReconciliation)
     if (Result.isFailure(refreshed)) {
       if (refreshed.failure._tag === 'BrokerReadError' && refreshed.failure.retryable)
@@ -327,26 +343,51 @@ const terminalOrderStatuses = new Set<OrderStatus>([
   OrderStatus.Rejected,
 ])
 
-const isExecutionCycleReconciled = (facts: {
-  readonly report: {
-    readonly reconciliation: { readonly status: ReconciliationStatus }
-    readonly metrics: { readonly accountingExact: boolean }
-  }
-  readonly brokerState: {
-    readonly positions: readonly { readonly quantityAtoms: string }[]
-    readonly orders: readonly { readonly status: OrderStatus }[]
-    readonly unknownOrderCount: number
-  }
-  readonly riskContext: { readonly unknownMutationCount: number }
-}): boolean =>
+const ownedSymbolsForDocument = (document: ExecutionDecisionDocument): ReadonlySet<string> | undefined =>
+  isIntradayAlphaTarget(document.strategyDecision)
+    ? new Set(Object.keys(document.strategyDecision.exitPolicy.plans))
+    : undefined
+
+const isExecutionCycleReconciled = (
+  facts: {
+    readonly report: {
+      readonly reconciliation: { readonly status: ReconciliationStatus }
+      readonly metrics: { readonly accountingExact: boolean }
+    }
+    readonly brokerState: {
+      readonly positions: readonly { readonly symbol?: string; readonly quantityAtoms: string }[]
+      readonly orders: readonly { readonly symbol?: string; readonly status: OrderStatus; readonly intentId?: string }[]
+      readonly unknownOrderCount: number
+    }
+    readonly riskContext: { readonly unknownMutationCount: number }
+  },
+  ownedSymbols?: ReadonlySet<string>,
+): boolean =>
   facts.report.reconciliation.status === ReconciliationStatus.Exact &&
   facts.report.metrics.accountingExact &&
   facts.riskContext.unknownMutationCount === 0 &&
   facts.brokerState.unknownOrderCount === 0 &&
-  facts.brokerState.orders.every(({ status }) => terminalOrderStatuses.has(status))
+  facts.brokerState.orders.every(
+    (order) =>
+      terminalOrderStatuses.has(order.status) ||
+      (ownedSymbols !== undefined &&
+        order.symbol !== undefined &&
+        !ownedSymbols.has(order.symbol) &&
+        order.intentId !== undefined),
+  )
 
-export const isExecutionCycleReconciledFlat = (facts: Parameters<typeof isExecutionCycleReconciled>[0]): boolean =>
-  isExecutionCycleReconciled(facts) && countOpenPositions(facts.brokerState.positions) === 0
+export const isExecutionCycleReconciledFlat = (
+  facts: Parameters<typeof isExecutionCycleReconciled>[0],
+  ownedSymbols?: ReadonlySet<string>,
+): boolean =>
+  isExecutionCycleReconciled(facts, ownedSymbols) &&
+  countOpenPositions(
+    ownedSymbols === undefined
+      ? facts.brokerState.positions
+      : facts.brokerState.positions.filter(
+          (position) => position.symbol !== undefined && ownedSymbols.has(position.symbol),
+        ),
+  ) === 0
 
 const reconciliationObservationTimes = (facts: ReconciliationPassResult): readonly string[] => [
   facts.report.reconciliation.reconciledAt,
@@ -355,19 +396,26 @@ const reconciliationObservationTimes = (facts: ReconciliationPassResult): readon
   facts.brokerState.ordersObservedAt,
 ]
 
-const isTerminalCloseReconciliationReady = (facts: ReconciliationPassResult, settledAt: string): boolean =>
-  isExecutionCycleReconciled(facts) && reconciliationObservationTimes(facts).every((at) => at >= settledAt)
+const isTerminalCloseReconciliationReady = (
+  facts: ReconciliationPassResult,
+  settledAt: string,
+  ownedSymbols?: ReadonlySet<string>,
+): boolean =>
+  isExecutionCycleReconciled(facts, ownedSymbols) &&
+  reconciliationObservationTimes(facts).every((at) => at >= settledAt)
 
 export const decideReconciledExecutionCycleCompletion = (
   facts: ReconciliationPassResult,
+  ownedSymbols?: ReadonlySet<string>,
 ): { readonly _tag: 'Complete'; readonly observedAt: string } | undefined =>
-  isExecutionCycleReconciledFlat(facts)
+  isExecutionCycleReconciledFlat(facts, ownedSymbols)
     ? { _tag: 'Complete', observedAt: facts.report.reconciliation.reconciledAt }
     : undefined
 
 export const decideReconciledExecutionCycleTerminalization = (
   facts: ReconciliationPassResult,
   entryIntentEvidence: EntryExecutionCycleIntentEvidence,
+  ownedSymbols?: ReadonlySet<string>,
 ):
   | { readonly _tag: 'Complete'; readonly observedAt: string }
   | {
@@ -376,7 +424,7 @@ export const decideReconciledExecutionCycleTerminalization = (
       readonly observedAt: string
     }
   | undefined => {
-  const completion = decideReconciledExecutionCycleCompletion(facts)
+  const completion = decideReconciledExecutionCycleCompletion(facts, ownedSymbols)
   if (completion === undefined || entryIntentEvidence === 'COMPLETE' || entryIntentEvidence === 'BENIGN_ZERO_FILL')
     return completion
   return {
@@ -431,6 +479,7 @@ const entryExecutionCycleIntentEvidence = (
   })
 
 type ExecutionCycleClosureResult =
+  | { readonly _tag: 'LegSettled' }
   | {
       readonly _tag: 'Close'
       readonly document: ExecutionDecisionDocument
@@ -460,7 +509,11 @@ export const ensureExecutionCycleClosure = <R>({
   readonly refreshReconciliation: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, R>
   readonly existing: ExecutionCycleClosure | undefined
   readonly exitTarget?: JevExitTarget
-}): Effect.Effect<ExecutionCycleClosureResult, CycleRunnerError, R | IntentStore | MutationStore> =>
+}): Effect.Effect<
+  ExecutionCycleClosureResult,
+  CycleRunnerError,
+  R | DecisionConstruction | IntentStore | MutationStore
+> =>
   Effect.gen(function* () {
     const store = input.executionCycleClosureStore
     const observedAt = yield* currentUtcInstant
@@ -485,15 +538,17 @@ export const ensureExecutionCycleClosure = <R>({
         failure: 'contract',
       })
     }
+    const ownedSymbols = ownedSymbolsForDocument(entryDocument)
     if (existing === undefined) {
       const closeReconciliation = yield* reconcile.pipe(
         Effect.mapError((cause) => reconciliationRunnerError(cause, 'execution close reconciliation failed')),
       )
-      const completion = decideReconciledExecutionCycleCompletion(closeReconciliation)
+      const completion = decideReconciledExecutionCycleCompletion(closeReconciliation, ownedSymbols)
       if (completion !== undefined) {
         const terminalization = decideReconciledExecutionCycleTerminalization(
           closeReconciliation,
           yield* entryExecutionCycleIntentEvidence(entryDocument, closeReconciliation.brokerState.orders),
+          ownedSymbols,
         )
         if (terminalization !== undefined) return terminalization
       }
@@ -541,7 +596,20 @@ export const ensureExecutionCycleClosure = <R>({
 
     const latestReplan = yield* readLatestExecutionCycleCloseReplan(cycle.identity.cycleId, store)
     const active = latestReplan ?? existing
-    const terminal = yield* readTerminalCloseReconciliation(active.document, reconcile, refreshReconciliation)
+    const activeTarget = active.document.strategyDecision
+    const scopedTarget =
+      entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3' &&
+      observedAt < closeWindow.startAt &&
+      activeTarget?.schemaVersion === 'bayn.jev-exit-target.v5'
+        ? activeTarget
+        : undefined
+    const reconciliationSymbols = scopedTarget === undefined ? ownedSymbols : new Set(scopedTarget.symbols)
+    const terminal = yield* readTerminalCloseReconciliation(
+      active.document,
+      reconcile,
+      refreshReconciliation,
+      reconciliationSymbols,
+    )
     if (terminal._tag === 'Unsettled') {
       return { _tag: 'Close', document: active.document } as const
     }
@@ -552,22 +620,46 @@ export const ensureExecutionCycleClosure = <R>({
         waitReason: terminal.observationPending ? 'BROKER_OBSERVATION_PENDING' : 'COMPLETION_EVIDENCE_PENDING',
       } as const
     const residualReconciliation = terminal.reconciliation
-    if (!isTerminalCloseReconciliationReady(residualReconciliation, terminal.settledAt))
+    if (!isTerminalCloseReconciliationReady(residualReconciliation, terminal.settledAt, reconciliationSymbols))
       return {
         _tag: 'Wait',
         observedAt: yield* currentUtcInstant,
-        waitReason: isExecutionCycleReconciled(residualReconciliation)
+        waitReason: isExecutionCycleReconciled(residualReconciliation, reconciliationSymbols)
           ? 'BROKER_OBSERVATION_PENDING'
           : 'COMPLETION_EVIDENCE_PENDING',
       } as const
-    if (isExecutionCycleReconciledFlat(residualReconciliation)) {
+    if (isExecutionCycleReconciledFlat(residualReconciliation, ownedSymbols)) {
       const terminalization = decideReconciledExecutionCycleTerminalization(
         residualReconciliation,
         yield* entryExecutionCycleIntentEvidence(entryDocument, residualReconciliation.brokerState.orders),
+        ownedSymbols,
       )
       if (terminalization !== undefined) return terminalization
     }
 
+    const scopedFlat =
+      scopedTarget !== undefined &&
+      !residualReconciliation.brokerState.positions.some(
+        (position) => scopedTarget.symbols.includes(position.symbol) && BigInt(position.quantityAtoms) !== 0n,
+      )
+    if (scopedFlat && exitTarget === undefined) return { _tag: 'LegSettled' } as const
+    const remainingOpenSymbols = residualReconciliation.brokerState.positions
+      .filter(
+        (position) =>
+          BigInt(position.quantityAtoms) !== 0n && (ownedSymbols === undefined || ownedSymbols.has(position.symbol)),
+      )
+      .map((position) => position.symbol)
+      .toSorted((left, right) => left.localeCompare(right))
+    const reusableExitTarget =
+      scopedTarget !== undefined
+        ? scopedFlat
+          ? exitTarget
+          : scopedTarget
+        : activeTarget?.schemaVersion === 'bayn.jev-exit-target.v5' &&
+            activeTarget.symbols.length === remainingOpenSymbols.length &&
+            activeTarget.symbols.every((symbol, index) => symbol === remainingOpenSymbols[index])
+          ? activeTarget
+          : undefined
     const prepared = yield* prepareClosingExecutionCycleDecision({
       input,
       preparation,
@@ -576,8 +668,12 @@ export const ensureExecutionCycleClosure = <R>({
       entryDocument,
       reconcile: refreshReconciliation.pipe(
         Effect.flatMap((facts) =>
-          isTerminalCloseReconciliationReady(facts, terminal.settledAt) &&
-          countOpenPositions(facts.brokerState.positions) > 0 &&
+          isTerminalCloseReconciliationReady(facts, terminal.settledAt, reconciliationSymbols) &&
+          countOpenPositions(
+            ownedSymbols === undefined
+              ? facts.brokerState.positions
+              : facts.brokerState.positions.filter((position) => ownedSymbols.has(position.symbol)),
+          ) > 0 &&
           reconciliationObservationTimes(facts).every(
             (at, index) => at >= (reconciliationObservationTimes(residualReconciliation)[index] ?? terminal.settledAt),
           )
@@ -595,9 +691,7 @@ export const ensureExecutionCycleClosure = <R>({
       initialReconciliation: residualReconciliation,
       closeExpiresAt: closeWindow.expiresAt,
       replanGenerationHash: active.contentHash,
-      ...(existing.document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5'
-        ? { exitTarget: existing.document.strategyDecision }
-        : {}),
+      ...(reusableExitTarget === undefined ? {} : { exitTarget: reusableExitTarget }),
     }).pipe(
       Effect.catchTag('CycleRunnerError', (failure) =>
         failure.operation === 'reconcile' &&
@@ -662,17 +756,23 @@ export const ensureExecutionCycleClosure = <R>({
           }),
         ),
       ExecutionCloseAwaitingMarketData: (failure) =>
-        Effect.logInfo('Execution close awaits market data').pipe(
-          Effect.annotateLogs({
-            cycleId: cycle.identity.cycleId,
-            ...executionCloseMarketDataDiagnostics(failure),
-          }),
-          Effect.as<ExecutionCycleClosureResult>({
+        Effect.gen(function* () {
+          const observedAt = yield* currentUtcInstant
+          if (observedAt >= closeWindow.expiresAt) {
+            yield* Effect.logError('Execution close window expired with exposure unresolved').pipe(
+              Effect.annotateLogs({ cycleId: cycle.identity.cycleId, observedAt }),
+            )
+            return { _tag: 'Wait', observedAt, waitReason: 'CLOSE_WINDOW_EXPIRED' } as const
+          }
+          yield* Effect.logInfo('Execution close awaits market data').pipe(
+            Effect.annotateLogs({ cycleId: cycle.identity.cycleId, ...executionCloseMarketDataDiagnostics(failure) }),
+          )
+          return {
             _tag: 'Wait',
             observedAt: failure.observedAt,
             waitReason: failure.quotePending === true ? 'CLOSE_QUOTE_PENDING' : 'CLOSE_MARKET_DATA_UNAVAILABLE',
-          }),
-        ),
+          } as const
+        }),
     }),
   )
 
@@ -753,6 +853,31 @@ interface ExecutionReconciliation {
   readonly refresh: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, ReconciliationRuntime>
 }
 
+export const closeWindowForCycle = (
+  cycle: AutonomousCycle,
+  document: ExecutionDecisionDocument,
+  protocol: ReturnType<typeof strategyTradingProtocol>,
+  observedAt: string,
+) =>
+  Effect.fromResult(
+    resolveExecutionCycleCloseWindow({
+      ...executionCycleCloseSchedule(cycle, document, protocol),
+      observedAt,
+      recoveryExpiresAt:
+        document.executionSession === undefined
+          ? null
+          : executionCloseRecoveryExpiry(document.executionSession.calendar, observedAt),
+    }),
+  ).pipe(
+    Effect.mapError((cause) =>
+      mutationRunnerError({
+        message: 'execution cycle close window is invalid',
+        cause,
+        failure: 'contract',
+      }),
+    ),
+  )
+
 const executeBoundExecutionCycle = (
   input: ObserveAutonomousCycleInput,
   preparation: ObserveStartupPreparation,
@@ -772,39 +897,8 @@ const executeBoundExecutionCycle = (
         failure: 'contract',
       })
     }
-    const protocol = yield* Effect.fromResult(loadStrategyTradingProtocol(input.strategy)).pipe(
-      Effect.mapError((cause) =>
-        mutationRunnerError({
-          message: 'intraday close window protocol is invalid',
-          cause,
-          failure: 'contract',
-        }),
-      ),
-    )
-    const sessionCloseLeads = {
-      sessionCloseStartLeadMs: protocol.flattenBeforeCloseMinutes * 60_000,
-      sessionCloseSubmitLeadMs: protocol.hardFlatBeforeCloseMinutes * 60_000,
-    }
-    const closeWindow = yield* Effect.fromResult(
-      resolveExecutionCycleCloseWindow({
-        executionCalendarSchemaVersion: cycle.window.executionCalendarSchemaVersion,
-        recoveryExpiresAt:
-          document.executionSession === undefined
-            ? null
-            : executionCloseRecoveryExpiry(document.executionSession.calendar, observedAt),
-        observedAt,
-        executionCloseAt: cycle.window.executionCloseAt,
-        ...sessionCloseLeads,
-      }),
-    ).pipe(
-      Effect.mapError((cause) =>
-        mutationRunnerError({
-          message: 'execution cycle close window is invalid',
-          cause,
-          failure: 'contract',
-        }),
-      ),
-    )
+    const protocol = strategyTradingProtocol(input.strategy)
+    const closeWindow = yield* closeWindowForCycle(cycle, document, protocol, observedAt)
     const entrySubmissionCutoffAt =
       cycle.window.submissionCutoffAt < closeWindow.startAt ? cycle.window.submissionCutoffAt : closeWindow.startAt
     const entryPhaseInput: ObserveAutonomousCycleInput = {
@@ -817,7 +911,8 @@ const executeBoundExecutionCycle = (
         : yield* readExecutionCycleClosure(cycle.identity.cycleId, input.executionCycleClosureStore)
     const closeDue =
       observedAt >= closeWindow.startAt ||
-      committedClosure?.document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5'
+      (document.strategyDecision?.schemaVersion !== 'bayn.intraday-alpha-target.v3' &&
+        committedClosure?.document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5')
     const closeOnlyContainmentReason =
       document.targetPlan.status === TargetPlanStatus.Blocked &&
       (document.targetPlan.reason === TargetPlanReason.ShortPositionNotAllowed ||
@@ -864,6 +959,27 @@ const executeBoundExecutionCycle = (
     if (step === undefined) {
       let closeDocument: ExecutionDecisionDocument | undefined
       let closeReconciliation: ReconciliationPassResult | undefined
+      if (
+        !closeDue &&
+        committedClosure !== undefined &&
+        document.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3'
+      ) {
+        const ongoing = yield* ensureExecutionCycleClosure({
+          input,
+          preparation,
+          policy,
+          cycle,
+          entryDocument: document,
+          closeWindow,
+          reconcile,
+          refreshReconciliation: reconciliation.refresh,
+          existing: committedClosure,
+        })
+        if (ongoing._tag === 'Close') {
+          closeDocument = ongoing.document
+          closeReconciliation = ongoing.reconciliation
+        } else if (ongoing._tag !== 'LegSettled') return ongoing
+      }
       if (closeDue) {
         const protectionFacts = yield* reconcile.pipe(Effect.mapError(reconciliationRunnerError))
         const protection = yield* advancePositionProtection({
@@ -898,6 +1014,7 @@ const executeBoundExecutionCycle = (
             refreshReconciliation: reconciliation.refresh,
             existing: committedClosure,
           })
+          if (closure._tag === 'LegSettled') return { _tag: 'Wait', observedAt, waitReason: 'JEV_POSITION_HELD' }
           if (closure._tag !== 'Close') return closure
           closeDocument = closure.document
           closeReconciliation = closure.reconciliation
@@ -989,6 +1106,7 @@ const executeBoundExecutionCycle = (
             existing: committedClosure,
             exitTarget: protection.exitTarget,
           })
+          if (closure._tag === 'LegSettled') return { _tag: 'Wait', observedAt, waitReason: 'JEV_POSITION_HELD' }
           if (closure._tag !== 'Close') return closure
           const boundCloseWindow = boundExecutionCycleCloseWindow(closeWindow, closure.document)
           closeOnly = true
@@ -1021,6 +1139,17 @@ const executeBoundExecutionCycle = (
           return step
       }
     }
+    return yield* executePreparedMutationCycleStep(cycle, step, capability, closeOnly)
+  })
+
+const executePreparedMutationCycleStep = (
+  cycle: AutonomousCycle,
+  step: Extract<PreparedMutationCycleStep, { readonly _tag: 'Execute' }>,
+  capability: ExecutionCapability,
+  closeOnly: boolean,
+  protectionClose?: PreparedProtectionClose,
+): Effect.Effect<BoundExecutionCycleOutcome, CycleRunnerError, RecoveryFirstRuntime> =>
+  Effect.gen(function* () {
     const logContext: ExecutionMutationLogContext = {
       cycleId: cycle.identity.cycleId,
       intentId: step.intentId,
@@ -1041,6 +1170,8 @@ const executeBoundExecutionCycle = (
             step.intentId,
             step.action,
             step.action === 'SUBMIT' ? step.submitExpiresAt : undefined,
+            step.action === 'CANCEL' ? step.cancellationAdmission : undefined,
+            protectionClose,
           )
         : executeMutationIntentWithExecutor({
             executor: { recover: recoverMutation },
@@ -1061,9 +1192,18 @@ const executeBoundExecutionCycle = (
         mutationOperation: executed.operation,
         mutationAdvanced: executed.mutationAdvanced,
         settlement: executed.settlement.outcome,
+        ...(executed.denialReason === undefined ? {} : { denialReason: executed.denialReason }),
       }),
     )
-    if (executed.operation === MutationOperation.Submit && executed.settlement.outcome !== 'accepted') {
+    const staleScopedClose =
+      protectionClose !== undefined &&
+      executed.settlement.outcome === 'denied' &&
+      executed.denialReason === SubmissionDenialReason.BrokerStateStale
+    if (
+      executed.operation === MutationOperation.Submit &&
+      executed.settlement.outcome !== 'accepted' &&
+      !staleScopedClose
+    ) {
       yield* restrictMutationAuthority(
         executionCycleRestrictionSubject,
         `bound cycle ${cycle.identity.cycleId}: intent ${step.intentId} submit settled ${executed.settlement.outcome}`,
@@ -1081,23 +1221,230 @@ const executeBoundExecutionCycle = (
     return { _tag: 'Wait' as const, observedAt: step.observedAt, waitReason: 'MUTATION_NOT_ADVANCED' }
   })
 
+export const executeProtectionReleaseClose = (
+  input: ObserveAutonomousCycleInput,
+  cycle: AutonomousCycle | undefined,
+  policy: Policy,
+  capability: ExecutionCapability,
+  reference: ProtectionReleaseReference,
+) =>
+  Effect.gen(function* () {
+    const store = input.executionCycleClosureStore
+    if (
+      input.brokerEnvironment !== BrokerEnvironment.Sandbox ||
+      capability._tag === 'RecoveryOnly' ||
+      cycle === undefined ||
+      cycle.identity.cycleId !== reference.cycleId ||
+      !mutationBound(cycle) ||
+      store?.stageProtectionClose === undefined ||
+      input.readProtectionClose === undefined
+    )
+      return undefined
+    if ((yield* readExecutionCycleClosure(cycle.identity.cycleId, store)) !== undefined) return undefined
+    const entryDocument = yield* readBoundMutationDocument(cycle)
+    if (
+      entryDocument.mode === 'OBSERVE' ||
+      isBrokerManagedAlphaTarget(entryDocument.strategyDecision) ||
+      entryDocument.bindings.authorityGenerationHash !== input.authorityGenerationHash
+    )
+      return undefined
+    const evidence = yield* input
+      .readProtectionClose(reference, policy.maxBrokerStateAgeMs)
+      .pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning('Protection release read failed; continuing normal recovery', cause).pipe(
+            Effect.as(undefined),
+          ),
+        ),
+      )
+    if (evidence === undefined || evidence.trigger.entryDecisionHash !== entryDocument.contentHash) return undefined
+    const context = yield* recoverBoundExecutionContext(policy, cycle, entryDocument, input.simulation)
+    const observedAt = yield* currentUtcInstant
+    const window = yield* closeWindowForCycle(cycle, entryDocument, strategyTradingProtocol(input.strategy), observedAt)
+    const cutoff = executionSubmitExpiresAt(window.submitCutoffAt, evidence.trigger.commitDeadlineAt)
+    if (observedAt >= cutoff) return undefined
+    const prepared = yield* prepareProtectionClosingExecutionCycleDecision(
+      {
+        input,
+        cycle,
+        entryDocument,
+        policy: context.policy,
+        preparation: context.preparation,
+        closeExpiresAt: window.expiresAt,
+        exitTarget: evidence.trigger,
+      },
+      evidence,
+    ).pipe(
+      Effect.catchTags({
+        ExecutionCloseAwaitingMarketData: () => Effect.void,
+        ExecutionCloseAwaitingReconciliation: () => Effect.void,
+      }),
+    )
+    if (prepared === undefined || decideExecutionCycleCloseDocument(prepared.document)._tag !== 'Bind') return undefined
+    const [target] = yield* readPreparedExecutionIntents(prepared.document)
+    if (target === undefined || target.stored !== undefined) return undefined
+    const approval = target.riskBinding.evaluation.decision
+    const submitExpiresAt = executionSubmitExpiresAt(cutoff, approval.expiresAt)
+    if ((yield* currentUtcInstant) >= submitExpiresAt) return undefined
+    const commitClosing = (yield* IntentStore).commitClosing
+    if (commitClosing === undefined) return undefined
+    const closure = yield* Effect.fromResult(
+      makeExecutionCycleClosure({
+        schemaVersion: legacyCycleClosureSchemaVersion,
+        cycleId: reference.cycleId,
+        entryDecisionHash: entryDocument.contentHash,
+        document: prepared.document,
+        createdAt: prepared.document.createdAt,
+        expiresAt: window.expiresAt,
+      }),
+    ).pipe(
+      Effect.mapError((cause) =>
+        mutationRunnerError({
+          message: 'execution close plan canonical binding failed',
+          cause,
+          failure: 'contract',
+        }),
+      ),
+    )
+    const staged = yield* store.stageProtectionClose(closure).pipe(Effect.result)
+    if (Result.isFailure(staged)) {
+      yield* Effect.logInfo('Protected close plan could not stage before admission').pipe(
+        Effect.annotateLogs({ cycleId: reference.cycleId, failure: staged.failure.failure }),
+      )
+      return undefined
+    }
+    if (!staged.success) return undefined
+    return yield* executePreparedMutationCycleStep(
+      cycle,
+      { _tag: 'Execute', action: 'SUBMIT', intentId: target.intent.intentId, observedAt, submitExpiresAt },
+      capability,
+      true,
+      {
+        proofId: reference.proofId,
+        submitExpiresAt,
+        intent: target.intent,
+        riskDecisionId: approval.decisionId,
+        approvedAt:
+          approval.decidedAt === target.intent.createdAt
+            ? utcInstantFromEpochMillis(Date.parse(approval.decidedAt) + 1)
+            : approval.decidedAt,
+        bind: store.bind(closure).pipe(
+          Effect.andThen(commitClosing(target.intent, approval)),
+          Effect.asVoid,
+          Effect.mapError(
+            (cause) =>
+              new MutationStoreError({
+                operation: 'begin-submit',
+                failure: 'authority',
+                message: 'could not bind the protected close and its approved intent',
+                cause,
+              }),
+          ),
+        ),
+      },
+    ).pipe(
+      Effect.catchIf(
+        ({ cause }) =>
+          cause instanceof MutationStoreError && cause.operation === 'begin-submit' && cause.failure === 'authority',
+        () => Effect.void,
+      ),
+    )
+  }).pipe(withObservedStage('bayn.execution.protection-close'))
+
+export const recoverExpiredEntryBeforeReconciliation = (
+  input: ObserveAutonomousCycleInput,
+  cycle: AutonomousCycle | undefined,
+  policy: Policy,
+  capability: ExecutionCapability,
+): Effect.Effect<RecoveryFirstCyclePassResult | undefined, CycleRunnerError, RecoveryFirstRuntime> =>
+  Effect.gen(function* () {
+    if (capability._tag === 'RecoveryOnly') return undefined
+    if (cycle === undefined || !mutationBound(cycle)) return undefined
+    const authorityStore = yield* AuthorityGenerationStore
+    const authority = yield* authorityStore.readAuthorityState.pipe(
+      Effect.mapError((cause) =>
+        mutationRunnerError({
+          message: 'expired entry cancellation authority read failed',
+          cause,
+          failure: 'store',
+        }),
+      ),
+    )
+    if (
+      authority.generationHash !== input.authorityGenerationHash ||
+      authority.maximum !== Authority.Execution ||
+      !(
+        (authority.effective === Authority.Execution && authority.kill === KillState.Clear) ||
+        (authority.effective === Authority.Observe &&
+          authority.kill === KillState.Active &&
+          isExecutionMandateRecoveryRestriction(authority.reason))
+      )
+    )
+      return undefined
+    const document = yield* readBoundMutationDocument(cycle)
+    if (document.mode === 'OBSERVE' || document.bindings.authorityGenerationHash !== input.authorityGenerationHash)
+      return undefined
+    // Older policy/context bindings still belong to ordinary reconciliation and its existing diagnosis.
+    // They cannot use the optional cancellation path to skip that reconciliation.
+    const context = yield* recoverBoundExecutionContext(policy, cycle, document, input.simulation).pipe(Effect.result)
+    if (Result.isFailure(context)) return undefined
+    const step = yield* prepareExpiredEntryCancellation(
+      { ...input, mutationPhase: 'ENTRY' },
+      cycle,
+      document,
+      yield* currentUtcInstant,
+      policy.maxBrokerStateAgeMs,
+      authority.version,
+    )
+    // Optional containment cannot replace ordinary reconciliation while a lookup is backed off.
+    if (step === undefined || step._tag === 'Wait') return undefined
+    const attempted = yield* executePreparedMutationCycleStep(cycle, step, capability, false).pipe(Effect.result)
+    if (Result.isFailure(attempted)) {
+      if (
+        (step.action === 'RECOVER_SUBMIT' || step.action === 'RECOVER_CANCEL') &&
+        isUnresolvedMutationRecovery(attempted.failure, step.intentId, step.action)
+      )
+        return undefined
+      return yield* attempted.failure
+    }
+    const outcome = attempted.success
+    if (outcome._tag === 'PostMutationReconciliation') return outcome
+    // An unchanged recovery event makes no durable progress. Full account/order/fill reconciliation
+    // must remain reachable on its normal cadence, including while isolated lookup is unavailable.
+    if (outcome._tag === 'Wait') return undefined
+    return yield* mutationRunnerError({
+      message: 'expired entry containment selected an action outside cancellation recovery',
+      failure: 'contract',
+    })
+  })
+
 export const deferPostMutationReconciliation = (pending: PostMutationReconciliation): CycleRunResult => ({
   outcome: 'RECOVERED' as const,
   action: 'WAITING' as const,
   waitReason: 'POST_MUTATION_RECONCILIATION',
   observedAt: pending.observedAt,
   cycle: pending.cycle,
+  ...(pending.protectionReleaseCycleId === undefined
+    ? {}
+    : { protectionReleaseCycleId: pending.protectionReleaseCycleId }),
 })
 
-const readUnfinishedMutationCycle = (
-  context: CycleRunContext<ObserveDecisionRuntime>,
-): Effect.Effect<AutonomousCycle | undefined, CycleRunnerError, CycleStore> =>
+export const readUnfinishedMutationCycles = (
+  context: Pick<CycleRunContext<ObserveDecisionRuntime>, 'cycleBindingId' | 'accountId'>,
+): Effect.Effect<readonly AutonomousCycle[], CycleRunnerError, CycleStore> =>
   CycleStore.pipe(
     Effect.flatMap((store) =>
-      store.readOldestUnfinished({
-        qualificationRunId: context.cycleBindingId,
-        accountId: context.accountId,
-      }),
+      store.readUnfinished !== undefined
+        ? store.readUnfinished({
+            qualificationRunId: context.cycleBindingId,
+            accountId: context.accountId,
+          })
+        : store
+            .readOldestUnfinished({
+              qualificationRunId: context.cycleBindingId,
+              accountId: context.accountId,
+            })
+            .pipe(Effect.map((maybe) => Option.toArray(maybe))),
     ),
     Effect.mapError((cause) =>
       mutationRunnerError({
@@ -1107,7 +1454,6 @@ const readUnfinishedMutationCycle = (
         failure: 'store',
       }),
     ),
-    Effect.map(Option.getOrUndefined),
   )
 
 const mutationBound = (cycle: AutonomousCycle): boolean =>
@@ -1323,6 +1669,28 @@ const recoverBoundMutationCycle = (
     ),
   )
 
+const isPassiveHeldCycleResult = (
+  result: RecoveryFirstCyclePassResult,
+): result is Extract<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }> =>
+  !isPostMutationReconciliation(result) &&
+  result.outcome === 'RECOVERED' &&
+  result.action === 'WAITING' &&
+  result.waitReason === 'JEV_POSITION_HELD'
+
+const earliestHeldResult = (
+  heldResults: readonly Extract<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }>[],
+): Extract<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }> | undefined =>
+  heldResults.reduce<
+    Extract<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }> | undefined
+  >((earliest, candidate) => {
+    if (earliest === undefined) return candidate
+    if (candidate.maximumHoldDueAt === undefined) return earliest
+    if (earliest.maximumHoldDueAt === undefined || candidate.maximumHoldDueAt < earliest.maximumHoldDueAt) {
+      return candidate
+    }
+    return earliest
+  }, undefined)
+
 export const runRecoveryFirstCyclePass = (
   input: ObserveAutonomousCycleInput,
   policy: Policy,
@@ -1330,10 +1698,45 @@ export const runRecoveryFirstCyclePass = (
   reconciliation: ExecutionReconciliation,
   capability: ExecutionCapability,
   preflight?: ReconciliationPassResult,
+  unfinished?: {
+    readonly cycle?: AutonomousCycle | undefined
+    readonly cycles?: readonly AutonomousCycle[]
+  },
 ): Effect.Effect<RecoveryFirstCyclePassResult, CycleRunnerError, RecoveryFirstRuntime> =>
   Effect.gen(function* () {
-    let cycle = yield* readUnfinishedMutationCycle(context)
-    const completedProgress = new Set<CyclePassProgress>()
+    const initialCycles =
+      unfinished === undefined
+        ? yield* readUnfinishedMutationCycles(context)
+        : unfinished.cycles !== undefined
+          ? unfinished.cycles
+          : unfinished.cycle === undefined
+            ? []
+            : [unfinished.cycle]
+    const boundCycles = initialCycles.filter(mutationBound)
+    const unboundCycles = initialCycles.filter((candidate) => !mutationBound(candidate))
+
+    const heldResults: Extract<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }>[] = []
+    for (const boundCycle of boundCycles) {
+      const boundResult = yield* recoverBoundMutationCycle(
+        input,
+        policy,
+        boundCycle,
+        context,
+        reconciliation,
+        capability,
+      )
+      if (!isPassiveHeldCycleResult(boundResult)) return boundResult
+      heldResults.push(boundResult)
+    }
+
+    const earliestHeld = earliestHeldResult(heldResults)
+    const concurrentMode = boundCycles.length > 0 && isIntradayAlphaRuntime(input.strategy)
+    if (boundCycles.length > 0 && (!concurrentMode || capability._tag !== 'Mutation')) {
+      if (earliestHeld !== undefined) return earliestHeld
+    }
+
+    let cycle = unboundCycles[0]
+    let pass = startCyclePass()
     while (true) {
       if (cycle !== undefined && mutationBound(cycle)) {
         return yield* recoverBoundMutationCycle(input, policy, cycle, context, reconciliation, capability)
@@ -1348,26 +1751,55 @@ export const runRecoveryFirstCyclePass = (
         if (terminalReason !== undefined)
           return yield* terminalizeUnboundMutationCycle(cycle, terminalReason, observedAt)
       }
-      if (capability._tag !== 'Mutation') return { outcome: 'WINDOW_CLOSED' as const, observedAt }
+      if (capability._tag !== 'Mutation') return earliestHeld ?? { outcome: 'WINDOW_CLOSED' as const, observedAt }
       if (cycle === undefined) {
         const protectedAdmission = protectedAccountAdmission(
           preflight,
           policy,
           input.authorityGenerationHash,
           observedAt,
+          concurrentMode,
         )
-        if (protectedAdmission !== undefined) return protectedAdmission
+        if (protectedAdmission !== undefined) return earliestHeld ?? protectedAdmission
       }
-      const result = yield* runAutonomousCyclePass(context, cycle)
-      const continuation = selectCyclePassContinuation(result)
-      if (continuation._tag === 'RETURN') return result
-      if (completedProgress.has(continuation.progress))
+      const result = yield* runAutonomousCyclePass(
+        context,
+        cycle,
+        concurrentMode ? { allowConcurrentAdmission: true } : undefined,
+      )
+      const continuation = advanceCyclePass(pass, result)
+      if (continuation._tag === 'RETURN') {
+        if (earliestHeld === undefined) return result
+        if (
+          result.outcome === 'WINDOW_CLOSED' ||
+          result.outcome === 'ALREADY_TERMINAL' ||
+          result.outcome === 'ALREADY_ACQUIRED'
+        ) {
+          return earliestHeld
+        }
+        if (
+          result.outcome === 'RECOVERED' &&
+          result.action === 'WAITING' &&
+          earliestHeld.maximumHoldDueAt !== undefined &&
+          (result.maximumHoldDueAt === undefined || earliestHeld.maximumHoldDueAt < result.maximumHoldDueAt)
+        ) {
+          return {
+            ...result,
+            maximumHoldDueAt: earliestHeld.maximumHoldDueAt,
+            ...(earliestHeld.maximumHoldEvaluatedAt === undefined
+              ? {}
+              : { maximumHoldEvaluatedAt: earliestHeld.maximumHoldEvaluatedAt }),
+          }
+        }
+        return result
+      }
+      if (continuation._tag === 'INVALID_PROGRESS')
         return yield* mutationRunnerError({
           operation: 'recover-cycle',
-          message: `autonomous cycle pass repeated ${continuation.progress} without advancing to execution`,
+          message: `autonomous cycle pass reported ${continuation.progress} without advancing to execution`,
           failure: 'contract',
         })
-      completedProgress.add(continuation.progress)
+      pass = continuation.snapshot
       cycle = continuation.cycle
     }
   }).pipe(withPassMarketCalendarRead)

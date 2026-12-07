@@ -1,22 +1,11 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient, PgMigrator } from '@effect/sql-pg'
-import {
-  Cause,
-  Deferred,
-  Effect,
-  Exit,
-  Fiber,
-  Layer,
-  ManagedRuntime,
-  Redacted,
-  Result,
-  Schedule,
-  Schema,
-  Stream,
-} from 'effect'
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted, Result, Schema, Stream } from 'effect'
 import { ConnectionError, SqlError, StatementTimeoutError } from 'effect/sql/SqlError'
+import { TestClock } from 'effect/testing'
 
+import { provideTestLayer } from '../effect-test-support'
 import { canonicalJsonV1Result, canonicalHashV1Result, sha256 } from '../hash'
 import {
   decodeNativeArrivalChunk,
@@ -31,15 +20,18 @@ import {
 } from '../market-data/streaming/native-arrival.test-support'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeNativeArrivalJournal } from '../market-data/streaming/native-arrival-journal'
+import {
+  prepareClonedPostgres,
+  type PostgresTestDatabase,
+  type PostgresTestTemplate,
+} from '../testing/postgres-template.test-support'
 import { makeNativeArrivalStore, streamNativeArrivalChunkPage, readNativeArrivalEpoch } from './native-arrival-postgres'
+import { nativeArrivalPostgresFailure } from './native-arrival-postgres.test-support'
 import { PostgresClientLive } from './postgres-client'
 import { migrationLoader } from './migrations'
 import { postgresMigrations } from './postgres-migrations'
-import {
-  NativeArrivalArchiveLive,
-  nativeArrivalArchiveConfig,
-  nativeArrivalArchiveMigrations,
-} from './native-arrival-archive'
+import { readValuationQuotes } from '../system-assessment/valuation-quotes'
+import { registrationFixture } from '../system-assessment/fixtures.test-support'
 
 const readNativeArrivalChunks = (sql: PgClient.PgClient, captureId: string, afterOrdinal: number) =>
   Effect.gen(function* () {
@@ -52,11 +44,11 @@ const readNativeArrivalChunks = (sql: PgClient.PgClient, captureId: string, afte
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_native_arrival_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
-const makeRuntime = (operationTimeoutMs: number) =>
+const makeRuntime = (url: string, operationTimeoutMs: number) =>
   ManagedRuntime.make(
     PostgresClientLive({
       operationTimeoutMs,
-      postgres: { url: Redacted.make(testUrl), tls: false, caPath: '/unused' },
+      postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
     }).pipe(Layer.provideMerge(NodeServices.layer)),
   )
 const chunk = (ordinal: number, previousHash: string | null) =>
@@ -65,28 +57,201 @@ const chunk = (ordinal: number, previousHash: string | null) =>
   )
 
 describePostgres('PostgreSQL native arrival retention', () => {
+  let template: PostgresTestTemplate
+  let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
-  beforeAll(() => {
-    const parsed = new URL(testUrl)
-    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
-      throw new Error('Native arrival integration tests require a local _test database')
-    runtime = makeRuntime(5000)
+  beforeAll(async () => {
+    template = await prepareClonedPostgres(testUrl, async (url) => {
+      const initializer = makeRuntime(url, 5000)
+      try {
+        await initializer.runPromise(postgresMigrations)
+      } finally {
+        await initializer.dispose()
+      }
+    })
   })
   beforeEach(async () => {
+    database = await template.clone()
+    runtime = makeRuntime(database.url, 5000)
+  })
+  afterEach(async () => {
+    try {
+      await runtime?.dispose()
+    } finally {
+      await database?.dispose()
+    }
+  })
+  afterAll(async () => template?.dispose())
+
+  test('records native arrivals alongside the existing financial schema without changing its migrations', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* nativeArrivalArchiveMigrations
+        const migrations = yield* sql`SELECT migration_id,name FROM schema_migrations ORDER BY migration_id`
+        expect(migrations.length).toBeGreaterThan(100)
+        expect(yield* sql`SELECT to_regclass('public.broker_events') IS NOT NULL AS present`).toEqual([
+          { present: true },
+        ])
+        const store = makeNativeArrivalStore(sql)
+        yield* store.begin(epoch)
+        const first = chunk(0, null)
+        yield* store.append([first])
+        expect(yield* readNativeArrivalChunks(sql, epoch.captureId, -1)).toEqual([first])
+        expect(yield* sql`SELECT migration_id,name FROM schema_migrations ORDER BY migration_id`).toEqual(migrations)
       }),
     )
   })
-  afterAll(async () => {
-    await runtime?.dispose()
+
+  test('valuation requires an observed frontier strictly after the mark even when an incomplete journal still has a fresh quote', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = makeNativeArrivalStore(sql)
+        yield* store.begin(epoch)
+        const sourceTime = new Date(900).toISOString()
+        const records = [100, 99].map((bid, index) =>
+          nativeArrival(epoch, {
+            ...observation(
+              index + 1,
+              JSON.stringify({
+                version: 2,
+                provider: 'alpaca',
+                feed: 'us',
+                delayClass: 'real_time_crypto',
+                marketSession: 'continuous',
+                symbol: 'BTC/USD',
+                channel: 'quotes',
+                seq: index + 1,
+                eventTs: sourceTime,
+                ingestTs: sourceTime,
+                payload: { T: 'q', S: 'BTC/USD', bp: bid, ap: bid + 1, bs: 1, as: 1, t: sourceTime },
+              }),
+            ),
+            availableAtMs: index === 0 ? 1_001 : 1_004,
+          }),
+        )
+        const prefix = yield* Effect.fromResult(makeNativeArrivalChunk(epoch, 0, null, records))
+        yield* store.append([prefix])
+        yield* store.end({
+          captureId: epoch.captureId,
+          status: 'INCOMPLETE',
+          observedConsumerSequence: 3,
+          durableConsumerSequence: 2,
+          lastChunkHash: prefix.contentHash,
+          reason: 'TEST_UNRETAINED_INPUT',
+          consumerScopeCompleted: false,
+        })
+        const definition = {
+          ...registrationFixture().policies[0]!,
+          sourceRevision: epoch.build.sourceRevision,
+          imageDigest: epoch.build.imageDigest.slice('sha256:'.length),
+          strategyHash: epoch.build.strategyBehaviorHash,
+          parametersHash: epoch.build.strategyParameterHash,
+        }
+        const beforeFrontier = new Date(1_002).toISOString()
+        const equalFrontier = new Date(1_004).toISOString()
+        const afterFrontier = new Date(1_005).toISOString()
+        const quotes = yield* readValuationQuotes(
+          definition,
+          [beforeFrontier, equalFrontier, afterFrontier].map((at) => ({ at, symbols: ['BTC/USD'] })),
+        )
+        expect(quotes.get(beforeFrontier)?.get('BTC/USD')?.value.bidPrice).toBe(100)
+        expect(quotes.get(beforeFrontier)?.get('BTC/USD')?.source.frontier).toEqual({
+          chunk: prefix.contentHash,
+          availableAtMs: 1_004,
+          consumerSequence: 2,
+        })
+        expect(quotes.get(equalFrontier)?.get('BTC/USD')).toBeUndefined()
+        expect(quotes.get(afterFrontier)?.get('BTC/USD')).toBeUndefined()
+      }),
+    )
   })
 
-  test.each(['connection', 'statement-timeout'] as const)(
+  test.each(['connection', '57P03'] as const)(
+    'a 35-second %s refusal retains the capture and its exact queued prefix',
+    async (failure) => {
+      await runtime.runPromise(
+        provideTestLayer(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const sql = yield* PgClient.PgClient
+              const firstCommitted = yield* Deferred.make<void>()
+              const secondCommitted = yield* Deferred.make<void>()
+              let available = false
+              let commits = 0
+              const disconnected =
+                failure === '57P03'
+                  ? yield* nativeArrivalPostgresFailure(failure)
+                  : new SqlError({
+                      reason: new ConnectionError({
+                        cause: new Error('connect ECONNREFUSED during PostgreSQL switchover'),
+                        message: 'PgConnection: Failed to connect',
+                        operation: 'connect',
+                      }),
+                    })
+              const reconnecting = new Proxy(sql, {
+                get(target, property, receiver) {
+                  if (property !== 'withTransaction') return Reflect.get(target, property, receiver)
+                  return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                    Effect.suspend(() =>
+                      available
+                        ? target
+                            .withTransaction(effect)
+                            .pipe(
+                              Effect.tap(() =>
+                                Deferred.succeed(++commits === 1 ? firstCommitted : secondCommitted, undefined),
+                              ),
+                            )
+                        : Effect.fail(disconnected),
+                    )
+                },
+              })
+              const capture = yield* makeNativeArrivalJournal(epoch, makeNativeArrivalStore(reconnecting), {
+                chunkBytes: 1,
+                queueBytes: 1024 * 1024,
+              })
+              yield* capture.observe(observation(1))
+              yield* TestClock.adjust('35 seconds')
+              const duringOutage = capture.status()
+              available = true
+              expect(duringOutage).toMatchObject({
+                status: 'RECORDING',
+                observedConsumerSequence: 1,
+                durableConsumerSequence: 0,
+                failure: null,
+              })
+              yield* TestClock.adjust('30 seconds')
+              yield* Deferred.await(firstCommitted)
+              yield* capture.observe(observation(2))
+              yield* Deferred.await(secondCommitted)
+              yield* TestClock.adjust(0)
+              expect(capture.status()).toMatchObject({
+                status: 'RECORDING',
+                observedConsumerSequence: 2,
+                durableConsumerSequence: 2,
+                failure: null,
+              })
+              const first = chunk(0, null)
+              expect(yield* readNativeArrivalChunks(sql, epoch.captureId, -1)).toEqual([
+                first,
+                chunk(1, first.contentHash),
+              ])
+            }),
+          ),
+          TestClock.layer(),
+        ),
+      )
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const [end] = yield* sql`SELECT payload FROM native_arrival_ends WHERE capture_id=${epoch.captureId}`
+          expect(end?.['payload']).toMatchObject({ status: 'STOPPED', durableConsumerSequence: 2 })
+        }),
+      )
+    },
+  )
+
+  test.each(['connection', 'statement-timeout', '57P03'] as const)(
     'a lost %s append acknowledgement resumes from the exact committed prefix without losing the recorder',
     async (failure) => {
       await runtime.runPromise(
@@ -94,20 +259,23 @@ describePostgres('PostgreSQL native arrival retention', () => {
           Effect.gen(function* () {
             const sql = yield* PgClient.PgClient
             let acknowledgements = 0
-            const disconnected = new SqlError({
-              reason:
-                failure === 'connection'
-                  ? new ConnectionError({
-                      cause: new Error('PostgreSQL connection exceeded its inactivity deadline'),
-                      message: 'PgConnection: Socket error',
-                      operation: 'query',
-                    })
-                  : new StatementTimeoutError({
-                      cause: new Error('canceling statement due to statement timeout'),
-                      message: 'PgConnection: Query failed',
-                      operation: 'query',
-                    }),
-            })
+            const disconnected =
+              failure === '57P03'
+                ? yield* nativeArrivalPostgresFailure(failure)
+                : new SqlError({
+                    reason:
+                      failure === 'connection'
+                        ? new ConnectionError({
+                            cause: new Error('PostgreSQL connection exceeded its inactivity deadline'),
+                            message: 'PgConnection: Socket error',
+                            operation: 'query',
+                          })
+                        : new StatementTimeoutError({
+                            cause: new Error('canceling statement due to statement timeout'),
+                            message: 'PgConnection: Query failed',
+                            operation: 'query',
+                          }),
+                  })
             const losingAcknowledgement = new Proxy(sql, {
               get(target, property, receiver) {
                 if (property !== 'withTransaction') return Reflect.get(target, property, receiver)
@@ -242,16 +410,31 @@ describePostgres('PostgreSQL native arrival retention', () => {
         return store
       }),
     )
-    const exit = await runtime.runPromiseExit(store.append([chunk(0, null)]))
+    const exit = await runtime.runPromise(
+      provideTestLayer(
+        Effect.gen(function* () {
+          const append = yield* store.append([chunk(0, null)]).pipe(Effect.forkChild)
+          yield* TestClock.adjust('2 minutes')
+          if (failure.startsWith('connection-') || failure.startsWith('statement-timeout-')) {
+            expect(append.pollUnsafe()).toBeUndefined()
+            yield* Fiber.interrupt(append)
+          }
+          return yield* Fiber.await(append)
+        }),
+        TestClock.layer(),
+      ),
+    )
     expect(Exit.isFailure(exit)).toBe(true)
     const retryable = failure.startsWith('connection-') || failure.startsWith('statement-timeout-')
-    expect(attempts).toBe(retryable ? 3 : 1)
+    if (retryable) {
+      expect(attempts).toBeGreaterThan(1)
+      expect(attempts).toBeLessThan(12)
+    } else expect(attempts).toBe(1)
     if (Exit.isFailure(exit)) {
-      if (failure === 'interruption') expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      if (retryable || failure === 'interruption') expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
       if (failure === 'defect' || failure === 'mixed')
         expect(exit.cause.reasons.some((reason) => reason._tag === 'Die' && reason.defect === unrelated)).toBe(true)
-      if (retryable || failure === 'validation')
-        expect(Cause.squash(exit.cause)).toBeInstanceOf(NativeArrivalCaptureError)
+      if (failure === 'validation') expect(Cause.squash(exit.cause)).toBeInstanceOf(NativeArrivalCaptureError)
     }
     expect(
       await runtime.runPromise(
@@ -304,91 +487,6 @@ describePostgres('PostgreSQL native arrival retention', () => {
           expect(acknowledgement.walAdvanced).toBe(true)
         }
         expect(yield* readNativeArrivalChunks(sql, epoch.captureId, -1)).toEqual([first])
-      }),
-    )
-  })
-
-  test('concurrent cold archive startup installs only its recorder schema and releases both clients', async () => {
-    const operationTimeoutMs = 5000
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-      }),
-    )
-    const archiveRuntimes = Array.from({ length: 2 }, () =>
-      ManagedRuntime.make(
-        NativeArrivalArchiveLive(
-          Result.getOrThrow(
-            nativeArrivalArchiveConfig({
-              operationTimeoutMs,
-              postgres: {
-                url: Redacted.make('postgresql://unused@127.0.0.1:1/financial'),
-                tls: false,
-                caPath: '/unused',
-              },
-              nativeArrivalPostgres: { url: Redacted.make(testUrl), tls: false, caPath: '/unused' },
-            }),
-          ),
-        ).pipe(Layer.provideMerge(NodeServices.layer)),
-      ),
-    )
-    try {
-      const results = await Promise.allSettled(
-        archiveRuntimes.map((archiveRuntime) =>
-          archiveRuntime.runPromise(
-            Effect.gen(function* () {
-              const sql = yield* PgClient.PgClient
-              expect(yield* sql`SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename`).toEqual([
-                { tablename: 'native_arrival_chunks' },
-                { tablename: 'native_arrival_ends' },
-                { tablename: 'native_arrival_epochs' },
-                { tablename: 'native_arrival_schema_migrations' },
-              ])
-              const store = makeNativeArrivalStore(sql)
-              const first = chunk(0, null)
-              yield* store.begin(epoch)
-              yield* store.append([first])
-              expect(yield* readNativeArrivalChunks(sql, epoch.captureId, -1)).toEqual([first])
-            }),
-          ),
-        ),
-      )
-      expect(results.filter((result) => result.status === 'rejected')).toEqual([])
-    } finally {
-      await Promise.all(archiveRuntimes.map((archiveRuntime) => archiveRuntime.dispose()))
-    }
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        // Terminate has no server acknowledgement; scope closure can precede backend removal.
-        expect(
-          yield* sql`SELECT count(*)::int AS count FROM pg_stat_activity
-            WHERE application_name='bayn-native-arrival' AND datname=current_database()`.pipe(
-            Effect.repeat({ while: (rows) => rows[0]?.['count'] !== 0, schedule: Schedule.spaced('10 millis') }),
-            Effect.timeout(operationTimeoutMs),
-          ),
-        ).toEqual([{ count: 0 }])
-      }),
-    )
-  })
-
-  test('misrouting the archive to a financial database fails before migration or mutation', async () => {
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* sql`CREATE TABLE accounting_transactions (payload text NOT NULL)`
-        yield* sql`INSERT INTO accounting_transactions VALUES ('preserved financial evidence')`
-        expect(Exit.isFailure(yield* Effect.exit(nativeArrivalArchiveMigrations))).toBe(true)
-        expect(yield* sql`SELECT payload FROM accounting_transactions`).toEqual([
-          { payload: 'preserved financial evidence' },
-        ])
-        expect(yield* sql`SELECT tablename FROM pg_tables WHERE schemaname='public'`).toEqual([
-          { tablename: 'accounting_transactions' },
-        ])
       }),
     )
   })
@@ -595,7 +693,7 @@ describePostgres('PostgreSQL native arrival retention', () => {
           FOR EACH ROW EXECUTE FUNCTION native_arrival_test_insert_delay()`
       }),
     )
-    const bounded = makeRuntime(2000)
+    const bounded = makeRuntime(database.url, 2000)
     try {
       await bounded.runPromise(
         Effect.gen(function* () {

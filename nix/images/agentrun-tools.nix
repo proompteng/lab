@@ -7,15 +7,13 @@ let
       browserUrl = "https://storage.googleapis.com/chrome-for-testing-public/147.0.7727.15/linux64/chrome-headless-shell-linux64.zip";
       browserHash = "sha256-z3ec1UhvP8Whi+pKxgYCahZnrhbvruFa9RvTrTrgEJI=";
       spicedbArch = "amd64";
-      spicedbAssetId = "557746046";
-      spicedbHash = "sha256-SQ3S+Rte86evq2AJSfYFo9tNcuqjTotBcrOPINGj5Hc=";
+      spicedbHash = "sha256-LczggUm0MkSP5NAJPmMMNgE0womsgko0swI6y+KPTGE=";
     };
     aarch64-linux = {
       browserUrl = "https://cdn.playwright.dev/dbazure/download/playwright/builds/chromium/1217/chromium-headless-shell-linux-arm64.zip";
       browserHash = "sha256-bbcEHYonMJO48senM4dmxtEquwbNAlP8kf7rtx7NRjU=";
       spicedbArch = "arm64";
-      spicedbAssetId = "557746045";
-      spicedbHash = "sha256-CVw5xYoOQzjba3+nhc6OJDGpB1nfT3zwTXwPtC8/coE=";
+      spicedbHash = "sha256-2mGu7yVp03I2USzl6C76x5bpEogog4NHJoc7cN+xQOY=";
     };
   }.${pkgs.stdenv.hostPlatform.system};
 
@@ -55,20 +53,18 @@ let
     '';
   };
 
-  spicedb = pkgs.stdenvNoCC.mkDerivation {
+  spicedb = pkgs.stdenvNoCC.mkDerivation rec {
     pname = "agentrun-spicedb";
-    version = "1.56.2";
+    version = "1.57.1";
     src = pkgs.fetchurl {
-      name = "spicedb_1.56.2_linux_${platform.spicedbArch}.tar.gz";
-      url = "https://api.github.com/repos/authzed/spicedb/releases/assets/${platform.spicedbAssetId}";
-      curlOptsList = [ "-H" "Accept: application/octet-stream" ];
+      url = "https://github.com/authzed/spicedb/releases/download/v${version}/spicedb_${version}_linux_${platform.spicedbArch}.tar.gz";
       hash = platform.spicedbHash;
     };
     sourceRoot = ".";
     dontBuild = true;
     installPhase = ''
       install -Dm755 spicedb "$out/bin/spicedb"
-      "$out/bin/spicedb" version | grep -F 1.56.2
+      "$out/bin/spicedb" version | grep -F "${version}"
     '';
   };
 
@@ -82,8 +78,65 @@ let
 in
 {
   inherit browser fontConfig postgres spicedb playwrightVersion;
+  baynResearchPackages = ps: with ps; [
+    jsonschema pytest psycopg scipy scikit-learn statsmodels
+  ];
+
+  # Nix pins the image closure. Ordinary uv still uses its lock on another
+  # checkout, with GPU extras, or when asked to manage a project environment.
+  baynUv = { repoRoot, python }: pkgs.runCommand "agentrun-bayn-uv" { } ''
+    manifest=${repoRoot + "/services/bayn/research/pyproject.toml"}
+    lock=${repoRoot + "/services/bayn/research/uv.lock"}
+    ${python}/bin/python - "$manifest" "${pkgs.ruff.version}" <<'PY'
+    import sys
+    import tomllib
+    from importlib.metadata import version
+    from packaging.requirements import Requirement
+
+    import jsonschema, mcp, numpy, psycopg, pyarrow, pytest, scipy, sklearn, statsmodels
+
+    with open(sys.argv[1], "rb") as handle:
+        project = tomllib.load(handle)["project"]
+    for spec in project["dependencies"] + project["optional-dependencies"]["dev"]:
+        req = Requirement(spec)
+        actual = sys.argv[2] if req.name == "ruff" else version(req.name)
+        if actual not in req.specifier:
+            raise SystemExit(f"{req.name} {actual} does not satisfy {req.specifier}")
+    PY
+
+    torch_cache_key="$(${python}/bin/python - "$lock" <<'PY'
+    import sys
+    import tomllib
+
+    with open(sys.argv[1], "rb") as handle:
+        data = tomllib.load(handle)
+    versions = [
+        pkg["version"]
+        for pkg in data.get("package", [])
+        if pkg.get("name") == "torch" and isinstance(pkg.get("version"), str)
+    ]
+    if not versions:
+        raise SystemExit("torch version missing from uv.lock")
+    print(f"{sys.version_info.major}.{sys.version_info.minor} {versions[0]} cpu")
+    PY
+    )"
+
+    mkdir -p "$out/bin" "$out/share"
+    cp "$manifest" "$out/share/pyproject.toml"
+    cp "$lock" "$out/share/uv.lock"
+    substitute ${./agentrun-bayn-uv.sh} "$out/bin/uv" \
+      --replace-fail '#!/usr/bin/env bash' "#!${pkgs.bash}/bin/bash" \
+      --replace-fail @uv@ "${pkgs.uv}/bin/uv" \
+      --replace-fail @python@ "${python}/bin" \
+      --replace-fail @ruff@ "${pkgs.ruff}/bin" \
+      --replace-fail @coreutils@ "${pkgs.coreutils}/bin" \
+      --replace-fail @diffutils@ "${pkgs.diffutils}/bin" \
+      --replace-fail @inputs@ "$out/share" \
+      --replace-fail @torch_cache_key@ "$torch_cache_key"
+    chmod +x "$out/bin/uv"
+  '';
   contents = with pkgs; [
-    browser postgres spicedb openssl util-linux ripgrep buf rustc cargo rustfmt clippy
+    browser postgres spicedb openssl util-linux ripgrep ruff buf rustc cargo rustfmt clippy
     stdenv.cc pkg-config cmake protobuf gnumake gnugrep gnused gnutar gzip unzip
     file which
   ];

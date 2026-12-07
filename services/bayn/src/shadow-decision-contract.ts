@@ -1,3 +1,4 @@
+import { isIntradayAlphaTarget } from './strategy/runtime-decision'
 import {
   entryAblationStrategyIdentity,
   makeEntryAblationPolicy,
@@ -7,11 +8,14 @@ import {
   isProtectedEntryTarget,
   protectedEntryExpiresAtMs,
   protectedEntryBuyPriceCeilings,
+  protectedEntrySellPriceFloors,
+  protectedEntryShortEligibility,
   FlatExecutionTargetSchema,
   type RecordedRuntimeStrategyDecision,
 } from './strategy/runtime-decision'
 import { MarketKind, instrumentMarket } from './instruments'
-import { reproduceJevCandidateObservation, reproduceRetainedJevCandidateObservation } from './jev/observation'
+import { compareRecords, normalizeBar, normalizeQuote } from './market-data/intraday/verification'
+import { decodeIntradayBarRows, decodeIntradayQuoteRows } from './market-data/intraday/rows'
 import { RetainedJevEntryTargetSchema, RetainedJevExitTargetSchema } from './jev/retained-jev-targets'
 import { RetainedJevAblationTargetSchema, RetainedJevMomentumTargetSchema } from './jev/retained-jev-control-targets'
 import { JevContractError } from './jev/contract'
@@ -20,8 +24,15 @@ import {
   repeatedMomentumStrategyIdentity,
   type RepeatedMomentumPolicy,
 } from './strategy/repeated-momentum/policy'
+import {
+  intradayAlphaStrategyIdentity,
+  makeIntradayAlphaPolicy,
+  makePureEtfPolicy,
+  type IntradayAlphaPolicyMaterial,
+} from './strategy/intraday-alpha/policy'
 import { entryBracketProtection } from './execution/position-protection'
-import { jevProfitTargetLimitFloors } from './jev/exit'
+import { jevProfitTargetLimitFloors, jevProfitTargetLimitCeilings } from './jev/exit'
+import { isShortExitPlan } from './strategy/funded-exit-plan'
 import { NativeProtectionSchema } from './execution/contracts'
 import { intentPlanSchemaVersion } from './execution/contracts'
 import { MarketSourcesSchema } from './market-data/streaming/raw-events'
@@ -36,12 +47,16 @@ import {
 import { quantityFromNumber } from './quantity'
 import { makeStrategyProtocolHashResult } from './contracts'
 import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './jev/decision'
-import { maximumFundedBuyQuantities } from './jev/entry-sizing'
+import { maximumFundedBuyQuantities, maximumFundedSellQuantities } from './jev/entry-sizing'
 import { jevEntryPriceAllowances, jevMaximumEntryAskMicros } from './jev/entry-economics'
 import {
   defaultJevProtocolDocument,
   retainedJevProtocolV38Document,
   retainedJevProtocolV39Document,
+  retainedJevProtocolV40Document,
+  retainedJevProtocolV41Document,
+  retainedJevProtocolV42Document,
+  retainedJevProtocolV43Document,
   jevBehaviorHash,
   type JevProtocol,
   type RetainedVisualJevProtocolSchema,
@@ -72,9 +87,9 @@ import {
   makeExecutionIntentFromDecodedPlan,
 } from './execution/intents/domain'
 import { ExecutionSessionBindingSchema } from './execution-session'
-import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from './hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, sha256 } from './hash'
 import { intradayAgeNanos, millisecondsAsNanos } from './market-data/intraday/time'
-import { IntradaySnapshotPurpose } from './market-data/intraday/model'
+import { IntradaySnapshotPurpose, sameIntradaySource } from './market-data/intraday/model'
 import {
   AuthorityStateSchema,
   OrderSide,
@@ -112,6 +127,7 @@ import {
 import { verifyIntradayMomentumDecisionEnvelope } from './strategy/intraday-momentum/decision'
 import { deriveIntradayMomentumSignalMetrics } from './strategy/intraday-momentum/decision-core'
 import { isFlatExecutionTarget, RuntimeStrategyDecisionSchema } from './strategy/runtime-decision'
+import { decodeJevPortfolio, JevPurpose } from './jev/portfolio'
 import {
   intradayMomentumSignalRejectionReasons,
   selectCanonicalIntradayMomentumSignals,
@@ -364,14 +380,6 @@ export const isSnapshotExecutionMarketDataBinding = (
 const sameStrings = (left: readonly string[], right: readonly string[]): boolean =>
   left.length === right.length && left.every((value, index) => value === right[index])
 
-const sameSourceUniverse = (
-  left: SnapshotExecutionMarketDataBinding,
-  right: SnapshotExecutionMarketDataBinding,
-): boolean =>
-  left.universeId === right.universeId &&
-  left.universeSymbolHash === right.universeSymbolHash &&
-  sameStrings(left.universe, right.universe)
-
 const ShadowDecisionBindingsSchema = Schema.Struct({
   strategyName: StrictNonEmptyStringSchema,
   cycleId: Sha256Schema,
@@ -545,13 +553,18 @@ const PersistedIntradaySnapshotRowsSchema = Schema.Struct({
   trades: Schema.Array(Schema.Unknown),
 })
 
+const RecordedPlannerInputSchema = Schema.Struct({
+  ...TargetPlannerInputSchema.fields,
+  brokerState: Schema.optionalKey(TargetPlannerInputSchema.fields.brokerState),
+})
+
 const ExecutionDecisionMaterialSchema = Schema.Struct({
   schemaVersion: Schema.Literal(executionCycleDecisionSchemaVersion),
   mode: Schema.Literal(legacyExecutionAuthorityToken),
   dispatchable: Schema.Boolean,
   bindings: ExecutionDecisionBindingsSchema,
   /** Persist validated planner facts so durable decoding can reproduce every quantity and reference price. */
-  plannerInput: Schema.optionalKey(TargetPlannerInputSchema),
+  plannerInput: Schema.optionalKey(RecordedPlannerInputSchema),
   /** Persist the complete signal/session binding so a close plan can be built after data services expire. */
   executionSession: Schema.optionalKey(ExecutionSessionBindingSchema),
   /** Persist the pure strategy output that authorized the targets. */
@@ -576,6 +589,18 @@ const ExecutionDecisionMaterialSchema = Schema.Struct({
 
 type ExecutionDecisionValidationMaterial = Omit<typeof ExecutionDecisionMaterialSchema.Type, 'strategyDecision'> & {
   readonly strategyDecision?: RecordedRuntimeStrategyDecision
+}
+
+export const executionDecisionPlannerInput = (
+  document: Pick<ExecutionDecisionValidationMaterial, 'plannerInput' | 'strategyDecision'>,
+): TargetPlannerInput | undefined => {
+  const input = document.plannerInput
+  if (input === undefined) return undefined
+  const source = document.strategyDecision
+  const brokerState =
+    input.brokerState ??
+    (isProtectedEntryTarget(source) ? source.evidence.observation.portfolio.brokerState : undefined)
+  return brokerState === undefined ? undefined : { ...input, brokerState }
 }
 
 const executionBindingMatchesIntradayMomentumProtocol = (binding: SnapshotExecutionMarketDataBinding): boolean =>
@@ -1012,6 +1037,39 @@ const streamingPricingEvidenceIssues = (
     terms === undefined
   )
     return [{ path: ['plannerInput'], issue: 'streaming execution requires quote-bound planner inputs' }]
+  const target = document.strategyDecision
+  const isIntradayAlpha = isIntradayAlphaTarget(target)
+  const alphaBarCloses = isIntradayAlpha
+    ? Result.gen(function* () {
+        const rangeEndAt = target.evidence.observation.manifest['rangeEndAt']
+        if (typeof rangeEndAt !== 'string')
+          return yield* Result.fail(
+            new JevContractError({ message: 'Intraday alpha observation manifest lacks rangeEndAt' }),
+          )
+        const expectedBarMs = Date.parse(rangeEndAt) - 60_000
+        const decodedBars = yield* decodeIntradayBarRows(target.evidence.observation.rows.bars)
+        const bars = yield* Result.all(decodedBars.map(normalizeBar))
+        const closes = new Map<string, { readonly bid: bigint; readonly ask: bigint }>()
+        for (const bar of bars) {
+          if (Date.parse(bar.eventAt) !== expectedBarMs) continue
+          if (!Number.isFinite(bar.close) || bar.close <= 0) continue
+          const bid = quantizeInstrumentPriceMicros(
+            bar.symbol,
+            yield* priceNumberToMicros(bar.close, `bar close for ${bar.symbol}`, 'DOWN'),
+            'DOWN',
+          )
+          const ask = quantizeInstrumentPriceMicros(
+            bar.symbol,
+            yield* priceNumberToMicros(bar.close, `bar close for ${bar.symbol}`, 'UP'),
+            'UP',
+          )
+          if (bid > 0n && ask > 0n) closes.set(bar.symbol, { bid, ask })
+        }
+        return closes
+      })
+    : undefined
+  if (alphaBarCloses !== undefined && Result.isFailure(alphaBarCloses))
+    return [{ path: ['strategyDecision', 'evidence'], issue: 'intraday alpha bar evidence is invalid' }]
   for (const symbol of binding.symbols) {
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined)
@@ -1025,24 +1083,61 @@ const streamingPricingEvidenceIssues = (
     if (Result.isFailure(values))
       return [{ path: ['executionMarketDataRows'], issue: 'streaming quote exceeds exact numeric bounds' }]
     const { bid, ask, bidSize, askSize } = values.success
-    const target = document.strategyDecision
     if (isProtectedEntryTarget(target) && target.selectedSymbols.includes(symbol)) {
       const plan = target.exitPolicy.plans[symbol]
-      // Match compileJevEntry using the exact quote bid, before instrument-price quantization.
+      const short = plan !== undefined && isShortExitPlan(plan)
+      if (isIntradayAlpha) {
+        const twoSided = bid > 0n && ask > 0n
+        if (
+          plan === undefined ||
+          (twoSided &&
+            (short
+              ? bid >= BigInt(plan.levels.stopPriceMicros) && ask >= BigInt(plan.levels.stopPriceMicros)
+              : bid <= BigInt(plan.levels.stopPriceMicros) && ask <= BigInt(plan.levels.stopPriceMicros))) ||
+          (twoSided &&
+            (short
+              ? bid <= BigInt(plan.levels.profitLimitPriceMicros) && ask <= BigInt(plan.levels.profitLimitPriceMicros)
+              : bid >= BigInt(plan.levels.profitLimitPriceMicros) && ask >= BigInt(plan.levels.profitLimitPriceMicros)))
+        )
+          return [
+            {
+              path: ['executionMarketDataRows'],
+              issue: 'entry pricing must remain strictly between the selected stop and profit target',
+            },
+          ]
+      } else {
+        // Match compileJevEntry at the exact executable closing side before price quantization.
+        if (
+          plan === undefined ||
+          (short ? ask >= BigInt(plan.levels.stopPriceMicros) : bid <= BigInt(plan.levels.stopPriceMicros)) ||
+          (short
+            ? ask <= BigInt(plan.levels.profitLimitPriceMicros)
+            : bid >= BigInt(plan.levels.profitLimitPriceMicros))
+        )
+          return [
+            {
+              path: ['executionMarketDataRows'],
+              issue: 'entry pricing must remain strictly between the selected stop and profit target',
+            },
+          ]
+      }
+    }
+    const increment = BigInt(plannerInput.precision.quantityIncrementAtoms)
+    if (isIntradayAlpha) {
+      const barClose = alphaBarCloses?.success.get(symbol)
       if (
-        plan === undefined ||
-        bid <= BigInt(plan.levels.stopPriceMicros) ||
-        bid >= BigInt(plan.levels.profitLimitPriceMicros)
+        barClose === undefined ||
+        prices.bidPriceMicros[symbol] !== barClose.bid.toString() ||
+        prices.askPriceMicros[symbol] !== barClose.ask.toString() ||
+        prices.priceMicros[symbol] !== prices.askPriceMicros[symbol]
       )
         return [
           {
-            path: ['executionMarketDataRows'],
-            issue: 'entry pricing must remain strictly between the selected stop and profit target',
+            path: ['plannerInput'],
+            issue: `intraday alpha entry price does not match the verified completed bar close for ${symbol}`,
           },
         ]
-    }
-    const increment = BigInt(plannerInput.precision.quantityIncrementAtoms)
-    if (
+    } else if (
       prices.bidPriceMicros[symbol] !== quantizeInstrumentPriceMicros(symbol, bid, 'DOWN').toString() ||
       prices.askPriceMicros[symbol] !== quantizeInstrumentPriceMicros(symbol, ask, 'UP').toString() ||
       prices.priceMicros[symbol] !== prices.askPriceMicros[symbol] ||
@@ -1073,13 +1168,20 @@ const streamingPricingEvidenceIssues = (
 }
 
 const targetPlannerEvidenceIssues = (document: ExecutionDecisionValidationMaterial): readonly Schema.FilterIssue[] => {
-  const input = document.plannerInput
+  const input = executionDecisionPlannerInput(document)
   const executionMarketData = document.bindings.executionMarketData
   const requiresQuoteBoundLiquidationEvidence =
     isSnapshotExecutionMarketDataBinding(executionMarketData) &&
     executionMarketData.purpose === 'LIQUIDATION' &&
     document.targetPlan.executionTerms?.priceReference === 'verified-adverse-quote-boundary'
   if (input === undefined) {
+    if (document.plannerInput !== undefined)
+      return [
+        {
+          path: ['plannerInput', 'brokerState'],
+          issue: 'planner evidence requires its exact broker state or a verified entry observation',
+        },
+      ]
     return requiresQuoteBoundLiquidationEvidence
       ? [
           {
@@ -1127,6 +1229,17 @@ const targetPlannerEvidenceIssues = (document: ExecutionDecisionValidationMateri
   }
 
   const reproducedPlan = planTargets(input)
+  if (
+    input.protectionClose !== undefined &&
+    (document.strategyDecision?.schemaVersion !== 'bayn.jev-exit-target.v5' ||
+      document.bindings.authorityGenerationHash !== input.protectionClose.authorityGenerationHash ||
+      document.orderedIntentIds.length !== 1)
+  ) {
+    issues.push({
+      path: ['plannerInput', 'protectionClose'],
+      issue: 'a protection release must bind one Jev exit intent under the current authority generation',
+    })
+  }
   if (Result.isFailure(reproducedPlan) || reproducedPlan.success.outputHash !== document.targetPlan.outputHash) {
     issues.push({
       path: ['targetPlan'],
@@ -1229,19 +1342,13 @@ export const jevProtocolIdentityMatches = (protocol: JevProtocol, strategyProtoc
   return Result.isSuccess(identity) && identity.success === strategyProtocolHash
 }
 
-// Only retained financial schemas supply v38/v39 here; current execution admission is strictly v40.
+// Recorded decisions reproduce the parameter document that governed their original admission.
 const recordedJevProtocolIdentityMatches = (
   protocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type,
   strategyProtocolHash: string,
 ): boolean => {
-  if (protocol.schemaVersion === 'bayn.jev.protocol.v40')
-    return jevProtocolIdentityMatches(protocol, strategyProtocolHash)
   const parameters = canonicalHashV1Result(protocol)
-  const expected = canonicalHashV1Result(
-    protocol.schemaVersion === 'bayn.jev.protocol.v39'
-      ? retainedJevProtocolV39Document
-      : retainedJevProtocolV38Document,
-  )
+  const expected = canonicalHashV1Result(retainedExpectedProtocolDocument(protocol))
   if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
     return false
   const identity = makeStrategyProtocolHashResult({
@@ -1253,6 +1360,21 @@ const recordedJevProtocolIdentityMatches = (
   return Result.isSuccess(identity) && identity.success === strategyProtocolHash
 }
 
+const retainedExpectedProtocolDocument = (protocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type) =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v44'
+    ? defaultJevProtocolDocument
+    : protocol.schemaVersion === 'bayn.jev.protocol.v43'
+      ? retainedJevProtocolV43Document
+      : protocol.schemaVersion === 'bayn.jev.protocol.v42'
+        ? retainedJevProtocolV42Document
+        : protocol.schemaVersion === 'bayn.jev.protocol.v41'
+          ? retainedJevProtocolV41Document
+          : protocol.schemaVersion === 'bayn.jev.protocol.v40'
+            ? retainedJevProtocolV40Document
+            : protocol.schemaVersion === 'bayn.jev.protocol.v39'
+              ? retainedJevProtocolV39Document
+              : retainedJevProtocolV38Document
+
 const ablationProtocolIdentityMatches = (
   policy: Omit<EntryAblationPolicy, 'sharedProtocol' | 'questionPolicyHash'> & {
     readonly sharedProtocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type
@@ -1261,13 +1383,7 @@ const ablationProtocolIdentityMatches = (
   strategyProtocolHash: string,
 ): boolean => {
   const parameters = canonicalHashV1Result(policy.sharedProtocol)
-  const expected = canonicalHashV1Result({
-    ...(policy.sharedProtocol.schemaVersion === 'bayn.jev.protocol.v40'
-      ? defaultJevProtocolDocument
-      : policy.sharedProtocol.schemaVersion === 'bayn.jev.protocol.v39'
-        ? retainedJevProtocolV39Document
-        : retainedJevProtocolV38Document),
-  })
+  const expected = canonicalHashV1Result({ ...retainedExpectedProtocolDocument(policy.sharedProtocol) })
   if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
     return false
   const identity = entryAblationStrategyIdentity(policy)
@@ -1281,14 +1397,24 @@ const momentumProtocolIdentityMatches = (
   strategyProtocolHash: string,
 ): boolean => {
   const parameters = canonicalHashV1Result(policy.sharedProtocol)
-  const expected = canonicalHashV1Result({
-    ...(policy.sharedProtocol.schemaVersion === 'bayn.jev.protocol.v40'
-      ? defaultJevProtocolDocument
-      : policy.sharedProtocol.schemaVersion === 'bayn.jev.protocol.v39'
-        ? retainedJevProtocolV39Document
-        : retainedJevProtocolV38Document),
-  })
+  const expected = canonicalHashV1Result({ ...retainedExpectedProtocolDocument(policy.sharedProtocol) })
   const identity = repeatedMomentumStrategyIdentity(policy)
+  return (
+    Result.isSuccess(parameters) &&
+    Result.isSuccess(expected) &&
+    parameters.success === expected.success &&
+    Result.isSuccess(identity) &&
+    identity.success.protocolHash === strategyProtocolHash
+  )
+}
+
+const intradayAlphaProtocolIdentityMatches = (
+  policy: IntradayAlphaPolicyMaterial,
+  strategyProtocolHash: string,
+): boolean => {
+  const parameters = canonicalHashV1Result(policy.sharedProtocol)
+  const expected = canonicalHashV1Result(defaultJevProtocolDocument)
+  const identity = intradayAlphaStrategyIdentity(policy)
   return (
     Result.isSuccess(parameters) &&
     Result.isSuccess(expected) &&
@@ -1300,24 +1426,25 @@ const momentumProtocolIdentityMatches = (
 
 const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): readonly Schema.FilterIssue[] => {
   const target = document.strategyDecision
-  if (!isProtectedEntryTarget(target) || document.plannerInput === undefined)
+  const plannerInput = executionDecisionPlannerInput(document)
+  if (!isProtectedEntryTarget(target) || plannerInput === undefined)
     return [
       { path: ['strategyDecision'], issue: 'Jev entry requires its complete inference evidence and planner input' },
     ]
   const issues: Schema.FilterIssue[] = []
   const { observation } = target.evidence
   if (
-    document.plannerInput.schemaVersion === quoteBoundTargetPlannerInputSchemaVersion &&
-    document.plannerInput.referencePrices.schemaVersion === 'bayn.intraday-snapshot-reference-prices.v1'
+    plannerInput.schemaVersion === quoteBoundTargetPlannerInputSchemaVersion &&
+    plannerInput.referencePrices.schemaVersion === 'bayn.intraday-snapshot-reference-prices.v1'
   ) {
     const expected = maximumFundedBuyQuantities({
       plans: target.exitPolicy.plans,
-      askPriceMicros: document.plannerInput.referencePrices.askPriceMicros,
+      askPriceMicros: plannerInput.referencePrices.askPriceMicros,
       targetWeights: jevPlanningTargetWeights(target),
       capitalMicros: observation.portfolio.brokerState.account.equityMicros,
       precision: observation.protocol.executionModel.precision,
     })
-    const actualHash = canonicalHashV1Result(document.plannerInput.executionTerms.maximumBuyQuantityAtoms)
+    const actualHash = canonicalHashV1Result(plannerInput.executionTerms.maximumBuyQuantityAtoms)
     const expectedHash = Result.flatMap(expected, canonicalHashV1Result)
     if (Result.isFailure(actualHash) || Result.isFailure(expectedHash) || actualHash.success !== expectedHash.success)
       issues.push({
@@ -1325,19 +1452,60 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
         issue:
           'Jev entry quantity limits must reproduce the recorded capital, selected weights, funded strategy ceiling and instrument precision',
       })
+    if (Object.values(target.exitPolicy.plans).some(isShortExitPlan)) {
+      const pricingBinding = document.bindings.executionMarketData
+      const pricingSnapshot =
+        pricingBinding !== undefined &&
+        document.executionMarketDataRows !== undefined &&
+        isSnapshotExecutionMarketDataBinding(pricingBinding)
+          ? reconstructBoundIntradaySnapshot(pricingBinding, document.executionMarketDataRows)
+          : undefined
+      const expectedShortTerms = Result.gen(function* () {
+        return {
+          maximumSellQuantityAtoms: yield* maximumFundedSellQuantities({
+            plans: target.exitPolicy.plans,
+            bidPriceMicros: plannerInput.referencePrices.bidPriceMicros,
+            bidSize: Object.fromEntries(
+              target.selectedSymbols.map((symbol) => [symbol, pricingSnapshot?.latestQuotes[symbol]?.bidSize ?? 0]),
+            ),
+            targetWeights: jevPlanningTargetWeights(target),
+            capitalMicros: observation.portfolio.brokerState.account.equityMicros,
+            precision: observation.protocol.executionModel.precision,
+            ...(isIntradayAlphaTarget(target) ? { ignoreDisplayedBidSize: true } : {}),
+          }),
+          equityShortEntries: protectedEntryShortEligibility(target),
+        }
+      }).pipe(Result.flatMap(canonicalHashV1Result))
+      const actualShortTerms = canonicalHashV1Result({
+        maximumSellQuantityAtoms: plannerInput.executionTerms.maximumSellQuantityAtoms,
+        equityShortEntries: plannerInput.executionTerms.equityShortEntries ?? {},
+      })
+      if (
+        Result.isFailure(expectedShortTerms) ||
+        Result.isFailure(actualShortTerms) ||
+        expectedShortTerms.success !== actualShortTerms.success
+      )
+        issues.push({
+          path: ['plannerInput', 'executionTerms'],
+          issue: 'short sale quantities and borrow evidence must reproduce the native entry target',
+        })
+    }
+    // The target schema has already verified the complete observation. Its selected symbols use
+    // the final quote in canonical source order, so pricing needs no second full-history replay.
+    const originalQuotes = decodeIntradayQuoteRows(observation.rows.quotes).pipe(
+      Result.flatMap((rows) => Result.all(rows.map(normalizeQuote))),
+      Result.map((quotes) => quotes.toSorted(compareRecords)),
+    )
     for (const symbol of target.selectedSymbols) {
       const originalAsk = Result.gen(function* () {
-        const source = yield* observation.protocol.schemaVersion !== 'bayn.jev.protocol.v40'
-          ? reproduceRetainedJevCandidateObservation(observation)
-          : reproduceJevCandidateObservation(observation)
-        const quote = source.snapshot.latestQuotes[symbol]
+        const quote = (yield* originalQuotes).findLast((candidate) => candidate.symbol === symbol)
         if (quote === undefined)
           return yield* Result.fail(
             new JevContractError({ message: 'Selected entry lacks its original verified quote' }),
           )
         return yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
       })
-      const pricedAsk = document.plannerInput.referencePrices.askPriceMicros[symbol]
+      const pricedAsk = plannerInput.referencePrices.askPriceMicros[symbol]
       if (
         Result.isFailure(originalAsk) ||
         pricedAsk === undefined ||
@@ -1353,7 +1521,10 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
   if (
     target.selectedSymbols.some(
       (symbol) =>
-        (document.entryLimitSlippageBps ?? 0) > jevEntryPriceAllowances(observation.protocol, symbol).limitSlippageBps,
+        (document.entryLimitSlippageBps ?? 0) >
+        (isIntradayAlphaTarget(target)
+          ? target.policy.entryLimitSlippageBps
+          : jevEntryPriceAllowances(observation.protocol, symbol).limitSlippageBps),
     )
   )
     issues.push({
@@ -1362,25 +1533,23 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
     })
   const source = document.bindings.decisionMarketData ?? document.bindings.executionMarketData
   const pricing = document.bindings.executionMarketData
-  // JevEntryTargetSchema has already reproduced the observation. Exact manifest and row equality binds that
-  // verified snapshot here without reconstructing the same complete source a second time.
+  // The target schema has reproduced the observation. Bind its manifest here and verify any retained duplicate
+  // rows without reconstructing or copying the same complete source again.
   const sourceManifest = isSnapshotExecutionMarketDataBinding(source)
     ? (({ schemaVersion: _, snapshotSchemaVersion, ...material }) => ({
         ...material,
         schemaVersion: snapshotSchemaVersion,
       }))(source)
     : undefined
-  const equal = (left: unknown, right: unknown) => {
-    const a = canonicalHashV1Result(left)
-    const b = canonicalHashV1Result(right)
-    return Result.isSuccess(a) && Result.isSuccess(b) && a.success === b.success
-  }
+  const equal = canonicalJsonEqualV1
   if (
     !(target.schemaVersion === 'bayn.repeated-momentum-target.v1'
       ? momentumProtocolIdentityMatches(target.policy, document.bindings.strategyProtocolHash)
-      : target.schemaVersion === 'bayn.entry-ablation-target.v1'
-        ? ablationProtocolIdentityMatches(target.policy, document.bindings.strategyProtocolHash)
-        : recordedJevProtocolIdentityMatches(observation.protocol, document.bindings.strategyProtocolHash)) ||
+      : isIntradayAlphaTarget(target)
+        ? intradayAlphaProtocolIdentityMatches(target.policy, document.bindings.strategyProtocolHash)
+        : target.schemaVersion === 'bayn.entry-ablation-target.v1'
+          ? ablationProtocolIdentityMatches(target.policy, document.bindings.strategyProtocolHash)
+          : recordedJevProtocolIdentityMatches(observation.protocol, document.bindings.strategyProtocolHash)) ||
     observation.cycleId !== document.bindings.cycleId ||
     observation.authorityGenerationHash !== document.bindings.authorityGenerationHash ||
     observation.portfolio.brokerState.account.accountId !== document.bindings.accountId ||
@@ -1397,7 +1566,7 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
   if (
     sourceManifest === undefined ||
     !equal(sourceManifest, observation.manifest) ||
-    !equal(document.decisionMarketDataRows, observation.rows) ||
+    (document.decisionMarketDataRows !== undefined && !equal(document.decisionMarketDataRows, observation.rows)) ||
     source?.snapshotId !== document.bindings.snapshotId ||
     source.contentHash !== document.bindings.snapshotContentHash ||
     source.observedAt !== document.bindings.snapshotFinalizedAt
@@ -1406,21 +1575,37 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
       path: ['decisionMarketDataRows'],
       issue: 'Jev source rows and snapshot must exactly match the recorded observation',
     })
+  const validEntryBook =
+    plannerInput.executionTerms.executionPurpose === 'disjoint-entry'
+      ? isIntradayAlphaTarget(target) &&
+        observation.portfolio.purpose === JevPurpose.Entry &&
+        observation.portfolio.concurrentDisjointPositions === true &&
+        Result.isSuccess(
+          decodeJevPortfolio({
+            purpose: JevPurpose.Entry,
+            concurrentDisjointPositions: true,
+            brokerState: plannerInput.brokerState,
+          }),
+        )
+      : plannerInput.brokerState.positions.every((position) => BigInt(position.quantityAtoms) === 0n)
   if (
-    document.plannerInput.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n) ||
-    document.plannerInput.brokerState.reconciliation.reconciledAt <
+    !validEntryBook ||
+    plannerInput.brokerState.reconciliation.reconciledAt <
       observation.portfolio.brokerState.reconciliation.reconciledAt ||
-    !equal(document.plannerInput.targetWeights, jevPlanningTargetWeights(target)) ||
-    document.targetPlan.intentTargets.some((intent) => intent.side !== OrderSide.Buy)
+    !equal(plannerInput.targetWeights, jevPlanningTargetWeights(target)) ||
+    document.targetPlan.intentTargets.some((intent) => {
+      const plan = target.exitPolicy.plans[intent.symbol]
+      return plan === undefined || intent.side !== (isShortExitPlan(plan) ? OrderSide.Sell : OrderSide.Buy)
+    })
   )
     issues.push({
       path: ['plannerInput'],
-      issue: 'Jev entry requires fresh flat reconciliation and the exact model-selected weights',
+      issue: 'Jev entry requires fresh flat or authorized disjoint reconciliation and the exact strategy weights',
     })
   if (
     !isSnapshotExecutionMarketDataBinding(source) ||
     !isSnapshotExecutionMarketDataBinding(pricing) ||
-    !sameSourceUniverse(source, pricing) ||
+    !sameIntradaySource(source, pricing) ||
     document.executionSession === undefined ||
     !sameMarketHours(source.calendar, document.executionSession.calendar) ||
     !sameMarketHours(pricing.calendar, source.calendar) ||
@@ -1434,7 +1619,7 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
   )
     issues.push({
       path: ['bindings'],
-      issue: 'Jev execution requires fresh quote pricing from the same verified source universe and session',
+      issue: 'Jev execution requires fresh quote pricing from the same verified market source and session',
     })
   issues.push(...streamingPricingEvidenceIssues(document))
   return issues
@@ -1449,8 +1634,19 @@ const jevExitEvidenceIssues = (document: ExecutionDecisionValidationMaterial): r
   const target = document.strategyDecision
   if (target?.schemaVersion !== 'bayn.jev-exit-target.v5') return []
   const evidence = target.evidence
-  const input = document.plannerInput
-  const position = evidence.portfolio.brokerState.positions.find(({ quantityAtoms }) => BigInt(quantityAtoms) > 0n)
+  const input = executionDecisionPlannerInput(document)
+  const exitSymbol = target.symbols[0]
+  const position =
+    exitSymbol === undefined
+      ? undefined
+      : evidence.portfolio.brokerState.positions.find(
+          ({ symbol, quantityAtoms }) => symbol === exitSymbol && BigInt(quantityAtoms) !== 0n,
+        )
+  const priorPositionsBySymbol = new Map(
+    evidence.portfolio.brokerState.positions
+      .filter(({ quantityAtoms }) => BigInt(quantityAtoms) !== 0n)
+      .map((held) => [held.symbol, held] as const),
+  )
   if (
     input === undefined ||
     position === undefined ||
@@ -1464,7 +1660,12 @@ const jevExitEvidenceIssues = (document: ExecutionDecisionValidationMaterial): r
       momentumProtocolIdentityMatches(
         makeRepeatedMomentumPolicy(evidence.protocol),
         document.bindings.strategyProtocolHash,
-      )
+      ) ||
+      intradayAlphaProtocolIdentityMatches(
+        makeIntradayAlphaPolicy(evidence.protocol),
+        document.bindings.strategyProtocolHash,
+      ) ||
+      intradayAlphaProtocolIdentityMatches(makePureEtfPolicy(evidence.protocol), document.bindings.strategyProtocolHash)
     ) ||
     target.cycleId !== document.bindings.cycleId ||
     target.sessionDate !== document.executionSession?.executionSession.date ||
@@ -1472,16 +1673,20 @@ const jevExitEvidenceIssues = (document: ExecutionDecisionValidationMaterial): r
     document.createdAt < target.observedAt ||
     (document.replanGenerationHash === undefined && document.createdAt >= target.commitDeadlineAt) ||
     input.brokerState.reconciliation.reconciledAt < evidence.portfolio.brokerState.reconciliation.reconciledAt ||
-    input.brokerState.positions.some(
-      (held) =>
-        BigInt(held.quantityAtoms) !== 0n &&
-        (held.symbol !== position.symbol ||
-          BigInt(held.quantityAtoms) < 0n ||
-          BigInt(held.quantityAtoms) > BigInt(position.quantityAtoms)),
-    ) ||
+    input.brokerState.positions.some((held) => {
+      if (BigInt(held.quantityAtoms) === 0n) return false
+      const prior = priorPositionsBySymbol.get(held.symbol)
+      return (
+        prior === undefined ||
+        BigInt(held.quantityAtoms) < 0n !== BigInt(prior.quantityAtoms) < 0n ||
+        absoluteMicros(BigInt(held.quantityAtoms)) > absoluteMicros(BigInt(prior.quantityAtoms))
+      )
+    }) ||
     Object.values(input.targetWeights).some((weight) => weight !== 0) ||
     document.targetPlan.intentTargets.some(
-      (intent) => intent.side !== OrderSide.Sell || intent.symbol !== position.symbol,
+      (intent) =>
+        intent.side !== (BigInt(position.quantityAtoms) < 0n ? OrderSide.Buy : OrderSide.Sell) ||
+        intent.symbol !== position.symbol,
     )
   )
     return [
@@ -1596,7 +1801,7 @@ const executionMaterialIssues = (document: ExecutionDecisionValidationMaterial):
       issue: 'close limit allowance must bind a close-only limit plan within the intraday risk policy',
     })
   }
-  const requiresLiquidationMarketData = targetExecutionTerms?.executionPurpose !== undefined
+  const requiresLiquidationMarketData = targetExecutionTerms?.executionPurpose === 'forced-close'
   const intentTargetSymbols = document.targetPlan.intentTargets.map(({ symbol }) => symbol).toSorted()
   const plannedTargetSymbols = document.targetPlan.targets.map(({ symbol }) => symbol).toSorted()
   if (usesLiquidationMarketData !== requiresLiquidationMarketData) {
@@ -1784,7 +1989,7 @@ const executionMaterialIssues = (document: ExecutionDecisionValidationMaterial):
             issue: 'dedicated intraday execution pricing must be explicitly quote-only',
           })
         }
-        if (!sameSourceUniverse(decisionMarketData, executionMarketData)) {
+        if (!sameIntradaySource(decisionMarketData, executionMarketData)) {
           issues.push({
             path: ['bindings', 'executionMarketData', 'universe'],
             issue: 'intraday decision and execution pricing evidence must share one immutable source universe',
@@ -1857,10 +2062,9 @@ const executionMaterialIssues = (document: ExecutionDecisionValidationMaterial):
   const targets = document.targetPlan.intentTargets
   const riskBlocked = document.riskBlock !== undefined
   const riskCount = document.deltaRisk.length
+  const plannerInput = executionDecisionPlannerInput(document)
   const proposedPositionSequence =
-    document.plannerInput === undefined
-      ? undefined
-      : reconstructProposedPositionSequence(document.plannerInput, document.targetPlan)
+    plannerInput === undefined ? undefined : reconstructProposedPositionSequence(plannerInput, document.targetPlan)
   if (requiresDurableRiskFacts && proposedPositionSequence === undefined) {
     issues.push({
       path: ['deltaRisk', 'facts', 'proposedPositions'],
@@ -1898,8 +2102,21 @@ const executionMaterialIssues = (document: ExecutionDecisionValidationMaterial):
   )
   if (Result.isFailure(floorResult))
     issues.push({ path: ['strategyDecision'], issue: 'profit limits require the exact entry-bound exit plan' })
-  const profitFloors: Readonly<Record<string, bigint>> = Result.isSuccess(floorResult) ? floorResult.success : {}
-  const buyCeilings = protectedEntryBuyPriceCeilings(document.strategyDecision)
+  const profitFloors: Readonly<Record<string, bigint>> = {
+    ...(Result.isSuccess(floorResult) ? floorResult.success : {}),
+    ...protectedEntrySellPriceFloors(document.strategyDecision),
+  }
+  const ceilingResult = jevProfitTargetLimitCeilings(
+    document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5' ? document.strategyDecision : undefined,
+    document.createdAt,
+    document.targetPlan.targets,
+  )
+  if (Result.isFailure(ceilingResult))
+    issues.push({ path: ['strategyDecision'], issue: 'short profit covers require the exact entry-bound exit plan' })
+  const buyCeilings = {
+    ...protectedEntryBuyPriceCeilings(document.strategyDecision),
+    ...(Result.isSuccess(ceilingResult) ? ceilingResult.success : {}),
+  }
   for (const [index, target] of targets.entries()) {
     if (
       target.strategyName !== document.bindings.strategyName ||
@@ -1942,6 +2159,15 @@ const executionMaterialIssues = (document: ExecutionDecisionValidationMaterial):
       issues.push({ path: ['deltaRisk', index], issue: 'must bind the corresponding ordered intent identity' })
     }
     const facts = risk.facts
+    if (
+      (plannerInput?.protectionClose !== undefined || facts?.state.protectionClose !== undefined) &&
+      !canonicalJsonEqualV1(plannerInput?.protectionClose, facts?.state.protectionClose)
+    ) {
+      issues.push({
+        path: ['deltaRisk', index, 'facts', 'state', 'protectionClose'],
+        issue: 'must preserve the same protection release in planning and risk approval',
+      })
+    }
     if (
       facts !== undefined &&
       (isClosePlan
@@ -2086,7 +2312,11 @@ const executionMaterialIssues = (document: ExecutionDecisionValidationMaterial):
     const previousRisk = document.deltaRisk[index - 1]
     const expectedAggregateBuyingPower =
       (previousRisk === undefined ? 0n : BigInt(previousRisk.evaluation.metrics.aggregateBuyingPowerMicros)) +
-      (target.side === OrderSide.Buy ? notional : 0n)
+      (risk.protection?._tag === 'EquityShortBracket'
+        ? (notional * 3n + 1n) / 2n
+        : target.side === OrderSide.Buy
+          ? notional
+          : 0n)
     const expectedOutcome = riskBlocked && index === riskCount - 1 ? RiskOutcome.Blocked : RiskOutcome.Approved
     if (
       risk.evaluation.policyHash !== document.bindings.policyHash ||
@@ -2193,10 +2423,17 @@ export const CycleDecisionDocumentSchema = Schema.Union([
 ])
 export type CycleDecisionDocument = typeof CycleDecisionDocumentSchema.Type
 
-// Only owned, deeply frozen graphs receive this receipt. Copies and stored JSON
-// still cross the full schema boundary; a claimed contentHash never earns reuse.
+export const decisionSourceRows = (document: CycleDecisionDocument | RecordedExecutionDecisionDocument) =>
+  'strategyDecision' in document && isProtectedEntryTarget(document.strategyDecision)
+    ? document.strategyDecision.evidence.observation.rows
+    : 'decisionMarketDataRows' in document
+      ? document.decisionMarketDataRows
+      : undefined
+
+// The bundled constructor worker transfers a validated graph into this owner's heap.
+// Other copies and stored JSON still require full validation; a claimed hash earns no reuse.
 const verifiedCycleDocuments = new WeakMap<object, CycleDecisionDocument>()
-const retainVerifiedCycleDocument = <A extends CycleDecisionDocument>(owned: A): A => {
+export const retainVerifiedCycleDocument = <A extends CycleDecisionDocument>(owned: A): A => {
   const freeze = (value: unknown): void => {
     if (typeof value !== 'object' || value === null || Object.isFrozen(value)) return
     for (const child of Object.values(value)) freeze(child)

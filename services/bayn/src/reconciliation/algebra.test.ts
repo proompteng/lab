@@ -12,6 +12,7 @@ import { canonicalHashV1Result } from '../hash'
 import {
   AccountStatus,
   Authority,
+  DiscrepancyKind,
   IntentState,
   KillState,
   OrderSide,
@@ -34,8 +35,8 @@ import {
   reconciliationAlgebraFailureDetails,
   riskContextFromRow,
   validateReconciliationReadback,
-  verifyAccountingReceipts,
-  verifyAccountingHistory,
+  makeAccountingReceiptVerifier,
+  makeAccountingHistoryVerifier,
   type ReconciliationAlgebraFailure,
   type RiskContextRow,
 } from './algebra'
@@ -196,7 +197,7 @@ const intentRow = {
 
 const comparisonInput = (status: AccountStatus = AccountStatus.Active): Parameters<typeof compareOpeningCash>[0] => {
   const intentProjection = successOf(projectIntentExpectations([intentRow]))
-  const accounting = successOf(verifyAccountingReceipts([prepared], [receipt], { tigerBeetle }))
+  const accounting = successOf(makeAccountingReceiptVerifier({ tigerBeetle })([prepared], [receipt]))
   const durableFills = [
     {
       fillId: fill.fillId,
@@ -392,6 +393,56 @@ describe('PostgreSQL reconciliation algebra', () => {
     expect(exact.accountingHash).not.toBe(missing.accountingHash)
   })
 
+  test('keeps fee cash discrepant until a later account observation reflects the same fees', () => {
+    const input = comparisonInput()
+    const beforeFees = successOf(compareOpeningCash(input))
+    expect(beforeFees.comparison.discrepancies).toEqual([])
+    const fees = ['-10000', '-5720000'].map((netAmountMicros, index) => ({
+      accountId,
+      activityId: `delayed-fee-${index}`,
+      date: '2026-07-22',
+      netAmountMicros,
+    }))
+    const compareObservation = (cashMicros: string, at: string) => {
+      const cashChange = BigInt(cashMicros) - BigInt(input.snapshot.account.cashMicros)
+      const equityMicros = (BigInt(input.snapshot.account.equityMicros) + cashChange).toString()
+      return successOf(
+        compareOpeningCash({
+          ...input,
+          fees: fees.map((fee) => ({ ...fee })),
+          brokerFeeCashDeltaMicros: '-5730000',
+          snapshot: {
+            ...input.snapshot,
+            account: { ...input.snapshot.account, cashMicros, equityMicros, observedAt: at },
+            valuation: { ...input.snapshot.valuation, cashMicros, equityMicros, asOf: at },
+            reconciledAt: at,
+          },
+        }),
+      )
+    }
+    const unchangedCash = input.snapshot.account.cashMicros
+    const arrival = compareObservation(unchangedCash, '2026-07-22T15:31:00.000Z')
+    expect(arrival.comparison.metrics.cashDifferenceMicros).toBe('5730000')
+    expect(arrival.comparison.discrepancies.map((item) => item.kind)).toEqual([DiscrepancyKind.Cash])
+    expect(arrival.accountingHash).not.toBe(beforeFees.accountingHash)
+
+    const repeated = compareObservation(unchangedCash, '2026-07-22T15:32:00.000Z')
+    expect(repeated.comparison.metrics.cashDifferenceMicros).toBe('5730000')
+    expect(repeated.comparison.discrepancies.map((item) => item.kind)).toEqual([DiscrepancyKind.Cash])
+    expect(repeated.accountingHash).toBe(arrival.accountingHash)
+
+    const debitedCash = (BigInt(unchangedCash) - 5730000n).toString()
+    const settled = compareObservation(debitedCash, '2026-07-22T15:33:00.000Z')
+    expect(settled.comparison.metrics.cashDifferenceMicros).toBe('0')
+    expect(settled.comparison.discrepancies).toEqual([])
+    expect(settled.accountingHash).toBe(arrival.accountingHash)
+
+    const shortDebit = compareObservation((BigInt(debitedCash) + 10000n).toString(), '2026-07-22T15:33:00.000Z')
+    expect(shortDebit.comparison.metrics.cashDifferenceMicros).toBe('10000')
+    expect(shortDebit.comparison.discrepancies.map((item) => item.kind)).toEqual([DiscrepancyKind.Cash])
+    expect(shortDebit.accountingHash).toBe(arrival.accountingHash)
+  })
+
   test('rejects fee history that predates the opening cash baseline', () => {
     const input = comparisonInput()
     const result = compareOpeningCash({
@@ -476,7 +527,8 @@ describe('PostgreSQL reconciliation algebra', () => {
   })
 
   test('verifies ledger plans, receipt material, and exact accounting bindings', () => {
-    const verification = successOf(verifyAccountingReceipts([prepared], [receipt], { tigerBeetle }))
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
+    const verification = successOf(verify([prepared], [receipt]))
 
     expect(verification.plans).toEqual([prepared.ledger])
     expect(verification.exactReceipts.get(prepared.transaction.brokerEventId)).toBe(true)
@@ -485,22 +537,37 @@ describe('PostgreSQL reconciliation algebra', () => {
       receipt.contentHash,
     )
 
-    const inexact = successOf(
-      verifyAccountingReceipts([prepared], [{ ...receipt, contentHash: hash('wrong-receipt-content') }], {
-        tigerBeetle,
-      }),
-    )
+    const inexact = successOf(verify([prepared], [{ ...receipt, contentHash: hash('wrong-receipt-content') }]))
     expect(inexact.exactReceipts.get(prepared.transaction.brokerEventId)).toBe(false)
   })
 
+  test('rejects a changed receipt whose previous hash was verified', () => {
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
+    const accounting = {
+      ...prepared,
+      ledger: { ...prepared.ledger, accounts: prepared.ledger.accounts.map((account) => ({ ...account })) },
+    }
+    const changed = { ...receipt, accountIds: [...receipt.accountIds] }
+    const brokerEventId = accounting.transaction.brokerEventId
+    const firstAccount = accounting.ledger.accounts[0]
+    if (firstAccount === undefined) throw new Error('The fixture must include a ledger account')
+    expect(successOf(verify([accounting], [changed])).exactReceipts.get(brokerEventId)).toBe(true)
+
+    firstAccount.id += 1n
+    changed.accountIds[0] = firstAccount.id.toString()
+    expect(successOf(verify([accounting], [changed])).exactReceipts.get(brokerEventId)).toBe(false)
+    expect(successOf(verify([accounting], [])).exactReceipts.get(brokerEventId)).toBe(false)
+  })
+
   test('rejects duplicate receipt broker events before ledger planning', () => {
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
     const conflictingReceipt: AccountingReceipt = {
       ...receipt,
       receiptId: hash('duplicate-receipt'),
       contentHash: hash('conflicting-receipt-content'),
     }
     const duplicateReceipts = [conflictingReceipt, receipt]
-    const failure = failureOf(verifyAccountingReceipts([prepared], duplicateReceipts, { tigerBeetle }))
+    const failure = failureOf(verify([prepared], duplicateReceipts))
 
     expect(failure).toEqual({
       _tag: 'DuplicateReceiptBrokerEvent',
@@ -508,10 +575,9 @@ describe('PostgreSQL reconciliation algebra', () => {
     })
     expect(
       failureOf(
-        verifyAccountingReceipts(
+        verify(
           [{ ...prepared, transaction: { ...prepared.transaction, contentHash: hash('invalid-transaction-content') } }],
           duplicateReceipts,
-          { tigerBeetle },
         ),
       ),
     ).toEqual(failure)
@@ -524,13 +590,22 @@ describe('PostgreSQL reconciliation algebra', () => {
 
   test('verifies fill economics and the stored transaction once before receipt verification', () => {
     const source = { transaction: prepared.transaction, fill, prior: { quantityAtoms: '0', costMicros: '0' } }
-    expect(successOf(verifyAccountingHistory([source], tigerBeetle.ledger))).toEqual([prepared])
+    const verify = makeAccountingHistoryVerifier(tigerBeetle.ledger)
+    expect(successOf(verify([source]))).toEqual([prepared])
+    const { contentHash: _contentHash, ...changedMaterial } = { ...prepared.transaction, feeMicros: '1' }
     for (const changed of [
       { ...source, transaction: { ...prepared.transaction, contentHash: hash('invalid-transaction-content') } },
       { ...source, fill: { ...fill, quantityAtoms: '2000000000' } },
       { ...source, transaction: { ...prepared.transaction, ledgerPlanHash: hash('changed-ledger') } },
+      {
+        ...source,
+        transaction: {
+          ...changedMaterial,
+          contentHash: Result.getOrThrow(canonicalHashV1Result(changedMaterial)),
+        },
+      },
     ]) {
-      const failure = failureOf(verifyAccountingHistory([changed], tigerBeetle.ledger))
+      const failure = failureOf(verify([changed]))
       expect(failure).toEqual({
         _tag: 'AccountingTransactionMismatch',
         transactionId: prepared.transaction.transactionId,
@@ -538,6 +613,40 @@ describe('PostgreSQL reconciliation algebra', () => {
       })
       expect(reconciliationAlgebraFailureDetails(failure).failure).toBe('invariant')
     }
+  })
+
+  test('rejects tampering with every stored transaction field', () => {
+    const verify = makeAccountingHistoryVerifier(tigerBeetle.ledger)
+    for (const [field, value] of Object.entries(prepared.transaction)) {
+      const transaction = { ...prepared.transaction }
+      Object.defineProperty(transaction, field, {
+        value: /^[0-9a-f]{64}$/.test(value) ? hash(`tampered-${field}`) : `${value}-tampered`,
+        enumerable: true,
+      })
+      expect(failureOf(verify([{ transaction, fill, prior: { quantityAtoms: '0', costMicros: '0' } }]))._tag).toBe(
+        'AccountingTransactionMismatch',
+      )
+    }
+  })
+
+  test('retains detached inputs and immutable plans only for the last verified cut', () => {
+    const input = {
+      transaction: { ...prepared.transaction },
+      fill: { ...fill },
+      prior: { quantityAtoms: '0', costMicros: '0' },
+    }
+    const verify = makeAccountingHistoryVerifier(tigerBeetle.ledger)
+    const [first] = successOf(verify([input]))
+    expect(first).toBeDefined()
+    if (first === undefined) throw new Error('expected a verified accounting row')
+    expect(Reflect.set(first.ledger.transfers[0] ?? {}, 'amount', 0n)).toBe(false)
+
+    input.transaction.contentHash = hash('tampered-input')
+    expect(failureOf(verify([input]))._tag).toBe('AccountingTransactionMismatch')
+    const original = { ...input, transaction: prepared.transaction }
+    expect(successOf(verify([original]))[0]).toBe(first)
+    expect(successOf(verify([]))).toEqual([])
+    expect(successOf(verify([original]))[0]).not.toBe(first)
   })
 
   test('compares opening cash and binds the current fee accrual accounting identity', () => {

@@ -6,6 +6,7 @@ import { OperationDeadlineClock } from './operation-timeout'
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import {
   Cause,
+  Chunk,
   Clock,
   Config,
   Data,
@@ -38,9 +39,10 @@ import { momentumReplayProviders, type ReplayInferenceProviders } from './intrad
 import { JevHttpClientLive } from './jev/http'
 import { jevInstructions } from './jev/instructions'
 import { ReplayBrokerFailure } from './intraday-replay/broker'
+import { readEquityExecutionTape } from './intraday-replay/equity-execution-tape'
 
 const usage =
-  'Usage: bayn-backtest --input <backtest.json> --arrivals <source.ndjson.gz> --source-receipt <receipt.json> --source-receipt-sha256 <trusted-hash> --output <new-directory> | --instructions | --help'
+  'Usage: bayn-backtest --input <backtest.json> --arrivals <source.ndjson.gz> --source-receipt <receipt.json> --source-receipt-sha256 <trusted-hash> --output <new-directory> [--equity-execution-tape <tape.ndjson.gz>] | --instructions | --help'
 
 export const measuredReplayProviderLayer = (policy: NativeReplayPolicy, timeoutMs: number) =>
   Layer.unwrap(
@@ -57,7 +59,12 @@ export const parseBacktestArgs = (args: readonly string[]) => {
   if (args.length === 1 && args[0] === '--help') return { _tag: 'Help' } as const
   if (args.length === 1 && args[0] === '--instructions') return { _tag: 'Instructions' } as const
   if (
-    args.length === 10 &&
+    (args.length === 10 ||
+      (args.length === 12 &&
+        args[10] === '--equity-execution-tape' &&
+        args[11] !== undefined &&
+        args[11].trim().length > 0 &&
+        !args[11].startsWith('--'))) &&
     args[0] === '--input' &&
     args[2] === '--arrivals' &&
     args[4] === '--source-receipt' &&
@@ -78,6 +85,7 @@ export const parseBacktestArgs = (args: readonly string[]) => {
       sourceReceiptPath: args[5],
       sourceReceiptHash: args[7],
       outputPath: args[9],
+      ...(args[11] === undefined ? {} : { equityExecutionTapePath: args[11] }),
     } as const
   return { _tag: 'Invalid' } as const
 }
@@ -104,6 +112,88 @@ export const compressBacktestPass = (line: string) =>
         cause,
       }),
   })
+
+const passLogEncoding = 'gzip-members-json-lines-order-execution-deltas-v1'
+interface PassWithOrderHistory {
+  readonly brokerState: {
+    readonly orders: readonly {
+      readonly order: { readonly brokerOrderId: string }
+      readonly executions: Chunk.Chunk<unknown>
+    }[]
+  }
+}
+
+export const makeBacktestPassAppender = <E>(append: (bytes: Uint8Array) => Effect.Effect<void, E>) => {
+  const retained = new Map<string, { readonly count: number; readonly last: unknown }>()
+  const record = (pass: PassWithOrderHistory) =>
+    Effect.gen(function* () {
+      const orders = []
+      for (const entry of pass.brokerState.orders) {
+        const { order, executions } = entry
+        const prior = retained.get(order.brokerOrderId)
+        const executionStart = prior?.count ?? 0
+        if (
+          prior !== undefined &&
+          (executions.length < prior.count || Chunk.getUnsafe(executions, prior.count - 1) !== prior.last)
+        ) {
+          return yield* operationalError({
+            component: 'strategy',
+            operation: 'replay-pass',
+            message: `Execution history changed for ${order.brokerOrderId}`,
+          })
+        }
+        orders.push({
+          ...entry,
+          executionStart,
+          executions: Chunk.toReadonlyArray(Chunk.drop(executions, executionStart)),
+        })
+      }
+      const line = yield* Effect.fromResult(
+        canonicalJsonV1Result({
+          ...pass,
+          schemaVersion: 'bayn.backtest-pass.v1',
+          brokerState: { ...pass.brokerState, orders },
+        }),
+      )
+      yield* append(yield* compressBacktestPass(line))
+      for (const { order, executions } of pass.brokerState.orders) {
+        if (executions.length > 0)
+          retained.set(order.brokerOrderId, { count: executions.length, last: Chunk.lastUnsafe(executions) })
+      }
+    }).pipe(
+      Effect.mapError((cause) =>
+        operationalError({
+          component: 'strategy',
+          operation: 'replay-pass',
+          message: 'Cannot retain execution pass',
+          cause,
+        }),
+      ),
+    )
+  const verifyTerminalExecutionCounts = (
+    orders: readonly { readonly order: { readonly brokerOrderId: string }; readonly executionCount: number }[],
+  ) =>
+    Effect.gen(function* () {
+      const expected = new Map(
+        orders.flatMap(({ order, executionCount }) =>
+          executionCount === 0 ? [] : [[order.brokerOrderId, executionCount] as const],
+        ),
+      )
+      for (const [orderId, { count }] of retained) {
+        if (expected.get(orderId) !== count)
+          return yield* new BacktestCommandFailure({
+            message: `Terminal order evidence disagrees with the pass journal for ${orderId}`,
+          })
+        expected.delete(orderId)
+      }
+      if (expected.size !== 0)
+        return yield* new BacktestCommandFailure({
+          message: 'Pass journal is missing terminal order execution evidence',
+        })
+    })
+  return { record, verifyTerminalExecutionCounts }
+}
+
 const main = Effect.scoped(
   Effect.gen(function* () {
     const args = parseBacktestArgs(process.argv.slice(2))
@@ -125,6 +215,19 @@ const main = Effect.scoped(
       validateBacktestSourceReceipt(sourceReceiptText, args.sourceReceiptHash),
     )
     const prepared = yield* Effect.fromResult(prepareBacktest(parsed, sourceReceipt))
+    const tapeReference = prepared.input.equityExecutionTape
+    if ((tapeReference === undefined) !== (args.equityExecutionTapePath === undefined))
+      return yield* new BacktestCommandFailure({
+        message: 'An equity execution tape requires its declared content and file',
+      })
+    const tape =
+      tapeReference === undefined || args.equityExecutionTapePath === undefined
+        ? undefined
+        : yield* readEquityExecutionTape(
+            fs.stream(args.equityExecutionTapePath),
+            tapeReference,
+            prepared.equityExecutionTapeScope,
+          )
     const databaseInput = yield* Config.all({
       postgresUrl: Config.Redacted('BAYN_BACKTEST_POSTGRES_URL'),
       tigerBeetleAddress: Config.String('BAYN_BACKTEST_TIGERBEETLE_ADDRESS'),
@@ -161,24 +264,13 @@ const main = Effect.scoped(
       PersistedCapitalGrantStoreLive,
     ).pipe(Layer.provideMerge(base))
     const deadlineClock = yield* Clock.clockWith(Effect.succeed)
+    const passJournal = makeBacktestPassAppender((bytes) => fs.writeFile(passesPath, bytes, { flag: 'a' }))
     const execute = (liveProviders: ReplayInferenceProviders | null) =>
       runBacktest(
         prepared,
         args.arrivalsPath,
         databases,
-        (pass) =>
-          Effect.fromResult(canonicalJsonV1Result(pass)).pipe(
-            Effect.flatMap(compressBacktestPass),
-            Effect.flatMap((bytes) => fs.writeFile(passesPath, bytes, { flag: 'a' })),
-            Effect.mapError((cause) =>
-              operationalError({
-                component: 'strategy',
-                operation: 'replay-pass',
-                message: 'Cannot retain execution pass',
-                cause,
-              }),
-            ),
-          ),
+        passJournal.record,
         (call) =>
           inferenceWrite.withPermit(
             Effect.fromResult(canonicalJsonV1Result(call)).pipe(
@@ -189,12 +281,13 @@ const main = Effect.scoped(
             ),
           ),
         liveProviders,
+        tape,
       )
     const replay =
-      prepared.input.inference.mode === 'retained-responses' || prepared.input.policy === JevResearchPolicy.Momentum
+      prepared.input.inference.mode === 'retained-responses' || !prepared.requiresInference
         ? execute(null)
         : Effect.gen(function* () {
-            const proxy = yield* Config.NonEmptyString('BAYN_PUBLIC_INFORMATION_PROXY')
+            const proxy = yield* Config.NonEmptyString('BAYN_EGRESS_PROXY')
             return yield* Effect.gen(function* () {
               return yield* execute({ jev: yield* JevClient })
             }).pipe(
@@ -226,6 +319,8 @@ const main = Effect.scoped(
       ),
     )
     yield* Effect.gen(function* () {
+      if (report.schemaVersion === 'bayn.backtest-report.v13')
+        yield* passJournal.verifyTerminalExecutionCounts(report.brokerState.orders)
       const passHash = yield* hashBacktestPassLog(passesPath)
       const { reportHash: _reportHash, ...reportBody } = report
       const material = {
@@ -233,7 +328,7 @@ const main = Effect.scoped(
         executableSha256: sha256(yield* fs.readFile(yield* path.fromFileUrl(new URL(import.meta.url)))),
         passLog: {
           file: 'passes.ndjson.gz',
-          encoding: 'gzip-members-json-lines',
+          encoding: passLogEncoding,
           sha256: passHash,
           records: report.schedule.passCount,
         },

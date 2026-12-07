@@ -22,10 +22,16 @@ import {
 import { measureFullBatchLatency } from './full-batch-latency'
 import { ObligationClass } from './reliability'
 import { registeredSchedule } from './schedule'
-import { SystemSourceCutSchema, type SystemSourceCut } from './source-cut'
+import {
+  RetainedSystemSourceCutSchema as SystemSourceCutSchema,
+  type RetainedSystemSourceCut as SystemSourceCut,
+} from './source-cut'
 import { latencyReplayExecutionModelHash, latencyReplayPolicyMaterial } from './latency-replay'
 import { BacktestInputSchema, prepareBacktest } from '../intraday-replay/backtest'
-import { retainedReplayFixture, retainedReplayCaptureFixture } from '../testing/retained-replay-fixture'
+import {
+  nativeReplayFixture as retainedReplayFixture,
+  retainedReplayCaptureFixture,
+} from '../testing/retained-replay-fixture'
 import { config } from '../testing/runtime-fixtures'
 import { replayTestInstruments } from '../testing/replay-instruments'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -376,6 +382,8 @@ export const nativeLatencyBacktestFixture = (
     runtimeConfigurationHash: registration.obligations.runtimeConfigurationHash,
   }
   const configuration = registration.obligations.configuration
+  if (configuration.schemaVersion !== 'bayn.qualification-runtime.v1')
+    throw new Error('Polling backtest fixture requires a retained polling runtime')
   const input = Schema.decodeUnknownSync(BacktestInputSchema)({
     schemaVersion: 'bayn.backtest.v11',
     policy,

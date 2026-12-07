@@ -5,7 +5,7 @@ public import Bayn.Valuation
 public import Bayn.CashHistory
 public import Bayn.CostAttribution
 public import Bayn.Reliability
-public import Bayn.Qualification
+public import Bayn.Registration
 public import Bayn.Bootstrap
 public import Bayn.Execution
 public import Bayn.NativeOrders
@@ -16,10 +16,15 @@ public import Bayn.InferenceResolution
 public import Bayn.InferenceExpense
 public import Bayn.InferenceHandoff
 public import Bayn.Mutations
+public import Bayn.ReconciliationRecovery
 public import Bayn.DecisionWork
 public import Bayn.ControllerTiming
 public import Bayn.OperationalSafety
 public import Bayn.ConditionalConfidence
+public import Bayn.SequentialConfidence
+public import Bayn.CompoundingKernel
+public import Bayn.ActiveStrategies
+public import Bayn.MetaAllocator
 public import Bayn.TradingScope
 public import Bayn.AccountProtection
 public import Bayn.ReplaySession

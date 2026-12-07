@@ -1,13 +1,15 @@
+import { beginRecordedJevBatch } from '../jev/batch-admission.test-support'
 import { defaultJevProtocolDocument } from '../jev/protocol'
-import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeExecutionRiskPolicy, resolveExecutionRiskPolicy } from '../execution/risk-policy'
+import { BrokerEnvironment } from '../broker/identity'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
 import { registeredReplayInferenceTariff } from './inference-costs'
 import { jevInstructions } from '../jev/instructions'
 import { replayTestInstruments } from '../testing/replay-instruments'
-import { cryptoMarketProfile, equityMarketProfile } from '../jev/markets'
+import { cryptoMarketProfile, currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { ReconciliationStatus } from '../execution/contracts'
 import { expect, test } from 'bun:test'
-import { Effect, FileSystem, Layer, Result, Schema } from 'effect'
+import { Effect, FileSystem, Layer, Result, Schema, Stream } from 'effect'
 import { NodeServices } from '@effect/platform-node'
 import { TestClock } from 'effect/testing'
 import { JevProtocolSchema } from '../jev/protocol'
@@ -18,7 +20,7 @@ import { makeJevTradingSignalBatch } from '../jev/trading-signals'
 import { makeControlEntryObservation } from './control-entry'
 import { createControlPortfolio } from './control-portfolio'
 import { makeControlJevJournal } from './control-jev-journal'
-import { retainedReplayFixture, retainedReplayCaptureFixture } from '../testing/retained-replay-fixture'
+import { currentJevReplayFixture, retainedReplayCaptureFixture } from '../testing/retained-replay-fixture'
 import { config } from '../testing/runtime-fixtures'
 import {
   prepareBacktest as prepareWithCapture,
@@ -26,13 +28,14 @@ import {
   BacktestIssue,
   qualifiesReplayValuation,
   BacktestInputSchema,
+  backtestBrokerEvidenceConfig,
 } from './backtest'
 import {
   bindLatencyReplayInput,
   latencyReplayExecutionModelHash,
   latencyReplayPolicyMaterial,
 } from '../system-assessment/latency-replay'
-import { registrationFixture, testHash } from '../system-assessment/fixtures.test-support'
+import { nativeRegistrationFixture, registrationFixture, testHash } from '../system-assessment/fixtures.test-support'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { jevModel, prepareJevRequest } from '../jev/contract'
 import { prepareObserveStartup } from '../observe-composition/startup'
@@ -43,9 +46,14 @@ import { makeStrategyProtocolHashResult } from '../contracts'
 import { MarketSourcesSchema } from '../market-data/streaming/raw-events'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { nativeReplayPolicyIdentity } from './native-policy'
-import { loadActiveStrategyProtocol } from '../strategy'
+import { loadSharedJevProtocol, isIntradayAlphaRuntime } from '../strategy'
+import { alphaReplayBaselineFixture } from './alpha-replay.test-support'
+import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.test-support'
+import { readEquityExecutionTape } from './equity-execution-tape'
+import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
+import { alpacaRestArrivalNormalization, alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
 const fixture = () => {
-  const source = retainedReplayFixture()
+  const source = currentJevReplayFixture()
   const { verification: _verification, ...build } = config.build
   return {
     schemaVersion: 'bayn.backtest.v11',
@@ -80,7 +88,7 @@ const fixture = () => {
     openingCashMicros: '100000000000',
     fractionalTrading: false,
     calendar: [
-      ...source.input.input.calendar,
+      ...source.calendar,
       { session_open: '0930', session_close: '1600', date: '2026-09-08', open: '09:30', close: '16:00' },
     ],
     assets: equityMarketProfile.universe.map((symbol, index) => ({
@@ -110,6 +118,147 @@ const fixture = () => {
     },
   }
 }
+
+test('original arrival replay binds the historical policy and carries its inherited equity peak', () => {
+  const input = fixture()
+  const protocol = Result.getOrThrow(loadSharedJevProtocol())
+  const accountId = 'historical-paper-account'
+  const policy = {
+    ...Result.getOrThrow(makeExecutionRiskPolicy(accountId, protocol.universe, BrokerEnvironment.Sandbox)),
+    schemaVersion: 'bayn.execution-risk-policy.v5' as const,
+    maxDailyTradedNotionalMicros: null,
+    maxGrossExposureMicros: '100000000000',
+  }
+  const retainedOpeningRisk = {
+    accountId,
+    policyHash: testHash(policy),
+    evidenceSha256: 'e'.repeat(64),
+    observedAt: '2026-09-04T13:29:59.999Z',
+    dayStartEquityMicros: input.openingCashMicros,
+    peakEquityMicros: '107000000000',
+    dailyTradedNotionalMicros: '0',
+  }
+  const source = {
+    ...input.source,
+    transport: 'original-capture',
+    nativeVisiblePartitions: input.source.positions.map(({ topic, partition }) => ({ topic, partition })),
+    deliveryModel: {
+      schemaVersion: 'bayn.original-capture-arrivals.v1',
+      description: 'Frozen fixture',
+      tieBreak: 'availability-receipt-sequence',
+      captureId: '1'.repeat(64),
+      consumerEpoch: 'fixture-epoch',
+      exportManifestHash: '2'.repeat(64),
+      intervalReceiptHash: '3'.repeat(64),
+      finalConsumerSequence: input.source.recordCount,
+    },
+  }
+  const receiptText = JSON.stringify({
+    schemaVersion: 'bayn.original-capture-replay-receipt.v2',
+    recordedAt: new Date(source.coverageEndMs).toISOString(),
+    origin: source.origin,
+    coverageStartMs: source.coverageStartMs,
+    coverageEndMs: source.coverageEndMs,
+    marketSources: source.marketSources,
+    positions: source.positions,
+    nativeVisiblePartitions: source.nativeVisiblePartitions,
+    deliveryModel: source.deliveryModel,
+    sourceDataSha256: source.dataSha256,
+  })
+  const receipt = Result.getOrThrow(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
+  const bound = Result.getOrThrow(prepareWithCapture({ ...input, source, retainedOpeningRisk }, receipt))
+  expect(bound.openingRisk).toEqual({
+    riskPolicyHash: testHash({ ...policy, accountId: bound.identity.accountId }),
+    peakEquityMicros: retainedOpeningRisk.peakEquityMicros,
+  })
+  const rebound = Result.getOrThrow(
+    resolveExecutionRiskPolicy(
+      bound.identity.accountId,
+      protocol.universe,
+      BrokerEnvironment.Sandbox,
+      bound.openingRisk?.riskPolicyHash,
+    ),
+  )
+  expect(rebound).toEqual({ ...policy, accountId: bound.identity.accountId })
+
+  for (const change of [
+    { observedAt: '2026-09-04T13:30:00.001Z' },
+    { dayStartEquityMicros: '1' },
+    { peakEquityMicros: '1' },
+    { dailyTradedNotionalMicros: '1' },
+    { policyHash: 'f'.repeat(64) },
+  ]) {
+    expect(
+      Result.isFailure(
+        prepareWithCapture({ ...input, source, retainedOpeningRisk: { ...retainedOpeningRisk, ...change } }, receipt),
+      ),
+    ).toBe(true)
+  }
+  expect(Result.isFailure(prepareBacktest({ ...input, retainedOpeningRisk }))).toBe(true)
+})
+test.each([JevResearchPolicy.Candidate, JevResearchPolicy.Incumbent])(
+  'explicit %s alpha preparation selects the real engine and no provider capability',
+  (policy) => {
+    const retained = alphaReplayBaselineFixture()
+    const old = fixture()
+    const input = {
+      ...old,
+      schemaVersion: 'bayn.backtest.v12',
+      policy,
+      strategyBinding: retained.binding,
+      alphaBaselineSources: [retained.source],
+      build: {
+        ...old.build,
+        strategyBehaviorHash: retained.binding.strategy.behaviorHash,
+        strategyParameterHash: retained.binding.strategy.parameterHash,
+      },
+    }
+    const prepared = Result.getOrThrow(prepareBacktest(input))
+    expect(isIntradayAlphaRuntime(prepared.strategy)).toBe(true)
+    expect(Result.getOrThrow(canonicalHashV1Result(prepared.strategy.definition.parameters))).toBe(
+      Result.getOrThrow(canonicalHashV1Result(retained.binding.parameters)),
+    )
+    expect(prepared.policyIdentity.protocolHash).toBe(retained.binding.protocolHash)
+    expect(prepared.requiresInference).toBe(false)
+    expect(prepared.input.inference.costs.rates).toEqual([])
+    expect(prepared.alphaBaselineSources).toEqual([retained.source])
+    expect(Result.isFailure(prepareBacktest({ ...input, build: old.build }))).toBe(true)
+    expect(Result.isFailure(prepareBacktest({ ...input, schemaVersion: 'bayn.backtest.v11' }))).toBe(true)
+    expect(Result.isFailure(prepareBacktest({ ...input, alphaBaselineSources: undefined }))).toBe(true)
+    expect(Result.isFailure(prepareBacktest({ ...input, policy: JevResearchPolicy.Momentum }))).toBe(true)
+    const legacy = Result.getOrThrow(prepareBacktest(old))
+    expect(isIntradayAlphaRuntime(legacy.strategy)).toBe(false)
+    expect(legacy.policyIdentity.strategy.parameterSchemaVersion).toBe('bayn.jev.protocol.v44')
+  },
+)
+test('v13 preparation uses its explicit prospective source contract without accepting a v12 source fallback', () => {
+  const retained = preparedReplayAlphaBaselineFixture()
+  const old = fixture()
+  const input = {
+    ...old,
+    schemaVersion: 'bayn.backtest.v13',
+    strategyBinding: retained.binding,
+    alphaBaselinePreparations: [retained.source],
+    build: {
+      ...old.build,
+      strategyBehaviorHash: retained.binding.strategy.behaviorHash,
+      strategyParameterHash: retained.binding.strategy.parameterHash,
+    },
+  }
+  const prepared = Result.getOrThrow(prepareBacktest(input))
+  expect(isIntradayAlphaRuntime(prepared.strategy)).toBe(true)
+  expect(prepared.requiresInference).toBe(false)
+  expect(prepared.input.schemaVersion).toBe('bayn.backtest.v13')
+  expect(prepared.alphaBaselinePreparations).toEqual([retained.source])
+  expect(prepared.alphaBaselineSources).toEqual([])
+  expect(Result.isSuccess(prepareBacktest({ ...input, alphaBaselinePreparations: [] }))).toBe(true)
+  expect(Result.isFailure(prepareBacktest({ ...input, alphaBaselinePreparations: undefined }))).toBe(true)
+  expect(Result.isFailure(prepareBacktest({ ...input, schemaVersion: 'bayn.backtest.v12' }))).toBe(true)
+  expect(Result.isFailure(prepareBacktest({ ...input, build: old.build }))).toBe(true)
+  expect(
+    Result.isFailure(prepareBacktest({ ...input, alphaBaselineSources: [alphaReplayBaselineFixture().source] })),
+  ).toBe(true)
+})
 test('session preparation freezes the unchanged strategy and complete calendar interval', () => {
   const input = fixture()
   const first = Result.getOrThrow(prepareBacktest(input))
@@ -120,10 +269,49 @@ test('session preparation freezes the unchanged strategy and complete calendar i
   expect(first.runId).not.toBe(Result.getOrThrow(prepareBacktest({ ...input, replicate: 'separate-run' })).runId)
 })
 
+test('preparation retains the configured Webull topic only with its independently bound source inventory', () => {
+  const input = fixture()
+  const configured = {
+    ...input.source,
+    marketSources: Schema.decodeUnknownSync(MarketSourcesSchema)(
+      input.source.marketSources.map((source) => ({
+        ...source,
+        topics: { ...source.topics, webullBars: 'synthetic.webull.raw' },
+      })),
+    ),
+  }
+  const source = {
+    ...configured,
+    positions: backtestSourcePartitions(configured).map(
+      ({ topic, partition }) =>
+        input.source.positions.find((position) => position.topic === topic && position.partition === partition) ?? {
+          topic,
+          partition,
+          startOffset: '0',
+          endOffsetExclusive: '0',
+        },
+    ),
+  }
+  const receipt = retainedReplayCaptureFixture(source)
+  const prepared = Result.getOrThrow(prepareWithCapture({ ...input, source }, receipt))
+  expect(prepared.input.source.marketSources[0]?.topics.webullBars).toBe('synthetic.webull.raw')
+  expect(Result.isFailure(prepareWithCapture({ ...input, source }, retainedReplayCaptureFixture(input.source)))).toBe(
+    true,
+  )
+  const changed = {
+    ...source,
+    marketSources: source.marketSources.map((source) => ({
+      ...source,
+      topics: { ...source.topics, webullBars: 'changed' },
+    })),
+  }
+  expect(Result.isFailure(prepareWithCapture({ ...input, source: changed }, receipt))).toBe(true)
+})
+
 test('momentum selects its own source-defined policy without an inference batch identity', () => {
   const input = fixture()
   const identity = Result.getOrThrow(
-    nativeReplayPolicyIdentity(JevResearchPolicy.Momentum, Result.getOrThrow(loadActiveStrategyProtocol())),
+    nativeReplayPolicyIdentity(JevResearchPolicy.Momentum, Result.getOrThrow(loadSharedJevProtocol())),
   )
   const declared = {
     ...input,
@@ -147,7 +335,7 @@ test('ablation replay has its own identity and cannot be selected with candidate
   const input = fixture()
   const candidate = Result.getOrThrow(prepareBacktest(input))
   const ablation = Result.getOrThrow(
-    nativeReplayPolicyIdentity(JevResearchPolicy.Ablation, Result.getOrThrow(loadActiveStrategyProtocol())),
+    nativeReplayPolicyIdentity(JevResearchPolicy.Ablation, Result.getOrThrow(loadSharedJevProtocol())),
   )
   const declared = {
     ...input,
@@ -244,6 +432,8 @@ test('registered latency replay preserves every equity session and the exact can
     calls: [],
   }
   const config = base.obligations.configuration
+  if (config.schemaVersion !== 'bayn.qualification-runtime.v1')
+    throw new Error('Polling backtest fixture requires a retained polling runtime')
   const input = {
     ...original,
     source: {
@@ -317,6 +507,26 @@ test('registered latency replay preserves every equity session and the exact can
     ),
   }
   const windows = Result.getOrThrow(bindLatencyReplayInput(input, registration, identity))
+  const { schemaVersion: _version, cyclePollIntervalMs: _poll, ...streamingFields } = config
+  const streaming = bindLatencyReplayInput(
+    input,
+    {
+      ...registration,
+      obligations: {
+        ...registration.obligations,
+        configuration: {
+          ...streamingFields,
+          schemaVersion: 'bayn.qualification-runtime.v2',
+          decisionTrigger: 'streaming',
+        },
+      },
+    },
+    identity,
+  )
+  expect(streaming).toMatchObject({
+    _tag: 'Failure',
+    failure: { message: 'Polling latency replay cannot establish a streaming runtime registration' },
+  })
   expect(windows).toEqual(sessions.map((s) => ({ date: s.sessionDate, openAt: s.openAt, closeAt: s.closeAt })))
   expect(windows).toHaveLength(20)
   const tariffBoundary = sessions[10]?.openAt
@@ -412,6 +622,33 @@ test('registered latency replay preserves every equity session and the exact can
     { ...input, calendar: input.calendar.map((day) => ({ ...day, close: '15:00' })) },
   ])
     expect(Result.isFailure(bindLatencyReplayInput(changed, registration, identity))).toBe(true)
+
+  const nativeCalendar = rawCalendar.map((day) => ({ ...day, session_open: '0400', session_close: '2000' }))
+  const native = nativeRegistrationFixture(
+    registration,
+    Result.getOrThrow(normalizeMarketCalendarResult(nativeCalendar, { start: firstDate, end: lastDate })),
+  )
+  const incumbent = native.policies.find((p) => p.policy === JevResearchPolicy.Incumbent)
+  const nativeFirst = native.calendar.sessions[0]
+  const nativeLast = native.calendar.sessions.at(-1)
+  if (incumbent === undefined || nativeFirst === undefined || nativeLast === undefined)
+    throw new Error('Missing independent incumbent or native calendar')
+  const incumbentInput = {
+    ...input,
+    policy: JevResearchPolicy.Incumbent as const,
+    calendar: nativeCalendar,
+    interval: { startAt: nativeFirst.openAt, endAt: nativeLast.closeAt },
+    build: { ...input.build, sourceRevision: incumbent.sourceRevision, imageDigest: `sha256:${incumbent.imageDigest}` },
+  }
+  expect(Result.getOrThrow(bindLatencyReplayInput(incumbentInput, native, identity))).toEqual(
+    native.calendar.sessions.map((s) => ({ date: s.sessionDate, openAt: s.openAt, closeAt: s.closeAt })),
+  )
+  for (const changed of [
+    { ...incumbentInput, calendar: rawCalendar },
+    { ...incumbentInput, build: input.build },
+    { ...incumbentInput, inference: { ...input.inference, costs: { ...input.inference.costs, rates: [] } } },
+  ])
+    expect(Result.isFailure(bindLatencyReplayInput(changed, native, identity))).toBe(true)
 })
 
 test('retained replay binds the recording to its exact source, source revision and policy', () => {
@@ -438,7 +675,11 @@ test('retained replay binds the recording to its exact source, source revision a
       recordingHash: Result.getOrThrow(canonicalHashV1Result(retained)),
     },
   })
-  expect(Result.isSuccess(prepareBacktest(input(recording)))).toBe(true)
+  const candidate = Result.getOrThrow(prepareBacktest(input(recording)))
+  const incumbent = Result.getOrThrow(prepareBacktest({ ...input(recording), policy: JevResearchPolicy.Incumbent }))
+  expect(incumbent.policyIdentity.policy).toBe(JevResearchPolicy.Incumbent)
+  expect(incumbent.strategy.provenance).toEqual(candidate.strategy.provenance)
+  expect(incumbent.runId).not.toBe(candidate.runId)
   for (const field of [
     'sourceManifestHash',
     'sourceRevision',
@@ -490,7 +731,7 @@ test('native backtest binds Jev identity, provider cost assumptions and the unch
   const input = fixture()
   const prepared = Result.getOrThrow(prepareBacktest(input))
   expect(prepared.strategy.provenance.strategy.name).toBe('jev')
-  expect(prepared.protocol.schemaVersion).toBe('bayn.jev.protocol.v40')
+  expect(prepared.protocol.schemaVersion).toBe('bayn.jev.protocol.v44')
   expect(prepared.protocol.model).toBe(jevModel)
   expect(prepared.input.inference.inputDefinition).toBe(prepared.protocol.inputDefinition)
   expect(prepared.runtimeBuild).toMatchObject(input.build)
@@ -611,6 +852,38 @@ test('session preparation rejects changed strategy, partial hours, unknown calen
       }),
     ),
   ).toBe(true)
+})
+
+test('native short replay requires an explicit frozen account observation and preserves counterfactual timing', () => {
+  const input = fixture()
+  const enabled = {
+    shortingEnabled: true,
+    noShorting: false,
+    observedAt: '2026-09-04T13:29:00.000Z',
+    sourceHash: 'f'.repeat(64),
+    policy: 'retained-as-of-session' as const,
+  }
+  const configFor = (value: unknown) =>
+    Result.getOrThrow(backtestBrokerEvidenceConfig(Result.getOrThrow(prepareBacktest(value))))
+  expect(configFor(input).shortingEnabled).toBeUndefined()
+  expect(configFor({ ...input, equityShortAccount: enabled }).shortingEnabled).toBe(true)
+  expect(configFor({ ...input, equityShortAccount: { ...enabled, noShorting: true } }).shortingEnabled).toBe(false)
+  expect(configFor({ ...input, equityShortAccount: { ...enabled, shortingEnabled: false } }).shortingEnabled).toBe(
+    false,
+  )
+  const future = { ...enabled, observedAt: '2026-11-14T18:00:00.000Z' }
+  expect(Result.isFailure(prepareBacktest({ ...input, equityShortAccount: future }))).toBe(true)
+  const counterfactual = {
+    ...input,
+    equityShortAccount: { ...future, policy: 'counterfactual-current-account-eligibility' },
+  }
+  expect(configFor(counterfactual).shortingEnabled).toBe(true)
+  expect(Result.getOrThrow(prepareBacktest(counterfactual)).input.equityShortAccount?.policy).toBe(
+    'counterfactual-current-account-eligibility',
+  )
+  expect(Result.getOrThrow(prepareBacktest(counterfactual)).runId).not.toBe(
+    Result.getOrThrow(prepareBacktest({ ...input, equityShortAccount: enabled })).runId,
+  )
 })
 
 test('independently pinned full-session coverage permits quiet opening and closing intervals', () => {
@@ -739,6 +1012,80 @@ test('normalized asset attributes determine identity independent of response rep
 })
 
 const prepareBacktest = (input: unknown) => prepareWithCapture(input, retainedReplayCaptureFixture(fixture().source))
+
+test('REST replay binds the SIP execution tape to acquired equities without changing the strategy universe', async () => {
+  const base = fixture()
+  const acquiredSymbols = ['AAPL', 'AMZN']
+  const source = {
+    ...base.source,
+    transport: 'alpaca-rest' as const,
+    positions: base.source.positions.filter(({ partition }) => partition === 0),
+  }
+  const receiptText = JSON.stringify({
+    schemaVersion: alpacaRestReplayReceiptVersion,
+    recordedAt: new Date(source.coverageEndMs + 1).toISOString(),
+    origin: source.origin,
+    datasetId: testHash('a'),
+    acquiredSymbols,
+    unacquiredSymbols: source.marketSources.flatMap(({ symbols }) =>
+      symbols.filter((symbol) => !acquiredSymbols.includes(symbol)),
+    ),
+    rawChunkHashes: [testHash('b')],
+    featureReceiptHash: testHash('c'),
+    sourceDataSha256: source.dataSha256,
+    normalization: alpacaRestArrivalNormalization,
+    coordinates: 'virtual-topic-partition-zero-offset-order',
+    originalStreamAvailability: 'NOT_OBSERVED',
+    coverageStartMs: source.coverageStartMs,
+    coverageEndMs: source.coverageEndMs,
+    marketSources: source.marketSources,
+    positions: source.positions,
+  })
+  const receipt = Result.getOrThrow(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
+  const tape = (symbols: readonly string[]) =>
+    equityExecutionTapeFixture(
+      base.interval,
+      symbols.map((symbol) => ({
+        kind: 'quote',
+        at: base.interval.startAt,
+        symbol,
+        bid: 100,
+        ask: 100.01,
+        bidSize: 100,
+        askSize: 100,
+      })),
+    )
+  const sample = tape(acquiredSymbols)
+  const prepared = Result.getOrThrow(
+    prepareWithCapture({ ...base, source, equityExecutionTape: sample.reference }, receipt),
+  )
+  const scope = prepared.equityExecutionTapeScope
+  expect(scope.universeSymbolHash).toBe(equityMarketProfile.universeSymbolHash)
+  const decoded = await Effect.runPromise(readEquityExecutionTape(Stream.make(sample.bytes), sample.reference, scope))
+  expect(decoded.symbols).toEqual(acquiredSymbols)
+  expect(decoded.quoteAt('NVDA', prepared.openMs, null)).toBeUndefined()
+
+  for (const symbols of [['AAPL'], ['AAPL', 'AMZN', 'NVDA']]) {
+    const changed = tape(symbols)
+    expect(
+      Result.isFailure(
+        await Effect.runPromise(
+          Effect.result(readEquityExecutionTape(Stream.make(changed.bytes), changed.reference, scope)),
+        ),
+      ),
+    ).toBe(true)
+  }
+  const captured = Result.getOrThrow(prepareBacktest(base))
+  expect(
+    Result.isFailure(
+      await Effect.runPromise(
+        Effect.result(
+          readEquityExecutionTape(Stream.make(sample.bytes), sample.reference, captured.equityExecutionTapeScope),
+        ),
+      ),
+    ),
+  ).toBe(true)
+})
 
 test('one backtest advances continuously across weekends and normalizes its broker calendar', () => {
   const base = fixture()
@@ -908,6 +1255,13 @@ test('stale held-position marks do not qualify replay economics', () => {
   expect(qualifiesReplayValuation({ ...valuation, marks: [mark] })).toBe(true)
   expect(qualifiesReplayValuation({ ...valuation, marks: [{ ...mark, staleForExecution: true }] })).toBe(false)
   expect(qualifiesReplayValuation({ ...valuation, marks: [{ ...mark, bidLiquidityAvailable: false }] })).toBe(false)
+  expect(qualifiesReplayValuation({ ...valuation, marks: [{ ...mark, coverLiquidityAvailable: false }] })).toBe(false)
+  expect(
+    qualifiesReplayValuation({
+      ...valuation,
+      marks: [{ ...mark, bidLiquidityAvailable: false, coverLiquidityAvailable: true }],
+    }),
+  ).toBe(true)
 })
 
 test('prepared replay preserves the strict native protocol independently of the equity source profile', () => {
@@ -947,7 +1301,8 @@ test('prepared replay admits a native control batch before any provider dispatch
       const directory = `${yield* fs.makeTempDirectoryScoped()}/journal`
       const journal = yield* makeControlJevJournal(directory, prepared.runId)
       yield* TestClock.setTime(Date.parse(observation.payload.observedAt))
-      const admitted = yield* journal.batches.begin(plan, observation.payload)
+      const admitted = yield* beginRecordedJevBatch(journal.batches, plan, observation.payload)
+      if (admitted.dispatches === null) throw new Error('Offline replay must retain in-process dispatch rights')
       expect(admitted.dispatches.length).toBeGreaterThan(0)
       for (const dispatch of admitted.dispatches)
         expect(yield* fs.exists(`${directory}/request-${dispatch.request.requestId}.json`)).toBeTrue()

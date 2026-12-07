@@ -15,6 +15,7 @@ import {
   HttpStatus,
   MutationEventType,
   Sequence,
+  type ExpiredEntryCancellationFacts,
   type MutationAuthoritySnapshot,
   type MutationEvent,
   type MutationIntentSnapshot,
@@ -53,7 +54,27 @@ const AuthorityRows = Schema.Array(
     generation_account_id: Schema.NullOr(NonEmptyString),
     generation_maximum: Schema.NullOr(Schema.Enum(Authority)),
     kill_state: Schema.Enum(KillState),
+    reason: Schema.NullOr(Schema.String),
     maximum: Schema.Enum(Authority),
+  }),
+)
+
+const ExpiredEntryCancellationRows = Schema.Array(
+  Schema.Struct({
+    account_id: NonEmptyString,
+    authority_generation_hash: Sha256,
+    authority_version: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
+    maximum: Schema.Enum(Authority),
+    effective: Schema.Enum(Authority),
+    kill_state: Schema.Enum(KillState),
+    reason: Schema.NullOr(NonEmptyString),
+    intent_id: Sha256,
+    intent_authority_generation_hash: Sha256,
+    client_order_id: NonEmptyString,
+    side: Schema.Enum(OrderSide),
+    protection_tag: Schema.NullOr(Schema.String),
+    broker_order_id: NonEmptyString,
+    admitted_at: UtcInstant,
   }),
 )
 
@@ -82,16 +103,15 @@ const OutcomeIntentRows = Schema.Array(
     terminal_outcome: Schema.NullOr(Schema.Enum(TerminalOutcome)),
   }),
 )
-const AcknowledgedRows = Schema.Array(Schema.Struct({ acknowledged: Schema.Boolean }))
 
 const decodeStoredEventRows = Schema.decodeUnknownResult(StoredEventRows, strictParseOptions)
 const decodeAuthorityRows = Schema.decodeUnknownResult(AuthorityRows, strictParseOptions)
 const decodeIntentRows = Schema.decodeUnknownResult(IntentRows, strictParseOptions)
+const decodeExpiredEntryCancellationRows = Schema.decodeUnknownResult(ExpiredEntryCancellationRows, strictParseOptions)
 const decodeUnresolvedRows = Schema.decodeUnknownResult(UnresolvedRows, strictParseOptions)
 const decodeEventIdRows = Schema.decodeUnknownResult(EventIdRows, strictParseOptions)
 const decodeIntentIdRows = Schema.decodeUnknownResult(IntentIdRows, strictParseOptions)
 const decodeOutcomeIntentRows = Schema.decodeUnknownResult(OutcomeIntentRows, strictParseOptions)
-const decodeAcknowledgedRows = Schema.decodeUnknownResult(AcknowledgedRows, strictParseOptions)
 const decodeIntentIdResult = Schema.decodeUnknownResult(Sha256)
 
 const toEvent = (row: (typeof StoredEventRows.Type)[number]): MutationEvent => ({
@@ -147,9 +167,45 @@ export const decodeAuthoritySnapshot = (
             maximum: authority.maximum,
             effective: authority.effective,
             killState: authority.kill_state,
+            ...(authority.reason === null ? {} : { reason: authority.reason }),
             generationHash: authority.generation_hash,
             generationMaximum: authority.generation_maximum,
             generationAccountId: authority.generation_account_id,
+          }
+    },
+  )
+
+export const decodeExpiredEntryCancellationFacts = (
+  rows: unknown,
+): Result.Result<ExpiredEntryCancellationFacts | undefined, MutationStoreError> =>
+  Result.map(
+    Result.mapError(decodeExpiredEntryCancellationRows(rows), (cause) =>
+      storeError({
+        operation: 'begin-cancel',
+        failure: 'decode',
+        message: 'expired entry cancellation admission snapshot failed decoding',
+        cause,
+      }),
+    ),
+    (decoded) => {
+      const row = decoded[0]
+      return row === undefined
+        ? undefined
+        : {
+            accountId: row.account_id,
+            authorityGenerationHash: row.authority_generation_hash,
+            authorityVersion: Number(row.authority_version),
+            maximum: row.maximum,
+            effective: row.effective,
+            killState: row.kill_state,
+            ...(row.reason === null ? {} : { reason: row.reason }),
+            intentId: row.intent_id,
+            intentAuthorityGenerationHash: row.intent_authority_generation_hash,
+            clientOrderId: row.client_order_id,
+            side: row.side,
+            protectionTag: row.protection_tag,
+            brokerOrderId: row.broker_order_id,
+            admittedAt: row.admitted_at,
           }
     },
   )
@@ -238,20 +294,4 @@ export const decodeOutcomeIntentSnapshot = (
             terminalOutcome: intent.terminal_outcome,
           }
     },
-  )
-
-export const decodeAcknowledged = (
-  operation: OutcomeStoreOperation,
-  rows: unknown,
-): Result.Result<boolean | undefined, MutationStoreError> =>
-  Result.map(
-    Result.mapError(decodeAcknowledgedRows(rows), (cause) =>
-      storeError({
-        operation,
-        failure: 'decode',
-        message: 'acknowledged submit recovery result failed decoding',
-        cause,
-      }),
-    ),
-    (decoded) => decoded[0]?.acknowledged,
   )

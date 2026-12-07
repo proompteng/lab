@@ -279,6 +279,16 @@
               repoRoot = ./.;
               bun = exact.bun;
             };
+            "bayn-research-image" = import ./nix/images/bayn.nix {
+              inherit pkgs lib nodejs repoRevision;
+              repoRoot = ./.;
+              bun = exact.bun;
+              research = true;
+            };
+            "bayn-broker-feed-image" = import ./nix/images/bayn-broker-feed.nix {
+              inherit pkgs lib;
+              repoRoot = ./.;
+            };
             "signal-publisher-image" = import ./nix/images/signal-publisher.nix {
               inherit pkgs lib nodejs repoRevision;
               repoRoot = ./.;
@@ -394,6 +404,24 @@
               ociPush
               inspectOciArchive
               writeOciReleaseContract
+            ];
+            shellHook = ''
+              export LAB_NIX_TOOLCHAIN=1
+            '';
+          };
+
+          devShells.bayn-replay = pkgs.mkShell {
+            packages = [
+              pkgs.nixVersions.nix_2_28
+              nodejs
+              exact.bun
+              pkgs.python312
+              pkgs.git
+              pkgs.docker-client
+              pkgs.docker-buildx
+              pkgs.go-containerregistry
+              pkgs.gnutar
+              pkgs.coreutils
             ];
             shellHook = ''
               export LAB_NIX_TOOLCHAIN=1

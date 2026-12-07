@@ -12,7 +12,6 @@ const ENV_KEYS = [
   'BUMBA_GITHUB_EVENT_POLL_INTERVAL_MS',
   'BUMBA_GITHUB_EVENT_BATCH_SIZE',
   'BUMBA_GITHUB_EVENT_MAX_DISPATCH_EVENTS_PER_TICK',
-  'BUMBA_GITHUB_EVENT_MAX_FILE_TARGETS',
   'BUMBA_GITHUB_EVENT_MAX_DISPATCH_FAILURES',
   'BUMBA_GITHUB_EVENT_NONTERMINAL_STALE_MS',
   'BUMBA_ATLAS_DEFAULT_REF',
@@ -66,7 +65,7 @@ test('extractEventFilePaths returns sorted, deduped, indexable paths', () => {
   expect(paths).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/z.ts'])
 })
 
-test('extractEventFilePaths retains every target for batched dispatch', () => {
+test('extractEventFilePaths retains every changed path for merge-note metadata', () => {
   const payload = {
     commits: [
       {
@@ -85,7 +84,6 @@ const eventConsumerConfig = (overrides: Record<string, unknown> = {}) =>
     pollIntervalMs: 10_000,
     batchSize: 20,
     maxDispatchEventsPerTick: 2,
-    maxEventFileTargets: 200,
     maxDispatchFailures: 6,
     nonterminalIngestionStaleMs: 12 * 60 * 60 * 1000,
     taskQueue: 'bumba',
@@ -314,7 +312,7 @@ test('publishMainMergeMemoryNote saves Flamingo-generated knowledge through the 
 
 test('generateMainMergeMemoryNote asks Flamingo for structured durable knowledge', async () => {
   process.env.OPENAI_API_BASE_URL = 'http://flamingo.test/v1'
-  process.env.OPENAI_COMPLETION_MODEL = 'qwen38-flamingo'
+  process.env.OPENAI_COMPLETION_MODEL = 'qwen38-flash-next-flamingo'
   let requestBody: Record<string, unknown> | undefined
   globalThis.fetch = (async (_input: URL | RequestInfo, init?: RequestInit) => {
     requestBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
@@ -366,7 +364,7 @@ test('generateMainMergeMemoryNote asks Flamingo for structured durable knowledge
     tags: ['bumba', 'temporal', 'event-consumer'],
   })
   expect(requestBody).toMatchObject({
-    model: 'qwen38-flamingo',
+    model: 'qwen38-flash-next-flamingo',
     stream: false,
     temperature: 0.1,
     top_p: 0.8,
@@ -389,9 +387,9 @@ test('generateMainMergeMemoryNote asks Flamingo for structured durable knowledge
   )
 })
 
-test('generateMainMergeMemoryNote omits unsupported Astra sampling parameters', async () => {
+test('generateMainMergeMemoryNote omits unsupported GPT-6.2 Sol sampling parameters', async () => {
   process.env.OPENAI_API_BASE_URL = 'https://api.openai.com/v1'
-  process.env.OPENAI_COMPLETION_MODEL = 'gpt-6-astra'
+  process.env.OPENAI_COMPLETION_MODEL = 'gpt-6.2-sol'
   process.env.BUMBA_MERGE_NOTE_REASONING_EFFORT = 'minimal'
   let requestBody: Record<string, unknown> | undefined
   globalThis.fetch = (async (_input: URL | RequestInfo, init?: RequestInit) => {
@@ -403,9 +401,9 @@ test('generateMainMergeMemoryNote omits unsupported Astra sampling parameters', 
             content: JSON.stringify({
               decision: 'save',
               reason: 'The merge establishes a durable completion invariant.',
-              summary: 'Astra merge notes omit unsupported sampling controls.',
-              content: 'The event consumer normalizes legacy reasoning settings for Astra.',
-              tags: ['bumba', 'gpt-6-astra'],
+              summary: 'GPT-6.2 Sol merge notes omit unsupported sampling controls.',
+              content: 'The event consumer normalizes legacy reasoning settings for GPT-6.2 Sol.',
+              tags: ['bumba', 'gpt-6.2-sol'],
             }),
           },
         },
@@ -429,7 +427,7 @@ test('generateMainMergeMemoryNote omits unsupported Astra sampling parameters', 
 
   expect(note.decision).toBe('save')
   expect(requestBody).toMatchObject({
-    model: 'gpt-6-astra',
+    model: 'gpt-6.2-sol',
     stream: false,
     reasoning_effort: 'low',
     response_format: { type: 'json_object' },
@@ -660,7 +658,6 @@ test('resolveConsumerConfig reads environment overrides', () => {
   process.env.BUMBA_GITHUB_EVENT_POLL_INTERVAL_MS = '2500'
   process.env.BUMBA_GITHUB_EVENT_BATCH_SIZE = '11'
   process.env.BUMBA_GITHUB_EVENT_MAX_DISPATCH_EVENTS_PER_TICK = '2'
-  process.env.BUMBA_GITHUB_EVENT_MAX_FILE_TARGETS = '55'
   process.env.BUMBA_GITHUB_EVENT_MAX_DISPATCH_FAILURES = '3'
   process.env.BUMBA_GITHUB_EVENT_NONTERMINAL_STALE_MS = '600000'
   process.env.TEMPORAL_TASK_QUEUE = 'jangar'
@@ -672,7 +669,6 @@ test('resolveConsumerConfig reads environment overrides', () => {
   expect(config.pollIntervalMs).toBe(2500)
   expect(config.batchSize).toBe(11)
   expect(config.maxDispatchEventsPerTick).toBe(2)
-  expect(config.maxEventFileTargets).toBe(55)
   expect(config.maxDispatchFailures).toBe(3)
   expect(config.nonterminalIngestionStaleMs).toBe(600000)
   expect(config.taskQueue).toBe('jangar')
@@ -731,7 +727,6 @@ test('runEventConsumerTick serializes reconciliation per repository while allowi
       pollIntervalMs: 10_000,
       batchSize: events.length,
       maxDispatchEventsPerTick: 1,
-      maxEventFileTargets: 200,
       maxDispatchFailures: 6,
       nonterminalIngestionStaleMs: 12 * 60 * 60 * 1000,
       taskQueue: 'bumba',
@@ -807,7 +802,6 @@ test('runEventConsumerTick blocks later events behind an already-started reposit
       pollIntervalMs: 10_000,
       batchSize: events.length,
       maxDispatchEventsPerTick: 1,
-      maxEventFileTargets: 200,
       maxDispatchFailures: 6,
       nonterminalIngestionStaleMs: 12 * 60 * 60 * 1000,
       taskQueue: 'bumba',

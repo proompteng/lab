@@ -1,6 +1,9 @@
-import { Context, Data, Effect, Schema } from 'effect'
+import { Context, Data, Effect, Result, Schema } from 'effect'
+import { getNextSnapshot, initialTransition, setup } from 'xstate'
 
-import { NonNegativeIntegerSchema, Sha256Schema, UtcInstantSchema } from '../schemas'
+import { canonicalHashV1Result } from '../hash'
+
+import { IsoDateSchema, NonNegativeIntegerSchema, Sha256Schema, UtcInstantSchema } from '../schemas'
 import { RetainedAutonomousCyclePassObservationSchema } from '../cycle/runner/pass-observation'
 import { ExecutionControllerKeySchema } from './controller-key'
 
@@ -12,6 +15,13 @@ export enum ExecutionControllerOutcome {
   Waiting = 'Waiting',
 }
 
+export const ExpectedExecutionSessionSchema = Schema.Struct({
+  date: IsoDateSchema,
+  submissionOpenAt: UtcInstantSchema,
+  firstObservationAt: UtcInstantSchema,
+  submissionCutoffAt: UtcInstantSchema,
+})
+
 const ExecutionControllerStatusBase = {
   schemaVersion: Schema.Literal(1),
   controllerKey: ExecutionControllerKeySchema,
@@ -19,6 +29,7 @@ const ExecutionControllerStatusBase = {
   active: Schema.Boolean,
   epoch: ControllerCounterSchema,
   nextSequence: ControllerCounterSchema,
+  expectedSession: Schema.optionalKey(ExpectedExecutionSessionSchema),
 } as const
 
 const ExecutionControllerStatusWithoutCompletionSchema = Schema.Struct(ExecutionControllerStatusBase)
@@ -76,3 +87,92 @@ export class ExecutionControllerStatusStore extends Context.Service<
   ExecutionControllerStatusStore,
   ExecutionControllerStatusStoreShape
 >()('@proompteng/bayn/execution/controller-status/ExecutionControllerStatusStore') {}
+
+const samePass = (
+  left: ExecutionControllerStatusWithCompletion['lastPass'] | undefined,
+  right: ExecutionControllerStatusWithCompletion['lastPass'] | undefined,
+): boolean => {
+  if (left === undefined || right === undefined) return left === right
+  const hashes = [canonicalHashV1Result(left), canonicalHashV1Result(right)] as const
+  return Result.isSuccess(hashes[0]) && Result.isSuccess(hashes[1]) && hashes[0].success === hashes[1].success
+}
+
+const sameStatus = (left: ExecutionControllerStatus, right: ExecutionControllerStatus): boolean =>
+  left.controllerKey === right.controllerKey &&
+  left.planHash === right.planHash &&
+  left.active === right.active &&
+  left.epoch === right.epoch &&
+  left.nextSequence === right.nextSequence &&
+  (executionControllerStatusHasCompletion(left)
+    ? executionControllerStatusHasCompletion(right) &&
+      left.lastSequence === right.lastSequence &&
+      left.lastOutcome === right.lastOutcome &&
+      left.lastReceiptHash === right.lastReceiptHash &&
+      left.completedAt === right.completedAt &&
+      left.nextDueAt === right.nextDueAt &&
+      samePass(left.lastPass, right.lastPass)
+    : !executionControllerStatusHasCompletion(right))
+
+const statusIsNewer = (left: ExecutionControllerStatus, right: ExecutionControllerStatus): boolean =>
+  left.epoch > right.epoch ||
+  (left.epoch === right.epoch &&
+    (left.nextSequence > right.nextSequence ||
+      (left.nextSequence === right.nextSequence && left.active && !right.active)))
+
+type ProjectionEvent =
+  | { readonly type: 'COMMITTED'; readonly status: ExecutionControllerStatus }
+  | {
+      readonly type: 'READ_BACK'
+      readonly stored: ExecutionControllerStatus | null
+      readonly candidate: ExecutionControllerStatus
+    }
+
+export const controllerStatusMachine = setup({
+  types: { events: {} as ProjectionEvent },
+  guards: {
+    missing: ({ event }) => event.type === 'READ_BACK' && event.stored === null,
+    exactReplay: ({ event }) =>
+      event.type === 'READ_BACK' && event.stored !== null && sameStatus(event.stored, event.candidate),
+    superseded: ({ event }) =>
+      event.type === 'READ_BACK' && event.stored !== null && statusIsNewer(event.stored, event.candidate),
+  },
+}).createMachine({
+  id: 'controllerStatus',
+  initial: 'Projecting',
+  states: {
+    Projecting: {
+      on: {
+        COMMITTED: 'Applied',
+        READ_BACK: [
+          { guard: 'missing', target: 'Missing' },
+          { guard: 'exactReplay', target: 'Replayed' },
+          { guard: 'superseded', target: 'Stale' },
+          { target: 'Conflict' },
+        ],
+      },
+    },
+    Applied: { type: 'final' },
+    Replayed: { type: 'final' },
+    Stale: { type: 'final' },
+    Missing: { type: 'final' },
+    Conflict: { type: 'final' },
+  },
+})
+
+export const decideControllerStatusProjection = (
+  event: ProjectionEvent,
+): Result.Result<ExecutionControllerStatusProjection, ExecutionControllerStatusStoreError> => {
+  const state = getNextSnapshot(controllerStatusMachine, initialTransition(controllerStatusMachine)[0], event)
+  if (event.type === 'COMMITTED' && state.matches('Applied'))
+    return Result.succeed({ _tag: 'Applied', status: event.status })
+  if (event.type === 'READ_BACK' && event.stored !== null && (state.value === 'Replayed' || state.value === 'Stale'))
+    return Result.succeed({ _tag: state.value, status: event.stored })
+  return Result.fail(
+    new ExecutionControllerStatusStoreError({
+      operation: 'project',
+      ...(state.matches('Missing')
+        ? { failure: 'invariant', message: 'controller status disappeared after projection' }
+        : { failure: 'conflict', message: 'controller epoch and sequence were reused with different evidence' }),
+    }),
+  )
+}

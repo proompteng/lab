@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Effect } from 'effect'
 
 const watchMock = vi.hoisted(() => vi.fn())
 const buildWatchPathMock = vi.hoisted(() =>
@@ -23,11 +22,7 @@ vi.mock('./kubernetes-watch-client', () => ({
   ) => watchMock(path, query, callback, done),
 }))
 
-import {
-  createResourceWatchStarter,
-  makeResourceWatchService,
-  resetKubectlWatchCompatibilityCacheForTests,
-} from './kube-watch'
+import { createResourceWatchStarter, resetKubectlWatchCompatibilityCacheForTests } from './kube-watch'
 import { clearWatchReliabilityState, getWatchReliabilitySummary } from './control-plane-watch-reliability'
 
 type WatchCall = {
@@ -114,6 +109,8 @@ describe('kube-watch', () => {
 
     await flush()
     const watchCall = getWatchCall()
+    expect(watchCall.path).toBe('/apis/agents.proompteng.ai/v1alpha1/namespaces/agents/agentruns')
+    expect(watchCall.query).toEqual({ allowWatchBookmarks: true })
     watchCall.callback('ADDED', { kind: 'AgentRun' })
     watchCall.callback('BOOKMARK', { kind: 'AgentRun' })
 
@@ -382,28 +379,60 @@ describe('kube-watch', () => {
     })
   })
 
-  it('exposes watch startup as an Effect service operation', async () => {
-    const service = makeResourceWatchService({
-      buildWatchPath: buildWatchPathMock,
-      getKubeConfig: () => ({}) as never,
-      startKubernetesWatch: (_kubeConfig, path, query, callback, done) => watchMock(path, query, callback, done),
+  it('recycles a closed watch without warnings or losing its resource version', async () => {
+    const onError = vi.fn()
+    const onRestart = vi.fn()
+    watchHandle = startResourceWatch({
+      resource: 'agentruns',
+      namespace: 'agents',
+      resourceVersion: '12345',
+      onEvent: vi.fn(),
+      onError,
+      onRestart,
     })
 
-    watchHandle = await Effect.runPromise(
-      service.start({
-        resource: 'agentruns',
-        namespace: 'agents',
-        onEvent: vi.fn(),
-      }),
-    )
     await flush()
+    getWatchCall().done(null)
 
-    expect(watchMock).toHaveBeenCalledWith(
-      '/apis/agents.proompteng.ai/v1alpha1/namespaces/agents/agentruns',
-      { allowWatchBookmarks: true },
-      expect.any(Function),
-      expect.any(Function),
-    )
+    expect(onError).not.toHaveBeenCalled()
+    expect(recordWatchErrorMock).not.toHaveBeenCalled()
+    expect(onRestart).toHaveBeenCalledWith('closed')
+    expect(recordWatchRestartMock).toHaveBeenCalledWith({
+      resource: 'agentruns',
+      namespace: 'agents',
+      reason: 'closed',
+    })
+
+    vi.advanceTimersByTime(2000)
+    await flush()
+    expect(getWatchCall(1).query.resourceVersion).toBe('12345')
+  })
+
+  it('warns and drops an expired resource version reported as a watch error event', async () => {
+    const onError = vi.fn()
+    const onEvent = vi.fn()
+    const onRestart = vi.fn()
+    watchHandle = startResourceWatch({
+      resource: 'agentruns',
+      namespace: 'agents',
+      resourceVersion: '12345',
+      onError,
+      onEvent,
+      onRestart,
+    })
+
+    await flush()
+    const first = getWatchCall()
+    first.callback('ERROR', { kind: 'Status', reason: 'Expired', code: 410, message: 'too old resource version' })
+    first.done(null)
+
+    expect(onEvent).not.toHaveBeenCalled()
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('too old') }))
+    expect(onRestart).toHaveBeenCalledWith('watch_error')
+
+    vi.advanceTimersByTime(2000)
+    await flush()
+    expect(getWatchCall(1).query.resourceVersion).toBeUndefined()
   })
 
   it('restarts from the latest observed resource version after a watch error', async () => {

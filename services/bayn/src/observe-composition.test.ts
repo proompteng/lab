@@ -1,4 +1,33 @@
-import { makeEntryAblationRuntime, type StrategyRuntime } from './strategy'
+import { atTestTime } from './effect-test-support'
+import {
+  cycleStoreFixture,
+  intentStoreFixture,
+  mutationStoreFixture,
+  noProtection,
+  planFixtureIntents,
+  withFixtureCycleStore,
+  withFixtureIntentStore,
+  withFixtureMutationStore,
+} from './testing/execution-stores.test-support'
+import { DecisionConstruction } from './decision-construction'
+import {
+  constructExecutionDecision as buildExecutionDecision,
+  constructObserveShadowDecision as buildObserveShadowDecision,
+} from './shadow-decision'
+import { type StrategyRuntime } from './strategy'
+import {
+  AssetClass,
+  OrderClass,
+  OrderSide as RawOrderSide,
+  OrderStatus as RawOrderStatus,
+  OrderType as RawOrderType,
+  type Order as RawBrokerOrder,
+} from './broker/alpaca/model'
+import { prepareExpiredEntryCancellation } from './observe-composition/mutation-intent-interpreter'
+import { cancellationIdentity, decideRecoverySuccess } from './execution/coordinator-decisions'
+import { recover as recoverMutation } from './execution/coordinator'
+import { makeEntryAblationRuntime } from './intraday-replay/strategy'
+import { buildResearchMutationCycleDecision } from './intraday-replay/decision-builder'
 import { entryAblationStrategyIdentity, makeEntryAblationPolicy } from './jev/entry-ablation-policy'
 import { ExecutionDecisionDocumentSchema } from './shadow-decision-contract'
 import { makeIntradayMomentumDefinition } from './strategy/intraday-momentum/test-support'
@@ -9,8 +38,9 @@ import {
 import { strictParseOptions } from './schemas'
 import { BrokerMutationError, MutationFailure } from './broker/alpaca-mutations/model'
 import { advancePositionProtection } from './observe-composition/position-protection-interpreter'
+import { IntradayAlphaPhase } from './strategy/intraday-alpha/constants'
 import { withProviderSessions } from './testing/market-calendar-fixture'
-import { equityMarketProfile } from './jev/markets'
+import { currentEquityMarketProfile as equityMarketProfile } from './jev/markets'
 import { CandidateObservationStore } from './observe-composition/candidate-observation'
 import { streamingFixtureFromRaw, fixtureStreamingReference } from './testing/streaming-market-fixture'
 import { describe, expect, spyOn, test } from 'bun:test'
@@ -21,7 +51,12 @@ import { TestClock } from 'effect/testing'
 
 import type { AutonomousCyclePassObservation } from './runtime-state'
 import { fixtureProtocol, fixtureRuntime } from './testing/runtime-fixtures'
-import { JevBatchStore } from './jev/batch-evaluation'
+import { JevBatchStore, retainJevBatchPreparation, type JevBatchEvidence } from './jev/batch-evaluation'
+import { JevBatchPlanVersion } from './jev/batch'
+import { JevInferenceWorkStore } from './jev/inference-work'
+import { makeOwnedJevObservation } from './jev/observation'
+import { jevObservationQuery } from './jev/runtime'
+import { prepareJevTradingSignalBatch } from './jev/trading-signals'
 import { JevEvaluationStore } from './jev/evaluation'
 import { JevClient } from './jev/client'
 import { EntryInferenceJournal } from './jev/entry-inference'
@@ -30,8 +65,9 @@ import {
   prepareObserveDecisionReads,
   readObserveDecisionFacts,
 } from './observe-composition/decision-builder'
-import { makeExecutionRiskPolicy } from './execution/risk-policy'
-import { JevPositionStore, JevPurpose } from './jev/portfolio'
+import { makeExecutionRiskPolicy, strategyExecutionRiskPolicy } from './execution/risk-policy'
+import { decodeJevPortfolio, JevPositionStore, JevPurpose } from './jev/portfolio'
+import { JevExitReason, jevMaximumHoldDueAt } from './jev/exit'
 import { nativeJevBatchResult, nativeJevDecisionEvidence } from './jev/native.test-support'
 import { makeJevDefinition } from './jev/decision'
 import { jevBehaviorHash } from './jev/protocol'
@@ -91,7 +127,7 @@ import {
   type FillAccountingStoreShape,
   type ReconciliationStoreShape,
   type ValuationStoreShape,
-} from './db/execution-store'
+} from './db/execution-store/contract'
 import { operationalError, retryableOperationalError } from './errors'
 import { BrokerAccess, makeExecutionAuthority, grantedCapitalAuthority } from './execution/authority'
 import {
@@ -104,6 +140,7 @@ import { type BlockedCycleIntentStoreShape } from './execution/intents/blocked-c
 import {
   MutationEventType,
   MutationStore,
+  MutationStoreError,
   type MutationEvent,
   type MutationStoreShape,
 } from './execution/mutations/model'
@@ -157,7 +194,6 @@ import {
 } from './observe-composition/execution-cycle'
 import { executeMutationIntent } from './observe-composition/mutation-interpreter'
 import {
-  loadStrategyExecutionRiskPolicy,
   makeMutationAutonomousCycleStartup as makeMutationAutonomousCycleStartupProduction,
   makeObserveAutonomousCycleStartup as makeObserveAutonomousCycleStartupProduction,
   prepareObserveStartup,
@@ -203,6 +239,8 @@ import type { IsoDate } from './types'
 const signalDate = '2026-09-03'
 const executionDate = '2026-09-04'
 const accountId = 'paper-account-1'
+const decodeFixtureCycle = Schema.decodeUnknownSync(AutonomousCycleSchema, strictParseOptions)
+
 const generationHash = 'a'.repeat(64)
 const accountingHash = 'b'.repeat(64)
 const reconciledAt = '2026-09-04T16:44:59.000Z'
@@ -217,15 +255,64 @@ const unusedAuthorityStore: AuthorityGenerationStoreShape = {
   readAuthorityGenerationLineage: () => unusedAuthority,
 }
 
-type JevTestServices = JevBatchStore | JevEvaluationStore | JevClient | JevPositionStore | EntryInferenceJournal
+type ExecutionStores = BrokerEventStoreShape &
+  FillAccountingStoreShape &
+  ValuationStoreShape &
+  ReconciliationStoreShape &
+  AuthorityGenerationStoreShape &
+  AuthorityRestrictionStoreShape
+
+const withExecutionStores =
+  (store: ExecutionStores, authority: AuthorityRestrictionStoreShape = store) =>
+  <A, E, R>(program: Effect.Effect<A, E, R>) =>
+    program.pipe(
+      Effect.provideService(BrokerEventStore, store),
+      Effect.provideService(FillAccountingStore, store),
+      Effect.provideService(ValuationStore, store),
+      Effect.provideService(ReconciliationStore, store),
+      Effect.provideService(AuthorityGenerationStore, store),
+      Effect.provideService(AuthorityRestrictionStore, authority),
+    )
+
+const forbiddenReconciliation = () => Effect.die(new Error('This test must not reconcile through the execution stores'))
+const unusedExecutionStores: ExecutionStores = {
+  ...unusedAuthorityStore,
+  completeHistory: forbiddenReconciliation,
+  ingest: forbiddenReconciliation,
+  ingestPositions: forbiddenReconciliation,
+  account: forbiddenReconciliation,
+  value: forbiddenReconciliation,
+  hasAccountBaseline: forbiddenReconciliation,
+  retainCashReporting: forbiddenReconciliation,
+  bindings: forbiddenReconciliation,
+  reconcile: forbiddenReconciliation,
+  restrictAuthority: () => Effect.die(new Error('Unexpected authority restriction')),
+}
+
+const withEmptyCandidateObservations = Effect.provideService(CandidateObservationStore, {
+  record: () => Effect.void,
+  latestJevWindowEnd: () => Effect.succeed(Option.none()),
+})
+
+type JevTestServices =
+  | JevBatchStore
+  | JevEvaluationStore
+  | JevClient
+  | JevPositionStore
+  | EntryInferenceJournal
+  | DecisionConstruction
 
 const provideJevTestServices = <A, E, R>(program: Effect.Effect<A, E, R>) => {
   const unexpected = Effect.die('Composition fixture uses already committed Jev entry evidence')
   return program.pipe(
+    Effect.provideService(DecisionConstruction, {
+      observe: buildObserveShadowDecision,
+      execution: buildExecutionDecision,
+    }),
     Effect.provideService(JevBatchStore, {
       read: () => unexpected,
       pending: () => Effect.succeed([]),
-      begin: (plan) =>
+      begin: ({ plan }) =>
         Clock.currentTimeMillis.pipe(
           Effect.map((now) => ({
             plan,
@@ -279,64 +366,37 @@ const makeObserveAutonomousCycleStartup =
 const makeMutationAutonomousCycleStartup =
   (input: MutationAutonomousCycleInput, owner: RecoveryFirstCycleDriverOwner = ownRecoveryFirstCycleInTestProcess) =>
   (startup: Parameters<ReturnType<typeof makeMutationAutonomousCycleStartupProduction>>[0]) =>
-    makeMutationAutonomousCycleStartupProduction(input)(startup).pipe(
-      Effect.map((driver) => driver.pipe(Effect.flatMap(owner))),
-    )
+    makeMutationAutonomousCycleStartupProduction(
+      input,
+      'Mutation',
+      buildMutationShadowCycleDecision,
+    )(startup).pipe(Effect.map((driver) => driver.pipe(Effect.flatMap(owner))))
 
-test('Restate scheduling never waits past the reconciliation cadence', () => {
-  expect(recoveryFirstCycleNextDelayMs({ pollIntervalMs: 300_000, reconciliationIntervalMs: 30_000 })).toBe(30_000)
-  expect(recoveryFirstCycleNextDelayMs({ pollIntervalMs: 15_000, reconciliationIntervalMs: 30_000 })).toBe(15_000)
+test('recovery receipt bounds retain reconciliation and post-mutation consistency deadlines', () => {
+  expect(recoveryFirstCycleNextDelayMs({ reconciliationIntervalMs: 30_000 })).toBe(30_000)
+  expect(recoveryFirstCycleNextDelayMs({ reconciliationIntervalMs: 30_000, postMutationDelayMs: 1_000 })).toBe(1_000)
 })
 
-test('execution submissions use the cycle entry cutoff and the final close-session cutoff', () => {
-  expect(
-    executionMutationSubmissionAllowed({
-      capability: 'Mutation',
-      phase: 'ENTRY',
-      submissionCutoffAt: '2026-09-04T17:00:00.000Z',
-      observedAt: '2026-09-04T16:59:59.000Z',
-    }),
-  ).toBe(true)
-  expect(
-    executionMutationSubmissionAllowed({
-      capability: 'Mutation',
-      phase: 'ENTRY',
-      submissionCutoffAt: '2026-09-04T17:00:00.000Z',
-      observedAt: '2026-09-04T17:00:00.000Z',
-    }),
-  ).toBe(false)
-  expect(
-    executionMutationSubmissionAllowed({
-      capability: 'Mutation',
-      phase: 'CLOSE',
-      submissionCutoffAt: '2026-09-06T20:00:00.000Z',
-      observedAt: '2026-09-04T17:05:00.000Z',
-    }),
-  ).toBe(true)
-  expect(
-    executionMutationSubmissionAllowed({
-      capability: 'Mutation',
-      phase: 'CLOSE',
-      submissionCutoffAt: '2026-09-06T20:00:00.000Z',
-      observedAt: '2026-09-06T20:00:00.000Z',
-    }),
-  ).toBe(false)
-})
+const entryCutoff = '2026-09-04T17:00:00.000Z'
+const closeCutoff = '2026-09-06T20:00:00.000Z'
+const closeOnlyCutoff = '2026-09-11T20:00:00.000Z'
+const closeOnlyBeforeCutoff = '2026-09-11T19:55:00.000Z'
 
-test('close-only recovery allows only close submissions strictly before the deadline', () => {
-  const boundary = { submissionCutoffAt: '2026-09-11T20:00:00.000Z', observedAt: '2026-09-11T19:55:00.000Z' }
-  expect(executionMutationSubmissionAllowed({ ...boundary, capability: 'CloseOnly', phase: 'ENTRY' })).toBe(false)
-  expect(executionMutationSubmissionAllowed({ ...boundary, capability: 'CloseOnly', phase: 'CLOSE' })).toBe(true)
-  expect(executionMutationSubmissionAllowed({ ...boundary, capability: 'RecoveryOnly', phase: 'CLOSE' })).toBe(false)
-  expect(
-    executionMutationSubmissionAllowed({
-      ...boundary,
-      capability: 'CloseOnly',
-      phase: 'CLOSE',
-      observedAt: boundary.submissionCutoffAt,
-    }),
-  ).toBe(false)
-})
+test.each([
+  ['Mutation', 'ENTRY', entryCutoff, '2026-09-04T16:59:59.000Z', true],
+  ['Mutation', 'ENTRY', entryCutoff, entryCutoff, false],
+  ['Mutation', 'CLOSE', closeCutoff, '2026-09-04T17:05:00.000Z', true],
+  ['Mutation', 'CLOSE', closeCutoff, closeCutoff, false],
+  ['CloseOnly', 'ENTRY', closeOnlyCutoff, closeOnlyBeforeCutoff, false],
+  ['CloseOnly', 'CLOSE', closeOnlyCutoff, closeOnlyBeforeCutoff, true],
+  ['RecoveryOnly', 'CLOSE', closeOnlyCutoff, closeOnlyBeforeCutoff, false],
+  ['CloseOnly', 'CLOSE', closeOnlyCutoff, closeOnlyCutoff, false],
+] as const)(
+  'allows %s %s submission (cutoff %s, observed %s): %s',
+  (capability, phase, submissionCutoffAt, observedAt, allowed) => {
+    expect(executionMutationSubmissionAllowed({ capability, phase, submissionCutoffAt, observedAt })).toBe(allowed)
+  },
+)
 
 test.each(['RecoveryOnly', 'CloseOnly', 'Mutation'] as const)(
   '%s preserves an untouched native cycle only through its admission lease',
@@ -349,16 +409,6 @@ test.each(['RecoveryOnly', 'CloseOnly', 'Mutation'] as const)(
     ).toBe(CycleTerminalReason.UnusedEntryExpired)
   },
 )
-
-test('a native empty admission expires before close-only authority can strand its slot at the cutoff', () => {
-  expect(
-    decideUnboundExecutionCycleTerminalization({
-      capability: 'CloseOnly',
-      observedAt: cycle.window.submissionCutoffAt,
-      cycle,
-    }),
-  ).toBe(CycleTerminalReason.UnusedEntryExpired)
-})
 
 test('preservation does not include a partially bound snapshot', () => {
   expect(
@@ -374,30 +424,17 @@ test.each(['RecoveryOnly', 'CloseOnly'] as const)(
   '%s startup preserves its open unbound cycle without discovering a replacement',
   async (executionMode) => {
     const observedAt = evaluatedAt
-    const terminalCycle = Effect.runSync(
-      Schema.decodeUnknownEffect(
-        AutonomousCycleSchema,
-        strictParseOptions,
-      )({
-        ...cycle,
-        state: CycleState.Blocked,
-        terminalReason: CycleTerminalReason.Authority,
-        stateVersion: cycle.stateVersion + 1,
-        updatedAt: observedAt,
-        terminalAt: observedAt,
-      }),
-    )
+    const terminalCycle = decodeFixtureCycle({
+      ...cycle,
+      state: CycleState.Blocked,
+      terminalReason: CycleTerminalReason.Authority,
+      stateVersion: cycle.stateVersion + 1,
+      updatedAt: observedAt,
+      terminalAt: observedAt,
+    })
     let blockCount = 0
-    const forbidden = (capability: string) => Effect.die(new Error(`restricted cycle must not use ${capability}`))
-    const cycleStore: CycleStoreShape = {
-      acquire: () => forbidden('cycle acquisition'),
-      read: () => forbidden('cycle read by ID'),
-      readAuthoritySlot: () => forbidden('authority-slot read'),
+    const cycleStore: CycleStoreShape = cycleStoreFixture({
       readOldestUnfinished: () => Effect.succeed(blockCount === 0 ? Option.some(cycle) : Option.none()),
-      readDecisionDocument: () => forbidden('decision document read'),
-      activate: () => forbidden('cycle activation'),
-      bindDecision: () => forbidden('decision binding'),
-      finish: () => forbidden('cycle finishing'),
       block: (cycleId, reason, blockedAt) =>
         Effect.sync(() => {
           blockCount += 1
@@ -408,7 +445,7 @@ test.each(['RecoveryOnly', 'CloseOnly'] as const)(
           })
           return { cycle: terminalCycle, changed: true }
         }),
-    }
+    })
     const reconciliationServices = makeExactReconciliationServices()
     const executionStore = reconciliationServices.executionStore
 
@@ -419,13 +456,13 @@ test.each(['RecoveryOnly', 'CloseOnly'] as const)(
           {
             accountId,
             authorityGenerationHash: generationHash,
-            pollIntervalMs: 30_000,
             reconciliationIntervalMs: 30_000,
             reconciliationPassTimeoutMs: 30_000,
             strategy: currentIntradayRuntime,
             executionProgram: sandboxExecutionProgram(),
           },
           executionMode,
+          buildMutationShadowCycleDecision,
         )({
           cycleBindingId: cycle.identity.qualificationRunId,
           recordPass: () => Effect.void,
@@ -437,19 +474,11 @@ test.each(['RecoveryOnly', 'CloseOnly'] as const)(
       }).pipe(
         Effect.provideService(BrokerRead, reconciliationServices.brokerRead),
         Effect.provideService(CycleStore, cycleStore),
-        Effect.provideService(BrokerEventStore, executionStore),
-        Effect.provideService(FillAccountingStore, executionStore),
-        Effect.provideService(ValuationStore, executionStore),
-        Effect.provideService(ReconciliationStore, executionStore),
-        Effect.provideService(AuthorityGenerationStore, executionStore),
-        Effect.provideService(AuthorityRestrictionStore, executionStore),
-        Effect.provideService(IntentStore, {} as IntentStoreService),
-        Effect.provideService(MutationStore, {} as MutationStoreShape),
+        withExecutionStores(executionStore),
+        withFixtureIntentStore(),
+        withFixtureMutationStore(),
         Effect.provideService(WriterFence, reconciliationServices.writerFence),
-        Effect.provideService(CandidateObservationStore, {
-          record: () => Effect.void,
-          latestJevWindowEnd: () => Effect.succeed(Option.none()),
-        }),
+        withEmptyCandidateObservations,
         provideJevTestServices,
         Effect.provide(TestClock.layer()),
       ),
@@ -487,28 +516,18 @@ test('preserves execution authority after the next bound-cycle reconciliation fa
         authorityRestrictions += 1
       }),
   }
-  const unusedCycleMutation = Effect.die(new Error('bound-cycle reconciliation failure must not mutate cycle state'))
-  const cycleStore: CycleStoreShape = {
-    acquire: () => unusedCycleMutation,
-    read: () => unusedCycleMutation,
-    readAuthoritySlot: () => unusedCycleMutation,
+  const cycleStore = cycleStoreFixture({
     readDecisionDocument: () => Effect.succeed(Option.some(fixture.document)),
     readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)),
-    activate: () => unusedCycleMutation,
-    bindDecision: () => unusedCycleMutation,
-    finish: () => unusedCycleMutation,
-    block: () => unusedCycleMutation,
-  }
+  })
   const storedIntents = new Map(
     fixture.intents.map((intent) => [
       intent.intentId,
       storedIntent(intent, IntentState.Terminal, intent.createdAt, TerminalOutcome.Filled),
     ]),
   )
-  const intentStore: IntentStoreService = {
-    protectionForCycle: () => Effect.succeed([]),
-    beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-    recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
+  const intentStore: IntentStoreService = intentStoreFixture({
+    ...noProtection,
     commit: (intent) =>
       Effect.sync(() => {
         const record = storedIntents.get(intent.intentId)
@@ -516,15 +535,19 @@ test('preserves execution authority after the next bound-cycle reconciliation fa
         return { record, deduplicated: true }
       }),
     read: (intentId) => Effect.succeed(Option.fromNullishOr(storedIntents.get(intentId))),
-  }
-  const mutationStore = {
-    latest: () => Effect.void,
-  } as unknown as MutationStoreShape
+  })
+  const mutationStore = mutationStoreFixture({
+    latest: () => Effect.as(Effect.void, undefined),
+  })
 
   const advance = await Effect.runPromise(
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(evaluatedAt))
-      const driverEffect = yield* makeMutationAutonomousCycleStartupProduction(fixture.input)({
+      const driverEffect = yield* makeMutationAutonomousCycleStartupProduction(
+        fixture.input,
+        'Mutation',
+        buildMutationShadowCycleDecision,
+      )({
         cycleBindingId: fixture.boundCycle.identity.qualificationRunId,
         recordPass: () => Effect.void,
       })
@@ -539,19 +562,11 @@ test('preserves execution authority after the next bound-cycle reconciliation fa
     }).pipe(
       Effect.provideService(BrokerRead, brokerRead),
       Effect.provideService(CycleStore, cycleStore),
-      Effect.provideService(BrokerEventStore, executionStore),
-      Effect.provideService(FillAccountingStore, executionStore),
-      Effect.provideService(ValuationStore, executionStore),
-      Effect.provideService(ReconciliationStore, executionStore),
-      Effect.provideService(AuthorityGenerationStore, executionStore),
-      Effect.provideService(AuthorityRestrictionStore, executionStore),
+      withExecutionStores(executionStore),
       Effect.provideService(IntentStore, intentStore),
       Effect.provideService(MutationStore, mutationStore),
       Effect.provideService(WriterFence, reconciliationServices.writerFence),
-      Effect.provideService(CandidateObservationStore, {
-        record: () => Effect.void,
-        latestJevWindowEnd: () => Effect.succeed(Option.none()),
-      }),
+      withEmptyCandidateObservations,
       provideJevTestServices,
       Effect.provide(TestClock.layer()),
     ),
@@ -593,69 +608,39 @@ const currentIntradayProtocol = fixtureProtocol
 const currentIntradayDefinition = makeJevDefinition(currentIntradayProtocol)
 const currentIntradayRuntime = fixtureRuntime
 
-const executionPolicyResult = makeCycleExecutionPolicyFromModel(currentIntradayProtocol.executionModel)
-expect(Result.isSuccess(executionPolicyResult)).toBe(true)
-if (Result.isFailure(executionPolicyResult)) {
-  expect.unreachable(executionPolicyResult.failure.message)
-}
-const executionPolicy = executionPolicyResult.success
-
-const executionCalendarResult = makeExecutionCalendarObservation({
-  schemaVersion: calendar.schemaVersion,
-  source: calendar.source,
-  ...calendar.sessions[1],
-})
-expect(Result.isSuccess(executionCalendarResult)).toBe(true)
-if (Result.isFailure(executionCalendarResult)) {
-  expect.unreachable(executionCalendarResult.failure.message)
-}
-const executionCalendar = executionCalendarResult.success
-
-const identityResult = makeCycleIdentity({
-  schemaVersion: 'bayn.autonomous-cycle-identity.v4',
-  entryAttemptOrdinal: 1,
-  strategyName: currentIntradayDefinition.name,
-  qualificationRunId: generationHash,
-  strategyProtocolHash: makeStrategyProtocolHash(currentIntradayRuntime.provenance.strategy),
-  accountId,
-  executionSessionDate: executionDate,
-  executionCalendarSchemaVersion: executionCalendar.executionCalendarSchemaVersion,
-  executionCalendarSource: executionCalendar.executionCalendarSource,
-  executionCalendarHash: executionCalendar.executionCalendarHash,
-  executionPolicy,
-})
-expect(Result.isSuccess(identityResult)).toBe(true)
-if (Result.isFailure(identityResult)) {
-  expect.unreachable(identityResult.failure.message)
-}
-const identity = identityResult.success
-
-const windowResult = makeIntradayCycleWindow(executionCalendar, executionPolicy)
-expect(Result.isSuccess(windowResult)).toBe(true)
-if (Result.isFailure(windowResult)) {
-  expect.unreachable(windowResult.failure.message)
-}
-const window = windowResult.success
-
-const draftResult = makeCycleDraft(identity, window)
-expect(Result.isSuccess(draftResult)).toBe(true)
-if (Result.isFailure(draftResult)) {
-  expect.unreachable(draftResult.failure.message)
-}
-const draft = draftResult.success
-const cycle = Effect.runSync(
-  Schema.decodeUnknownEffect(
-    AutonomousCycleSchema,
-    strictParseOptions,
-  )({
-    ...draft,
-    state: CycleState.Active,
-    bindings: {},
-    stateVersion: 3,
-    createdAt: new Date(Date.parse(evaluatedAt) - 1000).toISOString(),
-    updatedAt: new Date(Date.parse(evaluatedAt) - 1000).toISOString(),
+const executionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(currentIntradayProtocol.executionModel))
+const executionCalendar = Result.getOrThrow(
+  makeExecutionCalendarObservation({
+    schemaVersion: calendar.schemaVersion,
+    source: calendar.source,
+    ...calendar.sessions[1],
   }),
 )
+const identity = Result.getOrThrow(
+  makeCycleIdentity({
+    schemaVersion: 'bayn.autonomous-cycle-identity.v4',
+    entryAttemptOrdinal: 1,
+    strategyName: currentIntradayDefinition.name,
+    qualificationRunId: generationHash,
+    strategyProtocolHash: makeStrategyProtocolHash(currentIntradayRuntime.provenance.strategy),
+    accountId,
+    executionSessionDate: executionDate,
+    executionCalendarSchemaVersion: executionCalendar.executionCalendarSchemaVersion,
+    executionCalendarSource: executionCalendar.executionCalendarSource,
+    executionCalendarHash: executionCalendar.executionCalendarHash,
+    executionPolicy,
+  }),
+)
+const window = Result.getOrThrow(makeIntradayCycleWindow(executionCalendar, executionPolicy))
+const draft = Result.getOrThrow(makeCycleDraft(identity, window))
+const cycle = decodeFixtureCycle({
+  ...draft,
+  state: CycleState.Active,
+  bindings: {},
+  stateVersion: 3,
+  createdAt: new Date(Date.parse(evaluatedAt) - 1000).toISOString(),
+  updatedAt: new Date(Date.parse(evaluatedAt) - 1000).toISOString(),
+})
 
 const account: AccountSnapshot = {
   schemaVersion: 'bayn.paper-account-snapshot.v2',
@@ -668,6 +653,40 @@ const account: AccountSnapshot = {
   buyingPowerMicros: '1000000000',
   observedAt: reconciledAt,
 }
+
+const heldPosition = (overrides: Partial<Position> = {}): Position => ({
+  schemaVersion: 'bayn.position.v2',
+  accountId,
+  symbol: 'NVDA',
+  quantityAtoms: '1000000000',
+  averageEntryPriceMicros: '100000000',
+  costBasisMicros: '100000000',
+  marketPriceMicros: '100000000',
+  marketValueMicros: '100000000',
+  unrealizedPnlMicros: '0',
+  observedAt: reconciledAt,
+  ...overrides,
+})
+
+const acceptedSubmit = (
+  intent: Intent,
+  brokerOrderId: string,
+  occurredAt: string,
+  overrides: Pick<Partial<MutationEvent>, 'sequence' | 'eventId' | 'mutationId'> = {},
+): MutationEvent => ({
+  schemaVersion: 'bayn.paper-mutation-event.v1',
+  eventId: '1'.repeat(64),
+  mutationId: '2'.repeat(64),
+  intentId: intent.intentId,
+  sequence: 2,
+  operation: MutationOperation.Submit,
+  eventType: MutationEventType.SubmitAccepted,
+  requestHash: Result.getOrThrow(canonicalHashV1Result(Result.getOrThrow(orderRequestBody(intent)))),
+  consistencyDelayMs: 1_000,
+  brokerOrderId,
+  occurredAt,
+  ...overrides,
+})
 
 const reconciliation = (
   positions: readonly Position[] = [],
@@ -761,18 +780,7 @@ test('short source retries require exact flat facts, unchanged authority and ori
   const exact = reconciliationResult()
   const authority = exact.riskContext.authority
   if (authority === null) throw new Error('fixture requires authority')
-  const position: Position = {
-    schemaVersion: 'bayn.position.v2',
-    accountId,
-    symbol: 'NVDA',
-    quantityAtoms: '1000000000',
-    averageEntryPriceMicros: '100000000',
-    costBasisMicros: '100000000',
-    marketPriceMicros: '100000000',
-    marketValueMicros: '100000000',
-    unrealizedPnlMicros: '0',
-    observedAt: reconciledAt,
-  }
+  const position: Position = heldPosition()
   const order: Order = {
     schemaVersion: 'bayn.order.v3',
     accountId,
@@ -1062,9 +1070,7 @@ const calendarRead =
 const decisionBrokerRead = (marketCalendar: BrokerReadShape['marketCalendar']): BrokerReadShape => {
   const unused = Effect.die(new Error('decision building must not use unrelated broker reads'))
   return {
-    account: unused,
-    accountConfiguration: unused,
-    assetBySymbol: unusedAssetBySymbol,
+    ...longEntryBrokerReads(account, evaluatedAt),
     positions: unused,
     orders: () => unused,
     orderById: () => unused,
@@ -1081,10 +1087,7 @@ const provideDecisionServices = <A, E>(
 ): Effect.Effect<A, E> =>
   program.pipe(
     Effect.provideService(BrokerRead, decisionBrokerRead(marketCalendar)),
-    Effect.provideService(CandidateObservationStore, {
-      record: () => Effect.void,
-      latestJevWindowEnd: () => Effect.succeed(Option.none()),
-    }),
+    withEmptyCandidateObservations,
     provideJevTestServices,
   )
 
@@ -1118,9 +1121,8 @@ const makeExactReconciliationServices = (maximum: Authority = Authority.Observe)
   }
   const unusedRead = Effect.die(new Error('exact reconciliation used an unrelated broker capability'))
   const brokerRead: BrokerReadShape = {
+    ...longEntryBrokerReads(account, reconciledAt),
     account: Effect.succeed({ value: brokerAccount, evidence: evidence('account') }),
-    accountConfiguration: unusedRead,
-    assetBySymbol: unusedAssetBySymbol,
     positions: Effect.succeed({ value: [], evidence: evidence('positions') }),
     orders: () => Effect.succeed({ value: [], evidence: evidence('orders') }),
     orderById: () => unusedRead,
@@ -1162,12 +1164,7 @@ const makeExactReconciliationServices = (maximum: Authority = Authority.Observe)
     ensureAuthorityGeneration: () => Effect.succeed(authority),
     readAuthorityState: Effect.succeed(authority),
     restrictAuthority: () => Effect.die(new Error('exact reconciliation unexpectedly restricted authority')),
-  } satisfies BrokerEventStoreShape &
-    FillAccountingStoreShape &
-    ValuationStoreShape &
-    ReconciliationStoreShape &
-    AuthorityGenerationStoreShape &
-    AuthorityRestrictionStoreShape
+  } satisfies ExecutionStores
   const writerFence: WriterFenceService = {
     check: Effect.void,
     transaction: (effect) => effect,
@@ -1205,15 +1202,44 @@ const sandboxExecutionProgram = (
     invalidateBrokerState: Effect.void,
     dryRunSubmit: () => unused,
     submit: () => unused,
+    submitProtectionClose: () => unused,
     cancel: () => unused,
     cancelProtectionOrder: () => unused,
     recover: () => unused,
   }
 }
 
-const executionLifecycleFixture = async (
+const lifecycleCuts = new Map<string, ReturnType<typeof streamingFixtureFromRaw>['cut']>()
+const lifecycleMarketData = (snapshotRequests: IntradaySnapshotRequest[]): IntradayMarketDataService => ({
+  check: Effect.void,
+  loadSnapshot: (query) =>
+    Effect.sync(() => {
+      snapshotRequests.push({ ...query, archiveWatermarks: [] })
+      // Reuse the synthetic source bytes, not the consumer's verification or state.
+      const key = JSON.stringify(query)
+      const recorded = lifecycleCuts.get(key)
+      if (recorded === undefined) {
+        const { cut, snapshot } = streamingFixtureFromRaw(
+          makeIntradayMomentumTestSnapshot(
+            currentIntradayProtocol,
+            { ...query, archiveWatermarks: [] },
+            { NVDA: 0.02 },
+            10,
+          ),
+          query,
+        )
+        lifecycleCuts.set(key, cut)
+        return snapshot
+      }
+      return Result.getOrThrow(constructStreamingSnapshot(recorded, query))
+    }),
+  verifyReference: fixtureStreamingReference,
+})
+
+const makeExecutionLifecycleFixture = async (
   transformPolicy: (policy: Policy) => Policy = (policy) => policy,
   strategy: StrategyRuntime = currentIntradayRuntime,
+  compileDecision: typeof buildMutationShadowCycleDecision = buildMutationShadowCycleDecision,
 ) => {
   const selectedIdentity = Result.getOrThrow(
     makeCycleIdentity({
@@ -1233,27 +1259,10 @@ const executionLifecycleFixture = async (
   const selectedCycle = { ...cycle, identity: selectedIdentity }
 
   const snapshotRequests: IntradaySnapshotRequest[] = []
-  const intradayMarketData: IntradayMarketDataService = {
-    check: Effect.void,
-    loadSnapshot: (query) =>
-      Effect.sync(() => {
-        snapshotRequests.push({ ...query, archiveWatermarks: [] })
-        return streamingFixtureFromRaw(
-          makeIntradayMomentumTestSnapshot(
-            currentIntradayProtocol,
-            { ...query, archiveWatermarks: [] },
-            { NVDA: 0.02 },
-            10,
-          ),
-          query,
-        ).snapshot
-      }),
-    verifyReference: fixtureStreamingReference,
-  }
+  const intradayMarketData = lifecycleMarketData(snapshotRequests)
   const input = {
     accountId,
     authorityGenerationHash: generationHash,
-    pollIntervalMs: 30_000,
     reconciliationIntervalMs: 30_000,
     reconciliationPassTimeoutMs: 30_000,
     strategy,
@@ -1261,11 +1270,12 @@ const executionLifecycleFixture = async (
     executionProgram: sandboxExecutionProgram(),
   } as const
   const preparation = Result.getOrThrow(prepareObserveStartup(input))
-  const policy = transformPolicy(await Effect.runPromise(loadStrategyExecutionRiskPolicy(accountId, strategy)))
+  const policy = transformPolicy(
+    await Effect.runPromise(Effect.fromResult(strategyExecutionRiskPolicy(accountId, strategy))),
+  )
   const document = await Effect.runPromise(
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse(evaluatedAt))
-      return yield* buildMutationShadowCycleDecision({
+    atTestTime(Date.parse(evaluatedAt), () =>
+      compileDecision({
         authorityGenerationHash: generationHash,
         cycle: selectedCycle,
         executionModel: currentIntradayProtocol.executionModel,
@@ -1273,54 +1283,75 @@ const executionLifecycleFixture = async (
         reconcile: Effect.succeed(reconciliationResult(generationHash, Authority.Execution)),
         strategy,
         intradayMarketData,
-      })
-    }).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
+      }),
+    ).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
   )
-  const boundCycle = Effect.runSync(
-    Schema.decodeUnknownEffect(
-      AutonomousCycleSchema,
-      strictParseOptions,
-    )({
-      ...selectedCycle,
-      bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
-      stateVersion: cycle.stateVersion + 1,
+  const boundCycle = decodeFixtureCycle({
+    ...selectedCycle,
+    bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
+    stateVersion: cycle.stateVersion + 1,
+    updatedAt: document.createdAt,
+  })
+  const planned = await Effect.runPromise(
+    planFixtureIntents(document, {
+      schemaVersion: 'bayn.paper-authority.v1',
+      generationHash,
+      maximum: Authority.Execution,
+      effective: Authority.Execution,
+      kill: KillState.Clear,
+      version: 1,
       updatedAt: document.createdAt,
     }),
   )
-  const intents = await Promise.all(
-    document.targetPlan.intentTargets.map(async (target, index) => {
-      const risk = document.deltaRisk[index]
-      if (risk === undefined) throw new Error('PAPER lifecycle fixture risk binding is missing')
-      return Effect.runPromise(
-        planExecutionIntent(
-          {
-            schemaVersion: 'bayn.intent-plan.v3',
-            ...target,
-            notionalLimitMicros: risk.notionalLimitMicros,
-            limitPriceMicros: risk.limitPriceMicros,
-            ...(risk.protection === undefined ? {} : { protection: risk.protection }),
-            createdAt: document.createdAt,
-          },
-          {
-            authority: {
-              schemaVersion: 'bayn.paper-authority.v1',
-              generationHash,
-              maximum: Authority.Execution,
-              effective: Authority.Execution,
-              kill: KillState.Clear,
-              version: 1,
-              updatedAt: document.createdAt,
-            },
-          },
-        ),
-      )
-    }),
-  )
+  const intents = planned.map(({ intent }) => intent)
   const intent = intents[0]
   const risk = document.deltaRisk[0]
   if (intent === undefined || risk === undefined) throw new Error('PAPER lifecycle fixture requires one planned intent')
   return { boundCycle, document, input, intent, intents, policy, preparation, risk, snapshotRequests }
 }
+
+let defaultLifecycleFixture: ReturnType<typeof makeExecutionLifecycleFixture> | undefined
+const executionLifecycleFixture = async (...args: Parameters<typeof makeExecutionLifecycleFixture>) => {
+  if (args.length > 0) return makeExecutionLifecycleFixture(...args)
+  const { input, ...state } = await (defaultLifecycleFixture ??= makeExecutionLifecycleFixture())
+  // Each case owns the initial observations and the market service that records later requests.
+  const copy = structuredClone(state)
+  return {
+    ...copy,
+    input: {
+      ...input,
+      intradayMarketData: lifecycleMarketData(copy.snapshotRequests),
+      executionProgram: sandboxExecutionProgram(),
+    },
+  }
+}
+
+const fixtureRecoveryDriver = (
+  fixture: Awaited<ReturnType<typeof executionLifecycleFixture>>,
+  buildDecision: Parameters<typeof makeRecoveryFirstCycleDriver>[5],
+  {
+    input = fixture.input,
+    startup = { cycleBindingId: fixture.boundCycle.identity.qualificationRunId, recordPass: () => Effect.void },
+    policy = fixture.policy,
+    capability = { _tag: 'Mutation', executionProgram: fixture.input.executionProgram },
+  }: {
+    input?: Parameters<typeof makeRecoveryFirstCycleDriver>[0]
+    startup?: Parameters<typeof makeRecoveryFirstCycleDriver>[1]
+    policy?: Policy
+    capability?: Parameters<typeof makeRecoveryFirstCycleDriver>[4]
+  } = {},
+) =>
+  Effect.fromResult(
+    makeRecoveryFirstCycleDriver(
+      input,
+      startup,
+      fixture.preparation,
+      policy,
+      capability,
+      buildDecision,
+      'mutation autonomous cycle loop',
+    ),
+  ).pipe(Effect.flatten)
 
 const reconciliationResultAt = (
   observedAt: string,
@@ -1455,10 +1486,8 @@ test.each(['complete', 'missing', 'planned', 'planned-risk', 'conflicting'] as c
         restrictAuthority: () => Effect.die(new Error('unexpected authority restriction')),
       },
     ).pipe(
-      Effect.provideService(IntentStore, {
-        protectionForCycle: () => Effect.succeed([]),
-        beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-        recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
+      withFixtureIntentStore({
+        ...noProtection,
         read: (id) => Effect.sync(() => Option.fromUndefinedOr(records.get(id))),
         commit: (intent, decision) =>
           Effect.sync(() => {
@@ -1473,9 +1502,9 @@ test.each(['complete', 'missing', 'planned', 'planned-risk', 'conflicting'] as c
             return { record, deduplicated: false }
           }),
       }),
-      Effect.provideService(MutationStore, {
-        latest: () => Effect.void,
-      } as unknown as MutationStoreShape),
+      withFixtureMutationStore({
+        latest: () => Effect.as(Effect.void, undefined),
+      }),
     )
     if (kind === 'planned' || kind === 'planned-risk') {
       expect(await Effect.runPromise(run.pipe(Effect.result))).toMatchObject({
@@ -1499,45 +1528,814 @@ test.each(['complete', 'missing', 'planned', 'planned-risk', 'conflicting'] as c
   },
 )
 
+const expiredEntryBrokerOrder = (
+  fixture: Awaited<ReturnType<typeof executionLifecycleFixture>>,
+  observedAt: string,
+): RawBrokerOrder => {
+  const intent = fixture.intent
+  const request = Result.getOrThrow(orderRequestBody(intent))
+  const parent: RawBrokerOrder = {
+    accountId: intent.accountId,
+    brokerOrderId: '11111111-1111-4111-8111-111111111111',
+    clientOrderId: intent.clientOrderId,
+    createdAt: intent.createdAt,
+    assetId: 'expired-entry-asset',
+    assetClass: AssetClass.UsEquity,
+    symbol: intent.symbol,
+    quantityAtoms: intent.quantityAtoms,
+    filledQuantityAtoms: '0',
+    orderClass:
+      request.order_class === 'bracket'
+        ? OrderClass.Bracket
+        : request.order_class === 'oco'
+          ? OrderClass.OneCancelsOther
+          : OrderClass.Simple,
+    orderType: request.type,
+    side: request.side,
+    timeInForce: request.time_in_force,
+    limitPriceMicros: intent.limitPriceMicros,
+    status: RawOrderStatus.New,
+    extendedHours: request.extended_hours,
+    observedAt,
+  }
+  const protection = intent.protection
+  return protection?._tag !== 'Bracket'
+    ? parent
+    : {
+        ...parent,
+        legs: [
+          {
+            ...parent,
+            brokerOrderId: 'protective-profit',
+            parentBrokerOrderId: parent.brokerOrderId,
+            clientOrderId: 'profit-child',
+            side: RawOrderSide.Sell,
+            status: RawOrderStatus.Held,
+            limitPriceMicros: protection.profitLimitPriceMicros,
+          },
+          {
+            ...parent,
+            brokerOrderId: 'protective-stop',
+            parentBrokerOrderId: parent.brokerOrderId,
+            clientOrderId: 'stop-child',
+            side: RawOrderSide.Sell,
+            status: RawOrderStatus.Held,
+            orderType: RawOrderType.StopLimit,
+            stopPriceMicros: protection.stopPriceMicros,
+            limitPriceMicros: protection.stopLimitPriceMicros,
+          },
+        ],
+      }
+}
+
+test('expired entry containment verifies the isolated parent and preserves uncertainty, identity and freshness', async () => {
+  const fixture = await executionLifecycleFixture()
+  const expiry = fixture.risk.evaluation.decision.expiresAt
+  const observedAt = utcInstantFromEpochMillis(Date.parse(expiry) + 1_000)
+  const baseOrder = expiredEntryBrokerOrder(fixture, observedAt)
+  const accepted: MutationEvent = acceptedSubmit(fixture.intent, baseOrder.brokerOrderId, fixture.document.createdAt)
+  const forbidden = () => Effect.die('expired entry selection cannot read full history or mutate a broker')
+  for (const scenario of [
+    'exact',
+    'partial',
+    'active-protection',
+    'filled-protection',
+    'before-expiry',
+    'terminal-intent',
+    'foreign-account',
+    'foreign-generation',
+    'foreign-client',
+    'changed-protection',
+    'foreign-parent',
+    'protective-sell',
+    'child-parent',
+    'stale-observation',
+    'future-observation',
+    'terminal-broker',
+    'unknown-submit',
+    'unknown-cancel',
+  ] as const) {
+    let reads = 0
+    const now = scenario === 'before-expiry' ? utcInstantFromEpochMillis(Date.parse(expiry) - 1) : observedAt
+    const { protection: _protection, ...unprotectedIntent } = fixture.intent
+    const record: StoredIntent = {
+      ...storedIntent(
+        fixture.intent,
+        scenario === 'terminal-intent' ? IntentState.Terminal : IntentState.Acknowledged,
+        accepted.occurredAt,
+        scenario === 'terminal-intent' ? TerminalOutcome.Filled : undefined,
+      ),
+      decision: fixture.risk.evaluation.decision,
+      intent: {
+        ...(scenario === 'changed-protection' ? unprotectedIntent : fixture.intent),
+        state: scenario === 'terminal-intent' ? IntentState.Terminal : IntentState.Acknowledged,
+        riskDecisionId: fixture.risk.evaluation.decision.decisionId,
+        ...(scenario === 'terminal-intent' ? { terminalOutcome: TerminalOutcome.Filled } : {}),
+        ...(scenario === 'foreign-account' ? { accountId: 'foreign-account' } : {}),
+        ...(scenario === 'foreign-client' ? { clientOrderId: 'foreign-client' } : {}),
+      },
+    }
+    const brokerAt =
+      scenario === 'stale-observation'
+        ? utcInstantFromEpochMillis(Date.parse(now) - fixture.policy.maxBrokerStateAgeMs)
+        : scenario === 'future-observation'
+          ? utcInstantFromEpochMillis(Date.parse(now) + 1)
+          : now
+    const order: RawBrokerOrder = {
+      ...baseOrder,
+      observedAt: brokerAt,
+      ...(scenario === 'foreign-parent' ? { brokerOrderId: 'another-parent' } : {}),
+      ...(scenario === 'protective-sell' ? { side: RawOrderSide.Sell } : {}),
+      ...(scenario === 'child-parent' ? { parentBrokerOrderId: 'another-parent' } : {}),
+      ...(scenario === 'partial' ? { status: RawOrderStatus.PartiallyFilled, filledQuantityAtoms: '1000000000' } : {}),
+      ...(scenario === 'active-protection' || scenario === 'filled-protection'
+        ? {
+            legs: (baseOrder.legs ?? []).map((leg) => ({
+              ...leg,
+              status: scenario === 'active-protection' ? RawOrderStatus.New : RawOrderStatus.PartiallyFilled,
+              filledQuantityAtoms: scenario === 'filled-protection' ? '1000000000' : '0',
+            })),
+          }
+        : {}),
+      ...(scenario === 'terminal-broker'
+        ? { status: RawOrderStatus.Filled, filledQuantityAtoms: fixture.intent.quantityAtoms }
+        : {}),
+    }
+    const latest =
+      scenario === 'unknown-submit' ? { ...accepted, eventType: MutationEventType.SubmitUnknown } : accepted
+    const cancel =
+      scenario === 'unknown-cancel'
+        ? {
+            ...accepted,
+            operation: MutationOperation.Cancel,
+            eventType: MutationEventType.CancelUnknown,
+          }
+        : undefined
+    const outcome = await Effect.runPromise(
+      atTestTime(Date.parse(now), () =>
+        prepareExpiredEntryCancellation(
+          scenario === 'foreign-generation'
+            ? { ...fixture.input, authorityGenerationHash: 'f'.repeat(64) }
+            : fixture.input,
+          fixture.boundCycle,
+          fixture.document,
+          now,
+          fixture.policy.maxBrokerStateAgeMs,
+          2,
+        ).pipe(Effect.result),
+      ).pipe(
+        withFixtureIntentStore({
+          read: () => Effect.succeed(Option.some(record)),
+        }),
+        withFixtureMutationStore({
+          latest: (_id, operation) => Effect.succeed(operation === MutationOperation.Submit ? latest : cancel),
+        }),
+        Effect.provideService(BrokerRead, {
+          ...decisionBrokerRead(forbidden),
+          orderByClientId: (clientOrderId) =>
+            Effect.sync(() => {
+              reads += 1
+              expect(clientOrderId).toBe(fixture.intent.clientOrderId)
+              return {
+                value: order,
+                evidence: {
+                  requestId: 'isolated-parent',
+                  status: 200,
+                  contentHash: '4'.repeat(64),
+                  observedAt: brokerAt,
+                },
+              }
+            }),
+        }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    if (['foreign-account', 'foreign-client', 'changed-protection'].includes(scenario)) {
+      expect(Result.isFailure(outcome)).toBe(true)
+    } else {
+      expect(Result.isSuccess(outcome)).toBe(true)
+      const expected =
+        scenario === 'before-expiry' ||
+        scenario === 'terminal-intent' ||
+        scenario === 'foreign-generation' ||
+        scenario === 'partial' ||
+        scenario === 'active-protection' ||
+        scenario === 'filled-protection' ||
+        scenario === 'stale-observation' ||
+        scenario === 'future-observation' ||
+        scenario === 'terminal-broker'
+          ? undefined
+          : scenario === 'exact'
+            ? ({
+                _tag: 'Execute',
+                intentId: fixture.intent.intentId,
+                observedAt: now,
+                action: 'CANCEL',
+                cancellationAdmission: {
+                  accountId: fixture.intent.accountId,
+                  authorityGenerationHash: fixture.input.authorityGenerationHash,
+                  authorityVersion: 2,
+                  intentId: fixture.intent.intentId,
+                  clientOrderId: fixture.intent.clientOrderId,
+                  brokerOrderId: baseOrder.brokerOrderId,
+                  observedAt: brokerAt,
+                  validUntil: utcInstantFromEpochMillis(Date.parse(brokerAt) + fixture.policy.maxBrokerStateAgeMs),
+                },
+              } as const)
+            : ({
+                _tag: 'Execute',
+                intentId: fixture.intent.intentId,
+                observedAt: now,
+                action: scenario === 'unknown-cancel' ? 'RECOVER_CANCEL' : 'RECOVER_SUBMIT',
+              } as const)
+      expect(Result.getOrThrow(outcome)).toEqual(expected)
+    }
+    if (
+      scenario === 'before-expiry' ||
+      scenario === 'terminal-intent' ||
+      scenario === 'foreign-generation' ||
+      scenario === 'unknown-submit' ||
+      scenario === 'unknown-cancel'
+    )
+      expect(reads).toBe(0)
+    expect(fixture.risk.evaluation.decision.expiresAt).toBe(expiry)
+    expect(baseOrder.legs?.map((leg) => leg.brokerOrderId)).toEqual(['protective-profit', 'protective-stop'])
+  }
+})
+
+test.each([
+  'clear',
+  'restricted',
+  'uncertain',
+  'partial-observed',
+  'protection-active',
+  'superseded-generation',
+  'changed-policy',
+  'lookup-unavailable',
+  'racing-fill',
+  'racing-partial',
+] as const)(
+  'expired entry cancellation precedes failing full-history reconciliation and remains idempotent: %s',
+  async (scenario) => {
+    const fixture = await executionLifecycleFixture()
+    const services = makeExactReconciliationServices(Authority.Execution)
+    const baseAuthority = reconciliationResultAt(evaluatedAt).riskContext.authority
+    if (baseAuthority === null) throw new Error('Expected bound PAPER authority')
+    const expiredAt = utcInstantFromEpochMillis(Date.parse(fixture.risk.evaluation.decision.expiresAt) + 1_000)
+    const input =
+      scenario === 'superseded-generation'
+        ? { ...fixture.input, authorityGenerationHash: 'f'.repeat(64) }
+        : fixture.input
+    const policy =
+      scenario === 'changed-policy'
+        ? { ...fixture.policy, maxBrokerStateAgeMs: fixture.policy.maxBrokerStateAgeMs + 1 }
+        : fixture.policy
+    let authority =
+      scenario === 'clear'
+        ? baseAuthority
+        : {
+            ...baseAuthority,
+            effective: Authority.Observe,
+            kill: KillState.Active,
+            reason: 'reconciliation pass incomplete',
+            generationHash: input.authorityGenerationHash,
+          }
+    const baseParent = expiredEntryBrokerOrder(fixture, expiredAt)
+    const requiresCompleteReconciliation =
+      scenario === 'partial-observed' ||
+      scenario === 'protection-active' ||
+      scenario === 'superseded-generation' ||
+      scenario === 'changed-policy' ||
+      scenario === 'lookup-unavailable'
+    const parent: RawBrokerOrder = {
+      ...baseParent,
+      ...(scenario === 'partial-observed'
+        ? { status: RawOrderStatus.PartiallyFilled, filledQuantityAtoms: '1000000000' }
+        : {}),
+      ...(scenario === 'protection-active'
+        ? { legs: (baseParent.legs ?? []).map((leg) => ({ ...leg, status: RawOrderStatus.New })) }
+        : {}),
+    }
+    const recoveredTerminalOutcome = scenario === 'racing-fill' ? TerminalOutcome.Filled : TerminalOutcome.Canceled
+    const accepted: MutationEvent = acceptedSubmit(fixture.intent, parent.brokerOrderId, fixture.document.createdAt)
+    let latestCancel: MutationEvent | undefined
+    let terminal = false
+    let cancelCount = 0
+    let recoveryCount = 0
+    let parentReads = 0
+    let fullHistoryReads = 0
+    const forbidden = () =>
+      Effect.die('containment cannot create a decision, submit, cancel protection or settle financial history')
+    const store = {
+      ...services.executionStore,
+      readAuthorityState: Effect.sync(() => authority),
+      restrictAuthority: () => Effect.void,
+    }
+    const program: ExecutionProgram = {
+      ...sandboxExecutionProgram(),
+      submit: forbidden,
+      cancelProtectionOrder: forbidden,
+      cancel: (id, _delayMs, admission) =>
+        Effect.gen(function* () {
+          expect(id).toBe(fixture.intent.intentId)
+          expect(admission).toEqual({
+            accountId: fixture.intent.accountId,
+            authorityGenerationHash: input.authorityGenerationHash,
+            authorityVersion: authority.version,
+            intentId: fixture.intent.intentId,
+            clientOrderId: fixture.intent.clientOrderId,
+            brokerOrderId: parent.brokerOrderId,
+            observedAt: expiredAt,
+            validUntil: utcInstantFromEpochMillis(Date.parse(expiredAt) + fixture.policy.maxBrokerStateAgeMs),
+          })
+          cancelCount += 1
+          latestCancel = {
+            ...accepted,
+            eventId: '3'.repeat(64),
+            requestHash: Result.getOrThrow(cancellationIdentity(accepted)).requestHash,
+            operation: MutationOperation.Cancel,
+            eventType: scenario === 'uncertain' ? MutationEventType.CancelUnknown : MutationEventType.CancelAccepted,
+            occurredAt: yield* currentUtcInstant,
+          }
+          return latestCancel
+        }),
+      recover: (id, operation) =>
+        Effect.gen(function* () {
+          expect([id, operation]).toEqual([fixture.intent.intentId, MutationOperation.Cancel])
+          if (latestCancel === undefined) throw new Error('Missing cancellation evidence')
+          recoveryCount += 1
+          const recoveredAt = yield* currentUtcInstant
+          const filledQuantityAtoms =
+            scenario === 'racing-fill'
+              ? fixture.intent.quantityAtoms
+              : scenario === 'racing-partial'
+                ? '1000000000'
+                : '0'
+          const recovered = decideRecoverySuccess(
+            fixture.intent,
+            MutationOperation.Cancel,
+            latestCancel,
+            {
+              value: {
+                ...parent,
+                status: scenario === 'racing-fill' ? RawOrderStatus.Filled : RawOrderStatus.Canceled,
+                filledQuantityAtoms,
+                observedAt: recoveredAt,
+                legs: (parent.legs ?? []).map((leg) => ({ ...leg, status: RawOrderStatus.Canceled })),
+              },
+              evidence: {
+                requestId: 'confirmed-parent',
+                status: 200,
+                contentHash: '6'.repeat(64),
+                observedAt: recoveredAt,
+              },
+            },
+            accepted,
+          )
+          if (recovered._tag !== 'RecoveryFound') throw new Error('Expected exact terminal cancellation recovery')
+          expect(recovered.terminalOutcome).toBe(recoveredTerminalOutcome)
+          expect(parent.quantityAtoms).toBe(fixture.intent.quantityAtoms)
+          terminal = true
+          latestCancel = {
+            ...latestCancel,
+            eventId: '4'.repeat(64),
+            sequence: 3,
+            eventType: MutationEventType.RecoveryFound,
+            occurredAt: yield* currentUtcInstant,
+          }
+          return latestCancel
+        }),
+    }
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(expiredAt))
+        const capability = { _tag: 'CloseOnly' as const, executionProgram: program }
+        const admittedAuthority = authority
+        for (const held of [
+          { ...authority, effective: Authority.Observe, kill: KillState.Active, reason: 'operator hold' },
+          { ...authority, generationHash: 'e'.repeat(64) },
+          { ...authority, maximum: Authority.Observe },
+        ]) {
+          authority = held
+          expect(
+            yield* executionCycleModule.recoverExpiredEntryBeforeReconciliation(
+              input,
+              fixture.boundCycle,
+              policy,
+              capability,
+            ),
+          ).toBeUndefined()
+        }
+        authority = admittedAuthority
+        expect(
+          yield* executionCycleModule.recoverExpiredEntryBeforeReconciliation(input, fixture.boundCycle, policy, {
+            _tag: 'RecoveryOnly',
+          }),
+        ).toBeUndefined()
+        expect([cancelCount, parentReads, recoveryCount]).toEqual([0, 0, 0])
+        const driver = yield* fixtureRecoveryDriver(fixture, forbidden, {
+          input,
+          policy,
+          capability: scenario === 'clear' ? { _tag: 'Mutation', executionProgram: program } : capability,
+        })
+        const first = yield* driver.advance
+        if (requiresCompleteReconciliation) {
+          expect(first.observation.result).toBe('FAILURE')
+          const readsPerPass = scenario === 'superseded-generation' || scenario === 'changed-policy' ? 0 : 1
+          expect([cancelCount, recoveryCount, parentReads, fullHistoryReads]).toEqual([0, 0, readsPerPass, 1])
+          yield* TestClock.adjust(1_000)
+          const second = yield* driver.advance
+          expect(second.observation.result).toBe('FAILURE')
+          // The ordinary broker snapshot cache retains the failed cut for its bounded cadence.
+          expect([cancelCount, recoveryCount, parentReads, fullHistoryReads]).toEqual([0, 0, readsPerPass * 2, 1])
+          expect(authority).toEqual(admittedAuthority)
+          return
+        }
+        expect(first.observation.result).toBe(scenario === 'uncertain' ? 'FAILURE' : 'SUCCESS')
+        expect([cancelCount, recoveryCount, parentReads, fullHistoryReads]).toEqual([1, 0, 1, 0])
+        yield* TestClock.adjust(1_000)
+        yield* driver.advance
+        expect([cancelCount, recoveryCount]).toEqual([1, 1])
+        yield* driver.advance
+        expect([cancelCount, recoveryCount]).toEqual([1, 1])
+        expect(fullHistoryReads).toBeGreaterThan(0)
+        expect(authority).toEqual(admittedAuthority)
+        expect(parent.legs?.map((leg) => leg.brokerOrderId)).toEqual(['protective-profit', 'protective-stop'])
+      }).pipe(
+        withFixtureCycleStore({
+          readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)),
+          readDecisionDocument: () => Effect.succeed(Option.some(fixture.document)),
+        }),
+        withFixtureIntentStore({
+          read: () =>
+            Effect.succeed(
+              Option.some({
+                ...storedIntent(
+                  fixture.intent,
+                  terminal ? IntentState.Terminal : IntentState.Acknowledged,
+                  terminal ? expiredAt : accepted.occurredAt,
+                  terminal ? recoveredTerminalOutcome : undefined,
+                ),
+                decision: fixture.risk.evaluation.decision,
+                intent: {
+                  ...fixture.intent,
+                  state: terminal ? IntentState.Terminal : IntentState.Acknowledged,
+                  riskDecisionId: fixture.risk.evaluation.decision.decisionId,
+                  ...(terminal ? { terminalOutcome: recoveredTerminalOutcome } : {}),
+                },
+              }),
+            ),
+        }),
+        withFixtureMutationStore({
+          latest: (_id, operation) => Effect.succeed(operation === MutationOperation.Submit ? accepted : latestCancel),
+        }),
+        Effect.provideService(BrokerRead, {
+          ...services.brokerRead,
+          orders: () =>
+            Effect.suspend(() => {
+              fullHistoryReads += 1
+              expect(terminal || requiresCompleteReconciliation).toBe(true)
+              return Effect.fail(
+                new BrokerReadError({
+                  operation: 'orders',
+                  kind: BrokerReadErrorKind.InvalidResponse,
+                  retryable: false,
+                  message: 'injected unrelated full-history failure',
+                }),
+              )
+            }),
+          orderByClientId: (id) =>
+            Effect.gen(function* () {
+              expect(id).toBe(fixture.intent.clientOrderId)
+              parentReads += 1
+              if (scenario === 'lookup-unavailable')
+                return yield* new BrokerReadError({
+                  operation: 'order-by-client-id',
+                  kind: BrokerReadErrorKind.NotFound,
+                  retryable: false,
+                  message: 'isolated lookup unavailable while complete history remains independently readable',
+                })
+              return {
+                value: parent,
+                evidence: {
+                  requestId: 'isolated-parent',
+                  status: 200,
+                  contentHash: '5'.repeat(64),
+                  observedAt: expiredAt,
+                },
+              }
+            }),
+        }),
+        withExecutionStores(store),
+        Effect.provideService(WriterFence, services.writerFence),
+        Effect.provideService(CandidateObservationStore, { record: forbidden, latestJevWindowEnd: forbidden }),
+        provideJevTestServices,
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+  },
+)
+
+test.each(
+  [MutationOperation.Submit, MutationOperation.Cancel].flatMap((operation) =>
+    (['unavailable', 'not-found', 'backoff', 'no-progress', 'invalid-request', 'store-failure'] as const).map(
+      (scenario) => [operation, scenario] as const,
+    ),
+  ),
+)('optional expired-entry recovery preserves ordinary due reconciliation: %s %s', async (operation, scenario) => {
+  const fixture = await executionLifecycleFixture()
+  const services = makeExactReconciliationServices(Authority.Execution)
+  const expiredAt = utcInstantFromEpochMillis(Date.parse(fixture.risk.evaluation.decision.expiresAt) + 1_000)
+  const authority = reconciliationResultAt(expiredAt, 1, 0, [], [], Authority.Observe).riskContext.authority
+  if (authority === null) throw new Error('Expected bound PAPER authority')
+  const restrictedAuthority = { ...authority, reason: 'reconciliation pass incomplete' }
+  const forbidden = () => Effect.die('lookup recovery cannot submit, cancel, settle or acquire new authority')
+  const parent = {
+    ...expiredEntryBrokerOrder(fixture, expiredAt),
+    ...(operation === MutationOperation.Submit && scenario === 'no-progress'
+      ? { parentBrokerOrderId: 'outer-parent' }
+      : {}),
+  }
+  const accepted: MutationEvent = acceptedSubmit(
+    fixture.intent,
+    parent.brokerOrderId,
+    utcInstantFromEpochMillis(Date.parse(expiredAt) - 1_000),
+  )
+  let latest: MutationEvent = {
+    ...accepted,
+    operation,
+    eventType:
+      scenario === 'no-progress'
+        ? MutationEventType.RecoveryFound
+        : operation === MutationOperation.Submit
+          ? MutationEventType.SubmitUnknown
+          : MutationEventType.CancelUnknown,
+    requestHash:
+      scenario === 'invalid-request'
+        ? '0'.repeat(64)
+        : operation === MutationOperation.Cancel
+          ? Result.getOrThrow(cancellationIdentity(accepted)).requestHash
+          : accepted.requestHash,
+    occurredAt: scenario === 'backoff' ? expiredAt : accepted.occurredAt,
+    responseStatus: 200,
+    responseContentHash: '5'.repeat(64),
+  }
+  const record: StoredIntent = {
+    ...storedIntent(
+      { ...fixture.intent, riskDecisionId: fixture.risk.evaluation.decision.decisionId },
+      operation === MutationOperation.Submit && scenario !== 'no-progress'
+        ? IntentState.Unknown
+        : IntentState.Acknowledged,
+      latest.occurredAt,
+    ),
+    decision: fixture.risk.evaluation.decision,
+  }
+  let lookups = 0
+  let journalWrites = 0
+  let reconciliations = 0
+  let ordinaryAdvances = 0
+  const reads = { account: 0, orders: 0, fills: 0 }
+  const intentStore: IntentStoreService = intentStoreFixture({
+    read: () => Effect.succeed(Option.some(record)),
+  })
+  const persist = (eventType: MutationEventType, occurredAt: string) =>
+    Effect.sync(() => {
+      journalWrites += 1
+      latest = {
+        ...latest,
+        eventId: Result.getOrThrow(canonicalHashV1Result({ operation, eventType, journalWrites, occurredAt })),
+        sequence: latest.sequence + 1,
+        eventType,
+        occurredAt,
+      }
+      return latest
+    })
+  const mutationStore: MutationStoreShape = mutationStoreFixture({
+    latest: (_id, requested) =>
+      Effect.sync(() =>
+        requested === operation ? latest : requested === MutationOperation.Submit ? accepted : undefined,
+      ),
+    recoveryNotFound: (_id, _operation, _requestHash, evidence) =>
+      persist(MutationEventType.RecoveryNotFound, evidence.observedAt),
+    recoveryUnknown: (_id, _operation, _requestHash, occurredAt) =>
+      scenario === 'store-failure'
+        ? Effect.fail(
+            new MutationStoreError({
+              operation: 'record-recovery',
+              failure: 'query',
+              message: 'injected recovery persistence failure',
+            }),
+          )
+        : persist(MutationEventType.RecoveryUnknown, occurredAt),
+  })
+  const brokerRead: BrokerReadShape = {
+    ...services.brokerRead,
+    account: Effect.suspend(() => {
+      reads.account += 1
+      return services.brokerRead.account
+    }),
+    orders: (query) =>
+      Effect.suspend(() => {
+        reads.orders += 1
+        return services.brokerRead.orders(query)
+      }),
+    fillActivities: (query) =>
+      Effect.suspend(() => {
+        reads.fills += 1
+        return services.brokerRead.fillActivities(query)
+      }),
+    orderByClientId: (id) =>
+      Effect.gen(function* () {
+        expect(id).toBe(fixture.intent.clientOrderId)
+        lookups += 1
+        const observedAt = yield* currentUtcInstant
+        if (scenario === 'no-progress')
+          return {
+            value: { ...parent, observedAt },
+            evidence: { requestId: 'unchanged-parent', status: 200, contentHash: '5'.repeat(64), observedAt },
+          }
+        return yield* new BrokerReadError({
+          operation: 'order-by-client-id',
+          kind: scenario === 'not-found' ? BrokerReadErrorKind.NotFound : BrokerReadErrorKind.Timeout,
+          retryable: scenario !== 'not-found',
+          requestId: 'unavailable-parent',
+          status: scenario === 'not-found' ? 404 : 503,
+          contentHash: '6'.repeat(64),
+          observedAt,
+          message: 'isolated lookup unavailable while complete broker history remains readable',
+        })
+      }),
+  }
+  const executionStore = {
+    ...services.executionStore,
+    readAuthorityState: Effect.succeed(restrictedAuthority),
+    restrictAuthority: () => Effect.void,
+    reconcile: ((_, snapshot) =>
+      snapshot.pipe(
+        Effect.flatMap((snapshot) =>
+          currentUtcInstant.pipe(
+            Effect.map((observedAt) => {
+              reconciliations += 1
+              const facts = reconciliationResultAt(observedAt, 1, 0, [], [], Authority.Observe)
+              return {
+                snapshot,
+                persisted: {
+                  reconciliation: facts.report.reconciliation,
+                  metrics: facts.report.metrics,
+                  accountingHash: facts.brokerState.accountingHash,
+                  riskContext: {
+                    ...facts.riskContext,
+                    authority: restrictedAuthority,
+                    authorityObservedAt: observedAt,
+                  },
+                },
+              }
+            }),
+          ),
+        ),
+      )) satisfies ReconciliationStoreShape['reconcile'],
+  }
+  const program: ExecutionProgram = {
+    ...sandboxExecutionProgram(),
+    submit: forbidden,
+    cancel: forbidden,
+    cancelProtectionOrder: forbidden,
+    recover: (id, requested) =>
+      recoverMutation(id, requested).pipe(
+        Effect.provideService(IntentStore, intentStore),
+        Effect.provideService(MutationStore, mutationStore),
+        Effect.provideService(BrokerRead, brokerRead),
+      ),
+  }
+  const advance = spyOn(executionCycleModule, 'runRecoveryFirstCyclePass').mockImplementation(() =>
+    Effect.sync(() => {
+      ordinaryAdvances += 1
+      expect(reconciliations).toBeGreaterThan(0)
+      expect(record.intent.state).not.toBe(IntentState.Terminal)
+      return {
+        outcome: 'RECOVERED' as const,
+        action: 'WAITING' as const,
+        observedAt: expiredAt,
+        cycle: fixture.boundCycle,
+        waitReason: 'MUTATION_RECOVERY_BACKOFF' as const,
+      }
+    }),
+  )
+  try {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(expiredAt))
+        const driver = yield* fixtureRecoveryDriver(fixture, forbidden, {
+          capability: { _tag: 'CloseOnly', executionProgram: program },
+        })
+        for (let pass = 0; pass < 3; pass += 1) {
+          if (pass > 0) yield* TestClock.adjust(fixture.input.reconciliationIntervalMs)
+          const previousReads = { ...reads }
+          const result = yield* driver.advance
+          if (scenario === 'invalid-request' || scenario === 'store-failure') {
+            expect(result.observation).toMatchObject({
+              result: 'FAILURE',
+              operation: 'recover-cycle',
+              failure: 'operational',
+              message: `lookup-only execution ${operation.toLowerCase()} recovery failed`,
+            })
+            expect([reconciliations, ordinaryAdvances, journalWrites]).toEqual([0, 0, 0])
+            expect(reads).toEqual({ account: 0, orders: 0, fills: 0 })
+            expect(lookups).toBe(scenario === 'store-failure' ? 1 : 0)
+            return
+          }
+          expect(result.observation.result).toBe('SUCCESS')
+          expect([reconciliations, ordinaryAdvances]).toEqual([pass + 1, pass + 1])
+          expect(reads.account).toBeGreaterThan(previousReads.account)
+          expect(reads.orders).toBeGreaterThan(previousReads.orders)
+          expect(reads.fills).toBeGreaterThan(previousReads.fills)
+          if (scenario === 'no-progress' || (scenario === 'backoff' && pass === 0)) {
+            expect(journalWrites).toBe(0)
+            if (scenario === 'backoff') expect(lookups).toBe(0)
+          } else {
+            expect(journalWrites).toBe(pass + (scenario === 'backoff' ? 0 : 1))
+            expect(latest.eventType).toBe(
+              scenario === 'not-found' ? MutationEventType.RecoveryNotFound : MutationEventType.RecoveryUnknown,
+            )
+          }
+          expect(record.intent.state).not.toBe(IntentState.Terminal)
+          expect(latest.intentId).toBe(fixture.intent.intentId)
+          expect(latest.operation).toBe(operation)
+        }
+      }).pipe(
+        withFixtureCycleStore({
+          readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)),
+          readDecisionDocument: () => Effect.succeed(Option.some(fixture.document)),
+        }),
+        Effect.provideService(IntentStore, intentStore),
+        Effect.provideService(MutationStore, mutationStore),
+        Effect.provideService(BrokerRead, brokerRead),
+        withExecutionStores(executionStore),
+        Effect.provideService(WriterFence, services.writerFence),
+        Effect.provideService(CandidateObservationStore, { record: forbidden, latestJevWindowEnd: forbidden }),
+        provideJevTestServices,
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+  } finally {
+    advance.mockRestore()
+  }
+})
+
 const prepareStoredExecutionStep = async (
   fixture: Awaited<ReturnType<typeof executionLifecycleFixture>>,
   record: StoredIntent,
   latest: MutationEvent | undefined,
   observedAt: string,
-  unknownMutationCount = 0,
-  onRestriction: (reason: string, updatedAt: string) => void = () => undefined,
-  input: typeof fixture.input & {
-    readonly mutationPhase?: 'ENTRY' | 'CLOSE'
-    readonly executionCycleCloseSubmitCutoffAt?: string
-    readonly executionCycleCloseExpiresAt?: string
-  } = fixture.input,
-  latestCancel?: MutationEvent,
-  allowSubmit = true,
-  policy: Policy = fixture.policy,
-  preparation = fixture.preparation,
-  records: ReadonlyMap<string, StoredIntent> = new Map([[record.intent.intentId, record]]),
-  latestSubmits: ReadonlyMap<string, MutationEvent | undefined> = new Map([[record.intent.intentId, latest]]),
-  reconciledOrders: readonly Order[] = [],
-  document: typeof fixture.document = fixture.document,
-  reconciledPositions: readonly Position[] = [],
-  effectiveAuthority: Authority = Authority.Execution,
-  drainOpenOrders = false,
+  {
+    unknownMutationCount = 0,
+    onRestriction = () => undefined,
+    input = fixture.input,
+    latestCancel,
+    allowSubmit = true,
+    policy = fixture.policy,
+    preparation = fixture.preparation,
+    records = new Map([[record.intent.intentId, record]]),
+    latestSubmits = new Map([[record.intent.intentId, latest]]),
+    reconciledOrders = [],
+    document = fixture.document,
+    reconciledPositions = [],
+    effectiveAuthority = Authority.Execution,
+    drainOpenOrders = false,
+  }: {
+    unknownMutationCount?: number
+    onRestriction?: (reason: string, updatedAt: string) => void
+    input?: typeof fixture.input & {
+      readonly mutationPhase?: 'ENTRY' | 'CLOSE'
+      readonly executionCycleCloseSubmitCutoffAt?: string
+      readonly executionCycleCloseExpiresAt?: string
+    }
+    latestCancel?: MutationEvent | undefined
+    allowSubmit?: boolean
+    policy?: Policy
+    preparation?: typeof fixture.preparation
+    records?: ReadonlyMap<string, StoredIntent>
+    latestSubmits?: ReadonlyMap<string, MutationEvent | undefined>
+    reconciledOrders?: readonly Order[]
+    document?: typeof fixture.document
+    reconciledPositions?: readonly Position[]
+    effectiveAuthority?: Authority
+    drainOpenOrders?: boolean
+  } = {},
 ) => {
-  const intentStore: IntentStoreService = {
-    protectionForCycle: () => Effect.succeed([]),
-    beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-    recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
+  const intentStore: IntentStoreService = intentStoreFixture({
+    ...noProtection,
     commit: () => Effect.succeed({ record, deduplicated: true }),
     commitClosing: () => Effect.succeed({ record, deduplicated: true }),
     read: (intentId) => {
       const stored = records.get(intentId)
       return Effect.succeed(stored === undefined ? Option.none() : Option.some(stored))
     },
-  }
-  const mutationStore = {
+  })
+  const mutationStore = mutationStoreFixture({
     latest: (intentId: string, operation: MutationOperation) =>
       Effect.succeed(operation === MutationOperation.Submit ? latestSubmits.get(intentId) : latestCancel),
-  } as unknown as MutationStoreShape
+  })
   const authorityRestrictionStore: AuthorityRestrictionStoreShape = {
     restrictAuthority: (reason, updatedAt) => Effect.sync(() => onRestriction(reason, updatedAt)),
   }
@@ -1546,9 +2344,8 @@ const prepareStoredExecutionStep = async (
     transaction: (effect) => effect,
   }
   return Effect.runPromise(
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse(observedAt))
-      return yield* prepareNextMutationIntent({
+    atTestTime(Date.parse(observedAt), () =>
+      prepareNextMutationIntent({
         input,
         preparation,
         policy,
@@ -1566,8 +2363,8 @@ const prepareStoredExecutionStep = async (
         ),
         allowSubmit,
         drainOpenOrders,
-      })
-    }).pipe(
+      }),
+    ).pipe(
       Effect.provideService(
         BrokerRead,
         decisionBrokerRead(() =>
@@ -1584,17 +2381,9 @@ const prepareStoredExecutionStep = async (
       ),
       Effect.provideService(IntentStore, intentStore),
       Effect.provideService(MutationStore, mutationStore),
-      Effect.provideService(BrokerEventStore, {} as BrokerEventStoreShape),
-      Effect.provideService(FillAccountingStore, {} as FillAccountingStoreShape),
-      Effect.provideService(ValuationStore, {} as ValuationStoreShape),
-      Effect.provideService(ReconciliationStore, {} as ReconciliationStoreShape),
-      Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
-      Effect.provideService(AuthorityRestrictionStore, authorityRestrictionStore),
+      withExecutionStores(unusedExecutionStores, authorityRestrictionStore),
       Effect.provideService(WriterFence, writerFence),
-      Effect.provideService(CandidateObservationStore, {
-        record: () => Effect.void,
-        latestJevWindowEnd: () => Effect.succeed(Option.none()),
-      }),
+      withEmptyCandidateObservations,
       provideJevTestServices,
       Effect.provide(TestClock.layer()),
     ),
@@ -1617,7 +2406,9 @@ describe('OBSERVE runtime composition', () => {
         message: 'entry window read failed',
       })
       const pendingEvidence = mode === 'pending' ? nativeJevDecisionEvidence() : null
-      const policy = await Effect.runPromise(loadStrategyExecutionRiskPolicy(accountId, currentIntradayRuntime))
+      const policy = await Effect.runPromise(
+        Effect.fromResult(strategyExecutionRiskPolicy(accountId, currentIntradayRuntime)),
+      )
       const result = await Effect.runPromise(
         TestClock.setTime(Date.parse(evaluatedAt)).pipe(
           Effect.andThen(
@@ -1681,7 +2472,7 @@ describe('OBSERVE runtime composition', () => {
                       ? Effect.die('Unexpected batch recovery')
                       : Effect.succeed({ plan: pendingEvidence.batchPlan, result: null })
                   }),
-                begin: (plan, observation) =>
+                begin: ({ plan, source: { payload: observation } }) =>
                   Clock.currentTimeMillis.pipe(
                     Effect.map((now) => {
                       expect(canonicalHashV1Result(observation)).toEqual(Result.succeed(plan.observationHash))
@@ -1749,7 +2540,9 @@ describe('OBSERVE runtime composition', () => {
         },
       },
     }
-    const currentPolicy = await Effect.runPromise(loadStrategyExecutionRiskPolicy(accountId, currentStrategy))
+    const currentPolicy = await Effect.runPromise(
+      Effect.fromResult(strategyExecutionRiskPolicy(accountId, currentStrategy)),
+    )
 
     const recovered = await Effect.runPromise(
       recoverBoundExecutionContext(currentPolicy, fixture.boundCycle, fixture.document),
@@ -1781,7 +2574,7 @@ describe('OBSERVE runtime composition', () => {
     expect(
       blockedEntryRequiresCloseOnlyContainment(
         blocked(TargetPlanReason.IdentityMismatch),
-        [{ symbol: 'TSLA', quantityAtoms: '1000000000' }],
+        [{ symbol: 'XYZ', quantityAtoms: '1000000000' }],
         strategyUniverse,
       ),
     ).toBe(true)
@@ -1829,10 +2622,13 @@ describe('OBSERVE runtime composition', () => {
     ).toBe(false)
   })
 
-  test('closes external holdings before quote-bound in-universe holdings', () => {
+  test.each([
+    ['whole', '1000000000', '2000000000'],
+    ['fractional', '500000000', '250000000'],
+  ])('closes external %s holdings before quote-bound in-universe holdings', (_kind, inUniverse, external) => {
     const positions = [
-      { symbol: 'AAPL', quantityAtoms: '1000000000' },
-      { symbol: 'TSLA', quantityAtoms: '2000000000' },
+      { symbol: 'AAPL', quantityAtoms: inUniverse },
+      { symbol: 'TSLA', quantityAtoms: external },
     ]
 
     expect(selectClosingSymbolPass(positions, ['AAPL'])).toEqual({
@@ -1867,24 +2663,6 @@ describe('OBSERVE runtime composition', () => {
     })
   })
 
-  test('uses the fractional pass only after external holdings are flat', () => {
-    const positions = [
-      { symbol: 'AAPL', quantityAtoms: '500000000' },
-      { symbol: 'TSLA', quantityAtoms: '250000000' },
-    ]
-
-    expect(selectClosingSymbolPass(positions, ['AAPL'])).toEqual({
-      kind: 'broker-position',
-      symbols: ['TSLA'],
-    })
-    expect(
-      selectClosingSymbolPass(
-        positions.filter(({ symbol }) => symbol === 'AAPL'),
-        ['AAPL'],
-      ),
-    ).toEqual({ kind: 'quote-bound', symbols: ['AAPL'] })
-  })
-
   test('projects accepted nonterminal intents as one unresolved order for the next risk pass', () => {
     const intent: Intent = {
       schemaVersion: 'bayn.execution-intent.v5',
@@ -1907,19 +2685,10 @@ describe('OBSERVE runtime composition', () => {
       state: IntentState.Acknowledged,
       createdAt: evaluatedAt,
     }
-    const accepted: MutationEvent = {
-      schemaVersion: 'bayn.paper-mutation-event.v1',
+    const accepted: MutationEvent = acceptedSubmit(intent, 'accepted-broker-order', evaluatedAt, {
       eventId: '6'.repeat(64),
       mutationId: '7'.repeat(64),
-      intentId: intent.intentId,
-      sequence: 2,
-      operation: MutationOperation.Submit,
-      eventType: MutationEventType.SubmitAccepted,
-      requestHash: Result.getOrThrow(canonicalHashV1Result(Result.getOrThrow(orderRequestBody(intent)))),
-      consistencyDelayMs: 1_000,
-      brokerOrderId: 'accepted-broker-order',
-      occurredAt: evaluatedAt,
-    }
+    })
     const decision = Result.getOrThrow(decidePreparedMutationIntent(intent, accepted))
     expect(decision._tag).toBe('Pending')
     if (decision._tag !== 'Pending') return expect.unreachable(decision._tag)
@@ -1981,19 +2750,7 @@ describe('OBSERVE runtime composition', () => {
     async (timing) => {
       const fixture = await executionLifecycleFixture()
       expect(fixture.intents).toHaveLength(1)
-      const accepted: MutationEvent = {
-        schemaVersion: 'bayn.paper-mutation-event.v1',
-        eventId: '1'.repeat(64),
-        mutationId: '2'.repeat(64),
-        intentId: fixture.intent.intentId,
-        sequence: 2,
-        operation: MutationOperation.Submit,
-        eventType: MutationEventType.SubmitAccepted,
-        requestHash: Result.getOrThrow(canonicalHashV1Result(Result.getOrThrow(orderRequestBody(fixture.intent)))),
-        consistencyDelayMs: 1000,
-        brokerOrderId: 'stable-open-order',
-        occurredAt: fixture.document.createdAt,
-      }
+      const accepted: MutationEvent = acceptedSubmit(fixture.intent, 'stable-open-order', fixture.document.createdAt)
       const pending = Result.getOrThrow(decidePreparedMutationIntent(fixture.intent, accepted))
       if (pending._tag !== 'Pending') throw new Error('Expected an acknowledged order')
       const observedAt = utcInstantFromEpochMillis(
@@ -2004,16 +2761,7 @@ describe('OBSERVE runtime composition', () => {
         storedIntent(fixture.intent, IntentState.Acknowledged, accepted.occurredAt),
         accepted,
         observedAt,
-        0,
-        () => undefined,
-        fixture.input,
-        undefined,
-        true,
-        fixture.policy,
-        fixture.preparation,
-        undefined,
-        undefined,
-        [{ ...pending.order, observedAt }],
+        { reconciledOrders: [{ ...pending.order, observedAt }] },
       )
       expect(step).toEqual(
         timing === 'before-expiry'
@@ -2025,19 +2773,7 @@ describe('OBSERVE runtime composition', () => {
 
   test('drains a legacy open entry order when every-session execution rejects its multi-session strategy', async () => {
     const fixture = await executionLifecycleFixture()
-    const accepted: MutationEvent = {
-      schemaVersion: 'bayn.paper-mutation-event.v1',
-      eventId: '1'.repeat(64),
-      mutationId: '2'.repeat(64),
-      intentId: fixture.intent.intentId,
-      sequence: 2,
-      operation: MutationOperation.Submit,
-      eventType: MutationEventType.SubmitAccepted,
-      requestHash: Result.getOrThrow(canonicalHashV1Result(Result.getOrThrow(orderRequestBody(fixture.intent)))),
-      consistencyDelayMs: 1_000,
-      brokerOrderId: 'entry-order-to-cancel',
-      occurredAt: fixture.document.createdAt,
-    }
+    const accepted: MutationEvent = acceptedSubmit(fixture.intent, 'entry-order-to-cancel', fixture.document.createdAt)
     const pending = Result.getOrThrow(decidePreparedMutationIntent(fixture.intent, accepted))
     if (pending._tag !== 'Pending') return expect.unreachable('accepted entry intent must be pending')
     const observedAt = utcInstantFromEpochMillis(Date.parse(accepted.occurredAt) + accepted.consistencyDelayMs)
@@ -2046,20 +2782,7 @@ describe('OBSERVE runtime composition', () => {
       storedIntent(fixture.intent, IntentState.Acknowledged, accepted.occurredAt),
       accepted,
       observedAt,
-      0,
-      () => undefined,
-      fixture.input,
-      undefined,
-      false,
-      fixture.policy,
-      fixture.preparation,
-      undefined,
-      undefined,
-      [{ ...pending.order, observedAt }],
-      fixture.document,
-      [],
-      Authority.Execution,
-      true,
+      { allowSubmit: false, reconciledOrders: [{ ...pending.order, observedAt }], drainOpenOrders: true },
     )
 
     expect(step).toEqual({
@@ -2297,11 +3020,7 @@ describe('OBSERVE runtime composition', () => {
       storedIntent(fixture.intent, IntentState.Unknown, occurredAt),
       submitUnknown,
       occurredAt,
-      1,
-      () => undefined,
-      fixture.input,
-      cancelUnknown,
-      false,
+      { unknownMutationCount: 1, latestCancel: cancelUnknown, allowSubmit: false },
     )
     expect(backingOff).toEqual({ _tag: 'Wait', observedAt: occurredAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' })
 
@@ -2310,11 +3029,7 @@ describe('OBSERVE runtime composition', () => {
       storedIntent(fixture.intent, IntentState.Unknown, occurredAt),
       submitUnknown,
       observedAt,
-      1,
-      () => undefined,
-      fixture.input,
-      cancelUnknown,
-      false,
+      { unknownMutationCount: 1, latestCancel: cancelUnknown, allowSubmit: false },
     )
     expect(recovery).toEqual({
       _tag: 'Execute',
@@ -2324,24 +3039,21 @@ describe('OBSERVE runtime composition', () => {
     })
 
     let commits = 0
-    const intentStore: IntentStoreService = {
-      protectionForCycle: () => Effect.succeed([]),
-      beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-      recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
+    const intentStore: IntentStoreService = intentStoreFixture({
+      ...noProtection,
       commit: () =>
         Effect.sync(() => {
           commits += 1
           throw new Error('OBSERVE recovery-only execution must not commit a fresh PAPER intent')
         }),
       read: () => Effect.succeed(Option.none()),
-    }
-    const mutationStore = {
-      latest: () => Effect.void,
-    } as unknown as MutationStoreShape
+    })
+    const mutationStore = mutationStoreFixture({
+      latest: () => Effect.as(Effect.void, undefined),
+    })
     const waiting = await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(observedAt))
-        return yield* prepareNextMutationIntent({
+      atTestTime(Date.parse(observedAt), () =>
+        prepareNextMutationIntent({
           input: fixture.input,
           preparation: fixture.preparation,
           policy: fixture.policy,
@@ -2351,22 +3063,14 @@ describe('OBSERVE runtime composition', () => {
             new Error('OBSERVE recovery-only execution must not reconcile before refusing fresh submit'),
           ),
           allowSubmit: false,
-        })
-      }).pipe(
+        }),
+      ).pipe(
         Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
         Effect.provideService(IntentStore, intentStore),
         Effect.provideService(MutationStore, mutationStore),
-        Effect.provideService(BrokerEventStore, {} as BrokerEventStoreShape),
-        Effect.provideService(FillAccountingStore, {} as FillAccountingStoreShape),
-        Effect.provideService(ValuationStore, {} as ValuationStoreShape),
-        Effect.provideService(ReconciliationStore, {} as ReconciliationStoreShape),
-        Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
-        Effect.provideService(AuthorityRestrictionStore, {} as AuthorityRestrictionStoreShape),
+        withExecutionStores(unusedExecutionStores),
         Effect.provideService(WriterFence, {} as WriterFenceService),
-        Effect.provideService(CandidateObservationStore, {
-          record: () => Effect.void,
-          latestJevWindowEnd: () => Effect.succeed(Option.none()),
-        }),
+        withEmptyCandidateObservations,
         provideJevTestServices,
         Effect.provide(TestClock.layer()),
       ),
@@ -2605,55 +3309,29 @@ describe('OBSERVE runtime composition', () => {
     })
   })
 
-  test('settles terminal submit denials and broker rejections so later cycles can continue', () => {
-    expect(decideMutationIntentSettlement(MutationEventType.SubmitRejected)).toEqual({
-      _tag: 'Settled',
-      outcome: 'rejected',
-    })
-
-    expect(decideMutationIntentSettlement(MutationEventType.SubmitDenied)).toEqual({
-      _tag: 'Settled',
-      outcome: 'denied',
-    })
-    expect(decideMutationIntentSettlement(MutationEventType.SubmitUnknown)).toEqual({
-      _tag: 'Unresolved',
-      eventType: MutationEventType.SubmitUnknown,
-    })
-    expect(decideMutationIntentSettlement(MutationEventType.CancelAccepted)).toEqual({
-      _tag: 'Settled',
-      outcome: 'accepted',
-    })
-    expect(decideMutationIntentSettlement(MutationEventType.CancelUnknown)).toEqual({
-      _tag: 'Unresolved',
-      eventType: MutationEventType.CancelUnknown,
-    })
+  test.each([
+    [MutationEventType.SubmitRejected, { _tag: 'Settled', outcome: 'rejected' }],
+    [MutationEventType.SubmitDenied, { _tag: 'Settled', outcome: 'denied' }],
+    [MutationEventType.SubmitUnknown, { _tag: 'Unresolved', eventType: MutationEventType.SubmitUnknown }],
+    [MutationEventType.CancelAccepted, { _tag: 'Settled', outcome: 'accepted' }],
+    [MutationEventType.CancelUnknown, { _tag: 'Unresolved', eventType: MutationEventType.CancelUnknown }],
+  ] as const)('classifies %s for durable mutation settlement', (event, settlement) => {
+    expect(decideMutationIntentSettlement(event)).toEqual(settlement)
   })
 
-  test('waits the durable consistency window only after accepted submit settlement', () => {
+  test.each([
+    ['accepted', true, 1_250],
+    ['rejected', true, 0],
+    ['accepted', false, 0],
+  ] as const)('reconciles %s submit (advanced=%s) after %sms', (outcome, mutationAdvanced, delayMs) => {
     expect(
       mutationIntentReconciliationDelayMs({
-        settlement: { _tag: 'Settled', outcome: 'accepted' },
+        settlement: { _tag: 'Settled', outcome },
         consistencyDelayMs: 1_250,
         operation: MutationOperation.Submit,
-        mutationAdvanced: true,
+        mutationAdvanced,
       }),
-    ).toBe(1_250)
-    expect(
-      mutationIntentReconciliationDelayMs({
-        settlement: { _tag: 'Settled', outcome: 'rejected' },
-        consistencyDelayMs: 1_250,
-        operation: MutationOperation.Submit,
-        mutationAdvanced: true,
-      }),
-    ).toBe(0)
-    expect(
-      mutationIntentReconciliationDelayMs({
-        settlement: { _tag: 'Settled', outcome: 'accepted' },
-        consistencyDelayMs: 1_250,
-        operation: MutationOperation.Submit,
-        mutationAdvanced: false,
-      }),
-    ).toBe(0)
+    ).toBe(delayMs)
   })
 
   test('replays a terminal rejection without resubmission and executes the later-cycle intent', async () => {
@@ -2690,9 +3368,9 @@ describe('OBSERVE runtime composition', () => {
           return accepted
         }),
     }
-    const store = {
+    const store = mutationStoreFixture({
       latest: (intentId: string) => Effect.succeed(intentId === rejectedIntentId ? rejected : undefined),
-    } as unknown as MutationStoreShape
+    })
 
     await Effect.runPromise(
       Effect.forEach(
@@ -2779,10 +3457,10 @@ describe('OBSERVE runtime composition', () => {
     }
     let latestSubmit: MutationEvent | undefined = accepted
     let latestCancel: MutationEvent | undefined
-    const store = {
+    const store = mutationStoreFixture({
       latest: (_intentId: string, operation: MutationOperation) =>
         Effect.succeed(operation === MutationOperation.Submit ? latestSubmit : latestCancel),
-    } as unknown as MutationStoreShape
+    })
 
     await Effect.runPromise(
       executeMutationIntent(program, intentId, 'RECOVER_SUBMIT').pipe(Effect.provideService(MutationStore, store)),
@@ -2813,9 +3491,9 @@ describe('OBSERVE runtime composition', () => {
       MutationOperation.Cancel,
     ])
 
-    const missingStore = {
-      latest: () => Effect.void,
-    } as unknown as MutationStoreShape
+    const missingStore = mutationStoreFixture({
+      latest: () => Effect.as(Effect.void, undefined),
+    })
     const failure = await Effect.runPromise(
       Effect.flip(
         executeMutationIntent(program, intentId, 'RECOVER_SUBMIT').pipe(
@@ -2866,9 +3544,9 @@ describe('OBSERVE runtime composition', () => {
         intentId,
         'RECOVER_SUBMIT',
       ).pipe(
-        Effect.provideService(MutationStore, {
+        withFixtureMutationStore({
           latest: () => Effect.succeed(accepted),
-        } as unknown as MutationStoreShape),
+        }),
       ),
     )
 
@@ -2881,60 +3559,40 @@ describe('OBSERVE runtime composition', () => {
     expect(mutationIntentReconciliationDelayMs(result)).toBe(0)
   })
 
-  test('keeps an accepted pending intent lookup-recoverable after its immutable submission cutoff', async () => {
-    const fixture = await executionLifecycleFixture()
-    const afterCutoff = utcInstantFromEpochMillis(Date.parse(fixture.document.submissionCutoffAt) + 1_000)
-    const record = storedIntent(fixture.intent, IntentState.Acknowledged, fixture.document.createdAt)
-    const accepted: MutationEvent = {
-      schemaVersion: 'bayn.paper-mutation-event.v1',
-      eventId: '1'.repeat(64),
-      mutationId: '2'.repeat(64),
-      intentId: fixture.intent.intentId,
-      sequence: 2,
-      operation: MutationOperation.Submit,
-      eventType: MutationEventType.SubmitAccepted,
-      requestHash: Result.getOrThrow(canonicalHashV1Result(Result.getOrThrow(orderRequestBody(fixture.intent)))),
-      consistencyDelayMs: 1_000,
-      brokerOrderId: 'accepted-past-cutoff',
-      occurredAt: fixture.document.createdAt,
-    }
-
-    const step = await prepareStoredExecutionStep(fixture, record, accepted, afterCutoff)
-
-    expect(step).toEqual({
-      _tag: 'Execute',
-      action: 'RECOVER_SUBMIT',
-      intentId: fixture.intent.intentId,
-      observedAt: afterCutoff,
-    })
-  })
-
-  test('keeps an unknown submit lookup-recoverable after its immutable submission cutoff', async () => {
-    const fixture = await executionLifecycleFixture()
-    const afterCutoff = utcInstantFromEpochMillis(Date.parse(fixture.document.submissionCutoffAt) + 1_000)
-    const record = storedIntent(fixture.intent, IntentState.Unknown, fixture.document.createdAt)
-    const unknown: MutationEvent = {
-      schemaVersion: 'bayn.paper-mutation-event.v1',
-      eventId: '4'.repeat(64),
-      mutationId: '5'.repeat(64),
-      intentId: fixture.intent.intentId,
-      sequence: 2,
-      operation: MutationOperation.Submit,
-      eventType: MutationEventType.SubmitUnknown,
-      requestHash: '6'.repeat(64),
-      consistencyDelayMs: 1_000,
-      occurredAt: fixture.document.createdAt,
-    }
-
-    const step = await prepareStoredExecutionStep(fixture, record, unknown, afterCutoff, 1)
-
-    expect(step).toEqual({
-      _tag: 'Execute',
-      action: 'RECOVER_SUBMIT',
-      intentId: fixture.intent.intentId,
-      observedAt: afterCutoff,
-    })
-  })
+  test.each([
+    ['accepted', IntentState.Acknowledged, 0],
+    ['unknown', IntentState.Unknown, 1],
+  ] as const)(
+    'keeps a %s submit lookup-recoverable after its immutable cutoff',
+    async (kind, state, unknownMutationCount) => {
+      const fixture = await executionLifecycleFixture()
+      const occurredAt = fixture.document.createdAt
+      const afterCutoff = utcInstantFromEpochMillis(Date.parse(fixture.document.submissionCutoffAt) + 1_000)
+      const record = storedIntent(fixture.intent, state, occurredAt)
+      const event: MutationEvent =
+        kind === 'accepted'
+          ? acceptedSubmit(fixture.intent, 'accepted-past-cutoff', occurredAt)
+          : {
+              schemaVersion: 'bayn.paper-mutation-event.v1',
+              eventId: '4'.repeat(64),
+              mutationId: '5'.repeat(64),
+              intentId: fixture.intent.intentId,
+              sequence: 2,
+              operation: MutationOperation.Submit,
+              eventType: MutationEventType.SubmitUnknown,
+              requestHash: '6'.repeat(64),
+              consistencyDelayMs: 1_000,
+              occurredAt,
+            }
+      const step = await prepareStoredExecutionStep(fixture, record, event, afterCutoff, { unknownMutationCount })
+      expect(step).toEqual({
+        _tag: 'Execute',
+        action: 'RECOVER_SUBMIT',
+        intentId: fixture.intent.intentId,
+        observedAt: afterCutoff,
+      })
+    },
+  )
 
   test('never creates a fresh submit POST once the immutable cutoff is reached', async () => {
     const fixture = await executionLifecycleFixture()
@@ -2947,20 +3605,14 @@ describe('OBSERVE runtime composition', () => {
           throw new Error('fresh submit must not reach broker I/O after cutoff')
         }),
     }
-    const store = {
-      latest: () => Effect.void,
-    } as unknown as MutationStoreShape
+    const store = mutationStoreFixture({
+      latest: () => Effect.as(Effect.void, undefined),
+    })
     const failure = await Effect.runPromise(
       Effect.flip(
-        Effect.gen(function* () {
-          yield* TestClock.setTime(Date.parse(fixture.document.submissionCutoffAt))
-          return yield* executeMutationIntent(
-            program,
-            fixture.intent.intentId,
-            'SUBMIT',
-            fixture.document.submissionCutoffAt,
-          )
-        }).pipe(Effect.provideService(MutationStore, store), Effect.provide(TestClock.layer())),
+        atTestTime(Date.parse(fixture.document.submissionCutoffAt), () =>
+          executeMutationIntent(program, fixture.intent.intentId, 'SUBMIT', fixture.document.submissionCutoffAt),
+        ).pipe(Effect.provideService(MutationStore, store), Effect.provide(TestClock.layer())),
       ),
     )
 
@@ -2976,15 +3628,7 @@ describe('OBSERVE runtime composition', () => {
     const observedAt = fixture.document.submissionCutoffAt
     const unused = Effect.die(new Error('failed PAPER terminalization used an unrelated store operation'))
     let restrictions = 0
-    const cycleStore: CycleStoreShape = {
-      acquire: () => unused,
-      read: () => unused,
-      readAuthoritySlot: () => unused,
-      readDecisionDocument: () => unused,
-      readOldestUnfinished: () => unused,
-      activate: () => unused,
-      bindDecision: () => unused,
-      finish: () => unused,
+    const cycleStore: CycleStoreShape = cycleStoreFixture({
       block: () =>
         Effect.fail(
           new CycleStoreError({
@@ -2994,7 +3638,7 @@ describe('OBSERVE runtime composition', () => {
             message: 'open mutation prevents cycle block',
           }),
         ),
-    }
+    })
     const authorityRestrictionStore: AuthorityRestrictionStoreShape = {
       restrictAuthority: () =>
         Effect.sync(() => {
@@ -3025,10 +3669,7 @@ describe('OBSERVE runtime composition', () => {
           Effect.provideService(CycleStore, cycleStore),
           Effect.provideService(AuthorityRestrictionStore, authorityRestrictionStore),
           Effect.provideService(WriterFence, writerFence),
-          Effect.provideService(CandidateObservationStore, {
-            record: () => Effect.void,
-            latestJevWindowEnd: () => Effect.succeed(Option.none()),
-          }),
+          withEmptyCandidateObservations,
           provideJevTestServices,
         ),
       ),
@@ -3059,25 +3700,11 @@ describe('OBSERVE runtime composition', () => {
       )
       const record = storedIntent(fixture.intent, IntentState.Approved, fixture.document.createdAt)
       const restrictions: string[] = []
-      const step = await prepareStoredExecutionStep(
-        fixture,
-        record,
-        undefined,
-        observedAt,
-        0,
-        (restriction) => restrictions.push(restriction),
-        fixture.input,
-        undefined,
-        false,
-        fixture.policy,
-        fixture.preparation,
-        undefined,
-        undefined,
-        [],
-        fixture.document,
-        [],
-        Authority.Observe,
-      )
+      const step = await prepareStoredExecutionStep(fixture, record, undefined, observedAt, {
+        onRestriction: (restriction) => restrictions.push(restriction),
+        allowSubmit: false,
+        effectiveAuthority: Authority.Observe,
+      })
 
       expect(step).toEqual(
         reason === undefined
@@ -3112,19 +3739,7 @@ describe('OBSERVE runtime composition', () => {
     const fixture = await executionLifecycleFixture()
     const observedAt = fixture.risk.evaluation.decision.expiresAt
     const occurredAt = utcInstantFromEpochMillis(Date.parse(observedAt) - 1_000)
-    const accepted: MutationEvent = {
-      schemaVersion: 'bayn.paper-mutation-event.v1',
-      eventId: '1'.repeat(64),
-      mutationId: '2'.repeat(64),
-      intentId: fixture.intent.intentId,
-      sequence: 2,
-      operation: MutationOperation.Submit,
-      eventType: MutationEventType.SubmitAccepted,
-      requestHash: Result.getOrThrow(canonicalHashV1Result(Result.getOrThrow(orderRequestBody(fixture.intent)))),
-      consistencyDelayMs: 1_000,
-      brokerOrderId: 'restricted-expiry-recovery-order',
-      occurredAt,
-    }
+    const accepted: MutationEvent = acceptedSubmit(fixture.intent, 'restricted-expiry-recovery-order', occurredAt)
     const event: MutationEvent = {
       ...accepted,
       eventId: '3'.repeat(64),
@@ -3136,25 +3751,13 @@ describe('OBSERVE runtime composition', () => {
     const latestCancel = operation === MutationOperation.Cancel ? event : undefined
     const record = storedIntent(fixture.intent, state, occurredAt)
     const restrictions: string[] = []
-    const step = await prepareStoredExecutionStep(
-      fixture,
-      record,
-      latestSubmit,
-      observedAt,
-      1,
-      (restriction) => restrictions.push(restriction),
-      fixture.input,
+    const step = await prepareStoredExecutionStep(fixture, record, latestSubmit, observedAt, {
+      unknownMutationCount: 1,
+      onRestriction: (restriction) => restrictions.push(restriction),
       latestCancel,
-      false,
-      fixture.policy,
-      fixture.preparation,
-      undefined,
-      undefined,
-      [],
-      fixture.document,
-      [],
-      Authority.Observe,
-    )
+      allowSubmit: false,
+      effectiveAuthority: Authority.Observe,
+    })
 
     expect(step).toEqual({
       _tag: 'Execute',
@@ -3195,10 +3798,8 @@ describe('OBSERVE runtime composition', () => {
     const riskExpiresAt = fixture.risk.evaluation.decision.expiresAt
     let reads = 0
     let commits = 0
-    const intentStore: IntentStoreService = {
-      protectionForCycle: () => Effect.succeed([]),
-      beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-      recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
+    const intentStore: IntentStoreService = intentStoreFixture({
+      ...noProtection,
       commit: () =>
         Effect.sync(() => {
           commits += 1
@@ -3209,10 +3810,10 @@ describe('OBSERVE runtime composition', () => {
           reads += 1
           return Option.none()
         }),
-    }
-    const mutationStore = {
-      latest: () => Effect.void,
-    } as unknown as MutationStoreShape
+    })
+    const mutationStore = mutationStoreFixture({
+      latest: () => Effect.as(Effect.void, undefined),
+    })
     const authorityRestrictionStore: AuthorityRestrictionStoreShape = {
       restrictAuthority: () =>
         Effect.die(new Error('pre-commit expiry must not restrict authority before cycle block')),
@@ -3223,31 +3824,22 @@ describe('OBSERVE runtime composition', () => {
     }
 
     const step = await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(riskExpiresAt))
-        return yield* prepareNextMutationIntent({
+      atTestTime(Date.parse(riskExpiresAt), () =>
+        prepareNextMutationIntent({
           input: fixture.input,
           preparation: fixture.preparation,
           policy: fixture.policy,
           cycle: fixture.boundCycle,
           document: fixture.document,
           reconcile: Effect.die(new Error('pre-commit expiry must not reconcile or read the broker')),
-        })
-      }).pipe(
+        }),
+      ).pipe(
         Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
         Effect.provideService(IntentStore, intentStore),
         Effect.provideService(MutationStore, mutationStore),
-        Effect.provideService(BrokerEventStore, {} as BrokerEventStoreShape),
-        Effect.provideService(FillAccountingStore, {} as FillAccountingStoreShape),
-        Effect.provideService(ValuationStore, {} as ValuationStoreShape),
-        Effect.provideService(ReconciliationStore, {} as ReconciliationStoreShape),
-        Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
-        Effect.provideService(AuthorityRestrictionStore, authorityRestrictionStore),
+        withExecutionStores(unusedExecutionStores, authorityRestrictionStore),
         Effect.provideService(WriterFence, writerFence),
-        Effect.provideService(CandidateObservationStore, {
-          record: () => Effect.void,
-          latestJevWindowEnd: () => Effect.succeed(Option.none()),
-        }),
+        withEmptyCandidateObservations,
         provideJevTestServices,
         Effect.provide(TestClock.layer()),
       ),
@@ -3268,10 +3860,8 @@ describe('OBSERVE runtime composition', () => {
     let intentReads = 0
     let mutationReads = 0
     let commits = 0
-    const intentStore: IntentStoreService = {
-      protectionForCycle: () => Effect.succeed([]),
-      beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-      recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
+    const intentStore: IntentStoreService = intentStoreFixture({
+      ...noProtection,
       commit: () =>
         Effect.sync(() => {
           commits += 1
@@ -3282,41 +3872,32 @@ describe('OBSERVE runtime composition', () => {
           intentReads += 1
           return Option.none()
         }),
-    }
-    const mutationStore = {
+    })
+    const mutationStore = mutationStoreFixture({
       latest: () =>
         Effect.sync(() => {
           mutationReads += 1
           return undefined
         }),
-    } as unknown as MutationStoreShape
+    })
 
     const step = await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(observedAt))
-        return yield* prepareNextMutationIntent({
+      atTestTime(Date.parse(observedAt), () =>
+        prepareNextMutationIntent({
           input: { ...fixture.input, authorityGenerationHash: 'f'.repeat(64) },
           preparation: fixture.preparation,
           policy: fixture.policy,
           cycle: fixture.boundCycle,
           document: fixture.document,
           reconcile: Effect.die(new Error('superseded execution generation must not reconcile or read the broker')),
-        })
-      }).pipe(
+        }),
+      ).pipe(
         Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
         Effect.provideService(IntentStore, intentStore),
         Effect.provideService(MutationStore, mutationStore),
-        Effect.provideService(BrokerEventStore, {} as BrokerEventStoreShape),
-        Effect.provideService(FillAccountingStore, {} as FillAccountingStoreShape),
-        Effect.provideService(ValuationStore, {} as ValuationStoreShape),
-        Effect.provideService(ReconciliationStore, {} as ReconciliationStoreShape),
-        Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
-        Effect.provideService(AuthorityRestrictionStore, {} as AuthorityRestrictionStoreShape),
+        withExecutionStores(unusedExecutionStores),
         Effect.provideService(WriterFence, {} as WriterFenceService),
-        Effect.provideService(CandidateObservationStore, {
-          record: () => Effect.void,
-          latestJevWindowEnd: () => Effect.succeed(Option.none()),
-        }),
+        withEmptyCandidateObservations,
         provideJevTestServices,
         Effect.provide(TestClock.layer()),
       ),
@@ -3383,113 +3964,44 @@ describe('OBSERVE runtime composition', () => {
       eventType: MutationEventType.RecoveryFound,
     }
 
-    const acceptedStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Acknowledged, occurredAt),
-      accepted,
-      observedAt,
-      0,
-      () => undefined,
-      supersededInput,
-      undefined,
-      true,
-      driftedPolicy,
-    )
-    const unknownStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Unknown, occurredAt),
-      unknown,
-      observedAt,
-      1,
-      () => undefined,
-      supersededInput,
-      undefined,
-      true,
-      driftedPolicy,
-    )
-    const cancelAcceptedStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Acknowledged, occurredAt),
-      accepted,
-      observedAt,
-      0,
-      () => undefined,
-      supersededInput,
-      cancelAccepted,
-      true,
-      driftedPolicy,
-    )
-    const cancelUnknownStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Unknown, occurredAt),
-      unknown,
-      observedAt,
-      1,
-      () => undefined,
-      supersededInput,
-      cancelUnknown,
-      true,
-      driftedPolicy,
-    )
-    const settledSubmitStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Terminal, observedAt, TerminalOutcome.Filled),
-      accepted,
-      observedAt,
-      0,
-      () => undefined,
-      supersededInput,
-      undefined,
-      true,
-      driftedPolicy,
-    )
-    const settledCancelStep = await prepareStoredExecutionStep(
-      fixture,
-      storedIntent(fixture.intent, IntentState.Terminal, observedAt, TerminalOutcome.Canceled),
-      accepted,
-      observedAt,
-      0,
-      () => undefined,
-      supersededInput,
-      cancelRecovered,
-      true,
-      driftedPolicy,
-    )
+    const execute = (action: 'RECOVER_SUBMIT' | 'RECOVER_CANCEL') =>
+      ({ _tag: 'Execute', action, intentId: fixture.intent.intentId, observedAt }) as const
+    const block = { _tag: 'Block', reason: CycleTerminalReason.ProvenanceMismatch, observedAt } as const
+    const cases = [
+      { submit: accepted, state: IntentState.Acknowledged, expected: execute('RECOVER_SUBMIT') },
+      { submit: unknown, state: IntentState.Unknown, expected: execute('RECOVER_SUBMIT') },
+      {
+        submit: accepted,
+        cancel: cancelAccepted,
+        state: IntentState.Acknowledged,
+        expected: execute('RECOVER_CANCEL'),
+      },
+      { submit: unknown, cancel: cancelUnknown, state: IntentState.Unknown, expected: execute('RECOVER_CANCEL') },
+      { submit: accepted, state: IntentState.Terminal, outcome: TerminalOutcome.Filled, expected: block },
+      {
+        submit: accepted,
+        cancel: cancelRecovered,
+        state: IntentState.Terminal,
+        outcome: TerminalOutcome.Canceled,
+        expected: block,
+      },
+    ]
+    for (const { submit, cancel, state, outcome, expected } of cases) {
+      const step = await prepareStoredExecutionStep(
+        fixture,
+        storedIntent(fixture.intent, state, state === IntentState.Terminal ? observedAt : occurredAt, outcome),
+        submit,
+        observedAt,
+        {
+          input: supersededInput,
+          policy: driftedPolicy,
+          latestCancel: cancel,
+          unknownMutationCount: state === IntentState.Unknown ? 1 : 0,
+        },
+      )
+      expect(step).toEqual(expected)
+    }
 
-    expect(acceptedStep).toEqual({
-      _tag: 'Execute',
-      action: 'RECOVER_SUBMIT',
-      intentId: fixture.intent.intentId,
-      observedAt,
-    })
-    expect(unknownStep).toEqual({
-      _tag: 'Execute',
-      action: 'RECOVER_SUBMIT',
-      intentId: fixture.intent.intentId,
-      observedAt,
-    })
-    expect(cancelAcceptedStep).toEqual({
-      _tag: 'Execute',
-      action: 'RECOVER_CANCEL',
-      intentId: fixture.intent.intentId,
-      observedAt,
-    })
-    expect(cancelUnknownStep).toEqual({
-      _tag: 'Execute',
-      action: 'RECOVER_CANCEL',
-      intentId: fixture.intent.intentId,
-      observedAt,
-    })
-    expect(settledSubmitStep).toEqual({
-      _tag: 'Block',
-      reason: CycleTerminalReason.ProvenanceMismatch,
-      observedAt,
-    })
-    expect(settledCancelStep).toEqual({
-      _tag: 'Block',
-      reason: CycleTerminalReason.ProvenanceMismatch,
-      observedAt,
-    })
     expect(
       Result.getOrThrow(
         decidePreparedMutationRecovery(
@@ -3528,34 +4040,26 @@ describe('OBSERVE runtime composition', () => {
       storedIntent(fixture.intent, IntentState.Acknowledged, occurredAt),
       accepted,
       observedAt,
-      0,
-      () => undefined,
-      fixture.input,
-      undefined,
-      true,
-      driftedPolicy,
+      { policy: driftedPolicy },
     )
 
     const plannedRecord = storedIntent(fixture.intent, IntentState.Planned, occurredAt)
     let commits = 0
-    const intentStore: IntentStoreService = {
-      protectionForCycle: () => Effect.succeed([]),
-      beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-      recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
+    const intentStore: IntentStoreService = intentStoreFixture({
+      ...noProtection,
       commit: () =>
         Effect.sync(() => {
           commits += 1
           throw new Error('policy drift must fail before a fresh intent re-commit')
         }),
       read: () => Effect.succeed(Option.some(plannedRecord)),
-    }
-    const mutationStore = {
-      latest: () => Effect.void,
-    } as unknown as MutationStoreShape
+    })
+    const mutationStore = mutationStoreFixture({
+      latest: () => Effect.as(Effect.void, undefined),
+    })
     const freshFailure = await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(observedAt))
-        return yield* Effect.flip(
+      atTestTime(Date.parse(observedAt), () =>
+        Effect.flip(
           prepareNextMutationIntent({
             input: fixture.input,
             preparation: fixture.preparation,
@@ -3566,22 +4070,14 @@ describe('OBSERVE runtime composition', () => {
               new Error('policy drift must fail before reconciliation, broker reads, or fresh submission'),
             ),
           }),
-        )
-      }).pipe(
+        ),
+      ).pipe(
         Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
         Effect.provideService(IntentStore, intentStore),
         Effect.provideService(MutationStore, mutationStore),
-        Effect.provideService(BrokerEventStore, {} as BrokerEventStoreShape),
-        Effect.provideService(FillAccountingStore, {} as FillAccountingStoreShape),
-        Effect.provideService(ValuationStore, {} as ValuationStoreShape),
-        Effect.provideService(ReconciliationStore, {} as ReconciliationStoreShape),
-        Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
-        Effect.provideService(AuthorityRestrictionStore, {} as AuthorityRestrictionStoreShape),
+        withExecutionStores(unusedExecutionStores),
         Effect.provideService(WriterFence, {} as WriterFenceService),
-        Effect.provideService(CandidateObservationStore, {
-          record: () => Effect.void,
-          latestJevWindowEnd: () => Effect.succeed(Option.none()),
-        }),
+        withEmptyCandidateObservations,
         provideJevTestServices,
         Effect.provide(TestClock.layer()),
       ),
@@ -3623,9 +4119,9 @@ describe('OBSERVE runtime composition', () => {
     }
     const restrictions: { readonly reason: string; readonly updatedAt: string }[] = []
 
-    const step = await prepareStoredExecutionStep(fixture, record, rejected, rejectedAt, 0, (reason, updatedAt) =>
-      restrictions.push({ reason, updatedAt }),
-    )
+    const step = await prepareStoredExecutionStep(fixture, record, rejected, rejectedAt, {
+      onRestriction: (reason, updatedAt) => restrictions.push({ reason, updatedAt }),
+    })
 
     expect(step).toEqual({
       _tag: 'Block',
@@ -3648,58 +4144,8 @@ describe('OBSERVE runtime composition', () => {
     expect(fixture.intent.symbol).toBe('NVDA')
     const observedAt = utcInstantFromEpochMillis(Date.parse(fixture.document.submissionCutoffAt) + 1_000)
     const closeExpiresAt = utcInstantFromEpochMillis(Date.parse(observedAt) + 60_000)
-    const position: Position = {
-      schemaVersion: 'bayn.position.v2',
-      costBasisMicros: '100000000',
-      accountId,
-      symbol: fixture.intent.symbol,
-      quantityAtoms: '1000000000',
-      averageEntryPriceMicros: '100000000',
-      marketPriceMicros: '100000000',
-      marketValueMicros: '100000000',
-      unrealizedPnlMicros: '0',
-      observedAt,
-    }
-    const baseReconciliation = reconciliationResultAt(observedAt, 0, 0, [position])
-    const closeAccount = { ...baseReconciliation.brokerState.account, observedAt }
-    const closeStateHash = Result.getOrThrow(
-      reconciledStateHash({
-        account: closeAccount,
-        positions: [position],
-        positionsObservedAt: observedAt,
-        orders: [],
-        ordersObservedAt: observedAt,
-        accountingHash,
-      }),
-    )
-    const closeReconciliationMaterial = {
-      ...baseReconciliation.brokerState.reconciliation,
-      expectedHash: closeStateHash,
-      observedHash: closeStateHash,
-      reconciledAt: observedAt,
-    }
-    const closeReconciliationId = Result.getOrThrow(
-      canonicalHashV1Result({
-        schemaVersion: 'bayn.paper-reconciliation-id.v1',
-        material: closeReconciliationMaterial,
-      }),
-    )
-    const closeReconciliation = {
-      ...closeReconciliationMaterial,
-      reconciliationId: closeReconciliationId,
-      contentHash: Result.getOrThrow(
-        canonicalHashV1Result({ ...closeReconciliationMaterial, reconciliationId: closeReconciliationId }),
-      ),
-    }
-    const currentReconciliation: ReconciliationPassResult = {
-      ...baseReconciliation,
-      report: { ...baseReconciliation.report, reconciliation: closeReconciliation },
-      brokerState: {
-        ...baseReconciliation.brokerState,
-        account: closeAccount,
-        reconciliation: closeReconciliation,
-      },
-    }
+    const position: Position = heldPosition({ symbol: fixture.intent.symbol, observedAt })
+    const currentReconciliation = reconciliationResultAt(observedAt, 0, 0, [position])
     const buildClose = (
       entryDocument: typeof fixture.document,
       closeReconciliationResult: ReconciliationPassResult = currentReconciliation,
@@ -3718,17 +4164,9 @@ describe('OBSERVE runtime composition', () => {
           })).document
         }).pipe(
           Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
-          Effect.provideService(BrokerEventStore, {} as BrokerEventStoreShape),
-          Effect.provideService(FillAccountingStore, {} as FillAccountingStoreShape),
-          Effect.provideService(ValuationStore, {} as ValuationStoreShape),
-          Effect.provideService(ReconciliationStore, {} as ReconciliationStoreShape),
-          Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
-          Effect.provideService(AuthorityRestrictionStore, {} as AuthorityRestrictionStoreShape),
+          withExecutionStores(unusedExecutionStores),
           Effect.provideService(WriterFence, {} as WriterFenceService),
-          Effect.provideService(CandidateObservationStore, {
-            record: () => Effect.void,
-            latestJevWindowEnd: () => Effect.succeed(Option.none()),
-          }),
+          withEmptyCandidateObservations,
           provideJevTestServices,
           Effect.provide(TestClock.layer()),
         ),
@@ -3774,10 +4212,8 @@ describe('OBSERVE runtime composition', () => {
     })
 
     const committedIntents = new Map<string, StoredIntent>()
-    const closeIntentStore: IntentStoreService = {
-      protectionForCycle: () => Effect.succeed([]),
-      beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-      recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
+    const closeIntentStore: IntentStoreService = intentStoreFixture({
+      ...noProtection,
       commit: () => Effect.die(new Error('close admission must use commitClosing')),
       commitClosing: (intent, decision) =>
         Effect.sync(() => {
@@ -3792,14 +4228,13 @@ describe('OBSERVE runtime composition', () => {
         const record = committedIntents.get(intentId)
         return Effect.succeed(record === undefined ? Option.none() : Option.some(record))
       },
-    }
-    const closeMutationStore = {
-      latest: () => Effect.void,
-    } as unknown as MutationStoreShape
+    })
+    const closeMutationStore = mutationStoreFixture({
+      latest: () => Effect.as(Effect.void, undefined),
+    })
     const admission = await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(observedAt))
-        return yield* prepareNextMutationIntent({
+      atTestTime(Date.parse(observedAt), () =>
+        prepareNextMutationIntent({
           input: {
             ...fixture.input,
             mutationPhase: 'CLOSE',
@@ -3811,22 +4246,14 @@ describe('OBSERVE runtime composition', () => {
           cycle: fixture.boundCycle,
           document: close,
           reconcile: Effect.succeed(currentReconciliation),
-        })
-      }).pipe(
+        }),
+      ).pipe(
         Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
         Effect.provideService(IntentStore, closeIntentStore),
         Effect.provideService(MutationStore, closeMutationStore),
-        Effect.provideService(BrokerEventStore, {} as BrokerEventStoreShape),
-        Effect.provideService(FillAccountingStore, {} as FillAccountingStoreShape),
-        Effect.provideService(ValuationStore, {} as ValuationStoreShape),
-        Effect.provideService(ReconciliationStore, {} as ReconciliationStoreShape),
-        Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
-        Effect.provideService(AuthorityRestrictionStore, {} as AuthorityRestrictionStoreShape),
+        withExecutionStores(unusedExecutionStores),
         Effect.provideService(WriterFence, {} as WriterFenceService),
-        Effect.provideService(CandidateObservationStore, {
-          record: () => Effect.void,
-          latestJevWindowEnd: () => Effect.succeed(Option.none()),
-        }),
+        withEmptyCandidateObservations,
         provideJevTestServices,
         Effect.provide(TestClock.layer()),
       ),
@@ -3840,10 +4267,8 @@ describe('OBSERVE runtime composition', () => {
 
     const missedCloseSubmitCutoffAt = utcInstantFromEpochMillis(Date.parse(observedAt) + 30_000)
     let missedCloseCommits = 0
-    const missedCloseIntentStore: IntentStoreService = {
-      protectionForCycle: () => Effect.succeed([]),
-      beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-      recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
+    const missedCloseIntentStore: IntentStoreService = intentStoreFixture({
+      ...noProtection,
       commit: () => Effect.die(new Error('missed close admission must use commitClosing')),
       commitClosing: () =>
         Effect.sync(() => {
@@ -3851,11 +4276,10 @@ describe('OBSERVE runtime composition', () => {
           throw new Error('missed close cutoff must terminalize before durable intent commit')
         }),
       read: () => Effect.succeed(Option.none()),
-    }
+    })
     const missedClose = await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(missedCloseSubmitCutoffAt))
-        return yield* prepareNextMutationIntent({
+      atTestTime(Date.parse(missedCloseSubmitCutoffAt), () =>
+        prepareNextMutationIntent({
           input: {
             ...fixture.input,
             mutationPhase: 'CLOSE',
@@ -3868,22 +4292,14 @@ describe('OBSERVE runtime composition', () => {
           document: close,
           reconcile: Effect.succeed(currentReconciliation),
           allowSubmit: false,
-        })
-      }).pipe(
+        }),
+      ).pipe(
         Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
         Effect.provideService(IntentStore, missedCloseIntentStore),
         Effect.provideService(MutationStore, closeMutationStore),
-        Effect.provideService(BrokerEventStore, {} as BrokerEventStoreShape),
-        Effect.provideService(FillAccountingStore, {} as FillAccountingStoreShape),
-        Effect.provideService(ValuationStore, {} as ValuationStoreShape),
-        Effect.provideService(ReconciliationStore, {} as ReconciliationStoreShape),
-        Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
-        Effect.provideService(AuthorityRestrictionStore, {} as AuthorityRestrictionStoreShape),
+        withExecutionStores(unusedExecutionStores),
         Effect.provideService(WriterFence, {} as WriterFenceService),
-        Effect.provideService(CandidateObservationStore, {
-          record: () => Effect.void,
-          latestJevWindowEnd: () => Effect.succeed(Option.none()),
-        }),
+        withEmptyCandidateObservations,
         provideJevTestServices,
         Effect.provide(TestClock.layer()),
       ),
@@ -3939,18 +4355,13 @@ describe('OBSERVE runtime composition', () => {
   ])('closes reconciled IWM holdings when archive evidence is unavailable: %s', async (archiveFailure) => {
     const fixture = await executionLifecycleFixture()
     const observedAt = utcInstantFromEpochMillis(Date.parse(fixture.boundCycle.window.executionCloseAt) - 239_000)
-    const position: Position = {
-      schemaVersion: 'bayn.position.v2',
+    const position: Position = heldPosition({
       costBasisMicros: '3400000000',
-      accountId,
       symbol: 'IWM',
       quantityAtoms: '34000000000',
-      averageEntryPriceMicros: '100000000',
-      marketPriceMicros: '100000000',
       marketValueMicros: '3400000000',
-      unrealizedPnlMicros: '0',
       observedAt,
-    }
+    })
     const buildClose = (
       reconciliation = reconciliationResultAt(observedAt, 0, 0, [position]),
       failure = archiveFailure,
@@ -3975,17 +4386,9 @@ describe('OBSERVE runtime composition', () => {
           })).document
         }).pipe(
           Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
-          Effect.provideService(BrokerEventStore, {} as BrokerEventStoreShape),
-          Effect.provideService(FillAccountingStore, {} as FillAccountingStoreShape),
-          Effect.provideService(ValuationStore, {} as ValuationStoreShape),
-          Effect.provideService(ReconciliationStore, {} as ReconciliationStoreShape),
-          Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
-          Effect.provideService(AuthorityRestrictionStore, {} as AuthorityRestrictionStoreShape),
+          withExecutionStores(unusedExecutionStores),
           Effect.provideService(WriterFence, {} as WriterFenceService),
-          Effect.provideService(CandidateObservationStore, {
-            record: () => Effect.void,
-            latestJevWindowEnd: () => Effect.succeed(Option.none()),
-          }),
+          withEmptyCandidateObservations,
           provideJevTestServices,
           Effect.provide(TestClock.layer()),
         ),
@@ -4011,7 +4414,11 @@ describe('OBSERVE runtime composition', () => {
     ])
     expect(close.targetPlan.intentTargets).toHaveLength(1)
     expect((await buildClose()).contentHash).toBe(close.contentHash)
-    await expect(buildClose(reconciliationResultAt(observedAt, 1, 0, [position]))).rejects.toMatchObject({
+    const rejectedClose = await buildClose(reconciliationResultAt(observedAt, 1, 0, [position])).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    )
+    expect(rejectedClose).toMatchObject({
       _tag: 'ExecutionCloseAwaitingReconciliation',
       unknownMutationCount: 1,
     })
@@ -4090,20 +4497,7 @@ describe('OBSERVE runtime composition', () => {
           yield* TestClock.setTime(startedAt)
           const reading = yield* Deferred.make<void>()
           const reconciliationAt = (observedAt: string) =>
-            reconciliationResultAt(observedAt, 0, 0, [
-              {
-                schemaVersion: 'bayn.position.v2',
-                costBasisMicros: '100000000',
-                accountId,
-                symbol: 'IWM',
-                quantityAtoms: '1000000000',
-                averageEntryPriceMicros: '100000000',
-                marketPriceMicros: '100000000',
-                marketValueMicros: '100000000',
-                unrealizedPnlMicros: '0',
-                observedAt,
-              },
-            ])
+            reconciliationResultAt(observedAt, 0, 0, [heldPosition({ symbol: 'IWM', observedAt })])
           const reconcile = Effect.gen(function* () {
             yield* Effect.sleep(Duration.millis(reconciliationMs))
             reconciliations += 1
@@ -4200,11 +4594,8 @@ describe('OBSERVE runtime composition', () => {
           return yield* Fiber.join(closing)
         }).pipe(
           Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
-          Effect.provideService(IntentStore, {
-            protectionForCycle: () => Effect.succeed([]),
-            beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-            recordProtectionCancelAccepted: () =>
-              Effect.die(new Error('unexpected protection cancellation acceptance')),
+          withFixtureIntentStore({
+            ...noProtection,
             read: (intentId) =>
               Effect.succeed(
                 terminalIntentIds.has(intentId)
@@ -4227,18 +4618,12 @@ describe('OBSERVE runtime composition', () => {
                 return { record, deduplicated: false }
               }),
           }),
-          Effect.provideService(MutationStore, { latest: () => Effect.void } as unknown as MutationStoreShape),
-          Effect.provideService(BrokerEventStore, {} as BrokerEventStoreShape),
-          Effect.provideService(FillAccountingStore, {} as FillAccountingStoreShape),
-          Effect.provideService(ValuationStore, {} as ValuationStoreShape),
-          Effect.provideService(ReconciliationStore, {} as ReconciliationStoreShape),
-          Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
-          Effect.provideService(AuthorityRestrictionStore, {} as AuthorityRestrictionStoreShape),
-          Effect.provideService(WriterFence, {} as WriterFenceService),
-          Effect.provideService(CandidateObservationStore, {
-            record: () => Effect.void,
-            latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          withFixtureMutationStore({
+            latest: () => Effect.as(Effect.void, undefined),
           }),
+          withExecutionStores(unusedExecutionStores),
+          Effect.provideService(WriterFence, {} as WriterFenceService),
+          withEmptyCandidateObservations,
           provideJevTestServices,
           Effect.provide(TestClock.layer()),
         ),
@@ -4281,36 +4666,17 @@ describe('OBSERVE runtime composition', () => {
       storedIntent(fixture.intent, IntentState.Terminal, observedAt, TerminalOutcome.Rejected),
       rejected,
       observedAt,
-      0,
-      (reason) => restrictions.push(reason),
       {
-        ...fixture.input,
-        mutationPhase: 'CLOSE',
-        executionCycleCloseSubmitCutoffAt: closeExpiresAt,
-        executionCycleCloseExpiresAt: closeExpiresAt,
-      },
-      undefined,
-      true,
-      fixture.policy,
-      fixture.preparation,
-      undefined,
-      undefined,
-      [],
-      { ...fixture.document, submissionCutoffAt: closeExpiresAt, expiresAt: closeExpiresAt },
-      [
-        {
-          schemaVersion: 'bayn.position.v2',
-          costBasisMicros: '100000000',
-          accountId,
-          symbol: fixture.intent.symbol,
-          quantityAtoms: '1000000000',
-          averageEntryPriceMicros: '100000000',
-          marketPriceMicros: '100000000',
-          marketValueMicros: '100000000',
-          unrealizedPnlMicros: '0',
-          observedAt,
+        onRestriction: (reason) => restrictions.push(reason),
+        input: {
+          ...fixture.input,
+          mutationPhase: 'CLOSE',
+          executionCycleCloseSubmitCutoffAt: closeExpiresAt,
+          executionCycleCloseExpiresAt: closeExpiresAt,
         },
-      ],
+        document: { ...fixture.document, submissionCutoffAt: closeExpiresAt, expiresAt: closeExpiresAt },
+        reconciledPositions: [heldPosition({ symbol: fixture.intent.symbol, observedAt })],
+      },
     )
 
     expect(step).toEqual({ _tag: 'Wait', observedAt, waitReason: 'intent-unsuccessful' })
@@ -4326,18 +4692,7 @@ describe('OBSERVE runtime composition', () => {
     const observedAt = utcInstantFromEpochMillis(Date.parse(fixture.document.submissionCutoffAt) + 1_000)
     const closeSubmitCutoffAt = utcInstantFromEpochMillis(Date.parse(observedAt) + 30_000)
     const closeExpiresAt = utcInstantFromEpochMillis(Date.parse(observedAt) + 60_000)
-    const positions = ['AMD', fixture.intent.symbol].map((symbol) => ({
-      schemaVersion: 'bayn.position.v2' as const,
-      costBasisMicros: '100000000',
-      accountId,
-      symbol,
-      quantityAtoms: '1000000000',
-      averageEntryPriceMicros: '100000000',
-      marketPriceMicros: '100000000',
-      marketValueMicros: '100000000',
-      unrealizedPnlMicros: '0',
-      observedAt,
-    }))
+    const positions = ['AMD', fixture.intent.symbol].map((symbol) => heldPosition({ symbol, observedAt }))
     const currentReconciliation = reconciliationResultAt(observedAt, 0, 0, positions)
     const close = await Effect.runPromise(
       Effect.gen(function* () {
@@ -4353,17 +4708,9 @@ describe('OBSERVE runtime composition', () => {
         })).document
       }).pipe(
         Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
-        Effect.provideService(BrokerEventStore, {} as BrokerEventStoreShape),
-        Effect.provideService(FillAccountingStore, {} as FillAccountingStoreShape),
-        Effect.provideService(ValuationStore, {} as ValuationStoreShape),
-        Effect.provideService(ReconciliationStore, {} as ReconciliationStoreShape),
-        Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
-        Effect.provideService(AuthorityRestrictionStore, {} as AuthorityRestrictionStoreShape),
+        withExecutionStores(unusedExecutionStores),
         Effect.provideService(WriterFence, {} as WriterFenceService),
-        Effect.provideService(CandidateObservationStore, {
-          record: () => Effect.void,
-          latestJevWindowEnd: () => Effect.succeed(Option.none()),
-        }),
+        withEmptyCandidateObservations,
         provideJevTestServices,
         Effect.provide(TestClock.layer()),
       ),
@@ -4443,23 +4790,19 @@ describe('OBSERVE runtime composition', () => {
       records.get(firstIntent.intentId) as StoredIntent,
       rejected,
       observedAt,
-      0,
-      (reason) => restrictions.push(reason),
       {
-        ...fixture.input,
-        mutationPhase: 'CLOSE',
-        executionCycleCloseSubmitCutoffAt: closeSubmitCutoffAt,
-        executionCycleCloseExpiresAt: closeExpiresAt,
+        onRestriction: (reason) => restrictions.push(reason),
+        input: {
+          ...fixture.input,
+          mutationPhase: 'CLOSE',
+          executionCycleCloseSubmitCutoffAt: closeSubmitCutoffAt,
+          executionCycleCloseExpiresAt: closeExpiresAt,
+        },
+        records,
+        latestSubmits,
+        document: close,
+        reconciledPositions: positions,
       },
-      undefined,
-      true,
-      fixture.policy,
-      fixture.preparation,
-      records,
-      latestSubmits,
-      [],
-      close,
-      positions,
     )
 
     expect(step).toMatchObject({
@@ -4479,25 +4822,10 @@ describe('OBSERVE runtime composition', () => {
       const observedAt = utcInstantFromEpochMillis(Date.parse(fixture.document.createdAt) + 1000)
       const record = storedIntent(fixture.intent, IntentState.Terminal, observedAt, TerminalOutcome.Rejected)
       const restrictions: string[] = []
-      const step = await prepareStoredExecutionStep(
-        fixture,
-        record,
-        undefined,
-        observedAt,
-        0,
-        (reason) => restrictions.push(reason),
-        fixture.input,
-        undefined,
-        true,
-        fixture.policy,
-        fixture.preparation,
-        undefined,
-        undefined,
-        [],
-        fixture.document,
-        [],
+      const step = await prepareStoredExecutionStep(fixture, record, undefined, observedAt, {
+        onRestriction: (reason) => restrictions.push(reason),
         effectiveAuthority,
-      )
+      })
       expect(step).toEqual({ _tag: 'Block', reason: CycleTerminalReason.Risk, observedAt })
       expect(restrictions).toHaveLength(1)
     },
@@ -4537,22 +4865,10 @@ describe('OBSERVE runtime composition', () => {
     }
     const restrictions: string[] = []
 
-    const step = await prepareStoredExecutionStep(
-      fixture,
-      record,
-      accepted,
-      observedAt,
-      0,
-      (reason) => restrictions.push(reason),
-      fixture.input,
-      undefined,
-      true,
-      fixture.policy,
-      fixture.preparation,
-      undefined,
-      undefined,
-      [partialOrder],
-    )
+    const step = await prepareStoredExecutionStep(fixture, record, accepted, observedAt, {
+      onRestriction: (reason) => restrictions.push(reason),
+      reconciledOrders: [partialOrder],
+    })
 
     expect(step).toEqual({ _tag: 'Wait', observedAt, waitReason: 'reconciliation-not-later' })
     expect(restrictions).toHaveLength(0)
@@ -4560,28 +4876,17 @@ describe('OBSERVE runtime composition', () => {
 
     const closeExpiresAt = utcInstantFromEpochMillis(Date.parse(observedAt) + 120_000)
     const closeRestrictions: string[] = []
-    const closeStep = await prepareStoredExecutionStep(
-      fixture,
-      record,
-      accepted,
-      observedAt,
-      0,
-      (reason) => closeRestrictions.push(reason),
-      {
+    const closeStep = await prepareStoredExecutionStep(fixture, record, accepted, observedAt, {
+      onRestriction: (reason) => closeRestrictions.push(reason),
+      input: {
         ...fixture.input,
         mutationPhase: 'CLOSE',
         executionCycleCloseSubmitCutoffAt: closeExpiresAt,
         executionCycleCloseExpiresAt: closeExpiresAt,
       },
-      undefined,
-      true,
-      fixture.policy,
-      fixture.preparation,
-      undefined,
-      undefined,
-      [partialOrder],
-      { ...fixture.document, submissionCutoffAt: closeExpiresAt, expiresAt: closeExpiresAt },
-    )
+      reconciledOrders: [partialOrder],
+      document: { ...fixture.document, submissionCutoffAt: closeExpiresAt, expiresAt: closeExpiresAt },
+    })
 
     expect(closeStep).toEqual({ _tag: 'Wait', observedAt, waitReason: 'intent-unsuccessful' })
     expect(closeRestrictions).toHaveLength(1)
@@ -4619,7 +4924,6 @@ describe('OBSERVE runtime composition', () => {
     const prepared = prepareObserveStartup({
       accountId,
       authorityGenerationHash: generationHash,
-      pollIntervalMs: 30_000,
       reconciliationIntervalMs: 30_000,
       reconciliationPassTimeoutMs: 30_000,
       strategy: currentIntradayRuntime,
@@ -4652,7 +4956,6 @@ describe('OBSERVE runtime composition', () => {
     const prepared = prepareObserveStartup({
       accountId,
       authorityGenerationHash: generationHash,
-      pollIntervalMs: 30_000,
       reconciliationIntervalMs: 30_000,
       reconciliationPassTimeoutMs: 30_000,
       strategy,
@@ -4672,7 +4975,6 @@ describe('OBSERVE runtime composition', () => {
     const customProtocol = prepareObserveStartup({
       accountId,
       authorityGenerationHash: generationHash,
-      pollIntervalMs: 30_000,
       reconciliationIntervalMs: 30_000,
       reconciliationPassTimeoutMs: 30_000,
       strategy: {
@@ -4700,7 +5002,6 @@ describe('OBSERVE runtime composition', () => {
     const prepared = prepareObserveStartup({
       accountId,
       authorityGenerationHash: generationHash,
-      pollIntervalMs: 30_000,
       reconciliationIntervalMs: 30_000,
       reconciliationPassTimeoutMs: 30_000,
       strategy: {
@@ -4740,7 +5041,6 @@ describe('OBSERVE runtime composition', () => {
       expect(BigInt(bounded.intent.quantityAtoms)).toBeGreaterThan(0n)
       expect(BigInt(bounded.intent.quantityAtoms)).toBeLessThanOrEqual(BigInt(baseline.intent.quantityAtoms))
     }
-    expect(bounded.policy[limit]).toBe(cap)
   })
 
   const buildEntryWithHeadroom = async (
@@ -4754,6 +5054,7 @@ describe('OBSERVE runtime composition', () => {
       readonly pricingSnapshotDelayMs?: number
       readonly brokerMaximumAgeMs?: number
       readonly admissionRemainingMs?: number
+      readonly retainedInference?: boolean
       readonly cycleCreatedAt?: string
       readonly entryAction?: 'enter' | 'wait'
       readonly postInferenceReconcileMs?: number
@@ -4771,6 +5072,8 @@ describe('OBSERVE runtime composition', () => {
     let refreshes = 0
     let refreshed: ReconciliationPassResult | undefined
     let reconciliationReads = 0
+    let resumedBatches = 0
+    let admittedBatches = 0
     const testStartedAt =
       options.admissionRemainingMs === undefined
         ? Date.parse(evaluatedAt)
@@ -4779,6 +5082,46 @@ describe('OBSERVE runtime composition', () => {
     const exit = await Effect.runPromiseExit(
       Effect.gen(function* () {
         yield* TestClock.setTime(testStartedAt)
+        // Work admitted before the full-interval gate may still complete inside a shorter lease.
+        // Retain that exact source and plan so expiry races exercise recovery, not new admission.
+        const retainedPreparation = options.retainedInference
+          ? yield* Effect.gen(function* () {
+              const originalQuery = fixture.snapshotRequests[0]
+              if (originalQuery === undefined) throw new Error('expected Jev fixture source query')
+              const query = yield* Effect.fromResult(
+                jevObservationQuery(
+                  cycle,
+                  fixtureProtocol,
+                  originalQuery.calendar,
+                  utcInstantFromEpochMillis(testStartedAt),
+                  JevPurpose.Entry,
+                ),
+              )
+              events.push('signal')
+              snapshotRequests.push({ ...query, archiveWatermarks: [] })
+              const snapshot = yield* fixture.input.intradayMarketData.loadSnapshot(query)
+              const portfolio = yield* Effect.fromResult(
+                decodeJevPortfolio({ purpose: JevPurpose.Entry, brokerState: initial.brokerState }),
+              )
+              const source = yield* Effect.fromResult(
+                makeOwnedJevObservation({
+                  cycleId: cycle.identity.cycleId,
+                  authorityGenerationHash: generationHash,
+                  protocol: fixtureProtocol,
+                  portfolio,
+                  snapshot,
+                }),
+              )
+              return yield* Effect.fromResult(
+                prepareJevTradingSignalBatch(
+                  source,
+                  utcInstantFromEpochMillis(testStartedAt + fixtureProtocol.inferenceValidityMs),
+                  JevBatchPlanVersion.V8,
+                ),
+              )
+            })
+          : undefined
+        let retainedEvidence: JevBatchEvidence | undefined
         const cache = yield* reconciliationForPreparation(
           initial,
           Effect.gen(function* () {
@@ -4862,11 +5205,16 @@ describe('OBSERVE runtime composition', () => {
         }).pipe(
           Effect.provideService(JevBatchStore, {
             pending: () => Effect.succeed([]),
-            read: () => Effect.die('entry fixture must not reread a batch'),
+            read: () =>
+              retainedEvidence === undefined
+                ? Effect.die('entry fixture must not reread a new batch')
+                : Effect.succeed(retainedEvidence),
             complete: () => Effect.die('entry fixture uses a committed batch'),
             finish: () => Effect.die('entry fixture uses a committed batch'),
-            begin: (plan) =>
+            begin: ({ plan }) =>
               Effect.gen(function* () {
+                admittedBatches += 1
+                if (retainedPreparation !== undefined) throw new Error('retained inference must not admit a new batch')
                 yield* TestClock.adjust(options.inferenceMs ?? 1_000)
                 events.push('inference-committed')
                 return {
@@ -4880,6 +5228,34 @@ describe('OBSERVE runtime composition', () => {
                 }
               }),
           }),
+          Effect.provideService(JevInferenceWorkStore, {
+            pending: () => Effect.die('composition must not list provider jobs'),
+            settleExpired: () => Effect.die('composition must not settle provider jobs'),
+            read: () => Effect.die('composition must not read provider jobs'),
+            claim: () => Effect.die('composition must not claim provider jobs'),
+            resume: () =>
+              Effect.gen(function* () {
+                if (retainedPreparation === undefined) return null
+                resumedBatches += 1
+                yield* TestClock.adjust(options.inferenceMs ?? 1_000)
+                events.push('inference-committed')
+                retainedEvidence = retainJevBatchPreparation(
+                  {
+                    plan: retainedPreparation.plan,
+                    result: nativeJevBatchResult(
+                      retainedPreparation.plan,
+                      yield* currentUtcInstant,
+                      (symbol) => symbol === 'NVDA' && (options.entryAction ?? 'enter') === 'enter',
+                    ),
+                  },
+                  retainedPreparation,
+                )
+                return {
+                  batchId: retainedPreparation.plan.batchId,
+                  loadSource: Effect.die('retained preparation must reuse its original source'),
+                }
+              }),
+          }),
         )
         // Intent preparation must reuse the new cut instead of paying for another reconciliation after pricing.
         yield* TestClock.adjust(2_000)
@@ -4887,8 +5263,34 @@ describe('OBSERVE runtime composition', () => {
         return document
       }).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
     )
-    return { exit, events, snapshotRequests, refreshes, initial, refreshed, reconciliationReads }
+    return {
+      exit,
+      events,
+      snapshotRequests,
+      refreshes,
+      initial,
+      refreshed,
+      reconciliationReads,
+      resumedBatches,
+      admittedBatches,
+    }
   }
+
+  test('turnover exhausted during inference waits without constructing a zero-sized target plan', async () => {
+    const fixture = await executionLifecycleFixture()
+    const result = await buildEntryWithHeadroom({
+      brokerMaximumAgeMs: 40_000,
+      transform: (facts) => withAdmissionTurnover(facts, fixture.policy),
+    })
+    expect(Exit.isFailure(result.exit)).toBe(true)
+    if (Exit.isSuccess(result.exit)) throw new Error('Exhausted turnover must not produce an entry decision')
+    expect(Option.getOrThrow(Cause.findErrorOption(result.exit.cause))).toMatchObject({
+      _tag: 'ObserveDecisionAwaitingSignal',
+      readiness: { reason: DecisionReadinessReason.TurnoverBudgetExhausted },
+    })
+    expect(result.events).toEqual(['signal', 'inference-committed', 'refresh-start', 'refresh-committed'])
+    expect(result.snapshotRequests).toHaveLength(1)
+  })
 
   test('a funded equity entry binds the real higher ask to risk while capping its DAY order', async () => {
     const result = await buildEntryWithHeadroom({ brokerMaximumAgeMs: 40_000, pricingAskIncrease: 0.01 })
@@ -4898,12 +5300,17 @@ describe('OBSERVE runtime composition', () => {
     if (entry?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('expected funded Jev entry')
     const plan = entry.exitPolicy.plans['NVDA']
     const risk = document.deltaRisk[0]
-    if (plan === undefined || risk?.facts === undefined) throw new Error('expected complete risk binding')
+    if (
+      plan === undefined ||
+      plan.levels.schemaVersion !== 'bayn.jev-strategy-exit-plan.v4' ||
+      risk?.facts === undefined
+    )
+      throw new Error('expected complete long risk binding')
     expect(risk.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
     expect(risk.limitPriceMicros).toBe(plan.levels.maximumEntryPriceMicros)
     expect(risk.facts.state.expectedExecutionPriceMicros).toBe(plan.levels.maximumEntryPriceMicros)
     expect(BigInt(risk.facts.state.referencePriceMicros)).toBeGreaterThan(BigInt(risk.limitPriceMicros))
-    expect(document.entryLimitSlippageBps).toBe(0)
+    expect(document.entryLimitSlippageBps).toBe(5)
     expect(risk.facts.state.entryQuote?.maximumAgeMs).toBe(10_000)
     expect(Result.isSuccess(decodeExecutionDecisionDocument(document))).toBe(true)
   })
@@ -4936,6 +5343,7 @@ describe('OBSERVE runtime composition', () => {
         entryAction: 'wait',
         initialAgeMs: 0,
         admissionRemainingMs: 2_000,
+        retainedInference: true,
         inferenceMs,
       })
       expect(Exit.isFailure(result.exit)).toBe(true)
@@ -4944,6 +5352,9 @@ describe('OBSERVE runtime composition', () => {
         _tag: 'ObserveDecisionAwaitingSignal',
       })
       expect(result.events).not.toContain('pricing')
+      expect(result.events).toContain('inference-committed')
+      expect(result.resumedBatches).toBe(1)
+      expect(result.admittedBatches).toBe(0)
       expect(result.refreshes).toBe(0)
     },
   )
@@ -4983,6 +5394,7 @@ describe('OBSERVE runtime composition', () => {
         entryAction: 'wait',
         initialAgeMs: 0,
         admissionRemainingMs: 5_000,
+        retainedInference: true,
         inferenceMs: 1_000,
         decisionFinalizationHeadroomMs: 5_000,
         postInferenceReconcileMs,
@@ -4994,6 +5406,8 @@ describe('OBSERVE runtime composition', () => {
         readiness: { reason: DecisionReadinessReason.InferenceUnavailable },
       })
       expect(result.reconciliationReads).toBe(2)
+      expect(result.resumedBatches).toBe(1)
+      expect(result.admittedBatches).toBe(0)
       expect(result.events).not.toContain('pricing')
     },
   )
@@ -5053,6 +5467,7 @@ describe('OBSERVE runtime composition', () => {
       inferenceMs: 1_000,
       refreshMs: 4_000,
       admissionRemainingMs: 5_000,
+      retainedInference: true,
       brokerMaximumAgeMs: 40_000,
       readiness: DecisionReadinessReason.InferenceUnavailable,
     },
@@ -5091,6 +5506,10 @@ describe('OBSERVE runtime composition', () => {
     expect(result.refreshes).toBe(1)
     expect(result.snapshotRequests).toHaveLength(1)
     expect(result.events).not.toContain('pricing')
+    if ('retainedInference' in options) {
+      expect(result.resumedBatches).toBe(1)
+      expect(result.admittedBatches).toBe(0)
+    }
   })
 
   test.each([
@@ -5108,6 +5527,7 @@ describe('OBSERVE runtime composition', () => {
       name: 'admission expiry with still-current inference',
       pricingSnapshotDelayMs: 4_000,
       admissionRemainingMs: 5_000,
+      retainedInference: true,
       readiness: DecisionReadinessReason.InferenceUnavailable,
     },
     {
@@ -5132,6 +5552,10 @@ describe('OBSERVE runtime composition', () => {
     expect(result.refreshes).toBe(0)
     expect(result.snapshotRequests).toHaveLength(2)
     expect(result.events).toEqual(['signal', 'inference-committed', 'pricing'])
+    if ('retainedInference' in options) {
+      expect(result.resumedBatches).toBe(1)
+      expect(result.admittedBatches).toBe(0)
+    }
   })
 
   test('Jev retains broker backoff when source expiry and broker headroom coincide after pricing', async () => {
@@ -5176,18 +5600,13 @@ describe('OBSERVE runtime composition', () => {
         transform: (facts) => {
           if (change === 'holding')
             return reconciliationResultAt(facts.brokerState.account.observedAt, 0, 0, [
-              {
-                schemaVersion: 'bayn.position.v2',
+              heldPosition({
                 costBasisMicros: '10000000',
-                accountId,
-                symbol: 'NVDA',
-                quantityAtoms: '1000000000',
                 averageEntryPriceMicros: '10000000',
                 marketPriceMicros: '10000000',
                 marketValueMicros: '10000000',
-                unrealizedPnlMicros: '0',
                 observedAt: facts.brokerState.account.observedAt,
-              },
+              }),
             ])
           if (change === 'unknown-mutation')
             return { ...facts, riskContext: { ...facts.riskContext, unknownMutationCount: 1 } }
@@ -5214,7 +5633,12 @@ describe('OBSERVE runtime composition', () => {
       const fixture = await executionLifecycleFixture()
       const services = makeExactReconciliationServices(Authority.Execution)
       const input = { ...fixture.input, reconciliationIntervalMs: cadenceMs, reconciliationPassTimeoutMs: cadenceMs }
-      const builder = mutationDecisionBuilder(input, fixture.preparation, fixture.policy)
+      const builder = mutationDecisionBuilder(
+        input,
+        fixture.preparation,
+        fixture.policy,
+        buildMutationShadowCycleDecision,
+      )
       let document: CycleDecisionDocument | undefined
       let pricingReads = 0
       let reconciliationWrites = 0
@@ -5229,61 +5653,44 @@ describe('OBSERVE runtime composition', () => {
             ),
           ),
       } satisfies ReconciliationStoreShape & AuthorityGenerationStoreShape
-      const forbidden = () => Effect.die('pricing preparation test must not bind or submit')
-      const cycleStore: CycleStoreShape = {
+      const cycleStore: CycleStoreShape = cycleStoreFixture({
         readOldestUnfinished: () => Effect.succeed(Option.some(cycle)),
-        acquire: forbidden,
-        read: forbidden,
-        readAuthoritySlot: forbidden,
-        readDecisionDocument: forbidden,
-        activate: forbidden,
-        bindDecision: forbidden,
-        finish: forbidden,
-        block: forbidden,
-      }
+      })
       const result = await Effect.runPromise(
         Effect.gen(function* () {
           yield* TestClock.setTime(Date.parse(evaluatedAt))
-          const driver = yield* Effect.fromResult(
-            makeRecoveryFirstCycleDriver(
-              input,
-              { cycleBindingId: cycle.identity.qualificationRunId, recordPass: () => Effect.void },
-              fixture.preparation,
-              fixture.policy,
-              { _tag: 'Mutation', executionProgram: input.executionProgram },
-              (currentCycle, reconcile, reconcileForPricing) =>
-                Effect.gen(function* () {
-                  if (reconcileForPricing === undefined)
-                    return yield* Effect.die('driver omitted pricing reconciliation')
-                  if (document === undefined)
-                    document = yield* builder(currentCycle, reconcile, (minimumRemainingMs) =>
-                      Effect.gen(function* () {
-                        pricingReads += 1
-                        expect(minimumRemainingMs).toBe(fixtureProtocol.maximumQuoteAgeMs)
-                        return yield* reconcileForPricing(minimumRemainingMs)
-                      }),
-                    )
-                  else
-                    yield* reconcile.pipe(
-                      Effect.mapError(
-                        (cause) =>
-                          new CycleDecisionBuildError({ failure: 'operational', message: cause.message, cause }),
-                      ),
-                    )
-                  // Stop at the tested preparation boundary; no durable decision or broker mutation belongs in this test.
-                  return yield* new CycleDecisionBuildError({
-                    failure: 'not-ready',
-                    message: 'prepared entry verified',
-                    readiness: {
-                      reason: DecisionReadinessReason.SignalWindowObserved,
-                      message: 'Awaiting the next source window',
-                      availableAt: new Date(Date.parse(evaluatedAt) + 7_000).toISOString(),
-                    },
-                  })
-                }),
-              'mutation autonomous cycle loop',
-            ),
-          ).pipe(Effect.flatten)
+          const driver = yield* fixtureRecoveryDriver(
+            fixture,
+            (currentCycle, reconcile, reconcileForPricing) =>
+              Effect.gen(function* () {
+                if (reconcileForPricing === undefined) return yield* Effect.die('driver omitted pricing reconciliation')
+                if (document === undefined)
+                  document = yield* builder(currentCycle, reconcile, (minimumRemainingMs) =>
+                    Effect.gen(function* () {
+                      pricingReads += 1
+                      expect(minimumRemainingMs).toBe(fixtureProtocol.maximumQuoteAgeMs)
+                      return yield* reconcileForPricing(minimumRemainingMs)
+                    }),
+                  )
+                else
+                  yield* reconcile.pipe(
+                    Effect.mapError(
+                      (cause) => new CycleDecisionBuildError({ failure: 'operational', message: cause.message, cause }),
+                    ),
+                  )
+                // Stop at the tested preparation boundary; no durable decision or broker mutation belongs in this test.
+                return yield* new CycleDecisionBuildError({
+                  failure: 'not-ready',
+                  message: 'prepared entry verified',
+                  readiness: {
+                    reason: DecisionReadinessReason.SignalWindowObserved,
+                    message: 'Awaiting the next source window',
+                    availableAt: new Date(Date.parse(evaluatedAt) + 7_000).toISOString(),
+                  },
+                })
+              }),
+            { input, capability: { _tag: 'Mutation', executionProgram: input.executionProgram } },
+          )
           const first = yield* driver.advance
           if (cadenceMs === 30_000) {
             expect(reconciliationWrites).toBe(1)
@@ -5301,26 +5708,13 @@ describe('OBSERVE runtime composition', () => {
         }).pipe(
           Effect.provideService(BrokerRead, { ...services.brokerRead, marketCalendar: calendarRead([]) }),
           Effect.provideService(CycleStore, cycleStore),
-          Effect.provideService(BrokerEventStore, executionStore),
-          Effect.provideService(FillAccountingStore, executionStore),
-          Effect.provideService(ValuationStore, executionStore),
-          Effect.provideService(ReconciliationStore, executionStore),
-          Effect.provideService(AuthorityGenerationStore, executionStore),
-          Effect.provideService(AuthorityRestrictionStore, executionStore),
-          Effect.provideService(IntentStore, {
-            protectionForCycle: () => Effect.succeed([]),
-            beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-            recordProtectionCancelAccepted: () =>
-              Effect.die(new Error('unexpected protection cancellation acceptance')),
-            commit: forbidden,
-            read: forbidden,
+          withExecutionStores(executionStore),
+          withFixtureIntentStore(noProtection),
+          withFixtureMutationStore({
+            latest: () => Effect.as(Effect.void, undefined),
           }),
-          Effect.provideService(MutationStore, { latest: () => Effect.void } as unknown as MutationStoreShape),
           Effect.provideService(WriterFence, services.writerFence),
-          Effect.provideService(CandidateObservationStore, {
-            record: () => Effect.void,
-            latestJevWindowEnd: () => Effect.succeed(Option.none()),
-          }),
+          withEmptyCandidateObservations,
           provideJevTestServices,
           Effect.provide(TestClock.layer()),
         ),
@@ -5385,23 +5779,18 @@ describe('OBSERVE runtime composition', () => {
 
   test.each(['AMD', 'TSLA'])('rejects a fresh Jev entry while a reconciled %s holding exists', async (symbol) => {
     const fixture = await executionLifecycleFixture()
-    const position: Position = {
-      schemaVersion: 'bayn.position.v2',
+    const position: Position = heldPosition({
       costBasisMicros: '10000000',
-      accountId,
       symbol,
-      quantityAtoms: '1000000000',
       averageEntryPriceMicros: '10000000',
       marketPriceMicros: '10000000',
       marketValueMicros: '10000000',
-      unrealizedPnlMicros: '0',
       observedAt: evaluatedAt,
-    }
+    })
     let snapshotLoads = 0
     const exit = await Effect.runPromiseExit(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(evaluatedAt))
-        return yield* buildMutationShadowCycleDecision({
+      atTestTime(Date.parse(evaluatedAt), () =>
+        buildMutationShadowCycleDecision({
           authorityGenerationHash: generationHash,
           cycle,
           executionModel: fixture.preparation.executionModel,
@@ -5415,8 +5804,8 @@ describe('OBSERVE runtime composition', () => {
                 snapshotLoads += 1
               }).pipe(Effect.andThen(Effect.die('Occupied account must not start an entry observation'))),
           },
-        })
-      }).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
+        }),
+      ).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
     )
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain('entry requires a reconciled flat account')
@@ -5426,18 +5815,14 @@ describe('OBSERVE runtime composition', () => {
   test('binds a native session close to its exact liquidation minute and execution session', async () => {
     const fixture = await executionLifecycleFixture()
     const observedAt = utcInstantFromEpochMillis(Date.parse(fixture.boundCycle.window.submissionCutoffAt) + 1000)
-    const position: Position = {
-      schemaVersion: 'bayn.position.v2',
+    const position: Position = heldPosition({
       costBasisMicros: '10000000',
-      accountId,
       symbol: fixture.intent.symbol,
-      quantityAtoms: '1000000000',
       averageEntryPriceMicros: '10000000',
       marketPriceMicros: '10000000',
       marketValueMicros: '10000000',
-      unrealizedPnlMicros: '0',
       observedAt,
-    }
+    })
     const close = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(observedAt))
@@ -5452,6 +5837,7 @@ describe('OBSERVE runtime composition', () => {
         })).document
       }).pipe(
         Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
+        provideJevTestServices,
         Effect.provide(TestClock.layer()),
       ),
     )
@@ -5484,12 +5870,11 @@ describe('OBSERVE runtime composition', () => {
   test.each([undefined, '2026-09-04T16:44:00.000Z'])(
     'missing native inputs retain the earlier observed window (%s) without inference',
     async (previousWindowEndAt) => {
-      const policy = await Effect.runPromise(loadStrategyExecutionRiskPolicy(accountId, fixtureRuntime))
+      const policy = await Effect.runPromise(Effect.fromResult(strategyExecutionRiskPolicy(accountId, fixtureRuntime)))
       let inferenceBatches = 0
       const result = await Effect.runPromise(
-        Effect.gen(function* () {
-          yield* TestClock.setTime(Date.parse(evaluatedAt))
-          return yield* buildMutationShadowCycleDecision({
+        atTestTime(Date.parse(evaluatedAt), () =>
+          buildMutationShadowCycleDecision({
             authorityGenerationHash: generationHash,
             cycle,
             executionModel: fixtureProtocol.executionModel,
@@ -5536,8 +5921,8 @@ describe('OBSERVE runtime composition', () => {
                   )
                 }),
             },
-          }).pipe(Effect.result)
-        }).pipe(
+          }).pipe(Effect.result),
+        ).pipe(
           (program) =>
             provideDecisionServices(
               program.pipe(
@@ -5579,9 +5964,8 @@ describe('OBSERVE runtime composition', () => {
   test('a previously observed Jev entry window reports when fresh evidence becomes eligible', async () => {
     const fixture = await executionLifecycleFixture()
     const result = await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(evaluatedAt))
-        return yield* buildMutationShadowCycleDecision({
+      atTestTime(Date.parse(evaluatedAt), () =>
+        buildMutationShadowCycleDecision({
           authorityGenerationHash: generationHash,
           cycle,
           executionModel: fixture.preparation.executionModel,
@@ -5589,8 +5973,8 @@ describe('OBSERVE runtime composition', () => {
           strategy: fixtureRuntime,
           reconcile: Effect.succeed(reconciliationResultAt(evaluatedAt)),
           intradayMarketData: fixture.input.intradayMarketData,
-        }).pipe(Effect.result)
-      }).pipe(
+        }).pipe(Effect.result),
+      ).pipe(
         Effect.provideService(CandidateObservationStore, {
           latestJevWindowEnd: () => Effect.succeed(Option.some('2026-09-04T16:45:00.000Z')),
           record: () => Effect.die('Same-window retry must not record a new observation'),
@@ -5625,39 +6009,15 @@ describe('OBSERVE runtime composition', () => {
     const unused = Effect.die(new Error('missing-publication loop must not use this capability'))
     const authority = reconciliationResult().riskContext.authority
     if (authority === null) return expect.unreachable('fixture authority is required')
-    type TestStore = BrokerEventStoreShape &
-      FillAccountingStoreShape &
-      ValuationStoreShape &
-      ReconciliationStoreShape &
-      AuthorityGenerationStoreShape &
-      AuthorityRestrictionStoreShape
-    const executionStore: TestStore = {
-      ...unusedAuthorityStore,
-      completeHistory: () => unused,
-      ingest: () => unused,
-      ingestPositions: () => unused,
-      account: () => unused,
-
-      value: () => unused,
-      hasAccountBaseline: () => unused,
-      retainCashReporting: () => Effect.void,
-      bindings: () => unused,
-      reconcile: () => unused,
+    const executionStore: ExecutionStores = {
+      ...unusedExecutionStores,
       ensureAuthorityGeneration: () => Effect.succeed(authority),
       readAuthorityState: Effect.succeed(authority),
-      restrictAuthority: () => unused,
+      retainCashReporting: () => Effect.void,
     }
-    const cycleStore: CycleStoreShape = {
-      acquire: () => unused,
-      read: () => unused,
-      readAuthoritySlot: () => unused,
-      readDecisionDocument: () => unused,
+    const cycleStore: CycleStoreShape = cycleStoreFixture({
       readOldestUnfinished: () => Effect.succeed(Option.none()),
-      activate: () => unused,
-      bindDecision: () => unused,
-      finish: () => unused,
-      block: () => unused,
-    }
+    })
     const brokerRead: BrokerReadShape = {
       account: unused,
       accountConfiguration: unused,
@@ -5679,7 +6039,6 @@ describe('OBSERVE runtime composition', () => {
       {
         accountId,
         authorityGenerationHash: generationHash,
-        pollIntervalMs: 30_000,
         reconciliationIntervalMs: 30_000,
         reconciliationPassTimeoutMs: 30_000,
         strategy: currentIntradayRuntime,
@@ -5698,19 +6057,11 @@ describe('OBSERVE runtime composition', () => {
           const fiber = yield* loop.pipe(
             Effect.provideService(BrokerRead, brokerRead),
             Effect.provideService(CycleStore, cycleStore),
-            Effect.provideService(BrokerEventStore, executionStore),
-            Effect.provideService(FillAccountingStore, executionStore),
-            Effect.provideService(ValuationStore, executionStore),
-            Effect.provideService(ReconciliationStore, executionStore),
-            Effect.provideService(AuthorityGenerationStore, executionStore),
-            Effect.provideService(AuthorityRestrictionStore, executionStore),
-            Effect.provideService(IntentStore, {} as IntentStoreService),
-            Effect.provideService(MutationStore, {} as MutationStoreShape),
+            withExecutionStores(executionStore),
+            withFixtureIntentStore(),
+            withFixtureMutationStore(),
             Effect.provideService(WriterFence, writerFence),
-            Effect.provideService(CandidateObservationStore, {
-              record: () => Effect.void,
-              latestJevWindowEnd: () => Effect.succeed(Option.none()),
-            }),
+            withEmptyCandidateObservations,
             provideJevTestServices,
             Effect.forkScoped,
           )
@@ -5746,62 +6097,27 @@ describe('OBSERVE runtime composition', () => {
       ...calendarMaterial,
       normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(calendarMaterial)),
     }
-    const readEvidence = (identity: string): ReadEvidence => ({
-      requestId: `bounded-pass-${identity}`,
-      status: 200,
-      contentHash: Result.getOrThrow(canonicalHashV1Result({ identity })),
-      observedAt: reconciledAt,
-    })
-    const brokerAccount: BrokerAccount = {
-      cryptoStatus: null,
-      cryptoFeeTier: null,
-      cashReportingQuantumMicros: '1' as const,
-      nonMarginableBuyingPowerMicros: null,
-
-      id: accountId,
-      status: BrokerAccountStatus.Active,
-      currency: 'USD',
-      cashMicros: account.cashMicros,
-      equityMicros: account.equityMicros,
-      lastEquityMicros: account.equityMicros,
-      buyingPowerMicros: account.buyingPowerMicros,
-      accountBlocked: false,
-      tradingBlocked: false,
-      tradeSuspendedByUser: false,
-      observedAt: reconciledAt,
-    }
+    const exact = makeExactReconciliationServices()
     const brokerRead: BrokerReadShape = {
-      account: Effect.succeed({ value: brokerAccount, evidence: readEvidence('account') }),
+      ...exact.brokerRead,
       accountConfiguration: Effect.die(new Error('bounded reconciliation used account configuration')),
-      assetBySymbol: unusedAssetBySymbol,
-      positions: Effect.succeed({ value: [], evidence: readEvidence('positions') }),
-      orders: () => Effect.succeed({ value: [], evidence: readEvidence('orders') }),
-      orderById: () => Effect.die(new Error('bounded reconciliation used order lookup')),
-      orderByClientId: () => Effect.die(new Error('bounded reconciliation used client-order lookup')),
-      feeActivities: () => Effect.succeed({ value: { items: [] }, evidence: readEvidence('fees') }),
-      fillActivities: () => Effect.succeed({ value: { items: [] }, evidence: readEvidence('fills') }),
       marketCalendar: (query) => {
         expect(query).toEqual(calendarMaterial.requestedRange)
-        return Effect.succeed({ value: ordinaryCalendar, evidence: readEvidence('calendar') })
+        return Effect.succeed({
+          value: ordinaryCalendar,
+          evidence: {
+            requestId: 'bounded-pass-calendar',
+            status: 200,
+            contentHash: 'f'.repeat(64),
+            observedAt: reconciledAt,
+          },
+        })
       },
     }
-    const unusedCycleStore = Effect.die(new Error('bounded NOT_DUE pass attempted to mutate cycle state'))
-    const cycleStore: CycleStoreShape = {
-      acquire: () => unusedCycleStore,
-      read: () => unusedCycleStore,
+    const cycleStore = cycleStoreFixture({
       readAuthoritySlot: () => Effect.succeed(Option.none()),
-      readDecisionDocument: () => unusedCycleStore,
       readOldestUnfinished: () => Effect.succeed(Option.none()),
-      activate: () => unusedCycleStore,
-      bindDecision: () => unusedCycleStore,
-      finish: () => unusedCycleStore,
-      block: () => unusedCycleStore,
-    }
-    const exact = reconciliationResult()
-    const authority = exact.riskContext.authority
-    expect(authority).not.toBeNull()
-    if (authority === null) expect.unreachable('bounded reconciliation fixture requires authority')
-    const unusedAccounting = Effect.die(new Error('empty reconciliation must not account a fill'))
+    })
     let authorityRestrictions = 0
     let fencedTransactions = 0
 
@@ -5820,26 +6136,7 @@ describe('OBSERVE runtime composition', () => {
               fencedTransactions += 1
             }).pipe(Effect.andThen(effect))
           const executionStore = {
-            completeHistory: () => Effect.succeed(new Set()),
-            ingest: () => Effect.succeed({ eventId: '1'.repeat(64), sourceSequence: '1', deduplicated: false }),
-            ingestPositions: () => Effect.succeed({ snapshotId: '2'.repeat(64), eventIds: [], deduplicated: false }),
-            account: () => unusedAccounting,
-
-            value: () =>
-              Effect.succeed({
-                schemaVersion: 'bayn.paper-valuation.v1' as const,
-                valuationId: '3'.repeat(64),
-                accountId,
-                sourceHash: '4'.repeat(64),
-                cashMicros: account.cashMicros,
-                longMarketValueMicros: '0',
-                shortMarketValueMicros: '0',
-                equityMicros: account.equityMicros,
-                asOf: reconciledAt,
-              }),
-            hasAccountBaseline: () => Effect.succeed(true),
-            retainCashReporting: () => Effect.void,
-            bindings: () => Effect.succeed([]),
+            ...exact.executionStore,
             reconcile: (_, snapshot) =>
               transaction(
                 snapshot.pipe(
@@ -5848,21 +6145,11 @@ describe('OBSERVE runtime composition', () => {
                   Effect.onInterrupt(() => Deferred.succeed(persistenceInterrupted, undefined).pipe(Effect.asVoid)),
                 ),
               ),
-            ensureAuthorityGeneration: () => Effect.succeed(authority),
-            readAuthorityState: Effect.succeed(authority),
-            readOrInitializeObserveAuthority: unusedAuthorityStore.readOrInitializeObserveAuthority,
-            readResearchAuthorityGeneration: unusedAuthorityStore.readResearchAuthorityGeneration,
-            readAuthorityGenerationLineage: unusedAuthorityStore.readAuthorityGenerationLineage,
             restrictAuthority: () =>
               Effect.sync(() => {
                 authorityRestrictions += 1
               }),
-          } satisfies BrokerEventStoreShape &
-            FillAccountingStoreShape &
-            ValuationStoreShape &
-            ReconciliationStoreShape &
-            AuthorityGenerationStoreShape &
-            AuthorityRestrictionStoreShape
+          } satisfies ExecutionStores
           const writerFence: WriterFenceService = {
             check: Effect.void,
             transaction,
@@ -5870,7 +6157,6 @@ describe('OBSERVE runtime composition', () => {
           const startup = makeObserveAutonomousCycleStartup({
             accountId,
             authorityGenerationHash: generationHash,
-            pollIntervalMs: 1_000,
             reconciliationIntervalMs: 100,
             reconciliationPassTimeoutMs: 50,
             strategy: currentIntradayRuntime,
@@ -5882,19 +6168,11 @@ describe('OBSERVE runtime composition', () => {
           const fiber = yield* loop.pipe(
             Effect.provideService(BrokerRead, brokerRead),
             Effect.provideService(CycleStore, cycleStore),
-            Effect.provideService(BrokerEventStore, executionStore),
-            Effect.provideService(FillAccountingStore, executionStore),
-            Effect.provideService(ValuationStore, executionStore),
-            Effect.provideService(ReconciliationStore, executionStore),
-            Effect.provideService(AuthorityGenerationStore, executionStore),
-            Effect.provideService(AuthorityRestrictionStore, executionStore),
-            Effect.provideService(IntentStore, {} as IntentStoreService),
-            Effect.provideService(MutationStore, {} as MutationStoreShape),
+            withExecutionStores(executionStore),
+            withFixtureIntentStore(),
+            withFixtureMutationStore(),
             Effect.provideService(WriterFence, writerFence),
-            Effect.provideService(CandidateObservationStore, {
-              record: () => Effect.void,
-              latestJevWindowEnd: () => Effect.succeed(Option.none()),
-            }),
+            withEmptyCandidateObservations,
             provideJevTestServices,
             Effect.forkScoped({ startImmediately: true }),
           )
@@ -5918,19 +6196,6 @@ describe('OBSERVE runtime composition', () => {
     expect(authorityRestrictions).toBe(0)
   })
 
-  test('keeps the observe startup interface read-only by construction', () => {
-    const startup = makeObserveAutonomousCycleStartup({
-      accountId,
-      authorityGenerationHash: generationHash,
-      pollIntervalMs: 30_000,
-      reconciliationIntervalMs: 30_000,
-      reconciliationPassTimeoutMs: 30_000,
-      strategy: currentIntradayRuntime,
-    })
-
-    expect(typeof startup).toBe('function')
-  })
-
   test('binds mutation startup to the exact guarded execution program authority and strategy identity', async () => {
     for (const executionProgram of [
       sandboxExecutionProgram('9'.repeat(64)),
@@ -5942,7 +6207,6 @@ describe('OBSERVE runtime composition', () => {
       const startup = makeMutationAutonomousCycleStartup({
         accountId,
         authorityGenerationHash: generationHash,
-        pollIntervalMs: 30_000,
         reconciliationIntervalMs: 30_000,
         reconciliationPassTimeoutMs: 30_000,
         strategy: currentIntradayRuntime,
@@ -5981,18 +6245,12 @@ test.each(['discovery', 'calendar-reuse', 'pending', 'not-ready', 'activation-ex
     let stored =
       kind === 'discovery' || kind === 'calendar-reuse'
         ? undefined
-        : Effect.runSync(
-            Schema.decodeUnknownEffect(
-              AutonomousCycleSchema,
-              strictParseOptions,
-            )({ ...cycle, state: CycleState.Pending, stateVersion: 2 }),
-          )
+        : decodeFixtureCycle({ ...cycle, state: CycleState.Pending, stateVersion: 2 })
     let bound: CycleDecisionDocument | undefined
     let unfinishedReads = 0
     const calendarQueries: unknown[] = []
     const operations: string[] = []
-    const forbidden = () => Effect.die(new Error('admission must not perform a broker mutation'))
-    const store: CycleStoreShape = {
+    const store: CycleStoreShape = cycleStoreFixture({
       readOldestUnfinished: () =>
         Effect.sync(() => {
           unfinishedReads += 1
@@ -6003,19 +6261,14 @@ test.each(['discovery', 'calendar-reuse', 'pending', 'not-ready', 'activation-ex
         Effect.sync(() => {
           operations.push('acquire')
           expect(acquired.identity.cycleId).toBe(cycle.identity.cycleId)
-          stored = Effect.runSync(
-            Schema.decodeUnknownEffect(
-              AutonomousCycleSchema,
-              strictParseOptions,
-            )({
-              ...acquired,
-              state: CycleState.Pending,
-              bindings: {},
-              stateVersion: 1,
-              createdAt: at,
-              updatedAt: at,
-            }),
-          )
+          stored = decodeFixtureCycle({
+            ...acquired,
+            state: CycleState.Pending,
+            bindings: {},
+            stateVersion: 1,
+            createdAt: at,
+            updatedAt: at,
+          })
           return { cycle: stored, created: true }
         }),
       activate: (_id, at) =>
@@ -6072,9 +6325,7 @@ test.each(['discovery', 'calendar-reuse', 'pending', 'not-ready', 'activation-ex
           }).pipe(Effect.orDie)
           return { cycle: stored, changed: true }
         }),
-      read: forbidden,
-      finish: forbidden,
-    }
+    })
     const result = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(
@@ -6089,6 +6340,7 @@ test.each(['discovery', 'calendar-reuse', 'pending', 'not-ready', 'activation-ex
             strategyName: 'jev',
             strategyProtocolHash: fixture.preparation.strategyProtocolHash,
             executionPolicy: fixture.preparation.executionPolicy,
+            nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
             buildDecision: (currentCycle) =>
               Effect.gen(function* () {
                 operations.push('build')
@@ -6160,11 +6412,8 @@ test.each(['discovery', 'calendar-reuse', 'pending', 'not-ready', 'activation-ex
               }),
             ),
         }),
-        Effect.provideService(IntentStore, {
-          protectionForCycle: () => Effect.succeed([]),
-          beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-          recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
-          commit: forbidden,
+        withFixtureIntentStore({
+          ...noProtection,
           read: (id) =>
             Effect.succeed(
               Option.fromUndefinedOr(fixture.intents.find((intent) => intent.intentId === id)).pipe(
@@ -6177,20 +6426,12 @@ test.each(['discovery', 'calendar-reuse', 'pending', 'not-ready', 'activation-ex
               ),
             ),
         }),
-        Effect.provideService(MutationStore, {
-          latest: () => Effect.void,
-        } as unknown as MutationStoreShape),
-        Effect.provideService(AuthorityGenerationStore, services.executionStore),
-        Effect.provideService(BrokerEventStore, services.executionStore),
-        Effect.provideService(FillAccountingStore, services.executionStore),
-        Effect.provideService(ValuationStore, services.executionStore),
-        Effect.provideService(ReconciliationStore, services.executionStore),
-        Effect.provideService(AuthorityRestrictionStore, services.executionStore),
-        Effect.provideService(WriterFence, services.writerFence),
-        Effect.provideService(CandidateObservationStore, {
-          record: () => Effect.void,
-          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+        withFixtureMutationStore({
+          latest: () => Effect.as(Effect.void, undefined),
         }),
+        withExecutionStores(services.executionStore),
+        Effect.provideService(WriterFence, services.writerFence),
+        withEmptyCandidateObservations,
         provideJevTestServices,
         Effect.provide(TestClock.layer()),
       ),
@@ -6229,16 +6470,7 @@ test.each(['verified', 'empty', 'contract', 'not-ready'] as const)(
       failure: kind === 'not-ready' ? 'not-ready' : 'contract',
       message: 'canonical market evidence unavailable',
     })
-    const forbidden = () => Effect.die(new Error('unexpected decision-binding operation'))
-    const store: CycleStoreShape = {
-      acquire: forbidden,
-      read: forbidden,
-      readAuthoritySlot: forbidden,
-      readOldestUnfinished: forbidden,
-      readDecisionDocument: forbidden,
-      activate: forbidden,
-      finish: forbidden,
-      block: forbidden,
+    const store: CycleStoreShape = cycleStoreFixture({
       bindDecision: (_id, document, _at, verified) =>
         Effect.sync(() => {
           operations.push('bind')
@@ -6246,11 +6478,10 @@ test.each(['verified', 'empty', 'contract', 'not-ready'] as const)(
           expect(verified).toBe(evidence)
           return { cycle, changed: true }
         }),
-    }
+    })
     const result = await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(evaluatedAt))
-        return yield* Effect.exit(
+      atTestTime(Date.parse(evaluatedAt), () =>
+        Effect.exit(
           runAutonomousCyclePass(
             {
               cycleBindingId: cycle.identity.qualificationRunId,
@@ -6258,6 +6489,7 @@ test.each(['verified', 'empty', 'contract', 'not-ready'] as const)(
               strategyName: 'jev',
               strategyProtocolHash: fixture.preparation.strategyProtocolHash,
               executionPolicy: fixture.preparation.executionPolicy,
+              nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
               buildDecision: () =>
                 Effect.sync(() => {
                   operations.push('build')
@@ -6272,8 +6504,8 @@ test.each(['verified', 'empty', 'contract', 'not-ready'] as const)(
             },
             cycle,
           ),
-        )
-      }).pipe(
+        ),
+      ).pipe(
         Effect.provideService(BrokerRead, services.brokerRead),
         Effect.provideService(CycleStore, store),
         Effect.provide(TestClock.layer()),
@@ -6306,17 +6538,10 @@ test('reads the execution closure once without weakening completion evidence', a
   const at = utcInstantFromEpochMillis(Date.parse(cycle.window.executionCloseAt) - 239_000)
   let closureReads = 0
   const forbidden = () => Effect.die(new Error('flat close must not create a plan or broker mutation'))
-  const store: CycleStoreShape = {
-    acquire: forbidden,
-    read: forbidden,
-    readAuthoritySlot: forbidden,
+  const store: CycleStoreShape = cycleStoreFixture({
     readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)),
     readDecisionDocument: () => Effect.succeed(Option.some(fixture.document)),
-    activate: forbidden,
-    bindDecision: forbidden,
-    finish: forbidden,
-    block: forbidden,
-  }
+  })
   const records = fixture.intents.map((intent, index) => {
     const decision = fixture.document.deltaRisk[index]?.evaluation.decision
     if (decision === undefined) throw new Error('fixture intent lacks its risk decision')
@@ -6324,9 +6549,8 @@ test('reads the execution closure once without weakening completion evidence', a
     return { ...record, intent: { ...record.intent, riskDecisionId: decision.decisionId }, decision }
   })
   const result = await Effect.runPromise(
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse(at))
-      return yield* Effect.exit(
+    atTestTime(Date.parse(at), () =>
+      Effect.exit(
         runRecoveryFirstCyclePass(
           {
             ...fixture.input,
@@ -6349,37 +6573,27 @@ test('reads the execution closure once without weakening completion evidence', a
             strategyName: 'jev',
             strategyProtocolHash: fixture.preparation.strategyProtocolHash,
             executionPolicy: fixture.preparation.executionPolicy,
+            nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
             buildDecision: forbidden,
             buildDecisionEvidence: forbidden,
           },
           { read: Effect.succeed(reconciliationResultAt(at)), refresh: Effect.succeed(reconciliationResultAt(at)) },
           { _tag: 'Mutation', executionProgram: fixture.input.executionProgram },
         ),
-      )
-    }).pipe(
+      ),
+    ).pipe(
       Effect.provideService(CycleStore, store),
       Effect.provideService(BrokerRead, services.brokerRead),
-      Effect.provideService(IntentStore, {
-        protectionForCycle: () => Effect.succeed([]),
-        beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-        recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
-        commit: forbidden,
+      withFixtureIntentStore({
+        ...noProtection,
         read: (id) => Effect.succeed(Option.fromUndefinedOr(records.find((record) => record.intent.intentId === id))),
       }),
-      Effect.provideService(MutationStore, {
-        latest: () => Effect.void,
-      } as unknown as MutationStoreShape),
-      Effect.provideService(AuthorityGenerationStore, services.executionStore),
-      Effect.provideService(BrokerEventStore, services.executionStore),
-      Effect.provideService(FillAccountingStore, services.executionStore),
-      Effect.provideService(ValuationStore, services.executionStore),
-      Effect.provideService(ReconciliationStore, services.executionStore),
-      Effect.provideService(AuthorityRestrictionStore, services.executionStore),
-      Effect.provideService(WriterFence, services.writerFence),
-      Effect.provideService(CandidateObservationStore, {
-        record: () => Effect.void,
-        latestJevWindowEnd: () => Effect.succeed(Option.none()),
+      withFixtureMutationStore({
+        latest: () => Effect.as(Effect.void, undefined),
       }),
+      withExecutionStores(services.executionStore),
+      Effect.provideService(WriterFence, services.writerFence),
+      withEmptyCandidateObservations,
       provideJevTestServices,
       Effect.provide(TestClock.layer()),
     ),
@@ -6397,18 +6611,7 @@ test('settles the committed close after native protection observes a flat accoun
   const fixture = await executionLifecycleFixture()
   const services = makeExactReconciliationServices(Authority.Execution)
   const at = utcInstantFromEpochMillis(Date.parse(fixture.boundCycle.window.executionCloseAt) - 239_000)
-  const position: Position = {
-    schemaVersion: 'bayn.position.v2',
-    costBasisMicros: '100000000',
-    accountId,
-    symbol: fixture.intent.symbol,
-    quantityAtoms: '1000000000',
-    averageEntryPriceMicros: '100000000',
-    marketPriceMicros: '100000000',
-    marketValueMicros: '100000000',
-    unrealizedPnlMicros: '0',
-    observedAt: at,
-  }
+  const position: Position = heldPosition({ symbol: fixture.intent.symbol, observedAt: at })
   const forbidden = () => Effect.die('settling a filled close cannot submit, cancel or create another plan')
   const records = new Map(
     fixture.intents.map((intent, index) => {
@@ -6431,10 +6634,7 @@ test('settles the committed close after native protection observes a flat accoun
   let completionEvidence = false
   let finished = 0
   const recovered: string[] = []
-  const store: CycleStoreShape = {
-    acquire: forbidden,
-    read: forbidden,
-    readAuthoritySlot: forbidden,
+  const store: CycleStoreShape = cycleStoreFixture({
     readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)),
     readDecisionDocument: () =>
       Effect.succeed(
@@ -6445,15 +6645,12 @@ test('settles the committed close after native protection observes a flat accoun
           }),
         ),
       ),
-    activate: forbidden,
-    bindDecision: forbidden,
-    block: forbidden,
     finish: (_id, state, observedAt) =>
       Effect.sync(() => {
         finished += 1
         return { cycle: { ...fixture.boundCycle, state, updatedAt: observedAt, terminalAt: observedAt }, changed: true }
       }),
-  }
+  })
   await Effect.runPromise(
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(at))
@@ -6507,19 +6704,10 @@ test('settles the committed close after native protection observes a flat accoun
           expiresAt: close.expiresAt,
         }),
       )
-      const accepted: MutationEvent = {
-        schemaVersion: 'bayn.paper-mutation-event.v1',
+      const accepted: MutationEvent = acceptedSubmit(intent, 'filled-close', at, {
         eventId: '6'.repeat(64),
         mutationId: '7'.repeat(64),
-        requestHash: Result.getOrThrow(canonicalHashV1Result(Result.getOrThrow(orderRequestBody(intent)))),
-        intentId: intent.intentId,
-        sequence: 2,
-        operation: MutationOperation.Submit,
-        eventType: MutationEventType.SubmitAccepted,
-        consistencyDelayMs: 1_000,
-        brokerOrderId: 'filled-close',
-        occurredAt: at,
-      }
+      })
       const order: Order = {
         schemaVersion: 'bayn.order.v3',
         accountId,
@@ -6573,35 +6761,21 @@ test('settles the committed close after native protection observes a flat accoun
           strategyName: 'jev',
           strategyProtocolHash: fixture.preparation.strategyProtocolHash,
           executionPolicy: fixture.preparation.executionPolicy,
+          nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
           buildDecision: forbidden,
           buildDecisionEvidence: forbidden,
         },
         { read: Effect.succeed(facts), refresh: Effect.succeed(facts) },
         { _tag: 'Mutation', executionProgram: program },
       ).pipe(
-        Effect.provideService(IntentStore, {
-          protectionForCycle: () => Effect.succeed([]),
-          beginProtectionCancel: forbidden,
-          recordProtectionCancelAccepted: forbidden,
-          commit: forbidden,
+        withFixtureIntentStore({
+          ...noProtection,
           commitClosing: forbidden,
           read: (id) => Effect.succeed(Option.fromUndefinedOr(records.get(id))),
         }),
-        Effect.provideService(MutationStore, {
+        withFixtureMutationStore({
           latest: (id, operation) =>
             Effect.succeed(id === intent.intentId && operation === MutationOperation.Submit ? accepted : undefined),
-          authorizeSubmit: forbidden,
-          beginSubmit: forbidden,
-          submitAccepted: forbidden,
-          submitRejected: forbidden,
-          submitDenied: forbidden,
-          submitUnknown: forbidden,
-          beginCancel: forbidden,
-          cancelAccepted: forbidden,
-          cancelUnknown: forbidden,
-          recoveryFound: forbidden,
-          recoveryNotFound: forbidden,
-          recoveryUnknown: forbidden,
         }),
       )
       yield* TestClock.adjust(2_000)
@@ -6616,12 +6790,7 @@ test('settles the committed close after native protection observes a flat accoun
       expect(recovered).toEqual([intent.intentId])
     }).pipe(
       Effect.provideService(CycleStore, store),
-      Effect.provideService(BrokerEventStore, services.executionStore),
-      Effect.provideService(FillAccountingStore, services.executionStore),
-      Effect.provideService(ValuationStore, services.executionStore),
-      Effect.provideService(ReconciliationStore, services.executionStore),
-      Effect.provideService(AuthorityGenerationStore, services.executionStore),
-      Effect.provideService(AuthorityRestrictionStore, services.executionStore),
+      withExecutionStores(services.executionStore),
       Effect.provideService(WriterFence, services.writerFence),
       (effect) => provideDecisionServices(effect, calendarRead([])),
       Effect.provide(TestClock.layer()),
@@ -6631,7 +6800,7 @@ test('settles the committed close after native protection observes a flat accoun
 
 test('persists the pricing quote event and its full freshness deadline for every entry target', async () => {
   const fixture = await executionLifecycleFixture()
-  expect(fixture.document.entryLimitSlippageBps).toBe(0)
+  expect(fixture.document.entryLimitSlippageBps).toBe(5)
   expect(fixture.policy.maxAdverseSlippageBps).toBe(10)
   expect(Result.isSuccess(decodeExecutionDecisionDocument(fixture.document))).toBeTrue()
   expect(fixture.document.deltaRisk.length).toBeGreaterThan(0)
@@ -6646,7 +6815,7 @@ test('persists the pricing quote event and its full freshness deadline for every
     expect(limit).toBe(reference)
   }
   const { contentHash: _contentHash, ...material } = fixture.document
-  expect(Result.isFailure(makeExecutionDecisionDocument({ ...material, entryLimitSlippageBps: 1 }))).toBeTrue()
+  expect(Result.isFailure(makeExecutionDecisionDocument({ ...material, entryLimitSlippageBps: 6 }))).toBeTrue()
   expect(Result.isFailure(makeExecutionDecisionDocument({ ...material, closeLimitSlippageBps: 10 }))).toBeTrue()
   const { entryLimitSlippageBps: _allowance, ...withoutAllowance } = material
   const unpadded = Result.getOrThrow(makeExecutionDecisionDocument(withoutAllowance))
@@ -6688,33 +6857,23 @@ test('recovery preserves a fresh admission for a real next strategy decision', a
         expect(document.targetPlan.status).toBe(TargetPlanStatus.Planned)
         expect(evidence?.streamingSnapshotReferences?.length).toBeGreaterThan(0)
         bound = document
-        stored = Effect.runSync(
-          Schema.decodeUnknownEffect(
-            AutonomousCycleSchema,
-            strictParseOptions,
-          )({
-            ...stored,
-            bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
-            stateVersion: stored.stateVersion + 1,
-            updatedAt: observedAt,
-          }),
-        )
+        stored = decodeFixtureCycle({
+          ...stored,
+          bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
+          stateVersion: stored.stateVersion + 1,
+          updatedAt: observedAt,
+        })
         return { cycle: stored, changed: true }
       }),
     finish: (_cycleId, state, observedAt) =>
       Effect.sync(() => {
-        stored = Effect.runSync(
-          Schema.decodeUnknownEffect(
-            AutonomousCycleSchema,
-            strictParseOptions,
-          )({
-            ...stored,
-            state,
-            stateVersion: stored.stateVersion + 1,
-            updatedAt: observedAt,
-            terminalAt: observedAt,
-          }),
-        )
+        stored = decodeFixtureCycle({
+          ...stored,
+          state,
+          stateVersion: stored.stateVersion + 1,
+          updatedAt: observedAt,
+          terminalAt: observedAt,
+        })
         return { cycle: stored, changed: true }
       }),
     block: () => unavailable('block'),
@@ -6768,6 +6927,7 @@ test('recovery preserves a fresh admission for a real next strategy decision', a
           strategyName: 'jev',
           strategyProtocolHash: fixture.preparation.strategyProtocolHash,
           executionPolicy: fixture.preparation.executionPolicy,
+          nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
           buildDecision: () => unavailable('build decision before submission opens'),
           buildDecisionEvidence: () => unavailable('verify decision before submission opens'),
         },
@@ -6783,12 +6943,20 @@ test('recovery preserves a fresh admission for a real next strategy decision', a
       yield* TestClock.setTime(Date.parse(evaluatedAt))
       const input = { ...fixture.input, intradayMarketData }
       const startup = { cycleBindingId: cycle.identity.qualificationRunId, recordPass: () => Effect.void }
-      const restricted = yield* yield* makeMutationAutonomousCycleStartupProduction(input, 'RecoveryOnly')(startup)
+      const restricted = yield* yield* makeMutationAutonomousCycleStartupProduction(
+        input,
+        'RecoveryOnly',
+        buildMutationShadowCycleDecision,
+      )(startup)
       const held = yield* restricted.advance
       expect(held.result).toMatchObject({ outcome: 'WINDOW_CLOSED' })
       expect(stored.state).toBe(CycleState.Active)
       expect(snapshotLoads).toBe(0)
-      const active = yield* yield* makeMutationAutonomousCycleStartupProduction(input, 'Mutation')(startup)
+      const active = yield* yield* makeMutationAutonomousCycleStartupProduction(
+        input,
+        'Mutation',
+        buildMutationShadowCycleDecision,
+      )(startup)
       const unhealthy = yield* active.advance
       expect(unhealthy.observation).toMatchObject({ result: 'FAILURE', failure: 'market-data' })
       expect(snapshotLoads).toBe(0)
@@ -6801,11 +6969,13 @@ test('recovery preserves a fresh admission for a real next strategy decision', a
           strategyName: 'jev',
           strategyProtocolHash: fixture.preparation.strategyProtocolHash,
           executionPolicy: fixture.preparation.executionPolicy,
+          nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
           buildDecision: (subject) =>
             mutationDecisionBuilder(
               input,
               fixture.preparation,
               fixture.policy,
+              buildMutationShadowCycleDecision,
             )(subject, Effect.succeed(reconciliationResultAt(evaluatedAt))),
           buildDecisionEvidence: () =>
             Effect.forEach(snapshots, fixtureStreamingReference).pipe(
@@ -6831,19 +7001,11 @@ test('recovery preserves a fresh admission for a real next strategy decision', a
     }).pipe(
       Effect.provideService(BrokerRead, { ...services.brokerRead, marketCalendar: calendarRead([]) }),
       Effect.provideService(CycleStore, store),
-      Effect.provideService(BrokerEventStore, executionStore),
-      Effect.provideService(FillAccountingStore, executionStore),
-      Effect.provideService(ValuationStore, executionStore),
-      Effect.provideService(ReconciliationStore, executionStore),
-      Effect.provideService(AuthorityGenerationStore, executionStore),
-      Effect.provideService(AuthorityRestrictionStore, executionStore),
-      Effect.provideService(IntentStore, {} as IntentStoreService),
-      Effect.provideService(MutationStore, {} as MutationStoreShape),
+      withExecutionStores(executionStore),
+      withFixtureIntentStore(),
+      withFixtureMutationStore(),
       Effect.provideService(WriterFence, services.writerFence),
-      Effect.provideService(CandidateObservationStore, {
-        record: () => Effect.void,
-        latestJevWindowEnd: () => Effect.succeed(Option.none()),
-      }),
+      withEmptyCandidateObservations,
       provideJevTestServices,
       Effect.provide(TestClock.layer()),
     ),
@@ -6878,17 +7040,9 @@ test('reconciliation cancels a slow broker read before the aggregate pass deadli
       yield* TestClock.adjust(1)
       return yield* Fiber.join(attempt)
     }).pipe(
-      Effect.provideService(BrokerEventStore, store),
-      Effect.provideService(FillAccountingStore, store),
-      Effect.provideService(ValuationStore, store),
-      Effect.provideService(ReconciliationStore, store),
-      Effect.provideService(AuthorityGenerationStore, store),
-      Effect.provideService(AuthorityRestrictionStore, store),
+      withExecutionStores(store),
       Effect.provideService(WriterFence, services.writerFence),
-      Effect.provideService(CandidateObservationStore, {
-        record: () => Effect.void,
-        latestJevWindowEnd: () => Effect.succeed(Option.none()),
-      }),
+      withEmptyCandidateObservations,
       provideJevTestServices,
       Effect.provide(TestClock.layer()),
     ),
@@ -6938,42 +7092,28 @@ test.each(['preflight', 'cycle'] as const)(
               restrictions += 1
             }),
         } satisfies ReconciliationStoreShape & AuthorityRestrictionStoreShape
-        const cycleStore: CycleStoreShape = {
+        const cycleStore: CycleStoreShape = cycleStoreFixture({
           readOldestUnfinished: () =>
             Effect.suspend(() => {
               cycleReads += 1
               return phase === 'cycle'
                 ? stall
-                : Effect.fail(
-                    new CycleStoreError({
-                      operation: 'read-oldest-unfinished',
-                      failure: 'query',
-                      persistenceFailure: 'connectivity',
-                      message: 'retry reached a fresh cycle read',
-                    }),
-                  )
+                : cycleReads === 1
+                  ? Effect.succeed(Option.none())
+                  : Effect.fail(
+                      new CycleStoreError({
+                        operation: 'read-oldest-unfinished',
+                        failure: 'query',
+                        persistenceFailure: 'connectivity',
+                        message: 'retry reached a fresh cycle read',
+                      }),
+                    )
             }),
-          acquire: forbidden,
-          read: forbidden,
-          readAuthoritySlot: forbidden,
-          readDecisionDocument: forbidden,
-          activate: forbidden,
-          bindDecision: forbidden,
-          finish: forbidden,
-          block: forbidden,
-        }
+        })
         return yield* Effect.gen(function* () {
-          const driver = yield* Effect.fromResult(
-            makeRecoveryFirstCycleDriver(
-              { ...fixture.input, reconciliationPassTimeoutMs: 100, reconciliationIntervalMs: 100 },
-              { cycleBindingId: cycle.identity.qualificationRunId, recordPass: () => Effect.void },
-              fixture.preparation,
-              fixture.policy,
-              { _tag: 'Mutation', executionProgram: fixture.input.executionProgram },
-              forbidden,
-              'mutation autonomous cycle loop',
-            ),
-          ).pipe(Effect.flatten)
+          const driver = yield* fixtureRecoveryDriver(fixture, forbidden, {
+            input: { ...fixture.input, reconciliationPassTimeoutMs: 100, reconciliationIntervalMs: 100 },
+          })
           const permit = yield* Semaphore.make(1)
           const first = yield* runRestateAdvanceWithinTimeout(
             permit,
@@ -6994,42 +7134,16 @@ test.each(['preflight', 'cycle'] as const)(
           if (phase === 'preflight') {
             const retry = yield* driver.advance
             expect(retry.observation).toMatchObject({ result: 'FAILURE', operation: 'read-oldest-unfinished' })
-            expect(reconciliations).toBe(2)
-            expect(cycleReads).toBe(1)
+            expect(reconciliations).toBe(1)
+            expect(cycleReads).toBe(2)
             expect(restrictions).toBe(0)
           }
         }).pipe(
           Effect.provideService(CycleStore, cycleStore),
-          Effect.provideService(BrokerEventStore, executionStore),
-          Effect.provideService(FillAccountingStore, executionStore),
-          Effect.provideService(ValuationStore, executionStore),
-          Effect.provideService(ReconciliationStore, executionStore),
-          Effect.provideService(AuthorityGenerationStore, executionStore),
-          Effect.provideService(AuthorityRestrictionStore, executionStore),
+          withExecutionStores(executionStore),
           Effect.provideService(WriterFence, services.writerFence),
-          Effect.provideService(IntentStore, {
-            protectionForCycle: () => Effect.succeed([]),
-            beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-            recordProtectionCancelAccepted: () =>
-              Effect.die(new Error('unexpected protection cancellation acceptance')),
-            commit: forbidden,
-            read: forbidden,
-          }),
-          Effect.provideService(MutationStore, {
-            authorizeSubmit: forbidden,
-            beginSubmit: forbidden,
-            submitAccepted: forbidden,
-            submitRejected: forbidden,
-            submitDenied: forbidden,
-            submitUnknown: forbidden,
-            beginCancel: forbidden,
-            cancelAccepted: forbidden,
-            cancelUnknown: forbidden,
-            recoveryFound: forbidden,
-            recoveryNotFound: forbidden,
-            recoveryUnknown: forbidden,
-            latest: forbidden,
-          }),
+          withFixtureIntentStore(noProtection),
+          withFixtureMutationStore(),
           Effect.provideService(CandidateObservationStore, { record: forbidden, latestJevWindowEnd: forbidden }),
           provideJevTestServices,
         )
@@ -7096,38 +7210,30 @@ test.each(['confirmed', 'failed', 'restart', 'native-protection'] as const)(
         Effect.gen(function* () {
           yield* TestClock.setTime(Date.parse(evaluatedAt))
           const makeDriver = () =>
-            Effect.fromResult(
-              makeRecoveryFirstCycleDriver(
-                fixture.input,
-                { cycleBindingId: cycle.identity.qualificationRunId, recordPass: () => Effect.void },
-                fixture.preparation,
-                fixture.policy,
-                {
-                  _tag: 'Mutation',
-                  executionProgram: {
-                    ...sandboxExecutionProgram(),
-                    submit: forbidden,
-                    cancel: forbidden,
-                    recover: (id, operation) =>
-                      Effect.sync(() => {
-                        expect(id).toBe(intentId)
-                        expect(operation).toBe(MutationOperation.Cancel)
-                        order.push('confirm')
-                        confirmed = scenario !== 'failed'
-                        return {
-                          ...accepted,
-                          eventId: 'e'.repeat(64),
-                          sequence: 3,
-                          eventType:
-                            scenario === 'failed' ? MutationEventType.RecoveryUnknown : MutationEventType.RecoveryFound,
-                        }
-                      }),
-                  },
+            fixtureRecoveryDriver(fixture, forbidden, {
+              capability: {
+                _tag: 'Mutation',
+                executionProgram: {
+                  ...sandboxExecutionProgram(),
+                  submit: forbidden,
+                  cancel: forbidden,
+                  recover: (id, operation) =>
+                    Effect.sync(() => {
+                      expect(id).toBe(intentId)
+                      expect(operation).toBe(MutationOperation.Cancel)
+                      order.push('confirm')
+                      confirmed = scenario !== 'failed'
+                      return {
+                        ...accepted,
+                        eventId: 'e'.repeat(64),
+                        sequence: 3,
+                        eventType:
+                          scenario === 'failed' ? MutationEventType.RecoveryUnknown : MutationEventType.RecoveryFound,
+                      }
+                    }),
                 },
-                forbidden,
-                'mutation autonomous cycle loop',
-              ),
-            ).pipe(Effect.flatten)
+              },
+            })
           let driver = yield* makeDriver()
           yield* driver.advance
           if (scenario === 'restart') driver = yield* makeDriver()
@@ -7178,16 +7284,8 @@ test.each(['confirmed', 'failed', 'restart', 'native-protection'] as const)(
               return services.brokerRead.account
             }),
           }),
-          Effect.provideService(CycleStore, {
-            readOldestUnfinished: forbidden,
-            acquire: forbidden,
-            read: forbidden,
-            readAuthoritySlot: forbidden,
-            readDecisionDocument: forbidden,
-            activate: forbidden,
-            bindDecision: forbidden,
-            finish: forbidden,
-            block: forbidden,
+          withFixtureCycleStore({
+            readOldestUnfinished: () => Effect.succeed(Option.none()),
           }),
           Effect.provideService(BrokerEventStore, services.executionStore),
           Effect.provideService(FillAccountingStore, services.executionStore),
@@ -7202,27 +7300,9 @@ test.each(['confirmed', 'failed', 'restart', 'native-protection'] as const)(
               ),
           }),
           Effect.provideService(WriterFence, services.writerFence),
-          Effect.provideService(IntentStore, {
-            protectionForCycle: forbidden,
-            beginProtectionCancel: forbidden,
-            recordProtectionCancelAccepted: forbidden,
-            commit: forbidden,
-            read: forbidden,
-          }),
-          Effect.provideService(MutationStore, {
+          withFixtureIntentStore(),
+          withFixtureMutationStore({
             latest: (_id, operation) => Effect.succeed(operation === MutationOperation.Cancel ? accepted : undefined),
-            authorizeSubmit: forbidden,
-            beginSubmit: forbidden,
-            submitAccepted: forbidden,
-            submitRejected: forbidden,
-            submitDenied: forbidden,
-            submitUnknown: forbidden,
-            beginCancel: forbidden,
-            cancelAccepted: forbidden,
-            cancelUnknown: forbidden,
-            recoveryFound: forbidden,
-            recoveryNotFound: forbidden,
-            recoveryUnknown: forbidden,
           }),
           Effect.provideService(CandidateObservationStore, { record: forbidden, latestJevWindowEnd: forbidden }),
           provideJevTestServices,
@@ -7288,32 +7368,14 @@ test.each([
           }
     }),
   )
-  const cycleStore: CycleStoreShape = {
-    readOldestUnfinished: forbidden,
-    acquire: forbidden,
-    read: forbidden,
-    readAuthoritySlot: forbidden,
-    readDecisionDocument: forbidden,
-    activate: forbidden,
-    bindDecision: forbidden,
-    finish: forbidden,
-    block: forbidden,
-  }
+  const cycleStore: CycleStoreShape = cycleStoreFixture({
+    readOldestUnfinished: () => Effect.succeed(Option.none()),
+  })
   try {
     await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(evaluatedAt))
-        const makeDriver = Effect.fromResult(
-          makeRecoveryFirstCycleDriver(
-            fixture.input,
-            { cycleBindingId: cycle.identity.qualificationRunId, recordPass: () => Effect.void },
-            fixture.preparation,
-            fixture.policy,
-            { _tag: 'Mutation', executionProgram: fixture.input.executionProgram },
-            forbidden,
-            'mutation autonomous cycle loop',
-          ),
-        ).pipe(Effect.flatten)
+        const makeDriver = fixtureRecoveryDriver(fixture, forbidden)
         const driver = yield* makeDriver
         yield* driver.advance
         expect(cyclePasses).toBe(1)
@@ -7321,7 +7383,7 @@ test.each([
         yield* TestClock.adjust(1_000)
         const missing = yield* driver.advance
         expect(missing.observation).toMatchObject({ result: 'FAILURE', operation: 'reconcile' })
-        expect(missing.nextDelayMs).toBe(scenario.fast ? 1_000 : undefined)
+        expect(missing.nextDelayMs).toBe(scenario.fast ? 1_000 : 30_000)
         expect(cyclePasses).toBe(1)
         if (scenario.fast) {
           const previousReads = reads
@@ -7332,24 +7394,24 @@ test.each([
           expect(cyclePasses).toBe(1)
           // A new driver cannot inherit the previous driver's exit continuation hint.
           const restarted = yield* makeDriver
-          expect((yield* restarted.advance).nextDelayMs).toBeUndefined()
+          expect((yield* restarted.advance).nextDelayMs).toBe(30_000)
           if ('clearOnError' in scenario) {
             errorKind = BrokerReadErrorKind.Authentication
             errorMarked = false
             yield* TestClock.adjust(1_000)
-            expect((yield* driver.advance).nextDelayMs).toBeUndefined()
+            expect((yield* driver.advance).nextDelayMs).toBe(30_000)
             errorKind = BrokerReadErrorKind.Timeout
             errorMarked = true
             yield* TestClock.adjust(30_000)
             const previousReads = reads
-            expect((yield* driver.advance).nextDelayMs).toBeUndefined()
+            expect((yield* driver.advance).nextDelayMs).toBe(30_000)
             expect(reads).toBe(previousReads + 1)
             expect(cyclePasses).toBe(1)
             return
           }
           if (scenario.closeMs < 30_000) {
             yield* TestClock.adjust(1_000)
-            expect((yield* driver.advance).nextDelayMs).toBeUndefined()
+            expect((yield* driver.advance).nextDelayMs).toBe(30_000)
             expect(cyclePasses).toBe(1)
             return
           }
@@ -7360,7 +7422,7 @@ test.each([
           // Successful reconciliation clears the hint; later absence is not a post-exit retry.
           unavailable = true
           yield* TestClock.adjust(30_000)
-          expect((yield* driver.advance).nextDelayMs).toBeUndefined()
+          expect((yield* driver.advance).nextDelayMs).toBe(30_000)
         }
       }).pipe(
         Effect.provideService(BrokerRead, {
@@ -7381,34 +7443,111 @@ test.each([
           }),
         }),
         Effect.provideService(CycleStore, cycleStore),
-        Effect.provideService(BrokerEventStore, services.executionStore),
-        Effect.provideService(FillAccountingStore, services.executionStore),
-        Effect.provideService(ValuationStore, services.executionStore),
-        Effect.provideService(ReconciliationStore, services.executionStore),
-        Effect.provideService(AuthorityGenerationStore, services.executionStore),
-        Effect.provideService(AuthorityRestrictionStore, services.executionStore),
-        Effect.provideService(IntentStore, {
-          protectionForCycle: forbidden,
-          beginProtectionCancel: forbidden,
-          recordProtectionCancelAccepted: forbidden,
-          commit: forbidden,
-          read: forbidden,
+        withExecutionStores(services.executionStore),
+        withFixtureIntentStore(),
+        withFixtureMutationStore(),
+        Effect.provideService(WriterFence, services.writerFence),
+        Effect.provideService(CandidateObservationStore, { record: forbidden, latestJevWindowEnd: forbidden }),
+        provideJevTestServices,
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+  } finally {
+    pass.mockRestore()
+  }
+})
+
+test.each([
+  { kind: BrokerReadErrorKind.Timeout, marked: true, retryable: true, refreshesEarly: true },
+  { kind: BrokerReadErrorKind.ObservationPending, marked: false, retryable: true, refreshesEarly: true },
+  { kind: BrokerReadErrorKind.Timeout, marked: false, retryable: true, refreshesEarly: false },
+  { kind: BrokerReadErrorKind.RateLimited, marked: true, retryable: true, refreshesEarly: false },
+  { kind: BrokerReadErrorKind.Timeout, marked: true, retryable: false, refreshesEarly: false },
+])('an admitted event revalidates only transient local broker absence: $kind/$marked/$retryable', async (scenario) => {
+  const fixture = await executionLifecycleFixture()
+  const services = makeExactReconciliationServices(Authority.Execution)
+  const forbidden = () => Effect.die(new Error('unreconciled broker evidence cannot acquire, bind or mutate'))
+  let published = false
+  let reads = 0
+  let cyclePasses = 0
+  const pass = spyOn(executionCycleModule, 'runRecoveryFirstCyclePass').mockImplementation(() =>
+    Effect.sync(() => {
+      cyclePasses += 1
+      return {
+        outcome: 'RECOVERED' as const,
+        action: 'WAITING' as const,
+        waitReason: 'JEV_POSITION_HELD' as const,
+        observedAt: evaluatedAt,
+        cycle,
+      }
+    }),
+  )
+  const cycleStore: CycleStoreShape = cycleStoreFixture({
+    readOldestUnfinished: () => Effect.succeed(Option.none()),
+  })
+  try {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(evaluatedAt))
+        const driver = yield* fixtureRecoveryDriver(fixture, forbidden)
+        const initial = yield* Effect.exit(driver.advance)
+        if (!scenario.retryable) {
+          expect(Exit.isFailure(initial)).toBe(true)
+          expect(reads).toBe(1)
+          expect(cyclePasses).toBe(0)
+          return
+        }
+        if (Exit.isFailure(initial)) return yield* Effect.failCause(initial.cause)
+        const unavailable = initial.value
+        expect(unavailable.observation).toMatchObject(
+          scenario.kind === BrokerReadErrorKind.ObservationPending
+            ? { result: 'SUCCESS', waitReason: 'BROKER_OBSERVATION_PENDING' }
+            : { result: 'FAILURE', operation: 'reconcile' },
+        )
+        expect(reads).toBe(1)
+        expect(cyclePasses).toBe(0)
+        const retryDelayMs = scenario.kind === BrokerReadErrorKind.ObservationPending ? 1_000 : 30_000
+        expect(unavailable.nextDelayMs).toBe(retryDelayMs)
+        expect(unavailable.nextWakeAt).toBe(utcInstantFromEpochMillis(Date.parse(evaluatedAt) + retryDelayMs))
+
+        // The publication precedes even the shorter pending-cut deadline; admission still revalidates evidence.
+        published = true
+        yield* TestClock.adjust(500)
+        const freshWake = yield* driver.advance
+        expect(reads).toBe(scenario.refreshesEarly ? 2 : 1)
+        expect(cyclePasses).toBe(scenario.refreshesEarly ? 1 : 0)
+        if (scenario.refreshesEarly) {
+          expect(freshWake.observation).toMatchObject({ result: 'SUCCESS', outcome: 'RECOVERED' })
+        } else {
+          expect(freshWake.observation).toMatchObject({ result: 'FAILURE', operation: 'reconcile' })
+          yield* TestClock.adjust(29_500)
+          const due = yield* driver.advance
+          expect(due.observation).toMatchObject({ result: 'SUCCESS', outcome: 'RECOVERED' })
+          expect(reads).toBe(2)
+          expect(cyclePasses).toBe(1)
+        }
+      }).pipe(
+        Effect.provideService(BrokerRead, {
+          ...services.brokerRead,
+          account: Effect.suspend(() => {
+            reads += 1
+            return published
+              ? services.brokerRead.account
+              : Effect.fail(
+                  new BrokerReadError({
+                    operation: 'preflight',
+                    kind: scenario.kind,
+                    retryable: scenario.retryable,
+                    message: 'synthetic broker preflight failure',
+                    ...(scenario.marked ? { observationFailure: 'NO_ADMISSIBLE_CUT' as const } : {}),
+                  }),
+                )
+          }),
         }),
-        Effect.provideService(MutationStore, {
-          authorizeSubmit: forbidden,
-          beginSubmit: forbidden,
-          submitAccepted: forbidden,
-          submitRejected: forbidden,
-          submitDenied: forbidden,
-          submitUnknown: forbidden,
-          beginCancel: forbidden,
-          cancelAccepted: forbidden,
-          cancelUnknown: forbidden,
-          recoveryFound: forbidden,
-          recoveryNotFound: forbidden,
-          recoveryUnknown: forbidden,
-          latest: forbidden,
-        }),
+        Effect.provideService(CycleStore, cycleStore),
+        withExecutionStores(services.executionStore),
+        withFixtureIntentStore(),
+        withFixtureMutationStore(),
         Effect.provideService(WriterFence, services.writerFence),
         Effect.provideService(CandidateObservationStore, { record: forbidden, latestJevWindowEnd: forbidden }),
         provideJevTestServices,
@@ -7427,37 +7566,21 @@ test('a pending broker cut waits without cycle or order I/O and rechecks expiry 
   let reads = 0
   let kind = BrokerReadErrorKind.ObservationPending
   const forbidden = () => Effect.die(new Error('an unavailable observation cannot acquire, bind or mutate'))
-  const cycleStore: CycleStoreShape = {
-    readOldestUnfinished: forbidden,
-    acquire: forbidden,
-    read: forbidden,
-    readAuthoritySlot: forbidden,
-    readDecisionDocument: forbidden,
-    activate: forbidden,
-    bindDecision: forbidden,
-    finish: forbidden,
-    block: forbidden,
-  }
+  const cycleStore: CycleStoreShape = cycleStoreFixture({
+    readOldestUnfinished: () => Effect.succeed(Option.none()),
+  })
   await Effect.runPromise(
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(evaluatedAt))
-      const driver = yield* Effect.fromResult(
-        makeRecoveryFirstCycleDriver(
-          fixture.input,
-          {
-            cycleBindingId: cycle.identity.qualificationRunId,
-            recordPass: (pass) =>
-              Effect.sync(() => {
-                passes.push(pass)
-              }),
-          },
-          fixture.preparation,
-          fixture.policy,
-          { _tag: 'Mutation', executionProgram: fixture.input.executionProgram },
-          forbidden,
-          'mutation autonomous cycle loop',
-        ),
-      ).pipe(Effect.flatten)
+      const driver = yield* fixtureRecoveryDriver(fixture, forbidden, {
+        startup: {
+          cycleBindingId: cycle.identity.qualificationRunId,
+          recordPass: (pass) =>
+            Effect.sync(() => {
+              passes.push(pass)
+            }),
+        },
+      })
       const first = yield* driver.advance
       expect(first.observation).toMatchObject({
         result: 'SUCCESS',
@@ -7466,20 +7589,25 @@ test('a pending broker cut waits without cycle or order I/O and rechecks expiry 
       })
       expect('result' in first).toBe(false)
       expect(first.nextDelayMs).toBe(1_000)
+      expect(first.nextWakeAt).toBe(utcInstantFromEpochMillis(Date.parse(evaluatedAt) + 1_000))
+      // This retains the pending cut's one-shot continuation without authorizing unreconciled cycle work.
       yield* TestClock.adjust(first.nextDelayMs ?? driver.nextDelayMs)
       const second = yield* driver.advance
       expect(reads).toBe(2)
       expect(second.nextDelayMs).toBe(1_000)
+      expect(second.nextWakeAt).toBe(utcInstantFromEpochMillis(Date.parse(evaluatedAt) + 2_000))
       kind = BrokerReadErrorKind.Timeout
       const expired = yield* driver.advance
       expect(expired.observation).toMatchObject({ result: 'FAILURE', operation: 'reconcile' })
-      expect(expired.nextDelayMs).toBeUndefined()
+      expect(expired.nextDelayMs).toBe(30_000)
+      expect(expired.nextWakeAt).toBe(utcInstantFromEpochMillis(Date.parse(evaluatedAt) + 31_000))
       expect(reads).toBe(3)
       kind = BrokerReadErrorKind.RateLimited
       yield* TestClock.adjust(30_000)
       const rateLimited = yield* driver.advance
       expect(rateLimited.observation).toMatchObject({ result: 'FAILURE', operation: 'reconcile' })
-      expect(rateLimited.nextDelayMs).toBeUndefined()
+      expect(rateLimited.nextDelayMs).toBe(30_000)
+      expect(rateLimited.nextWakeAt).toBe(utcInstantFromEpochMillis(Date.parse(evaluatedAt) + 61_000))
       expect(passes).toEqual([first.observation, second.observation, expired.observation, rateLimited.observation])
     }).pipe(
       Effect.provideService(BrokerRead, {
@@ -7492,34 +7620,9 @@ test('a pending broker cut waits without cycle or order I/O and rechecks expiry 
         }),
       }),
       Effect.provideService(CycleStore, cycleStore),
-      Effect.provideService(BrokerEventStore, services.executionStore),
-      Effect.provideService(FillAccountingStore, services.executionStore),
-      Effect.provideService(ValuationStore, services.executionStore),
-      Effect.provideService(ReconciliationStore, services.executionStore),
-      Effect.provideService(AuthorityGenerationStore, services.executionStore),
-      Effect.provideService(AuthorityRestrictionStore, services.executionStore),
-      Effect.provideService(IntentStore, {
-        protectionForCycle: () => Effect.succeed([]),
-        beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-        recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
-        commit: forbidden,
-        read: forbidden,
-      }),
-      Effect.provideService(MutationStore, {
-        authorizeSubmit: forbidden,
-        beginSubmit: forbidden,
-        submitAccepted: forbidden,
-        submitRejected: forbidden,
-        submitDenied: forbidden,
-        submitUnknown: forbidden,
-        beginCancel: forbidden,
-        cancelAccepted: forbidden,
-        cancelUnknown: forbidden,
-        recoveryFound: forbidden,
-        recoveryNotFound: forbidden,
-        recoveryUnknown: forbidden,
-        latest: forbidden,
-      }),
+      withExecutionStores(services.executionStore),
+      withFixtureIntentStore(noProtection),
+      withFixtureMutationStore(),
       Effect.provideService(WriterFence, services.writerFence),
       Effect.provideService(CandidateObservationStore, { record: forbidden, latestJevWindowEnd: forbidden }),
       provideJevTestServices,
@@ -7549,17 +7652,10 @@ test.each([
         }).pipe(Effect.andThen(services.executionStore.reconcile(accountId, snapshot))),
     } satisfies ReconciliationStoreShape
     const forbidden = () => Effect.die(new Error('waiting entry must not mutate or bind a cycle'))
-    const store: CycleStoreShape = {
+    const store: CycleStoreShape = cycleStoreFixture({
       readOldestUnfinished: () => Effect.succeed(Option.some(bound ? fixture.boundCycle : cycle)),
-      acquire: forbidden,
-      read: forbidden,
-      readAuthoritySlot: forbidden,
       readDecisionDocument: () => (bound ? Effect.succeed(Option.some(fixture.document)) : forbidden()),
-      activate: forbidden,
-      bindDecision: forbidden,
-      finish: forbidden,
-      block: forbidden,
-    }
+    })
     const readiness = {
       reason,
       message: 'intraday symbol lacks the complete rolling lookback baseline',
@@ -7571,55 +7667,42 @@ test.each([
     const counts = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(evaluatedAt))
-        const driver = yield* Effect.fromResult(
-          makeRecoveryFirstCycleDriver(
-            fixture.input,
-            { cycleBindingId: cycle.identity.qualificationRunId, recordPass: () => Effect.void },
-            fixture.preparation,
-            fixture.policy,
-            { _tag: 'Mutation', executionProgram: fixture.input.executionProgram },
-            (_subject, reconcile) =>
-              reconcile.pipe(
-                Effect.mapError(
-                  (cause) => new CycleDecisionBuildError({ failure: 'operational', message: cause.message, cause }),
-                ),
-                Effect.andThen(
-                  Effect.fail(
-                    new CycleDecisionBuildError({ failure: 'not-ready', message: readiness.message, readiness }),
-                  ),
-                ),
-              ),
-            'mutation autonomous cycle loop',
+        const driver = yield* fixtureRecoveryDriver(fixture, (_subject, reconcile) =>
+          reconcile.pipe(
+            Effect.mapError(
+              (cause) => new CycleDecisionBuildError({ failure: 'operational', message: cause.message, cause }),
+            ),
+            Effect.andThen(
+              Effect.fail(new CycleDecisionBuildError({ failure: 'not-ready', message: readiness.message, readiness })),
+            ),
           ),
-        ).pipe(Effect.flatten)
+        )
         const first = yield* driver.advance
         expect(first.observation).toMatchObject({
           result: 'SUCCESS',
           recoveryAction: 'WAITING',
           ...(bound ? { waitReason: 'reconciliation-not-later' } : { readiness }),
         })
-        expect(first.nextDelayMs).toBe(expectedNextDelayMs)
+        const initialDeadlineDelayMs =
+          expectedNextDelayMs ?? (bound ? 30_000 : unusedEntryExpiresAt(cycle) - Date.parse(evaluatedAt))
+        expect(first.nextDelayMs).toBe(initialDeadlineDelayMs)
+        expect(first.nextWakeAt).toBe(utcInstantFromEpochMillis(Date.parse(evaluatedAt) + initialDeadlineDelayMs))
         const firstCount = reconciliationWrites
         const second = yield* driver.advance
-        expect(second.nextDelayMs).toBe(expectedNextDelayMs)
+        expect(second.nextDelayMs).toBe(initialDeadlineDelayMs)
         const secondCount = reconciliationWrites
         yield* TestClock.adjust(30_000)
         const elapsed = yield* driver.advance
-        expect(elapsed.nextDelayMs).toBeUndefined()
+        expect(elapsed.nextDelayMs).toBe(
+          bound ? 30_000 : unusedEntryExpiresAt(cycle) - Date.parse(evaluatedAt) - 30_000,
+        )
         return [firstCount, secondCount, reconciliationWrites]
       }).pipe(
         Effect.provideService(BrokerRead, services.brokerRead),
         Effect.provideService(CycleStore, store),
-        Effect.provideService(BrokerEventStore, executionStore),
-        Effect.provideService(FillAccountingStore, executionStore),
-        Effect.provideService(ValuationStore, executionStore),
-        Effect.provideService(ReconciliationStore, executionStore),
-        Effect.provideService(AuthorityGenerationStore, executionStore),
-        Effect.provideService(AuthorityRestrictionStore, executionStore),
-        Effect.provideService(IntentStore, {
-          protectionForCycle: () => Effect.succeed([]),
-          beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-          recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
+        withExecutionStores(executionStore),
+        withFixtureIntentStore({
+          ...noProtection,
           commit: (intent) =>
             bound
               ? Effect.succeed({
@@ -7637,26 +7720,11 @@ test.each([
             )
           },
         }),
-        Effect.provideService(MutationStore, {
-          authorizeSubmit: forbidden,
-          beginSubmit: forbidden,
-          submitAccepted: forbidden,
-          submitRejected: forbidden,
-          submitDenied: forbidden,
-          submitUnknown: forbidden,
-          beginCancel: forbidden,
-          cancelAccepted: forbidden,
-          cancelUnknown: forbidden,
-          recoveryFound: forbidden,
-          recoveryNotFound: forbidden,
-          recoveryUnknown: forbidden,
+        withFixtureMutationStore({
           latest: () => (bound ? Effect.as(Effect.void, undefined) : forbidden()),
         }),
         Effect.provideService(WriterFence, services.writerFence),
-        Effect.provideService(CandidateObservationStore, {
-          record: () => Effect.void,
-          latestJevWindowEnd: () => Effect.succeed(Option.none()),
-        }),
+        withEmptyCandidateObservations,
         provideJevTestServices,
         Effect.provide(TestClock.layer()),
       ),
@@ -7670,9 +7738,8 @@ test('entry expiry during reconciliation remains a non-dispatchable lifecycle re
   const cutoff = cycle.window.submissionCutoffAt
   let snapshots = 0
   const result = await Effect.runPromise(
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse(cutoff) - 1)
-      return yield* Effect.result(
+    atTestTime(Date.parse(cutoff) - 1, () =>
+      Effect.result(
         buildMutationShadowCycleDecision({
           authorityGenerationHash: generationHash,
           cycle,
@@ -7688,8 +7755,8 @@ test('entry expiry during reconciliation remains a non-dispatchable lifecycle re
               }).pipe(Effect.andThen(Effect.die('An expired entry must not read strategy inputs'))),
           },
         }).pipe(Effect.mapError(decisionBuildError)),
-      )
-    }).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
+      ),
+    ).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
   )
   expect(Result.isFailure(result)).toBe(true)
   if (Result.isFailure(result))
@@ -7723,9 +7790,8 @@ test.each([
   let batches = 0
   let calendarReads = 0
   const result = await Effect.runPromise(
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse(evaluatedAt))
-      return yield* Effect.result(
+    atTestTime(Date.parse(evaluatedAt), () =>
+      Effect.result(
         buildMutationShadowCycleDecision({
           authorityGenerationHash: generationHash,
           cycle,
@@ -7745,7 +7811,7 @@ test.each([
           Effect.provideService(JevBatchStore, {
             read: () => Effect.die('Unexpected batch read'),
             pending: () => Effect.succeed([]),
-            begin: (plan) =>
+            begin: ({ plan }) =>
               Clock.currentTimeMillis.pipe(
                 Effect.map((now) => {
                   batches++
@@ -7760,8 +7826,8 @@ test.each([
             finish: () => Effect.die('Unexpected batch finish'),
           }),
         ),
-      )
-    }).pipe(
+      ),
+    ).pipe(
       (program) =>
         provideDecisionServices(program, (query) => {
           calendarReads++
@@ -7796,17 +7862,102 @@ test.each([
   }
 })
 
-test('account drawdown does not suppress read-only strategy observations', async () => {
+test.each([0n, 1n])('exhausted turnover blocks entry inference at %s excess micros', async (excess) => {
+  const fixture = await executionLifecycleFixture()
+  const original = reconciliationResult(generationHash, Authority.Execution)
+  if (fixture.policy.maxDailyTradedNotionalMicros === null) throw new Error('Expected bounded fixture policy')
+  const facts = {
+    ...original,
+    riskContext: {
+      ...original.riskContext,
+      dailyTradedNotionalMicros: (BigInt(fixture.policy.maxDailyTradedNotionalMicros) + excess).toString(),
+    },
+  }
+  const result = await Effect.runPromise(
+    atTestTime(Date.parse(evaluatedAt), () =>
+      Effect.result(
+        buildMutationShadowCycleDecision({
+          authorityGenerationHash: generationHash,
+          cycle,
+          executionModel: fixture.preparation.executionModel,
+          policy: fixture.policy,
+          strategy: fixtureRuntime,
+          reconcile: Effect.succeed(facts),
+          intradayMarketData: {
+            ...fixture.input.intradayMarketData,
+            loadSnapshot: () => Effect.die('Exhausted turnover must not load candidate data or start inference'),
+          },
+        }).pipe(Effect.mapError(decisionBuildError)),
+      ),
+    ).pipe(
+      (program) => provideDecisionServices(program, () => Effect.die('Exhausted turnover must not read the calendar')),
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+  expect(Result.isFailure(result)).toBe(true)
+  if (Result.isFailure(result))
+    expect(result.failure).toMatchObject({
+      failure: 'not-ready',
+      readiness: { reason: DecisionReadinessReason.TurnoverBudgetExhausted },
+    })
+})
+
+test('uncapped paper policy admits entry inference above the former million-dollar cap', async () => {
+  const fixture = await executionLifecycleFixture()
+  const policy = Result.getOrThrow(
+    makeExecutionRiskPolicy(accountId, fixtureProtocol.universe, BrokerEnvironment.Sandbox),
+  )
+  const original = reconciliationResult(generationHash, Authority.Execution)
+  let snapshots = 0
+  const result = await Effect.runPromise(
+    atTestTime(Date.parse(evaluatedAt), () =>
+      Effect.result(
+        buildMutationShadowCycleDecision({
+          authorityGenerationHash: generationHash,
+          cycle,
+          executionModel: fixture.preparation.executionModel,
+          policy,
+          strategy: fixtureRuntime,
+          reconcile: Effect.succeed({
+            ...original,
+            riskContext: { ...original.riskContext, dailyTradedNotionalMicros: '1018000000000' },
+          }),
+          intradayMarketData: {
+            ...fixture.input.intradayMarketData,
+            loadSnapshot: (query) => {
+              snapshots++
+              return fixture.input.intradayMarketData.loadSnapshot(query)
+            },
+          },
+        }),
+      ),
+    ).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
+  )
+  expect(Result.isSuccess(result)).toBe(true)
+  expect(snapshots).toBeGreaterThan(0)
+  const facts = {
+    ...reconciliationResultAt(evaluatedAt),
+    riskContext: { ...original.riskContext, dailyTradedNotionalMicros: '1018000000000' },
+  }
+  expect(protectedAccountAdmission(facts, policy, generationHash, evaluatedAt)).toBeUndefined()
+  expect(
+    protectedAccountAdmission(withAdmissionDrawdown(facts, policy), policy, generationHash, evaluatedAt)?.readiness
+      .reason,
+  ).toBe(DecisionReadinessReason.AccountProtection)
+})
+
+test('account drawdown and exhausted turnover do not suppress read-only strategy observations', async () => {
   const fixture = await executionLifecycleFixture()
   const original = reconciliationResult(generationHash, Authority.Observe)
   const policy = await Effect.runPromise(
     Effect.fromResult(makeExecutionRiskPolicy(accountId, fixtureProtocol.universe)),
   )
+  if (policy.maxDailyTradedNotionalMicros === null) throw new Error('Expected bounded fixture policy')
+  const maximumTurnover = policy.maxDailyTradedNotionalMicros
   let snapshots = 0
   const result = await Effect.runPromise(
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse(evaluatedAt))
-      return yield* Effect.result(
+    atTestTime(Date.parse(evaluatedAt), () =>
+      Effect.result(
         buildObserveCycleDecision({
           authorityGenerationHash: generationHash,
           cycle,
@@ -7822,6 +7973,7 @@ test('account drawdown does not suppress read-only strategy observations', async
                 BigInt(policy.maxDrawdownMicros) +
                 1n
               ).toString(),
+              dailyTradedNotionalMicros: maximumTurnover,
             },
           }),
           intradayMarketData: {
@@ -7832,8 +7984,8 @@ test('account drawdown does not suppress read-only strategy observations', async
             },
           },
         }),
-      )
-    }).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
+      ),
+    ).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
   )
   expect(Result.isSuccess(result)).toBe(true)
   expect(snapshots).toBeGreaterThan(0)
@@ -7851,8 +8003,49 @@ const withAdmissionDrawdown = (facts: ReconciliationPassResult, policy: Policy):
   },
 })
 
+const withAdmissionTurnover = (facts: ReconciliationPassResult, policy: Policy): ReconciliationPassResult => {
+  if (policy.maxDailyTradedNotionalMicros === null) throw new Error('Expected bounded fixture policy')
+  return {
+    ...facts,
+    riskContext: { ...facts.riskContext, dailyTradedNotionalMicros: policy.maxDailyTradedNotionalMicros },
+  }
+}
+
+test('flat turnover admission blocks at the exact cap and resumes from fresh capacity', async () => {
+  const policy = await Effect.runPromise(
+    Effect.fromResult(strategyExecutionRiskPolicy(accountId, currentIntradayRuntime)),
+  )
+  const original = reconciliationResultAt(evaluatedAt)
+  if (policy.maxDailyTradedNotionalMicros === null) throw new Error('Expected bounded fixture policy')
+  for (const excess of [-1n, 0n, 1n]) {
+    const facts = {
+      ...original,
+      riskContext: {
+        ...original.riskContext,
+        dailyTradedNotionalMicros: (BigInt(policy.maxDailyTradedNotionalMicros) + excess).toString(),
+      },
+    }
+    const result = protectedAccountAdmission(facts, policy, generationHash, evaluatedAt)
+    if (excess < 0n) expect(result).toBeUndefined()
+    else
+      expect(result).toMatchObject({
+        outcome: 'ADMISSION_WAITING',
+        readiness: { reason: DecisionReadinessReason.TurnoverBudgetExhausted },
+        admissionProtection: {
+          inputs: {
+            schemaVersion: 'bayn.account-protection-inputs.v2',
+            dailyTradedNotionalMicros: facts.riskContext.dailyTradedNotionalMicros,
+          },
+        },
+      })
+  }
+  expect(protectedAccountAdmission(original, policy, generationHash, evaluatedAt)).toBeUndefined()
+})
+
 test('flat admission protection preserves exact limit boundaries and resumes from new preflight facts', async () => {
-  const policy = await Effect.runPromise(loadStrategyExecutionRiskPolicy(accountId, currentIntradayRuntime))
+  const policy = await Effect.runPromise(
+    Effect.fromResult(strategyExecutionRiskPolicy(accountId, currentIntradayRuntime)),
+  )
   const original = reconciliationResultAt(evaluatedAt)
   const equity = BigInt(original.brokerState.account.equityMicros)
   for (const excess of [0n, 1n]) {
@@ -7903,7 +8096,9 @@ test('flat admission protection preserves exact limit boundaries and resumes fro
 })
 
 test('admission protection requires exact current flat, settled and generation-bound evidence', async () => {
-  const policy = await Effect.runPromise(loadStrategyExecutionRiskPolicy(accountId, currentIntradayRuntime))
+  const policy = await Effect.runPromise(
+    Effect.fromResult(strategyExecutionRiskPolicy(accountId, currentIntradayRuntime)),
+  )
   const facts = withAdmissionDrawdown(reconciliationResultAt(evaluatedAt), policy)
   const authority = facts.riskContext.authority
   if (authority === null) throw new Error('fixture requires authority')
@@ -7964,20 +8159,7 @@ test('admission protection requires exact current flat, settled and generation-b
       utcInstantFromEpochMillis(Date.parse(evaluatedAt) + policy.maxBrokerStateAgeMs),
     ),
   ).toBeUndefined()
-  const positions: readonly Position[] = [
-    {
-      schemaVersion: 'bayn.position.v2',
-      accountId,
-      symbol: 'NVDA',
-      quantityAtoms: '1000000000',
-      averageEntryPriceMicros: '100000000',
-      costBasisMicros: '100000000',
-      marketPriceMicros: '100000000',
-      marketValueMicros: '100000000',
-      unrealizedPnlMicros: '0',
-      observedAt: evaluatedAt,
-    },
-  ]
+  const positions: readonly Position[] = [heldPosition({ observedAt: evaluatedAt })]
   const order: Order = {
     schemaVersion: 'bayn.order.v3',
     accountId,
@@ -8006,16 +8188,20 @@ test('admission protection requires exact current flat, settled and generation-b
   expect(protectedAccountAdmission(priorDate, policy, generationHash, '2026-09-05T04:00:00.000Z')).toBeUndefined()
 })
 
-test.each(['empty', 'expired', 'bound'] as const)(
-  'protected %s account preserves recovery priority without new cycle writes',
-  async (kind) => {
+test.each(
+  (['empty', 'expired', 'bound'] as const).flatMap((kind) =>
+    (['drawdown', 'turnover'] as const).map((protection) => ({ kind, protection })),
+  ),
+)(
+  '$protection protected $kind account preserves recovery priority without new cycle writes',
+  async ({ kind, protection }) => {
     const fixture = await executionLifecycleFixture()
     const services = makeExactReconciliationServices(Authority.Execution)
     const at = kind === 'expired' ? utcInstantFromEpochMillis(unusedEntryExpiresAt(cycle)) : evaluatedAt
     const calls: string[] = []
     const forbidden = () =>
       Effect.die('Protected admission must not acquire, activate, read strategy data or mutate the broker')
-    const store: CycleStoreShape = {
+    const store: CycleStoreShape = cycleStoreFixture({
       readOldestUnfinished: () =>
         Effect.sync(() => {
           calls.push('unfinished')
@@ -8050,13 +8236,7 @@ test.each(['empty', 'expired', 'bound'] as const)(
             changed: true,
           }
         }),
-      acquire: forbidden,
-      activate: forbidden,
-      read: forbidden,
-      readAuthoritySlot: forbidden,
-      bindDecision: forbidden,
-      finish: forbidden,
-    }
+    })
     const results = await Effect.runPromise(
       Effect.gen(function* () {
         const results = []
@@ -8074,12 +8254,16 @@ test.each(['empty', 'expired', 'bound'] as const)(
                   strategyName: 'jev',
                   strategyProtocolHash: fixture.preparation.strategyProtocolHash,
                   executionPolicy: fixture.preparation.executionPolicy,
+                  nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
                   buildDecision: forbidden,
                   buildDecisionEvidence: forbidden,
                 },
                 { read: forbidden(), refresh: forbidden() },
                 { _tag: 'Mutation', executionProgram: fixture.input.executionProgram },
-                withAdmissionDrawdown(reconciliationResultAt(observedAt), fixture.policy),
+                (protection === 'drawdown' ? withAdmissionDrawdown : withAdmissionTurnover)(
+                  reconciliationResultAt(observedAt),
+                  fixture.policy,
+                ),
               ),
             ),
           )
@@ -8088,14 +8272,8 @@ test.each(['empty', 'expired', 'bound'] as const)(
       }).pipe(
         Effect.provideService(CycleStore, store),
         Effect.provideService(BrokerRead, decisionBrokerRead(forbidden)),
-        Effect.provideService(IntentStore, {
-          protectionForCycle: () => Effect.succeed([]),
-          beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-          recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
-          commit: forbidden,
-          read: forbidden,
-        }),
-        Effect.provideService(MutationStore, {} as MutationStoreShape),
+        withFixtureIntentStore(noProtection),
+        withFixtureMutationStore(),
         Effect.provideService(AuthorityGenerationStore, unusedAuthorityStore),
         Effect.provideService(AuthorityRestrictionStore, { restrictAuthority: forbidden }),
         Effect.provideService(BrokerEventStore, services.executionStore),
@@ -8122,7 +8300,7 @@ test.each(['empty', 'expired', 'bound'] as const)(
   },
 )
 
-test('cycle-free protection keeps reconciliation and projection checks on the existing driver cadence', async () => {
+test('cycle-free protection rechecks stream updates and retains its original financial freshness deadline', async () => {
   const fixture = await executionLifecycleFixture()
   const services = makeExactReconciliationServices(Authority.Execution)
   let reconciliationWrites = 0
@@ -8155,21 +8333,13 @@ test('cycle-free protection keeps reconciliation and projection checks on the ex
         }),
       ),
   } satisfies ReconciliationStoreShape & AuthorityGenerationStoreShape
-  const store: CycleStoreShape = {
+  const store: CycleStoreShape = cycleStoreFixture({
     readOldestUnfinished: () =>
       Effect.sync(() => {
         unfinishedReads += 1
         return Option.none()
       }),
-    acquire: forbidden,
-    activate: forbidden,
-    read: forbidden,
-    readAuthoritySlot: forbidden,
-    readDecisionDocument: forbidden,
-    bindDecision: forbidden,
-    finish: forbidden,
-    block: forbidden,
-  }
+  })
   const executionProgram: ExecutionProgram = {
     ...fixture.input.executionProgram,
     recordReconciliation: () =>
@@ -8180,32 +8350,26 @@ test('cycle-free protection keeps reconciliation and projection checks on the ex
   await Effect.runPromise(
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(evaluatedAt))
-      const driver = yield* Effect.fromResult(
-        makeRecoveryFirstCycleDriver(
-          {
-            ...fixture.input,
-            intradayMarketData: {
-              check: Effect.sync(() => {
-                projectionChecks += 1
-              }),
-              loadSnapshot: forbidden,
-              verifyReference: forbidden,
-            },
+      const driver = yield* fixtureRecoveryDriver(fixture, forbidden, {
+        input: {
+          ...fixture.input,
+          intradayMarketData: {
+            check: Effect.sync(() => {
+              projectionChecks += 1
+            }),
+            loadSnapshot: forbidden,
+            verifyReference: forbidden,
           },
-          {
-            cycleBindingId: cycle.identity.qualificationRunId,
-            recordPass: (pass) =>
-              Effect.sync(() => {
-                passes.push(pass)
-              }),
-          },
-          fixture.preparation,
-          fixture.policy,
-          { _tag: 'Mutation', executionProgram },
-          forbidden,
-          'mutation autonomous cycle loop',
-        ),
-      ).pipe(Effect.flatten)
+        },
+        startup: {
+          cycleBindingId: cycle.identity.qualificationRunId,
+          recordPass: (pass) =>
+            Effect.sync(() => {
+              passes.push(pass)
+            }),
+        },
+        capability: { _tag: 'Mutation', executionProgram },
+      })
       expect(driver.nextDelayMs).toBe(30_000)
       for (let index = 0; index < 3; index++) {
         const result = yield* driver.advance
@@ -8214,30 +8378,24 @@ test('cycle-free protection keeps reconciliation and projection checks on the ex
           outcome: 'ADMISSION_WAITING',
           readiness: { reason: DecisionReadinessReason.AccountProtection },
         })
-        expect(result.nextDelayMs ?? driver.nextDelayMs).toBe(30_000)
+        if (result.result?.outcome !== 'ADMISSION_WAITING')
+          throw new Error('Expected account protection admission evidence')
+        const validUntil = result.result.admissionProtection.validUntil
+        expect(result.nextWakeAt).toBe(validUntil)
+        expect(result.nextDelayMs).toBe(Date.parse(validUntil) - (yield* Clock.currentTimeMillis))
         expect([reconciliationWrites, reconciliationRecords, unfinishedReads, projectionChecks, passes.length]).toEqual(
           Array(5).fill(index + 1),
         )
-        yield* TestClock.adjust(driver.nextDelayMs)
+        // A fresh canonical broker event can arrive before the retained protection deadline.
+        yield* TestClock.adjust(30_000)
       }
     }).pipe(
       Effect.provideService(BrokerRead, services.brokerRead),
       Effect.provideService(CycleStore, store),
-      Effect.provideService(BrokerEventStore, executionStore),
-      Effect.provideService(FillAccountingStore, executionStore),
-      Effect.provideService(ValuationStore, executionStore),
-      Effect.provideService(ReconciliationStore, executionStore),
-      Effect.provideService(AuthorityGenerationStore, executionStore),
-      Effect.provideService(AuthorityRestrictionStore, executionStore),
+      withExecutionStores(executionStore),
       Effect.provideService(WriterFence, services.writerFence),
-      Effect.provideService(IntentStore, {
-        protectionForCycle: () => Effect.succeed([]),
-        beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
-        recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
-        commit: forbidden,
-        read: forbidden,
-      }),
-      Effect.provideService(MutationStore, {} as MutationStoreShape),
+      withFixtureIntentStore(noProtection),
+      withFixtureMutationStore(),
       Effect.provideService(CandidateObservationStore, { record: forbidden, latestJevWindowEnd: forbidden }),
       provideJevTestServices,
       Effect.provide(TestClock.layer()),
@@ -8331,7 +8489,6 @@ test.each(['known', 'unknown', 'publication', 'filled', 'unaccounted'] as const)
       occurredAt: observedAt,
     }
     const calls: string[] = []
-    const unused = Effect.die('Cancellation cannot submit or change the position')
     const program = {
       ...sandboxExecutionProgram(),
       cancelProtectionOrder: (owner: string, brokerOrderId: string) =>
@@ -8361,9 +8518,8 @@ test.each(['known', 'unknown', 'publication', 'filled', 'unaccounted'] as const)
         }),
     }
     const result = await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(observedAt))
-        return yield* advancePositionProtection({
+      atTestTime(Date.parse(observedAt), () =>
+        advancePositionProtection({
           input: fixture.input,
           cycle: fixture.boundCycle,
           document: fixture.document,
@@ -8378,29 +8534,14 @@ test.each(['known', 'unknown', 'publication', 'filled', 'unaccounted'] as const)
           capability: { _tag: 'Mutation', executionProgram: program },
           closeDue: false,
           closeExpiresAt: fixture.boundCycle.window.executionCloseAt,
-        })
-      }).pipe(
-        Effect.provideService(IntentStore, {
+        }),
+      ).pipe(
+        withFixtureIntentStore({
           read: (id) => Effect.succeed(Option.some(id === intent.intentId ? held : root)),
           protectionForCycle: () => Effect.succeed([held]),
-          beginProtectionCancel: () => unused,
-          recordProtectionCancelAccepted: () => unused,
-          commit: () => unused,
         }),
-        Effect.provideService(MutationStore, {
+        withFixtureMutationStore({
           latest: (_id, operation) => Effect.succeed(operation === MutationOperation.Submit ? submit : undefined),
-          authorizeSubmit: () => unused,
-          beginSubmit: () => unused,
-          submitAccepted: () => unused,
-          submitRejected: () => unused,
-          submitDenied: () => unused,
-          submitUnknown: () => unused,
-          beginCancel: () => unused,
-          cancelAccepted: () => unused,
-          cancelUnknown: () => unused,
-          recoveryFound: () => unused,
-          recoveryNotFound: () => unused,
-          recoveryUnknown: () => unused,
         }),
         provideJevTestServices,
         Effect.provide(TestClock.layer()),
@@ -8434,11 +8575,365 @@ test.each(['known', 'unknown', 'publication', 'filled', 'unaccounted'] as const)
   },
 )
 
+test.each(['wide-iex-armed', 'gap-armed', 'wide-iex-absent', 'midday-native', 'midday-rejected'] as const)(
+  'advancePositionProtection preserves native exits at the strategy boundary: %s',
+  async (scenario) => {
+    const fixture = await executionLifecycleFixture()
+    const observedAt = utcInstantFromEpochMillis(Date.parse(fixture.document.createdAt) + 1_000)
+    const decision = fixture.document.strategyDecision
+    if (decision?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Entry fixture required')
+    const symbol = fixture.intent.symbol
+    const plan = decision.exitPolicy.plans[symbol]
+    const levels = plan?.levels
+    if (plan === undefined || levels === undefined) throw new Error('Bound strategy prices required')
+    const rejected = scenario === 'midday-rejected'
+    const midday = scenario === 'midday-native' || rejected
+    const armed = scenario !== 'wide-iex-absent' && !rejected
+    const intent = await Effect.runPromise(
+      planExecutionIntent(
+        {
+          schemaVersion: 'bayn.intent-plan.v3',
+          strategyName: 'jev',
+          cycleId: fixture.intent.cycleId,
+          decisionHash: fixture.intent.decisionHash,
+          policyHash: fixture.intent.policyHash,
+          accountId,
+          symbol,
+          quantityAtoms: fixture.intent.quantityAtoms,
+          timeInForce: TimeInForce.Day,
+          side: OrderSide.Sell,
+          orderType: OrderType.Limit,
+          limitPriceMicros: levels.profitLimitPriceMicros,
+          notionalLimitMicros: String(
+            (BigInt(fixture.intent.quantityAtoms) * BigInt(levels.profitLimitPriceMicros)) / 1_000_000_000n,
+          ),
+          protection: {
+            _tag: 'Oco',
+            stopPriceMicros: levels.stopPriceMicros,
+            stopLimitPriceMicros: levels.stopLimitPriceMicros,
+            profitLimitPriceMicros: levels.profitLimitPriceMicros,
+            entryDecisionHash: fixture.document.contentHash,
+          },
+          createdAt: observedAt,
+        },
+        {
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1',
+            generationHash,
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: observedAt,
+          },
+        },
+      ),
+    )
+    const held = rejected
+      ? storedIntent(intent, IntentState.Terminal, observedAt, TerminalOutcome.Rejected)
+      : storedIntent(intent, IntentState.Acknowledged, observedAt)
+    const root = storedIntent(fixture.intent, IntentState.Terminal, observedAt, TerminalOutcome.Filled)
+    const entryOrder: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId,
+      brokerOrderId: 'armed-entry-broker',
+      clientOrderId: fixture.intent.clientOrderId,
+      intentId: fixture.intent.intentId,
+      symbol,
+      side: OrderSide.Buy,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: fixture.intent.quantityAtoms,
+      filledQuantityAtoms: fixture.intent.quantityAtoms,
+      limitPriceMicros: fixture.intent.limitPriceMicros,
+      status: OrderStatus.Filled,
+      observedAt,
+    }
+    const order: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId,
+      brokerOrderId: 'armed-stop-order',
+      clientOrderId: intent.clientOrderId,
+      intentId: intent.intentId,
+      symbol,
+      side: OrderSide.Sell,
+      orderType: OrderType.StopLimit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: intent.quantityAtoms,
+      filledQuantityAtoms: '0',
+      limitPriceMicros: levels.stopLimitPriceMicros,
+      stopPriceMicros: levels.stopPriceMicros,
+      status: OrderStatus.New,
+      observedAt,
+    }
+    const targetOrder: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId,
+      brokerOrderId: 'armed-target-order',
+      clientOrderId: `${intent.clientOrderId}-tp`,
+      intentId: intent.intentId,
+      symbol,
+      side: OrderSide.Sell,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: intent.quantityAtoms,
+      filledQuantityAtoms: '0',
+      limitPriceMicros: levels.profitLimitPriceMicros,
+      status: OrderStatus.New,
+      observedAt,
+    }
+    const entryPriceMicros = BigInt(fixture.intent.limitPriceMicros)
+    const positionNotionalMicros = (
+      (BigInt(fixture.intent.quantityAtoms) * entryPriceMicros) /
+      1_000_000_000n
+    ).toString()
+    const position: Position = heldPosition({
+      symbol,
+      quantityAtoms: fixture.intent.quantityAtoms,
+      averageEntryPriceMicros: entryPriceMicros.toString(),
+      costBasisMicros: positionNotionalMicros,
+      marketPriceMicros: entryPriceMicros.toString(),
+      marketValueMicros: positionNotionalMicros,
+      observedAt,
+    })
+    const reconciled = reconciliationResultAt(
+      observedAt,
+      0,
+      0,
+      [position],
+      armed ? [entryOrder, order, targetOrder] : [entryOrder],
+      rejected ? Authority.Observe : Authority.Execution,
+    )
+    const authority = reconciled.riskContext.authority
+    if (authority === null) throw new Error('Expected authority in exact reconciliation')
+    const reconciliation = rejected
+      ? {
+          ...reconciled,
+          riskContext: {
+            ...reconciled.riskContext,
+            authority: {
+              ...authority,
+              reason: 'Bayn execution cycle loop restricted effective authority: submit rejected',
+            },
+          },
+        }
+      : reconciled
+    const entryFillPriceAtoms = (entryPriceMicros * 1_000n).toString()
+    const portfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Manage,
+        brokerState: reconciliation.brokerState,
+        entryDecisionHash: fixture.document.contentHash,
+        exitPolicy: decision.exitPolicy,
+        protectionIntentIds: armed ? [intent.intentId] : [],
+        exitRequestedAt: rejected ? observedAt : null,
+        profitExitRequested: false,
+        entryIntentIds: [fixture.intent.intentId],
+        entryFills: [
+          {
+            schemaVersion: 'bayn.fill.v2',
+            accountId,
+            fillId: 'armed-entry-fill',
+            brokerOrderId: 'armed-entry-broker',
+            clientOrderId: fixture.intent.clientOrderId,
+            intentId: fixture.intent.intentId,
+            symbol,
+            side: OrderSide.Buy,
+            quantityAtoms: fixture.intent.quantityAtoms,
+            priceAtoms: entryFillPriceAtoms,
+            feeMicros: '0',
+            occurredAt: fixture.document.createdAt,
+          },
+        ],
+        entryInventoryDebit: {
+          quantityAtoms: '0',
+          costBasisMicros: '0',
+        },
+        protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
+      }),
+    )
+    if (portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+    const submit: MutationEvent = {
+      schemaVersion: 'bayn.paper-mutation-event.v1',
+      eventId: '6'.repeat(64),
+      mutationId: '7'.repeat(64),
+      intentId: intent.intentId,
+      sequence: 2,
+      operation: MutationOperation.Submit,
+      eventType: MutationEventType.SubmitAccepted,
+      requestHash: '8'.repeat(64),
+      consistencyDelayMs: 1_000,
+      brokerOrderId: order.brokerOrderId,
+      occurredAt: observedAt,
+    }
+    const { brokerOrderId: _rejectedOrderId, ...submitWithoutOrder } = submit
+    const latestSubmit: MutationEvent | undefined = rejected
+      ? { ...submitWithoutOrder, eventType: MutationEventType.SubmitRejected }
+      : armed
+        ? submit
+        : undefined
+    const stopPrice = Number(levels.stopPriceMicros) / 1_000_000
+    const quotesRange =
+      scenario === 'gap-armed' || scenario === 'midday-native'
+        ? { bidPrice: stopPrice - 0.15, askPrice: stopPrice - 0.05 }
+        : { bidPrice: stopPrice - 0.15, askPrice: stopPrice + 0.15 }
+    const marketData = {
+      ...fixture.input.intradayMarketData,
+      loadSnapshot: (query: Parameters<typeof fixture.input.intradayMarketData.loadSnapshot>[0]) =>
+        Effect.sync(() => {
+          const raw = makeIntradayMomentumTestSnapshot(
+            currentIntradayProtocol,
+            { ...query, archiveWatermarks: [] },
+            {
+              [symbol]: -0.02,
+            },
+          )
+          return streamingFixtureFromRaw(
+            {
+              ...raw,
+              quotes: raw.quotes.map((quote) => ({
+                ...quote,
+                ...quotesRange,
+                eventAt: observedAt,
+                ingestedAt: observedAt,
+              })),
+            },
+            query,
+          ).snapshot
+        }),
+    }
+    const calls: string[] = []
+    let replacement: typeof intent | undefined
+    const program = {
+      ...sandboxExecutionProgram(),
+      cancelProtectionOrder: (owner: string, brokerOrderId: string) =>
+        Effect.sync(() => {
+          calls.push(`${owner}:${brokerOrderId}`)
+          return {
+            _tag: 'Accepted',
+            phase: 'Fresh',
+            receipt: {
+              command: { intentId: owner, accountId, brokerOrderId, requestedAt: observedAt },
+              requestHash: 'a'.repeat(64),
+              evidence: {
+                requestId: 'iex-stop-guard-cancel',
+                status: 204,
+                contentHash: 'b'.repeat(64),
+                observedAt,
+              },
+            },
+          } as const
+        }),
+    }
+    const document: typeof fixture.document = midday
+      ? {
+          ...fixture.document,
+          // Exercise the interpreter with the same sealed protection facts and the midday target discriminator.
+          strategyDecision: {
+            ...decision,
+            schemaVersion: 'bayn.intraday-alpha-target.v2',
+            phase: IntradayAlphaPhase.MiddayReversion,
+            exitPolicy: {
+              ...decision.exitPolicy,
+              plans: {
+                ...decision.exitPolicy.plans,
+                AAPL: { ...plan, levels: { ...levels, symbol: 'AAPL' } },
+              },
+            },
+          } as unknown as NonNullable<typeof fixture.document.strategyDecision>,
+        }
+      : fixture.document
+    const result = await Effect.runPromise(
+      atTestTime(Date.parse(observedAt), () =>
+        advancePositionProtection({
+          input: { ...fixture.input, intradayMarketData: marketData },
+          cycle: fixture.boundCycle,
+          document,
+          protocol: currentIntradayProtocol,
+          policy: fixture.policy,
+          reconciliation,
+          capability: { _tag: rejected ? 'CloseOnly' : 'Mutation', executionProgram: program },
+          closeDue: false,
+          closeExpiresAt: fixture.boundCycle.window.executionCloseAt,
+        }),
+      ).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.some(id === intent.intentId ? held : root)),
+          protectionForCycle: () => Effect.succeed(armed || rejected ? [held] : []),
+          commitClosing: (planned, risk) =>
+            Effect.sync(() => {
+              replacement = planned
+              return {
+                record: storedIntent({ ...planned, riskDecisionId: risk.decisionId }, IntentState.Approved, observedAt),
+                deduplicated: false,
+              }
+            }),
+        }),
+        withFixtureMutationStore({
+          latest: (_id, operation) => Effect.succeed(operation === MutationOperation.Submit ? latestSubmit : undefined),
+        }),
+        Effect.provideService(JevPositionStore, { read: () => Effect.succeed(portfolio) }),
+        provideJevTestServices,
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    if (rejected) {
+      expect(result).toMatchObject({
+        _tag: 'Step',
+        step: { _tag: 'Execute', action: 'SUBMIT', intentId: replacement?.intentId },
+      })
+      expect(replacement).toMatchObject({
+        symbol,
+        quantityAtoms: position.quantityAtoms,
+        protection: { _tag: 'Oco', entryDecisionHash: document.contentHash },
+      })
+      expect(replacement?.intentId).not.toBe(intent.intentId)
+      expect(calls).toEqual([])
+      return
+    }
+    if (scenario === 'midday-native') {
+      expect(result).toEqual({ _tag: 'Step', step: { _tag: 'Wait', observedAt, waitReason: 'JEV_POSITION_HELD' } })
+      expect(calls).toEqual([])
+      return
+    }
+    if (scenario === 'wide-iex-armed') {
+      expect(result).toEqual({
+        _tag: 'Step',
+        step: {
+          _tag: 'Wait',
+          observedAt,
+          waitReason: 'JEV_POSITION_HELD',
+          maximumHoldDueAt: jevMaximumHoldDueAt(fixture.document.createdAt, decision.exitPolicy.maximumHoldingMinutes),
+          maximumHoldEvaluatedAt: observedAt,
+        },
+      })
+      expect(calls).toEqual([])
+    } else if (scenario === 'gap-armed') {
+      expect(result._tag).toBe('PostMutationReconciliation')
+      expect(calls).toEqual([`${intent.intentId}:${order.brokerOrderId}`])
+    } else {
+      expect(result).toMatchObject({ _tag: 'Ready', exitTarget: { reason: JevExitReason.ProtectiveStop } })
+      expect(calls).toEqual([])
+    }
+  },
+)
+
 test('ablation uses native risk, entry protection and exact policy-bound execution evidence', async () => {
   const policy = makeEntryAblationPolicy(fixtureProtocol)
   const identity = Result.getOrThrow(entryAblationStrategyIdentity(policy))
   const strategy = makeEntryAblationRuntime(policy, { ...fixtureRuntime.provenance, strategy: identity.strategy })
-  const result = await executionLifecycleFixture(undefined, strategy)
+  const result = await executionLifecycleFixture(undefined, strategy, (input) =>
+    Effect.gen(function* () {
+      const native = yield* buildMutationShadowCycleDecision(input).pipe(Effect.result)
+      expect(Result.isFailure(native)).toBe(true)
+      if (Result.isFailure(native))
+        expect(native.failure).toMatchObject({
+          _tag: 'OperationalError',
+          message: 'Native entry requires the source-controlled Jev protocol',
+        })
+      return yield* buildResearchMutationCycleDecision(input)
+    }),
+  )
   expect(result.preparation.strategyProtocolHash).toBe(identity.protocolHash)
   expect(result.document.strategyDecision?.schemaVersion).toBe('bayn.entry-ablation-target.v1')
   expect(result.document.targetPlan.intentTargets.length).toBeGreaterThan(0)
@@ -8478,3 +8973,4 @@ test('ablation uses native risk, entry protection and exact policy-bound executi
     ).toBe(true)
   }
 })
+import { longEntryBrokerReads } from './testing/entry-broker-reads.test-support'

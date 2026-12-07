@@ -13,10 +13,10 @@ import { sha256 } from '../hash'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose } from '../jev/portfolio'
 import { OperatingCostCategory, OperatingCostCoverage } from '../operating-costs'
-import { IsoDateSchema } from '../schemas'
+import { IsoDateSchema, UtcInstantSchema } from '../schemas'
 import { baynTestPostgresUrl, baynTestTigerBeetleAddress } from '../test-environment.test-support'
 import { registeredTradeReplayFixture } from '../testing/registered-replay-fixture'
-import { retainReplayArrivals, retainedReplayFixture } from '../testing/retained-replay-fixture'
+import { retainReplayArrivals, nativeReplayFixture as retainedReplayFixture } from '../testing/retained-replay-fixture'
 import {
   calibrateNativeLatencyFixture,
   fullBatchLatencyFixture,
@@ -30,7 +30,7 @@ import {
 } from '../system-assessment/fixtures.test-support'
 import { bindLatencyStressSources } from '../system-assessment/latency-report'
 import { reproduceReplaySessionEconomics } from '../system-assessment/latency-economics'
-import { backtestBrokerEvidenceConfig, prepareBacktest } from './backtest'
+import { BacktestIssue, backtestBrokerEvidenceConfig, prepareBacktest } from './backtest'
 import { ReplayBrokerCheckpointSchema } from './broker-checkpoint'
 import { ReplayInferenceCallSchema } from './inference-timing'
 import { NativeReplayPolicySchema } from './native-policy'
@@ -156,7 +156,7 @@ const main = Effect.gen(function* () {
         ],
         {
           env: {
-            BAYN_PUBLIC_INFORMATION_PROXY: '',
+            BAYN_EGRESS_PROXY: '',
             BAYN_JEV_API_KEY: '',
             BAYN_BACKTEST_POSTGRES_URL: baynTestPostgresUrl,
             BAYN_BACKTEST_TIGERBEETLE_ADDRESS: baynTestTigerBeetleAddress,
@@ -204,12 +204,10 @@ const main = Effect.gen(function* () {
     )(new TextDecoder().decode(reportBytes)).pipe(withLatencyCliPhase('report-validation'))
     const executableHash = sha256(yield* fs.readFile(executablePath))
     assert.equal(report.executableSha256, executableHash)
-    assert.equal(
-      report.completion,
-      trading ? 'COMPLETE' : 'INCOMPLETE',
-      JSON.stringify({ issues: report.issues, sessions: report.sessions }),
-    )
+    assert.equal(report.completion, 'INCOMPLETE', JSON.stringify({ issues: report.issues, sessions: report.sessions }))
     if (trading) {
+      assert.deepEqual(report.issues, [BacktestIssue.MissingEquityStopEvidence])
+      assert.ok(report.sessions.every((session) => session.issues.includes(BacktestIssue.MissingEquityStopEvidence)))
       yield* Effect.gen(function* () {
         assert.deepEqual(report.brokerCheckpoint.state.ledger.positions, [])
         const identities = yield* Schema.decodeUnknownEffect(
@@ -225,6 +223,16 @@ const main = Effect.gen(function* () {
         const documents = yield* Effect.forEach(
           yield* sql`SELECT document FROM (${executionDecisionRows(sql)}) decisions`,
           (row) => Effect.fromResult(decodeExecutionDecisionDocument(row['document'])),
+        )
+        // Admissions are stamped by PostgreSQL wall time, not the replay clock. The child has exited,
+        // so take a database cutoff rounded up to milliseconds just like the receipt timestamps.
+        const [{ asOf: admissionObservedAsOf }] = yield* Schema.decodeUnknownEffect(
+          Schema.Tuple([Schema.Struct({ asOf: UtcInstantSchema })]),
+        )(
+          yield* sql`SELECT to_char(
+          to_timestamp(ceil(extract(epoch FROM clock_timestamp()) * 1000) / 1000) AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+        ) AS "asOf"`,
         )
         const orders = yield* Effect.forEach(identities, (identity) =>
           Effect.gen(function* () {
@@ -270,11 +278,8 @@ const main = Effect.gen(function* () {
               firstSession.openAt,
             )
             const decisionAdmissions = yield* readSystemDecisionAdmissions({
-              ...identity,
-              openAt: firstSession.openAt,
-              firstSession: firstSession.sessionDate,
-              lastSession: lastSession.sessionDate,
-              asOf: scope.asOf,
+              ...scope,
+              asOf: admissionObservedAsOf,
             })
             const executionCut = {
               ...cut,
@@ -319,6 +324,7 @@ const main = Effect.gen(function* () {
                 executionCut,
                 identity.generationHash,
                 indexDecisionAdmissionMutations(executionCut.mutations),
+                admissionObservedAsOf,
               ),
             )
             for (const evidence of protection)
@@ -490,9 +496,13 @@ const main = Effect.gen(function* () {
         artifacts,
         sources,
       )
-      assert.equal(Result.isFailure(relabeledResult), !trading)
-      if (Result.isFailure(relabeledResult))
-        assert.match(String(relabeledResult.failure.cause), /Latency report hides an incomplete registered session/)
+      assert.ok(Result.isFailure(relabeledResult))
+      assert.match(
+        String(relabeledResult.failure.cause),
+        trading
+          ? /Latency report contradicts its retained equity stop evidence/
+          : /Latency report hides an incomplete registered session/,
+      )
       artifacts.set(descriptor.reportFileHash, new TextEncoder().encode('{}'))
       assert.ok(Result.isFailure(bindLatencyStressSources([descriptor], registration, cut, artifacts, sources)))
     }).pipe(withLatencyCliPhase('tamper-validation'))

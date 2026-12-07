@@ -12,8 +12,8 @@ import ./bun-workspace-service.nix {
   serviceName = "proompteng";
   packageName = "landing";
   depsHash = {
-    x86_64-linux = "sha256-PTO4SoB1vaBGTc75X6tkg6j2lBdtJqz8C8Y8QXBDVOw=";
-    aarch64-linux = "sha256-C+6/BVMsoBo6r2Xwoc6w8ZeB7IWMPG3x5ENxCUPIaZQ=";
+    x86_64-linux = "sha256-CDVvOgEby87t3i+pVNPxZPiPx3QpapDWNPqEsPwhWX4=";
+    aarch64-linux = "sha256-8cgf08YPukdIROuQsi6o6IKqR0QVTq/WS7GbE6ZMv6I=";
   };
   dependencyClosure = "bunCache";
   installFilters = [

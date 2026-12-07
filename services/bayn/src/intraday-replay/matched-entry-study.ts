@@ -7,6 +7,8 @@ import { Effect, FileSystem, Result, Schema } from 'effect'
 import type { MarketCalendarSession } from '../broker/alpaca/model'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
+import { makeStrategyProtocolHashResult } from '../contracts'
+import { jevBehaviorHash } from '../jev/protocol'
 import { EntryTimingReceiptSchema } from './entry-timing'
 import { ExecutionDecisionDocumentSchema } from '../shadow-decision-contract'
 import { JevPurpose } from '../jev/portfolio'
@@ -48,12 +50,12 @@ export enum MatchedRecommendation {
 }
 
 export const matchedEntryDefinition = {
-  schemaVersion: 'bayn.matched-entry-definition.v8',
+  schemaVersion: 'bayn.matched-entry-definition.v10',
   timing: 'bayn.jev-entry-timing.v2: explicit native millisecond clock; conservative post-COMMIT bucket upper bound.',
   cryptoFees: cryptoTakerFeeSchedule,
   inventory:
-    'bayn.jev-study-inventory.v1: complete native cycle and batch cut, including management and pending results.',
-  sourceComparison: 'bayn.matched-model-input-material.v2',
+    'bayn.jev-study-inventory.v1: complete native cycle and batch cut, including management and pending results. Cycle protocol hashes bind the native strategy identity derived from the frozen behavior, registered parameter hash and protocol schema version.',
+  sourceComparison: 'bayn.matched-model-input-material.v2 with native epoch, projection sequence and partition offsets',
   sessions: 5,
   minimumDifferentSelections: 20,
   budgetMicros: '10000000000',
@@ -345,8 +347,7 @@ export const summarizeMatchedPairs = (
   }
 }
 
-// Native receipt sequencing differs from a capture cursor. Compare exact selected market payloads
-// and feature source coordinates, while preserving native provenance in the original observation.
+// Compare selected market payloads without rewriting the native observation or its provenance.
 export const matchedObservationMaterial = (snapshot: StrategyMarketSnapshot) => ({
   context: {
     observedAt: String(intradayInstantNanos(snapshot.manifest.observedAt)),
@@ -462,6 +463,7 @@ export const runMatchedEntryStudy = (
     )
     const problems = matchedSourceCompletenessProblems(input.study.source)
     const ids = new Set<string>()
+    const strategyProtocolHashes = new Set<string>()
     for (const batch of batches) {
       const manifest = batch.snapshot.manifest
       if (ids.has(batch.plan.batchId)) return yield* new SignalStudyFailure({ message: 'Duplicate retained batch' })
@@ -469,6 +471,16 @@ export const runMatchedEntryStudy = (
       if (registration.protocolHash !== (yield* Effect.fromResult(canonicalHashV1Result(batch.observation.protocol))))
         return yield* new SignalStudyFailure({ message: 'Retained protocol differs from registration' })
       const protocol = batch.observation.protocol
+      strategyProtocolHashes.add(
+        yield* Effect.fromResult(
+          makeStrategyProtocolHashResult({
+            name: 'jev',
+            behaviorHash: jevBehaviorHash,
+            parameterHash: registration.protocolHash,
+            parameterSchemaVersion: protocol.schemaVersion,
+          }),
+        ),
+      )
       if (
         protocol.maximumHoldingMinutes !== 15 ||
         momentumExitDefinition.protectiveStopBps !== 50 ||
@@ -542,7 +554,7 @@ export const runMatchedEntryStudy = (
             message: 'Inventory witness differs from its account, session or claimed entries',
           })
         verifiedInventories.push(retained)
-        if (retained.cycles.some((cycle) => cycle.protocolHash !== registration.protocolHash))
+        if (retained.cycles.some((cycle) => !strategyProtocolHashes.has(cycle.protocolHash)))
           problems.push(`native-inventory-protocol-mismatch:${inventory.sessionDate}`)
         if (retained.cycles.some((cycle) => cycle.state === CycleState.Pending || cycle.state === CycleState.Active))
           problems.push(`nonterminal-inventory-cycle:${inventory.sessionDate}`)
@@ -657,21 +669,27 @@ export const runMatchedEntryStudy = (
       costs.set(cost.batchId, cost)
     }
     const source = yield* openBacktestSource(arrivalsPath, input.study.source, input.study.runId, receipt)
-    const tasks: { atMs: number; run: Effect.Effect<void, SignalStudyFailure> }[] = []
+    type NativeCut = Parameters<typeof source.advanceToNativeCut>[1]
+    const tasks: { atMs: number; run: Effect.Effect<void, SignalStudyFailure>; cut?: NativeCut }[] = []
+    const originalCuts: { batchId: string; consumerSequence: number; projectionSequence: number }[] = []
     const results = new Map<string, Map<string, MatchedLifecycle>>()
-    const add = (atMs: number, run: Effect.Effect<void, SignalStudyFailure>) => {
+    const add = (atMs: number, run: Effect.Effect<void, SignalStudyFailure>, cut?: NativeCut) => {
       if (atMs > input.study.source.coverageEndMs) return
-      tasks.push({ atMs, run })
+      tasks.push({ atMs, run, ...(cut === undefined ? {} : { cut }) })
     }
     for (const batch of entries) {
       const manifest = batch.snapshot.manifest
+      const native = manifest.schemaVersion === 'bayn.streaming-market-snapshot.v1'
+      const cut = native && source.manifest.transport === 'original-capture' ? manifest.streaming : undefined
+      if (native && cut === undefined) problems.push(`original-native-cut-not-observed:${batch.plan.batchId}`)
       add(
         Date.parse(batch.observation.observedAt),
         Effect.gen(function* () {
+          const cursor = yield* source.cursor
           const reproduced = yield* Effect.fromResult(
-            constructSimulatedSnapshot(yield* source.cursor, source.source, {
+            constructSimulatedSnapshot(cursor, source.source, {
               ...manifest,
-              universe: jevMarketForFeed(manifest.feed).universe,
+              universe: jevMarketForFeed(manifest.feed, manifest.universeId).universe,
             }),
           )
           const expected = yield* Effect.fromResult(canonicalHashV1Result(matchedObservationMaterial(batch.snapshot)))
@@ -680,9 +698,16 @@ export const runMatchedEntryStudy = (
             return yield* new SignalStudyFailure({
               message: 'Frozen arrivals do not reproduce retained market material',
             })
+          if (cut !== undefined)
+            originalCuts.push({
+              batchId: batch.plan.batchId,
+              consumerSequence: cursor.processedRecords,
+              projectionSequence: cursor.projection.sequence,
+            })
         }).pipe(
           Effect.mapError((cause) => new SignalStudyFailure({ message: 'Matched source reproduction failed', cause })),
         ),
+        cut,
       )
       const session = scheduled.find((s) => s.date === manifest.sessionDate)
       if (session === undefined) return yield* new SignalStudyFailure({ message: 'Missing matched session' })
@@ -768,9 +793,16 @@ export const runMatchedEntryStudy = (
         }
       }
     }
-    tasks.sort((a, b) => a.atMs - b.atMs)
+    // Native observations in a shared millisecond precede polls at the wall-clock boundary.
+    tasks.sort(
+      (a, b) =>
+        a.atMs - b.atMs ||
+        Number(a.cut === undefined) - Number(b.cut === undefined) ||
+        (a.cut?.sequence ?? 0) - (b.cut?.sequence ?? 0),
+    )
     for (const task of tasks) {
-      yield* source.advanceTo(task.atMs, (work) => work)
+      if (task.cut === undefined) yield* source.advanceTo(task.atMs, (work) => work)
+      else yield* source.advanceToNativeCut(task.atMs, task.cut)
       yield* task.run
     }
     yield* source.finish
@@ -803,7 +835,7 @@ export const runMatchedEntryStudy = (
       }
     })
     const report = {
-      schemaVersion: 'bayn.matched-entry-study.v8',
+      schemaVersion: 'bayn.matched-entry-study.v10',
       definition: matchedEntryDefinition,
       definitionHash,
       registration,
@@ -812,6 +844,8 @@ export const runMatchedEntryStudy = (
       sourceReceiptHash: receipt.contentHash,
       sourceManifestHash: sourceHash,
       sourceRecordCount: input.study.source.recordCount,
+      originalCuts,
+      strategyProtocolHashes: [...strategyProtocolHashes].sort(),
       inventories: verifiedInventories,
       observations: entries.map((b) => ({
         batchId: b.plan.batchId,

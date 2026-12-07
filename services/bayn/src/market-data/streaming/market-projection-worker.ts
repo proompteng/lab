@@ -1,17 +1,15 @@
 import { parentPort, workerData } from 'node:worker_threads'
-import { NodeRuntime, NodeServices } from '@effect/platform-node'
-import { PgClient } from '@effect/sql-pg'
-import { Cause, Context, Effect, Exit, FiberMap, FiberSet, Layer, Logger, Redacted, Scope } from 'effect'
+import { randomUUID } from 'node:crypto'
+import { NodeRuntime } from '@effect/platform-node'
+import { Cause, Deferred, Effect, Exit, FiberMap, FiberSet, Layer, Logger, Redacted, Scope } from 'effect'
 
-import { NativeArrivalArchiveLive } from '../../db/native-arrival-archive'
-import { makeNativeArrivalStore } from '../../db/native-arrival-postgres'
-import { makeConfiguredTelemetryRuntimeLayer } from '../../telemetry'
+import { initializeErrorTracking } from '../../error-tracking'
+import { sampleRuntimeMemory } from '../../telemetry-memory'
 import { KafkaMarketFailure, makeKafkaMarketProjection } from './kafka'
 import { IntradaySnapshotFailure, IntradaySnapshotPurpose } from '../intraday/model'
 import { compactStreamingProjection } from './query-cut'
 import { snapshotCutMeasurement, snapshotFailureMeasurement } from './telemetry'
-import { nativeArrivalCaptureId } from './native-arrival'
-import { makeNativeArrivalJournal } from './native-arrival-journal'
+import { makeMarketHints } from './readiness'
 import type { ProjectionWorkerOptions, ProjectionWorkerRequest, ProjectionWorkerResponse } from './worker'
 
 export const serveProjectionWorker = (
@@ -26,6 +24,7 @@ export const serveProjectionWorker = (
     yield* send({ _tag: 'Ready', value: yield* projection.status })
     return yield* Effect.callback<void>((_resume) => {
       const onMessage = (request: ProjectionWorkerRequest) => {
+        if (request.operation === 'memory-ack' || request.operation === 'market-changed-ack') return
         if (request.operation === 'cancel') {
           run(FiberMap.remove(requests, request.id))
           return
@@ -113,50 +112,61 @@ export const serveProjectionWorker = (
 
 export const projectionWorkerProgram = (options: ProjectionWorkerOptions, port: NonNullable<typeof parentPort>) =>
   Effect.gen(function* () {
+    initializeErrorTracking('bayn-market-projection')
     const scope = yield* Scope.make()
     yield* Effect.addFinalizer((exit) => Scope.close(scope, exit))
-    const archive = NativeArrivalArchiveLive({
-      ...options.archive,
-      postgres: { ...options.archive.postgres, url: Redacted.make(options.archive.postgres.url) },
-    })
-    const parent = yield* Effect.context<never>()
-    const outerScope = yield* Effect.scope
-    const context = yield* Layer.buildWithScope(
-      archive.pipe(
-        Layer.provideMerge(NodeServices.layer),
-        Layer.provideMerge(makeConfiguredTelemetryRuntimeLayer('bayn-market-projection')),
-      ),
+    const hints = yield* makeMarketHints(options.sourceRevision, yield* Effect.sync(randomUUID))
+    let pending: { readonly eventId: string; readonly acknowledged: Deferred.Deferred<void> } | undefined
+    let awaitingMemoryAck = false
+    const acknowledge = (request: ProjectionWorkerRequest) => {
+      if (request.operation === 'memory-ack') awaitingMemoryAck = false
+      if (request.operation === 'market-changed-ack' && pending?.eventId === request.eventId)
+        Deferred.doneUnsafe(pending.acknowledged, Exit.void)
+    }
+    port.on('message', acknowledge)
+    yield* Scope.addFinalizer(
       scope,
+      Effect.sync(() => port.off('message', acknowledge)),
     )
-    const services = Context.add(Context.merge(parent, context), Scope.Scope, scope)
-    const store = makeNativeArrivalStore(Context.get(context, PgClient.PgClient))
+    const reportMemory = Effect.gen(function* () {
+      port.postMessage({
+        _tag: 'Memory',
+        memory: yield* sampleRuntimeMemory,
+      } satisfies ProjectionWorkerResponse)
+      awaitingMemoryAck = true
+    }).pipe(Effect.catchDefect(() => Effect.logWarning('Projection memory sample delivery failed')))
+    yield* Effect.forever(
+      Effect.suspend(() => (awaitingMemoryAck ? Effect.void : reportMemory)).pipe(
+        Effect.andThen(Effect.sleep('15 seconds')),
+      ),
+    ).pipe(Effect.forkIn(scope))
     const projection = yield* makeKafkaMarketProjection(
       { ...options.kafka, password: Redacted.make(options.kafka.password) },
       options.sources,
       undefined,
       undefined,
-      (bootstrap, sources) =>
-        Effect.gen(function* () {
-          const captureId = yield* Effect.fromResult(nativeArrivalCaptureId(options.build, bootstrap, sources))
-          return yield* makeNativeArrivalJournal(
-            {
-              schemaVersion: 'bayn.native-arrival-epoch.v1',
-              captureId,
-              build: options.build,
-              bootstrap,
-              sources,
-            },
-            store,
-          )
-        }),
-    ).pipe(Effect.provideContext(services))
-    return yield* serveProjectionWorker(projection, Scope.close(scope, Exit.void), port).pipe(
-      Effect.provideContext(Context.add(services, Scope.Scope, outerScope)),
+      undefined,
+      hints,
+    ).pipe(Effect.provideService(Scope.Scope, scope))
+    const publish = hints.serve((event) =>
+      Effect.gen(function* () {
+        const acknowledged = yield* Deferred.make<void>()
+        pending = { eventId: event.eventId, acknowledged }
+        yield* Effect.sync(() => port.postMessage({ _tag: 'MarketChanged', event } satisfies ProjectionWorkerResponse))
+        yield* Effect.logDebug('Market change hint offered to parent', {
+          eventId: event.eventId,
+          producerId: event.producerId,
+          sequence: event.sequence,
+          reason: event.reason,
+        })
+        yield* Deferred.await(acknowledged)
+        pending = undefined
+      }),
     )
+    return yield* Effect.raceFirst(serveProjectionWorker(projection, Scope.close(scope, Exit.void), port), publish)
   })
 
 if (import.meta.main && parentPort !== null) {
-  // The parent passes only the existing Kafka/archive credentials and public source identity.
   const options = workerData as ProjectionWorkerOptions
   NodeRuntime.runMain(
     Layer.effectDiscard(

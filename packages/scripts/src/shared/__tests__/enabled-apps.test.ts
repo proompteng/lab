@@ -97,6 +97,7 @@ const jangarKustomization = YAML.parse(readFileSync('argocd/applications/jangar/
 }
 const openWebUIValues = YAML.parse(readFileSync('argocd/applications/jangar/openwebui-values.yaml', 'utf8')) as {
   image?: { tag?: string }
+  resources?: unknown
 }
 const saigakStatefulSet = YAML.parse(readFileSync('argocd/applications/saigak/statefulset.yaml', 'utf8')) as {
   spec?: {
@@ -299,7 +300,22 @@ describe('enabled app inventory', () => {
 
   it('loads only root-enabled ApplicationSet entries plus direct root-managed Applications', () => {
     expect(inventory.applicationSetEntryCount).toBeGreaterThan(0)
-    expect(inventory.directApplicationCount).toBe(1)
+    expect(inventory.directApplicationCount).toBe(2)
+    expect(
+      inventory.entries
+        .filter((candidate) => candidate.sourceKind === 'direct-application')
+        .map((candidate) => candidate.name)
+        .sort(),
+    ).toEqual(['agents-workspace', 'home-root'])
+    expect(entry('agents-workspace')).toMatchObject({
+      class: 'vendor-manifest',
+      sourceKind: 'direct-application',
+      sourceFile: 'argocd/applicationsets/agents-workspace.yaml',
+      path: 'argocd/applications/agents-workspace',
+      repoImages: [],
+      hasHelmChart: false,
+      workflowPaths: [],
+    })
     expect(inventory.entries).toHaveLength(inventory.applicationSetEntryCount + inventory.directApplicationCount)
     expect(inventory.entries.some((candidate) => candidate.name === 'facteur')).toBe(false)
     expect(inventory.entries.some((candidate) => candidate.name === 'bonjour')).toBe(false)
@@ -348,7 +364,7 @@ describe('enabled app inventory', () => {
       repoImages: [],
       hasHelmChart: false,
     })
-    expect(metricsServerEntry).toContain('targetRevision: v0.9.0')
+    expect(metricsServerEntry).toContain('targetRevision: v0.9.1')
     expect(entry('home-root')).toMatchObject({
       class: 'external-source',
       repoURL: 'git@github.com:gregkonush/home.git',
@@ -359,9 +375,9 @@ describe('enabled app inventory', () => {
   })
 
   it('pins the identity and metrics controller upgrade wave', () => {
-    expect(certManagerKustomization).toContain('version: v1.21.1')
-    expect(externalSecretsKustomization).toContain('version: 2.10.0')
-    expect(platformApplicationSet).toContain('targetRevision: v0.9.0')
+    expect(certManagerKustomization).toContain('version: v1.21.3')
+    expect(externalSecretsKustomization).toContain('version: 2.15.0')
+    expect(platformApplicationSet).toContain('targetRevision: v0.9.1')
   })
 
   it('keeps database-critical Barman Cloud reconciliation manual', () => {
@@ -415,26 +431,24 @@ describe('enabled app inventory', () => {
     expect(tengriOperations).toContain('Measure at least 50 fresh prepared creations and 50 cold-cache resumes')
     expect(tengriOperations).not.toContain('`Manual OCI Mirror`')
     expect(tengriImagesWorkflow).toContain('TENGRI_IMAGE: registry.ide-newton.ts.net/lab/tengri')
-    expect(tengriImagesWorkflow).toContain('runner: arc-amd64')
-    expect(tengriImagesWorkflow).toContain('runner: arc-arm64')
     expect(tengriImagesWorkflow).toContain('docker buildx imagetools create')
     expect(tengriImagesWorkflow).toContain('cosign sign --yes "${reference}"')
   })
 
   it('pins MetalLB to immutable 0.16.1 images without rendering its Namespace', () => {
-    expect(metallbKustomization.resources).toContain('github.com/metallb/metallb//config/native?ref=v0.16.1')
+    expect(metallbKustomization.resources).toContain('github.com/metallb/metallb//config/native?ref=v0.16.2')
     expect(metallbKustomization.images).toEqual([
       {
         name: 'quay.io/metallb/controller',
         newName: 'quay.io/metallb/controller',
-        newTag: 'v0.16.1',
-        digest: 'sha256:f51ab515de9ccd20dc3dccb093e48df8adddac019326c456f449e55ba91b6420',
+        newTag: 'v0.16.2',
+        digest: 'sha256:34a6f107f29c4fc6e9d084a7f3bdb781aae7b5ee2b534195a2775ab68c09c503',
       },
       {
         name: 'quay.io/metallb/speaker',
         newName: 'quay.io/metallb/speaker',
-        newTag: 'v0.16.1',
-        digest: 'sha256:16561e96531e1852d5c229ad7fae6e994dcfa983ff7f4de6b6208b34a4e2ddbc',
+        newTag: 'v0.16.2',
+        digest: 'sha256:01666518b091a6651d68891c802db84b2219495d7e0e41c2e61c46f9976be231',
       },
     ])
     expect(
@@ -445,11 +459,11 @@ describe('enabled app inventory', () => {
   })
 
   it('pins the Argo control-plane upgrade wave and applies its large CRD server-side', () => {
-    expect(argoCdKustomization).toContain('argo-cd/v3.5.2/manifests/ha/install.yaml')
+    expect(argoCdKustomization).toContain('argo-cd/v3.6.4/manifests/ha/install.yaml')
     expect(argoCdKustomization).not.toContain('argo-cd/v3.4.6/')
-    expect(applicationSetsReadme.split('argo-cd/v3.5.2/manifests/crds/applicationset-crd.yaml')).toHaveLength(3)
+    expect(applicationSetsReadme.split('argo-cd/v3.6.4/manifests/crds/applicationset-crd.yaml')).toHaveLength(3)
     expect(applicationSetsReadme).not.toContain('argo-cd/v3.4.6/')
-    expect(argoCdReadme).toContain('## Argo CD v3.5.2 upgrade')
+    expect(argoCdReadme).toContain('## Argo CD v3.6.4 upgrade')
     expect(argoCdReadme).toContain('argocd login argocd.proompteng.ai --username admin --grpc-web')
     expect(argoCdReadme).not.toContain('argocd login argocd.proompteng.ai --sso')
     expect(argoCdReadme).toContain('kargo login https://kargo.ide-newton.ts.net --sso')
@@ -469,17 +483,17 @@ describe('enabled app inventory', () => {
       /              - name: knative\n[\s\S]*?(?=\n              - name:)/,
     )?.[0]
 
-    expect(kubeVirtKustomization).toContain('kubevirt/releases/download/v1.9.0/')
+    expect(kubeVirtKustomization).toContain('kubevirt/releases/download/v1.10.0/')
     expect(kubeVirtKustomization).not.toContain('MultiArchitecture')
     expect(cdiKustomization).toContain('containerized-data-importer/releases/download/v1.66.1/')
-    expect(knativeKustomization).toContain('knative/operator/releases/download/knative-v1.23.1/operator.yaml')
+    expect(knativeKustomization).toContain('knative/operator/releases/download/knative-v1.24.2/operator.yaml')
     expect(knativeKustomization).toContain('$patch: delete')
     expect(knativeKustomization).not.toContain('argocd.argoproj.io/sync-options: Prune=false')
-    expect(knativeServingManifest).toContain('version: 1.23.0')
-    expect(knativeEventingManifest).toContain('version: 1.23.0')
+    expect(knativeServingManifest).toContain('version: 1.24.1')
+    expect(knativeEventingManifest).toContain('version: 1.24.1')
     expect(knativeEventingKustomization).toContain('eventing-kafka-controller.yaml')
     expect(knativeEventingKustomization).toContain('eventing-kafka-source.yaml')
-    expect(knativeEventingKustomization).toContain('knative-v1.23.0')
+    expect(knativeEventingKustomization).toContain('knative-v1.24.0')
     expect(knativeEventingKustomization).not.toContain('patchesStrategicMerge')
     expect(knativeEntry).toContain('app.kubernetes.io/managed-by: argocd')
     expect(knativeEntry).not.toContain('argocd.argoproj.io/sync-options: Prune=false')
@@ -488,26 +502,26 @@ describe('enabled app inventory', () => {
 
   it('pins the enabled observability collector upgrade wave', () => {
     for (const deploymentPath of enabledAlloyDeploymentPaths) {
-      expect(readFileSync(deploymentPath, 'utf8')).toContain('grafana/alloy:v1.19.2')
+      expect(readFileSync(deploymentPath, 'utf8')).toContain('grafana/alloy:v1.22.0')
     }
     expect(readFileSync('argocd/applications/buzz/alloy-deployment.yaml', 'utf8')).toContain(
-      'sha256:b8ec653c44235fbe910879145dac3597d66b0aaecf60bcbbe82580767771a839',
+      'sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189',
     )
-    expect(natsKustomization).toContain('newTag: v1.19.2')
-    expect(observabilityKustomization).toContain('version: 8.4.2')
+    expect(natsKustomization).toContain('newTag: v1.22.0')
+    expect(observabilityKustomization).toContain('version: 9.1.1')
   })
 
   it('pins the enabled service image upgrade wave', () => {
-    expect(featureFlagsKustomization).toContain('version: 2.12.1')
-    expect(featureFlagsKustomization).toContain('newTag: v2.12.0')
+    expect(featureFlagsKustomization).toContain('version: 2.14.2')
+    expect(featureFlagsKustomization).toContain('newTag: v2.14.2')
     expect(featureFlagsKustomization).toContain(
-      'digest: sha256:92a091b047658b14f1e3214727c6e3001063226a33cb2fc824a1733a60401e05',
+      'digest: sha256:121830e237c3a0d2b875f73905944d6ff301fdd7881c5abdec5f24f5549537e8',
     )
     expect(cloudflaredDeployment).toContain(
-      'cloudflare/cloudflared:2026.10.3@sha256:faa8e0a1475f137c910be6025f43c8e4092fdd35461b31e19fd1390657a1ff39',
+      'cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6',
     )
     expect(karapaceManifest).toContain(
-      'ghcr.io/aiven-open/karapace:6.2.3@sha256:a67ecdcc7c0d0a9e965d7a0eebea91a46bf6797aad4f3b878a3f6924650f3012',
+      'ghcr.io/aiven-open/karapace:6.2.4@sha256:005eda40272a09f34e60605ae40b1c205c0a5119164b8a090a51ad7f939f79f3',
     )
     expect(karapaceManifest).toContain('app.proompteng.ai/schema-storage-generation: compact-v1')
   })
@@ -535,62 +549,96 @@ describe('enabled app inventory', () => {
 
   it('pins the Temporal upgrade wave to immutable multi-architecture images', () => {
     expect(temporalKustomization.helmCharts?.find((chart) => chart.name === 'temporal')).toMatchObject({
-      version: '1.6.0',
+      version: '1.8.0',
     })
     expect(temporalKustomization.images).toEqual([
       {
         name: 'temporal-worker-runtime',
         newName: 'mirror.gcr.io/temporalio/server',
-        newTag: '1.31.2',
-        digest: 'sha256:b5ecdb8282bededae2a10c36e8d862e27d0bc2d247fc73c5416025997ab4a1da',
+        newTag: '1.32.2',
+        digest: 'sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670',
       },
       {
         name: 'docker.elastic.co/elasticsearch/elasticsearch',
-        newTag: '8.19.21',
-        digest: 'sha256:cbf5cd6cfe5532a9c02d510c66d238bf329cd51fe3d57170a2a880aca7d47419',
+        newTag: '8.19.26',
+        digest: 'sha256:d71769f4e1145dca3794a04ddcd67e12f1299048b3232025e55feda799904a5d',
       },
       {
         name: 'mirror.gcr.io/temporalio/server',
         newName: 'mirror.gcr.io/temporalio/server',
-        newTag: '1.31.2',
-        digest: 'sha256:b5ecdb8282bededae2a10c36e8d862e27d0bc2d247fc73c5416025997ab4a1da',
+        newTag: '1.32.2',
+        digest: 'sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670',
       },
       {
         name: 'mirror.gcr.io/temporalio/admin-tools',
         newName: 'mirror.gcr.io/temporalio/admin-tools',
-        newTag: '1.31.2',
-        digest: 'sha256:dbc5fcd6ee8f0f4d808bf765af9a87dea9d8a283abfdcfbd2fc148496ba66107',
+        newTag: '1.32.2',
+        digest: 'sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754',
       },
       {
         name: 'mirror.gcr.io/temporalio/ui',
         newName: 'mirror.gcr.io/temporalio/ui',
-        newTag: '2.54.0',
-        digest: 'sha256:53d6a2b0b32015a78b8748235a1743e4d5b1bf3a7d6c01dc916aa01023745932',
+        newTag: '2.58.1',
+        digest: 'sha256:ac3c13eddb4547d830991bb5eee93a5d97140134522b7297fdb2be1fe25ef925',
       },
     ])
   })
 
   it('pins the Open WebUI migration wave to its immutable image', () => {
     expect(jangarKustomization.helmCharts?.find((chart) => chart.name === 'open-webui')).toMatchObject({
-      version: '16.5.0',
+      version: '18.5.0',
     })
     expect(jangarKustomization.images?.find((image) => image.name === 'ghcr.io/open-webui/open-webui')).toEqual({
       name: 'ghcr.io/open-webui/open-webui',
-      newTag: 'v0.11.3',
-      digest: 'sha256:41daa0cf2561a5d4c8d1ff31ee2a98d93ab4d3ac2605cac69366ff6a3374a933',
+      newTag: 'v0.13.5',
+      digest: 'sha256:e0dc5a8bf5c71cadf339d1e7b9408b357da75fb2854f82cad57a1609fadf2a22',
     })
-    expect(openWebUIValues.image?.tag).toBe('v0.11.3')
+    expect(openWebUIValues.image?.tag).toBe('v0.13.5')
   })
 
-  it('pins both Saigak Ollama containers to the immutable multi-architecture image', () => {
+  it('decouples Open WebUI scheduling requests from streaming burst limits', () => {
+    expect(openWebUIValues.resources).toEqual({
+      requests: { cpu: '2', memory: '4Gi' },
+      limits: { cpu: '4', memory: '8Gi' },
+    })
+  })
+
+  it('reclaims Turin workstation CPU without shrinking the Dragonball guest budget', () => {
+    const devbox = YAML.parse(readFileSync('argocd/applications/devbox/statefulset.yaml', 'utf8'))
+
+    expect(devbox).toMatchObject({
+      kind: 'StatefulSet',
+      metadata: { name: 'codex-turin' },
+      spec: {
+        replicas: 1,
+        template: {
+          spec: {
+            runtimeClassName: 'kata-dragonball',
+            nodeSelector: { 'kubernetes.io/hostname': 'turin' },
+            containers: [
+              {
+                name: 'devbox',
+                resources: {
+                  requests: { cpu: '4', memory: '64Gi' },
+                  limits: { cpu: '8', memory: '64Gi' },
+                },
+              },
+            ],
+          },
+        },
+      },
+    })
+  })
+
+  it('pins both Saigak Ollama containers to the immutable ROCm image', () => {
     const podSpec = saigakStatefulSet.spec?.template?.spec
     const ollamaImages = [...(podSpec?.initContainers ?? []), ...(podSpec?.containers ?? [])]
       .filter((container) => container.name === 'model-init' || container.name === 'ollama')
       .map((container) => container.image)
 
     expect(ollamaImages).toEqual([
-      'ollama/ollama:0.33.3@sha256:32931b46719f673c05fdbaa81ccb26da18ea4a1c57590a754874ab28ba269eb2',
-      'ollama/ollama:0.33.3@sha256:32931b46719f673c05fdbaa81ccb26da18ea4a1c57590a754874ab28ba269eb2',
+      'ollama/ollama:0.40.19-rocm@sha256:4f73cdd3226204f3778e1c81f87c0b10ed92fd33270ccfcc815ffffc0b2600cd',
+      'ollama/ollama:0.40.19-rocm@sha256:4f73cdd3226204f3778e1c81f87c0b10ed92fd33270ccfcc815ffffc0b2600cd',
     ])
   })
 
@@ -598,37 +646,37 @@ describe('enabled app inventory', () => {
     const vllm = flamingoDeployment.spec?.template?.spec?.containers?.find((container) => container.name === 'vllm')
 
     expect(vllm?.image).toBe(
-      'vllm/vllm-openai:v0.29.0-cu129@sha256:7ef5a35d1ef8ce2cf9d671dd91eec6e367c5849262e0362b4d3d4a26be0d87d2',
+      'vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1',
     )
   })
 
   it('pins Keycloak to the immutable multi-architecture security release', () => {
     expect(keycloakManifest).toContain(
-      'quay.io/keycloak/keycloak:26.7.4@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c',
+      'quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3',
     )
   })
 
   it('pins Coder to the immutable multi-architecture stable release', () => {
     expect(coderChart).toMatchObject({
-      appVersion: '2.36.4',
-      version: '2.36.4',
+      appVersion: '2.39.5',
+      version: '2.39.5',
     })
-    expect(coderChart.dependencies?.find((dependency) => dependency.name === 'coder')?.version).toBe('2.36.4')
+    expect(coderChart.dependencies?.find((dependency) => dependency.name === 'coder')?.version).toBe('2.39.5')
     expect(coderValues.coder?.coder).toMatchObject({
       replicaCount: 1,
       image: {
-        tag: 'v2.36.4@sha256:85e6d04d33ed4184ca689d6b736e305cc73eb8588e56657f6457835788092d6d',
+        tag: 'v2.39.5@sha256:40fade40473a8a143d762f8ba0be07c0239be9932651f22046c0c0b21800552d',
       },
     })
   })
 
   it('pins Local Path Provisioner and its helper to immutable security releases', () => {
-    expect(localPathKustomization.resources).toContain('github.com/rancher/local-path-provisioner/deploy?ref=v0.0.37')
+    expect(localPathKustomization.resources).toContain('github.com/rancher/local-path-provisioner/deploy?ref=v0.0.38')
     expect(localPathKustomization.images?.find((image) => image.name === 'rancher/local-path-provisioner')).toEqual({
       name: 'rancher/local-path-provisioner',
       newName: 'docker.io/rancher/local-path-provisioner',
-      newTag: 'v0.0.37',
-      digest: 'sha256:e757967a5ec338f6a9b371c5a9688bedaa8c3578ea3dd4db329ea0084be0a86f',
+      newTag: 'v0.0.38',
+      digest: 'sha256:fda898fc822433e0e6372c66eca1959c135d666a1677123782b6ce5364a2769c',
     })
     expect(localPathConfigPatch).toContain(
       'docker.io/library/busybox:1.38.0@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616',
@@ -638,7 +686,7 @@ describe('enabled app inventory', () => {
   it('pins both custom NVIDIA device plugins to the immutable security release', () => {
     for (const manifest of nvidiaDevicePluginManifests) {
       expect(manifest).toContain(
-        'nvcr.io/nvidia/k8s-device-plugin:v0.20.0@sha256:a61ba9fd8efb82f3a79f877f7580e02c1e8e7593f62473644bc9c79e315c3312',
+        'nvcr.io/nvidia/k8s-device-plugin:v0.20.2@sha256:7673383d44a84bece724d9ca8feeadf4eee69cd46475fdff614cbbca6732d463',
       )
       expect(manifest).not.toContain('nvcr.io/nvidia/k8s-device-plugin:v0.19.0')
     }
@@ -801,7 +849,7 @@ describe('enabled app inventory', () => {
       repoImages: [
         'registry.ide-newton.ts.net/lab/buzz@sha256:16d08bf8e2772a93924de1a49746a034d3410387d6095b214ed2e798aa7d6cfb',
       ],
-      workflowPaths: ['.github/workflows/buzz-relay-build-push.yml'],
+      workflowPaths: ['.github/workflows/buzz-relay-build-push.yml', '.github/workflows/buzz-relay-cache.yml'],
     })
     expect(entry('buzz').deferredReason).toContain('block/buzz')
   })

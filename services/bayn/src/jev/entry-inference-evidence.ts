@@ -31,7 +31,8 @@ import {
   type EntryInferenceInput,
   type EntryInferenceMaterial,
 } from './entry-inference-input'
-import { EntryProposalSchema, EntrySetup, ProposalRejection } from './entry-proposals'
+import { EntrySetup, ProposalRejection } from './entry-proposals'
+import { NativeEntryProposalSchema } from './native-entry-proposal'
 import { makeEntryJudgmentRequest } from './entry-questions'
 import {
   BaseStartEvidenceSchema,
@@ -41,10 +42,11 @@ import {
   type ChartCheckpointCodecs,
 } from './staged-checkpoint'
 import * as chartStages from './staged-chart-questions'
+import { JevProviderDiagnosticsSchema } from './provider-diagnostics'
 
 const HttpStatus = Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 100, maximum: 599 })))
 const Evaluation = Schema.Struct({
-  proposals: Schema.Array(EntryProposalSchema).check(Schema.isMaxLength(2)),
+  proposals: Schema.Array(NativeEntryProposalSchema).check(Schema.isMaxLength(4)),
   rejections: Schema.Array(Schema.Struct({ setup: Schema.Enum(EntrySetup), reason: Schema.Enum(ProposalRejection) })),
 })
 const makeDispositionSchema = <S extends Schema.Top>(assessments: S) =>
@@ -57,6 +59,7 @@ const makeDispositionSchema = <S extends Schema.Top>(assessments: S) =>
         httpStatus: HttpStatus,
         responseHash: Schema.NullOr(Sha256Schema),
         usage: Schema.NullOr(ChartStageUsageSchema),
+        providerDiagnostics: Schema.optionalKey(JevProviderDiagnosticsSchema),
       }),
     }),
     Schema.Struct({
@@ -118,6 +121,7 @@ export const makeEntryInferenceCompletionSchema = <S extends Schema.Top>(handoff
         httpStatus: HttpStatus,
         responseHash: Schema.NullOr(Sha256Schema),
         usage: Schema.NullOr(JevResponseSchema.fields.usage),
+        providerDiagnostics: Schema.optionalKey(JevProviderDiagnosticsSchema),
       }),
       Schema.Struct({ status: Schema.Literal('NOT_REQUESTED') }),
       Schema.Struct({ status: Schema.Literal('NOT_DISPATCHED') }),
@@ -188,7 +192,7 @@ const decodeBoxEntryHandoff = (
     )
       return yield* invalid('Box response changes its original source or clocks')
     const derived = chartStages
-      .stagedChartAssessments(chartSource, stageResponseIdentity(visual))
+      .assessPreparedChart(chartSource, initial, stageResponseIdentity(visual))
       .pipe(
         Result.flatMap((assessments) =>
           deriveEntryDispositionForChart(source.input, visual, chart, assessments, prepareJudgments),
@@ -212,7 +216,13 @@ export const decodeStagedEntryHandoff = (
   stages: ChartCheckpointCodecs & Pick<ChartStageCodecs, 'stagedChartAssessments'>,
 ) =>
   Result.gen(function* () {
-    if (source.input.protocol.schemaVersion === 'bayn.jev.protocol.v40')
+    if (
+      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
+      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
+      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
+      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v40'
+    )
       return yield* decodeBoxEntryHandoff(source, input, inputHash, prepareJudgments)
     if (stages.makeSelectedBaseStartStageRequest === undefined)
       return yield* invalid('Retained staged handoff requires its original chart codec')

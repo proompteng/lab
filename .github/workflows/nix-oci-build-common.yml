@@ -22,10 +22,23 @@ on:
         required: false
         type: string
         default: ''
+      tmpfs:
+        description: Build both platform archives on the standard tmpfs runners
+        type: boolean
+        default: false
+      amd64_tmpfs_large:
+        description: Use the large tmpfs runner for the amd64 image build and upload
+        type: boolean
+        default: false
       latest:
         required: false
         type: boolean
         default: false
+      publish_index:
+        description: Publish the index here; disable only when the caller prepares a verified image cohort
+        required: false
+        type: boolean
+        default: true
       publish_kargo_tag:
         required: false
         type: boolean
@@ -74,7 +87,7 @@ jobs:
           - platform: linux/arm64
             arch: arm64
             runner: arc-arm64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ inputs.amd64_tmpfs_large && matrix.arch == 'amd64' && 'arc-amd64-tmpfs-large' || format('{0}{1}', matrix.runner, inputs.tmpfs && '-tmpfs' || '') }}
     env:
       ATTIC_CACHE_ENDPOINT: http://attic.attic.svc.cluster.local
       ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
@@ -161,9 +174,15 @@ jobs:
         run: |
           set -euo pipefail
           out_link="result-${ARCH}"
+          build_prefix=()
+          # Explicit source revisions can predate the optional retry helper.
+          if [[ -f nix/ci-retry-attic-download.sh ]]; then
+            build_prefix=(bash nix/ci-retry-attic-download.sh)
+          fi
           bash nix/ci-run-timed.sh "build-image-${ARCH}" "${NIX_OCI_LOG_DIR}/build-image-${ARCH}.log" \
             timeout --kill-after=30s "${NIX_IMAGE_BUILD_TIMEOUT}" \
-            nix build ".#${PACKAGE_ATTR}" --print-build-logs --out-link "${out_link}"
+            "${build_prefix[@]}" \
+              nix build ".#${PACKAGE_ATTR}" --print-build-logs --out-link "${out_link}"
           image_tar="$(readlink -f "${out_link}")"
           if [ ! -f "${image_tar}" ]; then
             echo "Nix image output is not a tar file: ${image_tar}" >&2
@@ -181,15 +200,16 @@ jobs:
           bash nix/ci-run-timed.sh "inspect-image-${ARCH}" "${NIX_OCI_LOG_DIR}/inspect-image-${ARCH}.log" \
             bash nix/oci-inspect-archive.sh "${IMAGE_TAR}"
 
-      - name: Verify Bayn forward-performance command from image
-        if: inputs.image_name == 'bayn'
+      - name: Verify Bayn image contents
+        if: inputs.image_name == 'bayn' || inputs.image_name == 'bayn-research'
         env:
           IMAGE_TAR: ${{ steps.build.outputs.image_tar }}
           ARCH: ${{ matrix.arch }}
+          BAYN_IMAGE_ROLE: ${{ inputs.image_name == 'bayn' && 'trading' || 'research' }}
         run: |
           set -euo pipefail
           bash nix/ci-run-timed.sh "verify-bayn-command-${ARCH}" "${NIX_OCI_LOG_DIR}/verify-bayn-command-${ARCH}.log" \
-            bash nix/verify-bayn-image-command.sh "${IMAGE_TAR}"
+            bash nix/verify-bayn-image-command.sh "${IMAGE_TAR}" "${BAYN_IMAGE_ROLE}"
 
       - name: Verify Headlamp frontend assets from image
         if: inputs.image_name == 'headlamp'
@@ -277,6 +297,7 @@ jobs:
 
       - name: Upload Nix OCI log artifact
         if: always()
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: nix-oci-logs-${{ inputs.image_name }}-${{ matrix.arch }}
@@ -287,14 +308,16 @@ jobs:
   publish-index:
     if: >-
       ${{
-        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-        (
-          github.event_name == 'workflow_dispatch' &&
-          (github.ref == 'refs/heads/main' || inputs.publish_on_dispatch)
+        inputs.publish_index && (
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (
+            github.event_name == 'workflow_dispatch' &&
+            (github.ref == 'refs/heads/main' || inputs.publish_on_dispatch)
+          )
         )
       }}
     needs: build-platform
-    runs-on: arc-amd64-publish
+    runs-on: arc-amd64
     outputs:
       image: ${{ steps.oci.outputs.image }}
       tag: ${{ steps.oci.outputs.tag }}
@@ -416,12 +439,17 @@ jobs:
           if [ "${LATEST}" = "true" ]; then
             args+=(--latest)
           fi
-          if [ "${PUBLISH_KARGO_TAG}" = "true" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+          # Receipt validation needs the exact future alias even when a cohort publishes it later.
+          if [ "${KARGO_TAG_INCLUDE_RUN_ID}" = 'true' ] ||
+            { [ "${PUBLISH_KARGO_TAG}" = "true" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; }; then
             kargo_tag="kargo-sha-${SOURCE_SHA}"
             if [ "${KARGO_TAG_INCLUDE_RUN_ID}" = 'true' ]; then
               kargo_tag="${kargo_tag}-run-${GITHUB_RUN_ID}"
             fi
             args+=(--kargo-tag "${kargo_tag}")
+            if [ "${PUBLISH_KARGO_TAG}" != "true" ] || [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+              args+=(--defer-kargo-tag)
+            fi
           fi
           bash nix/ci-run-timed.sh "create-oci-index" "${NIX_OCI_LOG_DIR}/create-oci-index.log" "${args[@]}"
 

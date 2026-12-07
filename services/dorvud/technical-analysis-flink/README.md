@@ -96,6 +96,23 @@ volume consumer. See the [producer contract](../README.md#latest-quote-and-trade
 
 ## ClickHouse sink batching
 
+### Startup schema verification
+
+The TA application verifies both sink tables with bounded read-only metadata queries before submitting its graph.
+It requires the declared column types, 35-day retention, and the configured replicated-engine fence. Missing or
+incompatible schema fails startup under the existing strict retry policy. It never executes the bundled
+`ta-schema.sql` automatically: distributed no-op DDL can block the application thread while the JobManager remains
+Ready and no streaming job exists. Provision or repair schema through the reviewed migration process before rollout.
+The retained SQL resource remains the migration contract, including the separate options tables; TA startup does
+not migrate options tables. The connection timeout is 5 seconds and socket idle timeout is 15 seconds. Both metadata
+queries explicitly set the server's `max_execution_time` to 15 seconds in addition to the JDBC statement timeout.
+JDBC 0.9.5 can block synchronously before its future timeout, so that timeout alone does not bound execution. Server
+timeout checks are cooperative; these settings do not promise a hard wall-clock limit or a total retry deadline.
+
+Recovery acceptance must verify the restored savepoint, completed checkpoints, current feature production and
+matching consumption in Bayn. Pod readiness and a cleared alert alone do not establish recovery. Preserve operator
+IDs, savepoints, offsets and freshness checks; do not use a stateless restart to work around schema verification.
+
 The equity TA sinks bound `TA_CLICKHOUSE_BATCH_SIZE` to 1–1,000 rows. The deployed 1,000-row setting reaches the JDBC
 batch instead of being silently reduced to 100. The existing flush interval still publishes a partial batch when
 input is sparse. The bound limits buffered rows while allowing retained corrections to use the configured batching.
@@ -212,6 +229,30 @@ reconstruction or imply historical availability. Flink operator IDs and checkpoi
 Bayn's guarded disposable ClickHouse CI verifies the production JDBC writer and additive migration, mixed old and new
 rows, sub-millisecond boundaries, duplicate revisions, and cursor progression. The actual JDBC rows then pass through Bayn's production reader, including subnormals, finite
 extremes, signed volume zeros, adjacent ULPs, and NULL VWAP. Native tests do not run against production.
+
+## Parallel Consolidated SIP shadow archive
+
+`MarketDataArchiveJob` can retain [Wave 7B](https://github.com/proompteng/lab/pull/16384) Consolidated SIP bars,
+quotes, and trades alongside the existing IEX, delayed SIP, and overnight routes. Leave all six settings unset
+to keep the existing routes only. To opt in, set all six together:
+
+| Setting                                   | Value for the Wave 4H shadow lane                                                                                                             |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ARCHIVE_SIP_SHADOW_UNIVERSE_ID`          | `torghut-core-equity-sip-v1`                                                                                                                  |
+| `ARCHIVE_SIP_SHADOW_UNIVERSE_SYMBOLS`     | The same 73 symbols as the forwarder's `SYMBOLS` and `SYMBOLS_ALLOWLIST`, in sorted, unique uppercase CSV without whitespace or empty entries |
+| `ARCHIVE_SIP_SHADOW_UNIVERSE_SYMBOL_HASH` | `89de937a84155ab0cffdfbc5687edf0ace82f68dcd07ffcdc724c58efb28960b` (SHA-256 of that exact CSV)                                                |
+| `ARCHIVE_SIP_SHADOW_BARS_TOPIC`           | `bayn.market-data.sip.bars.1m.v1`                                                                                                             |
+| `ARCHIVE_SIP_SHADOW_QUOTES_TOPIC`         | `bayn.market-data.sip.quotes.v1`                                                                                                              |
+| `ARCHIVE_SIP_SHADOW_TRADES_TOPIC`         | `bayn.market-data.sip.trades.v1`                                                                                                              |
+
+Missing or blank settings, invalid universe configuration, `ARCHIVE_CORE_FEED=sip`, and topics that duplicate
+one another or overlap another archive input fail startup. Records must carry `feed=sip`,
+`delay_class=real_time_consolidated`, and matching `universe_id` and `universe_symbol_hash`; their symbols must
+belong to the configured roster. Rejected records are not archived. Accepted records use the existing ClickHouse
+bar, quote, and trade sinks and retain SIP feed and universe identity alongside their Kafka coordinates.
+
+This change does not enable the shadow lane in live Argo CD manifests or alter Flink operator UIDs or checkpoint
+schemas. It does not change the TA feature source or what Bayn consumes.
 
 ## Webull raw archive
 

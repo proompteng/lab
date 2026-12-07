@@ -16,6 +16,12 @@ Bayn remains fail-closed. A healthy pod, a clear alert, or a terminal cycle does
    ownership, not session readiness. `RECOVERY_ONLY`, `BLOCKED`, `INPUT_UNAVAILABLE`, `EVALUATION_UNAVAILABLE` and
    `DECISION_LAGGING` require investigation; ordinary `ABSTAINING` does not imply a system failure.
 
+For the Pure ETF strategy, distinguish an expired unused-entry lease from a missed signal. The 60-second lease still
+expires on its original deadline. Successor admission reuses the strategy's eligible checkpoint and the fresh broker
+calendar, so `ALREADY_TERMINAL` with `NO_ELIGIBLE_CANDIDATE` can wait until the next checkpoint without creating
+another minute-long attempt. `SIGNAL_WINDOW_OBSERVED` specifically identifies retained consumption. Source arrival
+is verified again when a new decision is built; this admission wait does not defer order, position or mutation recovery.
+
 ## Bounded session-opening verification
 
 Resolve the broker calendar's exact session date and opening instant in `America/New_York`, then convert each
@@ -45,6 +51,45 @@ protection cannot be cleared by this path. Strategy identity changes still requi
 Check the deployed revision and the controller's `RECOVERED` pass, then verify `capitalActivation`, effective authority,
 the active kill state and current reconciliation in `GET /v1/status`. Confirm an actual usable decision or an explicit
 waiting reason in the native pass. A restored authority alone does not prove a decision, order or fill.
+
+### Expired entry recovery during a reconciliation outage
+
+An accepted BUY may still be working when its original approval or submission deadline expires. On a scheduled
+recovery pass, the existing PAPER owner can attempt a narrowly scoped cancellation before rebuilding full account
+history. Its current generation must match the bound decision, with either clear PAPER authority or a recognized
+system restriction. The immutable decision, risk commit, intent, client order and acknowledged broker parent must
+match. A fresh isolated parent lookup must report zero filled quantity; every native bracket exit must also be
+unfilled and held. True OBSERVE `RecoveryOnly` remains lookup-only and cannot issue this cancellation.
+
+The cancellation carries the observed authority generation/version and exact account, intent, client and parent
+identities. The existing fenced admission transaction checks them again and samples the intent account's execution
+commit clock after acquiring its locks: current database wall time for live accounts, and the existing bound source
+clock plus measured elapsed work for isolated replay. Expired evidence, a changed authority version/generation, an operator hold or a protective
+SELL rejects fresh admission. `CANCEL_STARTED` commits before broker I/O; replay and unknown outcomes use the
+existing durable mutation identity and lookup recovery. No new entry, capital activation or kill clear follows
+from this permission.
+
+Partial or filled parents, activated or filled exit legs, superseded generations, changed policy bindings, and
+unavailable or stale isolated lookup evidence return to ordinary reconciliation and protection recovery.
+Unresolved, unchanged or backed-off optional lookup recovery also falls through to full reconciliation on its
+normal due cadence. Durable uncertainty remains recorded and blocks fresh submission; a failed isolated lookup
+cannot indefinitely suppress healthy account, order-list or fill-history reconciliation. Integrity, persistence
+and fresh-cancellation failures retain their existing failure handling. An unrelated full-history failure may
+therefore leave these cases pending. An already bound generation with an incomplete reconciliation can construct
+its restricted driver, but settlement, rollover and restored PAPER authority still require their existing exact
+reconciliation gates.
+
+Under [Alpaca's order contract](https://docs.alpaca.markets/us/docs/orders-at-alpaca), bracket cancellation can
+cancel the remaining group orders. A zero-fill observation is not atomic with
+the broker DELETE: a partial or complete fill can race cancellation, including a terminal canceled order with
+nonzero fills. Keep its original quantity and accounting history, confirm the cancellation outcome, and obtain
+fresh complete reconciliation before sizing protection or declaring settlement. The entry deadline prevents
+fresh submission; it does not guarantee that an accepted broker order cannot fill after that deadline.
+
+The Restate recovery-window counter saturates at seven while bounded recovery deliveries continue at the
+existing recovery cadence. Retries retain the original command issue time and ownership identity; a new
+delivery does not renew a trade deadline. Check continuing durable delivery, the cancellation event and its
+confirmation, and a later exact reconciliation separately when accepting a repair.
 
 ## Trace one lifecycle pass
 
@@ -220,6 +265,23 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynEgressProxyReplicaTargetMissed`: compare the `bayn-egress-proxy` Deployment's desired and available replicas.
   Preserve both stateless proxy replicas and their hostname spread so one node loss does not remove broker read
   connectivity. Do not bypass the proxy or broaden broker egress.
+- `BaynBrokerFeedUnavailable`: verify the single `bayn-broker-feed` pod's account check, authenticated WebSocket,
+  exact source revision, and `bayn.broker-source-projection.v1` acknowledgement. Readiness proves connection and
+  durable source acceptance only; use PostgreSQL source/projection evidence and canonical reconciliation before
+  declaring order, fill, or accounting recovery. Do not restore the deleted Kafka adapter or add a second socket.
+- `BaynBrokerSourceProjectionFallbackHigh`: group `bayn_broker_source_projection_total` by `reason` for the exact
+  deployed source. Preserve fail-closed reconciliation for invalid, unsupported, unbound, conflicting, or gapped
+  events. Repair the responsible parser, binding, or session boundary; do not convert a fallback into fabricated
+  broker state or relax the gate to clear the ratio.
+- `BaynBrokerSourceProjectionLatencyHigh`: compare Restate projector queue time with PostgreSQL writer-fence spans and
+  database latency over the same completed-event window. The projector owns source evidence only and has no
+  TigerBeetle dependency. Remove the measured queue or database bottleneck; do not move money posting onto the
+  WebSocket path or claim a latency gain from a restarted or empty histogram.
+- `BaynBrokerSourceProjectionStalled`: inspect pending count, oldest age, and
+  `bayn_broker_source_projection_observation_success`. The query covers retained events from every source revision;
+  a zero or absent observation-success gauge means the backlog itself is unknown. Trace the exact immutable event into
+  its Restate projector invocation and first projection receipt, then repair or resume that owner. Do not delete the
+  event, forge a terminal receipt, or hide a retired-revision backlog.
 - `BaynExecutionWorkerObservationUnavailable`: the current worker count is **unknown**, not zero or healthy.
   Inspect the `bayn/bayn-execution-controller` RestateDeployment, its observed versus metadata generation, and the
   existing kube-state-metrics/Alloy path. All four scalar observations and scrape health must be less than 90 seconds
@@ -242,13 +304,18 @@ Confirm the current Restate registration's label selector before comparing worke
   `GET /v1/status`, then inspect Restate for a paused or retrying `BaynExecutionController/.../tick` invocation. Ready
   worker replicas do not prove durable execution progress. Restore the existing Restate invocation path; never create
   a replacement scheduler or bypass the PostgreSQL writer fence.
-  Native recovery retries retain their durable attempt budget and retry every thirty seconds. A newly deployed
+  Native recovery retains a bounded attempt budget per delivery and schedules another recovery window after thirty
+  seconds when those attempts fail. Its diagnostic window counter saturates at seven; reaching that value keeps
+  recovery scheduled with a new invocation-bound idempotency key and the original issuance time. This never renews
+  a trade admission deadline. A newly deployed
   source rotates the controller epoch through the existing activation hook. Do not carry an old multi-hour
   recovery timer into the new epoch.
 
-- `BaynExecutionWindowUnready`: inspect the current ACTIVE cycle, its immutable `submissionOpenAt`, and
-  `executionSession.condition`. From ten minutes before submission opens until its cutoff, readiness
-  requires the realized capital activation, durable execution authority with clear kill state, exact reconciliation
+- `BaynExecutionWindowUnready`: inspect `executionSession.condition` and the active cycle or the opening projected
+  from the controller's retained broker calendar. With a verified opening and no cycle, failed prerequisites can
+  alert from ten minutes before submission opens. If prerequisites are ready, allow the first observation and the
+  configured decision-lag budget before treating a missing cycle as unready. The window ends at submission cutoff.
+  Readiness requires the realized capital activation, durable execution authority with clear kill state, exact reconciliation
   covering the latest mutation, zero unresolved mutations, an account-bound/readable broker, and an active readable
   Restate controller with a matching plan and a durable completion. No snapshot binding is required before the first
   full observation. After warmup, unavailable signal inputs or inference also close readiness; input-window failures
@@ -289,6 +356,20 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynRuntimeDegraded`: inspect `operational`, all `dependencies` (including `cycleRunner`), `autonomousCycleLoop`,
   and the broker read/account-binding facts in `GET /v1/status`. Restore the failed dependency or the existing scoped
   loop; do not bypass OBSERVE or create a replacement scheduler.
+- `CASH_FEES_PENDING`: Alpaca's stream can report cash fees before REST provides the authoritative records.
+  When this is the only blocker, Bayn reports `cycle.condition=WAITING` and `executionSession.condition=BLOCKED`
+  without a cycle-failed or runtime-degraded page. A fresh broker cut with settled fees and exact reconciliation
+  are still required to resume submissions. The execution-window alert still checks readiness for a verified
+  submission window. If the wait persists, inspect the broker observation and the account activities; never
+  bypass the fee gate. A broker-snapshot wait is recorded as `outcome="pending"`, not a failure.
+- `BaynRepeatedEntryExpiry`: inspect the last ten minutes of durable cycle outcomes and their original deadlines.
+  This alert observes at least five changes to a replica's latest terminal timestamp while all sampled terminal
+  reasons remain `BLOCKED_UNUSED_ENTRY_EXPIRED`, within its current submission window and with fresh projection
+  telemetry. It does not depend on instantaneous readiness, so a newly armed cycle cannot hide repeated expiration.
+  The sampled transitions are not an exact cycle count or evidence of missed profitable trades. Check market-input
+  eligibility, admission work, provider completion and owner-resume latency separately, by source revision. A sampled
+  completed or no-trade result breaks the streak; missing or stale telemetry remains unknown. Preserve all freshness,
+  authority and risk gates rather than extending deadlines to silence the alert.
 - `BaynCycleStalled`: branch on `cycle.reason` in `GET /v1/status`. `submissionCutoffAt` remains a hard deadline for an
   ACTIVE cycle until its immutable decision is bound. A decision-bound ACTIVE cycle may continue broker recovery and
   reconciliation through `executionCloseAt`; an unbound ACTIVE cycle at the cutoff is a missed-submission incident.

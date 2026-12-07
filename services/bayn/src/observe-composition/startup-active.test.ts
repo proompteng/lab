@@ -5,7 +5,13 @@ import { makeStrategyProtocolHashResult, makeRuntimeProvenanceResult } from '../
 import { canonicalHashV1Result } from '../hash'
 import { makeJevDefinition } from '../jev/decision'
 import { decodeJevProtocol, defaultJevProtocolDocument } from '../jev/protocol'
-import type { StrategyRuntime } from '../strategy'
+import {
+  activeStrategyBehaviorHash,
+  activeStrategyName,
+  loadActiveStrategyProtocol,
+  makeJevStrategyRuntime,
+  type StrategyRuntime,
+} from '../strategy'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { prepareObserveStartup } from './startup'
 
@@ -13,19 +19,29 @@ const prepare = (strategy: StrategyRuntime) =>
   prepareObserveStartup({
     accountId: 'test-account',
     authorityGenerationHash: 'b'.repeat(64),
-    pollIntervalMs: 30_000,
     reconciliationIntervalMs: 30_000,
     reconciliationPassTimeoutMs: 30_000,
     strategy,
   })
 
-test('autonomous startup admits the exact source-selected model trade-plan identity', () => {
-  expect(fixtureRuntime.definition.parameters.schemaVersion).toBe('bayn.jev.protocol.v40')
-  const result = Result.getOrThrow(prepare(fixtureRuntime))
-  expect(result.strategyProtocolHash).toBe(
-    Result.getOrThrow(makeStrategyProtocolHashResult(fixtureRuntime.provenance.strategy)),
+test('autonomous startup admits the exact source-selected JEV active identity', () => {
+  const activePolicy = Result.getOrThrow(loadActiveStrategyProtocol())
+  expect(activePolicy.schemaVersion).toBe('bayn.jev.protocol.v44')
+  const provenance = Result.getOrThrow(
+    makeRuntimeProvenanceResult({
+      ...fixtureRuntime.provenance,
+      strategy: {
+        name: activeStrategyName,
+        behaviorHash: activeStrategyBehaviorHash,
+        parameterHash: Result.getOrThrow(canonicalHashV1Result(activePolicy)),
+        parameterSchemaVersion: activePolicy.schemaVersion,
+      },
+    }),
   )
-  expect(result.strategyProtocolHash).toBe('140d646d825c1f77d3c5e1f21c425680f64d99226d2c2aacca97f70b11675dcf')
+  const activeRuntime = makeJevStrategyRuntime(activePolicy, provenance)
+  const result = Result.getOrThrow(prepare(activeRuntime))
+  expect(result.strategyProtocolHash).toBe(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy)))
+  expect(result.strategyProtocolHash).toBe('a6b1d3f53ffefeb407e82c2821c7843f4ff0c952ff66ebf714d30aa24f6257f1')
 })
 
 test('rejects retired Jev protocols at the only active protocol boundary', () => {

@@ -17,8 +17,13 @@ import {
   type Order,
   type Position,
 } from '../execution/contracts'
+import { inspectPreparedMutation } from './mutation-lifecycle'
 import { legacyOrderV2SchemaVersion } from '../execution/legacy-wire'
-import { MutationEventType, type MutationEvent } from '../execution/mutations/model'
+import {
+  MutationEventType,
+  type ExpiredEntryCancellationAdmission,
+  type MutationEvent,
+} from '../execution/mutations/model'
 
 export const countOpenPositions = (positions: readonly Pick<Position, 'quantityAtoms'>[]): number =>
   positions.filter((position) => BigInt(position.quantityAtoms) !== 0n).length
@@ -133,18 +138,21 @@ export const decidePreparedMutationIntent = (
   latest: MutationEvent | undefined,
 ): Result.Result<PreparedMutationIntentDecision, PreparedMutationIntentDecisionFailure> => {
   if (intent.state === IntentState.Terminal) return Result.succeed({ _tag: 'SkipTerminal' })
-  if (latest === undefined) return Result.succeed({ _tag: 'Submit' })
-  switch (latest.eventType) {
-    case MutationEventType.SubmitAccepted:
-    case MutationEventType.RecoveryFound: {
-      if (latest.brokerOrderId === undefined) {
-        return Result.fail({
-          _tag: 'PreparedMutationIntentDecisionFailure',
-          intentId: intent.intentId,
-          eventType: latest.eventType,
-          message: 'accepted nonterminal submit lacks a durable broker order identity',
-        })
-      }
+  const recovery = decidePreparedMutationRecovery(intent, latest, undefined)
+  if (Result.isFailure(recovery)) return Result.fail(recovery.failure)
+  switch (recovery.success._tag) {
+    case 'NoRecovery':
+      return Result.succeed({ _tag: 'Submit' })
+    case 'Recover':
+      return Result.succeed({ _tag: 'Recover', eventType: recovery.success.event.eventType })
+    case 'ObservePending': {
+      const latest = recovery.success.event
+      if (latest.brokerOrderId === undefined)
+        return preparedMutationFailure(
+          intent,
+          'accepted nonterminal submit lacks a durable broker order identity',
+          latest,
+        )
       const representation = recordedOrderRequestBody(intent, latest.requestHash)
       if (Result.isFailure(representation)) {
         return Result.fail({
@@ -185,22 +193,6 @@ export const decidePreparedMutationIntent = (
         },
       })
     }
-    case MutationEventType.SubmitRejected:
-    case MutationEventType.SubmitDenied:
-      return Result.fail({
-        _tag: 'PreparedMutationIntentDecisionFailure',
-        intentId: intent.intentId,
-        eventType: latest.eventType,
-        message: 'terminal submit event does not match the nonterminal durable intent state',
-      })
-    case MutationEventType.SubmitStarted:
-    case MutationEventType.SubmitUnknown:
-    case MutationEventType.RecoveryNotFound:
-    case MutationEventType.RecoveryUnknown:
-    case MutationEventType.CancelStarted:
-    case MutationEventType.CancelAccepted:
-    case MutationEventType.CancelUnknown:
-      return Result.succeed({ _tag: 'Recover', eventType: latest.eventType })
   }
 }
 
@@ -447,76 +439,83 @@ export type PreparedMutationRecoveryDecision =
       readonly event: MutationEvent
     }
 
+const preparedMutationFailure = (
+  intent: Intent,
+  message: string,
+  event?: MutationEvent,
+): Result.Result<never, PreparedMutationIntentDecisionFailure> =>
+  Result.fail({
+    _tag: 'PreparedMutationIntentDecisionFailure',
+    intentId: intent.intentId,
+    ...(event === undefined ? {} : { eventType: event.eventType }),
+    message,
+  })
+
 export const decidePreparedMutationRecovery = (
   intent: Intent,
   latestSubmit: MutationEvent | undefined,
   latestCancel: MutationEvent | undefined,
 ): Result.Result<PreparedMutationRecoveryDecision, PreparedMutationIntentDecisionFailure> => {
-  if (latestCancel !== undefined) {
-    if (latestCancel.operation !== MutationOperation.Cancel) {
-      return Result.fail({
-        _tag: 'PreparedMutationIntentDecisionFailure',
-        intentId: intent.intentId,
-        eventType: latestCancel.eventType,
-        message: 'durable cancellation recovery read returned a non-cancel mutation',
-      })
-    }
-    return intent.state === IntentState.Terminal && latestCancel.eventType === MutationEventType.RecoveryFound
-      ? Result.succeed({ _tag: 'NoRecovery' })
-      : Result.succeed({ _tag: 'Recover', operation: MutationOperation.Cancel, event: latestCancel })
+  const phase = inspectPreparedMutation({
+    type: 'OBSERVE',
+    intentState: intent.state,
+    submit: latestSubmit,
+    cancel: latestCancel,
+  })
+  switch (phase) {
+    case 'NoRecovery':
+      return Result.succeed({ _tag: 'NoRecovery' })
+    case 'WrongCancelOperation':
+      return preparedMutationFailure(
+        intent,
+        'durable cancellation recovery read returned a non-cancel mutation',
+        latestCancel,
+      )
+    case 'WrongSubmitOperation':
+      return preparedMutationFailure(
+        intent,
+        'durable submit recovery read returned a non-submit mutation',
+        latestSubmit,
+      )
+    case 'ConflictingRejection':
+      return preparedMutationFailure(
+        intent,
+        'terminal submit event does not match the nonterminal durable intent state',
+        latestSubmit,
+      )
+    case 'UnidentifiedAccepted':
+      return preparedMutationFailure(
+        intent,
+        'accepted nonterminal submit lacks a durable broker order identity',
+        latestSubmit,
+      )
+    case 'RecoverCancel':
+      if (latestCancel !== undefined)
+        return Result.succeed({ _tag: 'Recover', operation: MutationOperation.Cancel, event: latestCancel })
+      break
+    case 'RecoverSubmit':
+      if (latestSubmit !== undefined)
+        return Result.succeed({ _tag: 'Recover', operation: MutationOperation.Submit, event: latestSubmit })
+      break
+    case 'ObservePending':
+      if (latestSubmit !== undefined) return Result.succeed({ _tag: 'ObservePending', event: latestSubmit })
+      break
   }
-  if (latestSubmit === undefined) return Result.succeed({ _tag: 'NoRecovery' })
-  if (latestSubmit.operation !== MutationOperation.Submit) {
-    return Result.fail({
-      _tag: 'PreparedMutationIntentDecisionFailure',
-      intentId: intent.intentId,
-      eventType: latestSubmit.eventType,
-      message: 'durable submit recovery read returned a non-submit mutation',
-    })
-  }
-  if (
-    intent.state === IntentState.Terminal &&
-    (latestSubmit.eventType === MutationEventType.SubmitAccepted ||
-      latestSubmit.eventType === MutationEventType.SubmitRejected ||
-      latestSubmit.eventType === MutationEventType.SubmitDenied ||
-      latestSubmit.eventType === MutationEventType.RecoveryFound)
-  ) {
-    return Result.succeed({ _tag: 'NoRecovery' })
-  }
-  if (
-    intent.state !== IntentState.Terminal &&
-    (latestSubmit.eventType === MutationEventType.SubmitRejected ||
-      latestSubmit.eventType === MutationEventType.SubmitDenied)
-  ) {
-    return Result.fail({
-      _tag: 'PreparedMutationIntentDecisionFailure',
-      intentId: intent.intentId,
-      eventType: latestSubmit.eventType,
-      message: 'terminal submit event does not match the nonterminal durable intent state',
-    })
-  }
-  if (
-    intent.state !== IntentState.Terminal &&
-    (latestSubmit.eventType === MutationEventType.SubmitAccepted ||
-      latestSubmit.eventType === MutationEventType.RecoveryFound)
-  ) {
-    return latestSubmit.brokerOrderId === undefined
-      ? Result.fail({
-          _tag: 'PreparedMutationIntentDecisionFailure',
-          intentId: intent.intentId,
-          eventType: latestSubmit.eventType,
-          message: 'accepted nonterminal submit lacks a durable broker order identity',
-        })
-      : Result.succeed({ _tag: 'ObservePending', event: latestSubmit })
-  }
-  return Result.succeed({ _tag: 'Recover', operation: MutationOperation.Submit, event: latestSubmit })
+  return preparedMutationFailure(intent, 'prepared mutation recovery did not select durable evidence')
 }
 
 export type PreparedMutationCycleStep =
   | { readonly _tag: 'RunCycle' }
   | {
       readonly _tag: 'Execute'
-      readonly action: 'CANCEL' | 'RECOVER_SUBMIT' | 'RECOVER_CANCEL'
+      readonly action: 'CANCEL'
+      readonly intentId: string
+      readonly observedAt: string
+      readonly cancellationAdmission?: ExpiredEntryCancellationAdmission
+    }
+  | {
+      readonly _tag: 'Execute'
+      readonly action: 'RECOVER_SUBMIT' | 'RECOVER_CANCEL'
       readonly intentId: string
       readonly observedAt: string
     }
@@ -568,14 +567,12 @@ export type MutationIntentSettlementDecision =
     }
 
 export const decideMutationIntentSettlement = (eventType: MutationEventType): MutationIntentSettlementDecision => {
-  switch (eventType) {
-    case MutationEventType.SubmitAccepted:
-    case MutationEventType.CancelAccepted:
-    case MutationEventType.RecoveryFound:
+  switch (inspectPreparedMutation({ type: 'SETTLE', eventType })) {
+    case 'Accepted':
       return { _tag: 'Settled', outcome: 'accepted' }
-    case MutationEventType.SubmitRejected:
+    case 'Rejected':
       return { _tag: 'Settled', outcome: 'rejected' }
-    case MutationEventType.SubmitDenied:
+    case 'Denied':
       return { _tag: 'Settled', outcome: 'denied' }
     default:
       return { _tag: 'Unresolved', eventType }
@@ -587,6 +584,7 @@ export interface MutationIntentExecutionResult {
   readonly consistencyDelayMs: number
   readonly operation: MutationOperation
   readonly mutationAdvanced: boolean
+  readonly denialReason?: import('../execution/submission-denial').SubmissionDenialReason
 }
 
 export const mutationIntentReconciliationDelayMs = (result: MutationIntentExecutionResult): number =>

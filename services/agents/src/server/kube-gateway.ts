@@ -34,10 +34,9 @@ type KubeGatewayClientService = {
   client: KubernetesClient
 }
 
-export class KubeGatewayClient extends Context.Tag('KubeGatewayClient')<
-  KubeGatewayClient,
-  KubeGatewayClientService
->() {}
+export class KubeGatewayClient extends Context.Service<KubeGatewayClient, KubeGatewayClientService>()(
+  'KubeGatewayClient',
+) {}
 
 export const KubeGatewayClientLive = (client: KubernetesClient) => Layer.succeed(KubeGatewayClient, { client })
 
@@ -290,11 +289,11 @@ const runKubeGatewayEffect = <T>(
   client: KubernetesClient,
   effect: Effect.Effect<T, KubeGatewayEffectError, KubeGatewayClient>,
 ) =>
-  Effect.runPromise(effect.pipe(Effect.provide(KubeGatewayClientLive(client)), Effect.either)).then((result) => {
-    if (result._tag === 'Left') {
-      throw toKubeGatewayError(result.left)
+  Effect.runPromise(effect.pipe(Effect.provide(KubeGatewayClientLive(client)), Effect.result)).then((result) => {
+    if (result._tag === 'Failure') {
+      throw toKubeGatewayError(result.failure)
     }
-    return result.right
+    return result.success
   })
 
 const clientListEffect = (resource: string, namespace: string, labelSelector: string | undefined, context: string) =>
@@ -375,7 +374,11 @@ const listJobsEffect = (namespace: string, labelSelector?: string) =>
 
 const isNotFoundError = (error: unknown) => {
   const message = normalizeMessage(error).toLowerCase()
-  return message.includes('notfound') || message.includes('not found')
+  return (
+    message.includes('notfound') ||
+    message.includes('not found') ||
+    message.includes('could not find the requested resource')
+  )
 }
 
 const getLeaseEffect = (namespace: string, name: string) =>
@@ -385,7 +388,7 @@ const getLeaseEffect = (namespace: string, name: string) =>
       try: () => service.client.get('lease', name, namespace) as Promise<V1Lease | null>,
       catch: (cause) => cause,
     }).pipe(
-      Effect.catchAll((cause) =>
+      Effect.catch((cause) =>
         isNotFoundError(cause)
           ? Effect.succeed(null)
           : Effect.fail(new KubeGatewayTransportError({ context: 'kube lease get failed', cause })),
@@ -567,16 +570,18 @@ export const createKubeGateway = (client: KubernetesClient = createKubernetesCli
     wrapTransport('kube lease replace failed', async () => {
       return (await client.apply(withLeaseNamespace(namespace, lease) as unknown as Record<string, unknown>)) as V1Lease
     }),
-  probeNamespacedResource: async (resource, namespace) => {
-    try {
-      await client.list(resource, namespace)
-      return 'ok'
-    } catch (error) {
-      const message = normalizeMessage(error).toLowerCase()
-      if (isForbiddenMessage(message)) return 'forbidden'
-      return 'missing'
-    }
-  },
+  probeNamespacedResource: async (resource, namespace) =>
+    wrapTransport(`kube resource probe failed for ${resource} in ${namespace}`, async () => {
+      try {
+        await client.list(resource, namespace)
+        return 'ok'
+      } catch (error) {
+        const message = normalizeMessage(error).toLowerCase()
+        if (isForbiddenMessage(message)) return 'forbidden'
+        if (isNotFoundError(error)) return 'missing'
+        throw error
+      }
+    }),
   serviceExists: async (namespace, name) =>
     wrapTransport('kube service get failed', async () => {
       const service = await client.get('service', name, namespace)

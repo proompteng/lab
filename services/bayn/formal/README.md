@@ -11,9 +11,10 @@ bun run --filter @proompteng/bayn verify:formal
 bun run --filter @proompteng/bayn verify:tla
 ```
 
-The Lean command requires Linux, the pinned Lean toolchain, Bun, Git, installed workspace dependencies, and working `bubblewrap`
-sandboxing. On macOS, use a Linux VM or container. Missing tools, a different Lean version, build failures, checker
-rejections, and conformance failures return a nonzero exit code. The command builds the model and sets
+The Lean command requires Linux, the pinned Lean toolchain, Bun, Git, installed workspace dependencies, `findmnt`
+from util-linux, and working `bubblewrap` sandboxing. On macOS, use a Linux VM or container. Missing tools, a
+different Lean version, build failures, checker rejections, and conformance failures return a nonzero exit code.
+The command builds the model and sets
 `BAYN_FORMAL_EXECUTABLE` itself, so a missing environment variable cannot skip conformance. Ordinary `bun test` skips
 this suite without that variable and is not a substitute for `verify:formal`.
 
@@ -22,18 +23,18 @@ test discovery. The database tests share a small `src/system-assessment/formal-m
 it runs only when formal CI supplies the built executable. The image source still excludes `formal/`. Run `bun run --filter @proompteng/bayn test` for service tests. Formal-only PRs run the formal jobs;
 service, migration and relevant dependency changes also run them. Deployment/config-only PRs retain their service
 checks without rebuilding the proof environment. Exact-revision runtime publication still requires both Lean and TLC.
-Changes confined to `formal/` do not publish an image or reactivate the controller. PostgreSQL's normal matrix owns
-its full suites; the formal job selects the tests that actually exercise the Lean/database boundary.
+Changes confined to `formal/` do not publish an image or reactivate the controller. The PostgreSQL matrix and inference
+ledger group each own distinct full suites; the formal job selects the tests that exercise the Lean/database boundary.
 
 The TLA+ command also runs on macOS with Java 21 and curl. It checks safety and conditional liveness with pinned,
 checksum-verified TLC, verifies deliberate faults are detected, and compares every checked state with production
 TypeScript. Both commands are mandatory in formal CI and before exact-revision image publication. Neither checker
 runs in the trading runtime. See the [TLA+ model boundaries and assumptions](tla/README.md#bounds-assumptions-and-limits).
 
-The command runs `lake -q build`, `bash check.sh`, and the production conformance suite. The formal CI workflow also
-runs the PostgreSQL handoff, recovery, and assessment suites against its isolated database. `check.sh` builds every
-tracked model module in a sandbox, including roots outside the default target graph, and passes the retained export
-to pinned `lake check --from-export ... --paranoid`.
+`check.sh` verifies the source and toolchain mounts are read-only inside the build sandbox, then builds the executable
+and every tracked model module, including roots outside the default target graph. It passes the retained export to
+pinned `lake check --from-export ... --paranoid` before the production conformance suite runs. Formal CI also runs the
+PostgreSQL handoff, recovery, and assessment suites against its isolated database.
 Every tracked model module is included. `Export.lean` selects every logical declaration by its defining module, including
 private declarations and namespaces outside `Bayn`. The pinned exporter includes their complete transitive dependencies.
 Compiler-generated unsafe or partial implementations are recorded separately; their total logical definitions remain
@@ -59,6 +60,40 @@ soundness or replace checks of Bayn's own proof export with the pinned toolchain
 
 ## Registered evaluation windows
 
+### Reconciliation identity and guarded recovery
+
+`ReconciliationRecovery.lean` distinguishes an identical representation of one verified protection child from two
+broker orders sharing a client identity. `sameProtectionObservation` compares every retained order field, including
+economic amounts, lifecycle fields and client identity. Only the read observation timestamp and an omitted parent
+identity are representation metadata. An explicit different parent or any other conflicting field rejects the overlap.
+The nested observation remains authoritative; canonicalization does not discard a distinct order or fill.
+
+Executable correspondence in `conformance/reconciliation.test.ts` supplies losslessly encoded decoded order fields,
+not a TypeScript match flag, to Lean. It invokes production `normalizeSnapshot` on matching and conflicting standalone
+child observations and on an actual client-ID collision. Successful cases must retain the entire original normalized
+snapshot. Protection-group verification, complete broker pagination, unique parent membership, ingestion idempotency
+and authentic provider evidence remain separate production obligations and regression-test boundaries.
+
+The same module specifies a **narrow recovery contract**, not an executable refinement of PostgreSQL recovery. It
+requires a confirmed durable incomplete-pass restriction, the same account/identity and expected authority version,
+an exact reconciliation with equal hashes and no discrepancies, evidence after restriction and settlement, and zero
+unresolved positions, orders, mutations or intents. Its successful transition clears only to OBSERVE and advances one
+version. Theorems reject stale pre-restriction evidence, stale owners, unconfirmed containment and unresolved mutations;
+a reachable valid example prevents the contract from being unsatisfiable. The corresponding implementation boundaries
+are `broker-containment.ts`, `blocked-generation-recovery.ts`, `observe-authority.ts`, and the settled-account database
+guards. Their I/O, all legacy recovery paths, reason allowlists and atomic transactions are **not** proved by this model.
+
+Here "after" establishes causal timestamp ordering, not a maximum evidence age or a lease-duration guarantee. PAPER
+activation, risk, lease and final mutation-admission checks remain separate and unchanged. A failed containment write
+does not prove a durable kill; killed authority does not prevent a previously routed broker order from filling.
+
+`repaired_settled_evidence_permits_observe_step` proves that a guarded step is possible when its inputs satisfy the
+contract. It does not prove eventual recovery. Such a temporal property additionally needs eventually stable complete
+and unambiguous broker evidence, successful persistence, settled account state, stable authority ownership and fair
+scheduling of enabled reconciliation/recovery work. Persistent genuine identity collisions or unknown mutations may
+remain safely blocked forever. No deadline, 99.9% availability, broker authenticity or profitable trading result follows
+from these theorems.
+
 `ControllerTiming.lean` models `kafkaHandoffReadiness` and the activation wait in
 `composition/native-execution-runtime.ts`. Its theorems require ready, nonfailed history before handoff, reject an
 expired original bootstrap clock and give failure precedence over a stale ready flag. Executable conformance covers
@@ -66,8 +101,11 @@ the exact deadline, retry, missing-clock, failed and ready cases. HTTP/2 transpo
 both physical workers' startup checks and continued broker delegation during warmup and subsequent source recovery.
 
 Assessment and replay use the nonempty calendar chosen before the first open. There is no fixed session or activity
-quota. `Bootstrap.lean` and `Qualification.lean` retain earlier numerical and qualification semantics for immutable
-history, including the negative-expectancy counterexample that disproves a bootstrap coverage claim.
+quota. `Bootstrap.lean` retains earlier numerical semantics for immutable history, including the
+negative-expectancy counterexample that disproves a bootstrap coverage claim. `Registration.lean` contains only
+tariff, frozen-control, and risk-registration invariants that map to production admission. The disconnected umbrella
+qualification predicate was deleted; current qualification is modeled from session facts in
+`ConditionalConfidence.lean`.
 
 `ConditionalConfidence.lean` independently validates registered supports, distinct policy identities, the complete
 matched session calendar, observed support membership and the attempt index before calculating candidate and paired
@@ -88,6 +126,8 @@ explicit evidence assumptions, checked against actual runtime records during the
 `BaynProbability.lean` is a separate default proof-library target, outside `bayn-model` and the trading runtime. It uses
 the pinned Mathlib conditional sub-Gaussian theorem to prove the tail bound, connects the rounded radius to registered
 alpha using `executable_radius_covers_registered_expected_profit` with the actual integer radius, proves paired support without independence and telescopes the familywise allocation across attempts. The
+separate `zero_width_point_support_has_no_strict_lower_bound_failure` theorem derives a zero chance of a strict
+lower-bound failure when each session return equals its registered value almost surely. The
 causal filtration, deterministic conditional session means, MGF/support and provider authenticity are explicit assessment assumptions. No theorem
 infers those market assumptions from the observed data or establishes future returns. `lake check` checks all default
 targets, including this proof library, through the existing pinned independent checkers.
@@ -132,7 +172,7 @@ boundaries; it does not replace the complete registered matched-control stress a
 
 ## Frozen deployed control
 
-`Qualification.lean` models all six frozen commitments: strategy, parameters, protocol, execution model, prompts,
+`Registration.lean` models all six frozen commitments: strategy, parameters, protocol, execution model, prompts,
 and continuation/exits. `deployed_control_admission_preserves_every_identity` requires every identity to match;
 changing any component rejects admission. Conformance exercises all 64 changed/unchanged combinations through
 `validateSystemRegistration`, including the one admitted unchanged registration.
@@ -160,16 +200,13 @@ TypeScript implementation of the model.
 | `Economics.lean`                                  | `src/operating-costs.ts` and `src/system-assessment/economics.ts`                                                                                   | `profit_conservation`, `qualification_conservative`, `invoice_replaces_tariff`, `account_paid_operating_cost_is_deducted_once`, `binary_edge_break_even`; executable comparison of signed economics and probability-weighted expectancy.                                                                                                                                                                                                                                                                                                            |
 | `Reliability.lean`                                | `src/system-assessment/reliability.ts`                                                                                                              | `reliability_error_budget`, `no_empty_perfect_reliability`, `small_populations_allow_no_failures`, `late_completion_is_failure`; executable comparison of the exact integer fraction. Schedule construction and source completeness are separate obligations.                                                                                                                                                                                                                                                                                       |
 | `Bootstrap.lean` (retained)                       | `src/jev/acceptance.ts`                                                                                                                             | `sampled_indices_in_range`, `sample_has_registered_length`, `session_sample_indices_in_range`, `odd_window_has_exactly_registered_sessions`, `paired_samples_use_shared_indices`; executable comparison of registered seeds, block lengths and replicate budgets over the complete window, exact percentile bounds and claim/attempt-adjusted tails.                                                                                                                                                                                                |
-| `Qualification.lean` (retained)                   | `src/system-assessment/assessment.ts`                                                                                                               | `missing_evidence_cannot_qualify`, `safety_has_no_error_budget`, `losing_control_cannot_replace_absolute_profit`, `qualification_is_reachable`; complete synthetic success and rejected evidence, safety and reliability cases.                                                                                                                                                                                                                                                                                                                     |
+| `Registration.lean`                               | `src/system-assessment/policy.ts` and frozen-control admission                                                                                      | Tariff coverage, exact frozen-control identity, and approved risk/account bindings. It intentionally has no aggregate profitability predicate.                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `ConditionalConfidence.lean`                      | `src/system-assessment/conditional-confidence.ts` and `economic-qualification.ts`                                                                   | Exact integer logarithm, square root, radius and lower-bound conformance; current qualification, missing evidence, reliability and zero-safety gates, including a reachable one-session case.                                                                                                                                                                                                                                                                                                                                                       |
 | `BaynProbability.lean`                            | Registered statistical assumptions and exact confidence output                                                                                      | Conditional process and registered expected-profit tail bounds, paired support, outward rounding and familywise attempt allocation. Exact finite-sample enumeration and the common-shock counterexample exercise the stated assumptions.                                                                                                                                                                                                                                                                                                            |
 | `Execution.lean` numeric and controller functions | `src/strategy/execution-model/fixed-point.ts`, `src/broker/alpaca/cash-reporting.ts`, `src/execution/order-terms.ts`, `src/execution/controller.ts` | Quantity rounding and cash conservation; stale epoch and foreign worker rejection; executable comparison of actual sizing, signed cash rounding, order terms and controller tick decisions.                                                                                                                                                                                                                                                                                                                                                         |
 | `Execution.lean` timing                           | `src/system-assessment/realism.ts`                                                                                                                  | `supported_routing_follows_durable_decision`, `waiting_in_guard_cannot_hide_stale_quote`, `expired_admission_cannot_route`, `execution_timing_has_reachable_success`; executable comparison of persistence, guard, dispatch, quote, admission and fill boundaries.                                                                                                                                                                                                                                                                                  |
 | `Mutations.lean`                                  | `src/execution/mutations/decisions.ts`                                                                                                              | Every mutation transition is compared against `allowsOutcomeEvent`. `uncertain_submission_accepts_only_recovery` and `uncertain_cancellation_accepts_only_recovery` constrain uncertainty. `outcome_replay_preserves_all_evidence` and `outcome_replay_cannot_change_dispatch` correspond to `sameMutationOutcome`, including omitted routing and a null dispatch time.                                                                                                                                                                             |
 | `DecisionWork.lean`                               | `src/jev/observation-query.ts`, `src/system-assessment/schedule.ts`, `src/system-assessment/decision-work.ts`                                       | `signal_window_precedes_availability`, `first_signal_uses_completed_session_data`, `scheduled_windows_are_exact`, and `different_windows_cannot_share_a_due_time` cover the native schedule. `expired_hold_cannot_count`, `hold_is_visible_before_expiry`, and `hold_completion_is_reachable` cover hold completion timing. Executable conformance compares actual schedules, source windows, and hold timing. PostgreSQL tests cover committed visibility, account/controller identity, retained hold reproduction, and immutable first witnesses. |
-
-The qualification example is deliberately synthetic. It establishes that the predicate is satisfiable; it is not an
-assessment of Bayn's prospective trading performance.
 
 `DecisionPersistence.lean` maps to `src/system-assessment/decision-admissions.ts`, the admission trigger in migration
 159, and independent mutation admission in `src/execution/mutations/postgres/start.ts`. An immutable PostgreSQL
@@ -198,7 +235,7 @@ when the risk expires during persistence, preserving authority and retained infe
 the original cycle deadline and propagate rollback failures, defects and interruption. The model assumes PostgreSQL
 reports its actual clock and rolls back a failed transaction; these integration tests exercise those assumptions.
 
-`registeredRiskPreserved` in `Qualification.lean` maps to risk admission in `policy.ts`.
+`registeredRiskPreserved` in `Registration.lean` maps to risk admission in `policy.ts`.
 `admitted_risk_preserves_material_and_account` binds the normalized policy and account hashes;
 `unapproved_risk_cannot_register` requires membership in the source-approved policy identities.
 The production factory supplies the approved identities for the account and universe; its existing PAPER and
@@ -324,15 +361,14 @@ an active, unbound cycle inside its original unused-entry window; `expired_infer
 rejects a retry at or after that deadline. The reachable example admits a fresh retry and rejects the exact expiry.
 Another 1,680 executable comparisons cover waiting classification, cycle state, bindings, open time, and expiry.
 The native controller regression retains the captured late-commit work durations through scheduling and restart:
-the ordinary idle delay misses the entry deadline, while the prompt continuation fits it without changing that deadline.
+a thirty-second delay misses the entry deadline, while the prompt continuation fits it without changing that deadline.
 These proofs do not guarantee storage or provider latency; a retried response still has to pass the existing checks.
 
-`pending_inputs_retry_retains_original_admission` maps the query-bound `SNAPSHOT_UNAVAILABLE` continuation in the
-same function. It bounds each recheck by one second, the ordinary cadence and the remaining original admission;
-`pending_inputs_cannot_retry_after_original_deadline` excludes an expired lease. Another 3,360 executable comparisons
-cover the query marker, states, bindings, clocks and two ordinary cadences. A missing query does not accelerate an
-unclassified outage. The post-pass projection health check still replaces this hint with the source failure's backoff.
-Pending inputs remain operationally incomplete; neither waiting nor a timely recheck establishes a valid decision.
+`missing_source_boundary_never_polls` maps source waits without a known future `availableAt` in the same function.
+Missing initial inputs, later unconsumed inputs, consumed windows and unavailable sources await their stream rather
+than scheduling ordinary retries. Another 6,720 executable comparisons retain the query markers, states, bindings,
+original clocks and two delay bounds. The separate original admission-expiry deadline remains enforced.
+Pending inputs remain operationally incomplete; neither waiting nor a timely wake establishes a valid decision.
 The recovery driver publishes the absolute wake instant with the delay. Its composition regression exercises the
 real driver; native controller tests retain that instant across persistence work and projected replay, so durable
 publication cannot restart the source wait from a later clock.
@@ -368,10 +404,12 @@ and discard after mutation, bound cycles and failures. Reuse never changes final
 `source_window_wake_preserves_original_admission` covers a committed, source-excluded window with a known next
 signal time. `evaluateJevObservationFromSnapshot` retains the source failure and supplies that time from the consumed
 window and protocol. The recovery driver can wake early only while the entry is active, unbound, and within its
-original lease. The wake equals the supplied future time and precedes both the original expiry and ordinary poll.
+original lease. The wake equals the supplied future time and precedes both the original expiry and supplied delay bound.
 `source_window_cannot_wake_at_original_expiry` rejects the exact expiry. The reachable example retains the observed
-4,471 ms wait with 26,136 ms left on the original lease; the ordinary 30-second delay would miss it. Source failures
-without a known next time keep their existing backoff, and a committed window cannot be reevaluated.
+4,471 ms wait with 26,136 ms left on the original lease; a 30-second delay would miss it.
+`source_window_wake_requires_a_known_boundary` and `source_window_wake_precedes_original_expiry` make the known clock
+and strict original expiry requirements explicit. Source failures without a known next time await stream evidence,
+and a committed window cannot be reevaluated.
 
 Conformance covers 25 state transitions, 840 lifecycle/time cases, 1,494 binding cases and 1,296 completion-document
 cases. It includes absent, duplicate and changed retained documents, selected versus fallback snapshots, both decision
@@ -611,7 +649,8 @@ Statistical bounds remain conditional on the registered sampling and market assu
 identity; source capture and provenance checks must establish which actual evidence the model receives. Neither a
 successful build nor independent kernel acceptance grants capital authority or establishes profitability.
 
-`TradingScope.lean` maps to `src/execution/trading-scope.ts`, enforced by the physical broker mutation guard.
+`TradingScope.lean` maps to the entry policy in `src/execution/trading-scope.ts` and the submission gate in
+`src/execution/mutation-authority.ts`, enforced by the physical broker mutation guard.
 It proves crypto entries and crypto buys fail the current market scope while equity orders retain scope eligibility.
 Crypto sells still require every existing capital, ownership and risk check; scope eligibility is not execution authority.
 Executable conformance covers both markets and sides, and broker regressions verify zero crypto-buy transmissions.
@@ -627,3 +666,39 @@ six safety classes, proves missing evidence and known violations cannot pass, an
 Executable conformance covers every omitted class and each check status. PostgreSQL integration exercises the
 journals in real admission transactions, including concurrent authority writes, rollback, append-only rejection and
 historical receipt replay. These proofs do not authenticate provider receipts; that assumption is recorded in each audit.
+
+## Sequential statistics, multiplicative compounding, active strategies and meta-allocation
+
+- **Signed equity-short parity** (`Valuation.lean`, `NativeOrders.lean`, `ProtectionIntents.lean`, `Execution.lean`):
+  Extended valuation, protection terms, order groups, and conditional pricing realism to cover equity shorts using
+  ask-quoted ceiling liabilities (`signedMarkedValue`), BUY exit legs, and `EquityShortBracket`/`EquityShortOco` /
+  `EquityShortStopLimit` tags while explicitly forbidding short crypto positions (`short_crypto_cannot_be_marked`).
+- **Anytime-valid sequential statistics and FDR control** (`Bayn/SequentialConfidence.lean`, `BaynProbability.lean`,
+  `src/system-assessment/sequential-confidence.ts`, `conformance/sequential-confidence.test.ts`):
+  Proves conservative directed floor/ceil return quantization (`directed_quantization_sandwiches_exact`), integer-floor
+  supermartingale preservation (`step_e_value_conservative`, `discretized_e_process_dominated_by_continuous`), single-step
+  betting supermartingales (`betting_wealth_step_condExp_le`), Ville's anytime-valid inequality (`ville_anytime_valid_type_i_bound`),
+  global-filtration stopped e-value validity (`stopped_supermartingale_valid_e_value`), first-selection witness cumulative
+  Wang–Ramdas e-BH FDR control (`e_bh_fdr_control`, `first_selection_witness_fdr`), recursive cohort alpha-budget FDR
+  (`cohort_cumulative_fdp_le_sum`), convex e-value mixtures (`e_value_convex_mixture_valid`), Ramdas–Wang peak adjustment
+  (`adjusted_peak_squared_bound`), per-witness `W0` scale-invariant normalized e-BH (`e_bh_normalized_witness_scale_invariant`),
+  and heavy-tail rational Catoni e-factors (`catoni_rational_factor_condExp_le`).
+  Raw diagnostic peaks are separated by type from validated normalized `{ wealth, initialWealth }` selector e-values;
+  Page-CUSUM decay tracking provides an e-detector ARL guarantee rather than a lifetime Type-I error bound.
+- **Multiplicative compounding kernel and active strategy invariants** (`Bayn/CompoundingKernel.lean`,
+  `Bayn/ActiveStrategies.lean`, `BaynProbability.lean`, `src/compounding/kernel.ts`, `conformance/compounding.test.ts`):
+  Proves exact integer CPPI drawdown-barrier survival (`cppi_drawdown_barrier_guarantees_survival`,
+  `cppi_net_cost_reserved_survival`), quadratic Kelly optimality / half-Kelly efficiency / overbetting destruction,
+  certified cubic remainder log-growth bounds (`log_one_plus_quadratic_lower_bound`), capacity drag monotonicity,
+  marginal log-growth orthogonality, `etf-noise-area` breakout mutual exclusion / exact collar bounds / price-dependent
+  inward Alpaca tick-quantized stop-limit collar bounds across both sides of `$1.00`
+  (`noise_area_short_alpaca_quantized_collar_bounds`, `noise_area_long_alpaca_quantized_collar_bounds` — explicitly
+  recording that production inward tick rounding strictly enforces `maxCollarBps` while permitting `< 1` actual limit
+  tick underrun below `minCollarBps`, e.g., `49.0244 bps` on the `$103.49 / $1 ATR` fill) / budget conservation,
+  `macro-etf-core` deadband and SHY residual carry, and `protection-close-basis` signed exposure reduction without sign flip.
+- **Two-tier water-filling meta-allocator** (`Bayn/MetaAllocator.lean`, `src/compounding/meta-allocator.ts`,
+  `conformance/compounding.test.ts`):
+  Proves global capital conservation (`meta_allocation_conserves_capital`), portfolio-wide aggregate experiment budgeting
+  (`experiment_allocation_respects_aggregate_budget`), kill/decay zeroing, per-sleeve caps, iterative water-filling
+  without capital stranding, and log-gradient score floors. All outputs are strictly advisory sizing evidence and never
+  grant broker or live capital authority.

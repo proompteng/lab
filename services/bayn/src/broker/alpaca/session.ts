@@ -58,6 +58,7 @@ const acquisitionStage = (cause: BrokerReadError | BrokerAccountPreflightError):
     case 'order-by-client-id':
     case 'fill-activities':
     case 'fee-activities':
+    case 'non-trade-activities':
     case 'asset-by-symbol':
     case 'market-calendar':
       return BrokerSessionAcquisitionStage.ReadSurface
@@ -157,6 +158,9 @@ export const cachedLayer = (
     Effect.map(BrokerSession, (value) => value.read),
   ).pipe(Layer.provideMerge(session))
 }
+
+export const projectedReadLayer = (connection: BrokerConnection) =>
+  Layer.effect(BrokerRead, make(connection).pipe(Effect.flatMap(makeProjectedBrokerRead)))
 
 export const mapHttpAcquisitionError = (
   connection: BrokerConnection,

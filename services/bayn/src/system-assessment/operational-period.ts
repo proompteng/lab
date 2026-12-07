@@ -7,16 +7,23 @@ import { JevResearchPolicy } from '../jev/acceptance'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import {
   JevProtocolSchema,
+  RetainedJevProtocolV37Schema,
   RetainedVisualJevProtocolSchema,
   defaultJevProtocolDocument,
   retainedJevProtocolV38Document,
   retainedJevProtocolV39Document,
+  retainedJevProtocolV40Document,
+  retainedJevProtocolV41Document,
+  retainedJevProtocolV42Document,
+  retainedJevProtocolV43Document,
+  retainedJevProtocolV37ParameterHash,
   jevBehaviorHash,
 } from '../jev/protocol'
 import { qualificationDeadlines } from './configuration'
 import { SystemAssessmentError } from './economics'
 import { PolicyDefinitionSchema, scheduledEvaluationFields, validateRegisteredPolicyIdentity } from './policy'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { executionControllerPlanHash } from '../execution/controller-plan'
 
 export const operationalReliabilityPolicy = {
   schemaVersion: 'bayn.operational-reliability-policy.v1',
@@ -73,17 +80,29 @@ export const verifyStoredOperationalRegistration = (input: unknown) =>
     const runtime = registration.obligations.configuration
     if (
       !Schema.is(JevProtocolSchema)(runtime.protocol) &&
+      !Schema.is(RetainedJevProtocolV37Schema)(runtime.protocol) &&
       !Schema.is(RetainedVisualJevProtocolSchema)(runtime.protocol)
     )
       return yield* invalid('Operational registration requires a recognized native protocol')
     const parameterHash = yield* canonicalHashV1Result(runtime.protocol)
-    const expectedParameterHash = yield* canonicalHashV1Result(
-      runtime.protocol.schemaVersion === 'bayn.jev.protocol.v40'
-        ? defaultJevProtocolDocument
-        : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v39'
-          ? retainedJevProtocolV39Document
-          : retainedJevProtocolV38Document,
-    )
+    const expectedParameterHash =
+      runtime.protocol.schemaVersion === 'bayn.jev.protocol.v37'
+        ? retainedJevProtocolV37ParameterHash
+        : yield* canonicalHashV1Result(
+            runtime.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+              ? defaultJevProtocolDocument
+              : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v43'
+                ? retainedJevProtocolV43Document
+                : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v42'
+                  ? retainedJevProtocolV42Document
+                  : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v41'
+                    ? retainedJevProtocolV41Document
+                    : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v40'
+                      ? retainedJevProtocolV40Document
+                      : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v39'
+                        ? retainedJevProtocolV39Document
+                        : retainedJevProtocolV38Document,
+          )
     const protocolHash = yield* makeStrategyProtocolHashResult({
       name: 'jev',
       behaviorHash: jevBehaviorHash,
@@ -145,6 +164,13 @@ export const verifyStoredOperationalRegistration = (input: unknown) =>
 /** New periods may only bind the currently executable native protocol. */
 export const validateOperationalRegistration = (input: unknown) =>
   verifyStoredOperationalRegistration(input).pipe(
+    Result.flatMap((verified) => {
+      const runtime = verified.registration.obligations.configuration
+      return runtime.controllerPlanHash === executionControllerPlanHash &&
+        runtime.schemaVersion !== 'bayn.qualification-runtime.v2'
+        ? Result.fail(new SystemAssessmentError({ message: 'Streaming controller requires the streaming runtime' }))
+        : Result.succeed(verified)
+    }),
     Result.flatMap((verified) =>
       Schema.is(JevProtocolSchema)(verified.registration.obligations.configuration.protocol)
         ? Result.succeed(verified)

@@ -1,11 +1,14 @@
-import { equityMarketProfile, cryptoMarketProfile } from '../jev/markets'
+import { DecisionConstructionLive } from '../decision-construction'
+import { currentEquityMarketProfile as equityMarketProfile, cryptoMarketProfile } from '../jev/markets'
 
 import type { MarketSources } from '../market-data/streaming/raw-events'
 import { ValkeyCacheLive } from '../valkey-cache'
 import { BrokerObservationsLive } from '../db/broker-observations'
 import { brokerSnapshotCacheConfig } from '../broker/alpaca/snapshot-cache'
 import { CandidateObservationStoreLive } from '../db/candidate-observation-postgres'
+import { NativeAlphaBaselinePreparationLive } from '../db/alpha-baseline-preparation-postgres'
 import { JevBatchStoreLive } from '../db/jev-batch-postgres'
+import { JevInferenceWorkStoreLive } from '../db/jev-inference-work-postgres'
 import { JevPositionStoreLive } from '../db/jev-position-postgres'
 import { JevEvaluationStoreLive } from '../db/jev-evaluation-postgres'
 import { EntryInferenceJournalLive } from '../db/entry-inference-postgres'
@@ -14,14 +17,14 @@ import { JevFailure } from '../jev/contract'
 import { JevHttpClientLive } from '../jev/http'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 
+import { ClickhouseClient } from '@effect/sql-clickhouse'
 import { NodeHttpClient, NodeServices } from '@effect/platform-node'
-import { Effect, Layer } from 'effect'
+import { Effect, Layer, Redacted, type Context } from 'effect'
+import { ClickhouseTrailingBaselineLive } from '../market-data/intraday/trailing-baseline'
 
 import type { ApplicationIdentity, ApplicationPlan } from '../app'
 import { AlpacaBrokerResourcesLive } from '../broker/alpaca/composition'
-import { live as BrokerReadOnlyResourcesLive } from '../broker/alpaca/session'
 import type { LoadedRuntimeConfig } from '../config/model'
-import { CycleObservabilityLive } from '../cycle/store/observability'
 import { WriterFencedCycleStoreLive } from '../cycle/store/postgres'
 import { ExecutionControllerStatusStoreLive } from '../db/execution-controller-status-postgres'
 import { ExecutionCycleClosureStoreLive as ExecutionCycleClosureStorePostgresLive } from '../db/execution-cycle-closure-postgres'
@@ -33,25 +36,14 @@ import { BlockedCycleIntentStoreLive } from '../execution/intents/blocked-cycle-
 import { IntentStoreLive } from '../execution/intents/postgres'
 import { MutationStoreLive } from '../execution/mutations/program'
 import { WriterFenceLive } from '../execution/writer-fence'
-import { HttpServerLive } from '../http'
 import { JournalLive } from '../ledger'
 import { IntradayMarketData } from '../market-data/intraday/model'
 import { KafkaMarketProjection } from '../market-data/streaming/kafka'
 import { makeThreadedKafkaProjection, projectionWorkerOptions } from '../market-data/streaming/worker'
-import { nativeArrivalArchiveConfig } from '../db/native-arrival-archive'
-import type { DatabaseError } from '../db/database-error'
 import { StreamingIntradayMarketDataLive } from '../market-data/streaming/service'
 import { operationalError, type OperationalError } from '../errors'
 
 type PostgresResourceConfig = Pick<LoadedRuntimeConfig, 'operationTimeoutMs' | 'postgres'>
-
-export const PostgresClientResourceLive = (config: PostgresResourceConfig) => PostgresClientLive(config)
-
-export const JournalResourceLive = (config: LoadedRuntimeConfig) => JournalLive(config)
-
-export const CycleObservabilityResourceLive = CycleObservabilityLive
-
-export const ExecutionStoreResourceLive = (config: LoadedRuntimeConfig) => ExecutionStoreLive(config)
 
 export const ExecutionControllerStatusResourceLive = (config: PostgresResourceConfig) => {
   const postgres = PostgresLive(config)
@@ -60,10 +52,6 @@ export const ExecutionControllerStatusResourceLive = (config: PostgresResourceCo
   )
 }
 
-export const WriterFencedCycleStoreResourceLive = WriterFencedCycleStoreLive
-
-export const WriterFenceResourceLive = WriterFenceLive
-
 const BrokerObservationResourceLive = (config: Extract<LoadedRuntimeConfig, { readonly alpaca: object }>) =>
   Layer.unwrap(
     Effect.map(brokerSnapshotCacheConfig, (cache) =>
@@ -71,13 +59,10 @@ const BrokerObservationResourceLive = (config: Extract<LoadedRuntimeConfig, { re
     ),
   )
 
-export const BrokerSessionResourceLive = (config: Extract<LoadedRuntimeConfig, { readonly alpaca: object }>) =>
+const BrokerSessionResourceLive = (config: Extract<LoadedRuntimeConfig, { readonly alpaca: object }>) =>
   AlpacaBrokerResourcesLive(config.alpaca).pipe(Layer.provide(BrokerObservationResourceLive(config)))
 
-export const ApplicationPlatformLive = Layer.merge(NodeServices.layer, NodeHttpClient.layerNodeHttp)
-
-const HttpApplicationPlatformLive = (config: LoadedRuntimeConfig) =>
-  Layer.merge(HttpServerLive(config), ApplicationPlatformLive)
+const ApplicationPlatformLive = Layer.merge(NodeServices.layer, NodeHttpClient.layerNodeHttp)
 
 const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSources => [
   {
@@ -103,7 +88,7 @@ const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSources => [
 
 export const WorkerMarketProjectionLive = (
   plan: ApplicationIdentity,
-): Layer.Layer<KafkaMarketProjection, DatabaseError | OperationalError> => {
+): Layer.Layer<KafkaMarketProjection, OperationalError> => {
   const kafka = plan.config.kafka
   return kafka === undefined
     ? Layer.effect(
@@ -118,21 +103,18 @@ export const WorkerMarketProjectionLive = (
       )
     : Layer.effect(
         KafkaMarketProjection,
-        Effect.gen(function* () {
-          const archive = yield* Effect.fromResult(nativeArrivalArchiveConfig(plan.config))
-          return yield* makeThreadedKafkaProjection(
-            projectionWorkerOptions(kafka, archive, workerStreamingUniverse(plan), plan.config.build),
-          ).pipe(
-            Effect.mapError((cause) =>
-              operationalError({
-                component: 'market-data',
-                operation: 'load',
-                message: 'Kafka projection thread could not start',
-                cause,
-              }),
-            ),
-          )
-        }),
+        makeThreadedKafkaProjection(
+          projectionWorkerOptions(kafka, workerStreamingUniverse(plan), plan.config.build.sourceRevision),
+        ).pipe(
+          Effect.mapError((cause) =>
+            operationalError({
+              component: 'market-data',
+              operation: 'load',
+              message: 'Kafka projection thread could not start',
+              cause,
+            }),
+          ),
+        ),
       )
 }
 
@@ -157,26 +139,9 @@ const WorkerMarketDataLive = (
 }
 
 const PostgresLive = (config: PostgresResourceConfig) => {
-  const client = PostgresClientResourceLive(config)
+  const client = PostgresClientLive(config)
   const migrations = PostgresMigrationsLive(config)
   return Layer.merge(client, migrations)
-}
-
-/** Read-only resources for the public status service. Mutation stores and the transaction writer fence are absent. */
-export const AutonomousStatusApplicationResourcesLive = (plan: ApplicationPlan) => {
-  const postgres = PostgresClientResourceLive(plan.config)
-  const controllerStatus = ExecutionControllerStatusStoreLive.pipe(Layer.provide(postgres))
-  const cycleObservability = CycleObservabilityResourceLive.pipe(Layer.provide(postgres))
-  return Layer.mergeAll(
-    postgres,
-    controllerStatus,
-    cycleObservability,
-    JournalResourceLive(plan.config),
-    BrokerReadOnlyResourcesLive(plan.config.alpaca).pipe(
-      Layer.provide(BrokerObservationResourceLive(plan.config)),
-      Layer.provide(postgres),
-    ),
-  ).pipe(Layer.provideMerge(ValkeyCacheLive), Layer.provideMerge(HttpApplicationPlatformLive(plan.config)))
 }
 
 export const AutonomousWorkerApplicationResourcesLive = (
@@ -187,24 +152,11 @@ export const AutonomousWorkerApplicationResourcesLive = (
     Layer.provideMerge(ApplicationPlatformLive),
   )
 
-export const AutonomousRuntimeResourcesLive = (plan: ApplicationPlan) => {
-  const postgres = PostgresClientResourceLive(plan.config)
-  const journal = JournalResourceLive(plan.config)
-  const writerFence = WriterFenceResourceLive.pipe(Layer.provide(postgres))
-  const executionPersistence = Layer.mergeAll(
+export const JevRuntimeResourcesLive = (plan: ApplicationPlan) =>
+  Layer.mergeAll(
     JevBatchStoreLive.pipe(Layer.provideMerge(JevEvaluationStoreLive)),
+    JevInferenceWorkStoreLive,
     EntryInferenceJournalLive,
-    CandidateObservationStoreLive,
-    JevPositionStoreLive,
-    ExecutionStoreResourceLive(plan.config),
-    BlockedCycleIntentStoreLive,
-    IntentStoreLive,
-    MutationStoreLive,
-    PersistedCapitalGrantStoreLive,
-    ExecutionCycleClosureStorePostgresLive,
-    ExecutionControllerStatusStoreLive,
-  ).pipe(Layer.provideMerge(writerFence), Layer.provideMerge(postgres), Layer.provideMerge(journal))
-  return Layer.mergeAll(
     plan.config.jevKey === undefined
       ? Layer.succeed(JevClient, {
           evaluate: () =>
@@ -231,8 +183,51 @@ export const AutonomousRuntimeResourcesLive = (plan: ApplicationPlan) => {
             ),
           ),
         ),
-    BrokerSessionResourceLive(plan.config).pipe(Layer.provide(postgres)),
+  ).pipe(Layer.provideMerge(PostgresClientLive(plan.config)), Layer.provide(ApplicationPlatformLive))
+
+export type JevRuntimeServices = Layer.Success<ReturnType<typeof JevRuntimeResourcesLive>>
+
+export const AutonomousRuntimeResourcesLive = (
+  plan: ApplicationPlan,
+  inferenceContext: Context.Context<JevRuntimeServices>,
+) => {
+  const executionPersistence = Layer.mergeAll(
+    CandidateObservationStoreLive,
+    JevPositionStoreLive,
+    ExecutionStoreLive(plan.config),
+    BlockedCycleIntentStoreLive,
+    IntentStoreLive,
+    MutationStoreLive,
+    PersistedCapitalGrantStoreLive,
+    ExecutionCycleClosureStorePostgresLive,
+    ExecutionControllerStatusStoreLive,
+  ).pipe(Layer.provideMerge(WriterFenceLive), Layer.provideMerge(JournalLive(plan.config)))
+  const trailingBaseline = ClickhouseTrailingBaselineLive.pipe(
+    Layer.provide(
+      ClickhouseClient.layer({
+        url: plan.config.clickhouse.url,
+        username: plan.config.clickhouse.username,
+        password: Redacted.value(plan.config.clickhouse.password),
+        database: 'signal',
+        application: 'bayn-trailing-baseline',
+        request_timeout: 15_000,
+      }),
+    ),
+  )
+  return Layer.mergeAll(
+    DecisionConstructionLive,
+    BrokerSessionResourceLive(plan.config),
     executionPersistence,
-    WriterFencedCycleStoreResourceLive.pipe(Layer.provide(executionPersistence)),
-  ).pipe(Layer.provideMerge(ValkeyCacheLive), Layer.provideMerge(ApplicationPlatformLive))
+    trailingBaseline,
+    NativeAlphaBaselinePreparationLive({
+      sourceRevision: plan.config.build.sourceRevision,
+      imageRepository: plan.config.build.imageRepository,
+      imageDigest: plan.config.build.imageDigest,
+    }).pipe(Layer.provide(trailingBaseline)),
+    WriterFencedCycleStoreLive.pipe(Layer.provide(executionPersistence)),
+  ).pipe(
+    Layer.provideMerge(ValkeyCacheLive),
+    Layer.provideMerge(Layer.succeedContext(inferenceContext)),
+    Layer.provideMerge(ApplicationPlatformLive),
+  )
 }

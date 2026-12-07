@@ -1,6 +1,6 @@
 # Codex Agents MCP setup
 
-Status: Current (2026-05-31)
+Status: Current (2026-12-02)
 
 Docs index: [README](README.md)
 
@@ -10,31 +10,49 @@ Expose the live Agents control plane to Codex as a streamable HTTP MCP server so
 Codex can create and operate cluster `AgentRun` resources without shelling out to
 `kubectl` for the success path.
 
-## Endpoint
+## Tailnet connection for run management
 
-The default operator endpoint is the Tailscale-backed Agents service:
-
-```bash
-http://agents.ide-newton.ts.net/mcp
-```
-
-The in-cluster service URL remains `http://agents.agents.svc.cluster.local`.
-
-## Codex config
-
-Register the streamable HTTP MCP server:
+Register the Tailscale-backed Agents control plane for run creation and projection reads:
 
 ```bash
 codex mcp add agents --url http://agents.ide-newton.ts.net/mcp
-```
-
-Inspect the stored config:
-
-```bash
 codex mcp get agents
 ```
 
-The MCP handshake should expose server `agents-control-plane`.
+The MCP handshake reports `agents-control-plane`. The in-cluster equivalent is
+`http://agents.agents.svc.cluster.local/mcp`. This URL-only setup does not send an operator
+credential. Successful creation or `get_agent_run` does not prove steering access.
+
+## Authenticated inspection and steering
+
+For a desktop connector that uses OAuth, use the **private Agents Shell** connection
+(`https://agents-shell.proompteng.ai/mcp`) or **Agents Shell Tunnel**, signed in as the existing
+allowlisted operator. Select `inspect_agent_run` and `steer_agent_run` from that connector, not
+from the URL-only Agents connection. If either tool is missing, refresh the connector's tool
+catalog and compare it with the server's `tools/list`. The private tools enforce the existing
+Agents Shell OAuth scopes and namespace limits.
+
+If your local Codex process can supply a bearer header, use a separate registration for the
+control-plane operator connection:
+
+```bash
+codex mcp add agents-operator --url https://agents.k8s.proompteng.ai/mcp \
+  --bearer-token-env-var AGENTCTL_TOKEN
+codex mcp get agents-operator
+```
+
+Provide the existing operator's Kubernetes API bearer token in `AGENTCTL_TOKEN` to the process
+that runs Codex. The config stores the variable name, not the token. Use the verified HTTPS
+endpoint or your own loopback port-forward. Do not attach the token to the plaintext Tailnet URL,
+include it in tool arguments, or substitute a runner's projected token or an Agents Shell OAuth token.
+
+Start with `inspect_agent_run` using the Kubernetes resource `name` and `namespace`, not the
+projection ID used by `get_agent_run`. On the control plane, `error.data.status: 401` and
+`Steering bearer token required` mean the request reached the tool without a usable bearer header.
+`Invalid steering bearer token` means Kubernetes TokenReview rejected the supplied credential.
+A `403` means the identity is not allowed to act as an operator on that run. The control plane
+requires `get` on the named AgentRun for inspection and both `get` and `patch` for steering.
+See [live AgentRun supervision](agentrun-supervision.md) for the directive and acknowledgement contract.
 
 ## Required tools
 
@@ -69,7 +87,7 @@ Correct MCP shape:
 {
   "deliveryId": "mcp-smoke-20260531",
   "payload": {
-    "agentRef": { "name": "codex-spark-agent" },
+    "agentRef": { "name": "codex-agent" },
     "implementation": {
       "text": "Verify the Agents MCP create path without making source changes."
     },
@@ -202,7 +220,7 @@ status and cancellation calls. The old `agent_start`, `agent_status`, `agent_rea
 and `agent_cancel` tools are removed.
 
 The Codex worker runs `codex app-server` inside the Kubernetes Job. The shared
-runtime and generated protocol types are pinned to Codex `0.166.0`.
+runtime and generated protocol types are pinned to Codex `0.172.0`.
 
 For a retained result, include the allowed `agents-artifacts` Secret alongside
 `codex-auth`, and set `parameters.artifactKey` to a unique object key for the run.

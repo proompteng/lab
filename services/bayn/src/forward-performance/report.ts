@@ -1,12 +1,14 @@
 import { Result } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-import { makeForwardPerformanceReceipt, type ForwardPerformanceDomainFailure } from './domain'
+import { makeForwardPerformanceReceiptEvidence, type ForwardPerformanceDomainFailure } from './domain'
+import type { ForwardPerformanceExecutionDiagnostics } from './execution-quality'
 import type { ForwardPerformanceEvidenceInput, ForwardPerformanceReceipt } from './model'
 import type { ForwardInferenceExpenseSession } from './inference-expenses'
 import { measurePositionEpisodes, type PositionEpisodeEvidence } from './position-episodes'
 import type { SystemAssessment } from '../system-assessment/assessment'
 import { forwardCostDiagnostics } from './cost-diagnostics'
+import { measureNativeAlphaAttribution, type NativeAlphaAttribution } from './alpha-attribution'
 
 export enum ForwardPerformanceScopeKind {
   Account = 'ACCOUNT',
@@ -21,14 +23,16 @@ export type ForwardPerformanceReportScope =
     }
 
 export interface ForwardPerformanceReport {
-  readonly schemaVersion: 'bayn.forward-performance-report.v7'
+  readonly schemaVersion: 'bayn.forward-performance-report.v9'
   /** Requested query scope; this does not supply missing financial source or strategy evidence. */
   readonly scope: ForwardPerformanceReportScope
   readonly receipt: ForwardPerformanceReceipt
   /** A read-only report does not inspect persistence or certify that its generation has ended. */
   readonly receiptPersistence: 'NOT_CHECKED' | 'PERSISTED_TERMINAL'
   readonly costDiagnostics: ReturnType<typeof forwardCostDiagnostics>
+  readonly executionDiagnostics: ForwardPerformanceExecutionDiagnostics
   readonly positionEpisodes: PositionEpisodeEvidence
+  readonly nativeAlpha: NativeAlphaAttribution
   readonly inferenceExpenses: readonly ForwardInferenceExpenseSession[]
   readonly operatingCostCoverage: 'COMPLETE' | 'INCOMPLETE'
   readonly operatingCostScope: {
@@ -47,12 +51,21 @@ export const makeForwardPerformanceReport = (
   systemAssessment: SystemAssessment | null = null,
 ): Result.Result<ForwardPerformanceReport, ForwardPerformanceDomainFailure> =>
   Result.gen(function* () {
-    const receipt = yield* makeForwardPerformanceReceipt(input)
+    const { receipt, executionDiagnostics } = yield* makeForwardPerformanceReceiptEvidence(input)
     const positionEpisodes = yield* measurePositionEpisodes(input).pipe(
       Result.mapError(
         (cause): ForwardPerformanceDomainFailure => ({
           _tag: 'ForwardPerformanceDomainFailure',
           operation: 'hash-position-episodes',
+          cause,
+        }),
+      ),
+    )
+    const nativeAlpha = yield* measureNativeAlphaAttribution(input, receipt, positionEpisodes).pipe(
+      Result.mapError(
+        (cause): ForwardPerformanceDomainFailure => ({
+          _tag: 'ForwardPerformanceDomainFailure',
+          operation: 'hash-native-alpha-attribution',
           cause,
         }),
       ),
@@ -63,12 +76,14 @@ export const makeForwardPerformanceReport = (
         : { kind: ForwardPerformanceScopeKind.AuthorityGeneration, authorityGenerationHash }
     const costDiagnostics = forwardCostDiagnostics(receipt, inferenceExpenses, systemAssessment)
     const material = {
-      schemaVersion: 'bayn.forward-performance-report.v7' as const,
+      schemaVersion: 'bayn.forward-performance-report.v9' as const,
       scope,
       receipt,
       receiptPersistence: 'NOT_CHECKED' as const,
       costDiagnostics,
+      executionDiagnostics,
       positionEpisodes,
+      nativeAlpha,
       inferenceExpenses,
       operatingCostCoverage:
         costDiagnostics.assessmentOperatingCosts.coverage === 'COMPLETE'

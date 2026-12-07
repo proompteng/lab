@@ -133,11 +133,13 @@ does not churn access tokens every 60 seconds.
 Also ensure the client has the `offline_access` scope assigned (Clients → <client> → Client scopes).
 Log out/in to Headlamp after changes so it receives a new refresh token.
 
-## Apply OIDC to the control plane (Talos)
+## Apply OIDC to the control plane (Talos / Omni)
 
 Headlamp tokens are validated by the kube-apiserver, so OIDC settings must be applied on all control-plane nodes.
 
-Talos patch files (cluster inventory: `devices/galactic/docs/tailscale.md`):
+For `galactic`, Omni owns the live control-plane machine configurations in `devices/galactic/omni/cluster-template.yaml` across all three nodes (`ryzen`, `turin`, and `altra`). Follow `devices/galactic/omni/README.md` to render, validate, dry-run, and sync changes instead of running `talosctl patch machineconfig` directly.
+
+Legacy standalone Talos patch files remain in:
 
 - `devices/ryzen/manifests/oidc-keycloak.patch.yaml`
 - `devices/ampone/manifests/oidc-keycloak.patch.yaml`
@@ -175,8 +177,8 @@ Grant permissions using a ClusterRoleBinding in GitOps.
 Default binding (user-based):
 
 - `argocd/applications/headlamp/headlamp-oidc-rbac.yaml`
-- Binds `User: oidc:admin` to `cluster-admin` for the current Keycloak admin login.
-- Keeps `User: oidc:gregkonush` as a second subject so a dedicated user can be added without losing access.
+- Binds `User: oidc:admin` to `cluster-admin` for the Keycloak `master` realm admin login.
+- Binds `User: oidc:greg` to `cluster-admin` for Greg's Keycloak `master` realm login.
 - Match these subjects to the value emitted in the OIDC `preferred_username` claim. The kube-apiserver in `galactic` uses `--oidc-username-claim=preferred_username` and `--oidc-username-prefix=oidc:`.
 
 If you prefer group-based RBAC, change the subject to:

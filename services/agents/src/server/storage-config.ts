@@ -19,13 +19,3 @@ export const resolveAgentsDatabaseConfig = (env: EnvSource = process.env): Agent
   connectTimeoutMs: parsePositiveIntEnv(env.PGCONNECT_TIMEOUT_MS, 10_000),
   queryTimeoutMs: parsePositiveIntEnv(env.PGQUERY_TIMEOUT_MS, 30_000),
 })
-
-export const validateAgentsStorageConfig = (
-  env: EnvSource = process.env,
-  options?: { enforceProductionDatabase?: boolean },
-) => {
-  const database = resolveAgentsDatabaseConfig(env)
-  if (options?.enforceProductionDatabase && !database.url) {
-    throw new Error('DATABASE_URL is required for Agents production runtime')
-  }
-}

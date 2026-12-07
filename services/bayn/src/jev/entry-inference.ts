@@ -2,7 +2,8 @@ import type { ChartStageInferenceSchema, ChartStageUsageSchema } from './chart-s
 import { Context, Data, type Effect, Result } from 'effect'
 
 import type { OperationalError } from '../errors'
-import { makeNativeChartEvidence } from './chart-evidence'
+import { makeNativeChartEvidence, type NativeChartEvidence } from './chart-evidence'
+import type { PreparedChartRequest } from './chart-questions'
 import {
   makeStagedDispatchClaim,
   stageResponseIdentity,
@@ -11,34 +12,33 @@ import {
   type BaseStartEvidence,
 } from './staged-checkpoint'
 import { type ChartAssessments, type ChartAssessmentsMaterial } from './chart-assessments'
-import { makeInitialChartStageRequest, stagedChartAssessments } from './staged-chart-questions'
+import { assessPreparedChart, makeInitialChartStageRequest } from './staged-chart-questions'
 import type { JevInference } from './client'
 import { JevFailure, JevResponseSchema, type JevRequest } from './contract'
 import type { DecisionsError } from './decisions'
 type ChartStageInference = typeof ChartStageInferenceSchema.Type
 import { jevEntryEconomics } from './entry-economics'
+import { makeShortEntryProposals, mayHaveFundableShortSource } from './short-entry'
+import { isLongEntryProposal, type NativeEntryProposal } from './native-entry-proposal'
+import { makeNativeEntryJudgmentRequest } from './short-entry-questions'
 import {
   prepareEntryInferenceInput,
   type EntryInferenceInput,
   type EntryInferenceMaterial,
 } from './entry-inference-input'
-import {
-  makeEntrySourceCandidates,
-  makeEntryProposals,
-  EntrySetup,
-  ProposalRejection,
-  type EntryProposal,
-} from './entry-proposals'
+import { makeEntrySourceCandidates, makeEntryProposals, EntrySetup, ProposalRejection } from './entry-proposals'
 import { makeEntryJudgmentRequest } from './entry-questions'
+import type { JevProviderDiagnostics } from './provider-diagnostics'
 
 export type VisualFailureEvidence = {
   readonly category: DecisionsError['category']
   readonly httpStatus: number | null
   readonly responseHash: string | null
   readonly usage: typeof ChartStageUsageSchema.Type | null
+  readonly providerDiagnostics?: JevProviderDiagnostics
 }
 type ProposalEvaluation = {
-  readonly proposals: readonly EntryProposal[]
+  readonly proposals: readonly NativeEntryProposal[]
   readonly rejections: readonly { readonly setup: EntrySetup; readonly reason: ProposalRejection }[]
 }
 type HandoffDispositionFor<A extends ChartAssessmentsMaterial> =
@@ -180,6 +180,7 @@ export type EntryInferenceCompletion = {
         readonly httpStatus: number | null
         readonly responseHash: string | null
         readonly usage: typeof JevResponseSchema.fields.usage.Type | null
+        readonly providerDiagnostics?: JevProviderDiagnostics
       }
     | { readonly status: 'NOT_REQUESTED' }
     | { readonly status: 'NOT_DISPATCHED' }
@@ -228,7 +229,23 @@ export const evaluateEntrySourceFeasibility = (
       protocol: input.protocol,
       bidMicros: BigInt(input.funding.bidMicros),
     })
+    const shortEnabled =
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+    const shortFeasible =
+      shortEnabled && input.funding.equityShortEligibility !== undefined
+        ? yield* mayHaveFundableShortSource({
+            chart,
+            protocol: input.protocol,
+            bidMicros: BigInt(input.funding.bidMicros),
+            askMicros: BigInt(input.funding.askMicros),
+            capitalMicros: input.funding.capitalMicros,
+          })
+        : false
     const feasible =
+      shortFeasible ||
       candidates.baseWindows.length > 0 ||
       (candidates.supportBarIds.length > 0 && candidates.resistanceBarIds.length > 0)
     return {
@@ -245,15 +262,26 @@ export const hasFeasibleEntrySource = (
   chart: Result.Result.Success<ReturnType<typeof makeNativeChartEvidence>>,
 ) => evaluateEntrySourceFeasibility(input, chart).pipe(Result.map((result) => result.feasible))
 
-export const deriveEntryHandoffDisposition = (input: EntryInferenceInput, visual: ChartStageInference) =>
+export const deriveEntryHandoffDisposition = (
+  {
+    input,
+    chart,
+    visualRequest,
+  }: {
+    readonly input: EntryInferenceInput
+    readonly chart: NativeChartEvidence
+    readonly visualRequest: PreparedChartRequest
+  },
+  visual: ChartStageInference,
+) =>
   Result.gen(function* () {
-    const chart = yield* makeNativeChartEvidence(input.chartSource)
     return yield* deriveEntryDispositionForChart(
       input,
       visual,
       chart,
-      yield* stagedChartAssessments(
+      yield* assessPreparedChart(
         { chart, protocol: input.protocol, funding: input.funding },
+        visualRequest,
         stageResponseIdentity(visual),
       ),
       makeEntryJudgmentRequest,
@@ -293,20 +321,39 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
             protocol: input.protocol,
             bidMicros: BigInt(input.funding.bidMicros),
           })
-    const jev = yield* prepareJudgments({
+    const symmetric =
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+    const shortEnabled = input.protocol.schemaVersion === 'bayn.jev.protocol.v41' || symmetric
+    const shortProposals =
+      shortEnabled && input.funding.equityShortEligibility !== undefined
+        ? yield* makeShortEntryProposals({
+            chart,
+            assessments,
+            protocol: input.protocol,
+            bidMicros: BigInt(input.funding.bidMicros),
+            askMicros: BigInt(input.funding.askMicros),
+            capitalMicros: input.funding.capitalMicros,
+          })
+        : []
+    const nativeEvaluation = { ...evaluation, proposals: [...evaluation.proposals, ...shortProposals] }
+    const requestInput = {
       model: input.protocol.model,
       numericalState: input.numericalState,
       chart,
       assessments,
-      proposals: evaluation.proposals,
-    })
+    }
+    const jev = yield* shortEnabled
+      ? makeNativeEntryJudgmentRequest({ ...requestInput, symmetric, proposals: nativeEvaluation.proposals })
+      : prepareJudgments({ ...requestInput, proposals: nativeEvaluation.proposals.filter(isLongEntryProposal) })
     return jev === null
-      ? ({ status: 'NO_FUNDED_PROPOSALS', visual, assessments, evaluation } as const)
+      ? ({ status: 'NO_FUNDED_PROPOSALS', visual, assessments, evaluation: nativeEvaluation } as const)
       : ({
           status: 'READY',
           visual,
           assessments,
-          evaluation,
+          evaluation: nativeEvaluation,
           jevRequest: jev.request,
           jevRequestHash: jev.requestHash,
         } as const)

@@ -11,12 +11,34 @@ import {
   type WorkflowStatus,
   type WorkflowStepSpec,
 } from '~/server/agents-controller/workflow'
+import { createWorkflowReconciler } from '~/server/agents-controller/workflow-reconciler'
 
 afterEach(() => {
   vi.useRealTimers()
 })
 
 describe('agents controller workflow module', () => {
+  it('preserves read-only memory from a step reference or its parent investigation', async () => {
+    const { resolveWorkflowStepImplementation } = createWorkflowReconciler({} as never)
+    const runner = {
+      spec: { workflow: { steps: [{ name: 'evidence', implementationSpecRef: { name: 'evidence' } }] } },
+    }
+    const [step] = parseWorkflowSteps(runner)
+    const text = 'Inspect cluster evidence'
+    const readOnly = {
+      metadata: { annotations: { 'agents.proompteng.ai/memory-access': 'read-only' } },
+      spec: { text },
+    }
+    const get = vi.fn().mockResolvedValueOnce(readOnly).mockResolvedValueOnce({ spec: { text } })
+    const kube = { get } as never
+    await expect(resolveWorkflowStepImplementation(kube, runner, 'agents', step!, { text: 'Parent' })).resolves.toEqual(
+      { text, memoryReadOnly: true },
+    )
+    await expect(
+      resolveWorkflowStepImplementation(kube, runner, 'agents', step!, { text: 'Parent', memoryReadOnly: true }),
+    ).resolves.toEqual({ text, memoryReadOnly: true })
+  })
+
   it('parses workflow steps with normalized numeric fields and string parameters', () => {
     const parsed = parseWorkflowSteps({
       spec: {

@@ -1,5 +1,5 @@
 import { JevResearchPolicy } from '../jev/acceptance'
-import { equityMarketProfile } from '../jev/markets'
+import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { intradayMinimumCompletedHistoryMs } from '../strategy/intraday-market'
 import { Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
@@ -22,7 +22,13 @@ import { utcInstantFromEpochMillis } from '../time'
 import { BacktestInputSchema, prepareBacktest } from './backtest'
 import { ControlPolicy, ControlStudyFailure } from './control-portfolio'
 import { ridgeExecutionLabelDefinition } from './control-ridge'
-import { failureDetails, runControlSession, type ControlCapital, type ControlMarket } from './control-study'
+import {
+  failureDetails,
+  mechanicalReplaySourceCheck,
+  runControlSession,
+  type ControlCapital,
+  type ControlMarket,
+} from './control-study'
 import { sixBarResearchDefinition } from './six-bar-features'
 import { SixBarRidgePartition, SixBarRidgeSessionSchema, sixBarRidgeRecipe } from './six-bar-ridge'
 import { fitSixBarRidge, SixBarRidgeLabelStatus, type SixBarRidgeTrainingRowSchema } from './six-bar-ridge-fit'
@@ -46,7 +52,7 @@ export const RidgeTrainingInputSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.ridge-training-input.v1'),
   sampling: Schema.Literal(ridgeTrainingDefinition.sampling),
   candidateSymbols: Schema.Array(SymbolSchema).check(Schema.isMinLength(1), Schema.isUnique()),
-  backtest: BacktestInputSchema,
+  backtest: BacktestInputSchema.check(mechanicalReplaySourceCheck),
   calendar: MarketCalendarResponseSchema,
   expectedCalendarHash: Sha256Schema,
   sessions: Schema.Array(SixBarRidgeSessionSchema).check(Schema.isMinLength(2)),

@@ -32,10 +32,16 @@ fn fixture_with_agent(mut agent: crate::crd::MicroVM) -> ControlPlane {
                     patch["metadata"]["resourceVersion"],
                     agent.resource_version().unwrap()
                 );
-                let annotations = patch["metadata"]["annotations"]
-                    .as_object()
-                    .expect("only the run fence can mutate in this fixture");
-                assert_eq!(annotations.len(), 1);
+                let annotations = patch["metadata"]["annotations"].as_object().expect(
+                    "only the run fence and agent work timestamp can mutate in this fixture",
+                );
+                assert!(
+                    annotations.keys().all(|key| {
+                        key == crate::activity::ACTIVE_RUN_ANNOTATION
+                            || key == crate::activity::LAST_AGENT_WORK_ANNOTATION
+                    }),
+                    "unexpected annotation keys: {annotations:?}"
+                );
                 let value = annotations
                     .get(crate::activity::ACTIVE_RUN_ANNOTATION)
                     .unwrap();
@@ -48,6 +54,15 @@ fn fixture_with_agent(mut agent: crate::crd::MicroVM) -> ControlPlane {
                     agent
                         .annotations_mut()
                         .remove(crate::activity::ACTIVE_RUN_ANNOTATION);
+                }
+                if let Some(work_at) = annotations
+                    .get(crate::activity::LAST_AGENT_WORK_ANNOTATION)
+                    .and_then(serde_json::Value::as_str)
+                {
+                    agent.annotations_mut().insert(
+                        crate::activity::LAST_AGENT_WORK_ANNOTATION.into(),
+                        work_at.into(),
+                    );
                 }
                 version += 1;
                 agent.metadata.resource_version = Some(version.to_string());
@@ -576,6 +591,218 @@ async fn read_recovery_stops_at_its_total_budget_and_does_not_retry_invalid_resp
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn admission_reconciles_pending_and_missing_snapshots_while_keeping_backend_outages_distinct()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Delayed first snapshot publication after durable send: Pending -> Pending -> Ready.
+    let attempts = AtomicUsize::new(0);
+    let snapshot = confirm_admission(async { Ok(()) }, || {
+        recover_status_outcome("admission_status", || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt < 2 {
+                    Ok(StatusOutcome::Pending)
+                } else {
+                    Ok(StatusOutcome::Ready("delayed-snapshot"))
+                }
+            }
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshot, "delayed-snapshot");
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    // 2. Dropped ingress response after commit reconciles the same run UUID via Pending -> Ready.
+    let attempts = AtomicUsize::new(0);
+    let recovered = confirm_admission(
+        async { Err(Status::unavailable("ingress response dropped after commit")) },
+        || {
+            recover_status_outcome("admission_status", || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        Ok(StatusOutcome::Pending)
+                    } else {
+                        Ok(StatusOutcome::Ready("recovered-snapshot"))
+                    }
+                }
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered, "recovered-snapshot");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // 3. Conflicting digest (409) and wrong workspace/owner (403) fail immediately without retrying.
+    for code in [
+        Status::already_exists("operation ID already has different input"),
+        Status::permission_denied("run unavailable"),
+    ] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let error = confirm_admission::<&str, _, _, _>(async { Ok(()) }, || {
+            let code = code.clone();
+            let attempts = attempts.clone();
+            recover_status_outcome("admission_status", move || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let code = code.clone();
+                async move { Err(code) }
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), code.code());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    // 4. Pending admission timeout stays distinct from a Restate /query outage timeout.
+    let pending_timeout = recover_status_outcome::<&str, _, _>("admission_status", || async {
+        Ok(StatusOutcome::Pending)
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(pending_timeout.code(), tonic::Code::Unavailable);
+    assert!(pending_timeout.message().contains("still pending"));
+
+    let outage_timeout = recover_status_outcome::<&str, _, _>("admission_status", || async {
+        Err(Status::unavailable("run state reader unavailable"))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(outage_timeout.code(), tonic::Code::Unavailable);
+    assert!(outage_timeout.message().contains("reader unavailable"));
+}
+
+#[tokio::test]
+async fn image_preflight_proceeds_immediately_on_verified_miss_and_fails_closed_on_outage() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let call_count = calls.clone();
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let current_mode = mode.clone();
+    let app = axum::Router::new().route(
+        "/query",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            call_count.fetch_add(1, Ordering::SeqCst);
+            let mode = current_mode.load(Ordering::SeqCst);
+            async move {
+                if mode == 1 {
+                    return (
+                        http::StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({"error": "restate query down"})),
+                    );
+                }
+                let sql = body["query"].as_str().unwrap();
+                if mode == 2 && sql.contains("TengriWorkspaceRuns") {
+                    let claim = Claim {
+                        workspace_uid: principal().context.workspace_uid,
+                        owner_hash: principal().owner_hash,
+                        thread_id: "thread-fixture".into(),
+                        run_id: "55555555-5555-4555-8555-555555555555".into(),
+                    };
+                    let map = BTreeMap::from([(claim.thread_id.clone(), claim)]);
+                    return (
+                        http::StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "rows": [{"value_utf8": serde_json::to_string(&map).unwrap()}]
+                        })),
+                    );
+                }
+                (
+                    http::StatusCode::OK,
+                    axum::Json(serde_json::json!({"rows": []})),
+                )
+            }
+        }),
+    );
+    let query_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let query_url = format!("http://{}", query_listener.local_addr().unwrap());
+    let query_server = tokio::spawn(async move { axum::serve(query_listener, app).await.unwrap() });
+
+    let reader_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reader_url = format!("http://{}", reader_listener.local_addr().unwrap());
+    let backend = reader::Backend::new(&query_url).unwrap();
+    let reader_server = tokio::spawn(async move {
+        axum::serve(reader_listener, reader::router(backend))
+            .await
+            .unwrap()
+    });
+
+    let client = reader::Client::new(&reader_url).unwrap();
+    let query = Query {
+        run_id: "55555555-5555-4555-8555-555555555555".into(),
+        owner_hash: principal().owner_hash,
+        workspace_uid: principal().context.workspace_uid,
+        digest: Some("fresh-image-digest".into()),
+        expires_at_ms: crate::ofz::now_ms().unwrap() + 2000,
+    };
+
+    // Fresh image preflight: single lookup, verified NotFound immediately with zero retry delay.
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        client.status_lookup(&query).await.unwrap(),
+        reader::SnapshotLookup::NotFound
+    ));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 2); // 1 snapshot query + 1 active claims query
+
+    // Active claim present without snapshot yet: explicit Pending (HTTP 202).
+    mode.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        client.status_lookup(&query).await.unwrap(),
+        reader::SnapshotLookup::Pending
+    ));
+
+    // Restate /query unavailable: fails closed with Unavailable (503), never masquerading as NotFound.
+    mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        client.status_lookup(&query).await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+
+    reader_server.abort();
+    query_server.abort();
+}
+
+#[tokio::test]
+async fn preflight_read_bounds_stalled_reader_responses() {
+    let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_url = format!("http://{}", stalled_listener.local_addr().unwrap());
+    let stalled_router = axum::Router::new().route(
+        "/status",
+        axum::routing::post(|| async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            axum::http::StatusCode::OK
+        }),
+    );
+    let stalled_server = tokio::spawn(async move {
+        axum::serve(stalled_listener, stalled_router).await.unwrap();
+    });
+
+    let client = reader::Client::new(&stalled_url).unwrap();
+    let started = std::time::Instant::now();
+    let error = preflight_read_with_client(
+        &client,
+        &principal(),
+        "55555555-5555-4555-8555-555555555555",
+        "stalled-digest".into(),
+        Duration::from_millis(75),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "stalled preflight read must fail at the status deadline instead of hanging"
+    );
+
+    stalled_server.abort();
+}
+
 #[tokio::test]
 async fn run_admission_is_bound_to_payload_and_domain() {
     let service = fixture();
@@ -839,9 +1066,14 @@ impl Drop for Worker {
         let _ = self.0.wait();
     }
 }
-fn worker(port: u16, key_file: &std::path::Path) -> Worker {
+fn worker(port: u16, key_file: &std::path::Path, previous: bool) -> Worker {
+    let executable = previous
+        .then(|| env::var_os("TENGRI_RESTATE_PREVIOUS_WORKER"))
+        .flatten()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| env::current_exe().unwrap());
     Worker(
-        Command::new(env::current_exe().unwrap())
+        Command::new(executable)
             .args([
                 "--ignored",
                 "--exact",
@@ -856,6 +1088,17 @@ fn worker(port: u16, key_file: &std::path::Path) -> Worker {
             .spawn()
             .unwrap(),
     )
+}
+
+async fn invocation_row(http: &reqwest::Client, admin: &str, run: &str) -> serde_json::Value {
+    let response: serde_json::Value = http
+        .post(format!("{admin}/query"))
+        .header("accept", "application/json")
+        .json(&serde_json::json!({"query": format!(
+            "SELECT id,status,pinned_deployment_id,journal_size,last_failure FROM sys_invocation WHERE target_service_name='TengriAgentRun' AND target_service_key='{run}'"
+        )}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    response["rows"][0].clone()
 }
 
 async fn register(
@@ -998,7 +1241,7 @@ async fn restate_preserves_acceptance_exclusion_and_stop_across_worker_sigkill()
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     drop(socket);
-    let mut process = worker(port, &key_file);
+    let mut process = worker(port, &key_file, true);
     let http = reqwest::Client::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     let original_deployment = register(&http, &admin, port, deadline).await;
@@ -1293,12 +1536,58 @@ async fn restate_preserves_acceptance_exclusion_and_stop_across_worker_sigkill()
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let next_port = socket.local_addr().unwrap().port();
     drop(socket);
-    let mut next_version = worker(next_port, &key_file);
+    let mut next_version = worker(next_port, &key_file, false);
     let next_deployment = register(&http, &admin, next_port, deadline).await;
     assert_ne!(
         original_deployment, next_deployment,
         "version registration must retain the original pinned endpoint"
     );
+    let original = invocation_row(&http, &admin, &parallel.id).await;
+    let invocation_id = original["id"].as_str().unwrap();
+    assert_eq!(original["pinned_deployment_id"], original_deployment);
+    let paused = loop {
+        let current = invocation_row(&http, &admin, &parallel.id).await;
+        if matches!(current["status"].as_str(), Some("paused" | "suspended")) {
+            break current;
+        }
+        let pause = http
+            .patch(format!("{admin}/invocations/{invocation_id}/pause"))
+            .send()
+            .await
+            .unwrap();
+        assert!(pause.status().is_success() || pause.status() == reqwest::StatusCode::CONFLICT);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run could not be paused before migration"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    http.patch(format!("{admin}/invocations/{invocation_id}/resume"))
+        .query(&[("deployment", &next_deployment)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    loop {
+        let current = invocation_row(&http, &admin, &parallel.id).await;
+        assert_eq!(current["id"], invocation_id);
+        assert_eq!(current["last_failure"], serde_json::Value::Null);
+        if current["pinned_deployment_id"] == next_deployment
+            && current["journal_size"].as_u64().unwrap() > paused["journal_size"].as_u64().unwrap()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run did not replay on the replacement worker"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(matches!(
+        status(&read_client, &parallel, &owner).await.unwrap().state,
+        State::WaitingForGuest { .. }
+    ));
     // Repeated input is the same workflow, and a changed payload is rejected by readback.
     workspace
         .admit(Json(admission(&service, input.clone()).await))
@@ -1388,8 +1677,8 @@ async fn restate_preserves_acceptance_exclusion_and_stop_across_worker_sigkill()
         "the mounted key must actually rotate before admission readback"
     );
     // These are independent OS processes. Listener cancellation alone would leave HTTP/2 tasks alive.
-    process = worker(port, &key_file);
-    next_version = worker(next_port, &key_file);
+    process = worker(port, &key_file, true);
+    next_version = worker(next_port, &key_file, false);
     let latest = proof_client
         .inspect(Json(proof_claim.clone()))
         .call()
@@ -1551,24 +1840,64 @@ async fn completing_one_conversation_keeps_the_other_run_pinned() {
         thread_id: "second-thread".into(),
         ..input()
     };
-    service.pin_run(&principal(), &first, true).await.unwrap();
-    service.pin_run(&principal(), &second, true).await.unwrap();
-    service.pin_run(&principal(), &first, false).await.unwrap();
-    service.pin_run(&principal(), &first, false).await.unwrap();
+    assert!(
+        service
+            .pinned_start_guest(&principal(), &first)
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .pinned_start_guest(&principal(), &second)
+            .await
+            .is_err()
+    );
+    service.release_run_pin(&principal(), &first).await.unwrap();
     let agents: kube::Api<crate::crd::MicroVM> =
         kube::Api::namespaced(service.client.clone(), "tengri");
+    let after_first = agents.get(&first.agent_id).await.unwrap();
+    let first_work_stamp = after_first
+        .annotations()
+        .get(crate::activity::LAST_AGENT_WORK_ANNOTATION)
+        .cloned()
+        .expect("releasing a run pin must stamp last-agent-work-at");
+    // Retrying release after removal must not rewrite last-agent-work-at.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    service.release_run_pin(&principal(), &first).await.unwrap();
     let agent = agents.get(&first.agent_id).await.unwrap();
+    assert_eq!(
+        agent
+            .annotations()
+            .get(crate::activity::LAST_AGENT_WORK_ANNOTATION),
+        Some(&first_work_stamp)
+    );
     let pins: BTreeSet<String> =
         serde_json::from_str(&agent.annotations()[crate::activity::ACTIVE_RUN_ANNOTATION]).unwrap();
     assert_eq!(pins, BTreeSet::from([second.id.clone()]));
-    service.pin_run(&principal(), &second, false).await.unwrap();
+    service
+        .release_run_pin(&principal(), &second)
+        .await
+        .unwrap();
+    let released = agents.get(&first.agent_id).await.unwrap();
     assert!(
-        !agents
-            .get(&first.agent_id)
-            .await
-            .unwrap()
+        !released
             .annotations()
             .contains_key(crate::activity::ACTIVE_RUN_ANNOTATION)
+    );
+    assert!(
+        released
+            .annotations()
+            .contains_key(crate::activity::LAST_AGENT_WORK_ANNOTATION),
+        "clearing the final pin must leave a fresh last-agent-work-at timestamp"
+    );
+    let mut running_after_release = released;
+    running_after_release.spec.desired_state = crate::crd::MicroVMDesiredState::Running;
+    running_after_release.spec.power.idle_timeout_minutes = 5;
+    running_after_release.spec.idle_deadline =
+        (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    assert!(
+        !crate::activity::idle_deadline_passed(&running_after_release, chrono::Utc::now()),
+        "completing a long run must grant a full idle interval after pin release"
     );
 }
 
@@ -1576,12 +1905,27 @@ async fn completing_one_conversation_keeps_the_other_run_pinned() {
 async fn an_accepted_run_is_pinned_before_guest_availability_is_required() {
     let service = fixture();
     let input = input();
-    assert!(matches!(
+    // Text-only preparation skips guest I/O before claim acquisition and latest_stop.
+    assert_eq!(
         service.prepare_durable_run(&principal(), &input).await,
-        State::WaitingForGuest { .. }
-    ));
+        State::Accepted
+    );
     let agents: kube::Api<crate::crd::MicroVM> =
         kube::Api::namespaced(service.client.clone(), "tengri");
+    assert!(
+        !agents
+            .get(&input.agent_id)
+            .await
+            .unwrap()
+            .annotations()
+            .contains_key(crate::activity::ACTIVE_RUN_ANNOTATION)
+    );
+    // The pre-dispatch readiness gate pins the run before checking guest readiness.
+    let err = match service.pin_durable_run(&principal(), &input).await {
+        Ok(_) => panic!("sleeping fixture cannot supply a ready guest"),
+        Err(state) => state,
+    };
+    assert!(matches!(err, State::WaitingForGuest { .. }));
     let agent = agents.get(&input.agent_id).await.unwrap();
     assert_eq!(
         agent
@@ -1593,7 +1937,15 @@ async fn an_accepted_run_is_pinned_before_guest_availability_is_required() {
         agent.spec.desired_state,
         crate::crd::MicroVMDesiredState::Sleeping
     );
-    service.pin_run(&principal(), &input, false).await.unwrap();
+    // Revoked authority before dispatch is rejected cleanly without entering dispatch_codex_turn.
+    let mut denied = principal();
+    denied.context.workspace_uid = Uuid::new_v4().to_string();
+    let rejected = match service.pin_durable_run(&denied, &input).await {
+        Ok(_) => panic!("wrong workspace UID cannot acquire a guest"),
+        Err(state) => state,
+    };
+    assert!(matches!(rejected, State::Rejected { .. }));
+    service.release_run_pin(&principal(), &input).await.unwrap();
     assert!(
         !agents
             .get(&input.agent_id)
@@ -1621,7 +1973,7 @@ async fn snapshot_resume_rebinds_the_run_pin_to_current_authority() {
     let mut admitted = principal();
     admitted.context.runtime_epoch = "55555555-5555-4555-8555-555555555555".into();
 
-    service.pin_run(&admitted, &input, true).await.unwrap();
+    assert!(service.pinned_start_guest(&admitted, &input).await.is_err());
 
     let agents: kube::Api<crate::crd::MicroVM> =
         kube::Api::namespaced(service.client.clone(), "tengri");
@@ -1713,20 +2065,333 @@ async fn refreshed_run_context_still_requires_current_ofz_authority() {
 #[test]
 fn identifying_an_old_turn_does_not_revive_its_dead_process() {
     let history = serde_json::json!({"thread":{"turns":[{"id":"accepted","status":"inProgress"}]}});
-    for _ in 0..3 {
-        let recovered =
-            bind_native_generation(observed_turn(&history, "accepted"), false, "accepted");
-        assert!(matches!(recovered, State::NeedsReconciliation { .. }));
-        assert_eq!(turn_id(&recovered), Some("accepted"));
-        assert!(!recovered.terminal());
-    }
+    let live = observed_turn(&history, "accepted");
+    let recovered = bind_native_generation(live.clone(), false, false, "accepted");
+    assert!(matches!(recovered, State::NeedsReconciliation { .. }));
+    assert_eq!(turn_id(&recovered), Some("accepted"));
+    assert!(!recovered.terminal());
+
+    let fenced = bind_native_generation(live.clone(), false, true, "accepted");
+    assert!(fenced.terminal());
+    assert!(matches!(fenced, State::Unconfirmed { turn_id: Some(id), .. } if id == "accepted"));
+
     let completed = State::Succeeded {
         turn_id: "accepted".into(),
     };
     assert_eq!(
-        bind_native_generation(completed.clone(), false, "accepted"),
+        bind_native_generation(completed.clone(), false, true, "accepted"),
         completed
     );
-    let live = observed_turn(&history, "accepted");
-    assert_eq!(bind_native_generation(live.clone(), true, "accepted"), live);
+    assert_eq!(
+        bind_native_generation(live.clone(), true, false, "accepted"),
+        live
+    );
+}
+
+#[tokio::test]
+async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_reconciles_crash_replay()
+{
+    use crate::guest::rpc::{
+        proto,
+        test_server::{TestServer, TestService},
+    };
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let turn_starts = Arc::new(AtomicUsize::new(0));
+    let reconciles = Arc::new(AtomicUsize::new(0));
+    let file_reads = Arc::new(AtomicUsize::new(0));
+    let image_bytes = Arc::new(Mutex::new(b"original-image".to_vec()));
+    let starts = turn_starts.clone();
+    let reconcile_calls = reconciles.clone();
+    let reads = file_reads.clone();
+    let stored_image = image_bytes.clone();
+    let server = TestServer::start(TestService {
+        get_info: Some(Arc::new(|_| {
+            Ok(proto::GuestInfo {
+                microvm_id: "55555555-5555-4555-8555-555555555555".into(),
+                protocol_version: tengri::GUEST_API_PROTOCOL_VERSION,
+                ..Default::default()
+            })
+        })),
+        read_file: Some(Arc::new(move |_| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let content = stored_image.lock().unwrap().clone();
+            Ok(proto::FileContent {
+                revision: format!("{:x}", Sha256::digest(&content)),
+                content_type: "image/png".into(),
+                content,
+            })
+        })),
+        codex_call: Some(Arc::new(move |request| {
+            let call = request.into_inner();
+            match call.method.as_str() {
+                "turn/start" => {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    Ok(proto::CodexResult {
+                        result_json: serde_json::json!({"turn": {"id": "turn-native-1"}})
+                            .to_string()
+                            .into_bytes(),
+                        event_sequence: 1,
+                    })
+                }
+                "tengri/reconcileOperation" => {
+                    reconcile_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(proto::CodexResult {
+                        result_json: serde_json::json!({"turn": {"id": "turn-native-1"}})
+                            .to_string()
+                            .into_bytes(),
+                        event_sequence: 1,
+                    })
+                }
+                "tengri/operation" => Ok(proto::CodexResult {
+                    result_json: serde_json::json!({"terminalStatus": "completed"})
+                        .to_string()
+                        .into_bytes(),
+                    event_sequence: 2,
+                }),
+                other => Err(Status::invalid_argument(format!(
+                    "unexpected codex method {other}"
+                ))),
+            }
+        })),
+        ..Default::default()
+    })
+    .await;
+
+    let port = server
+        .guest
+        .base_url()
+        .strip_prefix("http://")
+        .unwrap()
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .port();
+
+    let mut ready_agent = crate::grpc::tests::provisional_terminal_test_agent(Utc::now());
+    ready_agent.metadata.resource_version = Some("1".into());
+    ready_agent.metadata.generation = Some(2);
+    ready_agent.spec.desired_state = crate::crd::MicroVMDesiredState::Running;
+    ready_agent.spec.slot = Some(crate::crd::MicroVMSlot {
+        name: "slot-current".into(),
+        pod_uid: "55555555-5555-4555-8555-555555555555".into(),
+        pvc_name: "pvc-current".into(),
+        pvc_uid: "66666666-6666-4666-8666-666666666666".into(),
+        epoch: 1,
+    });
+    ready_agent.status = Some(crate::crd::MicroVMStatus {
+        phase: crate::crd::MicroVMPhase::Ready,
+        pod_uid: Some("55555555-5555-4555-8555-555555555555".into()),
+        pod_ip: Some("127.0.0.1".into()),
+        guest_ready: true,
+        observed_generation: 2,
+        ..Default::default()
+    });
+
+    let agent_state = Arc::new(Mutex::new((ready_agent.clone(), 1_u64)));
+    let agent_gets = Arc::new(AtomicUsize::new(0));
+    let agent_patches = Arc::new(AtomicUsize::new(0));
+    let fail_agent = Arc::new(AtomicBool::new(false));
+    let state_handle = agent_state.clone();
+    let get_counter = agent_gets.clone();
+    let patch_counter = agent_patches.clone();
+    let fail_flag = fail_agent.clone();
+
+    let kube_service = tower::service_fn(move |request: Request<Body>| {
+        let state_handle = state_handle.clone();
+        let get_counter = get_counter.clone();
+        let patch_counter = patch_counter.clone();
+        let fail_flag = fail_flag.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            if path.contains("/secrets/") {
+                let body = serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "immutable": true,
+                    "data": {"token": "Zml4dHVyZS10b2tlbg=="}
+                });
+                return Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string().into_bytes()))
+                        .unwrap(),
+                );
+            }
+            if fail_flag.load(Ordering::SeqCst) {
+                return Ok(Response::builder()
+                    .status(503)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"apiVersion":"v1","kind":"Status","status":"Failure","message":"unavailable","code":503})
+                            .to_string()
+                            .into_bytes(),
+                    ))
+                    .unwrap());
+            }
+            if request.method() == http::Method::PATCH {
+                patch_counter.fetch_add(1, Ordering::SeqCst);
+                let patch: serde_json::Value =
+                    serde_json::from_slice(&request.into_body().collect_bytes().await.unwrap())
+                        .unwrap();
+                let mut guard = state_handle.lock().unwrap();
+                if let Some(annotations) = patch["metadata"]["annotations"].as_object() {
+                    for (key, value) in annotations {
+                        if let Some(text) = value.as_str() {
+                            guard
+                                .0
+                                .annotations_mut()
+                                .insert(key.clone(), text.to_owned());
+                        } else if value.is_null() {
+                            guard.0.annotations_mut().remove(key);
+                        }
+                    }
+                }
+                guard.1 += 1;
+                guard.0.metadata.resource_version = Some(guard.1.to_string());
+                let body = serde_json::to_vec(&guard.0).unwrap();
+                return Ok(Response::builder()
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap());
+            }
+            get_counter.fetch_add(1, Ordering::SeqCst);
+            let body = serde_json::to_vec(&state_handle.lock().unwrap().0).unwrap();
+            Ok(Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap())
+        }
+    });
+
+    let kube_client = Client::new(kube_service, "tengri");
+    let control = ControlPlane::new(
+        kube_client.clone(),
+        crate::grpc::ControlPlaneConfig {
+            identity: crate::identity::WorkloadIdentity::Fixture(port),
+            authorization: crate::authz::WorkspaceAuthorization::Fixture,
+            guest_authority: crate::guest::authorization::GuestAuthority::fixture(),
+            namespace: "tengri".into(),
+            default_image: format!("registry.example/nanoagent@sha256:{}", "b".repeat(64)),
+            architecture: crate::crd::MicroVMArchitecture::Amd64,
+            database: Arc::new(crate::control::Database::unconnected_fixture()),
+            auth: crate::auth::Authenticator::fixture("https://proompteng.ai".into()),
+            public_url: "https://tengri.example.test".into(),
+            preview_origin: crate::gateway::PreviewOrigin::parse(
+                "https://tengri-{session}.example.test".into(),
+                "https://tengri.example.test".into(),
+            )
+            .unwrap(),
+        },
+        crate::activity::ActivityTracker::new(kube_client, "tengri".into()),
+    )
+    .unwrap();
+
+    let mut principal = principal();
+    principal.context.workspace_uid = ready_agent.uid().unwrap();
+    principal.context.runtime_epoch = ready_agent.spec.runtime_epoch.clone();
+    let text_input = input();
+
+    // 1. Text-only preparation does ZERO Kube/guest I/O.
+    assert_eq!(
+        control.prepare_durable_run(&principal, &text_input).await,
+        State::Accepted
+    );
+    assert_eq!(agent_gets.load(Ordering::SeqCst), 0);
+    assert_eq!(agent_patches.load(Ordering::SeqCst), 0);
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 0);
+
+    // 2. Single pinned guest acquisition + handoff dispatches turn/start with 1 pinned_start_guest
+    // (1 GET + 1 pin PATCH) and 1 control admission on turn/start (1 GET + 1 activity PATCH).
+    let guest = control
+        .pin_durable_run(&principal, &text_input)
+        .await
+        .unwrap();
+    assert_eq!(agent_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(agent_patches.load(Ordering::SeqCst), 1);
+    let running = control
+        .dispatch_durable_run_with_guest(&principal, &text_input, Some(guest))
+        .await;
+    assert_eq!(
+        running,
+        State::Running {
+            turn_id: "turn-native-1".into()
+        }
+    );
+    assert_eq!(agent_gets.load(Ordering::SeqCst), 2);
+    assert_eq!(agent_patches.load(Ordering::SeqCst), 2);
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        agent_state
+            .lock()
+            .unwrap()
+            .0
+            .annotations()
+            .get(crate::activity::ACTIVE_RUN_ANNOTATION),
+        Some(&serde_json::to_string(&vec![text_input.id.clone()]).unwrap())
+    );
+
+    // 3. Simulated crash replay (cached guest absent) with unavailable guest enters NeedsReconciliation
+    // with ZERO duplicate turn/start calls, then reconciles by native receipt once available.
+    fail_agent.store(true, Ordering::SeqCst);
+    let uncertain = control
+        .dispatch_durable_run_with_guest(&principal, &text_input, None)
+        .await;
+    assert!(matches!(
+        uncertain,
+        State::NeedsReconciliation { turn_id: None, .. }
+    ));
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
+
+    fail_agent.store(false, Ordering::SeqCst);
+    let reconciled = control
+        .reconcile_durable_run(&principal, &text_input, &uncertain)
+        .await;
+    assert_eq!(
+        reconciled,
+        State::Succeeded {
+            turn_id: "turn-native-1".into()
+        }
+    );
+    assert_eq!(reconciles.load(Ordering::SeqCst), 1);
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
+
+    // 4. Image-bearing preparation still validates attachment revisions and rejects changed images.
+    let good_revision = format!("{:x}", Sha256::digest(b"original-image"));
+    let image_input = Input {
+        images: vec![Image {
+            path: "/workspace/.tengri-attachments/pic.png".into(),
+            revision: good_revision,
+        }],
+        ..input()
+    };
+    assert_eq!(
+        control.prepare_durable_run(&principal, &image_input).await,
+        State::Accepted
+    );
+    assert_eq!(file_reads.load(Ordering::SeqCst), 1);
+
+    *image_bytes.lock().unwrap() = b"tampered-image".to_vec();
+    assert_eq!(
+        control.prepare_durable_run(&principal, &image_input).await,
+        State::Rejected {
+            reason: "an accepted image is missing or changed".into()
+        }
+    );
+    assert_eq!(file_reads.load(Ordering::SeqCst), 2);
+
+    // 5. Automatic idle-sleep claim blocks pinning and prevents dispatch.
+    agent_state.lock().unwrap().0.annotations_mut().insert(
+        crate::activity::ACTIVE_RUN_ANNOTATION.into(),
+        "idle-sleep:committed".into(),
+    );
+    let blocked_input = input();
+    let blocked = match control.pin_durable_run(&principal, &blocked_input).await {
+        Ok(_) => panic!("idle-sleep claim must block run pinning"),
+        Err(state) => state,
+    };
+    assert!(matches!(blocked, State::WaitingForGuest { .. }));
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
 }

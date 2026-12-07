@@ -1,6 +1,8 @@
 # Observability object storage (Ceph RGW)
 
 For image-build timing, cache evidence, dashboards and alerts, see [CI performance observability](ci/README.md).
+For investigations that combine native signals with deployment and prior incident evidence, see
+[Galactic observability in Auto Ontology](../../../docs/agents/auto-ontology-mcp.md#galactic-observability).
 
 Observability uses Ceph RGW object storage, not MinIO.
 Loki, Mimir, and Tempo read S3 access credentials from secret `rook-ceph-rgw-loki` in the `observability`
@@ -13,6 +15,9 @@ use the internal TLS endpoint `rook-ceph-rgw-tls.rook-ceph.svc:443` with `insecu
 and existing BoltDB Shipper schema. The compatibility gateway Service preserves the original client address.
 Follow the [Loki 3 migration](../../../docs/runbooks/loki-3-migration.md) for the verified drain, cutover and recovery
 procedure. The sole Loki 3 compactor uses a retained 10 GiB Ceph claim; log retention remains disabled.
+Loki bounds push bodies at 8 MiB on the wire and 16 MiB decoded, and rejects lines over 2 MiB without truncating
+records. The [cluster performance runbook](../../../docs/runbooks/cluster-performance-audit-2026-11-27.md#lgtm)
+covers these limits, the Mimir and Tempo capacity changes, and mixed-load acceptance.
 Mimir 3.2 uses normal rolling updates for ingesters, store gateway, compactor, and Alertmanager. Follow the
 [Mimir 3.2 rollout](../../../docs/runbooks/mimir-3-2-upgrade.md) for the native configuration gate, ordered sync waves,
 and live acceptance. Mimir uses the shared Strimzi Kafka cluster at
@@ -38,6 +43,17 @@ Tempo distributor, gateway, and query-frontend addresses; do not remove them whi
 See the [Tempo migration runbook](../../../docs/runbooks/tempo-3-migration.md) for buffer-drain and recovery evidence.
 
 ## Sources of truth
+
+Torghut websocket scrape loss pages after five minutes, including a disappeared target. Failed or missing readiness
+pages after two minutes on a reachable target, including overnight crypto operation. Both alerts require an enabled
+deployment and aggregate by service so a failed old pod cannot override a healthy replacement. Kafka publication
+stalls retain the existing UTC market window and page only while readiness is healthy. All three use `notify: email`.
+Recent container restarts remain visible as warnings for ten minutes; availability alerts own sustained failures.
+
+`RegistryCleanupMissed` warns by email when the latest scheduled cleanup has no subsequent success after its two-hour
+Job deadline and five-minute alert delay. It uses the CronJob's native last-success timestamp, so an owned recovery
+clears it without deleting retained failed Jobs. [Native scenarios](tests/torghut-registry-alerts.yaml) cover outage,
+recovery, missing telemetry, pod replacement, scale-to-zero, restart expiry and cleanup deadlines.
 
 The cluster Alloy collector retains Bayn API, execution, activation, research, PostgreSQL, broker egress-proxy and
 TigerBeetle logs by an explicit container allowlist. Valkey logs use their existing failover-pod discovery. Current
@@ -163,14 +179,46 @@ The observability app owns the cluster metrics pipeline used for ARC runner sizi
 - `bayn-cycle-operations-dashboard`: nine overview panels for the current condition, blocker, planner outcome, runtime, authority,
   ledger, accounting coverage and execution funnel. Expand execution, account/P&L and export diagnostics as needed.
   Running accounting is distinct from terminal qualification; missing terminal evidence never becomes zero profit.
+- `bayn-multi-sleeve-operations-dashboard`: current cycle and controller outcome, controller stage errors, last successful
+  and unrecovered failed daily Jobs, Bayn database streaming and flush lag, and advisory Auto Ontology availability.
 - `bayn-cache-performance-dashboard`: critical-path activity, outcomes and p95 duration, plus broker snapshot age
   relative to its configured limit. Expand cache replication, dependency failures and PostgreSQL diagnostics after
   identifying the affected path. The API uses
   its existing scrape and workers use native Effect OTLP metrics. See the
   [cache observability runbook](../../../docs/runbooks/bayn-cache-observability.md) for collection, alerts and acceptance.
 - `graf-mimir-rules`: records Torghut PostgreSQL and Ceph pressure baselines and alerts on Buzz relay/Redis/CNPG
-  health, stale Buzz backups, Tengri availability and guest failures, missing telemetry, low PVC capacity, WAL archive
+  health, stale Buzz and Bayn backups, Tengri availability and guest failures, missing telemetry, low PVC capacity, WAL archive
   backlog, logical-slot WAL retention, forced checkpoints, Ceph slow operations, scrub debt, and OSD latency.
+
+`BaynDatabaseBackupStale` uses the existing cluster-labelled CNPG completion metric and email route. It fires after
+five minutes without an observed completed `bayn-db` backup from the last thirty-six hours, including missing
+completion telemetry. The newest completed backup wins; running or failed backups and the retired native-arrival
+cluster cannot clear it. A daily full backup can take hours, so this is not a short running-job timeout. A completed
+backup does not establish a successful restore. [Native scenarios](tests/bayn-backup-alerts.yaml) cover the age and
+hold boundaries, recovery, missing telemetry, excluded clusters and stable alert identity.
+
+`BaynExecutionControllerErrorBurst` fires when any tracked stage estimates at least four errors or interruptions
+in three minutes for one minute. Broker-snapshot and liquidation reads are tracked separately because the enclosing
+cycle pass can report success after handling a failed read. The dashboard shows the same counts as errors per minute.
+Daily macro sleeves and scorecard execution now run on Restate (`bayn-daily-sleeves` `RestateDeployment`), so the
+legacy CronJob failure and staleness alerts have been removed. `AutoOntologyDeploymentUnavailable` warns after five
+minutes below the desired replica count. It is advisory (no email route) and is not a trading-readiness check.
+
+The Agents catalog sync has separate platform warnings for zero available MCP gateway replicas for five minutes,
+terminal failures of Jobs owned by `auto-ontology-sync`, and no successful run in 36 hours. Alloy forwards Job
+metrics only for the scheduled sync Job name prefix and the failure rule checks the actual controller owner.
+See the [sync runbook](../../../docs/agents/ontology/README.md#nightly-sync-and-alerts) and
+[promtool scenarios](tests/agents-auto-ontology-alerts.yaml).
+
+Run the [multi-sleeve scenarios](tests/bayn-multi-sleeve-alerts.yaml) against the loaded Mimir rule file:
+
+```sh
+rules_dir="$(mktemp -d)"
+trap 'rm -rf "$rules_dir"' EXIT
+yq -r '.data["graf-rules.yaml"]' argocd/applications/observability/graf-mimir-rules.yaml > "$rules_dir/rules.yaml"
+cp argocd/applications/observability/tests/bayn-multi-sleeve-alerts.yaml "$rules_dir/"
+promtool test rules "$rules_dir/bayn-multi-sleeve-alerts.yaml"
+```
 
 The TA and market-data archive scrapes retain separate pipeline identities. Their critical email alerts detect a
 missing scrape, no running Flink job, and stalled or missing checkpoints, with mutually exclusive failure conditions
@@ -182,13 +230,13 @@ mailbox delivery alone does not establish the current alert state.
 The adjusted-daily publisher has a separate warning email when its latest scheduled run remains newer than its last
 successful completion beyond the two-hour start and execution budget, followed by a five-minute hold. An owned
 recovery completion resolves the incident; a successful Friday publication does not page over the weekend. The
-collector retains both CronJob timestamps without enabling the Job collector or changing Kubernetes permissions.
+collector retains both CronJob timestamps; the publisher alert does not depend on the Jobs collector.
 Alertmanager sends warnings carrying `notify="email"` to the existing email receiver, with a four-hour repeat
 interval and fifteen-minute group updates. Critical group updates use five minutes. This includes the existing
 Bayn input, execution and replica warnings and Restate metadata lag. Warnings
 without that opt-in remain quiet. Mimir ingester telemetry detects live series capacity, rejected samples and
-incomplete ingestion. The shared tenant has a bounded 300,000-series runtime allowance; CI timing histograms were
-removed to reduce recurring cardinality. See the [alert delivery RCA](../../../docs/incidents/2026-10-26-alert-delivery-and-bayn-projection.md).
+incomplete ingestion. See [metric admission failures](../../../docs/runbooks/mimir-email-alerting.md#metric-admission-failures)
+for the shared tenant budget and cardinality controls.
 Apply a fallback configuration update before a separately
 reviewed Alertmanager revision bump, as described in the [email runbook](../../../docs/runbooks/mimir-email-alerting.md).
 
@@ -211,9 +259,8 @@ Raw block-device capacity does not establish free space inside a VM; that requir
 
 The central Alloy also discovers each Ceph exporter pod (`ceph-exporter` job), retaining OSD and node identity.
 The existing cAdvisor scrape retains `container_cpu_cfs_periods_total`, `container_cpu_cfs_throttled_periods_total`
-and `container_cpu_cfs_throttled_seconds_total` for namespace `bayn` and the `torghut-ws` container in namespace
-`torghut`. Compare their rates with CPU use and limits during the same execution trace or producer-stall window.
-Other Torghut containers remain excluded from CFS retention. An absent throttle series remains UNKNOWN, rather
+and `container_cpu_cfs_throttled_seconds_total` for namespace `bayn`, including its shared `torghut-ws` producer. Compare their rates with CPU use and limits during the same execution trace or producer-stall window.
+Containers in the `torghut` namespace are excluded from CFS retention. An absent throttle series remains UNKNOWN, rather
 than zero throttling. See [producer stall diagnostics](../../../services/dorvud/README.md#producer-stall-diagnostics)
 for JVM, Kafka, probe, and restart correlation.
 The CNPG allow-list retains the exact `cnpg_bayn_io_*`, `cnpg_bayn_replication_*`, and `cnpg_bayn_waits_*` diagnostic
@@ -269,6 +316,30 @@ curl -fsS -G -H 'X-Scope-OrgID: anonymous' \
   --data-urlencode 'query=topk(10, ceph_storage:rbd_pod_write_bytes_per_second:rate5m)' \
   http://127.0.0.1:19090/prometheus/api/v1/query
 ```
+
+## Agents and Auto Ontology HTTP probes
+
+Cluster-metrics Alloy checks these internal Services every 30 seconds without credentials. The probe requires a
+direct HTTP 2xx response; it does not follow redirects.
+
+| Service | Health URL |
+| --- | --- |
+| Agents Auto Ontology MCP gateway | `http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/healthz` |
+| Agents Shell | `http://agents-shell.agents.svc.cluster.local:80/healthz` |
+| Auto Ontology frontend | `http://frontend.auto-ontology.svc.cluster.local:3000/api/health` |
+| Auto Ontology backend | `http://auto-ontology.auto-ontology.svc.cluster.local:3001/api/health` |
+
+`AgentsServiceHealthProbeFailed` sends a platform warning for a Service after five minutes of probe failures.
+In Mimir, query `probe_http_status_code{job=~"integrations/blackbox/agents-health/.+"}` to distinguish a non-2xx
+response from no HTTP response (status 0). If there is no ready endpoint, inspect pod readiness and events:
+
+```sh
+kubectl -n <namespace> get endpointslice -l kubernetes.io/service-name=<service>
+```
+
+The gateway can lose all endpoints when its pod `/readyz` stalls, even though `/healthz` still answers on the pod.
+If endpoints are ready but the Service is unreachable, check DNS and the scoped `agents-health-probes` ingress
+allowance for cluster-metrics Alloy. Missing probe samples are a telemetry issue, not a confirmed Service failure.
 
 ## Bayn research model
 

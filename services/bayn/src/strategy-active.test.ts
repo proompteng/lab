@@ -7,7 +7,8 @@ import {
   activeStrategyBehaviorHash,
   activeStrategyName,
   loadActiveStrategyProtocol,
-  makeActiveStrategyRuntime,
+  makeJevStrategyRuntime,
+  strategyTradingProtocol,
 } from './strategy'
 
 describe('active strategy composition', () => {
@@ -30,16 +31,17 @@ describe('active strategy composition', () => {
       }),
     )
 
-    const runtime = makeActiveStrategyRuntime(protocol, provenance)
+    const runtime = makeJevStrategyRuntime(protocol, provenance)
 
     expect(runtime.definition.name).toBe('jev')
     expect(runtime.definition.holdingPeriod).toBe('INTRADAY')
     expect(runtime.definition.parameters).toBe(protocol)
+    expect(strategyTradingProtocol(runtime)).toBe(protocol)
     expect(runtime.provenance.strategy).toEqual({
       name: 'jev',
       behaviorHash: activeStrategyBehaviorHash,
       parameterHash,
-      parameterSchemaVersion: 'bayn.jev.protocol.v40',
+      parameterSchemaVersion: 'bayn.jev.protocol.v44',
     })
   })
 })

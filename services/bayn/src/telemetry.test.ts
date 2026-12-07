@@ -17,7 +17,7 @@ import {
   References,
   Tracer,
 } from 'effect'
-import { PrometheusMetrics } from 'effect/observability'
+import { OtlpExporter, PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 
 import {
@@ -27,6 +27,8 @@ import {
   decodeOtlpMetricsEndpoint,
   makeMetricsRuntimeLayer,
   makeTelemetryRuntimeLayer,
+  ObservedStageOutcome,
+  observedStageOutcomeAttribute,
   telemetryRuntimeConfig,
   withObservedSpan,
   withObservedStage,
@@ -112,6 +114,13 @@ describe('Bayn telemetry', () => {
       expect(spans[0]?.attributes.get('bayn.native_wall.clock')).toBe('effect.Clock.currentTimeMillis')
       expect(spans[0]?.attributes.get('bayn.native_wall.started_at')).toBe('1970-01-01T00:00:00.000Z')
       expect(spans[0]?.attributes.get('bayn.native_wall.finished_at')).toBe('1970-01-01T00:00:00.025Z')
+      const expectedOutcome =
+        outcome === 'success'
+          ? ObservedStageOutcome.Succeeded
+          : outcome === 'interruption'
+            ? ObservedStageOutcome.Interrupted
+            : ObservedStageOutcome.Failed
+      expect(spans[0]?.attributes.get(observedStageOutcomeAttribute)).toBe(expectedOutcome)
     },
   )
 
@@ -276,6 +285,8 @@ describe('Bayn telemetry', () => {
             OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: ' http://mimir/otlp/v1/metrics ',
             NODE_ENV: ' production ',
             POD_NAMESPACE: ' bayn ',
+            POD_NAME: ' bayn-test-0 ',
+            POD_UID: ' 30593454-a2df-4b21-a94b-f97d0b89305b ',
             HOSTNAME: ' bayn-test-0 ',
           }),
         ),
@@ -289,6 +300,8 @@ describe('Bayn telemetry', () => {
       metricsEndpoint: 'http://mimir/otlp/v1/metrics',
       environment: 'production',
       namespace: 'bayn',
+      podName: 'bayn-test-0',
+      podUid: '30593454-a2df-4b21-a94b-f97d0b89305b',
       instanceId: 'bayn-test-0',
     })
   })
@@ -367,9 +380,10 @@ describe('Bayn telemetry', () => {
     }
     try {
       await Effect.runPromise(
-        Effect.void.pipe(
+        TestClock.adjust('1 second').pipe(
           withObservedStage('bayn.postgres.commit'),
           Effect.provide(Layer.mergeAll(makeTelemetryRuntimeLayer(options), makeMetricsRuntimeLayer(options))),
+          Effect.provide(TestClock.layer()),
           Effect.provideService(Metric.MetricRegistry, new Map()),
         ),
       )
@@ -377,6 +391,7 @@ describe('Bayn telemetry', () => {
       for (const field of [
         'bayn_operation_duration_seconds',
         'bayn_telemetry_heartbeat_timestamp_seconds',
+        'bayn_scheduler_delay_seconds',
         'source-test',
         'source_revision',
         'pod-test',
@@ -434,12 +449,15 @@ describe('Bayn telemetry', () => {
       endpoint: `http://127.0.0.1:${address.port}/v1/traces`,
       serviceName: 'bayn-telemetry-test',
       serviceVersion: 'test-version',
+      namespace: 'bayn-test-namespace',
+      podName: 'bayn-telemetry-test-0',
+      podUid: '30593454-a2df-4b21-a94b-f97d0b89305b',
     })
 
     try {
       await Effect.runPromise(
         Effect.void.pipe(
-          withObservedSpan('bayn.test.export'),
+          withObservedStage('bayn.test.export'),
           Effect.provide(tracer),
           Effect.provideService(Console.Console, testConsole),
         ),
@@ -449,6 +467,18 @@ describe('Bayn telemetry', () => {
       expect(request.body.byteLength).toBeGreaterThan(0)
       expect(Buffer.from(request.body).includes(Buffer.from('bayn-telemetry-test'))).toBe(true)
       expect(Buffer.from(request.body).includes(Buffer.from('bayn.test.export'))).toBe(true)
+      for (const attribute of [
+        'k8s.namespace.name',
+        'bayn-test-namespace',
+        'k8s.pod.name',
+        'bayn-telemetry-test-0',
+        'k8s.pod.uid',
+        '30593454-a2df-4b21-a94b-f97d0b89305b',
+      ]) {
+        expect(Buffer.from(request.body).includes(Buffer.from(attribute)), attribute).toBe(true)
+      }
+      expect(Buffer.from(request.body).includes(Buffer.from(observedStageOutcomeAttribute))).toBe(true)
+      expect(Buffer.from(request.body).includes(Buffer.from(ObservedStageOutcome.Succeeded))).toBe(true)
       expect(output).toHaveLength(0)
       expect(errors).toHaveLength(0)
     } finally {
@@ -498,6 +528,92 @@ describe('Bayn telemetry', () => {
       await new Promise<void>((resolve, reject) =>
         server.close((cause) => (cause === undefined ? resolve() : reject(cause))),
       )
+    }
+  })
+
+  test.each(['headers', 'body'])('aborts stalled export %s and permits subsequent exports', async (stalled) => {
+    const output: unknown[] = []
+    const testConsole: Console.Console = { ...console, error: (...messages) => output.push(...messages) }
+    const bodies: Buffer[] = []
+    let acceptFirst: (() => void) | undefined
+    let closeFirst: (() => void) | undefined
+    const firstAccepted = new Promise<void>((resolve) => {
+      acceptFirst = resolve
+    })
+    const firstClosed = new Promise<void>((resolve) => {
+      closeFirst = resolve
+    })
+    const server = createServer((request, response) => {
+      const chunks: Uint8Array[] = []
+      request.on('data', (chunk: Uint8Array) => chunks.push(chunk))
+      request.on('end', () => {
+        bodies.push(Buffer.concat(chunks))
+        if (bodies.length !== 1) {
+          response.writeHead(200).end()
+          return
+        }
+        response.once('close', () => closeFirst?.())
+        if (stalled === 'body') {
+          response.writeHead(200)
+          response.write('unfinished collector response')
+        }
+        acceptFirst?.()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('telemetry test server did not bind TCP')
+    try {
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          const exporter = yield* OtlpExporter.Flusher
+          yield* Effect.void.pipe(withObservedSpan('bayn.test.stalled-export'))
+          const flushing = yield* exporter.flush.pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Effect.promise(() => firstAccepted)
+          yield* TestClock.adjust('3 seconds')
+          yield* Effect.promise(() => firstClosed)
+          yield* TestClock.adjust('1 second')
+          yield* Fiber.join(flushing)
+          yield* Effect.void.pipe(withObservedSpan('bayn.test.after-timeout'))
+          yield* exporter.flush
+          return 'application-result'
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              makeTelemetryRuntimeLayer({
+                serviceName: 'bayn-telemetry-test',
+                endpoint: `http://127.0.0.1:${address.port}/v1/traces`,
+              }),
+              OtlpExporter.layerFlusher,
+            ),
+          ),
+          Effect.provide(TestClock.layer()),
+          Effect.provideService(Console.Console, testConsole),
+        ),
+      )
+      expect(result).toBe('application-result')
+      expect(bodies).toHaveLength(3)
+      expect(bodies[0]).toEqual(bodies[1])
+      expect(bodies[2]?.includes(Buffer.from('bayn.test.after-timeout'))).toBe(true)
+      expect(output.map((entry) => JSON.parse(String(entry)))).toContainEqual(
+        expect.objectContaining({
+          message: 'Bayn OTLP trace export attempt failed',
+          annotations: expect.objectContaining({ failureReason: 'TransportError' }),
+        }),
+      )
+      expect(output.map((entry) => JSON.parse(String(entry)))).toContainEqual(
+        expect.objectContaining({
+          message: 'Bayn OTLP trace export request recovered',
+          annotations: expect.objectContaining({ failedAttempts: 1, httpStatus: 200 }),
+        }),
+      )
+      expect(output.join()).not.toContain('unfinished collector response')
+    } finally {
+      server.closeAllConnections()
+      if (server.listening)
+        await new Promise<void>((resolve, reject) =>
+          server.close((cause) => (cause === undefined ? resolve() : reject(cause))),
+        )
     }
   })
 

@@ -10,15 +10,16 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.POJONode
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
+import io.ktor.client.engine.ProxyBuilder
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets
-import io.ktor.client.plugins.websocket.webSocket
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
 import io.ktor.client.request.url
+import io.ktor.http.Url
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readBytes
@@ -28,8 +29,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
@@ -84,6 +89,12 @@ private const val WEBSOCKET_PING_INTERVAL_MS = 20_000L
 private const val MESSAGE_PACK_TIMESTAMP_32_UNSIGNED_MASK = 0xffffffffL
 private const val MESSAGE_PACK_TIMESTAMP_64_NANO_SHIFT = 34
 private const val MESSAGE_PACK_TIMESTAMP_64_SECONDS_MASK = 0x00000003ffffffffL
+
+private class SipAdmissionRejected(
+  val code: Int,
+  val phase: String,
+  val errorClass: ReadinessErrorClass,
+) : RuntimeException()
 
 internal data class KafkaDeliveryObservation(
   val channel: String?,
@@ -350,6 +361,7 @@ class ForwarderApp(
     config.enableTradeUpdates && !config.alpacaTradeStreamUrl.isNullOrBlank() && config.topics.tradeUpdates != null
   private val httpClient =
     httpClient ?: HttpClient(CIO) {
+      config.marketDataProxyUrl?.let { url -> engine { proxy = ProxyBuilder.http(Url(url)) } }
       install(WebSockets) { pingInterval = WEBSOCKET_PING_INTERVAL_MS }
       install(ContentNegotiation) { json(this@ForwarderApp.json) }
     }
@@ -395,31 +407,38 @@ class ForwarderApp(
                       }
                     },
                   )
-                if (feed.config.core && config.enableBarsBackfill) {
-                  launch {
-                    while (isActive) {
-                      try {
-                        val completed =
-                          withTimeoutOrNull(60_000) {
-                            val symbols =
-                              normalizeSymbols(
-                                feed.config.desiredSymbolsByChannel(symbolsTracker.refresh().symbols)["bars"].orEmpty(),
-                                feed.config.symbolAllowlist,
-                              )
-                            reconcileBars(producer, feed.sequence, symbols)
-                            true
-                          }
-                        if (completed == null) logger.warn { "bar recovery timed out; unacknowledged bars remain pending" }
-                      } catch (error: CancellationException) {
-                        throw error
-                      } catch (error: Exception) {
-                        logger.warn(error) { "bar recovery failed; unacknowledged bars remain pending" }
+                val barBackfill =
+                  if (feed.config.core && config.enableBarsBackfill) {
+                    launch {
+                      while (isActive) {
+                        try {
+                          val completed =
+                            withTimeoutOrNull(60_000) {
+                              val symbols =
+                                normalizeSymbols(
+                                  feed.config.desiredSymbolsByChannel(symbolsTracker.refresh().symbols)["bars"].orEmpty(),
+                                  feed.config.symbolAllowlist,
+                                )
+                              reconcileBars(producer, feed.sequence, symbols)
+                              true
+                            }
+                          if (completed == null) logger.warn { "bar recovery timed out; unacknowledged bars remain pending" }
+                        } catch (error: CancellationException) {
+                          throw error
+                        } catch (error: Exception) {
+                          logger.warn(error) { "bar recovery failed; unacknowledged bars remain pending" }
+                        }
+                        delay(60_000)
                       }
-                      delay(60_000)
                     }
+                  } else {
+                    null
                   }
+                try {
+                  streamMarketDataLoop(producer, feed, symbolsTracker)
+                } finally {
+                  barBackfill?.cancel()
                 }
-                streamMarketDataLoop(producer, feed, symbolsTracker)
               }
             }.toMutableList()
 
@@ -545,9 +564,23 @@ class ForwarderApp(
         streamMarketDataSession(producer, feed, symbolsTracker) {
           attempt = 0
         }
-      } catch (e: CancellationException) {
-        throw e
+      } catch (e: SipAdmissionRejected) {
+        recordMarketDataWsDisconnected(feed, e.errorClass)
+        metrics.recordWsConnectError(e.errorClass)
+        metrics.recordMarketDataWsConnectError(feed.config.feed, e.errorClass)
+        recordFeedError(feed, e.errorClass)
+        val requested =
+          feed.config
+            .desiredSymbolsByChannel(symbolsTracker.current())
+            .values
+            .sumOf { it.size }
+        logger.error {
+          "alpaca ws admission rejected feed=${feed.config.feed} code=${e.code} phase=${e.phase} " +
+            "error_class=${e.errorClass.id} requested_symbol_channels=$requested reconnect=false"
+        }
+        return
       } catch (e: Exception) {
+        currentCoroutineContext().ensureActive()
         ReadinessClassifier.classifyAlpacaHandshakeFailure(e)?.let { errorClass ->
           metrics.recordWsConnectError(errorClass)
           metrics.recordMarketDataWsConnectError(feed.config.feed, errorClass)
@@ -580,17 +613,27 @@ class ForwarderApp(
     while (scope.isActive) {
       try {
         ensureKafkaReady(producer, coreMarketDataFeed)
-        streamTradeUpdatesSession(producer, seq, tradeUpdatesDedup, streamUrl, topicV1, topicV2) {
-          attempt = 0
-        }
-      } catch (e: CancellationException) {
-        throw e
+        httpClient.streamAlpacaTradeUpdates(
+          streamUrl = streamUrl,
+          keyId = config.alpacaKeyId,
+          secretKey = config.alpacaSecretKey,
+          onReady = {
+            setTradeUpdatesReady(true)
+            attempt = 0
+          },
+          onUpdate = { update -> handleTradeUpdate(update.data, producer, seq, tradeUpdatesDedup, topicV1, topicV2) },
+        )
       } catch (e: Exception) {
+        currentCoroutineContext().ensureActive()
         ReadinessClassifier.classifyAlpacaHandshakeFailure(e)?.let { errorClass ->
           metrics.recordWsConnectError(errorClass)
           recordTradeUpdatesError(errorClass)
         }
-        logger.warn(e) { "alpaca trade_updates session ended" }
+        if (e is BrokerStreamAuthenticationException) {
+          metrics.recordWsConnectError(ReadinessErrorClass.AlpacaAuth)
+          recordTradeUpdatesError(ReadinessErrorClass.AlpacaAuth)
+        }
+        logger.warn { "alpaca trade_updates session ended failure_class=${e.javaClass.simpleName}" }
       } finally {
         setTradeUpdatesReady(false)
       }
@@ -609,16 +652,41 @@ class ForwarderApp(
     feed: MarketDataFeedRuntimeState,
     symbolsTracker: SymbolsTracker,
     onReady: () -> Unit,
+  ): Unit =
+    coroutineScope {
+      val established = CompletableDeferred<Unit>()
+      val streaming =
+        async {
+          receiveMarketDataSession(producer, feed, symbolsTracker, { established.complete(Unit) }, onReady)
+          check(established.isCompleted) { "alpaca market-data session closed before subscription feed=${feed.config.feed}" }
+        }
+      val acknowledged =
+        withTimeoutOrNull(10_000) {
+          established.await()
+          true
+        }
+      check(acknowledged == true) { "alpaca market-data establishment timed out feed=${feed.config.feed} after 10000ms" }
+      streaming.await()
+    }
+
+  private suspend fun receiveMarketDataSession(
+    producer: KafkaProducer<String, String>,
+    feed: MarketDataFeedRuntimeState,
+    symbolsTracker: SymbolsTracker,
+    onEstablished: () -> Unit,
+    onReady: () -> Unit,
   ) {
     val url = alpacaMarketDataStreamUrl(config, feed.config)
-    httpClient.webSocket({
+    httpClient.webSocketWithBoundedCleanup({
       url(url)
       if (feed.config.marketType == AlpacaMarketType.OPTIONS) {
         header("Content-Type", "application/msgpack")
       }
     }) {
+      val consolidatedSip = feed.config.sipUniverse != null
       var authOk = false
       var subscribedOk = false
+      var admittedSymbolsByChannel = emptyMap<String, Set<String>>()
       val subscribedSince = AtomicReference<Instant?>(null)
       var lastProviderMarketDataAt: Instant? = null
       val lastOptionsMarketDataEventAt = AtomicReference<Instant?>(null)
@@ -626,6 +694,7 @@ class ForwarderApp(
       var readyNotified = false
 
       fun updateWsReady() {
+        if (authOk && subscribedOk) onEstablished()
         val now = Instant.ofEpochMilli(nowMs())
         val eventStarved =
           optionsEventStarved(
@@ -653,7 +722,7 @@ class ForwarderApp(
       suspend fun decodeNextMessages(): List<AlpacaMessage> {
         while (true) {
           val frame =
-            withTimeoutOrNull(config.marketDataReadIdleTimeoutMs) {
+            withTimeoutOrNull(config.marketDataReadIdleTimeoutMs.coerceAtLeast(1)) {
               incoming.receive()
             }
           if (frame == null) {
@@ -675,20 +744,44 @@ class ForwarderApp(
           val elements = decodeMarketDataFrame(frame) ?: return emptyList()
           val messages: List<JsonElement> =
             if (elements is JsonArray) elements.toList() else listOf(elements)
-          return messages.mapNotNull { el ->
-            try {
-              if (feed.config.marketType == AlpacaMarketType.CRYPTO && el is JsonObject &&
-                (el["T"] as? JsonPrimitive)?.content in setOf("t", "q", "b", "u", "o")
-              ) {
-                decodeAlpacaCryptoMessage(el)
-              } else {
-                json.decodeFromJsonElement(AlpacaMessageSerializer, el)
+          val decoded =
+            messages.mapNotNull { el ->
+              try {
+                if (feed.config.marketType == AlpacaMarketType.CRYPTO && el is JsonObject &&
+                  (el["T"] as? JsonPrimitive)?.content in setOf("t", "q", "b", "u", "o")
+                ) {
+                  decodeAlpacaCryptoMessage(el)
+                } else {
+                  json.decodeFromJsonElement(AlpacaMessageSerializer, el)
+                }
+              } catch (e: SerializationException) {
+                logger.warn(e) { "failed to decode alpaca message; dropping" }
+                null
               }
-            } catch (e: SerializationException) {
-              logger.warn(e) { "failed to decode alpaca message; dropping" }
-              null
+            }
+          if (consolidatedSip) {
+            // Check admission errors before processing any market events in the same frame.
+            for (message in decoded) {
+              val code = (message as? AlpacaError)?.code ?: continue
+              val rejection =
+                when (code) {
+                  405 -> ReadinessErrorClass.Alpaca405SymbolLimit
+                  406 -> ReadinessErrorClass.Alpaca406SecondConnection
+                  409 -> ReadinessErrorClass.Alpaca409InsufficientSubscription
+                  else -> continue
+                }
+              val phase =
+                if (!authOk) {
+                  "auth"
+                } else if (!subscribedOk) {
+                  "subscribe"
+                } else {
+                  "stream"
+                }
+              throw SipAdmissionRejected(code, phase, rejection)
             }
           }
+          return decoded
         }
       }
 
@@ -708,52 +801,46 @@ class ForwarderApp(
       suspend fun awaitAuthOrThrow() {
         // Alpaca rejects subscribe requests before a successful auth handshake; if we get an error,
         // restart the session so the outer loop can apply backoff.
-        val authed =
-          withTimeoutOrNull(10_000) {
-            while (isActive && !authOk) {
-              decodeNextMessages().forEach { msg ->
-                when (msg) {
-                  is AlpacaSuccess -> {
-                    if (msg.msg.contains("auth", ignoreCase = true)) {
-                      authOk = true
-                      recordMarketDataAuthSuccess(feed)
-                      publishObservationStatus(producer, feed, "authenticated")
-                      updateWsReady()
-                    }
-                  }
-                  is AlpacaError -> {
-                    authOk = false
-                    subscribedOk = false
-                    val errorClass = ReadinessClassifier.classifyAlpacaError(msg.code, msg.msg)
-                    recordMarketDataWsDisconnected(feed, errorClass)
-                    updateWsReady()
-                    metrics.recordWsConnectError(errorClass)
-                    metrics.recordMarketDataWsConnectError(feed.config.feed, errorClass)
-                    recordFeedError(feed, errorClass)
-                    publishObservationStatus(producer, feed, "degraded", errorClass, msg.msg)
-                    publishOptionsWsStatus(
-                      producer = producer,
-                      seq = feed.sequence,
-                      subscribedCount = 0,
-                      statusValue = optionsStatusForCode(msg.code),
-                      errorCode = msg.code?.toString(),
-                      errorDetail = msg.msg,
-                      authOk = false,
-                      subscriptionOk = false,
-                      eventStarved = false,
-                    )
-                    logger.error { "alpaca auth error code=${msg.code} msg=${msg.msg} error_class=${errorClass.id}" }
-                    throw RuntimeException("alpaca auth error code=${msg.code} msg=${msg.msg} error_class=${errorClass.id}")
-                  }
-                  else -> {}
+        while (isActive && !authOk) {
+          decodeNextMessages().forEach { msg ->
+            when (msg) {
+              is AlpacaSuccess -> {
+                if (msg.msg.contains("auth", ignoreCase = true)) {
+                  authOk = true
+                  recordMarketDataAuthSuccess(feed)
+                  publishObservationStatus(producer, feed, "authenticated")
+                  updateWsReady()
                 }
               }
+              is AlpacaError -> {
+                authOk = false
+                subscribedOk = false
+                val errorClass = ReadinessClassifier.classifyAlpacaError(msg.code, msg.msg)
+                recordMarketDataWsDisconnected(feed, errorClass)
+                updateWsReady()
+                metrics.recordWsConnectError(errorClass)
+                metrics.recordMarketDataWsConnectError(feed.config.feed, errorClass)
+                recordFeedError(feed, errorClass)
+                publishObservationStatus(producer, feed, "degraded", errorClass, msg.msg)
+                publishOptionsWsStatus(
+                  producer = producer,
+                  seq = feed.sequence,
+                  subscribedCount = 0,
+                  statusValue = optionsStatusForCode(msg.code),
+                  errorCode = msg.code?.toString(),
+                  errorDetail = msg.msg,
+                  authOk = false,
+                  subscriptionOk = false,
+                  eventStarved = false,
+                )
+                logger.error { "alpaca auth error code=${msg.code} msg=${msg.msg} error_class=${errorClass.id}" }
+                throw RuntimeException("alpaca auth error code=${msg.code} msg=${msg.msg} error_class=${errorClass.id}")
+              }
+              else -> {}
             }
-            authOk
-          } ?: false
-        if (!authed) {
-          throw RuntimeException("alpaca auth timed out after 10000ms")
+          }
         }
+        check(authOk) { "alpaca market-data session closed before authentication" }
       }
 
       suspend fun applySubscription(
@@ -821,9 +908,14 @@ class ForwarderApp(
       awaitAuthOrThrow()
       val initialSymbolsByChannel = feed.config.desiredSymbolsByChannel(initial)
       applySubscribeByChannel(initialSymbolsByChannel)
-      if (feed.config.core) {
-        maybeBackfillTrades(producer, feed.sequence, initialSymbolsByChannel["trades"].orEmpty())
-      }
+      val tradesBackfill =
+        if (feed.config.core) {
+          launch {
+            maybeBackfillTrades(producer, feed.sequence, initialSymbolsByChannel["trades"].orEmpty())
+          }
+        } else {
+          null
+        }
 
       val poller =
         config.jangarSymbolsUrl?.takeIf { feed.config.core }?.let {
@@ -919,10 +1011,16 @@ class ForwarderApp(
                 return@forEach
               }
               is AlpacaSubscription -> {
-                val channels = feed.config.channels
-                val actualSubscribedByChannel = msg.subscribedSymbolsByChannel(channels)
-                val actualSubscribed = actualSubscribedByChannel.values.flatten().toSet()
+                val actualSubscribedByChannel = msg.subscribedSymbolsByChannel(feed.config.channels)
                 val desiredSymbolsByChannel = feed.config.desiredSymbolsByChannel(symbolsTracker.current())
+                if (consolidatedSip) {
+                  check(
+                    actualSubscribedByChannel.all { (channel, symbols) ->
+                      desiredSymbolsByChannel.getValue(channel).containsAll(symbols)
+                    },
+                  ) { "consolidated SIP acknowledgement contains unrequested symbols" }
+                }
+                val actualSubscribed = actualSubscribedByChannel.values.flatten().toSet()
                 val missingByChannel =
                   missingDesiredSymbolsByChannel(desiredSymbolsByChannel, actualSubscribedByChannel)
                 val missing = missingByChannel.values.flatten().distinct()
@@ -934,6 +1032,9 @@ class ForwarderApp(
                     nowMs = nowMs(),
                   )
                 feed.websocketStatus.set(wsStatus)
+                if (consolidatedSip || feed.config.marketType == AlpacaMarketType.CRYPTO) {
+                  admittedSymbolsByChannel = actualSubscribedByChannel
+                }
                 subscribedLock.withLock {
                   subscribedSymbols.clear()
                   subscribedSymbols.addAll(actualSubscribed)
@@ -1009,6 +1110,15 @@ class ForwarderApp(
               }
               else -> {
                 val observed = observedMarketDataMessage(msg)
+                if (consolidatedSip && observed == null) return@forEach
+                if (observed != null && (consolidatedSip || feed.config.marketType == AlpacaMarketType.CRYPTO) &&
+                  (
+                    !authOk || !subscribedOk ||
+                      observed.symbol !in admittedSymbolsByChannel[canonicalMarketDataChannel(observed.channel)].orEmpty()
+                  )
+                ) {
+                  return@forEach
+                }
                 if (observed != null) {
                   lastProviderMarketDataAt = Instant.ofEpochMilli(nowMs())
                   metrics.recordProviderMessage(feed.config.marketType, feed.config.feed, observed.channel)
@@ -1045,6 +1155,7 @@ class ForwarderApp(
           }
         }
       } finally {
+        tradesBackfill?.cancel()
         poller?.cancel()
         starvationMonitor?.cancel()
         recordMarketDataWsDisconnected(feed)
@@ -1062,99 +1173,6 @@ class ForwarderApp(
             eventStarved = false,
             lastEventTs = lastOptionsMarketDataEventAt.get(),
           )
-        }
-      }
-    }
-  }
-
-  private suspend fun streamTradeUpdatesSession(
-    producer: KafkaProducer<String, String>,
-    seq: SeqTracker,
-    tradeUpdatesDedup: DedupCache<String>,
-    streamUrl: String,
-    topicV1: String,
-    topicV2: String?,
-    onReady: () -> Unit,
-  ) {
-    httpClient.webSocket(urlString = streamUrl) {
-      val auth =
-        buildJsonObject {
-          put("action", "auth")
-          put("key", config.alpacaKeyId)
-          put("secret", config.alpacaSecretKey)
-        }
-      sendSerialized(auth)
-
-      val listen =
-        buildJsonObject {
-          put("action", "listen")
-          put(
-            "data",
-            buildJsonObject {
-              put("streams", buildJsonArray { add(JsonPrimitive("trade_updates")) })
-            },
-          )
-        }
-      sendSerialized(listen)
-
-      var authOk = false
-      var subscribedOk = false
-      var readyNotified = false
-
-      fun updateReady() {
-        val nowReady = authOk && subscribedOk
-        setTradeUpdatesReady(nowReady)
-        if (nowReady && !readyNotified) {
-          onReady()
-          readyNotified = true
-        }
-      }
-
-      while (isActive) {
-        val frame = incoming.receive()
-        val text =
-          when (frame) {
-            is Frame.Text -> frame.readText()
-            is Frame.Binary -> frame.readBytes().decodeToString()
-            else -> continue
-          }
-        val element =
-          try {
-            json.parseToJsonElement(text)
-          } catch (e: SerializationException) {
-            logger.warn(e) { "failed to parse trade_updates frame as JSON; dropping" }
-            continue
-          }
-        val obj = element as? JsonObject ?: continue
-        val stream = obj["stream"]?.jsonPrimitive?.contentOrNull ?: continue
-        when (stream) {
-          "authorization" -> {
-            val status =
-              obj["data"]
-                ?.jsonObject
-                ?.get("status")
-                ?.jsonPrimitive
-                ?.contentOrNull
-            if (status.equals("authorized", ignoreCase = true)) {
-              authOk = true
-              updateReady()
-            } else {
-              authOk = false
-              val errorClass = ReadinessErrorClass.AlpacaAuth
-              metrics.recordWsConnectError(errorClass)
-              recordTradeUpdatesError(errorClass)
-              logger.error { "alpaca trade_updates auth failed status=$status error_class=${errorClass.id}" }
-              updateReady()
-            }
-          }
-          "listening" -> {
-            subscribedOk = true
-            updateReady()
-          }
-          "trade_updates" -> {
-            val data = obj["data"] as? JsonObject ?: continue
-            handleTradeUpdate(data, producer, seq, tradeUpdatesDedup, topicV1, topicV2)
-          }
         }
       }
     }
@@ -1387,6 +1405,7 @@ class ForwarderApp(
         }
     } catch (e: Exception) {
       coreMarketDataFeed.tradesBackfillDone.set(false)
+      currentCoroutineContext().ensureActive()
       logger.warn(e) { "trades backfill failed; will retry when symbols refresh" }
     }
   }
@@ -1441,6 +1460,9 @@ class ForwarderApp(
           else -> emptyList()
         }
       val remaining = maxRecords - trades.size
+      if (coreMarketDataFeed.config.sipUniverse != null) {
+        require(pageTrades.all { it.symbol in symbols }) { "consolidated SIP trade recovery returned an unrequested symbol" }
+      }
       trades += pageTrades.take(remaining)
       pageToken = response.nextPageToken
     } while (pageToken != null && trades.size < maxRecords)
@@ -1677,7 +1699,8 @@ class ForwarderApp(
       } else {
         null
       }
-    val payload = json.encodeToString(env)
+    val sipUniverse = feed?.config?.sipUniverse
+    val payload = sipUniverse?.encodeSipKafkaEnvelope(json, env) ?: json.encodeToString(env)
     val record = ProducerRecord(topic, env.symbol, payload)
     val start = System.nanoTime()
     try {

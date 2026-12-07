@@ -18,6 +18,7 @@ controlPlane:
     digest: sha256:37c7a3ca4db11869e2cd296dfc0fee88256cc4ec1611e1bc6a1344ae8d432aa3
   env:
     vars:
+      AGENTS_DB_POOL_MAX: "16"
       AGENTS_RELAY_TARGETS_FILE: /etc/agents-relay/relay-targets.json
       AGENTS_CONTROL_PLANE_CACHE_ENABLED: "true"
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
@@ -35,6 +36,120 @@ runner:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
     tag: sha-1cabb3c79880542f44f4a7195cb938879df3f648
     digest: sha256:7b8a41fa0b957323dff2f0df427a3535dac944c67caf0048861a435ecf1f52ab
+autoOntologyMcpGateway:
+  enabled: true
+mcpAdditionalRunnerBindings:
+  agents-ultra:
+    agy-ultra: agy-ultra
+memoryMcpGateway:
+  enabled: true
+  namespaces: [agents, synthesis, agents-ultra]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: agents-db-next
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: saigak
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: saigak
+      ports:
+        - port: 11434
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - &runner-kubernetes-service
+      to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - port: 443
+          protocol: TCP
+    # kube-router can also see the translated target of the Kubernetes Service.
+    - &runner-kubernetes-servers
+      to:
+        - ipBlock:
+            cidr: 100.100.244.141/32
+        - ipBlock:
+            cidr: 100.100.244.142/32
+        - ipBlock:
+            cidr: 100.100.244.190/32
+      ports:
+        - port: 6443
+          protocol: TCP
+  runnerEgress:
+    # Retain model, artifact and other workload connectivity. Do not open the Agents API,
+    # its ingress proxies, direct observability writers, or the Auto Ontology backend.
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: NotIn
+                values: [agents, auto-ontology, observability, tailscale, traefik]
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - agents-auto-ontology-mcp-gateway
+                  - agents-colab-mcp-gateway
+                  - agents-linear-mcp-gateway
+                  - agents-observability-query
+      ports:
+        - port: 8080
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-swarm
+      ports:
+        - port: 8092
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-controllers
+      ports:
+        - port: 8091
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+    - *runner-kubernetes-service
+    - *runner-kubernetes-servers
+colabMcpGateway:
+  enabled: true
+  quotaProject: proompteng
+  maxConcurrentRuntimes: 10
+  createRuntimePerMinute: 2
+  executeCodePerMinute: 36
 linearMcpGateway:
   enabled: false
   replicaCount: 2
@@ -79,6 +194,9 @@ agentsShell:
       AGENTS_SHELL_GIT_USER_NAME: Greg Konush
       AGENTS_SHELL_GIT_USER_EMAIL: 12027037+gregkonush@users.noreply.github.com
       AGENTS_SHELL_REPO_BASE_BRANCH: main
+      AGENTS_SHELL_PAPERLESS_URL: http://paperless.paperless.svc.cluster.local:8000
+      AGENTS_SHELL_PAPERLESS_TOKEN_FILE: /var/run/secrets/agents-shell-paperless/token
+      AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES: "268435456"
       OMNI_ENDPOINT: https://nuc.ide-newton.ts.net:443
       TALOSCONFIG: /var/run/secrets/agents-shell-omni/talosconfig
     secrets:
@@ -143,12 +261,12 @@ argocdHooks:
       apiVersion: agents.proompteng.ai/v1alpha1
       kind: AgentRun
       metadata:
-        name: codex-spark-smoke
+        name: codex-smoke
       spec:
         agentRef:
-          name: codex-spark-smoke-agent
+          name: codex-smoke-agent
         implementationSpecRef:
-          name: codex-spark-smoke-implspec
+          name: codex-smoke-implspec
         goal:
           objective: Verify Codex app-server runner protocol, status, artifact collection, and the promoted runner image without
             external side effects.
@@ -170,7 +288,7 @@ argocdHooks:
           base: main
           head: codex/agents-smoke
           issueNumber: swarm-codex-smoke
-          issueTitle: Codex Spark smoke validation
+          issueTitle: Codex app-server smoke validation
           objective: verify deterministic app-server runner protocol and the promoted runner image without VCS or external model
             calls
         secrets:
@@ -210,8 +328,28 @@ controllers:
     digest: sha256:b59b29243f205c545692839ad12270b8ce34add55e25b360f82e8780490b2374
   autoscaling:
     enabled: false
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      memory: "4Gi"
+  env:
+    vars:
+      AGENTS_STEERING_RUNNER_PORT: "8091"
+      AGENTS_STEERING_RUNNER_URL: http://agents-runner-steering.agents.svc.cluster.local:8091
+      AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH: /var/lib/agents-workspace-cache
+      AGENTS_DB_POOL_MAX: "24"
 swarm:
   enabled: true
+  coordination:
+    enabled: true
+    replicaCount: 1
+    runnerEgress: false
+    monitor:
+      enabled: true
+      staleAfterSeconds: 300
+      checkIntervalSeconds: 30
 resources:
   requests:
     cpu: 200m
@@ -219,37 +357,66 @@ resources:
 readinessProbe:
   timeoutSeconds: 5
 controller:
+  admissionPolicy:
+    secrets:
+      blocked: [agents-db-app, auto-ontology-mcp-token]
   defaultWorkload:
     nodeSelector: {}
     tolerations:
       - key: node-role.kubernetes.io/control-plane
         operator: Exists
         effect: NoSchedule
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: kubernetes.io/hostname
+                  operator: NotIn
+                  values:
+                    - talos-192-168-1-194
+    topologySpreadConstraints:
+      - maxSkew: 4
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchExpressions:
+            - key: agents.proompteng.ai/agent-run
+              operator: Exists
     resources:
       requests:
-        cpu: "1"
-        memory: 4Gi
-        ephemeral-storage: 8Gi
+        cpu: "500m"
+        memory: "4Gi"
+        ephemeral-storage: "8Gi"
       limits:
-        memory: 16Gi
-        ephemeral-storage: 16Gi
+        memory: "32Gi"
+        ephemeral-storage: "48Gi"
   namespaces:
     - agents
     - synthesis
+    - agents-ultra
   concurrency:
-    perNamespace: 14
-    perAgent: 10
+    perNamespace: 112
+    perAgent: 96
+    cluster: 160
+    uncappedNamespaces: [agents-ultra]
   queue:
-    perRepo: 200
+    perNamespace: 400
+    perRepo: 400
+    cluster: 1000
+  rate:
+    perNamespace: 240
+    perRepo: 120
+    cluster: 600
   agentRunRetentionSeconds: 604800
   agentRunRetentionMaxDeletesPerNamespace: 250
   agentRunRetentionZeroTtlMaxSeconds: 604800
-  jobTtlSeconds: 86400
-  jobTtlSecondsAfterFinished: 86400
+  jobTtlSeconds: 1800
+  jobTtlSecondsAfterFinished: 1800
   runtimeDebrisCleanup:
     mode: delete
-    orphanPodRetentionSeconds: 86400
-    maxDeletesPerNamespace: 25
+    orphanPodRetentionSeconds: 3600
+    maxDeletesPerNamespace: 100
   logRetentionSeconds: 604800
   authSecret:
     name: codex-auth
@@ -266,6 +433,13 @@ supportingController:
 rbac:
   clusterScoped: true
   extraRules:
+    # The steering endpoint authenticates projected Pod tokens and checks operator RBAC.
+    - apiGroups: [authentication.k8s.io]
+      resources: [tokenreviews]
+      verbs: [create]
+    - apiGroups: [authorization.k8s.io]
+      resources: [subjectaccessreviews]
+      verbs: [create]
     - apiGroups:
         - apiextensions.k8s.io
       resources:
@@ -322,7 +496,6 @@ env:
     AGENTS_GRPC_HOST: 0.0.0.0
     AGENTS_GRPC_PORT: "50051"
     AGENTS_GITHUB_REPOS_ALLOWED: proompteng/lab
-    AGENTS_DB_POOL_MAX: "8"
     AGENTS_MEMORY_DB_POOL_MAX: "2"
     PGQUERY_TIMEOUT_MS: "90000"
     AGENTS_CONTROLLER_REPO_CONCURRENCY_OVERRIDES: "{}"
@@ -347,3 +520,7 @@ extraVolumes:
 extraVolumeMounts:
   - name: relay-targets
     mountPath: /etc/agents-relay
+
+telemetry:
+  otlpEndpoint: http://observability-tempo-distributor.observability.svc.cluster.local:4318
+  runnerTracingEnabled: true

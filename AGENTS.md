@@ -12,6 +12,8 @@ Complete the requested change, prove it at the requested boundary, and stop.
 - Prefer deletion and direct code. Future flexibility and hypothetical scale do not justify more complexity.
 - Optimize the core workflow for its users and maintainers. Extra options must improve that workflow.
 - Preserve correctness, security, accessibility, and data. Remove your temporary resources when finished.
+- Keep all run output outside the checkout, including JSON/JSONL dumps, datasets, logs, and reports. Store retained
+  output in the owning private artifact bucket. Verify SHA-256 on readback. Commit only the artifact URI and digest.
 
 ## Scope and authority
 
@@ -58,10 +60,12 @@ conflict remains, link and quote the exact instruction and explain its effect.
 Before substantial investigation or implementation, retrieve focused context:
 
 ```sh
-bun run --filter memories retrieve-memory --query "<task and identifiers>" --limit 10
+bun run context:retrieve --query "<task and identifiers>" --repository proompteng/lab --limit 3
 ```
 
-Verify important claims against current evidence. Unavailable memory is non-blocking. Save durable context only when
+This combines bounded code excerpts and durable notes. The CLI checks Atlas against the checkout commit; use Git and
+`rg` when the code snapshot is stale or unavailable. Verify note claims against current source or live behavior.
+Unavailable sources are non-blocking. Save durable context only when
 explicitly requested; never save secrets, personal data, raw logs, or transient status.
 
 For indexed production `main`, use:
@@ -125,8 +129,8 @@ requested scope.
 
 ## Deliver through the existing gates
 
-- Use Conventional Commits and matching PR titles, `<type>(<scope>): <summary>`. Stage explicit owned paths; never use
-  `git add -A` in a dirty shared checkout.
+- Use Conventional Commits and matching PR titles, `<type>(<scope>): <summary>`. Stage explicit owned paths. Check the
+  staged diff for run output before committing. Never use `git add -A` in a dirty shared checkout.
 - Build PR descriptions from [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Describe final
   behavior and actual validation, fill retained sections, and remove placeholders.
 - Validate locally before pushing. Inspect required gates for the current PR commit at the delivery decision and fix
@@ -200,7 +204,7 @@ validate manifests before an authorized apply.
   targets need a main-only immutable build, Warehouse, Stage, exact automatic policy, and authorized-stage annotation.
   Promotion must update the configured renderer's source inputs, with rendered output verified against the digest.
   Retained post-deploy workflows follow the exact Kargo branch and Stage-written paths; manual dispatch is diagnostic.
-  Use `lab-delivery` for promotion evidence and `argocd` for Application evidence.
+  Use the owning `<project>-release` namespace for promotion evidence and `argocd` for Application evidence.
 - Bayn uses the same Kargo image-delivery path. Its native activation hook and trading runtime retain account,
   strategy, grant, reconciliation, and order-risk enforcement; image promotion does not grant live capital authority.
 - Confirm the Kubernetes context and pass an explicit namespace to `kubectl`. On authorization failures, verify

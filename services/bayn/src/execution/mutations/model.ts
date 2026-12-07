@@ -15,6 +15,7 @@ import {
   StrictNonEmptyStringSchema as NonEmptyString,
   UtcInstantSchema as UtcInstant,
 } from '../../schemas'
+import type { IntentEvent } from '../intents/lifecycle'
 import type { WriterFenceError } from '../writer-fence'
 import { SubmissionDenialReasonSchema, type SubmissionDenialReason } from '../submission-denial'
 
@@ -57,6 +58,36 @@ export const MutationEventSchema = Schema.Struct({
 })
 export type MutationEvent = typeof MutationEventSchema.Type
 
+/** Evidence for the isolated expired-entry path, checked again at durable cancellation admission. */
+export const ExpiredEntryCancellationAdmissionSchema = Schema.Struct({
+  accountId: NonEmptyString,
+  authorityGenerationHash: Sha256,
+  authorityVersion: Schema.Int.check(Schema.isGreaterThan(0)),
+  intentId: Sha256,
+  clientOrderId: BrokerOrderId,
+  brokerOrderId: BrokerOrderId,
+  observedAt: UtcInstant,
+  validUntil: UtcInstant,
+})
+export type ExpiredEntryCancellationAdmission = typeof ExpiredEntryCancellationAdmissionSchema.Type
+
+export interface ExpiredEntryCancellationFacts {
+  readonly accountId: string
+  readonly authorityGenerationHash: string
+  readonly authorityVersion: number
+  readonly maximum: Authority
+  readonly effective: Authority
+  readonly killState: KillState
+  readonly reason?: string
+  readonly intentId: string
+  readonly intentAuthorityGenerationHash: string
+  readonly clientOrderId: string
+  readonly side: OrderSide
+  readonly protectionTag?: string | null
+  readonly brokerOrderId: string
+  readonly admittedAt: string
+}
+
 export const StartInputSchema = Schema.Struct({
   intentId: Sha256,
   requestHash: Sha256,
@@ -64,6 +95,8 @@ export const StartInputSchema = Schema.Struct({
   occurredAt: UtcInstant,
   brokerOrderId: Schema.optionalKey(BrokerOrderId),
   closeOnly: Schema.optionalKey(Schema.Literal(true)),
+  protectionProofId: Schema.optionalKey(Sha256),
+  expiredEntryCancellation: Schema.optionalKey(ExpiredEntryCancellationAdmissionSchema),
 })
 export const OutcomeInputSchema = Schema.Struct({
   intentId: Sha256,
@@ -114,6 +147,12 @@ export interface StartReceipt {
   readonly started: boolean
 }
 
+export interface ProtectionCloseCommit {
+  readonly proofId: string
+  readonly submitExpiresAt: string
+  readonly bind: Effect.Effect<void, MutationStoreError>
+}
+
 export interface MutationStoreShape {
   readonly authorizeSubmit: (
     intentId: string,
@@ -125,6 +164,7 @@ export interface MutationStoreShape {
     consistencyDelayMs: number,
     occurredAt: string,
     closeOnly?: boolean,
+    protectionClose?: ProtectionCloseCommit,
   ) => Effect.Effect<StartReceipt, MutationStoreError | WriterFenceError>
   readonly submitAccepted: (
     intentId: string,
@@ -157,6 +197,7 @@ export interface MutationStoreShape {
     brokerOrderId: string,
     consistencyDelayMs: number,
     occurredAt: string,
+    expiredEntryCancellation?: ExpiredEntryCancellationAdmission,
   ) => Effect.Effect<StartReceipt, MutationStoreError | WriterFenceError>
   readonly cancelAccepted: (
     intentId: string,
@@ -209,6 +250,7 @@ export interface MutationAuthoritySnapshot {
   readonly maximum: Authority
   readonly effective: Authority
   readonly killState: KillState
+  readonly reason?: string
   readonly generationHash: string
   readonly generationMaximum: Authority | null
   readonly generationAccountId: string | null
@@ -239,26 +281,14 @@ export type MutationStartReplayDecision =
 
 export type MutationStartDecision = {
   readonly event: MutationEvent
-  readonly intentTransition: 'KeepIntentState' | 'ApprovedToIoStarted'
+  readonly intentTransition?: MutationIntentWrite
 }
 
-export type MutationIntentTransition =
-  | { readonly _tag: 'KeepIntentState' }
-  | {
-      readonly _tag: 'TransitionFromIoStarted'
-      readonly nextState: IntentState
-      readonly terminalOutcome?: TerminalOutcome
-    }
-  | {
-      readonly _tag: 'RecoverSubmit'
-      readonly nextState: IntentState.Acknowledged | IntentState.Terminal
-      readonly terminalOutcome?: TerminalOutcome
-    }
-  | {
-      readonly _tag: 'RecoverCancelTerminal'
-      readonly nextState: IntentState.Terminal
-      readonly terminalOutcome: TerminalOutcome
-    }
+export interface MutationIntentWrite {
+  readonly from: IntentState
+  readonly to: IntentState
+  readonly terminalOutcome: TerminalOutcome | null
+}
 
 export type MutationCancelFirstDecision =
   | { readonly _tag: 'SkipCancelFirstRead' }
@@ -282,8 +312,8 @@ export type MutationOutcomeDefinition =
 export interface MutationOutcomeFacts {
   readonly operation: MutationOperation
   readonly eventType: MutationEventType
-  readonly transition: MutationIntentTransition
-  readonly replayIntent?: MutationReplayIntentExpectation
+  readonly intentEvent?: IntentEvent
+  readonly checkNonterminalReplay?: true
   readonly cancelFirst: MutationCancelFirstDecision
 }
 
@@ -292,23 +322,11 @@ export interface MutationReplayIntentSnapshot {
   readonly terminalOutcome: TerminalOutcome | null
 }
 
-export type MutationReplayIntentExpectation =
-  | {
-      readonly _tag: 'ExactReplayIntent'
-      readonly snapshot: MutationReplayIntentSnapshot
-    }
-  | { readonly _tag: 'NonTerminalReplayIntent' }
-
 export type MutationOutcomeDecision =
   | { readonly _tag: 'ReplayMutation'; readonly event: MutationEvent }
   | {
       readonly _tag: 'AppendMutation'
       readonly event: MutationEvent
-      readonly transition: MutationIntentTransition
+      readonly intentWrites: readonly MutationIntentWrite[]
       readonly cancelFirst: MutationCancelFirstDecision
     }
-
-export type SubmitRecoveryWriteDecision =
-  | { readonly _tag: 'TransitionRecoveredIntent' }
-  | { readonly _tag: 'TransitionAcknowledgedTerminalIntent' }
-  | { readonly _tag: 'VerifyAcknowledgedIntent' }

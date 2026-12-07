@@ -11,6 +11,7 @@ spec:
   vcsRef:
     name: github
   security:
+    allowedServiceAccounts: [anypi-auto-ontology-runner]
     allowedSecrets:
       - github-token
       - codex-auth

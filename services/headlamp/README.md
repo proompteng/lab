@@ -5,7 +5,7 @@ This directory maintains the pinned upstream source and local patch set for the 
 `nix/images/headlamp.nix`; the Dockerfile is a parity path for local builds.
 
 It intentionally pins the upstream source to `kubernetes-sigs/headlamp`
-`v0.45.0` and enables the frontend websocket multiplexer at build time with
+`v0.46.0` and enables the frontend websocket multiplexer at build time with
 `REACT_APP_ENABLE_WEBSOCKET_MULTIPLEXER=true`.
 
 Before using the Docker build path, fetch the pinned upstream source into its build context:
@@ -21,6 +21,8 @@ failing in this cluster.
 
 This build also applies a local upstream patch set from `patches/` that changes the
 backend multiplexer to consume Kubernetes watch streams over authenticated HTTP
-instead of trying to websocket-upgrade kube watch URLs directly. The matching
+instead of trying to websocket-upgrade kube watch URLs directly, keeps OIDC token
+refresh cookies aligned with reauthentication, and opens OIDC sign-in in a full browser
+tab (`window.open(url, '_blank')`) instead of a sized popup window. The matching
 regression test is exercised by `scripts/test-upstream.sh` and in
 `.github/workflows/headlamp-ci.yml`.

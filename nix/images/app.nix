@@ -11,10 +11,10 @@ import ./bun-workspace-service.nix {
   serviceName = "app";
   packageName = "app";
   depsHash = {
-    x86_64-linux = "sha256-IBwRO03bK/C7ghfa2f5Evyxjomi6/p98Y391IxF4cAQ=";
-    aarch64-linux = "sha256-9zYT1ONUZbuypc3nPVttH4wMLMK/oba6Q2WGLyM9Dz4=";
+    x86_64-linux = "sha256-gVMY02FtkZ2A9fjhvW65Qef7byR54RBaHvvuwuj1voI=";
+    aarch64-linux = "sha256-p8UnqGrqAS46Uhnj23wWeVXASTNoDzqtlqzGtg2pWAw=";
   };
-  dependencyClosure = "bunCache";
+  dependencyClosure = "bunCacheArchive";
   installFilters = [
     "@proompteng/source"
     "@proompteng/design"
@@ -25,6 +25,7 @@ import ./bun-workspace-service.nix {
     "packages/design"
   ];
   buildCommands = [
+    ''patchShebangs --build "$(realpath apps/app/node_modules/.bin/vite)"''
     "bun --cwd=apps/app run build"
   ];
   runtimeInstallPhase = ''

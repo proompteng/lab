@@ -1,0 +1,33 @@
+diff --git a/frontend/src/components/oidcauth/OauthPopup.tsx b/frontend/src/components/oidcauth/OauthPopup.tsx
+--- a/frontend/src/components/oidcauth/OauthPopup.tsx
++++ b/frontend/src/components/oidcauth/OauthPopup.tsx
+@@ -78,15 +78,11 @@ const OauthPopup: React.FC<OauthPopupProps> = props => {
+   }, [cleanupPopup]);
+ 
+   const createPopup = () => {
+-    const { url, title, width, height, onCode } = { ...defaultOauthPopupProps, ...props };
+-    const left = window.screenX + ((window.outerWidth - width) as number) / 2;
+-    const top = window.screenY + ((window.outerHeight - height) as number) / 2.5;
+-
+-    const windowFeatures = `toolbar=0,scrollbars=1,status=1,resizable=0,location=1,menuBar=0,width=${width},height=${height},top=${top},left=${left}`;
++    const { url, onCode } = { ...defaultOauthPopupProps, ...props };
+ 
+     cleanupPopup(true);
+     localStorage.removeItem(AUTH_STATUS_KEY);
+-    externalWindowRef.current = window.open(url, title, windowFeatures);
++    externalWindowRef.current = window.open(url, '_blank');
+ 
+     const storageListener = () => {
+       try {
+diff --git a/frontend/src/components/oidcauth/OauthPopup.test.tsx b/frontend/src/components/oidcauth/OauthPopup.test.tsx
+--- a/frontend/src/components/oidcauth/OauthPopup.test.tsx
++++ b/frontend/src/components/oidcauth/OauthPopup.test.tsx
+@@ -56,7 +56,7 @@ describe('OauthPopup', () => {
+       ([eventName]) => eventName === 'storage'
+     )?.[1];
+ 
+-    expect(openSpy).toHaveBeenCalled();
++    expect(openSpy).toHaveBeenCalledWith('https://example.com/auth', '_blank');
+     expect(storageListener).toBeTypeOf('function');
+ 
+     unmount();

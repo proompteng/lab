@@ -1,5 +1,5 @@
 import { MarketKind } from '../../instruments'
-import { marketHistoryMinutes } from '../history'
+import { equityRetainedBarMinutes, marketHistoryMinutes } from '../history'
 import {
   cryptoFeatureDefinitionMaterial,
   decodeCryptoMarketFeature,
@@ -285,7 +285,11 @@ const incorporateDecodedRecord = (
     case RawMarketEventKind.Bar: {
       const bar = event.value
       const existing = state.bars.get(bar.symbol) ?? []
-      const current = existing.find((entry) => compareIntradayInstants(entry.value.eventAt, bar.eventAt) === 0)
+      const newest = existing[0]
+      const current =
+        newest !== undefined && compareIntradayInstants(bar.eventAt, newest.value.eventAt) <= 0
+          ? existing.find((entry) => compareIntradayInstants(entry.value.eventAt, bar.eventAt) === 0)
+          : undefined
       if (current !== undefined && compareBarRevisions(bar, current.value) <= 0) return state
       const firstPublication =
         current !== undefined && sameBarMarketValues(current.value, bar)
@@ -329,7 +333,8 @@ const incorporateDecodedRecord = (
         } else break
         // Recorded timestamps may have three fractional digits; raw rows have nine.
         if (previousMinute === undefined || compareIntradayInstants(entry.value.eventAt, previousMinute) !== 0) {
-          if (++minutes > (bar.feed === 'us' ? marketHistoryMinutes[MarketKind.Crypto] + 1 : 61)) break
+          if (++minutes > (bar.feed === 'us' ? marketHistoryMinutes[MarketKind.Crypto] + 1 : equityRetainedBarMinutes))
+            break
           previousMinute = entry.value.eventAt
           revisions = 0
         }

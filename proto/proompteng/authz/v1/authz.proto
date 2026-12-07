@@ -113,6 +113,8 @@ message CheckRequest {
   // Content targets are independently checked against the grant's stored scope.
   string target = 4;
   string stream_receipt_id = 5;
+  // Passive checks and stream receipt rotations validate and audit without extending session idle time.
+  bool skip_session_renewal = 6;
 }
 
 message CheckResponse {

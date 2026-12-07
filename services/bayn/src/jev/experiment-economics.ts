@@ -2,7 +2,12 @@ import { JevResearchPolicy } from './acceptance'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-import { BacktestComparisonInputSchema, BacktestInputSchema, BacktestIssue } from '../intraday-replay/backtest'
+import {
+  BacktestComparisonInputSchema,
+  BacktestInputV11Schema as BacktestInputSchema,
+  BacktestIssue,
+  equityStopEvidenceIssues,
+} from '../intraday-replay/backtest'
 import { ReplayBrokerCheckpointSchema } from '../intraday-replay/broker-checkpoint'
 import { calculateReplayInferenceCosts, ReplayInferenceCostSummarySchema } from '../intraday-replay/inference-costs'
 import { ReplayInferenceCallSchema } from '../intraday-replay/inference-timing'
@@ -29,6 +34,7 @@ import { JevInstructionVariantBuildSchema } from './instruction-variant'
 import { defaultJevProtocolDocument, jevBehaviorHash } from './protocol'
 
 // Decode only the consumed projection after verifying the complete original document hash.
+const replayOrderFields = ReplayBrokerCheckpointSchema.fields.state.fields.orders.value.fields.order.fields
 const NativeEconomicReportSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.backtest-report.v9'),
   comparisonInput: BacktestComparisonInputSchema,
@@ -64,7 +70,18 @@ const NativeEconomicReportSchema = Schema.Struct({
   reconciledExecutionPnlAfterCostsMicros: Schema.NullOr(SignedMicrosSchema),
   reconciledNetPnlAfterCostsMicros: Schema.NullOr(SignedMicrosSchema),
   dataCostMicros: Schema.NullOr(UnsignedMicrosSchema),
-  brokerState: Schema.Struct({ ledger: ReplayBrokerCheckpointSchema.fields.state.fields.ledger }),
+  brokerState: Schema.Struct({
+    ledger: ReplayBrokerCheckpointSchema.fields.state.fields.ledger,
+    orders: Schema.Array(
+      Schema.Struct({
+        order: Schema.Struct({
+          assetClass: replayOrderFields.assetClass,
+          orderType: replayOrderFields.orderType,
+          firstArrivedAt: replayOrderFields.firstArrivedAt,
+        }),
+      }),
+    ),
+  }),
   sessions: Schema.Array(
     Schema.Struct({
       sessionDate: IsoDateSchema,
@@ -92,7 +109,6 @@ export const JevEconomicRegistrationSchema = Schema.Struct({
   sessionDates: Schema.Array(IsoDateSchema).check(Schema.isMinLength(1), Schema.isMaxLength(366), Schema.isUnique()),
   maximumDrawdownMicros: PositiveMicrosSchema,
 })
-export type JevEconomicRegistration = typeof JevEconomicRegistrationSchema.Type
 export const JevOperatingAllocationsSchema = Schema.Array(
   Schema.Struct({
     sessionDate: IsoDateSchema,
@@ -162,6 +178,10 @@ export const jevBacktestOutcome = (input: {
     if (report.comparisonInputHash !== (yield* hash(report.comparisonInput)))
       return yield* invalid('Native normalized replay inputs do not reproduce their comparison identity')
     const registeredDataCost = report.comparisonInput.allocatedDataCostPerSessionMicros
+    const stopIssues = equityStopEvidenceIssues(
+      report.brokerState.orders,
+      report.comparisonInput.equityExecutionTape !== undefined,
+    )
     if (
       report.sessions.some((session) => session.allocatedDataCostMicros !== registeredDataCost) ||
       report.dataCostMicros !==
@@ -291,6 +311,7 @@ export const jevBacktestOutcome = (input: {
       const complete =
         report.completion === 'COMPLETE' &&
         report.issues.length === 0 &&
+        stopIssues.length === 0 &&
         session.completion === 'COMPLETE' &&
         session.issues.length === 0 &&
         session.netEquityChangeMicros !== null &&
@@ -351,7 +372,7 @@ export const jevBacktestOutcome = (input: {
       unresolvedModelCalls: costs.unresolvedCallCount,
       dataCostMicros: report.dataCostMicros,
       remainingPositions: ledger.positions.length,
-      issues: [...new Set([...report.issues, ...report.sessions.flatMap((session) => session.issues)])],
+      issues: [...new Set([...report.issues, ...stopIssues, ...report.sessions.flatMap((session) => session.issues)])],
       knownNetPnlMicros:
         ledger.netRealizedPnlAfterCostsMicros === null || ledger.positions.length !== 0
           ? null

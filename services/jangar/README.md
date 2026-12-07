@@ -22,7 +22,6 @@ Operational build/release contract: `docs/jangar/build-contract.md`.
 Runtime boot is now explicit: `src/server/app.ts` only builds the HTTP surface, while `src/server/index.ts` and
 `src/server/dev.ts` opt into startup behavior through `src/server/runtime-profile.ts`. The tech-debt program source of
 truth is the current source map in `docs/jangar/application-architecture.md`.
-The generated architecture inventory lives in `docs/jangar/architecture-inventory.md`.
 
 ```mermaid
 flowchart TD
@@ -68,45 +67,12 @@ flowchart TD
 ## Development
 
 ```bash
-bun --cwd services/jangar run dev
+bun run --cwd services/jangar dev
 ```
 
-### Local Jangar + remote cluster deps (Tilt)
-
-From the repo root, run:
-
-```bash
-tilt up
-```
-
-This runs Jangar locally (Bun) and keeps `kubectl port-forward` sessions open to the remote cluster for:
-
-- Postgres (CNPG `jangar-db`)
-- Redis (OpenWebUI thread/worktree persistence)
-- NATS (agent comms)
-- ClickHouse (Torghut visuals)
-
-Tilt uses your default kubeconfig/current context. If you need to change ports or disable optional deps:
-
-```bash
-# run Jangar on a different port
-tilt up -- --jangar_port 3001
-
-# avoid conflicts with a local Postgres
-tilt up -- --db_local_port 15433
-
-# disable optional forwards
-tilt up -- --enable_redis=false --enable_nats=false --enable_clickhouse=false
-
-# self-hosted embeddings (recommended if your DB schema uses vector(4096))
-tilt up -- --openai_api_base_url http://127.0.0.1:11434/v1 --openai_embedding_api_base_url http://127.0.0.1:11434/v1 --openai_embedding_model qwen3-embedding-saigak:8b --openai_embedding_dimension 4096
-```
-
-Troubleshooting:
-
-- If a port-forward fails with "address already in use", change the corresponding `*_local_port`.
-- If you see "lost connection to pod" on a port-forward, Tilt will automatically retry.
-- If a secret lookup fails, confirm your kube context has access to the `jangar` namespace.
+For local development against live dependencies, set the relevant [environment variables](#environment) before
+starting Jangar. For cluster-only dependencies, use `kubectl port-forward` with the verified context and an explicit
+namespace, then point Jangar at the forwarded endpoints.
 
 ### Local OpenWebUI end-to-end regression
 
@@ -164,7 +130,7 @@ Optional overrides:
 - `JANGAR_CODEX_BINARY` (defaults to `codex`)
 - `CODEX_AUTH_JSON` (defaults to `~/.codex/auth.json` when staging the isolated `CODEX_HOME`)
 - `OPENWEBUI_E2E_CODEX_HOME` (defaults to `services/jangar/output/playwright/codex-home`)
-- `JANGAR_MODELS` / `JANGAR_DEFAULT_MODEL` / `OPENWEBUI_E2E_MODEL` (default `gpt-6-astra`)
+- `JANGAR_MODELS` / `JANGAR_DEFAULT_MODEL` / `OPENWEBUI_E2E_MODEL` (default `gpt-6.2-sol`)
 
 Requirements for the default mock-Codex path:
 
@@ -189,6 +155,9 @@ bun --cwd services/jangar run start:worker
 ```
 
 ## Temporal worker notes
+
+Jangar and Bumba use the workspace Temporal SDK and one Effect 4.1.4 runtime. Follow Bumba's
+[major-version cutover contract](../bumba/README.md#worker-deployment-routing) before replacing an Effect 3 worker.
 
 - API enqueue path: `JANGAR_BUMBA_TASK_QUEUE` (falls back to `TEMPORAL_TASK_QUEUE`, then `bumba`).
 - Worker consume path: `JANGAR_WORKER_TEMPORAL_TASK_QUEUE` (falls back to `TEMPORAL_TASK_QUEUE`, then `jangar`).
@@ -789,7 +758,7 @@ To use Flamingo for completions and the self-hosted embeddings model on `saigak`
 
 ```bash
 export OPENAI_API_BASE_URL='http://flamingo.flamingo.svc.cluster.local/v1'
-export JANGAR_FLAMINGO_MODEL='qwen38-flamingo'
+export JANGAR_FLAMINGO_MODEL='qwen38-flash-next-flamingo'
 export JANGAR_FLAMINGO_REASONING_EFFORT='xhigh'
 export OPENAI_EMBEDDING_API_BASE_URL='http://saigak.saigak.svc.cluster.local:11434/v1'
 export OPENAI_EMBEDDING_MODEL='qwen3-embedding-saigak:8b'
@@ -800,4 +769,4 @@ export OPENAI_EMBEDDING_DIMENSION='4096'
 Jangar selects the `flamingo` Codex provider only for `JANGAR_FLAMINGO_MODEL`, using the configured Responses
 endpoint without OpenAI authentication. Flamingo accepts `low`, `medium` or `xhigh` reasoning. Hosted web search and
 ChatGPT Apps are disabled for this provider; the configured MCP servers remain available. Other advertised models,
-including explicit Astra requests, retain the OpenAI provider.
+including GPT-6.2 Sol, retain the OpenAI provider.

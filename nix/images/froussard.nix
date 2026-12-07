@@ -11,8 +11,8 @@ import ./bun-workspace-service.nix {
   serviceName = "froussard";
   packageName = "froussard";
   depsHash = {
-    x86_64-linux = "sha256-JoVgUhNtgzspycJMBQD1qVDbJXygjS71qjfZD5P/U38=";
-    aarch64-linux = "sha256-fk4x/j0C1bWXHtRSAZBkNIqE3ZZEcBdsUt+mRTed/+k=";
+    x86_64-linux = "sha256-3oPKDecD6i+9Fvru+ZL4ScHhYrgu1+uUlpNnY0bMTB8=";
+    aarch64-linux = "sha256-8qdMrmwj7g1BJZunEzyjMfGcLXwUYrqLDpTDB6UZE9M=";
   };
   installFilters = [
     "@proompteng/agent-contracts"

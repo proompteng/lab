@@ -10,6 +10,7 @@ import { TestClock } from 'effect/testing'
 import {
   AccountStatus,
   AssetClass,
+  AssetStatus,
   AssetExchange,
   OrderClass,
   OrderSide as BrokerOrderSide,
@@ -18,6 +19,7 @@ import {
   PositionSide,
   TimeInForce as BrokerTimeInForce,
   type Account,
+  type AccountConfigurationObservation,
   type BrokerReadShape,
   type Order,
   type Position,
@@ -25,6 +27,7 @@ import {
   type ReadResult,
 } from '../broker/alpaca/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import { normalizeAccountConfigurationResult, normalizeAssetResult } from '../broker/alpaca/normalizers'
 import type { BrokerMutationShape } from '../broker/alpaca-mutations/model'
 import { MutationOperation, invalidRequest } from '../broker/alpaca-mutations/model'
 import type { CancelReceipt, SubmitReceipt } from '../broker/alpaca-mutations/model'
@@ -246,7 +249,9 @@ interface ScenarioInput {
   readonly positionsConfirmedAt?: string
   readonly ordersConfirmedAt?: string
   readonly assetOverrides?: Partial<ReturnType<typeof brokerAssetFixture>>
+  readonly shortConfiguration?: AccountConfigurationObservation
   readonly brokerAccount?: Account
+  readonly freshShortAccount?: Account
   readonly brokerAccountAtRead?: (orderReads: number) => Account
   readonly positions?: readonly Position[]
   readonly positionSnapshots?: readonly (readonly Position[])[]
@@ -257,7 +262,7 @@ interface ScenarioInput {
   readonly finalSubmitAuthorization?: FinalSubmitAuthorization
   readonly maxNetExposureMicros?: string
   readonly currentDailyTradedNotionalMicros?: string
-  readonly maxDailyTradedNotionalMicros?: string
+  readonly maxDailyTradedNotionalMicros?: string | null
   readonly peakEquityMicros?: string
   readonly maxDrawdownMicros?: string
   readonly closeOnly?: boolean
@@ -282,7 +287,8 @@ const runLiveSubmit = async (input: ScenarioInput = {}) => {
         input.accountObservedAt,
       )
     }),
-    accountConfiguration: unusedRead,
+    accountConfiguration:
+      input.shortConfiguration === undefined ? unusedRead : Effect.succeed(readResult(input.shortConfiguration)),
     assetBySymbol: (symbol) =>
       Effect.succeed(readResult({ ...brokerAssetFixture(symbol, activeAt), ...input.assetOverrides })),
     positions: Effect.sync(() => {
@@ -345,6 +351,21 @@ const runLiveSubmit = async (input: ScenarioInput = {}) => {
         positionReads = input.positionSnapshots === undefined ? 0 : 1
         orderReads = input.orderSnapshots === undefined ? 0 : 1
         const cached = cachedBrokerStateFixture(input.brokerAccount ?? account(), cachedPositions, cachedOrders)
+        const read = submissionProjectionFixture(brokerRead)
+        const freshShortAccount = input.freshShortAccount
+        const shortRead =
+          freshShortAccount === undefined || read.projection === undefined
+            ? read
+            : {
+                ...read,
+                projection: {
+                  ...read.projection,
+                  fresh: {
+                    ...brokerRead,
+                    account: Effect.succeed(readResult(freshShortAccount, freshShortAccount.observedAt)),
+                  },
+                },
+              }
         const snapshot = yield* confirmExecutionBrokerState(
           {
             ...cached,
@@ -355,7 +376,7 @@ const runLiveSubmit = async (input: ScenarioInput = {}) => {
             },
           },
           proposedIntent,
-          submissionProjectionFixture(brokerRead),
+          shortRead,
         )
         const persisted = yield* persistedCapitalGrants.read()
         if (persisted === undefined) return yield* Effect.fail({ _tag: 'PersistedCapitalGrantMissing' as const })
@@ -375,7 +396,8 @@ const runLiveSubmit = async (input: ScenarioInput = {}) => {
             maxBrokerStateAgeMs: 300_000,
             maxNetExposureMicros: input.maxNetExposureMicros ?? '1000000000',
             currentDailyTradedNotionalMicros: input.currentDailyTradedNotionalMicros ?? '0',
-            maxDailyTradedNotionalMicros: input.maxDailyTradedNotionalMicros ?? '1000000000',
+            maxDailyTradedNotionalMicros:
+              input.maxDailyTradedNotionalMicros === undefined ? '1000000000' : input.maxDailyTradedNotionalMicros,
             peakEquityMicros: input.peakEquityMicros ?? '1000000000',
             maxDrawdownMicros: input.maxDrawdownMicros ?? '1000000000',
           },
@@ -397,6 +419,107 @@ const failureTag = (exit: Awaited<ReturnType<typeof runLiveSubmit>>['exit']): st
   const failure = exit.cause.reasons.find(Cause.isFailReason)?.error
   return failure?.cause?.['tag']
 }
+
+test.each([
+  'eligible',
+  'borrow-revoked',
+  'shorting-disabled',
+  'configuration-disabled',
+  'stale-account',
+  'fresh-account-with-older-projection',
+  'cash-changed-after-projection',
+  'stale-asset',
+  'stale-configuration',
+  'collateral',
+  'cover-after-revocation',
+] as const)('native equity short final transmission: %s', async (scenario) => {
+  const at = '2026-07-28T14:30:00.000Z'
+  const stale = '2026-07-28T14:29:45.000Z'
+  const original = persistedGrantRecord(defaultLimits, BrokerEnvironment.Sandbox)
+  const { grantHash: _hash, ...material } = original
+  const grant = Result.getOrThrow(makeCapitalGrantRecord({ ...material, validUntil: '2026-07-28T15:00:00.000Z' }))
+  const covering = scenario === 'cover-after-revocation'
+  const refreshAccount =
+    scenario === 'fresh-account-with-older-projection' || scenario === 'cash-changed-after-projection'
+  const projectedAt = refreshAccount ? '2026-07-28T14:29:27.976Z' : scenario === 'stale-account' ? stale : at
+  const expectedSubmit = scenario === 'eligible' || scenario === 'fresh-account-with-older-projection' || covering
+  const observed = await runLiveSubmit({
+    environment: BrokerEnvironment.Sandbox,
+    grant,
+    observedAt: at,
+    accountObservedAt: projectedAt,
+    positionsObservedAt: at,
+    ordersObservedAt: at,
+    brokerAccount: account({
+      shortingEnabled: scenario !== 'shorting-disabled' && !covering,
+      observedAt: projectedAt,
+      buyingPowerMicros: scenario === 'collateral' ? '149999999' : '1000000000',
+    }),
+    ...(refreshAccount
+      ? {
+          freshShortAccount: account({
+            shortingEnabled: true,
+            observedAt: at,
+            cashMicros: scenario === 'cash-changed-after-projection' ? '990000000' : '1000000000',
+          }),
+        }
+      : {}),
+    shortConfiguration: Result.getOrThrow(
+      normalizeAccountConfigurationResult(
+        { fractional_trading: true, no_shorting: scenario === 'configuration-disabled' || covering },
+        scenario === 'stale-configuration' ? stale : at,
+      ),
+    ),
+    assetOverrides: Result.getOrThrow(
+      normalizeAssetResult(
+        {
+          id: 'b0b6dd9d-8b9b-48a9-ba46-b9d54906e415',
+          symbol: 'AMD',
+          class: AssetClass.UsEquity,
+          exchange: AssetExchange.Nasdaq,
+          status: AssetStatus.Active,
+          tradable: true,
+          fractionable: true,
+          marginable: true,
+          shortable: scenario !== 'borrow-revoked' && !covering,
+          borrow_status: scenario !== 'borrow-revoked' && !covering ? 'easy_to_borrow' : 'hard_to_borrow',
+        },
+        'AMD',
+        scenario === 'stale-asset' ? stale : at,
+      ),
+    ),
+    ...(covering
+      ? {
+          positions: [
+            position({
+              side: PositionSide.Short,
+              quantityAtoms: '-1000000000',
+              costBasisMicros: '-100000000',
+              marketValueMicros: '-100000000',
+              observedAt: at,
+            }),
+          ],
+          closeOnly: true,
+        }
+      : {}),
+    proposedIntent: intent({
+      side: covering ? OrderSide.Buy : OrderSide.Sell,
+      createdAt: at,
+      ...(covering
+        ? {}
+        : {
+            protection: {
+              _tag: 'EquityShortBracket',
+              stopPriceMicros: '102000000',
+              stopLimitPriceMicros: '103000000',
+              profitLimitPriceMicros: '97000000',
+            },
+          }),
+    }),
+  })
+  expect(observed.submits).toBe(expectedSubmit ? 1 : 0)
+  expect(observed.exit._tag).toBe(expectedSubmit ? 'Success' : 'Failure')
+})
 
 test.each([
   [4, 18, 0],
@@ -595,7 +718,7 @@ describe('final broker mutation authority', () => {
       ...fresh,
       projection: {
         fresh,
-        snapshot: unusedRead,
+        reconciliationSnapshot: unusedRead,
         invalidate: Effect.void,
         withMutation: (effect) => effect,
         submissionSnapshot: (id) =>
@@ -712,29 +835,19 @@ describe('final broker mutation authority', () => {
     expect(observed.submits).toBe(0)
   })
 
-  test('uses current account safety state during concurrent confirmation', async () => {
-    const observed = await runLiveSubmit({
-      brokerAccountAtRead: (orderReads) =>
-        orderReads >= 1 ? account({ tradingBlocked: true }) : account({ tradingBlocked: false }),
-    })
+  test.each(['tradingBlocked', 'accountBlocked', 'tradeSuspendedByUser'] as const)(
+    'rejects a live submit when final confirmation reports %s',
+    async (restriction) => {
+      const observed = await runLiveSubmit({
+        brokerAccountAtRead: (orderReads) => (orderReads >= 1 ? account({ [restriction]: true }) : account()),
+      })
 
-    expect(failureTag(observed.exit)).toBe('BrokerAccountUnavailable')
-    expect(observed.orderReads).toBe(1)
-    expect(observed.grantReads).toBe(1)
-    expect(observed.submits).toBe(0)
-  })
-
-  test('rejects account safety drift during the final confirmation', async () => {
-    const observed = await runLiveSubmit({
-      brokerAccountAtRead: (orderReads) =>
-        orderReads >= 1 ? account({ tradingBlocked: true }) : account({ tradingBlocked: false }),
-    })
-
-    expect(failureTag(observed.exit)).toBe('BrokerAccountUnavailable')
-    expect(observed.orderReads).toBe(1)
-    expect(observed.grantReads).toBe(1)
-    expect(observed.submits).toBe(0)
-  })
+      expect(failureTag(observed.exit)).toBe('BrokerAccountUnavailable')
+      expect(observed.orderReads).toBe(1)
+      expect(observed.grantReads).toBe(1)
+      expect(observed.submits).toBe(0)
+    },
+  )
 
   test('rejects a buy when refreshed broker buying power falls below the durable order cap', async () => {
     const observed = await runLiveSubmit({
@@ -765,6 +878,22 @@ describe('final broker mutation authority', () => {
 
     expect(failureTag(observed.exit)).toBe('DailyTradedNotionalLimitExceeded')
     expect(observed.submits).toBe(0)
+  })
+
+  test('an explicitly uncapped turnover policy does not reject final submission above the former paper cap', async () => {
+    const observed = await runLiveSubmit({
+      currentDailyTradedNotionalMicros: '1018000000000',
+      maxDailyTradedNotionalMicros: null,
+    })
+    expect(Exit.isSuccess(observed.exit)).toBe(true)
+    expect(observed.submits).toBe(1)
+    const blocked = await runLiveSubmit({
+      currentDailyTradedNotionalMicros: '1018000000000',
+      maxDailyTradedNotionalMicros: null,
+      brokerAccount: account({ buyingPowerMicros: '99999999' }),
+    })
+    expect(failureTag(blocked.exit)).toBe('BuyingPowerExceeded')
+    expect(blocked.submits).toBe(0)
   })
 
   test('rejects a buy when refreshed broker equity exceeds the durable drawdown limit', async () => {
@@ -991,6 +1120,20 @@ describe('final broker mutation authority', () => {
     expect(observed.exit._tag).toBe('Success')
     expect(observed.orderReads).toBe(2)
     expect(observed.submits).toBe(1)
+  })
+
+  test.each([
+    ['parent identity', { parentBrokerOrderId: 'another-parent' }],
+    ['group class', { orderClass: OrderClass.OneCancelsOther }],
+    ['client identity', { clientOrderId: 'another-client' }],
+    ['duration', { timeInForce: BrokerTimeInForce.GoodUntilCanceled }],
+    ['extended hours', { extendedHours: true }],
+  ] as const)('rejects a reshaped open-order %s before risk grouping or transmission', async (_name, change) => {
+    const before = order({ parentBrokerOrderId: 'verified-parent' })
+    const observed = await runLiveSubmit({ orderSnapshots: [[before], [{ ...before, ...change }]] })
+    expect(failureTag(observed.exit)).toBe('BrokerOpenOrderSnapshotChanged')
+    expect(observed.grantReads).toBe(0)
+    expect(observed.submits).toBe(0)
   })
 
   test.each([
@@ -1521,4 +1664,186 @@ test.each(['Bracket', 'Oco'] as const)('final capital limits reserve every order
   expect(Result.isFailure(result)).toBe(true)
   if (Result.isSuccess(result)) throw new Error('Native group exceeded the order limit')
   expect(result.failure).toEqual({ _tag: 'OpenOrderLimitExceeded', limit: 5, observed: 6 })
+})
+
+test('multi-leg openingShort allows co-held positions on other symbols while still rejecting increasing an existing short', () => {
+  const shortLimits: ExecutionCapitalLimits = {
+    ...defaultLimits,
+    maxGrossNotionalMicros: '1000000000',
+    maxOpenOrders: 10,
+  }
+  const authority = mutationAuthority(
+    BrokerEnvironment.Sandbox,
+    grantedCapitalAuthority(persistedGrantRecord(shortLimits, BrokerEnvironment.Sandbox)),
+  )
+  const coHeldPosition = position({
+    symbol: 'SMH',
+    side: PositionSide.Long,
+    quantityAtoms: '1000000000',
+    marketValueMicros: '100000000',
+  })
+  const coHeldOrder = order({
+    brokerOrderId: 'smh-prot',
+    clientOrderId: 'smh-prot-c',
+    symbol: 'SMH',
+    side: BrokerOrderSide.Sell,
+    orderType: BrokerOrderType.Limit,
+    orderClass: OrderClass.OneCancelsOther,
+    quantityAtoms: '1000000000',
+    limitPriceMicros: '110000000',
+  })
+  const shortIntent = intent({
+    symbol: 'MU',
+    side: OrderSide.Sell,
+    limitPriceMicros: '100000000',
+    notionalLimitMicros: '100000000',
+    protection: {
+      _tag: 'EquityShortBracket',
+      stopPriceMicros: '105000000',
+      stopLimitPriceMicros: '105100000',
+      profitLimitPriceMicros: '92000000',
+    },
+  })
+  const marginAccount = account({ buyingPowerMicros: '4000000000' })
+  const baseInput = {
+    closeOnly: false,
+    maxBrokerStateAgeMs: 300000,
+    maxNetExposureMicros: '1000000000',
+    currentDailyTradedNotionalMicros: '0',
+    maxDailyTradedNotionalMicros: null,
+    peakEquityMicros: '1000000000',
+    maxDrawdownMicros: '1000000000',
+  } as const
+
+  // Opening short on flat MU succeeds alongside co-held SMH position and open order!
+  const allowed = validateExecutionCapitalLimits(
+    authority,
+    shortLimits,
+    shortIntent,
+    { account: marginAccount, positions: [coHeldPosition], openOrders: [coHeldOrder] },
+    100_000_000n,
+    100_000_000n,
+    new Map([['smh-prot', -110_000_000n]]),
+    baseInput,
+  )
+  expect(Result.isSuccess(allowed)).toBe(true)
+
+  // Increasing an existing short on the same symbol MU is still rejected!
+  const existingShortMu = position({
+    symbol: 'MU',
+    side: PositionSide.Short,
+    quantityAtoms: '-1000000000',
+    marketValueMicros: '-100000000',
+  })
+  const blocked = validateExecutionCapitalLimits(
+    authority,
+    shortLimits,
+    shortIntent,
+    { account: marginAccount, positions: [coHeldPosition, existingShortMu], openOrders: [] },
+    100_000_000n,
+    100_000_000n,
+    new Map(),
+    baseInput,
+  )
+  expect(Result.isFailure(blocked)).toBe(true)
+  if (Result.isSuccess(blocked)) throw new Error('expected increasing short to fail')
+  expect(blocked.failure._tag).toBe('IncreasingSellUnsupported')
+})
+
+test('OCO child legs sharing parentBrokerOrderId are grouped instead of double-counted in sell coverage and gross exposure', () => {
+  const ocoLimits: ExecutionCapitalLimits = {
+    ...defaultLimits,
+    maxGrossNotionalMicros: '250000000',
+    maxOpenOrders: 10,
+  }
+  const authority = mutationAuthority(
+    BrokerEnvironment.Sandbox,
+    grantedCapitalAuthority(persistedGrantRecord(ocoLimits, BrokerEnvironment.Sandbox)),
+  )
+  const heldLong = position({
+    symbol: 'COHR',
+    side: PositionSide.Long,
+    quantityAtoms: '1000000000',
+    marketValueMicros: '100000000',
+  })
+  const ocoTakeProfit = order({
+    brokerOrderId: 'oco-tp',
+    clientOrderId: 'oco-tp-c',
+    parentBrokerOrderId: 'oco-parent',
+    symbol: 'COHR',
+    side: BrokerOrderSide.Sell,
+    orderType: BrokerOrderType.Limit,
+    orderClass: OrderClass.OneCancelsOther,
+    quantityAtoms: '1000000000',
+    limitPriceMicros: '108000000',
+  })
+  const ocoStopLoss = order({
+    brokerOrderId: 'oco-sl',
+    clientOrderId: 'oco-sl-c',
+    parentBrokerOrderId: 'oco-parent',
+    symbol: 'COHR',
+    side: BrokerOrderSide.Sell,
+    orderType: BrokerOrderType.StopLimit,
+    orderClass: OrderClass.OneCancelsOther,
+    quantityAtoms: '1000000000',
+    stopPriceMicros: '95000000',
+    limitPriceMicros: '94900000',
+  })
+  const newBuy = intent({
+    symbol: 'LITE',
+    side: OrderSide.Buy,
+    limitPriceMicros: '100000000',
+    notionalLimitMicros: '100000000',
+  })
+  const result = validateExecutionCapitalLimits(
+    authority,
+    { ...defaultLimits, maxGrossNotionalMicros: '250000000', maxOpenOrders: 10 },
+    newBuy,
+    {
+      account: account({ buyingPowerMicros: '4000000000' }),
+      positions: [heldLong],
+      openOrders: [ocoTakeProfit, ocoStopLoss],
+    },
+    100_000_000n,
+    100_000_000n,
+    new Map([
+      ['oco-tp', -108_000_000n],
+      ['oco-sl', -94_900_000n],
+    ]),
+    {
+      closeOnly: false,
+      maxBrokerStateAgeMs: 300000,
+      maxNetExposureMicros: '1000000000',
+      currentDailyTradedNotionalMicros: '0',
+      maxDailyTradedNotionalMicros: null,
+      peakEquityMicros: '1000000000',
+      maxDrawdownMicros: '1000000000',
+    },
+  )
+  // Without OCO grouping, 2x 1 share sells would fail PendingSellUncovered against 1 share long!
+  expect(Result.isSuccess(result)).toBe(true)
+})
+
+test('marginable equities use margin buyingPowerMicros when cash is deployed, while non-marginable assets remain cash-capped', async () => {
+  const lowCashMarginAccount = account({
+    cashMicros: '50000000', // $50 cash left
+    buyingPowerMicros: '300000000', // $300 margin BP available
+    nonMarginableBuyingPowerMicros: '50000000',
+    shortingEnabled: true,
+  })
+  const marginableOk = await runLiveSubmit({
+    environment: BrokerEnvironment.Sandbox,
+    brokerAccount: lowCashMarginAccount,
+    assetOverrides: { equityShort: { marginable: true, shortable: true, easyToBorrow: true } },
+  })
+  expect(Exit.isSuccess(marginableOk.exit)).toBe(true)
+  expect(marginableOk.submits).toBe(1)
+
+  const nonMarginableBlocked = await runLiveSubmit({
+    environment: BrokerEnvironment.Sandbox,
+    brokerAccount: lowCashMarginAccount,
+    assetOverrides: { equityShort: { marginable: false, shortable: false, easyToBorrow: false } },
+  })
+  expect(failureTag(nonMarginableBlocked.exit)).toBe('BuyingPowerExceeded')
+  expect(nonMarginableBlocked.submits).toBe(0)
 })

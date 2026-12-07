@@ -8,6 +8,7 @@ metadata:
     app.kubernetes.io/component: model-server
 spec:
   replicas: 1
+  revisionHistoryLimit: 2
   progressDeadlineSeconds: 14400
   strategy:
     type: Recreate
@@ -36,7 +37,7 @@ spec:
       terminationGracePeriodSeconds: 120
       containers:
         - name: vllm
-          image: vllm/vllm-openai:v0.29.0-cu129@sha256:7ef5a35d1ef8ce2cf9d671dd91eec6e367c5849262e0362b4d3d4a26be0d87d2
+          image: vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
           imagePullPolicy: IfNotPresent
           args:
             - --host
@@ -44,13 +45,13 @@ spec:
             - --port
             - "8000"
             - --model
-            - nvidia/Qwen3.8-27B-NVFP4
+            - local-inference-lab/Qwen3.8-Flash-Next-NVFP4
             - --revision
-            - 482ca0f3832238542f8f5295dde86b5f22711d80
+            - 6c01ac378d22f6652c9f392c87700496eca8e5dc
             - --tokenizer-revision
-            - 482ca0f3832238542f8f5295dde86b5f22711d80
+            - 6c01ac378d22f6652c9f392c87700496eca8e5dc
             - --served-model-name
-            - qwen38-flamingo
+            - qwen38-flash-next-flamingo
             - --trust-remote-code
             - --dtype
             - bfloat16
@@ -60,6 +61,16 @@ spec:
             - "0.90"
             - --kv-cache-dtype
             - fp8
+            - --attention-config.indexer_kv_dtype
+            - fp8
+            - --safetensors-load-strategy
+            - eager
+            - --moe-backend
+            - b12x
+            - --linear-backend
+            - b12x
+            - --engram-config
+            - '{"cpu_offload":true}'
             - --max-num-seqs
             - "8"
             - --max-num-batched-tokens
@@ -78,11 +89,15 @@ spec:
             - name: PYTHONPATH
               value: /opt/flamingo
             - name: FLAMINGO_SERVING_IMAGE
-              value: sha256:7ef5a35d1ef8ce2cf9d671dd91eec6e367c5849262e0362b4d3d4a26be0d87d2
+              value: sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
             - name: HF_HOME
               value: /models/huggingface
             - name: VLLM_CACHE_ROOT
               value: /models/vllm
+            - name: VLLM_B12X_MOE_FP4_FORCE_A16
+              value: "1"
+            - name: B12X_COMPILE_CACHE_DIR
+              value: /models/b12x
             - name: VLLM_LOGGING_LEVEL
               value: INFO
           ports:
@@ -113,11 +128,11 @@ spec:
           resources:
             requests:
               cpu: "4"
-              memory: 40Gi
+              memory: 96Gi
               nvidia.com/gpu: "1"
             limits:
               cpu: "8"
-              memory: 48Gi
+              memory: 144Gi
               nvidia.com/gpu: "1"
           securityContext:
             allowPrivilegeEscalation: false

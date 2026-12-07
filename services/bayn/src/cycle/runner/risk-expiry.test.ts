@@ -143,6 +143,7 @@ test.each([
       accountId,
       executionPolicy: policy,
       authorityGenerationHash: document.bindings.authorityGenerationHash,
+      nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
       buildDecision: () =>
         Effect.sync(() => {
           operations.push('build')

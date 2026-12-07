@@ -1,7 +1,8 @@
-import { registeredReplayInferenceTariff } from './inference-costs'
+import { registeredReplayInferenceTariff, registeredStrategyReplayInferenceTariff } from './inference-costs'
 import { InferenceRateCardSchema } from '../inference-costs'
 import { ReplayInstrumentsSchema } from './execution-core'
-import { equityMarketProfile, jevMarketProfiles } from '../jev/markets'
+import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
+import { alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { decodeJevBatchPlan, decodeJevBatchResult } from '../jev/batch'
@@ -12,11 +13,17 @@ import { utcInstantFromEpochMillis } from '../time'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
-import { AssetResponseSchema, MarketCalendarResponseSchema } from '../broker/alpaca/model'
-import { normalizeAssetResult, normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import {
+  AssetClass,
+  MarketCalendarResponseSchema,
+  OrderType,
+  RetainedAssetResponseSchema,
+} from '../broker/alpaca/model'
+import { normalizeMarketCalendarResult, normalizeRetainedAssetResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { EmbeddedBuildMetadataSchema, embeddedBuildMetadata } from '../build'
-import { BrokerAccess, noCapitalAuthority } from '../execution/authority'
+import { BrokerAccess, ExecutionStrategyIdentitySchema, noCapitalAuthority } from '../execution/authority'
+import { resolveExecutionRiskPolicy } from '../execution/risk-policy'
 import { causeSummary } from '../broker/alpaca-mutations/model'
 import { makeRuntimeProvenanceResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
@@ -33,16 +40,45 @@ import {
   strictParseOptions,
 } from '../schemas'
 import {
+  activeStrategyBehaviorHash,
   loadActiveStrategyProtocol,
-  makeActiveStrategyRuntime,
-  makeEntryAblationRuntime,
-  makeRepeatedMomentumRuntime,
+  loadPureEtfPolicy,
+  loadSharedJevProtocol,
+  makeJevStrategyRuntime,
 } from '../strategy'
+import { makeEntryAblationRuntime, makeIntradayAlphaRuntime, makeRepeatedMomentumRuntime } from './strategy'
 import { makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { reproduceJevCandidateObservation } from '../jev/observation'
 import { makeRepeatedMomentumPolicy } from '../strategy/repeated-momentum/policy'
-import { NativeReplayIdentitySchema, NativeReplayPolicySchema, nativeReplayPolicyIdentity } from './native-policy'
+import { NativeReplayPolicySchema, nativeReplayPolicyIdentity, nativeReplayStrategyIdentity } from './native-policy'
+import {
+  isAlphaBinding,
+  ResearchStrategyBindingSchema,
+  ResearchStrategyEngine,
+  researchStrategyInferenceModels,
+  validateResearchStrategyBinding,
+  makeResearchStrategyBinding,
+} from '../system-assessment/strategy-binding'
+import { prepareReplayAlphaBaselineSources, selectReplayAlphaBaselineSource } from './alpha-baseline'
+import { prepareReplayAlphaBaselinePreparations, selectReplayAlphaBaselinePreparation } from './alpha-prepared-baseline'
+import { prepareModeledReplayAlphaBaselines, selectModeledReplayAlphaBaseline } from './alpha-modeled-baseline'
+import { AnyReplayAlphaBaselineUseSchema, type AnyReplayAlphaBaselineUse } from './alpha-baseline-use'
+import { AlphaBaselineSourceSchema } from '../system-assessment/alpha-observation-witness'
+import { PreparedAlphaBaselineSourceSchema } from '../system-assessment/alpha-baseline-witness'
+import {
+  PreparedReplayAlphaObservationSchema,
+  ModeledReplayAlphaObservationSchema,
+  ReplayAlphaObservationSchema,
+  verifyPreparedReplayAlphaEvidence,
+  verifyReplayAlphaEvidence,
+  verifyModeledReplayAlphaEvidence,
+  type ReplayAlphaBaselineGap,
+} from './alpha-report'
+import {
+  IntradayAlphaObservationSchema,
+  reproduceIntradayAlphaObservation,
+} from '../strategy/intraday-alpha/observation'
 import { JevClient } from '../jev/client'
 import { jevModel } from '../jev/contract'
 import {
@@ -67,13 +103,23 @@ import {
   type BacktestSourceReceipt,
 } from './source'
 import { makeSimulatedExecutionClock } from './clock'
-import { makeReplayBroker, ReplayBrokerFailure, type ReplayBrokerState, type ReplayValuationEvidence } from './broker'
+import {
+  makeReplayBroker,
+  ReplayBrokerFailure,
+  replayBrokerNotificationHash,
+  summarizeReplayBrokerState,
+  type ReplayBrokerPassState,
+  type ReplayOrder,
+  type ReplayValuationEvidence,
+} from './broker'
 import type { CycleRunResult } from '../cycle/runner/model'
 import { makeReplayExecutionRuntime } from './runtime'
-import { makeReplayTimeline, driveReplaySession } from './session'
+import type { ResearchAlphaBaselineSource } from './decision-builder'
+import { makeReplayTimeline, driveReplaySession, makeStreamingReplaySession } from './session'
+import { EquityExecutionTapeReferenceSchema, type EquityExecutionTape } from './equity-execution-tape'
 import type { RuntimeConfig } from '../config/model'
 import type { RecordAutonomousCyclePass } from '../app'
-import type { OperationalError } from '../errors'
+import { operationalError, type OperationalError } from '../errors'
 import { postgresMigrations } from '../db/postgres-migrations'
 import { ReconciliationStatus } from '../execution/contracts'
 import type { ReconciliationMetrics } from '../simulation-reconciliation/broker-model'
@@ -94,12 +140,30 @@ export enum BacktestIssue {
   UnclosedOrder = 'unclosed-order',
   MissingValuation = 'missing-valuation',
   MissingDecisionData = 'missing-decision-data',
+  MissingCausalAlphaBaseline = 'missing-causal-alpha-baseline',
+  MissingEquityStopEvidence = 'missing-equity-stop-evidence',
   UnresolvedModelCost = 'unresolved-model-cost',
   UnresolvedExecutionCost = 'unresolved-execution-cost',
   UnresolvedDataCost = 'unresolved-data-cost',
   UnreleasedLatencyBatch = 'unreleased-latency-batch',
   UnreleasedLatencyObservation = 'unreleased-latency-observation',
 }
+
+export const equityStopEvidenceIssues = (
+  orders: readonly { readonly order: Pick<ReplayOrder, 'assetClass' | 'orderType' | 'firstArrivedAt'> }[],
+  hasEquityExecutionTape: boolean,
+  through?: string,
+): BacktestIssue[] =>
+  !hasEquityExecutionTape &&
+  orders.some(
+    ({ order }) =>
+      order.assetClass === AssetClass.UsEquity &&
+      order.orderType === OrderType.StopLimit &&
+      order.firstArrivedAt !== undefined &&
+      (through === undefined || order.firstArrivedAt <= through),
+  )
+    ? [BacktestIssue.MissingEquityStopEvidence]
+    : []
 
 export const assessBacktestSession = (input: {
   readonly finalWindow: boolean
@@ -141,7 +205,18 @@ const inferenceFields = {
   costs: InferenceRateCardSchema,
   maximumCalls: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(1_000_000)),
 }
-export const BacktestInputSchema = Schema.Struct({
+
+const RetainedReplayOpeningRiskSchema = Schema.Struct({
+  accountId: StrictNonEmptyStringSchema,
+  policyHash: Sha256Schema,
+  evidenceSha256: Sha256Schema,
+  observedAt: UtcInstantSchema,
+  dayStartEquityMicros: PositiveMicrosSchema,
+  peakEquityMicros: PositiveMicrosSchema,
+  dailyTradedNotionalMicros: Schema.Literal('0'),
+})
+
+export const BacktestInputV11Schema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.backtest.v11'),
   policy: NativeReplayPolicySchema,
   latencyStress: Schema.NullOr(SystemLatencyReplaySchema),
@@ -159,10 +234,21 @@ export const BacktestInputSchema = Schema.Struct({
   replicate: StrictNonEmptyStringSchema,
   interval: Schema.Struct({ startAt: UtcInstantSchema, endAt: UtcInstantSchema }),
   source: BacktestSourceManifestSchema,
+  equityExecutionTape: Schema.optionalKey(EquityExecutionTapeReferenceSchema),
   openingCashMicros: PositiveMicrosSchema,
+  retainedOpeningRisk: Schema.optionalKey(RetainedReplayOpeningRiskSchema),
   fractionalTrading: Schema.Boolean,
+  equityShortAccount: Schema.optionalKey(
+    Schema.Struct({
+      shortingEnabled: Schema.Boolean,
+      noShorting: Schema.Boolean,
+      observedAt: UtcInstantSchema,
+      sourceHash: Sha256Schema,
+      policy: Schema.Literals(['retained-as-of-session', 'counterfactual-current-account-eligibility']),
+    }),
+  ),
   calendar: MarketCalendarResponseSchema,
-  assets: Schema.Array(AssetResponseSchema).check(Schema.isMinLength(1)),
+  assets: Schema.Array(RetainedAssetResponseSchema).check(Schema.isMinLength(1)),
   assetObservationAt: UtcInstantSchema,
   assetObservationPolicy: Schema.Literals(['retained-as-of-session', 'counterfactual-current-asset-eligibility']),
   build: Schema.Struct({ ...EmbeddedBuildMetadataSchema.fields, imageDigest: ImageDigestSchema }),
@@ -181,16 +267,61 @@ export const BacktestInputSchema = Schema.Struct({
   }),
 })
 
+export const BacktestInputV12Schema = Schema.Struct({
+  ...BacktestInputV11Schema.fields,
+  schemaVersion: Schema.Literal('bayn.backtest.v12'),
+  strategyBinding: ResearchStrategyBindingSchema,
+  alphaBaselineSources: Schema.Array(AlphaBaselineSourceSchema),
+})
+export const BacktestInputV13Schema = Schema.Struct({
+  ...BacktestInputV11Schema.fields,
+  schemaVersion: Schema.Literal('bayn.backtest.v13'),
+  strategyBinding: ResearchStrategyBindingSchema,
+  alphaBaselinePreparations: Schema.Array(PreparedAlphaBaselineSourceSchema),
+})
+const BacktestInputV14Schema = Schema.Struct({
+  ...BacktestInputV11Schema.fields,
+  schemaVersion: Schema.Literal('bayn.backtest.v14'),
+  strategyBinding: ResearchStrategyBindingSchema,
+  latencyStress: Schema.Null,
+})
+export const BacktestInputSchema = Schema.Union([
+  BacktestInputV11Schema,
+  BacktestInputV12Schema,
+  BacktestInputV13Schema,
+  BacktestInputV14Schema,
+])
+
 export const BacktestBuildEvidenceSchema = Schema.Struct({
   ...EmbeddedBuildMetadataSchema.fields,
   declaredImageDigest: ImageDigestSchema,
   imageDigestVerification: Schema.Literal('unverified-input'),
-  executableStrategy: NativeReplayIdentitySchema.fields.strategy,
+  executableStrategy: ExecutionStrategyIdentitySchema,
   sourceAndStrategyVerification: Schema.Literals(['configured', 'embedded']),
 })
 
-const { replicate: _replicate, jevInstructionsHash: _instructions, ...comparisonFields } = BacktestInputSchema.fields
-export const BacktestComparisonInputSchema = Schema.Struct(comparisonFields)
+const { replicate: _replicate, jevInstructionsHash: _instructions, ...comparisonFields } = BacktestInputV11Schema.fields
+const {
+  replicate: _nativeReplicate,
+  jevInstructionsHash: _nativeInstructions,
+  ...nativeComparisonFields
+} = BacktestInputV12Schema.fields
+const {
+  replicate: _preparedReplicate,
+  jevInstructionsHash: _preparedInstructions,
+  ...preparedComparisonFields
+} = BacktestInputV13Schema.fields
+const {
+  replicate: _modeledReplicate,
+  jevInstructionsHash: _modeledInstructions,
+  ...modeledComparisonFields
+} = BacktestInputV14Schema.fields
+export const BacktestComparisonInputSchema = Schema.Union([
+  Schema.Struct(comparisonFields),
+  Schema.Struct(nativeComparisonFields),
+  Schema.Struct(preparedComparisonFields),
+  Schema.Struct(modeledComparisonFields),
+])
 export const backtestComparisonInput = (input: typeof BacktestInputSchema.Type) => {
   const { replicate: _replicate, jevInstructionsHash: _instructions, ...comparison } = input
   return comparison
@@ -199,12 +330,35 @@ export const backtestComparisonInput = (input: typeof BacktestInputSchema.Type) 
 export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceReceipt) =>
   Result.gen(function* () {
     const supplied = yield* Schema.decodeUnknownResult(BacktestInputSchema, strictParseOptions)(input)
-    const costs = yield* registeredReplayInferenceTariff(
-      supplied.inference.costs,
-      supplied.interval,
-      supplied.policy,
-      defaultJevProtocolDocument,
-    )
+    const baselineProtocol = yield* loadSharedJevProtocol()
+    const strategyBinding =
+      supplied.schemaVersion !== 'bayn.backtest.v11'
+        ? yield* validateResearchStrategyBinding(supplied.strategyBinding)
+        : null
+    const policyIdentity =
+      strategyBinding === null
+        ? yield* nativeReplayPolicyIdentity(supplied.policy, baselineProtocol)
+        : yield* nativeReplayStrategyIdentity(supplied.policy, strategyBinding, baselineProtocol)
+    const alphaBaselineSources =
+      supplied.schemaVersion === 'bayn.backtest.v12'
+        ? yield* prepareReplayAlphaBaselineSources(supplied.strategyBinding, supplied.alphaBaselineSources)
+        : []
+    const alphaBaselinePreparations =
+      supplied.schemaVersion === 'bayn.backtest.v13'
+        ? yield* prepareReplayAlphaBaselinePreparations(supplied.strategyBinding, supplied.alphaBaselinePreparations)
+        : []
+    const requiresInference =
+      strategyBinding === null
+        ? supplied.policy !== JevResearchPolicy.Momentum
+        : researchStrategyInferenceModels(strategyBinding).length !== 0
+    const costs = yield* strategyBinding === null
+      ? registeredReplayInferenceTariff(
+          supplied.inference.costs,
+          supplied.interval,
+          supplied.policy,
+          defaultJevProtocolDocument,
+        )
+      : registeredStrategyReplayInferenceTariff(supplied.inference.costs, supplied.interval, strategyBinding)
     const decoded = {
       ...supplied,
       inference: {
@@ -234,7 +388,7 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
         recording.strategyParameterHash !== decoded.build.strategyParameterHash ||
         recording.jevInstructionsHash !== decoded.jevInstructionsHash ||
         (decoded.policy === JevResearchPolicy.Ablation && recording.calls.some((call) => call.stage === 'JEV')) ||
-        (decoded.policy === JevResearchPolicy.Momentum && recording.calls.length !== 0) ||
+        (!requiresInference && recording.calls.length !== 0) ||
         recording.calls.some(
           (call) =>
             call.simulatedStartedAt < decoded.interval.startAt || call.simulatedStartedAt > decoded.interval.endAt,
@@ -244,13 +398,23 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
           new ReplayBrokerFailure({ message: 'Retained inference differs from the replay source, policy or interval' }),
         )
     }
-    const baselineProtocol = yield* loadActiveStrategyProtocol()
+    const activePolicy = yield* loadActiveStrategyProtocol()
+    const activeParameterHash = yield* canonicalHashV1Result(activePolicy)
     if (decoded.jevInstructionsHash !== (yield* canonicalHashV1Result(jevInstructions)))
       return yield* Result.fail(
         new ReplayBrokerFailure({ message: 'Replay instructions differ from its compiled executable' }),
       )
-    const executableIdentity = yield* nativeReplayPolicyIdentity(JevResearchPolicy.Candidate, baselineProtocol)
-    const policyIdentity = yield* nativeReplayPolicyIdentity(decoded.policy, baselineProtocol)
+    const executableIdentity =
+      supplied.schemaVersion === 'bayn.backtest.v11'
+        ? yield* nativeReplayPolicyIdentity(JevResearchPolicy.Candidate, baselineProtocol)
+        : yield* nativeReplayStrategyIdentity(
+            JevResearchPolicy.Candidate,
+            yield* makeResearchStrategyBinding({
+              engine: ResearchStrategyEngine.PureEtf,
+              parameters: yield* loadPureEtfPolicy(),
+            }),
+            baselineProtocol,
+          )
     if (
       decoded.build.strategyBehaviorHash !== policyIdentity.strategy.behaviorHash ||
       decoded.build.strategyParameterHash !== policyIdentity.strategy.parameterHash
@@ -258,15 +422,23 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       return yield* Result.fail(
         new ReplayBrokerFailure({ message: 'Replay must use the unchanged source-controlled strategy' }),
       )
+    const allowedEmbeddedBuilds = [
+      yield* canonicalHashV1Result({
+        sourceRevision: decoded.build.sourceRevision,
+        imageRepository: decoded.build.imageRepository,
+        strategyBehaviorHash: activeStrategyBehaviorHash,
+        strategyParameterHash: activeParameterHash,
+      }),
+      yield* canonicalHashV1Result({
+        sourceRevision: decoded.build.sourceRevision,
+        imageRepository: decoded.build.imageRepository,
+        strategyBehaviorHash: executableIdentity.strategy.behaviorHash,
+        strategyParameterHash: executableIdentity.strategy.parameterHash,
+      }),
+    ]
     if (
       embeddedBuildMetadata !== undefined &&
-      (yield* canonicalHashV1Result(embeddedBuildMetadata)) !==
-        (yield* canonicalHashV1Result({
-          sourceRevision: decoded.build.sourceRevision,
-          imageRepository: decoded.build.imageRepository,
-          strategyBehaviorHash: executableIdentity.strategy.behaviorHash,
-          strategyParameterHash: executableIdentity.strategy.parameterHash,
-        }))
+      !allowedEmbeddedBuilds.includes(yield* canonicalHashV1Result(embeddedBuildMetadata))
     )
       return yield* Result.fail(
         new ReplayBrokerFailure({ message: 'Replay build differs from the executable embedded build' }),
@@ -274,7 +446,7 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
     const protocol = baselineProtocol
     const parameterHash = policyIdentity.strategy.parameterHash
     for (const source of decoded.source.marketSources) {
-      const profile = jevMarketProfiles.find((profile) => profile.universeId === source.universeId)
+      const profile = protocol.marketProfiles.find((profile) => profile.universeId === source.universeId)
       if (profile === undefined)
         return yield* Result.fail(new ReplayBrokerFailure({ message: 'Replay source market is outside the strategy' }))
       const universe = {
@@ -287,6 +459,7 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
           ...(source.topics.technicalFeatures === undefined
             ? {}
             : { technicalFeatures: source.topics.technicalFeatures }),
+          ...(source.topics.webullBars === undefined ? {} : { webullBars: source.topics.webullBars }),
         },
       }
       if ((yield* canonicalHashV1Result(universe)) !== (yield* canonicalHashV1Result(source)))
@@ -304,6 +477,32 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       return yield* Result.fail(new ReplayBrokerFailure({ message: 'Backtest calendar contains duplicate sessions' }))
     const openMs = Date.parse(decoded.interval.startAt)
     const closeMs = Date.parse(decoded.interval.endAt)
+    const equityTape = decoded.equityExecutionTape
+    const acquiredSymbols =
+      sourceReceipt.value.schemaVersion === alpacaRestReplayReceiptVersion
+        ? new Set(sourceReceipt.value.acquiredSymbols)
+        : null
+    const equityExecutionTapeScope = {
+      universeId: equityMarketProfile.universeId,
+      universeSymbolHash: equityMarketProfile.universeSymbolHash,
+      symbols: equityMarketProfile.universe
+        .filter((symbol) => acquiredSymbols === null || acquiredSymbols.has(symbol))
+        .sort(),
+    }
+    if (
+      equityTape !== undefined &&
+      (decoded.latencyStress !== null ||
+        !decoded.source.marketSources.some((source) => source.universeId === equityMarketProfile.universeId) ||
+        equityExecutionTapeScope.symbols.length === 0 ||
+        Date.parse(equityTape.startAt) > openMs ||
+        Date.parse(equityTape.endAt) < closeMs)
+    )
+      return yield* Result.fail(
+        new ReplayBrokerFailure({
+          message:
+            'A historical equity execution tape requires an unregistered equity replay and complete interval coverage',
+        }),
+      )
     if (openMs >= closeMs)
       return yield* Result.fail(new ReplayBrokerFailure({ message: 'Backtest interval must have a positive duration' }))
     if (!calendar.sessions.some((session) => Date.parse(session.openAt) > closeMs))
@@ -324,6 +523,13 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       return yield* Result.fail(
         new ReplayBrokerFailure({ message: 'Retained asset observation was not available at market open' }),
       )
+    if (
+      decoded.equityShortAccount?.policy === 'retained-as-of-session' &&
+      Date.parse(decoded.equityShortAccount.observedAt) > openMs
+    )
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Retained short account observation was not available at market open' }),
+      )
     if (decoded.source.coverageStartMs > openMs || decoded.source.coverageEndMs < closeMs)
       return yield* Result.fail(
         new ReplayBrokerFailure({ message: 'Frozen source receipt does not cover market open through close' }),
@@ -338,7 +544,7 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
         new ReplayBrokerFailure({ message: 'Replay asset metadata is duplicated or misses source symbols' }),
       )
     const assets = yield* Result.all(
-      decoded.assets.map((asset) => normalizeAssetResult(asset, asset.symbol, decoded.assetObservationAt)),
+      decoded.assets.map((asset) => normalizeRetainedAssetResult(asset, decoded.assetObservationAt)),
     )
     for (const asset of assets) {
       const instrument = decoded.assumptions.instruments[asset.symbol]
@@ -352,6 +558,18 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
           new ReplayBrokerFailure({ message: 'Frozen instrument terms differ from retained broker assets' }),
         )
     }
+    const brokerSessions = calendarDays
+      .flatMap((day) => day.providerSessions)
+      .map((session) => ({ date: session.date, openAt: session.regularOpenAt, closeAt: session.regularCloseAt }))
+      .filter((session) => Date.parse(session.openAt) >= openMs && Date.parse(session.closeAt) <= closeMs)
+    const modeledAlpha =
+      supplied.schemaVersion === 'bayn.backtest.v14'
+        ? yield* prepareModeledReplayAlphaBaselines(supplied.strategyBinding, sourceReceipt, brokerSessions)
+        : null
+    if (modeledAlpha === null && 'modeledAlphaWarmup' in sourceReceipt.value)
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Modeled history must use the offline development replay contract' }),
+      )
     const runId = yield* canonicalHashV1Result({ ...decoded, assets, sourceReceiptHash: sourceReceipt.contentHash })
     const identity = yield* makeBrokerIdentity({
       schemaVersion: 'bayn.broker-identity.v2',
@@ -359,6 +577,32 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       environment: BrokerEnvironment.Sandbox,
       accountId: `replay-${runId}`,
     })
+    const retained = decoded.retainedOpeningRisk
+    if (
+      retained !== undefined &&
+      (decoded.source.transport !== 'original-capture' ||
+        latencyStress !== null ||
+        brokerSessions[0] === undefined ||
+        Date.parse(brokerSessions[0].openAt) !== openMs ||
+        Date.parse(retained.observedAt) > openMs ||
+        retained.dayStartEquityMicros !== decoded.openingCashMicros ||
+        BigInt(retained.peakEquityMicros) < BigInt(retained.dayStartEquityMicros))
+    )
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Retained opening risk does not match the replay opening' }),
+      )
+    const openingRisk =
+      retained === undefined
+        ? undefined
+        : yield* resolveExecutionRiskPolicy(
+            retained.accountId,
+            protocol.universe,
+            BrokerEnvironment.Sandbox,
+            retained.policyHash,
+          ).pipe(
+            Result.flatMap((policy) => canonicalHashV1Result({ ...policy, accountId: identity.accountId })),
+            Result.map((riskPolicyHash) => ({ riskPolicyHash, peakEquityMicros: retained.peakEquityMicros })),
+          )
     const provenance = yield* makeRuntimeProvenanceResult({
       sourceRevision: decoded.build.sourceRevision,
       image: { repository: decoded.build.imageRepository, digest: decoded.build.imageDigest },
@@ -367,17 +611,21 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
     return {
       input: decoded,
       sourceReceipt,
+      equityExecutionTapeScope,
       runId,
       protocol,
       policyIdentity,
       assets,
       identity,
+      openingRisk,
       reportingWindows: registeredWindows ?? sessions,
       latencyStress,
-      brokerSessions: calendarDays
-        .flatMap((day) => day.providerSessions)
-        .map((session) => ({ date: session.date, openAt: session.regularOpenAt, closeAt: session.regularCloseAt }))
-        .filter((session) => Date.parse(session.openAt) >= openMs && Date.parse(session.closeAt) <= closeMs),
+      strategyBinding,
+      alphaBaselineSources,
+      alphaBaselinePreparations,
+      modeledAlpha,
+      requiresInference,
+      brokerSessions,
       openMs,
       closeMs,
       buildEvidence: {
@@ -396,12 +644,13 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
         strategyParameterHash: parameterHash,
         verification: embeddedBuildMetadata === undefined ? ('development-configured' as const) : ('embedded' as const),
       },
-      strategy:
-        decoded.policy === JevResearchPolicy.Ablation
+      strategy: isAlphaBinding(strategyBinding)
+        ? makeIntradayAlphaRuntime(strategyBinding.parameters, provenance)
+        : decoded.policy === JevResearchPolicy.Ablation
           ? makeEntryAblationRuntime(makeEntryAblationPolicy(protocol), provenance)
           : decoded.policy === JevResearchPolicy.Momentum
             ? makeRepeatedMomentumRuntime(makeRepeatedMomentumPolicy(protocol), provenance)
-            : makeActiveStrategyRuntime(protocol, provenance),
+            : makeJevStrategyRuntime(protocol, provenance),
     }
   })
 export type PreparedBacktest = Result.Result.Success<ReturnType<typeof prepareBacktest>>
@@ -421,6 +670,12 @@ export const backtestBrokerEvidenceConfig = (prepared: PreparedBacktest) =>
         },
         assumptions: prepared.input.assumptions,
         fractionalTrading: prepared.input.fractionalTrading,
+        ...(prepared.input.equityShortAccount === undefined
+          ? {}
+          : {
+              shortingEnabled:
+                prepared.input.equityShortAccount.shortingEnabled && !prepared.input.equityShortAccount.noShorting,
+            }),
         assets: prepared.assets,
         calendar: prepared.input.calendar,
       }),
@@ -454,14 +709,17 @@ export const prepareFreshReplayDatabase = (timeoutMs = 30_000) =>
   )
 
 export type BacktestPass = Parameters<RecordAutonomousCyclePass>[0] & {
+  readonly executionIssuedAt: string
   readonly cycleResult: CycleRunResult | null
-  readonly brokerState: ReplayBrokerState
+  readonly brokerState: ReplayBrokerPassState
   readonly valuation: ReplayValuationEvidence | null
   readonly valuationFailure: Readonly<Record<string, string>> | null
 }
 
 export const qualifiesReplayValuation = (valuation: ReplayValuationEvidence) =>
-  valuation.marks.every((mark) => !mark.staleForExecution && mark.bidLiquidityAvailable)
+  valuation.marks.every(
+    (mark) => !mark.staleForExecution && (mark.coverLiquidityAvailable ?? mark.bidLiquidityAvailable),
+  )
 
 /** One engine, broker, portfolio, and durable account span every declared calendar session. */
 export const runBacktest = (
@@ -471,8 +729,22 @@ export const runBacktest = (
   recordPass: (pass: BacktestPass) => Effect.Effect<void, OperationalError>,
   recordInference: (call: ReplayInferenceCall) => Effect.Effect<void, ReplayBrokerFailure>,
   liveProviders: ReplayInferenceProviders | null,
+  equityExecutionTape?: EquityExecutionTape,
 ) =>
   Effect.gen(function* () {
+    const tapeScope = prepared.equityExecutionTapeScope
+    if (
+      prepared.input.equityExecutionTape?.sha256 !== equityExecutionTape?.hash ||
+      (equityExecutionTape !== undefined &&
+        (prepared.input.equityExecutionTape?.startAt !== equityExecutionTape.startAt ||
+          prepared.input.equityExecutionTape.endAt !== equityExecutionTape.endAt ||
+          equityExecutionTape.universeId !== tapeScope.universeId ||
+          equityExecutionTape.universeSymbolHash !== tapeScope.universeSymbolHash ||
+          equityExecutionTape.symbols.join(',') !== tapeScope.symbols.join(',')))
+    )
+      return yield* new ReplayBrokerFailure({
+        message: 'Replay equity execution tape differs from its declared content',
+      })
     if (
       prepared.latencyStress !== null &&
       databases.operationTimeoutMs !== prepared.latencyStress.registration.obligations.configuration.operationTimeoutMs
@@ -481,8 +753,7 @@ export const runBacktest = (
         message: 'Latency replay database timeout differs from its registration',
       })
     if (
-      (prepared.input.inference.mode === 'measured-providers' &&
-        prepared.input.policy !== JevResearchPolicy.Momentum) !==
+      (prepared.input.inference.mode === 'measured-providers' && prepared.requiresInference) !==
       (liveProviders !== null)
     )
       return yield* new ReplayBrokerFailure({
@@ -526,10 +797,7 @@ export const runBacktest = (
             yield* Clock.clockWith(Effect.succeed),
           )
         : undefined
-    const providers =
-      prepared.input.policy === JevResearchPolicy.Momentum
-        ? momentumReplayProviders
-        : (recorded?.providers ?? liveProviders)
+    const providers = !prepared.requiresInference ? momentumReplayProviders : (recorded?.providers ?? liveProviders)
     if (providers === null)
       return yield* new ReplayBrokerFailure({ message: 'Replay inference capability is unavailable' })
     const timing = yield* makeReplayInferenceTiming({
@@ -553,21 +821,126 @@ export const runBacktest = (
       timing.run(operation).pipe(Effect.tap(() => recorded?.assertSupported ?? Effect.void))
     const broker = yield* makeReplayBroker({
       ...(yield* Effect.fromResult(backtestBrokerEvidenceConfig(prepared))),
+      ...(equityExecutionTape === undefined ? {} : { equityExecutionTape }),
       submissionTime: timing.currentUtcInstant,
       advanceToArrival: advanceTo,
       quoteAt: (symbol, atMs, quoteSource) =>
         source.cursor.pipe(Effect.map((cursor) => observedQuoteAt(cursor.projection, symbol, atMs, quoteSource))),
     })
+    let equityTapeIndex = 0
     yield* source.observeBroker((atMs, quote) =>
-      broker
-        .observeMarket(atMs, quote)
-        .pipe(
-          Effect.mapError(
-            (cause) => new ReplaySourceFailure({ message: 'Replay broker rejected source advancement', cause }),
-          ),
+      Effect.gen(function* () {
+        // The strategy clock advances both sources, while the broker's equity fills consume only its own tape.
+        let equityEventTime = equityExecutionTape?.timeAt(equityTapeIndex)
+        while (equityEventTime !== undefined && equityEventTime <= atMs) {
+          yield* broker.observeEquityExecution(equityTapeIndex)
+          equityEventTime = equityExecutionTape?.timeAt(++equityTapeIndex)
+        }
+        yield* broker.observeMarket(atMs, quote)
+      }).pipe(
+        Effect.mapError(
+          (cause) => new ReplaySourceFailure({ message: 'Replay broker rejected source advancement', cause }),
         ),
+      ),
     )
+    const strategyBinding = prepared.strategyBinding
+    const baselineGaps = new Map<string, ReplayAlphaBaselineGap>()
+    const baselineUses = new Map<string, AnyReplayAlphaBaselineUse>()
+    const preparedBaseline = prepared.input.schemaVersion === 'bayn.backtest.v13'
+    const modeledAlpha = prepared.modeledAlpha
+    const baselineUseVersion =
+      modeledAlpha !== null
+        ? 'bayn.replay-alpha-baseline-use.v3'
+        : preparedBaseline
+          ? 'bayn.replay-alpha-baseline-use.v2'
+          : 'bayn.replay-alpha-baseline-use.v1'
+    const baselineAvailability =
+      modeledAlpha !== null
+        ? modeledAlpha.sessions.filter(({ baseline }) => baseline !== null)
+        : preparedBaseline
+          ? prepared.alphaBaselinePreparations.map((source) => ({
+              sessionDate: source.payload.sessionDate,
+              availableAt: source.availableAt,
+            }))
+          : prepared.alphaBaselineSources.map((source) => ({
+              sessionDate: source.payload.trailingBaseline.sessionDate,
+              availableAt: source.availableAt,
+            }))
     const runtime = yield* makeReplayExecutionRuntime({
+      decisionTrigger: prepared.input.schemaVersion === 'bayn.backtest.v11' ? 'polling' : 'streaming',
+      ...(prepared.openingRisk === undefined ? {} : { openingRisk: prepared.openingRisk }),
+      ...(strategyBinding === null
+        ? {}
+        : {
+            loadAlphaBaseline: (query, observedAt, commandIssuedAt) => {
+              const baselineCut = preparedBaseline || modeledAlpha !== null ? commandIssuedAt : observedAt
+              return Effect.fromResult<ResearchAlphaBaselineSource, OperationalError>(
+                modeledAlpha !== null
+                  ? selectModeledReplayAlphaBaseline(modeledAlpha, query.sessionDate, baselineCut)
+                  : preparedBaseline
+                    ? selectReplayAlphaBaselinePreparation(
+                        strategyBinding,
+                        prepared.alphaBaselinePreparations,
+                        query,
+                        baselineCut,
+                      )
+                    : selectReplayAlphaBaselineSource(
+                        strategyBinding,
+                        prepared.alphaBaselineSources,
+                        query,
+                        baselineCut,
+                      ),
+              ).pipe(
+                Effect.tapError((cause) =>
+                  !cause.retryable
+                    ? Effect.void
+                    : Effect.sync(() => {
+                        baselineGaps.set(`${query.sessionDate}:${baselineCut}`, {
+                          reason: 'MISSING_CAUSAL_ALPHA_BASELINE',
+                          sessionDate: query.sessionDate,
+                          observedAt: baselineCut,
+                          firstAvailableAt:
+                            baselineAvailability
+                              .filter((source) => source.sessionDate === query.sessionDate)
+                              .toSorted((a, b) => Date.parse(a.availableAt) - Date.parse(b.availableAt))[0]
+                              ?.availableAt ?? null,
+                        })
+                      }),
+                ),
+              )
+            },
+            recordAlphaBaselineUse: (raw) =>
+              Effect.gen(function* () {
+                const use = yield* Schema.decodeUnknownEffect(AnyReplayAlphaBaselineUseSchema, strictParseOptions)(raw)
+                if (use.schemaVersion !== baselineUseVersion)
+                  return yield* operationalError({
+                    component: 'strategy',
+                    operation: 'replay-alpha-baseline',
+                    message: 'Alpha baseline-use version differs from its source contract',
+                  })
+                const previous = baselineUses.get(use.observationHash)
+                if (
+                  previous !== undefined &&
+                  (yield* Effect.fromResult(canonicalHashV1Result(previous))) !==
+                    (yield* Effect.fromResult(canonicalHashV1Result(use)))
+                )
+                  return yield* operationalError({
+                    component: 'strategy',
+                    operation: 'replay-alpha-baseline',
+                    message: 'A retained alpha observation changed its original baseline-use receipt',
+                  })
+                baselineUses.set(use.observationHash, use)
+              }).pipe(
+                Effect.mapError((cause) =>
+                  operationalError({
+                    component: 'strategy',
+                    operation: 'replay-alpha-baseline',
+                    message: 'Alpha baseline-use receipt could not be retained',
+                    cause,
+                  }),
+                ),
+              ),
+          }),
       decisionLatencyStress:
         prepared.latencyStress === null
           ? null
@@ -603,9 +976,10 @@ export const runBacktest = (
       elapsedMs: initializationCompletedAtMs - initializationStartedAtMs,
       firstSessionOpenAt: utcInstantFromEpochMillis(prepared.openMs),
     }
-    let peakEquity = BigInt(prepared.input.openingCashMicros)
-    let maximumObservedDrawdown = 0n
-    let previousClosingEquity = peakEquity
+    let previousClosingEquity = BigInt(prepared.input.openingCashMicros)
+    let peakEquity =
+      prepared.openingRisk === undefined ? previousClosingEquity : BigInt(prepared.openingRisk.peakEquityMicros)
+    let maximumObservedDrawdown = peakEquity - previousClosingEquity
     let accruedKnownDataCost = 0n
     const allocatedDataCost = prepared.input.allocatedDataCostPerSessionMicros
     const equityAfterKnownCosts = (equityMicros: string) =>
@@ -618,6 +992,19 @@ export const runBacktest = (
       if (drawdown > maximumObservedDrawdown) maximumObservedDrawdown = drawdown
     }
     let nextPollAtMs = prepared.openMs
+    const driveSession =
+      prepared.input.schemaVersion === 'bayn.backtest.v11'
+        ? driveReplaySession
+        : makeStreamingReplaySession({
+            nextAvailableAtMs: source.nextAvailableAtMs,
+            sourceRevision: source.sourceRevision,
+            brokerStateHash: broker.passSnapshot.pipe(
+              Effect.flatMap((state) => Effect.fromResult(replayBrokerNotificationHash(state))),
+              Effect.mapError(
+                (cause) => new ReplayBrokerFailure({ message: 'Replay broker notification identity failed', cause }),
+              ),
+            ),
+          })
     const sessions = yield* Effect.forEach(
       prepared.reportingWindows,
       (session) =>
@@ -625,31 +1012,37 @@ export const runBacktest = (
           let valuationFailureCount = 0
           const firstCallIndex = inferenceCalls.length
           if (allocatedDataCost !== null) accruedKnownDataCost += BigInt(allocatedDataCost)
-          const schedule = yield* driveReplaySession(
+          const schedule = yield* driveSession(
             {
               ...runtime,
-              advance: run(runtime.advance).pipe(
-                Effect.tap((pass) =>
-                  Effect.gen(function* () {
-                    const valued = yield* Effect.result(
-                      Effect.all({ account: broker.read.account, valuation: broker.valuation }),
-                    )
-                    const usableValuation =
-                      Result.isSuccess(valued) && qualifiesReplayValuation(valued.success.valuation)
-                    if (usableValuation) observeEquity(equityAfterKnownCosts(valued.success.account.value.equityMicros))
-                    else valuationFailureCount++
-                    yield* recordPass({
-                      ...pass.observation,
-                      cycleResult: pass.result ?? null,
-                      brokerState: yield* broker.snapshot,
-                      valuation: Result.isSuccess(valued) ? valued.success.valuation : null,
-                      valuationFailure: Result.isFailure(valued)
-                        ? causeSummary(valued.failure)
-                        : usableValuation
-                          ? null
-                          : { reason: 'unexecutable-held-position-mark' },
-                    })
-                  }),
+              advance: Clock.currentTimeMillis.pipe(
+                Effect.flatMap((issuedAtMs) =>
+                  run(runtime.advance).pipe(
+                    Effect.tap((pass) =>
+                      Effect.gen(function* () {
+                        const valued = yield* Effect.result(
+                          Effect.all({ account: broker.read.account, valuation: broker.valuation }),
+                        )
+                        const usableValuation =
+                          Result.isSuccess(valued) && qualifiesReplayValuation(valued.success.valuation)
+                        if (usableValuation)
+                          observeEquity(equityAfterKnownCosts(valued.success.account.value.equityMicros))
+                        else valuationFailureCount++
+                        yield* recordPass({
+                          ...pass.observation,
+                          executionIssuedAt: utcInstantFromEpochMillis(issuedAtMs),
+                          cycleResult: pass.result ?? null,
+                          brokerState: yield* broker.passSnapshot,
+                          valuation: Result.isSuccess(valued) ? valued.success.valuation : null,
+                          valuationFailure: Result.isFailure(valued)
+                            ? causeSummary(valued.failure)
+                            : usableValuation
+                              ? null
+                              : { reason: 'unexecutable-held-position-mark' },
+                        })
+                      }),
+                    ),
+                  ),
                 ),
               ),
             },
@@ -664,7 +1057,7 @@ export const runBacktest = (
           if (closingEquity.valuationQualified) observeEquity(closingNetEquity)
           else valuationFailureCount++
           const reconciliation = yield* run(runtime.reconcile)
-          const state = yield* broker.snapshot
+          const state = yield* broker.passSnapshot
           const netEquityChangeMicros = (closingNetEquity - previousClosingEquity).toString()
           previousClosingEquity = closingNetEquity
           const modelCosts = calculateReplayInferenceCosts(
@@ -687,6 +1080,7 @@ export const runBacktest = (
           })
           const issues = [
             ...assessed.issues,
+            ...equityStopEvidenceIssues(state.orders, equityExecutionTape !== undefined, session.closeAt),
             ...(modelCosts.unresolvedCallCount === 0 ? [] : [BacktestIssue.UnresolvedModelCost]),
             ...(allocatedDataCost === null ? [BacktestIssue.UnresolvedDataCost] : []),
           ]
@@ -708,13 +1102,18 @@ export const runBacktest = (
         }),
       { concurrency: 1 },
     ).pipe(Effect.withSpan('bayn.backtest.sessions'))
-    const brokerState = yield* broker.snapshot
+    const brokerState = yield* broker.passSnapshot
     const decisionLatencyEvidence = yield* runtime.decisionLatencyEvidence
+    const alphaBaselineGaps = [...baselineGaps.values()].sort(
+      (a, b) => a.observedAt.localeCompare(b.observedAt) || a.sessionDate.localeCompare(b.sessionDate),
+    )
     const modelCosts = calculateReplayInferenceCosts(inferenceCalls, prepared.input.inference.costs)
     const dataCostMicros =
       allocatedDataCost === null ? null : (BigInt(allocatedDataCost) * BigInt(sessions.length)).toString()
     const executionPnl = brokerState.ledger.netRealizedPnlAfterCostsMicros
     const issues = [
+      ...equityStopEvidenceIssues(brokerState.orders, equityExecutionTape !== undefined),
+      ...(alphaBaselineGaps.length === 0 ? [] : [BacktestIssue.MissingCausalAlphaBaseline]),
       ...(modelCosts.unresolvedCallCount === 0 ? [] : [BacktestIssue.UnresolvedModelCost]),
       ...(executionPnl === null ? [BacktestIssue.UnresolvedExecutionCost] : []),
       ...(allocatedDataCost === null ? [BacktestIssue.UnresolvedDataCost] : []),
@@ -799,8 +1198,91 @@ export const runBacktest = (
                 return { contentHash: row.content_hash, payload: row.payload }
               }),
             )
+      const alphaObservations = !isAlphaBinding(prepared.strategyBinding)
+        ? []
+        : yield* Effect.forEach(observationRows, (row) =>
+            Effect.gen(function* () {
+              const payload = yield* Schema.decodeUnknownEffect(IntradayAlphaObservationSchema)(
+                row.payload,
+                strictParseOptions,
+              )
+              const reproduced = yield* Effect.fromResult(reproduceIntradayAlphaObservation(payload))
+              if (reproduced.contentHash !== row.content_hash)
+                return yield* new ReplayBrokerFailure({
+                  message: 'Persisted alpha observation hash does not reproduce',
+                })
+              const baselineUse = baselineUses.get(row.content_hash)
+              if (baselineUse === undefined)
+                return yield* new ReplayBrokerFailure({
+                  message: 'Persisted alpha observation has no original baseline-use receipt',
+                })
+              return { contentHash: row.content_hash, payload, baselineUse }
+            }),
+          )
+      if (baselineUses.size !== alphaObservations.length)
+        return yield* new ReplayBrokerFailure({ message: 'Alpha baseline-use receipt has no retained observation' })
+      if (prepared.strategyBinding !== null) {
+        const sharedEvidence = {
+          binding: prepared.strategyBinding,
+          baselineGaps: alphaBaselineGaps,
+          decisions,
+          runId: prepared.runId,
+          observationReleases: decisionLatencyEvidence.observationReceipts,
+        }
+        if (modeledAlpha !== null)
+          yield* Effect.fromResult(
+            verifyModeledReplayAlphaEvidence({
+              ...sharedEvidence,
+              modeled: modeledAlpha,
+              observations: yield* Schema.decodeUnknownEffect(
+                Schema.Array(ModeledReplayAlphaObservationSchema),
+                strictParseOptions,
+              )(alphaObservations),
+            }),
+          )
+        else if (preparedBaseline)
+          yield* Effect.fromResult(
+            verifyPreparedReplayAlphaEvidence({
+              ...sharedEvidence,
+              preparations: prepared.alphaBaselinePreparations,
+              observations: yield* Schema.decodeUnknownEffect(
+                Schema.Array(PreparedReplayAlphaObservationSchema),
+                strictParseOptions,
+              )(alphaObservations),
+            }),
+          )
+        else
+          yield* Effect.fromResult(
+            verifyReplayAlphaEvidence({
+              ...sharedEvidence,
+              sources: prepared.alphaBaselineSources,
+              observations: yield* Schema.decodeUnknownEffect(
+                Schema.Array(ReplayAlphaObservationSchema),
+                strictParseOptions,
+              )(alphaObservations),
+            }),
+          )
+      }
+      const brokerEvidence =
+        modeledAlpha === null
+          ? yield* broker.checkpoint.pipe(
+              Effect.map((brokerCheckpoint) => ({
+                schemaVersion:
+                  prepared.input.schemaVersion === 'bayn.backtest.v11'
+                    ? ('bayn.backtest-report.v9' as const)
+                    : prepared.input.schemaVersion === 'bayn.backtest.v12'
+                      ? ('bayn.backtest-report.v10' as const)
+                      : ('bayn.backtest-report.v11' as const),
+                brokerState: brokerCheckpoint.state,
+                brokerCheckpoint,
+              })),
+            )
+          : {
+              schemaVersion: 'bayn.backtest-report.v13' as const,
+              brokerState: summarizeReplayBrokerState(brokerState),
+            }
       const report = {
-        schemaVersion: 'bayn.backtest-report.v9' as const,
+        ...brokerEvidence,
         latencyStress:
           prepared.latencyStress === null
             ? null
@@ -852,10 +1334,9 @@ export const runBacktest = (
         peakEquityMicros: peakEquity.toString(),
         maximumObservedDrawdownMicros: complete ? maximumObservedDrawdown.toString() : null,
         maximumObservedDrawdownAfterKnownCostsMicros: maximumObservedDrawdown.toString(),
-        brokerState,
-        brokerCheckpoint: yield* broker.checkpoint,
         batches,
         momentumObservations,
+        ...(prepared.input.schemaVersion !== 'bayn.backtest.v11' ? { alphaObservations, alphaBaselineGaps } : {}),
         durableCounts: rows[0],
         decisions,
         closingDecisions,

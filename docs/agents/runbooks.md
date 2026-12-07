@@ -13,7 +13,7 @@ See also:
 
 ## Production delivery (Kargo + Argo CD)
 
-Production Agents is delivered through the `main` build, the `lab-delivery/agents` Kargo
+Production Agents is delivered through the `main` build, the `agents-release/agents` Kargo
 Warehouse and Stage, and the ApplicationSet-generated `agents` Argo CD Application. Helm is
 the renderer inside the GitOps application; it is not a production installation or upgrade
 authority.
@@ -26,11 +26,11 @@ The production application contract is:
 2. Wait for the workflow to finish its complete receipt set. It publishes the four images
    only after their final multi-architecture indexes and provenance annotations are valid.
    Do not select a mutable `latest` tag or create an image tag by hand.
-3. The `lab-delivery/agents` Warehouse accepts only one run-qualified
+3. The `agents-release/agents` Warehouse accepts only one run-qualified
    `kargo-sha-<source-sha>-run-<github-run-id>` set whose four images share the source,
-   run ID, and successful build conclusion. Inspect the `lab-delivery/agents` Warehouse
+   run ID, and successful build conclusion. Inspect the `agents-release/agents` Warehouse
    and the resulting Freight before treating promotion as admitted.
-4. The automatic `lab-delivery/agents` Stage validates that all four image tags match,
+4. The automatic `agents-release/agents` Stage validates that all four image tags match,
    writes the promoted digests, source SHA, and CI metadata into
    `argocd/applications/agents/values.yaml` on the generated `kargo/agents` branch, and
    updates the `agents` Argo Application to that generated revision.
@@ -48,9 +48,9 @@ The production application contract is:
 Inspect the promotion record and Argo revision:
 
 ```bash
-kubectl -n lab-delivery get warehouse/agents stage/agents
-kubectl -n lab-delivery get freight -o wide
-kubectl -n lab-delivery get stage/agents -o yaml
+kubectl -n agents-release get warehouse/agents stage/agents
+kubectl -n agents-release get freight -o wide
+kubectl -n agents-release get stage/agents -o yaml
 kubectl -n argocd get application/agents \
   -o jsonpath='{.spec.source.targetRevision}{"\n"}{.status.sync.revision}{"\n"}{.status.sync.status}{"\n"}{.status.health.status}{"\n"}'
 git ls-remote origin refs/heads/kargo/agents
@@ -94,15 +94,37 @@ Keep the port-forward running while collecting the checks, or run the curls from
 temporary diagnostic Pod. `/ready` and control-plane status are evidence surfaces; they
 do not replace an AgentRun proof.
 
+### AgentRun triage access
+
+`codex-agent` and `google-agent` in `agents` use dedicated accounts bound only to the `agentrun-triage` ClusterRole.
+The kubelet projects their normal Kubernetes API tokens. Codex keeps its separate Auto Ontology token.
+The observability proxy at `http://agents-observability-query.agents.svc.cluster.local:8080` accepts only GET requests
+to explicit query paths. It sets the Mimir and Alertmanager tenant to `anonymous`. The dashboards, ingestion, and
+administration services are not replaced.
+
+For an authorized rollout, promote the Agents image and manifests together through Kargo. Verify the query Deployment
+and the two triage NetworkPolicies are present before syncing the reviewed kube-router revision that excludes these
+pods from the rollout allow-all. Do not treat the query path as enforced until kube-router applies the exclusion.
+The runner policy keeps public egress, DNS, and existing pod-to-pod dependencies outside the observability and ingress
+namespaces. If the Kubernetes Service or control-plane endpoint IPs change, update the API rules with the cluster change.
+
+From a fresh run of each provider, confirm that `kubectl -n agents get pods` and a namespaced pod log read succeed.
+Confirm that reads of `secrets` and `configmaps`, and access checks for `create pods/exec` and `patch deployments`,
+are denied. Make one GET query each to Mimir, Loki, Tempo, and Alertmanager through the proxy. Confirm it refuses
+a POST to a query path and a GET to an administrative path. Confirm the original gateway addresses (including tailnet
+ingress) are unreachable from those runs, and that GitHub, artifact uploads, and Codex's MCP gateway still work.
+To roll back the network changes, restore the previous kube-router safety selector before reverting the Agents revision.
+This restores the prior network behavior; remove the triage bindings if revoking the Kubernetes API access.
+
 ## Production rollback
 
 Rollback is a Kargo operation. Identify the last known-good Freight and re-promote it
-through the `lab-delivery/agents` Stage. Kargo will regenerate `kargo/agents`, update the
+through the `agents-release/agents` Stage. Kargo will regenerate `kargo/agents`, update the
 Argo revision, and preserve the source/configuration boundary.
 
 ```bash
-kubectl -n lab-delivery get freight -o wide
-kubectl -n lab-delivery get stage/agents -o yaml
+kubectl -n agents-release get freight -o wide
+kubectl -n agents-release get stage/agents -o yaml
 kubectl -n argocd get application/agents \
   -o jsonpath='{.spec.source.targetRevision}{"\n"}{.status.sync.revision}{"\n"}'
 kubectl -n agents rollout status deployment/agents --timeout=5m
@@ -196,10 +218,21 @@ kubectl -n agents wait --for=condition=complete job \
   -l agents.proompteng.ai/agent-run=codex-run-sample --timeout=5m
 ```
 
-## Smoke test (kind/minikube; local only)
+## Smoke test (Kind; local only)
+
+Build and load the slim lifecycle runner into the local Kind cluster before running the smoke script. Pass
+`--name <cluster>` to `kind load` if the cluster uses a custom name.
 
 ```bash
-bun run packages/scripts/src/agents/smoke-agents.ts
+(
+  set -e
+  nix build --no-link .#agents-smoke-runner-image
+  archive="$(mktemp)"
+  trap 'rm -f "$archive"' EXIT
+  gzip -dc "$(nix path-info .#agents-smoke-runner-image)" > "$archive"
+  kind load image-archive "$archive"
+  bun run packages/scripts/src/agents/smoke-agents.ts
+)
 ```
 
 This installs the chart, applies deterministic smoke CRs, submits a multi-step workflow runtime
@@ -213,8 +246,8 @@ Override `AGENTS_NAMESPACE`, `AGENTS_RELEASE_NAME`, `AGENTS_VALUES_FILE`, `AGENT
 `AGENTS_RUN_NAME`, `AGENTS_CREATE_NAMESPACE`, or `AGENTCTL_BIN` if needed.
 If you do not have an external database handy, set `AGENTS_DB_BOOTSTRAP=true` to spin up a local
 Postgres in-cluster and wire `database.url` automatically (or provide `AGENTS_DB_URL` yourself).
-Ensure the `agentrun-workflow-smoke.yaml` workload image includes `agent-runner` or set
-`env.vars.AGENTS_AGENT_RUNNER_IMAGE` in your values.
+For a published slim runner, set `AGENTS_SMOKE_RUNNER_IMAGE` to its `sha-<commit>@sha256:<digest>` image
+reference instead of loading the local archive.
 
 ## Workflow runtime validation (native)
 
@@ -422,65 +455,12 @@ Expected outcomes:
 - emergency rollback for deploy verification only is `--skip-admission-passport-verification` or
   `JANGAR_VERIFY_ADMISSION_PASSPORTS=false`; leave `/ready` and status passport projections enabled while debugging.
 
-## Native workflow e2e proof (local/explicit break-glass only)
+## Native workflow smoke test
 
-This runbook validates the native workflow runtime end-to-end (AgentProvider → Agent → ImplementationSpec → AgentRun)
-and confirms that the Codex implementation step opens a PR against `proompteng/lab`. The
-harness creates temporary resources and credentials; use a disposable namespace or an
-explicitly authorized incident environment. It is not a production image-promotion or
-deployment mechanism.
-
-Prereqs:
-
-- `codex-github-token` secret in the target namespace (GH token with repo permissions).
-- OpenAI key available via `AGENTS_E2E_OPENAI_KEY` or an existing `codex-openai-key` secret
-  (the script will create/update it when the env var is set).
-- Agents is already available in the target environment and Jangar is reachable.
-- A GitHub token secret exists (see below).
-
-Create the GitHub token secret once (or set `AGENTS_E2E_GH_TOKEN`):
-
-```bash
-kubectl -n agents create secret generic codex-github-token \
-  --from-literal=GH_TOKEN="<token>"
-```
-
-Run the native workflow script (override the issue/task as needed):
-
-```bash
-AGENTS_E2E_ISSUE_NUMBER=2614 \
-AGENTS_E2E_PROMPT="Add optional autoscaling support to the Agents Helm chart (HPA + values schema + README)." \
-scripts/agents/native-workflow-e2e.sh
-```
-
-Expected outputs:
-
-- AgentRun reaches `Succeeded` with `status.runtimeRef.type=workflow`.
-- Output directory contains:
-  - `agentrun.json` (final status snapshot)
-  - `jobs.txt` (Job → Pod mapping)
-  - `logs/<job>.log` (job logs)
-  - `artifacts/<job>-runner.log` and `artifacts/<job>-status.json` (agent-runner artifacts)
-- Script summary includes the output paths and, when available, the PR URL.
-
-Verify the PR was created:
-
-```bash
-gh pr list --repo proompteng/lab --head "codex/agents/${AGENTS_E2E_ISSUE_NUMBER}"
-```
-
-Notes:
-
-- The script applies `charts/agents/examples/agentprovider-native-workflow.yaml`,
-  `charts/agents/examples/agent-native-workflow.yaml`, and
-  `charts/agents/examples/implementationspec-native-workflow.yaml` before submitting the AgentRun.
-- Set `AGENTS_E2E_VERIFY_PR=false` to skip the optional PR lookup (uses `gh` if available).
-
-Troubleshooting:
-
-- AgentRun failed: `kubectl -n agents get agentrun <name> -o yaml` and inspect job logs in the output directory.
-- No PR created: confirm `codex-github-token` exists and includes `GH_TOKEN`, and the agent image has `gh` + `git`.
-- Stuck in Pending/Running: check `kubectl -n agents get job -l agents.proompteng.ai/agent-run=<name>` and controller logs.
+Run the [chart's kind quickstart](../../charts/agents/README.md#start-here) in a disposable local cluster. It submits
+a native workflow AgentRun using the runner image's fake Codex app-server and verifies completion without Codex or
+GitHub credentials. For a real VCS-backed run, follow the [AgentRun creation guide](agentrun-creation-guide.md) in an
+authorized repository and namespace.
 
 ## Codex reruns/system improvements (native)
 
@@ -565,7 +545,7 @@ uv run python scripts/orchestration_guard.py evaluate-failure \
 ```mermaid
 flowchart TD
   Source["Merge reviewed change to main"] --> Build["agents-build-push: four images + receipt set"]
-  Build --> Warehouse["lab-delivery/agents Warehouse creates Freight"]
+  Build --> Warehouse["agents-release/agents Warehouse creates Freight"]
   Warehouse --> Stage["agents Stage validates and promotes"]
   Stage --> Branch["Kargo writes kargo/agents + updates Argo revision"]
   Branch --> Argo["Argo agents Synced/Healthy"]

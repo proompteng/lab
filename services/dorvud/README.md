@@ -15,6 +15,58 @@ Dorvud ingests market data, calculates technical signals, and archives source re
 Bayn consumes raw Kafka records and the feature topic. It owns strategy selection, risk, broker orders, accounting,
 and reconciliation. Dorvud does not grant trading authority or establish strategy profitability.
 
+## Bayn broker notifications
+
+The separate `bayn-broker-feed` image runs `ai.proompteng.dorvud.ws.BrokerFeedMain` from the websockets module.
+It uses Bayn's existing paper account secret and egress proxy. Before opening each socket, it calls Alpaca's account
+endpoint with the loaded credentials and requires the returned account ID to match Bayn's configured account.
+It then authenticates the socket and verifies the `trade_updates` subscription acknowledgement. The shared session
+parser accepts Alpaca's text and binary JSON frames; the original update JSON retains decimal and timestamp precision.
+
+```mermaid
+flowchart LR
+  A[Verify Bayn account] --> B[Authenticate and acknowledge subscription]
+  B --> C[Signed SessionReady and TradeUpdate]
+  C -->|direct HTTP plus stable idempotency key| R[Restate durable ingress]
+  R --> S[Immutable source ledger]
+  S --> O[Immediate order and fill evidence]
+  R --> G[Serialized canonical gap reconciliation]
+  O --> D[Serialized account decision and execution]
+```
+
+Notifications carry a session ID, account identity hash, credential fingerprint, source revision and original receipt
+time. HMAC-SHA256 over the exact message bytes uses the existing broker secret. The Kotlin/TypeScript contract is
+checked against `fixtures/bayn-broker-notification-v1.json`, which contains synthetic credentials. Bayn verifies and
+persists the source before projection; Dorvud cannot grant account, risk or capital authority.
+
+The producer awaits a successful Restate receipt before reading the next update. It retries transient HTTP failures
+with the same idempotency key; a terminal response or exhausted connection ends the session and reconnects with a new
+verified `SessionReady`, allowing canonical gap repair. Updates can be delivered more than once. Stable update IDs,
+Restate receipts, the immutable source ledger and the financial stores retain independent idempotency boundaries.
+The same process owns Alpaca Activity SSE. It proves a finite initial publication range through
+`BaynBrokerActivities`, then opens the live stream from the durable cursor. Reconnecting reuses the latest stored
+ULID. When initial catchup is interrupted, a new finite read includes the full range in its hash and sends only the
+unrecorded suffix. Bayn checks this hash independently against PostgreSQL before marking the range complete.
+
+`/readyz` requires the acknowledged trade-update session and a live heartbeat accepted against the durable Activity
+cursor. A disconnect clears its lane. `/metrics` exposes lane readiness, publications and failures without account labels.
+
+Market-data and trade-update sessions allow up to five seconds for a graceful WebSocket close, then cancel that
+session and close both channels. This bounds Ktor's otherwise unbounded close/flush path after a network failure,
+so the existing reconnect loop can authenticate and acknowledge a new session. Application cancellation still
+propagates immediately; readiness, establishment deadlines, publication acknowledgements and deduplication remain required.
+
+Configuration requires `BAYN_ALPACA_ACCOUNT_ID`, `BAYN_ALPACA_KEY_ID`, `BAYN_ALPACA_SECRET_KEY`,
+`BAYN_ALPACA_BASE_URL=https://paper-api.alpaca.markets`,
+`BAYN_ALPACA_PROXY_URL=http://bayn-egress-proxy:3128`, the 40-character `DORVUD_SOURCE_REVISION`,
+and `RESTATE_INGRESS_URL=http://restate.restate.svc.cluster.local:8080`. Live broker and non-cluster Restate
+destinations are rejected.
+The existing Torghut collector retains its own account, topics and release path.
+
+Run `./gradlew :websockets:ktlintCheck :websockets:test` for local HTTP, WebSocket and SSE contract tests covering
+wrong-account rejection, failed publication, finite replay, inclusive reconnect and the shared signature vector. Deployment and
+runtime acceptance follow the [Bayn deployment guide](../../argocd/applications/bayn/README.md).
+
 ## Exception tracking
 
 The forwarder, Flink TA and market-data archive report ERROR/FATAL logs and uncaught JVM exceptions to the
@@ -78,6 +130,13 @@ retain their existing revision and duplicate handling. Recovery does not satisfy
 During the regular IEX session, the core forwarder reconnects if no provider market-data event arrives within
 `ALPACA_MARKET_DATA_READ_IDLE_TIMEOUT_MS` of the subscription or the last event. This check also runs when the WebSocket
 keeps sending control frames. REST recovery cannot reset the provider-event clock.
+
+Each market-data connection has one ten-second establishment deadline covering the HTTP upgrade, authentication and
+complete subscription acknowledgement. Expiry cancels that attempt before the feed reconnects. The deadline ends at
+authenticated acknowledgement, so healthy streams can continue indefinitely. Crypto publication also requires its
+acknowledged channel membership; early frames cannot allocate sequences or enter Kafka.
+Startup trade backfill runs alongside acknowledgement processing. Paginated REST recovery cannot consume the
+establishment deadline or delay live publication, and session shutdown cancels its recovery job.
 
 ## Crypto source events
 
@@ -208,11 +267,20 @@ discriminator and complete provider payload. Preserve the original Kafka envelop
 required beyond Kafka's configured retention period.
 
 Roll out the TA sample exclusions and the producer implementation first. Verify the deployed TA image contains the
-exclusion before adding `ALPACA_LATEST_SYMBOLS` through GitOps. The intended missing set is
-`AMD,AVGO,COHR,CRDO,LITE,MRVL,MU,SNDK,WDC`; keep the existing 16 bar and seven quote/trade WebSocket subscriptions.
-Activation requires regular-session proof that actual provider events for these symbols reach Bayn and change its
-candidate coverage. Access checks and readiness alone cannot establish this. Existing historical captures retain their
-gaps, and completing the input stream does not establish a profitable strategy.
+exclusion before adding `ALPACA_LATEST_SYMBOLS` through GitOps. The shared IEX plan streams completed bars for all
+22 source symbols, plus quotes and trades for `AAPL,AMZN,NVDA,SPY`, within the existing 30-unit admission budget.
+The remaining 18 symbols use latest REST quotes and trades. Bayn's entry candidates, the retained Torghut candidate
+configuration, and SPY keep their quote/trade paths. `IWM,QQQ,SMH` retain native streamed bars but receive sampled quotes/trades;
+their trade-derived microbars are no longer populated from the stream, so do not admit them to an execution universe
+requiring tick-volume evidence without reviewing this source allocation.
+
+The plan removes completed REST-bar polling from the live decision path. The six additional Bayn equities otherwise
+race the two-second minute decision cut when the next poll observes a newly completed provider bar. Streaming their
+native bars improves arrival opportunity without revising an immutable cut or extending data/inference deadlines.
+The pod-template subscription-plan annotation rolls the env-based configuration through normal GitOps. Activation
+requires regular-session proof of subscription acknowledgements, actual bar-to-feature arrival, and candidate coverage.
+Access checks and readiness alone cannot establish this. Existing historical captures retain their gaps, and completing
+the input stream does not establish a profitable strategy.
 
 Disabling polling does not remove retained sampled records. Keep compatible volume exclusions during rollback, or
 verify that restored offsets cannot replay sampled records into an older volume consumer.
@@ -237,6 +305,31 @@ Run the producer checks from this directory:
 Normal deployment uses the repository's reviewed main, image publication, Kargo promotion, and Argo reconciliation.
 Checkpoint compatibility and actual source-to-consumer behavior are separate acceptance checks.
 
+## Consolidated SIP shadow forwarder
+
+Run SIP in a separate equity forwarder with `ALPACA_FEED=sip`, one WebSocket owner, and no `ALPACA_LATEST_SYMBOLS`.
+Do not add SIP to `ALPACA_OBSERVATION_FEEDS` on the IEX forwarder. Set `SYMBOLS` and `SYMBOLS_ALLOWLIST` to the same
+sorted, unique, explicit roster, and set `MARKET_DATA_UNIVERSE_ID` and `MARKET_DATA_UNIVERSE_SYMBOL_HASH` to its
+versioned identity and SHA-256 (uppercase symbols joined by commas, without whitespace or a trailing newline).
+For the [Wave 4H roster](https://github.com/proompteng/lab/pull/16372), these are `torghut-core-equity-sip-v1` and
+`89de937a84155ab0cffdfbc5687edf0ace82f68dcd07ffcdc724c58efb28960b`.
+
+- Set `ALPACA_MARKET_DATA_CHANNELS=bars,quotes,trades` for 219 symbol-channel subscriptions at 73 symbols.
+  `updatedBars` counts separately if enabled.
+- Declare paid access with `ALPACA_MARKET_DATA_ENTITLEMENT=algo_trader_plus` (local ceiling 400), or set
+  `ALPACA_MAX_SYMBOL_CHANNELS=219` against a verified paid account. The explicit limit accepts 1–400 and can tighten
+  the Plus ceiling. An undeclared plan defaults to 30, and an explicit `basic` plan cannot exceed 30. These
+  settings configure local admission; Alpaca still decides whether the credentials can subscribe.
+- Set `TOPIC_BARS_1M`, `TOPIC_QUOTES`, `TOPIC_TRADES`, and `TOPIC_STATUS` to distinct shadow topics, for example
+  `bayn.market-data.sip.{bars.1m,quotes,trades,status}.v1`. The existing `torghut.*` and other `bayn.market-data.*` routes
+  are reserved. SIP records carry `feed=sip`, `delay_class=real_time_consolidated`, `universe_id`, and
+  `universe_symbol_hash`. Optional historical recovery requests `feed=sip` and retains `source=rest`.
+- Alpaca [admission errors](https://docs.alpaca.markets/us/docs/streaming-market-data) 405 (symbol limit), 406
+  (connection limit), and 409 (insufficient subscription) mark SIP unready and stop its reconnect loop. Correct
+  the roster, connection ownership, or account entitlement before restarting the forwarder.
+
+This configuration does not activate a SIP deployment or change what IEX, delayed SIP, or Bayn consume.
+
 ## Producer stall diagnostics
 
 Deduplication uses one bounded insertion-ordered store per cache. Expired keys are removed from that store;
@@ -250,6 +343,10 @@ closes on shutdown, normal completion, and startup failure. Heap and thread gaug
 `/metrics` scrape; GC pause counters and maxima come from JVM notifications. No new per-record timing or observer
 loop runs in Kafka publication. Torghut Alloy retains these meters with the existing `job="torghut"`,
 `namespace="torghut"`, `service="torghut-ws"`, and pod labels every thirty seconds.
+
+Missing upstream market events keep readiness false without escalating channel starvation into a process restart.
+The existing WebSocket idle watchdog owns reconnection. Authentication, Kafka and trade-update failures retain their bounded
+liveness escalation, and market-data freshness checks remain required for readiness.
 
 During a stall, align `torghut_ws_kafka_send_latency_seconds_{count,sum,max}`, send errors, readiness, pod restarts,
 `jvm_memory_used_bytes{area="heap"}`, `jvm_memory_max_bytes{area="heap"}`, `jvm_gc_pause_seconds_{count,sum,max}`,

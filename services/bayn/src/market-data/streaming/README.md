@@ -9,11 +9,49 @@ Trading has one market-data capability: load a verified feature and raw-data sna
 The production adapter consumes Kafka; backtesting supplies recorded events on its simulated clock. An unavailable
 adapter blocks observations. ClickHouse remains the historical archive and does not supply an execution fallback.
 
+The isolated worker sends account-scoped advisory `MarketChanged` hints immediately after accepted incorporation,
+without waiting for native audit persistence. Each physical worker owns a producer UUID and increasing hint sequence.
+Its scoped publisher retains one immutable outstanding hint and one conflated latest change. A lost acknowledgement
+retries the same event identity and bytes. The authenticated Restate gateway waits for the private wake's exclusive
+metadata handler to complete. It does not wait for the financial tick that handler schedules. Waiting backpressures the
+publisher while source incorporation and its latest pending change continue independently. Hints from one producer reject duplicate or regressed
+sequences; unrelated physical workers' epochs, sequences and clocks are not comparable.
+Public requests and private wakes deduplicate by immutable event identity. The public handler retains active work but
+expires completed results immediately, so HTTP timeouts join one public waiter and an old deployment's completed
+registration rejection cannot poison source handover. The private wake retains its seven-day deduplication. Uncertain
+acknowledgements resend the same event, key and bytes. Malformed inputs, local source mismatches and unauthorized requests
+fail permanently. Each active publisher has at most one public waiter and one distinct private wake outstanding.
+Abandoned process incarnations can leave
+already accepted durable wakes behind; this is not a global bound across arbitrary process churn.
+
+Startup, failed source recovery and successful bootstrap emit hints even when topics are quiet. Recovery signals do not
+depend on bootstrap succeeding. A replacement still reconstructs and verifies its own complete source cut. Readiness
+hints do not carry a snapshot, quote, source availability, financial authority or a new decision deadline. The account
+controller verifies its actual projection and the existing completed-minute close plus two-second eligibility.
+Admission retains the full selected observation, rows, source reference, paid-work claims and original deadlines in one
+transaction. An acknowledged hint alone does not pin the sender's opportunity. Kafka reconstruction samples new local
+receipt clocks; it cannot recover a lost, unselected pre-crash arrival time or guarantee every historical opportunity.
+
+The audit journal independently keeps its existing 256 KiB size batching and one-second short-tail durability timer;
+quotes do not create individual database commits. Its bounded queue, exact-chunk retries and backpressure remain in
+force. Audit records retain their original bytes and availability without becoming an advisory delivery queue.
+
+Kafka incorporation and SDK fetch/offset progress now trigger bootstrap checks directly. The original per-epoch
+bootstrap deadline remains a timer; there is no one-second readiness-discovery loop. A replacement epoch still
+reconstructs and verifies its own source cut. Individual delivery attempts use the existing operation deadline;
+retained hints retry with bounded exponential backoff while their scope remains alive. A Restate ingress
+outage does not revoke healthy market source evidence. An incomplete native journal remains incomplete; it does not
+revoke the current full or liquidation projection reads. The next actual source-epoch replacement starts an independent
+capture with its own original observations. Scope shutdown interrupts pending handoffs. After Restate accepts a hint,
+its wake survives sender loss; worker restart and source recovery emit new level hints independently of further input.
+
 A replacement consumer captures partition bounds and rebuilds actual retained history before serving entry inputs.
-Separate equity quote and trade topics start at their captured end offsets: the strategy uses their latest values,
-so replaying obsolete ticks can exhaust the five-minute bootstrap budget and repeatedly restart an otherwise valid
-history rebuild. No old quote substitutes for a new delivery. Entries still require a newly observed, verified quote
-within the existing freshness limit. Bar and feature topics retain the full lookback; the mixed crypto topic also
+Separate equity quote topics seek the current financial protocol's unchanged ten-second quote-age bound, plus both existing
+five-second producer clock allowances. Equity trade topics retain the completed-minute-aligned thirty-minute query
+window plus those allowances. This lets another worker reconstruct a still-useful final quote and its earlier trade
+without waiting for another input. The original provider event and ingestion clocks remain unchanged; a replay's local
+availability records its actual new delivery. Replaying cannot refresh an expired quote or move an original decision
+deadline. Bootstrap must still complete before the applicable input expires. Bar and feature topics retain the full lookback; the mixed crypto topic also
 retains it because that topic carries historical bars alongside ticks. Explicit historical diagnostics retain all
 requested channels from their requested start. Every required partition must reach its frozen bootstrap end offset,
 and the five-minute deadline, source verification, calendar and quote-freshness checks remain enforced.
@@ -35,46 +73,10 @@ so it does not write OffsetCommit requests. An offset-coordinator write failure 
 projection. Assignment, heartbeat and fetch failures still invalidate the epoch and require reconstruction.
 Durable decision snapshots retain their source cuts and PostgreSQL references independently of the ephemeral consumer.
 
-The native worker also retains the original consumer deliveries in PostgreSQL. `native_arrival_epochs` binds the
-embedded build, both market sources and the actual bootstrap bounds. `native_arrival_chunks` holds hash-linked gzip
-chunks of exact Kafka value bytes, transport timestamps, local availability times, consumer and projection sequences,
-and reducer dispositions. Repeated deliveries, rejected inputs, tombstones and invalidated assignments retain their
-own receipts. The global consumer sequence spans equities and crypto; filtering out another market cannot claim a
-complete original prefix.
+The live worker keeps its Kafka projection in memory. Historical research can use original delivery files
+that were previously exported, preserving consumer order, bytes, and availability times.
 
-Chunk appends and replay reads use the `(capture_id, ordinal)` primary key. Migration 0142 removes the unused global
-content-hash unique index, which caused random reads across unrelated captures on every append. Header and compressed
-byte hash checks, ordered-prefix guards and immutable-row triggers remain enforced. The header hash includes the capture
-ID and ordinal, so a repeated valid header is already rejected by the primary key and prefix guard.
-
-The capture owns one database connection outside the trading writer fence. It compresses batches at 256 KiB, bounds
-each uncompressed chunk to 4 MiB and queued compressed bytes to 64 MiB, and flushes a short tail every second.
-Compression batches yield to Node I/O; the writer groups up to 8 MiB or 256 chunks into one atomic database append.
-Within that transaction, PostgreSQL inserts at most 1 MiB or 16 chunks per statement. This bounds each SQL statement
-while sharing one synchronous durable commit across the append. A failed statement rolls back the whole append.
-An individual valid chunk above the SQL byte target is written whole under the existing chunk and queue bounds.
-Database writes run in a scoped background fiber. A full compressed queue backpressures the consumer until the
-writer acknowledges space. The ticker and consumer share one buffer permit, so a waiting flush cannot reorder
-chunks or grow the open buffer. Existing quote freshness and bootstrap deadlines still apply while consumption waits.
-Connection failures, including a failed COMMIT acknowledgement reported as a SQL defect, retry the identical append
-at most twice with 100 milliseconds between attempts. Each retry reads the existing ordinals and verifies their
-exact hashes and headers before inserting anything, so an already committed batch is acknowledged once.
-If every chunk already exists, a [transactional WAL acknowledgement](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-REPLICATION) makes the retry's COMMIT wait for the configured
-synchronous durability; a locally visible row alone does not prove that its lost COMMIT acknowledgement was durable.
-Other defects, interruptions, invalid evidence and exhausted connection retries retain their failures. Query, socket,
-queue and shutdown deadlines remain unchanged. A failed write, invalid delivery or individually oversized chunk
-permanently marks the epoch incomplete; the
-warning/error retains its capture ID and the periodic projection log reports its observed and acknowledged
-delivery counts. Native capture failures also use the error-only GlitchTip boundary; collector failures do not
-interrupt journal finalization. Shutdown drains queued chunks before flushing its remaining observed tail, retries an interrupted
-chunk by exact content and records `native_arrival_ends` only after
-the stored prefix is confirmed. An unsealed or incomplete epoch cannot assert complete capture coverage.
-`readNativeArrivalEpoch` and bounded `readNativeArrivalChunks` verify stored identities and original bytes for research.
-These native records still require interval, source-cut and strategy qualification. They do not recover missing older
-study sessions or authorize an entry, and the current single-universe backtest manifest cannot label a filtered mixed
-market epoch as a complete original capture.
-
-The projection retains 61 bar minutes, 512
+The projection retains 391 equity bar minutes (121 for crypto), 512
 quote/trade updates and 64 feature revisions per symbol, plus 256 rejections per partition. Discarded rejection cutoffs
 remain partition-specific: liquidation checks quote partitions, while entry and feature selection check all partitions.
 Windows that need the applicable discarded rejection history fail verification. Liquidation checks quote retention
@@ -240,7 +242,7 @@ decision reproduction in addition to infrastructure readiness. The protocol bind
 clock allowance, bootstrap policy and exact-window freshness rule. Reverting the runtime requires a reviewed source
 and protocol change through the same delivery path; retaining archived feature history is required.
 
-Bar history retains at most four winning revisions for each of 61 minutes per symbol. As-of joins select the latest revision received by the observation time. If revision eviction removes the history needed for a cut, the projection rejects that observation.
+Bar history retains at most four winning revisions for each of 391 equity minutes (121 crypto minutes) per symbol. As-of joins select the latest revision received by the observation time. If revision eviction removes the history needed for a cut, the projection rejects that observation.
 
 ## Technical indicator evidence
 
@@ -370,8 +372,9 @@ consumption, and the receipt hash remains part of the run identity and report.
 
 Archive reconstruction uses `bayn.archive-reconstruction-receipt.v2`. It retains original query and response hashes,
 source coordinates and explicit `NOT_OBSERVED` original availability. Partitions without retained records remain
-`archiveUnobservedPartitions`; no empty Kafka offsets are invented. REST uses `bayn.alpaca-rest-replay-receipt.v3`,
-with the dataset, raw chunk and feature receipt hashes, acquired symbols and their exact unacquired complement.
+`archiveUnobservedPartitions`; no empty Kafka offsets are invented. REST uses `bayn.alpaca-rest-replay-receipt.v4`,
+with the dataset, raw chunk and feature receipt hashes, acquired symbols and their exact unacquired complement,
+and the shares-per-lot map for acquired symbols when the export includes sessions before 2025-11-03.
 Those transports retain their modeled availability and cannot qualify as original native captures. See the
 [historical data workflow](../../../README.md#historical-data-workflow) for acquisition and feature production.
 
@@ -429,3 +432,9 @@ decision evidence, archive-watermark waits and unexplained decision-pending stat
 and `INCOMPLETE`, even with zero failed passes and exact flat accounting. Lookback warmup, valid no-candidate signals
 and expected order/reconciliation lifecycle waits do not count as missing decision evidence. These counters measure
 scheduled observations; they do not establish profitability or replace a complete retained source capture.
+
+The research `native:export` command exports a pinned consumer prefix from a database that contains
+previously captured arrivals. See [the control portfolio export procedure](../../../../../docs/bayn/control-portfolios.md#export-original-deliveries-for-the-controls).
+
+The projection worker samples isolate memory every 15 seconds and sends it through the controller's existing
+telemetry path. It allows one sample to await acknowledgement so a stalled parent cannot grow the message queue.

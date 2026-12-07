@@ -48,7 +48,7 @@ spec:
     spec:
       containers:
         - name: keycloak
-          image: quay.io/keycloak/keycloak:26.7.4@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c
+          image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
           args:
             - start
           env:
@@ -158,6 +158,9 @@ spec:
             - name: login-theme
               mountPath: /opt/keycloak/themes/tengri/login
               readOnly: true
+            - name: proompteng-login-theme
+              mountPath: /opt/keycloak/themes/proompteng/login
+              readOnly: true
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 30
@@ -211,3 +214,33 @@ spec:
                 path: resources/fonts/OFL.txt
               - key: pictogrammers-LICENSE.txt
                 path: resources/img/pictogrammers-LICENSE.txt
+        - name: proompteng-login-theme
+          configMap:
+            name: keycloak-proompteng-login-theme
+            items:
+              - key: theme.properties
+                path: theme.properties
+              - key: template.ftl
+                path: template.ftl
+              - key: login.ftl
+                path: login.ftl
+              - key: login-username.ftl
+                path: login-username.ftl
+              - key: login-password.ftl
+                path: login-password.ftl
+              - key: webauthn-register.ftl
+                path: webauthn-register.ftl
+              - key: webauthn-authenticate.ftl
+                path: webauthn-authenticate.ftl
+              - key: delete-credential.ftl
+                path: delete-credential.ftl
+              - key: proompteng.css
+                path: resources/css/proompteng.css
+              - key: webauthnAuthenticate.js
+                path: resources/js/webauthnAuthenticate.js
+              - key: webauthnRegister.js
+                path: resources/js/webauthnRegister.js
+              - key: messages_en.properties
+                path: messages/messages_en.properties
+              - key: proompteng-mark.svg
+                path: resources/img/proompteng-mark.svg

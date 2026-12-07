@@ -3,96 +3,11 @@ import { readFileSync } from 'node:fs'
 
 import { expect, test } from 'bun:test'
 import YAML from 'yaml'
+import { executionControllerPlanHash } from '../../../../../services/bayn/src/execution/controller-plan'
 
 const repoRoot = new URL('../../../../../', import.meta.url)
 const readRepoFile = (path: string): string => readFileSync(new URL(path, repoRoot), 'utf8')
 const readManifest = (path: string): Record<string, any> => YAML.parse(readRepoFile(path))
-
-test('native market capture keeps independent storage, required synchronous durability and financial isolation', () => {
-  const [clusterDocument, backupDocument, policyDocument] = YAML.parseAllDocuments(
-    readRepoFile('argocd/applications/bayn/native-arrival-postgres.yaml'),
-  )
-  const cluster = clusterDocument?.toJS()
-  const backup = backupDocument?.toJS()
-  const policy = policyDocument?.toJS()
-  const financial = readManifest('argocd/applications/bayn/postgres-cluster.yaml')
-  expect(cluster.metadata.name).not.toBe(financial.metadata.name)
-  expect(cluster.spec.bootstrap.initdb).toEqual({
-    database: 'bayn_native_arrival',
-    owner: 'bayn_native_arrival',
-    encoding: 'UTF8',
-    dataChecksums: true,
-  })
-  for (const key of [
-    'instances',
-    'imageName',
-    'enablePDB',
-    'enableSuperuserAccess',
-    'affinity',
-    'walStorage',
-    'postgresql',
-  ])
-    expect(cluster.spec[key]).toEqual(financial.spec[key])
-  expect(cluster.spec.minSyncReplicas).toBeUndefined()
-  expect(cluster.spec.storage).toEqual({ ...financial.spec.storage, size: '200Gi' })
-  expect(cluster.spec.maxSyncReplicas).toBeUndefined()
-  expect(cluster.spec.postgresql.synchronous).toEqual({ method: 'any', number: 1, dataDurability: 'required' })
-  expect(cluster.metadata.annotations['argocd.argoproj.io/sync-options']).toBe('Prune=false,Delete=false')
-  expect(cluster.spec.managed).toBeUndefined()
-  expect(cluster.spec.monitoring.customQueriesConfigMap).toEqual([
-    { name: 'cnpg-default-monitoring', key: 'queries' },
-    { name: 'bayn-postgres-monitoring', key: 'queries' },
-  ])
-  expect(cluster.spec.plugins[0].parameters).toEqual({
-    barmanObjectName: 'bayn-db',
-    serverName: 'bayn-native-arrival-db-live',
-  })
-  expect(backup.spec.cluster.name).toBe(cluster.metadata.name)
-  expect(backup.spec.target).toBe('prefer-standby')
-  expect(backup.spec.schedule).not.toBe(
-    readManifest('argocd/applications/bayn/postgres-scheduled-backup.yaml').spec.schedule,
-  )
-  expect(policy.spec.podSelector.matchLabels['cnpg.io/cluster']).toBe(cluster.metadata.name)
-  expect(policy.spec.ingress[0].from).toEqual([
-    { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-execution-controller' } } },
-  ])
-  const controller = readManifest('argocd/applications/bayn/execution-controller.yaml')
-  const container = controller.spec.template.spec.containers[0]
-  expect(
-    container.env.find((entry: Record<string, any>) => entry.name === 'BAYN_NATIVE_ARRIVAL_POSTGRES_URL')?.valueFrom
-      .secretKeyRef,
-  ).toEqual({ name: `${cluster.metadata.name}-app`, key: 'fqdn-uri' })
-  expect(
-    controller.spec.template.spec.volumes.find(
-      (entry: Record<string, any>) => entry.name === 'native-arrival-postgres-ca',
-    )?.secret.secretName,
-  ).toBe(`${cluster.metadata.name}-ca`)
-  expect(
-    container.volumeMounts.find((entry: Record<string, any>) => entry.name === 'native-arrival-postgres-ca'),
-  ).toMatchObject({ mountPath: '/var/run/secrets/bayn/native-arrival-postgres', readOnly: true })
-  for (const path of ['deployment.yaml', 'execution-activation.yaml', 'research-worker.yaml'])
-    expect(
-      readManifest(`argocd/applications/bayn/${path}`).spec.template.spec.containers[0].env.some(
-        (entry: Record<string, any>) => entry.name === 'BAYN_NATIVE_ARRIVAL_POSTGRES_URL',
-      ),
-    ).toBe(false)
-  const controllerPolicy = readManifest('argocd/applications/bayn/execution-controller-networkpolicy.yaml')
-  const wave = (resource: Record<string, any>) =>
-    Number(resource.metadata.annotations?.['argocd.argoproj.io/sync-wave'] ?? 0)
-  expect(wave(policy)).toBeLessThan(wave(cluster))
-  expect(wave(cluster)).toBeLessThan(wave(controller))
-  expect(wave(controllerPolicy)).toBeLessThan(wave(controller))
-  expect(
-    controllerPolicy.spec.egress.find((rule: Record<string, any>) =>
-      rule.to.some(
-        (peer: Record<string, any>) => peer.podSelector?.matchLabels?.['cnpg.io/cluster'] === cluster.metadata.name,
-      ),
-    )?.ports,
-  ).toEqual([{ port: 5432, protocol: 'TCP' }])
-  expect(readManifest('argocd/applications/bayn/kustomization.yaml').resources).toContain(
-    'native-arrival-postgres.yaml',
-  )
-})
 
 test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   const cluster = readManifest('argocd/applications/bayn/postgres-cluster.yaml')
@@ -104,7 +19,7 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
     enablePDB: true,
     enableSuperuserAccess: false,
     postgresql: { synchronous: { method: 'any', number: 1, dataDurability: 'required' } },
-    walStorage: { storageClass: 'local-path-bayn-wal', size: '32Gi', resizeInUseVolumes: false },
+    walStorage: { storageClass: 'local-path', size: '32Gi', resizeInUseVolumes: false },
     primaryUpdateMethod: 'switchover',
     primaryUpdateStrategy: 'unsupervised',
     affinity: {
@@ -121,9 +36,9 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
       topologyKey: 'kubernetes.io/hostname',
     },
     storage: {
-      storageClass: 'rook-ceph-block',
-      size: '100Gi',
-      resizeInUseVolumes: true,
+      storageClass: 'local-path',
+      size: '500Gi',
+      resizeInUseVolumes: false,
     },
     resources: {
       requests: { cpu: '250m', memory: '2Gi' },
@@ -140,24 +55,31 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   })
   expect(cluster.spec.minSyncReplicas).toBeUndefined()
   expect(cluster.spec.maxSyncReplicas).toBeUndefined()
-  const walClass = readManifest('argocd/applications/local-path/storageclass-bayn-wal.yaml')
-  expect(walClass.metadata.name).toBe(cluster.spec.walStorage.storageClass)
-  expect(walClass.reclaimPolicy).toBe('Retain')
-  expect(walClass.volumeBindingMode).toBe('WaitForFirstConsumer')
   const localPath = readManifest('argocd/applications/local-path/patches/local-path-config.patch.yaml')
-  const walPaths = JSON.parse(localPath.data['config.json']).storageClassConfigs[walClass.metadata.name].nodePathMap
-  expect(walPaths).toEqual([
-    { node: 'talos-192-168-1-85', paths: ['/var/mnt/local-path-provisioner/bayn-wal'] },
-    { node: 'turin', paths: ['/var/mnt/turin-nvme-intel/bayn-wal'] },
-    { node: 'DEFAULT_PATH_FOR_NON_LISTED_NODES', paths: [] },
-  ])
-  expect(walClass.allowedTopologies).toEqual([
-    { matchLabelExpressions: [{ key: 'kubernetes.io/hostname', values: ['talos-192-168-1-85', 'turin'] }] },
-  ])
-  expect(cluster.spec.imageName).toBe(
-    'ghcr.io/cloudnative-pg/postgresql:18.6-system-trixie@sha256:5a6a677d3fa2bc3fdc61874e0de8324b5a987eb676ddca133e71365a8467d6c1',
+  const paths = JSON.parse(localPath.data['config.json']).storageClassConfigs[cluster.spec.storage.storageClass]
+    .nodePathMap
+  expect(paths).toEqual(
+    expect.arrayContaining([
+      { node: 'talos-192-168-1-85', paths: ['/var/mnt/local-path-provisioner'] },
+      { node: 'turin', paths: ['/var/local-path-provisioner'] },
+    ]),
   )
+  expect(cluster.spec.imageName).toBe(
+    'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453',
+  )
+  expect(cluster.spec.postgresql.shared_preload_libraries).toEqual(['pg_stat_statements'])
   expect(cluster.spec.postgresql.parameters).toMatchObject({
+    shared_buffers: '2GB',
+    effective_cache_size: '6GB',
+    work_mem: '16MB',
+    random_page_cost: '1.5',
+    max_wal_size: '12GB',
+    checkpoint_timeout: '15min',
+    checkpoint_completion_target: '0.9',
+    autovacuum_vacuum_scale_factor: '0.02',
+    autovacuum_analyze_scale_factor: '0.01',
+    autovacuum_vacuum_cost_limit: '1000',
+    'pg_stat_statements.track': 'top',
     log_lock_waits: 'on',
     deadlock_timeout: '1s',
     log_min_duration_statement: '1000ms',
@@ -182,11 +104,26 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
     'bayn_generation_index',
     'bayn_io',
     'bayn_io_timing',
+    'bayn_native_arrivals',
     'bayn_replication',
+    'bayn_table_storage',
     'bayn_waits',
   ])
   expect(queries.bayn_io.runonserver).toBe('>=18.0.0 <19.0.0')
   expect(queries.bayn_replication.primary).toBe(true)
+  expect(queries.bayn_native_arrivals.primary).toBe(true)
+  expect(queries.bayn_native_arrivals.target_databases).toEqual(['bayn'])
+  expect(queries.bayn_table_storage.primary).toBe(true)
+  expect(queries.bayn_table_storage.target_databases).toEqual(['bayn'])
+  expect(queries.bayn_table_storage.metrics.map((entry: Record<string, unknown>) => Object.keys(entry)[0])).toEqual([
+    'table_name',
+    'total_bytes',
+    'live_tuples',
+    'dead_tuples',
+    'mod_since_analyze',
+    'seq_scans_total',
+    'idx_scans_total',
+  ])
   expect(queries.bayn_generation_index.primary).toBe(true)
   expect(queries.bayn_generation_index.query).toContain('autonomous_cycle_shadow_decisions_generation_idx')
   expect(queries.bayn_generation_index.metrics.map((entry: Record<string, unknown>) => Object.keys(entry)[0])).toEqual([
@@ -247,6 +184,12 @@ test('Bayn keeps the read plane and serialized execution service tolerant of one
   const kustomization = readManifest('argocd/applications/bayn/kustomization.yaml')
 
   expect(deployment.spec.replicas).toBe(2)
+  expect(deployment.spec.template.spec.containers[0].startupProbe).toMatchObject({
+    httpGet: { path: '/livez', port: 'http' },
+    periodSeconds: 2,
+    timeoutSeconds: 3,
+    failureThreshold: 30,
+  })
   expect(deployment.spec.template.spec.nodeSelector).toEqual({ 'network.proompteng.ai/100g': 'true' })
   expect(deployment.spec.template.spec.topologySpreadConstraints).toEqual([
     {
@@ -302,6 +245,10 @@ test('Bayn keeps the read plane and serialized execution service tolerant of one
   })
 
   expect(controller.spec.replicas).toBe(2)
+  expect(controller.spec.template.spec.containers[0].env).toContainEqual({
+    name: 'BAYN_REPORTING_ALLOWED',
+    value: 'false',
+  })
   expect(controller.spec.template.spec.nodeSelector).toEqual({ 'network.proompteng.ai/100g': 'true' })
   expect(controller.spec.template.spec.topologySpreadConstraints).toEqual([
     {
@@ -337,18 +284,16 @@ test('the CNPG platform installs the pinned Barman Cloud plugin', () => {
   const encodedSidecarImage = sidecarSecretPatch.patch.match(/path: \/data\/SIDECAR_IMAGE\n\s+value: (\S+)/)?.[1]
 
   expect(platform.resources).toContain(
-    'https://github.com/cloudnative-pg/plugin-barman-cloud/releases/download/v0.15.0/manifest.yaml',
+    'https://github.com/cloudnative-pg/plugin-barman-cloud/releases/download/v0.16.0/manifest.yaml',
   )
   expect(patches).toContain(
-    'ghcr.io/cloudnative-pg/plugin-barman-cloud:v0.15.0@sha256:563c680fe7fda3466ca2b1f55a1397ed2ddc9e760360107dd7724f1959c1a536',
+    'ghcr.io/cloudnative-pg/plugin-barman-cloud:v0.16.0@sha256:6404a416718bd7aad943c67a25a7bb20d0558b43edfeab0bf167f013ca435882',
   )
   expect(encodedSidecarImage).toBeDefined()
   expect(Buffer.from(encodedSidecarImage ?? '', 'base64').toString('utf8')).toBe(
-    'ghcr.io/cloudnative-pg/plugin-barman-cloud-sidecar:v0.15.0@sha256:06c78deca670525daa35fb1e5323159092785d11cf87b86217bdd5c679a41a84',
+    'ghcr.io/cloudnative-pg/plugin-barman-cloud-sidecar:v0.16.0@sha256:c669259e20ed1e11fad821f735c396c19d929985aa05b9544b13ecc8b5a386d0',
   )
-  expect(sidecarSecretPatch.target.name).toBe('plugin-barman-cloud-2b4mtt7m69')
-  expect(sidecarSecretPatch.patch).toContain('path: /metadata/name')
-  expect(sidecarSecretPatch.patch).toContain('value: plugin-barman-cloud-m5m67kfh8f')
+  expect(sidecarSecretPatch.target.name).toBe('plugin-barman-cloud-5kkd8f288d')
 })
 
 test('Bayn backups use an isolated protected plugin object store and bounded schedule', () => {
@@ -373,7 +318,7 @@ test('Bayn backups use an isolated protected plugin object store and bounded sch
       retentionPolicyIntervalSeconds: 1800,
       resources: {
         requests: { cpu: '100m', memory: '128Mi' },
-        limits: { cpu: '500m', memory: '512Mi' },
+        limits: { cpu: '500m', memory: '1Gi' },
       },
     },
     configuration: {
@@ -422,6 +367,10 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
   const applicationPolicy = policies.find((policy) => policy.metadata.name === 'bayn')
   const databasePolicy = policies.find((policy) => policy.metadata.name === 'bayn-db')
   const egressProxyPolicy = policies.find((policy) => policy.metadata.name === 'bayn-egress-proxy')
+  const brokerFeed = readManifest('argocd/applications/bayn/broker-feed.yaml')
+  expect(Number(egressProxyPolicy.metadata.annotations['argocd.argoproj.io/sync-wave'])).toBeLessThan(
+    Number(brokerFeed.metadata.annotations['argocd.argoproj.io/sync-wave']),
+  )
   const alloy = readRepoFile('argocd/applications/observability/cluster-metrics-alloy-config.river')
 
   expect(applicationPolicy.spec.egress).toContainEqual({
@@ -430,7 +379,7 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
   })
   expect(databasePolicy.spec.podSelector.matchLabels).toEqual({ 'cnpg.io/cluster': 'bayn-db' })
   expect(databasePolicy.spec.policyTypes).toEqual(['Ingress'])
-  expect(databasePolicy.spec.ingress).toHaveLength(5)
+  expect(databasePolicy.spec.ingress).toHaveLength(6)
   expect(databasePolicy.spec.ingress).toEqual(
     expect.arrayContaining([
       {
@@ -438,6 +387,10 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
           { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn' } } },
           { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-execution-controller' } } },
         ],
+        ports: [{ port: 5432, protocol: 'TCP' }],
+      },
+      {
+        from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-daily-sleeves' } } }],
         ports: [{ port: 5432, protocol: 'TCP' }],
       },
       {
@@ -481,6 +434,8 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn' } } },
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-execution-controller' } } },
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-research' } } },
+      { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-broker-feed' } } },
+      { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-daily-sleeves' } } },
     ],
     ports: [{ port: 3128, protocol: 'TCP' }],
   })
@@ -518,7 +473,6 @@ test('the native Restate controller is the only rendered Bayn lifecycle owner', 
   const activationSecret = readManifest('argocd/applications/bayn/alpaca-sealedsecret.yaml')
   const request = activationSecret.spec.encryptedData['capital-activation-request']
   const encodedIdentity = activationSecret.metadata.annotations['proompteng.ai/bayn.mandate-identity']
-  const mandateIdentity = request === undefined ? undefined : JSON.parse(encodedIdentity)
   const activationDocuments = YAML.parseAllDocuments(
     readRepoFile('argocd/applications/bayn/execution-activation.yaml'),
   ).map((document) => document.toJSON())
@@ -541,15 +495,12 @@ test('the native Restate controller is the only rendered Bayn lifecycle owner', 
     'BAYN_STRATEGY_BEHAVIOR_HASH',
     'BAYN_STRATEGY_PARAMETER_HASH',
     'BAYN_CAPITAL_ACTIVATION_REQUEST',
-    'BAYN_CAPITAL_ACTIVATION_KIND',
     'BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE',
     'BAYN_BROKER_ACCESS',
     'BAYN_CAPITAL_AUTHORITY',
-    'BAYN_AUTHORITY_GENERATION_HASH',
     'BAYN_BROKER_PROVIDER',
     'BAYN_BROKER_ENVIRONMENT',
     'BAYN_ALPACA_BASE_URL',
-    'BAYN_CYCLE_POLL_INTERVAL_MS',
     'BAYN_RECONCILIATION_INTERVAL_MS',
     'BAYN_OPERATION_TIMEOUT_MS',
     'BAYN_TIGERBEETLE_CLUSTER_ID',
@@ -587,6 +538,10 @@ test('the native Restate controller is the only rendered Bayn lifecycle owner', 
       newTag: imageTag,
       digest: imageDigest,
     },
+    {
+      name: 'bayn-broker-feed',
+      newName: 'registry.ide-newton.ts.net/lab/bayn-broker-feed',
+    },
   ])
 
   for (const name of sharedPlanEnvironment) {
@@ -613,23 +568,11 @@ test('the native Restate controller is the only rendered Bayn lifecycle owner', 
   }
   expect(controllerEnvironment.get('BAYN_CODE_REVISION')?.value).toBe(sourceRevision)
   expect(controllerEnvironment.get('BAYN_IMAGE_DIGEST')?.value).toBe(imageDigest)
-  if (mandateIdentity === undefined) {
-    expect(encodedIdentity).toBeUndefined()
-    for (const candidate of [deploymentEnvironment, controllerEnvironment, activationEnvironment]) {
-      for (const name of [
-        'BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE',
-        'BAYN_CAPITAL_ACTIVATION_REQUEST',
-        'BAYN_CAPITAL_ACTIVATION_KIND',
-      ])
-        expect(candidate.has(name)).toBe(false)
-    }
-  } else {
-    expect(JSON.parse(controllerEnvironment.get('BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE')?.value)).toEqual({
-      schemaVersion: 'bayn.research-capital-build-lineage.v1',
-      requestHash: mandateIdentity.requestHash,
-      authoredActivation: mandateIdentity.authoredActivation,
-      activation: mandateIdentity.authoredActivation,
-    })
+  if (request === undefined) expect(encodedIdentity).toBeUndefined()
+  const mountedMandate = controllerEnvironment.has('BAYN_CAPITAL_ACTIVATION_REQUEST')
+  for (const env of [controllerEnvironment, deploymentEnvironment, activationEnvironment]) {
+    expect(env.has('BAYN_CAPITAL_ACTIVATION_REQUEST')).toBe(mountedMandate)
+    expect(env.get('BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE')?.value).toBe(mountedMandate ? '{}' : undefined)
   }
   expect(controllerEnvironment.get('BAYN_KAFKA_BOOTSTRAP_TIMEOUT_MS')?.value).toBe('300000')
   expect(controllerEnvironment.get('BAYN_BROKER_ACCESS')?.value).toBe('read-only')
@@ -650,10 +593,10 @@ test('the native Restate controller is the only rendered Bayn lifecycle owner', 
   expect(controllerEnvironment.has('BAYN_LIFECYCLE_OWNER')).toBe(false)
   expect(activationEnvironment.has('BAYN_LIFECYCLE_OWNER')).toBe(false)
   expect(deploymentEnvironment.get('BAYN_EXPECTED_EXECUTION_CONTROLLER_PLAN_HASH')?.value).toBe(
-    '0c2f682a50bbd17fc1d780fbdb48f1dd588932f8f771474ecdce272091aaadcc',
+    executionControllerPlanHash,
   )
   expect(activationSecret.metadata.annotations).not.toHaveProperty('bayn.proompteng.ai/capital-activation-generation')
-  if (mandateIdentity !== undefined) expect(request).toBeString()
+  if (encodedIdentity !== undefined) expect(request).toBeString()
   for (const environment of [deploymentEnvironment, controllerEnvironment, activationEnvironment]) {
     expect(environment.has('BAYN_EXECUTION_PREVIOUS_PLAN_HASH')).toBe(false)
     expect(environment.has('BAYN_EXECUTION_PREVIOUS_SOURCE_REVISION')).toBe(false)
@@ -664,7 +607,8 @@ test('the native Restate controller is the only rendered Bayn lifecycle owner', 
   expect(controller.spec.restate).not.toHaveProperty('drainDelaySeconds')
   const activationGeneration = activationEnvironment.get('BAYN_EXECUTION_ACTIVATION_GENERATION')?.value
   expect(activationGeneration).toMatch(/^[0-9a-f]{64}$/)
-  if (mandateIdentity !== undefined) expect(activationGeneration).toBe(mandateIdentity.requestHash)
+  // Kargo binds this invocation key to each promoted image digest. The mandate remains bound through
+  // the lineage checks above and packages/scripts/src/bayn/kargo.test.ts, independently of that key.
   expect(activationEnvironment.get('BAYN_EXECUTION_ACTIVATION_ATTEMPT_ID')).toEqual({
     name: 'BAYN_EXECUTION_ACTIVATION_ATTEMPT_ID',
     valueFrom: { fieldRef: { apiVersion: 'v1', fieldPath: "metadata.labels['batch.kubernetes.io/controller-uid']" } },
@@ -690,13 +634,9 @@ test('the native Restate controller is the only rendered Bayn lifecycle owner', 
   ])
 
   for (const candidate of [controllerEnvironment, activationEnvironment, deploymentEnvironment]) {
-    if (mandateIdentity !== undefined) {
-      expect(candidate.get('BAYN_CAPITAL_ACTIVATION_KIND')?.value).toBe('ResearchCapitalActivationRequest')
-      expect(candidate.get('BAYN_CAPITAL_ACTIVATION_REQUEST')?.valueFrom?.secretKeyRef).toEqual({
-        name: 'bayn-alpaca-auth',
-        key: 'capital-activation-request',
-      })
-    }
+    expect(candidate.get('BAYN_CAPITAL_ACTIVATION_REQUEST')?.valueFrom?.secretKeyRef).toEqual(
+      mountedMandate ? { name: 'bayn-alpaca-auth', key: 'capital-activation-request', optional: true } : undefined,
+    )
     expect(candidate.has('BAYN_MAXIMUM_AUTHORITY')).toBe(false)
   }
   expect(kustomization.resources).toContain('execution-activation.yaml')

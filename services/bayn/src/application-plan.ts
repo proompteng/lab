@@ -5,7 +5,7 @@ import {
   activeStrategyBehaviorHash,
   activeStrategyName,
   loadActiveStrategyProtocol,
-  makeActiveStrategyRuntime,
+  makeJevStrategyRuntime,
   type StrategyRuntime,
 } from './strategy'
 import type { JevProtocol } from './jev/protocol'
@@ -45,7 +45,7 @@ type ProvenanceRuntime = ParameterizedRuntime & { readonly provenance: RuntimePr
 type SelectedRuntime = ProvenanceRuntime & { readonly strategy: StrategyRuntime }
 
 const selectStrategy = (runtime: ProvenanceRuntime): StrategyRuntime =>
-  makeActiveStrategyRuntime(runtime.strategyProtocol, runtime.provenance)
+  makeJevStrategyRuntime(runtime.strategyProtocol, runtime.provenance)
 
 const hashRuntimeParameters = (seed: RuntimeSeed): Result.Result<ParameterizedRuntime, RuntimeIdentityFailure> =>
   pipe(

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 
 import { NodeServices } from '@effect/platform-node'
 import { PgClient, PgMigrator } from '@effect/sql-pg'
@@ -6,6 +6,7 @@ import { Cause, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted, 
 import type { Statement } from 'effect/sql/Statement'
 
 import {
+  orderSourceContentHashResult,
   sourceTimestamp,
   type BrokerEventInput,
   type FillEventInput,
@@ -29,20 +30,27 @@ import {
 } from '../execution/contracts'
 import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
 import { executionMandateFailureRestrictionPrefix } from '../execution/mandate'
-import { canonicalHashV1Result } from '../hash'
+import { canonicalHashV1Result, sha256 } from '../hash'
 import { Journal, type JournalService } from '../ledger'
+import { makeExecutionPersistence } from './execution-store/postgres'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
+import {
+  prepareClonedPostgres,
+  type PostgresTestDatabase,
+  type PostgresTestTemplate,
+} from '../testing/postgres-template.test-support'
 import { config as fixtureConfig } from '../testing/runtime-fixtures'
 import {
   AuthorityGenerationStore,
   AuthorityRestrictionStore,
   BrokerEventStore,
-  ExecutionStoreLive,
   FillAccountingStore,
+  IntentBindingStore,
   ReconciliationStore,
   type ReconciliationStoreShape,
   ValuationStore,
-} from './execution-store'
+} from './execution-store/contract'
+import { BrokerProjectionStoreLive, ExecutionStoreLive } from './execution-store'
 import { PostgresClientLive } from './postgres-client'
 import { postgresMigrations } from './postgres-migrations'
 import cashSettlementMigration from '../../migrations/0112_broker_cash_settlements'
@@ -57,7 +65,6 @@ import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapsho
 import type { Observed } from '../simulation-reconciliation/broker-reconciler-model'
 import { persistStableSnapshot } from '../simulation-reconciliation/broker-persistence'
 import { ReconciliationClock, runOnce } from '../reconciler'
-import { AccountStatus as BrokerAccountStatus } from '../broker/alpaca/model'
 import {
   readAccountingHistory,
   makeReconciliation,
@@ -67,6 +74,7 @@ import {
 import { retainAccountCashReporting, readOpeningCash } from './account-baseline'
 import { prepareFeeActivities, postBrokerFeePlans } from './broker-fees'
 import { postCashSettlements, prepareCashSettlements, readCashSettlements } from './cash-settlements'
+import { makeAccountingHistoryVerifier } from '../reconciliation/algebra'
 import { readForwardPerformancePostgres } from '../forward-performance/postgres/read'
 import { makeCycleStore } from '../cycle/store/postgres'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
@@ -99,7 +107,7 @@ const brokerIdentity = Result.getOrThrow(
     accountId,
   }),
 )
-const config: RuntimeConfig = {
+const makeConfig = (url: string): RuntimeConfig => ({
   ...fixtureConfig,
   operationTimeoutMs: 5_000,
   execution: {
@@ -107,8 +115,8 @@ const config: RuntimeConfig = {
     brokerAccess: BrokerAccess.ReadOnly,
     capitalAuthority: noCapitalAuthority,
   },
-  postgres: { url: Redacted.make(testUrl), tls: false, caPath: '/unused' },
-}
+  postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
+})
 
 interface JournalControl {
   failPosts: boolean
@@ -135,7 +143,7 @@ const journal = (control: JournalControl): JournalService => ({
   checkRun: () => Effect.void,
 })
 
-const makeRuntime = (control: JournalControl) =>
+const makeRuntime = (config: RuntimeConfig, control: JournalControl) =>
   ManagedRuntime.make(
     ExecutionStoreLive(config).pipe(
       Layer.provideMerge(WriterFenceLive),
@@ -144,13 +152,6 @@ const makeRuntime = (control: JournalControl) =>
       Layer.provide(NodeServices.layer),
     ),
   )
-
-const resetDatabase = Effect.gen(function* () {
-  const sql = yield* PgClient.PgClient
-  yield* sql`DROP SCHEMA public CASCADE`
-  yield* sql`CREATE SCHEMA public`
-  yield* postgresMigrations
-})
 
 const accountEvent = (
   sourceEventId = 'account-response-1',
@@ -209,10 +210,11 @@ const orderEvent = (): Extract<BrokerEventInput, { readonly _tag: 'Order' }> => 
     _tag: 'Order',
     broker: Broker.Alpaca,
     accountId,
-    sourceEventId: 'order-observation-1',
+    sourceEventId: 'order:order-1:2026-08-28T14:30:59.000000000Z',
     contentHash: Result.getOrThrow(canonicalHashV1Result(observedOrder)),
     occurredAt,
     observedAt,
+    sourceTimestamp: '2026-08-28T14:30:59.000000000Z',
     order: observedOrder,
   }
 }
@@ -283,34 +285,54 @@ const fillEvent = (id: string, side: OrderSide, quantityAtoms: string, priceMicr
   }
 }
 
-const ingestReconciliationCut = (openPosition: boolean, ledgerPostingRequired: boolean) =>
+const retainBrokerCut = (
+  account: ReturnType<typeof accountEvent>,
+  positions: PositionSnapshotInput,
+  options: Partial<Pick<BrokerSnapshot, 'cashReportingQuantumMicros' | 'fills' | 'fees' | 'reconciledAt'>> = {},
+) =>
   Effect.gen(function* () {
     const events = yield* BrokerEventStore
-    const account = openPosition ? accountEvent() : flatAccountEvent()
     const accountReceipt = yield* events.ingest(account)
-    const sourceHash = hash('prepared-reconciliation-cut')
-    const positions = openPosition ? [positionEvent(sourceHash, 'NVDA', '1500000000', '150000000')] : []
-    const positionsReceipt = yield* events.ingestPositions(positionSnapshot(sourceHash, positions))
+    const positionsReceipt = yield* events.ingestPositions(positions)
     const valuation = yield* (yield* ValuationStore).value({
       accountEventId: accountReceipt.eventId,
       positionSnapshotId: positionsReceipt.snapshotId,
     })
     return {
       account: account.account,
-      cashReportingQuantumMicros: '1' as const,
-      positions: positions.map((position) => position.position),
-      positionsObservedAt: observedAt,
+      cashReportingQuantumMicros: '1',
+      positions: positions.positions.map((event) => event.position),
+      positionsObservedAt: positions.observedAt,
       positionSnapshotId: positionsReceipt.snapshotId,
       accountEventId: accountReceipt.eventId,
       orders: [],
-      ordersObservedAt: observedAt,
+      ordersObservedAt: account.observedAt,
       fills: [],
       fees: [],
       valuation,
-      reconciledAt: observedAt,
-      ledgerPostingRequired,
-    }
+      reconciledAt: account.observedAt,
+      ...options,
+    } satisfies BrokerSnapshot
   })
+
+const ingestReconciliationCut = (openPosition: boolean, ledgerPostingRequired: boolean) => {
+  const sourceHash = hash('prepared-reconciliation-cut')
+  return retainBrokerCut(
+    openPosition ? accountEvent() : flatAccountEvent(),
+    positionSnapshot(sourceHash, openPosition ? [positionEvent(sourceHash, 'NVDA', '1500000000', '150000000')] : []),
+  ).pipe(Effect.map((cut) => ({ ...cut, ledgerPostingRequired })))
+}
+
+const tracePostgresCommits = () => {
+  const commits: string[] = []
+  const tracer = Tracer.make({
+    span(options) {
+      if (options.name === 'bayn.postgres.commit') commits.push(options.name)
+      return new Tracer.NativeSpan(options)
+    },
+  })
+  return { commits, tracer }
+}
 
 const committedPreparationCounts = Effect.scoped(
   Effect.gen(function* () {
@@ -330,14 +352,20 @@ const committedPreparationCounts = Effect.scoped(
 
 describePostgres('PostgreSQL execution persistence', () => {
   const journalControl: JournalControl = { failPosts: false, postCount: 0 }
+  let template: PostgresTestTemplate
+  let database: PostgresTestDatabase
+  let config: RuntimeConfig
   let runtime: ReturnType<typeof makeRuntime>
 
-  beforeAll(() => {
-    const parsed = new URL(testUrl)
-    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test')) {
-      throw new Error('BAYN_TEST_POSTGRES_URL must target a local database whose name ends in _test')
-    }
-    runtime = makeRuntime(journalControl)
+  beforeAll(async () => {
+    template = await prepareClonedPostgres(testUrl, async (url) => {
+      const initializer = makeRuntime(makeConfig(url), journalControl)
+      try {
+        await initializer.runPromise(postgresMigrations.pipe(Effect.provide(NodeServices.layer)))
+      } finally {
+        await initializer.dispose()
+      }
+    })
   })
 
   beforeEach(async () => {
@@ -345,11 +373,41 @@ describePostgres('PostgreSQL execution persistence', () => {
     journalControl.postCount = 0
     delete journalControl.beforePost
     delete journalControl.verifyAccount
-    await runtime.runPromise(resetDatabase.pipe(Effect.provide(NodeServices.layer)))
+    database = await template.clone()
+    config = makeConfig(database.url)
+    runtime = makeRuntime(config, journalControl)
   })
 
-  afterAll(async () => {
-    await runtime?.dispose()
+  afterEach(async () => {
+    try {
+      await runtime?.dispose()
+    } finally {
+      await database?.dispose()
+    }
+  })
+
+  afterAll(async () => template?.dispose())
+
+  test('builds the broker projector store without a financial journal', async () => {
+    const projection = ManagedRuntime.make(
+      BrokerProjectionStoreLive.pipe(
+        Layer.provideMerge(WriterFenceLive),
+        Layer.provideMerge(PostgresClientLive(config)),
+        Layer.provide(NodeServices.layer),
+      ),
+    )
+    try {
+      expect(
+        await projection.runPromise(
+          Effect.gen(function* () {
+            yield* BrokerEventStore
+            return yield* (yield* IntentBindingStore).bindings(accountId)
+          }),
+        ),
+      ).toEqual([])
+    } finally {
+      await projection.dispose()
+    }
   })
 
   test('initializes, replays, and restricts one broker-bound OBSERVE generation', async () => {
@@ -514,6 +572,117 @@ describePostgres('PostgreSQL execution persistence', () => {
     expect(result.counts).toEqual({ events: 3, snapshots: 1, valuations: 1 })
   })
 
+  test('keeps order state monotonic at full provider precision across stream and snapshot ingestion', async () => {
+    const result = await runtime.runPromise(
+      Effect.gen(function* () {
+        const events = yield* BrokerEventStore
+        const sql = yield* PgClient.PgClient
+        const canonicalOccurredAt = '2026-08-28T14:31:01.000Z'
+        const currentOrder = {
+          ...orderEvent(),
+          sourceEventId: 'order:order-1:2026-08-28T14:31:01.000900000Z',
+          sourceTimestamp: '2026-08-28T14:31:01.000900000Z',
+          occurredAt: canonicalOccurredAt,
+          observedAt: canonicalOccurredAt,
+          order: {
+            ...order(),
+            filledQuantityAtoms: order().quantityAtoms,
+            status: OrderStatus.Filled,
+            observedAt: canonicalOccurredAt,
+          },
+        }
+        const current = {
+          ...currentOrder,
+          contentHash: Result.getOrThrow(canonicalHashV1Result(currentOrder.order)),
+        }
+        const delayedOrder = {
+          ...orderEvent(),
+          sourceEventId: 'order:order-1:2026-08-28T14:31:01.000100000Z',
+          sourceTimestamp: '2026-08-28T14:31:01.000100000Z',
+          occurredAt: canonicalOccurredAt,
+          observedAt: canonicalOccurredAt,
+          order: { ...order(), observedAt: canonicalOccurredAt },
+        }
+        const delayed = {
+          ...delayedOrder,
+          contentHash: Result.getOrThrow(canonicalHashV1Result(delayedOrder.order)),
+        }
+        const receipt = yield* events.ingest(current)
+        const superseded = yield* events.ingest(delayed)
+        const staleSnapshot = yield* events.completeHistory([delayed]).pipe(Effect.flip)
+        const retained = yield* sql`
+          SELECT observed.status, observed.broker_updated_at
+          FROM orders AS observed JOIN broker_events AS event USING (event_id)
+          WHERE observed.account_id = ${accountId} AND observed.broker_order_id = ${current.order.brokerOrderId}
+          ORDER BY event.source_sequence`
+        return {
+          receipt,
+          superseded,
+          staleSnapshot,
+          retained,
+        }
+      }),
+    )
+    expect(result.superseded).toEqual({ ...result.receipt, deduplicated: true, superseded: true })
+    expect(result.staleSnapshot).toMatchObject({
+      operation: 'ingest',
+      failure: 'conflict',
+      message: expect.stringContaining('older than the retained provider version'),
+    })
+    expect(result.retained).toEqual([
+      { status: OrderStatus.Filled, broker_updated_at: '2026-08-28T14:31:01.000900000Z' },
+    ])
+  })
+
+  test.each([
+    { name: 'with a nonzero nanosecond tail', retainedTimestamp: '2026-08-28T14:31:01.000900123Z' },
+    { name: 'with a zero nanosecond tail', retainedTimestamp: '2026-08-28T14:31:01.000900000Z' },
+  ])('treats a matching REST microsecond order as the retained stream nanosecond version $name', async (fixture) => {
+    const result = await runtime.runPromise(
+      Effect.gen(function* () {
+        const events = yield* BrokerEventStore
+        const sql = yield* PgClient.PgClient
+        const restTimestamp = '2026-08-28T14:31:01.000900Z'
+        const retainedOrder = { ...order(), observedAt: '2026-08-28T14:31:01.000Z' }
+        const retained = {
+          ...orderEvent(),
+          sourceEventId: `order:${retainedOrder.brokerOrderId}:${fixture.retainedTimestamp}`,
+          sourceTimestamp: fixture.retainedTimestamp,
+          contentHash: Result.getOrThrow(orderSourceContentHashResult(retainedOrder, fixture.retainedTimestamp)),
+          occurredAt: retainedOrder.observedAt,
+          observedAt: retainedOrder.observedAt,
+          order: retainedOrder,
+        }
+        const rest = {
+          ...retained,
+          sourceEventId: `order:${retainedOrder.brokerOrderId}:${restTimestamp}`,
+          sourceTimestamp: '2026-08-28T14:31:01.000900000Z',
+          contentHash: Result.getOrThrow(orderSourceContentHashResult(retainedOrder, restTimestamp)),
+        }
+        const receipt = yield* events.ingest(retained)
+        const complete = yield* events.completeHistory([rest])
+        const replay = yield* events.ingest(rest)
+        const conflict = yield* events
+          .completeHistory([{ ...rest, order: { ...rest.order, status: OrderStatus.Canceled } }])
+          .pipe(Effect.flip)
+        const rows = yield* sql`
+          SELECT observed.status, observed.broker_updated_at
+          FROM orders AS observed JOIN broker_events AS event USING (event_id)
+          WHERE observed.account_id = ${accountId} AND observed.broker_order_id = ${retainedOrder.brokerOrderId}
+          ORDER BY event.source_sequence
+        `
+        return { receipt, complete, replay, conflict, rows }
+      }),
+    )
+    expect(result.complete.size).toBe(0)
+    expect(result.replay).toEqual({ ...result.receipt, deduplicated: true, superseded: true })
+    expect(result.conflict).toMatchObject({
+      operation: 'ingest',
+      failure: 'conflict',
+    })
+    expect(result.rows).toEqual([{ status: OrderStatus.New, broker_updated_at: fixture.retainedTimestamp }])
+  })
+
   test('rejects an ambient transaction before running reconciliation ingestion', async () => {
     let ingested = false
     await runtime.runPromise(
@@ -538,67 +707,64 @@ describePostgres('PostgreSQL execution persistence', () => {
   })
 
   test('reconciles a stable broker cut in one durable transaction when no posting is needed, including replay', async () => {
-    const commits: string[] = []
-    const tracer = Tracer.make({
-      span(options) {
-        if (options.name === 'bayn.postgres.commit') commits.push(options.name)
-        return new Tracer.NativeSpan(options)
-      },
-    })
+    const { commits, tracer } = tracePostgresCommits()
     await runtime.runPromise(
       Effect.gen(function* () {
-        const store = {
-          events: yield* BrokerEventStore,
-          accounting: yield* FillAccountingStore,
-          valuation: yield* ValuationStore,
-          reconciliation: yield* ReconciliationStore,
-          authorityRestriction: yield* AuthorityRestrictionStore,
-        }
+        const sql = yield* PgClient.PgClient
+        let accrualReads = 0
+        const monitored = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
+            if (statement.compile()[0].includes('FROM broker_fee_accruals a JOIN broker_fee_accrual_cohorts'))
+              accrualReads += 1
+            return statement
+          },
+        })
+        const store = yield* makeExecutionPersistence(config).pipe(Effect.provideService(PgClient.PgClient, monitored))
         const evidence = (kind: string) => ({
           requestId: `co-commit-${kind}`,
           status: 200,
           contentHash: hash(`co-commit-${kind}`),
           observedAt,
         })
+        const { snapshot: base } = observedBrokerSnapshotFixture(accountId, observedAt)
         const snapshot = {
+          ...base,
           account: {
             value: {
-              id: accountId,
-              status: BrokerAccountStatus.Active,
-              currency: 'USD' as const,
+              ...base.account.value,
               cashMicros: '1000000000',
               equityMicros: '1000000000',
               lastEquityMicros: '1000000000',
               buyingPowerMicros: '1000000000',
-              cashReportingQuantumMicros: '1' as const,
-              cryptoStatus: null,
-              cryptoFeeTier: null,
-              nonMarginableBuyingPowerMicros: null,
-              accountBlocked: false,
-              tradingBlocked: false,
-              tradeSuspendedByUser: false,
-              observedAt,
             },
             evidence: evidence('account'),
           },
-          positions: { value: [], evidence: evidence('positions') },
-          history: { orders: { rows: [], observedAt }, fills: [], fees: [] },
+          positions: { ...base.positions, evidence: evidence('positions') },
         }
         for (const replay of [false, true]) {
           commits.length = 0
+          accrualReads = 0
           const result = yield* persistStableSnapshot(store, snapshot, Effect.succeed(observedAt)).pipe(
             Effect.provideService(Tracer.Tracer, tracer),
           )
           expect(result.report.reconciliation.status).toBe(ReconciliationStatus.Exact)
           expect(result.brokerState.positions).toEqual([])
           expect(commits, `replay=${replay}`).toHaveLength(1)
+          expect(accrualReads, `replay=${replay}`).toBe(2)
         }
-        const sql = yield* PgClient.PgClient
         const [counts] = yield* sql<{ accounts: number; snapshots: number; reconciliations: number }>`
           SELECT (SELECT count(*)::integer FROM account_snapshots) AS accounts,
             (SELECT count(*)::integer FROM position_snapshots) AS snapshots,
             (SELECT count(*)::integer FROM reconciliations) AS reconciliations`
         expect(counts).toEqual({ accounts: 1, snapshots: 1, reconciliations: 1 })
+        const [binding] = yield* sql<{ accountBound: boolean; positionsBound: boolean }>`
+          SELECT EXISTS(SELECT 1 FROM account_snapshots a
+            WHERE a.event_id=r.account_event_id AND a.account_id=r.account_id) AS "accountBound",
+            EXISTS(SELECT 1 FROM position_snapshots p
+            WHERE p.snapshot_id=r.position_snapshot_id AND p.account_id=r.account_id) AS "positionsBound"
+          FROM reconciliations r WHERE r.account_id=${accountId}`
+        expect(binding).toEqual({ accountBound: true, positionsBound: true })
       }),
     )
   })
@@ -710,7 +876,7 @@ describePostgres('PostgreSQL execution persistence', () => {
         const read: BrokerReadShape = {
           ...fresh,
           projection: {
-            snapshot: Effect.succeed(previous),
+            reconciliationSnapshot: Effect.succeed({ snapshot: previous, complete: Effect.void }),
             fresh,
             invalidate: Effect.void,
             submissionSnapshot: () => unexpected,
@@ -757,8 +923,9 @@ describePostgres('PostgreSQL execution persistence', () => {
     )
   })
 
-  for (const failure of ['typed', 'defect', 'sql', 'interruption'] as const) {
-    test(`retains the complete prepared broker cut after final verification ${failure} failure`, async () => {
+  test.each(['typed', 'defect', 'sql', 'interruption'] as const)(
+    'retains the complete prepared broker cut after final verification %s failure',
+    async (failure) => {
       const exit = await runtime.runPromise(
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
@@ -790,8 +957,8 @@ describePostgres('PostgreSQL execution persistence', () => {
       expect(Exit.isFailure(exit)).toBe(true)
       expect(journalControl.postCount).toBe(0)
       expect(await runtime.runPromise(committedPreparationCounts)).toEqual([[1, 1, 1, 1, 1, 0]])
-    })
-  }
+    },
+  )
 
   test('external final-verification interruption retains broker facts before returning and permits retry', async () => {
     const exit = await runtime.runPromise(
@@ -842,13 +1009,7 @@ describePostgres('PostgreSQL execution persistence', () => {
   })
 
   test('posted but unacknowledged zero-transfer activity retains the recovery commit boundary', async () => {
-    const commits: string[] = []
-    const tracer = Tracer.make({
-      span(options) {
-        if (options.name === 'bayn.postgres.commit') commits.push(options.name)
-        return new Tracer.NativeSpan(options)
-      },
-    })
+    const { commits, tracer } = tracePostgresCommits()
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
@@ -891,13 +1052,7 @@ describePostgres('PostgreSQL execution persistence', () => {
   })
 
   test('retains two commits when ingestion requires posting', async () => {
-    const commits: string[] = []
-    const tracer = Tracer.make({
-      span(options) {
-        if (options.name === 'bayn.postgres.commit') commits.push(options.name)
-        return new Tracer.NativeSpan(options)
-      },
-    })
+    const { commits, tracer } = tracePostgresCommits()
     const result = await runtime.runPromise(
       Effect.flatMap(ReconciliationStore, (store) =>
         store.reconcile(accountId, ingestReconciliationCut(false, true)),
@@ -909,57 +1064,27 @@ describePostgres('PostgreSQL execution persistence', () => {
   })
 
   test('commits fee preparation with its source cut before posting and recovers it before replaying ingestion', async () => {
-    const commits: string[] = []
-    const tracer = Tracer.make({
-      span(options) {
-        if (options.name === 'bayn.postgres.commit') commits.push(options.name)
-        return new Tracer.NativeSpan(options)
-      },
-    })
+    const { commits, tracer } = tracePostgresCommits()
     await runtime.runPromise(
       Effect.gen(function* () {
         const reconciliation = yield* ReconciliationStore
-        const events = yield* BrokerEventStore
-        const valuations = yield* ValuationStore
         const sql = yield* PgClient.PgClient
-        const ingest = (at: string, cashMicros: string, fees: readonly Observed<FeeActivity>[]) =>
-          Effect.gen(function* () {
-            const raw = flatAccountEvent()
-            const account = { ...raw.account, observedAt: at, cashMicros, equityMicros: cashMicros }
-            const accountReceipt = yield* events.ingest({
+        const ingest = (at: string, cashMicros: string, fees: readonly Observed<FeeActivity>[]) => {
+          const raw = flatAccountEvent()
+          const account = { ...raw.account, observedAt: at, cashMicros, equityMicros: cashMicros }
+          return retainBrokerCut(
+            {
               ...raw,
               sourceEventId: `fee-cut:${at}`,
               contentHash: Result.getOrThrow(canonicalHashV1Result(account)),
               occurredAt: at,
               observedAt: at,
               account,
-            })
-            const positions = yield* events.ingestPositions({
-              accountId,
-              sourceHash: hash(`fee-cut:${at}`),
-              observedAt: at,
-              positions: [],
-            })
-            const valuation = yield* valuations.value({
-              accountEventId: accountReceipt.eventId,
-              positionSnapshotId: positions.snapshotId,
-            })
-            return {
-              account,
-              ledgerPostingRequired: false,
-              cashReportingQuantumMicros: '1' as const,
-              positions: [],
-              positionsObservedAt: at,
-              positionSnapshotId: positions.snapshotId,
-              accountEventId: accountReceipt.eventId,
-              orders: [],
-              ordersObservedAt: at,
-              fills: [],
-              fees,
-              valuation,
-              reconciledAt: at,
-            }
-          })
+            },
+            { ...positionSnapshot(hash(`fee-cut:${at}`), []), observedAt: at },
+            { fees },
+          ).pipe(Effect.map((cut) => ({ ...cut, ledgerPostingRequired: false })))
+        }
         yield* reconciliation.reconcile(accountId, ingest(observedAt, '1000000000', []))
         expect(commits).toHaveLength(1)
         const at = '2026-08-28T14:32:00.000Z'
@@ -1090,7 +1215,7 @@ describePostgres('PostgreSQL execution persistence', () => {
                 yield* PgClient.PgClient,
                 accountId,
                 [fill].map((event) => event.fill),
-                config.tigerBeetle.ledger,
+                makeAccountingHistoryVerifier(config.tigerBeetle.ledger),
               )
               const valuation = yield* valuations.value({
                 accountEventId: accountReceipt.eventId,
@@ -1401,7 +1526,11 @@ describePostgres('PostgreSQL execution persistence', () => {
     const accountedFill = fillEvent('fill-accounted', OrderSide.Buy, '3000000000', '100000000')
     const preparedFill = fillEvent('fill-pending', OrderSide.Buy, '1000000000', '101000000')
     const unaccountedFill = fillEvent('fill-unaccounted', OrderSide.Buy, '1000000000', '101000000')
-    const newOrder = { ...observedOrder, sourceEventId: 'order-observation-2' }
+    const newOrder = {
+      ...observedOrder,
+      sourceEventId: 'order:order-1:2026-08-28T14:31:00.000000000Z',
+      sourceTimestamp: '2026-08-28T14:31:00.000000000Z',
+    }
 
     const result = await runtime.runPromise(
       Effect.gen(function* () {
@@ -1420,13 +1549,13 @@ describePostgres('PostgreSQL execution persistence', () => {
           yield* PgClient.PgClient,
           accountId,
           [accountedFill].map((event) => event.fill),
-          config.tigerBeetle.ledger,
+          makeAccountingHistoryVerifier(config.tigerBeetle.ledger),
         )
         const accountingMismatch = yield* readAccountingHistory(
           yield* PgClient.PgClient,
           accountId,
           [{ ...accountedFill.fill, quantityAtoms: '2000000000' }],
-          config.tigerBeetle.ledger,
+          makeAccountingHistoryVerifier(config.tigerBeetle.ledger),
         ).pipe(Effect.flip)
         yield* accounting.account(preparedFill)
         const completedAfterRecovery = yield* events.completeHistory(history)
@@ -1434,7 +1563,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           yield* PgClient.PgClient,
           accountId,
           [accountedFill, preparedFill].map((event) => event.fill),
-          config.tigerBeetle.ledger,
+          makeAccountingHistoryVerifier(config.tigerBeetle.ledger),
         )
         const conflict = yield* events
           .completeHistory([{ ...observedOrder, contentHash: hash('changed-order-content') }])
@@ -1478,7 +1607,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           monitored,
           accountId,
           inputs.map((event) => event.fill),
-          config.tigerBeetle.ledger,
+          makeAccountingHistoryVerifier(config.tigerBeetle.ledger),
         )
         expect(lookups).toHaveLength(1)
         const lookup = lookups[0]
@@ -1506,6 +1635,65 @@ describePostgres('PostgreSQL execution persistence', () => {
         }
         expect(feeSourceReads(plans[0]?.['QUERY PLAN'][0]?.Plan)).toBe(1)
         expect(journalControl.postCount).toBe(inputs.length)
+      }),
+    )
+  })
+
+  test('accounting history preserves coincident coin fees and their exact posting and time bounds', async () => {
+    const feeAt = '2026-08-28T14:31:00.000Z'
+    const cryptoFill = (id: string, side: OrderSide, quantityAtoms: string, priceMicros: string, at: string) => {
+      const event = fillEvent(id, side, quantityAtoms, priceMicros)
+      const fill = { ...event.fill, symbol: 'SOL/USD', feeMicros: '0', occurredAt: at }
+      const timestamp = Result.getOrThrow(sourceTimestamp(at))
+      return {
+        ...event,
+        fill,
+        occurredAt: at,
+        observedAt: '2026-08-28T14:31:01.000Z',
+        sourceTimestamp: timestamp,
+        contentHash: Result.getOrThrow(canonicalHashV1Result({ fill, timestamp })),
+      }
+    }
+    const buy = cryptoFill('coin-fee-buy', OrderSide.Buy, '3000000000', '100000000', occurredAt)
+    const sell = cryptoFill('coin-fee-sell', OrderSide.Sell, '2000000000', '110000000', feeAt)
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const accounting = yield* FillAccountingStore
+        const fence = yield* WriterFence
+        yield* (yield* BrokerEventStore).ingest(flatAccountEvent())
+        yield* fence.transaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE broker_inventory_debits (
+              account_id text, symbol text, quantity_atoms numeric, cost_basis_micros numeric,
+              effective_at timestamptz, posted boolean
+            ) ON COMMIT DROP`
+            yield* sql`INSERT INTO broker_inventory_debits VALUES
+              (${accountId}, 'SOL/USD', 1000000, 100001, ${feeAt}, true),
+              (${accountId}, 'SOL/USD', 2000000, 200003, ${feeAt}, true),
+              (${accountId}, 'SOL/USD', 5000000000, 500000000, '2026-08-28T14:31:00.000001Z', true),
+              (${accountId}, 'SOL/USD', 5000000000, 500000000, ${feeAt}, false),
+              (${accountId}, 'ETH/USD', 5000000000, 500000000, ${feeAt}, true),
+              ('foreign-account', 'SOL/USD', 5000000000, 500000000, ${feeAt}, true)`
+            yield* accounting.account(buy)
+            yield* accounting.account(sell)
+            const observedFills = [buy.fill, sell.fill]
+            const verify = makeAccountingHistoryVerifier(config.tigerBeetle.ledger)
+            const history = yield* readAccountingHistory(sql, accountId, observedFills, verify)
+            expect(history).toHaveLength(2)
+            const unchanged = yield* readAccountingHistory(sql, accountId, observedFills, verify)
+            expect(unchanged[1]).toBe(history[1])
+            expect(history[1]?.transaction).toMatchObject({
+              costBasisMicros: '199999997',
+              realizedPnlMicros: '20000003',
+            })
+            yield* sql`UPDATE pg_temp.broker_inventory_debits
+              SET cost_basis_micros = cost_basis_micros + 100
+              WHERE quantity_atoms = 1000000`
+            const changed = yield* readAccountingHistory(sql, accountId, observedFills, verify).pipe(Effect.flip)
+            expect(changed).toMatchObject({ operation: 'reconcile', failure: 'invariant' })
+          }),
+        )
       }),
     )
   })
@@ -1691,7 +1879,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           yield* PgClient.PgClient,
           accountId,
           [buy, secondBuy, sell].map((event) => event.fill),
-          config.tigerBeetle.ledger,
+          makeAccountingHistoryVerifier(config.tigerBeetle.ledger),
         )
         const sql = yield* PgClient.PgClient
         return yield* sql`SELECT
@@ -1728,6 +1916,10 @@ describePostgres('PostgreSQL execution persistence', () => {
             DROP CONSTRAINT account_snapshots_schema_version_check`
           yield* sql`ALTER TABLE account_snapshots ADD CONSTRAINT account_snapshots_schema_version_check
             CHECK (schema_version = 'bayn.paper-account-snapshot.v2') NOT VALID`
+          // These legacy orders predate brackets. Supply the current report's nullable protection fields
+          // without applying later migrations that would replace the retained fee schema under test.
+          yield* sql`ALTER TABLE orders ADD COLUMN parent_broker_order_id text, ADD COLUMN stop_price_micros numeric`
+          yield* sql`ALTER TABLE intents ADD COLUMN protection jsonb`
         }
         const fence = yield* WriterFence
         const postRetainedAccrual = (kind: 'COIN' | 'CASH') =>
@@ -1898,7 +2090,11 @@ describePostgres('PostgreSQL execution persistence', () => {
             ['82625', '200392', false],
           ])
           journalControl.failPosts = false
-          yield* fence.transaction(postBrokerFeePlans(sql, journal(journalControl), accountId, config.tigerBeetle))
+          const posted = yield* fence.transaction(
+            postBrokerFeePlans(sql, journal(journalControl), accountId, config.tigerBeetle),
+          )
+          expect(posted.accruals).toEqual(yield* readFeeAccruals(sql, accountId, config.tigerBeetle))
+          expect(posted.accruals.every((record) => record.posted)).toBe(true)
         }
         yield* fence.transaction(prepareObservedCoinFees(sql, snapshot, config.tigerBeetle))
         yield* retainAccountCashReporting(sql, snapshot)
@@ -2449,7 +2645,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           yield* PgClient.PgClient,
           accountId,
           [buy, sell].map((event) => event.fill),
-          config.tigerBeetle.ledger,
+          makeAccountingHistoryVerifier(config.tigerBeetle.ledger),
         )
         expect(
           yield* sql`SELECT sum(quantity_atoms)::text AS quantity,sum(cost_basis_micros)::text AS cost FROM broker_inventory_debits WHERE posted`,
@@ -2566,12 +2762,53 @@ describePostgres('PostgreSQL execution persistence', () => {
     }
   })
 
+  test('rejects reconciliations carrying a different retained account or position body before posting', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const store = yield* ReconciliationStore
+        const events = yield* BrokerEventStore
+        const sql = yield* PgClient.PgClient
+        const flat = yield* ingestReconciliationCut(false, false)
+        const unrelated = hash('unrelated same-account inventory')
+        const different = yield* events.ingestPositions(
+          positionSnapshot(unrelated, [positionEvent(unrelated, 'NVDA', '1000000000', '100000000')]),
+        )
+        const inventoryError = yield* Effect.flip(
+          reconcileSnapshot(store, { ...flat, positionSnapshotId: different.snapshotId }),
+        )
+        expect(inventoryError).toMatchObject({
+          failure: 'invariant',
+          message: expect.stringContaining('Positions differ from their retained broker snapshot'),
+        })
+        const position = positionEvent(unrelated, 'NVDA', '2000000000', '200000000').position
+        expect(
+          yield* Effect.flip(
+            reconcileSnapshot(store, {
+              ...flat,
+              positions: [position],
+              positionSnapshotId: different.snapshotId,
+            }),
+          ),
+        ).toMatchObject({ failure: 'invariant' })
+        const cashError = yield* Effect.flip(
+          reconcileSnapshot(store, {
+            ...flat,
+            account: { ...flat.account, buyingPowerMicros: '1' },
+          }),
+        )
+        expect(cashError).toMatchObject({ failure: 'invariant' })
+        expect(yield* sql`SELECT count(*)::int AS count FROM reconciliations`).toEqual([{ count: 0 }])
+        expect(journalControl.postCount).toBe(0)
+        const authentic = yield* reconcileSnapshot(store, flat)
+        expect(authentic.reconciliation.status).toBe(ReconciliationStatus.Exact)
+      }),
+    )
+  })
+
   test('binds the submit cache to the latest exact reconciliation, broker observations and authority version', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const authority = yield* AuthorityGenerationStore
-        const events = yield* BrokerEventStore
-        const valuations = yield* ValuationStore
         const store = yield* ReconciliationStore
         const sql = yield* PgClient.PgClient
         if (authority.readOrInitializeObserveAuthority === undefined)
@@ -2579,26 +2816,9 @@ describePostgres('PostgreSQL execution persistence', () => {
         const generationHash = hash('broker-state-cache-generation')
         const state = yield* authority.readOrInitializeObserveAuthority({ generationHash, maximum: Authority.Observe })
         const account = flatAccountEvent()
-        const accountReceipt = yield* events.ingest(account)
-        const positionsReceipt = yield* events.ingestPositions(positionSnapshot(hash('cache-empty-positions'), []))
-        const valuation = yield* valuations.value({
-          accountEventId: accountReceipt.eventId,
-          positionSnapshotId: positionsReceipt.snapshotId,
-        })
-        const snapshot = {
-          account: account.account,
-          positions: [],
-          positionsObservedAt: observedAt,
-          orders: [],
-          ordersObservedAt: observedAt,
-          fills: [],
-          fees: [],
-          cashReportingQuantumMicros: '1' as const,
-          positionSnapshotId: hash('fixture-position-snapshot'),
-          accountEventId: accountReceipt.eventId,
-          valuation,
+        const snapshot = yield* retainBrokerCut(account, positionSnapshot(hash('cache-empty-positions'), []), {
           reconciledAt: '2026-08-28T14:32:00.000Z',
-        } as const
+        })
         const exact = yield* reconcileSnapshot(store, snapshot)
         const version = {
           reconciliationId: exact.reconciliation.reconciliationId,
@@ -2636,8 +2856,21 @@ describePostgres('PostgreSQL execution persistence', () => {
             false,
           ).pipe(Effect.flip)).failure,
         ).toBe('invariant')
+        yield* sql`INSERT INTO broker_activity_events(
+            account_id,source_event_id,transport_event_id,source_event_hash,source_revision,ref_id,
+            activity_type,session_id,request_id,received_at,activity_json
+          ) VALUES (
+            ${accountId},'00000000000000000000000001',${hash('cache-activity-transport')},
+            ${hash('cache-activity-source')},${'a'.repeat(40)},'00000000-0000-4000-8000-000000000001',
+            'TRD','cache-activity-session','cache-activity-request','2026-08-28T14:34:00.000Z','{}'
+          )`
+        expect(
+          (yield* verifyBrokerStateVersion(sql, accountId, latestVersion, hash('current-intent'), false).pipe(
+            Effect.flip,
+          )).failure,
+        ).toBe('invariant')
         const laterAt = '2026-08-28T14:34:00.000Z'
-        yield* events.ingest({
+        yield* (yield* BrokerEventStore).ingest({
           ...account,
           sourceEventId: 'new-cache-account',
           observedAt: laterAt,
@@ -2662,6 +2895,89 @@ describePostgres('PostgreSQL execution persistence', () => {
     )
   })
 
+  test('requires fresh exact reconciliation for equivalent activity witnesses and rejects exact numeric conflicts', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const authority = yield* AuthorityGenerationStore
+        const store = yield* ReconciliationStore
+        const sql = yield* PgClient.PgClient
+        if (authority.readOrInitializeObserveAuthority === undefined)
+          return yield* Effect.die('missing native authority initializer')
+        const generationHash = hash('equivalent-source-cache-generation')
+        const state = yield* authority.readOrInitializeObserveAuthority({ generationHash, maximum: Authority.Observe })
+        const cut = yield* ingestReconciliationCut(false, false)
+        const sourceEventId = '00000000000000000000000001'
+        const refId = '00000000-0000-4000-8000-000000000001'
+        const body = JSON.stringify({
+          event_id: sourceEventId,
+          ref_id: refId,
+          account_id: accountId,
+          activity_type: 'FEE',
+          status: 'executed',
+          currency: 'USD',
+          net_amount: '-0.02',
+          details: { system_date: '2026-08-28' },
+        })
+        const original = `${body.slice(0, -1)},"exact":9007199254740992.1234567890123456789}`
+        yield* sql`INSERT INTO broker_activity_events(
+          account_id,source_event_id,transport_event_id,source_event_hash,source_revision,ref_id,
+          activity_type,session_id,request_id,received_at,recorded_at,activity_json
+        ) VALUES (
+          ${accountId},${sourceEventId},${hash('equivalent-source-transport')},${sha256(original)},${'a'.repeat(40)},${refId},
+          'FEE','activity-session','activity-request','2026-08-28T14:31:00.000Z','2026-08-28T14:31:00.000Z',${original}
+        )`
+        const first = yield* reconcileSnapshot(store, { ...cut, reconciledAt: '2026-08-28T14:32:00.000Z' })
+        const version = {
+          reconciliationId: first.reconciliation.reconciliationId,
+          reconciledAt: first.reconciliation.reconciledAt,
+          authorityGenerationHash: generationHash,
+          authorityVersion: state.version,
+        }
+        yield* verifyBrokerStateVersion(sql, accountId, version, hash('current-intent'), false)
+        const retainConflict = (
+          activityJson: string,
+          recordedAt: string,
+        ) => sql`INSERT INTO broker_activity_source_conflicts(
+          account_id,source_event_id,retained_source_event_hash,conflicting_source_event_hash,
+          transport_event_id,source_revision,session_id,request_id,received_at,recorded_at,activity_json
+        ) VALUES (
+          ${accountId},${sourceEventId},${sha256(original)},${sha256(activityJson)},${hash(activityJson)},${'a'.repeat(40)},
+          'activity-session','activity-request',${recordedAt}::timestamptz,${recordedAt}::timestamptz,${activityJson}
+        )`
+        yield* retainConflict(original.replaceAll(',', ',\n '), '2026-08-28T14:33:00.000Z')
+        expect(
+          Result.isFailure(
+            yield* verifyBrokerStateVersion(sql, accountId, version, hash('current-intent'), false).pipe(Effect.result),
+          ),
+        ).toBe(true)
+        const fresh = yield* reconcileSnapshot(store, { ...cut, reconciledAt: '2026-08-28T14:34:00.000Z' })
+        const freshVersion = {
+          ...version,
+          reconciliationId: fresh.reconciliation.reconciliationId,
+          reconciledAt: fresh.reconciliation.reconciledAt,
+        }
+        yield* verifyBrokerStateVersion(sql, accountId, freshVersion, hash('current-intent'), false)
+        yield* retainConflict(
+          original.replace('9007199254740992.1234567890123456789', '9007199254740992.1234567890123456790'),
+          '2026-08-28T14:33:01.000Z',
+        )
+        expect(
+          Result.isFailure(
+            yield* verifyBrokerStateVersion(sql, accountId, freshVersion, hash('current-intent'), false).pipe(
+              Effect.result,
+            ),
+          ),
+        ).toBe(true)
+        expect(
+          yield* sql`SELECT source_event_hash,activity_json FROM broker_activity_events WHERE account_id = ${accountId}`,
+        ).toEqual([{ source_event_hash: sha256(original), activity_json: original }])
+        expect(
+          yield* sql`SELECT count(*)::int AS count FROM broker_activity_source_conflicts WHERE account_id = ${accountId}`,
+        ).toEqual([{ count: 2 }])
+      }),
+    )
+  })
+
   test('persists exact and discrepant reconciliation history and never clears a safety restriction implicitly', async () => {
     const generationHash = hash('reconciliation-observe-generation')
     const account = flatAccountEvent()
@@ -2669,33 +2985,14 @@ describePostgres('PostgreSQL execution persistence', () => {
     const result = await runtime.runPromise(
       Effect.gen(function* () {
         const authority = yield* AuthorityGenerationStore
-        const events = yield* BrokerEventStore
-        const valuations = yield* ValuationStore
         const reconciliation = yield* ReconciliationStore
         if (authority.readOrInitializeObserveAuthority === undefined || authority.readAuthorityState === undefined) {
           return yield* Effect.die(new Error('live authority persistence is incomplete'))
         }
         yield* authority.readOrInitializeObserveAuthority({ generationHash, maximum: Authority.Observe })
-        const accountReceipt = yield* events.ingest(account)
-        const positionsReceipt = yield* events.ingestPositions(positionSnapshot(emptyPositionsHash, []))
-        const valuation = yield* valuations.value({
-          accountEventId: accountReceipt.eventId,
-          positionSnapshotId: positionsReceipt.snapshotId,
-        })
-        const baseline = {
-          account: account.account,
-          positions: [],
-          positionsObservedAt: observedAt,
-          orders: [],
-          ordersObservedAt: observedAt,
-          fills: [],
-          fees: [],
-          cashReportingQuantumMicros: '1' as const,
-          positionSnapshotId: hash('fixture-position-snapshot'),
-          accountEventId: accountReceipt.eventId,
-          valuation,
+        const baseline = yield* retainBrokerCut(account, positionSnapshot(emptyPositionsHash, []), {
           reconciledAt: '2026-08-28T14:32:00.000Z',
-        } as const
+        })
         const exact = yield* reconcileSnapshot(reconciliation, baseline)
         const discrepant = yield* reconcileSnapshot(reconciliation, {
           ...baseline,

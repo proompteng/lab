@@ -70,6 +70,15 @@ describe('native Restate execution activation', () => {
     expect(released).toBe(true)
   })
 
+  test('prefixes only the activation path, leaving the payload and idempotency bytes unchanged', () => {
+    const original = restateExecutionActivationRequest(config, token)
+    expect(restateExecutionActivationRequest({ ...config, servicePrefix: '' }, token)).toEqual(original)
+    expect(restateExecutionActivationRequest({ ...config, servicePrefix: 'sleeve-4' }, token)).toEqual({
+      ...original,
+      path: `/restate/send/sleeve-4-BaynExecutionController/${config.controllerKey}/activateDeployment`,
+    })
+  })
+
   test('binds one activation Job to its exact deployment generation and controller', () => {
     const idempotencyKey = restateExecutionActivationIdempotencyKey(config)
     expect(idempotencyKey).toMatch(/^bayn-execution-[0-9a-f]{64}$/)
@@ -222,19 +231,21 @@ describe('native Restate execution activation', () => {
     expect(JSON.stringify(logs)).not.toContain(token)
   })
 
-  test('verifies the active controller plan after the current worker completed a successor pass', () => {
+  test('verifies the active controller plan after its first completed streaming pass', () => {
     expect(Result.getOrThrow(verifyRestateExecutionActivation(config, activeState))).toEqual(activeState)
+    const { nextDueAt: _nextDueAt, ...idleState } = activeState
+    const firstCompletion = {
+      ...idleState,
+      nextSequence: 1,
+      lastCompletion: { ...activeState.lastCompletion, sequence: activeState.initialSequence },
+    }
+    expect(Result.getOrThrow(verifyRestateExecutionActivation(config, firstCompletion))).toEqual(firstCompletion)
     for (const invalid of [
       { ...activeState, active: false },
       { ...activeState, planHash: 'd'.repeat(64) },
       { ...activeState, sourceRevision: 'e'.repeat(40) },
       { ...activeState, lastCompletion: undefined },
       { ...activeState, nextSequence: 1 },
-      {
-        ...activeState,
-        nextSequence: 1,
-        lastCompletion: { ...activeState.lastCompletion, sequence: activeState.initialSequence },
-      },
       { active: true },
     ]) {
       expect(Result.isFailure(verifyRestateExecutionActivation(config, invalid))).toBe(true)

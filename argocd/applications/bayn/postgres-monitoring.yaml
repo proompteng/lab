@@ -137,6 +137,20 @@ data:
             usage: GAUGE
             description: Whether WAL I/O timings are currently collected
   financial-queries: |
+    bayn_native_arrivals:
+      primary: true
+      target_databases: [bayn]
+      query: |
+        SELECT pg_catalog.pg_total_relation_size((
+                 SELECT rel.oid
+                 FROM pg_catalog.pg_class AS rel
+                 JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
+                 WHERE ns.nspname = 'public' AND rel.relname = 'native_arrival_chunks'
+               )) AS total_bytes
+      metrics:
+        - total_bytes:
+            usage: GAUGE
+            description: Retained native arrival heap, TOAST and index bytes; missing relation remains unknown
     bayn_generation_index:
       primary: true
       target_databases: [bayn]
@@ -167,3 +181,48 @@ data:
         - tuples_fetched_total:
             usage: COUNTER
             description: Generation index heap tuples fetched since PostgreSQL statistics reset
+    bayn_table_storage:
+      primary: true
+      target_databases: [bayn]
+      query: |
+        SELECT expected.table_name,
+               COALESCE(pg_catalog.pg_total_relation_size(stats.relid), 0) AS total_bytes,
+               COALESCE(stats.n_live_tup, 0) AS live_tuples,
+               COALESCE(stats.n_dead_tup, 0) AS dead_tuples,
+               COALESCE(stats.n_mod_since_analyze, 0) AS mod_since_analyze,
+               COALESCE(stats.seq_scan, 0) AS seq_scans_total,
+               COALESCE(stats.idx_scan, 0) AS idx_scans_total
+        FROM (
+          VALUES
+            ('autonomous_cycle_shadow_decisions'),
+            ('broker_events'),
+            ('execution_controller_observations'),
+            ('intraday_candidate_observations'),
+            ('jev_evaluation_requests'),
+            ('streaming_snapshot_references')
+        ) AS expected(table_name)
+        LEFT JOIN pg_catalog.pg_stat_user_tables AS stats
+          ON stats.schemaname = 'public' AND stats.relname = expected.table_name
+        ORDER BY expected.table_name
+      metrics:
+        - table_name:
+            usage: LABEL
+            description: Monitored Bayn operational or evidence table name
+        - total_bytes:
+            usage: GAUGE
+            description: Total heap, TOAST, and index bytes for the table
+        - live_tuples:
+            usage: GAUGE
+            description: Estimated live tuples from PostgreSQL planner statistics
+        - dead_tuples:
+            usage: GAUGE
+            description: Estimated dead tuples pending vacuum
+        - mod_since_analyze:
+            usage: GAUGE
+            description: Estimated rows modified since last ANALYZE
+        - seq_scans_total:
+            usage: COUNTER
+            description: Sequential scans since PostgreSQL statistics reset
+        - idx_scans_total:
+            usage: COUNTER
+            description: Index scans since PostgreSQL statistics reset

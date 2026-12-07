@@ -6,6 +6,7 @@ import { contractFailure, type BrokerReadContractFailure } from './failures'
 import {
   AccountConfigurationResponseSchema,
   AccountResponseSchema,
+  AssetBorrowStatus,
   AssetClass,
   AssetResponseSchema,
   FillActivityResponseSchema,
@@ -17,9 +18,12 @@ import {
   MarketCalendarResponseSchema,
   OrderClass,
   OrderResponseSchema,
+  OrderSide,
   OrderType,
   PositionResponseSchema,
   PositionSide,
+  type RetainedAssetResponseSchema,
+  TradeActivitySide,
   TradeActivityType,
   U128_MAX,
   accountConfigurationObservationSchemaVersion,
@@ -260,7 +264,9 @@ export const normalizeAccountResult = (
       buyingPowerMicros,
       accountBlocked: raw.account_blocked,
       tradingBlocked: raw.trading_blocked,
+      ...(raw.transfers_blocked === undefined ? {} : { transfersBlocked: raw.transfers_blocked }),
       tradeSuspendedByUser: raw.trade_suspended_by_user,
+      ...(raw.shorting_enabled === undefined ? {} : { shortingEnabled: raw.shorting_enabled }),
       observedAt,
     }
   })
@@ -277,6 +283,7 @@ export const normalizeAccountConfigurationResult = (
       source: accountConfigurationObservationSource,
       requestHash,
       fractionalTrading: raw.fractional_trading,
+      ...(raw.no_shorting === undefined ? {} : { noShorting: raw.no_shorting }),
     }
     const normalizedResponseHash = yield* hashResult(normalized, 'account configuration response')
     return { ...normalized, observedAt, normalizedResponseHash }
@@ -388,6 +395,18 @@ export const normalizeAssetResult = (
       status: raw.status,
       tradable: raw.tradable,
       fractionable: raw.fractionable,
+      ...(raw.class === AssetClass.UsEquity &&
+      raw.marginable !== undefined &&
+      raw.shortable !== undefined &&
+      raw.borrow_status != null
+        ? {
+            equityShort: {
+              marginable: raw.marginable,
+              shortable: raw.shortable,
+              easyToBorrow: raw.borrow_status === AssetBorrowStatus.EasyToBorrow,
+            },
+          }
+        : {}),
       minimumQuantityAtoms: instrument.minimumQuantityAtoms.toString(),
       quantityIncrementAtoms: instrument.quantityIncrementAtoms.toString(),
       priceIncrementAtoms: instrument.priceIncrementAtoms.toString(),
@@ -396,6 +415,20 @@ export const normalizeAssetResult = (
     const normalizedResponseHash = yield* hashResult(normalized, 'asset response')
     return { ...normalized, observedAt, normalizedResponseHash }
   })
+}
+
+export const normalizeRetainedAssetResult = (
+  raw: typeof RetainedAssetResponseSchema.Type,
+  observedAt: string,
+): Result.Result<AssetObservation, BrokerReadContractFailure> => {
+  const { easy_to_borrow, ...asset } = raw
+  return normalizeAssetResult(
+    asset.borrow_status !== undefined || easy_to_borrow === undefined
+      ? asset
+      : { ...asset, borrow_status: easy_to_borrow ? AssetBorrowStatus.EasyToBorrow : AssetBorrowStatus.HardToBorrow },
+    asset.symbol,
+    observedAt,
+  )
 }
 
 export const normalizeOrderResult = (
@@ -570,7 +603,8 @@ export const normalizeFillActivityResult = (
       leavesQuantityAtoms,
       priceAtoms,
       quantityAtoms,
-      side: raw.side,
+      // Activity sides describe short sales separately; signed position accounting owns opening versus closing.
+      side: raw.side === TradeActivitySide.Buy ? OrderSide.Buy : OrderSide.Sell,
       symbol: raw.symbol,
       transactionTime: raw.transaction_time,
       brokerOrderId: raw.order_id,

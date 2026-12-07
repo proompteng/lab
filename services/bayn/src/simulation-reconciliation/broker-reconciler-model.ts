@@ -1,7 +1,8 @@
 import { Cause, Data, Result, pipe } from 'effect'
 
 import type { BrokerReadError } from '../broker/alpaca/failures'
-import type { Observed } from '../broker/alpaca/model'
+import type { Observed, Order as BrokerOrder, OrderStatus } from '../broker/alpaca/model'
+import type { NativeProtection } from '../execution/contracts'
 import {
   renderBrokerObservationError,
   sourceTimestamp,
@@ -28,11 +29,21 @@ export type { BrokerHistory, Observed, OrderRead, StableBrokerSnapshot } from '.
 export type AccountEventInput = Extract<BrokerEventInput, { readonly _tag: 'Account' }>
 export type OrderEventInput = Extract<BrokerEventInput, { readonly _tag: 'Order' }>
 
+/** The original nested broker read and the immutable intent terms verified during normalization. */
+export interface ReconciledProtectionGroup {
+  readonly intentId: string
+  readonly symbol: string
+  readonly quantityAtoms: string
+  readonly protection: NativeProtection
+  readonly parent: Observed<BrokerOrder>
+}
+
 export interface NormalizedBrokerSnapshot {
   readonly account: AccountEventInput
   readonly cashReportingQuantumMicros: CashReportingQuantum
   readonly positions: PositionSnapshotInput
   readonly orderEvents: readonly OrderEventInput[]
+  readonly protectionGroups: readonly ReconciledProtectionGroup[]
   readonly fillEvents: readonly FillEventInput[]
   readonly fees: readonly Observed<import('../broker/alpaca/model').FeeActivity>[]
 }
@@ -48,6 +59,8 @@ export interface ReconciliationPassResult {
   readonly report: ReconciliationReport
   readonly brokerState: ReconciledBrokerState
   readonly riskContext: ReconciliationRiskContext
+  /** Absent in retained/synthetic passes: active orders remain unavailable for another submission. */
+  readonly protectionGroups?: readonly ReconciledProtectionGroup[]
 }
 
 export type PaginationFailureReason =
@@ -67,6 +80,21 @@ export type SnapshotFailureReason =
   | 'FillActivitiesPending'
   | 'AccountBaselineMissing'
   | 'TradingDayChanged'
+/** First rejected member only. Diagnostic facts never authorize a snapshot. */
+export enum FillActivityRelation {
+  NoMatchingFills = 'NO_MATCHING_FILLS',
+  BelowOrder = 'FILLS_BELOW_ORDER',
+  AboveOrder = 'FILLS_ABOVE_ORDER',
+}
+export enum FillMismatchOrderRole {
+  Order = 'ORDER',
+  Leg = 'LEG',
+}
+export interface FillMismatchDiagnostic {
+  readonly activityRelation: FillActivityRelation
+  readonly orderRole: FillMismatchOrderRole
+  readonly orderStatus: OrderStatus
+}
 export type HistorySnapshotSide = 'before' | 'after'
 export type HistoryHashFailure =
   | { readonly _tag: 'HistoryMaterializationFailed'; readonly cause: unknown }
@@ -82,7 +110,11 @@ export type NormalizationStage = 'order-timestamp' | 'order' | 'fill-ordering' |
 type ReconciliationFailure =
   | { readonly _tag: 'Clock' }
   | { readonly _tag: 'Pagination'; readonly reason: PaginationFailureReason }
-  | { readonly _tag: 'Snapshot'; readonly reason: SnapshotFailureReason }
+  | {
+      readonly _tag: 'Snapshot'
+      readonly reason: SnapshotFailureReason
+      readonly fillMismatch?: FillMismatchDiagnostic
+    }
   | { readonly _tag: 'HistoryHash'; readonly side: HistorySnapshotSide; readonly error: HistoryHashFailure }
   | { readonly _tag: 'Validation'; readonly reason: ValidationFailureReason; readonly detail: string }
   | {

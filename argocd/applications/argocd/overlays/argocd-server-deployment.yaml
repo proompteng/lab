@@ -5,9 +5,28 @@ metadata:
 spec:
   replicas: 1
   template:
+    metadata:
+      annotations:
+        gitops.proompteng.ai/repo-budget-revision: cold-repo-v1
     spec:
       containers:
         - name: argocd-server
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: ARGOCD_SERVER_OTLP_ATTRS
+              valueFrom: null
+              value: k8s.namespace.name:$(POD_NAMESPACE),k8s.pod.name:$(POD_NAME),k8s.pod.uid:$(POD_UID)
           resources:
             requests:
               cpu: "250m"

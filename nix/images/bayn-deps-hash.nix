@@ -1,4 +1,4 @@
 {
-  x86_64-linux = "sha256-tHAI73WKzBqby1sxcc1mCdw6kWVihSAjzCBHRBo++ac=";
-  aarch64-linux = "sha256-ewK9aU9ykyHn/WgmyzDDkMJDdLg9FIuFKTe7QW1/W0I=";
+  x86_64-linux = "sha256-gb4w2zDo6yiTHtLO+x1ZlmlzJbkCONIs4fe22jBefbo=";
+  aarch64-linux = "sha256-h0S+7QqblccbDxV3IaxhjKDo3lTW9nILcBtLmKFnZZE=";
 }

@@ -24,24 +24,6 @@ data:
               summary: Bayn research worker stopped publishing telemetry
               description: Inspect the isolated research worker and database access. Trading execution has no research dependency.
               runbook_url: docs/bayn/jev-optimization.md
-          - alert: BaynPublicInformationStale
-            expr: |
-              (
-                time() - max by (source) (bayn_public_information_last_success_timestamp_seconds{source="SEC_FILINGS"}) > 5400
-                or time() - max by (source) (bayn_public_information_last_success_timestamp_seconds{source="MACRO_CALENDAR"}) > 10800
-                or absent_over_time(bayn_public_information_last_success_timestamp_seconds{source="SEC_FILINGS"}[90m])
-                or absent_over_time(bayn_public_information_last_success_timestamp_seconds{source="MACRO_CALENDAR"}[3h])
-              ) and on() (max(bayn_public_information_enabled) == 1)
-            for: 15m
-            labels:
-              severity: warning
-              service: bayn-research
-              namespace: bayn
-              team: platform
-              component: public-information
-            annotations:
-              summary: Bayn public information research inputs are stale
-              description: Inspect the source-keyed BaynPublicInformation Restate object, its last run, failed URLs, proxy status and object uploads. Trading and protective closures do not depend on these jobs. Last successful artifacts retain their original fetch clocks; missing inputs remain explicit.
           - alert: BaynResearchAttemptsFailing
             expr: sum(increase(bayn_research_attempts{outcome!="COMPLETE"}[15m])) >= 3
             for: 5m
@@ -55,7 +37,26 @@ data:
               description: Join runId, receiptHash and trace_id in bayn-research logs. Check model expiry, invalid streams and signed registration.
               runbook_url: docs/bayn/jev-optimization.md
           - alert: BaynResearchCostCoverageIncomplete
-            expr: max(bayn_research_unpriced_attempts) > 0 or max(bayn_research_ambiguous_attempts) > 0 or max(bayn_research_oldest_pending_expense_seconds) > 300
+            expr: max(bayn_research_unpriced_attempts) > 0
+            for: 10m
+            labels:
+              severity: info
+              team: platform
+              namespace: bayn
+              service: bayn-research
+            annotations:
+              summary: Retained Bayn research attempts lack verified prices
+              description: >-
+                Unpriced retained attempts: {{ with query "max(bayn_research_unpriced_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                ambiguous claims: {{ with query "max(bayn_research_ambiguous_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                oldest pending priced expense: {{ with query "max(bayn_research_oldest_pending_expense_seconds)" }}{{ . | first | value }}{{ else }}unavailable{{ end }} seconds.
+                Unpriced evidence can be historical and is not an expense-projection backlog. Unknown costs prevent a fully costed comparison; inspect immutable run allocation and receipt evidence before any recovery.
+              runbook_url: docs/bayn/jev-optimization.md#research-cost-coverage-triage
+          - alert: BaynResearchCostCoverageDegraded
+            expr: |
+              max(bayn_research_unpriced_attempts) > min_over_time((max(bayn_research_unpriced_attempts))[1h:])
+              or max(bayn_research_ambiguous_attempts) > 0
+              or max(bayn_research_oldest_pending_expense_seconds) > 300
             for: 10m
             labels:
               severity: warning
@@ -63,9 +64,13 @@ data:
               namespace: bayn
               service: bayn-research
             annotations:
-              summary: Bayn research costs lack complete verified coverage
-              description: Inspect retained run and receipt identities, the frozen allocation basis and expense projection. Unknown costs prevent a fully costed comparison.
-              runbook_url: docs/bayn/jev-optimization.md
+              summary: Bayn research cost coverage is deteriorating
+              description: >-
+                Unpriced retained attempts: {{ with query "max(bayn_research_unpriced_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                ambiguous claims: {{ with query "max(bayn_research_ambiguous_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                oldest pending priced expense: {{ with query "max(bayn_research_oldest_pending_expense_seconds)" }}{{ . | first | value }}{{ else }}unavailable{{ end }} seconds.
+                Unpriced attempts increased within the last hour, claims are ambiguous, or priced expenses remain unposted. Inspect the worker and immutable allocation evidence; never substitute a zero price for an unknown cost.
+              runbook_url: docs/bayn/jev-optimization.md#research-cost-coverage-triage
       - name: flamingo.rules
         rules:
           - alert: FlamingoModelUnavailable
@@ -641,6 +646,173 @@ data:
                 AgentRun step pods are active while agents-alloy has no available replicas.
                 Logs can be lost once Job pods terminate.
               runbook_url: docs/runbooks/agents-log-observability.md
+      - name: agents-fleet.rules
+        rules:
+          - alert: AgentsUntouchedBacklogHigh
+            expr: max by (namespace) (agents_agentrun_untouched_backlog{job="agents",service="agents-controllers"}) > 10
+            for: 5m
+            labels:
+              severity: warning
+              team: platform
+              service: agents-controllers
+              notify: email
+            annotations:
+              summary: Agents controller has a sustained untouched backlog
+              description: More than ten AgentRuns in {{ $labels.namespace }} have not been observed by the controller for five minutes.
+              runbook_url: docs/runbooks/agents-log-observability.md#fleet-triage
+          - alert: AgentsRunFailureRateHigh
+            expr: |
+              (
+                sum(increase(agents_agent_run_outcomes_total{job="agents",service="agents-controllers",outcome="Failed"}[30m]))
+                / sum(increase(agents_agent_run_outcomes_total{job="agents",service="agents-controllers",outcome=~"Succeeded|Failed"}[30m]))
+                > 0.20
+              )
+              and
+              (sum(increase(agents_agent_run_outcomes_total{job="agents",service="agents-controllers",outcome=~"Succeeded|Failed"}[30m])) >= 5)
+            for: 5m
+            labels:
+              severity: warning
+              namespace: agents
+              team: platform
+              service: agents-controllers
+              notify: email
+            annotations:
+              summary: Agents run failure rate is elevated
+              description: More than 20% of non-cancelled runs are failing, with at least five completions in the last 30 minutes.
+              runbook_url: docs/runbooks/agents-log-observability.md#fleet-triage
+          - alert: AgentsQuotaNearLimit
+            expr: max by (limit_id) (agents_runner_quota_used_percent{job="agents",service="agents-controllers"}) > 85
+            for: 5m
+            labels:
+              severity: warning
+              namespace: agents
+              team: platform
+              service: agents-controllers
+              notify: email
+            annotations:
+              summary: Agents runner weekly quota is near its limit
+              description: The observed weekly quota for {{ $labels.limit_id }} has exceeded 85% for five minutes.
+              runbook_url: docs/runbooks/agents-log-observability.md#fleet-triage
+          - alert: AgentsControllerReconcileSlow
+            expr: |
+              histogram_quantile(0.95,
+                sum by (namespace, le) (rate(agents_reconcile_duration_ms_bucket{job="agents",service="agents-controllers",kind="agentrun"}[10m]))
+              ) > 5000
+            for: 5m
+            labels:
+              severity: warning
+              team: platform
+              service: agents-controllers
+              notify: email
+            annotations:
+              summary: Agents reconcile latency is elevated
+              description: The 10-minute p95 for AgentRun reconciliation in {{ $labels.namespace }} has exceeded five seconds for five minutes.
+              runbook_url: docs/runbooks/agents-log-observability.md#fleet-triage
+      - name: agents-trajectories.rules
+        rules:
+          - alert: AgentsRunEvictionsHigh
+            expr: sum by (namespace) (increase(agents_agentrun_pod_failures_total{job="agents",service="agents-controllers",reason="Evicted"}[15m])) >= 3
+            labels:
+              severity: warning
+              team: platform
+              service: agents
+              notify: email
+            annotations:
+              summary: AgentRun pod eviction rate is elevated
+              description: At least three AgentRun Job evictions in 15 minutes. Inspect node disk and memory pressure and the runner scratch usage panel.
+              runbook_url: docs/runbooks/agents-log-observability.md#trajectory-triage
+          - alert: AgentsRunnerTelemetryErrorsHigh
+            expr: sum by (namespace) (increase(agents_runner_telemetry_errors_total{job="agents",service="agents-alloy"}[5m])) >= 5
+            labels:
+              severity: warning
+              team: platform
+              service: agents
+              notify: email
+            annotations:
+              summary: AgentRun telemetry error rate is elevated
+              description: At least five structured telemetry errors in five minutes. Inspect runner logs for the failing telemetry dependency or notification.
+              runbook_url: docs/runbooks/agents-log-observability.md#trajectory-triage
+          - alert: AgentsAutoOntologyMcpTimeoutsHigh
+            expr: sum by (namespace) (increase(agents_auto_ontology_mcp_timeouts_total{job="agents",service="agents-alloy"}[10m])) >= 3
+            labels:
+              severity: warning
+              team: platform
+              service: agents
+              notify: email
+            annotations:
+              summary: Agents Auto Ontology MCP requests are timing out
+              description: At least three upstream question calls exceeded their deadline in ten minutes. Check gateway call logs and the frontend, model and embedding services.
+              runbook_url: docs/runbooks/agents-log-observability.md#trajectory-triage
+      - name: agents-auto-ontology.rules
+        rules:
+          - alert: AgentsServiceHealthProbeFailed
+            expr: max by (namespace, service) (probe_success{job=~"integrations/blackbox/agents-health/.+"}) == 0
+            for: 5m
+            labels:
+              severity: warning
+              team: platform
+              notify: email
+            annotations:
+              summary: Health probe failed for {{ $labels.namespace }}/{{ $labels.service }}
+              description: The in-cluster HTTP health probe has failed for five minutes. Check the Service's EndpointSlices, pod readiness and network policy.
+              runbook_url: argocd/applications/observability/README.md#agents-and-auto-ontology-http-probes
+          - alert: AgentsAutoOntologyMcpGatewayUnavailable
+            expr: |
+              max by (namespace, deployment) (
+                kube_deployment_status_replicas_available{job="kube-state-metrics",namespace="agents",deployment="agents-auto-ontology-mcp-gateway"}
+              ) == 0
+            for: 5m
+            labels:
+              severity: warning
+              team: platform
+              service: agents
+              notify: email
+            annotations:
+              summary: Agents Auto Ontology MCP gateway has no available replicas
+              description: The gateway has had zero available replicas for five minutes. Inspect the Deployment, pod events and gateway logs.
+              runbook_url: docs/agents/ontology/README.md#nightly-sync-and-alerts
+          - alert: AgentsAutoOntologySyncFailed
+            expr: |
+              max by (namespace) (
+                kube_job_created{job="kube-state-metrics",namespace="agents"}
+                and on (namespace, job_name)
+                (kube_job_failed{job="kube-state-metrics",namespace="agents",condition="true"} == 1)
+                and on (namespace, job_name)
+                kube_job_owner{job="kube-state-metrics",namespace="agents",owner_kind="CronJob",owner_name="auto-ontology-sync",owner_is_controller="true"}
+              ) > scalar(
+                max(kube_cronjob_status_last_successful_time{job="kube-state-metrics",namespace="agents",cronjob="auto-ontology-sync"})
+                or vector(0)
+              )
+            labels:
+              severity: warning
+              team: platform
+              service: agents
+              notify: email
+              cronjob: auto-ontology-sync
+            annotations:
+              summary: Agents Auto Ontology catalog sync failed
+              description: An owned Job reached terminal failure and has not been followed by a successful sync. Inspect the Job condition and pod logs.
+              runbook_url: docs/agents/ontology/README.md#nightly-sync-and-alerts
+          - alert: AgentsAutoOntologySyncStale
+            expr: |
+              time() - (
+                max by (namespace, cronjob) (
+                  kube_cronjob_status_last_successful_time{job="kube-state-metrics",namespace="agents",cronjob="auto-ontology-sync"} > 0
+                )
+                or on (namespace, cronjob)
+                max by (namespace, cronjob) (
+                  kube_cronjob_created{job="kube-state-metrics",namespace="agents",cronjob="auto-ontology-sync"}
+                )
+              ) >= 129600
+            labels:
+              severity: warning
+              team: platform
+              service: agents
+              notify: email
+            annotations:
+              summary: Agents Auto Ontology catalog sync is stale
+              description: No successful sync has been observed for 36 hours since the last success or CronJob creation. Inspect the schedule, Jobs and pod logs.
+              runbook_url: docs/agents/ontology/README.md#nightly-sync-and-alerts
       - name: mimir-ingestion.rules
         rules:
           - alert: MimirSeriesCapacityHigh
@@ -741,9 +913,12 @@ data:
               service: ci-observability
               notify: email
             annotations:
-              summary: An individual image build has exceeded twenty minutes
-              description: "{{ $labels.workflow }} on {{ $labels.architecture }} is still running after twenty minutes. Inspect the job while it is active; this alert does not require a median regression."
+              summary: An image job has exceeded twenty minutes
+              description: >-
+                {{ $labels.workflow }} on {{ $labels.architecture }} is still running after twenty minutes.
+                Oldest active phases: {{ range query (printf "max by (phase) (ci_job_current_phase_age_seconds{workflow=%q,architecture=%q,runner_pool=%q,job_family=%q,job_role=%q,event=%q})" $labels.workflow $labels.architecture $labels.runner_pool $labels.job_family $labels.job_role $labels.event) | sortByLabel "phase" }}{{ .Labels.phase }}={{ .Value | printf "%.0f" }}s; {{ else }}unavailable; {{ end }}Build, cache upload, artifact upload and GitHub finalization all count toward job age. Inspect the active job; this alert does not require a median regression.
               dashboard_url: https://grafana.ide-newton.ts.net/d/ci-build-performance
+              runbook_url: argocd/applications/observability/ci/README.md
           - alert: CiObservabilityUnavailable
             expr: |
               absent(up{job="ci-observability"}) or up{job="ci-observability"} == 0
@@ -752,7 +927,6 @@ data:
               severity: warning
               team: platform
               service: ci-observability
-              notify: email
             annotations:
               summary: CI observability metrics are unavailable
               description: Alloy cannot scrape the central CI collector. Existing build runners are independent of this collector.
@@ -766,7 +940,6 @@ data:
               severity: warning
               team: platform
               service: ci-observability
-              notify: email
             annotations:
               summary: CI timing collection is stale
               description: No successful GitHub poll has completed for at least five minutes. Check API authorization, rate-limit headroom and collector logs.
@@ -779,7 +952,6 @@ data:
               severity: warning
               team: platform
               service: ci-observability
-              notify: email
             annotations:
               summary: CI historical rerun discovery is stale
               description: Historical run-index discovery has made no progress for 15 minutes. Check API errors, rate-limit headroom and collector logs.
@@ -792,7 +964,6 @@ data:
               severity: warning
               team: platform
               service: ci-observability
-              notify: email
             annotations:
               summary: New build attempts are waiting for telemetry collection
               description: A newly completed attempt has waited at least five minutes for collection. Historical bootstrap samples are excluded from this gate.
@@ -805,7 +976,6 @@ data:
               severity: warning
               team: platform
               service: ci-observability
-              notify: email
             annotations:
               summary: CI build records are not reaching Loki
               description: A durable build record has waited at least ten minutes for Loki acknowledgement. Metrics remain independent of the record outbox.
@@ -818,7 +988,6 @@ data:
               severity: warning
               team: platform
               service: ci-observability
-              notify: email
             annotations:
               summary: CI records need delivery recovery
               description: Expired or permanently rejected records are retained in SQLite loki_rejections. Newer records continue shipping. Inspect and recover these records without clearing their evidence.
@@ -914,6 +1083,38 @@ data:
               description: |
                 Requested CPU on the arm64 runner node is above 90% of allocatable CPU for 15 minutes.
                 ARC arm64 runner scale-out may be blocked even if live CPU usage is low.
+      - name: flannel-cbr0-ipam.rules
+        interval: 30s
+        rules:
+          - alert: FlannelCbr0IPAMCapacityHigh
+            # Both target nodes have /23s: 512 addresses minus network, gateway and broadcast.
+            expr: |
+              max by (node) (kubelet_running_pods{job="kubelet",node=~"turin|talos-192-168-1-85"}) / 509 >= 0.8
+            for: 5m
+            labels:
+              severity: warning
+              notify: email
+              team: platform
+              service: flannel-cbr0
+            annotations:
+              summary: Flannel cbr0 address pressure on {{ $labels.node }}
+              description: Running pod sandboxes are at least 80% of usable PodCIDR capacity. Check actual cbr0 leases for IPAM pressure.
+              runbook_url: docs/runbooks/turin-cni-ipam-exhaustion.md
+          - alert: FlannelCbr0SandboxFailures
+            # Kubelet increments this counter in the FailedCreatePodSandBox event path.
+            expr: |
+              max by (node) (
+                increase(kubelet_started_pods_errors_total{job="kubelet",node=~"turin|talos-192-168-1-85"}[5m])
+              ) >= 5
+            labels:
+              severity: critical
+              notify: email
+              team: platform
+              service: flannel-cbr0
+            annotations:
+              summary: Pod sandbox creation failures on {{ $labels.node }}
+              description: At least five sandbox creation failures are estimated in five minutes. Confirm IPAM exhaustion in FailedCreatePodSandBox events before touching leases.
+              runbook_url: docs/runbooks/turin-cni-ipam-exhaustion.md
       - name: torghut-storage-baseline.rules
         interval: 30s
         rules:
@@ -1246,8 +1447,8 @@ data:
               summary: Ceph cluster reports HEALTH_WARN
               description: >-
                 Ceph has reported HEALTH_WARN continuously for ten minutes with a cause beyond scrub debt, or health-detail telemetry is unavailable.
-                Active checks: {{ range query (printf "ceph_health_detail{job=%q,instance=%q} > 0" $labels.job $labels.instance) | sortByLabel "name" }}{{ .Labels.name }}; {{ else }}detail unavailable; {{ end }}Inspect ceph health detail. Scrub-only debt has its own CephScrubDebt incident.
-              runbook_url: docs/torghut/storage-write-pressure-remediation-design.md
+                Active checks: {{ range query (printf "ceph_health_detail{job=%q,instance=%q} > 0" $labels.job $labels.instance) | sortByLabel "name" }}{{ .Labels.name }}; {{ else }}detail unavailable; {{ end }}Inspect ceph health detail. Scrub-only debt has its own CephScrubDebt incident. BLUESTORE_SLOW_OP_ALERT can retain a past event for bluestore_slow_ops_warn_lifetime; inspect OSD event times and current client latency before changing storage.
+              runbook_url: docs/runbooks/ceph-performance-telemetry.md#investigate-retained-bluestore-slow-operation-warnings
           - alert: CephClusterHealthError
             expr: ceph_health_status{job="ceph-storage"} >= 2
             for: 5m
@@ -1475,73 +1676,69 @@ data:
         rules:
           - alert: TorghutWSForwarderDown
             expr: |
-              up{
-                job="torghut",
-                namespace="torghut",
-                service="torghut-ws"
-              } == 0
+              (
+                max by (job, namespace, service) (
+                  up{job="torghut",namespace="bayn",service="torghut-ws"}
+                ) == 0
+                or absent(up{job="torghut",namespace="bayn",service="torghut-ws"})
+              )
+              and on()
+              (max(kube_deployment_spec_replicas{namespace="bayn",deployment="torghut-ws"}) > 0)
             for: 5m
             labels:
               severity: critical
+              team: trading
+              notify: email
             annotations:
               summary: Torghut WS forwarder is down
               description: |
-                torghut-ws is not being scraped (up=0) for 5 minutes. Market data will not flow into Kafka, and TA will stall.
+                The enabled torghut-ws deployment has no reachable metrics target for 5 minutes. Inspect the pod, metrics discovery and market-data flow into Kafka.
               runbook_url: docs/torghut/design-system/v1/operations-ws-connection-limit-and-auth.md
           - alert: TorghutWSForwarderNotReady
             expr: |
-              torghut_ws_readyz_status{
-                namespace="torghut",
-                service="torghut-ws"
-              } == 0
+              max by (job, namespace, service) (
+                (
+                  torghut_ws_readyz_status{job="torghut",namespace="bayn",service="torghut-ws"}
+                  or on (job, namespace, service, instance)
+                  0 * up{job="torghut",namespace="bayn",service="torghut-ws"}
+                )
+                and on (job, namespace, service, instance)
+                (up{job="torghut",namespace="bayn",service="torghut-ws"} == 1)
+              ) == 0
+              and on()
+              (max(kube_deployment_spec_replicas{namespace="bayn",deployment="torghut-ws"}) > 0)
             for: 2m
             labels:
               severity: critical
+              team: trading
+              notify: email
             annotations:
               summary: Torghut WS forwarder not ready
               description: |
-                torghut-ws /readyz is failing for 2 minutes (Alpaca/Kafka gates not healthy).
+                No reachable torghut-ws target reports healthy readiness for 2 minutes while the deployment is enabled. Inspect /readyz Alpaca, Kafka and market-data-channel gates. Missing readiness telemetry also fails this check; it runs overnight for crypto feeds.
               runbook_url: docs/torghut/design-system/v1/operations-ws-connection-limit-and-auth.md
-          - alert: TorghutWSRestartsOrOOM
+          - alert: TorghutWSContainerRestarts
             expr: |
-              (
-                sum(
-                  increase(
-                    kube_pod_container_status_restarts_total{
-                      namespace="torghut",
-                      pod=~"torghut-ws-.*",
-                      container="torghut-ws"
-                    }[10m]
-                  )
-                ) > 0
-              )
-              or
-              (
-                max(
-                  max_over_time(
-                    kube_pod_container_status_last_terminated_reason{
-                      namespace="torghut",
-                      pod=~"torghut-ws-.*",
-                      container="torghut-ws",
-                      reason="OOMKilled"
-                    }[10m]
-                  )
-                ) >= 1
-              )
+              sum by (namespace) (
+                increase(kube_pod_container_status_restarts_total{
+                  namespace="bayn",pod=~"torghut-ws-.*",container="torghut-ws"
+                }[10m])
+              ) > 0
             for: 1m
             labels:
-              severity: critical
+              severity: warning
+              team: trading
+              service: torghut-ws
             annotations:
-              summary: Torghut WS container restarted or OOMKilled
+              summary: Torghut WS container restarted recently
               description: |
-                torghut-ws restarted in the last 10 minutes or terminated with OOMKilled.
-                Inspect /readyz gates, recent ws logs, and JVM heap settings before market-hour impact grows.
+                torghut-ws restarted in the last 10 minutes. Inspect the termination reason, recent logs and JVM heap settings. Sustained unavailability and failed readiness have separate critical email alerts.
               runbook_url: docs/torghut/design-system/v1/operations-ws-connection-limit-and-auth.md
           - alert: TorghutWSDesiredSymbolsFetchFailing
             expr: |
               max_over_time(
                 torghut_ws_desired_symbols_fetch_degraded{
-                  namespace="torghut",
+                  namespace="bayn",
                   service="torghut-ws"
                 }[15m]
               ) >= 1
@@ -1565,7 +1762,7 @@ data:
             expr: |
               rate(
                 torghut_ws_kafka_send_errors_total{
-                  namespace="torghut",
+                  namespace="bayn",
                   service="torghut-ws"
                 }[5m]
               ) > 0
@@ -1581,7 +1778,7 @@ data:
                 sum(
                   rate(
                     torghut_ws_kafka_send_latency_seconds_count{
-                      namespace="torghut",
+                      namespace="bayn",
                       service="torghut-ws"
                     }[5m]
                   )
@@ -1594,9 +1791,17 @@ data:
                 * (hour(vector(time())) >= 14)
                 * (hour(vector(time())) < 21)
               )
+              and on()
+              (max(torghut_ws_readyz_status{namespace="bayn",service="torghut-ws"}
+                and on (job, namespace, service, instance)
+                (up{job="torghut",namespace="bayn",service="torghut-ws"} == 1)) == 1)
             for: 8m
             labels:
               severity: critical
+              team: trading
+              namespace: bayn
+              service: torghut-ws
+              notify: email
             annotations:
               summary: Torghut WS is not publishing Kafka records (market hours)
               description: |
@@ -1604,6 +1809,41 @@ data:
 
                 This usually means the Alpaca WS isn't receiving events or subscriptions are broken.
               runbook_url: docs/torghut/design-system/v1/operations-ws-connection-limit-and-auth.md
+      - name: registry.rules
+        rules:
+          - alert: RegistryCleanupMissed
+            expr: |
+              (
+                max by (namespace, cronjob) (
+                  kube_cronjob_status_last_schedule_time{namespace="registry",cronjob="registry-cleanup"}
+                )
+                > on (namespace, cronjob)
+                (
+                  max by (namespace, cronjob) (
+                    kube_cronjob_status_last_successful_time{namespace="registry",cronjob="registry-cleanup"}
+                  )
+                  or on (namespace, cronjob)
+                  0 * max by (namespace, cronjob) (
+                    kube_cronjob_created{namespace="registry",cronjob="registry-cleanup"}
+                  )
+                )
+              )
+              and on (namespace, cronjob)
+              (
+                time() - max by (namespace, cronjob) (
+                  kube_cronjob_status_last_schedule_time{namespace="registry",cronjob="registry-cleanup"}
+                ) > 7200
+              )
+            for: 5m
+            labels:
+              severity: warning
+              team: platform
+              service: registry
+              notify: email
+            annotations:
+              summary: Registry cleanup missed its deadline
+              description: The latest scheduled registry cleanup has no subsequent successful run after its two-hour deadline. Inspect the cleanup Job and write gate before recovery. A successful CronJob-owned recovery clears this alert; retained failed Jobs do not keep it firing.
+              runbook_url: docs/registry/manual-garbage-collection.md
       - name: torghut-ta.rules
         rules:
           - alert: TorghutSignalPipelineMetricsDown
@@ -3269,6 +3509,98 @@ data:
             annotations:
               summary: Restate Operator is waiting for a required CRD
               description: At least one operator controller has been unable to discover its required CRD for five minutes.
+      - name: bayn-database-backup.rules
+        interval: 1m
+        rules:
+          - alert: BaynDatabaseBackupStale
+            expr: |
+              time() - max(kube_cnpg_backup_stopped_at{namespace="bayn",cluster="bayn-db",phase="completed"}) > 129600
+              or max(absent(kube_cnpg_backup_stopped_at{namespace="bayn",cluster="bayn-db",phase="completed"}))
+            for: 5m
+            labels:
+              severity: critical
+              team: trading
+              namespace: bayn
+              service: bayn-db
+              notify: email
+            annotations:
+              summary: Bayn has no recent completed database backup
+              description: No completed bayn-db backup observation is newer than thirty-six hours, or completion telemetry is missing. Check the daily ScheduledBackup, Barman plugin, object store, WAL archive and metric collection. A running or failed backup does not establish completion; a completed backup still requires an independent restore proof.
+              runbook_url: docs/bayn/cnpg-backup-restore.md
+      - name: bayn-broker-feed.rules
+        interval: 15s
+        rules:
+          - alert: BaynBrokerFeedUnavailable
+            expr: |
+              max(dorvud_broker_feed_ready{job="bayn-broker-stream",namespace="bayn",service="bayn-broker-feed"}) < 1
+              or absent(dorvud_broker_feed_ready{job="bayn-broker-stream",namespace="bayn",service="bayn-broker-feed"})
+            for: 1m
+            labels:
+              severity: critical
+              team: trading
+              service: bayn-broker-feed
+              notify: email
+            annotations:
+              summary: Bayn has no verified broker event connection
+              description: The single PAPER broker connection owner has been unready or missing for one minute. Order and fill lifecycle events are no longer reaching the durable source ledger; canonical snapshot recovery remains the safety path.
+              runbook_url: argocd/applications/bayn/README.md
+          - alert: BaynBrokerSourceProjectionFallbackHigh
+            expr: |
+              sum(increase(bayn_broker_source_projection_total{namespace="bayn",service="bayn-execution-controller",outcome="reconcile_required"}[15m])) >= 5
+              and
+              (
+                sum(increase(bayn_broker_source_projection_total{namespace="bayn",service="bayn-execution-controller",outcome="reconcile_required"}[15m]))
+                /
+                sum(increase(bayn_broker_source_projection_total{namespace="bayn",service="bayn-execution-controller"}[15m]))
+              ) > 0.25
+            for: 5m
+            labels:
+              severity: warning
+              team: trading
+              service: bayn-execution-controller
+              notify: email
+            annotations:
+              summary: Bayn broker events are falling back to snapshot reconciliation
+              description: At least five source events and more than 25 percent of projected broker events required canonical reconciliation in fifteen minutes. Group bayn_broker_source_projection_total by reason before changing the fail-closed gate.
+              runbook_url: docs/bayn/durable-broker-event-architecture.md
+          - alert: BaynBrokerSourceProjectionLatencyHigh
+            expr: |
+              histogram_quantile(0.95,
+                sum by (le) (
+                  rate(bayn_broker_source_projection_lag_seconds_bucket{namespace="bayn",service="bayn-execution-controller"}[10m])
+                )
+              ) > 1
+              and on()
+              sum(increase(bayn_broker_source_projection_lag_seconds_count{namespace="bayn",service="bayn-execution-controller"}[10m])) >= 10
+            for: 5m
+            labels:
+              severity: warning
+              team: trading
+              service: bayn-execution-controller
+              notify: email
+            annotations:
+              summary: Bayn durable broker projection is slower than one second
+              description: Source-to-projection p95 exceeded one second with at least ten completed source events. Inspect the Restate projector queue and PostgreSQL writer fence; financial posting remains on canonical reconciliation.
+              runbook_url: docs/bayn/durable-broker-event-architecture.md
+          - alert: BaynBrokerSourceProjectionStalled
+            expr: |
+              (
+                max(bayn_broker_source_projection_pending{namespace="bayn",service="bayn-execution-controller"}) > 0
+                and
+                max(bayn_broker_source_projection_oldest_pending_seconds{namespace="bayn",service="bayn-execution-controller"}) > 5
+              )
+              or max(bayn_broker_source_projection_observation_success{namespace="bayn",service="bayn-execution-controller"}) < 1
+              or absent(bayn_broker_source_projection_observation_success{namespace="bayn",service="bayn-execution-controller"})
+            for: 1m
+            labels:
+              severity: critical
+              team: trading
+              service: bayn-execution-controller
+              notify: email
+            annotations:
+              summary: Bayn broker source projection is stalled
+              description: At least one durable broker source event from any retained revision has lacked a terminal projection receipt for more than five seconds, or PostgreSQL backlog observation itself is failing or absent. This covers a stalled first event and a retired-revision backlog, which current-revision completion histograms cannot observe.
+              runbook_url: docs/bayn/durable-broker-event-architecture.md
       - name: bayn-cycle-operations.rules
         interval: 15s
         rules:
@@ -3457,12 +3789,26 @@ data:
                 (
                   time()
                   -
-                  max by (job, namespace, service) (
-                    bayn_execution_controller_next_due_timestamp_seconds{
-                      job="bayn",
-                      namespace="bayn",
-                      service="bayn"
-                    }
+                  (
+                    (
+                      max by (job, namespace, service) (
+                        bayn_execution_controller_next_due_timestamp_seconds{
+                          job="bayn",
+                          namespace="bayn",
+                          service="bayn"
+                        }
+                      ) > 0
+                    )
+                    or on(job, namespace, service)
+                    (
+                      max by (job, namespace, service) (
+                        bayn_execution_controller_last_completion_timestamp_seconds{
+                          job="bayn",
+                          namespace="bayn",
+                          service="bayn"
+                        }
+                      ) > 0
+                    )
                   )
                 )
                 >
@@ -3482,7 +3828,7 @@ data:
               notify: email
             annotations:
               summary: Bayn durable execution controller is overdue
-              description: The active Restate execution controller has remained past its durable next-due time longer than Bayn's configured stall threshold for one minute.
+              description: The active Restate execution controller has remained past its durable next-due time, or its last completion when no next-due time is recorded, longer than Bayn's configured stall threshold for one minute.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynExecutionWindowUnready
             expr: |
@@ -3545,6 +3891,14 @@ data:
                   )
                 ) == 0
               )
+              or on(job, namespace, service)
+              max by (job, namespace, service) (
+                (bayn_capital_activation_state{job="bayn",namespace="bayn",service="bayn",state="realized"} == 1)
+                and on(job, namespace, service, instance)
+                (time() >= bayn_execution_missing_cycle_alert_start_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"})
+                and on(job, namespace, service, instance)
+                (time() < bayn_execution_missing_cycle_cutoff_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"})
+              )
             for: 1m
             keep_firing_for: 5m
             labels:
@@ -3554,7 +3908,7 @@ data:
               notify: email
             annotations:
               summary: Bayn execution session is not ready in its submission window
-              description: A realized unbound execution session is within ten minutes of submission open or inside its submission window, but its durable prerequisites or evaluation path are unavailable. Input-window failures and decision lag use their dedicated alerts.
+              description: A realized execution session has unavailable prerequisites, missed its first cycle, or cannot evaluate its active cycle. Input-window failures and decision lag use their dedicated alerts.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynInputWindowUnavailable
             expr: |
@@ -3693,6 +4047,16 @@ data:
                     condition="failed"
                   } == 0
                 )
+                unless on(job, namespace, service, instance)
+                (
+                  (bayn_cycle_reason{job="bayn",namespace="bayn",service="bayn",reason="cash_fees_pending"} == 1)
+                  and on(job, namespace, service, instance)
+                  (
+                    (time() - bayn_runtime_projection_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"} < 90)
+                    and
+                    (time() - bayn_runtime_projection_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"} >= -5)
+                  )
+                )
               )
             for: 1m
             keep_firing_for: 5m
@@ -3706,6 +4070,50 @@ data:
               description: |
                 Bayn readiness is blocked by a required dependency, autonomous-loop,
                 or broker-read/account-binding failure.
+              runbook_url: docs/runbooks/bayn-cycle-operations.md
+          - alert: BaynRepeatedEntryExpiry
+            expr: |
+              max by (job, namespace, service) (
+                (
+                  min_over_time(bayn_cycle_terminal_reason{
+                    job="bayn", namespace="bayn", service="bayn",
+                    reason="blocked_unused_entry_expired"
+                  }[10m]) == 1
+                )
+                and on(job, namespace, service, instance)
+                (
+                  changes(bayn_cycle_last_terminal_timestamp_seconds{
+                    job="bayn", namespace="bayn", service="bayn"
+                  }[10m]) >= 5
+                )
+                and on(job, namespace, service, instance)
+                (bayn_cycle_observation_available{job="bayn", namespace="bayn", service="bayn"} == 1)
+                and on(job, namespace, service, instance)
+                (up{job="bayn", namespace="bayn", service="bayn"} == 1)
+                and on(job, namespace, service, instance)
+                (bayn_cycle_submission_open_timestamp_seconds{job="bayn", namespace="bayn", service="bayn"} <= time())
+                and on(job, namespace, service, instance)
+                (bayn_cycle_submission_cutoff_timestamp_seconds{job="bayn", namespace="bayn", service="bayn"} > time())
+                and on(job, namespace, service, instance)
+                (time() - bayn_runtime_projection_timestamp_seconds{job="bayn", namespace="bayn", service="bayn"} < 90)
+                and on(job, namespace, service, instance)
+                (time() - bayn_runtime_projection_timestamp_seconds{job="bayn", namespace="bayn", service="bayn"} >= -5)
+              )
+            for: 1m
+            labels:
+              severity: warning
+              team: trading
+              service: bayn
+              notify: email
+            annotations:
+              summary: Bayn entry attempts repeatedly expire without a sampled successful outcome
+              description: |
+                During the current submission window, one freshly observed replica has at least five changes
+                to its latest terminal-cycle timestamp in ten minutes while every sampled terminal reason
+                remains BLOCKED_UNUSED_ENTRY_EXPIRED. Instantaneous readiness or a newly ACTIVE cycle does
+                not clear this signal. These are sampled transitions, not exact missed-trade counts or proof
+                of profitable opportunities. Inspect original input, inference, admission and submission
+                deadlines and source revisions. Missing telemetry is unknown, not a successful outcome.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynCycleStalled
             expr: |
@@ -3754,6 +4162,54 @@ data:
                 Firing is retained for 5 minutes after the condition clears; notification
                 time is not incident onset or duration. Follow the runbook to verify recovery.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
+      - name: bayn-multi-sleeve.rules
+        interval: 30s
+        rules:
+          # The outer cycle pass can succeed after recording a failed preflight or a close wait.
+          # Inspect the inner stages too, but don't add nested failures together in the alert.
+          - record: bayn:execution_controller_stage_errors:increase3m
+            expr: |
+              sum by (namespace, service, stage) (
+                increase(bayn_operation_duration_seconds_count{
+                  namespace="bayn",service="bayn-execution-controller",outcome=~"failed|interrupted",
+                  stage=~"bayn[.]execution[.]cycle-pass|bayn[.]reconciliation[.](broker-snapshot|persist)"
+                }[3m])
+                or
+                increase(bayn_operation_duration_seconds_count{
+                  namespace="bayn",service="bayn-execution-controller",outcome=~"failed|interrupted",
+                  stage="bayn.market-data.snapshot",operation="LIQUIDATION"
+                }[3m])
+              )
+          - alert: BaynExecutionControllerErrorBurst
+            expr: max by (namespace, service) (bayn:execution_controller_stage_errors:increase3m) >= 4
+            for: 1m
+            labels:
+              severity: critical
+              team: trading
+              notify: email
+            annotations:
+              summary: Bayn execution controller is repeatedly failing a stage
+              description: A cycle pass, broker reconciliation stage, or liquidation snapshot read recorded an estimated four or more failures or interruptions per three minutes for one minute. Compare the stage rates, controller observations and corresponding worker logs before intervening.
+              runbook_url: docs/runbooks/bayn-cycle-operations.md
+              dashboard_url: https://grafana.ide-newton.ts.net/d/bayn-multi-sleeve-operations
+          - alert: AutoOntologyDeploymentUnavailable
+            expr: |
+              max by (namespace, deployment) (
+                kube_deployment_status_replicas_available{job="kube-state-metrics",namespace="auto-ontology"}
+              ) < on (namespace, deployment)
+              max by (namespace, deployment) (
+                kube_deployment_spec_replicas{job="kube-state-metrics",namespace="auto-ontology"} > 0
+              )
+            for: 5m
+            labels:
+              severity: warning
+              advisory: "true"
+              team: platform
+              service: auto-ontology
+            annotations:
+              summary: Auto Ontology deployment {{ $labels.deployment }} is below its replica target
+              description: Available replicas have remained below the desired count for five minutes. This advisory signals degraded collective knowledge availability, not a trading-critical outage or execution gate.
+              dashboard_url: https://grafana.ide-newton.ts.net/d/bayn-multi-sleeve-operations
       - name: kafka-critical-service.rules
         rules:
           - alert: KafkaBrokerUnavailable
@@ -3893,8 +4349,9 @@ data:
             expr: |
               kube_deployment_status_replicas_available{
                 namespace="torghut",
-                deployment=~"torghut-ws|torghut-ws-options|torghut-ta|torghut-options-ta|torghut-options-catalog|torghut-options-enricher"
+                deployment=~"torghut-ws-options|torghut-ta|torghut-options-ta|torghut-options-catalog|torghut-options-enricher"
               } < 1
+              or kube_deployment_status_replicas_available{namespace="bayn",deployment="torghut-ws"} < 1
             for: 10m
             labels:
               severity: critical
@@ -3965,7 +4422,7 @@ data:
               description: '{{ $labels.name }} has not reached its committed desired state for fifteen minutes. Compare its exact Kargo revision with Argo and the live workload.'
               runbook_url: docs/release-automation.md
           - alert: PlatformPromotionFailed
-            expr: kube_kargo_stage_last_promotion_info{namespace="lab-delivery",stage=~"ofz|relay|tengri|proompteng|opencode",phase=~"Failed|Errored"} == 1
+            expr: kube_kargo_stage_last_promotion_info{namespace=~"ofz-release|relay-release|opencode-release",stage=~"ofz|relay|tengri|proompteng|opencode",phase=~"Failed|Errored"} == 1
             for: 5m
             labels:
               severity: critical
@@ -3977,7 +4434,7 @@ data:
               description: The last {{ $labels.stage }} promotion {{ $labels.phase }}. Inspect its selected Freight, failed step and exact source receipt; retain the previous deployed image.
               runbook_url: docs/release-automation.md
           - alert: PlatformPromotionStalled
-            expr: time() - kube_kargo_stage_current_promotion_started_at{namespace="lab-delivery",stage=~"ofz|relay|tengri|proompteng|opencode"} > 1800
+            expr: time() - kube_kargo_stage_current_promotion_started_at{namespace=~"ofz-release|relay-release|opencode-release",stage=~"ofz|relay|tengri|proompteng|opencode"} > 1800
             for: 5m
             labels:
               severity: warning
@@ -3990,11 +4447,11 @@ data:
               runbook_url: docs/release-automation.md
           - alert: PlatformPromotionTelemetryMissing
             expr: |
-              absent(kube_kargo_stage_last_promotion_info{namespace="lab-delivery",stage="ofz"})
-              or absent(kube_kargo_stage_last_promotion_info{namespace="lab-delivery",stage="relay"})
-              or absent(kube_kargo_stage_last_promotion_info{namespace="lab-delivery",stage="tengri"})
-              or absent(kube_kargo_stage_last_promotion_info{namespace="lab-delivery",stage="proompteng"})
-              or absent(kube_kargo_stage_last_promotion_info{namespace="lab-delivery",stage="opencode"})
+              absent(kube_kargo_stage_last_promotion_info{namespace="ofz-release",stage="ofz"})
+              or absent(kube_kargo_stage_last_promotion_info{namespace="relay-release",stage="relay"})
+              or absent(kube_kargo_stage_last_promotion_info{namespace="ofz-release",stage="tengri"})
+              or absent(kube_kargo_stage_last_promotion_info{namespace="ofz-release",stage="proompteng"})
+              or absent(kube_kargo_stage_last_promotion_info{namespace="opencode-release",stage="opencode"})
             for: 10m
             labels:
               severity: warning

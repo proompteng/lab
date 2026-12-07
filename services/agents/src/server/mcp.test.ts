@@ -35,6 +35,9 @@ const makeService = (): { service: MemoryNotesMcpService; saved: AgentsMemoryNot
           tags: tags ?? [],
           metadata: metadata ?? {},
           createdAt: new Date().toISOString(),
+          retiredAt: null,
+          retirementReason: null,
+          replacementId: null,
         }
         saved.push(record)
         return record
@@ -181,6 +184,8 @@ describe('Agents MCP handler', () => {
         'get_agent_run',
         'list_agent_run_resources',
         'get_agent_run_logs',
+        'inspect_agent_run',
+        'steer_agent_run',
         'list_agent_run_terminal_events',
         'ack_agent_run_terminal_event',
         'rerun_agent_run',
@@ -190,6 +195,16 @@ describe('Agents MCP handler', () => {
     expect(createTool?.description).toContain('secretBindingRef')
     expect(createTool?.description).toContain('payload.parameters.repository')
     expect(createTool?.inputSchema?.properties?.secretBindingRef).toBeDefined()
+  })
+
+  it('does not borrow control-plane credentials for steering MCP calls', async () => {
+    const { service } = makeService()
+    const call = (name: string, args: Record<string, unknown>) =>
+      post(service, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: args } })
+    const read = await call('inspect_agent_run', { name: 'example' })
+    expect(read.json?.error).toMatchObject({ code: -32000, data: { status: 401 } })
+    const steer = await call('steer_agent_run', { name: 'example', mode: 'interrupt', message: '   ' })
+    expect(steer.json?.error).toMatchObject({ code: -32602 })
   })
 
   it('supports resources/list + resources/templates/list', async () => {
@@ -279,7 +294,7 @@ describe('Agents MCP handler', () => {
           arguments: {
             deliveryId: 'delivery-1',
             payload: {
-              agentRef: { name: 'codex-spark-agent' },
+              agentRef: { name: 'codex-agent' },
               runtime: { type: 'workflow' },
               goal: { objective: 'prove mcp AgentRun creation' },
             },
@@ -295,7 +310,7 @@ describe('Agents MCP handler', () => {
       {
         deliveryId: 'delivery-1',
         payload: {
-          agentRef: { name: 'codex-spark-agent' },
+          agentRef: { name: 'codex-agent' },
           runtime: { type: 'workflow' },
           goal: { objective: 'prove mcp AgentRun creation' },
         },

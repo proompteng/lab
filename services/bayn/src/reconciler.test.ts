@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
-import { Cause, Deferred, Effect, Exit, Fiber, HashSet, Result, Schema } from 'effect'
+import { Cause, Deferred, Effect, Exit, Fiber, HashSet, Logger, Metric, Result, Schema } from 'effect'
+import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 
 import { provideTestLayer } from './effect-test-support'
@@ -25,6 +26,7 @@ import {
   type ReadEvidence,
 } from './broker/alpaca/model'
 import { BrokerReadError, BrokerReadErrorKind } from './broker/alpaca/failures'
+import { requireSettledCashFees } from './broker/alpaca/observed-snapshot'
 import { unusedAssetBySymbol, unusedMarketCalendar } from './broker/alpaca-test-support'
 import { verifyProtectionGroup } from './broker/alpaca/protection-group'
 import { canonicalHashV1Result } from './hash'
@@ -41,7 +43,7 @@ import {
   type FillAccountingStoreShape,
   type ReconciliationStoreShape,
   type ValuationStoreShape,
-} from './db/execution-store'
+} from './db/execution-store/contract'
 import type { BrokerSnapshot, ReconciliationWriteResult } from './db/reconciliation'
 import { WriterFence, type WriterFenceService } from './execution/writer-fence'
 import { ReconciliationClock, ReconciliationError, runOnce } from './reconciler'
@@ -55,6 +57,7 @@ import {
 } from './simulation-reconciliation/broker-history'
 import { decideAccountBaseline } from './simulation-reconciliation/broker-normalization'
 import { normalizeTimestamp } from './simulation-reconciliation/broker-reconciler-model'
+import { ExecutionStageTimings, type ExecutionStageTiming } from './telemetry'
 
 const accountId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
 const observedAt = '1970-01-01T00:00:00.000Z'
@@ -301,21 +304,19 @@ const provide = (
     Effect.provideService(ReconciliationClock, clock),
   )
 
+const firstOrderPage = {
+  rows: [],
+  ids: HashSet.empty<string>(),
+  cursor: undefined,
+  previousSubmittedAt: undefined,
+  observedAt: undefined,
+}
+
 describe('reconciliation pure decisions', () => {
   test('classifies order and fill pages without effects', () => {
     const firstOrder = order(0)
     const orderPageEvidence = evidence('order-page')
-    const orderPage = decideOrderPage(
-      {
-        rows: [],
-        ids: HashSet.empty(),
-        cursor: undefined,
-        previousSubmittedAt: undefined,
-        observedAt: undefined,
-      },
-      500,
-      { value: [firstOrder], evidence: orderPageEvidence },
-    )
+    const orderPage = decideOrderPage(firstOrderPage, 500, { value: [firstOrder], evidence: orderPageEvidence })
     expect(orderPage).toEqual(
       Result.succeed({
         _tag: 'Complete',
@@ -326,20 +327,10 @@ describe('reconciliation pure decisions', () => {
       }),
     )
 
-    const missingTimestamp = decideOrderPage(
-      {
-        rows: [],
-        ids: HashSet.empty(),
-        cursor: undefined,
-        previousSubmittedAt: undefined,
-        observedAt: undefined,
-      },
-      500,
-      {
-        value: [(({ submittedAt: _submittedAt, ...orderWithoutSubmittedAt }) => orderWithoutSubmittedAt)(firstOrder)],
-        evidence: orderPageEvidence,
-      },
-    )
+    const missingTimestamp = decideOrderPage(firstOrderPage, 500, {
+      value: [(({ submittedAt: _submittedAt, ...orderWithoutSubmittedAt }) => orderWithoutSubmittedAt)(firstOrder)],
+      evidence: orderPageEvidence,
+    })
     expect(missingTimestamp).toMatchObject({
       _tag: 'Failure',
       failure: {
@@ -366,13 +357,7 @@ describe('reconciliation pure decisions', () => {
   })
 
   test('rejects duplicate, reversed and nonadvancing order pages', () => {
-    const state = {
-      rows: [],
-      ids: HashSet.empty<string>(),
-      cursor: undefined,
-      previousSubmittedAt: undefined,
-      observedAt: undefined,
-    }
+    const state = firstOrderPage
     const first = order(1)
     const last = order(0)
     const pageEvidence = evidence('descending-order-page')
@@ -408,17 +393,7 @@ describe('reconciliation pure decisions', () => {
     const secondSibling = { ...order(0), submittedAt: '2026-10-19T12:00:00.00000002Z' }
     const pageEvidence = evidence('nanosecond-order-page')
     const next = Result.getOrThrow(
-      decideOrderPage(
-        {
-          rows: [],
-          ids: HashSet.empty(),
-          cursor: undefined,
-          previousSubmittedAt: undefined,
-          observedAt: undefined,
-        },
-        3,
-        { value: [newest, firstSibling, secondSibling], evidence: pageEvidence },
-      ),
+      decideOrderPage(firstOrderPage, 3, { value: [newest, firstSibling, secondSibling], evidence: pageEvidence }),
     )
     if (next._tag !== 'Continue') throw new Error('The whole boundary group must be reread')
     expect(next.state.cursor).toBe(newest.submittedAt)
@@ -438,13 +413,7 @@ describe('reconciliation pure decisions', () => {
   })
 
   test('nested bracket children consume the page limit without ending older order history', () => {
-    const state = {
-      rows: [],
-      ids: HashSet.empty<string>(),
-      cursor: undefined,
-      previousSubmittedAt: undefined,
-      observedAt: undefined,
-    }
+    const state = firstOrderPage
     const newest: BrokerOrder = {
       ...order(3),
       orderClass: OrderClass.Bracket,
@@ -676,6 +645,56 @@ describe('reconciliation pure decisions', () => {
     },
   )
 
+  test.each(
+    ['ORDER', 'LEG'].flatMap((orderRole) =>
+      [
+        { activityRelation: 'NO_MATCHING_FILLS', quantity: undefined },
+        { activityRelation: 'FILLS_BELOW_ORDER', quantity: '5' },
+        { activityRelation: 'FILLS_ABOVE_ORDER', quantity: '15' },
+      ].map((scenario) => ({ orderRole, ...scenario })),
+    ),
+  )('classifies the first $orderRole fill mismatch as $activityRelation without exposing values', (scenario) => {
+    const member = { ...order(1), filledQuantityAtoms: '10' }
+    const root = scenario.orderRole === 'ORDER' ? member : { ...order(0), filledQuantityAtoms: '0', legs: [member] }
+    const history = {
+      orders: { rows: [{ value: root, evidence: evidence('private-order') }], observedAt },
+      fills:
+        scenario.quantity === undefined
+          ? []
+          : [{ value: { ...fill(1, member), quantityAtoms: scenario.quantity }, evidence: evidence('private-fill') }],
+      fees: [],
+    }
+    const result = decideStableHistory(history, history)
+    expect(result).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        failure: {
+          _tag: 'Snapshot',
+          reason: 'FillActivitiesPending',
+          fillMismatch: {
+            activityRelation: scenario.activityRelation,
+            orderRole: scenario.orderRole,
+            orderStatus: BrokerOrderStatus.Filled,
+          },
+        },
+      },
+    })
+    if (Result.isFailure(result)) {
+      expect(Object.keys(result.failure.failure ?? {}).sort()).toEqual(['_tag', 'fillMismatch', 'reason'])
+      expect(JSON.stringify(result.failure.failure)).not.toContain(member.brokerOrderId)
+      expect(JSON.stringify(result.failure.failure)).not.toContain('quantityAtoms')
+    }
+    const converged = {
+      ...history,
+      fills: [{ value: { ...fill(1, member), quantityAtoms: '10' }, evidence: evidence('converged-fill') }],
+    }
+    expect(decideStableHistory(converged, converged)).toEqual(Result.succeed(converged))
+    expect(decideStableHistory(history, converged)).toMatchObject({
+      _tag: 'Failure',
+      failure: { failure: { _tag: 'Snapshot', reason: 'HistoryChanged' } },
+    })
+  })
+
   test('classifies stable history, missing baselines, and containment without effects', () => {
     const emptyHistory = {
       orders: { rows: [], observedAt },
@@ -724,6 +743,91 @@ describe('reconciliation pure decisions', () => {
 })
 
 describe('execution reconciliation loop', () => {
+  test('records expected broker observation waits without completing or failing the snapshot stage', async () => {
+    const read = emptyRead()
+    const control: StoreControl = { writes: 0, reconciliations: [], restrictions: [] }
+    const timings = new Map<string, ExecutionStageTiming>()
+    const metrics = await Effect.runPromise(
+      Effect.gen(function* () {
+        const feeWait = yield* Effect.flip(requireSettledCashFees({ pendingCashFeeCount: 1 }))
+        const mutationWait = new BrokerReadError({
+          operation: 'preflight',
+          kind: BrokerReadErrorKind.ObservationPending,
+          retryable: true,
+          message: 'Broker observation is awaiting a fresh post-mutation cut',
+        })
+        const expectSnapshotFailure = (...errors: BrokerReadError[]) =>
+          provide(
+            {
+              ...read,
+              projection: {
+                fresh: read,
+                invalidate: Effect.void,
+                reconciliationSnapshot: Effect.failCause(Cause.fromReasons(errors.map(Cause.makeFailReason))),
+                submissionSnapshot: () => Effect.die('unexpected submission snapshot'),
+                withMutation: (effect) => effect,
+              },
+            },
+            makeStore(control),
+          ).pipe(
+            Effect.exit,
+            Effect.map((exit) => {
+              if (Exit.isSuccess(exit)) throw new Error('Expected reconciliation to fail closed')
+              expect(
+                exit.cause.reasons.map((reason) => (Cause.isFailReason(reason) ? reason.error : reason._tag)),
+              ).toEqual(errors)
+            }),
+          )
+
+        for (const error of [feeWait, mutationWait]) {
+          yield* expectSnapshotFailure(error)
+        }
+        const transport = new BrokerReadError({
+          operation: 'fee-activities',
+          kind: BrokerReadErrorKind.Transport,
+          retryable: true,
+          message: 'Broker connection unavailable',
+          cause: { _tag: 'RedactedTransportFixture' },
+        })
+        yield* expectSnapshotFailure(feeWait, transport)
+        for (const [kind, status] of [
+          [BrokerReadErrorKind.RateLimited, 429],
+          [BrokerReadErrorKind.Authentication, 401],
+          [BrokerReadErrorKind.Server, 503],
+          [BrokerReadErrorKind.AccountMismatch, 200],
+        ] as const) {
+          const error = new BrokerReadError({
+            operation: 'account',
+            kind,
+            status,
+            retryable: status === 429 || status === 503,
+            message: 'Broker read failed',
+          })
+          yield* expectSnapshotFailure(error)
+        }
+        return yield* PrometheusMetrics.format()
+      }).pipe(
+        Effect.provideService(ExecutionStageTimings, timings),
+        Effect.provideService(Metric.MetricRegistry, new Map()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+
+    expect(control).toEqual({
+      writes: 0,
+      reconciliations: [],
+      restrictions: ['reconciliation pass incomplete', 'reconciliation pass incomplete'],
+    })
+    const stage = 'bayn.reconciliation.broker-snapshot'
+    expect(timings.get(`${stage}:`)).toMatchObject({ count: 7, failures: 5, interruptions: 0 })
+    const counts = metrics
+      .split('\n')
+      .filter((line) => line.startsWith('bayn_operation_duration_seconds_count{') && line.includes(`stage="${stage}"`))
+    expect(counts).toHaveLength(2)
+    expect(counts.find((line) => line.includes('outcome="pending"'))).toMatch(/} 2$/)
+    expect(counts.find((line) => line.includes('outcome="failed"'))).toMatch(/} 5$/)
+  })
+
   test.each([false, true])('retains a clock failure when containment clock also fails: %s', async (persistent) => {
     const clockFailure = new ReconciliationError({
       operation: 'clock',
@@ -787,6 +891,55 @@ describe('execution reconciliation loop', () => {
     expect(control.reconciliations).toHaveLength(1)
     expect(control.restrictions).toEqual([])
   })
+
+  test.each([true, false])(
+    'advances projected stream coverage only after financially exact persistence: %s',
+    async (accountingExact) => {
+      const control: StoreControl = { writes: 0, reconciliations: [], restrictions: [] }
+      const baseStore = makeStore(control)
+      const store: TestStore = accountingExact
+        ? baseStore
+        : {
+            ...baseStore,
+            reconcile: (accountId, snapshot) =>
+              baseStore.reconcile(accountId, snapshot).pipe(
+                Effect.map(({ snapshot: reconciled, persisted }) => ({
+                  snapshot: reconciled,
+                  persisted: {
+                    ...persisted,
+                    metrics: { ...persisted.metrics, accountingExact: false },
+                  },
+                })),
+              ),
+          }
+      const fresh = emptyRead()
+      const stable = {
+        account: { value: account, evidence: evidence('projected-account') },
+        positions: { value: [], evidence: evidence('projected-positions') },
+        history: { orders: { rows: [], observedAt }, fills: [], fees: [] },
+      }
+      let completions = 0
+      const read: BrokerReadShape = {
+        ...fresh,
+        projection: {
+          fresh,
+          reconciliationSnapshot: Effect.succeed({
+            snapshot: stable,
+            complete: Effect.sync(() => {
+              expect(control.reconciliations).toHaveLength(1)
+              completions += 1
+            }),
+          }),
+          submissionSnapshot: () => Effect.die('unexpected submission snapshot'),
+          invalidate: Effect.void,
+          withMutation: (effect) => effect,
+        },
+      }
+
+      await Effect.runPromise(provide(read, store))
+      expect(completions).toBe(accountingExact ? 1 : 0)
+    },
+  )
 
   test('captures a complete 500-order history when the newest order has different cache and database precision', async () => {
     const cut = '2026-10-18T21:33:41.010Z'
@@ -950,6 +1103,135 @@ describe('execution reconciliation loop', () => {
     })
     expect(control.restrictions).toEqual([])
   })
+
+  test.each([false, true])(
+    'reconciles a protection child repeated across a full history page; conflicting=%s',
+    async (conflicting) => {
+      const cut = '2026-11-10T16:49:33.150Z'
+      const parentSubmittedAt = '2026-10-30T13:39:55.166114Z'
+      const childSubmittedAt = '2026-10-30T13:39:55.158403Z'
+      const parentOrder = {
+        ...order(2_000),
+        createdAt: parentSubmittedAt,
+        updatedAt: '2026-10-30T13:40:00.000Z',
+        submittedAt: parentSubmittedAt,
+        orderClass: OrderClass.Bracket,
+        orderType: BrokerOrderType.Limit,
+        limitPriceMicros: '100000000',
+      }
+      const children: readonly BrokerOrder[] = [BrokerOrderType.StopLimit, BrokerOrderType.Limit].map(
+        (orderType, index) => ({
+          ...parentOrder,
+          brokerOrderId: `protection-child-${index}`,
+          clientOrderId: `protection-client-${index}`,
+          parentBrokerOrderId: parentOrder.brokerOrderId,
+          createdAt: childSubmittedAt,
+          updatedAt: '2026-10-30T13:55:18.637306Z',
+          canceledAt: '2026-10-30T13:55:18.637306Z',
+          submittedAt: childSubmittedAt,
+          orderClass: OrderClass.Simple,
+          orderType,
+          side: BrokerSide.Sell,
+          status: BrokerOrderStatus.Canceled,
+          filledQuantityAtoms: '0',
+          limitPriceMicros: index === 0 ? '89000000' : '110000000',
+          ...(index === 0 ? { stopPriceMicros: '90000000' } : {}),
+        }),
+      )
+      const parent = { ...parentOrder, legs: children }
+      const stop = children[0]!
+      const { parentBrokerOrderId: _parent, ...flatStop } = stop
+      const standalone = { ...flatStop, ...(conflicting ? { limitPriceMicros: '88000000' } : {}) }
+      const deferred = { ...order(2_001), status: BrokerOrderStatus.Canceled, filledQuantityAtoms: '0' }
+      const newer = Array.from({ length: 496 }, (_, index) => ({
+        ...order(index),
+        submittedAt: utcInstantFromEpochMillis(Date.parse(parentSubmittedAt) + 1_000 + index),
+        status: BrokerOrderStatus.Canceled,
+        filledQuantityAtoms: '0',
+      })).reverse()
+      // Alpaca counts both nested legs toward 500. The old group is deferred, while the
+      // child submitted 7.711ms before its retained parent reappears below the next cursor.
+      const firstPage = [...newer, parent, deferred]
+      expect(firstPage.reduce((count, row) => count + 1 + (row.legs?.length ?? 0), 0)).toBe(500)
+      const cursors: Array<string | undefined> = []
+      const fee = { accountId, activityId: 'retained-fee', date: '2026-10-30', netAmountMicros: '-230000' }
+      const read: BrokerReadShape = {
+        ...emptyRead(cut),
+        orders: (query = {}) => {
+          cursors.push(query.until)
+          expect(query).toMatchObject({ direction: SortDirection.Descending, limit: 500 })
+          expect(query.after).toBeUndefined()
+          const rows = query.until === cut ? firstPage : [standalone, deferred]
+          const pageAt = utcInstantFromEpochMillis(Date.parse(cut) + cursors.length)
+          return Effect.succeed({
+            value: rows.map((row) => ({
+              ...row,
+              observedAt: pageAt,
+              ...(row.legs === undefined ? {} : { legs: row.legs.map((child) => ({ ...child, observedAt: pageAt })) }),
+            })),
+            evidence: evidence(`overlap-page-${cursors.length}`, pageAt),
+          })
+        },
+        fillActivities: () =>
+          Effect.succeed({
+            value: { items: [{ ...fill(2_000, parent), transactionTime: parent.updatedAt }] },
+            evidence: evidence('retained-fill', cut),
+          }),
+        feeActivities: () => Effect.succeed({ value: { items: [fee] }, evidence: evidence('retained-fee', cut) }),
+      }
+      const control: StoreControl = { writes: 0, reconciliations: [], restrictions: [] }
+      const intentId = hash('protection-intent')
+      const store: TestStore = {
+        ...makeStore(control, true, cut),
+        bindings: () =>
+          Effect.succeed([
+            {
+              intentId,
+              clientOrderId: parent.clientOrderId,
+              symbol: parent.symbol,
+              quantityAtoms: parent.quantityAtoms!,
+              protection: {
+                _tag: 'Bracket' as const,
+                stopPriceMicros: '90000000',
+                stopLimitPriceMicros: '89000000',
+                profitLimitPriceMicros: '110000000',
+              },
+            },
+          ]),
+      }
+      const result = await Effect.runPromise(provide(read, store, fence, Effect.succeed(cut)).pipe(Effect.result))
+      expect(cursors).toEqual([cut, parentSubmittedAt, cut, parentSubmittedAt])
+      if (conflicting) {
+        expect(Result.isFailure(result) && result.failure).toMatchObject({
+          failure: {
+            _tag: 'Validation',
+            reason: 'UnexpectedOrderEvent',
+            detail: 'conflicting standalone protection child',
+          },
+        })
+        expect(control.writes).toBe(0)
+        expect(control.reconciliations).toEqual([])
+        expect(control.restrictions).toEqual(['reconciliation pass incomplete'])
+      } else {
+        expect(Result.isSuccess(result)).toBe(true)
+        expect(control.reconciliations).toHaveLength(1)
+        const persisted = control.reconciliations[0]!
+        expect(persisted.orders).toHaveLength(500)
+        expect(new Set(persisted.orders.map((row) => row.brokerOrderId)).size).toBe(500)
+        expect(persisted.orders.filter((row) => row.intentId === intentId)).toHaveLength(3)
+        expect(persisted.orders.find((row) => row.brokerOrderId === stop.brokerOrderId)).toMatchObject({
+          intentId,
+          parentBrokerOrderId: parent.brokerOrderId,
+          limitPriceMicros: stop.limitPriceMicros,
+          observedAt: utcInstantFromEpochMillis(Date.parse(cut) + 3),
+        })
+        expect(persisted.fills).toHaveLength(1)
+        expect(persisted.fills[0]).toMatchObject({ intentId, brokerOrderId: parent.brokerOrderId, fillId: 'fill-2000' })
+        expect(persisted.fees.map((row) => row.value)).toEqual([fee])
+        expect(control.restrictions).toEqual([])
+      }
+    },
+  )
 
   test('preserves causal broker read order and clock cutoffs', async () => {
     let accountReads = 0
@@ -1350,33 +1632,30 @@ describe('execution reconciliation loop', () => {
     },
   )
 
-  test('rejects duplicate fee history before accounting', async () => {
-    const fee = { accountId: account.id, activityId: 'fee-1', date: '2026-07-22', netAmountMicros: '-230000' }
-    const read: BrokerReadShape = {
-      ...emptyRead(),
-      feeActivities: () => Effect.succeed({ value: { items: [fee, fee] }, evidence: evidence('fees') }),
-    }
-    const control: StoreControl = { writes: 0, reconciliations: [], restrictions: [] }
-    const failure = await Effect.runPromise(provide(read, makeStore(control)).pipe(Effect.flip))
-    expect(failure).toMatchObject({ failure: { _tag: 'Pagination', reason: 'InvalidFeeHistory' } })
-    expect(control.writes).toBe(0)
-    expect(control.restrictions).toEqual(['reconciliation pass incomplete'])
-  })
-
-  test('rejects a future UTC-day fee before accounting', async () => {
+  test.each([
+    { name: 'duplicate', date: '2026-10-15', count: 2, message: 'fee history repeated an activity identity' },
+    {
+      name: 'future UTC-day',
+      date: '2026-10-16',
+      count: 1,
+      message: 'fee history contains a date after its UTC capture cut',
+    },
+  ])('rejects $name fee history before accounting', async ({ date, count, message }) => {
+    const cut = '2026-10-15T23:59:59.999Z'
+    const fee = { accountId, activityId: 'fee-1', date, netAmountMicros: '-230000' }
     const read: BrokerReadShape = {
       ...emptyRead(),
       feeActivities: () =>
         Effect.succeed({
-          value: { items: [{ accountId, activityId: 'future-fee', date: '2026-10-16', netAmountMicros: '-200000' }] },
-          evidence: { ...evidence('future-fee'), observedAt: '2026-10-15T23:59:59.999Z' },
+          value: { items: Array.from({ length: count }, () => fee) },
+          evidence: evidence('fees', cut),
         }),
     }
     const control: StoreControl = { writes: 0, reconciliations: [], restrictions: [] }
     const failure = await Effect.runPromise(
-      provide(read, makeStore(control), fence, Effect.succeed('2026-10-15T23:59:59.999Z')).pipe(Effect.flip),
+      provide(read, makeStore(control), fence, Effect.succeed(cut)).pipe(Effect.flip),
     )
-    expect(failure).toMatchObject({ failure: { _tag: 'Pagination', reason: 'InvalidFeeHistory' } })
+    expect(failure).toMatchObject({ message, failure: { _tag: 'Pagination', reason: 'InvalidFeeHistory' } })
     expect(control.writes).toBe(0)
     expect(control.restrictions).toEqual(['reconciliation pass incomplete'])
   })

@@ -1,6 +1,7 @@
 import { createKubeGateway, type KubeGateway } from '../kube-gateway'
 import { parseBooleanEnv, parseEnvRecord, parseNumberEnv, parseOptionalNumber } from './env-config'
-import { normalizeRepositoryKey, type RepoConcurrencyConfig } from './queue-state'
+import type { RepoConcurrencyConfig } from './queue-state'
+import { normalizeRepository } from './run-utils'
 
 type EnvSource = Record<string, string | undefined>
 
@@ -35,7 +36,7 @@ export const parseRepoConcurrencyOverrides = () => {
   for (const [repo, rawLimit] of Object.entries(rawOverrides)) {
     const parsed = parseOptionalNumber(rawLimit)
     if (parsed === undefined || parsed <= 0) continue
-    overrides.set(normalizeRepositoryKey(repo), Math.floor(parsed))
+    overrides.set(normalizeRepository(repo), Math.floor(parsed))
   }
   return overrides
 }
@@ -63,6 +64,12 @@ export const parseConcurrency = (env: EnvSource = process.env) => ({
   ),
   perAgent: parseNumberEnv(readAgentsEnv(env, 'AGENTS_CONTROLLER_CONCURRENCY_AGENT'), DEFAULT_CONCURRENCY.perAgent, 1),
   cluster: parseNumberEnv(readAgentsEnv(env, 'AGENTS_CONTROLLER_CONCURRENCY_CLUSTER'), DEFAULT_CONCURRENCY.cluster, 1),
+  uncappedNamespaces: new Set(
+    (readAgentsEnv(env, 'AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_NAMESPACES') ?? '')
+      .split(',')
+      .map((namespace) => namespace.trim())
+      .filter(Boolean),
+  ),
   repoConcurrency: parseRepoConcurrency(env),
 })
 
@@ -116,6 +123,7 @@ export type AgentRunAdmissionConfig = {
   concurrency: {
     perNamespace: number
     cluster: number
+    uncappedNamespaces: ReadonlySet<string>
   }
   queue: {
     perNamespace: number
@@ -143,8 +151,8 @@ export const resolveAgentRunAdmissionConfig = (
   ),
   admissionNamespaces: parseAdmissionNamespaces(namespace, env),
   concurrency: (() => {
-    const config = parseConcurrency(env)
-    return { perNamespace: config.perNamespace, cluster: config.cluster }
+    const { perNamespace, cluster, uncappedNamespaces } = parseConcurrency(env)
+    return { perNamespace, cluster, uncappedNamespaces }
   })(),
   queue: parseQueueLimits(env),
   rate: parseRateLimits(env),

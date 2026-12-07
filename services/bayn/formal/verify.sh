@@ -11,7 +11,7 @@ if [[ "$(uname -s)" != Linux ]]; then
   echo 'Formal verification requires Linux with bubblewrap. Run this command in a Linux VM or container.' >&2
   exit 1
 fi
-for tool in lean bun bwrap git; do
+for tool in lean bun bwrap findmnt git; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Formal verification requires $tool on PATH." >&2
     exit 1
@@ -28,9 +28,5 @@ case "$(lean --version)" in
     exit 1
     ;;
 esac
-lean_prefix="$(lean --print-prefix)"
-"$lean_prefix/bin/lake" -q build
-bash check.sh
-
 export BAYN_FORMAL_EXECUTABLE="$project_dir/.lake/build/bin/bayn-model"
-bun test "$project_dir/conformance/lean.test.ts" "$project_dir/conformance/export.test.ts" "$project_dir/conformance/economics.test.ts" "$project_dir/conformance/reliability.test.ts" "$project_dir/conformance/safety.test.ts"
+bash check.sh -- bun test "$project_dir/conformance/lean.test.ts" "$project_dir/conformance/export.test.ts" "$project_dir/conformance/economics.test.ts" "$project_dir/conformance/reliability.test.ts" "$project_dir/conformance/safety.test.ts" "$project_dir/conformance/reconciliation.test.ts" "$project_dir/conformance/sequential-confidence.test.ts" "$project_dir/conformance/compounding.test.ts"

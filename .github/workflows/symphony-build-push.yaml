@@ -9,6 +9,7 @@ on:
       - main
     paths:
       - 'services/symphony/**'
+      - 'patches/effect@4.1.4.patch'
       - 'nix/images/symphony.nix'
       - 'nix/images/openai-codex-cli.nix'
       - 'argocd/applications/symphony/**'
@@ -28,6 +29,7 @@ jobs:
     with:
       image_name: symphony
       package_attr: symphony-image
+      tmpfs: true
       tag: sha-${{ github.sha }}
       publish_kargo_tag: true
       pr_number: ${{ github.event.pull_request.number || '' }}

@@ -15,8 +15,8 @@ import ./bun-workspace-service.nix {
   serviceName = "oirat";
   packageName = "@proompteng/oirat";
   depsHash = {
-    x86_64-linux = "sha256-RH7kBMe1mCaAvkyA2TQdKinIpheGY7Ylfg22UOAou2M=";
-    aarch64-linux = "sha256-Re0aJXH/pVzJSvFUATVAtXHw2lIWi+GYc6ckbN5ShKY=";
+    x86_64-linux = "sha256-oVrmJyE7t/gvkyL0TEUENIp/TWMZUTnfR3AjtJ9kkN8=";
+    aarch64-linux = "sha256-QneVc/nEZ4r/WTCO55qLxp562CdWxnP8EicL87aIeD0=";
   };
   installFilters = [
     "@proompteng/discord"

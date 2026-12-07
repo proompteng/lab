@@ -3,6 +3,9 @@ import { Duration, Effect, Option, Result } from 'effect'
 import { withObservedStage } from '../telemetry'
 
 import { MutationOperation } from '../broker/alpaca-mutations/model'
+import { BrokerRead, OrderStatus as BrokerOrderStatus } from '../broker/alpaca/model'
+import { decideRecoverySuccess, validateRecovery } from '../execution/coordinator-decisions'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../cycle/model'
 import { CycleRunnerError } from '../cycle/runner/model'
 import { executionCycleRestrictionSubject } from '../execution/mandate'
@@ -25,16 +28,22 @@ import {
   type Intent,
   type Position,
 } from '../execution/contracts'
-import { MutationStore, type MutationEvent } from '../execution/mutations/model'
+import { MutationStore, type ExpiredEntryCancellationAdmission, type MutationEvent } from '../execution/mutations/model'
 import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
 import {
   jevBrokerEvidenceFreshUntilMs,
   jevProfitTargetHoldingDeadlineAt,
   jevProfitTargetLimitFloors,
+  jevProfitTargetLimitCeilings,
   jevProfitTargetStopCrossed,
 } from '../jev/exit'
 import { jevPricingQuery } from '../jev/runtime'
-import { protectedEntryBuyPriceCeilings } from '../strategy/runtime-decision'
+import { jevPendingEntryBoundaryCrossed } from '../jev/entry-invalidation'
+import {
+  isProtectedEntryTarget,
+  protectedEntryBuyPriceCeilings,
+  protectedEntrySellPriceFloors,
+} from '../strategy/runtime-decision'
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
@@ -272,6 +281,7 @@ type ExecutionIntentRecoveryLookup = Omit<PreparedExecutionIntent, 'intent'> & {
 
 const hasBoundSellExposure = (prepared: PreparedExecutionIntent, positions: readonly Position[]): boolean =>
   prepared.intent.side === OrderSide.Sell &&
+  prepared.intent.protection?._tag !== 'EquityShortBracket' &&
   positions.some(
     (position) =>
       position.accountId === prepared.intent.accountId &&
@@ -284,7 +294,12 @@ const entryCloseObligationIsUnresolved = (
   facts: MutationPreparationFacts,
   policy: Policy,
 ): boolean => {
-  if (!preparedIntents.some(({ intent }) => intent.side === OrderSide.Sell)) return false
+  if (
+    !preparedIntents.some(
+      ({ intent }) => intent.side === OrderSide.Sell && intent.protection?._tag !== 'EquityShortBracket',
+    )
+  )
+    return false
   const { brokerState, report, riskContext } = facts.reconciliation
   if (preparedIntents.some((prepared) => hasBoundSellExposure(prepared, brokerState.positions))) return true
   const now = Date.parse(facts.evaluatedAt)
@@ -307,30 +322,10 @@ const entryCloseObligationIsUnresolved = (
   )
 }
 
-export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P extends MutationPreparation>(
-  input: I,
-  preparation: P,
-  policy: Policy,
-  cycle: AutonomousCycle,
+export const readPreparedExecutionIntents = (
   document: ExecutionDecisionDocument,
-  reconcile: Effect.Effect<ReconciliationPassResult, E, R>,
-  allowSubmit: boolean,
-  drainOpenOrders: boolean,
-  dependencies: MutationPreparationDependencies<R, E, I, P>,
-): Effect.Effect<PreparedMutationCycleStep, CycleRunnerError, R | IntentStore | MutationStore> =>
+): Effect.Effect<readonly PreparedExecutionIntent[], CycleRunnerError, IntentStore | MutationStore> =>
   Effect.gen(function* () {
-    yield* Effect.fromResult(validateBoundMutationDocument(input, cycle, document))
-    const submissionCutoffAt = yield* Effect.fromResult(boundExecutionSubmissionCutoff(input, cycle, document))
-    const generationIsSuperseded = input.authorityGenerationHash !== document.bindings.authorityGenerationHash
-    if (document.riskBlock !== undefined) {
-      return {
-        _tag: 'Block',
-        reason: CycleTerminalReason.Risk,
-        observedAt: yield* dependencies.now,
-      }
-    }
-    if (document.targetPlan.status !== TargetPlanStatus.Planned) return { _tag: 'RunCycle' }
-
     const intentStore = yield* IntentStore
     const mutationStore = yield* MutationStore
     const targets = new Map(document.targetPlan.targets.map((target) => [target.symbol, target]))
@@ -443,6 +438,181 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
       }
       preparedIntents.push({ ...lookup, intent })
     }
+
+    return preparedIntents
+  })
+
+type PreparedExpiredEntryRecoveryStep =
+  | {
+      readonly _tag: 'Execute'
+      readonly action: 'CANCEL'
+      readonly intentId: string
+      readonly observedAt: string
+      readonly cancellationAdmission: ExpiredEntryCancellationAdmission
+    }
+  | Extract<
+      PreparedMutationCycleStep,
+      { readonly action: 'RECOVER_SUBMIT' | 'RECOVER_CANCEL' } | { readonly _tag: 'Wait' }
+    >
+
+export const prepareExpiredEntryCancellation = (
+  input: MutationIntentInput,
+  cycle: AutonomousCycle,
+  document: ExecutionDecisionDocument,
+  observedAt: string,
+  maximumBrokerStateAgeMs: number,
+  authorityVersion: number,
+): Effect.Effect<
+  PreparedExpiredEntryRecoveryStep | undefined,
+  CycleRunnerError,
+  BrokerRead | IntentStore | MutationStore
+> =>
+  Effect.gen(function* () {
+    yield* Effect.fromResult(validateBoundMutationDocument(input, cycle, document))
+    if (
+      input.mutationPhase === 'CLOSE' ||
+      document.riskBlock !== undefined ||
+      document.targetPlan.status !== TargetPlanStatus.Planned
+    )
+      return undefined
+    // A superseded generation still needs ordinary lookup recovery and provenance terminalization.
+    if (input.authorityGenerationHash !== document.bindings.authorityGenerationHash) return undefined
+    const cutoff = yield* Effect.fromResult(boundExecutionSubmissionCutoff(input, cycle, document))
+    const preparedIntents = yield* readPreparedExecutionIntents(document)
+    for (const prepared of preparedIntents) {
+      const stored = prepared.stored
+      if (
+        stored === undefined ||
+        (stored.intent.side !== OrderSide.Buy && stored.intent.protection?._tag !== 'EquityShortBracket') ||
+        stored.intent.state === IntentState.Terminal ||
+        observedAt < executionSubmitExpiresAt(cutoff, prepared.riskBinding.evaluation.decision.expiresAt)
+      )
+        continue
+      const commit = yield* Effect.fromResult(
+        validateCommitIdentity(prepared.intent, prepared.riskBinding.evaluation.decision),
+      ).pipe(
+        Effect.mapError((cause) =>
+          mutationRunnerError({ message: 'expired entry risk binding is invalid', cause, failure: 'contract' }),
+        ),
+      )
+      yield* Effect.fromResult(classifyExistingCommit([stored], commit)).pipe(
+        Effect.mapError((cause) =>
+          mutationRunnerError({
+            message: 'expired entry changed from its committed risk decision',
+            cause,
+            failure: 'contract',
+          }),
+        ),
+      )
+      const recovery = yield* Effect.fromResult(
+        decidePreparedMutationRecovery(stored.intent, prepared.latestSubmit, prepared.latestCancel),
+      ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
+      if (recovery._tag === 'NoRecovery') continue
+      if (!mutationRecoveryIsDue(recovery.event, observedAt))
+        return { _tag: 'Wait', observedAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' }
+      const action: 'RECOVER_CANCEL' | 'RECOVER_SUBMIT' =
+        recovery._tag === 'Recover' && recovery.operation === MutationOperation.Cancel
+          ? 'RECOVER_CANCEL'
+          : 'RECOVER_SUBMIT'
+      if (recovery._tag === 'ObservePending') {
+        yield* Effect.fromResult(validateRecovery(stored.intent, recovery.event, undefined)).pipe(
+          Effect.mapError((cause) =>
+            mutationRunnerError({
+              message: 'expired entry submission identity is invalid',
+              cause,
+              failure: 'contract',
+            }),
+          ),
+        )
+        // This isolated lookup verifies the parent and complete immutable order terms without rebuilding
+        // unrelated account history. Uncertain observations cannot authorize a fresh cancellation.
+        const broker = yield* BrokerRead
+        const lookup = yield* broker.orderByClientId(stored.intent.clientOrderId).pipe(Effect.result)
+        // This optional containment lookup cannot prevent ordinary full reconciliation and recovery
+        // from handling a missing order or an independently unavailable lookup endpoint.
+        if (Result.isFailure(lookup)) return undefined
+        const order = lookup.success
+        const checkedAt = Date.parse(yield* currentUtcInstant)
+        const orderAt = Date.parse(order.value.observedAt)
+        const evidenceAt = Date.parse(order.evidence.observedAt)
+        if (
+          !Number.isFinite(orderAt) ||
+          !Number.isFinite(evidenceAt) ||
+          orderAt > checkedAt ||
+          evidenceAt > checkedAt ||
+          checkedAt - Math.min(orderAt, evidenceAt) >= maximumBrokerStateAgeMs
+        )
+          return undefined
+        const found = decideRecoverySuccess(stored.intent, MutationOperation.Submit, recovery.event, order, undefined)
+        // Canceling a native bracket can cancel its remaining exit legs. Only an observed unfilled
+        // entry with wholly held exits belongs to this isolated path. Any inventory or activated
+        // protection requires the ordinary complete reconciliation and protection lifecycle.
+        if (
+          order.value.filledQuantityAtoms !== '0' ||
+          (order.value.legs ?? []).some(
+            (leg) => leg.filledQuantityAtoms !== '0' || leg.status !== BrokerOrderStatus.Held,
+          )
+        )
+          continue
+        if (
+          found._tag === 'RecoveryFound' &&
+          found.terminalOutcome === undefined &&
+          order.value.parentBrokerOrderId === undefined
+        )
+          return {
+            _tag: 'Execute',
+            action: 'CANCEL',
+            intentId: prepared.intent.intentId,
+            observedAt,
+            cancellationAdmission: {
+              accountId: stored.intent.accountId,
+              authorityGenerationHash: input.authorityGenerationHash,
+              authorityVersion,
+              intentId: stored.intent.intentId,
+              clientOrderId: stored.intent.clientOrderId,
+              brokerOrderId: order.value.brokerOrderId,
+              observedAt: utcInstantFromEpochMillis(Math.min(orderAt, evidenceAt)),
+              validUntil: utcInstantFromEpochMillis(Math.min(orderAt, evidenceAt) + maximumBrokerStateAgeMs),
+            },
+          }
+      }
+      return {
+        _tag: 'Execute',
+        action,
+        intentId: prepared.intent.intentId,
+        observedAt,
+      }
+    }
+    return undefined
+  })
+
+export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P extends MutationPreparation>(
+  input: I,
+  preparation: P,
+  policy: Policy,
+  cycle: AutonomousCycle,
+  document: ExecutionDecisionDocument,
+  reconcile: Effect.Effect<ReconciliationPassResult, E, R>,
+  allowSubmit: boolean,
+  drainOpenOrders: boolean,
+  dependencies: MutationPreparationDependencies<R, E, I, P>,
+): Effect.Effect<PreparedMutationCycleStep, CycleRunnerError, R | IntentStore | MutationStore> =>
+  Effect.gen(function* () {
+    yield* Effect.fromResult(validateBoundMutationDocument(input, cycle, document))
+    const submissionCutoffAt = yield* Effect.fromResult(boundExecutionSubmissionCutoff(input, cycle, document))
+    const generationIsSuperseded = input.authorityGenerationHash !== document.bindings.authorityGenerationHash
+    if (document.riskBlock !== undefined) {
+      return {
+        _tag: 'Block',
+        reason: CycleTerminalReason.Risk,
+        observedAt: yield* dependencies.now,
+      }
+    }
+    if (document.targetPlan.status !== TargetPlanStatus.Planned) return { _tag: 'RunCycle' }
+
+    const intentStore = yield* IntentStore
+    const mutationStore = yield* MutationStore
+    const preparedIntents = yield* readPreparedExecutionIntents(document)
 
     const recoveryObservedAt = yield* dependencies.now
     let pendingRecovery: { readonly intentId: string; readonly event: MutationEvent } | undefined
@@ -607,7 +777,10 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
       Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
     )
     if (allowSubmit) {
-      const buyCeilings = protectedEntryBuyPriceCeilings(document.strategyDecision)
+      const coverCeilings = yield* Effect.fromResult(
+        jevProfitTargetLimitCeilings(profitTarget, document.createdAt, document.targetPlan.targets),
+      ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
+      const buyCeilings = { ...protectedEntryBuyPriceCeilings(document.strategyDecision), ...coverCeilings }
       const profitFloors = yield* Effect.fromResult(
         jevProfitTargetLimitFloors(profitTarget, document.createdAt, document.targetPlan.targets),
       ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
@@ -622,7 +795,8 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             prepared.targetIntent,
             prepared.target,
             prepared.riskBinding,
-            profitFloors[prepared.targetIntent.symbol],
+            profitFloors[prepared.targetIntent.symbol] ??
+              protectedEntrySellPriceFloors(document.strategyDecision)[prepared.targetIntent.symbol],
             buyCeilings[prepared.targetIntent.symbol],
           ),
         )
@@ -719,7 +893,16 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
       ),
       orders: facts.reconciliation.brokerState.orders,
     })
-    const hasOpenPosition = countOpenPositions(facts.reconciliation.brokerState.positions) > 0
+    const scopedSymbols = new Set(document.targetPlan.targets.map((target) => target.symbol))
+    const scopedPositions =
+      scopedSymbols.size > 0
+        ? facts.reconciliation.brokerState.positions.filter((position) => scopedSymbols.has(position.symbol))
+        : facts.reconciliation.brokerState.positions
+    const hasOpenPosition = countOpenPositions(scopedPositions) > 0
+    const symbolHasOpenPosition = (symbol: string) =>
+      facts.reconciliation.brokerState.positions.some(
+        (position) => position.symbol === symbol && BigInt(position.quantityAtoms) !== 0n,
+      )
     for (const prepared of preparedIntentsToInspect) {
       const stored = yield* intentStore.read(prepared.intent.intentId).pipe(
         Effect.mapError((cause) =>
@@ -783,7 +966,9 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             if (
               drainOpenOrders ||
               (profitHoldingDeadlineAt !== undefined && facts.evaluatedAt >= profitHoldingDeadlineAt) ||
-              (mutationPhase === 'ENTRY' && record.intent.side === OrderSide.Buy && hasOpenPosition) ||
+              (mutationPhase === 'ENTRY' &&
+                (record.intent.side === OrderSide.Buy || record.intent.protection?._tag === 'EquityShortBracket') &&
+                symbolHasOpenPosition(record.intent.symbol)) ||
               (allowSubmit &&
                 facts.evaluatedAt >=
                   executionSubmitExpiresAt(submissionCutoffAt, prepared.riskBinding.evaluation.decision.expiresAt))
@@ -795,13 +980,114 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                 observedAt: facts.evaluatedAt,
               }
             }
+            // An unfilled entry must not remain available for a later rebound after a fresh
+            // quote reaches its original stop or already-fulfilled target. Only the existing
+            // mutation owner cancels; terminal reconciliation still owns every fill race.
+            const entryTarget = document.strategyDecision
+            const state = facts.reconciliation.brokerState
+            if (
+              mutationPhase === 'ENTRY' &&
+              isProtectedEntryTarget(entryTarget) &&
+              entryTarget.selectedSymbols.includes(record.intent.symbol) &&
+              !symbolHasOpenPosition(record.intent.symbol) &&
+              input.intradayMarketData !== undefined &&
+              document.executionSession !== undefined &&
+              state.account.accountId === input.accountId &&
+              state.reconciliation.status === ReconciliationStatus.Exact &&
+              facts.reconciliation.report.reconciliation.status === ReconciliationStatus.Exact &&
+              facts.reconciliation.report.metrics.accountingExact &&
+              (latest === undefined || state.reconciliation.reconciledAt >= latest.occurredAt) &&
+              state.unknownOrderCount === 0 &&
+              facts.reconciliation.riskContext.unknownMutationCount === 0
+            ) {
+              const observedAt = yield* dependencies.now
+              const brokerTimes = [
+                state.account.observedAt,
+                state.positionsObservedAt,
+                state.ordersObservedAt,
+                state.reconciliation.reconciledAt,
+                facts.reconciliation.report.reconciliation.reconciledAt,
+              ]
+              const freshUntil = Math.min(
+                jevBrokerEvidenceFreshUntilMs(state),
+                ...brokerTimes.map((at) => Date.parse(at) + policy.maxBrokerStateAgeMs),
+              )
+              const expiresAt = executionSubmitExpiresAt(
+                submissionCutoffAt,
+                prepared.riskBinding.evaluation.decision.expiresAt,
+              )
+              if (allowSubmit && observedAt >= expiresAt)
+                return { _tag: 'Execute', action: 'CANCEL', intentId: prepared.intent.intentId, observedAt }
+              const budgetMs = Math.max(
+                0,
+                Math.min(
+                  entryTarget.evidence.observation.protocol.maximumQuoteAgeMs,
+                  Date.parse(expiresAt) - Date.parse(observedAt),
+                  freshUntil - Date.parse(observedAt) - 1,
+                ),
+              )
+              if (budgetMs > 0 && brokerTimes.every((at) => at <= observedAt)) {
+                const marketData = input.intradayMarketData
+                const calendar = document.executionSession.calendar
+                const invalidated = yield* Effect.gen(function* () {
+                  const query = yield* Effect.fromResult(
+                    jevPricingQuery(
+                      cycle,
+                      entryTarget.evidence.observation.protocol,
+                      calendar,
+                      observedAt,
+                      [record.intent.symbol],
+                      IntradaySnapshotPurpose.Liquidation,
+                    ),
+                  )
+                  const pricing = yield* loadIntradaySnapshot(marketData, query)
+                  const rows = yield* Effect.fromResult(persistIntradayRecordRows(pricing))
+                  const checkedAt = yield* dependencies.now
+                  if (Date.parse(checkedAt) >= freshUntil) return undefined
+                  const crossed = yield* Effect.fromResult(
+                    jevPendingEntryBoundaryCrossed(entryTarget, record.intent.symbol, observedAt, checkedAt, {
+                      manifest: pricing.manifest,
+                      rows,
+                    }),
+                  )
+                  return crossed ? checkedAt : undefined
+                }).pipe(
+                  Effect.catchTags({
+                    JevAwaitingEvidence: () => Effect.void,
+                    OperationalError: (cause) =>
+                      isIntradaySnapshotPending(cause.cause) || cause.retryable ? Effect.void : Effect.fail(cause),
+                  }),
+                  Effect.timeoutOption(Duration.millis(budgetMs)),
+                  Effect.mapError((cause) =>
+                    mutationRunnerError({
+                      message: 'Pending entry boundary evidence could not be verified',
+                      cause,
+                      failure: 'market-data',
+                    }),
+                  ),
+                )
+                const checkedAt = yield* dependencies.now
+                if (allowSubmit && checkedAt >= expiresAt)
+                  return {
+                    _tag: 'Execute',
+                    action: 'CANCEL',
+                    intentId: prepared.intent.intentId,
+                    observedAt: checkedAt,
+                  }
+                if (Option.isSome(invalidated) && invalidated.value !== undefined)
+                  return {
+                    _tag: 'Execute',
+                    action: 'CANCEL',
+                    intentId: prepared.intent.intentId,
+                    observedAt: invalidated.value,
+                  }
+              }
+            }
             // A resting funded profit limit must release the outstanding order when its
             // entry-bound stop crosses, including recovery where new submissions are forbidden.
             // Cancellation is the only action here; terminal reconciliation still precedes any replan.
-            const state = facts.reconciliation.brokerState
             if (
               mutationPhase === 'CLOSE' &&
-              record.intent.side === OrderSide.Sell &&
               profitTarget !== undefined &&
               profitHoldingDeadlineAt !== undefined &&
               profitTarget.symbols[0] === record.intent.symbol &&
@@ -814,7 +1100,11 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
               state.unknownOrderCount === 0 &&
               facts.reconciliation.riskContext.unknownMutationCount === 0 &&
               state.positions.some(
-                (position) => position.symbol === record.intent.symbol && BigInt(position.quantityAtoms) > 0n,
+                (position) =>
+                  position.symbol === record.intent.symbol &&
+                  (record.intent.side === OrderSide.Buy
+                    ? BigInt(position.quantityAtoms) < 0n
+                    : BigInt(position.quantityAtoms) > 0n),
               )
             ) {
               const observedAt = yield* dependencies.now
@@ -1023,7 +1313,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
       accountingExact: facts.reconciliation.report.metrics.accountingExact,
       unknownMutationCount: facts.reconciliation.riskContext.unknownMutationCount,
       unknownOrderCount: facts.reconciliation.brokerState.unknownOrderCount,
-      openPositionCount: countOpenPositions(facts.reconciliation.brokerState.positions),
+      openPositionCount: countOpenPositions(scopedPositions),
     })
     return completion._tag === 'Complete'
       ? { _tag: 'Complete', observedAt: facts.evaluatedAt }

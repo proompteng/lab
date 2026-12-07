@@ -3,11 +3,13 @@ kind: Kustomization
 namespace: pgadmin
 resources:
   - pgadmin-auth-sealedsecret.yaml
+  - pgadmin-oidc-configmap.yaml
+  - pgadmin-oidc-sealedsecret.yaml
   - ingressroute-pgadmin-k8s-private.yaml
 helmCharts:
   - name: pgadmin4
     repo: https://helm.runix.net
-    version: 1.66.0
+    version: 1.72.0
     releaseName: pgadmin
     namespace: pgadmin
     valuesFile: values.yaml

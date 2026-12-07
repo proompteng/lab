@@ -1,29 +1,41 @@
-import { makeMomentumEntryQuery } from '../jev/observation-query'
-import { evaluateRepeatedMomentumFromSnapshot } from '../strategy/repeated-momentum/runtime'
-import { JevBatchPlanVersion } from '../jev/batch'
+import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
+import { buildExecutionDecision, buildObserveShadowDecision, type DecisionConstruction } from '../decision-construction'
+import { observeNativeEntry, type EntryObservation } from './entry-observation'
 import {
+  isMiddayAlphaTarget,
   isProtectedEntryTarget,
   protectedEntryExpiresAtMs,
   protectedEntryBuyPriceCeilings,
+  protectedEntrySellPriceFloors,
+  protectedEntryShortEligibility,
   type ProtectedEntryTarget,
 } from '../strategy/runtime-decision'
+import { isBalancedMiddayBasket } from '../strategy/intraday-alpha/decision'
 import { jevEntryPriceAllowances } from '../jev/entry-economics'
+import type { EquityShortEligibility } from '../execution/equity-short'
 import { cashSpotLimitTimeInForce } from '../execution/order-terms'
 import { accountTradingDate } from '../time'
 import { MarketKind, instrumentMarket } from '../instruments'
-import { continuousMarketHours, type MarketHours } from '../market-hours'
+import type { ProtectionCloseBasis } from '../execution/protection-close-basis'
+import { continuousMarketHours, executionCloseRecoveryExpiry, type MarketHours } from '../market-hours'
 import type { ReconciliationRuntime } from './model'
 import { CandidateObservationStore } from './candidate-observation'
+import { executionCycleCloseSchedule } from './execution-window'
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { JevClient } from '../jev/client'
 import { EntryInferenceJournal } from '../jev/entry-inference'
-import { jevProfitTargetLimitFloors, type JevExitTarget } from '../jev/exit'
-import { JevDecisionEvidenceSchema } from '../jev/decision'
+import {
+  JevExitReason,
+  JevExitTargetSchema,
+  jevMaximumHoldDueAt,
+  jevProfitTargetLimitFloors,
+  jevProfitTargetLimitCeilings,
+  type JevExitTarget,
+} from '../jev/exit'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../jev/portfolio'
 import {
   compileJevEntry,
-  evaluateJevObservationFromSnapshot,
   JevAwaitingEvidence,
   JevAwaitingFreshWindow,
   jevObservationQuery,
@@ -51,7 +63,7 @@ import {
   type ExecutionSessionBindingFailure,
 } from '../execution-session'
 import { OperationalError, operationalError, retryableOperationalError } from '../errors'
-import { canonicalHashV1Result } from '../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../market-data/intraday/model'
 import { type PersistedIntradaySnapshotRows } from '../market-data/intraday/verification'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
@@ -67,13 +79,7 @@ import { legacyRiskStateSchemaVersion } from '../execution/legacy-wire'
 import { runOnce, type ReconciliationPassResult } from '../reconciler'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { accountEntryProtectionReasons, BrokerMode, type Policy, type State, type EntryQuoteFreshness } from '../risk'
-import {
-  buildObserveShadowDecision,
-  buildExecutionDecision,
-  type ExecutionDecisionInput,
-  type ShadowDecisionError,
-  type ShadowDeltaRiskInput,
-} from '../shadow-decision'
+import { type ExecutionDecisionInput, type ShadowDecisionError, type ShadowDeltaRiskInput } from '../shadow-decision'
 import {
   ExecutionMarketDataBindingSchema,
   reconciledPositionLiquidationBindingSchemaVersion,
@@ -97,14 +103,9 @@ import {
   type TargetPlannerFailure,
   type TargetPlanResult,
 } from '../target-planner/index'
-import {
-  loadStrategyTradingProtocol,
-  strategyDefinition,
-  isRepeatedMomentumRuntime,
-  type StrategyRuntime,
-} from '../strategy'
+import { isIntradayAlphaRuntime, strategyTradingProtocol, type StrategyRuntime } from '../strategy'
 import type { RuntimeStrategyDecision } from '../strategy/runtime-decision'
-import type { DecisionPlan, IsoDate } from '../types'
+import type { IsoDate } from '../types'
 import { mutationRunnerError } from './mutation-interpreter'
 import {
   adverseClosingQuotePrices,
@@ -325,7 +326,7 @@ type ObservePlannerPreparation = {
 
 type ObservePlannerOverrides = {
   readonly allocationCapitalMicros?: string
-  readonly targetWeights?: DecisionPlan['targetWeights']
+  readonly targetWeights?: RuntimeStrategyDecision['targetWeights']
   readonly submissionCutoffAt?: string
 }
 
@@ -630,6 +631,28 @@ const validateEntryDecisionContext = <R>(
   return Result.succeed(undefined)
 }
 
+const requireEntryTurnoverCapacity = <R>(
+  input: ObserveDecisionInput<R>,
+  facts: Pick<ObserveDecisionFacts, 'reconciliation' | 'evaluatedAt'>,
+  requiredAuthority: DecisionAuthorityRequirement,
+): Result.Result<void, ObserveDecisionAwaitingSignal> =>
+  requiredAuthority === Authority.Execution &&
+  input.policy.maxDailyTradedNotionalMicros !== null &&
+  BigInt(facts.reconciliation.riskContext.dailyTradedNotionalMicros) >=
+    BigInt(input.policy.maxDailyTradedNotionalMicros)
+    ? Result.fail(
+        new ObserveDecisionAwaitingSignal({
+          message: 'The daily turnover budget is exhausted; new entries await fresh session capacity',
+          readiness: {
+            reason: DecisionReadinessReason.TurnoverBudgetExhausted,
+            message: 'The daily turnover budget is exhausted; new entries await fresh session capacity',
+          },
+          observedAt: facts.evaluatedAt,
+          submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+        }),
+      )
+    : Result.succeed(undefined)
+
 export const readObserveDecisionFacts = <R>(
   input: ObserveDecisionInput<R>,
   preparation: ObserveDecisionReadPreparation,
@@ -652,8 +675,13 @@ export const readObserveDecisionFacts = <R>(
         operation: 'current-decision',
         message: 'Unresolved broker mutations prevent Jev entry',
       })
+    const concurrentEntry = isIntradayAlphaRuntime(input.strategy)
     const portfolio = yield* Effect.fromResult(
-      decodeJevPortfolio({ purpose: JevPurpose.Entry, brokerState: reconciliation.brokerState }),
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        brokerState: reconciliation.brokerState,
+        ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
+      }),
     ).pipe(
       Effect.mapError((cause) =>
         operationalError({
@@ -683,6 +711,7 @@ export const readObserveDecisionFacts = <R>(
         })
       }
     }
+    yield* Effect.fromResult(requireEntryTurnoverCapacity(input, { reconciliation, evaluatedAt }, requiredAuthority))
     const brokerRead = yield* BrokerRead
     const readCalendar: Effect.Effect<{ readonly value: MarketHours }, OperationalError> =
       input.cycle.window.executionCalendarSchemaVersion === 'bayn.continuous-market-hours.v1'
@@ -734,8 +763,10 @@ const requireDecisionAuthority = (
   return Result.succeed({ authority, observedAt: result.riskContext.authorityObservedAt })
 }
 
+type ClosePlanningState = Pick<ReconciliationPassResult, 'brokerState' | 'riskContext'>
+
 export const requireMutationAuthorityGeneration = (
-  result: ReconciliationPassResult,
+  result: ClosePlanningState,
   policy: Policy,
   authorityGenerationHash: string,
 ): Result.Result<ObserveAuthorityObservation, ObserveDecisionCompositionFailure> => {
@@ -803,13 +834,13 @@ type CompiledObserveStrategyDecision = {
   readonly askPriceMicros?: Readonly<Record<string, string>>
   readonly maximumBuyQuantityAtoms?: Readonly<Record<string, string>>
   readonly maximumSellQuantityAtoms?: Readonly<Record<string, string>>
-  readonly planningTargetWeights?: DecisionPlan['targetWeights']
+  readonly planningTargetWeights?: RuntimeStrategyDecision['targetWeights']
   readonly decisionMarketData?: import('../shadow-decision-contract').ExecutionMarketDataBinding
   readonly executionMarketData?: import('../shadow-decision-contract').ExecutionMarketDataBinding
 }
 
 const nativeJevProtocol = (strategy: StrategyRuntime) => {
-  const definition = strategyDefinition(strategy)
+  const definition = strategy.definition
   if (definition.name !== 'jev' || definition.holdingPeriod !== 'INTRADAY')
     return Result.fail(
       operationalError({
@@ -818,19 +849,11 @@ const nativeJevProtocol = (strategy: StrategyRuntime) => {
         message: 'Native execution requires the Jev intraday strategy',
       }),
     )
-  return loadStrategyTradingProtocol(strategy).pipe(
-    Result.mapError((cause) =>
-      operationalError({
-        component: 'strategy',
-        operation: 'current-decision',
-        message: 'Native Jev parameters are invalid',
-        cause,
-      }),
-    ),
-  )
+  return Result.succeed(strategyTradingProtocol(strategy))
 }
 
 type JevDecisionServices =
+  | BrokerRead
   | CandidateObservationStore
   | JevBatchStore
   | JevEvaluationStore
@@ -877,6 +900,7 @@ const compileObserveStrategyDecision = <R>(
   executionSession: ExecutionSessionBinding,
   requiredAuthority: DecisionAuthorityRequirement,
   portfolio: JevPortfolio,
+  observeEntry: EntryObservation,
 ): Effect.Effect<
   { readonly compiled: CompiledObserveStrategyDecision; readonly facts: ObserveDecisionFacts },
   OperationalError | ObserveDecisionAwaitingSignal | ObserveDecisionCompositionFailure,
@@ -894,16 +918,7 @@ const compileObserveStrategyDecision = <R>(
     const candidateQuery = yield* Effect.fromResult(
       jevObservationQuery(input.cycle, protocol, executionSession.calendar, initialFacts.evaluatedAt, JevPurpose.Entry),
     )
-    const strategy = input.strategy
-    const query = isRepeatedMomentumRuntime(strategy)
-      ? makeMomentumEntryQuery({
-          protocol,
-          calendar: executionSession.calendar,
-          sessionDate: input.cycle.identity.executionSessionDate,
-          observedAtMs: Date.parse(initialFacts.evaluatedAt),
-          candidates: candidateQuery.candidateSymbols ?? [],
-        })
-      : candidateQuery
+    const query = candidateQuery
     const admissionExpiresAt = unusedEntryExpiresAt(input.cycle)
     const observationInput = {
       cycleId: input.cycle.identity.cycleId,
@@ -911,49 +926,36 @@ const compileObserveStrategyDecision = <R>(
       protocol,
       portfolio,
     }
-    const loadSnapshot = Effect.suspend(() => loadIntradaySnapshot(marketData, query)).pipe(
-      Effect.catch((cause) =>
-        classifyIntradayEntrySnapshotFailure(
-          cause,
-          initialFacts.evaluatedAt,
-          input.cycle.window.submissionCutoffAt,
-          query,
-          input.cycle.identity.cycleId,
-        ).pipe(Effect.flatMap(Effect.fail)),
-      ),
-    )
-    const { snapshot, decision } = yield* Effect.gen(function* () {
-      if (isRepeatedMomentumRuntime(strategy))
-        return yield* evaluateRepeatedMomentumFromSnapshot(
-          observationInput,
-          query.rangeEndAt,
-          loadSnapshot,
-          strategy.definition.parameters,
-          admissionExpiresAt,
-        )
-      const evaluated = yield* evaluateJevObservationFromSnapshot(
-        observationInput,
-        query.rangeEndAt,
-        loadSnapshot,
-        strategy.definition.parameters.schemaVersion === 'bayn.entry-ablation-policy.v1'
-          ? JevBatchPlanVersion.Ablation
-          : JevBatchPlanVersion.V8,
-        { admissionDeadlineAt: admissionExpiresAt },
+    const loadSnapshot = (query: IntradaySnapshotQuery) =>
+      Effect.suspend(() => loadIntradaySnapshot(marketData, query)).pipe(
+        Effect.catch((cause) =>
+          classifyIntradayEntrySnapshotFailure(
+            cause,
+            initialFacts.evaluatedAt,
+            input.cycle.window.submissionCutoffAt,
+            query,
+            input.cycle.identity.cycleId,
+          ).pipe(Effect.flatMap(Effect.fail)),
+        ),
       )
-      const evidence = yield* Effect.fromResult(
-        Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(evaluated.evidence),
-      )
-      if (Date.parse(evidence.decidedAt) >= admissionExpiresAt)
-        return yield* new JevAwaitingEvidence({
-          message: 'Entry admission expired before its decision evidence completed',
-          readiness: DecisionReadinessReason.NoEligibleCandidate,
-        })
-      const decision = yield* Effect.fromResult(strategy.definition.decide({ market: evidence }))
-      return { snapshot: evaluated.snapshot, decision }
+    const { snapshot, decision } = yield* observeEntry({
+      strategy: input.strategy,
+      query,
+      observation: observationInput,
+      calendar: executionSession.calendar,
+      sessionDate: input.cycle.identity.executionSessionDate,
+      observedAt: initialFacts.evaluatedAt,
+      admissionExpiresAt,
+      loadSnapshot,
     })
+    const hasCoHeldPositions =
+      isIntradayAlphaRuntime(input.strategy) &&
+      portfolio.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
+    // The observation is durable. An empty concurrent attempt can expire without settling another cycle's protection.
     if (
       decision.selectedSymbols.length === 0 &&
-      admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0)
+      (hasCoHeldPositions ||
+        admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0))
     )
       return yield* new JevAwaitingEvidence({
         message: 'Jev entry remains armed for a qualifying fresh signal',
@@ -969,7 +971,14 @@ const compileObserveStrategyDecision = <R>(
     const reconciliation =
       pricingReconciliation?.reconciliation ??
       (yield* input.reconcile.pipe(Effect.mapError(reconciliationOperationalError)))
-    yield* Effect.fromResult(decodeJevPortfolio({ purpose: JevPurpose.Entry, brokerState: reconciliation.brokerState }))
+    const concurrentEntry = isIntradayAlphaRuntime(input.strategy)
+    yield* Effect.fromResult(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        brokerState: reconciliation.brokerState,
+        ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
+      }),
+    )
     if (reconciliation.riskContext.unknownMutationCount !== 0)
       return yield* operationalError({
         component: 'strategy',
@@ -985,6 +994,9 @@ const compileObserveStrategyDecision = <R>(
         readiness: DecisionReadinessReason.InferenceUnavailable,
       })
     const pricingAt = yield* currentUtcInstant
+    yield* Effect.fromResult(
+      requireEntryTurnoverCapacity(input, { reconciliation, evaluatedAt: pricingAt }, requiredAuthority),
+    )
     const sourceExpiresAt = protectedEntryExpiresAtMs(decision)
     const brokerHeadroomExhaustedAt = (at: number) =>
       pricingReconciliation?.freshUntil !== undefined &&
@@ -1130,6 +1142,9 @@ export const prepareObservePlanner = <R>(
             askPriceMicros: compiled.askPriceMicros,
           })
           if (Result.isFailure(boundPrices)) return Result.fail(boundPrices.failure)
+          const hasCoHeldPositions =
+            isIntradayAlphaRuntime(input.strategy) &&
+            facts.reconciliation.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
           const plannerInput: TargetPlannerInput = {
             schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
             ...commonPlannerInput,
@@ -1141,6 +1156,7 @@ export const prepareObservePlanner = <R>(
             },
             allocationCapitalMicros: overrides.allocationCapitalMicros,
             executionTerms: {
+              ...(hasCoHeldPositions ? { executionPurpose: 'disjoint-entry' as const } : {}),
               orderType: OrderType.Limit,
               timeInForce: cashSpotLimitTimeInForce(
                 input.cycle.window.executionCalendarSchemaVersion === 'bayn.continuous-market-hours.v1'
@@ -1152,6 +1168,9 @@ export const prepareObservePlanner = <R>(
               snapshotContentHash: compiled.executionMarketData.contentHash,
               maximumBuyQuantityAtoms: compiled.maximumBuyQuantityAtoms,
               maximumSellQuantityAtoms: compiled.maximumSellQuantityAtoms,
+              ...(Object.keys(protectedEntryShortEligibility(compiled.decision)).length === 0
+                ? {}
+                : { equityShortEntries: protectedEntryShortEligibility(compiled.decision) }),
             },
           }
           return Result.succeed({
@@ -1163,7 +1182,7 @@ export const prepareObservePlanner = <R>(
   )
 
 const executionRiskContext = (
-  reconciliation: ReconciliationPassResult,
+  reconciliation: ClosePlanningState,
   authorityObservation: ObserveAuthorityObservation,
 ): ExecutionDecisionInput['riskContext'] => ({
   authority: authorityObservation.authority,
@@ -1175,12 +1194,13 @@ const executionRiskContext = (
 })
 
 type RiskInputPreparation = {
+  readonly equityShortEntries?: Readonly<Record<string, EquityShortEligibility>>
   readonly limitSlippageBps: number
   readonly maximumBuyPriceMicros?: Readonly<Record<string, bigint>>
   readonly minimumSellPriceMicros?: Readonly<Record<string, bigint>>
   readonly entryQuotes?: Readonly<Record<string, EntryQuoteFreshness>>
   readonly executionModel: CycleExecutionModel
-  readonly reconciliation: ReconciliationPassResult
+  readonly reconciliation: ClosePlanningState
   readonly authorityObservation: ObserveAuthorityObservation
   readonly executionSession: ExecutionSessionBinding
   readonly targetPlan: TargetPlanResult
@@ -1191,6 +1211,7 @@ type RiskInputPreparation = {
   >
   readonly evaluatedAt: string
   readonly closeOnlyExpiresAt?: string
+  readonly protectionClose?: ProtectionCloseBasis
 }
 
 const reduceRiskInputs = (
@@ -1260,9 +1281,13 @@ const reduceRiskInputs = (
               expectedExecutionPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
               marketDataObservedAt: input.executionMarketData?.observedAt ?? input.evaluatedAt,
               ...(entryQuote === undefined ? {} : { entryQuote }),
+              ...(input.equityShortEntries?.[target.symbol] === undefined
+                ? {}
+                : { equityShortEligibility: input.equityShortEntries[target.symbol] }),
               executionSession: input.executionSession,
               reservedBuyingPowerMicros: '0',
               evaluatedAt: input.evaluatedAt,
+              ...(input.protectionClose === undefined ? {} : { protectionClose: input.protectionClose }),
               ...(input.closeOnlyExpiresAt === undefined
                 ? {}
                 : { closeOnly: true as const, closeOnlyExpiresAt: input.closeOnlyExpiresAt }),
@@ -1295,11 +1320,15 @@ const reduceObserveRiskInputs = <R>(
   closeOnlyExpiresAt?: string,
   entryQuotes?: Readonly<Record<string, EntryQuoteFreshness>>,
   maximumBuyPriceMicros?: Readonly<Record<string, bigint>>,
+  minimumSellPriceMicros?: Readonly<Record<string, bigint>>,
+  equityShortEntries?: Readonly<Record<string, EquityShortEligibility>>,
 ): Result.Result<readonly ShadowDeltaRiskInput[], ObserveDecisionCompositionFailure> =>
   reduceRiskInputs({
     limitSlippageBps: entryLimitSlippageBps,
     ...(entryQuotes === undefined ? {} : { entryQuotes }),
     ...(maximumBuyPriceMicros === undefined ? {} : { maximumBuyPriceMicros }),
+    ...(minimumSellPriceMicros === undefined ? {} : { minimumSellPriceMicros }),
+    ...(equityShortEntries === undefined ? {} : { equityShortEntries }),
     executionModel: input.executionModel,
     reconciliation: facts.reconciliation,
     authorityObservation,
@@ -1313,25 +1342,54 @@ const reduceObserveRiskInputs = <R>(
 
 export const buildObserveCycleDecision = <R>(
   input: ObserveDecisionInput<R>,
-): Effect.Effect<ObserveShadowDecisionDocument, ObserveDecisionFailure, BrokerRead | JevDecisionServices | R> =>
-  buildCycleDecision(input, { authorityRequirement: Authority.Observe, documentMode: Authority.Observe })
+): Effect.Effect<
+  ObserveShadowDecisionDocument,
+  ObserveDecisionFailure,
+  BrokerRead | DecisionConstruction | JevDecisionServices | R
+> =>
+  buildStrategyCycleDecision(input, {
+    authorityRequirement: Authority.Observe,
+    documentMode: Authority.Observe,
+    observeEntry: observeNativeEntry,
+  })
 
-type CycleDecisionRequirements =
+type CycleDecisionRequirements = { readonly observeEntry: EntryObservation } & (
   | { readonly authorityRequirement: Authority.Observe; readonly documentMode: Authority.Observe }
   | { readonly authorityRequirement: Authority.Execution; readonly documentMode: Authority.Execution }
+)
 
-function buildCycleDecision<R>(
+export function buildStrategyCycleDecision<R>(
   input: ObserveDecisionInput<R>,
-  requirements: { readonly authorityRequirement: Authority.Observe; readonly documentMode: Authority.Observe },
-): Effect.Effect<ObserveShadowDecisionDocument, ObserveDecisionFailure, BrokerRead | JevDecisionServices | R>
-function buildCycleDecision<R>(
+  requirements: {
+    readonly observeEntry: EntryObservation
+    readonly authorityRequirement: Authority.Observe
+    readonly documentMode: Authority.Observe
+  },
+): Effect.Effect<
+  ObserveShadowDecisionDocument,
+  ObserveDecisionFailure,
+  BrokerRead | DecisionConstruction | JevDecisionServices | R
+>
+export function buildStrategyCycleDecision<R>(
   input: ObserveDecisionInput<R>,
-  requirements: { readonly authorityRequirement: Authority.Execution; readonly documentMode: Authority.Execution },
-): Effect.Effect<ExecutionDecisionDocument, ObserveDecisionFailure, BrokerRead | JevDecisionServices | R>
-function buildCycleDecision<R>(
+  requirements: {
+    readonly observeEntry: EntryObservation
+    readonly authorityRequirement: Authority.Execution
+    readonly documentMode: Authority.Execution
+  },
+): Effect.Effect<
+  ExecutionDecisionDocument,
+  ObserveDecisionFailure,
+  BrokerRead | DecisionConstruction | JevDecisionServices | R
+>
+export function buildStrategyCycleDecision<R>(
   input: ObserveDecisionInput<R>,
   requirements: CycleDecisionRequirements,
-): Effect.Effect<CycleDecisionDocument, ObserveDecisionFailure, BrokerRead | JevDecisionServices | R> {
+): Effect.Effect<
+  CycleDecisionDocument,
+  ObserveDecisionFailure,
+  BrokerRead | DecisionConstruction | JevDecisionServices | R
+> {
   return Effect.gen(function* () {
     const readPreparation = yield* Effect.fromResult(prepareObserveDecisionReads(input))
     const { facts: initialFacts, portfolio } = yield* readObserveDecisionFacts(
@@ -1346,6 +1404,7 @@ function buildCycleDecision<R>(
       initialSession,
       requirements.authorityRequirement,
       portfolio,
+      requirements.observeEntry,
     )
     const executionAuthority = yield* Effect.fromResult(
       requireDecisionAuthority(
@@ -1357,12 +1416,18 @@ function buildCycleDecision<R>(
     )
     const executionSession = yield* Effect.fromResult(prepareExecutionSessionBinding(input, facts))
     const planningTargetWeights = compiled.planningTargetWeights ?? compiled.decision.targetWeights
+    // Capital and turnover caps bound absolute notionals. Direction and short eligibility remain
+    // bound to the signed native target in the planner and independent final broker checks.
+    const allocationTargetWeights = Object.fromEntries(
+      Object.entries(planningTargetWeights).map(([symbol, weight]) => [symbol, Math.abs(weight)]),
+    )
     const allowedSymbols = new Set(input.policy.allowedSymbols)
     const hasExternalPosition = facts.reconciliation.brokerState.positions.some(
       ({ symbol, quantityAtoms }) => BigInt(quantityAtoms) !== 0n && !allowedSymbols.has(symbol),
     )
     let allocationCapitalMicros: bigint | undefined
     if (requirements.authorityRequirement === Authority.Execution) {
+      const disjointEntry = isIntradayAlphaRuntime(input.strategy)
       allocationCapitalMicros = hasExternalPosition
         ? 0n
         : yield* Effect.fromResult(
@@ -1372,9 +1437,19 @@ function buildCycleDecision<R>(
                 dailyTradedNotionalMicros: BigInt(facts.reconciliation.riskContext.dailyTradedNotionalMicros),
                 maxGrossExposureMicros: BigInt(input.policy.maxGrossExposureMicros),
                 maxNetExposureMicros: BigInt(input.policy.maxNetExposureMicros),
-                maxDailyTradedNotionalMicros: BigInt(input.policy.maxDailyTradedNotionalMicros),
+                maxDailyTradedNotionalMicros:
+                  input.policy.maxDailyTradedNotionalMicros === null
+                    ? null
+                    : BigInt(input.policy.maxDailyTradedNotionalMicros),
                 maxAdverseSlippageBps: BigInt(input.policy.maxAdverseSlippageBps),
-                targetWeights: planningTargetWeights,
+                targetWeights: allocationTargetWeights,
+                ...(disjointEntry
+                  ? {
+                      disjointEntry: true,
+                      signedTargetWeights: planningTargetWeights,
+                      openOrders: facts.reconciliation.brokerState.orders,
+                    }
+                  : {}),
                 positions: facts.reconciliation.brokerState.positions,
                 referencePriceMicros: compiled.priceMicros,
               }),
@@ -1385,7 +1460,7 @@ function buildCycleDecision<R>(
                       maxOrderNotionalMicros: BigInt(input.policy.maxOrderNotionalMicros),
                       maxSymbolExposureMicros: BigInt(input.policy.maxSymbolExposureMicros),
                       maxAdverseSlippageBps: BigInt(input.policy.maxAdverseSlippageBps),
-                      targetWeights: planningTargetWeights,
+                      targetWeights: allocationTargetWeights,
                     })
                   : Result.succeed(capitalMicros),
             ),
@@ -1417,17 +1492,28 @@ function buildCycleDecision<R>(
       )
     }
     const entryDecision = compiled.decision
+    if (isMiddayAlphaTarget(entryDecision) && !isBalancedMiddayBasket(targetPlan, entryDecision.selectedSymbols)) {
+      const message = 'Executable midday basket exceeds whole-share notional imbalance'
+      return yield* new ObserveDecisionAwaitingSignal({
+        message,
+        observedAt: facts.evaluatedAt,
+        submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate, message },
+      })
+    }
     const entryLimitSlippageBps =
       requirements.documentMode === Authority.Execution
-        ? isProtectedEntryTarget(entryDecision)
-          ? Math.min(
-              input.policy.maxAdverseSlippageBps,
-              ...entryDecision.selectedSymbols.map(
-                (symbol) =>
-                  jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
-              ),
-            )
-          : input.policy.maxAdverseSlippageBps
+        ? isIntradayAlphaTarget(entryDecision)
+          ? Math.min(input.policy.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
+          : isProtectedEntryTarget(entryDecision)
+            ? Math.min(
+                input.policy.maxAdverseSlippageBps,
+                ...entryDecision.selectedSymbols.map(
+                  (symbol) =>
+                    jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
+                ),
+              )
+            : input.policy.maxAdverseSlippageBps
         : 0
     const riskInputs = yield* Effect.fromResult(
       reduceObserveRiskInputs(
@@ -1442,6 +1528,8 @@ function buildCycleDecision<R>(
         undefined,
         compiled.entryQuotes,
         protectedEntryBuyPriceCeilings(entryDecision),
+        protectedEntrySellPriceFloors(entryDecision),
+        protectedEntryShortEligibility(entryDecision),
       ),
     )
     const decisionMarketData = compiled.decisionMarketData ?? compiled.executionMarketData
@@ -1493,8 +1581,16 @@ function buildCycleDecision<R>(
 
 export const buildMutationShadowCycleDecision = <R>(
   input: ObserveDecisionInput<R>,
-): Effect.Effect<ExecutionDecisionDocument, ObserveDecisionFailure, BrokerRead | JevDecisionServices | R> =>
-  buildCycleDecision(input, { authorityRequirement: Authority.Execution, documentMode: Authority.Execution })
+): Effect.Effect<
+  ExecutionDecisionDocument,
+  ObserveDecisionFailure,
+  BrokerRead | DecisionConstruction | JevDecisionServices | R
+> =>
+  buildStrategyCycleDecision(input, {
+    authorityRequirement: Authority.Execution,
+    documentMode: Authority.Execution,
+    observeEntry: observeNativeEntry,
+  })
 
 export const makeClosingDecisionPlan = (
   identity: {
@@ -1551,6 +1647,7 @@ export type ClosingSymbolPass = {
 export const selectClosingSymbolPass = (
   positions: readonly Pick<Position, 'symbol' | 'quantityAtoms'>[],
   universe: readonly string[],
+  ownedSymbols?: readonly string[],
 ): ClosingSymbolPass => {
   const activePositions = positions
     .filter(({ quantityAtoms }) => BigInt(quantityAtoms) !== 0n)
@@ -1560,7 +1657,10 @@ export const selectClosingSymbolPass = (
   const externalSymbols = activePositions
     .filter(({ symbol }) => !allowedSymbols.has(symbol))
     .map(({ symbol }) => symbol)
-  const symbols = externalSymbols.length > 0 ? externalSymbols : activePositions.map(({ symbol }) => symbol)
+  const ownedSet = ownedSymbols === undefined ? undefined : new Set(ownedSymbols)
+  const scopedPositions =
+    ownedSet === undefined ? activePositions : activePositions.filter(({ symbol }) => ownedSet.has(symbol))
+  const symbols = externalSymbols.length > 0 ? externalSymbols : scopedPositions.map(({ symbol }) => symbol)
   const first = symbols[0]
   return {
     kind: externalSymbols.length > 0 ? 'broker-position' : 'quote-bound',
@@ -1582,15 +1682,25 @@ export interface BuildClosingExecutionCycleDecisionInput<R = ReconciliationRunti
   readonly exitTarget?: JevExitTarget
 }
 
-const buildClosingExecutionCycleDecisionWithSource = <R>(
-  request: BuildClosingExecutionCycleDecisionInput<R>,
+type ClosePlanningEvidence =
+  | { readonly _tag: 'Reconciled'; readonly reconciliation: ReconciliationPassResult }
+  | {
+      readonly _tag: 'ProtectionRelease'
+      readonly reconciliation: ClosePlanningState
+      readonly protectionClose: ProtectionCloseBasis
+    }
+type ClosePlanningRequest = Omit<BuildClosingExecutionCycleDecisionInput, 'reconcile' | 'initialReconciliation'>
+
+const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends ClosePlanningEvidence>(
+  request: ClosePlanningRequest,
   source: 'archive' | 'reconciled-position',
+  read: Effect.Effect<Evidence, ReconciliationPassError, R>,
 ): Effect.Effect<
-  { readonly document: ExecutionDecisionDocument; readonly reconciliation: ReconciliationPassResult },
+  { readonly document: ExecutionDecisionDocument; readonly reconciliation: Evidence['reconciliation'] },
   CycleRunnerError | ExecutionCloseAwaitingMarketData | ExecutionCloseAwaitingReconciliation,
-  R
+  R | DecisionConstruction
 > => {
-  const { input, preparation, policy, cycle, entryDocument, reconcile, closeExpiresAt, replanGenerationHash } = request
+  const { input, preparation, policy, cycle, entryDocument, closeExpiresAt, replanGenerationHash } = request
   return Effect.gen(function* () {
     const executionModel = preparation.executionModel
     if (executionModel.schemaVersion !== 'bayn.execution-model.v6') {
@@ -1602,12 +1712,58 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
     const intradayParameters = yield* Effect.fromResult(nativeJevProtocol(input.strategy)).pipe(
       Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
     )
+    const schedule = executionCycleCloseSchedule(cycle, entryDocument, intradayParameters)
+    const regularCloseMs = Date.parse(schedule.executionCloseAt)
+    const flatLeadMs =
+      schedule.executionCalendarSchemaVersion === 'bayn.continuous-market-hours.v1'
+        ? intradayParameters.flattenBeforeCloseMinutes * 60_000
+        : schedule.sessionCloseStartLeadMs
+    const target = request.exitTarget
+    const mandatoryExit =
+      source === 'reconciled-position' &&
+      target !== undefined &&
+      (target.reason === JevExitReason.ProtectionReleased || target.reason === JevExitReason.MaximumHold) &&
+      Result.isSuccess(Schema.decodeUnknownResult(JevExitTargetSchema, strictParseOptions)(target)) &&
+      target.evidence.portfolio.purpose === JevPurpose.Manage &&
+      target.cycleId === cycle.identity.cycleId &&
+      target.entryDecisionHash === entryDocument.contentHash &&
+      target.sessionDate === cycle.identity.executionSessionDate &&
+      target.evidence.portfolio.brokerState.account.accountId === cycle.identity.accountId &&
+      isProtectedEntryTarget(entryDocument.strategyDecision) &&
+      canonicalJsonEqualV1(target.evidence.portfolio.exitPolicy, entryDocument.strategyDecision.exitPolicy)
+        ? target
+        : undefined
     const requireFallbackWindow = (observedAt: string) => {
-      const closeAt = Date.parse(cycle.window.executionCloseAt)
       const observed = Date.parse(observedAt)
-      return observed >= closeAt - intradayParameters.flattenBeforeCloseMinutes * 60_000 &&
+      const portfolio = mandatoryExit?.evidence.portfolio
+      const targetSymbol = mandatoryExit?.symbols[0]
+      const firstFill =
+        portfolio?.purpose === JevPurpose.Manage
+          ? (portfolio.entryFills.find((fill) => targetSymbol === undefined || fill.symbol === targetSymbol) ??
+            portfolio.entryFills[0])
+          : undefined
+      const managedPlan =
+        portfolio?.purpose === JevPurpose.Manage && targetSymbol !== undefined
+          ? portfolio.exitPolicy.plans[targetSymbol]
+          : undefined
+      // The sealed first-fill deadline authorizes a timed exit independently of any price trigger.
+      // Before it elapses, a mark may only resume an already committed non-profit exit.
+      const resumeMandatoryExit =
+        mandatoryExit !== undefined &&
+        portfolio?.purpose === JevPurpose.Manage &&
+        mandatoryExit.observedAt <= observedAt &&
+        ((firstFill !== undefined &&
+          observedAt >=
+            jevMaximumHoldDueAt(
+              firstFill.occurredAt,
+              managedPlan?.levels.maximumHoldingMinutes ?? portfolio.exitPolicy.maximumHoldingMinutes,
+            )) ||
+          (mandatoryExit.reason === JevExitReason.ProtectionReleased &&
+            portfolio.exitRequestedAt !== null &&
+            !portfolio.profitExitRequested))
+      return (observed >= regularCloseMs - flatLeadMs || resumeMandatoryExit) &&
         (cycle.window.executionCalendarSchemaVersion === 'bayn.continuous-market-hours.v1' ||
-          observed < closeAt - intradayParameters.hardFlatBeforeCloseMinutes * 60_000) &&
+          observed < regularCloseMs - schedule.sessionCloseSubmitLeadMs) &&
         observedAt < closeExpiresAt
         ? Effect.void
         : Effect.fail(
@@ -1617,14 +1773,14 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
             }),
           )
     }
-    // Sample after the archive attempt: it may have crossed into the close window. Outside that
-    // window a second reconciliation cannot authorize this fallback and only delays the next pass.
+    // Sample after the archive attempt. A due holding deadline or committed non-profit exit can also
+    // authorize a fresh position-mark close; none can authorize a new entry or price trigger.
     if (source === 'reconciled-position') yield* requireFallbackWindow(yield* currentUtcInstant)
-    const reconciliation = yield* (
-      source === 'archive' && request.initialReconciliation !== undefined
-        ? Effect.succeed(request.initialReconciliation)
-        : reconcile
-    ).pipe(Effect.mapError((cause) => reconciliationRunnerError(cause, 'execution close reconciliation failed')))
+    const evidence = yield* read.pipe(
+      Effect.mapError((cause) => reconciliationRunnerError(cause, 'execution close reconciliation failed')),
+    )
+    const reconciliation: Evidence['reconciliation'] = evidence.reconciliation
+    const protectionClose = evidence._tag === 'ProtectionRelease' ? evidence.protectionClose : undefined
     const evaluatedAt = yield* currentUtcInstant
     const executionAuthority = yield* Effect.fromResult(
       requireMutationAuthorityGeneration(reconciliation, policy, input.authorityGenerationHash),
@@ -1636,7 +1792,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
     const runtimeMatchesCycle =
       Result.isSuccess(runtimeProtocolHash) &&
       runtimeProtocolHash.success === cycle.identity.strategyProtocolHash &&
-      strategyDefinition(input.strategy).name === cycle.identity.strategyName
+      input.strategy.definition.name === cycle.identity.strategyName
     if (!runtimeMatchesCycle) {
       return yield* mutationRunnerError({
         message: 'execution close does not match the active intraday strategy identity',
@@ -1647,10 +1803,11 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
     // trying to bind liquidation evidence to that empty plan or terminalizing an unfinished close.
     // Check the actual cut here as the fallback can acquire a newer, no-longer-exact reconciliation.
     if (
-      reconciliation.report.reconciliation.status !== ReconciliationStatus.Exact ||
+      (evidence._tag === 'Reconciled' &&
+        (evidence.reconciliation.report.reconciliation.status !== ReconciliationStatus.Exact ||
+          !evidence.reconciliation.report.metrics.accountingExact)) ||
       reconciliation.brokerState.reconciliation.status !== ReconciliationStatus.Exact ||
       reconciliation.brokerState.reconciliation.discrepancies.length !== 0 ||
-      !reconciliation.report.metrics.accountingExact ||
       reconciliation.riskContext.unknownMutationCount !== 0 ||
       reconciliation.brokerState.unknownOrderCount !== 0
     ) {
@@ -1663,7 +1820,12 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
       })
     }
     // Reconciliation can cross the deadline; the early guard never replaces this final check.
-    if (evaluatedAt >= closeExpiresAt)
+    const sessionEnded = evaluatedAt >= schedule.executionCloseAt
+    const recoveryExpiresAt = sessionEnded ? executionCloseRecoveryExpiry(executionSession.calendar, evaluatedAt) : null
+    if (
+      evaluatedAt >= closeExpiresAt ||
+      (sessionEnded && (recoveryExpiresAt === null || closeExpiresAt > recoveryExpiresAt))
+    )
       return yield* new ExecutionCloseAwaitingMarketData({
         message: 'execution close lease expired before construction',
         observedAt: evaluatedAt,
@@ -1673,9 +1835,17 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
     const persistedUniverse = isSnapshotExecutionMarketDataBinding(entryMarketData)
       ? entryMarketData.universe
       : undefined
+    const ownedSymbols = isIntradayAlphaTarget(entryDocument.strategyDecision)
+      ? Object.keys(entryDocument.strategyDecision.exitPolicy.plans).sort()
+      : undefined
+    const requestedLeg =
+      entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3'
+        ? request.exitTarget?.symbols
+        : undefined
     const closingPass = selectClosingSymbolPass(
       reconciliation.brokerState.positions,
       persistedUniverse ?? intradayParameters.universe,
+      requestedLeg === undefined ? ownedSymbols : ownedSymbols?.filter((symbol) => requestedLeg.includes(symbol)),
     )
     const symbols = closingPass.symbols
     const closingSymbol = symbols[0]
@@ -1685,8 +1855,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
         : request.exitTarget.cycleId === cycle.identity.cycleId &&
             request.exitTarget.entryDecisionHash === entryDocument.contentHash &&
             request.exitTarget.sessionDate === cycle.identity.executionSessionDate &&
-            symbols.length === request.exitTarget.symbols.length &&
-            symbols.every((symbol, index) => symbol === request.exitTarget?.symbols[index])
+            canonicalJsonEqualV1(request.exitTarget.symbols, symbols)
           ? Result.succeed(request.exitTarget)
           : Result.fail(
               compositionFailure('cycle-binding', 'Jev exit target does not match this entry and remaining position'),
@@ -1715,11 +1884,12 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
         }),
     )
     const closeExecutionMarketData = yield* Effect.gen(function* () {
-      if (
-        closingPass.kind === 'broker-position' ||
-        source === 'reconciled-position' ||
-        evaluatedAt >= cycle.window.executionCloseAt
-      ) {
+      if (closingPass.kind === 'broker-position' || source === 'reconciled-position' || sessionEnded) {
+        if (protectionClose !== undefined)
+          return yield* new ExecutionCloseAwaitingMarketData({
+            message: 'a protection release requires a current executable close quote',
+            observedAt: evaluatedAt,
+          })
         const binding = yield* Effect.fromResult(
           reconciledPositionLiquidationBinding(cycle, executionSession.calendar, reconciliation.brokerState, symbols),
         ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
@@ -1862,6 +2032,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
     ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
     const plannerInput: TargetPlannerInput = {
       schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
+      ...(protectionClose === undefined ? {} : { protectionClose }),
       ...commonPlannerInput,
       referencePrices: prices,
       precision: {
@@ -1890,10 +2061,14 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
     const minimumSellPriceMicros = yield* Effect.fromResult(
       jevProfitTargetLimitFloors(request.exitTarget, evaluatedAt, targetPlan.targets),
     ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
+    const maximumBuyPriceMicros = yield* Effect.fromResult(
+      jevProfitTargetLimitCeilings(request.exitTarget, evaluatedAt, targetPlan.targets),
+    ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
     const riskInputs = yield* Effect.fromResult(
       reduceRiskInputs({
         limitSlippageBps: closeLimitSlippageBps,
         minimumSellPriceMicros,
+        maximumBuyPriceMicros,
         executionModel,
         reconciliation,
         authorityObservation: executionAuthority,
@@ -1903,6 +2078,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
         executionMarketData: closeExecutionMarketData.binding,
         evaluatedAt,
         closeOnlyExpiresAt: closeExpiresAt,
+        ...(protectionClose === undefined ? {} : { protectionClose }),
       }),
     ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
     const document = yield* buildExecutionDecision({
@@ -1941,10 +2117,16 @@ const buildClosingExecutionCycleDecisionWithSource = <R>(
   })
 }
 
-export const prepareClosingExecutionCycleDecision = <R>(request: BuildClosingExecutionCycleDecisionInput<R>) =>
-  buildClosingExecutionCycleDecisionWithSource(request, 'archive').pipe(
+export const prepareClosingExecutionCycleDecision = <R>(request: BuildClosingExecutionCycleDecisionInput<R>) => {
+  const exact = Effect.map((reconciliation: ReconciliationPassResult) => ({
+    _tag: 'Reconciled' as const,
+    reconciliation,
+  }))
+  const initial =
+    request.initialReconciliation === undefined ? request.reconcile : Effect.succeed(request.initialReconciliation)
+  return buildClosingExecutionCycleDecisionWithSource(request, 'archive', initial.pipe(exact)).pipe(
     Effect.catchTag('ExecutionCloseAwaitingMarketData', (failure) =>
-      buildClosingExecutionCycleDecisionWithSource(request, 'reconciled-position').pipe(
+      buildClosingExecutionCycleDecisionWithSource(request, 'reconciled-position', request.reconcile.pipe(exact)).pipe(
         // An unavailable fallback must not erase the archive/quote failure that caused this wait.
         Effect.catchTag('ExecutionCloseAwaitingMarketData', () => Effect.fail(failure)),
         Effect.tap(() =>
@@ -1955,6 +2137,12 @@ export const prepareClosingExecutionCycleDecision = <R>(request: BuildClosingExe
       ),
     ),
   )
+}
+
+export const prepareProtectionClosingExecutionCycleDecision = (
+  request: ClosePlanningRequest,
+  evidence: Extract<ClosePlanningEvidence, { readonly _tag: 'ProtectionRelease' }>,
+) => buildClosingExecutionCycleDecisionWithSource(request, 'archive', Effect.succeed(evidence))
 
 export const observePass = (
   recordPass: AutonomousCycleStartupInput['recordPass'],

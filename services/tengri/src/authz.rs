@@ -19,6 +19,7 @@ use crate::{
 };
 
 const REVOCATION_INTERVAL: Duration = Duration::from_secs(1);
+const STREAM_RECEIPT_ROTATION: Duration = Duration::from_secs(7 * 60 * 60);
 
 pub(crate) fn is_control(action: Action) -> bool {
     matches!(
@@ -58,8 +59,9 @@ pub(crate) struct WorkspaceAccess {
     recovery_generation: u64,
     action: Action,
     target: String,
-    receipt: Arc<Mutex<String>>,
-    observation: bool,
+    receipt: Arc<Mutex<Option<(String, std::time::Instant)>>>,
+    receipt_max_age: Duration,
+    audit_scope: ofz::AuditScope,
 }
 
 impl WorkspaceAuthorization {
@@ -123,8 +125,9 @@ impl WorkspaceAuthorization {
             recovery_generation: principal.recovery_generation,
             action: principal.action,
             target: target.into(),
-            receipt: Arc::new(Mutex::new(String::new())),
-            observation: principal.observation,
+            receipt: Arc::new(Mutex::new(None)),
+            receipt_max_age: STREAM_RECEIPT_ROTATION,
+            audit_scope: principal.audit_scope,
         })
     }
 
@@ -472,6 +475,44 @@ impl WorkspaceAccess {
         self.decision().await.map(|_| ())
     }
 
+    pub(crate) async fn renew_session(&self) -> Result<(), Status> {
+        match &self.authorization {
+            WorkspaceAuthorization::Ofz(client) => {
+                let mut context = self.context.clone();
+                let now = ofz::now_ms()?;
+                context.deadline_unix_ms = now + ofz::AUDITED_REQUEST_BUDGET_MS;
+                let decision = client
+                    .check(
+                        CheckRequest {
+                            context: Some(context.clone()),
+                            action: self.action as i32,
+                            resource: Some(Resource {
+                                kind: ResourceKind::Workspace as i32,
+                                id: context.workspace_uid,
+                            }),
+                            target: self.target.clone(),
+                            stream_receipt_id: String::new(),
+                            skip_session_renewal: false,
+                        },
+                        self.recovery_generation,
+                        ofz::AuditScope::Submission,
+                    )
+                    .await?;
+                let mut receipt = self.receipt.lock().await;
+                *receipt = Some((decision.audit_receipt_id, std::time::Instant::now()));
+                Ok(())
+            }
+            #[cfg(test)]
+            _ => self.require().await,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_receipt_max_age(mut self, max_age: Duration) -> Self {
+        self.receipt_max_age = max_age;
+        self
+    }
+
     pub(crate) async fn guest_decision(
         &self,
         action: Action,
@@ -495,7 +536,7 @@ impl WorkspaceAccess {
             context: context.clone(),
             action,
             target: target.into(),
-            receipt: Arc::new(Mutex::new(String::new())),
+            receipt: Arc::new(Mutex::new(None)),
             ..self.clone()
         };
         let mut decision = operation.decision().await?;
@@ -529,20 +570,35 @@ impl WorkspaceAccess {
                 let mut receipt = self.receipt.lock().await;
                 let mut context = self.context.clone();
                 let now = ofz::now_ms()?;
-                if receipt.is_empty() && context.deadline_unix_ms <= now {
+                let had_receipt = receipt.is_some();
+                let existing_receipt = match receipt.as_ref() {
+                    Some((id, created)) if created.elapsed() < self.receipt_max_age => {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                };
+                if !had_receipt && context.deadline_unix_ms <= now {
                     return Err(Status::deadline_exceeded(
                         "workspace authorization submission expired",
                     ));
                 }
+                let stream_receipt_id = existing_receipt.unwrap_or_default();
+                let rotating_receipt = had_receipt && stream_receipt_id.is_empty();
+                let passive = had_receipt || self.audit_scope == ofz::AuditScope::Observation;
                 let decision_deadline = now
-                    + if receipt.is_empty() {
+                    + if stream_receipt_id.is_empty() {
                         ofz::AUDITED_REQUEST_BUDGET_MS
                     } else {
                         2000
                     };
                 context.deadline_unix_ms = decision_deadline;
-                let decision = client
-                    .check(
+                let scope = if rotating_receipt {
+                    ofz::AuditScope::Submission
+                } else {
+                    self.audit_scope
+                };
+                let (decision, receipt_created) = client
+                    .check_with_created(
                         CheckRequest {
                             context: Some(context.clone()),
                             action: self.action as i32,
@@ -551,13 +607,16 @@ impl WorkspaceAccess {
                                 id: context.workspace_uid,
                             }),
                             target: self.target.clone(),
-                            stream_receipt_id: receipt.clone(),
+                            stream_receipt_id: stream_receipt_id.clone(),
+                            skip_session_renewal: passive,
                         },
                         self.recovery_generation,
-                        self.observation,
+                        scope,
                     )
                     .await?;
-                *receipt = decision.audit_receipt_id.clone();
+                if stream_receipt_id.is_empty() {
+                    *receipt = Some((decision.audit_receipt_id.clone(), receipt_created));
+                }
                 Ok(decision)
             }
             #[cfg(test)]

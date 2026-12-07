@@ -1,27 +1,33 @@
 import { createTemporalClient, loadTemporalConfig } from '@proompteng/temporal-bun-sdk'
-import { Context, Effect, Layer, ManagedRuntime } from 'effect'
 
 import { resolveBooleanFeatureToggle, type BooleanFeatureToggleRequest } from '../feature-flags'
 import { createKubeGateway, type KubeGateway } from '../kube-gateway'
 import { startResourceWatch } from '../kube-watch'
 import {
+  clearAgentsControllerGauges,
   recordAgentConcurrency,
+  recordAgentConcurrencyLimit,
   recordAgentQueueDepth,
   recordAgentRateLimitRejection,
-  recordAgentRunOutcome,
+  recordAgentRunPhaseSnapshot,
+  recordAgentRunTerminalMetrics,
   recordAgentRunRetentionDeleteErrors,
   recordAgentRunRetentionDeletes,
   recordAgentRunResyncAdoptions,
   recordAgentRunUntouchedBacklog,
   recordAgentRunUntouchedOldestAgeSeconds,
   recordReconcileDurationMs,
+  recordRunnerCompletion,
+  recordRuntimeDebrisOrphanPods,
 } from '../metrics'
 import { parseNamespaceScopeEnv } from '../namespace-scope'
 import { asRecord, asString, readNested } from '../primitives'
-import { createKubernetesClient, RESOURCE_MAP } from '../kube-types'
+import { createKubernetesClient, isKubeConflict, RESOURCE_MAP } from '../kube-types'
 import { buildResourceFingerprint, shouldApplyStatus } from '../status-utils'
 import { resolveAgentCommsSubscriberConfig } from '../integrations-config'
+import { recordAgentRunLifecycleSpan } from '../tracing'
 import { createAgentRunReconciler } from './agent-run-reconciler'
+import { isAgentRunTemplate } from './agent-run-template'
 import {
   buildArtifactsLimitMessage,
   limitAgentRunStatusArtifacts,
@@ -55,12 +61,14 @@ import {
 } from './mutable-state'
 import {
   type ControllerState,
+  type RunObservation,
+  createControllerState,
   ensureNamespaceState,
   listItems,
   snapshotNamespace,
   updateStateMap,
 } from './namespace-state'
-import { buildInFlightCounts } from './queue-state'
+import type { AgentRunIndex } from './queue-state'
 import { resetControllerRateState as resetControllerRateStateMaps } from './rate-limits'
 import { createResourceReconcilers } from './resource-reconcilers'
 import {
@@ -69,8 +77,9 @@ import {
   resolveRuntimeDebrisCleanupConfig,
 } from './runtime-config'
 import { resolveWorkloadImage } from './workload-image'
+import { parseRunnerTerminalStatus, runnerStatusToTerminalOutcome, type RunnerTerminalStatus } from './runner-status'
 import { reconcileRuntimeDebris } from './runtime-debris'
-import { resolveParam, resolveParameters } from './run-utils'
+import { isAgentRunTerminalPhase, isQueuedRun, resolveParam, resolveParameters } from './run-utils'
 import { createTemporalRuntimeTools } from './temporal-runtime'
 import { resolveVcsAuthMethod, validateVcsAuthConfig } from './vcs-auth'
 import {
@@ -80,10 +89,9 @@ import {
   resolveAuthSecretConfig,
   resolveSecretValue,
   resolveVcsContext,
-  resolveVcsPrRateLimits,
   secretHasKey,
 } from './vcs-context'
-import { createWorkflowReconciler } from './workflow-reconciler'
+import { createWorkflowReconciler, type CompletedWorkflowRunner } from './workflow-reconciler'
 import { validateAutonomousCodexAuthSecret } from './policy'
 import {
   logAgentsControllerDebug,
@@ -189,28 +197,10 @@ export const configureAgentsControllerRuntime = (dependencies: AgentsControllerR
   Object.assign(runtimeDependencies, dependencies)
 }
 
-let runtimeMutableState: AgentsControllerMutableState<ControllerState> = createMutableState<ControllerState>({
+const runtimeMutableState: AgentsControllerMutableState<ControllerState> = createMutableState<ControllerState>({
   started: controllerState.started,
   crdCheckState: controllerState.crdCheckState,
 })
-
-const hasActiveControllerRuntimeState = (state: AgentsControllerMutableState<ControllerState>) =>
-  state.started ||
-  state.starting ||
-  state.reconciling ||
-  state.watchHandles.length > 0 ||
-  state.controllerSnapshot !== null
-
-const initializeRuntimeMutableStateForLayer = () => {
-  if (hasActiveControllerRuntimeState(runtimeMutableState)) {
-    runtimeMutableState.crdCheckState = controllerState.crdCheckState
-    return
-  }
-  runtimeMutableState = createMutableState<ControllerState>({
-    started: controllerState.started,
-    crdCheckState: controllerState.crdCheckState,
-  })
-}
 
 const nowIso = () => new Date().toISOString()
 
@@ -358,9 +348,23 @@ const getAgentRunCreationTimestampMs = (agentRun: Record<string, unknown>) => {
   return Number.isNaN(parsed) ? null : parsed
 }
 
-const getListResourceVersion = (payload: Record<string, unknown>) => {
+const getResourceVersion = (payload: Record<string, unknown>) => {
   const resourceVersion = asString(readNested(payload, ['metadata', 'resourceVersion']))
   return resourceVersion?.trim() ? resourceVersion : null
+}
+
+const numericResourceVersion = /^[1-9][0-9]*$/
+const compareResourceVersions = (version: string | null, other: string | null) => {
+  if (!version || !other) return null
+  if (version === other) return 0
+  if (!numericResourceVersion.test(version) || !numericResourceVersion.test(other)) return null
+  // Compare native AgentRun revisions as arbitrary-length decimals (never round them to JS numbers).
+  return version.length === other.length ? (version < other ? -1 : 1) : version.length - other.length
+}
+
+const isCoveredByRunList = (resource: Record<string, unknown>, listVersion: string | null) => {
+  const order = compareResourceVersions(getResourceVersion(resource), listVersion)
+  return order !== null && order <= 0
 }
 
 const isKubeNotFoundError = (error: unknown) => {
@@ -463,10 +467,30 @@ const getPrimitivesStore = async () => {
   }
 }
 
+const runnerCompletionDetails = (
+  runner: RunnerTerminalStatus | null,
+  fallbackStart: number | null,
+  fallbackFinish: number | null,
+) => {
+  const telemetry = runner?.telemetry?.state === 'finished' ? runner.telemetry : undefined
+  const startedAt = parseTimestampMs(runner?.startedAt) ?? parseTimestampMs(telemetry?.startedAt) ?? fallbackStart
+  const finish = parseTimestampMs(runner?.finishedAt) ?? fallbackFinish
+  const start = startedAt !== null && finish !== null && finish >= startedAt ? startedAt : undefined
+  return {
+    start,
+    finish,
+    model: telemetry?.model ?? runner?.model,
+    effort: telemetry?.effort ?? runner?.effort,
+    durationSeconds: start !== undefined && finish !== null ? (finish - start) / 1000 : undefined,
+    telemetry,
+  }
+}
+
 const setStatus = async (
   kube: ReturnType<typeof createKubernetesClient>,
   resource: Record<string, unknown>,
   status: Record<string, unknown>,
+  completedWorkflowRunners: CompletedWorkflowRunner[] = [],
 ) => {
   const metadata = asRecord(resource.metadata) ?? {}
   const name = asString(metadata.name)
@@ -564,34 +588,133 @@ const setStatus = async (
     updatedAt: nowIso(),
     conditions,
   }
-  if (!shouldApplyStatus(asRecord(resource.status), nextStatus)) {
+  const previousStatus = asRecord(resource.status)
+  const previousPhase = asString(previousStatus?.phase)
+  if (
+    kind === 'AgentRun' &&
+    phase !== previousPhase &&
+    !(phase === 'Template' && isAgentRunTemplate(metadata)) &&
+    (isAgentRunTerminalPhase(previousPhase) || (previousPhase === 'Running' && isQueuedRun({ status: nextStatus })))
+  ) {
     return
   }
-  if (kind === 'AgentRun') {
-    const previousPhase = asString(asRecord(resource.status)?.phase)
-    const nextPhase = asString(nextStatusBase.phase)
-    if (nextPhase && ['Succeeded', 'Failed', 'Cancelled'].includes(nextPhase) && previousPhase !== nextPhase) {
-      const runtimeRef = asRecord(status.runtimeRef) ?? asRecord(readNested(resource, ['status', 'runtimeRef'])) ?? {}
-      const runtimeType =
-        asString(runtimeRef.type) ?? asString(readNested(resource, ['spec', 'runtime', 'type'])) ?? 'unknown'
-      recordAgentRunOutcome(nextPhase, { runtime: runtimeType })
-      try {
-        await runtimeDependencies.onAgentRunTerminalStatus?.({
-          resource,
-          nextStatus,
-          previousPhase: previousPhase ?? null,
-          nextPhase,
-        })
-      } catch (error) {
-        console.warn('[agents] AgentRun terminal status hook failed', {
-          runName: asString(readNested(resource, ['metadata', 'name'])) ?? null,
-          phase: nextPhase,
-          error,
-        })
-      }
+  if (!shouldApplyStatus(previousStatus, nextStatus)) {
+    return
+  }
+  const terminalPhase = kind === 'AgentRun' && isAgentRunTerminalPhase(phase) ? phase : null
+  const firstCompletion = terminalPhase !== null && !isAgentRunTerminalPhase(previousPhase)
+  const isWorkflowRun =
+    kind === 'AgentRun' &&
+    phase !== 'Template' &&
+    (readNested(resource, ['spec', 'runtime', 'type']) === 'workflow' ||
+      readNested(previousStatus, ['runtimeRef', 'type']) === 'workflow')
+  // Every AgentRun patch is based on this observation, including workflow completion receipts.
+  const resourceVersion = kind === 'AgentRun' ? asString(metadata.resourceVersion) : null
+  await kube.applyStatus({
+    apiVersion,
+    kind,
+    metadata: { name, namespace, ...(resourceVersion ? { resourceVersion } : {}) },
+    status: nextStatus,
+  })
+  const agent = asString(readNested(resource, ['spec', 'agentRef', 'name']))
+  if (resourceVersion) {
+    for (const { runner, jobStartedAt, jobFinishedAt } of completedWorkflowRunners) {
+      const { model, effort, durationSeconds, telemetry } = runnerCompletionDetails(
+        runner,
+        parseTimestampMs(jobStartedAt),
+        parseTimestampMs(jobFinishedAt),
+      )
+      recordRunnerCompletion({
+        outcome: runnerStatusToTerminalOutcome(runner).phase,
+        agent,
+        ...(runner.provider ? { provider: runner.provider } : {}),
+        model,
+        effort,
+        durationSeconds,
+        telemetry,
+      })
     }
   }
-  await kube.applyStatus({ apiVersion, kind, metadata: { name, namespace }, status: nextStatus })
+  if (!terminalPhase || terminalPhase === previousPhase) return
+  if (firstCompletion) {
+    const runtime =
+      asString(readNested(nextStatusBase, ['runtimeRef', 'type'])) ??
+      asString(readNested(resource, ['status', 'runtimeRef', 'type'])) ??
+      asString(readNested(resource, ['spec', 'runtime', 'type'])) ??
+      'unknown'
+    const runner = isWorkflowRun ? null : parseRunnerTerminalStatus(nextStatusBase.runner)
+    const { model, effort, telemetry, durationSeconds, start, finish } = runnerCompletionDetails(
+      runner,
+      parseTimestampMs(nextStatusBase.startedAt) ?? parseTimestampMs(previousStatus?.startedAt),
+      parseTimestampMs(nextStatusBase.finishedAt),
+    )
+    const provider =
+      runner?.provider ??
+      completedWorkflowRunners[0]?.runner.provider ??
+      (agent
+        ? asString(
+            readNested(await kube.get(RESOURCE_MAP.Agent, agent, namespace).catch(() => null), [
+              'spec',
+              'providerRef',
+              'name',
+            ]),
+          )
+        : null)
+    recordAgentRunTerminalMetrics({
+      namespace,
+      provider,
+      runtime,
+      outcome: terminalPhase,
+      durationSeconds,
+      reason: nextStatusBase.reason,
+    })
+    if (runner) {
+      recordRunnerCompletion({
+        outcome: terminalPhase,
+        agent,
+        provider,
+        model,
+        effort,
+        durationSeconds,
+        telemetry,
+      })
+    }
+    const endTime = finish ?? Date.now()
+    const traceId = recordAgentRunLifecycleSpan({
+      name,
+      namespace,
+      runtime,
+      outcome: terminalPhase,
+      model,
+      effort,
+      startTime: start ?? endTime,
+      endTime,
+    })
+    logAgentsControllerInfo('agentrun_terminal_status_committed', {
+      namespace,
+      runName: name,
+      outcome: terminalPhase,
+      runtime,
+      model,
+      effort,
+      trace_id: traceId,
+    })
+  }
+  try {
+    await runtimeDependencies.onAgentRunTerminalStatus?.({
+      resource,
+      nextStatus,
+      previousPhase,
+      nextPhase: terminalPhase,
+    })
+  } catch (error) {
+    logAgentsControllerWarn('agentrun_terminal_status_hook_failed', {
+      namespace,
+      runName: name,
+      phase: terminalPhase,
+      ...toLogError(error),
+    })
+  }
 }
 
 const resolveJobImage = (workload: Record<string, unknown>, provider?: Record<string, unknown> | null) =>
@@ -631,7 +754,6 @@ const resolveAgentRunRetentionSeconds = (spec: Record<string, unknown>) => {
   return parseAgentRunRetentionSeconds()
 }
 
-const TERMINAL_AGENTRUN_PHASES = new Set(['Succeeded', 'Failed', 'Cancelled'])
 const AGENTRUN_RETAIN_ANNOTATION = 'agents.proompteng.ai/retain'
 
 const parseTimestampMs = (value: unknown) => {
@@ -660,7 +782,7 @@ const getAgentRunRetentionDecision = (agentRun: Record<string, unknown>, nowMs: 
     readNested(metadata, ['annotations', 'agents.proompteng.ai/template']),
   )?.toLowerCase()
   const isTemplate = templateAnnotation === 'true' || phase === 'Template'
-  if (isTemplate || !phase || !TERMINAL_AGENTRUN_PHASES.has(phase) || metadata.deletionTimestamp) {
+  if (isTemplate || !isAgentRunTerminalPhase(phase) || metadata.deletionTimestamp) {
     return { eligible: false, reason: 'not_terminal' }
   }
   if (isAgentRunRetainAnnotated(agentRun)) {
@@ -684,39 +806,29 @@ const getAgentRunRetentionDecision = (agentRun: Record<string, unknown>, nowMs: 
 const sweepExpiredAgentRunsForNamespace = async (
   kube: ReturnType<typeof createKubernetesClient>,
   namespace: string,
-  runs: Record<string, unknown>[],
+  runs: Map<string, Record<string, unknown>>,
   nowMs: number,
   reason: 'periodic' | 'watch_restart' | 'manual',
+  hasChanged: (name: string) => boolean,
 ) => {
   const maxDeletes = resolveAgentsControllerBehaviorConfig(process.env).agentRunRetentionMaxDeletesPerNamespace
-  if (maxDeletes <= 0) return { runs, deleted: 0, errors: 0, eligibleRemaining: 0 }
+  if (maxDeletes <= 0) return
 
-  const retainedRuns: Record<string, unknown>[] = []
   let deleted = 0
   let errors = 0
   let eligibleRemaining = 0
 
-  for (const run of runs) {
-    const name = asString(readNested(run, ['metadata', 'name']))
-    if (!name) {
-      retainedRuns.push(run)
-      continue
-    }
-
-    const decision = getAgentRunRetentionDecision(run, nowMs)
-    if (!decision.eligible) {
-      retainedRuns.push(run)
-      continue
-    }
+  for (const [name, run] of runs) {
+    if (hasChanged(name) || !getAgentRunRetentionDecision(run, nowMs).eligible) continue
 
     if (deleted >= maxDeletes) {
       eligibleRemaining += 1
-      retainedRuns.push(run)
       continue
     }
 
     try {
       await kube.delete(RESOURCE_MAP.AgentRun, name, namespace, { wait: false })
+      runs.delete(name)
       deleted += 1
       logAgentsControllerDebug('agentrun_retention_deleted', {
         namespace,
@@ -726,7 +838,6 @@ const sweepExpiredAgentRunsForNamespace = async (
       })
     } catch (error) {
       errors += 1
-      retainedRuns.push(run)
       logAgentsControllerWarn('agentrun_retention_delete_failed', {
         namespace,
         runName: name,
@@ -748,8 +859,6 @@ const sweepExpiredAgentRunsForNamespace = async (
       maxDeletes,
     })
   }
-
-  return { runs: retainedRuns, deleted, errors, eligibleRemaining }
 }
 
 const resetControllerRateState = () => {
@@ -769,12 +878,30 @@ const shouldDependencyEventTriggerFullReconcile = (
   return buildResourceFingerprint(existing) !== buildResourceFingerprint(resource)
 }
 
-const enqueueNamespaceTask = (namespace: string, task: () => Promise<void>) => {
+const DEPENDENCY_RECONCILE = Symbol('dependency-reconcile')
+const RUN_RESYNC = Symbol('run-resync')
+const WAKE_RUNS = Symbol('wake-runs')
+const RUN_CONFLICT_RETRY_MS = 250
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
+
+const releasesRunCapacity = (previous: Record<string, unknown> | undefined, next: Record<string, unknown> | null) =>
+  previous !== undefined &&
+  (readNested(previous, ['status', 'phase']) === 'Running' || isQueuedRun(previous)) &&
+  (!next || isAgentRunTerminalPhase(asString(readNested(next, ['status', 'phase']))))
+
+const enqueueNamespaceTask = (namespace: string, key: string | symbol, task: () => Promise<void>) => {
+  const runtime = runtimeMutableState
+  const lifecycleToken = runtime.lifecycleToken
+  const queue = runtime.namespaceQueues.get(namespace) ?? { pending: new Map(), tail: Promise.resolve() }
+  const existing = queue.pending.get(key)
+  if (existing) return existing
+
   logAgentsControllerDebug('namespace_task_enqueued', { namespace })
-  const current = runtimeMutableState.namespaceQueues.get(namespace) ?? Promise.resolve()
-  const next = current
-    .catch(() => undefined)
+  const next = queue.tail
     .then(async () => {
+      // An update during reconciliation schedules a follow-up; updates before it starts are coalesced.
+      queue.pending.delete(key)
+      if (runtime !== runtimeMutableState || lifecycleToken !== runtime.lifecycleToken) return
       const startedAt = Date.now()
       logAgentsControllerDebug('namespace_task_started', { namespace })
       try {
@@ -792,9 +919,182 @@ const enqueueNamespaceTask = (namespace: string, task: () => Promise<void>) => {
         ...toLogError(error),
       })
     })
-  runtimeMutableState.namespaceQueues.set(namespace, next)
+    .finally(() => {
+      if (queue.tail === next && runtime.namespaceQueues.get(namespace) === queue) {
+        runtime.namespaceQueues.delete(namespace)
+      }
+    })
+  queue.pending.set(key, next)
+  queue.tail = next
+  runtime.namespaceQueues.set(namespace, queue)
   return next
 }
+
+const readWhileWatchingRuns = async <T>(
+  state: ControllerState,
+  namespace: string,
+  read: (changes: Map<string, RunObservation>) => Promise<T>,
+) => {
+  const ns = ensureNamespaceState(state, namespace)
+  const changes = new Map<string, RunObservation>()
+  ns.runChangesDuringRead = changes
+  try {
+    return await read(changes)
+  } finally {
+    ns.runChangesDuringRead = null
+  }
+}
+
+const cancelRunRetry = (namespace: string, name: string) => {
+  const retries = runtimeMutableState.runRetries
+  const key = `${namespace}/${name}`
+  const retry = retries.get(key)
+  if (retry) {
+    clearTimeout(retry.timer)
+    retries.delete(key)
+  }
+}
+
+const scheduleRunRetry = (
+  kube: ReturnType<typeof createKubernetesClient>,
+  namespace: string,
+  name: string,
+  state: ControllerState,
+  concurrency: ReturnType<typeof parseConcurrency>,
+  retryAt: number,
+): void => {
+  const runtime = runtimeMutableState
+  const lifecycleToken = runtime.lifecycleToken
+  const key = `${namespace}/${name}`
+  const scheduled = runtime.runRetries.get(key)
+  if (scheduled?.retryAt === retryAt) return
+  cancelRunRetry(namespace, name)
+  const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(1, retryAt - Date.now()))
+  const timer = setTimeout(() => {
+    runtime.runRetries.delete(key)
+    if (runtime !== runtimeMutableState || lifecycleToken !== runtime.lifecycleToken) return
+    void enqueueRun(kube, namespace, name, state, concurrency)
+  }, delay)
+  timer.unref()
+  runtime.runRetries.set(key, { retryAt, timer })
+}
+
+const wakeCapacityWaiters = (
+  kube: ReturnType<typeof createKubernetesClient>,
+  state: ControllerState,
+  concurrency: ReturnType<typeof parseConcurrency>,
+): void => {
+  // Repo and cluster capacity is shared across namespaces. Coalesce terminal bursts without scanning the run fleet.
+  for (const namespace of state.namespaces.keys()) {
+    if (!state.runs.capacityWaiters(namespace)?.size) continue
+    void enqueueNamespaceTask(namespace, WAKE_RUNS, async () => {
+      for (const name of state.runs.capacityWaiters(namespace) ?? []) {
+        void enqueueRun(kube, namespace, name, state, concurrency)
+      }
+    })
+  }
+}
+
+const enqueueRun = (
+  kube: ReturnType<typeof createKubernetesClient>,
+  namespace: string,
+  name: string,
+  state: ControllerState,
+  concurrency: ReturnType<typeof parseConcurrency>,
+  options: { lookupMissing?: boolean; terminalReceipt?: Record<string, unknown> } = {},
+) => {
+  const { lookupMissing, terminalReceipt } = options
+  const receiptUid = asString(readNested(terminalReceipt, ['metadata', 'uid']))
+  const key = terminalReceipt ? `terminal/${name}/${receiptUid ?? ''}` : name
+  return enqueueNamespaceTask(namespace, key, async () => {
+    const lifecycleToken = runtimeMutableState.lifecycleToken
+    let run = state.runs.get(namespace, name)
+    if (!run && lookupMissing) {
+      await readWhileWatchingRuns(state, namespace, async (changes) => {
+        const loaded = await kube.get(RESOURCE_MAP.AgentRun, name, namespace)
+        if (lifecycleToken === runtimeMutableState.lifecycleToken && !changes.has(name) && loaded) {
+          state.runs.update(namespace, name, loaded)
+        }
+      })
+      run = state.runs.get(namespace, name)
+    }
+    if (lifecycleToken !== runtimeMutableState.lifecycleToken) return
+    // Terminal idempotency is an edge, not just a level. A later deletion or replacement must not erase it.
+    if (
+      terminalReceipt &&
+      (!run ||
+        asString(readNested(run, ['metadata', 'uid'])) !== receiptUid ||
+        readNested(run, ['metadata', 'deletionTimestamp']) ||
+        !isAgentRunTerminalPhase(asString(readNested(run, ['status', 'phase']))))
+    ) {
+      await recordTerminalIdempotency(namespace, terminalReceipt)
+      return
+    }
+    if (!run) {
+      cancelRunRetry(namespace, name)
+      return
+    }
+    // Always use the latest observation, even if an earlier revision queued this task.
+    const memories = Array.from(ensureNamespaceState(state, namespace).memories.values())
+    try {
+      const retryAt = await reconcileAgentRunWithMetrics(kube, run, namespace, memories, state.runs, concurrency)
+      if (lifecycleToken !== runtimeMutableState.lifecycleToken) return
+      const current = state.runs.get(namespace, name)
+      if (
+        typeof retryAt === 'number' &&
+        current &&
+        isQueuedRun(current) &&
+        !readNested(current, ['metadata', 'deletionTimestamp'])
+      ) {
+        scheduleRunRetry(kube, namespace, name, state, concurrency, retryAt)
+      } else {
+        cancelRunRetry(namespace, name)
+      }
+    } catch (error) {
+      if (!isKubeConflict(error)) throw error
+      if (lifecycleToken !== runtimeMutableState.lifecycleToken) return
+      // Retry from a new observation, never by attaching a fresh version to the rejected patch.
+      const receipt = await readWhileWatchingRuns(state, namespace, async (changes) => {
+        const refreshed = await kube.get(RESOURCE_MAP.AgentRun, name, namespace)
+        if (lifecycleToken !== runtimeMutableState.lifecycleToken) return
+        const current = state.runs.get(namespace, name)
+        const order =
+          refreshed && current
+            ? compareResourceVersions(getResourceVersion(refreshed), getResourceVersion(current))
+            : null
+        const superseded = (order !== null && order < 0) || (changes.has(name) && (order === null || order <= 0))
+        if (!superseded) {
+          state.runs.update(namespace, name, refreshed)
+          if (releasesRunCapacity(current, refreshed)) wakeCapacityWaiters(kube, state, concurrency)
+        }
+        // Keep a terminal receipt even if a deletion or replacement arrived during the read.
+        if (
+          refreshed &&
+          (!isAgentRunTerminalPhase(asString(readNested(current, ['status', 'phase']))) ||
+            readNested(refreshed, ['metadata', 'uid']) !== readNested(current, ['metadata', 'uid']))
+        ) {
+          return getTerminalIdempotencyReceipt(refreshed)
+        }
+      })
+      if (lifecycleToken !== runtimeMutableState.lifecycleToken) return
+      if (receipt) {
+        void enqueueRun(kube, namespace, name, state, concurrency, { terminalReceipt: receipt })
+      } else if (state.runs.get(namespace, name)) {
+        scheduleRunRetry(kube, namespace, name, state, concurrency, Date.now() + RUN_CONFLICT_RETRY_MS)
+      } else {
+        cancelRunRetry(namespace, name)
+      }
+    }
+  })
+}
+
+const getTerminalIdempotencyReceipt = (run: Record<string, unknown>) =>
+  !readNested(run, ['metadata', 'deletionTimestamp']) &&
+  isAgentRunTerminalPhase(asString(readNested(run, ['status', 'phase']))) &&
+  isAgentRunIdempotencyEnabled() &&
+  asString(readNested(run, ['spec', 'idempotencyKey']))
+    ? run
+    : undefined
 
 const resyncAgentRunsForNamespace = async (
   kube: ReturnType<typeof createKubernetesClient>,
@@ -803,25 +1103,79 @@ const resyncAgentRunsForNamespace = async (
   concurrency: ReturnType<typeof parseConcurrency>,
   reason: 'periodic' | 'watch_restart' | 'manual',
 ) => {
-  const nsState = ensureNamespaceState(state, namespace)
+  const lifecycleToken = runtimeMutableState.lifecycleToken
   const now = Date.now()
-  const retentionSweep = await sweepExpiredAgentRunsForNamespace(
-    kube,
-    namespace,
-    listItems(await kube.list(RESOURCE_MAP.AgentRun, namespace)),
-    now,
-    reason,
-  )
-  const runList = retentionSweep.runs
-  const refreshedRuns = new Map<string, Record<string, unknown>>()
-  const candidateRuns: Array<{ run: Record<string, unknown>; reasons: string[] }> = []
+  const syncResult = await readWhileWatchingRuns(state, namespace, async (changes) => {
+    const list = await kube.list(RESOURCE_MAP.AgentRun, namespace)
+    if (lifecycleToken !== runtimeMutableState.lifecycleToken) return null
+    const listVersion = getResourceVersion(list)
+    const byName = new Map<string, Record<string, unknown>>()
+    for (const run of listItems(list)) {
+      const name = asString(readNested(run, ['metadata', 'name']))
+      if (name) byName.set(name, run)
+    }
+    const changedNonTerminalRuns = new Set<string>()
+    const terminalReceipts: Array<{ name: string; receipt: Record<string, unknown> }> = []
+    let releasedCapacity = false
+    for (const [name, run] of byName) {
+      const previous = state.runs.get(namespace, name)
+      const previousUid = asString(readNested(previous, ['metadata', 'uid']))
+      const currentUid = asString(readNested(run, ['metadata', 'uid']))
+      const sameObject = previous !== undefined && previousUid === currentUid
+      const currentPhase = asString(readNested(run, ['status', 'phase']))
+      if (releasesRunCapacity(previous, run)) releasedCapacity = true
+      const receipt = getTerminalIdempotencyReceipt(run)
+      if (receipt) {
+        const wasTerminal = sameObject && isAgentRunTerminalPhase(asString(readNested(previous, ['status', 'phase'])))
+        if (!wasTerminal) {
+          terminalReceipts.push({ name, receipt })
+        }
+      } else if (
+        currentPhase !== 'Template' &&
+        !isAgentRunTerminalPhase(currentPhase) &&
+        (!sameObject || getResourceVersion(previous) !== getResourceVersion(run))
+      ) {
+        // Relist observed a new or mutated non-terminal revision whose watch event will be covered by listVersion.
+        changedNonTerminalRuns.add(name)
+      }
+    }
+    // Only listed resources are eligible for this sweep. Defer any whose watch observation changed.
+    await sweepExpiredAgentRunsForNamespace(kube, namespace, byName, now, reason, (name) => {
+      const change = changes.get(name)
+      return change !== undefined && !isCoveredByRunList(change.resource, listVersion)
+    })
+    if (lifecycleToken !== runtimeMutableState.lifecycleToken) return null
+    for (const [name, change] of changes) {
+      if (isCoveredByRunList(change.resource, listVersion)) continue
+      if (change.deleted) byName.delete(name)
+      else byName.set(name, change.resource)
+    }
+    ensureNamespaceState(state, namespace).runListVersion = listVersion
+    state.runs.replaceNamespace(namespace, byName)
+    return { refreshedRuns: byName, changedNonTerminalRuns, terminalReceipts, releasedCapacity }
+  })
+  if (!syncResult || lifecycleToken !== runtimeMutableState.lifecycleToken) return
+  const { refreshedRuns, changedNonTerminalRuns, terminalReceipts, releasedCapacity } = syncResult
+  const candidateRuns: Array<{ name: string; reasons: string[] }> = []
+  const retryRuns: string[] = []
   let untouchedRunCount = 0
   let oldestUntouchedAgeSeconds: number | null = null
+  let activeRuns = 0
+  let queuedRuns = 0
+  const activePhases: { agent: string | null; phase: 'Pending' | 'Queued' | 'Running'; startedAtMs?: number }[] = []
 
-  for (const run of runList) {
-    const name = asString(readNested(run, ['metadata', 'name']))
-    if (!name) continue
-    refreshedRuns.set(name, run)
+  for (const [name, run] of refreshedRuns) {
+    const phase = readNested(run, ['status', 'phase'])
+    const queued = isQueuedRun(run)
+    if (phase === 'Running') activeRuns += 1
+    if (queued) queuedRuns += 1
+    if (phase === 'Running' || queued) {
+      activePhases.push({
+        agent: asString(readNested(run, ['spec', 'agentRef', 'name'])),
+        phase: phase === 'Running' || phase === 'Queued' ? phase : 'Pending',
+        startedAtMs: parseTimestampMs(readNested(run, ['status', 'startedAt'])) ?? undefined,
+      })
+    }
     const reasons = getAgentRunUntouchedReasons(run)
     const untouchedReasons = reasons.filter((entry) => entry !== 'generation_drift')
     if (untouchedReasons.length > 0) {
@@ -833,12 +1187,29 @@ const resyncAgentRunsForNamespace = async (
           oldestUntouchedAgeSeconds === null ? ageSeconds : Math.max(oldestUntouchedAgeSeconds, ageSeconds)
       }
     }
+    const finalizers = readNested(run, ['metadata', 'finalizers'])
+    const hasRuntimeFinalizer = Array.isArray(finalizers) && finalizers.includes('agents.proompteng.ai/runtime-cleanup')
+    const workflowSteps = readNested(run, ['status', 'workflow', 'steps'])
+    const hasPendingWorkflowStep =
+      readNested(run, ['status', 'phase']) === 'Running' &&
+      Array.isArray(workflowSteps) &&
+      workflowSteps.some((step) => {
+        const stepPhase = asString(readNested(step, ['phase']))
+        return stepPhase === 'Pending' || stepPhase === 'Retrying'
+      })
     if (reasons.length > 0) {
-      candidateRuns.push({ run, reasons })
+      candidateRuns.push({ name, reasons })
+    } else if (
+      changedNonTerminalRuns.has(name) ||
+      (readNested(run, ['metadata', 'deletionTimestamp']) && hasRuntimeFinalizer) ||
+      hasPendingWorkflowStep ||
+      isQueuedRun(run)
+    ) {
+      // Relists may advance runListVersion past watch events for updated non-terminal runs,
+      // deletions and pending/retrying workflow steps. Also retry queued runs, including those already owning a Job.
+      retryRuns.push(name)
     }
   }
-
-  nsState.runs = refreshedRuns
 
   const ingestionState = getAgentRunIngestionRuntimeState(namespace)
   ingestionState.lastResyncAtMs = now
@@ -889,7 +1260,23 @@ const resyncAgentRunsForNamespace = async (
 
   syncControllerAgentRunIngestionHealth()
 
-  recordAgentRunUntouchedBacklog(untouchedRunCount, { namespace, reason })
+  recordAgentConcurrency(activeRuns, { scope: 'namespace', namespace })
+  const agents = ensureNamespaceState(state, namespace).agents
+  recordAgentRunPhaseSnapshot(
+    namespace,
+    activePhases.map(({ agent, phase, startedAtMs }) => ({
+      phase,
+      startedAtMs,
+      provider: agent ? asString(readNested(agents.get(agent), ['spec', 'providerRef', 'name'])) : null,
+    })),
+    now,
+  )
+  if (!concurrency.uncappedNamespaces.has(namespace)) {
+    recordAgentConcurrencyLimit(concurrency.perNamespace, { scope: 'namespace', namespace })
+  }
+  recordAgentConcurrencyLimit(concurrency.cluster, { scope: 'cluster' })
+  recordAgentQueueDepth(queuedRuns, { scope: 'namespace', namespace, source: 'snapshot' })
+  recordAgentRunUntouchedBacklog(untouchedRunCount, { namespace })
   if (oldestUntouchedAgeSeconds !== null) {
     recordAgentRunUntouchedOldestAgeSeconds(oldestUntouchedAgeSeconds, { namespace, reason })
   }
@@ -901,11 +1288,13 @@ const resyncAgentRunsForNamespace = async (
   const runtimeDebrisConfig = resolveRuntimeDebrisCleanupConfig()
   if (runtimeDebrisConfig.mode !== 'disabled') {
     try {
-      await reconcileRuntimeDebris({
+      const summary = await reconcileRuntimeDebris({
         config: runtimeDebrisConfig,
         kube,
         namespace,
       })
+      if (lifecycleToken !== runtimeMutableState.lifecycleToken) return
+      recordRuntimeDebrisOrphanPods(summary.orphanTerminalPods, { namespace, mode: summary.mode })
     } catch (error) {
       logAgentsControllerWarn('runtime_debris_reconcile_failed', {
         namespace,
@@ -941,18 +1330,20 @@ const resyncAgentRunsForNamespace = async (
     ingestionState.lastResyncSummarySignature = resyncSummarySignature
   }
 
-  for (const candidate of candidateRuns) {
-    const runName = asString(readNested(candidate.run, ['metadata', 'name'])) ?? 'unknown'
+  for (const { name, reasons } of candidateRuns) {
     logAgentsControllerDebug('agentrun_resync_adopted', {
       namespace,
-      runName,
+      runName: name,
       reason,
-      adoptionReasons: candidate.reasons,
+      adoptionReasons: reasons,
     })
-    await enqueueNamespaceTask(namespace, () =>
-      reconcileRunWithState(kube, namespace, candidate.run, state, concurrency),
-    )
+    void enqueueRun(kube, namespace, name, state, concurrency)
   }
+  for (const name of retryRuns) void enqueueRun(kube, namespace, name, state, concurrency)
+  for (const { name, receipt } of terminalReceipts) {
+    void enqueueRun(kube, namespace, name, state, concurrency, { terminalReceipt: receipt })
+  }
+  if (releasedCapacity) wakeCapacityWaiters(kube, state, concurrency)
 }
 
 const queueAgentRunResync = (
@@ -961,15 +1352,16 @@ const queueAgentRunResync = (
   state: ControllerState,
   concurrency: ReturnType<typeof parseConcurrency>,
   reason: 'periodic' | 'watch_restart' | 'manual',
-) => {
-  void resyncAgentRunsForNamespace(kube, namespace, state, concurrency, reason).catch((error) => {
-    logAgentsControllerWarn('agentrun_resync_failed', {
-      namespace,
-      reason,
-      ...toLogError(error),
-    })
-  })
-}
+) =>
+  enqueueNamespaceTask(namespace, RUN_RESYNC, () =>
+    resyncAgentRunsForNamespace(kube, namespace, state, concurrency, reason).catch((error) => {
+      logAgentsControllerWarn('agentrun_resync_failed', {
+        namespace,
+        reason,
+        ...toLogError(error),
+      })
+    }),
+  )
 
 const {
   reconcileAgent,
@@ -1027,7 +1419,7 @@ const { reconcileWorkflowRun } = createWorkflowReconciler({
   isJobFailed,
 })
 
-const { reconcileAgentRun } = createAgentRunReconciler({
+const { reconcileAgentRun, recordTerminalIdempotency } = createAgentRunReconciler({
   setStatus,
   nowIso,
   isKubeNotFoundError,
@@ -1045,7 +1437,6 @@ const { reconcileAgentRun } = createAgentRunReconciler({
   isAgentRunIdempotencyEnabled,
   parseQueueLimits,
   parseRateLimits,
-  getControllerSnapshot: () => runtimeMutableState.controllerSnapshot,
   getControllerRateState: () => runtimeMutableState.controllerRateState,
   validateImplementationContract,
   buildContractStatus,
@@ -1063,28 +1454,29 @@ const reconcileAgentRunWithMetrics = async (
   agentRun: Record<string, unknown>,
   namespace: string,
   memories: Record<string, unknown>[],
-  existingRuns: Record<string, unknown>[],
+  runs: AgentRunIndex,
   concurrency: ReturnType<typeof parseConcurrency>,
-  inFlight: { total: number; perAgent: Map<string, number>; perRepository: Map<string, number> },
-  globalInFlight: number,
 ) => {
   const reconcileStartedAt = Date.now()
   try {
-    await reconcileAgentRun(kube, agentRun, namespace, memories, existingRuns, concurrency, inFlight, globalInFlight)
+    return await reconcileAgentRun(kube, agentRun, namespace, memories, runs, concurrency)
   } finally {
     const durationMs = Date.now() - reconcileStartedAt
     recordReconcileDurationMs(durationMs, { kind: 'agentrun', namespace })
   }
 }
 
-const reconcileNamespaceSnapshot = async (
+const reconcileNamespaceState = async (
   kube: ReturnType<typeof createKubernetesClient>,
   namespace: string,
-  snapshot: ReturnType<typeof snapshotNamespace>,
   state: ControllerState,
   concurrency: ReturnType<typeof parseConcurrency>,
 ) => {
-  const { agents, providers, specs, sources, vcsProviders, memories, runs } = snapshot
+  const lifecycleToken = runtimeMutableState.lifecycleToken
+  const { agents, providers, specs, sources, vcsProviders, memories } = snapshotNamespace(
+    ensureNamespaceState(state, namespace),
+  )
+  const runs = state.runs.list(namespace)
 
   for (const memory of memories) {
     await reconcileMemory(kube, memory, namespace)
@@ -1112,54 +1504,13 @@ const reconcileNamespaceSnapshot = async (
     }
   }
 
-  const counts = buildInFlightCounts(state, namespace)
-  const inFlight = {
-    total: counts.total,
-    perAgent: counts.perAgent,
-    perRepository: counts.perRepository,
-  }
-  recordAgentConcurrency(counts.total, { scope: 'namespace', namespace })
-  recordAgentConcurrency(counts.cluster, { scope: 'cluster' })
-
+  if (lifecycleToken !== runtimeMutableState.lifecycleToken) return
   for (const run of runs) {
-    await reconcileAgentRunWithMetrics(kube, run, namespace, memories, runs, concurrency, inFlight, counts.cluster)
+    const name = asString(readNested(run, ['metadata', 'name']))
+    if (!name) continue
+    const terminalReceipt = getTerminalIdempotencyReceipt(run)
+    void enqueueRun(kube, namespace, name, state, concurrency, terminalReceipt ? { terminalReceipt } : undefined)
   }
-}
-
-const reconcileRunWithState = async (
-  kube: ReturnType<typeof createKubernetesClient>,
-  namespace: string,
-  run: Record<string, unknown>,
-  state: ControllerState,
-  concurrency: ReturnType<typeof parseConcurrency>,
-) => {
-  const snapshot = snapshotNamespace(ensureNamespaceState(state, namespace))
-  const counts = buildInFlightCounts(state, namespace)
-  const inFlight = {
-    total: counts.total,
-    perAgent: counts.perAgent,
-    perRepository: counts.perRepository,
-  }
-  await reconcileAgentRunWithMetrics(
-    kube,
-    run,
-    namespace,
-    snapshot.memories,
-    snapshot.runs,
-    concurrency,
-    inFlight,
-    counts.cluster,
-  )
-}
-
-const reconcileNamespaceState = async (
-  kube: ReturnType<typeof createKubernetesClient>,
-  namespace: string,
-  state: ControllerState,
-  concurrency: ReturnType<typeof parseConcurrency>,
-) => {
-  const snapshot = snapshotNamespace(ensureNamespaceState(state, namespace))
-  await reconcileNamespaceSnapshot(kube, namespace, snapshot, state, concurrency)
 }
 
 const _reconcileAll = async (
@@ -1200,7 +1551,6 @@ const seedNamespaceState = async (
   kube: ReturnType<typeof createKubernetesClient>,
   namespace: string,
   state: ControllerState,
-  concurrency: ReturnType<typeof parseConcurrency>,
 ) => {
   const nsState = ensureNamespaceState(state, namespace)
   const memoryList = await kube.list(RESOURCE_MAP.Memory, namespace)
@@ -1226,14 +1576,13 @@ const seedNamespaceState = async (
   for (const resource of sources) updateStateMap(nsState.sources, 'ADDED', resource)
   for (const resource of vcsProviders) updateStateMap(nsState.vcsProviders, 'ADDED', resource)
   for (const resource of providers) updateStateMap(nsState.providers, 'ADDED', resource)
-  for (const resource of runs) updateStateMap(nsState.runs, 'ADDED', resource)
-
-  void enqueueNamespaceTask(namespace, () =>
-    reconcileNamespaceSnapshot(kube, namespace, snapshotNamespace(nsState), state, concurrency),
-  )
+  for (const run of runs) {
+    const name = asString(readNested(run, ['metadata', 'name']))
+    if (name) state.runs.update(namespace, name, run)
+  }
 
   return {
-    agentRunResourceVersion: getListResourceVersion(runList),
+    agentRunResourceVersion: getResourceVersion(runList),
   }
 }
 
@@ -1246,22 +1595,40 @@ const startNamespaceWatches = async (
   options?: { agentRunResourceVersion?: string | null },
 ) => {
   const nsState = ensureNamespaceState(state, namespace)
+  nsState.runListVersion = options?.agentRunResourceVersion ?? null
   const enqueueFull = () =>
-    enqueueNamespaceTask(namespace, () => reconcileNamespaceState(kube, namespace, state, concurrency))
+    enqueueNamespaceTask(namespace, DEPENDENCY_RECONCILE, () =>
+      reconcileNamespaceState(kube, namespace, state, concurrency),
+    )
 
   const handleAgentRunEvent = (event: { type?: string; object?: Record<string, unknown> }) => {
     const resource = asRecord(event.object)
     if (!resource) return
-    const runName = asString(readNested(resource, ['metadata', 'name'])) ?? 'unknown'
+    const runName = asString(readNested(resource, ['metadata', 'name']))
+    if (!runName) return
     recordAgentRunWatchEventSeen(namespace)
     logAgentsControllerDebug('agentrun_watch_event_seen', {
       namespace,
       runName,
       eventType: event.type ?? 'UNKNOWN',
     })
-    updateStateMap(nsState.runs, event.type, resource)
-    if (event.type === 'DELETED') return
-    void enqueueNamespaceTask(namespace, () => reconcileRunWithState(kube, namespace, resource, state, concurrency))
+    if (isCoveredByRunList(resource, nsState.runListVersion)) return
+    const deleted = event.type === 'DELETED'
+    const previous = state.runs.get(namespace, runName)
+    if (previous) {
+      const order = compareResourceVersions(getResourceVersion(resource), getResourceVersion(previous))
+      if (order !== null && order < 0) return
+    }
+    nsState.runChangesDuringRead?.set(runName, { resource, deleted })
+    const next = deleted ? null : resource
+    state.runs.update(namespace, runName, next)
+    if (!next || !isQueuedRun(next) || readNested(next, ['metadata', 'deletionTimestamp'])) {
+      cancelRunRetry(namespace, runName)
+    }
+    if (releasesRunCapacity(previous, next)) wakeCapacityWaiters(kube, state, concurrency)
+    if (deleted) return
+    const terminalReceipt = getTerminalIdempotencyReceipt(resource)
+    void enqueueRun(kube, namespace, runName, state, concurrency, { terminalReceipt })
   }
 
   const handleAgentEvent = (event: { type?: string; object?: Record<string, unknown> }) => {
@@ -1317,13 +1684,7 @@ const startNamespaceWatches = async (
     if (!resource) return
     const runName = asString(readNested(resource, ['metadata', 'labels', 'agents.proompteng.ai/agent-run']))
     if (!runName) return
-    void enqueueNamespaceTask(namespace, async () => {
-      const existing = nsState.runs.get(runName)
-      const run = existing ?? (await kube.get(RESOURCE_MAP.AgentRun, runName, namespace))
-      if (!run) return
-      nsState.runs.set(runName, run)
-      await reconcileRunWithState(kube, namespace, run, state, concurrency)
-    })
+    void enqueueRun(kube, namespace, runName, state, concurrency, { lookupMissing: true })
   }
 
   handles.push(
@@ -1423,7 +1784,8 @@ const startNamespaceWatches = async (
 
   // The initial resync can be large in production. Watches are already live here, so run it
   // in the background instead of blocking controller startup and readiness.
-  queueAgentRunResync(kube, namespace, state, concurrency, 'manual')
+  void enqueueFull()
+  void queueAgentRunResync(kube, namespace, state, concurrency, 'manual')
 }
 
 const stopWatchHandles = (handles: Array<{ stop: () => void }>) => {
@@ -1495,10 +1857,10 @@ const startAgentsControllerInternal = async () => {
     logAgentsControllerInfo('startup_namespace_scope', { namespaces })
     const kube = createKubernetesClient()
     const concurrency = parseConcurrency()
-    const state: ControllerState = { namespaces: new Map() }
+    const state = createControllerState(concurrency.uncappedNamespaces)
     const namespaceSeedResults = new Map<string, { agentRunResourceVersion: string | null }>()
     for (const namespace of namespaces) {
-      namespaceSeedResults.set(namespace, await seedNamespaceState(kube, namespace, state, concurrency))
+      namespaceSeedResults.set(namespace, await seedNamespaceState(kube, namespace, state))
       if (runtimeMutableState.lifecycleToken !== token) return
     }
     for (const namespace of namespaces) {
@@ -1544,47 +1906,15 @@ const stopAgentsControllerInternal = () => {
   runtimeMutableState.watchHandles = []
   runtimeMutableState.controllerSnapshot = null
   runtimeMutableState.namespaceQueues.clear()
+  for (const { timer } of runtimeMutableState.runRetries.values()) clearTimeout(timer)
+  runtimeMutableState.runRetries.clear()
   runtimeMutableState.agentRunIngestionState.clear()
+  clearAgentsControllerGauges()
   runtimeMutableState.started = false
   controllerState.started = false
   controllerState.namespaces = null
   controllerState.agentRunIngestion = []
 }
-
-export type AgentsControllerService = {
-  start: Effect.Effect<void, Error>
-  stop: Effect.Effect<void, never>
-  getHealth: Effect.Effect<AgentsControllerHealth, never>
-}
-
-export class AgentsController extends Context.Tag('AgentsController')<AgentsController, AgentsControllerService>() {}
-
-export const AgentsControllerLive = Layer.scoped(
-  AgentsController,
-  Effect.gen(function* () {
-    initializeRuntimeMutableStateForLayer()
-    yield* Effect.addFinalizer(() => Effect.sync(() => stopAgentsControllerInternal()))
-    return {
-      start: Effect.tryPromise({
-        try: () => startAgentsControllerInternal(),
-        catch: (error) => (error instanceof Error ? error : new Error(String(error))),
-      }),
-      stop: Effect.sync(() => {
-        stopAgentsControllerInternal()
-      }),
-      getHealth: Effect.sync(() => getAgentsControllerHealth()),
-    } satisfies AgentsControllerService
-  }),
-)
-
-const agentsControllerRuntime = ManagedRuntime.make(AgentsControllerLive)
-
-export const startAgentsControllerEffect = Effect.flatMap(AgentsController, (service) => service.start)
-export const stopAgentsControllerEffect = Effect.flatMap(AgentsController, (service) => service.stop)
-export const getAgentsControllerHealthEffect = Effect.flatMap(AgentsController, (service) => service.getHealth)
-
-export const runAgentsControllerEffect = <A, E>(effect: Effect.Effect<A, E, AgentsController>): Promise<A> =>
-  agentsControllerRuntime.runPromise(effect)
 
 export const startAgentsController = async () => {
   await startAgentsControllerInternal()
@@ -1595,29 +1925,23 @@ export const stopAgentsController = () => {
 }
 
 export const __test = {
-  initializeRuntimeMutableStateForLayer,
   getRuntimeMutableState: () => runtimeMutableState,
   checkCrds,
   clearGithubAppTokenCache,
   resetControllerRateState,
   fetchGithubAppToken,
   setStatus,
-  resolveAgentRunArtifactsLimitConfig,
-  limitAgentRunStatusArtifacts,
-  buildArtifactsLimitMessage,
   resolveAgentsControllerFeatureEnabled: shouldStartWithFeatureFlag,
   reconcileAgentRun: reconcileAgentRunWithMetrics,
   reconcileVersionControlProvider,
   reconcileMemory,
-  resolveVcsPrRateLimits,
-  resolveJobImage,
   resolveVcsContext,
   shouldDependencyEventTriggerFullReconcile,
-  getAgentRunRetentionDecision,
-  getAgentRunUntouchedReasons,
-  resyncAgentRunsForNamespace,
+  resyncAgentRunsForNamespace: async (...args: Parameters<typeof queueAgentRunResync>) => {
+    await queueAgentRunResync(...args)
+    await runtimeMutableState.namespaceQueues.get(args[1])?.tail
+  },
   startNamespaceWatches,
   syncControllerAgentRunIngestionHealth,
-  assessAgentRunIngestion,
   stopWatchHandles,
 }

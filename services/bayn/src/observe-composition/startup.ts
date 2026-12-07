@@ -1,23 +1,21 @@
-import { Effect, Result, Schema } from 'effect'
+import { Effect, Result } from 'effect'
 import { entryAblationBehaviorHash, makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { jevBehaviorHash } from '../jev/protocol'
 import { makeRepeatedMomentumPolicy, repeatedMomentumBehaviorHash } from '../strategy/repeated-momentum/policy'
-import { BrokerEnvironment } from '../broker/identity'
+import {
+  intradayAlphaBehaviorHash,
+  intradayAlphaV2BehaviorHash,
+  makeIntradayAlphaPolicy,
+  makePureEtfPolicy,
+} from '../strategy/intraday-alpha/policy'
 import type { AutonomousCycleDriverStartup } from '../app'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
-import { AuthorityGenerationStore } from '../db/execution-store'
+import { AuthorityGenerationStore } from '../db/execution-store/contract'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { OperationalError, operationalError } from '../errors'
 import { Authority, type AuthorityState } from '../execution/contracts'
-import { CycleExecutionModelSchema } from '../execution-model-contract'
 import { canonicalHashV1Result } from '../hash'
-import { strictParseOptions } from '../schemas'
-import {
-  loadActiveStrategyProtocol,
-  loadStrategyTradingProtocol,
-  strategyDefinition,
-  type StrategyRuntime,
-} from '../strategy'
+import { loadSharedJevProtocol, strategyTradingProtocol } from '../strategy'
 import type {
   MutationAutonomousCycleInput,
   MutationCycleExecutionMode,
@@ -26,14 +24,15 @@ import type {
   RecoveryFirstCycleDriver,
   RecoveryFirstRuntime,
 } from './model'
-import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { validateMutationExecutionProgram } from './execution-cycle'
 import { makeRecoveryFirstCycleDriver, mutationDecisionBuilder, observeDecisionBuilder } from './recovery-driver'
+import type { buildMutationShadowCycleDecision } from './decision-builder'
 
 export const prepareObserveStartup = (
   input: ObserveAutonomousCycleInput,
 ): Result.Result<ObserveStartupPreparation, OperationalError> => {
-  const definition = strategyDefinition(input.strategy)
+  const definition = input.strategy.definition
   if (definition.name !== 'jev' || definition.holdingPeriod !== 'INTRADAY') {
     return Result.fail(
       operationalError({
@@ -57,10 +56,20 @@ export const prepareObserveStartup = (
   const parameterSchemaVersion = definition.parameters.schemaVersion
   const ablation = parameterSchemaVersion === 'bayn.entry-ablation-policy.v1'
   const momentum = parameterSchemaVersion === 'bayn.repeated-momentum-policy.v1'
+  const alpha = parameterSchemaVersion === 'bayn.intraday-alpha-policy.v2'
+  const pureEtf = parameterSchemaVersion === 'bayn.intraday-alpha-policy.v3'
   if (
     definition.name !== input.strategy.provenance.strategy.name ||
     input.strategy.provenance.strategy.behaviorHash !==
-      (momentum ? repeatedMomentumBehaviorHash : ablation ? entryAblationBehaviorHash : jevBehaviorHash) ||
+      (pureEtf
+        ? intradayAlphaBehaviorHash
+        : alpha
+          ? intradayAlphaV2BehaviorHash
+          : momentum
+            ? repeatedMomentumBehaviorHash
+            : ablation
+              ? entryAblationBehaviorHash
+              : jevBehaviorHash) ||
     parameterSchemaVersion !== input.strategy.provenance.strategy.parameterSchemaVersion ||
     parameterHash.success !== input.strategy.provenance.strategy.parameterHash
   ) {
@@ -72,10 +81,18 @@ export const prepareObserveStartup = (
       }),
     )
   }
-  const sourceProtocolHash = loadActiveStrategyProtocol().pipe(
+  const sourceProtocolHash = loadSharedJevProtocol().pipe(
     Result.flatMap((protocol) =>
       canonicalHashV1Result(
-        momentum ? makeRepeatedMomentumPolicy(protocol) : ablation ? makeEntryAblationPolicy(protocol) : protocol,
+        pureEtf
+          ? makePureEtfPolicy(protocol)
+          : alpha
+            ? makeIntradayAlphaPolicy(protocol)
+            : momentum
+              ? makeRepeatedMomentumPolicy(protocol)
+              : ablation
+                ? makeEntryAblationPolicy(protocol)
+                : protocol,
       ),
     ),
   )
@@ -89,18 +106,7 @@ export const prepareObserveStartup = (
       }),
     )
   }
-  const decodedExecutionModel = decodeStrategyExecutionModel(input.strategy)
-  if (Result.isFailure(decodedExecutionModel)) return Result.fail(decodedExecutionModel.failure)
-  const executionModel = decodedExecutionModel.success
-  if (executionModel.schemaVersion !== 'bayn.execution-model.v6') {
-    return Result.fail(
-      operationalError({
-        component: 'strategy',
-        operation: 'cycle-loop',
-        message: 'autonomous intraday cycles require the quote-bound v5 execution model',
-      }),
-    )
-  }
+  const executionModel = strategyTradingProtocol(input.strategy).executionModel
   return Result.flatMap(
     Result.mapError(makeCycleExecutionPolicyFromModel(executionModel), (cause) =>
       operationalError({
@@ -135,61 +141,6 @@ export const prepareObserveStartup = (
           ),
   )
 }
-
-export const decodeStrategyExecutionModel = (strategy: StrategyRuntime) =>
-  Result.mapError(
-    loadStrategyTradingProtocol(strategy).pipe(
-      Result.flatMap((protocol) =>
-        Schema.decodeUnknownResult(CycleExecutionModelSchema, strictParseOptions)(protocol.executionModel),
-      ),
-    ),
-    (cause) =>
-      operationalError({
-        component: 'strategy',
-        operation: 'cycle-loop',
-        message: 'strategy execution model is invalid',
-        cause,
-      }),
-  )
-
-export const loadStrategyExecutionRiskPolicy = (
-  accountId: string,
-  strategy: StrategyRuntime,
-  brokerEnvironment: BrokerEnvironment = BrokerEnvironment.Live,
-  riskPolicyHash?: string,
-) =>
-  Effect.gen(function* () {
-    yield* Effect.fromResult(decodeStrategyExecutionModel(strategy))
-    const symbols = (yield* Effect.fromResult(loadStrategyTradingProtocol(strategy))).universe
-    const retainedPolicy = yield* Effect.fromResult(makeExecutionRiskPolicy(accountId, symbols))
-    if (
-      riskPolicyHash === undefined ||
-      riskPolicyHash === (yield* Effect.fromResult(canonicalHashV1Result(retainedPolicy)))
-    )
-      return retainedPolicy
-    if (brokerEnvironment === BrokerEnvironment.Sandbox) {
-      const paperPolicy = yield* Effect.fromResult(
-        makeExecutionRiskPolicy(accountId, symbols, BrokerEnvironment.Sandbox),
-      )
-      if (riskPolicyHash === (yield* Effect.fromResult(canonicalHashV1Result(paperPolicy)))) return paperPolicy
-    }
-    return yield* operationalError({
-      component: 'strategy',
-      operation: 'risk-policy',
-      message: 'bound execution risk policy is not approved for this broker environment',
-    })
-  }).pipe(
-    Effect.mapError((cause) =>
-      cause instanceof OperationalError
-        ? cause
-        : operationalError({
-            component: 'strategy',
-            operation: 'risk-policy',
-            message: 'source-controlled execution risk policy is invalid',
-            cause,
-          }),
-    ),
-  )
 
 const validateObserveAuthorityInitialization = (
   authority: AuthorityState,
@@ -235,11 +186,8 @@ export const makeObserveAutonomousCycleStartup =
   (startup) =>
     Effect.gen(function* () {
       const preparation = yield* Effect.fromResult(prepareObserveStartup(input))
-      const policy = yield* loadStrategyExecutionRiskPolicy(
-        input.accountId,
-        input.strategy,
-        input.brokerEnvironment,
-        input.riskPolicyHash,
+      const policy = yield* Effect.fromResult(
+        strategyExecutionRiskPolicy(input.accountId, input.strategy, input.brokerEnvironment, input.riskPolicyHash),
       )
       yield* initializeObserveAuthority(input)
       return yield* Effect.fromResult(
@@ -258,17 +206,15 @@ export const makeObserveAutonomousCycleStartup =
 export const makeMutationAutonomousCycleStartup =
   (
     input: MutationAutonomousCycleInput,
-    executionMode: MutationCycleExecutionMode = 'Mutation',
+    executionMode: MutationCycleExecutionMode,
+    buildDecision: typeof buildMutationShadowCycleDecision,
   ): AutonomousCycleDriverStartup<RecoveryFirstCycleDriver, never, RecoveryFirstRuntime> =>
   (startup) =>
     Effect.gen(function* () {
       const preparation = yield* Effect.fromResult(prepareObserveStartup(input))
       yield* Effect.fromResult(validateMutationExecutionProgram(input))
-      const policy = yield* loadStrategyExecutionRiskPolicy(
-        input.accountId,
-        input.strategy,
-        input.brokerEnvironment,
-        input.riskPolicyHash,
+      const policy = yield* Effect.fromResult(
+        strategyExecutionRiskPolicy(input.accountId, input.strategy, input.brokerEnvironment, input.riskPolicyHash),
       )
       return yield* Effect.fromResult(
         makeRecoveryFirstCycleDriver(
@@ -279,7 +225,7 @@ export const makeMutationAutonomousCycleStartup =
           executionMode === 'RecoveryOnly'
             ? { _tag: 'RecoveryOnly' }
             : { _tag: executionMode, executionProgram: input.executionProgram },
-          mutationDecisionBuilder(input, preparation, policy),
+          mutationDecisionBuilder(input, preparation, policy, buildDecision),
           'mutation autonomous cycle loop',
         ),
       )

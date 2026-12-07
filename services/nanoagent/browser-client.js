@@ -107,17 +107,16 @@ clipboard.addEventListener('click', async () => {
 document.addEventListener(
   'keydown',
   (event) => {
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'v') {
-      event.preventDefault()
+    const key = event.key.toLowerCase()
+    if (!event.repeat && (event.metaKey || event.ctrlKey) && key === 'c') {
+      // The guest clipboard update arrives asynchronously over VNC.
+      copiedText = ''
+      clipboard.hidden = true
+    }
+    if ((event.metaKey || event.ctrlKey) && key === 'v') {
+      // Let the browser deliver its native paste event without forwarding the shortcut to the guest.
       event.stopImmediatePropagation()
-      if (!event.repeat)
-        navigator.clipboard
-          .readText()
-          .then(pasteText)
-          .catch((error) => {
-            status.hidden = false
-            status.textContent = `Paste requires clipboard access: ${error.message}`
-          })
+      if (event.repeat) event.preventDefault()
       return
     }
     if (event.key === 'Meta') {

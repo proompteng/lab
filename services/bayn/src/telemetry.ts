@@ -5,6 +5,8 @@ import { HttpClient, type HttpClientError } from 'effect/http'
 import { operationCurrentTimeMillis } from './operation-timeout'
 import { embeddedBuildMetadata } from './build'
 import { currentUtcInstant, nativeWallClock } from './time'
+import { observeSchedulerDelay } from './telemetry-scheduler'
+import { recordProcessMemory } from './telemetry-memory'
 
 export type OtlpTraceEndpoint =
   | { readonly _tag: 'Disabled' }
@@ -18,6 +20,8 @@ export interface TelemetryRuntimeOptions {
   readonly metricsEndpoint?: string
   readonly environment?: string
   readonly namespace?: string
+  readonly podName?: string
+  readonly podUid?: string
   readonly instanceId?: string
 }
 
@@ -27,10 +31,21 @@ interface TelemetryEnvironment {
   readonly metricsEndpoint: string | undefined
   readonly environment: string | undefined
   readonly namespace: string | undefined
+  readonly podName: string | undefined
+  readonly podUid: string | undefined
   readonly instanceId: string | undefined
 }
 
 type SpanAttributes = Readonly<Record<string, string | number | boolean>>
+
+export const observedStageOutcomeAttribute = 'bayn.stage.outcome'
+
+export enum ObservedStageOutcome {
+  Succeeded = 'succeeded',
+  Pending = 'pending',
+  Failed = 'failed',
+  Interrupted = 'interrupted',
+}
 
 export interface ActiveExecutionStage {
   readonly stage: string
@@ -101,6 +116,12 @@ const resourceAttributes = (options: TelemetryRuntimeOptions): Record<string, st
   ...(options.instanceId === undefined ? {} : { 'service.instance.id': options.instanceId }),
 })
 
+export const traceResourceAttributes = (options: TelemetryRuntimeOptions): Record<string, string> => ({
+  ...resourceAttributes(options),
+  ...(options.podName === undefined ? {} : { 'k8s.pod.name': options.podName }),
+  ...(options.podUid === undefined ? {} : { 'k8s.pod.uid': options.podUid }),
+})
+
 const exporterHttpClient = (options: TelemetryRuntimeOptions, signal: 'traces' | 'metrics') => {
   let failedAttempts = 0
   let firstFailureAt: number | undefined
@@ -131,6 +152,9 @@ const exporterHttpClient = (options: TelemetryRuntimeOptions, signal: 'traces' |
     HttpClient.HttpClient,
     Effect.map(HttpClient.HttpClient, (client) =>
       client.pipe(
+        // Consume the cached response inside the deadline so a stalled body cannot retain an export fiber.
+        HttpClient.tap((response) => response.arrayBuffer),
+        HttpClient.timeout('3 seconds'),
         HttpClient.tap((response) =>
           response.status >= 200 && response.status < 300
             ? Effect.gen(function* () {
@@ -168,7 +192,7 @@ const traceLayer = (options: TelemetryRuntimeOptions, endpoint: string) =>
     resource: {
       serviceName: options.serviceName,
       ...(options.serviceVersion === undefined ? {} : { serviceVersion: options.serviceVersion }),
-      attributes: resourceAttributes(options),
+      attributes: traceResourceAttributes(options),
     },
     exportInterval: '1 second',
     maxBatchSize: 128,
@@ -189,6 +213,14 @@ const metricsLayer = (options: TelemetryRuntimeOptions, endpoint: string) =>
     }).pipe(Layer.provide(Layer.mergeAll(exporterHttpClient(options, 'metrics'), OtlpSerialization.layerProtobuf))),
     Layer.effectDiscard(
       Effect.gen(function* () {
+        yield* observeSchedulerDelay.pipe(
+          Effect.provideService(Metric.CurrentMetricAttributes, {
+            namespace: options.namespace ?? 'bayn',
+            service: options.serviceName,
+            source_revision: options.serviceVersion ?? 'development',
+          }),
+          Effect.forkScoped,
+        )
         const record = Clock.currentTimeMillis.pipe(
           Effect.flatMap((now) =>
             Metric.update(
@@ -202,6 +234,12 @@ const metricsLayer = (options: TelemetryRuntimeOptions, endpoint: string) =>
               now / 1000,
             ),
           ),
+          Effect.andThen(recordProcessMemory),
+          Effect.provideService(Metric.CurrentMetricAttributes, {
+            namespace: options.namespace ?? 'bayn',
+            service: options.serviceName,
+            source_revision: options.serviceVersion ?? 'development',
+          }),
         )
         yield* record
         yield* Effect.sleep('15 seconds').pipe(Effect.andThen(record), Effect.forever, Effect.forkScoped)
@@ -224,6 +262,8 @@ const telemetryEnvironment = Config.all({
   metricsEndpoint: optionalText('OTEL_EXPORTER_OTLP_METRICS_ENDPOINT'),
   environment: optionalText('NODE_ENV'),
   namespace: optionalText('POD_NAMESPACE'),
+  podName: optionalText('POD_NAME'),
+  podUid: optionalText('POD_UID'),
   instanceId: optionalText('HOSTNAME'),
 })
 
@@ -237,6 +277,8 @@ export const telemetryRuntimeOptions = (
   ...(environment.metricsEndpoint === undefined ? {} : { metricsEndpoint: environment.metricsEndpoint }),
   ...(environment.environment === undefined ? {} : { environment: environment.environment }),
   ...(environment.namespace === undefined ? {} : { namespace: environment.namespace }),
+  ...(environment.podName === undefined ? {} : { podName: environment.podName }),
+  ...(environment.podUid === undefined ? {} : { podUid: environment.podUid }),
   ...(environment.instanceId === undefined ? {} : { instanceId: environment.instanceId }),
 })
 
@@ -314,6 +356,8 @@ export const withObservedStage =
       readonly recordCompletion?: boolean
       /** Isolate diagnostic finalizer defects from the wrapped operation's exit. */
       readonly diagnosticOnly?: boolean
+      /** Classify a typed wait without changing the operation's exit. */
+      readonly isPendingError?: (error: unknown) => boolean
       readonly attributes?: SpanAttributes
     } = {},
   ) =>
@@ -339,13 +383,22 @@ export const withObservedStage =
           operationCurrentTimeMillis.pipe(
             Effect.flatMap((finishedAt) =>
               Effect.gen(function* () {
-                yield* Effect.annotateCurrentSpan('bayn.native_wall.finished_at', yield* currentUtcInstant)
                 const elapsedMs = Math.max(0, finishedAt - startedAt)
                 const outcome = Exit.isSuccess(exit)
-                  ? 'succeeded'
+                  ? ObservedStageOutcome.Succeeded
                   : Cause.hasInterruptsOnly(exit.cause)
-                    ? 'interrupted'
-                    : 'failed'
+                    ? ObservedStageOutcome.Interrupted
+                    : exit.cause.reasons.length > 0 &&
+                        exit.cause.reasons.every(
+                          (reason) => Cause.isFailReason(reason) && options.isPendingError?.(reason.error) === true,
+                        )
+                      ? ObservedStageOutcome.Pending
+                      : ObservedStageOutcome.Failed
+                // The Effect OTLP exporter uses Unset for successful and interrupted spans.
+                yield* Effect.annotateCurrentSpan({
+                  'bayn.native_wall.finished_at': yield* currentUtcInstant,
+                  [observedStageOutcomeAttribute]: outcome,
+                })
                 yield* Metric.update(
                   operationDuration.pipe(
                     Metric.withAttributes({
@@ -366,17 +419,21 @@ export const withObservedStage =
                     count: (previous?.count ?? 0) + 1,
                     inclusiveElapsedMs: (previous?.inclusiveElapsedMs ?? 0) + elapsedMs,
                     maxElapsedMs: Math.max(previous?.maxElapsedMs ?? 0, elapsedMs),
-                    failures: (previous?.failures ?? 0) + (outcome === 'failed' ? 1 : 0),
-                    interruptions: (previous?.interruptions ?? 0) + (outcome === 'interrupted' ? 1 : 0),
+                    failures: (previous?.failures ?? 0) + (outcome === ObservedStageOutcome.Failed ? 1 : 0),
+                    interruptions:
+                      (previous?.interruptions ?? 0) + (outcome === ObservedStageOutcome.Interrupted ? 1 : 0),
                   })
                 }
                 const slow = options.slowAfterMs !== null && elapsedMs >= (options.slowAfterMs ?? 1_000)
-                if (Exit.isSuccess(exit) && !slow && options.recordCompletion !== true) return
-                const log = Exit.isFailure(exit)
+                const didFail = outcome === ObservedStageOutcome.Failed || outcome === ObservedStageOutcome.Interrupted
+                if (!didFail && !slow && options.recordCompletion !== true) return
+                const log = didFail
                   ? Effect.logWarning('Bayn execution stage did not complete')
                   : slow
                     ? Effect.logWarning('Bayn operation exceeded its diagnostic threshold')
-                    : Effect.logInfo('Bayn execution stage completed')
+                    : outcome === ObservedStageOutcome.Pending
+                      ? Effect.logInfo('Bayn execution stage is pending')
+                      : Effect.logInfo('Bayn execution stage completed')
                 return yield* Effect.currentSpan.pipe(
                   Effect.orDie,
                   Effect.flatMap((span) => {

@@ -4,6 +4,8 @@ import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 
+import { marketCalendarSchemaVersion, marketCalendarSource } from '../broker/alpaca/model'
+import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { ExecutionControllerOutcome, ExecutionControllerStatusStore } from '../execution/controller-status'
 import { decideExecutionControllerDeactivation, type ExecutionControllerState } from '../execution/controller'
 import { projectExecutionControllerState } from '../composition/native-execution-runtime'
@@ -18,6 +20,7 @@ import { makeCycleStore } from '../cycle/store/postgres'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { candidateObservationFixture } from '../testing/candidate-observation-fixture'
 import { CandidateObservationStoreLive } from './candidate-observation-postgres'
+import { defaultJevProtocolDocument } from '../jev/protocol'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -153,6 +156,106 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
     expect(result.stored).toEqual(completion)
   })
 
+  test('retains the broker opening across failed passes and replaces it only with new calendar evidence', async () => {
+    const policy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(defaultJevProtocolDocument.executionModel))
+    const evaluatedAt = '2026-11-27T14:20:00.000Z'
+    const date = '2026-11-27'
+    const openAt = '2026-11-27T14:30:00.000Z'
+    const closeAt = '2026-11-27T18:00:00.000Z'
+    const calendar = {
+      schemaVersion: marketCalendarSchemaVersion,
+      source: marketCalendarSource,
+      requestedRange: { start: date, end: date },
+      timeZone: 'UTC' as const,
+      sessions: [{ date, openAt, closeAt }],
+      providerSessions: [
+        { date, regularOpenAt: openAt, regularCloseAt: closeAt, sessionOpenAt: openAt, sessionCloseAt: closeAt },
+      ],
+      normalizedResponseHash: 'a'.repeat(64),
+    } as const
+    const proof = {
+      schemaVersion: 'bayn.closed-entry-window.v1' as const,
+      accountId: 'paper-account',
+      authorityGenerationHash: 'b'.repeat(64),
+      strategyProtocolHash: 'c'.repeat(64),
+      evaluatedAt,
+      decidedAt: evaluatedAt,
+      executionPolicy: policy,
+      calendar,
+      calendarRead: { requestId: 'calendar', status: 200, contentHash: 'a'.repeat(64), observedAt: evaluatedAt },
+    }
+    const completion = {
+      schemaVersion: 1 as const,
+      controllerKey: 'primary',
+      planHash: 'f'.repeat(64),
+      active: true,
+      epoch: 1,
+      nextSequence: 2,
+      lastSequence: 1,
+      lastOutcome: ExecutionControllerOutcome.Waiting,
+      lastReceiptHash: 'd'.repeat(64),
+      completedAt: evaluatedAt,
+      lastPass: {
+        result: 'SUCCESS' as const,
+        outcome: 'WINDOW_CLOSED' as const,
+        observedAt: evaluatedAt,
+        closedEntryWindow: proof,
+      },
+    }
+    const expectedSession = {
+      date,
+      submissionOpenAt: '2026-11-27T14:30:00.000Z',
+      firstObservationAt: '2026-11-27T14:31:02.000Z',
+      submissionCutoffAt: '2026-11-27T17:55:00.000Z',
+    } as const
+    const failure = {
+      ...completion,
+      nextSequence: 3,
+      lastSequence: 2,
+      lastOutcome: ExecutionControllerOutcome.Blocked,
+      lastReceiptHash: 'e'.repeat(64),
+      completedAt: '2026-11-27T14:32:00.000Z',
+      lastPass: {
+        result: 'FAILURE' as const,
+        operation: 'acquire-cycle' as const,
+        failure: 'database' as const,
+        observedAt: '2026-11-27T14:32:00.000Z',
+        message: 'failed to create the first cycle',
+      },
+    }
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const store = yield* ExecutionControllerStatusStore
+        yield* store.project(completion)
+        yield* store.project(failure)
+        expect(yield* store.read('primary')).toEqual({ ...failure, expectedSession })
+        expect(yield* store.project(completion)).toMatchObject({ _tag: 'Stale', status: { expectedSession } })
+
+        yield* store.project({
+          ...completion,
+          nextSequence: 4,
+          lastSequence: 3,
+          lastPass: {
+            ...completion.lastPass,
+            closedEntryWindow: { ...proof, calendar: { ...calendar, sessions: [], providerSessions: [] } },
+          },
+        })
+        expect(yield* store.read('primary')).not.toHaveProperty('expectedSession')
+
+        yield* store.project({ ...completion, nextSequence: 5, lastSequence: 4 })
+        yield* store.project({
+          schemaVersion: 1,
+          controllerKey: completion.controllerKey,
+          active: true,
+          epoch: 2,
+          planHash: '1'.repeat(64),
+          nextSequence: 5,
+        })
+        expect(yield* store.read('primary')).not.toHaveProperty('expectedSession')
+      }),
+    )
+  })
+
   test.each([false, true])(
     'replays deactivation without rewriting an existing projection (retained pass: %s)',
     async (retainedPass) => {
@@ -231,7 +334,7 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
     },
   )
 
-  test('rotates plans only after the old controller is inactive and clears inherited completion evidence', async () => {
+  test('supports explicit inactive plan activation and clears inherited completion evidence', async () => {
     const old = {
       schemaVersion: 1 as const,
       controllerKey: 'primary',
@@ -271,6 +374,128 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
     expect(result.inherited).toMatchObject({ operation: 'project', failure: 'conflict' })
     expect(result.activated).toEqual({ _tag: 'Applied', status: next })
     expect(result.stored).toEqual(next)
+  })
+
+  test('atomically projects a changed controller plan once without an inactive or inherited completion state', async () => {
+    const controllerKey = 'a'.repeat(64)
+    const old = {
+      schemaVersion: 1 as const,
+      controllerKey,
+      planHash: 'f'.repeat(64),
+      active: true,
+      epoch: 3,
+      nextSequence: 9,
+      lastSequence: 8,
+      lastOutcome: ExecutionControllerOutcome.Waiting,
+      lastReceiptHash: 'b'.repeat(64),
+      completedAt: '2026-11-09T18:00:00.000Z',
+      nextDueAt: '2026-11-09T18:00:30.000Z',
+    }
+    const successor: ExecutionControllerState = {
+      schemaVersion: 1,
+      active: true,
+      epoch: 4,
+      planHash: 'd'.repeat(64),
+      sourceRevision: 'c'.repeat(40),
+      initialSequence: 9,
+      nextSequence: 9,
+    }
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* ExecutionControllerStatusStore
+        yield* store.project(old)
+        yield* sql`
+          CREATE TABLE controller_test_updates (
+            active boolean NOT NULL,
+            epoch bigint NOT NULL,
+            plan_hash text NOT NULL,
+            has_completion boolean NOT NULL
+          )
+        `
+        yield* sql`
+          CREATE FUNCTION record_controller_test_update() RETURNS trigger LANGUAGE plpgsql AS $function$
+          BEGIN
+            INSERT INTO controller_test_updates(active, epoch, plan_hash, has_completion)
+            VALUES (
+              NEW.active, NEW.epoch, NEW.plan_hash,
+              NEW.last_sequence IS NOT NULL OR NEW.last_outcome IS NOT NULL OR NEW.last_receipt_hash IS NOT NULL
+                OR NEW.completed_at IS NOT NULL OR NEW.next_due_at IS NOT NULL OR NEW.last_pass IS NOT NULL
+            );
+            RETURN NEW;
+          END
+          $function$
+        `
+        yield* sql`
+          CREATE TRIGGER controller_test_update
+          AFTER UPDATE ON execution_controller_status
+          FOR EACH ROW EXECUTE FUNCTION record_controller_test_update()
+        `
+        yield* projectExecutionControllerState(controllerKey, successor, store)
+        const expected = {
+          schemaVersion: 1 as const,
+          controllerKey,
+          planHash: successor.planHash,
+          active: true,
+          epoch: 4,
+          nextSequence: 9,
+        }
+        expect(yield* store.read(controllerKey)).toEqual(expected)
+        yield* projectExecutionControllerState(controllerKey, successor, store)
+        expect(yield* store.project(old)).toEqual({ _tag: 'Stale', status: expected })
+        expect(
+          yield* sql`SELECT active, epoch::integer AS epoch, plan_hash, has_completion FROM controller_test_updates`,
+        ).toEqual([{ active: true, epoch: 4, plan_hash: successor.planHash, has_completion: false }])
+      }),
+    )
+  })
+
+  test('the database rejects plan rotations that skip epochs, move sequence, or retain completion evidence', async () => {
+    const old = {
+      schemaVersion: 1 as const,
+      controllerKey: 'primary',
+      planHash: 'f'.repeat(64),
+      active: true,
+      epoch: 3,
+      nextSequence: 9,
+      lastSequence: 8,
+      lastOutcome: ExecutionControllerOutcome.Waiting,
+      lastReceiptHash: 'a'.repeat(64),
+      completedAt: '2026-11-09T18:00:00.000Z',
+      nextDueAt: '2026-11-09T18:00:30.000Z',
+    }
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* ExecutionControllerStatusStore
+        yield* store.project(old)
+        for (const candidate of [
+          { epoch: 3, nextSequence: 9, active: true, retainCompletion: false },
+          { epoch: 5, nextSequence: 9, active: true, retainCompletion: false },
+          { epoch: 4, nextSequence: 8, active: true, retainCompletion: false },
+          { epoch: 4, nextSequence: 10, active: true, retainCompletion: false },
+          { epoch: 4, nextSequence: 9, active: false, retainCompletion: false },
+          { epoch: 4, nextSequence: 9, active: true, retainCompletion: true },
+        ]) {
+          const rejected = yield* Effect.exit(sql`
+            UPDATE execution_controller_status SET
+              plan_hash = ${'d'.repeat(64)},
+              active = ${candidate.active},
+              epoch = ${candidate.epoch},
+              next_sequence = ${candidate.nextSequence},
+              last_sequence = ${candidate.retainCompletion ? old.lastSequence : null},
+              last_outcome = ${candidate.retainCompletion ? old.lastOutcome : null},
+              last_receipt_hash = ${candidate.retainCompletion ? old.lastReceiptHash : null},
+              completed_at = ${candidate.retainCompletion ? old.completedAt : null}::timestamptz,
+              next_due_at = ${candidate.retainCompletion ? old.nextDueAt : null}::timestamptz,
+              last_pass = NULL
+            WHERE controller_key = ${old.controllerKey}
+          `)
+          expect(rejected._tag).toBe('Failure')
+          expect(yield* store.read(old.controllerKey)).toEqual(old)
+        }
+      }),
+    )
   })
 
   test('does not silently rebind a retired unbound plan at the same epoch and sequence', async () => {

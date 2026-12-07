@@ -8,10 +8,26 @@ spec:
     metadata:
       annotations:
         gitops.proompteng.ai/config-revision: controller-resource-health-persist-v1
+        gitops.proompteng.ai/repo-budget-revision: cold-repo-v1
     spec:
       containers:
         - name: argocd-application-controller
           env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: ARGOCD_APPLICATION_CONTROLLER_OTLP_ATTRS
+              valueFrom: null
+              value: k8s.namespace.name:$(POD_NAMESPACE),k8s.pod.name:$(POD_NAME),k8s.pod.uid:$(POD_UID)
             - name: ARGOCD_CONTROLLER_REPLICAS
               value: "3"
           resources:

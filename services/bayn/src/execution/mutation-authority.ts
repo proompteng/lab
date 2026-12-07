@@ -1,16 +1,18 @@
 import { equityClockSession } from '../equity-hours'
 import { instrumentMarket, MarketKind, validateInstrumentOrder, InstrumentError } from '../instruments'
-import { currentSubmissionMarketAllowed } from './trading-scope'
+import { currentEntryMarketEnabled } from './trading-scope'
 import { quantityFromDecimal, quantityScale } from '../quantity'
 import { orderPriceBoundaryMicros, orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { Cause, Effect, Result } from 'effect'
 
 import {
   AccountStatus,
+  OrderClass as BrokerOrderClass,
   OrderSide as BrokerOrderSide,
   OrderType as BrokerOrderType,
   type Account,
   type AssetObservation,
+  type AccountConfigurationObservation,
   type BrokerReadShape,
   type Order,
   type Position,
@@ -38,6 +40,10 @@ import {
 
 import { SubmissionDenialReason } from './submission-denial'
 import { cryptoTakerFeeBps, effectiveCryptoFeeTier, type CryptoTakerFeeBps } from '../broker/crypto-fees'
+
+/** Existing long positions may exit through the normal ownership, risk and capital checks. */
+export const currentSubmissionMarketAllowed = (intent: Pick<Intent, 'symbol' | 'side'>): boolean =>
+  currentEntryMarketEnabled(instrumentMarket(intent.symbol)) || intent.side === IntentOrderSide.Sell
 
 export type PersistedGrantExecutionAuthority = MutationExecutionAuthority & {
   readonly capitalAuthority: GrantedCapitalAuthority & { readonly persistedGrant: PersistedCapitalGrant }
@@ -237,6 +243,7 @@ export interface MutationAuthorityDependencies {
 
 export interface ExecutionBrokerSubmitSnapshot extends ExecutionCapitalSnapshot {
   readonly asset: AssetObservation
+  readonly shortConfiguration?: AccountConfigurationObservation
   readonly accountObservedAt: string
   readonly positionsObservedAt: string
   readonly ordersObservedAt: string
@@ -249,7 +256,7 @@ export interface ExecutionCapitalLimitContext {
   readonly maxBrokerStateAgeMs: number
   readonly maxNetExposureMicros: string
   readonly currentDailyTradedNotionalMicros: string
-  readonly maxDailyTradedNotionalMicros: string
+  readonly maxDailyTradedNotionalMicros: string | null
   readonly peakEquityMicros: string
   readonly maxDrawdownMicros: string
   readonly hardCloseLimits?: Pick<ExecutionCapitalLimits, 'maxOrderNotionalMicros' | 'maxDailyLossMicros'>
@@ -328,9 +335,14 @@ const openOrderExposureIdentity = (orders: readonly Order[]) =>
     .map((order) => ({
       accountId: order.accountId,
       brokerOrderId: order.brokerOrderId,
+      clientOrderId: order.clientOrderId,
+      parentBrokerOrderId: order.parentBrokerOrderId ?? null,
+      orderClass: order.orderClass,
       symbol: order.symbol,
       side: order.side,
       orderType: order.orderType,
+      timeInForce: order.timeInForce,
+      extendedHours: order.extendedHours,
       quantityAtoms: order.quantityAtoms ?? null,
       notionalMicros: order.notionalMicros ?? null,
       filledQuantityAtoms: order.filledQuantityAtoms,
@@ -510,6 +522,33 @@ export const priceOpenOrders = (
   return Result.succeed(notionals)
 }
 
+const ocoOrderGroupKey = (
+  order: Pick<Order, 'brokerOrderId' | 'orderClass' | 'parentBrokerOrderId'>,
+): string | undefined =>
+  order.parentBrokerOrderId !== undefined
+    ? order.parentBrokerOrderId
+    : order.orderClass === BrokerOrderClass.OneCancelsOther
+      ? order.brokerOrderId
+      : undefined
+
+const sumGroupedWorstCase = (
+  entries: readonly { readonly group: string | undefined; readonly amount: bigint }[],
+): bigint => {
+  const byGroup = new Map<string, bigint>()
+  let ungrouped = 0n
+  for (const { group, amount } of entries) {
+    if (group === undefined) {
+      ungrouped += amount
+    } else {
+      const current = byGroup.get(group) ?? 0n
+      if (amount > current) byGroup.set(group, amount)
+    }
+  }
+  let total = ungrouped
+  for (const value of byGroup.values()) total += value
+  return total
+}
+
 const symbolQuantityEnvelopeAfterPendingOrders = (
   intent: Intent,
   snapshot: ExecutionCapitalSnapshot,
@@ -525,8 +564,8 @@ const symbolQuantityEnvelopeAfterPendingOrders = (
   const currentQuantityAtoms = snapshot.positions
     .filter((position) => position.symbol === intent.symbol)
     .reduce((total, position) => total + BigInt(position.quantityAtoms), 0n)
-  let beforeIntentMinimumMicros = currentQuantityAtoms
-  let beforeIntentMaximumMicros = currentQuantityAtoms
+  const pendingBuys: { readonly group: string | undefined; readonly amount: bigint }[] = []
+  const pendingSells: { readonly group: string | undefined; readonly amount: bigint }[] = []
   for (const order of snapshot.openOrders.filter((candidate) => candidate.symbol === intent.symbol)) {
     const remaining = unfilledOrderQuantity(order)
     if (Result.isFailure(remaining)) return Result.fail(remaining.failure)
@@ -537,13 +576,12 @@ const symbolQuantityEnvelopeAfterPendingOrders = (
         symbol: order.symbol,
       })
     }
-
-    if (order.side === BrokerOrderSide.Buy) {
-      beforeIntentMaximumMicros += remaining.success
-    } else {
-      beforeIntentMinimumMicros -= remaining.success
-    }
+    const entry = { group: ocoOrderGroupKey(order), amount: remaining.success }
+    if (order.side === BrokerOrderSide.Buy) pendingBuys.push(entry)
+    else pendingSells.push(entry)
   }
+  const beforeIntentMinimumMicros = currentQuantityAtoms - sumGroupedWorstCase(pendingSells)
+  const beforeIntentMaximumMicros = currentQuantityAtoms + sumGroupedWorstCase(pendingBuys)
   const signedIntentQuantityAtoms =
     intent.side === IntentOrderSide.Buy ? BigInt(intent.quantityAtoms) : -BigInt(intent.quantityAtoms)
   return Result.succeed({
@@ -569,7 +607,7 @@ export const validatePendingSellCoverage = (
   for (const position of snapshot.positions) {
     currentBySymbol.set(position.symbol, (currentBySymbol.get(position.symbol) ?? 0n) + BigInt(position.quantityAtoms))
   }
-  const pendingSellsBySymbol = new Map<string, bigint>()
+  const pendingSellsBySymbol = new Map<string, { readonly group: string | undefined; readonly amount: bigint }[]>()
   for (const order of snapshot.openOrders.filter((candidate) => candidate.side === BrokerOrderSide.Sell)) {
     const remaining = unfilledOrderQuantity(order)
     if (Result.isFailure(remaining)) return Result.fail(remaining.failure)
@@ -580,9 +618,12 @@ export const validatePendingSellCoverage = (
         symbol: order.symbol,
       })
     }
-    pendingSellsBySymbol.set(order.symbol, (pendingSellsBySymbol.get(order.symbol) ?? 0n) + remaining.success)
+    const entries = pendingSellsBySymbol.get(order.symbol) ?? []
+    entries.push({ group: ocoOrderGroupKey(order), amount: remaining.success })
+    pendingSellsBySymbol.set(order.symbol, entries)
   }
-  for (const [symbol, pendingSellQuantity] of pendingSellsBySymbol) {
+  for (const [symbol, entries] of pendingSellsBySymbol) {
+    const pendingSellQuantity = sumGroupedWorstCase(entries)
     const currentQuantity = currentBySymbol.get(symbol) ?? 0n
     if (pendingSellQuantity > currentQuantity) {
       return Result.fail({
@@ -745,7 +786,13 @@ export const validateExecutionCapitalLimits = (
       (currentBySymbol.get(position.symbol) ?? 0n) + BigInt(position.marketValueMicros),
     )
   }
-  const pendingBySymbol = new Map<string, PendingSymbolExposure>()
+  const pendingEntriesBySymbol = new Map<
+    string,
+    {
+      readonly buys: { readonly group: string | undefined; readonly amount: bigint }[]
+      readonly sells: { readonly group: string | undefined; readonly amount: bigint }[]
+    }
+  >()
   for (const order of snapshot.openOrders) {
     const notional = openOrderNotionals.get(order.brokerOrderId)
     if (notional === undefined) {
@@ -755,13 +802,18 @@ export const validateExecutionCapitalLimits = (
         symbol: order.symbol,
       })
     }
-    const pending = pendingBySymbol.get(order.symbol) ?? emptyPendingSymbolExposure
-    pendingBySymbol.set(
-      order.symbol,
-      notional > 0n
-        ? { ...pending, buyMicros: pending.buyMicros + notional }
-        : { ...pending, sellMicros: pending.sellMicros + absolute(notional) },
-    )
+    const bucket = pendingEntriesBySymbol.get(order.symbol) ?? { buys: [], sells: [] }
+    const entry = { group: ocoOrderGroupKey(order), amount: absolute(notional) }
+    if (notional > 0n) bucket.buys.push(entry)
+    else bucket.sells.push(entry)
+    pendingEntriesBySymbol.set(order.symbol, bucket)
+  }
+  const pendingBySymbol = new Map<string, PendingSymbolExposure>()
+  for (const [symbol, bucket] of pendingEntriesBySymbol) {
+    pendingBySymbol.set(symbol, {
+      buyMicros: sumGroupedWorstCase(bucket.buys),
+      sellMicros: sumGroupedWorstCase(bucket.sells),
+    })
   }
 
   const symbols = new Set([...currentBySymbol.keys(), ...pendingBySymbol.keys(), intent.symbol])
@@ -855,7 +907,21 @@ export const validateExecutionCapitalLimits = (
       proposedMicros: proposedOrderNotional.toString(),
     })
   }
-  if (intent.side === IntentOrderSide.Sell && quantityEnvelope.success.afterIntentMinimumMicros < 0n) {
+  const openingShort =
+    intent.protection?._tag === 'EquityShortBracket' &&
+    !context.closeOnly &&
+    intent.side === IntentOrderSide.Sell &&
+    currentQuantityAtoms === 0n &&
+    snapshot.openOrders.every((order) => order.symbol !== intent.symbol) &&
+    instrumentMarket(intent.symbol) === MarketKind.Equity
+  const collateral = (proposedOrderNotional * 3n + 1n) / 2n
+  if (openingShort && collateral > BigInt(snapshot.account.buyingPowerMicros))
+    return Result.fail({
+      _tag: 'BuyingPowerExceeded',
+      availableMicros: snapshot.account.buyingPowerMicros,
+      proposedMicros: collateral.toString(),
+    })
+  if (intent.side === IntentOrderSide.Sell && quantityEnvelope.success.afterIntentMinimumMicros < 0n && !openingShort) {
     return Result.fail({
       _tag: 'IncreasingSellUnsupported',
       symbol: intent.symbol,
@@ -894,7 +960,11 @@ export const validateExecutionCapitalLimits = (
   }
 
   const projectedDailyTradedNotional = BigInt(context.currentDailyTradedNotionalMicros) + proposedOrderNotional
-  if (!exposureReducingClose && projectedDailyTradedNotional > BigInt(context.maxDailyTradedNotionalMicros)) {
+  if (
+    !exposureReducingClose &&
+    context.maxDailyTradedNotionalMicros !== null &&
+    projectedDailyTradedNotional > BigInt(context.maxDailyTradedNotionalMicros)
+  ) {
     return Result.fail({
       _tag: 'DailyTradedNotionalLimitExceeded',
       limitMicros: context.maxDailyTradedNotionalMicros,
@@ -931,7 +1001,7 @@ const mutationAuthorizationError = (message: string, cause: unknown) =>
 
 export const confirmExecutionBrokerState = (
   cached: CachedBrokerState,
-  intent: Pick<Intent, 'intentId' | 'symbol'>,
+  intent: Pick<Intent, 'intentId' | 'symbol' | 'protection'>,
   brokerRead: BrokerReadShape,
 ): Effect.Effect<ExecutionBrokerSubmitSnapshot, BrokerMutationError> =>
   Effect.gen(function* () {
@@ -958,15 +1028,41 @@ export const confirmExecutionBrokerState = (
       return yield* mutationAuthorizationError('broker cash changed since reconciliation', {
         _tag: 'BrokerAccountSnapshotChanged',
       })
-    const asset = yield* brokerRead
-      .assetBySymbol(intent.symbol)
-      .pipe(Effect.mapError((cause) => mutationAuthorizationError('broker instrument confirmation failed', cause)))
+    const openingShort = intent.protection?._tag === 'EquityShortBracket'
+    const fresh = brokerRead.projection.fresh
+    const { asset, confirmedAccount, shortConfiguration } = yield* Effect.all(
+      {
+        asset: (openingShort ? fresh : brokerRead)
+          .assetBySymbol(intent.symbol)
+          .pipe(Effect.mapError((cause) => mutationAuthorizationError('broker instrument confirmation failed', cause))),
+        // The canonical account cut can outlive the shorter borrow eligibility window.
+        confirmedAccount: openingShort
+          ? fresh.account.pipe(
+              Effect.mapError((cause) => mutationAuthorizationError('short account confirmation failed', cause)),
+            )
+          : Effect.succeed(account),
+        shortConfiguration: openingShort
+          ? fresh.accountConfiguration.pipe(
+              Effect.mapError((cause) => mutationAuthorizationError('short configuration confirmation failed', cause)),
+            )
+          : Effect.void,
+      },
+      { concurrency: 3 },
+    )
+    if (
+      confirmedAccount.value.id !== account.value.id ||
+      confirmedAccount.value.cashMicros !== account.value.cashMicros
+    )
+      return yield* mutationAuthorizationError('broker account changed since reconciliation', {
+        _tag: 'BrokerAccountSnapshotChanged',
+      })
     return {
       asset: asset.value,
-      account: account.value,
+      ...(shortConfiguration === undefined ? {} : { shortConfiguration: shortConfiguration.value }),
+      account: confirmedAccount.value,
       positions: positions.value,
       openOrders: orders.value,
-      accountObservedAt: account.evidence.observedAt,
+      accountObservedAt: confirmedAccount.evidence.observedAt,
       positionsObservedAt: cached.state.positionsObservedAt,
       ordersObservedAt: cached.state.ordersObservedAt,
       positionsConfirmedAt: positions.evidence.observedAt,
@@ -1064,6 +1160,30 @@ export const validateExecutionBrokerSubmitSnapshot = (
     )
   const asset = snapshot.asset
   if (
+    intent.protection?._tag === 'EquityShortBracket' &&
+    (context.closeOnly ||
+      snapshot.account.shortingEnabled !== true ||
+      snapshot.shortConfiguration?.noShorting !== false ||
+      asset.equityShort?.marginable !== true ||
+      asset.equityShort?.shortable !== true ||
+      asset.equityShort?.easyToBorrow !== true ||
+      [
+        snapshot.account.observedAt,
+        snapshot.accountObservedAt,
+        asset.observedAt,
+        snapshot.shortConfiguration?.observedAt ?? '',
+      ].some((at) => {
+        const age = Date.parse(observedAt) - Date.parse(at)
+        return !Number.isFinite(age) || age < 0 || age >= Math.min(15_000, context.maxBrokerStateAgeMs)
+      }))
+  )
+    return Result.fail(
+      new InstrumentError({
+        symbol: intent.symbol,
+        message: 'Fresh account configuration and easy-to-borrow eligibility are required for a native equity short',
+      }),
+    )
+  if (
     asset.symbol !== intent.symbol ||
     asset.requestedSymbol !== intent.symbol ||
     asset.status !== 'active' ||
@@ -1124,16 +1244,25 @@ export const validateExecutionBrokerSubmitSnapshot = (
     observedAt,
   )
   if (Result.isFailure(entryFees)) return entryFees
-  const cashBuyingPower = [
-    snapshot.account.cashMicros,
-    snapshot.account.buyingPowerMicros,
-    ...(snapshot.account.nonMarginableBuyingPowerMicros === null
-      ? []
-      : [snapshot.account.nonMarginableBuyingPowerMicros]),
-  ]
-    .map(BigInt)
-    .reduce((minimum, value) => (value < minimum ? value : minimum))
-  const cashSnapshot = { ...snapshot, account: { ...snapshot.account, buyingPowerMicros: cashBuyingPower.toString() } }
+  const marginEquityBuyingPower =
+    instrumentMarket(intent.symbol) === MarketKind.Equity &&
+    snapshot.account.shortingEnabled === true &&
+    asset.equityShort?.marginable === true
+  const effectiveBuyingPower = marginEquityBuyingPower
+    ? BigInt(snapshot.account.buyingPowerMicros)
+    : [
+        snapshot.account.cashMicros,
+        snapshot.account.buyingPowerMicros,
+        ...(snapshot.account.nonMarginableBuyingPowerMicros === null
+          ? []
+          : [snapshot.account.nonMarginableBuyingPowerMicros]),
+      ]
+        .map(BigInt)
+        .reduce((minimum, value) => (value < minimum ? value : minimum))
+  const cashSnapshot = {
+    ...snapshot,
+    account: { ...snapshot.account, buyingPowerMicros: effectiveBuyingPower.toString() },
+  }
   const requestedNotional = boundedBrokerOrderNotional(intent)
   if (Result.isFailure(requestedNotional)) return Result.fail(requestedNotional.failure)
   const openOrderNotionals = priceOpenOrders(snapshot.openOrders)

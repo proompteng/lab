@@ -8,7 +8,9 @@ import {
   type FeeActivity,
   type Order as BrokerOrder,
   type ReadResult,
+  type FillActivityPage,
 } from '../broker/alpaca/model'
+import type { AccountActivityCut } from '../broker/activities'
 import { type BrokerReadError } from '../broker/alpaca/failures'
 import { canonicalHashV1Result } from '../hash'
 import {
@@ -23,6 +25,8 @@ import {
   type Observed,
   type OrderRead,
   ReconciliationError,
+  FillActivityRelation,
+  FillMismatchOrderRole,
   type StableBrokerSnapshot,
 } from './broker-reconciler-model'
 
@@ -219,7 +223,11 @@ const readOrderPages = (
   read: BrokerReadShape,
   until: string,
   state: OrderPaginationState,
-): Effect.Effect<OrderRead, BrokerReadError | ReconciliationError> => {
+  firstPage?: ReadResult<readonly BrokerOrder[]>,
+): Effect.Effect<
+  { readonly history: OrderRead; readonly recentOrders: ReadResult<readonly BrokerOrder[]> },
+  BrokerReadError | ReconciliationError
+> => {
   const limit = ordersPageSize
   return Effect.suspend(() =>
     read.orders({
@@ -229,9 +237,14 @@ const readOrderPages = (
       until: state.cursor ?? until,
     }),
   ).pipe(
-    Effect.flatMap((page) => Effect.fromResult(decideOrderPage(state, limit, page))),
-    Effect.flatMap((decision) =>
-      decision._tag === 'Complete' ? Effect.succeed(decision.read) : readOrderPages(read, until, decision.state),
+    Effect.flatMap((page) =>
+      Effect.gen(function* () {
+        const first = firstPage ?? page
+        const decision = yield* Effect.fromResult(decideOrderPage(state, limit, page))
+        return decision._tag === 'Complete'
+          ? { history: decision.read, recentOrders: { value: first.value.slice(0, 1), evidence: first.evidence } }
+          : yield* readOrderPages(read, until, decision.state, first)
+      }),
     ),
   )
 }
@@ -240,7 +253,10 @@ const readFillPages = (
   read: BrokerReadShape,
   until: string,
   state: FillPaginationState,
-): Effect.Effect<readonly Observed<FillActivity>[], BrokerReadError | ReconciliationError> => {
+): Effect.Effect<
+  { readonly rows: readonly Observed<FillActivity>[]; readonly recentFills: ReadResult<FillActivityPage> },
+  BrokerReadError | ReconciliationError
+> => {
   const pageSize = fillsPageSize
   return Effect.suspend(() =>
     read.fillActivities({
@@ -250,14 +266,25 @@ const readFillPages = (
       ...(state.cursor === undefined ? {} : { pageToken: state.cursor }),
     }),
   ).pipe(
-    Effect.flatMap((page) => Effect.fromResult(decideFillPage(state, pageSize, page))),
-    Effect.flatMap((decision) =>
-      decision._tag === 'Complete' ? Effect.succeed(decision.rows) : readFillPages(read, until, decision.state),
+    Effect.flatMap((page) =>
+      Effect.gen(function* () {
+        const decision = yield* Effect.fromResult(decideFillPage(state, pageSize, page))
+        if (decision._tag === 'Continue') return yield* readFillPages(read, until, decision.state)
+        const latest = decision.rows.at(-1)
+        return {
+          rows: decision.rows,
+          recentFills: {
+            value:
+              latest === undefined ? { items: [] } : { items: [latest.value], nextPageToken: latest.value.activityId },
+            evidence: latest?.evidence ?? page.evidence,
+          },
+        }
+      }),
     ),
   )
 }
 
-const readFeePages = (
+export const readFeePages = (
   read: BrokerReadShape,
 ): Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError> =>
   Effect.gen(function* () {
@@ -288,17 +315,47 @@ const readFeePages = (
     }
   })
 
-const readHistory = (
-  read: BrokerReadShape,
-  until: string,
-): Effect.Effect<BrokerHistory, BrokerReadError | ReconciliationError> =>
+type ReadPaperActivities = Effect.Effect<
+  {
+    readonly cut: AccountActivityCut
+    readonly fees: readonly Observed<FeeActivity>[]
+    readonly pendingCashFeeCount: number
+  },
+  BrokerReadError | ReconciliationError
+>
+
+const readHistory = (read: BrokerReadShape, until: string, paperActivities: ReadPaperActivities | undefined) =>
   Effect.all(
     {
       orders: readOrderPages(read, until, initialOrderPaginationState()),
-      fills: readFillPages(read, until, initialFillPaginationState()),
-      fees: readFeePages(read),
+      activities:
+        paperActivities === undefined
+          ? Effect.all(
+              { fills: readFillPages(read, until, initialFillPaginationState()), fees: readFeePages(read) },
+              { concurrency: 2 },
+            ).pipe(Effect.map((activities) => ({ ...activities, pendingCashFeeCount: 0 })))
+          : paperActivities.pipe(
+              Effect.map(({ cut, fees, pendingCashFeeCount }) => ({
+                fills: {
+                  rows: cut.fills,
+                  recentFills: {
+                    value: { items: cut.fills.slice(-1).map(({ value }) => value) },
+                    evidence: cut.evidence,
+                  },
+                },
+                fees,
+                pendingCashFeeCount,
+              })),
+            ),
     },
-    { concurrency: 3 },
+    { concurrency: 2 },
+  ).pipe(
+    Effect.map(({ orders, activities: { fills, fees, pendingCashFeeCount } }) => ({
+      history: { orders: orders.history, fills: fills.rows, fees },
+      recentOrders: orders.recentOrders,
+      recentFills: fills.recentFills,
+      pendingCashFeeCount,
+    })),
   )
 
 const historyHashResult = (history: BrokerHistory): Result.Result<string, HistoryHashFailure> =>
@@ -352,16 +409,32 @@ export const decideStableHistory = (
     for (const { value: fill } of after.fills) {
       filledByOrder.set(fill.brokerOrderId, (filledByOrder.get(fill.brokerOrderId) ?? 0n) + BigInt(fill.quantityAtoms))
     }
-    if (
-      after.orders.rows.some(({ value: order }) =>
-        [order, ...(order.legs ?? [])].some(
-          (member) => BigInt(member.filledQuantityAtoms) !== (filledByOrder.get(member.brokerOrderId) ?? 0n),
-        ),
-      )
-    ) {
-      return yield* Result.fail(
-        snapshotFailure('FillActivitiesPending', 'broker order quantities and fill activities have not converged'),
-      )
+    for (const { value: order } of after.orders.rows) {
+      for (const [index, member] of [order, ...(order.legs ?? [])].entries()) {
+        const orderQuantity = BigInt(member.filledQuantityAtoms)
+        const fillQuantity = filledByOrder.get(member.brokerOrderId) ?? 0n
+        if (orderQuantity !== fillQuantity) {
+          return yield* Result.fail(
+            new ReconciliationError({
+              operation: 'snapshot',
+              message: 'broker order quantities and fill activities have not converged',
+              failure: {
+                _tag: 'Snapshot',
+                reason: 'FillActivitiesPending',
+                fillMismatch: {
+                  activityRelation: !filledByOrder.has(member.brokerOrderId)
+                    ? FillActivityRelation.NoMatchingFills
+                    : fillQuantity < orderQuantity
+                      ? FillActivityRelation.BelowOrder
+                      : FillActivityRelation.AboveOrder,
+                  orderRole: index === 0 ? FillMismatchOrderRole.Order : FillMismatchOrderRole.Leg,
+                  orderStatus: member.status,
+                },
+              },
+            }),
+          )
+        }
+      }
     }
     return after
   })
@@ -370,24 +443,47 @@ export const readBrokerSnapshotOnce = (
   read: BrokerReadShape,
   now: Effect.Effect<string, ReconciliationError>,
   previous: BrokerHistory | undefined,
-): Effect.Effect<StableBrokerSnapshot, BrokerReadError | ReconciliationError> =>
-  read.projection?.snapshot ??
+  paperActivities?: ReadPaperActivities,
+): Effect.Effect<
+  {
+    readonly snapshot: StableBrokerSnapshot
+    readonly recentOrders: ReadResult<readonly BrokerOrder[]>
+    readonly recentFills: ReadResult<FillActivityPage>
+    readonly pendingCashFeeCount: number
+  },
+  BrokerReadError | ReconciliationError
+> =>
   Effect.gen(function* () {
     const beforeUntil = yield* now
-    const before = previous ?? (yield* readHistory(read, beforeUntil))
+    const before = previous ?? (yield* readHistory(read, beforeUntil, paperActivities)).history
     const [account, positions] = yield* Effect.all([read.account, read.positions], { concurrency: 2 })
     const afterUntil = yield* now
-    const after = yield* readHistory(read, afterUntil)
-    const history = yield* Effect.fromResult(decideStableHistory(before, after))
-    return { account, positions, history }
+    const after = yield* readHistory(read, afterUntil, paperActivities)
+    const history = yield* Effect.fromResult(decideStableHistory(before, after.history))
+    // Project recent-history probes only from the complete, verified after-cut. Retain the actual page's
+    // response evidence, including empty history, instead of issuing independent overlapping HTTP reads.
+    return {
+      snapshot: { account, positions, history },
+      recentOrders: after.recentOrders,
+      recentFills: after.recentFills,
+      pendingCashFeeCount: after.pendingCashFeeCount,
+    }
   })
 
-export const readStableBrokerSnapshot = (
+export const readReconciliationSnapshot = (
   read: BrokerReadShape,
   now: Effect.Effect<string, ReconciliationError>,
   waitForRetry: (milliseconds: number) => Effect.Effect<void, BrokerReadError | ReconciliationError> = Effect.sleep,
-): Effect.Effect<StableBrokerSnapshot, BrokerReadError | ReconciliationError> =>
+): Effect.Effect<
+  {
+    readonly snapshot: StableBrokerSnapshot
+    readonly complete: Effect.Effect<void, BrokerReadError>
+  },
+  BrokerReadError | ReconciliationError
+> =>
+  read.projection?.reconciliationSnapshot ??
   readBrokerSnapshotOnce(read, now, undefined).pipe(
+    Effect.map((value) => ({ snapshot: value.snapshot, complete: Effect.void })),
     Effect.retry(
       Schedule.recurs(2).pipe(
         Schedule.while(({ input: cause }) =>
@@ -401,3 +497,10 @@ export const readStableBrokerSnapshot = (
       ),
     ),
   )
+
+export const readStableBrokerSnapshot = (
+  read: BrokerReadShape,
+  now: Effect.Effect<string, ReconciliationError>,
+  waitForRetry: (milliseconds: number) => Effect.Effect<void, BrokerReadError | ReconciliationError> = Effect.sleep,
+): Effect.Effect<StableBrokerSnapshot, BrokerReadError | ReconciliationError> =>
+  readReconciliationSnapshot(read, now, waitForRetry).pipe(Effect.map(({ snapshot }) => snapshot))

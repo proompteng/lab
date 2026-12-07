@@ -11,7 +11,7 @@ import { type nativeJevDecisionEvidence, type nativeJevFixture } from '../jev/na
 import { compileJevEntry } from '../jev/runtime'
 import { BrokerMode, PolicySchema, StateSchema } from '../risk'
 import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
-import { buildExecutionDecision } from '../shadow-decision'
+import { constructExecutionDecision as buildExecutionDecision } from '../shadow-decision'
 import {
   intradaySnapshotReferencePricesSchemaVersion,
   planTargets,
@@ -113,6 +113,9 @@ export const matchedCommittedTargetFixture = (
         snapshotContentHash: market.contentHash,
         maximumBuyQuantityAtoms: compiled.maximumBuyQuantityAtoms,
         maximumSellQuantityAtoms: compiled.maximumSellQuantityAtoms,
+        ...(native.observation.payload.equityShortEligibility === undefined
+          ? {}
+          : { equityShortEntries: native.observation.payload.equityShortEligibility }),
       },
       maximumInputAgeMs: 120_000,
       submissionCutoffAt: cycle.window.submissionCutoffAt,
@@ -174,6 +177,9 @@ export const matchedCommittedTargetFixture = (
             expectedExecutionPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
             marketDataObservedAt: market.observedAt,
             entryQuote: compiled.entryQuotes[target.symbol],
+            ...(native.observation.payload.equityShortEligibility?.[target.symbol] === undefined
+              ? {}
+              : { equityShortEligibility: native.observation.payload.equityShortEligibility[target.symbol] }),
             executionSession,
             reservedBuyingPowerMicros: '0',
             evaluatedAt: at,
@@ -189,7 +195,6 @@ export const matchedCommittedTargetFixture = (
         finalizedAt: native.snapshot.manifest.observedAt,
       },
       compiledDecision: decision,
-      decisionMarketDataRows: compiled.decisionMarketDataRows,
       ...(compiled.decisionMarketData === undefined ? {} : { decisionMarketData: compiled.decisionMarketData }),
       ...(compiled.executionMarketDataRows === undefined
         ? {}

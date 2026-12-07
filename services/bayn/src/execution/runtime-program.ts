@@ -1,17 +1,27 @@
 import { Cause, Effect, Result } from 'effect'
+import { getNextSnapshot, initialTransition, setup } from 'xstate'
 import type { CryptoTakerFeeBps } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { OrderSide } from './contracts'
 import type { JevExitTarget } from '../jev/exit'
+import { BrokerEnvironment } from '../broker/identity'
+import type { VerifiedProtectionReleaseSchema } from './protection-release'
 
 import { BrokerRead, type Account, type BrokerReadShape } from '../broker/alpaca/model'
 import { BrokerMutation, type BrokerMutationShape } from '../broker/alpaca-mutations/model'
 import { unknownOutcome } from '../broker/alpaca-mutations/model'
 import type { PersistedCapitalGrantStoreShape } from '../db/persisted-capital-grant'
-import { canonicalHashV1Result } from '../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import type { Policy } from '../risk'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
-import { cancel, dryRunSubmit, recover, submit } from './coordinator'
+import {
+  cancel,
+  dryRunSubmit,
+  recover,
+  submit,
+  submitProtectionClose,
+  type PreparedProtectionClose,
+} from './coordinator'
 import { selectStoredIntent, validateStartedSubmitRiskDecision } from './coordinator-decisions'
 import type { Intent } from './contracts'
 import {
@@ -21,14 +31,8 @@ import {
   type GrantedCapitalAuthority,
   type MutationExecutionAuthority,
 } from './authority'
-import {
-  IntentStore,
-  type IntentStoreService,
-  type NativeProtectionCancelCommand,
-  type NativeProtectionCancelReceipt,
-  type StoredIntent,
-} from './intents/domain'
-import { MutationStore, type MutationStoreShape } from './mutations/model'
+import { IntentStore, type IntentStoreService, type StoredIntent } from './intents/domain'
+import { MutationStore, type ExpiredEntryCancellationAdmission, type MutationStoreShape } from './mutations/model'
 import {
   makeAuthorityGuardedBrokerMutation,
   constrainExecutionCapitalLimits,
@@ -38,6 +42,7 @@ import {
   validateCryptoEntryFeeCeiling,
   validatePersistedCapitalGrantForSubmit,
   type FinalSubmitAuthorizationFailure,
+  type ExecutionBrokerSubmitSnapshot,
 } from './mutation-authority'
 import { WriterFenceError, type WriterFenceService } from './writer-fence'
 
@@ -70,12 +75,11 @@ export interface ExecutionProgramDependencies {
   /** Close-only intents may finish recovery until this separate close lease expires. */
   readonly closeSubmitExpiresAt?: string
   readonly isCloseOnlyIntent?: (intentId: string) => Effect.Effect<boolean, FinalSubmitAuthorizationFailure>
+  readonly readProtectionSubmit?: (
+    intentId: string,
+    proofId: string,
+  ) => Effect.Effect<typeof VerifiedProtectionReleaseSchema.Type | undefined, FinalSubmitAuthorizationFailure>
 }
-
-export type ProtectionCancelOutcome =
-  | { readonly _tag: 'Accepted'; readonly phase: 'Fresh' | 'Durable'; readonly receipt: NativeProtectionCancelReceipt }
-  | { readonly _tag: 'PendingUnknown'; readonly command: NativeProtectionCancelCommand }
-  | { readonly _tag: 'NotEligible' }
 
 interface FinalExecutionCapitalAuthorization {
   readonly limits: ExecutionCapitalLimits
@@ -142,24 +146,54 @@ const finalBrokerAuthorization = (
   intent: Intent,
   closeOnly: boolean,
   dependencies: ExecutionProgramDependencies,
+  protectionProofId?: string,
 ): Effect.Effect<
   { readonly account: Account; readonly entryCryptoFeeBound: CryptoTakerFeeBps | null },
   FinalSubmitAuthorizationFailure
 > => {
   return Effect.gen(function* () {
-    const cached = yield* dependencies.brokerStateCache.take(
-      yield* dependencies.currentUtcInstant,
-      dependencies.riskPolicy.maxBrokerStateAgeMs,
+    const readRiskContext = dependencies.currentUtcInstant.pipe(
+      Effect.flatMap(dependencies.readFinalExecutionRiskContext),
     )
-    const entryCryptoFeeBound = yield* dependencies.verifyBrokerStateVersion(
-      cached.version,
-      intent.intentId,
-      !closeOnly && intent.side === OrderSide.Buy && instrumentMarket(intent.symbol) === MarketKind.Crypto,
-    )
-    const snapshot = yield* confirmExecutionBrokerState(cached, intent, dependencies.brokerRead).pipe(
-      withObservedStage('bayn.execution.broker-state-confirmation', { dependency: 'broker' }),
-    )
-    const riskContext = yield* dependencies.readFinalExecutionRiskContext(yield* dependencies.currentUtcInstant)
+    const protectedRiskContext = protectionProofId === undefined ? undefined : yield* readRiskContext
+    let snapshot: ExecutionBrokerSubmitSnapshot
+    let entryCryptoFeeBound: CryptoTakerFeeBps | null = null
+    if (protectionProofId === undefined) {
+      const cached = yield* dependencies.brokerStateCache.take(
+        yield* dependencies.currentUtcInstant,
+        dependencies.riskPolicy.maxBrokerStateAgeMs,
+      )
+      entryCryptoFeeBound = yield* dependencies.verifyBrokerStateVersion(
+        cached.version,
+        intent.intentId,
+        !closeOnly && intent.side === OrderSide.Buy && instrumentMarket(intent.symbol) === MarketKind.Crypto,
+      )
+      snapshot = yield* confirmExecutionBrokerState(cached, intent, dependencies.brokerRead).pipe(
+        withObservedStage('bayn.execution.broker-state-confirmation', { dependency: 'broker' }),
+      )
+    } else {
+      if (
+        !closeOnly ||
+        authority.brokerIdentity.environment !== BrokerEnvironment.Sandbox ||
+        dependencies.readProtectionSubmit === undefined
+      )
+        return yield* Effect.fail({ _tag: 'ProtectionReleaseUnavailable' as const })
+      const asset = yield* dependencies.brokerRead.assetBySymbol(intent.symbol)
+      const proof = yield* dependencies.readProtectionSubmit(intent.intentId, protectionProofId)
+      if (proof === undefined) return yield* Effect.fail({ _tag: 'BrokerStateStale' as const, protectionProofId })
+      snapshot = {
+        asset: asset.value,
+        account: proof.account.value,
+        positions: proof.positions.value,
+        openOrders: proof.openOrders.value,
+        accountObservedAt: proof.account.evidence.observedAt,
+        positionsObservedAt: proof.positions.evidence.observedAt,
+        ordersObservedAt: proof.openOrders.evidence.observedAt,
+        positionsConfirmedAt: proof.positions.evidence.observedAt,
+        ordersConfirmedAt: proof.openOrders.evidence.observedAt,
+      }
+    }
+    const riskContext = protectedRiskContext ?? (yield* readRiskContext)
     const observedAt = yield* dependencies.currentUtcInstant
     const refreshedAuthority =
       capital.persistedAuthority === undefined
@@ -207,50 +241,95 @@ const validateFinalSubmitTime = (
     return yield* Effect.fail({ _tag: 'ExecutionWindowExpired' as const, expiresAt, observedAt })
   })
 
+type TransmissionEvent = { readonly type: 'AUTHORIZED' } | { readonly type: 'FAILED' }
+
+export const submitTransmissionMachine = setup({
+  types: { events: {} as TransmissionEvent },
+}).createMachine({
+  id: 'submitTransmission',
+  initial: 'Authorizing',
+  states: {
+    Authorizing: { on: { AUTHORIZED: 'Attempted', FAILED: 'Denied' } },
+    Attempted: { type: 'final' },
+    Denied: { type: 'final' },
+  },
+})
+
 export const authorizeFinalBrokerSubmit = <A, E, R>(
   authority: MutationExecutionAuthority,
   intent: Intent,
   transmit: Effect.Effect<A, E, R>,
   dependencies: ExecutionProgramDependencies,
-): Effect.Effect<A, E | FinalSubmitAuthorizationFailure, R> => {
-  let transmissionStarted = false
-  return dependencies.writerFence
-    .transaction(
-      Effect.gen(function* () {
-        const closeOnly =
-          dependencies.isCloseOnlyIntent !== undefined ? yield* dependencies.isCloseOnlyIntent(intent.intentId) : false
-        yield* dependencies.mutationStore.authorizeSubmit(intent.intentId, closeOnly)
-        // The writer-fence transaction owns Bayn's PostgreSQL writer for this interval, so the started intent bytes are
-        // stable until commit. Reuse them and re-evaluate only the time-bound risk decision after broker I/O.
-        const startedIntent = yield* readFinalSubmitRisk(intent.intentId, dependencies)
-        yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
-        const capital = yield* finalExecutionGrantAuthorization(authority, intent, dependencies)
-        yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
-        const broker = yield* finalBrokerAuthorization(authority, capital, intent, closeOnly, dependencies)
-        const transmitAt = yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
-        yield* Effect.fromResult(
-          validateCryptoEntryFeeCeiling(intent, broker.account, broker.entryCryptoFeeBound, closeOnly, transmitAt),
-        )
-        transmissionStarted = true
-        return yield* transmit
-      }),
-    )
-    .pipe(
-      Effect.catchCause((failure) =>
-        Effect.failCause(
-          Cause.map(failure, (cause) =>
-            transmissionStarted && cause instanceof WriterFenceError
-              ? unknownOutcome({
-                  operation: MutationOperation.Submit,
-                  message: 'final submit transaction failed after broker transmission began',
-                  cause,
-                })
-              : cause,
+  protectionProofId?: string,
+): Effect.Effect<A, E | FinalSubmitAuthorizationFailure, R> =>
+  Effect.suspend(() => {
+    let transmission = initialTransition(submitTransmissionMachine)[0]
+    const advance = (event: TransmissionEvent) => {
+      const previous = transmission
+      transmission = getNextSnapshot(submitTransmissionMachine, previous, event)
+      return transmission !== previous
+    }
+    return dependencies.writerFence
+      .transaction(
+        Effect.gen(function* () {
+          const closeOnly =
+            dependencies.isCloseOnlyIntent !== undefined
+              ? yield* dependencies.isCloseOnlyIntent(intent.intentId)
+              : false
+          yield* dependencies.mutationStore.authorizeSubmit(intent.intentId, closeOnly)
+          // The writer-fence transaction owns Bayn's PostgreSQL writer for this interval, so the started intent bytes are
+          // stable until commit. Reuse them and re-evaluate only the time-bound risk decision after broker I/O.
+          const startedIntent = yield* readFinalSubmitRisk(intent.intentId, dependencies)
+          if (protectionProofId !== undefined && !canonicalJsonEqualV1(intent, startedIntent.intent))
+            return yield* Effect.fail({ _tag: 'ProtectionCloseIntentChanged' as const })
+          yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
+          const capital = yield* finalExecutionGrantAuthorization(authority, intent, dependencies)
+          yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
+          const broker = yield* finalBrokerAuthorization(
+            authority,
+            capital,
+            intent,
+            closeOnly,
+            dependencies,
+            protectionProofId,
+          )
+          const transmitAt = yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
+          yield* Effect.fromResult(
+            validateCryptoEntryFeeCeiling(intent, broker.account, broker.entryCryptoFeeBound, closeOnly, transmitAt),
+          )
+          if (!advance({ type: 'AUTHORIZED' }) || !transmission.matches('Attempted'))
+            return yield* Effect.die('broker submit already settled in this run')
+          return yield* transmit
+        }),
+      )
+      .pipe(
+        Effect.tapError((cause) => {
+          advance({ type: 'FAILED' })
+          return protectionProofId === undefined || !transmission.matches('Denied')
+            ? Effect.void
+            : Effect.logInfo('Scoped protection close stopped before transmission').pipe(
+                Effect.annotateLogs({
+                  intentId: intent.intentId,
+                  reason:
+                    typeof cause === 'object' && cause !== null && '_tag' in cause ? String(cause._tag) : 'unknown',
+                }),
+              )
+        }),
+        Effect.catchCause((failure) =>
+          Effect.failCause(
+            Cause.map(failure, (cause) =>
+              transmission.matches('Attempted') && cause instanceof WriterFenceError
+                ? unknownOutcome({
+                    operation: MutationOperation.Submit,
+                    message: 'final submit transaction failed after broker transmission began',
+                    cause,
+                  })
+                : cause,
+            ),
           ),
         ),
-      ),
-    )
-}
+      )
+  })
 
 const provideCoordinatorDependencies = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
@@ -291,14 +370,17 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
     })
   }
   const mutationAuthority: MutationExecutionAuthority = authority
-  const coordinatorDependencies = (submitExpiresAt?: string): ExecutionProgramDependencies => {
+  const coordinatorDependencies = (
+    submitExpiresAt?: string,
+    protectionProofId?: string,
+  ): ExecutionProgramDependencies => {
     const scoped = scopeSubmitDeadline(dependencies, submitExpiresAt)
     return {
       ...scoped,
       brokerMutation: makeAuthorityGuardedBrokerMutation(authority, {
         brokerMutation: scoped.brokerMutation,
         finalSubmitAuthorization: (intent, transmit) =>
-          authorizeFinalBrokerSubmit(mutationAuthority, intent, transmit, scoped),
+          authorizeFinalBrokerSubmit(mutationAuthority, intent, transmit, scoped, protectionProofId),
       }),
     }
   }
@@ -321,7 +403,17 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
         ),
       )
     },
-    cancelProtectionOrder: (intentId: string, brokerOrderId: string, exitTarget: JevExitTarget | undefined) =>
+    submitProtectionClose: (prepared: PreparedProtectionClose, consistencyDelayMs: number) =>
+      provideCoordinatorDependencies(
+        submitProtectionClose(prepared, consistencyDelayMs),
+        coordinatorDependencies(prepared.submitExpiresAt, prepared.proofId),
+      ),
+    cancelProtectionOrder: (
+      intentId: string,
+      brokerOrderId: string,
+      exitTarget: JevExitTarget | undefined,
+      reanchor?: boolean,
+    ) =>
       dependencies.brokerStateCache.invalidate.pipe(
         Effect.andThen(
           Effect.gen(function* () {
@@ -331,6 +423,7 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
               brokerOrderId,
               observedAt,
               exitTarget,
+              reanchor,
             )
             switch (admission._tag) {
               case 'NotEligible':
@@ -353,10 +446,17 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
           }),
         ),
       ),
-    cancel: (intentId: string, consistencyDelayMs: number) =>
+    cancel: (
+      intentId: string,
+      consistencyDelayMs: number,
+      expiredEntryCancellation?: ExpiredEntryCancellationAdmission,
+    ) =>
       dependencies.brokerStateCache.invalidate.pipe(
         Effect.andThen(
-          provideCoordinatorDependencies(cancel(intentId, consistencyDelayMs), defaultCoordinatorDependencies),
+          provideCoordinatorDependencies(
+            cancel(intentId, consistencyDelayMs, expiredEntryCancellation),
+            defaultCoordinatorDependencies,
+          ),
         ),
       ),
     recover: (intentId: string, operation: MutationOperation) =>

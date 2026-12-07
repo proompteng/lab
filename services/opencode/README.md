@@ -1,7 +1,7 @@
 # OpenCode development server
 
 The `opencode` Argo Application owns namespace `opencode`. Its native OpenCode
-2.1.3 server runs at https://opencode.ide-newton.ts.net through a private Tailscale
+2.4.2 development server runs at https://opencode.ide-newton.ts.net through a private Tailscale
 Ingress. The image includes the same pinned `ciToolchain` as lab development,
 plus a compiler, Rust/Clippy/Rustfmt, Ruff, Lua, Protobuf, SSH, SQLite, the CI-pinned
 Promtool/Alloy validators and an init process. There is no Docker daemon
@@ -19,7 +19,7 @@ build without a root daemon. Project files, sessions and credentials persist on 
 additional tools built into the container layer reset on rollout. The research container
 keeps its read-only root filesystem.
 
-Flamingo (`flamingo/qwen38-flamingo`) is the default. Native tools remain enabled.
+Flamingo (`flamingo/qwen38-flash-next-flamingo`) is the default. Native tools remain enabled.
 Its reasoning picker uses Qwen3.8's native `low`, `medium`, and `xhigh` efforts.
 The generic OpenAI-compatible `high` effort is invalid for this checkpoint.
 After refreshing an existing browser session, select `Medium` or `Xhigh`.
@@ -28,6 +28,19 @@ For remote sign-in, choose OpenAI > Codex device code (legacy) to use a supporte
 providers need their own credentials or credits; a catalog entry does not grant
 access or make paid inference free. Provider credentials are stored only in the
 personal home. No personal provider credentials are mounted into Bayn research.
+
+The development image includes Google's `agy` CLI. To use a personal Google AI
+subscription in the hosted workspace, run Antigravity directly and follow its
+Google sign-in instructions:
+
+```bash
+kubectl --context galactic-tailscale -n opencode exec -it deployment/opencode -c opencode -- \
+  sh -c 'cd /workspace/lab && exec agy'
+```
+
+Google's [Antigravity FAQ](https://antigravity.google/docs/faq) describes the
+consumer sign-in restrictions and supported API-key options for OpenCode's
+Google provider.
 
 The server creates a private 256-bit password once. Use the native API command
 from an administrator's checkout to create a one-time browser link:
@@ -49,10 +62,19 @@ boundary; Funnel is disabled.
 
 ## Platform connectors
 
+The development server includes the `auto-ontology` MCP connector. Open
+**Settings > MCP**, select **Auto Ontology** (`auto-ontology`), and sign in with
+your Auto Ontology account. For a remote browser, paste the redirected loopback URL
+back into OpenCode's sign-in dialog when prompted. Your OAuth credentials remain
+in the development PVC.
+
+The development policy allows HTTPS to the two [Auto Ontology Tailscale Ingresses](../../argocd/applications/auto-ontology/tailscale-ingress.yaml).
+If either ingress is recreated with a different tailnet IP, resolve both names
+again and update the two addresses in the [OpenCode network policy](../../argocd/applications/opencode/networkpolicy.yaml).
+
 The development pod is an independent Relay client with service account `opencode` and SPIFFE identity
 `spiffe://proompteng.ai/ns/opencode/sa/opencode`. The image includes the `relay-client` MCP stdio bridge. The native
-OpenCode 2.1.3 configuration uses `mcp.servers.relay`, with separate startup/catalog/execution timeouts, matching
-[its pinned MCP schema](https://github.com/anomalyco/opencode/blob/v2.1.3/packages/schema/src/config/mcp.ts).
+OpenCode configuration uses `mcp.servers.relay` with separate startup, catalog, and execution timeouts.
 
 Tools come from Relay's registered operation catalog. Kubernetes pod status, bounded logs and events execute through
 Relay and Ofz; the OpenCode container receives no cluster credential. An Ofz administrator must explicitly assign
@@ -95,6 +117,28 @@ source revisions. The HTTP source attestation must match the response's server
 revision, while model/configuration/request/stream/cost/timing evidence still
 passes the existing verifier. A server revision cannot be relabeled as the worker.
 
+The research gateway starts the pinned CLI once, then requires its authenticated
+`/api/info` response to report exactly `2.1.3` before serving readiness or proposals.
+Each start uses a new private password and isolated configuration; the native API
+and provider relay remain on loopback. The research launcher uses
+`/app/opencode/opencode`, which resolves to the 2.1.3 build. The
+[Nix package](../../nix/images/opencode-cli.nix) verifies the fixed hash and version
+for each build. A second runtime `--version` invocation
+would bootstrap the CLI before the actual server without strengthening the live
+identity proof.
+
+Startup retries connection failures and the [native server's authenticated HTTP 503
+startup response](https://github.com/anomalyco/opencode/blob/bb25a2f4a3f3f04d7c344bec0c0574ea3510b3b1/packages/server/src/process.ts)
+within the existing 25-second readiness bound. The 503 response
+must still prove the exact version.
+A rejected identity or authentication response, a defect, or any child exit fails
+startup and releases the process scope. The native integration test observes the
+server fiber while polling, so an early failure is reported directly. Finalization
+can add time after the readiness bound. The [previous amd64 timeouts](https://github.com/proompteng/lab/actions/runs/44871171425) did not retain
+enough phase evidence to identify the original stall or quantify a latency saving;
+native image tests on both architectures remain the release gate. Proposal and
+research deadlines, one-call admission and retained-attempt rules are unchanged.
+
 The protected `bayn/bayn-opencode-state` PVC retains the original volume as
 recovery evidence. No active workload mounts it. The temporary migration Jobs and
 old gateway Deployment, Service and NetworkPolicy are retired after the verified
@@ -119,10 +163,14 @@ requests, migrate the latest state with the same checks before changing writers.
 Never activate two writers for one study or retry an already claimed financial attempt.
 
 Image delivery is reviewed main -> immutable `lab/opencode` publication ->
-Warehouse/Stage `opencode` in `lab-delivery` -> `kargo/opencode` -> Argo. The Stage
+Warehouse/Stage `opencode` in `opencode-release` -> `kargo/opencode` -> Argo. The Stage
 updates the Kustomize input by digest. `bayn` keeps its trading runtime, Jev
 credentials, risk checks and capital authority. This deployment does not qualify
 Bayn's trading performance or complete prior failed financial experiments.
+
+The amd64 publisher uses the 24 GiB tmpfs runner. Skopeo's temporary layers
+exhausted the standard 16 GiB scratch mount after the image build. The arm64
+publisher uses the standard tmpfs runner.
 
 Validation: `python3 -m unittest discover -s services/opencode`, research receipt
 and native gateway tests, rendered manifests and the image's offline server/tool
