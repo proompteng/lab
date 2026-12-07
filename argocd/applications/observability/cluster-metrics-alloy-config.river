@@ -162,6 +162,13 @@ modules:
 		module  = "http_2xx"
 		labels  = {namespace = "auto-ontology", service = "auto-ontology"}
 	}
+
+	target {
+		name    = "agents-health/saigak"
+		address = "http://saigak.saigak.svc.cluster.local:11434/readyz"
+		module  = "http_2xx"
+		labels  = {namespace = "saigak", service = "saigak"}
+	}
 }
 
 prometheus.scrape "agents_health" {

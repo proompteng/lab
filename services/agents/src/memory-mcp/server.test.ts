@@ -69,6 +69,15 @@ it('exposes only lookup tools and rejects writes with the verified Job read-only
     expect.any(AbortSignal),
     { readOnly: true },
   )
+  const textLookup = await (
+    await handle(toolCall('retrieve_memory', { query: 'release evidence', mode: 'lexical' }))
+  ).json()
+  expect(textLookup.result.structuredContent).toEqual({ mode: 'lexical', memories: [] })
+  expect(store.retrieve).toHaveBeenLastCalledWith(
+    expect.objectContaining({ query: 'release evidence' }),
+    expect.any(AbortSignal),
+    { readOnly: true, mode: 'lexical' },
+  )
 })
 
 const experimentTool = 'record_research_experiment'

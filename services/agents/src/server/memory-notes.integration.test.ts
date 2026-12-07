@@ -182,6 +182,33 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
     expect(row.last_accessed_at).toBeNull()
   })
 
+  it('searches read-only by text during an embedding outage', async () => {
+    const namespace = 'embedding-outage-evaluation'
+    const note = await store.persist({
+      namespace,
+      content: 'Kargo promotion links its image digest to the rollout receipt.',
+    })
+    const offline = createPostgresMemoriesStore({
+      url,
+      createDb: () => db,
+      embedText: async () => {
+        throw new Error('embeddings offline')
+      },
+    })
+    const args = { namespace, query: 'Kargo image digest rollout receipt' }
+    await expect(offline.retrieve(args, undefined, { readOnly: true })).rejects.toThrow('embeddings offline')
+
+    const matches = await offline.retrieve(args, undefined, { readOnly: true, mode: 'lexical' })
+    expect(matches.map(({ id }) => id)).toEqual([note.id])
+    expect(matches[0]?.distance).toBeUndefined()
+    const row = await db
+      .selectFrom('memories.entries')
+      .select('last_accessed_at')
+      .where('id', '=', note.id)
+      .executeTakeFirstOrThrow()
+    expect(row.last_accessed_at).toBeNull()
+  })
+
   it('returns useful matches, empty negatives, and latest scoped notes through the Bun CLI', async () => {
     const correct = await seed(
       'MCTS nodes bind candidate expressions, metrics and evaluation references to one design.',
