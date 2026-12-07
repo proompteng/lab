@@ -16,7 +16,7 @@ spec:
               cp -R /app/auto_ontology/retrieval/text_to_sql/. /work/original/
               cp -R /app/auto_ontology/utils/. /work/original-utils/
               cp -R /app/auto_ontology/retrieval/entity_coverage/. /work/original-entity-coverage/
-              python /config/postgres-standby-tls.py
+              python /config/connection-factory.py
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000
@@ -84,6 +84,9 @@ spec:
             - name: jangar-ca
               mountPath: /etc/jangar-ca
               readOnly: true
+            - name: audit-reader-passwords
+              mountPath: /etc/audit-reader-passwords
+              readOnly: true
       volumes:
         - name: sql-runtime
           emptyDir: {sizeLimit: 12Mi}
@@ -97,3 +100,6 @@ spec:
         - name: jangar-ca
           configMap:
             name: jangar-ontology-ca
+        - name: audit-reader-passwords
+          secret:
+            secretName: audit-reader-passwords
