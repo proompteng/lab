@@ -34,6 +34,83 @@ it('negotiates the Kubernetes log endpoint like a Pod read and keeps its plain-t
   }
 })
 
+it('links the current Pod ServiceAccount and reports mounted token audiences and the SPIFFE socket', async () => {
+  const uid = 'ee2e5b3e-5e0f-46a3-ab52-9783593fc8bb'
+  const accountUid = '3515fdef-ca90-47dc-8b92-9122891ed4e0'
+  const created = '2026-12-03T00:01:00Z'
+  const accountPath = '/api/v1/namespaces/example/serviceaccounts/api.reader'
+  const read = vi.fn(async (path: string) => {
+    if (path.includes('/endpointslices?')) return { metadata: {}, items: [] }
+    if (path === accountPath) {
+      return {
+        metadata: { namespace: 'example', name: 'api.reader', uid: accountUid, creationTimestamp: created },
+        automountServiceAccountToken: true,
+        secrets: [{ name: 'unprojected-secret' }],
+      }
+    }
+    expect(path).toBe('/api/v1/namespaces/example/pods/api')
+    return {
+      metadata: { namespace: 'example', name: 'api', uid },
+      spec: {
+        serviceAccountName: 'api.reader',
+        automountServiceAccountToken: false,
+        containers: [{ name: 'app', volumeMounts: [{ name: 'api-token' }, { name: 'workload-api' }] }],
+        initContainers: [{ name: 'init', volumeMounts: [{ name: 'api-token' }] }],
+        volumes: [
+          {
+            name: 'api-token',
+            projected: {
+              sources: [
+                { serviceAccountToken: { path: 'unprojected-path' } },
+                { serviceAccountToken: { audience: 'api-audience' } },
+                { secret: { name: 'unprojected-secret' } },
+              ],
+            },
+          },
+          { name: 'workload-api', csi: { driver: 'csi.spiffe.io' } },
+          { name: 'unused', projected: { sources: [{ serviceAccountToken: { audience: 'unused-audience' } }] } },
+        ],
+      },
+    }
+  })
+  const args = { resource: 'pods' as const, namespace: 'example', name: 'api', uid }
+  const signal = new AbortController().signal
+  const result = await inspectWorkload(args, read, signal)
+  expect(result).toMatchObject({
+    chain: [
+      {
+        workload_identity: {
+          service_account_name: 'api.reader',
+          pod_automount: false,
+          projected_service_account_tokens: [
+            { volume: 'api-token', containers: ['app', 'init'], audience: null },
+            { volume: 'api-token', containers: ['app', 'init'], audience: 'api-audience' },
+          ],
+          spiffe_workload_api: [{ volume: 'workload-api', containers: ['app'] }],
+        },
+      },
+    ],
+  })
+  expect(result.service_account).toEqual({
+    namespace: 'example',
+    name: 'api.reader',
+    uid: accountUid,
+    creation_timestamp: created,
+    automount: true,
+  })
+  expect(JSON.stringify(result)).not.toContain('unprojected-')
+  const withAccount = async (account: () => unknown) =>
+    inspectWorkload(args, (path) => (path === accountPath ? Promise.resolve(account()) : read(path)), signal)
+  await expect(
+    withAccount(() => {
+      throw new FleetReadError('fleet_access_denied', 'denied')
+    }),
+  ).resolves.toMatchObject({ service_account: { issue: 'fleet_access_denied' } })
+  await expect(
+    withAccount(() => ({ metadata: { namespace: 'other', name: 'api.reader', uid: accountUid } })),
+  ).resolves.toMatchObject({ service_account: { issue: 'fleet_identity_mismatch' } })
+})
+
 it('paginates Kubernetes API metadata without returning workload variables, arguments or arbitrary annotations', async () => {
   const read = vi.fn(async () => ({
     metadata: { continue: 'next-page', resourceVersion: '12' },

@@ -866,7 +866,7 @@ discovery.relabel "bayn_pod_logs" {
 
 loki.source.kubernetes "bayn_pod_logs" {
 	targets    = discovery.relabel.bayn_pod_logs.output
-	forward_to = [loki.process.bayn_pod_logs.receiver]
+	forward_to = [loki.process.bayn_pod_logs.receiver, loki.process.bayn_egress_metrics.receiver]
 }
 
 loki.process "bayn_pod_logs" {
@@ -877,6 +877,67 @@ loki.process "bayn_pod_logs" {
 	}
 
 	forward_to = [loki.write.bayn.receiver]
+}
+
+loki.process "bayn_egress_metrics" {
+	// TCP readiness only proves that Squid is listening, not that Alpaca is reachable.
+	stage.match {
+		selector = `{namespace="bayn",service="bayn-egress-proxy",container="squid"} |~ "^[0-9]+[.][0-9]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+TCP_TUNNEL/503[[:space:]]+[0-9]+[[:space:]]+CONNECT[[:space:]]+(paper-api|api|data|stream[.]data)[.]alpaca[.]markets:443[[:space:]]"`
+
+		// Keep replayed logs in Loki without turning old failures into new counter increments.
+		stage.drop {
+			older_than = "5m"
+		}
+
+		stage.static_labels {
+			values = {failure_class = "other"}
+		}
+
+		stage.regex {
+			expression = `[[:space:]]error=(?P<failure_class>ERR_DNS_FAIL|ERR_CONNECT_FAIL)[[:space:]]+dns_ms=[^[:space:]]+[[:space:]]*$`
+		}
+
+		stage.labels {
+			values = {failure_class = ""}
+		}
+
+		stage.metrics {
+			metric.counter {
+				name              = "egress_proxy_connect_failures_total"
+				prefix            = "bayn_"
+				description       = "Alpaca CONNECT requests returning TCP_TUNNEL/503"
+				match_all         = true
+				action            = "inc"
+				max_idle_duration = "1h"
+			}
+		}
+	}
+
+	forward_to = []
+}
+
+prometheus.exporter.self "bayn_egress_metrics" { }
+
+prometheus.relabel "bayn_egress_metrics" {
+	forward_to = [prometheus.remote_write.mimir.receiver]
+
+	rule {
+		action        = "keep"
+		source_labels = ["__name__"]
+		regex         = "bayn_egress_proxy_connect_failures_total"
+	}
+}
+
+prometheus.scrape "bayn_egress_metrics" {
+	job_name        = "bayn-egress-log-metrics"
+	targets         = prometheus.exporter.self.bayn_egress_metrics.targets
+	scrape_interval = "30s"
+	scrape_timeout  = "10s"
+	forward_to      = [prometheus.relabel.bayn_egress_metrics.receiver]
+
+	// Use the counter's creation time to count failures before its first scrape.
+	scrape_protocols               = ["PrometheusProto"]
+	start_timestamp_zero_ingestion = true
 }
 
 discovery.relabel "bayn_valkey_logs" {
