@@ -6,7 +6,12 @@ import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { MutationEventSchema } from '../execution/mutations/model'
 import { bindExecutionEvidence, captureExecutionOrders } from './execution-evidence'
 import { SystemSourceCutSchema, type SystemSourceCut } from './source-cut'
-import { supportedAssessmentFixture, testHash } from './fixtures.test-support'
+import {
+  nativeRegistrationFixture,
+  registrationFixture,
+  supportedAssessmentFixture,
+  testHash,
+} from './fixtures.test-support'
 import { ExecutionEvidenceKind, measureRealism, RealismStatus } from './realism'
 import { OrderSchema, OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
 import { TargetPlanStatus } from '../target-planner'
@@ -14,6 +19,10 @@ import { decisionAdmissionWitnesses, indexDecisionAdmissionMutations } from './d
 import { earliestDurableWitnesses } from './obligation-witnesses'
 import { bindSystemSourceCut } from './bind-source'
 import { capturedAccountsFixture } from './source-cut.test-support'
+import { JevResearchPolicy } from '../jev/acceptance'
+import { preparedAlphaRegistrationFixture } from './prepared-alpha-registration.test-support'
+import { ResearchStrategyEngine } from './strategy-binding'
+import { equityFeeCashFixture } from './equity-fee-cash.test-support'
 
 let document: ExecutionDecisionDocument
 beforeAll(async () => {
@@ -296,6 +305,56 @@ describe('durable execution realism bindings', () => {
     expect(actual.verifiedSources.has(f.receipt.sourceHash)).toBe(true)
   })
 
+  test('a later incumbent snapshot cannot extend the candidate routing cutoff', () => {
+    const f = admittedFixture()
+    const paired = preparedAlphaRegistrationFixture(nativeRegistrationFixture(registrationFixture(undefined, 1)), {
+      candidate: ResearchStrategyEngine.Jev,
+      incumbent: ResearchStrategyEngine.Jev,
+    })
+    const candidate = paired.policies.find((policy) => policy.policy === JevResearchPolicy.Candidate)
+    const session = paired.calendar.sessions[0]
+    const provider = paired.calendar.marketCalendar.providerSessions[0]
+    if (candidate === undefined || session === undefined || provider === undefined)
+      throw new Error('Missing registered candidate fixture')
+    const registration = {
+      ...paired,
+      policies: paired.policies.map((policy) =>
+        policy.policy === JevResearchPolicy.Candidate
+          ? { ...policy, authorityGenerationHash: document.bindings.authorityGenerationHash }
+          : policy,
+      ),
+    }
+    const { input, cut, verifiedSources } = capturedAccountsFixture(supportedAssessmentFixture(1, registration))
+    const { identity, forward } = equityFeeCashFixture(
+      { ...session, recoveryCloseAt: provider.sessionCloseAt },
+      candidate.riskPolicy.accountId,
+    )
+    const { sourceHash: _receiptHash, ...receipt } = f.receipt
+    const observed = { ...receipt, observedAt: f.at(1) }
+    const bind = (capturedAt: string) => {
+      const sourceMaterial = { accounts: [{ policy: candidate.policy, identity, forward, capturedAt }] }
+      const material = {
+        ...cut,
+        schemaVersion: 'bayn.system-source-cut.v6' as const,
+        alphaObservations: [],
+        alphaBaselinePreparations: [],
+        decisions: f.cut.decisions,
+        mutations: f.cut.mutations,
+        decisionAdmissions: [{ ...observed, sourceHash: testHash(observed) }],
+        sourceMaterial,
+        sourceMaterialHash: testHash(sourceMaterial),
+      }
+      return bindSystemSourceCut({ ...input, sourceCutHash: testHash(material) }, material, verifiedSources)
+    }
+    for (const cutoff of [f.at(1), f.at(3)]) {
+      const result = bind(cutoff)
+      expect(Result.isFailure(result)).toBe(true)
+      if (Result.isFailure(result))
+        expect(result.failure).toMatchObject({ message: 'Decision admission does not precede its routed mutation' })
+    }
+    expect(Result.isSuccess(bind(f.at(9)))).toBe(true)
+  })
+
   test('admission bounds reject substituted receipts, identities, outcomes, clocks and duplicate claims', () => {
     const f = admittedFixture()
     const event = f.cut.mutations[0]
@@ -553,5 +612,18 @@ describe('durable execution realism bindings', () => {
       ),
     ).toBe(true)
     expect(Result.isFailure(bindExecutionEvidence(supplied, cut, testHash('wrong generation')))).toBe(true)
+  })
+
+  test('a routing outcome after the account cutoff cannot prove a captured fill', () => {
+    const { cut, routing, supplied } = fixture()
+    const completedAt = new Date(Date.parse(cut.asOf) + 1).toISOString()
+    const mutations = cut.mutations.map((row) => ({
+      ...row,
+      event: { ...row.event, occurredAt: completedAt, routing: { ...routing, completedAt } },
+    }))
+    const result = Result.getOrThrow(
+      bindExecutionEvidence(supplied, { ...cut, mutations }, document.bindings.authorityGenerationHash),
+    )
+    expect(result.missing).toContain(`MISSING_BROKER_ROUTING:${cut.fills[0]?.fillId}`)
   })
 })

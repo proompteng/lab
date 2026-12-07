@@ -168,8 +168,17 @@ export const bindSystemSourceCut = (
       return yield* fail('Assessment must use its immutable registration and source cut exactly')
     const candidate = data.registration.policies.find((p) => p.policy === JevResearchPolicy.Candidate)
     if (candidate === undefined) return yield* fail('Registered candidate is missing')
+    const nativeCalendar = isNativeSystemRegistration(data.registration)
+      ? data.registration.calendar.marketCalendar
+      : null
+    if (nativeCalendar !== null && (yield* canonicalHashV1Result(cut.sourceMaterial)) !== cut.sourceMaterialHash)
+      return yield* fail('Native cash witnesses differ from the retained source cut')
+    const cashAccounts = nativeCalendar === null ? null : yield* registeredNativeCashAccounts(data.registration, cut)
+    const paired = data.registration.schemaVersion === 'bayn.system-registration.v7'
+    const candidateAsOf = cashAccounts?.get(JevResearchPolicy.Candidate)?.capturedAt
+    const candidateCut = paired && candidateAsOf !== undefined ? { ...cut, asOf: candidateAsOf } : cut
     const admissions = yield* decisionAdmissionWitnesses(
-      cut,
+      candidateCut,
       candidate.authorityGenerationHash,
       indexDecisionAdmissionMutations(cut.mutations),
     )
@@ -180,12 +189,6 @@ export const bindSystemSourceCut = (
           ? { ...cut, durableObservations: [...cut.durableObservations, ...admissions.witnesses] }
           : { ...cut, durableObservations: [...cut.durableObservations, ...admissions.witnesses] }
     const financialAccounts = yield* registeredFinancialAccounts(data.registration, cut.financial)
-    const nativeCalendar = isNativeSystemRegistration(data.registration)
-      ? data.registration.calendar.marketCalendar
-      : null
-    if (nativeCalendar !== null && (yield* canonicalHashV1Result(cut.sourceMaterial)) !== cut.sourceMaterialHash)
-      return yield* fail('Native cash witnesses differ from the retained source cut')
-    const cashAccounts = nativeCalendar === null ? null : yield* registeredNativeCashAccounts(data.registration, cut)
     const sources = new Set([
       ...verifiedSources,
       ...admissions.sources,
@@ -405,6 +408,7 @@ export const bindSystemSourceCut = (
       policies.push({ ...policy, sessions })
     }
     const unsupportedAssumptions = [...data.realism.unsupportedAssumptions]
+    if (paired && candidateAsOf === undefined) unsupportedAssumptions.push('MISSING_NATIVE_CANDIDATE_SNAPSHOT_CUTOFF')
     for (const pass of cut.controllerPasses)
       if (!controllerBuildMatchesRegistration(pass, data.registration))
         unsupportedAssumptions.push(`UNBOUND_CONTROLLER_BUILD:${pass.receiptHash}`)
@@ -414,15 +418,15 @@ export const bindSystemSourceCut = (
       )
     let realism = yield* bindPolicyExecutionRealism(
       data.realism,
-      cut,
+      candidateCut,
       candidate,
-      earliestDurableWitnesses(witnessedCut),
+      earliestDurableWitnesses({ ...witnessedCut, asOf: candidateCut.asOf }),
       timings,
       sources,
       unsupportedAssumptions,
     )
     let incumbentExecutionSourceHash: string | undefined
-    if (data.registration.schemaVersion === 'bayn.system-registration.v7') {
+    if (paired) {
       const incumbent = data.registration.policies.find((policy) => policy.policy === JevResearchPolicy.Incumbent)
       if (incumbent === undefined) return yield* fail('Registered incumbent is missing')
       const peer = yield* readRetainedIncumbentExecution(cut.sourceMaterial)

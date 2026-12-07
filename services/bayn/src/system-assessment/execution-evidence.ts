@@ -333,7 +333,7 @@ export const bindExecutionEvidence = (
           fill = { ...fill, expiresAt: receipt.occurredAt }
         }
       } else missing.push(`MISSING_ORDER_EXPIRY:${actual.fillId}`)
-      if (routing === undefined || routing.requestDispatchedAt === null)
+      if (routing === undefined || routing.requestDispatchedAt === null || routing.completedAt > cut.asOf)
         missing.push(`MISSING_BROKER_ROUTING:${actual.fillId}`)
       else fill = { ...fill, routingStartedAt: routing.startedAt, requestDispatchedAt: routing.requestDispatchedAt }
       const shortOwner = directions.get(plan.positionOwnerDecisionId) === -1n
