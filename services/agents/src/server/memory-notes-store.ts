@@ -57,6 +57,7 @@ const RETRIEVE_CANDIDATE_MULTIPLIER = 4
 const MAX_RETRIEVE_CANDIDATES = 200
 const MAX_RELEVANT_DISTANCE = 0.32
 const MAX_LEXICAL_MATCH_DISTANCE = 0.72
+const STRONG_LEXICAL_COVERAGE = 0.6
 const MIN_QUERY_TERM_LENGTH = 3
 const QUERY_STOP_WORDS = new Set([
   'the',
@@ -125,7 +126,7 @@ const noteColumns = [
   'replacement_id',
 ] as const
 type NoteRow = Pick<Selectable<AgentsDatabase['memories.entries']>, (typeof noteColumns)[number]> & {
-  distance?: number
+  distance?: number | null
 }
 const timestamp = (value: Date | string | null) => (value instanceof Date ? value.toISOString() : value)
 
@@ -140,7 +141,7 @@ const memoryRecord = (row: NoteRow): MemoryRecord => ({
   retiredAt: timestamp(row.retired_at),
   retirementReason: row.retirement_reason,
   replacementId: row.replacement_id,
-  ...(row.distance === undefined ? {} : { distance: Number(row.distance) }),
+  ...(row.distance === undefined || row.distance === null ? {} : { distance: Number(row.distance) }),
 })
 
 const filteredNotes = (db: Pick<Db, 'selectFrom'>, input: AgentsMemoryNoteFilters) => {
@@ -162,14 +163,18 @@ export const rankMemoryNotes = (records: MemoryRecord[], query: string, limit: n
   const terms = normalizeQueryTerms(query)
   return records
     .flatMap((record) => {
-      const distance = record.distance ?? Number.POSITIVE_INFINITY
-      if (!Number.isFinite(distance)) return []
+      const { distance } = record
       const hits = countQueryTermHits(terms, `${record.summary ?? ''}\n${record.content}\n${record.tags.join(' ')}`)
       const coverage = terms.length ? hits / terms.length : 0
+      if (distance === undefined) {
+        return coverage >= STRONG_LEXICAL_COVERAGE ? [{ record, score: coverage / 2 }] : []
+      }
+      if (!Number.isFinite(distance)) return []
       const relevant =
         distance <= MAX_RELEVANT_DISTANCE ||
         (distance <= MAX_LEXICAL_MATCH_DISTANCE &&
-          (coverage >= 0.6 || (distance <= 0.55 && hits >= Math.min(2, terms.length) && coverage >= 0.25)))
+          (coverage >= STRONG_LEXICAL_COVERAGE ||
+            (distance <= 0.55 && hits >= Math.min(2, terms.length) && coverage >= 0.25)))
       return relevant ? [{ record, score: (1 - distance + coverage) / 2 }] : []
     })
     .sort((left, right) => right.score - left.score || right.record.createdAt.localeCompare(left.record.createdAt))
@@ -314,12 +319,19 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
       // results for some queries. Set a higher probes value for this retrieval call to improve recall.
       await sql`SET LOCAL ivfflat.probes = ${sql.raw(String(ivfflatProbes))}`.execute(trx)
 
-      const candidates = selectNotes(trx, input).select(distanceExpr.as('distance'))
-      const semantic = await candidates.orderBy(distanceExpr).limit(candidateLimit).execute()
+      const candidates = selectNotes(trx, input)
+      const semantic = await candidates
+        .select(distanceExpr.as('distance'))
+        .orderBy(distanceExpr)
+        .limit(candidateLimit)
+        .execute()
       if (queryTerms.length === 0) return semantic
       const vector = sql`to_tsvector('simple', coalesce(summary, '') || ' ' || content)`
       const terms = sql`to_tsquery('simple', ${queryTerms.join(' | ')})`
       const lexical = await candidates
+        .select(
+          sql<number | null>`CASE WHEN vector_norm(embedding) = 0 THEN NULL ELSE ${distanceExpr} END`.as('distance'),
+        )
         .where(sql<boolean>`${vector} @@ ${terms}`)
         .orderBy(sql`ts_rank_cd(${vector}, ${terms})`, 'desc')
         .limit(candidateLimit)

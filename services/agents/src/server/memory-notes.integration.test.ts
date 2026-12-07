@@ -161,6 +161,27 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
       metadata: { repository, noteModel: 'test-model', commit: 'test-commit' },
     })
 
+  it('finds a strong text match for a zero-vector note without recording access', async () => {
+    const namespace = 'invalid-vector-evaluation'
+    const note = await store.persist({
+      namespace,
+      content: 'Grafana trace receipt verifies workload attribution.',
+    })
+    await sql`UPDATE memories.entries SET embedding = '[0,0,0]'::vector WHERE id = ${note.id}::uuid`.execute(db)
+
+    const search = (query: string) => store.retrieve({ namespace, query }, undefined, { readOnly: true })
+    const matches = await search('Grafana trace receipt verifies workload attribution')
+    expect(matches.map(({ id }) => id)).toEqual([note.id])
+    expect(matches[0]?.distance).toBeUndefined()
+    expect(await search('Grafana notebook export configuration')).toEqual([])
+    const row = await db
+      .selectFrom('memories.entries')
+      .select('last_accessed_at')
+      .where('id', '=', note.id)
+      .executeTakeFirstOrThrow()
+    expect(row.last_accessed_at).toBeNull()
+  })
+
   it('returns useful matches, empty negatives, and latest scoped notes through the Bun CLI', async () => {
     const correct = await seed(
       'MCTS nodes bind candidate expressions, metrics and evaluation references to one design.',
