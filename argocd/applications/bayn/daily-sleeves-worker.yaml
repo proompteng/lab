@@ -109,6 +109,8 @@ spec:
                 configMapKeyRef:
                   name: bayn-glitchtip-dsns
                   key: bayn-research
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              value: http://bayn-telemetry.bayn.svc.cluster.local:4318/v1/traces
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -121,8 +123,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
-            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
-              value: http://bayn-telemetry.bayn.svc.cluster.local:4318/v1/traces
           resources:
             requests:
               cpu: 100m

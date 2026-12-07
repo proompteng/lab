@@ -129,6 +129,15 @@ spec:
                   key: token
             - name: RESTATE_INGRESS_ORIGIN
               value: http://restate.restate.svc.cluster.local:8080
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              value: http://bayn-telemetry.bayn.svc.cluster.local:4318/v1/traces
+            - name: NODE_ENV
+              value: production
+            - name: BAYN_EXECUTION_ACTIVATION_ATTEMPT_ID
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.labels['batch.kubernetes.io/controller-uid']
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -141,15 +150,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
-            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
-              value: http://bayn-telemetry.bayn.svc.cluster.local:4318/v1/traces
-            - name: NODE_ENV
-              value: production
-            - name: BAYN_EXECUTION_ACTIVATION_ATTEMPT_ID
-              valueFrom:
-                fieldRef:
-                  apiVersion: v1
-                  fieldPath: metadata.labels['batch.kubernetes.io/controller-uid']
           resources:
             requests:
               cpu: 25m

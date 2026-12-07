@@ -58,6 +58,8 @@ spec:
               value: 7881563863ea86a31683c6c14d007988626faf67
             - name: FROUSSARD_VERSION
               value: kargo-sha-7881563863ea86a31683c6c14d007988626faf67
+            - name: OTEL_SERVICE_NAMESPACE
+              value: froussard
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -70,8 +72,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
-            - name: OTEL_SERVICE_NAMESPACE
-              value: froussard
           readinessProbe:
             httpGet:
               path: /health/readiness
