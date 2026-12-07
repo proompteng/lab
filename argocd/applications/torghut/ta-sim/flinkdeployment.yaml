@@ -6,7 +6,7 @@ metadata:
   labels:
     app: torghut-ta-sim
 spec:
-  image: registry.ide-newton.ts.net/lab/torghut-ta@sha256:7aaf371b6d24092bb112c35f5ce02482a1cb5c425a9d1639444acb3164a58bf6
+  image: registry.ide-newton.ts.net/lab/torghut-ta@sha256:e7b62e8cb4e7a6bd37eb9bdcf7609b3d430ce6a89d7101ef83fef13ce3babe87
   imagePullPolicy: IfNotPresent
   restartNonce: 40
   flinkVersion: v2_2
@@ -158,9 +158,9 @@ spec:
                   name: flink-checkpoints
                   key: AWS_SECRET_ACCESS_KEY
             - name: TORGHUT_TA_VERSION
-              value: kargo-sha-971e89e294e639cf7729e25c3faba452abd4bc60
+              value: kargo-sha-fb25dc000fb0967b392ce4adf42b412c65232e2e
             - name: TORGHUT_TA_COMMIT
-              value: 971e89e294e639cf7729e25c3faba452abd4bc60
+              value: fb25dc000fb0967b392ce4adf42b412c65232e2e
           ports:
             - containerPort: 9249
               name: metrics

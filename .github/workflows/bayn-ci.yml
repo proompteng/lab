@@ -258,6 +258,16 @@ jobs:
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - name: Verify historical research fixture bytes
+        run: |
+          archive_revision=$(jq -r '.sourceCommit' services/bayn/research/experiment-archive.json)
+          git fetch --no-tags --depth=1 origin "$archive_revision"
+          bayn_test_root=$(mktemp -d "$RUNNER_TEMP/bayn-research.XXXXXX")
+          git archive "$archive_revision" services/bayn/research/experiments | tar -x -C "$bayn_test_root"
+          bayn_test_experiments="$bayn_test_root/services/bayn/research/experiments"
+          uv run --directory services/bayn/research python -m bayn_research.experiments.archive \
+            --verify-tree --destination "$bayn_test_experiments"
+          echo "BAYN_RESEARCH_EXPERIMENTS_DIR=$bayn_test_experiments" >> "$GITHUB_ENV"
       - name: Lint and test Bayn ML research package and Colab CPCV engine
         run: |
           uv run --directory services/bayn/research --extra dev ruff check .

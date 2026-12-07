@@ -29,7 +29,7 @@ L1 session: another required observation is unavailable. No carry-forward values
 The L1 closed-leg subtotal is concentrated: removing the five largest daily subtotals changes +$3,205.32 to
 −$2,472.09; the three in-order, equal-length subtotals are −$724.44, +$1,240.85 and +$2,688.90. The L1
 mean absolute signed entry exposure among incomplete intended four-leg baskets is $15,987.70. The
-[JSON report](results.json) includes portfolio and engine scorecards, the seed and block test, chronological fold
+[JSON report](../archived-results.md#2026-11-27-v2-l1-spread-baseline) includes portfolio and engine scorecards, the seed and block test, chronological fold
 dates, reselected LOSO outcomes, session totals, and individual gap timestamps.
 
 Every scorecard is **DIAGNOSTIC_ONLY_NON_QUALIFYING**. Its daily inputs are supported closed-leg subtotals,

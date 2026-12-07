@@ -18,6 +18,7 @@ import numpy as np
 from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF
 from bayn_research.experiments.alpha30_filings import FEATURES, cache_filings, event_panel, load_filings
 from bayn_research.experiments.alpha30_panel import CUTOFF, SECTORS, STOCKS, Panel, load_panel
+from bayn_research.experiments.layout import EXPERIMENTS_DIR
 from bayn_research.kernels.xbrl_factor_ops import load_company_facts
 from bayn_research.playground.colab_runner import (
     ALLOCATION_REJECTIONS,
@@ -28,7 +29,7 @@ from bayn_research.playground.colab_runner import (
     Payload,
     run_workload_on_bridge,
 )
-from bayn_research.playground.dev_pack import ROOT, load_daily, open_pack, sha256_file
+from bayn_research.playground.dev_pack import load_daily, open_pack, sha256_file
 
 EXPERIMENT = "ALPHA-30"
 SOURCE = Path(__file__).resolve().parents[1]
@@ -51,7 +52,7 @@ def json_bytes(data) -> bytes:
 
 
 def universe() -> tuple[str, ...]:
-    path = ROOT / "experiments/studies/alpha18b/sec-nlp-full-scoring-receipt.json"
+    path = EXPERIMENTS_DIR / "studies/alpha18b/sec-nlp-full-scoring-receipt.json"
     return tuple(json.loads(path.read_bytes())["universe"])
 
 

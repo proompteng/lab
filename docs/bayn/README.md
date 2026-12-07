@@ -33,6 +33,7 @@ account, and reconciliation state before operating. Runbooks and research eviden
 
 ## Research Evidence
 
+- [Archived result files](evidence/archived-results.md) — private object locations and SHA-256 digests.
 - [Retained evidence bundles](evidence/) — study reports, frozen receipts, and active replay inputs. Large trial
   outputs and one-off runners pruned from rejected studies remain available at the historical revisions linked in the reports.
 - [Prospective registrations](prospective/) and [read-only SQL](sql/) — declared controls and audit queries.

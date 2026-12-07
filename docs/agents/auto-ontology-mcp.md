@@ -1,7 +1,7 @@
 # Auto Ontology MCP for AgentRuns
 
-The Agents gateway exposes 12 read-only tools over Streamable HTTP. Codex and Google use
-`/usr/local/bin/auto-ontology-mcp-bridge` over stdio. AnyPi discovers the same catalog directly through MCP
+The Agents gateway exposes read-only catalog and observability tools over Streamable HTTP. Codex and Google use
+`/usr/local/bin/auto-ontology-mcp-bridge` over stdio. AnyPi discovers the 12 catalog tools directly through MCP
 and registers the tools in Pi with the `auto_ontology_` prefix. Each runner sends a rotating projected
 Kubernetes token. The gateway checks the token's audience, provider-specific service account, Pod/Job/AgentRun
 ownership, and active phase. The runner never receives the Auto Ontology API key.
@@ -26,6 +26,92 @@ data questions and `check_answerable` when semantic coverage is uncertain. The c
 does not persist a conversation or run the chart step. Source database credentials must be read-only:
 the upstream service, not this gateway, executes generated SQL. Chat returns at most 100 rows.
 Large responses fail explicitly instead of returning partial data.
+
+## Galactic observability
+
+Codex and Google AgentRuns with the existing triage identities can investigate any Galactic workload with
+observable signals. Discover the following tools under the same `auto_ontology` MCP server.
+`get_trace` reports observed service dependencies when a child span and its parent belong to different services.
+The links describe the spans present in that trace and include Kubernetes namespaces when available.
+
+| Tool                                                | Evidence                                                                                                                                       |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `discover_telemetry`                                | Mimir and Loki labels and their values, or Tempo TraceQL attributes and their values                                                           |
+| `query_metrics`                                     | Mimir PromQL instant or range queries                                                                                                          |
+| `query_logs`                                        | Loki LogQL range queries                                                                                                                       |
+| `search_traces`, `get_trace`, `query_trace_metrics` | Tempo TraceQL search, trace-by-ID lookup, and span-derived metrics                                                                             |
+| `inspect_alerting`                                  | Alertmanager alerts, groups and silences, or evaluated Mimir rules                                                                             |
+| `find_dashboards`                                   | Grafana dashboard discovery and exact definitions                                                                                              |
+| `get_cluster_evidence`                              | Paginated workload, routing, delivery, streaming, storage, workflow and certificate metadata through the runner's existing Kubernetes identity |
+| `inspect_workload`                                  | Exact workload, controller UID chain, Pod image IDs, Service endpoints, PVC bindings, and matching Argo and current Kargo receipts             |
+| `list_temporal_executions`                          | Paginated Temporal Visibility execution status, identities and task queues                                                                     |
+| `get_flink_job_evidence`                            | Active operator job, vertex record counts, checkpoints and optional Kafka partition offsets for `torghut-ta` and `market-data-archive`         |
+| `fleet_signal_coverage`                             | Namespace observations and Tempo service names for a closed window up to 24 hours                                                              |
+| `list_pod_signal_coverage`                          | Paginated running Pods with owner references, running images, and LGTM counts for a closed window up to one hour                               |
+| `pod_signal_coverage`                               | Namespace and Pod evidence for state metrics, scrape samples and Loki log counts, with optional Pod UID scoping for Tempo                      |
+| `pod_log_coverage`                                  | Recent Kubernetes container log sample counts for an exact Pod UID                                                                             |
+
+Start a [fleet-observability-evidence AgentRun](../../argocd/applications/agents/fleet-observability-evidence-implspec.yaml)
+with `namespace`, `subject`, `start`, `end` and `symptom`. `subject` is a workload, service or Argo Application
+name. Use a closed UTC RFC 3339 window up to 24 hours. It correlates native observability evidence with Kubernetes,
+GitOps, Auto Ontology catalog analyses and Agents engineering memory. Read the
+[AgentRun creation guide](agentrun-creation-guide.md) for the Job and repository configuration.
+
+Results include the backend, effective query parameters, observation time and a private Grafana URL. Use exact trace
+IDs, real label values, and immutable release IDs to correlate evidence. Current Alertmanager state is a snapshot.
+Agents controller and standard Codex Job traces record the emitting Pod's namespace, name, and UID on the
+OpenTelemetry resource. The AgentRun namespace remains on the span as `agentrun.namespace` for lifecycle spans and
+`agent.run.namespace` for trajectory spans. Use the Pod UID for exact trace attribution across Pod recreation.
+Query Mimir's `ALERTS` series for historical firing state. A missing result requires checking collection, labels
+and time bounds. See the [observability runbook](../../argocd/applications/observability/README.md) for collection
+and retention details.
+
+Use `list_pod_signal_coverage` to enumerate Galactic's running Pods in one Kubernetes list snapshot, optionally
+scoped to a namespace. Reuse the same scope and time window with each `snapshot.next_cursor`.
+State samples and Tempo spans match the Pod UID.
+Scrape samples and Loki lines match namespace and Pod name. Check `pod_existed_for_window` before attributing
+name-scoped signals to a recently recreated Pod. A zero means the source returned no matching samples in the
+window. A null means the source read failed, with the error in `sources`. Tempo reports separate resource-tagged
+and span-tagged counts. A span can appear in both.
+
+`get_cluster_evidence` returns resource identities, controller references, image receipts and bounded status
+projections. List resources by type and follow `next_cursor`. Provide namespace and name for a specific object.
+For external traffic, start with `ingresses`, `traefik_ingress_routes`, or `istio_virtual_services`.
+Follow the declared backend to its Kubernetes Service and use `inspect_workload` to verify live endpoints,
+owner UIDs and delivery receipts. Use `istio_gateways` for configured listeners. Match a TLS reference to the
+owning Certificate to find its issuer and readiness when cert-manager manages the certificate. Check the
+Certificate's declared reflection namespaces when a route uses a replicated TLS Secret.
+For running image evidence, use `inspect_workload` on a live Pod. It reports Kargo matches for the requested image
+and the observed image ID separately, using the repository and digest.
+For Flink streaming, use the active job's source vertex ID in `kafka_partition.vertex_id`. Pass the partition
+number and its Flink metric label in `topic_label`, such as `torghut_quotes_v1` for Kafka's `torghut.quotes.v1`.
+Check that the label maps to the intended Kafka topic in the source configuration. Flink normalizes metric labels,
+which can collapse distinct topic names. Offsets are returned as decimal strings. An empty result means the vertex
+returned no matching metric, and `-1` represents an unset offset. Checkpoint receipts, offsets and sink record
+counts describe Flink progress. Verify persisted records against the destination when investigating delivery.
+For a Service, inspect its EndpointSlice targets and readiness conditions. For a Pod, see the Services that list its UID
+as a backend. The storage lookup follows named claims and validates that each bound volume's claim reference matches
+the live PVC UID. For Rook RBD it follows the bound volume's pool reference and reports the live CephBlockPool.
+Use `storageclasses` to check desired provisioning separately. An issue or truncation flag marks incomplete
+dependency evidence.
+For PostgreSQL, read the cluster and its completed backup receipt. The backup's `archive_service` identifies an
+in-cluster S3 endpoint when configured. Inspect that Service for the CephObjectStore owner and live backends.
+Record the backup ID, first recoverability point and WAL range. Verify recovered data in an isolated restore
+before recording a successful recovery. [PostgreSQL restore runbook](../runbooks/cnpg-postgres-restore.md)
+Workload inspection can follow controller UIDs through GitHub runner sets, Strimzi PodSets, Knative configurations,
+Ceph, ClickHouse, KubeVirt, and cluster-scoped owners such as Nodes. If the runner cannot resolve an owner, it still
+reports the declared API version, kind, name and UID. Strimzi cluster labels and GitHub listener runner-set
+references are separate from verified controller links.
+Use `pod_log_coverage` to distinguish recent container activity from missing Loki evidence. It samples up to 50 lines
+and 16 KiB from the current container log with the existing triage identity. It returns timestamps and counts. Sample
+limits, log rotation, and container restarts can affect the coverage. Use Loki for retained logs.
+The fleet investigation ImplementationSpec marks its Job for read-only memory. The memory gateway uses that
+verified Job annotation for discovery and tool calls.
+
+The gateway reads these signals through the existing GET-only observability proxy with its fixed tenant, no caller
+credentials or user-supplied destination, a 12-second deadline and a 256 KiB response limit. Narrow large queries
+or open the result in Grafana. Live logs, spans, and metrics stay in their source backends. AnyPi and the separate
+NVIDIA MCP and browser endpoints retain their existing catalog access. Use sanitized summaries in retained reports.
 
 The upstream deadlines are 10 seconds for `check_answerable` and 25 seconds for text-to-SQL.
 `ask_question` returns as soon as it reads the terminal result frame and closes the upstream stream;

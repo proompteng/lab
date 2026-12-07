@@ -2,9 +2,9 @@
 {{- $config := .Values.memoryMcpGateway -}}
 {{- $namespace := .Values.namespaceOverride | default .Release.Namespace -}}
 {{- $name := include "agents.memoryMcpName" . -}}
-{{- $namespaces := splitList "," (include "agents.controllerNamespaces" .) | uniq -}}
+{{- $namespaces := splitList "," (include "agents.memoryMcpNamespaces" .) | uniq -}}
 {{- if has "*" $namespaces -}}
-{{- fail "Memory MCP requires explicit controller.namespaces for its read-only RoleBindings" -}}
+{{- fail "Memory MCP requires explicit namespaces for its read-only RoleBindings" -}}
 {{- end -}}
 {{- $labels := dict "app.kubernetes.io/name" "agents-memory-mcp-gateway" "app.kubernetes.io/instance" .Release.Name -}}
 {{- $image := .Values.controllers.image -}}
