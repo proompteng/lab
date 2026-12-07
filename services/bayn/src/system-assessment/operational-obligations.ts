@@ -13,11 +13,10 @@ import {
   closedEntryWindowWork,
   decisionDocumentWork,
   entryAbstentionWork,
-  indexRetainedDecisions,
   positionHoldWork,
   type ControllerBuildBindingPolicy,
   type RecordedControllerPassEvidence,
-  type RetainedDecisionIndex,
+  type RetainedDecisionEvidence,
 } from './decision-work'
 import { earliestDurableWitnesses, indexObligationWitnesses } from './obligation-witnesses'
 import { JevResearchPolicy } from '../jev/acceptance'
@@ -41,13 +40,13 @@ export const registeredDecisionWork = (
 export const registeredControllerWork = (
   pass: RecordedControllerPassEvidence,
   registration: ScheduledEvaluation,
-  decisions: SystemSourceCut['decisions'] | RetainedDecisionIndex,
+  entry: RetainedDecisionEvidence | undefined,
   witnessedAt: string,
   buildBinding: ControllerBuildBindingPolicy = 'CURRENT',
 ) =>
   Result.gen(function* () {
     const work =
-      (yield* positionHoldWork(pass, registration, decisions, witnessedAt, buildBinding)) ??
+      (yield* positionHoldWork(pass, registration, entry, witnessedAt, buildBinding)) ??
       (yield* entryAbstentionWork(pass, registration, witnessedAt, buildBinding)) ??
       (yield* accountProtectionWork(pass, registration, witnessedAt, buildBinding)) ??
       (yield* closedEntryWindowWork(pass, registration, witnessedAt, buildBinding))
@@ -195,6 +194,14 @@ export const verifyRetainedOperationalV1Obligations = (
   sourceCutHash: string,
 ) => bindOperationalObligationsForPolicy(cut, registration, sourceCutHash, 'RETAINED_OPERATIONAL_V1')
 
+const indexRetainedDecisions = (decisions: SystemSourceCut['decisions']) => {
+  const byHash = new Map<string, SystemSourceCut['decisions'][number]>()
+  for (const decision of decisions) {
+    if (!byHash.has(decision.document.contentHash)) byHash.set(decision.document.contentHash, decision)
+  }
+  return byHash
+}
+
 const bindOperationalObligationsForPolicy = (
   cut: SystemSourceCut,
   registration: ScheduledEvaluation,
@@ -214,12 +221,16 @@ const bindOperationalObligationsForPolicy = (
     }
     const earliestWitnesses = earliestDurableWitnesses(cut)
     const controllerWork = new Map<string, { sourceAt: string; completedAt: string; correct: boolean }>()
-    let decisions: RetainedDecisionIndex | undefined
+    let decisions: Map<string, SystemSourceCut['decisions'][number]> | undefined
     for (const pass of cut.controllerPasses) {
       const witness = earliestWitnesses.get(`CONTROLLER:${pass.receiptHash}:${pass.completedAt}`)
       if (witness === undefined) continue
-      decisions ??= indexRetainedDecisions(cut.decisions)
-      const work = yield* registeredControllerWork(pass, registration, decisions, witness.witnessedAt, buildBinding)
+      const hold = pass.observation.result === 'SUCCESS' ? pass.observation.positionHold : undefined
+      const entry =
+        hold === undefined
+          ? undefined
+          : (decisions ??= indexRetainedDecisions(cut.decisions)).get(hold.entryDecisionHash)
+      const work = yield* registeredControllerWork(pass, registration, entry, witness.witnessedAt, buildBinding)
       if (work !== undefined) controllerWork.set(pass.receiptHash, work)
     }
     const documentWork = new Map(

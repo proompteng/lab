@@ -10,7 +10,6 @@ import {
   decisionDocumentWork,
   entryAbstentionWork,
   holdCompletionSupported,
-  indexRetainedDecisions,
   accountProtectionWork,
   decisionMarketScopeSupported,
   sourceFitsRegisteredSession,
@@ -354,15 +353,5 @@ describe('strategy decision work evidence', () => {
       { validUntil: instant(4) },
     ])
       expect(holdCompletionSupported({ ...valid, ...change })).toBe(false)
-  })
-  test('indexing retained decisions preserves first-match identity semantics on duplicate hashes', () => {
-    const first = { sessionDate: '2026-09-04', document }
-    const duplicate = { sessionDate: '2026-09-05', document }
-    const other = { sessionDate: '2026-09-04', document: { ...document, contentHash: sha256('other-decision') } }
-    const indexed = indexRetainedDecisions([first, duplicate, other])
-    expect(indexed.size).toBe(2)
-    expect(indexed.get(document.contentHash)).toBe(first)
-    expect(indexed.get(other.document.contentHash)).toBe(other)
-    expect(indexed.get(sha256('missing-decision'))).toBeUndefined()
   })
 })
