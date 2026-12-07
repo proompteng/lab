@@ -31,6 +31,19 @@ spec:
     requests:
       storage: 1Gi
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agy-ultra-shared-session
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: rook-cephfs-fuse
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: agents.proompteng.ai/v1alpha1
 kind: AgentProvider
 metadata:
