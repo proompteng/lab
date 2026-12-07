@@ -1,8 +1,8 @@
 replicaCount: 1
 image:
   repository: registry.ide-newton.ts.net/lab/agents-controller
-  tag: kargo-sha-a2fae51ba365d02347ba98ffb00519080cb473bf-run-47747744101
-  digest: sha256:e23a9d6a4d2e3f8d84a6f7f9ef02be07618d59ef2f55e63c015b8542a4df6092
+  tag: kargo-sha-3c8615555a0810d4ce7bdaac36dfaa93cc090f25-run-47751373299
+  digest: sha256:62aa45b73fbd89a59e822301263265b5fac6ccf773795475840cb708d99e1252
   pullPolicy: IfNotPresent
 imagePolicy:
   requireDigest: true
@@ -14,8 +14,8 @@ tolerations:
 controlPlane:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-control-plane
-    tag: kargo-sha-a2fae51ba365d02347ba98ffb00519080cb473bf-run-47747744101
-    digest: sha256:fad985f3ad138438bef545ef050659472f910a487bf1aae3d47d99329c95caea
+    tag: kargo-sha-3c8615555a0810d4ce7bdaac36dfaa93cc090f25-run-47751373299
+    digest: sha256:3c8ad5383b264764c88968a0c679251b2bd5b9ef9bd57a8f363bd48cc262b22b
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
@@ -24,18 +24,18 @@ controlPlane:
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
       AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
       AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
-      AGENTS_SOURCE_HEAD_SHA: a2fae51ba365d02347ba98ffb00519080cb473bf
-      AGENTS_GITOPS_REVISION: a2fae51ba365d02347ba98ffb00519080cb473bf
-      AGENTS_SOURCE_CI_RUN_ID: "47747744101"
+      AGENTS_SOURCE_HEAD_SHA: 3c8615555a0810d4ce7bdaac36dfaa93cc090f25
+      AGENTS_GITOPS_REVISION: 3c8615555a0810d4ce7bdaac36dfaa93cc090f25
+      AGENTS_SOURCE_CI_RUN_ID: "47751373299"
       AGENTS_SOURCE_CI_CONCLUSION: success
-      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:fad985f3ad138438bef545ef050659472f910a487bf1aae3d47d99329c95caea
-      AGENTS_SERVING_BUILD_COMMIT: a2fae51ba365d02347ba98ffb00519080cb473bf
-      AGENTS_SERVING_IMAGE_DIGEST: sha256:fad985f3ad138438bef545ef050659472f910a487bf1aae3d47d99329c95caea
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:3c8ad5383b264764c88968a0c679251b2bd5b9ef9bd57a8f363bd48cc262b22b
+      AGENTS_SERVING_BUILD_COMMIT: 3c8615555a0810d4ce7bdaac36dfaa93cc090f25
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:3c8ad5383b264764c88968a0c679251b2bd5b9ef9bd57a8f363bd48cc262b22b
 runner:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
-    tag: kargo-sha-a2fae51ba365d02347ba98ffb00519080cb473bf-run-47747744101
-    digest: sha256:5634a3f5996532af2f4e19942ce49a125632d33e3e9c260907aec4a7d51cd5c9
+    tag: kargo-sha-3c8615555a0810d4ce7bdaac36dfaa93cc090f25-run-47751373299
+    digest: sha256:b382c1a57e7653332c08a2c7e1732f459115078e3ee5cc9d0914974e3090f838
 autoOntologyMcpGateway:
   enabled: true
 mcpAdditionalRunnerBindings:
@@ -172,8 +172,8 @@ agentsShell:
   enabled: true
   image:
     repository: registry.ide-newton.ts.net/lab/agents-shell
-    tag: kargo-sha-a2fae51ba365d02347ba98ffb00519080cb473bf-run-47747744101
-    digest: sha256:05d803f214eb274e48ef963c3b02bffc6f3b63a434aa360daba4a9ae6a65a113
+    tag: kargo-sha-3c8615555a0810d4ce7bdaac36dfaa93cc090f25-run-47751373299
+    digest: sha256:fc75c4a0089b6c5d871a2707a6f87d74aca5bc1cf0dbe584e969c1e18992fd26
     pullPolicy: IfNotPresent
   env:
     vars:
@@ -324,8 +324,8 @@ controllers:
   replicaCount: 2
   image:
     repository: registry.ide-newton.ts.net/lab/agents-controller
-    tag: kargo-sha-a2fae51ba365d02347ba98ffb00519080cb473bf-run-47747744101
-    digest: sha256:e23a9d6a4d2e3f8d84a6f7f9ef02be07618d59ef2f55e63c015b8542a4df6092
+    tag: kargo-sha-3c8615555a0810d4ce7bdaac36dfaa93cc090f25-run-47751373299
+    digest: sha256:62aa45b73fbd89a59e822301263265b5fac6ccf773795475840cb708d99e1252
   autoscaling:
     enabled: false
   resources:

@@ -79,7 +79,11 @@ automount setting, or returns its read error. To establish credential use, check
 For Tengri slot Pods, `tengri_slot` verifies the matching allocation Lease by Pod UID. It distinguishes
 unassigned pool slots from an assigned MicroVM when the Lease epoch, MicroVM name and UID match the
 Pod's controller reference. It returns the Lease UID so the allocation evidence can be checked independently.
-State samples and Tempo spans match the Pod UID.
+State samples and UID-tagged Tempo spans match the Pod UID in the fleet inventory. CPU and memory coverage counts
+retained `kubelet-cadvisor` samples at the Pod cgroup, using its namespace, name, and cgroup identity.
+Static mirror Pods use their kubelet configuration hash in the cgroup path. Supply `pod_uid` and, for a static Pod,
+`static_pod_config_hash` from the inventory or workload inspection to `pod_signal_coverage`. Without a UID, that tool
+counts Pod cgroup samples by namespace and Pod name.
 Instrumented workloads attach Kubernetes Pod identity at export time using Downward API fields. Exact trace attribution
 uses the UID recorded in Tempo so spans from a replaced Pod stay with their original workload instance.
 The Restate StatefulSet uses a cluster and node name in its trace resource. For its running Pods,
