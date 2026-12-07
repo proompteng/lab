@@ -44,9 +44,6 @@ spec:
        Give precedence to observed deployment receipts over inferred time overlap.
     4. For Torghut streaming, use get_flink_job_evidence to read the active job, vertices and checkpoints.
        Match the Kafka topic, partition and offset to the persisted ClickHouse row in the Torghut catalog.
-       For PostgreSQL recovery, follow the Pod's bound PVC to the live Ceph pool. Join the completed
-       CloudNativePG backup ID and WAL range to its archive Service and CephObjectStore. Report a
-       successful restore only when a restore receipt proves the selected backup and a recovered data check.
     5. Search Agents engineering memory by verified service, symptom and dependency. Retrieve relevant
        active notes and check their cited commit or artifact before using a prior diagnosis. Cite note IDs.
        Avoid raw log lines, trace attributes containing payloads, credentials and personal data in the report.
