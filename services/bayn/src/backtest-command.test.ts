@@ -3,11 +3,12 @@ import { expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { gunzipSync } from 'node:zlib'
 import { NodeServices } from '@effect/platform-node'
-import { ConfigProvider, Effect, FileSystem, Layer, Redacted, Result } from 'effect'
+import { Chunk, ConfigProvider, Effect, FileSystem, Layer, Redacted, Result } from 'effect'
 import { HttpClient } from 'effect/http'
 import {
   compressBacktestPass,
   hashBacktestPassLog,
+  makeBacktestPassAppender,
   parseBacktestArgs,
   measuredReplayProviderLayer,
 } from './backtest-command'
@@ -71,6 +72,76 @@ test('concatenated compressed passes reproduce every original JSON byte and reco
   ]
   const bytes = await Effect.runPromise(Effect.forEach(lines, compressBacktestPass))
   expect(gunzipSync(Buffer.concat(bytes)).toString('utf8')).toBe(lines.join('\n') + '\n')
+})
+test('saved passes reconstruct order history and retry from the last retained execution', async () => {
+  const first = { quoteId: 'q1', details: 'A'.repeat(131_073) }
+  const second = { quoteId: 'q2', details: 'B'.repeat(131_073) }
+  const makeOrder = (brokerOrderId: string, status: string, executions: Array<typeof first>) => ({
+    requestHash: `request:${brokerOrderId}`,
+    order: { brokerOrderId, status },
+    executions,
+  })
+  const passes = [
+    { at: 'first', brokerState: { orders: [makeOrder('1', 'open', [first])], fills: [] } },
+    { at: 'unchanged', brokerState: { orders: [makeOrder('1', 'cancelled', [first])], fills: [] } },
+    {
+      at: 'next',
+      brokerState: {
+        orders: [makeOrder('1', 'filled', [first, second]), makeOrder('2', 'new', [first])],
+        fills: ['f'],
+      },
+    },
+  ] as const
+  const members: Uint8Array[] = []
+  let reject = false
+  const appendStored = makeBacktestPassAppender((bytes) =>
+    reject ? Effect.fail('unavailable') : Effect.sync(() => void members.push(bytes)),
+  )
+  const append = (pass: (typeof passes)[number]) =>
+    appendStored.record({
+      ...pass,
+      brokerState: {
+        ...pass.brokerState,
+        orders: pass.brokerState.orders.map((entry) => ({
+          ...entry,
+          executions: Chunk.fromIterable(entry.executions),
+        })),
+      },
+    })
+  await Effect.runPromise(append(passes[0]))
+  await Effect.runPromise(append(passes[1]))
+  const terminalOrders = passes[2].brokerState.orders.map(({ order, executions }) => ({
+    order,
+    executionCount: executions.length,
+  }))
+  reject = true
+  expect((await Effect.runPromiseExit(append(passes[2])))._tag).toBe('Failure')
+  expect((await Effect.runPromiseExit(appendStored.verifyTerminalExecutionCounts(terminalOrders)))._tag).toBe('Failure')
+  reject = false
+  await Effect.runPromise(append(passes[2]))
+  await Effect.runPromise(appendStored.verifyTerminalExecutionCounts(terminalOrders))
+
+  const seen = new Map<string, (typeof first)[]>()
+  const recovered = members.map((member) => {
+    const { schemaVersion, ...row } = JSON.parse(gunzipSync(member).toString('utf8')) as {
+      schemaVersion: string
+      at: string
+      brokerState: { orders: Array<ReturnType<typeof makeOrder> & { executionStart: number }>; fills: string[] }
+    }
+    expect(schemaVersion).toBe('bayn.backtest-pass.v1')
+    const orders = row.brokerState.orders.map(({ executionStart, executions, ...entry }) => {
+      const prior = seen.get(entry.order.brokerOrderId) ?? []
+      expect(executionStart).toBe(prior.length)
+      const history = [...prior, ...executions]
+      seen.set(entry.order.brokerOrderId, history)
+      return { ...entry, executions: history }
+    })
+    return { ...row, brokerState: { ...row.brokerState, orders } }
+  })
+  expect<unknown>(recovered).toEqual(passes)
+  expect(gunzipSync(members[1]!).length).toBeLessThan(350)
+  expect((await Effect.runPromiseExit(append(passes[0])))._tag).toBe('Failure')
+  expect(members).toHaveLength(3)
 })
 test('pass-log hash preserves exact UTF-8 bytes across stream chunks', async () => {
   await Effect.runPromise(

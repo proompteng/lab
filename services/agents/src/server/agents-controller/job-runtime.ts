@@ -4,6 +4,7 @@ import { quantityToScalar } from '@kubernetes/client-node/dist/util.js'
 
 import {
   MEMORY_MCP_AUDIENCE,
+  MEMORY_ACCESS_ANNOTATION,
   MEMORY_MCP_MOUNT_PATH,
   MEMORY_MCP_SERVER,
   MEMORY_MCP_TOKEN_PATH,
@@ -326,8 +327,12 @@ export const buildRunSpec = (
   }
 }
 
-const buildVolumeSpecs = (workload: Record<string, unknown>) => {
-  const volumes = Array.isArray(workload.volumes) ? (workload.volumes as Record<string, unknown>[]) : []
+const buildVolumeSpecs = (workload: Record<string, unknown>, provider: Record<string, unknown>) => {
+  const providerVolumes = readNested(provider, ['spec', 'workload', 'volumes'])
+  const volumes = [
+    ...(Array.isArray(providerVolumes) ? providerVolumes : []),
+    ...(Array.isArray(workload.volumes) ? workload.volumes : []),
+  ]
   const volumeSpecs: Array<{ name: string; spec: Record<string, unknown> }> = []
   const volumeMounts: Array<Record<string, unknown>> = []
 
@@ -548,6 +553,7 @@ const buildCodexAppServerAdapterForRunner = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -588,7 +594,7 @@ const buildCodexAppServerAdapterForRunner = (
       bootstrapTimeoutMs,
       baseInstructions: renderedBaseInstructions,
       developerInstructions: renderOptionalString(codex.developerInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt) : prompt,
+      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
       goal: asRecord(codex.goal) ?? undefined,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
@@ -604,6 +610,7 @@ const buildAgyCliAdapterForRunner = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -629,7 +636,7 @@ const buildAgyCliAdapterForRunner = (
       disableSlashCommands: copyBoolean(agy.disableSlashCommands),
       settings,
       baseInstructions: renderOptionalString(agy.baseInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt) : prompt,
+      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
       adcAuth: copyBoolean(agy.adcAuth) ?? true,
@@ -651,6 +658,7 @@ const buildAgentRunnerSpec = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter)
@@ -837,8 +845,12 @@ export const submitJobRun = async (
   const binary = asString(providerSpec.binary) ?? '/usr/local/bin/agent-runner'
   const providerName = asString(readNested(provider, ['metadata', 'name'])) ?? ''
   const configuredMemoryUrl = process.env.AGENTS_MEMORY_MCP_URL?.trim()
+  const memoryReadOnly =
+    implementation.memoryReadOnly === true ||
+    readNested(agentRun, ['metadata', 'annotations', MEMORY_ACCESS_ANNOTATION]) === 'read-only'
+  const memoryAllowed = process.env.AGENTS_MEMORY_MCP_NAMESPACES?.split(',').some((name) => name.trim() === namespace)
   const memoryUrl =
-    configuredMemoryUrl && asString(readNested(agentRun, ['metadata', 'uid']))
+    configuredMemoryUrl && memoryAllowed && asString(readNested(agentRun, ['metadata', 'uid']))
       ? memoryMcpUrl(configuredMemoryUrl).href
       : undefined
   if (
@@ -885,14 +897,16 @@ export const submitJobRun = async (
     ? {
         ...baseRunSpec,
         mcpServers: { [MEMORY_MCP_SERVER]: memoryMcpDescriptor(memoryUrl) },
-        ...(adapterType === 'exec' && { prompt: withMemoryProtocol(resolveCodexPrompt({}, baseRunSpec, {})) }),
+        ...(adapterType === 'exec' && {
+          prompt: withMemoryProtocol(resolveCodexPrompt({}, baseRunSpec, {}), memoryReadOnly),
+        }),
       }
     : baseRunSpec
   const runSecrets = parseStringList(readNested(agentRun, ['spec', 'secrets']))
   const envFrom = runSecrets.map((name) => ({ secretRef: { name } }))
   const usesControllerAuthSecret = providerUsesControllerAuthSecret(provider)
   const authSecret = usesControllerAuthSecret ? resolveAuthSecretConfig() : null
-  const { volumeSpecs, volumeMounts } = buildVolumeSpecs(workload)
+  const { volumeSpecs, volumeMounts } = buildVolumeSpecs(workload, provider)
   const blockedSecrets = collectBlockedSecrets(
     [
       ...runSecrets,
@@ -950,6 +964,7 @@ export const submitJobRun = async (
         ...(options.systemPromptRef ? { systemPromptPath: '/workspace/.codex/system-prompt.txt' } : {}),
         systemPromptExpectedHash: options.systemPromptHash,
         memoryMcpUrl: memoryUrl,
+        memoryReadOnly,
       })
     : null
   const serviceAccount = resolveRunnerServiceAccount(runtimeConfig, provider)
@@ -1001,12 +1016,20 @@ export const submitJobRun = async (
   const usesStandardRunner = workloadImage === runnerDefaultsConfig.defaultRunnerImage
   const runnerAdapterType = asString(readNested(agentRunnerSpec, ['adapter', 'type']))
   const usesManagedRunnerAdapter = runnerAdapterType === 'codex-app-server' || runnerAdapterType === 'agy-cli'
+  const explicitVcsPolicyNone = asString(readNested(agentRun, ['spec', 'vcsPolicy', 'mode'])) === 'none'
+  const effectiveVcsRepository =
+    asString(vcsContext?.repository) ??
+    (explicitVcsPolicyNone || asString(vcsContext?.mode) === 'none' ? null : asString(parameters.repository))
+  const effectiveVcsCloneBaseUrl =
+    asString(vcsContext?.cloneBaseUrl) ??
+    env.find((entry) => entry.name === 'VCS_CLONE_BASE_URL')?.value ??
+    'https://github.com'
   const usesStandardLabRunner =
     usesStandardRunner &&
     usesManagedRunnerAdapter &&
     swarm?.workspaceMode !== 'branch' &&
-    vcsContext?.repository === LAB_REPOSITORY &&
-    isGitHubCloneBaseUrl(asString(vcsContext.cloneBaseUrl))
+    effectiveVcsRepository === LAB_REPOSITORY &&
+    isGitHubCloneBaseUrl(effectiveVcsCloneBaseUrl)
   const nodeSelector =
     asRecord(runtimeConfig.nodeSelector) ??
     runnerDefaultsConfig.nodeSelector ??
@@ -1441,6 +1464,24 @@ export const submitJobRun = async (
     : []
   const ephemeralLimit = resourceQuantityBytes(resources.limits?.['ephemeral-storage'])
   const otlpEndpoint = process.env.AGENTS_CODEX_RUNNER_OTLP_ENDPOINT?.trim()
+  const tracePodEnv: EnvVar[] =
+    runnerAdapterType === 'codex-app-server' && usesStandardRunner
+      ? [
+          { name: 'AGENTS_POD_NAMESPACE', valueFrom: { fieldRef: { fieldPath: 'metadata.namespace' } } },
+          { name: 'AGENTS_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+          { name: 'AGENTS_POD_UID', valueFrom: { fieldRef: { fieldPath: 'metadata.uid' } } },
+          ...(!providerEnvNames.has('OTEL_RESOURCE_ATTRIBUTES')
+            ? [
+                {
+                  name: 'OTEL_RESOURCE_ATTRIBUTES',
+                  value:
+                    'k8s.namespace.name=$(AGENTS_POD_NAMESPACE),k8s.pod.name=$(AGENTS_POD_NAME),k8s.pod.uid=$(AGENTS_POD_UID)',
+                },
+              ]
+            : []),
+        ]
+      : []
+  const tracePodEnvNames = new Set(tracePodEnv.map(({ name }) => name))
   const trajectoryEnv: EnvVar[] =
     runnerAdapterType === 'codex-app-server'
       ? (
@@ -1472,9 +1513,10 @@ export const submitJobRun = async (
           ...trajectoryEnv,
           ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
           ...cacheEnv.filter((entry) => !providerEnvNames.has(entry.name)),
-          ...env,
+          ...env.filter(({ name }) => !tracePodEnvNames.has(name)),
           ...steeringEnv,
-          ...swarmEnv,
+          ...swarmEnv.filter(({ name }) => !tracePodEnvNames.has(name)),
+          ...tracePodEnv,
           ...(systemPromptRef
             ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }]
             : []),
@@ -1533,6 +1575,7 @@ export const submitJobRun = async (
       labels: mergedLabels,
       annotations: {
         [AGENT_RUN_SPEC_HASH_ANNOTATION]: acceptanceSpecHash,
+        ...(memoryReadOnly ? { [MEMORY_ACCESS_ANNOTATION]: 'read-only' } : {}),
       },
       ...(runUid
         ? {

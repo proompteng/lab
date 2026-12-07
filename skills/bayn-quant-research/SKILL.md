@@ -23,13 +23,13 @@ Design, train, falsify, and compound institutional-grade, zero-crypto US equity 
 
 Do not mine a linear factor zoo or run one-variable univariate sorts. Synthesize modern empirical asset pricing and differentiable control:
 
-1. **No-Arbitrage Deep Pricing Kernels (`SDF-GAN`, Chen-Pelger-Zhu, *Management Science* 2024):**
+1. **No-Arbitrage Deep Pricing Kernels (`SDF-GAN`, Chen-Pelger-Zhu, _Management Science_ 2024):**
    - Enforce the fundamental no-arbitrage pricing equation $E_t[M_{t+1} R^e_{t+1,i}] = 0$ directly in the loss.
    - Combine a recurrent macro-state encoder (extracting latent economic regimes from `SPY`, `TLT`, `HYG`, `IEF`, `VIX`/realized vol, credit/rate spreads, and cross-sectional dispersion) with a cross-sectional firm-characteristic network and an adversarial test-asset generator that searches for the hardest-to-price mispricings.
-2. **High-Dimensional Nonlinear Interactions with Complexity Discipline (Gu-Kelly-Xiu *RFS* 2020; Kelly-Malamud-Zhou *Virtue of Complexity*, *JF* 2024):**
+2. **High-Dimensional Nonlinear Interactions with Complexity Discipline (Gu-Kelly-Xiu _RFS_ 2020; Kelly-Malamud-Zhou _Virtue of Complexity_, _JF_ 2024):**
    - Individual stock returns have extreme noise (`R^2 ~ 0.3–1.0%` monthly). Treat in-sample `R^2 > 10%` as an immediate overfitting alarm.
    - Use strongly regularized ensembles (weight decay, dropout, multi-seed averaging, shrinkage) across nonlinear cross-sectional interactions rather than unregularized deep nets or hand-crafted linear ratios.
-3. **End-to-End Differentiable Net-of-Cost Portfolio Optimization (`DL-Sharpe` / Log-Growth Kelly + Gârleanu-Pedersen *JF* 2013 + Boyd Multi-Period Convex MPC):**
+3. **End-to-End Differentiable Net-of-Cost Portfolio Optimization (`DL-Sharpe` / Log-Growth Kelly + Gârleanu-Pedersen _JF_ 2013 + Boyd Multi-Period Convex MPC):**
    - Classic predict-then-optimize destroys alpha through `50–100x/yr` turnover (proven live in `ALPHA-29`: `+0.653` gross / `|rho|<0.012` killed to `-0.648 @ 5bp` by `76.4x/yr` turnover).
    - Differentiate **directly through net-of-cost Kelly log-growth or Sharpe with exact $L_1$ transaction-cost friction**:
      $$\mathcal{L}_{\text{Kelly}} = -\frac{1}{T}\sum_{t=1}^T \log\!\left(1 + w_t^\top r_t - c_{\text{tc}}\|w_t - w_{t-1}\|_1 - c_{\text{borrow}}\|\min(w_t,0)\|_1\right)$$
@@ -38,10 +38,10 @@ Do not mine a linear factor zoo or run one-variable univariate sorts. Synthesize
    - Alternate intra-stock temporal attention (capturing idiosyncratic dynamics) with inter-stock cross-sectional attention (capturing momentary cross-firm co-movement), gated dynamically by macro/market regime states.
 5. **Full-Corpus Financial NLP Embeddings + Economic-Link Graph Neural Networks (ModernBERT / DeBERTa-v3 / FinBERT + Hoberg-Phillips TNIC / Supply-Chain GAT):**
    - Replace bag-of-words cosine with full-section dense contextual embeddings across all `5,955` historical SEC 10-K/10-Q filings (Item 1, Item 1A Risk Factors, Item 7 MD&A).
-   - Measure year-over-year and quarter-over-quarter semantic displacement vectors (modernized *Lazy Prices*, Cohen-Malloy-Nguyen *JF* 2020), propagate textual shocks across dynamic TNIC / customer-supplier graphs via Graph Attention Networks (GAT), and fuse with point-in-time XBRL earnings surprises (`SUE`), sequential `ROA`, Novy-Marx gross profitability (`GP/A`), and Sloan accruals — directly compounding our `+0.711 @ 5bp` / `PBO 0.133` / `|rho|<0.04` `ALPHA-18B-FORMAL` leader.
+   - Measure year-over-year and quarter-over-quarter semantic displacement vectors (modernized _Lazy Prices_, Cohen-Malloy-Nguyen _JF_ 2020), propagate textual shocks across dynamic TNIC / customer-supplier graphs via Graph Attention Networks (GAT), and fuse with point-in-time XBRL earnings surprises (`SUE`), sequential `ROA`, Novy-Marx gross profitability (`GP/A`), and Sloan accruals — directly compounding our `+0.711 @ 5bp` / `PBO 0.133` / `|rho|<0.04` `ALPHA-18B-FORMAL` leader.
 6. **Multi-Scale Intraday Path Signatures & PatchTST to Low-Turnover Daily/Weekly Decisions:**
    - Extract rich 5-minute SIP microstructure state (depth-2/3 Lévy areas, opening/closing imbalance, VPIN toxicity, continuous-vs-jump realized variance) using GPU/Triton kernels, but project into **low-turnover (`R5`/`R10`/deadband)** portfolio aims so intraday information survives `5–15 bp` costs.
-7. **Purged/Embargoed Validation, Meta-Labeling, and Evolutionary Trajectory Compounding (López de Prado *AFML*; Microsoft `RD-Agent(Q)` NeurIPS 2025; `QuantaAlpha` 2026):**
+7. **Purged/Embargoed Validation, Meta-Labeling, and Evolutionary Trajectory Compounding (López de Prado _AFML_; Microsoft `RD-Agent(Q)` NeurIPS 2025; `QuantaAlpha` 2026):**
    - Treat backtests strictly as **disconfirmation tools**.
    - Decouple signal direction from sizing/abstention via **meta-labeling** (abstain or cut gross during adverse regimes).
    - Compound across trajectories: inspect prior falsified families in `bayn-playground context` and `bayn-db` `research_experiments` before designing the next experiment; fix the specific failure mode (e.g., turnover trap, low sleeve volatility, missing factor neutralization) rather than repeating dead hypotheses.
@@ -64,7 +64,7 @@ Do not mine a linear factor zoo or run one-variable univariate sorts. Synthesize
 
 ## 4. Mandatory 4-Layer Compounding Output (Every Run)
 
-1. **Git Codebase (`services/bayn/research/`):** Clean PyTorch/Triton GPU kernels (`kernels/`), models (`models/`), reproducible runners (`experiments/`), preregistration + report + bound receipt + ontology delta (`experiments/reports/`, `experiments/receipts/`), and regression unit tests (`tests/`).
-2. **Object Storage (`s3://agents-artifacts/`):** Upload canonical receipts, formal evidence, GPU checkpoints, and benchmark logs with verified SHA-256 readback.
+1. **Git:** Keep research source, tests and verified archive references in Git.
+2. **Private S3:** Store preregistrations, reports, receipts, datasets, and CUDA outputs under content-addressed keys. Verify the uploaded bytes.
 3. **Structured Experiment Ledger (`bayn-db` `public.research_experiments`):** Record verdict, cost surface, PBO/DSR, correlations, compute target, and S3 URIs (via `record_research_experiment` MCP when configured).
 4. **Memory & Ontology:** Persist durable scientific takeaways (`agents_memory` namespace `bayn-research`) and validated `auto_ontology` deltas so the next wave builds strictly on proven mechanism knowledge.

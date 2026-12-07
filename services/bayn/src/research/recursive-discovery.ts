@@ -100,6 +100,18 @@ export const CandidateBirthManifestSchema = Schema.Union([
   }),
   Schema.Struct({
     ...birthManifestFields,
+    family: Schema.Literal('cross-firm-spillover'),
+    parameters: Schema.Struct({
+      signal: Schema.Literals(['leader_follower', 'sparse_cross_graph', 'combined']),
+      neutrality: Schema.Literals(['dollar_beta', 'sector_beta']),
+      refitEverySessions: Schema.Literals([10, 21]),
+      registrationSha256: Sha256Schema,
+      strategySourceSha256: Sha256Schema,
+      packSha256: Sha256Schema,
+    }),
+  }),
+  Schema.Struct({
+    ...birthManifestFields,
     family: Schema.Literal('equity-residual-pca'),
     parameters: Schema.Struct({
       lookbackSessions: Schema.Literals([60, 126]),
@@ -120,6 +132,33 @@ export const CandidateBirthManifestSchema = Schema.Union([
       diagonalVarianceShareCapBps: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(1200)),
       strategySourceSha256: Sha256Schema,
       canonicalPackSha256: Sha256Schema,
+    }),
+  }),
+  Schema.Struct({
+    ...birthManifestFields,
+    evaluationMode: Schema.Literal('retrospective-only'),
+    family: Schema.Literal('equity-sdf-gan-kelly'),
+    parameters: Schema.Struct({
+      objective: Schema.Literals(['sdf_gan_kelly', 'kelly_e2e_l1_only']),
+      trainFeeBps: Schema.Literals([5, 15, 25]),
+      rebalanceSessions: Schema.Literals([21, 63]),
+      seedCount: Schema.Literal(5),
+      strategySourceSha256: Sha256Schema,
+      packSha256: Sha256Schema,
+      tensorSha256: Sha256Schema,
+    }),
+  }),
+  Schema.Struct({
+    ...birthManifestFields,
+    family: Schema.Literal('equity-residual-pca-mpc'),
+    evaluationMode: Schema.Literal('retrospective-only'),
+    parameters: Schema.Struct({
+      pcaWindowSessions: Schema.Literal(252),
+      eigenfactorCount: Schema.Literals([3, 5]),
+      cadenceSessions: Schema.Literals([1, 5]),
+      controller: Schema.Literals(['l1_admm_kappa10bp', 'l1_admm_kappa20bp', 'gp_aim_deadband']),
+      strategySourceSha256: Sha256Schema,
+      packSha256: Sha256Schema,
     }),
   }),
 ])
@@ -169,6 +208,21 @@ export interface MatrixLogGrowthDiagnostics {
   readonly scalarOrthogonalityPassed: boolean
   readonly netExpectedReturnAtTargetAum: number
   readonly estimatedCapacityCeilingUsd: number
+  readonly turnoverWeightedCosts: boolean
+  readonly meanDailyTurnover: number
+  readonly annualizedTurnover: number
+  readonly meanModeledPeriodCostBps: number
+}
+
+export interface RecursiveGateVerdicts {
+  readonly cpcvPboPassed: boolean
+  readonly dsrPassed: boolean
+  readonly incrementalLogGrowthPassed: boolean
+  readonly marginalOrthogonalityPassed: boolean
+  readonly capacityPassed: boolean
+  readonly prospectiveEvaluated: boolean
+  readonly prospectivePromoted: boolean
+  readonly prospectiveDecayed: boolean
 }
 
 export interface RecursiveCandidateEvaluation {
@@ -181,6 +235,7 @@ export interface RecursiveCandidateEvaluation {
   /** Strictly advisory research/qualification evidence; never grants broker or live capital authority. */
   readonly grantsLiveCapitalAuthority: false
   readonly retrospectiveOnly?: true
+  readonly gates: RecursiveGateVerdicts
   readonly cpcvPbo: CpcvPboDiagnostics
   readonly dsr: DsrDiagnostics
   readonly logGrowth: MatrixLogGrowthDiagnostics
@@ -691,21 +746,107 @@ const computeSampleVariance = (values: readonly number[]): number => {
   return sq / (values.length - 1)
 }
 
+const TRADING_DAYS_PER_YEAR = 252
+
+const validateDailyTurnoverSeries = (
+  turnover: readonly number[],
+  expectedLength: number,
+  label: string,
+): Result.Result<void, RecursiveDiscoveryError> => {
+  if (turnover.length !== expectedLength) {
+    return Result.fail(
+      new RecursiveDiscoveryError({
+        message: `${label} length (${turnover.length}) must align with return series length (${expectedLength})`,
+      }),
+    )
+  }
+  for (let t = 0; t < turnover.length; t += 1) {
+    const tau = turnover[t]
+    if (tau === undefined || !Number.isFinite(tau) || tau < 0) {
+      return Result.fail(
+        new RecursiveDiscoveryError({
+          message: `${label} must contain finite non-negative traded NAV fractions`,
+        }),
+      )
+    }
+  }
+  return Result.succeed(undefined)
+}
+
+/**
+ * Per-session execution cost drag as a fraction of portfolio NAV:
+ * `c_t(A) = tau_t * linearSlip + impactCoeff * tau_t^(3/2) * sqrt(A / ADV)`.
+ * For `tau_t = 1` (legacy full-turnover-per-bar default), this reduces identically to
+ * `linearSlip + impactCoeff * sqrt(A / ADV)`.
+ */
+const computeBarExecutionCost = (
+  linearSlip: number,
+  impactCoeff: number,
+  participationSqrt: number,
+  turnover: number,
+): number => {
+  if (turnover === 0) return 0
+  if (turnover === 1) return linearSlip + impactCoeff * participationSqrt
+  return turnover * linearSlip + impactCoeff * turnover * Math.sqrt(turnover) * participationSqrt
+}
+
+const isValidIsoDate = (value: string): boolean => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const parsed = new Date(`${value}T00:00:00.000Z`)
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
+}
+
+const validateProspectiveDates = (
+  prospectiveDates: readonly string[],
+  expectedLength: number,
+  bornAtIso: string,
+): Result.Result<void, RecursiveDiscoveryError> => {
+  if (prospectiveDates.length !== expectedLength) {
+    return Result.fail(
+      new RecursiveDiscoveryError({
+        message: `prospectiveDates length (${prospectiveDates.length}) must match prospectiveReturnDiffsMicros length (${expectedLength})`,
+      }),
+    )
+  }
+  const birthDate = bornAtIso.slice(0, 10)
+  let previous = ''
+  for (const sessionDate of prospectiveDates) {
+    if (!isValidIsoDate(sessionDate) || sessionDate <= previous) {
+      return Result.fail(
+        new RecursiveDiscoveryError({
+          message: 'prospectiveDates must be strictly increasing valid YYYY-MM-DD session dates',
+        }),
+      )
+    }
+    if (sessionDate <= birthDate) {
+      return Result.fail(
+        new RecursiveDiscoveryError({
+          message: `prospectiveDate ${sessionDate} must be strictly after candidate birth date ${birthDate}`,
+        }),
+      )
+    }
+    previous = sessionDate
+  }
+  return Result.succeed(undefined)
+}
+
 /**
  * Full second-moment matrix marginal log-growth & capacity-ceiling evaluator:
- * - Deducts modeled per-period execution cost `c(A) = linearSlip + impactCoeff * sqrt(A / ADV)`
- *   from candidate returns BEFORE evaluating geometric log-growth, marginal alpha, and orthogonality
- *   so strategies that appear positive gross (or positive arithmetic net) but compound negatively
- *   net of costs are rejected fail-closed.
- * - Uses discrete-time second-moment matrix `Q = E[X X^T] = Sigma + mu mu^T` with diagonal ridge shrinkage.
+ * - Deducts modeled per-period execution cost `c_t(A) = tau_t * linearSlip + impactCoeff * tau_t^(3/2) * sqrt(A / ADV)`
+ *   (defaulting to `tau_t = 1` when `candidateDailyTurnover` is omitted) from candidate returns BEFORE evaluating
+ *   geometric log-growth, marginal alpha, and orthogonality so strategies that appear positive gross (or positive
+ *   arithmetic net) but compound negatively net of costs are rejected fail-closed.
+ * - Uses discrete-time second-moment matrix `Q = E[X X^T] = Sigma + mu mu^T` with exact Modified Gram-Schmidt projection.
  * - Computes exact net marginal alpha `a = mu_net - c^T Q^{-1} mu`, residual second moment `v = m_net - c^T Q^{-1} c`,
  *   and unconstrained log-growth gain `Delta g* = max(a, 0)^2 / (2 v)`.
  * - Directly evaluates exact net incremental log-growth `E[log(1 + r_net) - log(1 + r_bench)]` to defeat
  *   arithmetic-positive / geometric-negative volatility drag traps (e.g. +5% / -4.5% with 20 bps cost).
- * - Models square-root market impact `C(A) = linearSlip + impactCoeff * sqrt(A / ADV)` and finite capacity ceiling `A*`.
+ * - Models turnover-weighted square-root market impact and finite capacity ceiling `A*`.
  */
 export const computeMatrixLogGrowthAndCapacity = (input: {
   readonly candidateReturns: readonly number[]
+  /** Optional per-session one-way traded NAV fraction (`sum_i |w_{i,t} - w_{i,t-1}|`, >= 0). Defaults to `1.0` per bar. */
+  readonly candidateDailyTurnover?: readonly number[]
   /** Incumbent sleeve return series `[sleeveIdx][barIdx]` (at least 1 sleeve). */
   readonly incumbentSleeveReturns: readonly (readonly number[])[]
   /** Incumbent composite portfolio return series `[barIdx]` (same length). */
@@ -730,6 +871,10 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
       new RecursiveDiscoveryError({ message: 'Incumbent sleeve return rows must align with candidate' }),
     )
   }
+  if (input.candidateDailyTurnover !== undefined) {
+    const turnoverCheck = validateDailyTurnoverSeries(input.candidateDailyTurnover, n, 'candidateDailyTurnover')
+    if (Result.isFailure(turnoverCheck)) return Result.fail(turnoverCheck.failure)
+  }
   if (
     !Number.isFinite(input.oneWaySlippageBps) ||
     input.oneWaySlippageBps < 0 ||
@@ -747,11 +892,11 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
     )
   }
 
-  // Per-period modeled cost at targetAumUsd: c(A) = linearSlip + impactCoeff * sqrt(A / ADV)
+  // Per-session modeled cost at targetAumUsd: c_t(A) = tau_t * linearSlip + impactCoeff * tau_t^(3/2) * sqrt(A / ADV)
   const linearSlip = input.oneWaySlippageBps / 10_000
   const impactCoeff = input.impactCoeffBps / 10_000
   const participationSqrt = Math.sqrt(Math.max(0, input.targetAumUsd / input.referenceAdvUsd))
-  const modeledPeriodCost = linearSlip + impactCoeff * participationSqrt
+  const turnoverWeightedCosts = input.candidateDailyTurnover !== undefined
 
   // Exact NET incremental log-growth vs incumbent portfolio (defeats gross/arithmetic-positive, net-geometric-negative traps!)
   const netCandidateReturns: number[] = []
@@ -761,6 +906,9 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
   let candNetMean = 0
   let candNetM2 = 0
   let portMean = 0
+  let turnoverSum = 0
+  let turnoverThreeHalvesSum = 0
+  let modeledCostSum = 0
   for (let t = 0; t < n; t += 1) {
     const rGross = input.candidateReturns[t] ?? 0
     const rP = input.incumbentPortfolioReturns[t] ?? 0
@@ -769,7 +917,9 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
         new RecursiveDiscoveryError({ message: 'Return series contains non-finite or total-ruin bar (<= -99%)' }),
       )
     }
-    const rNet = rGross - modeledPeriodCost
+    const tau = input.candidateDailyTurnover !== undefined ? (input.candidateDailyTurnover[t] ?? 0) : 1
+    const barCost = computeBarExecutionCost(linearSlip, impactCoeff, participationSqrt, tau)
+    const rNet = rGross - barCost
     if (!Number.isFinite(rNet) || rNet <= -0.99) {
       return Result.fail(
         new RecursiveDiscoveryError({
@@ -784,6 +934,9 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
     candNetMean += rNet
     candNetM2 += rNet * rNet
     portMean += rP
+    turnoverSum += tau
+    turnoverThreeHalvesSum += tau === 1 ? 1 : tau * Math.sqrt(tau)
+    modeledCostSum += barCost
   }
   const incrementalLogGrowthMean = incLogSum / n
   const incrementalArithmeticMean = incArithSum / n
@@ -791,6 +944,9 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
   candNetMean /= n
   candNetM2 /= n
   portMean /= n
+  const meanDailyTurnover = turnoverSum / n
+  const meanTurnoverThreeHalves = turnoverThreeHalvesSum / n
+  const meanModeledPeriodCostBps = (modeledCostSum / n) * 10_000
 
   // Exact unregularized projection onto the incumbent span via Modified Gram-Schmidt:
   // y_perp = (I - P_X) y_net gives exact marginal alpha E[y_perp] and residual second moment E[y_perp^2]
@@ -835,14 +991,15 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
       corrMicros: BigInt(Math.round(corr * Number(COMPOUNDING_SCALE))),
     })
 
-  // Capacity impact model: net(A) = (grossCandMean - linearSlip) - impactCoeff * sqrt(A / ADV)
-  const grossAfterLinear = grossCandMean - linearSlip
-  const netExpectedReturnAtTargetAum = grossAfterLinear - impactCoeff * participationSqrt
+  // Capacity impact model: net(A) = (grossCandMean - mean(tau) * linearSlip) - mean(tau^(3/2)) * impactCoeff * sqrt(A / ADV)
+  const grossAfterLinear = grossCandMean - meanDailyTurnover * linearSlip
+  const effectiveImpactCoeff = meanTurnoverThreeHalves * impactCoeff
+  const netExpectedReturnAtTargetAum = grossAfterLinear - effectiveImpactCoeff * participationSqrt
   // Also cross-check via Lean-conformant integer capacity drag
   const leanNetMicros = capacityAdjustedNetReturnMicros(
     COMPOUNDING_SCALE,
     BigInt(Math.round(grossAfterLinear * Number(COMPOUNDING_SCALE))),
-    BigInt(Math.round(impactCoeff * Number(COMPOUNDING_SCALE))),
+    BigInt(Math.round(effectiveImpactCoeff * Number(COMPOUNDING_SCALE))),
     BigInt(Math.round(participationSqrt * Number(COMPOUNDING_SCALE))),
   )
   const conservativeNetReturn = Math.min(
@@ -850,7 +1007,9 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
     Number(leanNetMicros) / Number(COMPOUNDING_SCALE),
   )
   const estimatedCapacityCeilingUsd =
-    grossAfterLinear <= 0 || impactCoeff <= 0 ? 0 : input.referenceAdvUsd * Math.pow(grossAfterLinear / impactCoeff, 2)
+    grossAfterLinear <= 0 || effectiveImpactCoeff <= 0
+      ? 0
+      : input.referenceAdvUsd * Math.pow(grossAfterLinear / effectiveImpactCoeff, 2)
 
   return Result.succeed({
     incrementalLogGrowthMean,
@@ -861,6 +1020,10 @@ export const computeMatrixLogGrowthAndCapacity = (input: {
     scalarOrthogonalityPassed,
     netExpectedReturnAtTargetAum: conservativeNetReturn,
     estimatedCapacityCeilingUsd,
+    turnoverWeightedCosts,
+    meanDailyTurnover,
+    annualizedTurnover: meanDailyTurnover * TRADING_DAYS_PER_YEAR,
+    meanModeledPeriodCostBps,
   })
 }
 
@@ -881,7 +1044,11 @@ export const evaluateRecursiveCandidate = (input: {
   /** Single-assignment pre-registration registry binding `cohortId -> cohortDigest` before `manifest.bornAt`. */
   readonly cohortRegistry: CohortRegistry
   readonly candidateReturns: readonly number[]
+  /** Optional per-session one-way traded NAV fraction aligned with `candidateReturns` (>= 0). Requires `familyDailyTurnoverMatrix`. */
+  readonly candidateDailyTurnover?: readonly number[]
   readonly familyReturnMatrix: readonly (readonly number[])[]
+  /** Optional per-arm per-session one-way traded NAV fractions aligned with `familyReturnMatrix` (>= 0). Requires `candidateDailyTurnover`. */
+  readonly familyDailyTurnoverMatrix?: readonly (readonly number[])[]
   readonly incumbentSleeveReturns: readonly (readonly number[])[]
   readonly incumbentPortfolioReturns: readonly number[]
   readonly totalTrialsEvaluated: number
@@ -895,6 +1062,8 @@ export const evaluateRecursiveCandidate = (input: {
    * When omitted, derived conservatively as `max(1 / T, Var(net family Sharpes))`.
    */
   readonly trialSharpeVariance?: number
+  /** Optional strictly increasing YYYY-MM-DD session dates for `prospectiveReturnDiffsMicros` (strictly after `manifest.bornAt`). */
+  readonly prospectiveDates?: readonly string[]
   /** Prospective post-birth excess log-returns in micro-units (strictly AFTER `manifest.bornAt`). */
   readonly prospectiveReturnDiffsMicros?: readonly bigint[]
   /**
@@ -949,12 +1118,51 @@ export const evaluateRecursiveCandidate = (input: {
       .pipe(Result.mapError((error) => new RecursiveDiscoveryError({ message: error.message })))
     if (
       retrospectiveOnly &&
-      (input.prospectiveReturnDiffsMicros !== undefined ||
+      (input.prospectiveDates !== undefined ||
+        input.prospectiveReturnDiffsMicros !== undefined ||
         input.cohortPeerProspectiveSeries !== undefined ||
         input.cohortPeerSelectorEValues !== undefined)
     ) {
       return yield* Result.fail(
         new RecursiveDiscoveryError({ message: 'Retrospective-only inputs cannot use prospective evidence' }),
+      )
+    }
+    if ((input.candidateDailyTurnover === undefined) !== (input.familyDailyTurnoverMatrix === undefined)) {
+      return yield* Result.fail(
+        new RecursiveDiscoveryError({
+          message: 'candidateDailyTurnover and familyDailyTurnoverMatrix must be provided together',
+        }),
+      )
+    }
+    if (input.familyDailyTurnoverMatrix !== undefined) {
+      if (input.familyDailyTurnoverMatrix.length !== input.familyReturnMatrix.length) {
+        return yield* Result.fail(
+          new RecursiveDiscoveryError({
+            message: 'familyDailyTurnoverMatrix row count must match familyReturnMatrix row count',
+          }),
+        )
+      }
+      for (let i = 0; i < input.familyDailyTurnoverMatrix.length; i += 1) {
+        const rowTurnover = input.familyDailyTurnoverMatrix[i]
+        const rowReturns = input.familyReturnMatrix[i]
+        if (rowTurnover === undefined || rowReturns === undefined) {
+          return yield* Result.fail(new RecursiveDiscoveryError({ message: 'Missing family turnover or return row' }))
+        }
+        yield* validateDailyTurnoverSeries(rowTurnover, rowReturns.length, `familyDailyTurnoverMatrix[${i}]`)
+      }
+    }
+    if (input.prospectiveDates !== undefined) {
+      if (input.prospectiveReturnDiffsMicros === undefined || input.prospectiveReturnDiffsMicros.length === 0) {
+        return yield* Result.fail(
+          new RecursiveDiscoveryError({
+            message: 'prospectiveDates requires non-empty prospectiveReturnDiffsMicros',
+          }),
+        )
+      }
+      yield* validateProspectiveDates(
+        input.prospectiveDates,
+        input.prospectiveReturnDiffsMicros.length,
+        input.manifest.bornAt,
       )
     }
     if (input.cohortPeerProspectiveSeries !== undefined && input.cohortPeerSelectorEValues !== undefined) {
@@ -1005,6 +1213,7 @@ export const evaluateRecursiveCandidate = (input: {
     const manifestHash = yield* hashCandidateBirthManifest(input.manifest)
     const logGrowth = yield* computeMatrixLogGrowthAndCapacity({
       candidateReturns: input.candidateReturns,
+      ...(input.candidateDailyTurnover === undefined ? {} : { candidateDailyTurnover: input.candidateDailyTurnover }),
       incumbentSleeveReturns: input.incumbentSleeveReturns,
       incumbentPortfolioReturns: input.incumbentPortfolioReturns,
       oneWaySlippageBps: input.manifest.oneWaySlippageBps,
@@ -1013,14 +1222,21 @@ export const evaluateRecursiveCandidate = (input: {
       referenceAdvUsd: input.manifest.referenceAdvUsd,
     })
 
-    // Consistently apply modeled per-period execution cost BEFORE evaluating CPCV/PBO and DSR/HAC Sharpe gates
-    const modeledPeriodCost =
-      (input.manifest.oneWaySlippageBps +
-        input.manifest.impactCoeffBps *
-          Math.sqrt(Math.max(0, input.manifest.targetAumUsd / input.manifest.referenceAdvUsd))) /
-      10_000
-    const netCandidateReturns = input.candidateReturns.map((r) => r - modeledPeriodCost)
-    const netFamilyReturnMatrix = input.familyReturnMatrix.map((row) => row.map((r) => r - modeledPeriodCost))
+    // Consistently apply modeled per-session execution cost BEFORE evaluating CPCV/PBO and DSR/HAC Sharpe gates
+    const linearSlip = input.manifest.oneWaySlippageBps / 10_000
+    const impactCoeff = input.manifest.impactCoeffBps / 10_000
+    const participationSqrt = Math.sqrt(Math.max(0, input.manifest.targetAumUsd / input.manifest.referenceAdvUsd))
+    const netCandidateReturns = input.candidateReturns.map((r, t) => {
+      const tau = input.candidateDailyTurnover !== undefined ? (input.candidateDailyTurnover[t] ?? 0) : 1
+      return r - computeBarExecutionCost(linearSlip, impactCoeff, participationSqrt, tau)
+    })
+    const netFamilyReturnMatrix = input.familyReturnMatrix.map((row, armIdx) => {
+      const armTurnover = input.familyDailyTurnoverMatrix?.[armIdx]
+      return row.map((r, t) => {
+        const tau = armTurnover !== undefined ? (armTurnover[t] ?? 0) : 1
+        return r - computeBarExecutionCost(linearSlip, impactCoeff, participationSqrt, tau)
+      })
+    })
     const cpcvPbo = yield* computeCpcvPbo({ candidateReturnMatrix: netFamilyReturnMatrix, ...input.cpcvDesign })
 
     // Derive cross-trial Sharpe variance from the evaluated net family when not explicitly supplied
@@ -1034,44 +1250,44 @@ export const evaluateRecursiveCandidate = (input: {
     })
 
     const rejectionReasons: string[] = []
-    if (cpcvPbo.pbo > thresholds.maxPbo || cpcvPbo.medianOosSharpe < thresholds.minMedianOosSharpe) {
+    const cpcvPboPassed = !(cpcvPbo.pbo > thresholds.maxPbo || cpcvPbo.medianOosSharpe < thresholds.minMedianOosSharpe)
+    if (!cpcvPboPassed) {
       rejectionReasons.push(
         `CPCV/PBO failed (pbo=${cpcvPbo.pbo.toFixed(3)}, medianOosSharpe=${cpcvPbo.medianOosSharpe.toFixed(4)})`,
       )
     }
-    if (
-      dsr.dsrProbability < thresholds.minDsrProbability ||
-      dsr.hacDeflatedProbability < thresholds.minHacDsrProbability
-    ) {
+    const dsrPassed = !(
+      dsr.dsrProbability < thresholds.minDsrProbability || dsr.hacDeflatedProbability < thresholds.minHacDsrProbability
+    )
+    if (!dsrPassed) {
       rejectionReasons.push(
         `DSR/HAC failed (dsr=${dsr.dsrProbability.toFixed(3)}, hacDsr=${dsr.hacDeflatedProbability.toFixed(3)}, trials=${dsr.totalTrialsEvaluated})`,
       )
     }
 
-    const overfitRejected = rejectionReasons.length > 0
+    const overfitRejected = !cpcvPboPassed || !dsrPassed
 
-    let negativeLogGrowthRejected = false
-    if (logGrowth.incrementalLogGrowthMean < thresholds.minIncrementalLogGrowth) {
-      negativeLogGrowthRejected = true
+    const incrementalLogGrowthPassed = logGrowth.incrementalLogGrowthMean >= thresholds.minIncrementalLogGrowth
+    const negativeLogGrowthRejected = !incrementalLogGrowthPassed
+    if (negativeLogGrowthRejected) {
       rejectionReasons.push(
         `Incremental log-growth below hurdle (${logGrowth.incrementalLogGrowthMean.toFixed(6)} < ${thresholds.minIncrementalLogGrowth})`,
       )
     }
 
-    let redundantRejected = false
-    if (logGrowth.matrixDeltaLogGrowth < thresholds.minMatrixDeltaLogGrowth || !logGrowth.scalarOrthogonalityPassed) {
-      redundantRejected = true
+    const marginalOrthogonalityPassed =
+      logGrowth.matrixDeltaLogGrowth >= thresholds.minMatrixDeltaLogGrowth && logGrowth.scalarOrthogonalityPassed
+    const redundantRejected = !marginalOrthogonalityPassed
+    if (redundantRejected) {
       rejectionReasons.push(
         `Insufficient marginal portfolio log-growth (deltaG=${logGrowth.matrixDeltaLogGrowth.toExponential(2)}, ortho=${String(logGrowth.scalarOrthogonalityPassed)})`,
       )
     }
 
-    let capacityRejected = false
-    if (
-      logGrowth.netExpectedReturnAtTargetAum <= 0 ||
-      input.manifest.targetAumUsd >= logGrowth.estimatedCapacityCeilingUsd
-    ) {
-      capacityRejected = true
+    const capacityPassed =
+      logGrowth.netExpectedReturnAtTargetAum > 0 && input.manifest.targetAumUsd < logGrowth.estimatedCapacityCeilingUsd
+    const capacityRejected = !capacityPassed
+    if (capacityRejected) {
       rejectionReasons.push(
         `Capacity exhausted at targetAumUsd=${input.manifest.targetAumUsd} (ceiling=${Math.round(logGrowth.estimatedCapacityCeilingUsd)})`,
       )
@@ -1169,6 +1385,16 @@ export const evaluateRecursiveCandidate = (input: {
       verdict,
       grantsLiveCapitalAuthority: false,
       ...(retrospectiveOnly ? { retrospectiveOnly: true } : {}),
+      gates: {
+        cpcvPboPassed,
+        dsrPassed,
+        incrementalLogGrowthPassed,
+        marginalOrthogonalityPassed,
+        capacityPassed,
+        prospectiveEvaluated: prospectiveSeries !== undefined && prospectiveSeries.length > 0,
+        prospectivePromoted,
+        prospectiveDecayed,
+      },
       cpcvPbo,
       dsr,
       logGrowth,

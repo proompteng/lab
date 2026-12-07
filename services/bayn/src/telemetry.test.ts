@@ -27,6 +27,8 @@ import {
   decodeOtlpMetricsEndpoint,
   makeMetricsRuntimeLayer,
   makeTelemetryRuntimeLayer,
+  ObservedStageOutcome,
+  observedStageOutcomeAttribute,
   telemetryRuntimeConfig,
   withObservedSpan,
   withObservedStage,
@@ -112,6 +114,13 @@ describe('Bayn telemetry', () => {
       expect(spans[0]?.attributes.get('bayn.native_wall.clock')).toBe('effect.Clock.currentTimeMillis')
       expect(spans[0]?.attributes.get('bayn.native_wall.started_at')).toBe('1970-01-01T00:00:00.000Z')
       expect(spans[0]?.attributes.get('bayn.native_wall.finished_at')).toBe('1970-01-01T00:00:00.025Z')
+      const expectedOutcome =
+        outcome === 'success'
+          ? ObservedStageOutcome.Succeeded
+          : outcome === 'interruption'
+            ? ObservedStageOutcome.Interrupted
+            : ObservedStageOutcome.Failed
+      expect(spans[0]?.attributes.get(observedStageOutcomeAttribute)).toBe(expectedOutcome)
     },
   )
 
@@ -276,6 +285,8 @@ describe('Bayn telemetry', () => {
             OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: ' http://mimir/otlp/v1/metrics ',
             NODE_ENV: ' production ',
             POD_NAMESPACE: ' bayn ',
+            POD_NAME: ' bayn-test-0 ',
+            POD_UID: ' 30593454-a2df-4b21-a94b-f97d0b89305b ',
             HOSTNAME: ' bayn-test-0 ',
           }),
         ),
@@ -289,6 +300,8 @@ describe('Bayn telemetry', () => {
       metricsEndpoint: 'http://mimir/otlp/v1/metrics',
       environment: 'production',
       namespace: 'bayn',
+      podName: 'bayn-test-0',
+      podUid: '30593454-a2df-4b21-a94b-f97d0b89305b',
       instanceId: 'bayn-test-0',
     })
   })
@@ -436,12 +449,15 @@ describe('Bayn telemetry', () => {
       endpoint: `http://127.0.0.1:${address.port}/v1/traces`,
       serviceName: 'bayn-telemetry-test',
       serviceVersion: 'test-version',
+      namespace: 'bayn-test-namespace',
+      podName: 'bayn-telemetry-test-0',
+      podUid: '30593454-a2df-4b21-a94b-f97d0b89305b',
     })
 
     try {
       await Effect.runPromise(
         Effect.void.pipe(
-          withObservedSpan('bayn.test.export'),
+          withObservedStage('bayn.test.export'),
           Effect.provide(tracer),
           Effect.provideService(Console.Console, testConsole),
         ),
@@ -451,6 +467,18 @@ describe('Bayn telemetry', () => {
       expect(request.body.byteLength).toBeGreaterThan(0)
       expect(Buffer.from(request.body).includes(Buffer.from('bayn-telemetry-test'))).toBe(true)
       expect(Buffer.from(request.body).includes(Buffer.from('bayn.test.export'))).toBe(true)
+      for (const attribute of [
+        'k8s.namespace.name',
+        'bayn-test-namespace',
+        'k8s.pod.name',
+        'bayn-telemetry-test-0',
+        'k8s.pod.uid',
+        '30593454-a2df-4b21-a94b-f97d0b89305b',
+      ]) {
+        expect(Buffer.from(request.body).includes(Buffer.from(attribute)), attribute).toBe(true)
+      }
+      expect(Buffer.from(request.body).includes(Buffer.from(observedStageOutcomeAttribute))).toBe(true)
+      expect(Buffer.from(request.body).includes(Buffer.from(ObservedStageOutcome.Succeeded))).toBe(true)
       expect(output).toHaveLength(0)
       expect(errors).toHaveLength(0)
     } finally {

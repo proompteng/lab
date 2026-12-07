@@ -13,7 +13,7 @@ import {
 import { getNodeAutoInstrumentations } from '@proompteng/otel/auto-instrumentations-node'
 import { OTLPMetricExporter } from '@proompteng/otel/exporter-metrics-otlp-http'
 import { OTLPTraceExporter } from '@proompteng/otel/exporter-trace-otlp-http'
-import { Resource } from '@proompteng/otel/resources'
+import { kubernetesPodAttributes, Resource } from '@proompteng/otel/resources'
 import { PeriodicExportingMetricReader } from '@proompteng/otel/sdk-metrics'
 import { NodeSDK } from '@proompteng/otel/sdk-node'
 import {
@@ -210,6 +210,9 @@ const initializeSdk = () => {
       [SEMRESATTRS_SERVICE_NAME]: serviceName,
       [SEMRESATTRS_SERVICE_NAMESPACE]: serviceNamespace,
       [SEMRESATTRS_SERVICE_INSTANCE_ID]: serviceInstanceId,
+      ...(process.env.POD_UID
+        ? kubernetesPodAttributes({ namespace: serviceNamespace, name: serviceInstanceId, uid: process.env.POD_UID })
+        : {}),
     }),
   )
 

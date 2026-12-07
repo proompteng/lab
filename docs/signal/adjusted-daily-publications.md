@@ -53,6 +53,10 @@ V1 manifest retained for rollback. It cannot create, alter, truncate, drop, or a
 Schema creation is an additive GitOps migration using the existing administrative identity. Bayn has only explicit
 `SELECT` grants on the legacy and current read paths and cannot mutate Signal data.
 
+The publisher reads its Alpaca key pair from `torghut/signal-publisher-alpaca`, sealed for that Secret from the
+`bayn-macro-canary` Paper account. When rotating this pair, verify the Paper account identity, calendar access, and
+delayed SIP historical bars before updating the SealedSecret.
+
 ## Operator invocation
 
 Run a historical publication only through a reviewed one-off GitOps Job using

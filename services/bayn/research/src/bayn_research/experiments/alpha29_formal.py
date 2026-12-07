@@ -26,6 +26,7 @@ from bayn_research.experiments.alpha29_statarb import (
     Study,
     check_calendar,
 )
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_revision, committed_study_bytes
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.experiments.run_alpha29 import SOURCES, equity_panel
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
@@ -33,7 +34,7 @@ from bayn_research.playground.evaluate import BORROW, COSTS, EMBARGO, PURGE
 from bayn_research.validation.cpcv import ANNUAL_SESSIONS
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
-REGISTRY = ROOT / "experiments" / "alpha29-retrospective-cohort.json"
+REGISTRY = EXPERIMENTS_DIR / "studies" / "alpha29" / "cohort.json"
 INCUMBENTS = ("B0", "Macro V3")
 SCALE = 1_000_000
 
@@ -268,10 +269,9 @@ def run(pack_path: Path, evaluation: Path, output: Path) -> dict:
         if hashlib.sha256(committed_source).hexdigest() != digest:
             raise ValueError(f"strategy source changed after canonical evaluation: {rel}")
     strategy_sha = hashlib.sha256(canonical_json_dumps(strategy_binding).encode()).hexdigest()
-    reg_path = REGISTRY.relative_to(ROOT.parents[2])
-    committed = subprocess.check_output(["git", "show", f"{canonical['git_commit']}:{reg_path}"], cwd=ROOT)
+    committed = committed_study_bytes(archived_revision(), REGISTRY, cwd=ROOT)
     if committed != REGISTRY.read_bytes():
-        raise ValueError("formal replay must use the same committed registry as the canonical evaluation")
+        raise ValueError("formal replay requires the pinned ALPHA-29 cohort registration")
     record = json.loads(committed)["records"][0]
     discovery = {
         "manifest": _manifest(pack.sha256, strategy_sha, record),

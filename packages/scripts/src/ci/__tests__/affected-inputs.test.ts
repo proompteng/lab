@@ -1189,6 +1189,8 @@ test('Bayn publication still watches runtime rather than test or offline inputs'
     'services/bayn/formal/Bayn/Reliability.lean',
     'services/bayn/formal/tla/Controller.tla',
     'services/bayn/formal/conformance/economics.test.ts',
+    'services/bayn/research/experiments/ledger.jsonl',
+    'services/bayn/research/experiments/studies/alpha77/evidence-index.json',
     'services/bayn/README.md',
     'services/bayn/tools/macro-canary-runner/README.md',
     'services/bayn/tools/benchmarks/benchmark-forward-performance.md',

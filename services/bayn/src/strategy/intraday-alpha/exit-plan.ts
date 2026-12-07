@@ -10,6 +10,7 @@ import { instrumentMarket, MarketKind } from '../../instruments'
 import { JevContractError } from '../../jev/contract'
 import { jevExitLimitValue } from '../../jev/liquidation-economics'
 import type { reproduceJevCandidateObservation } from '../../jev/observation'
+import { compareIntradayInstants } from '../../market-data/intraday/time'
 import type { IntradayAlphaTrailingBaseline } from '../../market-data/intraday/trailing-baseline'
 import { shortCoverCostMicros } from '../../jev/short-entry'
 import { quantityScale } from '../../quantity'
@@ -276,7 +277,9 @@ export const makeIntradayAlphaFundedExitPlan = (input: {
     if (isPureEtfPolicy(policy)) {
       const baseline = observation.trailingBaseline?.symbols[symbol]
       const open = observation.snapshot.bars.find(
-        (bar) => bar.symbol === symbol && bar.eventAt === observation.snapshot.manifest.rangeStartAt,
+        (bar) =>
+          bar.symbol === symbol &&
+          compareIntradayInstants(bar.eventAt, observation.snapshot.manifest.rangeStartAt) === 0,
       )
       if (baseline?.avgSwingByCheckpoint === undefined || open === undefined || leg.atr14Ratio === undefined)
         return yield* Result.fail(

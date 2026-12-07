@@ -30,7 +30,7 @@ import {
 } from '../system-assessment/fixtures.test-support'
 import { bindLatencyStressSources } from '../system-assessment/latency-report'
 import { reproduceReplaySessionEconomics } from '../system-assessment/latency-economics'
-import { backtestBrokerEvidenceConfig, prepareBacktest } from './backtest'
+import { BacktestIssue, backtestBrokerEvidenceConfig, prepareBacktest } from './backtest'
 import { ReplayBrokerCheckpointSchema } from './broker-checkpoint'
 import { ReplayInferenceCallSchema } from './inference-timing'
 import { NativeReplayPolicySchema } from './native-policy'
@@ -204,12 +204,10 @@ const main = Effect.gen(function* () {
     )(new TextDecoder().decode(reportBytes)).pipe(withLatencyCliPhase('report-validation'))
     const executableHash = sha256(yield* fs.readFile(executablePath))
     assert.equal(report.executableSha256, executableHash)
-    assert.equal(
-      report.completion,
-      trading ? 'COMPLETE' : 'INCOMPLETE',
-      JSON.stringify({ issues: report.issues, sessions: report.sessions }),
-    )
+    assert.equal(report.completion, 'INCOMPLETE', JSON.stringify({ issues: report.issues, sessions: report.sessions }))
     if (trading) {
+      assert.deepEqual(report.issues, [BacktestIssue.MissingEquityStopEvidence])
+      assert.ok(report.sessions.every((session) => session.issues.includes(BacktestIssue.MissingEquityStopEvidence)))
       yield* Effect.gen(function* () {
         assert.deepEqual(report.brokerCheckpoint.state.ledger.positions, [])
         const identities = yield* Schema.decodeUnknownEffect(
@@ -498,9 +496,13 @@ const main = Effect.gen(function* () {
         artifacts,
         sources,
       )
-      assert.equal(Result.isFailure(relabeledResult), !trading)
-      if (Result.isFailure(relabeledResult))
-        assert.match(String(relabeledResult.failure.cause), /Latency report hides an incomplete registered session/)
+      assert.ok(Result.isFailure(relabeledResult))
+      assert.match(
+        String(relabeledResult.failure.cause),
+        trading
+          ? /Latency report contradicts its retained equity stop evidence/
+          : /Latency report hides an incomplete registered session/,
+      )
       artifacts.set(descriptor.reportFileHash, new TextEncoder().encode('{}'))
       assert.ok(Result.isFailure(bindLatencyStressSources([descriptor], registration, cut, artifacts, sources)))
     }).pipe(withLatencyCliPhase('tamper-validation'))

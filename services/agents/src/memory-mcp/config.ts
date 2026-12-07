@@ -4,6 +4,7 @@ export const MEMORY_MCP_TOKEN_PATH = `${MEMORY_MCP_MOUNT_PATH}/token`
 export const MEMORY_MCP_GATEWAY = 'agents-memory-mcp-gateway'
 export const MEMORY_MCP_SERVER = 'agents_memory'
 export const MEMORY_MCP_BRIDGE = '/usr/local/bin/agents-memory-mcp-bridge'
+export const MEMORY_ACCESS_ANNOTATION = 'agents.proompteng.ai/memory-access'
 
 export const baynResearchWriterDatabaseUrl = (value: string | undefined) => {
   const input = value?.trim()

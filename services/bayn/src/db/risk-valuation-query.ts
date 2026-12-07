@@ -11,9 +11,22 @@ export const firstSessionEquityQuery = (sql: PgClient.PgClient, accountId: strin
   LIMIT 1
 `
 
-export const peakEquityQuery = (sql: PgClient.PgClient, accountId: string, observedAt: string) => sql`
-  SELECT max(valuation.equity_micros)::text AS equity_micros
-  FROM valuations AS valuation
-  WHERE valuation.account_id = ${accountId}
-    AND valuation.as_of <= ${observedAt}::timestamptz
-`
+export const peakEquityQuery = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  observedAt: string,
+  replayOpeningPeakMicros?: string,
+) => {
+  const recorded = sql`
+    SELECT max(valuation.equity_micros) AS equity_micros
+    FROM valuations AS valuation
+    WHERE valuation.account_id = ${accountId}
+      AND valuation.as_of <= ${observedAt}::timestamptz
+  `
+  return sql`
+    SELECT CASE WHEN recorded.equity_micros IS NOT NULL
+      THEN greatest(recorded.equity_micros, ${replayOpeningPeakMicros ?? null}::numeric)::text
+    END AS equity_micros
+    FROM (${recorded}) AS recorded
+  `
+}

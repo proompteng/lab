@@ -14,6 +14,7 @@ const concurrency = {
   perNamespace: 10,
   perAgent: 10,
   cluster: 10,
+  uncappedNamespaces: new Set<string>(),
   repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map<string, number>() },
 }
 

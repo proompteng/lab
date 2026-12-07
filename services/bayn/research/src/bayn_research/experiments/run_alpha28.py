@@ -20,6 +20,7 @@ import numpy as np
 import torch
 
 from bayn_research.data.alpha28 import CANONICAL_DEV_CUTOFF, MAX_TENSOR_BYTES, Panel, file_sha, load_panel
+from bayn_research.experiments.layout import archived_revision, committed_study_bytes
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.models import alpha28_xbrl_payout_gpu as model
 from bayn_research.playground import evaluate as canonical
@@ -365,7 +366,7 @@ def _formal_input(panel: Panel, checkpoint: dict, tape: OpeningReplay, aim: mode
         "risk_increasing_fills": len(adv),
         "reference_adv_usd": float(adv.min()),
     }
-    registry = json.loads(_git("show", f"HEAD:{COHORT_REGISTRY.relative_to(REPOSITORY)}"))
+    registry = json.loads(committed_study_bytes(archived_revision(), COHORT_REGISTRY))
     (record,) = registry["records"]
     born_at = datetime.fromisoformat(_git("show", "-s", "--format=%cI", commit)).isoformat(timespec="milliseconds")
     born_at = born_at.replace("+00:00", "Z")

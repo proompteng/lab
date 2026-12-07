@@ -68,9 +68,9 @@ test('regular-session acquisition uses broker hours instead of the extended data
       const captured = yield* backfillAlpacaHistory(historyFixtureRequest, directory)
       const dataset = yield* readHistoricalDataset(directory, captured.datasetId)
       expect(dataset.sessions[0]).toEqual({
-        date: '2026-09-10',
-        openAt: '2026-09-10T13:30:00.000Z',
-        closeAt: '2026-09-10T14:05:00.000Z',
+        date: '2023-09-07',
+        openAt: '2023-09-07T13:30:00.000Z',
+        closeAt: '2023-09-07T14:05:00.000Z',
       })
       expect(captured.records).toBe(420)
       for (const kind of ['bars', 'quotes', 'trades']) {
@@ -114,8 +114,9 @@ featureTest(
           {
             schemaVersion: 'bayn.alpaca-history-export.v1',
             datasetId: captured.datasetId,
-            sessionDates: ['2026-09-10', '2026-09-11'],
+            sessionDates: historyFixtureRequest.executionSessions,
             universe,
+            legacyQuoteLotSizes: { AAPL: 100, SPY: 100 },
             rawDeliveryDelayMs: 1,
             barFinalizationDelayMs: 10,
             featureProcessingDelayMs: 5,
@@ -143,9 +144,10 @@ featureTest(
         )
         expect(manifest.transport).toBe('alpaca-rest')
         expect(receipt.value).toMatchObject({
-          schemaVersion: 'bayn.alpaca-rest-replay-receipt.v3',
+          schemaVersion: 'bayn.alpaca-rest-replay-receipt.v4',
           acquiredSymbols: ['AAPL', 'SPY'],
           unacquiredSymbols: ['AMD'],
+          legacyQuoteLotSizes: { AAPL: 100, SPY: 100 },
         })
         const receiptText = yield* fs.readFileString(`${output}/source-receipt.json`)
         const hiddenMissing = receiptText.replace('"unacquiredSymbols":["AMD"]', '"unacquiredSymbols":[]')
@@ -158,6 +160,10 @@ featureTest(
         const source = yield* openBacktestSource(`${output}/arrivals.ndjson.gz`, manifest, '2'.repeat(64), receipt)
         yield* source.finish
         const cursor = yield* source.cursor
+        expect(cursor.projection.quoteHistory.get('AAPL')?.at(-1)?.value).toMatchObject({
+          bidSize: 1000,
+          askSize: 2000,
+        })
         expect(manifest.regeneratedTechnicalFeaturesRecordedAtMs).toBe(manifest.regeneratedFeaturesRecordedAtMs)
         expect(cursor.projection.technicalRejections).toHaveLength(0)
         for (const symbol of ['AAPL', 'SPY']) {
@@ -200,7 +206,7 @@ storeTest(
       const start = Date.parse(url.searchParams.get('start') ?? '')
       const end = Date.parse(url.searchParams.get('end') ?? '')
       const pageQuotes = Array.from({ length: page === 25 ? 3 : 10_000 }, (_, index) => ({
-        t: new Date(Date.parse('2026-09-11T13:30:00Z') + page * 10_000 + index).toISOString(),
+        t: new Date(Date.parse(`${historyFixtureRequest.endDate}T13:30:00Z`) + page * 10_000 + index).toISOString(),
         bp: 100,
         bs: 10,
         ap: 100.1,
@@ -231,7 +237,7 @@ storeTest(
         const fs = yield* FileSystem.FileSystem
         const directory = yield* fs.makeTempDirectoryScoped()
         const captured = yield* backfillAlpacaHistory(
-          { ...historyFixtureRequest, symbols: ['SPY'], executionSessions: ['2026-09-11'] },
+          { ...historyFixtureRequest, symbols: ['SPY'], executionSessions: [historyFixtureRequest.endDate] },
           directory,
         )
         yield* publishHistoricalDataset(directory, captured.datasetId)

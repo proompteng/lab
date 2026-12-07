@@ -1,6 +1,6 @@
 import { ExportResultCode } from '@proompteng/otel/core'
 import { OTLPTraceExporter } from '@proompteng/otel/exporter-trace-otlp-http'
-import { Resource } from '@proompteng/otel/resources'
+import { kubernetesPodAttributes, Resource } from '@proompteng/otel/resources'
 import { type Span, type SpanData, SpanStatusCode, type Tracer, TracerProvider } from '@proompteng/otel/sdk-trace'
 
 import type { RunnerTelemetry } from '../runner-telemetry'
@@ -33,7 +33,7 @@ export const startTrajectoryTrace = (tracer: Tracer, run: TrajectoryRun, startTi
   const attributes = {
     'agent.run.name': run.name,
     'agent.provider': run.provider,
-    ...(run.namespace ? { 'k8s.namespace.name': run.namespace } : {}),
+    ...(run.namespace ? { 'agent.run.namespace': run.namespace } : {}),
     ...(run.uid ? { 'agent.run.uid': run.uid } : {}),
   }
   const root = tracer.startSpan('agent.run.start', { startTime, attributes })
@@ -114,7 +114,14 @@ export const createTrajectoryTracing = (env: NodeJS.ProcessEnv, warn: (message: 
     logErrors: false,
   })
   const provider = new TracerProvider({
-    resource: new Resource({ 'service.name': env.OTEL_SERVICE_NAME?.trim() || 'agents-codex-runner' }),
+    resource: new Resource({
+      'service.name': env.OTEL_SERVICE_NAME?.trim() || 'agents-codex-runner',
+      ...kubernetesPodAttributes({
+        namespace: env.AGENTS_POD_NAMESPACE,
+        name: env.AGENTS_POD_NAME,
+        uid: env.AGENTS_POD_UID,
+      }),
+    }),
   })
   const queue: SpanData[] = []
   const exportedRoots = new Set<string>()
