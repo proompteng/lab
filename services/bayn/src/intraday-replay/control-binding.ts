@@ -12,7 +12,13 @@ import { Sha256Schema, UnsignedMicrosSchema, strictParseOptions } from '../schem
 import { accountTradingDate } from '../time'
 import { BacktestInputV11Schema as BacktestInputSchema } from './backtest'
 import { ControlStudyFailure } from './control-portfolio'
-import { ControlEntryMode, ControlManagementMode, ControlStudyInputSchema, prepareControlStudy } from './control-study'
+import {
+  ControlEntryMode,
+  ControlManagementMode,
+  ControlStudyInputSchema,
+  mechanicalReplaySourceCheck,
+  prepareControlStudy,
+} from './control-study'
 import { NativeArrivalExportManifestSchema } from './native-arrival-export'
 import { validateBacktestSourceManifest, type BacktestSourceReceipt } from './source'
 
@@ -38,7 +44,7 @@ export const ControlStudyPlanSchema = Schema.Struct({
     ...controlTemplateFields,
     entry: Schema.Literal(ControlEntryMode.Deterministic),
     management: Schema.Literal(ControlManagementMode.Mechanical),
-    backtest: Schema.Struct(backtestTemplateFields),
+    backtest: Schema.Struct(backtestTemplateFields).check(mechanicalReplaySourceCheck),
   }),
 })
 

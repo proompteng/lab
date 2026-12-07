@@ -9,7 +9,7 @@ import { currentEquityMarketProfile as equityMarketProfile } from '../jev/market
 import { exchangeSessions } from '../market-hours'
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
-import { Clock, Effect, FileSystem, Layer, Result } from 'effect'
+import { Clock, Effect, FileSystem, Layer, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 import fc from 'fast-check'
 
@@ -26,6 +26,7 @@ import { ControlInputCoverage, runControlPreflight } from './control-preflight'
 import {
   ControlManagementMode,
   ControlEntryMode,
+  ControlStudyInputSchema,
   controlStudyDefinition,
   runControlSession,
   runControlStudy,
@@ -772,6 +773,21 @@ test('net control comparisons require a priced data allocation', () => {
       ),
     ),
   ).toBe(true)
+})
+
+test('mechanical control studies reject an execution tape they cannot consume', () => {
+  const { input, receipt } = frozenControlFixture()
+  const withTape = {
+    ...input,
+    backtest: {
+      ...input.backtest,
+      equityExecutionTape: { sha256: 'a'.repeat(64), ...input.backtest.interval },
+    },
+  }
+
+  expect(Result.isFailure(prepareControlStudy(withTape, receipt))).toBe(true)
+  const decodeCommandInput = Schema.decodeUnknownResult(Schema.fromJsonString(ControlStudyInputSchema))
+  expect(Result.isFailure(decodeCommandInput(JSON.stringify(withTape)))).toBe(true)
 })
 
 test('a frozen control input cannot silently inherit the live risk default', () => {

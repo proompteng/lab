@@ -2366,10 +2366,12 @@ no production registration, qualification or capital authority.
 The sole development contract is `bayn.control-study-input.v10`, with explicit `entry`, `management`,
 `turnoverPolicy`, `costObjective`, `riskEnvironment` and `openingPeakEquityMicros`. The optional `riskPolicy` pins
 approved native policy material; opening capture resolves the request's hash and binding carries that policy into replay.
-Preparation validates the native policy before rebinding only its account ID to the simulation account, so historical v4
-mandates retain their limits. Without an explicit policy, the risk environment selects the current native live or sandbox
-profile instead of silently defaulting to live limits for a PAPER comparison. It retains the deterministic
-controls, optional frozen residual-shock candidate and Ridge pair.
+Preparation validates the native policy before rebinding its account ID to the simulation account. With
+`backtest.retainedOpeningRisk`, the study uses that historical Paper policy and requires the opening peak and any
+explicit policy to match. When neither policy is pinned, `riskEnvironment` selects the current native profile.
+The study retains the deterministic controls, optional frozen residual-shock candidate and Ridge pair.
+The mechanical controls and Ridge training price executions from their bound market source and reject
+`backtest.equityExecutionTape`.
 Older development input versions are rejected. See [control portfolios](../../docs/bayn/control-portfolios.md).
 
 `entry: "JEV"` adds a native Jev entry portfolio beside deterministic controls and requires mechanical exits and
@@ -2519,6 +2521,8 @@ All fills, stop elections, and other outcomes retain their individual receipts. 
 availability at millisecond resolution. The CLI streams and verifies the complete tape before replay. It retains
 compact event and quote indexes in memory for execution and checkpoint verification. Broker liquidity and
 partial-fill assumptions remain part of the experiment. Registered latency assessments use their sealed source.
+If an equity stop becomes active without a verified SIP tape, the replay retains its modeled fills for diagnosis
+and marks its economics incomplete.
 
 The provider uses an independent live clock. Replay retains original provider requests, responses and timestamps
 in `inference-calls.ndjson` before advancing market and database time. Each call identifies its provider stage

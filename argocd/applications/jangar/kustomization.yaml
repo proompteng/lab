@@ -17,6 +17,7 @@ resources:
   - ingressroute-openwebui-k8s-private.yaml
   - postgres-upgrade-final-backup.yaml
   - postgres-cluster.yaml
+  - jangar-audit-ro-db-sealedsecret.yaml
   - auto-ontology-db-networkpolicy.yaml
   - postgres-scheduled-backup.yaml
   - openwebui-redis.yaml
@@ -43,5 +44,5 @@ images:
     newTag: v0.13.5
     digest: sha256:e0dc5a8bf5c71cadf339d1e7b9408b357da75fb2854f82cad57a1609fadf2a22
   - name: registry.ide-newton.ts.net/lab/jangar
-    newTag: kargo-sha-98b9051298d425667739ab648d5c6d0edf3e4c8b-run-47117850258
-    digest: sha256:bb23b9e2fec5dfdecec4822a64dbb3ebb5519e8bb60c3aead7c8e78f12ad1123
+    newTag: kargo-sha-fb25dc000fb0967b392ce4adf42b412c65232e2e-run-47722996248
+    digest: sha256:cd265aa9f763a26cd9a5875f09f9e46a3c2b30aa869cf1f6474ab70f581eef01

@@ -113,6 +113,62 @@ const exposedTools = [
 ]
 
 describe('Auto Ontology Streamable HTTP gateway', () => {
+  it('reports only linked cross-service spans from a Tempo trace', async () => {
+    const { client, transport, query } = fixture({}, 'codex-triage')
+    const resource = (service: string, namespace: string, spans: { spanId: string; parentSpanId?: string }[]) => ({
+      resource: {
+        attributes: [
+          { key: 'service.name', value: { stringValue: service } },
+          { key: 'k8s.namespace.name', value: { stringValue: namespace } },
+        ],
+      },
+      scopeSpans: [{ spans }],
+    })
+    const trace = {
+      resourceSpans: [
+        resource('tengri', 'tengri', [
+          { spanId: 'root' },
+          { spanId: 'local', parentSpanId: 'root' },
+          { spanId: 'conflict' },
+        ]),
+        resource('ofz', 'ofz', [
+          { spanId: 'remote', parentSpanId: 'local' },
+          { spanId: 'remote', parentSpanId: 'local' },
+          { spanId: 'remote2', parentSpanId: 'root' },
+          { spanId: 'unlinked', parentSpanId: 'absent' },
+          { spanId: 'ambiguous', parentSpanId: 'conflict' },
+        ]),
+        resource('another-service', 'other', [{ spanId: 'conflict' }]),
+      ],
+    }
+    query.mockResolvedValueOnce(Response.json({ trace }))
+    await client.connect(transport)
+    try {
+      const result = await client.callTool(
+        {
+          name: 'get_trace',
+          arguments: { trace_id: 'ab'.repeat(16), start: '2026-12-03T00:00:00Z', end: '2026-12-03T00:10:00Z' },
+        },
+        CallToolResultSchema,
+      )
+      expect(result.structuredContent).toMatchObject({
+        result: { trace },
+        observed_service_dependencies: {
+          links: [
+            {
+              source: { name: 'tengri', namespace: 'tengri' },
+              target: { name: 'ofz', namespace: 'ofz' },
+              linked_spans: 2,
+            },
+          ],
+          truncated: false,
+        },
+      })
+    } finally {
+      await client.close()
+    }
+  })
+
   it('joins the catalog and LGTM in one MCP session for an authorized triage identity', async () => {
     const { client, transport, query } = fixture({}, 'codex-triage')
     const start = '2026-12-03T00:00:00.000Z'
