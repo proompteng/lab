@@ -16,6 +16,7 @@ import { Pool } from 'pg'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { memoryIdentityFixture } from '../memory-mcp/__tests__/identity'
+import { MEMORY_ACCESS_ANNOTATION } from '../memory-mcp/config'
 import { createMemoryMcpHandler } from '../memory-mcp/server'
 import {
   AgentsShellRunner,
@@ -497,7 +498,7 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
     },
   )
   it('authenticates the read/write compounding cycle against the same pgvector notes and save keys', async () => {
-    const { verify, rotate } = memoryIdentityFixture()
+    const { verify, rotate, job } = memoryIdentityFixture()
     const handler = createMemoryMcpHandler({ verify, store })
     const client = new Client({ name: 'memory-gateway-integration', version: '1' })
     let token = 'test-projected-token'
@@ -579,10 +580,23 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
       token = 'next-projected-token'
       const latest = await save({ content: 'MCTS candidate verification uses a pinned artifact and replay window.' })
       expect((await retire(corrected, latest)).structuredContent).toMatchObject({ replacementId: latest })
-      expect(
-        (await call('retrieve_memory', { query: 'MCTS candidate', namespace: input.namespace, tags: ['bayn'] }))
-          .structuredContent,
-      ).toMatchObject({ memories: [{ id: latest, commit: input.commit }] })
+      const search = () =>
+        call('retrieve_memory', { query: 'MCTS candidate', namespace: input.namespace, tags: ['bayn'] })
+      const lastAccessed = async () =>
+        (
+          await db
+            .selectFrom('memories.entries')
+            .select('last_accessed_at')
+            .where('id', '=', latest)
+            .executeTakeFirstOrThrow()
+        ).last_accessed_at
+      const annotation = { [MEMORY_ACCESS_ANNOTATION]: 'read-only' }
+      Object.assign(job.metadata, { annotations: annotation })
+      expect((await search()).structuredContent).toMatchObject({ memories: [{ id: latest, commit: input.commit }] })
+      expect(await lastAccessed()).toBeNull()
+      Object.assign(job.metadata, { annotations: {} })
+      expect((await search()).structuredContent).toMatchObject({ memories: [{ id: latest, commit: input.commit }] })
+      expect(await lastAccessed()).toEqual(expect.any(Date))
       const history = await call('memory_list', {
         namespace: input.namespace,
         tags: ['mcts'],
