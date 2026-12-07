@@ -9,7 +9,7 @@ import { planAccountingReceipt } from '../db/execution-store/decisions'
 import { AccountStatus, OrderSide, type AccountingReceipt, type Fill } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { checkProperty } from '../testing/property-test-support'
-import { compareOpeningCash, verifyAccountingReceipts } from './algebra'
+import { compareOpeningCash, makeAccountingReceiptVerifier } from './algebra'
 
 const accountId = 'partial-exit-account'
 const observedAt = '2026-10-19T03:13:58.921Z'
@@ -201,16 +201,14 @@ test('reconciles the actual SOL partial-exit weighted basis without changing pos
   const input = partialExit()
   expect(input.snapshot.positions[0]?.quantityAtoms).toBe('80330361857')
   expect(input.snapshot.positions[0]?.costBasisMicros).toBe('8470906452')
+  const verify = makeAccountingReceiptVerifier({ tigerBeetle: { clusterId: 1n, ledger: 1 } })
   const accounting = Result.getOrThrow(
-    verifyAccountingReceipts(
+    verify(
       input.transactions.map((transaction) => ({
         transaction,
         ledger: Result.getOrThrow(rebuildAccountingLedger(transaction, 1)),
       })),
       input.receipts,
-      {
-        tigerBeetle: { clusterId: 1n, ledger: 1 },
-      },
     ),
   )
   expect([...accounting.exactReceipts.values()].every(Boolean)).toBe(true)
