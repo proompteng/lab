@@ -45,6 +45,14 @@ upstream connection configuration supports SSL mode and root CA. See the
 [GlitchTip onboarding procedure](../../../docs/glitchtip/ontology/README.md) and
 [Jangar onboarding procedure](../../../docs/jangar/ontology/README.md).
 
+## Jangar and Torghut reader credentials
+
+The catalog connection for each reader uses `mounted-audit-reader` in its password field. The connector resolves that
+marker only for the two exact database endpoints and reads the corresponding key from the mounted
+`audit-reader-passwords` Secret. Auto Ontology's catalog stores the marker. The backend and ingestion workers mount
+the passwords read-only, while database workloads get their own Secret. Torghut's ClickHouse Secret carries only the
+SHA-256 digest. Reseal the matching server and client keys together when rotating a reader.
+
 ## PostgreSQL commit durability
 
 The single-instance catalog database uses [`synchronous_commit=off`](https://www.postgresql.org/docs/19/wal-async-commit.html)

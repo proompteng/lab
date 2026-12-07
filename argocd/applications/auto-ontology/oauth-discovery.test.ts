@@ -190,10 +190,10 @@ test('ingestion loads the corrected client from its own pinned image', () => {
 test.each([
   ['auto-ontology', 'backend', 'copy-sql-runtime', 'sql-runtime'],
   ['ingestion', 'ingestion', 'configure-nvidia-timeout', 'ingestion-client'],
-])('%s uses the patched PostgreSQL connector and standby public CAs', (deployment, container, init, volume) => {
+])('%s uses the patched connector, standby CAs and sealed audit credentials', (deployment, container, init, volume) => {
   const { spec } = resource<Workload & WithInitContainers>('Deployment', deployment).spec.template
   expect(spec.initContainers.find(({ name }) => name === init)?.args?.join('\n')).toContain(
-    '/config/postgres-standby-tls.py',
+    '/config/connection-factory.py',
   )
   const mount = spec.containers.find(({ name }) => name === container)?.volumeMounts
   expect(mount).toContainEqual({
@@ -212,4 +212,18 @@ test.each([
   expect(mount).toContainEqual({ name: 'jangar-ca', mountPath: '/etc/jangar-ca', readOnly: true })
   const config = resource<Resource & { data: Record<string, string> }>('ConfigMap', ca!)
   expect(config.data['ca.crt']).toMatch(/^-----BEGIN CERTIFICATE-----/)
+  expect(mount).toContainEqual({
+    name: 'audit-reader-passwords',
+    mountPath: '/etc/audit-reader-passwords',
+    readOnly: true,
+  })
+  expect(spec.volumes).toContainEqual({
+    name: 'audit-reader-passwords',
+    secret: { secretName: 'audit-reader-passwords' },
+  })
+  const sealed = resource<Resource & { spec: { encryptedData: Record<string, string> } }>(
+    'SealedSecret',
+    'audit-reader-passwords',
+  )
+  expect(Object.keys(sealed.spec.encryptedData).sort()).toEqual(['jangar', 'torghut'])
 })
