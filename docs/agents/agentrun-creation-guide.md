@@ -115,7 +115,7 @@ Notes:
 
 ## Run Antigravity With Personal Google AI
 
-Use Kubernetes mode for the owner-only `agy-ultra` Agent in `agents` after the session cutover described below. The
+Use Kubernetes mode for the owner-only `agy-ultra` Agent in `agents`. The
 shared `run google` command selects Google Cloud ADC. Submit directly to the personal Agent to use Antigravity sign-in.
 
 ```bash
@@ -137,17 +137,8 @@ For rollout acceptance, verify a new Job uses the `agy-ultra` workload service a
 prompt without Cloud ADC or a Gemini API key. Run two fresh Jobs concurrently and verify that each answers and can
 refresh an expired access token using its own home.
 
-### Move the personal session into `agents`
-
-Deploy the destination through the Agents release Stage and sync its committed revision. Check that the Ultra admission
-policies are active and have no expression warnings before installing a session there. Use server dry runs as the
-Agents service account to confirm it cannot submit an Ultra run or start a workload with the credential claim outside
-the approved controller Job path. Verify that ordinary AgentRuns are still accepted.
-
-Install the owner's existing `antigravity-oauth-token` into the destination `agy-ultra-shared-session` claim through
-the owner-controlled seed procedure above. Run the concurrent subscription canaries in `agents`, verify Colab and Auto
-Ontology identity, and close them. Then submit new work in `agents`. Existing `agents-ultra` runs finish where they started.
-Keep the source claim available until their artifacts are retained and the destination has passed the rollout checks.
+The retired `agents-ultra` namespace retains historical runs and protected session volumes. Admission rejects new runs
+there and directs submissions to `agents`.
 
 ## Create An AgentRun With A Codex Goal
 

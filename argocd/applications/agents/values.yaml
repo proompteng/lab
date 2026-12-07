@@ -41,11 +41,9 @@ autoOntologyMcpGateway:
 mcpAdditionalRunnerBindings:
   agents:
     agy-ultra: agy-ultra
-  agents-ultra:
-    agy-ultra: agy-ultra
 memoryMcpGateway:
   enabled: true
-  namespaces: [agents, synthesis, agents-ultra]
+  namespaces: [agents, synthesis]
   egress:
     - to:
         - podSelector:
@@ -396,12 +394,11 @@ controller:
   namespaces:
     - agents
     - synthesis
-    - agents-ultra
   concurrency:
     perNamespace: 112
     perAgent: 96
     cluster: 160
-    uncappedAgents: [agents/agy-ultra, agents-ultra/agy-ultra]
+    uncappedAgents: [agents/agy-ultra]
   queue:
     perNamespace: 400
     perRepo: 400
