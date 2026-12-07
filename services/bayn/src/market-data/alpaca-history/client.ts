@@ -325,7 +325,7 @@ const ensureQueryCache = (
     const expected = { schemaVersion: cacheSchemaVersion, queryHash, identity }
     if (!exists) {
       const serialized = yield* canonicalText(expected, 'historical query receipt')
-      yield* writeAtomic(fs, queryPath, serialized)
+      yield* writeAtomic(fs, queryPath, serialized).pipe(Effect.uninterruptible)
       return queryDirectory
     }
     const raw = yield* fs
@@ -524,7 +524,7 @@ export const makeAlpacaHistoricalClient = (
     if (key.length === 0 || secret.length === 0) {
       return yield* failure('invalid-credentials', 'historical Alpaca credentials are empty', false)
     }
-    const querySemaphores = new Map<string, Semaphore.Semaphore>()
+    const querySemaphores = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>()
     const recentRequests = yield* Ref.make<readonly number[]>([])
 
     const fetchPage = (
@@ -624,6 +624,23 @@ export const makeAlpacaHistoricalClient = (
       })
     }
 
+    // Hold the entry for both the writer and any duplicates waiting on it.
+    const withQueryPermit = <A, E, R>(queryHash: string, effect: Effect.Effect<A, E, R>) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const entry = querySemaphores.get(queryHash) ?? { semaphore: Semaphore.makeUnsafe(1), users: 0 }
+          entry.users += 1
+          querySemaphores.set(queryHash, entry)
+          return entry
+        }),
+        ({ semaphore }) => semaphore.withPermit(effect),
+        (entry) =>
+          Effect.sync(() => {
+            entry.users -= 1
+            if (entry.users === 0) querySemaphores.delete(queryHash)
+          }),
+      )
+
     const capture = (
       input: AlpacaHistoricalQuery,
     ): Effect.Effect<VendorHistoricalCapture, VendorHistoricalFailure, FileSystem.FileSystem> =>
@@ -633,13 +650,8 @@ export const makeAlpacaHistoricalClient = (
         const query = decodedQuery.success
         const identity = queryIdentity(query)
         const queryHash = yield* canonicalHash(identity, 'historical query identity')
-        let querySemaphore = querySemaphores.get(queryHash)
-        if (querySemaphore === undefined) {
-          querySemaphore = Semaphore.makeUnsafe(1)
-          querySemaphores.set(queryHash, querySemaphore)
-        }
-        // Identical queries share cache files. Independent query caches can use the shared API budget concurrently.
-        return yield* querySemaphore.withPermit(
+        return yield* withQueryPermit(
+          queryHash,
           Effect.gen(function* () {
             const fs = yield* FileSystem.FileSystem
             const queryDirectory = yield* ensureQueryCache(fs, query, queryHash, identity)
@@ -689,9 +701,12 @@ export const makeAlpacaHistoricalClient = (
                   bodyPath: relativePagePath(pageIndex, 'body.json'),
                   receiptPath: relativePagePath(pageIndex, 'receipt.json'),
                 }
-                yield* writeAtomic(fs, paths.bodyPath, raw, pageIndex)
                 const serializedReceipt = yield* canonicalText(cachedReceipt, 'historical page receipt', pageIndex)
-                yield* writeAtomic(fs, paths.receiptPath, serializedReceipt, pageIndex)
+                // Finish the checkpoint before a canceled owner can release the shared temporary paths.
+                yield* writeAtomic(fs, paths.bodyPath, raw, pageIndex).pipe(
+                  Effect.andThen(writeAtomic(fs, paths.receiptPath, serializedReceipt, pageIndex)),
+                  Effect.uninterruptible,
+                )
                 page = normalized.success
                 receipt = toPublicReceipt(cachedReceipt)
               }
