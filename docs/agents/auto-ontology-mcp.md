@@ -47,7 +47,7 @@ The links describe the spans present in that trace and include Kubernetes namesp
 | `list_temporal_executions`                          | Paginated Temporal Visibility execution status, identities and task queues                                                                     |
 | `get_flink_job_evidence`                            | Active operator job, vertex record counts, checkpoints and optional Kafka partition offsets for `torghut-ta` and `market-data-archive`         |
 | `fleet_signal_coverage`                             | Namespace observations and Tempo service names for a closed window up to 24 hours                                                              |
-| `list_pod_signal_coverage`                          | Paginated running Pods with owner references, running images, and LGTM counts for a closed window up to one hour                               |
+| `list_pod_signal_coverage`                          | Paginated running Pods with owner references, controller revision labels, claimed volumes, exact inspection selectors and LGTM counts for a closed window up to one hour |
 | `pod_signal_coverage`                               | Namespace and Pod evidence for state metrics, scrape samples and Loki log counts, with optional Pod UID scoping for Tempo                      |
 | `pod_log_coverage`                                  | Recent Kubernetes container log sample counts for an exact Pod UID                                                                             |
 
@@ -68,6 +68,10 @@ and retention details.
 
 Use `list_pod_signal_coverage` to enumerate Galactic's running Pods in one Kubernetes list snapshot, optionally
 scoped to a namespace. Reuse the same scope and time window with each `snapshot.next_cursor`.
+Pass a row's `inspect_workload` arguments to that tool to join its exact Pod instance to live owners,
+Argo and Kargo receipts, Service endpoints and bound volumes. The inspection rejects a reused Pod name.
+Controller revision labels identify Kubernetes controller revisions when present. Use the running image ID
+and applied Argo receipt to verify release provenance.
 State samples and Tempo spans match the Pod UID.
 Scrape samples and Loki lines match namespace and Pod name. Check `pod_existed_for_window` before attributing
 name-scoped signals to a recently recreated Pod. A zero means the source returned no matching samples in the
