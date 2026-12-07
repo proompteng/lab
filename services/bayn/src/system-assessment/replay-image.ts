@@ -362,6 +362,8 @@ export class VerifiedReplayImage {
       if (members.executableSha256 !== executableSha256)
         return yield* failure('Replay executable or compiler dependency receipt differs from the registered image')
       if (policy.policy === JevResearchPolicy.Deployed) {
+        if (!('executionModelHash' in policy))
+          return yield* failure('Frozen control policy lacks its registered execution model hash')
         yield* Effect.fromResult(bindFrozenReplayImagePolicy(members.dependencies, policy, executableSha256))
       } else {
         const dependencies = yield* Schema.decodeUnknownEffect(JevCompilerDependencyReceiptSchema)(members.dependencies)

@@ -254,8 +254,11 @@ export const verifyReplayContainer = (
     }
   })
 
+export type SizingReplayRole = JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent
+
 export interface SizingReplayObservationTarget {
-  readonly policy: JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent | 'SIZE_ONLY_JEV'
+  readonly policy: SizingReplayRole | 'SIZE_ONLY_JEV'
+  readonly replayRole?: SizingReplayRole
   readonly registrationHash: string
   readonly sourceReceiptHash: string
   readonly usesEquityExecutionTape: boolean
@@ -267,11 +270,28 @@ export interface SizingReplayObservationTarget {
   }
 }
 
+export const sizingReplayRole = (
+  policy: SizingReplayObservationTarget['policy'],
+  replayRole?: SizingReplayRole,
+): Result.Result<SizingReplayRole, SystemAssessmentError> => {
+  if (policy === JevResearchPolicy.Candidate || policy === JevResearchPolicy.Incumbent) {
+    return replayRole === undefined || replayRole === policy
+      ? Result.succeed(policy)
+      : fail(`${policy} sizing replay capture cannot substitute replay role ${replayRole}`)
+  }
+  return Result.succeed(replayRole ?? JevResearchPolicy.Candidate)
+}
+
 export const sizingReplayImagePolicy = (
   policy: SizingReplayObservationTarget['policy'],
-  arm: Pick<SizingReplayObservationTarget, 'strategyBinding' | 'build'>,
+  arm: Pick<SizingReplayObservationTarget, 'strategyBinding' | 'build' | 'replayRole'>,
 ): ReplayImagePolicy => ({
-  policy: policy === JevResearchPolicy.Incumbent ? JevResearchPolicy.Incumbent : JevResearchPolicy.Candidate,
+  policy:
+    policy === 'SIZE_ONLY_JEV'
+      ? (arm.replayRole ?? JevResearchPolicy.Candidate)
+      : policy === JevResearchPolicy.Incumbent
+        ? JevResearchPolicy.Incumbent
+        : JevResearchPolicy.Candidate,
   sourceRevision: arm.build.sourceRevision,
   imageDigest: arm.build.imageDigest.replace(/^sha256:/, ''),
   strategyHash: arm.strategyBinding.strategy.behaviorHash,
@@ -403,8 +423,7 @@ const observeReplayExecutionTarget = (
     } else {
       const wire = yield* decode(BacktestInputV13Schema, inputBytes)
       const binding = yield* Effect.fromResult(validateResearchStrategyBinding(target.sizing.strategyBinding))
-      const expectedRole =
-        target.sizing.policy === JevResearchPolicy.Incumbent ? JevResearchPolicy.Incumbent : JevResearchPolicy.Candidate
+      const expectedRole = yield* Effect.fromResult(sizingReplayRole(target.sizing.policy, target.sizing.replayRole))
       if (
         binding.engine !== ResearchStrategyEngine.Jev ||
         wire.policy !== expectedRole ||
@@ -424,7 +443,7 @@ const observeReplayExecutionTarget = (
         validateBacktestSourceReceipt(new TextDecoder().decode(captureBytes), target.sizing.sourceReceiptHash),
       )
       const prepared = yield* Effect.fromResult(reproduceRegisteredJevBacktest(wire, capture, binding.parameters))
-      policy = sizingReplayImagePolicy(target.sizing.policy, target.sizing)
+      policy = sizingReplayImagePolicy(target.sizing.policy, { ...target.sizing, replayRole: expectedRole })
       containerPolicy = expectedRole
       expectedReportVersion = 'bayn.backtest-report.v11'
       expectedPassFile = 'passes.ndjson.gz'

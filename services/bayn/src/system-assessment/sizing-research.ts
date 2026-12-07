@@ -779,6 +779,7 @@ const verifyReplayOrderAuthority = (input: {
 
 const verifyAttestedExecution = (input: {
   readonly policy: SizingPolicy
+  readonly replayRole: JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent
   readonly arm: SizingArm
   readonly binding: ResearchStrategyBinding
   readonly registrationHash: string
@@ -792,6 +793,7 @@ const verifyAttestedExecution = (input: {
   Result.gen(function* () {
     const {
       policy,
+      replayRole,
       arm,
       binding,
       registrationHash,
@@ -807,7 +809,9 @@ const verifyAttestedExecution = (input: {
       (cause) => new SystemAssessmentError({ message: `${policy} execution attestation receipt is malformed`, cause }),
     )
     const expectedPolicyDefinitionHash = yield* Result.mapError(
-      canonicalHashV1Result(sizingReplayImagePolicy(policy, { strategyBinding: binding, build: arm.build })),
+      canonicalHashV1Result(
+        sizingReplayImagePolicy(policy, { strategyBinding: binding, build: arm.build, replayRole }),
+      ),
       (cause) => new SystemAssessmentError({ message: `${policy} image policy definition could not be hashed`, cause }),
     )
     if (
@@ -1111,9 +1115,11 @@ export const assessSizingResearch = (
                     message: `${policy} execution attestation is missing from the trusted container observer set`,
                   }),
                 )
+              const expectedReplayRole = policy === Incumbent ? Incumbent : Candidate
               return Effect.fromResult(
                 verifyAttestedExecution({
                   policy,
+                  replayRole: expectedReplayRole,
                   arm,
                   binding,
                   registrationHash,
