@@ -63,8 +63,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import mu.KotlinLogging
+import org.apache.kafka.clients.consumer.Consumer
 import org.apache.kafka.clients.producer.KafkaProducer
 import org.apache.kafka.clients.producer.ProducerRecord
+import org.apache.kafka.clients.producer.RecordMetadata
 import org.msgpack.jackson.dataformat.MessagePackExtensionType
 import org.msgpack.jackson.dataformat.MessagePackFactory
 import org.msgpack.jackson.dataformat.TimestampExtensionModule
@@ -341,6 +343,9 @@ class ForwarderApp(
       ignoreUnknownKeys = true
     },
   httpClient: HttpClient? = null,
+  private val barRecoveryConsumerFactory: (ForwarderConfig) -> Consumer<String, String> = { cfg ->
+    buildBarRecoveryConsumer(cfg)
+  },
 ) {
   private val jsonObjectMapper = ObjectMapper()
   private val msgPackMapper = ObjectMapper(MessagePackFactory())
@@ -1303,7 +1308,7 @@ class ForwarderApp(
       recordLag(envelope, coreMarketDataFeed)
       val delivered = CompletableDeferred<Unit>()
       runInterruptible(Dispatchers.IO) {
-        sendKafka(producer, topic, envelope, onCompletion = { error ->
+        sendKafka(producer, topic, envelope, onCompletion = { _, error ->
           if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
         })
       }
@@ -1319,11 +1324,27 @@ class ForwarderApp(
     if (!config.enableBarsBackfill) return
     val barsTopic = config.topics.bars1m ?: return
     if (symbols.isEmpty()) return
+    val source =
+      BarRecoverySourceIdentity(
+        topic = barsTopic,
+        feed = config.alpacaFeed,
+        equityFeed = coreMarketDataFeed.config.equityFeed,
+        sipUniverse = coreMarketDataFeed.config.sipUniverse,
+      )
     val result =
       withContext(Dispatchers.IO) {
         barRecovery.reconcile(
           now = Instant.ofEpochMilli(nowMs()),
           symbols = symbols.toSet(),
+          seed = { window, missingSymbols ->
+            readRetainedBarsForRecovery(
+              consumerFactory = { barRecoveryConsumerFactory(config) },
+              source = source,
+              window = window,
+              symbols = missingSymbols,
+              json = json,
+            ).values
+          },
           fetch = { window -> fetchBackfillBars(symbols, window) },
           publish = { bar ->
             val eventTime = Instant.parse(bar.timestamp)
@@ -1344,20 +1365,28 @@ class ForwarderApp(
                 version = 2,
               )
             recordLag(env, coreMarketDataFeed)
-            val delivered = CompletableDeferred<Unit>()
+            val ingestedAt = env.ingestTs
+            val delivered = CompletableDeferred<BarRevision?>()
             // Stay on the recovery dispatcher so undispatched batches preserve send order.
             runInterruptible {
-              sendKafka(producer, barsTopic, env, "bars", coreMarketDataFeed, onCompletion = { error ->
-                if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
-              })
+              sendKafka(
+                producer = producer,
+                topic = barsTopic,
+                env = env,
+                marketDataChannel = "bars",
+                feed = coreMarketDataFeed,
+                onCompletion = { metadata, error ->
+                  if (error == null) delivered.complete(metadata?.barRevision(ingestedAt)) else delivered.completeExceptionally(error)
+                },
+              )
             }
             delivered.await()
           },
         )
       }
     logger.info {
-      "bar recovery checked=${result.observed} published=${result.published} feed=${config.alpacaFeed} " +
-        "start=${result.window.start} end=${result.window.end}"
+      "bar recovery checked=${result.observed} published=${result.published} seeded=${result.seeded} " +
+        "feed=${config.alpacaFeed} start=${result.window.start} end=${result.window.end}"
     }
   }
 
@@ -1681,8 +1710,14 @@ class ForwarderApp(
 
     val topic = feed.config.topicFor(env.channel) ?: return null
 
+    val deliveredBarPayload =
+      when (msg) {
+        is AlpacaBar -> BarMarketPayload.from(msg)
+        is AlpacaUpdatedBar -> BarMarketPayload.from(msg)
+        else -> null
+      }
     val serializedSequence = feed.channelFreshness.recordSerializedEvent(env.channel, env.symbol)
-    sendKafka(producer, topic, env, env.channel, feed, serializedSequence)
+    sendKafka(producer, topic, env, env.channel, feed, serializedSequence, deliveredBarPayload = deliveredBarPayload)
     return env.channel
   }
 
@@ -1693,30 +1728,36 @@ class ForwarderApp(
     marketDataChannel: String? = null,
     feed: MarketDataFeedRuntimeState? = null,
     serializedSequence: Long? = null,
-    onCompletion: ((Exception?) -> Unit)? = null,
+    deliveredBarPayload: BarMarketPayload? = null,
+    onCompletion: ((RecordMetadata?, Exception?) -> Unit)? = null,
   ) {
     val delivery = kafkaDeliveryObservation(env, marketDataChannel)
     // Kafka retains callbacks until delivery completes. Capture only the acknowledgement
-    // identity, never the decoded envelope/payload while the producer is backpressured.
-    val deliveredBar =
-      if (config.enableBarsBackfill && feed === coreMarketDataFeed && env.channel in listOf("bars", "updatedBars")) {
+    // identity and market payload, never the decoded envelope/payload while the producer is backpressured.
+    val barIdentity =
+      if (config.enableBarsBackfill && feed === coreMarketDataFeed && deliveredBarPayload != null && env.isFinal) {
         BarIdentity(env.symbol, env.eventTs)
       } else {
         null
       }
+    val ingestedAt = env.ingestTs
     val sipUniverse = feed?.config?.sipUniverse
     val payload = sipUniverse?.encodeSipKafkaEnvelope(json, env) ?: json.encodeToString(env)
     val record = ProducerRecord(topic, env.symbol, payload)
     val start = System.nanoTime()
     try {
-      producer.send(record) { _, exception ->
+      producer.send(record) { metadata, exception ->
         val elapsed = Duration.ofNanos(System.nanoTime() - start)
         metrics.recordKafkaLatency(elapsed)
         if (exception != null) {
           metrics.kafkaSendErrors.increment()
           recordKafkaFailure(exception, topic, feed)
         } else {
-          deliveredBar?.let { barRecovery.recordDelivered(it.symbol, it.eventAt) }
+          if (barIdentity != null && deliveredBarPayload != null) {
+            metadata?.barRevision(ingestedAt)?.let { revision ->
+              barRecovery.recordDelivered(DeliveredBar(barIdentity, deliveredBarPayload, revision))
+            }
+          }
           metrics.recordKafkaProduceSuccess(topic)
           feed?.channelFreshness?.recordKafkaSuccess(
             delivery.channel,
@@ -1725,16 +1766,19 @@ class ForwarderApp(
           )
           recordKafkaSuccess(feed)
         }
-        onCompletion?.invoke(exception)
+        onCompletion?.invoke(metadata, exception)
       }
     } catch (e: Exception) {
       val elapsed = Duration.ofNanos(System.nanoTime() - start)
       metrics.recordKafkaLatency(elapsed)
       metrics.kafkaSendErrors.increment()
       recordKafkaFailure(e, topic, feed)
-      onCompletion?.invoke(e)
+      onCompletion?.invoke(null, e)
     }
   }
+
+  private fun RecordMetadata.barRevision(ingestedAt: Instant): BarRevision? =
+    if (hasOffset()) BarRevision(ingestedAt, partition(), offset()) else null
 
   private fun recordLag(
     env: Envelope<*>,
