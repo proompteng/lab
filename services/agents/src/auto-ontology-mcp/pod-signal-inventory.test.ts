@@ -16,7 +16,7 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
       labels: { 'pod-template-hash': '6f57372', 'app.kubernetes.io/version': 'mutable-application-label' },
       ownerReferences: [{ kind: 'ReplicaSet', name: 'frontend-replicas', uid: 'replica-uid' }],
     },
-    spec: { volumes: [{ persistentVolumeClaim: { claimName: 'frontend-state' } }] },
+    spec: { serviceAccountName: 'frontend', volumes: [{ persistentVolumeClaim: { claimName: 'frontend-state' } }] },
     status: { phase: 'Running', containerStatuses: [{ name: 'web', imageID: 'registry.test/web@sha256:image' }] },
   }
   const kube = vi.fn(async () => ({
@@ -76,6 +76,7 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
         revision_labels: { 'pod-template-hash': '6f57372' },
         containers: [{ imageID: 'registry.test/web@sha256:image' }],
         claims: ['frontend-state'],
+        workload_identity: { service_account_name: 'frontend' },
         inspect_workload: { resource: 'pods', namespace: 'example', name: 'frontend', uid },
         pod_existed_for_window: false,
         signals: {

@@ -170,6 +170,43 @@ const resourcePath = (resource: Resource, namespace?: string) => {
   return `${config.api}${namespace ? `/namespaces/${namespace}` : ''}/${plural}`
 }
 
+const podWorkloadIdentity = (spec: Record<string, unknown>) => {
+  const accountName = resourceName.safeParse(spec.serviceAccountName)
+  const mounts = new Map<string, Set<string>>()
+  for (const container of [...list(spec.containers), ...list(spec.initContainers), ...list(spec.ephemeralContainers)]) {
+    const containerName = asString(readNested(container, ['name']))
+    if (!containerName) continue
+    for (const mount of list(readNested(container, ['volumeMounts']))) {
+      const volumeName = asString(readNested(mount, ['name']))
+      if (!volumeName) continue
+      const containers = mounts.get(volumeName) ?? new Set<string>()
+      containers.add(containerName)
+      mounts.set(volumeName, containers)
+    }
+  }
+
+  const projectedTokens: { volume: string; containers: string[]; audience: string | null }[] = []
+  const spiffeWorkloadApi: { volume: string; containers: string[] }[] = []
+  for (const volume of list(spec.volumes)) {
+    const name = asString(readNested(volume, ['name']))
+    const containers = name && mounts.get(name)
+    if (!name || !containers) continue
+    const mount = { volume: name, containers: [...containers] }
+    for (const source of list(readNested(volume, ['projected', 'sources']))) {
+      const token = asRecord(readNested(source, ['serviceAccountToken']))
+      if (token) projectedTokens.push({ ...mount, audience: asString(token.audience) || null })
+    }
+    if (readNested(volume, ['csi', 'driver']) === 'csi.spiffe.io') spiffeWorkloadApi.push(mount)
+  }
+
+  return {
+    service_account_name: accountName.success ? accountName.data : undefined,
+    pod_automount: typeof spec.automountServiceAccountToken === 'boolean' ? spec.automountServiceAccountToken : null,
+    projected_service_account_tokens: projectedTokens,
+    spiffe_workload_api: spiffeWorkloadApi,
+  }
+}
+
 const summarize = (source: Resource, value: unknown) => {
   const resource = z.record(z.string(), z.unknown()).parse(value)
   const meta = asRecord(resource.metadata)
@@ -226,6 +263,7 @@ const summarize = (source: Resource, value: unknown) => {
         ]),
         images: requestedImages(resource),
         placement: fields(spec, ['nodeName']),
+        workload_identity: podWorkloadIdentity(spec),
         claims: list(spec.volumes).flatMap((volume) => {
           const name = asString(readNested(volume, ['persistentVolumeClaim', 'claimName']))
           return name ? [name] : []
@@ -627,6 +665,7 @@ export const readRunningPodPage = async (
         revision_labels: pod.revision_labels,
         containers: pod.containers,
         claims: pod.claims,
+        workload_identity: pod.workload_identity,
         inspect_workload: { resource: 'pods' as const, ...identity.data },
         ...(restateTraceIdentity && { restate_trace_identity: restateTraceIdentity }),
       },
@@ -742,6 +781,28 @@ const readObject = async (
     throw new FleetReadError('fleet_identity_mismatch', 'The Kubernetes response did not match the requested object.')
   }
   return value
+}
+
+const readPodServiceAccount = async (namespace: string, name: string, read: Read, signal: AbortSignal) => {
+  try {
+    const account = await read(`/api/v1/namespaces/${namespace}/serviceaccounts/${name}`, signal)
+    const metadata = asRecord(readNested(account, ['metadata']))
+    const uid = z.uuid().safeParse(metadata?.uid)
+    if (metadata?.name !== name || metadata?.namespace !== namespace || !uid.success) {
+      return { namespace, name, issue: 'fleet_identity_mismatch' }
+    }
+    const automount = readNested(account, ['automountServiceAccountToken'])
+    return {
+      namespace,
+      name,
+      uid: uid.data,
+      creation_timestamp: asString(metadata.creationTimestamp),
+      automount: typeof automount === 'boolean' ? automount : null,
+    }
+  } catch (error) {
+    if (!(error instanceof FleetReadError)) throw error
+    return { namespace, name, issue: error.code }
+  }
 }
 
 const isTengriSlot = (object: unknown) =>
@@ -1226,7 +1287,7 @@ const resolveDelivery = async (
 }
 
 const workloadTool = defineTool(
-  'Inspect a workload and its controller UIDs, Argo/Kargo delivery and dependencies. Pass uid to require the same Kubernetes object you observed earlier. Resolve Service addresses from the container environment or a selected ConfigMap file. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes, and verify Tengri slot allocation through its Lease when applicable.',
+  'Inspect a workload and its controller UIDs, Argo/Kargo delivery and dependencies. Pass uid to require the same Kubernetes object you observed earlier. Resolve Service addresses from the container environment or a selected ConfigMap file. For Pods and Services, find live EndpointSlice targets. For Pods, resolve the current named ServiceAccount, configured identity mounts, claims and persistent volumes, and verify Tengri slot allocation through its Lease when applicable.',
   z.strictObject({
     resource: z.enum(namespacedWorkloadTypes),
     namespace: namespaceName,
@@ -1307,7 +1368,8 @@ const workloadTool = defineTool(
     const podIdentity = resource === 'pods' && workloadPodIdentity.safeParse(workload.identity)
     const restateTraceIdentity =
       podIdentity && podIdentity.success && restatePodTraceIdentity(workloadObject, podIdentity.data)
-    const [endpointSlices, storage, declaredServices, tengriSlot] = await Promise.all([
+    const accountName = 'workload_identity' in workload ? workload.workload_identity.service_account_name : undefined
+    const [endpointSlices, storage, declaredServices, tengriSlot, serviceAccount] = await Promise.all([
       (resource === 'pods' || resource === 'services') && typeof uid === 'string'
         ? readServiceEndpoints({ resource, namespace, name, uid }, read, signal)
         : undefined,
@@ -1316,6 +1378,7 @@ const workloadTool = defineTool(
       podIdentity && podIdentity.success && isTengriSlot(workloadObject)
         ? readTengriSlot(workloadObject, podIdentity.data, read, signal)
         : undefined,
+      accountName ? readPodServiceAccount(namespace, accountName, read, signal) : undefined,
     ])
     return {
       source: 'kubernetes',
@@ -1323,6 +1386,7 @@ const workloadTool = defineTool(
       chain,
       owner_issue: ownerIssue,
       tengri_slot: tengriSlot,
+      service_account: serviceAccount,
       ...(restateTraceIdentity && { restate_trace_identity: restateTraceIdentity }),
       delivery,
       dependencies: { endpoints: endpointSlices, storage, declared_services: declaredServices },
