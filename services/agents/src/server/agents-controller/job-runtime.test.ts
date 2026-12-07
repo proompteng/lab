@@ -1144,7 +1144,9 @@ describe('agents controller job-runtime module', () => {
     ])
   })
 
-  it('mounts the private agy session claim for an AgentRun without workload volumes', async () => {
+  it('renders the private Ultra session and scoped MCP tokens without Kubernetes or Google credentials', async () => {
+    vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
+    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', 'agents-ultra')
     const { kube, applied } = captureJobManifests()
     const manifests = readFileSync(
       new URL('../../../../../argocd/applications/agents-ultra/agent.yaml', import.meta.url),
@@ -1166,14 +1168,42 @@ describe('agents controller job-runtime module', () => {
       'job',
     )
     const pod = readJobPodSpec(applied.find(({ kind }) => kind === 'Job'))
-    const [runner] = pod.containers as { volumeMounts: { mountPath: string }[] }[]
+    const [runner] = pod.containers as {
+      volumeMounts: { name: string; mountPath: string }[]
+      env: { name: string }[]
+    }[]
     const mounts = runner?.volumeMounts ?? []
+    expect(pod.serviceAccountName).toBe('agy-ultra')
+    expect(pod.automountServiceAccountToken).toBe(false)
     expect(pod.volumes).toContainEqual({
-      name: 'agy-home',
-      persistentVolumeClaim: { claimName: 'agy-ultra-home', readOnly: false },
+      name: 'agy-session',
+      persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true },
     })
-    expect(mounts).toContainEqual({ name: 'agy-home', mountPath: '/root/.gemini', readOnly: false })
-    expect(mounts.filter(({ mountPath }) => mountPath === '/root/.gemini')).toHaveLength(1)
+    expect(mounts).toContainEqual({
+      name: 'agy-session',
+      mountPath: '/var/run/agy-ultra-session',
+      readOnly: true,
+    })
+    const homeMounts = mounts.filter(({ mountPath }) => mountPath === '/root/.gemini')
+    expect(homeMounts).toHaveLength(1)
+    expect(pod.volumes).toContainEqual({ name: homeMounts[0]?.name, emptyDir: {} })
+    const volumes = pod.volumes as { projected?: { sources: { serviceAccountToken?: { audience?: string } }[] } }[]
+    expect(
+      volumes
+        .flatMap(({ projected }) => projected?.sources ?? [])
+        .map(({ serviceAccountToken }) => serviceAccountToken?.audience)
+        .sort(),
+    ).toEqual([
+      'agents.proompteng.ai/auto-ontology-mcp',
+      'agents.proompteng.ai/colab-mcp',
+      'agents.proompteng.ai/memory-mcp',
+    ])
+    expect(runner?.env.map(({ name }) => name)).not.toContain('GOOGLE_APPLICATION_CREDENTIALS_JSON')
+    const inputs = applied.find(
+      ({ kind, metadata }) => kind === 'ConfigMap' && (metadata as { name?: string }).name === 'personal-agy-inputs',
+    )
+    const config = JSON.parse((inputs?.data as Record<string, string> | undefined)?.['input-0'] ?? '{}')
+    expect(Object.keys(config.mcpServers).sort()).toEqual(['agents_memory', 'auto_ontology', 'colab'])
   })
 
   it('mounts the real Google provider MCP config and both audience-bound tokens without Colab ADC', async () => {

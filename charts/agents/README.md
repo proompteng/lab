@@ -12,7 +12,7 @@ The chart is published on Artifact Hub:
 
 - Artifact Hub: <https://artifacthub.io/packages/helm/agents/agents>
 - OCI chart: `oci://ghcr.io/proompteng/charts/agents`
-- Current chart version: `0.11.3`
+- Current chart version: `0.11.7`
 
 ## AgentRun memory
 
@@ -26,6 +26,12 @@ for AgentRun Pods, because NetworkPolicies are additive. See the [compounding me
 To enable experiment registration, set `memoryMcpGateway.researchWriterSecretRef.name` and `.key` to the approved
 writer URL Secret in the gateway namespace. The chart sends that Secret reference to the gateway container.
 Leave the setting unset until the writer login, function grant, and gateway-only database egress are in place.
+
+## AgentRun concurrency
+
+Set `controller.concurrency.uncappedNamespaces` to exempt dedicated namespaces from active AgentRun ceilings.
+Their active runs also sit outside the shared cluster and repository counts. Submission rate and queue limits still apply,
+and Kubernetes and model provider capacity determine how many jobs can run.
 
 ## Start Here
 

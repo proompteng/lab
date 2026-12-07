@@ -428,6 +428,40 @@ describe('AgentRun v1 API', () => {
     expect(store.createAuditEvent).not.toHaveBeenCalled()
   })
 
+  it.each([
+    { namespace: 'private-workers', sharedRunning: true, expectedStatus: 201 },
+    { namespace: 'agents', sharedRunning: false, expectedStatus: 201 },
+    { namespace: 'agents', sharedRunning: true, expectedStatus: 429 },
+  ])(
+    'enforces active admission limits only for capped namespaces ($namespace, $sharedRunning)',
+    async ({ namespace, sharedRunning, expectedStatus }) => {
+      const kube = createKubeMock()
+      vi.mocked(kube.get).mockResolvedValue({ spec: {} })
+      vi.mocked(kube.list).mockImplementation(async (_resource, listedNamespace) => ({
+        items: listedNamespace === 'private-workers' || sharedRunning ? [{ status: { phase: 'Running' } }] : [],
+      }))
+
+      const response = await postAgentRunsHandler(
+        buildRequest({ namespace, implementation: { text: 'Run the requested task.' }, runtime: { type: 'job' } }),
+        {
+          storeFactory: createStoreMock,
+          kubeClient: kube,
+          validatePolicies: vi.fn(async () => {}),
+          runtimeConfig: {
+            env: {
+              AGENTS_CONTROLLER_NAMESPACES: 'agents,private-workers',
+              AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_NAMESPACES: 'private-workers',
+              AGENTS_CONTROLLER_CONCURRENCY_NAMESPACE: '1',
+              AGENTS_CONTROLLER_CONCURRENCY_CLUSTER: '1',
+            },
+          },
+        },
+      )
+
+      expect(response.status).toBe(expectedStatus)
+    },
+  )
+
   it('injects runtime config into admission queue limits instead of reading global process env', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()

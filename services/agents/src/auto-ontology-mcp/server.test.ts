@@ -74,7 +74,7 @@ const fixture = (
     verify,
     upstream,
     observability: createObservabilityClient(query),
-    observabilityAccounts: new Set(['codex-triage', 'google-triage']),
+    canReadObservability: ({ serviceAccount }) => ['codex-triage', 'google-triage'].includes(serviceAccount),
     maxRequestBytes: 1024,
     observeQuestionCall,
   })

@@ -3,6 +3,7 @@ kind: Kustomization
 namespace: auto-ontology
 resources:
   - sealedsecret.yaml
+  - audit-reader-passwords-sealedsecret.yaml
   - mcp.yaml
   - oauth-discovery.yaml
   - tailscale-ingress.yaml
@@ -12,7 +13,10 @@ configMapGenerator:
       - sql-routing.patch
       - non-reasoning-thinking.patch
       - entity-coverage-non-reasoning.patch
-      - glitchtip-postgres.py
+      - connection-factory.py
+  - name: jangar-ontology-ca
+    files:
+      - ca.crt=jangar-db-ca.crt
   - name: auto-ontology-oauth-discovery
     files:
       - haproxy.cfg=oauth-discovery.cfg
