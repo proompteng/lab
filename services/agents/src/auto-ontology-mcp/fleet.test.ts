@@ -504,6 +504,10 @@ it('resolves ConfigMap-backed endpoints with Kubernetes environment precedence',
                       valueFrom: { configMapKeyRef: { name: 'archive', key: 'missing', optional: true } },
                     },
                     { name: 'NATS_URL', valueFrom: { configMapKeyRef: { name: 'archive', key: 'NATS' } } },
+                    {
+                      name: 'KAFKA_BOOTSTRAP',
+                      valueFrom: { configMapKeyRef: { name: 'archive', key: 'KAFKA' } },
+                    },
                   ],
                 },
               ],
@@ -522,6 +526,7 @@ it('resolves ConfigMap-backed endpoints with Kubernetes environment precedence',
           CLICKHOUSE: 'jdbc:clickhouse://clickhouse.data.svc.cluster.local:8123/private-query',
           DEBUG_URL: 'https://debug.example.svc',
           NATS: 'nats://nats.messaging.svc:4222',
+          KAFKA: 'kafka-bootstrap.messaging:9092, kafka-bootstrap.messaging.svc.cluster.local:9093',
         },
       }
     if (url === '/api/v1/namespaces/example/configmaps/optional')
@@ -530,6 +535,8 @@ it('resolves ConfigMap-backed endpoints with Kubernetes environment precedence',
       return { metadata: { name, namespace: 'data', uid: 'clickhouse-uid' } }
     if (url === '/api/v1/namespaces/messaging/services/nats')
       return { metadata: { name, namespace: 'messaging', uid: 'nats-uid' } }
+    if (url === '/api/v1/namespaces/messaging/services/kafka-bootstrap')
+      return { metadata: { name, namespace: 'messaging', uid: 'kafka-uid' } }
     throw new Error(`Unexpected request ${url}`)
   })
   const result = await inspectWorkload(
@@ -558,12 +565,180 @@ it('resolves ConfigMap-backed endpoints with Kubernetes environment precedence',
               { environment: 'NATS_URL', port: 4222, config_map: { name: 'archive', key: 'NATS' } },
             ],
           },
+          {
+            name: 'kafka-bootstrap',
+            namespace: 'messaging',
+            references: [
+              { environment: 'APP_KAFKA', port: 9092, config_map: { name: 'archive', key: 'KAFKA' } },
+              { environment: 'APP_KAFKA', port: 9093, config_map: { name: 'archive', key: 'KAFKA' } },
+              { environment: 'KAFKA_BOOTSTRAP', port: 9092, config_map: { name: 'archive', key: 'KAFKA' } },
+              { environment: 'KAFKA_BOOTSTRAP', port: 9093, config_map: { name: 'archive', key: 'KAFKA' } },
+            ],
+            service: { uid: 'kafka-uid' },
+          },
         ],
       },
     },
   })
-  expect(read).toHaveBeenCalledTimes(6)
+  expect(read).toHaveBeenCalledTimes(7)
   expect(JSON.stringify(result)).not.toContain('private-query')
+})
+
+it.each([
+  { dns: {}, names: ['temporal', 'clickhouse'] },
+  { dns: { hostNetwork: true }, names: ['clickhouse'] },
+  { dns: { hostNetwork: true, dnsPolicy: 'ClusterFirstWithHostNet' }, names: ['temporal', 'clickhouse'] },
+  { dns: { dnsPolicy: 'Default' }, names: ['clickhouse'] },
+  { dns: { dnsConfig: { searches: ['custom.example'] } }, names: ['clickhouse'] },
+  { dns: { hostAliases: [{ ip: '192.0.2.1', hostnames: ['temporal'] }] }, names: ['clickhouse'] },
+])('applies Kubernetes DNS scope to bare Service addresses ($dns)', async ({ dns, names }) => {
+  const deployment = '/apis/apps/v1/namespaces/example/deployments/client'
+  const read = vi.fn(async (path: string) => {
+    if (path === deployment) {
+      return {
+        metadata: { namespace: 'example', name: 'client' },
+        spec: {
+          template: {
+            spec: {
+              ...dns,
+              containers: [
+                {
+                  name: 'client',
+                  env: [
+                    { name: 'TEMPORAL_ADDRESS', value: 'temporal:7233' },
+                    { name: 'CH_HOST', value: 'clickhouse.example.svc.cluster.local' },
+                    { name: 'INVALID_PORT', value: 'temporal:65536' },
+                    { name: 'ABSOLUTE_SHORT', value: 'outside.:8123' },
+                    { name: 'UNSTRUCTURED', value: 'literal host temporal:7233' },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      }
+    }
+    const name = path.split('/').at(-1)
+    if (path.startsWith('/api/v1/namespaces/example/services/') && name && names.includes(name)) {
+      return { metadata: { namespace: 'example', name, uid: name + '-uid' } }
+    }
+    throw new Error('Unexpected Kubernetes read ' + path)
+  })
+  const result = await inspectWorkload(
+    { resource: 'deployments', namespace: 'example', name: 'client' },
+    read,
+    new AbortController().signal,
+  )
+  expect(result.dependencies).toMatchObject({
+    declared_services: {
+      matches: names.map((name) => ({
+        name,
+        service: { uid: name + '-uid' },
+        references: [
+          name === 'temporal' ? { environment: 'TEMPORAL_ADDRESS', port: 7233 } : { environment: 'CH_HOST' },
+        ],
+      })),
+    },
+  })
+})
+
+it.each([
+  { mode: 'directory', mount: { mountPath: '/etc/metrics' } },
+  { mode: 'subPath', mount: { mountPath: '/etc/metrics/metrics.yaml', subPath: 'metrics.yaml' } },
+  { mode: 'shadowed', mount: { mountPath: '/etc/metrics' } },
+  { mode: 'malformed', mount: { mountPath: '/etc/metrics' } },
+])('checks the ConfigMap file actually selected by a container ($mode)', async ({ mode, mount }) => {
+  const deployment = '/apis/apps/v1/namespaces/observability/deployments/metrics'
+  const config = '/api/v1/namespaces/observability/configmaps/metrics'
+  const kafka = '/api/v1/namespaces/kafka/services/bootstrap'
+  const rgw = '/api/v1/namespaces/storage/services/rgw'
+  const read = vi.fn(async (path: string) => {
+    if (path === deployment)
+      return {
+        metadata: { namespace: 'observability', name: 'metrics' },
+        spec: {
+          template: {
+            spec: {
+              containers: [
+                {
+                  name: 'metrics',
+                  args: ['-config.file=/etc/metrics/metrics.yaml'],
+                  volumeMounts: [
+                    { name: 'config', ...mount },
+                    ...(mode === 'shadowed'
+                      ? [{ name: 'override', mountPath: '/etc/metrics/metrics.yaml', subPath: 'metrics.yaml' }]
+                      : []),
+                  ],
+                },
+              ],
+              volumes: [
+                {
+                  name: 'config',
+                  configMap: { name: 'metrics', items: [{ key: 'app-config', path: 'metrics.yaml' }] },
+                },
+                { name: 'override', secret: { secretName: 'private-override' } },
+              ],
+            },
+          },
+        },
+      }
+    if (path === config && mode !== 'shadowed')
+      return {
+        metadata: { namespace: 'observability', name: 'metrics' },
+        data: {
+          'app-config':
+            mode === 'malformed'
+              ? 'ingest_storage: ['
+              : `ingest_storage:
+  kafka:
+    address: bootstrap.kafka.svc.cluster.local:9093
+blocks_storage:
+  s3:
+    endpoint: https://rgw.storage.svc:443/private-path?token=private-token
+    access_key_id: private-credential`,
+          'ignored.yaml': 'address: ignored.observability.svc',
+        },
+      }
+    if (path === kafka) return { metadata: { namespace: 'kafka', name: 'bootstrap', uid: 'kafka-uid' } }
+    if (path === rgw) return { metadata: { namespace: 'storage', name: 'rgw', uid: 'rgw-uid' } }
+    throw new Error('Unexpected Kubernetes read ' + path)
+  })
+  const result = await inspectWorkload(
+    { resource: 'deployments', namespace: 'observability', name: 'metrics' },
+    read,
+    new AbortController().signal,
+  )
+  if (mode === 'shadowed') {
+    expect(result.dependencies).toMatchObject({ declared_services: undefined })
+    expect(read).toHaveBeenCalledTimes(1)
+  } else if (mode === 'malformed') {
+    expect(result.dependencies).toMatchObject({ declared_services: { matches: [], file_config_incomplete: true } })
+    expect(read).toHaveBeenCalledTimes(2)
+  } else {
+    expect(result.dependencies).toMatchObject({
+      declared_services: {
+        matches: [
+          {
+            service: { uid: 'kafka-uid' },
+            references: [
+              {
+                container: 'metrics',
+                port: 9093,
+                setting: 'ingest_storage.kafka.address',
+                config_map: { name: 'metrics', key: 'app-config' },
+              },
+            ],
+          },
+          {
+            service: { uid: 'rgw-uid' },
+            references: [{ port: 443, setting: 'blocks_storage.s3.endpoint' }],
+          },
+        ],
+      },
+    })
+    expect(read).toHaveBeenCalledTimes(4)
+  }
+  expect(JSON.stringify(result)).not.toContain('private-')
 })
 
 it('joins the Pod owner UID and Argo member to current Kargo Freight by requested image digest', async () => {

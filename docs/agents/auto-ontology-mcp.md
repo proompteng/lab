@@ -97,9 +97,15 @@ which can collapse distinct topic names. Offsets are returned as decimal strings
 returned no matching metric, and `-1` represents an unset offset. Checkpoint receipts, offsets and sink record
 counts describe Flink progress. Verify persisted records against the destination when investigating delivery.
 For a Service, inspect its EndpointSlice targets and readiness conditions. For a Pod, see the Services that list its UID
-as a backend. `dependencies.declared_services` follows explicit `service.namespace.svc` or
-`service.namespace.svc.cluster.local` URLs in literal and ConfigMap-backed environment settings to the Service UID
-and declared ports. It returns the container, variable, configured port, and ConfigMap key when applicable.
+as a backend. `dependencies.declared_services` follows Service DNS names in literal and ConfigMap-backed
+environment settings. It accepts URLs with `service.namespace.svc` or `service.namespace.svc.cluster.local`
+and bare addresses, including comma-separated broker lists. With standard cluster DNS search, bare addresses
+can also use `service:port` or `service.namespace:port`. The report includes the Service UID and ports,
+container, variable, configured port, and ConfigMap key when available.
+For YAML and JSON files selected with `-config.file` or `--config-file` flags in equals form,
+the reader follows direct ConfigMap mounts and returns the setting path and ConfigMap key. These include
+the Mimir and Tempo Kafka addresses and their Ceph object storage endpoints. The reader projects addresses
+and their provenance and leaves the rest of the file in Kubernetes.
 An opaque import or unavailable required ConfigMap marks the environment evidence incomplete. Use traces to
 establish which services received traffic. Inspect each Service by UID to check its live backends.
 The storage lookup follows named claims and validates that each bound volume's claim reference matches
