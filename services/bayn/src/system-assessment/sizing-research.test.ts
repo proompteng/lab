@@ -49,14 +49,7 @@ const policies = [Candidate, Incumbent, SizeOnly] as const
 const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
 const assessSizingResearch = (...args: Parameters<typeof assess>) => Effect.runSync(Effect.result(assess(...args)))
 
-const fixture = (
-  executionTape?: ReturnType<typeof equityExecutionTapeFixture> & { tape: EquityExecutionTape },
-  sizeOnlyParameters: JevProtocol = {
-    ...defaultJevProtocolDocument,
-    maximumGrossWeight: 0.15,
-    maximumSymbolWeight: 0.15,
-  },
-) => {
+const fixture = (executionTape?: ReturnType<typeof equityExecutionTapeFixture> & { tape: EquityExecutionTape }) => {
   const original = controlBindingFixture()
   const template = original.plan.controlTemplate.backtest
   const { interval, assumptions, cadence, fractionalTrading, jevInstructionsHash } = template
@@ -95,10 +88,11 @@ const fixture = (
       inferenceRateCard,
     }
   }
+  const incumbent = arm(defaultJevProtocolDocument)
   const arms = {
     [Candidate]: arm({ ...defaultJevProtocolDocument, horizonMinutes: 14, maximumHoldingMinutes: 14 }),
-    [Incumbent]: arm(defaultJevProtocolDocument),
-    [SizeOnly]: arm(sizeOnlyParameters),
+    [Incumbent]: incumbent,
+    [SizeOnly]: { ...incumbent, accountBindingHash: hash({ expenseScope: SizeOnly }) },
   }
   const physical = { ...original.opening, build: arms[Incumbent].build }
   const openingFileHash = retain(JSON.stringify(physical))
@@ -107,6 +101,15 @@ const fixture = (
     normalizeMarketCalendarResult(rawCalendar.slice(0, 2), { start: '2026-09-04', end: '2026-09-08' }),
   )
   const { sessions } = Result.getOrThrow(qualificationCalendar(calendar))
+  const sizeOnlyEntrySizingControl = {
+    schemaVersion: 'bayn.replay-entry-sizing-control.v1' as const,
+    timeZone: 'America/New_York',
+    sessions: sessions.map(({ sessionDate }) => ({
+      sessionDate,
+      effectiveFromLocalTime: '12:00:00.000',
+      scalePpm: 845_829,
+    })),
+  }
   const asOf = '2026-09-09T00:01:00.000Z'
   const weights = policies
     .flatMap((policy, i) =>
@@ -161,7 +164,8 @@ const fixture = (
       schemaVersion: 'bayn.backtest.v13',
       alphaBaselinePreparations: [],
       regularSessionReporting: true,
-      policy: policy === Incumbent ? Incumbent : Candidate,
+      policy: policy === Candidate ? Candidate : Incumbent,
+      ...(policy === SizeOnly ? { entrySizingControl: sizeOnlyEntrySizingControl } : {}),
       build: selected.build,
       strategyBinding: selected.strategyBinding,
       inference: { ...template.inference, costs: inferenceRateCard },
@@ -267,6 +271,7 @@ const fixture = (
       registeredAt: '2026-09-03T20:00:00.000Z',
       attemptIndex: 1,
       calendar,
+      sizeOnlyEntrySizingControl,
       scenario: {
         marketSources: original.source.marketSources,
         usesEquityExecutionTape: executionTape !== undefined,
@@ -398,9 +403,9 @@ test('the compiled native CLI assesses three registered Jev identities with full
   }
 }, 15000)
 
-test('size-only is not an entry ablation, a changed decision rule or a reused Jev identity', () => {
+test('timed size-only preserves the incumbent build and protocol and retains a separate cost identity', () => {
   const { payload, artifacts, arm } = fixture()
-  const reject = (replacement: ReturnType<typeof arm>, message: string) => {
+  const replaceSizeOnly = (replacement: ReturnType<typeof arm>, message: string) => {
     const registration = {
       ...payload.registration,
       policies: { ...payload.registration.policies, [SizeOnly]: replacement },
@@ -410,7 +415,13 @@ test('size-only is not an entry ablation, a changed decision rule or a reused Je
     })
   }
   const size = payload.registration.policies[SizeOnly]
-  reject(
+  const incumbent = payload.registration.policies[Incumbent]
+  const changedCaps = arm({ ...defaultJevProtocolDocument, maximumSymbolWeight: 0.15 })
+  const changedRule = arm({ ...defaultJevProtocolDocument, horizonMinutes: 12, maximumHoldingMinutes: 12 })
+  for (const substitution of [
+    { ...size, strategyBinding: changedCaps.strategyBinding },
+    { ...size, strategyBinding: changedRule.strategyBinding },
+    { ...size, build: { ...size.build, imageDigest: 'sha256:' + hash('different size-only build') } },
     {
       ...size,
       strategyBinding: Result.getOrThrow(
@@ -420,47 +431,57 @@ test('size-only is not an entry ablation, a changed decision rule or a reused Je
         }),
       ),
     },
-    'change only sizing weights',
-  )
-  reject(
-    arm({ ...defaultJevProtocolDocument, horizonMinutes: 12, maximumHoldingMinutes: 12 }),
-    'change only sizing weights',
-  )
-  const incumbent = payload.registration.policies[Incumbent]
-  reject(
-    {
-      ...incumbent,
-      build: { ...incumbent.build, imageDigest: size.build.imageDigest },
-      accountBindingHash: size.accountBindingHash,
-    },
-    'distinct policy, build and cost identities',
-  )
-  reject(
-    { ...size, build: { ...size.build, imageDigest: incumbent.build.imageDigest } },
-    'distinct policy, build and cost identities',
-  )
+  ]) {
+    replaceSizeOnly(substitution, 'exact incumbent Jev build, protocol and tariff')
+  }
+  replaceSizeOnly({ ...size, accountBindingHash: incumbent.accountBindingHash }, 'distinct cost scopes')
   expect(Result.isFailure(validateProspectiveSystemRegistration(payload.registration))).toBe(true)
 })
 
-test('size-only rejects an equal effective Math.min target cap while preserving distinct static controls', () => {
-  const noOp = fixture(undefined, {
-    ...defaultJevProtocolDocument,
-    maximumGrossWeight: 0.21,
-    maximumSymbolWeight: defaultJevProtocolDocument.maximumSymbolWeight,
-  })
-  expect(assessSizingResearch(noOp.payload, hash(noOp.payload.registration), noOp.artifacts)).toMatchObject({
-    failure: { message: expect.stringContaining('effective Jev target weight') },
-  })
-
-  const symbolCapped = fixture(undefined, {
-    ...defaultJevProtocolDocument,
-    maximumSymbolWeight: 0.15,
-  })
-  const assessed = Result.getOrThrow(
-    assessSizingResearch(symbolCapped.payload, hash(symbolCapped.payload.registration), symbolCapped.artifacts),
+test('only the size-only run can use its exact frozen in-session schedule', () => {
+  const { payload, artifacts, report, retainReport } = fixture()
+  const registration = payload.registration
+  const frozen = registration.sizeOnlyEntrySizingControl
+  const accepted = Result.getOrThrow(assessSizingResearch(payload, hash(registration), artifacts))
+  const rows = accepted.policies
+  expect(rows.find((row) => row.policy === Incumbent)?.protocolHash).toEqual(
+    rows.find((row) => row.policy === SizeOnly)?.protocolHash,
   )
-  expect(assessed.policies.find((row) => row.policy === SizeOnly)?.complete).toBe(true)
-  expect(assessed.confidence).not.toBeNull()
+  expect(report(Incumbent).runId).not.toEqual(report(SizeOnly).runId)
+
+  for (const changedSchedule of [
+    { ...frozen, timeZone: 'UTC' },
+    { ...frozen, sessions: frozen.sessions.slice(1) },
+    { ...frozen, sessions: frozen.sessions.map((rule) => ({ ...rule, effectiveFromLocalTime: '02:00:00.000' })) },
+  ]) {
+    const changedRegistration = { ...registration, sizeOnlyEntrySizingControl: changedSchedule }
+    expect(
+      assessSizingResearch({ ...payload, registration: changedRegistration }, hash(changedRegistration), artifacts),
+    ).toMatchObject({ failure: { message: expect.stringContaining('interior cutoff') } })
+  }
+
+  for (const [policy, schedule] of [
+    [SizeOnly, undefined],
+    [SizeOnly, { ...frozen, sessions: frozen.sessions.map((rule) => ({ ...rule, scalePpm: 810_000 })) }],
+    [Incumbent, frozen],
+    [Candidate, frozen],
+  ] as const) {
+    const nativeReport = report(policy)
+    const { entrySizingControl: _prior, ...input } = nativeReport.comparisonInput
+    const comparisonInput = { ...input, ...(schedule === undefined ? {} : { entrySizingControl: schedule }) }
+    const reportFileHash = retainReport({
+      ...nativeReport,
+      comparisonInput,
+      comparisonInputHash: hash(comparisonInput),
+    })
+    expect(
+      assessSizingResearch(
+        { ...payload, evidence: { ...payload.evidence, [policy]: { ...payload.evidence[policy], reportFileHash } } },
+        hash(registration),
+        artifacts,
+      ),
+    ).toMatchObject({ failure: { message: expect.stringContaining('exact preregistered timed sizing schedule') } })
+  }
 })
 
 test('resealing evidence cannot substitute a preregistered policy, run, source cut or physical risk', () => {

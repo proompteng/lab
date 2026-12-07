@@ -1,4 +1,4 @@
-import { Effect, Result, Schema, Stream } from 'effect'
+import { Effect, Option, Result, Schema, Stream } from 'effect'
 
 import { MarketCalendarObservationSchema } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
@@ -27,9 +27,9 @@ import { validateReplayBatchInferenceCalls, validateRetainedReplayCalls } from '
 import { validateBacktestSourceReceipt } from '../intraday-replay/source'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { decodeJevBatchPlan, decodeJevBatchResult, JevBatchPlanVersion } from '../jev/batch'
-import type { JevProtocol } from '../jev/protocol'
 import { validateOperatingCostWindow } from '../operating-cost-window'
 import { IsoDateSchema, NonNegativeIntegerSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { ReplayEntrySizingControlSchema, resolveSessionRuleCutoffEpochMs } from '../target-planner/entry-sizing-control'
 import { qualificationCalendar } from './calendar'
 import {
   ConditionalStatisticalPlanSchema,
@@ -74,6 +74,7 @@ const RegistrationSchema = Schema.Struct({
   attemptIndex: PreparedAlphaSystemRegistrationSchema.fields.attemptIndex,
   calendar: MarketCalendarObservationSchema,
   scenario: ScenarioSchema,
+  sizeOnlyEntrySizingControl: ReplayEntrySizingControlSchema,
   opening: Schema.Struct({ ...ControlStudyPlanSchema.fields.candidate.fields, build: replay.build }),
   policies: Schema.Struct({ [Candidate]: ArmSchema, [Incumbent]: ArmSchema, [SizeOnly]: ArmSchema }),
   costAllocationPlans: Schema.Array(CostAllocationPlanSchema),
@@ -136,13 +137,6 @@ const ReportSchema = Schema.Struct({
 })
 
 const fail = (message: string) => Result.fail(new SystemAssessmentError({ message }))
-const withoutSizing = (parameters: JevProtocol) => {
-  const { maximumGrossWeight: _gross, maximumSymbolWeight: _symbol, ...rest } = parameters
-  return rest
-}
-const effectiveTargetWeight = (parameters: JevProtocol) =>
-  Math.min(parameters.maximumGrossWeight, parameters.maximumSymbolWeight)
-
 const bindOpeningRisk = (
   expected: typeof RegistrationSchema.Type.opening,
   opening: typeof ControlStudyOpeningSchema.Type,
@@ -214,36 +208,48 @@ export const assessSizingResearch = (
       })
     const interval = { startAt: first.openAt, endAt: last.closeAt }
     const reportingWindows = sessions.map(({ sessionDate: date, openAt, closeAt }) => ({ date, openAt, closeAt }))
-    const incumbent = registration.policies[Incumbent].strategyBinding
-    const sizing = registration.policies[SizeOnly].strategyBinding
+    const incumbent = registration.policies[Incumbent]
+    const sizing = registration.policies[SizeOnly]
+    const candidateArm = registration.policies[Candidate]
+    const control = registration.sizeOnlyEntrySizingControl
     if (
-      incumbent.engine !== ResearchStrategyEngine.Jev ||
-      sizing.engine !== ResearchStrategyEngine.Jev ||
-      !canonicalJsonEqualV1(withoutSizing(incumbent.parameters), withoutSizing(sizing.parameters))
+      incumbent.strategyBinding.engine !== ResearchStrategyEngine.Jev ||
+      sizing.strategyBinding.engine !== ResearchStrategyEngine.Jev ||
+      !canonicalJsonEqualV1(incumbent.strategyBinding, sizing.strategyBinding) ||
+      !canonicalJsonEqualV1(incumbent.build, sizing.build) ||
+      !canonicalJsonEqualV1(incumbent.inferenceRateCard, sizing.inferenceRateCard)
     )
       return yield* new SystemAssessmentError({
-        message: 'The size-only control must preserve the incumbent Jev engine and change only sizing weights',
+        message: 'The timed size-only arm must reuse the exact incumbent Jev build, protocol and tariff',
       })
     if (
-      registration.opening.build.strategyBehaviorHash !== incumbent.strategy.behaviorHash ||
-      registration.opening.build.strategyParameterHash !== incumbent.strategy.parameterHash
+      control.sessions.length !== sessions.length ||
+      control.sessions.some((rule, index) => {
+        const session = sessions[index]
+        const cutoff = resolveSessionRuleCutoffEpochMs(rule.sessionDate, rule.effectiveFromLocalTime, control.timeZone)
+        return (
+          session?.sessionDate !== rule.sessionDate ||
+          Option.isNone(cutoff) ||
+          cutoff.value <= Date.parse(session.openAt) ||
+          cutoff.value >= Date.parse(session.closeAt)
+        )
+      })
     )
       return yield* new SystemAssessmentError({
-        message: 'Physical opening must retain the registered incumbent Jev configuration',
+        message: 'The timed size-only schedule must cover every registered regular session with an interior cutoff',
+      })
+    if (!canonicalJsonEqualV1(registration.opening.build, incumbent.build))
+      return yield* new SystemAssessmentError({
+        message: 'Physical opening must retain the registered incumbent Jev build',
       })
     const accountScopes = new Set(policies.map((policy) => registration.policies[policy].accountBindingHash))
     if (
       accountScopes.size !== policies.length ||
-      new Set(policies.map((policy) => registration.policies[policy].strategyBinding.protocolHash)).size !==
-        policies.length ||
-      new Set(policies.map((policy) => registration.policies[policy].build.imageDigest)).size !== policies.length
+      candidateArm.strategyBinding.protocolHash === incumbent.strategyBinding.protocolHash ||
+      candidateArm.build.imageDigest === incumbent.build.imageDigest
     )
       return yield* new SystemAssessmentError({
-        message: 'The candidate, incumbent and size-only control require distinct policy, build and cost identities',
-      })
-    if (effectiveTargetWeight(incumbent.parameters) === effectiveTargetWeight(sizing.parameters))
-      return yield* new SystemAssessmentError({
-        message: 'The size-only control must change the effective Jev target weight',
+        message: 'Sizing research requires distinct cost scopes and a distinct candidate build and protocol',
       })
     yield* Effect.fromResult(
       validateCostAllocationPlans(
@@ -299,18 +305,26 @@ export const assessSizingResearch = (
         ComparisonInputSchema,
         strictParseOptions,
       )(report.comparisonInput)
-      const { build, policy: replayRole, strategyBinding, inference, ...cut } = comparisonInput
+      const { build, policy: replayRole, strategyBinding, inference, entrySizingControl, ...cut } = comparisonInput
       const cutHash = yield* Effect.fromResult(canonicalHashV1Result(cut))
       if (
         report.comparisonInputHash !== (yield* Effect.fromResult(canonicalHashV1Result(comparisonInput))) ||
         report.sourceReceiptHash !== data.sourceReceiptHash ||
         runs.has(report.runId) ||
-        replayRole !== (policy === Incumbent ? Incumbent : Candidate) ||
+        replayRole !== (policy === Candidate ? Candidate : Incumbent) ||
         !canonicalJsonEqualV1(strategyBinding, binding) ||
         !canonicalJsonEqualV1(build, arm.build)
       )
         return yield* new SystemAssessmentError({
           message: `${policy} evidence changed or reused a registered replay identity`,
+        })
+      if (
+        policy === SizeOnly
+          ? entrySizingControl === undefined || !canonicalJsonEqualV1(entrySizingControl, control)
+          : entrySizingControl !== undefined
+      )
+        return yield* new SystemAssessmentError({
+          message: 'Only the size-only arm may execute the exact preregistered timed sizing schedule',
         })
       if (
         (commonCutHash !== undefined && commonCutHash !== cutHash) ||
