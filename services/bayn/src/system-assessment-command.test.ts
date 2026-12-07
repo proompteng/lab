@@ -43,6 +43,7 @@ test('qualification rejects malformed hashes, missing packets and financial-repo
 test('the offline sizing command requires independently pinned registration and evidence hashes', () => {
   const registrationHash = 'a'.repeat(64)
   const packetHash = 'b'.repeat(64)
+  const observationHash = 'c'.repeat(64)
   const args = [
     '--system-assess-sizing',
     '/private/evidence.json',
@@ -52,8 +53,51 @@ test('the offline sizing command requires independently pinned registration and 
     packetHash,
   ]
   const parsed = parseSystemAssessmentCommandArgs(args)
-  expect(Result.isSuccess(parsed)).toBe(true)
-  for (const invalid of [args.slice(0, -2), [...args.slice(0, -1), 'latest']])
+  expect(Result.getOrThrow(parsed)).toEqual({
+    _tag: 'SystemAssessSizing',
+    path: '/private/evidence.json',
+    registrationHash,
+    packetHash,
+  })
+  const observed = [...args, '--observe-replay', '/private/observations.json', '--observation-sha256', observationHash]
+  expect(Result.getOrThrow(parseSystemAssessmentCommandArgs(observed))).toEqual({
+    _tag: 'SystemAssessSizing',
+    path: '/private/evidence.json',
+    registrationHash,
+    packetHash,
+    observation: { path: '/private/observations.json', sha256: observationHash },
+  })
+  expect(
+    Result.getOrThrow(
+      parseSystemAssessmentCommandArgs([...observed, '--docker-socket', '/run/docker/bayn-observer.sock']),
+    ),
+  ).toEqual({
+    _tag: 'SystemAssessSizing',
+    path: '/private/evidence.json',
+    registrationHash,
+    packetHash,
+    observation: {
+      path: '/private/observations.json',
+      sha256: observationHash,
+      socket: '/run/docker/bayn-observer.sock',
+    },
+  })
+  for (const invalid of [
+    args.slice(0, -2),
+    [...args.slice(0, -1), 'latest'],
+    [...args, '--observe-replay', '/private/observations.json'],
+    [...args, '--observe-replay', ' ', '--observation-sha256', observationHash],
+    [...args, '--observe-replay', '/private/observations.json', '--observation-sha256', 'latest'],
+    [...args, '--docker-socket', '/var/run/docker.sock'],
+    [...observed, '--docker-socket', 'tcp://127.0.0.1:2375'],
+    [...observed, '--docker-socket', 'unix:///var/run/docker.sock'],
+    [...observed, '--docker-socket', 'docker.sock'],
+    [...observed, '--docker-socket', '/var/run/../tmp/docker.sock'],
+    [...observed, '--docker-socket', '/var/run/docker.sock/'],
+    [...observed, '--docker-socket', '/'],
+    [...observed, '--docker-socket', '/var/run/docker.sock', '--extra'],
+  ])
     expect(Result.isFailure(parseSystemAssessmentCommandArgs(invalid))).toBe(true)
   expect(Result.isFailure(parseForwardPerformanceCommandArgs(args))).toBe(true)
+  expect(Result.isFailure(parseForwardPerformanceCommandArgs(observed))).toBe(true)
 })

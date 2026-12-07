@@ -29,13 +29,18 @@ import { isNativeSystemRegistration, validateProspectiveSystemRegistration } fro
 import { SystemAssessmentError } from './system-assessment/economics'
 import { SystemAssessmentInputSchema } from './system-assessment/assessment'
 import { verifyLatencyStressImages } from './system-assessment/latency-report'
-import { CaptureReplayExecutionSchema, captureReplayExecution } from './system-assessment/replay-execution'
+import {
+  CaptureReplayExecutionSchema,
+  captureReplayExecution,
+  validateTrustedDockerSocketPath,
+} from './system-assessment/replay-execution'
 import { readSystemSourceCut } from './system-assessment/source-cut'
 import { reportingLogger, requireReportingRuntime, withReportResourceMeasurement } from './reporting-runtime'
 import { assessSizingResearch } from './system-assessment/sizing-research'
+import { readSizingReplayObserver } from './system-assessment/sizing-replay-observation'
 
 export const SYSTEM_ASSESSMENT_COMMAND_USAGE =
-  'Usage: bayn-system-assessment --system-history <packet.json> | --system-register <packet.json> | --system-capture <registration-sha256> | --system-capture-replay <packet.json> | --system-assess <packet.json> | --system-assess-sizing <packet.json> --registration-sha256 <sha256> --packet-sha256 <sha256> | --help'
+  'Usage: bayn-system-assessment --system-history <packet.json> | --system-register <packet.json> | --system-capture <registration-sha256> | --system-capture-replay <packet.json> | --system-assess <packet.json> | --system-assess-sizing <packet.json> --registration-sha256 <sha256> --packet-sha256 <sha256> [--observe-replay <observation.json> --observation-sha256 <sha256> [--docker-socket <socket-path>]] | --help'
 
 export class SystemAssessmentCommandArgumentError extends Data.TaggedError('SystemAssessmentCommandArgumentError')<{
   readonly message: string
@@ -53,6 +58,7 @@ type SystemAssessmentCommand =
       readonly path: string
       readonly registrationHash: string
       readonly packetHash: string
+      readonly observation?: { readonly path: string; readonly sha256: string; readonly socket?: string }
     }
 
 export const parseSystemAssessmentCommandArgs = (
@@ -61,7 +67,6 @@ export const parseSystemAssessmentCommandArgs = (
   if (args.length === 1 && args[0] === '--help') return Result.succeed({ _tag: 'Help' })
   const [, path, registrationFlag, registrationHash, packetFlag, packetHash] = args
   if (
-    args.length === 6 &&
     args[0] === '--system-assess-sizing' &&
     path !== undefined &&
     path.trim() !== '' &&
@@ -69,8 +74,28 @@ export const parseSystemAssessmentCommandArgs = (
     Schema.is(Sha256Schema)(registrationHash) &&
     packetFlag === '--packet-sha256' &&
     Schema.is(Sha256Schema)(packetHash)
-  )
-    return Result.succeed({ _tag: 'SystemAssessSizing', path, registrationHash, packetHash })
+  ) {
+    const command = { _tag: 'SystemAssessSizing', path, registrationHash, packetHash } as const
+    if (args.length === 6) return Result.succeed(command)
+    const [observeFlag, observationPath, hashFlag, hash, socketFlag, socket] = args.slice(6)
+    if (
+      observeFlag === '--observe-replay' &&
+      observationPath !== undefined &&
+      observationPath.trim() !== '' &&
+      hashFlag === '--observation-sha256' &&
+      Schema.is(Sha256Schema)(hash)
+    ) {
+      const observation = { path: observationPath, sha256: hash }
+      if (args.length === 10) return Result.succeed({ ...command, observation })
+      if (
+        args.length === 12 &&
+        socketFlag === '--docker-socket' &&
+        socket !== undefined &&
+        Result.isSuccess(validateTrustedDockerSocketPath(socket))
+      )
+        return Result.succeed({ ...command, observation: { ...observation, socket } })
+    }
+  }
   if (args.length === 2 && args[1] !== undefined && args[1].trim().length > 0) {
     if (args[0] === '--system-history') return Result.succeed({ _tag: 'SystemHistory', path: args[1] })
     if (args[0] === '--system-register') return Result.succeed({ _tag: 'SystemRegister', path: args[1] })
@@ -208,10 +233,18 @@ const program = Effect.gen(function* () {
   let output: string
   if (command._tag === 'Help') output = SYSTEM_ASSESSMENT_COMMAND_USAGE
   else if (command._tag === 'SystemAssessSizing') {
-    const assessment = yield* readSystemEvidencePacket(command.path, command.packetHash).pipe(
-      Effect.flatMap((packet) => assessSizingResearch(packet.payload, command.registrationHash, packet.artifacts)),
-      Effect.tapError((error) => Effect.logError(error.message)),
-    )
+    const assessment = yield* Effect.gen(function* () {
+      const packet = yield* readSystemEvidencePacket(command.path, command.packetHash)
+      const observer =
+        command.observation === undefined
+          ? undefined
+          : yield* readSizingReplayObserver(
+              command.observation.path,
+              command.observation.sha256,
+              command.observation.socket,
+            )
+      return yield* assessSizingResearch(packet.payload, command.registrationHash, packet.artifacts, observer)
+    }).pipe(Effect.tapError((error) => Effect.logError(error.message)))
     output = yield* Effect.fromResult(canonicalJsonV1Result(assessment))
   } else {
     return yield* withReportResourceMeasurement('system-assessment', runSystem(command)).pipe(
