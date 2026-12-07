@@ -140,6 +140,8 @@ const withoutSizing = (parameters: JevProtocol) => {
   const { maximumGrossWeight: _gross, maximumSymbolWeight: _symbol, ...rest } = parameters
   return rest
 }
+const effectiveTargetWeight = (parameters: JevProtocol) =>
+  Math.min(parameters.maximumGrossWeight, parameters.maximumSymbolWeight)
 
 const bindOpeningRisk = (
   expected: typeof RegistrationSchema.Type.opening,
@@ -238,6 +240,10 @@ export const assessSizingResearch = (
     )
       return yield* new SystemAssessmentError({
         message: 'The candidate, incumbent and size-only control require distinct policy, build and cost identities',
+      })
+    if (effectiveTargetWeight(incumbent.parameters) === effectiveTargetWeight(sizing.parameters))
+      return yield* new SystemAssessmentError({
+        message: 'The size-only control must change the effective Jev target weight',
       })
     yield* Effect.fromResult(
       validateCostAllocationPlans(

@@ -233,7 +233,8 @@ reset the attempt history. These functions require verified audit and allocation
 
 `bayn-system-assessment --system-assess-sizing` compares three native Jev replay books: `JEV`,
 `INCUMBENT_JEV`, and `SIZE_ONLY_JEV`. The sizing control keeps the incumbent's engine and every protocol
-parameter except `maximumGrossWeight` and `maximumSymbolWeight`. At least one of those weights must change.
+parameter except `maximumGrossWeight` and `maximumSymbolWeight`, and must change the effective target weight
+`Math.min(maximumGrossWeight, maximumSymbolWeight)`.
 Each book needs its own complete strategy binding, immutable build and cost scope. The sizing control's
 native replay still uses the `JEV` role. The native runner has one compiled Jev configuration per build, so
 use separately pinned replay builds. This assay does not relabel entry ablation or change replay execution.

@@ -49,7 +49,14 @@ const policies = [Candidate, Incumbent, SizeOnly] as const
 const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
 const assessSizingResearch = (...args: Parameters<typeof assess>) => Effect.runSync(Effect.result(assess(...args)))
 
-const fixture = (executionTape?: ReturnType<typeof equityExecutionTapeFixture> & { tape: EquityExecutionTape }) => {
+const fixture = (
+  executionTape?: ReturnType<typeof equityExecutionTapeFixture> & { tape: EquityExecutionTape },
+  sizeOnlyParameters: JevProtocol = {
+    ...defaultJevProtocolDocument,
+    maximumGrossWeight: 0.15,
+    maximumSymbolWeight: 0.15,
+  },
+) => {
   const original = controlBindingFixture()
   const template = original.plan.controlTemplate.backtest
   const { interval, assumptions, cadence, fractionalTrading, jevInstructionsHash } = template
@@ -91,7 +98,7 @@ const fixture = (executionTape?: ReturnType<typeof equityExecutionTapeFixture> &
   const arms = {
     [Candidate]: arm({ ...defaultJevProtocolDocument, horizonMinutes: 14, maximumHoldingMinutes: 14 }),
     [Incumbent]: arm(defaultJevProtocolDocument),
-    [SizeOnly]: arm({ ...defaultJevProtocolDocument, maximumGrossWeight: 0.15, maximumSymbolWeight: 0.15 }),
+    [SizeOnly]: arm(sizeOnlyParameters),
   }
   const physical = { ...original.opening, build: arms[Incumbent].build }
   const openingFileHash = retain(JSON.stringify(physical))
@@ -433,6 +440,27 @@ test('size-only is not an entry ablation, a changed decision rule or a reused Je
     'distinct policy, build and cost identities',
   )
   expect(Result.isFailure(validateProspectiveSystemRegistration(payload.registration))).toBe(true)
+})
+
+test('size-only rejects an equal effective Math.min target cap while preserving distinct static controls', () => {
+  const noOp = fixture(undefined, {
+    ...defaultJevProtocolDocument,
+    maximumGrossWeight: 0.21,
+    maximumSymbolWeight: defaultJevProtocolDocument.maximumSymbolWeight,
+  })
+  expect(assessSizingResearch(noOp.payload, hash(noOp.payload.registration), noOp.artifacts)).toMatchObject({
+    failure: { message: expect.stringContaining('effective Jev target weight') },
+  })
+
+  const symbolCapped = fixture(undefined, {
+    ...defaultJevProtocolDocument,
+    maximumSymbolWeight: 0.15,
+  })
+  const assessed = Result.getOrThrow(
+    assessSizingResearch(symbolCapped.payload, hash(symbolCapped.payload.registration), symbolCapped.artifacts),
+  )
+  expect(assessed.policies.find((row) => row.policy === SizeOnly)?.complete).toBe(true)
+  expect(assessed.confidence).not.toBeNull()
 })
 
 test('resealing evidence cannot substitute a preregistered policy, run, source cut or physical risk', () => {
