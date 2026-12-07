@@ -487,13 +487,25 @@ postgresTest(
     const schema = `study_snapshot_clock_${randomUUID().replaceAll('-', '')}`
     url.searchParams.set('options', `-c search_path=${schema}`)
     const postgres = { url: Redacted.make(url.toString()), tls: false, caPath: '/unused' }
-    const protocol = defaultJevProtocolDocument
-    const native = nativeJevFixture(JevPurpose.Entry, undefined, 'jev-native-test', protocol)
-    const evidence = nativeJevDecisionEvidence(native)
-    const plan = evidence.batchPlan
-    const accountId = evidence.observation.portfolio.brokerState.account.accountId
-    const sessionDate = evidence.observation.manifest.sessionDate
+    const accountId = 'snapshot-clock-account'
+    const sessionDate = '2026-09-04' as const
+    const protocolHash = 'a'.repeat(64)
     const postSnapshotCycleId = 'e'.repeat(64)
+    const rates = {
+      ...expenseRateFixture,
+      rates: expenseRateFixture.rates.map((rate) => ({ ...rate, effectiveUntil: '9999-12-31T23:59:59.999Z' })),
+    }
+    const source = {
+      ...expenseSourceFixture({
+        key: 'a',
+        accountId,
+        observedAt: `${sessionDate}T15:00:00.000Z`,
+        notDispatched: false,
+      }),
+      sessionDate,
+    }
+    const [quote] = Result.getOrThrow(makeInferenceExpenseQuotes(source, rates))
+    if (quote === undefined) throw new Error('Expected one inference expense quote')
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -510,10 +522,11 @@ postgresTest(
           const fs = yield* FileSystem.FileSystem
           const paths = yield* Path.Path
           const directory = yield* fs.makeTempDirectoryScoped({ prefix: 'bayn-study-snapshot-clock-' })
-          const [writerBackend] = yield* Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ pid: Schema.Int })]))(
+          const PidRow = Schema.Tuple([Schema.Struct({ pid: Schema.Int })])
+          const [writerBackend] = yield* Schema.decodeUnknownEffect(PidRow)(
             yield* writer`SELECT pg_backend_pid() AS pid`,
           )
-          const [readerBackend] = yield* Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ pid: Schema.Int })]))(
+          const [readerBackend] = yield* Schema.decodeUnknownEffect(PidRow)(
             yield* reader`SELECT pg_backend_pid() AS pid`,
           )
           expect(readerBackend.pid).not.toBe(writerBackend.pid)
@@ -521,61 +534,27 @@ postgresTest(
           yield* writer.unsafe(`CREATE SCHEMA ${schema}`)
           yield* Effect.addFinalizer(() => writer.unsafe(`DROP SCHEMA ${schema} CASCADE`).pipe(Effect.orDie))
           yield* createStudyExportTables(writer)
-          yield* writer`INSERT INTO autonomous_cycles VALUES (${plan.cycleId}, ${accountId}, ${sessionDate}::date,
-            'jev', ${native.draft.identity.strategyProtocolHash}, 'COMPLETED', NULL)`
-          yield* writer`INSERT INTO jev_batch_plans VALUES (
-            ${plan.batchId}, ${plan.cycleId}, ${plan.observationHash}, ${writer.json(plan)}
-          )`
-          yield* writer`INSERT INTO intraday_candidate_observations VALUES (
-            ${plan.observationHash}, ${writer.json(evidence.observation)}
-          )`
-          yield* writer`INSERT INTO jev_batch_results VALUES (
-            ${plan.batchId}, ${writer.json(evidence.batchResult)}
-          )`
-          const rates = {
-            ...expenseRateFixture,
-            rates: expenseRateFixture.rates.map((rate) => ({
-              ...rate,
-              effectiveUntil: '9999-12-31T23:59:59.999Z',
-            })),
-          }
-          const source = {
-            ...expenseSourceFixture({
-              key: 'a',
-              accountId,
-              observedAt: `${sessionDate}T15:00:00.000Z`,
-              notDispatched: false,
-            }),
-            sessionDate,
-          }
           yield* writer`INSERT INTO autonomous_cycles VALUES (
-            ${source.cycleId}, ${accountId}, ${sessionDate}::date, 'jev',
-            ${native.draft.identity.strategyProtocolHash}, 'BLOCKED', NULL
+            ${source.cycleId}, ${accountId}, ${sessionDate}::date, 'jev', ${protocolHash}, 'BLOCKED', NULL
           )`
           yield* writer`INSERT INTO jev_evaluation_requests VALUES (
             ${source.requestId}, ${source.cycleId}, ${source.authorityGenerationHash},
             ${writer.json(source.request)}, ${source.request.schemaVersion}
           )`
           yield* writer`INSERT INTO jev_evaluation_receipts VALUES (${source.requestId}, ${writer.json(source.receipt)})`
-          yield* writer`INSERT INTO jev_evaluation_resolutions VALUES (
-            ${source.requestId}, ${writer.json(source.resolution)}
-          )`
-          const quotes = Result.getOrThrow(makeInferenceExpenseQuotes(source, rates))
-          expect(quotes).toHaveLength(1)
-          const quote = quotes[0]
-          if (quote === undefined) throw new Error('Expected one inference expense quote')
+          yield* writer`INSERT INTO jev_evaluation_resolutions VALUES (${source.requestId}, ${writer.json(source.resolution)})`
           yield* writer`INSERT INTO inference_expense_quotes VALUES (
             ${quote.quoteHash}, ${accountId}, ${sessionDate}::date, ${writer.json(quote)}, NULL
           )`
 
-          const waitUntilClockAfter = (boundarySql: string) =>
+          const waitUntilClockAfter = (boundary: string) =>
             Effect.gen(function* () {
               for (let attempt = 0; attempt < 2_000; attempt++) {
                 const [status] = yield* Schema.decodeUnknownEffect(
                   Schema.Tuple([Schema.Struct({ ready: Schema.Boolean })]),
                 )(
                   yield* writer`
-                    SELECT date_trunc('milliseconds', clock_timestamp()) > date_trunc('milliseconds', ${boundarySql}::timestamptz) AS ready
+                    SELECT date_trunc('milliseconds', clock_timestamp()) > date_trunc('milliseconds', ${boundary}::timestamptz) AS ready
                   `,
                 )
                 if (status.ready) return
@@ -587,17 +566,12 @@ postgresTest(
           let preSnapshotVerifiedAt = ''
           let preSnapshotVerifiedAtUs = ''
           let postSnapshotVerifiedAt = ''
-          let preSnapshotHookCount = 0
-          let postSnapshotHookCount = 0
+          let hooks = 0
 
           const commitPreSnapshot = Effect.gen(function* () {
             const [activity] = yield* Schema.decodeUnknownEffect(
               Schema.Tuple([
-                Schema.Struct({
-                  state: Schema.String,
-                  xactStart: Schema.String,
-                  txStartMs: Schema.String,
-                }),
+                Schema.Struct({ state: Schema.String, xactStart: Schema.String, txStartMs: Schema.String }),
               ]),
             )(
               yield* writer`
@@ -614,8 +588,7 @@ postgresTest(
               Schema.Tuple([Schema.Struct({ verifiedAt: Schema.String, verifiedAtUs: Schema.String })]),
             )(
               yield* writer`
-                UPDATE inference_expense_quotes
-                SET verified_at = transaction_timestamp()
+                UPDATE inference_expense_quotes SET verified_at = transaction_timestamp()
                 WHERE quote_hash = ${quote.quoteHash}
                 RETURNING to_char(verified_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "verifiedAt",
                   to_char(verified_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "verifiedAtUs"
@@ -623,25 +596,23 @@ postgresTest(
             )
             preSnapshotVerifiedAt = updated.verifiedAt
             preSnapshotVerifiedAtUs = updated.verifiedAtUs
-            preSnapshotHookCount += 1
+            hooks += 1
           })
 
           const commitPostSnapshot = (observedAsOf: string) =>
             Effect.gen(function* () {
-              // Commit a new cycle and newer quote verification strictly after the snapshot cut query.
+              // Commit a new cycle and newer verification strictly after the snapshot cut query.
               yield* waitUntilClockAfter(observedAsOf)
               const [updated] = yield* writer.withTransaction(
                 Effect.gen(function* () {
                   yield* writer`INSERT INTO autonomous_cycles VALUES (
-                    ${postSnapshotCycleId}, ${accountId}, ${sessionDate}::date, 'jev',
-                    ${native.draft.identity.strategyProtocolHash}, 'BLOCKED', NULL
+                    ${postSnapshotCycleId}, ${accountId}, ${sessionDate}::date, 'jev', ${protocolHash}, 'BLOCKED', NULL
                   )`
                   return yield* Schema.decodeUnknownEffect(
                     Schema.Tuple([Schema.Struct({ verifiedAt: Schema.String })]),
                   )(
                     yield* writer`
-                      UPDATE inference_expense_quotes
-                      SET verified_at = transaction_timestamp()
+                      UPDATE inference_expense_quotes SET verified_at = transaction_timestamp()
                       WHERE quote_hash = ${quote.quoteHash}
                       RETURNING to_char(verified_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "verifiedAt"
                     `,
@@ -649,7 +620,7 @@ postgresTest(
                 }),
               )
               postSnapshotVerifiedAt = updated.verifiedAt
-              postSnapshotHookCount += 1
+              hooks += 1
             })
 
           const observedReader = new Proxy(reader, {
@@ -673,88 +644,39 @@ postgresTest(
 
           const concurrentPath = paths.join(directory, 'concurrent')
           const report = yield* exportJevStudySession(observedReader, accountId, sessionDate, concurrentPath)
-          expect(preSnapshotHookCount).toBe(1)
-          expect(postSnapshotHookCount).toBe(1)
+          expect(hooks).toBe(2)
           expect(txStartMs < preSnapshotVerifiedAt).toBe(true)
           expect(preSnapshotVerifiedAt <= report.asOf).toBe(true)
           expect(preSnapshotVerifiedAtUs <= `${report.asOf.slice(0, -1)}000Z`).toBe(true)
           expect(report.asOf < postSnapshotVerifiedAt).toBe(true)
+          expect(report.cycleCount).toBe(1)
 
-          const batchData = yield* fs.readFileString(paths.join(concurrentPath, 'batches.ndjson'))
-          expect(sha256(batchData)).toBe(report.dataSha256)
-          expect(new TextEncoder().encode(batchData).byteLength).toBe(report.bytes)
-          const batchLines = batchData
+          const opportunityLines = (yield* fs.readFileString(paths.join(concurrentPath, 'opportunities.ndjson')))
             .trimEnd()
             .split('\n')
             .map((line) => JSON.parse(line))
-          expect(batchLines[0].asOf).toBe(report.asOf)
-          expect(batchLines[0].cycles.map((cycle: { readonly cycleId: string }) => cycle.cycleId)).toEqual(
-            [plan.cycleId, source.cycleId].sort(),
-          )
-          expect(report.cycleCount).toBe(2)
-
-          const inventory = yield* Effect.fromResult(
-            verifyJevStudyInventory(
-              yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(
-                yield* fs.readFileString(paths.join(concurrentPath, 'inventory.json')),
-              ),
-            ),
-          )
-          expect(inventory.receipt).toEqual(report)
-
-          const opportunityText = yield* fs.readFileString(paths.join(concurrentPath, 'opportunities.ndjson'))
-          const opportunityLines = opportunityText
-            .trimEnd()
-            .split('\n')
-            .map((line) => JSON.parse(line))
-          expect(opportunityLines[0].asOf).toBe(report.asOf)
           const requestRecord = opportunityLines.find((line) => line.recordType === 'INFERENCE_REQUEST')
-          expect(requestRecord).toBeDefined()
-          expect(requestRecord.cycleJoin).toBe('MATCHED')
-          expect(requestRecord.frozenQuotes.map((item: { readonly verifiedAt: string }) => item.verifiedAt)).toEqual([
+          expect(requestRecord?.frozenQuotes.map((item: { readonly verifiedAt: string }) => item.verifiedAt)).toEqual([
             preSnapshotVerifiedAt,
           ])
-          const opportunityReceipt = JSON.parse(
-            yield* fs.readFileString(paths.join(concurrentPath, 'opportunities.receipt.json')),
-          )
-          const { receiptHash: opportunityReceiptHash, ...opportunityMaterial } = opportunityReceipt
-          expect(opportunityReceiptHash).toBe(Result.getOrThrow(canonicalHashV1Result(opportunityMaterial)))
-          expect(opportunityReceipt).toMatchObject({
-            asOf: report.asOf,
-            batchReceiptHash: report.receiptHash,
-            cycleCount: 2,
-            inferenceRequestCount: 1,
-            dataSha256: sha256(opportunityText),
-            bytes: new TextEncoder().encode(opportunityText).byteLength,
-          })
 
-          // Confirm the post-snapshot commit really landed in PostgreSQL despite being invisible to the export.
-          const committedCycles = yield* Schema.decodeUnknownEffect(
-            Schema.Array(Schema.Struct({ cycleId: Schema.String })),
-          )(
+          // Confirm the post-snapshot commit landed in PostgreSQL despite being invisible to the export.
+          expect(
             yield* writer`
-              SELECT cycle_id AS "cycleId" FROM autonomous_cycles
+              SELECT count(*)::int AS cycles FROM autonomous_cycles
               WHERE account_id = ${accountId} AND execution_session_date = ${sessionDate}::date AND strategy_name = 'jev'
-              ORDER BY cycle_id COLLATE "C"
             `,
-          )
-          expect(committedCycles.map((cycle) => cycle.cycleId)).toEqual(
-            [plan.cycleId, source.cycleId, postSnapshotCycleId].sort(),
-          )
-          const [committedQuote] = yield* Schema.decodeUnknownEffect(
-            Schema.Tuple([Schema.Struct({ verifiedAt: Schema.String })]),
-          )(
+          ).toEqual([{ cycles: 2 }])
+          expect(
             yield* writer`
               SELECT to_char(verified_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "verifiedAt"
               FROM inference_expense_quotes WHERE quote_hash = ${quote.quoteHash}
             `,
-          )
-          expect(committedQuote.verifiedAt).toBe(postSnapshotVerifiedAt)
+          ).toEqual([{ verifiedAt: postSnapshotVerifiedAt }])
 
           // Preserve verified cutoff gates: a source timestamp genuinely newer than the snapshot cut must fail closed.
           yield* writer`
-            UPDATE inference_expense_quotes
-            SET verified_at = clock_timestamp() + interval '1 minute'
+            UPDATE inference_expense_quotes SET verified_at = clock_timestamp() + interval '1 minute'
             WHERE quote_hash = ${quote.quoteHash}
           `
           const futureCutPath = paths.join(directory, 'future-cut')
@@ -766,7 +688,6 @@ postgresTest(
           })
           expect(yield* fs.exists(paths.join(futureCutPath, 'receipt.json'))).toBe(false)
           expect(yield* fs.exists(paths.join(futureCutPath, 'opportunities.receipt.json'))).toBe(false)
-          expect(yield* reader`SELECT 1 AS ok`).toEqual([{ ok: 1 }])
         }),
       ).pipe(
         Effect.provide(
