@@ -21,7 +21,7 @@ spec:
               source = source.replace(constructor, constructor + "        timeout=LLM_INVOKE_TIMEOUT_S,\n")
               compile(source, str(module), "exec")
               Path("/work/llm_invoke.py").write_text(source)
-              runpy.run_path("/config/postgres-standby-tls.py", run_name="__main__")
+              runpy.run_path("/config/connection-factory.py", run_name="__main__")
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000
@@ -55,6 +55,9 @@ spec:
             - name: jangar-ca
               mountPath: /etc/jangar-ca
               readOnly: true
+            - name: audit-reader-passwords
+              mountPath: /etc/audit-reader-passwords
+              readOnly: true
       volumes:
         - name: ingestion-client
           emptyDir: {sizeLimit: 1Mi}
@@ -68,3 +71,6 @@ spec:
         - name: jangar-ca
           configMap:
             name: jangar-ontology-ca
+        - name: audit-reader-passwords
+          secret:
+            secretName: audit-reader-passwords

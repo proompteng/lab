@@ -10,7 +10,7 @@ import type { WriterFenceService } from '../execution/writer-fence'
 import { Data, DateTime, Effect, Option, Redacted, Result, Scope } from 'effect'
 
 import type { ForwardPerformanceConfig } from './config'
-import { verifyAccountingReceipts, type ReconciliationAlgebraFailure } from '../reconciliation/algebra'
+import { makeAccountingReceiptVerifier, type ReconciliationAlgebraFailure } from '../reconciliation/algebra'
 import { verifyCashSettlement } from '../accounting/cash-settlement'
 import type { CanonicalJsonFailure } from '../hash'
 import { canonicalHashV1Result } from '../hash'
@@ -666,7 +666,7 @@ const verifyRetainedAccounting = (
       )
       prepared.push({ transaction, ledger })
     }
-    return yield* verifyAccountingReceipts(prepared, receipts, config)
+    return yield* makeAccountingReceiptVerifier(config)(prepared, receipts)
   })
 
 const completeForwardPerformanceInput = (

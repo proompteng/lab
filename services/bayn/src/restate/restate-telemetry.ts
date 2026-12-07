@@ -6,7 +6,7 @@ import type { HooksProvider } from '@restatedev/restate-sdk'
 import { openTelemetryHook } from '@restatedev/restate-sdk-opentelemetry'
 import { Effect, Tracer } from 'effect'
 
-import { decodeOtlpTraceEndpoint, type TelemetryRuntimeOptions } from '../telemetry'
+import { decodeOtlpTraceEndpoint, type TelemetryRuntimeOptions, traceResourceAttributes } from '../telemetry'
 
 export interface TraceContextHeaders {
   readonly traceparent?: string
@@ -61,12 +61,9 @@ const configuredTelemetry = (options: TelemetryRuntimeOptions, endpoint: string)
   })
   const provider = new NodeTracerProvider({
     resource: resourceFromAttributes({
+      ...traceResourceAttributes(options),
       'service.name': options.serviceName,
-      'service.namespace': 'bayn',
       ...(options.serviceVersion === undefined ? {} : { 'service.version': options.serviceVersion }),
-      ...(options.environment === undefined ? {} : { 'deployment.environment.name': options.environment }),
-      ...(options.namespace === undefined ? {} : { 'k8s.namespace.name': options.namespace }),
-      ...(options.instanceId === undefined ? {} : { 'service.instance.id': options.instanceId }),
     }),
     spanProcessors: [processor],
   })

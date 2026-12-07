@@ -3,4 +3,4 @@ kind: Kustomization
 namespace: agents-ultra
 resources:
   - admission.yaml
-  - agent.yaml
+  - sessions.yaml

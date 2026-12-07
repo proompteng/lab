@@ -15,18 +15,19 @@ An embedding count measures presence, not model or dimension validity.
 
 ## Onboarding after review
 
-1. Provision `jangar/jangar-audit-ro-db` through the approved secret-sync path as a `kubernetes.io/basic-auth`
+1. Sync the reviewed SealedSecret for `jangar/jangar-audit-ro-db`. It provisions a `kubernetes.io/basic-auth`
    Secret for `jangar_audit_ro` with the `cnpg.io/reload: "true"` label. Sync the managed role before the Jangar
    migration runs on the primary. A privileged bootstrap can create the role as `NOLOGIN`; CNPG owns login and
    credentials. If the migration was recorded before the role existed and the database owner could not create it,
-   reapply its guarded SQL as the database owner after CNPG provisions the role. Do not edit migration history.
-   The migration removes database `CREATE` and `TEMPORARY` from `PUBLIC`; verify any clients that need temporary
-   tables keep explicit privileges. Do not add other role memberships to the audit login.
+   reconcile the seven view definitions and the audit role's grants as the database owner after CNPG provisions
+   the login. Preserve existing permissions for other logins and keep the recorded migration intact.
 2. Connect Auto Ontology to `jangar-db-ro.jangar.svc.cluster.local:5432`, database `jangar`, using
-   `jangar_audit_ro` and verified CNPG TLS. The new ingress rule permits TCP 5432 from `auto-ontology` to
+   `jangar_audit_ro`, verified CNPG TLS, and the catalog marker `mounted-audit-reader`. The connector reads the
+   actual password from its mounted Secret. The ingress rule permits TCP 5432 from `auto-ontology` to
    replica pods only. It does not select the primary or override any other NetworkPolicy. Verify
-   `pg_is_in_recovery()` is true, reads of the seven views succeed, and reads of raw Atlas and application tables
-   and writes, schema creation, and temporary tables are denied. Catalog only `jangar_audit`.
+   `pg_is_in_recovery()` is true, reads of the seven views succeed, and raw table reads and writes are denied.
+   Attempt schema and temporary-table creation on the standby to verify both are rejected. Catalog only
+   `jangar_audit`.
 3. Create the `jangar canonical rule` tag before publishing. Follow the reviewed apply procedure in the
    [Auto Ontology sync guide](../../agents/ontology/README.md) with this bundle. Do not use the application owner
    or publish credentials.

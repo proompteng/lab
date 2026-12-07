@@ -115,22 +115,30 @@ Notes:
 
 ## Run Antigravity With Personal Google AI
 
-Use Kubernetes mode for the owner-only `agy-ultra` Agent in the `agents-ultra` namespace. The shared `run google`
-command selects Google Cloud ADC. Submit directly to the personal Agent to use the Antigravity sign-in.
+Use Kubernetes mode for the owner-only `agy-ultra` Agent in `agents`. The
+shared `run google` command selects Google Cloud ADC. Submit directly to the personal Agent to use Antigravity sign-in.
 
 ```bash
-agentctl --kube --context galactic-tailscale -n agents-ultra run submit \
+agentctl --kube --context galactic-tailscale -n agents run submit \
   --agent agy-ultra --runtime job --vcs-mode none \
   --inline-prompt 'Reply with exactly AGY_READY. Do not use tools.' --wait
 ```
 
-The `agy-ultra-home` claim gives `agy` a writable home for its personal OAuth session. One pod can mount the claim at
-a time. After a one-time sign-in or session transfer, later jobs use the same file and let `agy` refresh the access token.
-If Google revokes the session, restore it through an owner-controlled terminal with the same claim mounted and run
-`agy acp --login`. Treat the token file as a credential and keep it out of logs, run specifications, and Git.
+The `agy-ultra-shared-session` claim holds the personal Antigravity OAuth sign-in. Jobs mount the claim read-only and copy
+the session into their own writable CLI home before launch. Each job can refresh its access token in that home.
+The controller exempts the exact `agents/agy-ultra` Agent from active-run ceilings. Parallel runs share the owner's
+subscription quota and available Kubernetes capacity.
+If Google revokes the session, use `agy acp --login` in an owner-controlled terminal and install the resulting
+`~/.gemini/antigravity-cli/antigravity-oauth-token` as `antigravity-oauth-token` on the claim with mode `0600`.
+Pause new Ultra submissions while replacing the seed. Flush the file and verify authentication from a fresh pod
+before resuming runs. Keep the token out of logs, run specifications, and Git.
 
 For rollout acceptance, verify a new Job uses the `agy-ultra` workload service account, mounts the claim, and answers a
-prompt without Cloud ADC or a Gemini API key. Repeat in a new pod and verify that `agy` can refresh an expired access token.
+prompt without Cloud ADC or a Gemini API key. Run two fresh Jobs concurrently and verify that each answers and can
+refresh an expired access token using its own home.
+
+The retired `agents-ultra` namespace retains historical runs and protected session volumes. Admission rejects new runs
+there and directs submissions to `agents`.
 
 ## Create An AgentRun With A Codex Goal
 

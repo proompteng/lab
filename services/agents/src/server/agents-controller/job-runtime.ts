@@ -1470,6 +1470,15 @@ export const submitJobRun = async (
           { name: 'AGENTS_POD_NAMESPACE', valueFrom: { fieldRef: { fieldPath: 'metadata.namespace' } } },
           { name: 'AGENTS_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
           { name: 'AGENTS_POD_UID', valueFrom: { fieldRef: { fieldPath: 'metadata.uid' } } },
+          ...(!providerEnvNames.has('OTEL_RESOURCE_ATTRIBUTES')
+            ? [
+                {
+                  name: 'OTEL_RESOURCE_ATTRIBUTES',
+                  value:
+                    'k8s.namespace.name=$(AGENTS_POD_NAMESPACE),k8s.pod.name=$(AGENTS_POD_NAME),k8s.pod.uid=$(AGENTS_POD_UID)',
+                },
+              ]
+            : []),
         ]
       : []
   const tracePodEnvNames = new Set(tracePodEnv.map(({ name }) => name))

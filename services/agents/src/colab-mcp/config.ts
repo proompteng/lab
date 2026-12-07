@@ -25,10 +25,8 @@ export const resolveColabGatewayConfig = (env: NodeJS.ProcessEnv = process.env) 
   return {
     port: config.COLAB_MCP_PORT,
     namespace: config.COLAB_MCP_NAMESPACE,
-    serviceAccountsByProvider: {
-      codex: config.COLAB_MCP_CODEX_SERVICE_ACCOUNT,
-      google: 'google-triage-runner',
-    },
+    additionalRunnerBindings: env.AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS,
+    serviceAccountsByProvider: { codex: config.COLAB_MCP_CODEX_SERVICE_ACCOUNT, google: 'google-triage-runner' },
     adcPath: config.COLAB_MCP_ADC_PATH,
     quotaProject: config.COLAB_QUOTA_PROJECT,
     maxConcurrentRuntimes: config.COLAB_MAX_CONCURRENT_RUNTIMES,
