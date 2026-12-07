@@ -28,7 +28,6 @@ import { PairedIncumbentWitnessSchema, readPairedWitness, requirePairedIncumbent
 import { readSystemSourceCut, type SystemSourceCut } from './source-cut'
 import { readOperationalAssessmentSourceCut } from './operational-source-cut'
 import { bindSystemSourceCut } from './bind-source'
-import { readRetainedIncumbentExecution } from './execution-evidence'
 import { SystemAssessmentInputSchema } from './assessment'
 import { registeredSchedule } from './schedule'
 import { ObligationClass } from './reliability'
@@ -117,7 +116,7 @@ export const verifyNativeCashLedgerSources = (
       return yield* new SystemAssessmentError({
         message: 'Native cash reconciliation occurs after its immutable source cut',
       })
-    if (accounts.length === 0) return
+    if (accounts.length === 0) return retained
     const verifyAccounts = (sql: PgClient.PgClient, owned: typeof accounts) =>
       forwardPerformanceSnapshot(sql).withTransaction(
         Effect.gen(function* () {
@@ -156,15 +155,18 @@ export const verifyNativeCashLedgerSources = (
           }
         }),
       )
-    if (peer === undefined) return yield* verifyAccounts(candidate, accounts)
-    yield* verifyAccounts(
-      candidate,
-      accounts.filter(({ account }) => account.policy !== JevResearchPolicy.Incumbent),
-    )
-    yield* verifyAccounts(
-      peer,
-      accounts.filter(({ account }) => account.policy === JevResearchPolicy.Incumbent),
-    )
+    if (peer === undefined) yield* verifyAccounts(candidate, accounts)
+    else {
+      yield* verifyAccounts(
+        candidate,
+        accounts.filter(({ account }) => account.policy !== JevResearchPolicy.Incumbent),
+      )
+      yield* verifyAccounts(
+        peer,
+        accounts.filter(({ account }) => account.policy === JevResearchPolicy.Incumbent),
+      )
+    }
+    return retained
   })
 
 /** The reviewed history origin is write-once; source and candidate changes never create a fresh program. */
@@ -367,23 +369,14 @@ export const assessAndPersistSystem = (
   Effect.gen(function* () {
     const decoded = yield* Schema.decodeUnknownEffect(SystemAssessmentInputSchema, strictParseOptions)(input)
     const cut = yield* readSystemSourceCut(decoded.sourceCutHash)
-    yield* verifyNativeCashLedgerSources(decoded.registration, cut, peer)
-    const candidate = decoded.registration.policies.find((p) => p.policy === JevResearchPolicy.Candidate)
-    if (candidate === undefined) return yield* new SystemAssessmentError({ message: 'Missing candidate registration' })
-    const incumbent = decoded.registration.policies.find((p) => p.policy === JevResearchPolicy.Incumbent)
-    const peerExecution =
-      decoded.registration.schemaVersion === 'bayn.system-registration.v7' &&
-      incumbent !== undefined &&
-      decoded.entryTimingSources.length > 0
-        ? yield* Effect.fromResult(readRetainedIncumbentExecution(cut.sourceMaterial))
-        : null
-    const timingCuts = [
-      { asOf: cut.asOf, decisions: cut.decisions, sourceRevision: candidate.sourceRevision },
-      ...(peerExecution === null || incumbent === undefined
-        ? []
-        : [{ asOf: peerExecution.asOf, decisions: peerExecution.decisions, sourceRevision: incumbent.sourceRevision }]),
-    ]
-    const timings = yield* Effect.fromResult(bindEntryTimings(decoded.entryTimingSources, timingCuts, artifacts))
+    const cashAccounts = yield* verifyNativeCashLedgerSources(decoded.registration, cut, peer)
+    const timings = yield* Effect.fromResult(
+      bindEntryTimings(
+        decoded.entryTimingSources,
+        { cut, registration: decoded.registration, cashAccounts },
+        artifacts,
+      ),
+    )
     const executions = new Map<string, typeof ReplayExecutionReceiptSchema.Type>()
     for (const source of decoded.latencyStressSources)
       if (source.executionReceiptHash !== null)

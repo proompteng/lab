@@ -125,9 +125,9 @@ verified liquidity capacity and cannot assume favorable price improvement. Repea
 Actual broker receipts retain their explicit evidence kind.
 
 Current paired capture retains the incumbent's orders, mutations and decision admissions in its own snapshot.
-Assessment verifies both accounts' decisions and fills in their respective source cuts. A historical cut without
-the incumbent's execution records is incomplete for a new paired assessment. Stored assessment receipts keep
-their original proof and risk scope.
+Assessment verifies both accounts' decisions and fills in their respective source cuts. Native entry timing uses each
+account's snapshot cutoff. A historical cut without the incumbent's execution records is incomplete for a new paired
+assessment. Stored assessment receipts keep their original proof and risk scope.
 
 The function reports `VIOLATED` for contradictions and `INCOMPLETE` for absent evidence or unsupported assumptions.
 The caller supplies the expected decisions and fills and a set of verified source hashes; source-cut admission must
