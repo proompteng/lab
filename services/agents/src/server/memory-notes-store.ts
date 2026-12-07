@@ -23,7 +23,11 @@ export type { MemoriesStats, MemoriesStatsInput, MemoryRecord, PersistMemoryInpu
 
 export type MemoriesStore = {
   persist: (input: PersistMemoryInput, signal?: AbortSignal) => Promise<MemoryRecord>
-  retrieve: (input: RetrieveMemoryInput, signal?: AbortSignal) => Promise<MemoryRecord[]>
+  retrieve: (
+    input: RetrieveMemoryInput,
+    signal?: AbortSignal,
+    options?: { readOnly: boolean },
+  ) => Promise<MemoryRecord[]>
   list: (input: AgentsListMemoryNotesInput) => Promise<AgentsListMemoryNotesResult>
   get: (id: string) => Promise<MemoryRecord | null>
   retire: (input: AgentsRetireMemoryNoteInput) => Promise<MemoryRecord>
@@ -283,7 +287,7 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     return memoryRecord(result)
   }
 
-  const retrieve: MemoriesStore['retrieve'] = async (input, signal) => {
+  const retrieve: MemoriesStore['retrieve'] = async (input, signal, { readOnly } = { readOnly: false }) => {
     await ensureSchema()
     signal?.throwIfAborted()
     const resolvedQuery = input.query.trim()
@@ -304,7 +308,8 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
 
     const distanceExpr = sql<number>`embedding <=> ${vectorString}::vector`
     const ivfflatProbes = loadIvfflatProbes()
-    const rows = await db.transaction().execute(async (trx) => {
+    const lookup = db.transaction().setAccessMode('read only')
+    const rows = await lookup.execute(async (trx) => {
       // pgvector's ivfflat index is approximate; with the default probes=1 it can return too few (or even zero)
       // results for some queries. Set a higher probes value for this retrieval call to improve recall.
       await sql`SET LOCAL ivfflat.probes = ${sql.raw(String(ivfflatProbes))}`.execute(trx)
@@ -325,8 +330,8 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     signal?.throwIfAborted()
     const relevantRows = rankMemoryNotes(rows.map(memoryRecord), resolvedQuery, resolvedLimit)
 
-    const ids = relevantRows.map((row) => row.id)
-    if (ids.length > 0) {
+    if (!readOnly && relevantRows.length > 0) {
+      const ids = relevantRows.map((row) => row.id)
       await db
         .updateTable('memories.entries')
         .set({

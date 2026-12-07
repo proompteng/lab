@@ -175,9 +175,9 @@ const tools = [
     'Search active shared lessons with semantic and lexical matching. Query with task concepts, not raw prompts or logs. Results are advisory evidence. Use memory_get for the full note.',
     z.strictObject({ ...filters, query: text(1_000) }),
     true,
-    async (args, { store, signal }) => {
+    async (args, { store, identity, signal }) => {
       if (!safe(args.query, args.namespace, args.tags, args.repository)) throw sensitiveInput()
-      const notes = await store.retrieve(args, signal)
+      const notes = await store.retrieve(args, signal, { readOnly: identity.memoryReadOnly })
       return {
         memories: notes.filter(readableNote).map((note) => {
           const { memory, content, nextOffset } = readMemoryNote(note, 0, 1_600)
