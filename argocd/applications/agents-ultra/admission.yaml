@@ -15,6 +15,22 @@ spec:
         apiVersions: [v1alpha1]
         operations: [CREATE, UPDATE]
         resources: [agents, agentproviders, agentruns, implementationspecs]
+  matchConditions:
+    - name: require-policy-for-workload-changes
+      expression: >-
+        !(request.operation == 'UPDATE' &&
+          request.userInfo.username == 'system:serviceaccount:kube-system:generic-garbage-collector' &&
+          has(oldObject.metadata.deletionTimestamp) &&
+          has(oldObject.metadata.finalizers) && 'foregroundDeletion' in oldObject.metadata.finalizers &&
+          (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+            oldObject.metadata.finalizers.filter(finalizer, finalizer != 'foregroundDeletion') &&
+          dyn(object).spec == dyn(oldObject).spec &&
+          (has(object.metadata.labels) ? object.metadata.labels : {}) ==
+            (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+          (has(object.metadata.annotations) ? object.metadata.annotations : {}) ==
+            (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+          (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+            (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []))
   validations:
     - expression: >-
         request.operation != 'CREATE' || request.resource.resource != 'agentruns'
