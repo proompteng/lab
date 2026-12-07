@@ -328,6 +328,7 @@ direct HTTP 2xx response; it does not follow redirects.
 | Agents Shell | `http://agents-shell.agents.svc.cluster.local:80/healthz` |
 | Auto Ontology frontend | `http://frontend.auto-ontology.svc.cluster.local:3000/api/health` |
 | Auto Ontology backend | `http://auto-ontology.auto-ontology.svc.cluster.local:3001/api/health` |
+| Saigak embeddings | `http://saigak.saigak.svc.cluster.local:11434/readyz` |
 
 `AgentsServiceHealthProbeFailed` sends a platform warning for a Service after five minutes of probe failures.
 In Mimir, query `probe_http_status_code{job=~"integrations/blackbox/agents-health/.+"}` to distinguish a non-2xx
@@ -340,6 +341,9 @@ kubectl -n <namespace> get endpointslice -l kubernetes.io/service-name=<service>
 The gateway can lose all endpoints when its pod `/readyz` stalls, even though `/healthz` still answers on the pod.
 If endpoints are ready but the Service is unreachable, check DNS and the scoped `agents-health-probes` ingress
 allowance for cluster-metrics Alloy. Missing probe samples are a telemetry issue, not a confirmed Service failure.
+
+Saigak readiness requires a usable embedding and GPU residency. Kubernetes allows five minutes for Ollama startup,
+then restarts its container after four consecutive liveness failures on the same check.
 
 ## Bayn research model
 

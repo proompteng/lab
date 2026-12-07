@@ -1152,10 +1152,10 @@
             "perNamespace": { "type": "integer", "minimum": 1 },
             "perAgent": { "type": "integer", "minimum": 1 },
             "cluster": { "type": "integer", "minimum": 1 },
-            "uncappedNamespaces": {
+            "uncappedAgents": {
               "type": "array",
               "uniqueItems": true,
-              "items": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
+              "items": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
             }
           },
           "additionalProperties": false
