@@ -78,10 +78,14 @@ Pod's controller reference. It returns the Lease UID so the allocation evidence 
 State samples and Tempo spans match the Pod UID.
 Instrumented workloads attach Kubernetes Pod identity at export time using Downward API fields. Exact trace attribution
 uses the UID recorded in Tempo so spans from a replaced Pod stay with their original workload instance.
+The Restate StatefulSet uses a cluster and node name in its trace resource. For its running Pods,
+`restate_trace_identity` reports the instance ID derived from the Pod's Downward API configuration and its
+earliest attribution time. `restate_instance_spans` reports name-scoped spans that lack a Pod UID and returns
+null when the requested window predates the Pod or Tempo cannot provide evidence.
 Scrape samples and Loki lines match namespace and Pod name. Check `pod_existed_for_window` before attributing
-name-scoped signals to a recently recreated Pod. A zero means the source returned no matching samples in the
-window. A null means the source read failed, with the error in `sources`. Tempo reports separate resource-tagged
-and span-tagged counts. A span can appear in both.
+name-scoped signals to a recently recreated Pod. For these Pod-scoped counts, zero means the source returned no matching
+samples in the window. Null means the source read failed, with the error in `sources`. Tempo reports separate
+resource-tagged and span-tagged counts. A span can appear in both.
 
 `get_cluster_evidence` returns resource identities, controller references, image receipts and bounded status
 projections. List resources by type and follow `next_cursor`. Provide namespace and name for a specific object.
