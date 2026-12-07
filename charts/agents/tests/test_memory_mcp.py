@@ -1,3 +1,4 @@
+import json
 import subprocess
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[3]
 GATEWAY = "agents-memory-mcp-gateway"
 RUN_LABEL = "agents.proompteng.ai/run-uid"
 RESEARCH_WRITER_URL = "BAYN_RESEARCH_WRITER_DATABASE_URL"
+MEMORY_NAMESPACES = ["agents", "synthesis", "agents-ultra"]
 
 
 class MemoryMcpRenderTest(unittest.TestCase):
@@ -58,7 +60,7 @@ class MemoryMcpRenderTest(unittest.TestCase):
             env["OPENAI_EMBEDDING_MODEL"]["value"], "qwen3-embedding-saigak:8b"
         )
         self.assertEqual(
-            env["AGENTS_MEMORY_MCP_NAMESPACES"]["value"], "agents,synthesis"
+            env["AGENTS_MEMORY_MCP_NAMESPACES"]["value"].split(","), MEMORY_NAMESPACES
         )
         controller = docs["Deployment", "agents", "agents-controllers"]
         (controller_container,) = controller["spec"]["template"]["spec"]["containers"]
@@ -66,12 +68,58 @@ class MemoryMcpRenderTest(unittest.TestCase):
         namespaces = controller_env["AGENTS_CONTROLLER_NAMESPACES"]["value"].split(",")
         self.assertIn("agents-ultra", namespaces)
         self.assertEqual(
-            controller_env["AGENTS_MEMORY_MCP_NAMESPACES"]["value"], "agents,synthesis"
+            controller_env["AGENTS_MEMORY_MCP_NAMESPACES"]["value"].split(","),
+            MEMORY_NAMESPACES,
         )
-        self.assertNotIn(("RoleBinding", "agents-ultra", GATEWAY), docs)
         self.assertNotIn(("IngressRoute", "agents", GATEWAY), docs)
         self.assertNotIn(("NetworkPolicy", "agents", "agentrun-triage-egress"), docs)
-        for namespace in ["agents", "synthesis"]:
+
+        for gateway in ("agents-colab-mcp-gateway", "agents-auto-ontology-mcp-gateway"):
+            container = docs["Deployment", "agents", gateway]["spec"]["template"][
+                "spec"
+            ]["containers"][0]
+            binding_env = next(
+                item["value"]
+                for item in container["env"]
+                if item["name"] == "AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS"
+            )
+            self.assertEqual(
+                json.loads(binding_env), {"agents-ultra": {"agy-ultra": "agy-ultra"}}
+            )
+            rules = docs["Role", "agents-ultra", gateway]["rules"]
+            self.assertTrue(all(rule["verbs"] == ["get"] for rule in rules))
+            self.assertEqual(
+                next(
+                    rule["resourceNames"]
+                    for rule in rules
+                    if rule["resources"] == ["agentproviders"]
+                ),
+                ["agy-ultra"],
+            )
+            self.assertEqual(
+                docs["RoleBinding", "agents-ultra", gateway]["subjects"],
+                [{"kind": "ServiceAccount", "name": gateway, "namespace": "agents"}],
+            )
+            ingress = docs["NetworkPolicy", "agents", gateway]["spec"]["ingress"]
+            self.assertIn(
+                {
+                    "namespaceSelector": {
+                        "matchLabels": {"kubernetes.io/metadata.name": "agents-ultra"}
+                    },
+                    "podSelector": {
+                        "matchExpressions": [
+                            {
+                                "key": "agents.proompteng.ai/provider",
+                                "operator": "In",
+                                "values": ["agy-ultra"],
+                            }
+                        ]
+                    },
+                },
+                ingress[0]["from"],
+            )
+
+        for namespace in MEMORY_NAMESPACES:
             rules = docs["Role", namespace, GATEWAY]["rules"]
             self.assertEqual(
                 {resource for rule in rules for resource in rule["resources"]},
