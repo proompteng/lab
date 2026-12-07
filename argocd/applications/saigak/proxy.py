@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import threading
 import urllib.error
@@ -29,6 +30,7 @@ allowed_prefixes = (
     "/v1/embeddings",
     "/v1/models",
 )
+embedding_paths = ("/api/embed", "/api/embeddings", "/v1/embeddings")
 
 
 def upstream_request(method, path, body=None, headers=None):
@@ -41,17 +43,38 @@ def upstream_request(method, path, body=None, headers=None):
     return urllib.request.urlopen(request, timeout=timeout_seconds)
 
 
-def embedding_vector(payload):
-    if isinstance(payload.get("data"), list) and payload["data"]:
-        value = payload["data"][0].get("embedding")
-        return value if isinstance(value, list) else None
-    value = payload.get("embedding")
-    if isinstance(value, list):
-        return value
-    values = payload.get("embeddings")
-    if isinstance(values, list) and values:
-        return values[0] if isinstance(values[0], list) else values
-    return None
+def valid_embeddings(body, dimension=None):
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+
+    data = payload.get("data")
+    if isinstance(data, list):
+        vectors = [
+            item.get("embedding") if isinstance(item, dict) else None for item in data
+        ]
+    elif "embedding" in payload:
+        vectors = [payload["embedding"]]
+    else:
+        vectors = payload.get("embeddings")
+        if isinstance(vectors, list) and vectors and not isinstance(vectors[0], list):
+            vectors = [vectors]
+    return (
+        isinstance(vectors, list)
+        and bool(vectors)
+        and all(
+            isinstance(vector, list)
+            and (dimension is None or len(vector) == dimension)
+            and all(
+                type(value) in (int, float) and math.isfinite(value) for value in vector
+            )
+            and any(vector)
+            for vector in vectors
+        )
+    )
 
 
 def model_is_resident(payload):
@@ -107,9 +130,8 @@ def ready():
             with upstream_request(
                 "POST", "/v1/embeddings", body, {"content-type": "application/json"}
             ) as response:
-                vector = embedding_vector(json.load(response))
-            if not isinstance(vector, list) or len(vector) != embedding_dimension:
-                return False, "embedding dimension mismatch"
+                if not valid_embeddings(response.read(), embedding_dimension):
+                    return False, "invalid embedding from Ollama"
             if not resident():
                 return False, "embedding model is not resident"
             validated.set()
@@ -169,7 +191,8 @@ class Handler(BaseHTTPRequestHandler):
 
         length = int(self.headers.get("content-length", "0"))
         body = self.rfile.read(length) if length > 0 else None
-        if self.command == "POST" and path.partition("?")[0] == "/v1/embeddings":
+        request_path = path.partition("?")[0]
+        if self.command == "POST" and request_path == "/v1/embeddings":
             try:
                 payload = json.loads(body or b"")
             except (ValueError, UnicodeDecodeError):
@@ -188,6 +211,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             response = upstream_request(self.command, path, body, headers)
             raw = response.read()
+            if (
+                self.command == "POST"
+                and request_path in embedding_paths
+                and not valid_embeddings(raw)
+            ):
+                validated.clear()
+                self.write_json(
+                    502, {"error": {"message": "invalid embedding from Ollama"}}
+                )
+                return
             self.send_response(response.status)
             for key, value in response.headers.items():
                 if key.lower() not in {
