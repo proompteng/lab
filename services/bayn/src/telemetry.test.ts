@@ -285,6 +285,8 @@ describe('Bayn telemetry', () => {
             OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: ' http://mimir/otlp/v1/metrics ',
             NODE_ENV: ' production ',
             POD_NAMESPACE: ' bayn ',
+            POD_NAME: ' bayn-test-0 ',
+            POD_UID: ' 30593454-a2df-4b21-a94b-f97d0b89305b ',
             HOSTNAME: ' bayn-test-0 ',
           }),
         ),
@@ -298,6 +300,8 @@ describe('Bayn telemetry', () => {
       metricsEndpoint: 'http://mimir/otlp/v1/metrics',
       environment: 'production',
       namespace: 'bayn',
+      podName: 'bayn-test-0',
+      podUid: '30593454-a2df-4b21-a94b-f97d0b89305b',
       instanceId: 'bayn-test-0',
     })
   })
@@ -445,6 +449,9 @@ describe('Bayn telemetry', () => {
       endpoint: `http://127.0.0.1:${address.port}/v1/traces`,
       serviceName: 'bayn-telemetry-test',
       serviceVersion: 'test-version',
+      namespace: 'bayn-test-namespace',
+      podName: 'bayn-telemetry-test-0',
+      podUid: '30593454-a2df-4b21-a94b-f97d0b89305b',
     })
 
     try {
@@ -460,6 +467,16 @@ describe('Bayn telemetry', () => {
       expect(request.body.byteLength).toBeGreaterThan(0)
       expect(Buffer.from(request.body).includes(Buffer.from('bayn-telemetry-test'))).toBe(true)
       expect(Buffer.from(request.body).includes(Buffer.from('bayn.test.export'))).toBe(true)
+      for (const attribute of [
+        'k8s.namespace.name',
+        'bayn-test-namespace',
+        'k8s.pod.name',
+        'bayn-telemetry-test-0',
+        'k8s.pod.uid',
+        '30593454-a2df-4b21-a94b-f97d0b89305b',
+      ]) {
+        expect(Buffer.from(request.body).includes(Buffer.from(attribute)), attribute).toBe(true)
+      }
       expect(Buffer.from(request.body).includes(Buffer.from(observedStageOutcomeAttribute))).toBe(true)
       expect(Buffer.from(request.body).includes(Buffer.from(ObservedStageOutcome.Succeeded))).toBe(true)
       expect(output).toHaveLength(0)
