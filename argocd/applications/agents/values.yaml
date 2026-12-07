@@ -399,6 +399,7 @@ controller:
     perNamespace: 112
     perAgent: 96
     cluster: 160
+    uncappedNamespaces: [agents-ultra]
   queue:
     perNamespace: 400
     perRepo: 400
