@@ -103,7 +103,8 @@ For each non-null cost, retain a `bayn.matched-entry-cost-witness.v1` JSON recei
 `sessionDate`, `kind` (`INFERENCE` or `SHARED_OPERATING`), `costMicros`, `unresolvedCount` and
 `sourceEvidenceHash`. The inline claim's `evidenceHash` pins the receipt. List both the receipt and its reviewed
 source by byte hash and path in `witnesses`. One source can support several receipts, but each receipt must match
-its retained entry batch and session, cost category, amount and unresolved count. A certified zero needs the same
+its retained entry batch and session, cost category, amount and unresolved count. `sourceEvidenceHash` must remain
+distinct from non-cost study witnesses and declared cost allocation receipts. A certified zero needs the same
 evidence as a positive amount. The report retains verified receipts and both digests in `costReceipts`, including
 partial coverage, without copying source paths or contents.
 

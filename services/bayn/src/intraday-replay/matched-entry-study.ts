@@ -684,6 +684,12 @@ export const runMatchedEntryStudy = (
     for (const batch of entries)
       if (!timings.has(batch.plan.batchId)) problems.push(`missing-entry-timing:${batch.plan.batchId}`)
     const costs = new Map<string, (typeof input.costs)[number]>()
+    const costReceiptHashes = new Set<string>(
+      input.costs.flatMap((cost) => [
+        ...(cost.inference === null ? [] : [cost.inference.evidenceHash]),
+        ...(cost.sharedOperating === null ? [] : [cost.sharedOperating.evidenceHash]),
+      ]),
+    )
     const costReceipts: (typeof MatchedCostWitnessSchema.Type & { evidenceHash: string })[] = []
     for (const cost of input.costs) {
       const batch = entries.find((entry) => entry.plan.batchId === cost.batchId)
@@ -708,11 +714,14 @@ export const runMatchedEntryStudy = (
           costReceipt.sessionDate !== batch.snapshot.manifest.sessionDate ||
           costReceipt.kind !== kind ||
           costReceipt.costMicros !== claim.costMicros ||
-          costReceipt.unresolvedCount !== claim.unresolvedCount ||
-          costReceipt.sourceEvidenceHash === claim.evidenceHash
+          costReceipt.unresolvedCount !== claim.unresolvedCount
         )
           return yield* new SignalStudyFailure({
             message: 'Cost witness does not bind the entry batch, session, category, amount and coverage',
+          })
+        if (required.has(costReceipt.sourceEvidenceHash) || costReceiptHashes.has(costReceipt.sourceEvidenceHash))
+          return yield* new SignalStudyFailure({
+            message: 'Cost source witness cannot alias another study witness or allocation receipt',
           })
         yield* loadWitness(costReceipt.sourceEvidenceHash)
         costReceipts.push({ ...costReceipt, evidenceHash: claim.evidenceHash })

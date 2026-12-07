@@ -620,6 +620,100 @@ test.each(
   )
 })
 
+const aliasedCostSourceFailure = 'Cost source witness cannot alias another study witness or allocation receipt'
+
+test.each([
+  ['shared-basis', null],
+  ['inventory-alias', aliasedCostSourceFailure],
+  ['forward-receipt-alias', aliasedCostSourceFailure],
+  ['backward-receipt-alias', aliasedCostSourceFailure],
+] as const)('matched study enforces cost-source witness role separation when %s', async (scenario, message) => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const data = fixture()
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const arrivals = `${directory}/arrivals.gz`
+      yield* fs.writeFile(arrivals, gzipSync(data.body))
+      const inventoryText = JSON.stringify(inventoryFor(data))
+      const inventoryHash = sha256(inventoryText)
+      const inventoryPath = `${directory}/inventory.json`
+      yield* fs.writeFileString(inventoryPath, inventoryText)
+      const basisBytes = new TextEncoder().encode('reviewed allocation basis packet\n')
+      const basisHash = sha256(basisBytes)
+      const basisPath = `${directory}/basis.txt`
+      yield* fs.writeFile(basisPath, basisBytes)
+      const batchId = data.evidence.batchPlan.batchId
+      const sessionDate = data.native.snapshot.manifest.sessionDate
+      const makeReceipt = (
+        kind: 'INFERENCE' | 'SHARED_OPERATING',
+        costMicros: string,
+        unresolvedCount: number,
+        sourceEvidenceHash: string,
+      ) => {
+        const receipt = {
+          schemaVersion: 'bayn.matched-entry-cost-witness.v1' as const,
+          batchId,
+          sessionDate,
+          kind,
+          costMicros,
+          unresolvedCount,
+          sourceEvidenceHash,
+        }
+        const text = JSON.stringify(receipt)
+        return { receipt, text, hash: sha256(text) }
+      }
+      let inference = makeReceipt('INFERENCE', '0', 0, basisHash)
+      let sharedOperating = makeReceipt('SHARED_OPERATING', '17', 1, basisHash)
+      if (scenario === 'inventory-alias') inference = makeReceipt('INFERENCE', '0', 0, inventoryHash)
+      if (scenario === 'forward-receipt-alias') inference = makeReceipt('INFERENCE', '0', 0, sharedOperating.hash)
+      if (scenario === 'backward-receipt-alias')
+        sharedOperating = makeReceipt('SHARED_OPERATING', '17', 1, inference.hash)
+      const inferencePath = `${directory}/inference-cost.json`
+      const sharedPath = `${directory}/shared-cost.json`
+      yield* fs.writeFileString(inferencePath, inference.text)
+      yield* fs.writeFileString(sharedPath, sharedOperating.text)
+      const input = {
+        ...data.input,
+        inventory: data.input.inventory.map((entry, index) =>
+          index === 0 ? { ...entry, evidenceHash: inventoryHash } : entry,
+        ),
+        witnesses: [
+          { path: inventoryPath, sha256: inventoryHash },
+          { path: basisPath, sha256: basisHash },
+          { path: inferencePath, sha256: inference.hash },
+          { path: sharedPath, sha256: sharedOperating.hash },
+        ],
+        costs: [
+          {
+            batchId,
+            inference: { costMicros: inference.receipt.costMicros, evidenceHash: inference.hash, unresolvedCount: 0 },
+            sharedOperating: {
+              costMicros: sharedOperating.receipt.costMicros,
+              evidenceHash: sharedOperating.hash,
+              unresolvedCount: 1,
+            },
+          },
+        ],
+      }
+      const result = yield* runMatchedEntryStudy(input, data.registration, arrivals, data.receipt).pipe(Effect.result)
+      if (message !== null) {
+        expect(Result.isFailure(result) && result.failure instanceof SignalStudyFailure && result.failure.message).toBe(
+          message,
+        )
+        return
+      }
+      const report = Result.getOrThrow(result)
+      expect<unknown>(report.costReceipts).toEqual([
+        { ...inference.receipt, evidenceHash: inference.hash },
+        { ...sharedOperating.receipt, evidenceHash: sharedOperating.hash },
+      ])
+      expect(report.pairs[0]?.inferenceCostMicros).toBe('0')
+      expect(report.pairs[0]?.sharedOperatingCostMicros).toBeNull()
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+})
+
 test.each([
   'arbitrary',
   'unsupported',
