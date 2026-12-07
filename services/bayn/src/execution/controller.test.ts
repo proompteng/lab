@@ -92,7 +92,7 @@ describe('execution controller decisions', () => {
       expect(recovered.nextDueAt).toBeUndefined()
     },
   )
-  describe.each(['failed', 'pending', 'decision'] as const)(
+  describe.each(['failed', 'pending', 'decision', 'containment', 'database'] as const)(
     'broker recovery deadline after a %s observation',
     (kind) => {
       const at = (seconds: number) => new Date(Date.parse('2026-08-13T18:00:00.000Z') + seconds * 1_000).toISOString()
@@ -124,7 +124,8 @@ describe('execution controller decisions', () => {
                       result: 'FAILURE',
                       observedAt: completedAt,
                       operation: kind === 'decision' ? 'build-decision' : 'reconcile',
-                      failure: 'market-data',
+                      failure:
+                        kind === 'containment' ? 'operational' : kind === 'database' ? 'database' : 'market-data',
                       message: 'Broker observation is unavailable or invalidated by a mutation',
                       ...(kind === 'decision' ? { brokerObservationFailure: 'NO_ADMISSIBLE_CUT' as const } : {}),
                     }
