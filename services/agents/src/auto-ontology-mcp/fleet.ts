@@ -1,3 +1,5 @@
+import { posix } from 'node:path'
+import { parseDocument } from 'yaml'
 import { z } from 'zod'
 
 import { asRecord, asString, readNested } from '../server/primitives'
@@ -103,11 +105,13 @@ const ingressBackend = (backend: unknown) => ({
   resource: fields(readNested(backend, ['resource']), ['apiGroup', 'kind', 'name']),
 })
 
-const serviceAddress = (url: URL) => {
-  const [name, namespace, ...domain] = url.hostname.toLowerCase().replace(/\.$/, '').split('.')
+const serviceAddress = (hostname: string, searchNamespace?: string) => {
+  const [name, namespace = searchNamespace, ...domain] = hostname.toLowerCase().replace(/\.$/, '').split('.')
   const suffix = domain.join('.')
-  if (!namespaceName.safeParse(name).success || !namespaceName.safeParse(namespace).success) return undefined
-  if (suffix !== 'svc' && suffix !== 'svc.cluster.local') return undefined
+  if (!namespace || !namespaceName.safeParse(name).success || !namespaceName.safeParse(namespace).success)
+    return undefined
+  const relative = !suffix && searchNamespace && !hostname.endsWith('.')
+  if (!relative && suffix !== 'svc' && suffix !== 'svc.cluster.local') return undefined
   return { name, namespace }
 }
 
@@ -120,9 +124,27 @@ const serviceURLPort = (url: URL) => {
 const serviceEndpoint = (endpoint: unknown) => {
   const url = URL.parse(asString(endpoint) ?? '')
   if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) return undefined
-  const address = serviceAddress(url)
+  const address = serviceAddress(url.hostname)
   const port = serviceURLPort(url)
   if (address && port !== undefined) return { ...address, port }
+}
+
+const declaredServiceEndpoints = (value: string, searchNamespace?: string) => {
+  const endpoint = value.trim().replace(/^jdbc:/i, '')
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(endpoint)) {
+    const url = URL.parse(endpoint)
+    const address = url && serviceAddress(url.hostname)
+    return url && address ? [{ ...address, port: serviceURLPort(url) }] : []
+  }
+
+  const tokens = endpoint.split(',').map((token) => /^([a-z0-9.-]{1,253})(?::([0-9]{1,5}))?$/i.exec(token.trim()))
+  if (!tokens.every((token) => token !== null)) return []
+  return tokens.flatMap(([, hostname, portText]) => {
+    const port = portText ? Number(portText) : undefined
+    if (!hostname || (port !== undefined && (port < 1 || port > 65535))) return []
+    const address = serviceAddress(hostname, portText ? searchNamespace : undefined)
+    return address ? [{ ...address, port }] : []
+  })
 }
 
 const releaseImage = (image: unknown) => ({
@@ -797,10 +819,20 @@ const readClaimBindings = async (namespace: string, names: string[], read: Read,
   return { claims: results, truncated: claims.length > results.length }
 }
 
-type ConfigMapEnvironment = { data?: Record<string, unknown>; issue?: string }
+type ConfigMapData = { data?: Record<string, unknown>; issue?: string }
 type ConfigMapKey = { name: string; key: string }
+type ServiceReference = { container: string; port?: number } & (
+  | { environment: string; config_map?: ConfigMapKey }
+  | { setting: string; config_map: ConfigMapKey }
+)
 
-const readEnvironmentConfigMaps = async (containers: unknown[], namespace: string, read: Read, signal: AbortSignal) => {
+const readWorkloadConfigMaps = async (
+  containers: unknown[],
+  fileMaps: string[],
+  namespace: string,
+  read: Read,
+  signal: AbortSignal,
+) => {
   const names = new Set<string>()
   for (const container of containers) {
     const candidates = [
@@ -812,8 +844,9 @@ const readEnvironmentConfigMaps = async (containers: unknown[], namespace: strin
       if (name.success) names.add(name.data)
     }
   }
+  for (const name of fileMaps) names.add(name)
   const entries = await Promise.all(
-    [...names].slice(0, 12).map(async (name): Promise<[string, ConfigMapEnvironment]> => {
+    [...names].slice(0, 12).map(async (name): Promise<[string, ConfigMapData]> => {
       try {
         const configMap = await readObject('configmaps', namespace, name, read, signal)
         if (readNested(configMap, ['metadata', 'deletionTimestamp'])) return [name, { issue: 'fleet_not_found' }]
@@ -827,7 +860,7 @@ const readEnvironmentConfigMaps = async (containers: unknown[], namespace: strin
   return { configs: new Map(entries), truncated: names.size > entries.length }
 }
 
-const declaredEnvironment = (container: unknown, configs: Map<string, ConfigMapEnvironment>) => {
+const declaredEnvironment = (container: unknown, configs: Map<string, ConfigMapData>) => {
   const values = new Map<string, { value: unknown; config_map?: ConfigMapKey }>()
   let incomplete = false
   for (const source of list(readNested(container, ['envFrom']))) {
@@ -866,6 +899,71 @@ const declaredEnvironment = (container: unknown, configs: Map<string, ConfigMapE
   return { values, incomplete }
 }
 
+const mountedConfigMapKey = (container: unknown, podSpec: unknown): ConfigMapKey | undefined => {
+  const command = [...strings(readNested(container, ['command'])), ...strings(readNested(container, ['args']))]
+  const argument = command.findLast((arg) => /^--?config[.-]file=\//.test(arg))
+  if (!argument) return
+  const path = posix.normalize(argument.slice(argument.indexOf('=') + 1))
+  if (!/\.(?:ya?ml|json)$/i.test(path)) return
+
+  let mount: { name: string; root: string; relative: string; subPath?: string; dynamicSubPath: boolean } | undefined
+  for (const item of list(readNested(container, ['volumeMounts']))) {
+    const name = asString(readNested(item, ['name']))
+    const mountPath = asString(readNested(item, ['mountPath']))
+    if (!name || !mountPath || !posix.isAbsolute(mountPath)) continue
+    const root = posix.normalize(mountPath)
+    const relative = posix.relative(root, path)
+    if (relative === '..' || relative.startsWith('../') || (mount && root.length <= mount.root.length)) continue
+    mount = {
+      name,
+      root,
+      relative,
+      subPath: asString(readNested(item, ['subPath'])) ?? undefined,
+      dynamicSubPath: Boolean(readNested(item, ['subPathExpr'])),
+    }
+  }
+  if (!mount || mount.dynamicSubPath) return
+
+  const volume = list(readNested(podSpec, ['volumes'])).find((entry) => readNested(entry, ['name']) === mount.name)
+  const config = asRecord(readNested(volume, ['configMap']))
+  const name = resourceName.safeParse(config?.name)
+  if (!name.success) return
+  const mapPath = posix.join(mount.subPath ?? '', mount.relative)
+  if (mapPath === '.') return
+  const items = list(config?.items)
+  const item = items.find((candidate) => readNested(candidate, ['path']) === mapPath)
+  const key = items.length ? asString(readNested(item, ['key'])) : mapPath
+  if (key && /^[a-zA-Z0-9_.-]{1,253}$/.test(key)) return { name: name.data, key }
+}
+
+const readConfigFileSettings = (value: unknown) => {
+  if (typeof value !== 'string' || value.length > 128 * 1024) return
+  let document: unknown
+  try {
+    const parsed = parseDocument(value, { logLevel: 'silent' })
+    if (parsed.errors.length || parsed.warnings.length) return
+    document = parsed.toJS({ maxAliasCount: 0 })
+  } catch {
+    return
+  }
+
+  const settings: { setting: string; value: string }[] = []
+  const collect = (object: unknown, path: string[]) => {
+    if (path.length >= 8) return
+    for (const [key, value] of Object.entries(asRecord(object) ?? {})) {
+      if (!/^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/.test(key)) continue
+      const next = [...path, key]
+      if (typeof value === 'string' && /^(?:address|endpoint|url|bootstrap_servers|brokers)$/i.test(key)) {
+        settings.push({ setting: next.join('.'), value })
+      } else if (asRecord(value)) {
+        collect(value, next)
+      }
+    }
+  }
+  collect(document, [])
+  return settings
+}
+
 const readDeclaredServices = async (
   workload: Record<string, unknown>,
   namespace: string,
@@ -873,46 +971,78 @@ const readDeclaredServices = async (
   signal: AbortSignal,
 ) => {
   const podSpec = workloadPodSpec(workload)
+  const dnsPolicy = readNested(podSpec, ['dnsPolicy']) ?? 'ClusterFirst'
+  const clusterSearch =
+    !readNested(podSpec, ['dnsConfig']) &&
+    !list(readNested(podSpec, ['hostAliases'])).length &&
+    readNested(podSpec, ['os', 'name']) !== 'windows' &&
+    (dnsPolicy === 'ClusterFirstWithHostNet' || (dnsPolicy === 'ClusterFirst' && !readNested(podSpec, ['hostNetwork'])))
   const containers = [...list(readNested(podSpec, ['initContainers'])), ...list(readNested(podSpec, ['containers']))]
-  const configMaps = await readEnvironmentConfigMaps(containers, namespace, read, signal)
+  const sources = containers.map((container) => ({ container, file: mountedConfigMapKey(container, podSpec) }))
+  const configMaps = await readWorkloadConfigMaps(
+    containers,
+    sources.flatMap(({ file }) => (file ? [file.name] : [])),
+    namespace,
+    read,
+    signal,
+  )
   const targets = new Map<
     string,
     {
       namespace: string
       name: string
-      references: { container: string; environment: string; port?: number; config_map?: ConfigMapKey }[]
+      references: ServiceReference[]
     }
   >()
   let truncated = configMaps.truncated
   let environmentIncomplete = false
-  for (const container of containers) {
+  let fileConfigIncomplete = false
+  for (const { container, file } of sources) {
     const name = namespaceName.safeParse(readNested(container, ['name']))
     if (!name.success) continue
     const { values, incomplete } = declaredEnvironment(container, configMaps.configs)
     environmentIncomplete ||= incomplete
-    for (const [environment, declaration] of values) {
-      const value = asString(declaration.value)?.replace(/^jdbc:/i, '')
-      if (!/^[a-zA-Z_][a-zA-Z0-9_.-]{0,127}$/.test(environment) || !value || !/^[a-z][a-z0-9+.-]*:\/\//i.test(value))
-        continue
-      const url = URL.parse(value)
-      const address = url && serviceAddress(url)
-      if (!url || !address) continue
-      const key = address.namespace + '/' + address.name
-      const target = targets.get(key) ?? { ...address, references: [] }
-      if ((!targets.has(key) && targets.size >= 12) || target.references.length >= 12) {
-        truncated = true
-        continue
+    const declarations: {
+      value: string
+      reference: { environment: string; config_map?: ConfigMapKey } | { setting: string; config_map: ConfigMapKey }
+    }[] = Array.from(values).flatMap(([environment, declaration]) => {
+      const value = asString(declaration.value)
+      if (!value || !/^[a-zA-Z_][a-zA-Z0-9_.-]{0,127}$/.test(environment)) return []
+      return [
+        { value, reference: { environment, ...(declaration.config_map && { config_map: declaration.config_map }) } },
+      ]
+    })
+    if (file) {
+      const settings = readConfigFileSettings(configMaps.configs.get(file.name)?.data?.[file.key])
+      if (settings) {
+        for (const { setting, value } of settings) {
+          declarations.push({ value, reference: { setting, config_map: file } })
+        }
+      } else {
+        fileConfigIncomplete = true
       }
-      target.references.push({
-        container: name.data,
-        environment,
-        port: serviceURLPort(url),
-        ...(declaration.config_map && { config_map: declaration.config_map }),
-      })
-      targets.set(key, target)
+    }
+    for (const { value, reference } of declarations) {
+      for (const { namespace: serviceNamespace, name: serviceName, port } of declaredServiceEndpoints(
+        value,
+        clusterSearch ? namespace : undefined,
+      )) {
+        const key = serviceNamespace + '/' + serviceName
+        const target = targets.get(key) ?? { namespace: serviceNamespace, name: serviceName, references: [] }
+        if ((!targets.has(key) && targets.size >= 12) || target.references.length >= 12) {
+          truncated = true
+          continue
+        }
+        target.references.push({
+          container: name.data,
+          ...reference,
+          port,
+        })
+        targets.set(key, target)
+      }
     }
   }
-  if (!targets.size && !environmentIncomplete && !truncated) return undefined
+  if (!targets.size && !environmentIncomplete && !fileConfigIncomplete && !truncated) return undefined
 
   const matches = await Promise.all(
     Array.from(targets.values(), async (target) => {
@@ -937,7 +1067,12 @@ const readDeclaredServices = async (
       }
     }),
   )
-  return { matches, truncated, ...(environmentIncomplete && { environment_incomplete: true }) }
+  return {
+    matches,
+    truncated,
+    ...(environmentIncomplete && { environment_incomplete: true }),
+    ...(fileConfigIncomplete && { file_config_incomplete: true }),
+  }
 }
 
 const readServiceEndpoints = async (
@@ -1050,7 +1185,7 @@ const resolveDelivery = async (
 }
 
 const workloadTool = defineTool(
-  'Inspect a workload and its controller UIDs, Argo/Kargo delivery and dependencies. Pass uid to require the same Kubernetes object you observed earlier. Resolve Services declared in container environment URLs. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes, and verify Tengri slot allocation through its Lease when applicable.',
+  'Inspect a workload and its controller UIDs, Argo/Kargo delivery and dependencies. Pass uid to require the same Kubernetes object you observed earlier. Resolve Service addresses from the container environment or a selected ConfigMap file. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes, and verify Tengri slot allocation through its Lease when applicable.',
   z.strictObject({
     resource: z.enum(namespacedWorkloadTypes),
     namespace: namespaceName,
