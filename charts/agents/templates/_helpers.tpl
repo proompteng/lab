@@ -196,9 +196,7 @@ url
 
 {{- define "agents.additionalMcpGatewayRoles" -}}
 {{- range $namespace, $providers := .bindings }}
-{{- if eq $namespace $.gatewayNamespace }}
-{{- fail "MCP additional runner bindings must use another namespace" }}
-{{- end }}
+{{- if ne $namespace $.gatewayNamespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -233,6 +231,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ $.gateway }}
     namespace: {{ $.gatewayNamespace }}
+{{- end }}
 {{- end }}
 {{- end }}
 
