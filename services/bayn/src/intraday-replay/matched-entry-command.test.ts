@@ -521,13 +521,15 @@ test.each(
 const costBindingFailure = 'Cost witness does not bind the entry batch, session, category, amount and coverage'
 const missingCostWitness = 'Referenced private witness is missing from input'
 const changedCostWitness = 'Referenced private witness bytes differ'
+const invalidCostWitness = 'Cost witness is not a matched allocation receipt'
 const costCases = [
   ['verified', null],
   ['certified-zero', null],
   ['unknown', null],
   ['partial', null],
   ['partial-zero', null],
-  ['estimate', 'Cost witness is not a matched allocation receipt'],
+  ['estimate', invalidCostWitness],
+  ['malformed-json', invalidCostWitness],
   ['wrong-amount', costBindingFailure],
   ['wrong-batch', costBindingFailure],
   ['wrong-category', costBindingFailure],
@@ -568,9 +570,14 @@ test.each(
         unresolvedCount: state === 'wrong-coverage' ? 1 : unresolvedCount,
         sourceEvidenceHash: state === 'forged-source-digest' ? 'e'.repeat(64) : basisHash,
       }
-      const receiptText = JSON.stringify(
-        state === 'estimate' ? { coverage: 'METERED_ESTIMATE', estimatedTotalCostMicros: costMicros } : allocation,
-      )
+      const receiptText =
+        state === 'malformed-json'
+          ? '{'
+          : JSON.stringify(
+              state === 'estimate'
+                ? { coverage: 'METERED_ESTIMATE', estimatedTotalCostMicros: costMicros }
+                : allocation,
+            )
       const evidenceHash = sha256(receiptText)
       const receiptPath = `${directory}/cost.json`
       const witnesses = []
@@ -598,6 +605,9 @@ test.each(
         expect(Result.isFailure(result) && result.failure instanceof SignalStudyFailure && result.failure.message).toBe(
           message,
         )
+        if (message === invalidCostWitness) {
+          expect(result).toMatchObject({ failure: { cause: expect.any(Schema.SchemaError) } })
+        }
         return
       }
       const report = Result.getOrThrow(result)

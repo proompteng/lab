@@ -700,7 +700,7 @@ export const runMatchedEntryStudy = (
           strictParseOptions,
         )(new TextDecoder().decode(bytes)).pipe(
           Effect.mapError(
-            () => new SignalStudyFailure({ message: 'Cost witness is not a matched allocation receipt' }),
+            (cause) => new SignalStudyFailure({ message: 'Cost witness is not a matched allocation receipt', cause }),
           ),
         )
         if (
