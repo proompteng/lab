@@ -303,6 +303,20 @@ it('uses the fixed Temporal Visibility read and returns execution metadata witho
   expect(JSON.stringify(result)).not.toMatch(/hidden|unprojected/)
 })
 
+it('rejects a replaced Pod before following any owners or dependencies', async () => {
+  const read = vi.fn(async () => ({
+    metadata: { name: 'frontend', namespace: 'example', uid: '9759984f-d006-4bda-962a-91ad83d3ba89' },
+  }))
+  await expect(
+    inspectWorkload(
+      { resource: 'pods', namespace: 'example', name: 'frontend', uid: 'ee2e5b3e-5e0f-46a3-ab52-9783593fc8bb' },
+      read,
+      new AbortController().signal,
+    ),
+  ).rejects.toMatchObject({ code: 'fleet_uid_mismatch' })
+  expect(read).toHaveBeenCalledTimes(1)
+})
+
 it('joins the Pod owner UID and Argo member to current Kargo Freight by requested image digest', async () => {
   const image = 'registry.example:5000/agents:published@sha256:new'
   const owner = { apiVersion: 'apps/v1', kind: 'Deployment', name: 'agents', uid: 'owner', controller: true }

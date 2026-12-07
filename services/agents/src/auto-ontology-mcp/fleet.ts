@@ -14,6 +14,7 @@ const resourceName = z
   .string()
   .max(253)
   .regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/)
+const workloadPodIdentity = z.object({ namespace: namespaceName, name: resourceName, uid: z.uuid() })
 
 const sources = {
   namespaces: { api: '/api/v1', cluster: true },
@@ -182,6 +183,11 @@ const summarize = (source: Resource, value: unknown) => {
     case 'pods':
       return {
         ...summary,
+        revision_labels: fields(meta?.labels, [
+          'pod-template-hash',
+          'controller-revision-hash',
+          'rollouts-pod-template-hash',
+        ]),
         images: requestedImages(resource),
         placement: fields(spec, ['nodeName']),
         claims: list(spec.volumes).flatMap((volume) => {
@@ -534,14 +540,20 @@ export const readRunningPodPage = async (
   const page = await readResourcePage(resourcePath('pods', namespace), query, read, signal)
   const pods = page.items.flatMap((item) => {
     const pod = summarize('pods', item)
-    if (
-      typeof pod.identity.namespace !== 'string' ||
-      (namespace && pod.identity.namespace !== namespace) ||
-      typeof pod.identity.uid !== 'string'
-    )
+    const identity = workloadPodIdentity.safeParse(pod.identity)
+    if (!identity.success || (namespace && identity.data.namespace !== namespace))
       throw new FleetReadError('fleet_identity_mismatch', 'The Kubernetes response did not match the requested Pods.')
     if (pod.status.phase !== 'Running' || pod.identity.deletionTimestamp || !('containers' in pod)) return []
-    return [{ identity: pod.identity, owners: pod.owners, containers: pod.containers }]
+    return [
+      {
+        identity: pod.identity,
+        owners: pod.owners,
+        revision_labels: pod.revision_labels,
+        containers: pod.containers,
+        claims: pod.claims,
+        inspect_workload: { resource: 'pods' as const, ...identity.data },
+      },
+    ]
   })
   return {
     observed_at: new Date().toISOString(),
@@ -820,12 +832,19 @@ const resolveDelivery = async (
 }
 
 const workloadTool = defineTool(
-  'Inspect an exact workload. Follow controller owner UIDs and Argo/Kargo delivery. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes.',
-  z.strictObject({ resource: z.enum(namespacedWorkloadTypes), namespace: namespaceName, name: resourceName }),
-  async ({ resource, namespace, name }, read, caller) => {
+  'Inspect a workload and its controller UIDs, Argo/Kargo delivery and dependencies. Pass uid to require the same Kubernetes object you observed earlier. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes.',
+  z.strictObject({
+    resource: z.enum(namespacedWorkloadTypes),
+    namespace: namespaceName,
+    name: resourceName,
+    uid: z.uuid().optional(),
+  }),
+  async ({ resource, namespace, name, uid: expectedUid }, read, caller) => {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(20000)])
     let object = await readObject(resource, namespace, name, read, signal)
     const workload = summarize(resource, object)
+    if (expectedUid && workload.identity.uid !== expectedUid)
+      throw new FleetReadError('fleet_uid_mismatch', 'The workload UID no longer matches the observed object.')
     const chain = [{ resource, ...workload }]
     const images = {
       requested: imageReferences(requestedImages(object), 'image'),
