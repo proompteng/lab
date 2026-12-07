@@ -5,6 +5,7 @@ import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment } from '../broker/identity'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { InferenceRateCardSchema } from '../inference-costs'
+import { instrumentMarket, MarketKind } from '../instruments'
 import {
   BacktestBuildEvidenceSchema,
   BacktestInputV13Schema,
@@ -381,6 +382,14 @@ export const assessSizingResearch = (
         ...(equityExecutionTape === undefined ? {} : { equityExecutionTape }),
       }
       const checkpoint = yield* Effect.fromResult(restoreReplayBrokerCheckpoint(report.brokerCheckpoint, brokerConfig))
+      if (
+        checkpoint.state.ledger.fills.some(
+          (fill) => equityExecutionTape === undefined || instrumentMarket(fill.symbol) !== MarketKind.Equity,
+        )
+      )
+        return yield* new SystemAssessmentError({
+          message: `${policy} replay fills require a verified equity execution tape for quote provenance`,
+        })
       if (!canonicalJsonEqualV1(report.brokerState, checkpoint.state))
         return yield* new SystemAssessmentError({
           message: `${policy} report broker state differs from its validated checkpoint`,

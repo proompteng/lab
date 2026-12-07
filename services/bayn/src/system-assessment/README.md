@@ -259,7 +259,9 @@ node services/bayn/dist/system-assessment-command.js \
 
 Get the packet's byte SHA-256 from the independent evidence readback, not from an edited copy of the packet.
 The assessment reconstructs each native v13 run identity from the v11 report and restores its broker
-checkpoint using the registered execution settings and verified execution tape. It checks the registered
+checkpoint using the registered execution settings and verified execution tape. Any recorded replay fill
+requires that verified equity execution tape and must reproduce its point-in-time quote, causality,
+shared quote liquidity budget, and replay fill rules. It checks the registered
 equity cuts, reconciled cash, inherited drawdown peak and inference receipts. It requires the native flat,
 settled opening with no prior daily turnover. The operator still
 needs to verify the capture, compiled replay producers, and the timing of

@@ -1,7 +1,6 @@
 import { isBracketProtection, isOcoProtection, isStopProtection, isEquityShortProtection } from '../execution/contracts'
 import { replayFeeActivity } from './broker-fees'
-import { instrumentMarket, instrumentQuantityTerms, MarketKind } from '../instruments'
-import { jevMarketForSymbol } from '../jev/markets'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { readStableBrokerSnapshot } from '../simulation-reconciliation/broker-history'
 import { Cause, Chunk, Clock, Data, Effect, Exit, Fiber, Option, Ref, Result, Schema, SynchronizedRef } from 'effect'
 
@@ -46,19 +45,17 @@ import {
   type BrokerMutationShape,
   causeSummary,
 } from '../broker/alpaca-mutations/model'
-import { MutationOutcome, OrderSide as IntentSide, type Intent, type NativeProtection } from '../execution/contracts'
-import { quantityFromNumber } from '../quantity'
+import { MutationOutcome, type Intent, type NativeProtection } from '../execution/contracts'
 import { numberToMicros, notionalMicros } from '../strategy/execution-model/fixed-point'
-import { MICROS } from '../strategy/execution-model/model'
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import type { ObservedMarketValue, ObservedQuoteSource } from '../market-data/streaming/projection'
 import type { ExecutionModelV6Schema } from '../execution-model-contract'
 import type { ReplayQuoteProtocol } from './broker-execution-evidence'
-import { equityStopTradeQuote, sipExecutionFeed, type EquityExecutionTape } from './equity-execution-tape'
+import { equityStopTradeQuote, type EquityExecutionTape } from './equity-execution-tape'
 import { applyReplayFill, createReplayLedger, type EconomicReplayFill, type ReplayLedger } from './ledger'
-import { simulateIntradayReplayExecution, type ReplayExecutionOutcome } from './execution-core'
+import type { ReplayExecutionOutcome } from './execution-core'
 import {
   makeReplayOrderExecution,
   replayQuoteRejection,
@@ -69,7 +66,10 @@ import { intradayInstantNanos } from '../market-data/intraday/time'
 import { utcInstantFromEpochMillis } from '../time'
 import type { ReplayExecutionAssumptions } from './execution-core'
 import {
+  executeReplayQuote,
   makeReplayBrokerCheckpoint,
+  quoteLiquidityKey,
+  replayBrokerQuoteProtocol,
   replayQuantityAtFill,
   restoreReplayBrokerCheckpoint,
   type ReplayBrokerCheckpoint,
@@ -268,8 +268,6 @@ const reconcileProtectionGroups = (
   }
   return result
 }
-const quoteLiquidityKey = (symbol: string, side: ReplayBrokerFill['side'], source: ReplayBrokerFill['quoteSource']) =>
-  JSON.stringify([symbol, side, source.topic, source.partition, source.offset, source.availableAtMs])
 const consumedQuoteLiquidity = (fills: ReplayBrokerState['ledger']['fills'], key: string) =>
   fills.reduce(
     (consumed, fill) =>
@@ -292,10 +290,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
     const equityTape = config.equityExecutionTape
     const usesEquityTape = (symbol: string) =>
       equityTape !== undefined && instrumentMarket(symbol) === MarketKind.Equity
-    const quoteProtocol = (symbol: string) => ({
-      maximumQuoteAgeMs: config.protocol.maximumQuoteAgeMs,
-      ...(usesEquityTape(symbol) ? sipExecutionFeed : jevMarketForSymbol(symbol)),
-    })
+    const quoteProtocol = (symbol: string) => replayBrokerQuoteProtocol(config, symbol)
     const quoteAt: ReplayBrokerConfig['quoteAt'] = (symbol, atMs, source) =>
       usesEquityTape(symbol)
         ? Effect.sync(() => equityTape?.quoteAt(symbol, atMs, source))
@@ -474,43 +469,13 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
       quote: IntradayQuote,
       consumedLiquidityMicros = 0n,
     ) =>
-      Result.gen(function* () {
-        const displayedQuantityAtoms = yield* quantityFromNumber(
-          side === OrderSide.Buy ? quote.askSize : quote.bidSize,
-        ).pipe(Result.mapError((cause) => new ReplayBrokerFailure({ message: 'invalid displayed quantity', cause })))
-        const budgetMicros = (displayedQuantityAtoms * BigInt(config.assumptions.availableLiquidityPpm)) / MICROS
-        const remainingMicros = budgetMicros > consumedLiquidityMicros ? budgetMicros - consumedLiquidityMicros : 0n
-        const metadata = asset(quote.symbol)
-        if (metadata === undefined)
-          return yield* Result.fail(new ReplayBrokerFailure({ message: 'Missing frozen instrument metadata' }))
-        const instrument = {
-          symbol: quote.symbol,
-          market: instrumentMarket(quote.symbol),
-          minimumQuantityAtoms: BigInt(metadata.minimumQuantityAtoms),
-          quantityIncrementAtoms: BigInt(metadata.quantityIncrementAtoms),
-          priceIncrementAtoms: BigInt(metadata.priceIncrementAtoms),
-        }
-        const input = {
-          instrument: {
-            ...instrument,
-            ...instrumentQuantityTerms(instrument, metadata.fractionable && config.fractionalTrading),
-          },
-          quote: {
-            priceMicros: yield* numberToMicros(side === OrderSide.Buy ? quote.askPrice : quote.bidPrice, 'quote.price'),
-            displayedQuantityAtoms: remainingMicros,
-          },
-          executionModel: config.protocol.executionModel,
-          assumptions: { ...config.assumptions, availableLiquidityPpm: 1_000_000 },
-        }
-        return yield* simulateIntradayReplayExecution({
-          ...input,
-          order: {
-            side: side === OrderSide.Buy ? IntentSide.Buy : IntentSide.Sell,
-            quantityAtoms: BigInt(quantity),
-            limitPriceMicros: BigInt(limit),
-          },
-        })
-      })
+      executeReplayQuote(config, side, quantity, limit, quote, consumedLiquidityMicros).pipe(
+        Result.mapError((cause) =>
+          cause._tag === 'ReplayCheckpointFailure'
+            ? new ReplayBrokerFailure({ message: cause.message, cause: cause.cause })
+            : cause,
+        ),
+      )
     const settleOrder = (
       brokerOrderId: string,
       arrivedAt: string,
