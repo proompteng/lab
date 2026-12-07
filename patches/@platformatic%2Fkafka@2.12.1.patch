@@ -365,3 +365,20 @@ index 7de0d21ccfc79fb6ad4be63095104125802f505f..9dd22103536a192c0da034dd4853eda3
          });
      }
  }
+diff --git a/dist/network/connection.js b/dist/network/connection.js
+--- a/dist/network/connection.js
++++ b/dist/network/connection.js
+@@ -505,6 +505,13 @@
+         connectionsConnectsChannel.asyncEnd.publish(diagnosticContext);
+     }
+     #onConnectionError(host, port, diagnosticContext, cause) {
++        // Closing the socket already rejects readiness. Draining pending authentication
++        // callbacks must not emit a second connection error after listeners are gone.
++        if (this.#status === ConnectionStatuses.CLOSING ||
++            this.#status === ConnectionStatuses.CLOSED ||
++            this.#status === ConnectionStatuses.ERROR) {
++            return;
++        }
+         const error = new NetworkError(`Connection to ${host}:${port} failed.`, { cause });
+         this.#status = ConnectionStatuses.ERROR;
+         clearTimeout(this.#reauthenticationTimeout);

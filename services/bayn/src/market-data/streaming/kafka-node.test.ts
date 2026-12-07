@@ -79,3 +79,17 @@ test.each(['late', 'construct', 'closed', 'shutdown', 'payloads', 'coordinator-c
   },
   10_000,
 )
+
+test('Node rejects a Kafka socket closure during SASL setup without an unhandled error', async () => {
+  const process = Bun.spawn(['node', join(import.meta.dir, '../../testing/kafka-sasl-close-node.mjs')], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const [exit, stdout, stderr] = await Promise.all([
+    process.exited,
+    new Response(process.stdout).text(),
+    new Response(process.stderr).text(),
+  ])
+  expect({ exit, stderr }).toEqual({ exit: 0, stderr: '' })
+  expect(stdout).toContain('Kafka socket closed during SASL setup')
+}, 10_000)
