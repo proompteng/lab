@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -322,10 +322,22 @@ describe('enabled app inventory', () => {
     expect(inventory.entries.some((candidate) => candidate.name === 'olden')).toBe(false)
     expect(inventory.entries.some((candidate) => candidate.name === 'posthog')).toBe(false)
     expect(inventory.entries.some((candidate) => candidate.name === 'sag')).toBe(false)
+    expect(inventory.entries.some((candidate) => candidate.name === 'agents-ultra')).toBe(false)
     expect(entry('flannel-cni')).toMatchObject({
       class: 'vendor-manifest',
       path: 'argocd/applications/flannel-cni',
     })
+  })
+
+  it('retires the legacy agents-ultra ApplicationSet entry and overlay while retaining agents', () => {
+    const productElements = productApplicationSet.spec?.generators?.[0]?.matrix?.generators?.[1]?.list?.elements ?? []
+    expect(productElements.some((candidate) => candidate.name === 'agents-ultra')).toBe(false)
+    expect(existsSync('argocd/applications/agents-ultra')).toBe(false)
+    expect(entry('agents')).toMatchObject({
+      path: 'argocd/applications/agents',
+    })
+    expect(existsSync('argocd/applications/agents/agy-ultra-admission.yaml')).toBe(true)
+    expect(existsSync('argocd/applications/agents/agy-ultra-agent.yaml')).toBe(true)
   })
 
   it('records preservation intent when a product app is disabled', () => {

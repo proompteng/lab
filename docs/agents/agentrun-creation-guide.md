@@ -137,9 +137,6 @@ For rollout acceptance, verify a new Job uses the `agy-ultra` workload service a
 prompt without Cloud ADC or a Gemini API key. Run two fresh Jobs concurrently and verify that each answers and can
 refresh an expired access token using its own home.
 
-The retired `agents-ultra` namespace retains historical runs and protected session volumes. Admission rejects new runs
-there and directs submissions to `agents`.
-
 ## Create An AgentRun With A Codex Goal
 
 Use `spec.goal` when the run should carry a persistent Codex goal in addition to the task prompt. The prompt still comes
