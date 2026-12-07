@@ -79,17 +79,29 @@ spec:
         apiVersions: [v1]
         operations: [CREATE, UPDATE]
         resources: [jobs]
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [deployments, replicasets]
   variables:
     - name: job
       expression: request.resource.resource == 'jobs'
+    - name: pod
+      expression: request.resource.resource == 'pods'
     - name: podSpec
       expression: >-
-        variables.job ? dyn(object).spec.template.spec : dyn(object).spec
+        variables.pod ? dyn(object).spec : dyn(object).spec.template.spec
     - name: podMetadata
       expression: >-
-        variables.job ? dyn(object).spec.template.metadata : dyn(object).metadata
+        variables.pod ? dyn(object).metadata : dyn(object).spec.template.metadata
     - name: owner
       expression: request.userInfo.username in ['admin', 'oidc:greg']
+    - name: gitops
+      expression: request.userInfo.username == 'system:serviceaccount:argocd:argocd-application-controller'
+    - name: jobController
+      expression: request.userInfo.username in ['system:serviceaccount:kube-system:job-controller', 'system:kube-controller-manager']
+    - name: smokeHooks
+      expression: "['agents-smoke-run', 'agents-smoke-cleanup']"
     - name: sessionMount
       expression: >-
         has(variables.podSpec.volumes) && variables.podSpec.volumes.exists(volume,
@@ -106,6 +118,22 @@ spec:
         variables.podMetadata.labels['agents.proompteng.ai/provider'] == 'agy-ultra'
   validations:
     - expression: >-
+        !has(variables.podSpec.serviceAccountName) || variables.podSpec.serviceAccountName != 'agents-sa' ||
+        (request.resource.resource == 'deployments' ?
+          (object.metadata.name in ['agents', 'agents-controllers'] && (variables.owner || variables.gitops)) :
+          (variables.job ? (variables.gitops && object.metadata.name in variables.smokeHooks) :
+            (has(object.metadata.ownerReferences) &&
+            (request.resource.resource == 'replicasets' ?
+              (request.userInfo.username in ['system:serviceaccount:kube-system:deployment-controller', 'system:kube-controller-manager'] &&
+                object.metadata.ownerReferences.exists(ref, ref.kind == 'Deployment' && ref.apiVersion == 'apps/v1' &&
+                  has(ref.controller) && ref.controller && ref.name in ['agents', 'agents-controllers'])) :
+              (variables.pod &&
+                object.metadata.ownerReferences.exists(ref, has(ref.controller) && ref.controller &&
+                  ((ref.kind == 'ReplicaSet' && ref.apiVersion == 'apps/v1' && ref.name.matches('^agents(-controllers)?-[a-z0-9]{8,10}$') &&
+                    request.userInfo.username in ['system:serviceaccount:kube-system:replicaset-controller', 'system:kube-controller-manager']) ||
+                    (ref.kind == 'Job' && ref.apiVersion == 'batch/v1' && ref.name in variables.smokeHooks && variables.jobController))))))))
+      message: The Agents control-plane identity is reserved for managed Deployments and GitOps hooks.
+    - expression: >-
         !(variables.sessionMount || variables.runnerAccount || variables.runnerLabels) ||
         (object.metadata.name.startsWith('agy-ultra-') &&
           (variables.owner || (variables.runnerAccount && variables.runnerLabels &&
@@ -119,7 +147,7 @@ spec:
                   ref.apiVersion == 'agents.proompteng.ai/v1alpha1' && ref.name.startsWith('agy-ultra-') &&
                   'agents.proompteng.ai/agent-run' in variables.podMetadata.labels &&
                   variables.podMetadata.labels['agents.proompteng.ai/agent-run'] == ref.name)) :
-              (request.userInfo.username in ['system:serviceaccount:kube-system:job-controller', 'system:kube-controller-manager'] &&
+              (variables.jobController &&
                 object.metadata.ownerReferences.exists(ref, ref.kind == 'Job' && ref.apiVersion == 'batch/v1' &&
                   ref.name.startsWith('agy-ultra-') && has(ref.controller) && ref.controller))))))
       message: The personal Ultra session volume and runner identity are reserved for owner-created or controller-managed Ultra workloads.
@@ -157,8 +185,9 @@ spec:
         resources: [pods/ephemeralcontainers]
   validations:
     - expression: >-
-        !request.name.contains('agy-ultra-') || request.userInfo.username in ['admin', 'oidc:greg']
-      message: Only the personal Ultra session owner may access its running containers.
+        !(request.name.contains('agy-ultra-') || request.name.matches('^(https?:)?agents((-controllers)?-[a-z0-9]{8,10}|-smoke-(run|cleanup))-[a-z0-9]{5}(:[0-9]+)?$')) ||
+        request.userInfo.username in ['admin', 'oidc:greg']
+      message: Only the owner may access Ultra and Agents control-plane containers.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

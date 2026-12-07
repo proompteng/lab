@@ -74,6 +74,18 @@ class MemoryMcpRenderTest(unittest.TestCase):
         self.assertNotIn(("IngressRoute", "agents", GATEWAY), docs)
         self.assertNotIn(("NetworkPolicy", "agents", "agentrun-triage-egress"), docs)
 
+        shared_values = yaml.safe_load((ROOT / "argocd/applications/agents/values.yaml").read_text())
+        smoke = shared_values["argocdHooks"]["smoke"]["agentRun"]
+        self.assertEqual(smoke["spec"]["runtime"]["config"]["serviceAccountName"], "argo-workflows-workflow")
+        self.assertEqual(
+            {
+                name for (kind, namespace, name), job in docs.items()
+                if kind == "Job" and namespace == "agents"
+                and job["spec"]["template"]["spec"].get("serviceAccountName") == "agents-sa"
+            },
+            {"agents-smoke-run", "agents-smoke-cleanup"},
+        )
+
         for gateway in ("agents-colab-mcp-gateway", "agents-auto-ontology-mcp-gateway"):
             container = docs["Deployment", "agents", gateway]["spec"]["template"][
                 "spec"

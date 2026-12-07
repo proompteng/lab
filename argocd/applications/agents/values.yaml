@@ -276,7 +276,7 @@ argocdHooks:
         runtime:
           type: workflow
           config:
-            serviceAccountName: agents-sa
+            serviceAccountName: argo-workflows-workflow
             backoffLimit: 0
         ttlSecondsAfterFinished: 1800
         workflow:
