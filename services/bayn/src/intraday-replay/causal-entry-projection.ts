@@ -7,6 +7,7 @@ import { currentEquityMarketProfile } from '../jev/markets'
 import { reproduceJevCandidateObservation } from '../jev/observation'
 import { makeMomentumEntryQuery } from '../jev/observation-query'
 import { jevBenchmarkSignalFor } from '../jev/trading-signals'
+import { marketFeatureClockSkewAllowanceMs } from '../market-data/features/contract'
 import type { IntradayBar, IntradayQuote, IntradayTrade } from '../market-data/intraday/model'
 import { marketQuoteMaximumAgeMs } from '../market-data/history'
 import { intradayAgeNanos, intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
@@ -17,8 +18,9 @@ import {
   type ObservedMarketValue,
   type StreamingProjection,
 } from '../market-data/streaming/projection'
+import { decodeRawMarketRecord, marketSourceForTopic, RawMarketEventKind } from '../market-data/streaming/raw-events'
 import { constructSimulatedSnapshot } from '../market-data/streaming/snapshot'
-import { CaptureDisposition } from '../market-data/streaming/transport-evidence'
+import { CaptureDisposition, restoreKafkaTransportTimestamp } from '../market-data/streaming/transport-evidence'
 import { exchangeSessions, isContinuousMarket } from '../market-hours'
 import {
   PositiveIntegerSchema,
@@ -264,6 +266,8 @@ export interface CausalSignedTrade {
   readonly causalMethod: CausalTradeSignMethod
   readonly referenceQuoteSequence: number | null
   readonly referenceQuoteEventAt: string | null
+  readonly outOfOrderExchangePrint: boolean
+  readonly tickSignAfter: -1 | 0 | 1
 }
 
 /** Pure causal Lee-Ready classification using strictly prior arrived quotes and trades. */
@@ -382,6 +386,7 @@ interface SymbolFlowState {
   anchorQuote: CausalQuoteSample | null
   trades: CausalSignedTrade[]
   tradeHead: number
+  anchorLatestTrade: CausalSignedTrade | null
   lastTrade: CausalSignedTrade | null
   lastTradePriceMicros: bigint | null
   lastNonZeroTickSign: -1 | 0 | 1
@@ -393,6 +398,7 @@ const emptySymbolFlowState = (): SymbolFlowState => ({
   anchorQuote: null,
   trades: [],
   tradeHead: 0,
+  anchorLatestTrade: null,
   lastTrade: null,
   lastTradePriceMicros: null,
   lastNonZeroTickSign: 0,
@@ -434,6 +440,14 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
     while (state.tradeHead < state.trades.length) {
       const entry = state.trades[state.tradeHead]
       if (entry === undefined || entry.availableAtMs > cutoffMs) break
+      if (
+        state.anchorLatestTrade === null ||
+        entry.eventAtNanos > state.anchorLatestTrade.eventAtNanos ||
+        (entry.eventAtNanos === state.anchorLatestTrade.eventAtNanos &&
+          entry.sequence > state.anchorLatestTrade.sequence)
+      ) {
+        state.anchorLatestTrade = entry
+      }
       state.tradeHead++
     }
     if (state.tradeHead > 1024 && state.tradeHead * 2 >= state.trades.length) {
@@ -462,12 +476,45 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
     pruneQuotes(state, entry.availableAtMs)
   }
 
-  const recordTrade = (entry: ObservedMarketValue<IntradayTrade>) => {
+  const priorExchangeTradeFor = (
+    state: SymbolFlowState,
+    eventAtNanos: bigint,
+    updatesLatestPriceState: boolean,
+  ): { readonly priceMicros: bigint | null; readonly nonZeroTickSign: -1 | 0 | 1 } => {
+    if (updatesLatestPriceState) {
+      return { priceMicros: state.lastTradePriceMicros, nonZeroTickSign: state.lastNonZeroTickSign }
+    }
+    let best: CausalSignedTrade | null = null
+    for (let index = state.tradeHead; index < state.trades.length; index++) {
+      const candidate = state.trades[index]
+      if (candidate === undefined || candidate.eventAtNanos > eventAtNanos) continue
+      if (
+        best === null ||
+        candidate.eventAtNanos > best.eventAtNanos ||
+        (candidate.eventAtNanos === best.eventAtNanos && candidate.sequence > best.sequence)
+      ) {
+        best = candidate
+      }
+    }
+    if (best !== null) {
+      return { priceMicros: BigInt(best.priceMicros), nonZeroTickSign: best.tickSignAfter }
+    }
+    if (state.anchorLatestTrade !== null && state.anchorLatestTrade.eventAtNanos <= eventAtNanos) {
+      return {
+        priceMicros: BigInt(state.anchorLatestTrade.priceMicros),
+        nonZeroTickSign: state.anchorLatestTrade.tickSignAfter,
+      }
+    }
+    return { priceMicros: null, nonZeroTickSign: 0 }
+  }
+
+  const recordTrade = (entry: ObservedMarketValue<IntradayTrade>, updatesLatestPriceState: boolean) => {
     const priceResult = numberToMicros(entry.value.price, 'trade price')
     if (Result.isFailure(priceResult)) return
     const priceMicros = priceResult.success
     const eventAtNanos = intradayInstantNanos(entry.value.eventAt)
     const state = getState(entry.value.symbol)
+    const priorTrade = priorExchangeTradeFor(state, eventAtNanos, updatesLatestPriceState)
     const classified = classifyCausalIexTrade({
       priceMicros,
       eventAtNanos,
@@ -477,8 +524,8 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
       priorQuoteStartIndex: state.quoteHead,
       anchorQuote: state.anchorQuote,
       maximumQuoteAgeMs,
-      priorTradePriceMicros: state.lastTradePriceMicros,
-      priorNonZeroTickSign: state.lastNonZeroTickSign,
+      priorTradePriceMicros: priorTrade.priceMicros,
+      priorNonZeroTickSign: priorTrade.nonZeroTickSign,
     })
     const signedTrade: CausalSignedTrade = {
       symbol: entry.value.symbol,
@@ -500,10 +547,14 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
       causalMethod: classified.causalMethod,
       referenceQuoteSequence: classified.referenceQuoteSequence,
       referenceQuoteEventAt: classified.referenceQuoteEventAt,
+      outOfOrderExchangePrint: !updatesLatestPriceState,
+      tickSignAfter: classified.nextNonZeroTickSign,
     }
-    state.lastTrade = signedTrade
-    state.lastTradePriceMicros = priceMicros
-    state.lastNonZeroTickSign = classified.nextNonZeroTickSign
+    if (updatesLatestPriceState) {
+      state.lastTrade = signedTrade
+      state.lastTradePriceMicros = priceMicros
+      state.lastNonZeroTickSign = classified.nextNonZeroTickSign
+    }
     state.trades.push(signedTrade)
     pruneTrades(state, entry.availableAtMs)
   }
@@ -554,6 +605,7 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
         const startMs = observedAtMs - windowMs
         let acceptedQuoteCount = 0
         let tradeCount = 0
+        let outOfOrderTradeCount = 0
         let totalVolume = 0
         let buyVolume = 0
         let sellVolume = 0
@@ -590,6 +642,7 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
             )
               continue
             tradeCount++
+            if (trade.outOfOrderExchangePrint) outOfOrderTradeCount++
             totalVolume += trade.size
             const notional = BigInt(trade.notionalMicros)
             totalNotionalMicros += notional
@@ -649,6 +702,7 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
           acceptedQuoteCount,
           quoteMidChangeBps,
           tradeCount,
+          outOfOrderTradeCount,
           totalVolume: normalizeZero(totalVolume),
           buyVolume: normalizeZero(buyVolume),
           sellVolume: normalizeZero(sellVolume),
@@ -705,6 +759,7 @@ export interface ProjectedTradeFlowWindow {
   readonly acceptedQuoteCount: number
   readonly quoteMidChangeBps: number | null
   readonly tradeCount: number
+  readonly outOfOrderTradeCount: number
   readonly totalVolume: number
   readonly buyVolume: number
   readonly sellVolume: number
@@ -893,6 +948,39 @@ const inspectBenchmarkMissingReasons = (input: {
   return reasons
 }
 
+const decodeOutOfOrderVisibleTrade = (
+  arrival: Extract<HistoricalMarketArrival, { readonly schemaVersion: 'bayn.original-market-arrival.v2' }>,
+  current: HistoricalMarketCursor,
+): ObservedMarketValue<IntradayTrade> | null => {
+  if (
+    arrival.receipt.tombstone ||
+    arrival.receipt.reason === 'assignment-invalidated' ||
+    arrival.receipt.disposition !== CaptureDisposition.Ignored
+  )
+    return null
+  const universe = marketSourceForTopic(current.marketSources, arrival.record.topic)
+  if (universe === undefined) return null
+  const timestampMs = restoreKafkaTransportTimestamp(arrival.originalTransport)
+  const decoded = decodeRawMarketRecord(
+    { ...arrival.record, ...(timestampMs === undefined ? {} : { timestampMs }) },
+    universe,
+  )
+  if (Result.isFailure(decoded) || decoded.success.kind !== RawMarketEventKind.Trade) return null
+  const trade = decoded.success.value
+  const ingestedAtNanos = intradayInstantNanos(trade.ingestedAt)
+  const maxAvailableNanos = (BigInt(arrival.availableAtMs + marketFeatureClockSkewAllowanceMs) + 1n) * 1_000_000n - 1n
+  const skewNanos = millisecondsAsNanos(marketFeatureClockSkewAllowanceMs)
+  if (ingestedAtNanos > maxAvailableNanos || ingestedAtNanos + skewNanos < intradayInstantNanos(trade.eventAt))
+    return null
+  const recordHash = arrival.receipt.rawValueSha256 ?? sha256(arrival.record.value)
+  return {
+    value: trade,
+    availableAtMs: arrival.availableAtMs,
+    sequence: current.projection.sequence,
+    recordHash,
+  }
+}
+
 /**
  * Offline causal entry feature projection bound to verified original worker-arrival frontiers.
  * Excludes all late arrivals (including same-millisecond post-cut deliveries and late deliveries
@@ -940,11 +1028,19 @@ export const runCausalEntryProjection = (raw: unknown, arrivalsPath: string, cap
     const equityTopics = currentEquityMarketProfile.sourceTopics
     const tracker = createCausalMarketFlowTracker(maxWindowMs, marketQuoteMaximumAgeMs)
     let lastObservedProjectionSequence = 0
+    const seenTradeOffsets = new Map<number, bigint>()
     const onVisibleArrival = (arrival: HistoricalMarketArrival, current: HistoricalMarketCursor) => {
       if (current.projection.sequence <= lastObservedProjectionSequence) return
       lastObservedProjectionSequence = current.projection.sequence
-      if (!('receipt' in arrival) || arrival.receipt.disposition !== CaptureDisposition.Accepted) return
+      if (
+        !('receipt' in arrival) ||
+        arrival.receipt.tombstone ||
+        arrival.receipt.reason === 'assignment-invalidated' ||
+        arrival.receipt.disposition === CaptureDisposition.Rejected
+      )
+        return
       if (arrival.record.topic === equityTopics.quotes) {
+        if (arrival.receipt.disposition !== CaptureDisposition.Accepted) return
         for (const entry of current.projection.quotes.values()) {
           if (entry.sequence === current.projection.sequence) {
             tracker.recordQuote(entry)
@@ -952,11 +1048,20 @@ export const runCausalEntryProjection = (raw: unknown, arrivalsPath: string, cap
           }
         }
       } else if (arrival.record.topic === equityTopics.trades) {
-        for (const entry of current.projection.trades.values()) {
-          if (entry.sequence === current.projection.sequence) {
-            tracker.recordTrade(entry)
-            break
+        const offset = BigInt(arrival.record.offset)
+        const priorOffset = seenTradeOffsets.get(arrival.record.partition)
+        if (priorOffset !== undefined && offset <= priorOffset) return
+        seenTradeOffsets.set(arrival.record.partition, offset)
+        if (arrival.receipt.disposition === CaptureDisposition.Accepted) {
+          for (const entry of current.projection.trades.values()) {
+            if (entry.sequence === current.projection.sequence) {
+              tracker.recordTrade(entry, true)
+              break
+            }
           }
+        } else {
+          const outOfOrderTrade = decodeOutOfOrderVisibleTrade(arrival, current)
+          if (outOfOrderTrade !== null) tracker.recordTrade(outOfOrderTrade, false)
         }
       }
     }

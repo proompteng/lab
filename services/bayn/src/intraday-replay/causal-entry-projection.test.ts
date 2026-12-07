@@ -14,6 +14,7 @@ import { makeNativeArrivalChunk, nativeArrival, nativeArrivalCaptureId } from '.
 import { nativeArrivalEpochFixture } from '../market-data/streaming/native-arrival.test-support'
 import { emptyStreamingProjection, incorporateMarketRecord } from '../market-data/streaming/projection'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
+import { CaptureDisposition } from '../market-data/streaming/transport-evidence'
 import { historicalRawArrivals } from '../testing/historical-streaming-fixture'
 import { runCausalEntryProjectionCommand } from '../../tools/research/execution/causal-entry-projection'
 import {
@@ -276,6 +277,7 @@ interface SyntheticFixtureOptions {
   readonly frontierDelayMs?: number
   readonly includeLateCandidateEventPrecedingCut?: boolean
   readonly includeCausalTradeSequence?: boolean
+  readonly includeOutOfOrderAndExcludedTrades?: boolean
 }
 
 const buildFixture = (options: SyntheticFixtureOptions) =>
@@ -383,15 +385,67 @@ const buildFixture = (options: SyntheticFixtureOptions) =>
         availableAtMs,
       })
     }
-    const pushTradePlan = (trade: IntradayTrade, availableAtMs: number) => {
+    const pushTradePlan = (trade: IntradayTrade, availableAtMs: number): WireEvent => {
       const [wrapped] = historicalRawArrivals({ bars: [], trades: [trade], quotes: [] }, availableAtMs)
       if (wrapped === undefined) throw new Error('Failed to encode synthetic trade')
-      plannedPreCut.push({
+      const item: WireEvent = {
         ...wrapped.record,
         offset: nextPartitionOffset(wrapped.record.topic, wrapped.record.partition),
         timestampMs: Date.parse(trade.ingestedAt),
         availableAtMs,
+      }
+      plannedPreCut.push(item)
+      return item
+    }
+
+    const outOfOrderEvidence: {
+      rejectedOffsets: string[]
+      duplicateAcceptedOffset?: string
+      oooBuyWire?: WireEvent
+      oooMidWire?: WireEvent
+      duplicateOooMidOffset?: string
+      offSessionOffset?: string
+    } = { rejectedOffsets: [] }
+
+    // 0) Pre-rangeStart rejected trades (valid snapshot window starts at rangeStartAt, so these exercise CaptureDisposition.Rejected)
+    if (options.includeOutOfOrderAndExcludedTrades === true) {
+      const rangeStartMs = Date.parse(base.snapshot.manifest.rangeStartAt)
+      const malformedOffset = nextPartitionOffset(aaplBaseTrade.sourceTopic, aaplBaseTrade.sourcePartition)
+      plannedPreCut.push({
+        topic: aaplBaseTrade.sourceTopic,
+        partition: aaplBaseTrade.sourcePartition,
+        offset: malformedOffset,
+        value: '{"invalid":"trade-envelope"}',
+        timestampMs: rangeStartMs - 1_500,
+        availableAtMs: rangeStartMs - 1_500,
       })
+      outOfOrderEvidence.rejectedOffsets.push(malformedOffset)
+
+      const [skewWrapped] = historicalRawArrivals(
+        {
+          bars: [],
+          quotes: [],
+          trades: [
+            {
+              ...aaplBaseTrade,
+              eventAt: new Date(rangeStartMs - 1_000).toISOString(),
+              ingestedAt: new Date(rangeStartMs + 5_000).toISOString(),
+              price: 102.5,
+              size: 777,
+            },
+          ],
+        },
+        rangeStartMs - 1_000,
+      )
+      if (skewWrapped === undefined) throw new Error('Failed to encode clock-skew rejected trade')
+      const skewOffset = nextPartitionOffset(skewWrapped.record.topic, skewWrapped.record.partition)
+      plannedPreCut.push({
+        ...skewWrapped.record,
+        offset: skewOffset,
+        timestampMs: rangeStartMs + 5_000,
+        availableAtMs: rangeStartMs - 1_000,
+      })
+      outOfOrderEvidence.rejectedOffsets.push(skewOffset)
     }
 
     // 1) Early 60s-prior baseline quotes (before bars finish at at - 2_000) for 60s causal quote-mid change
@@ -487,7 +541,7 @@ const buildFixture = (options: SyntheticFixtureOptions) =>
         at - 850,
       )
       // 3) Buy print above mid (102.02 > 102.00), size 60 -> QUOTE_RULE_ABOVE_MID (+1)
-      pushTradePlan(
+      const latestBuyWire = pushTradePlan(
         {
           ...aaplBaseTrade,
           eventAt: new Date(at - 820).toISOString(),
@@ -497,6 +551,14 @@ const buildFixture = (options: SyntheticFixtureOptions) =>
         },
         at - 800,
       )
+      if (options.includeOutOfOrderAndExcludedTrades === true) {
+        // Exact duplicate re-delivery of the Accepted latest buy print (same coordinate & bytes)
+        plannedPreCut.push({
+          ...latestBuyWire,
+          availableAtMs: at - 795,
+        })
+        outOfOrderEvidence.duplicateAcceptedOffset = latestBuyWire.offset
+      }
       // Causal SPY sell print below mid (99.99 < 100.00), size 100
       if (options.spyMode === 'aligned') {
         pushTradePlan(
@@ -523,6 +585,69 @@ const buildFixture = (options: SyntheticFixtureOptions) =>
         },
         at - 400,
       )
+      if (options.includeOutOfOrderAndExcludedTrades === true) {
+        // Valid unique exchange-older print #1: eventAt (at - 850) < latestBuyWire.eventAt (at - 820) AND < final quote (at - 450).
+        // Latest-price reducer labels this Ignored; causal quote-rule must match Q_early (mid 102.00, NOT Q_late mid 102.02) => QUOTE_RULE_ABOVE_MID (+1).
+        outOfOrderEvidence.oooBuyWire = pushTradePlan(
+          {
+            ...aaplBaseTrade,
+            eventAt: new Date(at - 850).toISOString(),
+            ingestedAt: new Date(at - 360).toISOString(),
+            price: 102.01,
+            size: 30,
+          },
+          at - 350,
+        )
+        // Valid unique exchange-older print #2 at exact Q_early midpoint (102.00): eventAt (at - 890) sits between T1 (at - 920, 101.99)
+        // and T2 (at - 870, 102.00), older than latestBuyWire (at - 820, 102.02). Causal tick-rule must compare against T1 (101.99), NOT T3 (102.02) => TICK_RULE_UPTICK (+1).
+        outOfOrderEvidence.oooMidWire = pushTradePlan(
+          {
+            ...aaplBaseTrade,
+            eventAt: new Date(at - 890).toISOString(),
+            ingestedAt: new Date(at - 345).toISOString(),
+            price: 102.0,
+            size: 15,
+          },
+          at - 340,
+        )
+        // Exact duplicate re-delivery of the Ignored exchange-older print (same coordinate & bytes)
+        plannedPreCut.push({
+          ...outOfOrderEvidence.oooMidWire,
+          availableAtMs: at - 335,
+        })
+        outOfOrderEvidence.duplicateOooMidOffset = outOfOrderEvidence.oooMidWire.offset
+        // Off-session Ignored trade (marketSession: 'pre' for a regular-session eventAt -> RawMarketEventKind.Ignored)
+        const [offSessionWrapped] = historicalRawArrivals(
+          {
+            bars: [],
+            quotes: [],
+            trades: [
+              {
+                ...aaplBaseTrade,
+                eventAt: new Date(at - 315).toISOString(),
+                ingestedAt: new Date(at - 312).toISOString(),
+                price: 102.05,
+                size: 500,
+              },
+            ],
+          },
+          at - 310,
+        )
+        if (offSessionWrapped === undefined) throw new Error('Failed to encode off-session trade')
+        const offSessionOffset = nextPartitionOffset(offSessionWrapped.record.topic, offSessionWrapped.record.partition)
+        const offSessionPayload = JSON.stringify({
+          ...(JSON.parse(offSessionWrapped.record.value) as Record<string, unknown>),
+          marketSession: 'pre',
+        })
+        plannedPreCut.push({
+          ...offSessionWrapped.record,
+          offset: offSessionOffset,
+          value: offSessionPayload,
+          timestampMs: at - 312,
+          availableAtMs: at - 310,
+        })
+        outOfOrderEvidence.offSessionOffset = offSessionOffset
+      }
     }
 
     // 5) Baseline rolling features at exact observedAt (at) preserving original offsets
@@ -692,6 +817,20 @@ const buildFixture = (options: SyntheticFixtureOptions) =>
       )
     }
 
+    if (options.includeOutOfOrderAndExcludedTrades === true) {
+      // Late post-cut exchange-older AAPL print (eventAt < latestBuyWire.eventAt < cut, but worker received it 5ms late)
+      appendTrade(
+        {
+          ...aaplBaseTrade,
+          eventAt: new Date(at - 860).toISOString(),
+          ingestedAt: new Date(at - 50).toISOString(),
+          price: 101.95,
+          size: 25_000,
+        },
+        at + 5,
+      )
+    }
+
     const fs = yield* FileSystem.FileSystem
     const root = yield* fs.makeTempDirectoryScoped()
     const outputPath = `${root}/capture`
@@ -721,7 +860,18 @@ const buildFixture = (options: SyntheticFixtureOptions) =>
       tradeFlowWindowsMs: [10_000, 60_000],
       decisions: [{ path: decisionPath, sha256: sha256(decisionText) }],
     }
-    return { input, capture, source, decision, snapshot, arrivals: `${outputPath}/arrivals.ndjson.gz`, at, market }
+    return {
+      input,
+      capture,
+      source,
+      decision,
+      snapshot,
+      arrivals: `${outputPath}/arrivals.ndjson.gz`,
+      at,
+      market,
+      records,
+      outOfOrderEvidence,
+    }
   })
 
 test('projects full-panel IEX quotes/sizes, causal trade flow, session buckets, and same-clock SPY while excluding late arrivals whose event time precedes the cut', async () => {
@@ -790,6 +940,7 @@ test('projects full-panel IEX quotes/sizes, causal trade flow, session buckets, 
       expect(aapl10s).toBeDefined()
       expect(aapl10s!.rawTradeDirection).toBe(RawTradeDirectionStatus.UnavailableInIexFeed)
       expect(aapl10s!.tradeCount).toBe(4)
+      expect(aapl10s!.outOfOrderTradeCount).toBe(0)
       expect(aapl10s!.totalVolume).toBe(135)
       expect(aapl10s!.buyVolume).toBe(85)
       expect(aapl10s!.sellVolume).toBe(40)
@@ -803,6 +954,7 @@ test('projects full-panel IEX quotes/sizes, causal trade flow, session buckets, 
       expect(aapl10s!.unclassifiedCount).toBe(1)
       // SPY 10s has baseline trade (size 10, unclassified midpoint 100.00) + sell print (size 100, 99.99 < 100.00) -> OFI = -100/110
       const spy10s = cut.benchmark.tradeFlowByWindowMs.find((window) => window.windowMs === 10_000)
+      expect(spy10s!.outOfOrderTradeCount).toBe(0)
       expect(spy10s!.orderFlowImbalance).toBeCloseTo(-100 / 110, 12)
       expect(aapl10s!.residualOrderFlowImbalance).toBeCloseTo(45 / 135 - -100 / 110, 12)
       // 60s causal quoteMidChangeBps: AAPL moved 101.98 -> 102.02, SPY moved 99.98 -> 100.00
@@ -842,6 +994,119 @@ test('projects full-panel IEX quotes/sizes, causal trade flow, session buckets, 
           code: CausalProjectionFailureCode.DecisionEvidenceMismatch,
         })
       }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+})
+
+test('counts valid unique exchange-older visible prints separately from latest-price state while excluding duplicates, off-session, rejected, and post-cut deliveries', async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const data = yield* buildFixture({
+        spyMode: 'aligned',
+        frontierDelayMs: 2,
+        includeCausalTradeSequence: true,
+        includeOutOfOrderAndExcludedTrades: true,
+      })
+
+      // Verify the raw captured dispositions prove the exact reducer paths under test.
+      const tradeRecords = data.records.filter((entry) => entry.record.topic === data.market.topics.trades)
+      const rejectedRecords = tradeRecords.filter((entry) =>
+        data.outOfOrderEvidence.rejectedOffsets.includes(entry.record.offset),
+      )
+      expect(rejectedRecords).toHaveLength(2)
+      expect(rejectedRecords.every((entry) => entry.receipt.disposition === CaptureDisposition.Rejected)).toBe(true)
+
+      const duplicateAcceptedRecords = tradeRecords.filter(
+        (entry) => entry.record.offset === data.outOfOrderEvidence.duplicateAcceptedOffset,
+      )
+      expect(duplicateAcceptedRecords).toHaveLength(2)
+      expect(duplicateAcceptedRecords[0]!.receipt.disposition).toBe(CaptureDisposition.Accepted)
+      expect(duplicateAcceptedRecords[1]!.receipt.disposition).toBe(CaptureDisposition.Ignored)
+      expect(duplicateAcceptedRecords[1]!.receipt.projectionSequence).toBe(
+        duplicateAcceptedRecords[0]!.receipt.projectionSequence,
+      )
+
+      const oooBuyRecord = tradeRecords.find(
+        (entry) => entry.record.offset === data.outOfOrderEvidence.oooBuyWire?.offset,
+      )
+      expect(oooBuyRecord).toBeDefined()
+      expect(oooBuyRecord!.receipt.disposition).toBe(CaptureDisposition.Ignored)
+
+      const oooMidRecords = tradeRecords.filter(
+        (entry) => entry.record.offset === data.outOfOrderEvidence.duplicateOooMidOffset,
+      )
+      expect(oooMidRecords).toHaveLength(2)
+      expect(oooMidRecords[0]!.receipt.disposition).toBe(CaptureDisposition.Ignored)
+      expect(oooMidRecords[1]!.receipt.disposition).toBe(CaptureDisposition.Ignored)
+      expect(oooMidRecords[1]!.receipt.projectionSequence).toBe(oooMidRecords[0]!.receipt.projectionSequence)
+
+      const offSessionRecord = tradeRecords.find(
+        (entry) => entry.record.offset === data.outOfOrderEvidence.offSessionOffset,
+      )
+      expect(offSessionRecord).toBeDefined()
+      expect(offSessionRecord!.receipt.disposition).toBe(CaptureDisposition.Ignored)
+
+      const result = yield* runCausalEntryProjection(data.input, data.arrivals, data.capture)
+      expect(result.cuts).toHaveLength(1)
+      const cut = result.cuts[0]!
+
+      // Exact source/cut/frontier verification stays intact and does not advance past observedAt.
+      expect(cut.decisionHash).toBe(data.decision.contentHash)
+      expect(cut.snapshotHash).toBe(data.snapshot.manifest.contentHash)
+      expect(cut.frontier.frontierAheadRecords).toBe(1)
+      expect(cut.frontier.frontierAheadMs).toBe(2)
+      expect(cut.frontier.visibleProjectionSequence).toBe(data.snapshot.manifest.streaming.sequence - 1)
+      expect(cut.frontier.frontierProjectionSequence).toBe(data.snapshot.manifest.streaming.sequence)
+
+      const aapl = cut.candidates.find((entry) => entry.symbol === 'AAPL')
+      expect(aapl).toBeDefined()
+
+      // Latest-price state remains the exchange-latest Accepted trade (102.02 @ at - 820, size 60), NOT either older print.
+      expect(aapl!.lastTrade?.price).toBe(102.02)
+      expect(aapl!.lastTrade?.size).toBe(60)
+      expect(intradayInstantNanos(aapl!.lastTrade!.eventAt)).toBe(
+        intradayInstantNanos(new Date(data.at - 820).toISOString()),
+      )
+      expect(aapl!.lastTrade?.availableAtMs).toBe(data.at - 800)
+
+      // 10s flow includes baseline (10 @ 102.00 unclassified) + T1 (40 @ 101.99 sell) + T2 (25 @ 102.00 uptick)
+      // + T3 (60 @ 102.02 buy) + T_ooo_buy (30 @ 102.01 buy against Q_early mid 102.00) + T_ooo_mid (15 @ 102.00 uptick against T1 101.99).
+      // Excludes duplicate T3, duplicate T_ooo_mid, off-session 500-share print, rejected trades, and late post-cut 25,000-share older print.
+      const aapl10s = aapl!.tradeFlowByWindowMs.find((window) => window.windowMs === 10_000)
+      expect(aapl10s).toBeDefined()
+      expect(aapl10s!.tradeCount).toBe(6)
+      expect(aapl10s!.outOfOrderTradeCount).toBe(2)
+      expect(aapl10s!.totalVolume).toBe(180)
+      expect(aapl10s!.buyVolume).toBe(130)
+      expect(aapl10s!.sellVolume).toBe(40)
+      expect(aapl10s!.unclassifiedVolume).toBe(10)
+      expect(aapl10s!.signedVolume).toBe(90)
+      expect(aapl10s!.orderFlowImbalance).toBeCloseTo(90 / 180, 12)
+      expect(aapl10s!.totalNotionalMicros).toBe('18361100000')
+      expect(aapl10s!.signedNotionalMicros).toBe('9181900000')
+      expect(aapl10s!.quoteRuleBuyCount).toBe(2)
+      expect(aapl10s!.quoteRuleSellCount).toBe(1)
+      expect(aapl10s!.tickRuleBuyCount).toBe(2)
+      expect(aapl10s!.tickRuleSellCount).toBe(0)
+      expect(aapl10s!.unclassifiedCount).toBe(1)
+      expect(aapl10s!.maxTradeArrivalLagMs).toBeGreaterThanOrEqual(550)
+
+      // Window trade hashes contain the exact 6 unique valid AAPL pre-cut trade deliveries in worker arrival order.
+      const validPreCutAaplHashes = tradeRecords
+        .filter((entry) => {
+          if (entry.availableAtMs > data.at || entry.availableAtMs <= data.at - 10_000) return false
+          if (entry.receipt.disposition === CaptureDisposition.Rejected) return false
+          if (entry.record.offset === data.outOfOrderEvidence.offSessionOffset) return false
+          const payload = JSON.parse(entry.record.value) as { symbol?: string }
+          return payload.symbol === 'AAPL'
+        })
+        .reduce<string[]>((acc, entry) => {
+          const hash = entry.receipt.rawValueSha256
+          if (hash !== null && !acc.includes(hash)) acc.push(hash)
+          return acc
+        }, [])
+      expect(validPreCutAaplHashes).toHaveLength(6)
+      expect(aapl10s!.windowTradeHashesDigest).toBe(Result.getOrThrow(canonicalHashV1Result(validPreCutAaplHashes)))
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 })

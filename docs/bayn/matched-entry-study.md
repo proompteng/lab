@@ -284,7 +284,10 @@ The `bayn.jev-causal-entry-projection.v1` output stays `UNQUALIFIED` and explici
   feed-supplied aggressor side (`rawTradeDirection: "UNAVAILABLE_IN_IEX_FEED"`). Trade signs are derived strictly
   causally at each trade's worker arrival from the latest prior valid two-sided IEX quote (`quote.sequence < trade.sequence`,
   `quote.availableAtMs <= trade.availableAtMs`, `quote.eventAt <= trade.eventAt`, within `maximumQuoteAgeMs`) using
-  exact integer midpoint comparison, with a causal tick-rule fallback and explicit `UNCLASSIFIED_*` counts.
+  exact integer midpoint comparison, with a causal tick-rule fallback and explicit `UNCLASSIFIED_*` counts. Valid unique
+  visible prints whose exchange timestamp precedes the latest-price state (labeled `Ignored` by the latest-price reducer)
+  are counted separately in the causal flow aggregates (`outOfOrderTradeCount`) without overwriting latest-price state or
+  admitting rejected, off-session, duplicate, or post-cut deliveries.
 - **Explicit missing benchmark (`benchmark.status`)**: aligns `SPY` to the exact same visible cursor and clock. Cuts
   where SPY lacks a fresh quote, ending minute bar, trade, or rolling feature at the visible frontier emit
   `benchmark.status: "MISSING_BENCHMARK"` with explicit `missingReasons` and `null` residual metrics rather than
