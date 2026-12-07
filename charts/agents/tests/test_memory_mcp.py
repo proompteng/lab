@@ -84,7 +84,16 @@ class MemoryMcpRenderTest(unittest.TestCase):
                 if item["name"] == "AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS"
             )
             self.assertEqual(
-                json.loads(binding_env), {"agents-ultra": {"agy-ultra": "agy-ultra"}}
+                json.loads(binding_env),
+                {namespace: {"agy-ultra": "agy-ultra"} for namespace in ("agents", "agents-ultra")},
+            )
+            self.assertIn(
+                "agy-ultra",
+                next(
+                    rule["resourceNames"]
+                    for rule in docs["Role", "agents", gateway]["rules"]
+                    if rule["resources"] == ["agentproviders"]
+                ),
             )
             rules = docs["Role", "agents-ultra", gateway]["rules"]
             self.assertTrue(all(rule["verbs"] == ["get"] for rule in rules))

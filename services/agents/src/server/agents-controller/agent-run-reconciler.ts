@@ -27,7 +27,12 @@ import {
   validateProviderSecretEnvPolicy,
 } from './policy'
 import { extractProviderAwareJobFailure, isNonRetryableProviderFailure } from './provider-capacity'
-import { type AgentRunIndex, type RepoConcurrencyConfig, resolveRepoConcurrencyLimit } from './queue-state'
+import {
+  type AgentRunIndex,
+  type RepoConcurrencyConfig,
+  isUncappedAgent,
+  resolveRepoConcurrencyLimit,
+} from './queue-state'
 import {
   type ControllerRateState,
   type RateLimitBlock,
@@ -65,7 +70,7 @@ type ConcurrencyConfig = {
   perNamespace: number
   perAgent: number
   cluster: number
-  uncappedNamespaces: ReadonlySet<string>
+  uncappedAgents: ReadonlySet<string>
   repoConcurrency: RepoConcurrencyConfig
 }
 
@@ -531,7 +536,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
 
     const normalizedRepo = normalizeRepository(repository)
     const admission = runs.admission(namespace, name, agentName, normalizedRepo)
-    const checkConcurrency = shouldSubmit && !concurrency.uncappedNamespaces.has(namespace)
+    const checkConcurrency = shouldSubmit && !isUncappedAgent(concurrency.uncappedAgents, namespace, agentName)
     if (checkConcurrency && agentName && admission.runningAgent >= concurrency.perAgent) {
       const message = `Agent ${agentName} reached concurrency limit`
       const updated = upsertCondition(conditions, {

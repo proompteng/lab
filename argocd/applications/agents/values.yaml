@@ -39,6 +39,8 @@ runner:
 autoOntologyMcpGateway:
   enabled: true
 mcpAdditionalRunnerBindings:
+  agents:
+    agy-ultra: agy-ultra
   agents-ultra:
     agy-ultra: agy-ultra
 memoryMcpGateway:
@@ -399,7 +401,7 @@ controller:
     perNamespace: 112
     perAgent: 96
     cluster: 160
-    uncappedNamespaces: [agents-ultra]
+    uncappedAgents: [agents/agy-ultra, agents-ultra/agy-ultra]
   queue:
     perNamespace: 400
     perRepo: 400
