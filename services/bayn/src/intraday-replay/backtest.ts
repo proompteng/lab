@@ -3,7 +3,7 @@ import { InferenceRateCardSchema } from '../inference-costs'
 import { ReplayInstrumentsSchema } from './execution-core'
 import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import { defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { decodeJevBatchPlan, decodeJevBatchResult } from '../jev/batch'
 import type { ReplayBrokerEvidenceConfig } from './broker-checkpoint'
@@ -278,6 +278,7 @@ export const BacktestInputV13Schema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.backtest.v13'),
   strategyBinding: ResearchStrategyBindingSchema,
   alphaBaselinePreparations: Schema.Array(PreparedAlphaBaselineSourceSchema),
+  regularSessionReporting: Schema.optionalKey(Schema.Literal(true)),
 })
 const BacktestInputV14Schema = Schema.Struct({
   ...BacktestInputV11Schema.fields,
@@ -327,10 +328,10 @@ export const backtestComparisonInput = (input: typeof BacktestInputSchema.Type) 
   return comparison
 }
 
-export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceReceipt) =>
+const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt, registeredProtocol?: JevProtocol) =>
   Result.gen(function* () {
     const supplied = yield* Schema.decodeUnknownResult(BacktestInputSchema, strictParseOptions)(input)
-    const baselineProtocol = yield* loadSharedJevProtocol()
+    const baselineProtocol = registeredProtocol ?? (yield* loadSharedJevProtocol())
     const strategyBinding =
       supplied.schemaVersion !== 'bayn.backtest.v11'
         ? yield* validateResearchStrategyBinding(supplied.strategyBinding)
@@ -398,50 +399,16 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
           new ReplayBrokerFailure({ message: 'Retained inference differs from the replay source, policy or interval' }),
         )
     }
-    const activePolicy = yield* loadActiveStrategyProtocol()
-    const activeParameterHash = yield* canonicalHashV1Result(activePolicy)
     if (decoded.jevInstructionsHash !== (yield* canonicalHashV1Result(jevInstructions)))
       return yield* Result.fail(
         new ReplayBrokerFailure({ message: 'Replay instructions differ from its compiled executable' }),
       )
-    const executableIdentity =
-      supplied.schemaVersion === 'bayn.backtest.v11'
-        ? yield* nativeReplayPolicyIdentity(JevResearchPolicy.Candidate, baselineProtocol)
-        : yield* nativeReplayStrategyIdentity(
-            JevResearchPolicy.Candidate,
-            yield* makeResearchStrategyBinding({
-              engine: ResearchStrategyEngine.PureEtf,
-              parameters: yield* loadPureEtfPolicy(),
-            }),
-            baselineProtocol,
-          )
     if (
       decoded.build.strategyBehaviorHash !== policyIdentity.strategy.behaviorHash ||
       decoded.build.strategyParameterHash !== policyIdentity.strategy.parameterHash
     )
       return yield* Result.fail(
         new ReplayBrokerFailure({ message: 'Replay must use the unchanged source-controlled strategy' }),
-      )
-    const allowedEmbeddedBuilds = [
-      yield* canonicalHashV1Result({
-        sourceRevision: decoded.build.sourceRevision,
-        imageRepository: decoded.build.imageRepository,
-        strategyBehaviorHash: activeStrategyBehaviorHash,
-        strategyParameterHash: activeParameterHash,
-      }),
-      yield* canonicalHashV1Result({
-        sourceRevision: decoded.build.sourceRevision,
-        imageRepository: decoded.build.imageRepository,
-        strategyBehaviorHash: executableIdentity.strategy.behaviorHash,
-        strategyParameterHash: executableIdentity.strategy.parameterHash,
-      }),
-    ]
-    if (
-      embeddedBuildMetadata !== undefined &&
-      !allowedEmbeddedBuilds.includes(yield* canonicalHashV1Result(embeddedBuildMetadata))
-    )
-      return yield* Result.fail(
-        new ReplayBrokerFailure({ message: 'Replay build differs from the executable embedded build' }),
       )
     const protocol = baselineProtocol
     const parameterHash = policyIdentity.strategy.parameterHash
@@ -562,6 +529,17 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       .flatMap((day) => day.providerSessions)
       .map((session) => ({ date: session.date, openAt: session.regularOpenAt, closeAt: session.regularCloseAt }))
       .filter((session) => Date.parse(session.openAt) >= openMs && Date.parse(session.closeAt) <= closeMs)
+    const regularSessionReporting =
+      decoded.schemaVersion === 'bayn.backtest.v13' && decoded.regularSessionReporting === true
+    if (
+      regularSessionReporting &&
+      (latencyStress !== null ||
+        brokerSessions[0]?.openAt !== decoded.interval.startAt ||
+        brokerSessions.at(-1)?.closeAt !== decoded.interval.endAt)
+    )
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Regular-session reporting requires the complete native equity window' }),
+      )
     const modeledAlpha =
       supplied.schemaVersion === 'bayn.backtest.v14'
         ? yield* prepareModeledReplayAlphaBaselines(supplied.strategyBinding, sourceReceipt, brokerSessions)
@@ -618,7 +596,8 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       assets,
       identity,
       openingRisk,
-      reportingWindows: registeredWindows ?? sessions,
+      reportingWindows: regularSessionReporting ? brokerSessions : (registeredWindows ?? sessions),
+      regularSessionReporting,
       latencyStress,
       strategyBinding,
       alphaBaselineSources,
@@ -628,34 +607,99 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       brokerSessions,
       openMs,
       closeMs,
-      buildEvidence: {
-        sourceRevision: decoded.build.sourceRevision,
-        imageRepository: decoded.build.imageRepository,
-        declaredImageDigest: decoded.build.imageDigest,
-        imageDigestVerification: 'unverified-input' as const,
-        strategyBehaviorHash: decoded.build.strategyBehaviorHash,
-        strategyParameterHash: decoded.build.strategyParameterHash,
-        executableStrategy: executableIdentity.strategy,
-        sourceAndStrategyVerification:
-          embeddedBuildMetadata === undefined ? ('configured' as const) : ('embedded' as const),
-      },
       runtimeBuild: {
         ...decoded.build,
         strategyParameterHash: parameterHash,
         verification: embeddedBuildMetadata === undefined ? ('development-configured' as const) : ('embedded' as const),
       },
+      provenance,
+    }
+  })
+
+export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceReceipt) =>
+  Result.gen(function* () {
+    const { provenance, ...prepared } = yield* prepareReplayInput(input, sourceReceipt)
+    const {
+      protocol,
+      strategyBinding,
+      input: { policy, build, schemaVersion },
+    } = prepared
+    const executableIdentity =
+      schemaVersion === 'bayn.backtest.v11'
+        ? yield* nativeReplayPolicyIdentity(JevResearchPolicy.Candidate, protocol)
+        : yield* nativeReplayStrategyIdentity(
+            JevResearchPolicy.Candidate,
+            yield* makeResearchStrategyBinding({
+              engine: ResearchStrategyEngine.PureEtf,
+              parameters: yield* loadPureEtfPolicy(),
+            }),
+            protocol,
+          )
+    const allowedEmbeddedBuilds = [
+      yield* canonicalHashV1Result({
+        sourceRevision: build.sourceRevision,
+        imageRepository: build.imageRepository,
+        strategyBehaviorHash: activeStrategyBehaviorHash,
+        strategyParameterHash: yield* canonicalHashV1Result(yield* loadActiveStrategyProtocol()),
+      }),
+      yield* canonicalHashV1Result({
+        sourceRevision: build.sourceRevision,
+        imageRepository: build.imageRepository,
+        strategyBehaviorHash: executableIdentity.strategy.behaviorHash,
+        strategyParameterHash: executableIdentity.strategy.parameterHash,
+      }),
+    ]
+    if (
+      embeddedBuildMetadata !== undefined &&
+      !allowedEmbeddedBuilds.includes(yield* canonicalHashV1Result(embeddedBuildMetadata))
+    )
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Replay build differs from the executable embedded build' }),
+      )
+    return {
+      ...prepared,
+      buildEvidence: {
+        sourceRevision: build.sourceRevision,
+        imageRepository: build.imageRepository,
+        declaredImageDigest: build.imageDigest,
+        imageDigestVerification: 'unverified-input' as const,
+        strategyBehaviorHash: build.strategyBehaviorHash,
+        strategyParameterHash: build.strategyParameterHash,
+        executableStrategy: executableIdentity.strategy,
+        sourceAndStrategyVerification:
+          embeddedBuildMetadata === undefined ? ('configured' as const) : ('embedded' as const),
+      },
       strategy: isAlphaBinding(strategyBinding)
         ? makeIntradayAlphaRuntime(strategyBinding.parameters, provenance)
-        : decoded.policy === JevResearchPolicy.Ablation
+        : policy === JevResearchPolicy.Ablation
           ? makeEntryAblationRuntime(makeEntryAblationPolicy(protocol), provenance)
-          : decoded.policy === JevResearchPolicy.Momentum
+          : policy === JevResearchPolicy.Momentum
             ? makeRepeatedMomentumRuntime(makeRepeatedMomentumPolicy(protocol), provenance)
             : makeJevStrategyRuntime(protocol, provenance),
     }
   })
 export type PreparedBacktest = Result.Result.Success<ReturnType<typeof prepareBacktest>>
 
-export const backtestBrokerEvidenceConfig = (prepared: PreparedBacktest) =>
+type BacktestBrokerInput = Pick<PreparedBacktest, 'input' | 'runId' | 'protocol' | 'assets'>
+
+/** Reconstruct the producer's state from a preregistered Jev protocol without enabling a replay runtime. */
+export const reproduceRegisteredJevBacktest = (
+  input: typeof BacktestInputV13Schema.Type,
+  sourceReceipt: BacktestSourceReceipt,
+  registeredProtocol: JevProtocol,
+) =>
+  prepareReplayInput(input, sourceReceipt, registeredProtocol).pipe(
+    Result.map(({ input, runId, protocol, assets, equityExecutionTapeScope, reportingWindows }) => ({
+      input,
+      runId,
+      protocol,
+      assets,
+      equityExecutionTapeScope,
+      reportingWindows,
+    })),
+  )
+
+export const backtestBrokerEvidenceConfig = (prepared: BacktestBrokerInput) =>
   canonicalHashV1Result(prepared.input.source).pipe(
     Result.map(
       (sourceManifestHash): ReplayBrokerEvidenceConfig => ({
@@ -1009,6 +1053,10 @@ export const runBacktest = (
       prepared.reportingWindows,
       (session) =>
         Effect.gen(function* () {
+          const finalWindow =
+            prepared.regularSessionReporting === true ||
+            prepared.latencyStress !== null ||
+            session === prepared.reportingWindows.at(-1)
           let valuationFailureCount = 0
           const firstCallIndex = inferenceCalls.length
           if (allocatedDataCost !== null) accruedKnownDataCost += BigInt(allocatedDataCost)
@@ -1049,7 +1097,7 @@ export const runBacktest = (
             advanceTo,
             Math.max(nextPollAtMs, Date.parse(session.openAt), yield* Clock.currentTimeMillis),
             Date.parse(session.closeAt),
-            prepared.latencyStress !== null || session === prepared.reportingWindows.at(-1),
+            finalWindow,
           )
           nextPollAtMs = schedule.nextPollAtMs
           const closingEquity = yield* broker.valuationAt(session.closeAt)
@@ -1065,7 +1113,7 @@ export const runBacktest = (
             prepared.input.inference.costs,
           )
           const assessed = assessBacktestSession({
-            finalWindow: prepared.latencyStress !== null || session === prepared.reportingWindows.at(-1),
+            finalWindow,
             failedPassCount: schedule.failedPassCount,
             unavailableDecisionPassCount: schedule.unavailableDecisionPassCount,
             valuationFailureCount,
@@ -1294,6 +1342,7 @@ export const runBacktest = (
               },
         comparisonInput,
         comparisonInputHash: yield* Effect.fromResult(canonicalHashV1Result(comparisonInput)),
+        ...(prepared.regularSessionReporting ? { replayReplicate: prepared.input.replicate } : {}),
         jevInstructions: { document: jevInstructions, contentHash: prepared.input.jevInstructionsHash },
         evidenceMode: 'simulated-production-execution' as const,
         profitability: 'UNPROVEN' as const,

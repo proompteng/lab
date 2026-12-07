@@ -209,9 +209,7 @@ const program = Effect.gen(function* () {
   if (command._tag === 'Help') output = SYSTEM_ASSESSMENT_COMMAND_USAGE
   else if (command._tag === 'SystemAssessSizing') {
     const assessment = yield* readSystemEvidencePacket(command.path, command.packetHash).pipe(
-      Effect.flatMap((packet) =>
-        Effect.fromResult(assessSizingResearch(packet.payload, command.registrationHash, packet.artifacts)),
-      ),
+      Effect.flatMap((packet) => assessSizingResearch(packet.payload, command.registrationHash, packet.artifacts)),
       Effect.tapError((error) => Effect.logError(error.message)),
     )
     output = yield* Effect.fromResult(canonicalJsonV1Result(assessment))

@@ -245,7 +245,10 @@ independent pre-open record. After the full window, make an evidence packet with
 `bayn.jev-sizing-research-evidence.v1` payload. Include the exact registration, one `asOf`, the original
 source receipt and physical opening artifact hashes, and one report hash and cost record per role. Each cost
 record has the fields of `ReplaySessionCostsSchema` except `policy`; the evidence map already names the role.
-List the referenced report, opening, receipt, support and expense files in the packet's `artifacts` array.
+Set `regularSessionReporting: true` in each native v13 backtest input, with `latencyStress: null` and an
+interval from the first registered regular open through the last registered regular close. List the referenced
+report, opening, receipt, support, expense and any compressed equity execution tape files in the packet's
+`artifacts` array.
 
 ```sh
 node services/bayn/dist/system-assessment-command.js \
@@ -255,9 +258,10 @@ node services/bayn/dist/system-assessment-command.js \
 ```
 
 Get the packet's byte SHA-256 from the independent evidence readback, not from an edited copy of the packet.
-The assessment checks the exact native v13 inputs committed in the v11 reports, the common arrival and
-execution-tape references, the complete registered equity cuts, and the same reconciled cash and inherited
-drawdown peak. It requires the native flat, settled opening with no prior daily turnover. The operator still
+The assessment reconstructs each native v13 run identity from the v11 report and restores its broker
+checkpoint using the registered execution settings and verified execution tape. It checks the registered
+equity cuts, reconciled cash, inherited drawdown peak and inference receipts. It requires the native flat,
+settled opening with no prior daily turnover. The operator still
 needs to verify the capture, compiled replay producers, and the timing of
 the preregistration independently. Hashes alone establish none of those facts.
 

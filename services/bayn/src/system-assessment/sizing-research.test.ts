@@ -2,13 +2,21 @@ import { expect, test } from 'bun:test'
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Result, Schema } from 'effect'
+import { Effect, Result, Schema, Stream } from 'effect'
 
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { canonicalHashV1Result, sha256 } from '../hash'
-import { BacktestInputV13Schema, backtestComparisonInput } from '../intraday-replay/backtest'
+import {
+  BacktestInputV13Schema,
+  backtestBrokerEvidenceConfig,
+  backtestComparisonInput,
+  prepareBacktest,
+  reproduceRegisteredJevBacktest,
+} from '../intraday-replay/backtest'
 import { makeReplayBrokerCheckpoint } from '../intraday-replay/broker-checkpoint'
 import { controlBindingFixture } from '../intraday-replay/control-binding.test-support'
+import { type EquityExecutionTape, readEquityExecutionTape } from '../intraday-replay/equity-execution-tape'
+import { equityExecutionTapeFixture } from '../intraday-replay/equity-execution-tape.test-support'
 import { createReplayLedger } from '../intraday-replay/ledger'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
@@ -21,15 +29,16 @@ import { replayRateCardFixture } from '../testing/inference-rate-card.test-suppo
 import { qualificationCalendar } from './calendar'
 import { costAttributionRule } from './cost-attribution'
 import { validateProspectiveSystemRegistration } from './policy'
-import { assessSizingResearch } from './sizing-research'
+import { assessSizingResearch as assess } from './sizing-research'
 import { makeResearchStrategyBinding, ResearchStrategyEngine } from './strategy-binding'
 
 const { Candidate, Incumbent } = JevResearchPolicy
 const SizeOnly = 'SIZE_ONLY_JEV'
 const policies = [Candidate, Incumbent, SizeOnly] as const
 const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
+const assessSizingResearch = (...args: Parameters<typeof assess>) => Effect.runSync(Effect.result(assess(...args)))
 
-const fixture = () => {
+const fixture = (executionTape?: ReturnType<typeof equityExecutionTapeFixture> & { tape: EquityExecutionTape }) => {
   const original = controlBindingFixture()
   const template = original.plan.controlTemplate.backtest
   const { interval, assumptions, cadence, fractionalTrading, jevInstructionsHash } = template
@@ -40,6 +49,7 @@ const fixture = () => {
     return digest
   }
   const sourceReceiptHash = retain(original.receiptText)
+  if (executionTape !== undefined) artifacts.set(executionTape.reference.sha256, executionTape.bytes)
   const supportHash = retain('Synthetic registered support for all three policies')
   const allocationBasis = retain('Synthetic weights for a single shared invoice')
   const invoiceSource = retain('Synthetic invoice for twelve dollars')
@@ -122,14 +132,17 @@ const fixture = () => {
   }
   const report = (policy: (typeof policies)[number]) => {
     const selected = arms[policy]
+    if (selected.strategyBinding.engine !== ResearchStrategyEngine.Jev) throw new Error('Expected a Jev fixture')
     const backtest = Schema.decodeUnknownSync(
       BacktestInputV13Schema,
       strictParseOptions,
     )({
       ...template,
       source: original.source,
+      ...(executionTape === undefined ? {} : { equityExecutionTape: executionTape.reference }),
       schemaVersion: 'bayn.backtest.v13',
       alphaBaselinePreparations: [],
+      regularSessionReporting: true,
       policy: policy === Incumbent ? Incumbent : Candidate,
       build: selected.build,
       strategyBinding: selected.strategyBinding,
@@ -137,19 +150,18 @@ const fixture = () => {
       openingCashMicros: retainedOpeningRisk.dayStartEquityMicros,
       retainedOpeningRisk,
     })
-    const comparisonInput = backtestComparisonInput(backtest)
-    const runId = hash({ syntheticRun: comparisonInput })
+    const prepared = Result.getOrThrow(
+      policy === Incumbent
+        ? prepareBacktest(backtest, original.receipt)
+        : reproduceRegisteredJevBacktest(backtest, original.receipt, selected.strategyBinding.parameters),
+    )
+    const comparisonInput = backtestComparisonInput(prepared.input)
+    const { runId } = prepared
     const brokerCheckpoint = Result.getOrThrow(
       makeReplayBrokerCheckpoint(
         {
-          runId,
-          sourceManifestHash: hash(original.source),
-          openingCashMicros: backtest.openingCashMicros,
-          protocol: { ...defaultJevProtocolDocument, ...currentEquityMarketProfile },
-          assumptions,
-          fractionalTrading,
-          assets: [],
-          calendar: rawCalendar,
+          ...Result.getOrThrow(backtestBrokerEvidenceConfig(prepared)),
+          ...(executionTape === undefined ? {} : { equityExecutionTape: executionTape.tape }),
         },
         {
           schemaVersion: 'bayn.simulated-broker-state.v7',
@@ -160,8 +172,8 @@ const fixture = () => {
           orders: [],
           fills: [],
           fees: [],
-          sessionCloses: sessions.map(({ sessionDate }) => ({
-            sessionDate,
+          sessionCloses: prepared.reportingWindows.map(({ date }) => ({
+            sessionDate: date,
             equityMicros: backtest.openingCashMicros,
             valuationQualified: true,
           })),
@@ -177,11 +189,25 @@ const fixture = () => {
       comparisonInput,
       comparisonInputHash: hash(comparisonInput),
       sourceReceiptHash,
+      replayReplicate: backtest.replicate,
       runId,
+      build: {
+        ...backtest.build,
+        declaredImageDigest: backtest.build.imageDigest,
+        imageDigestVerification: 'unverified-input',
+        executableStrategy: selected.strategyBinding.strategy,
+        sourceAndStrategyVerification: 'configured',
+      },
+      brokerState: brokerCheckpoint.state,
       brokerCheckpoint,
       jevInstructions: { document: jevInstructions, contentHash: jevInstructionsHash },
-      inference: { calls: [] },
-      sessions: sessions.map(({ sessionDate }) => ({ sessionDate, completion: 'COMPLETE', issues: [] })),
+      batches: [],
+      inference: { definition: prepared.input.inference, calls: [], providerDispatchCount: 0, retainedCallCount: 0 },
+      sessions: prepared.reportingWindows.map(({ date }) => ({
+        sessionDate: date,
+        completion: 'COMPLETE',
+        issues: [],
+      })),
     }
   }
   const retainReport = (body: ReturnType<typeof report>) => retain(JSON.stringify({ ...body, reportHash: hash(body) }))
@@ -218,7 +244,7 @@ const fixture = () => {
       calendar,
       scenario: {
         marketSources: original.source.marketSources,
-        usesEquityExecutionTape: false,
+        usesEquityExecutionTape: executionTape !== undefined,
         assumptions,
         cadence,
         fractionalTrading,
@@ -254,7 +280,28 @@ const fixture = () => {
 }
 
 test('the compiled native CLI assesses three registered Jev identities with full costs and one confidence family', async () => {
-  const { payload, artifacts } = fixture()
+  const { interval } = controlBindingFixture().plan.controlTemplate.backtest
+  const { universeId, universeSymbolHash, universe: symbols } = currentEquityMarketProfile
+  const executionTape = equityExecutionTapeFixture(
+    interval,
+    symbols.map((symbol) => ({
+      kind: 'quote',
+      symbol,
+      at: interval.startAt,
+      bid: 100,
+      ask: 100.01,
+      bidSize: 100,
+      askSize: 200,
+    })),
+  )
+  const tape = await Effect.runPromise(
+    readEquityExecutionTape(Stream.make(executionTape.bytes), executionTape.reference, {
+      universeId,
+      universeSymbolHash,
+      symbols,
+    }),
+  )
+  const { payload, artifacts } = fixture({ ...executionTape, tape })
   const directory = await mkdtemp(join(tmpdir(), 'bayn-sizing-assessment-'))
   try {
     await symlink(join(import.meta.dir, '../../node_modules'), join(directory, 'node_modules'), 'dir')
@@ -285,7 +332,8 @@ test('the compiled native CLI assesses three registered Jev identities with full
       '--packet-sha256',
       sha256(packet),
     ]
-    const invoke = () => Bun.spawnSync(command, { env: { PATH: process.env['PATH'], HOME: directory } })
+    const invoke = (packetHash = sha256(packet)) =>
+      Bun.spawnSync([...command.slice(0, -1), packetHash], { env: { PATH: process.env['PATH'], HOME: directory } })
     const result = invoke()
     if (result.exitCode !== 0) throw new Error(result.stderr.toString())
     const report = JSON.parse(result.stdout.toString())
@@ -310,6 +358,16 @@ test('the compiled native CLI assesses three registered Jev identities with full
     const rejected = invoke()
     expect(rejected.exitCode).not.toBe(0)
     expect(rejected.stderr.toString()).toContain('System evidence packet differs from its pinned digest')
+    const withoutTape = JSON.stringify({
+      payload,
+      artifacts: [...artifacts.keys()]
+        .filter((digest) => digest !== tape.hash)
+        .map((sha256) => ({ sha256, path: sha256 })),
+    })
+    await writeFile(packetPath, withoutTape)
+    const missingTape = invoke(sha256(withoutTape))
+    expect(missingTape.exitCode).not.toBe(0)
+    expect(missingTape.stderr.toString()).toContain(`Missing verified sizing research artifact ${tape.hash}`)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -385,6 +443,16 @@ test('resealing evidence cannot substitute a preregistered policy, run, source c
     ).toMatchObject({ failure: { message: expect.stringContaining(message) } })
   reject(payload.evidence[Candidate].reportFileHash, 'reused a registered replay identity')
   const native = report(SizeOnly)
+  reject(retainReport({ ...native, sessions: [...native.sessions].reverse() }), 'native run, build or session windows')
+  const { checkpointHash: _checkpointHash, ...checkpoint } = native.brokerCheckpoint
+  const differentConfiguration = { ...checkpoint, configurationHash: hash('different broker configuration') }
+  reject(
+    retainReport({
+      ...native,
+      brokerCheckpoint: { ...differentConfiguration, checkpointHash: hash(differentConfiguration) },
+    }),
+    'Broker checkpoint validation failed',
+  )
   const opening = native.comparisonInput.retainedOpeningRisk
   if (opening === undefined) throw new Error('Missing fixture opening risk')
   for (const comparisonInput of [

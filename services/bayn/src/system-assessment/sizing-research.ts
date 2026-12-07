@@ -1,12 +1,20 @@
-import { Result, Schema } from 'effect'
+import { Effect, Result, Schema, Stream } from 'effect'
 
 import { MarketCalendarObservationSchema } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment } from '../broker/identity'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { InferenceRateCardSchema } from '../inference-costs'
-import { BacktestInputV13Schema } from '../intraday-replay/backtest'
-import { ReplayBrokerCheckpointSchema } from '../intraday-replay/broker-checkpoint'
+import {
+  BacktestBuildEvidenceSchema,
+  BacktestInputV13Schema,
+  backtestBrokerEvidenceConfig,
+  backtestComparisonInput,
+  equityStopEvidenceIssues,
+  reproduceRegisteredJevBacktest,
+} from '../intraday-replay/backtest'
+import { restoreReplayBrokerCheckpoint } from '../intraday-replay/broker-checkpoint'
+import { type EquityExecutionTape, readEquityExecutionTape } from '../intraday-replay/equity-execution-tape'
 import {
   ControlStudyOpeningSchema,
   ControlStudyPlanSchema,
@@ -14,15 +22,13 @@ import {
 } from '../intraday-replay/control-binding'
 import { registeredStrategyReplayInferenceTariff } from '../intraday-replay/inference-costs'
 import { ReplayInferenceCallSchema } from '../intraday-replay/inference-timing'
-import {
-  validateBacktestSourceCuts,
-  validateBacktestSourceManifest,
-  validateBacktestSourceReceipt,
-} from '../intraday-replay/source'
+import { validateReplayBatchInferenceCalls, validateRetainedReplayCalls } from '../intraday-replay/recorded-inference'
+import { validateBacktestSourceReceipt } from '../intraday-replay/source'
 import { JevResearchPolicy } from '../jev/acceptance'
+import { decodeJevBatchPlan, decodeJevBatchResult, JevBatchPlanVersion } from '../jev/batch'
 import type { JevProtocol } from '../jev/protocol'
 import { validateOperatingCostWindow } from '../operating-cost-window'
-import { IsoDateSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { IsoDateSchema, NonNegativeIntegerSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { qualificationCalendar } from './calendar'
 import {
   ConditionalStatisticalPlanSchema,
@@ -100,6 +106,7 @@ const ComparisonInputSchema = Schema.Struct({
   ...comparisonFields,
   latencyStress: Schema.Null,
   alphaBaselinePreparations: Schema.Tuple([]),
+  regularSessionReporting: Schema.Literal(true),
 })
 // Check the hash of the entire native report before projecting the fields used here.
 const ReportSchema = Schema.Struct({
@@ -109,10 +116,19 @@ const ReportSchema = Schema.Struct({
   comparisonInput: Schema.Unknown,
   comparisonInputHash: Sha256Schema,
   sourceReceiptHash: Sha256Schema,
+  replayReplicate: replay.replicate,
   runId: Sha256Schema,
+  build: BacktestBuildEvidenceSchema,
+  brokerState: Schema.Unknown,
   brokerCheckpoint: Schema.Unknown,
   jevInstructions: Schema.Struct({ document: Schema.Unknown, contentHash: Sha256Schema }),
-  inference: Schema.Struct({ calls: Schema.Array(ReplayInferenceCallSchema) }),
+  batches: Schema.Array(Schema.Struct({ plan: Schema.Unknown, result: Schema.Unknown })),
+  inference: Schema.Struct({
+    definition: replay.inference,
+    calls: Schema.Array(ReplayInferenceCallSchema),
+    providerDispatchCount: NonNegativeIntegerSchema,
+    retainedCallCount: NonNegativeIntegerSchema,
+  }),
   sessions: Schema.Array(Schema.Struct({ ...Completion.fields, sessionDate: IsoDateSchema })).check(
     Schema.isMinLength(1),
   ),
@@ -158,20 +174,24 @@ export const assessSizingResearch = (
   expectedRegistrationHash: string,
   artifacts: ReadonlyMap<string, Uint8Array>,
 ) =>
-  Result.gen(function* () {
-    const data = yield* Schema.decodeUnknownResult(EvidenceSchema, strictParseOptions)(input)
+  Effect.gen(function* () {
+    const data = yield* Schema.decodeUnknownEffect(EvidenceSchema, strictParseOptions)(input)
     const { registration } = data
-    const registrationHash = yield* canonicalHashV1Result(registration)
+    const registrationHash = yield* Effect.fromResult(canonicalHashV1Result(registration))
     if (registrationHash !== expectedRegistrationHash)
-      return yield* fail('Sizing research differs from its independently pinned preregistration')
-    const read = (hash: string) => {
-      const bytes = artifacts.get(hash)
-      return bytes === undefined
-        ? fail(`Missing verified sizing research artifact ${hash}`)
-        : Result.succeed(new TextDecoder().decode(bytes))
-    }
-    const { sessions, requestedRange } = yield* qualificationCalendar(registration.calendar)
-    const native = yield* qualificationCalendar(registration.calendar, 'NATIVE')
+      return yield* new SystemAssessmentError({
+        message: 'Sizing research differs from its independently pinned preregistration',
+      })
+    const read = (hash: string) =>
+      Effect.suspend(() => {
+        const bytes = artifacts.get(hash)
+        return bytes === undefined
+          ? Effect.fail(new SystemAssessmentError({ message: `Missing verified sizing research artifact ${hash}` }))
+          : Effect.succeed(bytes)
+      })
+    const readText = (hash: string) => read(hash).pipe(Effect.map((bytes) => new TextDecoder().decode(bytes)))
+    const { sessions, requestedRange } = yield* Effect.fromResult(qualificationCalendar(registration.calendar))
+    const native = yield* Effect.fromResult(qualificationCalendar(registration.calendar, 'NATIVE'))
     const nativeOpen = native.sessions[0]?.openAt
     const first = sessions[0]
     const last = sessions.at(-1)
@@ -186,8 +206,11 @@ export const assessSizingResearch = (
       registration.registeredAt >= nativeOpen ||
       data.asOf < recoveryClose
     )
-      return yield* fail('Sizing research requires a closed native calendar sealed before its first open')
+      return yield* new SystemAssessmentError({
+        message: 'Sizing research requires a closed native calendar sealed before its first open',
+      })
     const interval = { startAt: first.openAt, endAt: last.closeAt }
+    const reportingWindows = sessions.map(({ sessionDate: date, openAt, closeAt }) => ({ date, openAt, closeAt }))
     const incumbent = registration.policies[Incumbent].strategyBinding
     const sizing = registration.policies[SizeOnly].strategyBinding
     if (
@@ -195,12 +218,16 @@ export const assessSizingResearch = (
       sizing.engine !== ResearchStrategyEngine.Jev ||
       !canonicalJsonEqualV1(withoutSizing(incumbent.parameters), withoutSizing(sizing.parameters))
     )
-      return yield* fail('The size-only control must preserve the incumbent Jev engine and change only sizing weights')
+      return yield* new SystemAssessmentError({
+        message: 'The size-only control must preserve the incumbent Jev engine and change only sizing weights',
+      })
     if (
       registration.opening.build.strategyBehaviorHash !== incumbent.strategy.behaviorHash ||
       registration.opening.build.strategyParameterHash !== incumbent.strategy.parameterHash
     )
-      return yield* fail('Physical opening must retain the registered incumbent Jev configuration')
+      return yield* new SystemAssessmentError({
+        message: 'Physical opening must retain the registered incumbent Jev configuration',
+      })
     const accountScopes = new Set(policies.map((policy) => registration.policies[policy].accountBindingHash))
     if (
       accountScopes.size !== policies.length ||
@@ -208,72 +235,76 @@ export const assessSizingResearch = (
         policies.length ||
       new Set(policies.map((policy) => registration.policies[policy].build.imageDigest)).size !== policies.length
     )
-      return yield* fail(
-        'The candidate, incumbent and size-only control require distinct policy, build and cost identities',
-      )
-    yield* validateCostAllocationPlans(
-      registration.costAllocationPlans,
-      accountScopes,
-      new Set(sessions.map((s) => s.sessionDate)),
+      return yield* new SystemAssessmentError({
+        message: 'The candidate, incumbent and size-only control require distinct policy, build and cost identities',
+      })
+    yield* Effect.fromResult(
+      validateCostAllocationPlans(
+        registration.costAllocationPlans,
+        accountScopes,
+        new Set(sessions.map((s) => s.sessionDate)),
+      ),
     )
-    yield* validateConditionalStatisticalPlan(registration.statisticalPlan, policies)
+    yield* Effect.fromResult(validateConditionalStatisticalPlan(registration.statisticalPlan, policies))
     for (const support of registration.statisticalPlan.supports)
       if (!artifacts.has(support.sourceHash))
-        return yield* fail('The registered statistical support artifact is missing')
-    yield* validateOperatingCostWindow(policies.flatMap((policy) => data.evidence[policy].costs.sessions))
+        return yield* new SystemAssessmentError({ message: 'The registered statistical support artifact is missing' })
+    yield* Effect.fromResult(
+      validateOperatingCostWindow(policies.flatMap((policy) => data.evidence[policy].costs.sessions)),
+    )
 
-    const capture = yield* validateBacktestSourceReceipt(yield* read(data.sourceReceiptHash), data.sourceReceiptHash)
-    const physical = yield* Schema.decodeUnknownResult(
+    const capture = yield* Effect.fromResult(
+      validateBacktestSourceReceipt(yield* readText(data.sourceReceiptHash), data.sourceReceiptHash),
+    )
+    const physical = yield* Schema.decodeUnknownEffect(
       Schema.fromJsonString(ControlStudyOpeningSchema),
       strictParseOptions,
-    )(yield* read(data.openingFileHash))
-    const opening = yield* bindOpeningRisk(registration.opening, physical, data.openingFileHash, first.openAt)
-    const allocationRuleHash = yield* canonicalHashV1Result(costAttributionRule)
+    )(yield* readText(data.openingFileHash))
+    const opening = yield* Effect.fromResult(
+      bindOpeningRisk(registration.opening, physical, data.openingFileHash, first.openAt),
+    )
+    const allocationRuleHash = yield* Effect.fromResult(canonicalHashV1Result(costAttributionRule))
     const verifiedSources = new Set([...artifacts.keys(), allocationRuleHash])
     const rows = []
     const runs = new Set<string>()
     let commonCutHash: string | undefined
+    let equityExecutionTape: EquityExecutionTape | undefined
     for (const policy of policies) {
       const arm = registration.policies[policy]
-      const binding = yield* validateResearchStrategyBinding(arm.strategyBinding)
+      const binding = yield* Effect.fromResult(validateResearchStrategyBinding(arm.strategyBinding))
       if (
         binding.engine !== ResearchStrategyEngine.Jev ||
         arm.build.strategyBehaviorHash !== binding.strategy.behaviorHash ||
         arm.build.strategyParameterHash !== binding.strategy.parameterHash
       )
-        return yield* fail(`${policy} does not bind an exact Jev configuration and build`)
+        return yield* new SystemAssessmentError({
+          message: `${policy} does not bind an exact Jev configuration and build`,
+        })
       const { reportFileHash, costs } = data.evidence[policy]
-      const raw = yield* Schema.decodeUnknownResult(
+      const raw = yield* Schema.decodeUnknownEffect(
         Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
-      )(yield* read(reportFileHash))
+      )(yield* readText(reportFileHash))
       const { reportHash, ...reportBody } = raw
-      if (reportHash !== (yield* canonicalHashV1Result(reportBody)))
-        return yield* fail(`${policy} report hash differs from its native contents`)
-      const report = yield* Schema.decodeUnknownResult(ReportSchema)(reportBody)
-      const comparisonInput = yield* Schema.decodeUnknownResult(
+      if (reportHash !== (yield* Effect.fromResult(canonicalHashV1Result(reportBody))))
+        return yield* new SystemAssessmentError({ message: `${policy} report hash differs from its native contents` })
+      const report = yield* Schema.decodeUnknownEffect(ReportSchema)(reportBody)
+      const comparisonInput = yield* Schema.decodeUnknownEffect(
         ComparisonInputSchema,
         strictParseOptions,
       )(report.comparisonInput)
       const { build, policy: replayRole, strategyBinding, inference, ...cut } = comparisonInput
-      const cutHash = yield* canonicalHashV1Result(cut)
-      const checkpoint = yield* Schema.decodeUnknownResult(
-        ReplayBrokerCheckpointSchema,
-        strictParseOptions,
-      )(report.brokerCheckpoint)
-      const { checkpointHash, ...checkpointBody } = checkpoint
+      const cutHash = yield* Effect.fromResult(canonicalHashV1Result(cut))
       if (
-        report.comparisonInputHash !== (yield* canonicalHashV1Result(comparisonInput)) ||
+        report.comparisonInputHash !== (yield* Effect.fromResult(canonicalHashV1Result(comparisonInput))) ||
         report.sourceReceiptHash !== data.sourceReceiptHash ||
-        checkpointHash !== (yield* canonicalHashV1Result(checkpointBody)) ||
-        checkpoint.sourceManifestHash !== (yield* canonicalHashV1Result(cut.source)) ||
-        checkpoint.state.runId !== report.runId ||
-        checkpoint.state.accountId !== `replay-${report.runId}` ||
         runs.has(report.runId) ||
         replayRole !== (policy === Incumbent ? Incumbent : Candidate) ||
         !canonicalJsonEqualV1(strategyBinding, binding) ||
         !canonicalJsonEqualV1(build, arm.build)
       )
-        return yield* fail(`${policy} evidence changed or reused a registered replay identity`)
+        return yield* new SystemAssessmentError({
+          message: `${policy} evidence changed or reused a registered replay identity`,
+        })
       if (
         (commonCutHash !== undefined && commonCutHash !== cutHash) ||
         cut.source.transport !== 'original-capture' ||
@@ -290,50 +321,126 @@ export const assessSizingResearch = (
         inference.mode !== registration.scenario.inferenceMode ||
         inference.maximumCalls !== registration.scenario.maximumCalls ||
         report.jevInstructions.contentHash !== registration.scenario.jevInstructionsHash ||
-        report.jevInstructions.contentHash !== (yield* canonicalHashV1Result(report.jevInstructions.document))
+        report.jevInstructions.contentHash !==
+          (yield* Effect.fromResult(canonicalHashV1Result(report.jevInstructions.document)))
       )
-        return yield* fail(
-          'Sizing research arms must use the same registered cuts, execution settings and physical opening risk',
-        )
+        return yield* new SystemAssessmentError({
+          message:
+            'Sizing research arms must use the same registered cuts, execution settings and physical opening risk',
+        })
       runs.add(report.runId)
       commonCutHash = cutHash
-      yield* validateBacktestSourceCuts(yield* validateBacktestSourceManifest(cut.source), capture)
-      const replayCalendar = yield* normalizeMarketCalendarResult(
-        cut.calendar.filter(({ date }) => requestedRange.start <= date && date <= requestedRange.end),
-        requestedRange,
+      const replayCalendar = yield* Effect.fromResult(
+        normalizeMarketCalendarResult(
+          cut.calendar.filter(({ date }) => requestedRange.start <= date && date <= requestedRange.end),
+          requestedRange,
+        ),
       )
       if (!canonicalJsonEqualV1(replayCalendar, registration.calendar))
-        return yield* fail('Sizing research cannot substitute a registered market session')
-      const tariff = yield* registeredStrategyReplayInferenceTariff(arm.inferenceRateCard, interval, binding)
+        return yield* new SystemAssessmentError({
+          message: 'Sizing research cannot substitute a registered market session',
+        })
+
+      const prepared = yield* Effect.fromResult(
+        reproduceRegisteredJevBacktest(
+          {
+            ...comparisonInput,
+            replicate: report.replayReplicate,
+            jevInstructionsHash: report.jevInstructions.contentHash,
+          },
+          capture,
+          binding.parameters,
+        ),
+      )
+      if (
+        report.runId !== prepared.runId ||
+        !canonicalJsonEqualV1(backtestComparisonInput(prepared.input), comparisonInput) ||
+        report.build.sourceRevision !== build.sourceRevision ||
+        report.build.imageRepository !== build.imageRepository ||
+        report.build.declaredImageDigest !== build.imageDigest ||
+        report.build.strategyBehaviorHash !== binding.strategy.behaviorHash ||
+        report.build.strategyParameterHash !== binding.strategy.parameterHash ||
+        !canonicalJsonEqualV1(prepared.reportingWindows, reportingWindows) ||
+        !canonicalJsonEqualV1(
+          report.sessions.map((session) => session.sessionDate),
+          sessions.map((session) => session.sessionDate),
+        )
+      )
+        return yield* new SystemAssessmentError({
+          message: `${policy} report differs from the native run, build or session windows`,
+        })
+
+      if (cut.equityExecutionTape !== undefined && equityExecutionTape === undefined)
+        equityExecutionTape = yield* readEquityExecutionTape(
+          Stream.make(yield* read(cut.equityExecutionTape.sha256)),
+          cut.equityExecutionTape,
+          prepared.equityExecutionTapeScope,
+        )
+      const brokerConfig = {
+        ...(yield* Effect.fromResult(backtestBrokerEvidenceConfig(prepared))),
+        ...(equityExecutionTape === undefined ? {} : { equityExecutionTape }),
+      }
+      const checkpoint = yield* Effect.fromResult(restoreReplayBrokerCheckpoint(report.brokerCheckpoint, brokerConfig))
+      if (!canonicalJsonEqualV1(report.brokerState, checkpoint.state))
+        return yield* new SystemAssessmentError({
+          message: `${policy} report broker state differs from its validated checkpoint`,
+        })
+      const tariff = yield* Effect.fromResult(
+        registeredStrategyReplayInferenceTariff(arm.inferenceRateCard, interval, binding),
+      )
+      const retainedResponses = inference.mode === 'retained-responses'
+      const callCount = report.inference.calls.length
       if (
         costs.asOf !== data.asOf ||
         !canonicalJsonEqualV1(costs.inferenceCalls, report.inference.calls) ||
-        !canonicalJsonEqualV1(inference.costs, tariff)
+        !canonicalJsonEqualV1(report.inference.definition, inference) ||
+        !canonicalJsonEqualV1(inference.costs, tariff) ||
+        callCount > inference.maximumCalls ||
+        report.inference.providerDispatchCount !== (retainedResponses ? 0 : callCount) ||
+        report.inference.retainedCallCount !== (retainedResponses ? callCount : 0)
       )
-        return yield* fail(`${policy} costs differ from the retained inference, registered tariff or evidence cut`)
-      const economics = yield* reproduceScopedReplayEconomics(
-        {
-          sessions,
-          costAllocationPlans: registration.costAllocationPlans,
-          allocationMicros: opening.dayStartEquityMicros,
-          accountBindingHash: arm.accountBindingHash,
-          allocationRuleHash,
-          tariff,
-        },
-        {
-          openingCashMicros: cut.openingCashMicros,
-          feeModel: binding.parameters.executionModel,
-          feeMultiplierPpm: cut.assumptions.feeMultiplierPpm,
-        },
-        checkpoint,
-        costs,
-        verifiedSources,
+        return yield* new SystemAssessmentError({
+          message: `${policy} costs differ from the retained inference, registered tariff or evidence cut`,
+        })
+      if (retainedResponses)
+        yield* Effect.fromResult(validateRetainedReplayCalls(inference.recording, report.inference.calls))
+      const batchProtocolHash = yield* Effect.fromResult(canonicalHashV1Result(prepared.protocol))
+      const batchResults = yield* Effect.fromResult(
+        Result.all(
+          report.batches.map(({ plan: rawPlan, result }) =>
+            Result.gen(function* () {
+              const plan = yield* decodeJevBatchPlan(rawPlan)
+              if (plan.schemaVersion !== JevBatchPlanVersion.V8 || plan.protocolHash !== batchProtocolHash)
+                return yield* fail(`${policy} batch differs from the registered Jev protocol`)
+              return result === null ? null : yield* decodeJevBatchResult(plan, result)
+            }),
+          ),
+        ),
       )
-      const reportedDates = new Set(report.sessions.map((session) => session.sessionDate))
+      yield* Effect.fromResult(validateReplayBatchInferenceCalls(batchResults, report.inference.calls))
+      const economics = yield* Effect.fromResult(
+        reproduceScopedReplayEconomics(
+          {
+            sessions,
+            costAllocationPlans: registration.costAllocationPlans,
+            allocationMicros: opening.dayStartEquityMicros,
+            accountBindingHash: arm.accountBindingHash,
+            allocationRuleHash,
+            tariff,
+          },
+          {
+            openingCashMicros: brokerConfig.openingCashMicros,
+            feeModel: brokerConfig.protocol.executionModel,
+            feeMultiplierPpm: brokerConfig.assumptions.feeMultiplierPpm,
+          },
+          checkpoint,
+          costs,
+          verifiedSources,
+        ),
+      )
       const complete =
         [report, ...report.sessions].every((row) => row.completion === 'COMPLETE' && row.issues.length === 0) &&
-        reportedDates.size === report.sessions.length &&
-        sessions.every(({ sessionDate }) => reportedDates.has(sessionDate)) &&
+        equityStopEvidenceIssues(checkpoint.state.orders, equityExecutionTape !== undefined).length === 0 &&
         economics.every((session) => session.complete)
       rows.push({ policy, protocolHash: binding.protocolHash, reportFileHash, complete, sessions: economics })
     }
@@ -346,7 +453,9 @@ export const assessSizingResearch = (
     const [candidate, ...controls] = series
     const confidence =
       candidate !== undefined && candidate !== null && controls.every((control) => control !== null)
-        ? yield* conditionalConfidence(registration.statisticalPlan, candidate, controls, registration.attemptIndex)
+        ? yield* Effect.fromResult(
+            conditionalConfidence(registration.statisticalPlan, candidate, controls, registration.attemptIndex),
+          )
         : null
     return {
       schemaVersion: 'bayn.jev-sizing-research-report.v1',
@@ -360,9 +469,12 @@ export const assessSizingResearch = (
       confidence,
     }
   }).pipe(
-    Result.mapError((cause) =>
+    Effect.mapError((cause) =>
       cause instanceof SystemAssessmentError
         ? cause
-        : new SystemAssessmentError({ message: 'Sizing research assessment failed', cause }),
+        : new SystemAssessmentError({
+            message: cause instanceof Error ? cause.message : 'Sizing research assessment failed',
+            cause,
+          }),
     ),
   )
