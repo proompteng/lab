@@ -3,10 +3,22 @@ package ai.proompteng.dorvud.ws
 import org.apache.kafka.common.errors.RecordTooLargeException
 import org.apache.kafka.common.errors.SaslAuthenticationException
 import org.apache.kafka.common.errors.UnknownTopicOrPartitionException
+import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class ReadinessClassifierTest {
+  @Test
+  fun `ktor proxy tunnel failure maps to its own bounded error class`() {
+    val failure = IllegalStateException("wrapper", IOException("Can not establish tunnel connection"))
+    assertEquals(ReadinessErrorClass.AlpacaProxyTunnel, ReadinessClassifier.classifyAlpacaHandshakeFailure(failure))
+    assertEquals(null, ReadinessClassifier.classifyAlpacaHandshakeFailure(IOException("connection reset")))
+    assertEquals(
+      null,
+      ReadinessClassifier.classifyAlpacaHandshakeFailure(IllegalStateException("Can not establish tunnel connection")),
+    )
+  }
+
   @Test
   fun `alpaca 406 maps to connection-limit class`() {
     assertEquals(

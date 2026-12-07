@@ -7,6 +7,38 @@ import kotlin.test.assertTrue
 
 class NotReadyLivenessGateTest {
   @Test
+  fun `completed market tunnel retries avoid restart churn but stalled retries still fail liveness`() {
+    var now = 1_000L
+    val gate = NotReadyLivenessGate(killAfterMs = 120_000) { now }
+    val gates = ReadinessGates(alpacaWs = false, kafka = true, tradeUpdates = true, marketDataChannels = false)
+    gate.recordReadiness(false)
+    repeat(12) {
+      now += 30_000
+      gate.recordReadiness(false)
+      gate.recordMarketDataTunnelRetry(gates)
+      assertFalse(gate.shouldFailLiveness())
+    }
+    now += 119_999
+    assertFalse(gate.shouldFailLiveness())
+    now += 1
+    assertTrue(gate.shouldFailLiveness())
+  }
+
+  @Test
+  fun `market tunnel retry cannot mask kafka or trade update failures`() {
+    for (gates in listOf(ReadinessGates(false, false, true), ReadinessGates(false, true, false))) {
+      var now = 1_000L
+      val gate = NotReadyLivenessGate(killAfterMs = 120_000) { now }
+      gate.recordReadiness(false)
+      repeat(4) {
+        now += 30_000
+        gate.recordMarketDataTunnelRetry(gates)
+      }
+      assertTrue(gate.shouldFailLiveness())
+    }
+  }
+
+  @Test
   fun `trade update failures still restart while market channels are starved`() {
     for (tradeError in listOf(ReadinessErrorClass.AlpacaAuth, null)) {
       var now = 1_000L
