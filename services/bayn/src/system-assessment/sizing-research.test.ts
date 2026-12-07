@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test'
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { once } from 'node:events'
+import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Effect, Fiber, Result, Schema, Stream } from 'effect'
@@ -526,7 +528,11 @@ test('the compiled native CLI assesses three registered Jev identities with full
       },
     })
     await writeFile(observationPath, observation)
-    const observe = (observationHash: string) =>
+    const observe = (
+      observationHash: string,
+      socket = join(directory, 'missing.sock'),
+      env: NodeJS.ProcessEnv = { PATH: process.env['PATH'], HOME: directory },
+    ) =>
       Bun.spawnSync(
         [
           ...command,
@@ -535,9 +541,9 @@ test('the compiled native CLI assesses three registered Jev identities with full
           '--observation-sha256',
           observationHash,
           '--docker-socket',
-          join(directory, 'missing.sock'),
+          socket,
         ],
-        { env: { PATH: process.env['PATH'], HOME: directory } },
+        { env },
       )
     const corruptObservation = observe(hash('other observation bytes'))
     expect(corruptObservation.exitCode).not.toBe(0)
@@ -562,6 +568,30 @@ test('the compiled native CLI assesses three registered Jev identities with full
     expect(unavailableObserver.exitCode).not.toBe(0)
     expect(unavailableObserver.stderr.toString()).toContain('Trusted sizing replay socket is unavailable')
     expect(unavailableObserver.stdout.toString()).not.toContain('bayn.jev-sizing-research-report.v1')
+    const socket = join(directory, 'docker.sock')
+    const docker = join(directory, 'docker')
+    await writeFile(
+      docker,
+      '#!/bin/sh\n[ "$DOCKER_TLS$DOCKER_TLS_VERIFY$DOCKER_CERT_PATH" = "" ] || exit 1\nprintf "[]\\n"\n',
+    )
+    await chmod(docker, 0o700)
+    const server = createServer()
+    try {
+      const listening = once(server, 'listening')
+      server.listen(socket)
+      await listening
+      const local = observe(sha256(distinct), socket, {
+        PATH: `${directory}:${process.env['PATH']}`,
+        HOME: directory,
+        DOCKER_TLS: '1',
+        DOCKER_TLS_VERIFY: '1',
+        DOCKER_CERT_PATH: directory,
+      })
+      expect(local.exitCode).not.toBe(0)
+      expect(local.stderr.toString()).toContain('Replay container inspection is ambiguous')
+    } finally {
+      server.close()
+    }
     await writeFile(packetPath, packet + '\n')
     const rejected = invoke()
     expect(rejected.exitCode).not.toBe(0)
