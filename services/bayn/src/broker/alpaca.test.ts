@@ -707,6 +707,52 @@ describe('Alpaca paper reads', () => {
     expect(methods).toEqual(['GET', 'GET'])
   })
 
+  test.each([
+    { limitHeaders: { 'x-ratelimit-reset': '3' }, resumeAt: 3_000 },
+    { limitHeaders: { 'retry-after': '4', 'x-ratelimit-reset': '3' }, resumeAt: 4_000 },
+    { limitHeaders: {}, resumeAt: 60_000 },
+  ])('honors the asset quota reset across lookups while allowing account reads', async ({ limitHeaders, resumeAt }) => {
+    let assetRequests = 0
+    const client = HttpClient.make((request, url) => {
+      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
+      assetRequests++
+      return Effect.succeed(
+        assetRequests === 1
+          ? jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+              'content-type': 'application/json',
+              'x-request-id': 'req-123',
+              ...limitHeaders,
+            })
+          : jsonResponse(request, { ...assetResponse, symbol: url.pathname.endsWith('MSFT') ? 'MSFT' : 'AAPL' }),
+      )
+    })
+
+    await Effect.runPromise(
+      withClient(client, (read) =>
+        Effect.gen(function* () {
+          const throttled = yield* Effect.result(read.assetBySymbol('AAPL'))
+          expect(throttled).toMatchObject({ failure: { kind: BrokerReadErrorKind.RateLimited, status: 429 } })
+          expect(assetRequests).toBe(1)
+
+          expect((yield* read.account).value.id).toBe(accountId)
+          yield* TestClock.setTime(resumeAt - 1)
+          const deferred = yield* Effect.result(read.assetBySymbol('MSFT'))
+          expect(deferred).toMatchObject({
+            failure: {
+              kind: BrokerReadErrorKind.RateLimited,
+              message: 'Alpaca asset lookup deferred until the broker quota resets',
+            },
+          })
+          expect(assetRequests).toBe(1)
+
+          yield* TestClock.setTime(resumeAt)
+          expect((yield* read.assetBySymbol('MSFT')).value.symbol).toBe('MSFT')
+          expect(assetRequests).toBe(2)
+        }),
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
   test('reads one bounded market calendar range and returns deterministic UTC observation evidence', async () => {
     let method = ''
     let requestedUrl: URL | undefined

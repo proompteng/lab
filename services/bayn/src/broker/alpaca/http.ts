@@ -1,6 +1,6 @@
 import { NodeHttpClient } from '@effect/platform-node'
 import * as Undici from '@effect/platform-node/Undici'
-import { Cause, Context, Effect, Layer, Redacted, Result, Schema, Scope } from 'effect'
+import { Cause, Clock, Context, Effect, Layer, Redacted, Ref, Result, Schedule, Schema, Scope } from 'effect'
 import { Headers, HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
 import { canonicalHashV1Result, renderCanonicalJsonFailure } from '../../hash'
@@ -21,6 +21,7 @@ import {
   transportError,
   type BrokerReadOperation,
 } from './failures'
+import { brokerReadBackoffUntil } from './poll-budget'
 import {
   ResponseHeadersSchema,
   decodeAccount,
@@ -97,6 +98,11 @@ const marketCalendarTimeoutMs = 5_000
 // Retry a stuck read before it consumes the observation's whole freshness lead.
 // The read below still bounds headers, retries, body decoding and validation together.
 const readAttemptTimeoutMs = 5_000
+const assetReadRetrySchedule = Schedule.forever.pipe(
+  Schedule.while(
+    ({ input }) => typeof input !== 'object' || input === null || !('status' in input) || input.status !== 429,
+  ),
+)
 export class AlpacaHttpClient extends Context.Service<AlpacaHttpClient, HttpClient.HttpClient>()(
   '@proompteng/bayn/broker/alpaca/http/AlpacaHttpClient',
 ) {}
@@ -173,6 +179,7 @@ export const make = (connection: BrokerConnection) =>
     const sensitiveValues = [key, secret]
     const baseClient = yield* HttpClient.HttpClient
     const observeDiagnostic = yield* makeReadDiagnostics(connection.identity)
+    const assetReadNotBefore = yield* Ref.make(0)
 
     const readResponse = <A, E extends Schema.SchemaError | BrokerReadContractFailure>(
       operation: BrokerReadOperation,
@@ -183,8 +190,24 @@ export const make = (connection: BrokerConnection) =>
       // A shorter whole-read deadline owns cancellation; an equal attempt timer can race it into another retry.
       const bounded =
         timeoutMs > readAttemptTimeoutMs ? baseClient.pipe(HttpClient.timeout(readAttemptTimeoutMs)) : baseClient
-      const client = bounded.pipe(HttpClient.retryTransient({ times: connection.retryAttempts }))
+      const assetLookup = operation === 'asset-by-symbol'
+      const client = bounded.pipe(
+        HttpClient.retryTransient({
+          times: connection.retryAttempts,
+          ...(assetLookup ? { schedule: assetReadRetrySchedule } : {}),
+        }),
+      )
       return Effect.gen(function* () {
+        if (assetLookup) {
+          const notBefore = yield* Ref.get(assetReadNotBefore)
+          if ((yield* Clock.currentTimeMillis) < notBefore)
+            return yield* new BrokerReadError({
+              operation,
+              kind: BrokerReadErrorKind.RateLimited,
+              message: 'Alpaca asset lookup deferred until the broker quota resets',
+              retryable: true,
+            })
+        }
         const request = HttpClientRequest.get(url, {
           acceptJson: true,
           headers: {
@@ -197,6 +220,10 @@ export const make = (connection: BrokerConnection) =>
           withObservedStage('bayn.alpaca.read.headers', { dependency: 'alpaca', operation, diagnosticOnly: true }),
           Effect.mapError((cause) => transportError(operation, cause, sensitiveValues)),
         )
+        if (assetLookup && response.status === 429) {
+          const until = brokerReadBackoffUntil(response, yield* Clock.currentTimeMillis)
+          yield* Ref.update(assetReadNotBefore, (current) => Math.max(current, until))
+        }
         const headers = yield* decodeResponseHeaders(response).pipe(
           Effect.mapError((cause) =>
             invalidResponse({

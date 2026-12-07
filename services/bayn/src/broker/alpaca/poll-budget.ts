@@ -44,7 +44,7 @@ const resetTime = (value: string | undefined): number => {
   return Number.isSafeInteger(millis) ? millis : 0
 }
 
-export const protectionReadBackoffUntil = (response: HttpClientResponse.HttpClientResponse, now: number) => {
+export const brokerReadBackoffUntil = (response: HttpClientResponse.HttpClientResponse, now: number) => {
   const retry = response.headers['retry-after']
   const seconds = integer(retry)
   const retryTime = seconds === undefined ? resetTime(retry) : now + seconds * 1_000

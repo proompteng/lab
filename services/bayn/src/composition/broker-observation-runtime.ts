@@ -25,8 +25,8 @@ import { layer as brokerSessionLayer, BrokerSession } from '../broker/alpaca/ses
 import { alpacaHttpLayer, make as makeAlpacaRead } from '../broker/alpaca/http'
 import {
   brokerObservationQuotaWindowMs,
+  brokerReadBackoffUntil,
   makeBrokerObservationBudget,
-  protectionReadBackoffUntil,
 } from '../broker/alpaca/poll-budget'
 import { brokerSnapshotCacheConfig, makeBrokerObservationCapture } from '../broker/alpaca/snapshot-cache'
 import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
@@ -528,7 +528,7 @@ export const acquireBrokerObservationRuntime = (
                     Effect.tap((value) =>
                       Clock.currentTimeMillis.pipe(
                         Effect.flatMap((now) =>
-                          Ref.update(brokerBackoff, (until) => Math.max(until, protectionReadBackoffUntil(value, now))),
+                          Ref.update(brokerBackoff, (until) => Math.max(until, brokerReadBackoffUntil(value, now))),
                         ),
                       ),
                     ),
