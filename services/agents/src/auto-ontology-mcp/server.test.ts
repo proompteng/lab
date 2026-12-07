@@ -349,7 +349,12 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
       if (url.pathname === '/api/search')
         return Response.json({ traces: [{ traceID: trace, rootTraceName: 'private' }] })
       if (url.pathname === '/loki/api/v1/query') return new Response('private', { status: 503 })
-      const sample = url.searchParams.get('query')?.includes('kube_pod_info') ? [{ value: [0, '24'] }] : []
+      const expr = url.searchParams.get('query') ?? ''
+      if (expr.includes('container_memory_working_set_bytes')) return new Response('private', { status: 503 })
+      const sample =
+        expr.includes('kube_pod_info') || expr.includes('container_cpu_usage_seconds_total')
+          ? [{ value: [0, '24'] }]
+          : []
       return Response.json({ status: 'success', data: { resultType: 'vector', result: sample } })
     })
     await client.connect(transport)
@@ -364,6 +369,8 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
           scrape_target_samples: { source: 'mimir', state: 'empty', count: 0 },
           log_lines: { state: 'unavailable', error: 'telemetry_http_error' },
           pod_tagged_traces: { source: 'tempo', state: 'observed', trace_ids: [trace.padStart(32, '0')] },
+          pod_cpu_samples: { source: 'mimir', state: 'observed', count: 24 },
+          pod_memory_samples: { state: 'unavailable', error: 'telemetry_http_error' },
         },
       })
       expect(JSON.stringify(result)).not.toContain('private')
@@ -374,11 +381,22 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
       expect(queries[3]).toContain('span.k8s.namespace.name = "agents" && span.k8s.pod.name = "agents-controller-123"')
       expect(queries[3]).toContain(`resource.k8s.pod.uid = "${args.pod_uid}"`)
       expect(queries[3]).toContain(`span.k8s.pod.uid = "${args.pod_uid}"`)
+      expect(queries).toContain(
+        `sum(count_over_time(container_cpu_usage_seconds_total{namespace="agents",pod="agents-controller-123",job="kubelet-cadvisor",id=~"/kubepods/(?:[^/]+/)*pod${args.pod_uid}"}[720000ms]))`,
+      )
       expect(await call({ ...args, pod: 'unsafe"}' })).toMatchObject({
         isError: true,
         structuredContent: { error: 'argument_denied' },
       })
-      expect(query).toHaveBeenCalledTimes(4)
+      expect(query).toHaveBeenCalledTimes(6)
+      const staticHash = 'c8810b33353a8f7a029da17a74cf5643'
+      const mirror = await call({ ...args, static_pod_config_hash: staticHash })
+      expect(mirror.structuredContent).toMatchObject({ static_pod_config_hash: staticHash })
+      const mirrorQueries = query.mock.calls
+        .slice(6)
+        .map(([url]) => url.searchParams.get('query') ?? url.searchParams.get('q'))
+      expect(mirrorQueries[4]).toContain(`pod${staticHash}"`)
+      expect(mirrorQueries[3]).toContain(`resource.k8s.pod.uid = "${args.pod_uid}"`)
     } finally {
       await client.close()
     }

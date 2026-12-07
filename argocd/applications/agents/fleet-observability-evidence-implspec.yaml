@@ -29,7 +29,9 @@ spec:
        Retain the exact names and timestamps used for each join.
     2. Use fleet_signal_coverage for namespace and service discovery. Run pod_signal_coverage on the exact Pods
        to count observed samples and log lines and to find matching Kubernetes Pod tags in Tempo. Supply the
-       Kubernetes Pod UID for current trace attribution. Metrics and log counts remain scoped by name and window.
+       Kubernetes Pod UID for current trace and Pod CPU and memory sample attribution. For a static Pod,
+       also pass static_pod_config_hash from the fleet inventory. Application scrape samples and Loki line counts
+       remain scoped by name and window.
        For the Restate StatefulSet, use restate_instance_spans in the fleet inventory and the instance identity
        from inspect_workload. Attribute those spans by Restate node name only within the verified Pod lifetime.
        Use Pod names for historical traces recorded without UIDs. Query the verified service separately where needed.

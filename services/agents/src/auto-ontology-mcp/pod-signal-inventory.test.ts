@@ -5,6 +5,7 @@ import { readPodSignalInventory } from './pod-signal-inventory'
 
 it('joins LGTM observations to the running Pod page with UID, name, and source availability kept distinct', async () => {
   const uid = 'ee2e5b3e-5e0f-46a3-ab52-9783593fc8bb'
+  const staticHash = 'c8810b33353a8f7a029da17a74cf5643'
   const start = '2026-01-01T00:00:00Z'
   const end = '2026-01-01T00:15:00Z'
   const pod = {
@@ -19,14 +20,16 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
     spec: { serviceAccountName: 'frontend', volumes: [{ persistentVolumeClaim: { claimName: 'frontend-state' } }] },
     status: { phase: 'Running', containerStatuses: [{ name: 'web', imageID: 'registry.test/web@sha256:image' }] },
   }
-  const kube = vi.fn(async () => ({
-    metadata: { resourceVersion: '8293', continue: 'next-pod-page' },
-    items: [
-      pod,
-      { ...pod, metadata: { ...pod.metadata, name: 'terminating', deletionTimestamp: end } },
-      { ...pod, metadata: { ...pod.metadata, name: 'finished' }, status: { phase: 'Succeeded' } },
-    ],
-  }))
+  const kube = vi.fn(
+    async (): Promise<unknown> => ({
+      metadata: { resourceVersion: '8293', continue: 'next-pod-page' },
+      items: [
+        pod,
+        { ...pod, metadata: { ...pod.metadata, name: 'terminating', deletionTimestamp: end } },
+        { ...pod, metadata: { ...pod.metadata, name: 'finished' }, status: { phase: 'Succeeded' } },
+      ],
+    }),
+  )
   const series = (rows: Array<[Record<string, string>, string]>) =>
     Response.json({
       status: 'success',
@@ -40,6 +43,17 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
       return series([
         [{ pod: 'frontend', uid: 'previous-uid' }, '42'],
         [{ pod: 'frontend', uid }, '19'],
+      ])
+    if (query.includes('container_cpu_usage_seconds_total'))
+      return series([
+        [{ namespace: 'example', pod: 'frontend', uid: 'previous-uid' }, '120'],
+        [{ namespace: 'example', pod: 'frontend', uid }, '23'],
+        [{ namespace: 'other', pod: 'frontend', uid: staticHash }, '21'],
+      ])
+    if (query.includes('container_memory_working_set_bytes'))
+      return series([
+        [{ namespace: 'example', pod: 'frontend', uid }, '24'],
+        [{ namespace: 'wrong-namespace', pod: 'frontend', uid: staticHash }, '22'],
       ])
     if (query.includes('count_over_time(up'))
       return series([
@@ -65,7 +79,13 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
     '/api/v1/namespaces/example/pods?limit=3&fieldSelector=status.phase%3DRunning&continue=prior-pod-page',
     signal,
   )
-  expect(fetchQuery).toHaveBeenCalledTimes(5)
+  expect(fetchQuery).toHaveBeenCalledTimes(7)
+  const cpuQuery = fetchQuery.mock.calls
+    .map(([url]) => url.searchParams.get('query'))
+    .find((query) => query?.includes('container_cpu_usage_seconds_total'))
+  expect(cpuQuery).toContain('sum by(namespace,pod,uid) (label_replace(count_over_time(')
+  expect(cpuQuery).toContain('namespace="example",pod!="",job="kubelet-cadvisor",id=~"/kubepods/')
+  expect(cpuQuery).toContain('"uid", "$1", "id", "/kubepods/')
   expect(result).toMatchObject({
     snapshot: { resource_version: '8293', next_cursor: 'next-pod-page' },
     sources: { log_lines_by_name: { error: 'telemetry_http_error' }, resource_tagged_spans: { source: 'tempo' } },
@@ -81,6 +101,8 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
         pod_existed_for_window: false,
         signals: {
           pod_state_samples: 19,
+          pod_cpu_samples: 23,
+          pod_memory_samples: 24,
           scrape_target_samples_by_name: 14,
           log_lines_by_name: null,
           resource_tagged_spans: 3,
@@ -93,7 +115,17 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
     metadata: { resourceVersion: '10000', continue: '' },
     items: [
       pod,
-      { ...pod, metadata: { ...pod.metadata, namespace: 'other', uid: '3515fdef-ca90-47dc-8b92-9122891ed4e0' } },
+      {
+        ...pod,
+        metadata: {
+          ...pod.metadata,
+          namespace: 'other',
+          uid: '3515fdef-ca90-47dc-8b92-9122891ed4e0',
+          annotations: { 'kubernetes.io/config.mirror': staticHash, 'kubernetes.io/config.hash': staticHash },
+          ownerReferences: [{ apiVersion: 'v1', kind: 'Node', name: 'turin', uid, controller: true }],
+        },
+        spec: { nodeName: 'turin' },
+      },
     ],
   })
   await expect(
@@ -101,7 +133,16 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
   ).resolves.toMatchObject({
     pods: [
       { identity: { namespace: 'example' }, signals: { pod_state_samples: 19, scrape_target_samples_by_name: 14 } },
-      { identity: { namespace: 'other' }, signals: { pod_state_samples: 0, scrape_target_samples_by_name: 2 } },
+      {
+        identity: { namespace: 'other' },
+        static_pod_config_hash: staticHash,
+        signals: {
+          pod_state_samples: 0,
+          pod_cpu_samples: 21,
+          pod_memory_samples: 0,
+          scrape_target_samples_by_name: 2,
+        },
+      },
     ],
   })
   expect(kube).toHaveBeenLastCalledWith('/api/v1/pods?limit=25&fieldSelector=status.phase%3DRunning', signal)

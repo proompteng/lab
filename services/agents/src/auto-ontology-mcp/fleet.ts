@@ -207,6 +207,28 @@ const podWorkloadIdentity = (spec: Record<string, unknown>) => {
   }
 }
 
+const staticPodConfigHash = (metadata: Record<string, unknown> | null, spec: Record<string, unknown>) => {
+  const hash = asString(readNested(metadata, ['annotations', 'kubernetes.io/config.mirror']))
+  if (
+    !hash ||
+    !/^[a-f0-9]{32}$/.test(hash) ||
+    hash !== readNested(metadata, ['annotations', 'kubernetes.io/config.hash']) ||
+    !asString(spec.nodeName)
+  )
+    return undefined
+  const ownsMirror = list(metadata?.ownerReferences)
+    .map(asRecord)
+    .some(
+      (owner) =>
+        owner?.apiVersion === 'v1' &&
+        owner.kind === 'Node' &&
+        owner.controller === true &&
+        owner.name === spec.nodeName &&
+        z.uuid().safeParse(owner.uid).success,
+    )
+  return ownsMirror ? hash : undefined
+}
+
 const summarize = (source: Resource, value: unknown) => {
   const resource = z.record(z.string(), z.unknown()).parse(value)
   const meta = asRecord(resource.metadata)
@@ -264,6 +286,7 @@ const summarize = (source: Resource, value: unknown) => {
         images: requestedImages(resource),
         placement: fields(spec, ['nodeName']),
         workload_identity: podWorkloadIdentity(spec),
+        static_pod_config_hash: staticPodConfigHash(meta, spec),
         claims: list(spec.volumes).flatMap((volume) => {
           const name = asString(readNested(volume, ['persistentVolumeClaim', 'claimName']))
           return name ? [name] : []
@@ -666,6 +689,7 @@ export const readRunningPodPage = async (
         containers: pod.containers,
         claims: pod.claims,
         workload_identity: pod.workload_identity,
+        ...(pod.static_pod_config_hash && { static_pod_config_hash: pod.static_pod_config_hash }),
         inspect_workload: { resource: 'pods' as const, ...identity.data },
         ...(restateTraceIdentity && { restate_trace_identity: restateTraceIdentity }),
       },
