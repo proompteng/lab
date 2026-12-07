@@ -16,7 +16,7 @@ const productApplicationSetFile = 'argocd/applicationsets/product.yaml'
 const currentProductApplicationSet = readFileSync(join(root, productApplicationSetFile), 'utf8')
 const api = 'repos/proompteng/lab/actions'
 
-// Exact element removed from argocd/applicationsets/product.yaml in PR #16944 (3ae9b88717).
+// Exact element removed from argocd/applicationsets/product.yaml between 28cfb806 and 3ae9b887 (PR #16944).
 const historicalAgentsUltraElement = `              - name: agents-ultra
                 path: argocd/applications/agents-ultra
                 namespace: agents-ultra
@@ -282,6 +282,14 @@ test('product.yaml publishes on Bayn declaration, shared generator/template, or 
       ),
     ],
     [
+      'Bayn namespace sibling (bayn-valkey) mutation',
+      mutateUnique(
+        currentProductApplicationSet,
+        '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
+        '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "5"\n',
+      ),
+    ],
+    [
       'Bayn managedNamespaceMetadata mutation',
       mutateUnique(
         currentProductApplicationSet,
@@ -326,6 +334,22 @@ test('product.yaml publishes on Bayn declaration, shared generator/template, or 
         '- storage.proompteng.ai/ceph-remount-owner\n      - example.proompteng.ai/extra',
       ),
     ],
+    [
+      'unrelated row with cross-row anchor',
+      mutateUnique(
+        currentProductApplicationSet,
+        '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
+        '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations: &shared_ann\n                  argocd.argoproj.io/sync-wave: "6"\n',
+      ),
+    ],
+    [
+      'unrelated row with unknown key',
+      mutateUnique(
+        currentProductApplicationSet,
+        '              - name: agents-ci\n                path: argocd/applications/agents-ci\n',
+        '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                suffix: "-shadow"\n',
+      ),
+    ],
     ['deleted product.yaml snapshot', null],
     ['malformed YAML snapshot', 'kind: [unclosed'],
     ['multi-document ambiguous snapshot', `${currentProductApplicationSet}\n---\napiVersion: v1\nkind: ConfigMap\n`],
@@ -340,6 +364,28 @@ test('product.yaml publishes on Bayn declaration, shared generator/template, or 
       expect(plan(), label).toMatchObject({ status: 0, output: 'image=true\n' })
     })
   }
+
+  // Quoted-vs-plain `on` in Bayn's retained bytes triggers publication end-to-end.
+  withRepository(({ commit, history, publisher, plan }) => {
+    const stageLine = '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n'
+    const published = commit({
+      [productApplicationSetFile]: mutateUnique(
+        currentProductApplicationSet,
+        stageLine,
+        `${stageLine}                  diagnostic.proompteng.ai/enabled: "on"\n`,
+      ),
+    })
+    history([runHistory(10, published)])
+    publisher(10, published, 'success')
+    commit({
+      [productApplicationSetFile]: mutateUnique(
+        currentProductApplicationSet,
+        stageLine,
+        `${stageLine}                  diagnostic.proompteng.ai/enabled: on\n`,
+      ),
+    })
+    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+  })
 
   // Missing base snapshot (product.yaml added after last verified cohort) also builds conservatively.
   withRepository(({ initial, commit, history, publisher, plan }) => {
@@ -428,20 +474,40 @@ test('coalesced Bayn manifest, Bayn dependency, or earlier Bayn product.yaml mut
   })
 })
 
-test('Bayn product.yaml semantic projection skips unrelated app edits and fails closed on ambiguous snapshots', () => {
-  expect(baynProductApplicationSetSnapshot(currentProductApplicationSet)).toBeDefined()
+test('Bayn product.yaml raw-byte projection skips unrelated ordinary rows, preserves exact bytes, and declines unknown shapes', () => {
+  const projectedCurrent = baynProductApplicationSetSnapshot(currentProductApplicationSet)
+  expect(projectedCurrent).toBeDefined()
+  expect(projectedCurrent).toContain('              - name: bayn\n')
+  expect(projectedCurrent).toContain('              - name: bayn-valkey\n')
+  expect(projectedCurrent).not.toContain('              - name: agents-ci\n')
+  expect(projectedCurrent).toContain('  templatePatch: |\n')
+
+  // Historical 28cfb806 -> 3ae9b887 agents-ultra removal leaves retained bytes identical.
   expect(evaluateProductApplicationSetChange(productApplicationSetWithAgentsUltra, currentProductApplicationSet)).toBe(
     'unchanged',
   )
 
-  // Editing another app (including independent bayn-valkey) or comments only does not change Bayn's projection.
-  const unrelatedEdit = currentProductApplicationSet
-    .replace(
-      '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
-      '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "5"\n',
-    )
-    .replace('apiVersion: argoproj.io/v1alpha1', '# comment only\napiVersion: argoproj.io/v1alpha1')
-  expect(evaluateProductApplicationSetChange(currentProductApplicationSet, unrelatedEdit)).toBe('unchanged')
+  // Editing an unrelated ordinary application row (including an indented internal comment) skips.
+  const unrelatedOrdinaryEdit = mutateUnique(
+    currentProductApplicationSet,
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  # unrelated app note\n                  argocd.argoproj.io/sync-wave: "5"\n',
+  )
+  expect(evaluateProductApplicationSetChange(currentProductApplicationSet, unrelatedOrdinaryEdit)).toBe('unchanged')
+
+  // Editing another row targeting namespace: bayn or editing the shared header is preserved as a change.
+  const baynValkeyEdit = mutateUnique(
+    currentProductApplicationSet,
+    '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
+    '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "5"\n',
+  )
+  expect(evaluateProductApplicationSetChange(currentProductApplicationSet, baynValkeyEdit)).toBe('changed')
+
+  const headerCommentEdit = currentProductApplicationSet.replace(
+    'apiVersion: argoproj.io/v1alpha1',
+    '# shared header comment\napiVersion: argoproj.io/v1alpha1',
+  )
+  expect(evaluateProductApplicationSetChange(currentProductApplicationSet, headerCommentEdit)).toBe('changed')
 
   // Renaming Bayn while retaining its path still counts as a Bayn change.
   const renamedBayn = currentProductApplicationSet.replace(
@@ -450,8 +516,96 @@ test('Bayn product.yaml semantic projection skips unrelated app edits and fails 
   )
   expect(evaluateProductApplicationSetChange(currentProductApplicationSet, renamedBayn)).toBe('changed')
 
-  // YAML anchor changes outside Bayn that Bayn references through aliases are detected.
-  const anchoredBase = `apiVersion: argoproj.io/v1alpha1
+  // Retained raw bytes preserve the actual quoted-vs-plain `on` counterexample and other YAML 1.1 dialect distinctions.
+  const baynAuthorizedStageLine = '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n'
+  const baynQuotedDiagnosticOn = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: "on"\n`,
+  )
+  const baynQuotedDiagnosticOnWithAgentsUltra = mutateUnique(
+    productApplicationSetWithAgentsUltra,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: "on"\n`,
+  )
+  const baynUnquotedDiagnosticOn = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: on\n`,
+  )
+  const baynFlowQuotedDiagnosticOn = mutateUnique(
+    currentProductApplicationSet,
+    '                annotations:\n                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "7"\n                  argocd.argoproj.io/compare-options: ServerSideDiff=true,IncludeMutationWebhook=true\n',
+    '                annotations: { kargo.akuity.io/authorized-stage: bayn-release:bayn, diagnostic.proompteng.ai/enabled: "on" }\n',
+  )
+  const baynFlowUnquotedDiagnosticOn = mutateUnique(
+    currentProductApplicationSet,
+    '                annotations:\n                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "7"\n                  argocd.argoproj.io/compare-options: ServerSideDiff=true,IncludeMutationWebhook=true\n',
+    '                annotations: { kargo.akuity.io/authorized-stage: bayn-release:bayn, diagnostic.proompteng.ai/enabled: on }\n',
+  )
+  const baynQuotedOctal = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/code: "010"\n`,
+  )
+  const baynUnquotedOctal = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/code: 010\n`,
+  )
+  const baynQuotedTimestamp = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/date: "2026-12-07"\n`,
+  )
+  const baynUnquotedTimestamp = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/date: 2026-12-07\n`,
+  )
+  const baynQuotedTrue = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: "true"\n`,
+  )
+  const baynExplicitBoolTag = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: !!bool "true"\n`,
+  )
+  const baynQuotedBigIntKey = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  "9007199254740992": "qa"\n`,
+  )
+  const baynBareBigIntKey = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  9007199254740993: "qa"\n`,
+  )
+
+  const quotedSnapshot = baynProductApplicationSetSnapshot(baynQuotedDiagnosticOn)
+  const plainSnapshot = baynProductApplicationSetSnapshot(baynUnquotedDiagnosticOn)
+  expect(quotedSnapshot).toContain('                  diagnostic.proompteng.ai/enabled: "on"\n')
+  expect(plainSnapshot).toContain('                  diagnostic.proompteng.ai/enabled: on\n')
+  expect(baynProductApplicationSetSnapshot(baynQuotedBigIntKey)).toContain(
+    '                  "9007199254740992": "qa"\n',
+  )
+  expect(baynProductApplicationSetSnapshot(baynBareBigIntKey)).toContain('                  9007199254740993: "qa"\n')
+  expect(evaluateProductApplicationSetChange(baynQuotedDiagnosticOnWithAgentsUltra, baynQuotedDiagnosticOn)).toBe(
+    'unchanged',
+  )
+  expect(evaluateProductApplicationSetChange(baynQuotedDiagnosticOn, baynUnquotedDiagnosticOn)).toBe('changed')
+  expect(evaluateProductApplicationSetChange(baynUnquotedDiagnosticOn, baynQuotedDiagnosticOn)).toBe('changed')
+  expect(evaluateProductApplicationSetChange(baynQuotedBigIntKey, baynBareBigIntKey)).toBe('changed')
+  expect(evaluateProductApplicationSetChange(baynBareBigIntKey, baynQuotedBigIntKey)).toBe('changed')
+  expect(evaluateProductApplicationSetChange(baynFlowQuotedDiagnosticOn, baynFlowUnquotedDiagnosticOn)).toBe('changed')
+  expect(evaluateProductApplicationSetChange(baynQuotedOctal, baynUnquotedOctal)).toBe('changed')
+  expect(evaluateProductApplicationSetChange(baynQuotedTimestamp, baynUnquotedTimestamp)).toBe('changed')
+  expect(evaluateProductApplicationSetChange(baynQuotedTrue, baynExplicitBoolTag)).toBe('changed')
+
+  // Cross-row aliases, anchors in dropped rows, unknown shapes, and ambiguous layouts decline proof (indeterminate).
+  const crossRowAliasBase = `apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
   name: product
@@ -474,10 +628,50 @@ spec:
                   annotations:
                     <<: *shared_ann
 `
-  const anchoredChanged = anchoredBase.replace('sync-wave: "7"', 'sync-wave: "8"')
-  expect(evaluateProductApplicationSetChange(anchoredBase, anchoredChanged)).toBe('changed')
+  const crossRowAliasChanged = crossRowAliasBase.replace('sync-wave: "7"', 'sync-wave: "8"')
+  expect(evaluateProductApplicationSetChange(crossRowAliasBase, crossRowAliasChanged)).toBe('indeterminate')
 
-  // Missing, malformed, multi-document, duplicate-Bayn, or unsupported generator snapshots fail closed.
+  const productElementsAliased = `${currentProductApplicationSet}\n# *product_elements\n`
+  const anchorInUnrelatedRow = mutateUnique(
+    currentProductApplicationSet,
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations: &agents_ci_ann\n                  argocd.argoproj.io/sync-wave: "6"\n',
+  )
+  const flowMapInUnrelatedRow = mutateUnique(
+    currentProductApplicationSet,
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations: { argocd.argoproj.io/sync-wave: "6" }\n',
+  )
+  const tagInUnrelatedRow = mutateUnique(
+    currentProductApplicationSet,
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  argocd.argoproj.io/sync-wave: !!str "6"\n',
+  )
+  const duplicateKeyInUnrelatedRow = mutateUnique(
+    currentProductApplicationSet,
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n',
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                path: argocd/applications/other\n',
+  )
+  const unknownKeyInUnrelatedRow = mutateUnique(
+    currentProductApplicationSet,
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n',
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                suffix: "-shadow"\n',
+  )
+  const reorderedRowStart = mutateUnique(
+    currentProductApplicationSet,
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n',
+    '              - path: argocd/applications/agents-ci\n                name: agents-ci\n',
+  )
+  const interRowComment = mutateUnique(
+    currentProductApplicationSet,
+    '              - name: agents-ci\n',
+    '              # between rows\n              - name: agents-ci\n',
+  )
+  const blankLineInList = mutateUnique(
+    currentProductApplicationSet,
+    '              - name: agents-ci\n',
+    '\n              - name: agents-ci\n',
+  )
   const duplicateBaynByPath = currentProductApplicationSet.replace(
     '              - name: agents-ci\n                path: argocd/applications/agents-ci\n',
     '              - name: bayn-shadow\n                path: ./argocd/applications/bayn/\n',
@@ -519,56 +713,17 @@ spec:
           - name: bayn
             path: argocd/applications/bayn
 `
-  const twoTopLevelGenerators = `${anchoredBase}    - list:
-        elements:
-          - cluster: extra
-`
-
-  // YAML 1.1 dialect-ambiguous scalars (such as unquoted `on`, octal `010`, timestamps, or explicit tags)
-  // render differently under Kubernetes sigs.k8s.io/yaml than Bun.YAML.parse and must fail closed instead of skipping.
-  const baynAuthorizedStageLine = '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n'
-  const baynQuotedDiagnosticOn = mutateUnique(
+  const twoTopLevelGenerators = mutateUnique(
     currentProductApplicationSet,
-    baynAuthorizedStageLine,
-    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: "on"\n`,
+    '  template:\n',
+    '    - list:\n        elements:\n          - cluster: extra\n  template:\n',
   )
-  const baynQuotedDiagnosticOnWithAgentsUltra = mutateUnique(
-    productApplicationSetWithAgentsUltra,
-    baynAuthorizedStageLine,
-    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: "on"\n`,
-  )
-  const baynUnquotedDiagnosticOn = mutateUnique(
+  const yamlDirective = `%YAML 1.1\n${currentProductApplicationSet}`
+  const yaml11LineBreak = mutateUnique(
     currentProductApplicationSet,
-    baynAuthorizedStageLine,
-    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: on\n`,
+    '                enabled: "true"\n              - name: agents-ci\n',
+    '                enabled: "true"\u2028              - name: agents-ci\n',
   )
-  const baynFlowUnquotedDiagnosticOn = mutateUnique(
-    currentProductApplicationSet,
-    '                annotations:\n                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "7"\n                  argocd.argoproj.io/compare-options: ServerSideDiff=true,IncludeMutationWebhook=true\n',
-    '                annotations: { kargo.akuity.io/authorized-stage: bayn-release:bayn, diagnostic.proompteng.ai/enabled: on }\n',
-  )
-  const baynUnquotedOctal = mutateUnique(
-    currentProductApplicationSet,
-    baynAuthorizedStageLine,
-    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/code: 010\n`,
-  )
-  const baynUnquotedTimestamp = mutateUnique(
-    currentProductApplicationSet,
-    baynAuthorizedStageLine,
-    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/date: 2026-12-07\n`,
-  )
-  const baynExplicitBoolTag = mutateUnique(
-    currentProductApplicationSet,
-    baynAuthorizedStageLine,
-    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: !!bool "true"\n`,
-  )
-
-  expect(baynProductApplicationSetSnapshot(baynQuotedDiagnosticOn)).toBeDefined()
-  expect(evaluateProductApplicationSetChange(baynQuotedDiagnosticOnWithAgentsUltra, baynQuotedDiagnosticOn)).toBe(
-    'unchanged',
-  )
-  expect(evaluateProductApplicationSetChange(baynQuotedDiagnosticOn, baynUnquotedDiagnosticOn)).toBe('indeterminate')
-  expect(evaluateProductApplicationSetChange(baynUnquotedDiagnosticOn, baynQuotedDiagnosticOn)).toBe('indeterminate')
 
   expect(evaluateProductApplicationSetChange(undefined, currentProductApplicationSet)).toBe('indeterminate')
   expect(evaluateProductApplicationSetChange(currentProductApplicationSet, undefined)).toBe('indeterminate')
@@ -576,6 +731,18 @@ spec:
     '',
     'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: product\n',
     `${currentProductApplicationSet}\n---\nkind: ConfigMap\n`,
+    yamlDirective,
+    yaml11LineBreak,
+    crossRowAliasBase,
+    productElementsAliased,
+    anchorInUnrelatedRow,
+    flowMapInUnrelatedRow,
+    tagInUnrelatedRow,
+    duplicateKeyInUnrelatedRow,
+    unknownKeyInUnrelatedRow,
+    reorderedRowStart,
+    interRowComment,
+    blankLineInList,
     duplicateBaynByPath,
     duplicateBaynByStage,
     missingBayn,
@@ -583,11 +750,6 @@ spec:
     unsupportedGenerator,
     elementsYamlGenerator,
     twoTopLevelGenerators,
-    baynUnquotedDiagnosticOn,
-    baynFlowUnquotedDiagnosticOn,
-    baynUnquotedOctal,
-    baynUnquotedTimestamp,
-    baynExplicitBoolTag,
   ]) {
     expect(baynProductApplicationSetSnapshot(snapshot)).toBeUndefined()
     expect(evaluateProductApplicationSetChange(currentProductApplicationSet, snapshot)).toBe('indeterminate')
