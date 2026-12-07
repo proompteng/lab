@@ -68,11 +68,11 @@ import {
   compareOpeningCash,
   decideReconciliation,
   makeAccountingHistoryVerifier,
+  makeAccountingReceiptVerifier,
   projectIntentExpectations,
   reconciliationAlgebraFailureDetails,
   riskContextFromRow,
   validateReconciliationReadback,
-  verifyAccountingReceipts,
   type AccountingHistoryVerifier,
   type ReconciliationAlgebraFailure,
 } from '../reconciliation/algebra'
@@ -677,6 +677,7 @@ export const makeReconciliation = (
   replayOpeningPeakMicros?: string,
 ) => {
   const verifyAccountingHistory = makeAccountingHistoryVerifier(config.tigerBeetle.ledger)
+  const verifyAccountingReceipts = makeAccountingReceiptVerifier(config)
 
   const readAccountingPhase = (
     snapshot: BrokerSnapshot,
@@ -793,7 +794,7 @@ export const makeReconciliation = (
           decodeAccountingReceipt(accountingReceiptFromRow(row)),
         )
         const { exactReceipts, plans } = yield* Effect.suspend(() =>
-          fromDecision('reconcile', verifyAccountingReceipts(prepared, receipts, config)),
+          fromDecision('reconcile', verifyAccountingReceipts(prepared, receipts)),
         ).pipe(withObservedStage('bayn.reconciliation.accounting-receipt-verify'))
         const ledgerExact = yield* journal
           .verifyAccount(accountId, [

@@ -641,6 +641,12 @@ describe('agents controller job-runtime module', () => {
       { name: 'AGENTS_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
       { name: 'AGENTS_POD_UID', valueFrom: { fieldRef: { fieldPath: 'metadata.uid' } } },
     ])
+    expect(container.env.findIndex(({ name }) => name === 'OTEL_RESOURCE_ATTRIBUTES')).toBeGreaterThan(
+      container.env.findIndex(({ name }) => name === 'AGENTS_POD_UID'),
+    )
+    expect(env.OTEL_RESOURCE_ATTRIBUTES).toBe(
+      'k8s.namespace.name=$(AGENTS_POD_NAMESPACE),k8s.pod.name=$(AGENTS_POD_NAME),k8s.pod.uid=$(AGENTS_POD_UID)',
+    )
     expect(env.AGENTS_RUNNER_DISK_SCRATCH).toBe(testCase.disk ? '/workspace,/opt/bun/install/cache' : undefined)
     if (testCase.disk) {
       expect(env.AGENTS_RUNNER_DISK_LIMIT_BYTES).toBe(String((testCase.storageLimit ? 16 : 48) * 1024 ** 3))

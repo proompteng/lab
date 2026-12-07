@@ -13,6 +13,15 @@ export const makeTelemetryLayer = () => {
       'service.instance.id': process.env.POD_NAME ?? os.hostname(),
     },
   }
+  const traceResource = {
+    ...resource,
+    attributes: {
+      ...resource.attributes,
+      ...(process.env.POD_NAMESPACE ? { 'k8s.namespace.name': process.env.POD_NAMESPACE } : {}),
+      ...(process.env.POD_NAME ? { 'k8s.pod.name': process.env.POD_NAME } : {}),
+      ...(process.env.POD_UID ? { 'k8s.pod.uid': process.env.POD_UID } : {}),
+    },
+  }
   const client = Layer.effect(
     HttpClient.HttpClient,
     Effect.map(HttpClient.HttpClient, (client) =>
@@ -25,7 +34,10 @@ export const makeTelemetryLayer = () => {
     ),
   ).pipe(Layer.provide(FetchHttpClient.layer))
 
-  return Layer.mergeAll(OtlpTracer.layerFromConfig({ resource }), OtlpMetrics.layerFromConfig({ resource })).pipe(
+  return Layer.mergeAll(
+    OtlpTracer.layerFromConfig({ resource: traceResource }),
+    OtlpMetrics.layerFromConfig({ resource }),
+  ).pipe(
     Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv())),
     Layer.provide(OtlpSerialization.layerJson),
     Layer.provide(client),
