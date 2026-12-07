@@ -25,7 +25,10 @@ describe('Bayn egress proxy contract', () => {
 
   test('silences empty TCP probe disconnects without dropping request access logs', () => {
     expect(deployedConfig).toContain('acl has_request has request')
-    expect(deployedConfig).toContain('access_log stdio:/dev/stdout squid has_request')
+    expect(deployedConfig).toContain('access_log stdio:/dev/stdout bayn has_request')
+    expect(deployedConfig).toContain(
+      'logformat bayn %ts.%03tu %6tr %>a %Ss/%03>Hs %<st %rm %ru %[un %Sh/%<a %mt error=%err_code dns_ms=%dt',
+    )
   })
 
   test.each([

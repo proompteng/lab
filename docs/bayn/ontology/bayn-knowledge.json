@@ -285,6 +285,27 @@
         "https://github.com/proompteng/lab/blob/9cf92ddedcdfd1cf97159e39419f992703cd71a6/services/bayn/src/market-data/alpaca-history/arrivals.ts#L57-L66",
         "https://github.com/proompteng/lab/blob/dcf82d3548655a13eae2dcf0e2d2e8a768be8e88/services/bayn/src/intraday-replay/equity-execution-tape.ts#L322-L350"
       ]
+    },
+    {
+      "key": "matched-paper-market-input-latency",
+      "description": "Measure from the latest worker receipt timestamp among raw market records included in the retained Jev decision. Verify the decision-bound records, the physical Paper build, and the broker acknowledgement for the same mutation and request. Match protocol, policy, symbol, side, order type, time in force, and session half. Report observation and submit intervals separately. Full original-delivery replay requires its own arrival archive.",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/262ef0239e1893dd1aa221fa177139a9090290ec/services/bayn/src/market-data/streaming/kafka.ts#L592-L609",
+        "https://github.com/proompteng/lab/blob/262ef0239e1893dd1aa221fa177139a9090290ec/services/bayn/src/market-data/streaming/snapshot.ts#L117-L127",
+        "https://github.com/proompteng/lab/blob/262ef0239e1893dd1aa221fa177139a9090290ec/services/bayn/src/cycle/store/observability.ts#L566-L581",
+        "https://github.com/proompteng/lab/pull/16326"
+      ]
+    },
+    {
+      "key": "verified-inference-cost-coverage",
+      "description": "Verify the posted inference ledger prefix, coverage of every inference stage, and the reconciled provider invoice independently. Report missing metering as unknown. Bind invoices and allocations to the account and session being evaluated. Keep fully costed P&L unresolved until each operating cost category has complete evidence.",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/e840eb215c76c8c05c754d8da365de36a4f195bb/services/bayn/src/inference-cost-command.ts#L109-L139",
+        "https://github.com/proompteng/lab/blob/e840eb215c76c8c05c754d8da365de36a4f195bb/services/bayn/src/inference-expense.ts#L758-L772",
+        "https://github.com/proompteng/lab/blob/e840eb215c76c8c05c754d8da365de36a4f195bb/services/bayn/src/operating-costs.ts#L274-L314"
+      ]
     }
   ],
   "analyses": [
