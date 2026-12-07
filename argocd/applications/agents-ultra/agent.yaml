@@ -35,7 +35,7 @@ spec:
     type: agy-cli
     agy:
       model: gemini-4-neon
-      effort: high
+      effort: xhigh
       cwd: /workspace/lab
       adcAuth: false
   envTemplate:
