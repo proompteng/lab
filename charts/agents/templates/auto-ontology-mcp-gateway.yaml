@@ -71,6 +71,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ $name }}
     namespace: {{ $namespace }}
+{{- include "agents.additionalMcpGatewayRoles" (dict "bindings" .Values.mcpAdditionalRunnerBindings "gateway" $name "gatewayNamespace" $namespace) }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -136,6 +137,8 @@ spec:
               value: {{ $config.tokenAudience | quote }}
             - name: AUTO_ONTOLOGY_MCP_RUNNER_SERVICE_ACCOUNT
               value: {{ $config.runnerServiceAccountName | quote }}
+            - name: AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS
+              value: {{ .Values.mcpAdditionalRunnerBindings | toJson | quote }}
           resources:
             {{- toYaml $config.resources | nindent 12 }}
           securityContext:
@@ -202,6 +205,9 @@ spec:
               - key: agents.proompteng.ai/provider
                 operator: In
                 values: [codex, google, anypi]
+        {{- with .Values.mcpAdditionalRunnerBindings }}
+        {{- include "agents.additionalMcpGatewayIngress" . | nindent 8 }}
+        {{- end }}
       ports:
         - port: 8080
           protocol: TCP

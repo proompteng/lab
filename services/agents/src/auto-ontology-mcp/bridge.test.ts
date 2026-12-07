@@ -37,7 +37,7 @@ it('runs the stdio bridge through the HTTP gateway and rereads the projected tok
       expect(url.pathname).toBe('/grafana/api/search')
       return Response.json([{ uid: 'agents-fleet-operations' }])
     }),
-    observabilityAccounts: new Set(['codex-triage']),
+    canReadObservability: ({ serviceAccount }) => serviceAccount === 'codex-triage',
     maxRequestBytes: 8192,
     verify: async (candidate) => {
       if (candidate !== token) throw new McpRunIdentityError(401, 'invalid_token')

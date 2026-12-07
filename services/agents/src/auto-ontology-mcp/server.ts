@@ -35,7 +35,7 @@ export const createAutoOntologyGatewayHandler =
     verify: (token: string) => Promise<McpRunIdentity>
     upstream: AutoOntologyUpstream
     observability: ObservabilityClient
-    observabilityAccounts: ReadonlySet<string>
+    canReadObservability: (identity: McpRunIdentity) => boolean
     maxRequestBytes: number
     observeQuestionCall?: (call: QuestionCall) => void
   }) =>
@@ -84,7 +84,7 @@ export const createAutoOntologyGatewayHandler =
       return json(400, { error: 'invalid_json' })
     }
 
-    const mayQueryTelemetry = options.observabilityAccounts.has(identity.serviceAccount)
+    const mayQueryTelemetry = options.canReadObservability(identity)
     const server = new Server({ name: GATEWAY_NAME, version: '1.0.0' }, { capabilities: { tools: {} } })
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: mayQueryTelemetry ? [...AUTO_ONTOLOGY_TOOLS, ...OBSERVABILITY_TOOLS] : AUTO_ONTOLOGY_TOOLS,
