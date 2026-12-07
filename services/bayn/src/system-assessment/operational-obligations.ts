@@ -13,9 +13,11 @@ import {
   closedEntryWindowWork,
   decisionDocumentWork,
   entryAbstentionWork,
+  indexRetainedDecisions,
   positionHoldWork,
   type ControllerBuildBindingPolicy,
   type RecordedControllerPassEvidence,
+  type RetainedDecisionIndex,
 } from './decision-work'
 import { earliestDurableWitnesses, indexObligationWitnesses } from './obligation-witnesses'
 import { JevResearchPolicy } from '../jev/acceptance'
@@ -39,7 +41,7 @@ export const registeredDecisionWork = (
 export const registeredControllerWork = (
   pass: RecordedControllerPassEvidence,
   registration: ScheduledEvaluation,
-  decisions: SystemSourceCut['decisions'],
+  decisions: SystemSourceCut['decisions'] | RetainedDecisionIndex,
   witnessedAt: string,
   buildBinding: ControllerBuildBindingPolicy = 'CURRENT',
 ) =>
@@ -212,10 +214,12 @@ const bindOperationalObligationsForPolicy = (
     }
     const earliestWitnesses = earliestDurableWitnesses(cut)
     const controllerWork = new Map<string, { sourceAt: string; completedAt: string; correct: boolean }>()
+    let decisions: RetainedDecisionIndex | undefined
     for (const pass of cut.controllerPasses) {
       const witness = earliestWitnesses.get(`CONTROLLER:${pass.receiptHash}:${pass.completedAt}`)
       if (witness === undefined) continue
-      const work = yield* registeredControllerWork(pass, registration, cut.decisions, witness.witnessedAt, buildBinding)
+      decisions ??= indexRetainedDecisions(cut.decisions)
+      const work = yield* registeredControllerWork(pass, registration, decisions, witness.witnessedAt, buildBinding)
       if (work !== undefined) controllerWork.set(pass.receiptHash, work)
     }
     const documentWork = new Map(

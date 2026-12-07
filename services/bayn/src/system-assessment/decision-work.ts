@@ -480,11 +480,38 @@ export const accountProtectionWork = (
     }
   })
 
+export type RetainedDecisionEvidence = {
+  readonly sessionDate: string
+  readonly document: ExecutionDecisionDocument
+}
+
+export type RetainedDecisionIndex = ReadonlyMap<string, RetainedDecisionEvidence>
+
+/** Index retained decisions once by exact document hash, preserving first-match lookup semantics. */
+export const indexRetainedDecisions = (decisions: readonly RetainedDecisionEvidence[]): RetainedDecisionIndex => {
+  const byHash = new Map<string, RetainedDecisionEvidence>()
+  for (const decision of decisions) {
+    if (!byHash.has(decision.document.contentHash)) byHash.set(decision.document.contentHash, decision)
+  }
+  return byHash
+}
+
+const retainedDecisionByHash = (
+  decisions: readonly RetainedDecisionEvidence[] | RetainedDecisionIndex,
+  entryDecisionHash: string,
+): RetainedDecisionEvidence | undefined => {
+  if ('get' in decisions) {
+    const entry = decisions.get(entryDecisionHash)
+    return entry?.document.contentHash === entryDecisionHash ? entry : undefined
+  }
+  return decisions.find(({ document }) => document.contentHash === entryDecisionHash)
+}
+
 /** A successful controller tick is insufficient: reproduce the retained strategy conclusion and its owner. */
 export const positionHoldWork = (
   pass: RecordedControllerPassEvidence,
   registration: ScheduledEvaluation,
-  decisions: readonly { readonly sessionDate: string; readonly document: ExecutionDecisionDocument }[],
+  decisions: readonly RetainedDecisionEvidence[] | RetainedDecisionIndex,
   witnessedAt: string,
   buildBinding: ControllerBuildBindingPolicy = 'CURRENT',
 ) =>
@@ -493,7 +520,7 @@ export const positionHoldWork = (
     if (observation.result !== 'SUCCESS' || observation.positionHold === undefined) return undefined
     const hold = observation.positionHold
     const evidence = hold.evidence
-    const entry = decisions.find(({ document }) => document.contentHash === hold.entryDecisionHash)
+    const entry = retainedDecisionByHash(decisions, hold.entryDecisionHash)
     const accountId = evidence.portfolio.brokerState.account.accountId
     const strategy = entry?.document.strategyDecision
     const correct =
