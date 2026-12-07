@@ -5,7 +5,12 @@ import { DateTime, Effect, FileSystem, Redacted, Result, Schema, SchemaIssue, St
 
 import { validateReplayDatabaseTargets } from '../intraday-replay/database-targets'
 import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../hash'
-import { BacktestInputSchema, prepareBacktest } from '../intraday-replay/backtest'
+import {
+  BacktestInputSchema,
+  BacktestInputV13Schema,
+  prepareBacktest,
+  reproduceRegisteredJevBacktest,
+} from '../intraday-replay/backtest'
 import { validateBacktestSourceReceipt } from '../intraday-replay/source'
 import {
   ImageDigestSchema,
@@ -16,11 +21,21 @@ import {
 } from '../schemas'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import { SystemAssessmentError } from './economics'
-import { ReplayImageReceiptSchema, VerifiedReplayImage, runReplayEvidenceCommand } from './replay-image'
+import {
+  ReplayImageReceiptSchema,
+  VerifiedReplayImage,
+  runReplayEvidenceCommand,
+  type ReplayImagePolicy,
+} from './replay-image'
 import type { SystemRegistration } from './policy'
 import type { SystemSourceCut } from './source-cut'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { FrozenControlReplaySchema, prepareFrozenControlReplay } from './frozen-control-replay'
+import {
+  ResearchStrategyEngine,
+  validateResearchStrategyBinding,
+  type ResearchStrategyBinding,
+} from './strategy-binding'
 
 export const CaptureReplayExecutionSchema = Schema.Struct({
   registrationHash: Sha256Schema,
@@ -100,6 +115,7 @@ export const ReplayExecutionReceiptSchema = Schema.Struct({
   inputFileHash: Sha256Schema,
   captureFileHash: Sha256Schema,
   arrivalsFileHash: Sha256Schema,
+  equityExecutionTapeFileHash: Schema.optionalKey(Sha256Schema),
   reportFileHash: Sha256Schema,
   reportHash: Sha256Schema,
   passLogFileHash: Sha256Schema,
@@ -122,6 +138,7 @@ export const verifyReplayContainer = (
     captureFileHash: string
     capturedAt: string
     policy: JevResearchPolicy
+    usesEquityExecutionTape?: boolean
   },
 ) =>
   Result.gen(function* () {
@@ -171,6 +188,9 @@ export const verifyReplayContainer = (
       expected.captureFileHash,
       '--output',
       '/result/run',
+      ...(expected.policy !== JevResearchPolicy.Deployed && expected.usesEquityExecutionTape === true
+        ? ['--equity-execution-tape', '/evidence/equity-execution-tape.ndjson.gz']
+        : []),
     ]
     if (
       !(yield* same(container.Config.Entrypoint, ['node'])) ||
@@ -234,21 +254,59 @@ export const verifyReplayContainer = (
     }
   })
 
+export interface SizingReplayObservationTarget {
+  readonly policy: JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent | 'SIZE_ONLY_JEV'
+  readonly registrationHash: string
+  readonly sourceReceiptHash: string
+  readonly usesEquityExecutionTape: boolean
+  readonly strategyBinding: ResearchStrategyBinding
+  readonly build: {
+    readonly sourceRevision: string
+    readonly imageRepository: string
+    readonly imageDigest: string
+  }
+}
+
+export const sizingReplayImagePolicy = (
+  policy: SizingReplayObservationTarget['policy'],
+  arm: Pick<SizingReplayObservationTarget, 'strategyBinding' | 'build'>,
+): ReplayImagePolicy => ({
+  policy: policy === JevResearchPolicy.Incumbent ? JevResearchPolicy.Incumbent : JevResearchPolicy.Candidate,
+  sourceRevision: arm.build.sourceRevision,
+  imageDigest: arm.build.imageDigest.replace(/^sha256:/, ''),
+  strategyHash: arm.strategyBinding.strategy.behaviorHash,
+  parametersHash: arm.strategyBinding.strategy.parameterHash,
+  protocolHash: arm.strategyBinding.protocolHash,
+  strategyBinding: arm.strategyBinding,
+})
+
+type ReplayObservationTarget =
+  | { readonly _tag: 'Latency'; readonly registration: SystemRegistration; readonly cut: SystemSourceCut }
+  | { readonly _tag: 'Sizing'; readonly sizing: SizingReplayObservationTarget }
+
 /** A trusted private observer reads the stopped container, rather than importing a caller's execution assertion. */
-export const observeReplayExecution = (
+const observeReplayExecutionTarget = (
   request: typeof CaptureReplayExecutionSchema.Type,
-  registration: SystemRegistration,
-  cut: SystemSourceCut,
+  target: ReplayObservationTarget,
 ) =>
   Effect.gen(function* () {
-    if (
-      request.registrationHash !== (yield* Effect.fromResult(canonicalHashV1Result(registration))) ||
-      request.sourceCutHash !== (yield* Effect.fromResult(canonicalHashV1Result(cut))) ||
-      cut.registrationHash !== request.registrationHash
-    )
+    if (target._tag === 'Latency') {
+      if (
+        request.registrationHash !== (yield* Effect.fromResult(canonicalHashV1Result(target.registration))) ||
+        request.sourceCutHash !== (yield* Effect.fromResult(canonicalHashV1Result(target.cut))) ||
+        target.cut.registrationHash !== request.registrationHash
+      )
+        return yield* new SystemAssessmentError({
+          message: 'Replay execution capture differs from its retained registration and source cut',
+        })
+    } else if (
+      request.registrationHash !== target.sizing.registrationHash ||
+      request.sourceCutHash !== target.sizing.sourceReceiptHash
+    ) {
       return yield* new SystemAssessmentError({
-        message: 'Replay execution capture differs from its retained registration and source cut',
+        message: 'Sizing replay execution capture differs from its pinned registration or source witness',
       })
+    }
     const decode = <S extends Schema.Top>(schema: S, bytes: Uint8Array) =>
       Schema.decodeUnknownEffect(Schema.fromJsonString(schema))(new TextDecoder().decode(bytes)).pipe(
         Effect.mapError(
@@ -286,33 +344,95 @@ export const observeReplayExecution = (
     const inputBytes = yield* fs.readFile(yield* copy('/evidence/input.json', 'input.json'))
     const captureBytes = yield* fs.readFile(yield* copy('/evidence/source-receipt.json', 'source-receipt.json'))
     const reportBytes = yield* fs.readFile(yield* copy('/result/run/report.json', 'report.json'))
-    const wire = yield* decode(Schema.Union([BacktestInputSchema, FrozenControlReplaySchema]), inputBytes)
-    const input = wire.schemaVersion === 'bayn.frozen-control-replay.v1' ? wire.backtest : wire
-    const context = wire.latencyStress
-    const policy = registration.policies.find((p) => p.policy === wire.policy)
-    if (policy === undefined) return yield* new SystemAssessmentError({ message: 'Missing registered replay policy' })
-    if (
-      context === null ||
-      (wire.schemaVersion !== 'bayn.frozen-control-replay.v1' && wire.inference.mode !== 'retained-responses') ||
-      (yield* Effect.fromResult(canonicalHashV1Result(context.registration))) !== request.registrationHash ||
-      (yield* Effect.fromResult(canonicalHashV1Result(context.sourceCut))) !== request.sourceCutHash
-    )
-      return yield* new SystemAssessmentError({
-        message: 'Captured replay did not execute the exact retained-response stress registration',
-      })
-    const prepared =
-      wire.schemaVersion === 'bayn.frozen-control-replay.v1'
-        ? yield* Effect.fromResult(
-            prepareFrozenControlReplay(wire, new TextDecoder().decode(captureBytes), sha256(captureBytes)),
-          )
-        : yield* Effect.fromResult(
-            prepareBacktest(
-              wire,
-              yield* Effect.fromResult(
-                validateBacktestSourceReceipt(new TextDecoder().decode(captureBytes), sha256(captureBytes)),
+    let policy: ReplayImagePolicy
+    let containerPolicy: JevResearchPolicy
+    let expectedReportVersion:
+      | 'bayn.backtest-report.v9'
+      | 'bayn.backtest-report.v10'
+      | 'bayn.backtest-report.v11'
+      | 'bayn.frozen-control-latency-report.v1'
+    let expectedPassFile: 'passes.ndjson.gz' | 'passes.ndjson'
+    let expectedRunId: string
+    let imageRepository: string
+    let expectedArrivalsHash: string
+    let expectedTapeHash: string | undefined
+    if (target._tag === 'Latency') {
+      const wire = yield* decode(Schema.Union([BacktestInputSchema, FrozenControlReplaySchema]), inputBytes)
+      const input = wire.schemaVersion === 'bayn.frozen-control-replay.v1' ? wire.backtest : wire
+      const context = wire.latencyStress
+      const registered = target.registration.policies.find((p) => p.policy === wire.policy)
+      if (registered === undefined)
+        return yield* new SystemAssessmentError({ message: 'Missing registered replay policy' })
+      if (
+        context === null ||
+        (wire.schemaVersion !== 'bayn.frozen-control-replay.v1' && wire.inference.mode !== 'retained-responses') ||
+        (yield* Effect.fromResult(canonicalHashV1Result(context.registration))) !== request.registrationHash ||
+        (yield* Effect.fromResult(canonicalHashV1Result(context.sourceCut))) !== request.sourceCutHash
+      )
+        return yield* new SystemAssessmentError({
+          message: 'Captured replay did not execute the exact retained-response stress registration',
+        })
+      const prepared =
+        wire.schemaVersion === 'bayn.frozen-control-replay.v1'
+          ? yield* Effect.fromResult(
+              prepareFrozenControlReplay(wire, new TextDecoder().decode(captureBytes), sha256(captureBytes)),
+            )
+          : yield* Effect.fromResult(
+              prepareBacktest(
+                wire,
+                yield* Effect.fromResult(
+                  validateBacktestSourceReceipt(new TextDecoder().decode(captureBytes), sha256(captureBytes)),
+                ),
               ),
-            ),
-          )
+            )
+      policy = registered
+      containerPolicy = wire.policy
+      expectedReportVersion =
+        wire.policy === JevResearchPolicy.Deployed
+          ? 'bayn.frozen-control-latency-report.v1'
+          : wire.schemaVersion === 'bayn.backtest.v13'
+            ? 'bayn.backtest-report.v11'
+            : wire.schemaVersion === 'bayn.backtest.v12'
+              ? 'bayn.backtest-report.v10'
+              : 'bayn.backtest-report.v9'
+      expectedPassFile = wire.policy === JevResearchPolicy.Deployed ? 'passes.ndjson' : 'passes.ndjson.gz'
+      expectedRunId = prepared.runId
+      imageRepository = input.build.imageRepository
+      expectedArrivalsHash = input.source.dataSha256
+      expectedTapeHash = 'equityExecutionTape' in input ? input.equityExecutionTape?.sha256 : undefined
+    } else {
+      const wire = yield* decode(BacktestInputV13Schema, inputBytes)
+      const binding = yield* Effect.fromResult(validateResearchStrategyBinding(target.sizing.strategyBinding))
+      const expectedRole =
+        target.sizing.policy === JevResearchPolicy.Incumbent ? JevResearchPolicy.Incumbent : JevResearchPolicy.Candidate
+      if (
+        binding.engine !== ResearchStrategyEngine.Jev ||
+        wire.policy !== expectedRole ||
+        wire.latencyStress !== null ||
+        wire.regularSessionReporting !== true ||
+        wire.inference.mode !== 'retained-responses' ||
+        (wire.equityExecutionTape !== undefined) !== target.sizing.usesEquityExecutionTape ||
+        sha256(captureBytes) !== target.sizing.sourceReceiptHash ||
+        wire.build.sourceRevision !== target.sizing.build.sourceRevision ||
+        wire.build.imageRepository !== target.sizing.build.imageRepository ||
+        wire.build.imageDigest !== target.sizing.build.imageDigest
+      )
+        return yield* new SystemAssessmentError({
+          message: 'Captured sizing replay did not execute the exact pinned arm, source witness or tape contract',
+        })
+      const capture = yield* Effect.fromResult(
+        validateBacktestSourceReceipt(new TextDecoder().decode(captureBytes), target.sizing.sourceReceiptHash),
+      )
+      const prepared = yield* Effect.fromResult(reproduceRegisteredJevBacktest(wire, capture, binding.parameters))
+      policy = sizingReplayImagePolicy(target.sizing.policy, target.sizing)
+      containerPolicy = expectedRole
+      expectedReportVersion = 'bayn.backtest-report.v11'
+      expectedPassFile = 'passes.ndjson.gz'
+      expectedRunId = prepared.runId
+      imageRepository = wire.build.imageRepository
+      expectedArrivalsHash = wire.source.dataSha256
+      expectedTapeHash = wire.equityExecutionTape?.sha256
+    }
     const report = yield* decode(
       Schema.Struct({
         schemaVersion: Schema.Literals([
@@ -332,20 +452,14 @@ export const observeReplayExecution = (
     const { reportHash: _hash, ...body } = raw
     if (
       report.reportHash !== (yield* Effect.fromResult(canonicalHashV1Result(body))) ||
-      report.runId !== prepared.runId ||
-      (wire.policy === JevResearchPolicy.Deployed
-        ? report.schemaVersion !== 'bayn.frozen-control-latency-report.v1' || report.passLog.file !== 'passes.ndjson'
-        : report.schemaVersion !==
-            (wire.schemaVersion === 'bayn.backtest.v13'
-              ? 'bayn.backtest-report.v11'
-              : wire.schemaVersion === 'bayn.backtest.v12'
-                ? 'bayn.backtest-report.v10'
-                : 'bayn.backtest-report.v9') || report.passLog.file !== 'passes.ndjson.gz')
+      report.runId !== expectedRunId ||
+      report.schemaVersion !== expectedReportVersion ||
+      report.passLog.file !== expectedPassFile
     )
       return yield* new SystemAssessmentError({ message: 'Captured report hash or run differs from its input' })
     const image = yield* VerifiedReplayImage.inspect(
       policy,
-      input.build.imageRepository,
+      imageRepository,
       request.imagePlatform,
       report.executableSha256,
     )
@@ -368,12 +482,17 @@ export const observeReplayExecution = (
         return hash.digest('hex')
       })
     const arrivalsFileHash = yield* hashFile(yield* copy('/evidence/arrivals.ndjson.gz', 'arrivals.ndjson.gz'))
+    const equityExecutionTapeFileHash =
+      expectedTapeHash === undefined
+        ? undefined
+        : yield* hashFile(yield* copy('/evidence/equity-execution-tape.ndjson.gz', 'equity-execution-tape.ndjson.gz'))
     const passLogFileHash = yield* hashFile(yield* copy(`/result/run/${report.passLog.file}`, report.passLog.file))
     const after = yield* inspect()
     if (
       (yield* Effect.fromResult(canonicalHashV1Result(before))) !==
         (yield* Effect.fromResult(canonicalHashV1Result(after))) ||
-      arrivalsFileHash !== input.source.dataSha256 ||
+      arrivalsFileHash !== expectedArrivalsHash ||
+      (expectedTapeHash !== undefined && equityExecutionTapeFileHash !== expectedTapeHash) ||
       passLogFileHash !== report.passLog.sha256
     )
       return yield* new SystemAssessmentError({
@@ -386,7 +505,8 @@ export const observeReplayExecution = (
         containerId: request.containerId,
         captureFileHash: sha256(captureBytes),
         capturedAt,
-        policy: wire.policy,
+        policy: containerPolicy,
+        usesEquityExecutionTape: expectedTapeHash !== undefined,
       }),
     )
     const numbers = yield* Schema.decodeUnknownEffect(
@@ -424,10 +544,11 @@ export const observeReplayExecution = (
       capturedAt,
       startedAt: after.State.StartedAt,
       finishedAt: after.State.FinishedAt,
-      runId: prepared.runId,
+      runId: expectedRunId,
       inputFileHash: sha256(inputBytes),
       captureFileHash: sha256(captureBytes),
       arrivalsFileHash,
+      ...(equityExecutionTapeFileHash === undefined ? {} : { equityExecutionTapeFileHash }),
       reportFileHash: sha256(reportBytes),
       reportHash: report.reportHash,
       passLogFileHash,
@@ -441,6 +562,17 @@ export const observeReplayExecution = (
     Effect.timeout('10 minutes'),
     Effect.mapError((cause) => new SystemAssessmentError({ message: 'Replay execution capture failed', cause })),
   )
+
+export const observeReplayExecution = (
+  request: typeof CaptureReplayExecutionSchema.Type,
+  registration: SystemRegistration,
+  cut: SystemSourceCut,
+) => observeReplayExecutionTarget(request, { _tag: 'Latency', registration, cut })
+
+export const observeSizingReplayExecution = (
+  request: typeof CaptureReplayExecutionSchema.Type,
+  sizing: SizingReplayObservationTarget,
+) => observeReplayExecutionTarget(request, { _tag: 'Sizing', sizing })
 
 export const captureReplayExecution = (
   request: typeof CaptureReplayExecutionSchema.Type,

@@ -23,7 +23,11 @@ import { normalizeMarketCalendarResult, normalizeRetainedAssetResult } from '../
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { EmbeddedBuildMetadataSchema, embeddedBuildMetadata } from '../build'
 import { BrokerAccess, ExecutionStrategyIdentitySchema, noCapitalAuthority } from '../execution/authority'
-import { resolveExecutionRiskPolicy } from '../execution/risk-policy'
+import { resolveExecutionRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
+import { researchCapitalGrantGenerationFromRow } from '../db/execution-store/authority-shared'
+import { decodeAuthorityGenerationRows } from '../db/execution-store/rows'
+import { readSystemDecisionAdmissions, readSystemMutationEvidence } from '../system-assessment/capture-queries'
+import { readSystemProtectionIntents } from '../system-assessment/execution-capture'
 import { causeSummary } from '../broker/alpaca-mutations/model'
 import { makeRuntimeProvenanceResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
@@ -689,14 +693,29 @@ export const reproduceRegisteredJevBacktest = (
   registeredProtocol: JevProtocol,
 ) =>
   prepareReplayInput(input, sourceReceipt, registeredProtocol).pipe(
-    Result.map(({ input, runId, protocol, assets, equityExecutionTapeScope, reportingWindows }) => ({
-      input,
-      runId,
-      protocol,
-      assets,
-      equityExecutionTapeScope,
-      reportingWindows,
-    })),
+    Result.map(
+      ({
+        input,
+        runId,
+        protocol,
+        assets,
+        identity,
+        openingRisk,
+        policyIdentity,
+        equityExecutionTapeScope,
+        reportingWindows,
+      }) => ({
+        input,
+        runId,
+        protocol,
+        assets,
+        identity,
+        openingRisk,
+        policyIdentity,
+        equityExecutionTapeScope,
+        reportingWindows,
+      }),
+    ),
   )
 
 export const backtestBrokerEvidenceConfig = (prepared: BacktestBrokerInput) =>
@@ -1198,6 +1217,41 @@ export const runBacktest = (
       const closingDecisions = yield* Effect.forEach(closingRows, ({ document }) =>
         Effect.fromResult(decodeExecutionCycleClosureResult(document)),
       )
+      const generationRows = yield* sql<Record<string, unknown>>`
+        SELECT
+          generation_hash, activation_schema_version, previous_generation_hash, maximum,
+          authority_version::text AS authority_version,
+          broker_identity_schema_version, broker_identity_hash, broker_provider, broker_environment,
+          qualification_run_id,
+          qualification_lock_id, qualification_result_hash, protocol_hash,
+          qualification_execution_policy_hash, qualification_source_revision,
+          qualification_image_repository, qualification_image_digest,
+          activation_source_revision, activation_image_repository, activation_image_digest,
+          strategy_name, strategy_behavior_hash, strategy_parameter_hash,
+          strategy_parameter_schema_version, account_id, risk_policy_hash, proof_plan_hash,
+          reconciliation_id, reconciliation_content_hash, research_plan_hash, strategy_protocol_hash, activated_at
+        FROM authority_generations
+        WHERE account_id = ${broker.accountId} AND maximum = 'PAPER'
+        ORDER BY authority_version ASC, generation_hash ASC
+      `.pipe(Effect.flatMap(decodeAuthorityGenerationRows))
+      const authorityGenerations = yield* Effect.forEach(generationRows, researchCapitalGrantGenerationFromRow)
+      const riskPolicy = yield* Effect.fromResult(
+        strategyExecutionRiskPolicy(
+          prepared.identity.accountId,
+          prepared.strategy,
+          prepared.identity.environment,
+          prepared.openingRisk?.riskPolicyHash,
+        ),
+      )
+      const admissionClockRows = yield* Schema.decodeUnknownEffect(
+        Schema.Array(Schema.Struct({ asOf: UtcInstantSchema })),
+      )(
+        yield* sql`SELECT to_char((date_trunc('milliseconds', clock_timestamp()) + interval '1 millisecond') AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "asOf"`,
+      )
+      const admissionAsOf = admissionClockRows[0]?.asOf
+      if (admissionAsOf === undefined)
+        return yield* new ReplayBrokerFailure({ message: 'Replay database admission clock is unavailable' })
       // Preserve PostgreSQL numeric text, including 128-bit TigerBeetle IDs, without binary64 conversion.
       const accountingTransactions = yield* sql<{ json: string }>`
       SELECT row_to_json(txn)::text AS json FROM accounting_transactions AS txn
@@ -1329,6 +1383,35 @@ export const runBacktest = (
               schemaVersion: 'bayn.backtest-report.v13' as const,
               brokerState: summarizeReplayBrokerState(brokerState),
             }
+      const simulatedAsOf =
+        brokerEvidence.schemaVersion === 'bayn.backtest-report.v13'
+          ? utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
+          : brokerEvidence.brokerCheckpoint.observedAt
+      const protectionIntents = (yield* Effect.forEach(authorityGenerations, (generation) =>
+        readSystemProtectionIntents(
+          {
+            accountId: broker.accountId,
+            generationHash: generation.generationHash,
+            firstSession: '1970-01-01',
+            lastSession: '9999-12-31',
+            asOf: simulatedAsOf,
+          },
+          riskPolicy.maxBrokerStateAgeMs,
+        ),
+      )).flat()
+      const mutations = (yield* Effect.forEach(authorityGenerations, (generation) =>
+        readSystemMutationEvidence(broker.accountId, generation.generationHash, brokerState.createdAt),
+      )).flat()
+      const decisionAdmissions = (yield* Effect.forEach(authorityGenerations, (generation) =>
+        readSystemDecisionAdmissions({
+          accountId: broker.accountId,
+          generationHash: generation.generationHash,
+          openAt: brokerState.createdAt,
+          firstSession: '1970-01-01',
+          lastSession: '9999-12-31',
+          asOf: admissionAsOf,
+        }),
+      )).flat()
       const report = {
         ...brokerEvidence,
         latencyStress:
@@ -1387,8 +1470,12 @@ export const runBacktest = (
         momentumObservations,
         ...(prepared.input.schemaVersion !== 'bayn.backtest.v11' ? { alphaObservations, alphaBaselineGaps } : {}),
         durableCounts: rows[0],
+        authorityGenerations,
         decisions,
         closingDecisions,
+        protectionIntents,
+        mutations,
+        decisionAdmissions,
         accountingEvidence: {
           encoding: 'postgres-json-text-preserving-numeric-precision',
           transactions: accountingTransactions.map(({ json }) => json),

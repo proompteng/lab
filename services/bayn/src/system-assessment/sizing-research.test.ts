@@ -7,8 +7,35 @@ import { TestClock } from 'effect/testing'
 
 import { OrderStatus, TradeActivityType } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
-import { IntentState, OrderSide, OrderType, TimeInForce, type Intent } from '../execution/contracts'
+import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
+import { MutationOperation } from '../broker/alpaca-mutations/model'
+import { BrokerEnvironment } from '../broker/identity'
+import { CycleState } from '../cycle/model'
+import { makeInitialCycle } from '../cycle/store/decisions'
+import {
+  AccountStatus,
+  Authority,
+  IntentState,
+  KillState,
+  OrderSide,
+  OrderType,
+  ReconciliationStatus,
+  TimeInForce,
+  intentPlanSchemaVersion,
+  makeResearchCapitalGrantGenerationResult,
+  type Intent,
+} from '../execution/contracts'
+import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
+import { makeExecutionIntentFromDecodedPlan } from '../execution/intents/domain'
+import { legacyAuthorityGenerationV3SchemaVersion, legacyExecutionAuthorityToken } from '../execution/legacy-wire'
+import { makeEventResult, mutationIdResult } from '../execution/mutations/decisions'
+import { MutationEventType } from '../execution/mutations/model'
+import { cashSpotLimitTimeInForce } from '../execution/order-terms'
+import { entryBracketProtection } from '../execution/position-protection'
+import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import { bindCycleExecutionSession } from '../execution-session'
 import { canonicalHashV1Result, sha256 } from '../hash'
+import { instrumentMarket } from '../instruments'
 import {
   BacktestInputV13Schema,
   backtestBrokerEvidenceConfig,
@@ -27,20 +54,53 @@ import { replayFeeActivity } from '../intraday-replay/broker-fees'
 import { controlBindingFixture } from '../intraday-replay/control-binding.test-support'
 import { type EquityExecutionTape, readEquityExecutionTape } from '../intraday-replay/equity-execution-tape'
 import { equityExecutionTapeFixture } from '../intraday-replay/equity-execution-tape.test-support'
+import { ReplayInferenceCallSchema, type ReplayInferenceCall } from '../intraday-replay/inference-timing'
 import { applyReplayFill, createReplayLedger } from '../intraday-replay/ledger'
+import { makeReplayResearchMandate } from '../intraday-replay/runtime'
 import { JevResearchPolicy } from '../jev/acceptance'
+import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus } from '../jev/batch'
+import { makeNativeChartEvidence } from '../jev/chart-evidence'
+import { prepareJevRequest } from '../jev/contract'
+import { decideJevEntry } from '../jev/decision'
 import { makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { jevInstructions } from '../jev/instructions'
 import { currentEquityMarketProfile } from '../jev/markets'
+import {
+  nativeJevBatchResult,
+  nativeJevCycleDraft,
+  nativeJevMarketInputs,
+  withObservedEntryBars,
+} from '../jev/native.test-support'
+import { makeJevObservation } from '../jev/observation'
+import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
 import { defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
+import { compileJevEntry } from '../jev/runtime'
+import { makeInitialChartStageRequest } from '../jev/staged-chart-questions'
+import { makeJevTradingSignalBatch } from '../jev/trading-signals'
+import { IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../market-data/intraday/model'
+import { createHistoricalMarketCursor } from '../market-data/streaming/historical'
+import { constructSimulatedSnapshot } from '../market-data/streaming/snapshot'
 import { OperatingCostCategory, OperatingCostCoverage } from '../operating-costs'
+import { BrokerMode, StateSchema, evaluate } from '../risk'
 import { strictParseOptions } from '../schemas'
+import { constructExecutionDecision } from '../shadow-decision'
+import { decodeRegisteredJevExecutionDecisionDocument } from '../shadow-decision-contract'
+import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import {
+  intradaySnapshotReferencePricesSchemaVersion,
+  planTargets,
+  quoteBoundTargetPlannerInputSchemaVersion,
+  type QuoteBoundTargetPlannerInput,
+} from '../target-planner/index'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
-import { streamingFixture } from '../testing/streaming-market-fixture'
+import { streamingFixture, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { qualificationCalendar } from './calendar'
 import { costAttributionRule } from './cost-attribution'
 import { validateProspectiveSystemRegistration } from './policy'
-import { assessSizingResearch as assess } from './sizing-research'
+import { replayExecutionAssumptions, ReplayExecutionReceiptSchema, sizingReplayImagePolicy } from './replay-execution'
+import { ReplayImagePlatform } from './replay-image-platform'
+import { assessSizingResearch as assess, type SizingPolicy } from './sizing-research'
 import { makeResearchStrategyBinding, ResearchStrategyEngine } from './strategy-binding'
 
 const { Candidate, Incumbent } = JevResearchPolicy
@@ -56,6 +116,7 @@ const fixture = (
     maximumGrossWeight: 0.15,
     maximumSymbolWeight: 0.15,
   },
+  supportBoundMicros = '5000000',
 ) => {
   const original = controlBindingFixture()
   const template = original.plan.controlTemplate.backtest
@@ -173,14 +234,61 @@ const fixture = (
         ? prepareBacktest(backtest, original.receipt)
         : reproduceRegisteredJevBacktest(backtest, original.receipt, selected.strategyBinding.parameters),
     )
+    if (prepared.openingRisk === undefined) throw new Error('Expected retained opening risk in fixture')
+    const mandate = Result.getOrThrow(
+      makeReplayResearchMandate({
+        runId: prepared.runId,
+        activation: backtest.build,
+        strategy: {
+          ...prepared.policyIdentity.strategy,
+          protocolHash: selected.strategyBinding.protocolHash,
+        },
+        broker: {
+          accountId: prepared.identity.accountId,
+          identityHash: prepared.identity.identityHash,
+        },
+        riskPolicyHash: prepared.openingRisk.riskPolicyHash,
+      }),
+    )
+    const authorityGeneration = Result.getOrThrow(
+      makeResearchCapitalGrantGenerationResult({
+        ...mandate.proof,
+        schemaVersion: legacyAuthorityGenerationV3SchemaVersion,
+        maximum: Authority.Execution,
+        previousGenerationHash: mandate.sourceGenerationHash,
+        reconciliationId: hash({ replayActivationReconciliation: prepared.runId }),
+        reconciliationContentHash: hash({ replayActivationContent: prepared.runId }),
+      }),
+    )
     const brokerConfig: ReplayBrokerEvidenceConfig = {
       ...Result.getOrThrow(backtestBrokerEvidenceConfig(prepared)),
       ...(executionTape === undefined ? {} : { equityExecutionTape: executionTape.tape }),
     }
-    return { selected, backtest, prepared, brokerConfig }
+    return { selected, backtest, prepared, mandate, authorityGeneration, brokerConfig }
   }
-  const report = (policy: (typeof policies)[number], customCheckpoint?: ReplayBrokerCheckpoint) => {
-    const { selected, backtest, prepared, brokerConfig } = reportConfig(policy)
+  const report = (
+    policy: (typeof policies)[number],
+    customCheckpoint?: ReplayBrokerCheckpoint,
+    overrides?: {
+      readonly batches?: readonly { readonly plan: unknown; readonly result: unknown }[]
+      readonly inferenceCalls?: readonly ReplayInferenceCall[]
+      readonly authorityGenerations?: readonly unknown[]
+      readonly decisions?: readonly unknown[]
+      readonly closingDecisions?: readonly unknown[]
+      readonly protectionIntents?: readonly unknown[]
+      readonly mutations?: readonly unknown[]
+      readonly decisionAdmissions?: readonly unknown[]
+      readonly executableSha256?: string
+      readonly passLog?: {
+        readonly file: 'passes.ndjson.gz'
+        readonly encoding: 'gzip-members-json-lines-order-execution-deltas-v1'
+        readonly sha256: string
+        readonly records: number
+      }
+      readonly sourceAndStrategyVerification?: 'configured' | 'embedded'
+    },
+  ) => {
+    const { selected, backtest, prepared, authorityGeneration, brokerConfig } = reportConfig(policy)
     const comparisonInput = backtestComparisonInput(prepared.input)
     const { runId } = prepared
     const brokerCheckpoint =
@@ -206,6 +314,8 @@ const fixture = (
           interval.endAt,
         ),
       )
+    const inferenceCalls = overrides?.inferenceCalls ?? []
+    const retained = prepared.input.inference.mode === 'retained-responses'
     return {
       schemaVersion: 'bayn.backtest-report.v11',
       evidenceMode: 'simulated-production-execution',
@@ -221,13 +331,26 @@ const fixture = (
         declaredImageDigest: backtest.build.imageDigest,
         imageDigestVerification: 'unverified-input',
         executableStrategy: selected.strategyBinding.strategy,
-        sourceAndStrategyVerification: 'configured',
+        sourceAndStrategyVerification: overrides?.sourceAndStrategyVerification ?? 'configured',
       },
       brokerState: brokerCheckpoint.state,
       brokerCheckpoint,
       jevInstructions: { document: jevInstructions, contentHash: jevInstructionsHash },
-      batches: [],
-      inference: { definition: prepared.input.inference, calls: [], providerDispatchCount: 0, retainedCallCount: 0 },
+      batches: overrides?.batches ?? [],
+      authorityGenerations: overrides?.authorityGenerations ?? [authorityGeneration],
+      decisions: overrides?.decisions ?? [],
+      closingDecisions: overrides?.closingDecisions ?? [],
+      protectionIntents: overrides?.protectionIntents ?? [],
+      mutations: overrides?.mutations ?? [],
+      decisionAdmissions: overrides?.decisionAdmissions ?? [],
+      ...(overrides?.executableSha256 === undefined ? {} : { executableSha256: overrides.executableSha256 }),
+      ...(overrides?.passLog === undefined ? {} : { passLog: overrides.passLog }),
+      inference: {
+        definition: prepared.input.inference,
+        calls: inferenceCalls,
+        providerDispatchCount: retained ? 0 : inferenceCalls.length,
+        retainedCallCount: retained ? inferenceCalls.length : 0,
+      },
       sessions: prepared.reportingWindows.map(({ date }) => ({
         sessionDate: date,
         completion: 'COMPLETE',
@@ -241,7 +364,7 @@ const fixture = (
     costs: {
       allocationRuleHash: hash(costAttributionRule),
       asOf,
-      inferenceCalls: [],
+      inferenceCalls: [] as readonly ReplayInferenceCall[],
       inferenceTariff: inferenceRateCard,
       sessions: sessions.map(({ sessionDate }) => ({
         schemaVersion: 'bayn.operating-cost-evidence.v1',
@@ -285,8 +408,8 @@ const fixture = (
         meanModel: 'DETERMINISTIC_CONDITIONAL_SESSION_MEANS',
         supports: policies.map((policy) => ({
           policy,
-          lowerMicros: '-5000000',
-          upperMicros: '5000000',
+          lowerMicros: `-${supportBoundMicros}`,
+          upperMicros: supportBoundMicros,
           sourceHash: supportHash,
           assumption: 'Synthetic test support, fixed before observation.',
         })),
@@ -301,7 +424,7 @@ const fixture = (
       [SizeOnly]: evidenceFor(SizeOnly),
     },
   }
-  return { payload, artifacts, report, reportConfig, retainReport, arm }
+  return { payload, artifacts, report, reportConfig, retainReport, arm, rawCalendar, original, asOf }
 }
 
 test('the compiled native CLI assesses three registered Jev identities with full costs and one confidence family', async () => {
@@ -572,7 +695,486 @@ test('a late plan, incomplete costs and out-of-support results cannot produce re
   ).toMatchObject({ failure: { message: 'STATISTICAL_SUPPORT_VIOLATED:SIZE_ONLY_JEV' } })
 })
 
-test('size-only qualification enforces equity execution tape fill provenance and causality through the CLI', async () => {
+const buildNativeJevBracketExecution = async (
+  setup: ReturnType<typeof fixture>,
+  policy: SizingPolicy,
+  tape: EquityExecutionTape,
+  profitTapeIndex: number,
+  options: { readonly useUnmodifiedConstructor?: boolean } = {},
+) => {
+  const { selected, backtest, prepared, authorityGeneration, brokerConfig } = setup.reportConfig(policy)
+  if (selected.strategyBinding.engine !== ResearchStrategyEngine.Jev || prepared.openingRisk === undefined)
+    throw new Error('Expected a Jev arm with opening risk')
+  const protocol = selected.strategyBinding.parameters
+  const accountId = prepared.identity.accountId
+  const authorityGenerationHash = authorityGeneration.generationHash
+  const firstDay = setup.rawCalendar[0]
+  if (firstDay === undefined) throw new Error('Missing first session day in calendar fixture')
+  const dayCalendar = Result.getOrThrow(
+    normalizeMarketCalendarResult([firstDay], { start: firstDay.date, end: firstDay.date }),
+  )
+  const observedAt = '2026-09-04T14:30:02.000Z'
+  const { query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, protocol, dayCalendar)
+  const rawMarket = withObservedEntryBars(
+    makeIntradayMomentumTestSnapshot(protocol, query, { AAPL: 0.02, AMZN: 0.01 }),
+    protocol,
+  )
+  const simulatedSource = {
+    runId: prepared.runId,
+    sourceManifestHash: hash(backtest.source),
+    deliveryModel: backtest.source.deliveryModel,
+    marketSources: backtest.source.marketSources,
+  }
+  const makeSimulatedSnapshot = (snapshotQuery: IntradaySnapshotQuery) => {
+    const built = streamingFixtureFromRaw(rawMarket, snapshotQuery)
+    const baseCursor = Result.getOrThrow(
+      createHistoricalMarketCursor(prepared.runId, backtest.source.marketSources, undefined, simulatedSource),
+    )
+    const cursor = {
+      ...baseCursor,
+      projection: {
+        ...built.cut.projection,
+        epoch: `historical-${prepared.runId}`,
+        availabilityMode: 'simulated' as const,
+      },
+      processedRecords: built.cut.consumerSequence,
+    }
+    return Result.getOrThrow(constructSimulatedSnapshot(cursor, simulatedSource, built.query))
+  }
+  const decisionSnapshot = makeSimulatedSnapshot(query)
+  const material = {
+    account: {
+      schemaVersion: 'bayn.paper-account-snapshot.v2' as const,
+      cryptoFeeTier: null,
+      accountId,
+      status: AccountStatus.Active,
+      currency: 'USD' as const,
+      cashMicros: backtest.openingCashMicros,
+      equityMicros: backtest.openingCashMicros,
+      buyingPowerMicros: backtest.openingCashMicros,
+      observedAt,
+    },
+    positions: [],
+    positionsObservedAt: observedAt,
+    orders: [],
+    ordersObservedAt: observedAt,
+    accountingHash: hash({ accounting: prepared.runId, at: observedAt }),
+  }
+  const stateHash = Result.getOrThrow(reconciledStateHash(material))
+  const brokerState = {
+    ...material,
+    unknownOrderCount: 0,
+    reconciliation: {
+      schemaVersion: 'bayn.paper-reconciliation.v1' as const,
+      reconciliationId: hash({ reconciliation: prepared.runId, at: observedAt }),
+      accountId,
+      expectedHash: stateHash,
+      observedHash: stateHash,
+      contentHash: hash(material),
+      status: ReconciliationStatus.Exact,
+      discrepancies: [],
+      reconciledAt: observedAt,
+    },
+  }
+  const portfolio = Result.getOrThrow(decodeJevPortfolio({ purpose: JevPurpose.Entry, brokerState }))
+  const draft = nativeJevCycleDraft(protocol, decisionSnapshot.manifest.calendar, accountId, hash({ cycle: policy }))
+  const observation = Result.getOrThrow(
+    makeJevObservation({
+      cycleId: draft.identity.cycleId,
+      authorityGenerationHash,
+      protocol,
+      portfolio,
+      snapshot: decisionSnapshot,
+    }),
+  )
+  const decidedAt = new Date(Date.parse(observedAt) + 100).toISOString()
+  const batchPlan = Result.getOrThrow(
+    makeJevTradingSignalBatch({
+      observation: observation.payload,
+      expiresAt: new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString(),
+      planVersion: JevBatchPlanVersion.V8,
+    }),
+  )
+  const batchResult = nativeJevBatchResult(batchPlan, decidedAt, (symbol) => symbol === 'AAPL', 0.9)
+  const inferenceCalls: ReplayInferenceCall[] = []
+  for (const candidate of batchResult.candidates) {
+    if (candidate.status !== JevCandidateResultStatus.Resolved) continue
+    const planned = batchPlan.candidates.find(
+      (entry) => entry.status === JevCandidatePlanStatus.Requested && entry.symbol === candidate.symbol,
+    )
+    if (planned === undefined || planned.status !== JevCandidatePlanStatus.Requested) continue
+    if (candidate.receipt === null || candidate.receipt.outcome.status !== 'COMPLETED') continue
+    const { handoff, jev } = candidate.receipt.outcome.completion
+    if (handoff.disposition.status !== 'SOURCE_INFEASIBLE' && handoff.disposition.status !== 'VISUAL_FAILED') {
+      const chart = Result.getOrThrow(makeNativeChartEvidence(planned.request.request.chartSource))
+      const rawChartRequest = Result.getOrThrow(
+        makeInitialChartStageRequest({
+          chart,
+          protocol: planned.request.request.protocol,
+          funding: planned.request.request.funding,
+        }),
+      )
+      const chartRequest = Result.getOrThrow(prepareJevRequest(rawChartRequest.request))
+      inferenceCalls.push(
+        Schema.decodeUnknownSync(
+          ReplayInferenceCallSchema,
+          strictParseOptions,
+        )({
+          schemaVersion: 'bayn.replay-inference-call.v4',
+          stage: 'CHART',
+          budgetMs: 10_000,
+          request: chartRequest.request,
+          requestHash: chartRequest.requestHash,
+          simulatedStartedAt: decidedAt,
+          providerStartedAt: decidedAt,
+          providerCompletedAt: decidedAt,
+          outcome: { status: 'RECEIVED', inference: handoff.disposition.visual },
+        }),
+      )
+    }
+    if (handoff.disposition.status === 'READY' && jev.status === 'RECEIVED') {
+      const jevRequest = Result.getOrThrow(prepareJevRequest(handoff.disposition.jevRequest))
+      inferenceCalls.push({
+        schemaVersion: 'bayn.replay-inference-call.v4',
+        stage: 'JEV',
+        budgetMs: 10_000,
+        request: jevRequest.request,
+        requestHash: jevRequest.requestHash,
+        simulatedStartedAt: decidedAt,
+        providerStartedAt: decidedAt,
+        providerCompletedAt: decidedAt,
+        outcome: { status: 'RECEIVED', inference: jev.inference },
+      })
+    }
+  }
+  const decisionTarget = Result.getOrThrow(
+    decideJevEntry({ observation: observation.payload, batchPlan, batchResult, decidedAt }),
+  )
+  const { candidateEvidencePolicy: _candidates, candidateSymbols: _symbols, ...baseQuery } = query
+  const pricingSnapshot = makeSimulatedSnapshot({
+    ...baseQuery,
+    observedAt: decisionTarget.decidedAt,
+    symbols: decisionTarget.selectedSymbols,
+    purpose: IntradaySnapshotPurpose.EntryPricing,
+  })
+  const compiled = Result.getOrThrow(compileJevEntry(decisionTarget, decisionSnapshot, pricingSnapshot))
+  const cycle = { ...makeInitialCycle(draft, observedAt), state: CycleState.Active }
+  const riskPolicy = Result.getOrThrow(makeExecutionRiskPolicy(accountId, protocol.universe, BrokerEnvironment.Sandbox))
+  const market = compiled.executionMarketData
+  const prices = {
+    schemaVersion: intradaySnapshotReferencePricesSchemaVersion,
+    signalDate: decisionSnapshot.manifest.sessionDate,
+    observedAt: market.observedAt,
+    snapshotId: market.snapshotId,
+    snapshotContentHash: market.contentHash,
+    priceReference: 'verified-adverse-quote-boundary' as const,
+    priceMicros: compiled.priceMicros,
+    bidPriceMicros: compiled.bidPriceMicros,
+    askPriceMicros: compiled.askPriceMicros,
+  }
+  const plannerInput: QuoteBoundTargetPlannerInput = {
+    schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
+    strategyName: 'jev',
+    cycleId: cycle.identity.cycleId,
+    decisionHash: hash(decisionTarget),
+    policyHash: hash(riskPolicy),
+    accountId,
+    signalDate: decisionSnapshot.manifest.sessionDate,
+    targetWeights: compiled.planningTargetWeights,
+    referencePrices: { ...prices, contentHash: hash(prices) },
+    brokerState,
+    precision: { ...protocol.executionModel.precision, quantityIncrementAtoms: '1' },
+    allocationCapitalMicros: backtest.openingCashMicros,
+    executionTerms: {
+      orderType: OrderType.Limit,
+      timeInForce: cashSpotLimitTimeInForce(instrumentMarket(decisionTarget.selectedSymbols[0] ?? 'AAPL')),
+      priceReference: 'verified-adverse-quote-boundary' as const,
+      snapshotId: market.snapshotId,
+      snapshotContentHash: market.contentHash,
+      maximumBuyQuantityAtoms: compiled.maximumBuyQuantityAtoms,
+      maximumSellQuantityAtoms: compiled.maximumSellQuantityAtoms,
+    },
+    maximumInputAgeMs: riskPolicy.maxMarketDataAgeMs,
+    submissionCutoffAt: cycle.window.submissionCutoffAt,
+    observedAt: decidedAt,
+  }
+  const targetPlan = Result.getOrThrow(planTargets(plannerInput))
+  const executionSession = Result.getOrThrow(
+    bindCycleExecutionSession({
+      cycle,
+      executionSessionDate: decisionSnapshot.manifest.sessionDate,
+      planningBrokerState: {
+        observedAt: brokerState.account.observedAt,
+        contentHash: brokerState.reconciliation.observedHash,
+      },
+      calendar: decisionSnapshot.manifest.calendar,
+      executionModel: protocol.executionModel,
+    }),
+  )
+  const riskContext = {
+    authority: {
+      schemaVersion: 'bayn.paper-authority.v1' as const,
+      generationHash: authorityGenerationHash,
+      maximum: Authority.Execution,
+      effective: Authority.Execution,
+      kill: KillState.Clear,
+      version: 1,
+      updatedAt: decidedAt,
+    },
+    authorityObservedAt: decidedAt,
+    unknownMutationCount: 0,
+    dailyTradedNotionalMicros: '0',
+    dayStartEquityMicros: backtest.openingCashMicros,
+    peakEquityMicros: prepared.openingRisk.peakEquityMicros,
+  }
+  const riskInputs = targetPlan.intentTargets.map((target) => {
+    const planned = targetPlan.targets.find((item) => item.symbol === target.symbol)
+    if (planned === undefined) throw new Error('Missing planned target')
+    const pricing = Result.getOrThrow(
+      deriveExecutionIntentPricing({
+        ...target,
+        quantityAtoms: BigInt(target.quantityAtoms),
+        referencePriceMicros: BigInt(planned.referencePriceMicros),
+        limitSlippageBps: 0n,
+      }),
+    )
+    const state = Schema.decodeUnknownSync(StateSchema)({
+      schemaVersion: 'bayn.paper-risk-state.v2',
+      brokerMode: BrokerMode.Execution,
+      ...brokerState,
+      ...riskContext,
+      marketDataSymbol: target.symbol,
+      marketDataHash: market.contentHash,
+      executionMarketDataHash: market.contentHash,
+      referencePriceMicros: planned.referencePriceMicros,
+      expectedExecutionPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
+      marketDataObservedAt: market.observedAt,
+      entryQuote: compiled.entryQuotes[target.symbol],
+      executionSession,
+      reservedBuyingPowerMicros: '0',
+      evaluatedAt: decidedAt,
+    })
+    return {
+      symbol: target.symbol,
+      notionalLimitMicros: pricing.notionalLimitMicros.toString(),
+      limitPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
+      state,
+    }
+  })
+
+  let decisionDocument
+  if (options.useUnmodifiedConstructor) {
+    decisionDocument = await Effect.runPromise(
+      constructExecutionDecision({
+        cycle,
+        snapshot: {
+          snapshotId: decisionSnapshot.manifest.snapshotId,
+          contentHash: decisionSnapshot.manifest.contentHash,
+          finalizedAt: decisionSnapshot.manifest.observedAt,
+        },
+        compiledDecision: decisionTarget,
+        ...(compiled.decisionMarketData === undefined ? {} : { decisionMarketData: compiled.decisionMarketData }),
+        ...(compiled.executionMarketDataRows === undefined
+          ? {}
+          : { executionMarketDataRows: compiled.executionMarketDataRows }),
+        executionMarketData: market,
+        plannerInput,
+        targetPlan,
+        policy: riskPolicy,
+        riskInputs,
+        authorityGenerationHash,
+        executionSession,
+        riskContext,
+      }),
+    )
+  } else {
+    const deltaRisk = targetPlan.intentTargets.map((targetIntent, index) => {
+      const provided = riskInputs[index]
+      if (provided === undefined) throw new Error('Missing risk input')
+      const protection = entryBracketProtection(
+        targetIntent.symbol,
+        targetIntent.quantityAtoms,
+        targetIntent.createdAt,
+        decisionTarget.exitPolicy.plans[targetIntent.symbol],
+      )
+      const intent = Result.getOrThrow(
+        makeExecutionIntentFromDecodedPlan(
+          {
+            schemaVersion: intentPlanSchemaVersion,
+            ...targetIntent,
+            notionalLimitMicros: provided.notionalLimitMicros,
+            limitPriceMicros: provided.limitPriceMicros,
+            ...(protection === undefined ? {} : { protection }),
+          },
+          authorityGenerationHash,
+        ),
+      )
+      const evaluation = Result.getOrThrow(
+        evaluate({
+          intent,
+          state: provided.state,
+          policy: riskPolicy,
+          proposedPositions: [],
+        }),
+      )
+      return {
+        notionalLimitMicros: provided.notionalLimitMicros,
+        limitPriceMicros: provided.limitPriceMicros,
+        ...(protection === undefined ? {} : { protection }),
+        facts: { state: provided.state, proposedPositions: [] },
+        evaluation,
+      }
+    })
+    const { brokerState: _brokerState, ...plannerFacts } = plannerInput
+    const documentMaterial = {
+      schemaVersion: 'bayn.paper-cycle-decision.v2' as const,
+      mode: legacyExecutionAuthorityToken,
+      dispatchable: true,
+      bindings: {
+        strategyName: 'jev',
+        cycleId: cycle.identity.cycleId,
+        qualificationRunId: cycle.identity.qualificationRunId,
+        strategyProtocolHash: selected.strategyBinding.protocolHash,
+        snapshotId: decisionSnapshot.manifest.snapshotId,
+        snapshotContentHash: decisionSnapshot.manifest.contentHash,
+        snapshotFinalizedAt: decisionSnapshot.manifest.observedAt,
+        strategyDecisionHash: hash(decisionTarget),
+        policyHash: hash(riskPolicy),
+        accountId,
+        planningBrokerStateHash: stateHash,
+        reconciliationId: brokerState.reconciliation.reconciliationId,
+        reconciliationHash: brokerState.reconciliation.contentHash,
+        authorityGenerationHash,
+        riskContext,
+        ...(compiled.decisionMarketData === undefined ? {} : { decisionMarketData: compiled.decisionMarketData }),
+        executionMarketData: market,
+      },
+      executionSession,
+      strategyDecision: decisionTarget,
+      ...(compiled.executionMarketDataRows === undefined
+        ? {}
+        : { executionMarketDataRows: compiled.executionMarketDataRows }),
+      plannerInput: plannerFacts,
+      riskPolicy,
+      targetPlan,
+      deltaRisk,
+      orderedIntentIds: deltaRisk.map((risk) => risk.evaluation.input.intentId),
+      submissionCutoffAt: cycle.window.submissionCutoffAt,
+      expiresAt: cycle.window.submissionCutoffAt,
+      createdAt: decidedAt,
+    }
+    decisionDocument = Result.getOrThrow(
+      decodeRegisteredJevExecutionDecisionDocument(
+        { ...documentMaterial, contentHash: hash(documentMaterial) },
+        protocol,
+      ),
+    )
+  }
+
+  const targetIntent = decisionDocument.targetPlan.intentTargets[0]
+  const deltaRisk = decisionDocument.deltaRisk[0]
+  if (targetIntent === undefined || deltaRisk === undefined) throw new Error('Expected one funded native Jev entry')
+  const baseIntent = Result.getOrThrow(
+    makeExecutionIntentFromDecodedPlan(
+      {
+        schemaVersion: intentPlanSchemaVersion,
+        ...targetIntent,
+        notionalLimitMicros: deltaRisk.notionalLimitMicros,
+        limitPriceMicros: deltaRisk.limitPriceMicros,
+        ...(deltaRisk.protection === undefined ? {} : { protection: deltaRisk.protection }),
+      },
+      authorityGenerationHash,
+    ),
+  )
+  const submitIntent: Intent = {
+    ...baseIntent,
+    riskDecisionId: deltaRisk.evaluation.decision.decisionId,
+    state: IntentState.IoStarted,
+  }
+  const requestHash = hash(Result.getOrThrow(orderRequestBody(submitIntent)))
+  const mutationId = Result.getOrThrow(mutationIdResult(submitIntent.intentId, MutationOperation.Submit))
+  const submitMs = Date.parse(decidedAt) + 50
+  const startedAt = new Date(submitMs).toISOString()
+  const startedEvent = Result.getOrThrow(
+    makeEventResult('begin-submit', {
+      mutationId,
+      intentId: submitIntent.intentId,
+      sequence: 1,
+      operation: MutationOperation.Submit,
+      eventType: MutationEventType.SubmitStarted,
+      requestHash,
+      consistencyDelayMs: 5_000,
+      occurredAt: startedAt,
+    }),
+  )
+  const admissionMaterial = {
+    eventId: startedEvent.eventId,
+    decisionId: decisionDocument.contentHash,
+    observedAt: startedAt,
+  }
+  const decisionAdmission = { ...admissionMaterial, sourceHash: hash(admissionMaterial) }
+
+  const openMs = Date.parse(backtest.interval.startAt)
+  const runResult = await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(openMs)
+      const broker = yield* makeReplayBroker({
+        ...brokerConfig,
+        quoteAt: () => Effect.fail(new ReplayBrokerFailure({ message: 'Unexpected non-tape quote read' })),
+      })
+      yield* TestClock.setTime(submitMs)
+      const pending = yield* broker.mutation.submit(submitIntent).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust(brokerConfig.assumptions.latencyMs)
+      const submitReceipt = yield* Fiber.join(pending)
+      const profitEntry = tape.entry(profitTapeIndex)
+      if (profitEntry === undefined) throw new Error('Missing profit tape entry')
+      yield* TestClock.setTime(profitEntry.atMs)
+      yield* broker.observeEquityExecution(profitTapeIndex)
+      for (const window of prepared.reportingWindows) {
+        yield* TestClock.setTime(Date.parse(window.closeAt))
+        yield* broker.valuationAt(window.closeAt)
+      }
+      return { checkpoint: yield* broker.checkpoint, submitReceipt }
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  )
+  const acceptedEvent = Result.getOrThrow(
+    makeEventResult('record-submit', {
+      mutationId,
+      intentId: submitIntent.intentId,
+      sequence: 2,
+      operation: MutationOperation.Submit,
+      eventType: MutationEventType.SubmitAccepted,
+      requestHash,
+      consistencyDelayMs: 5_000,
+      brokerOrderId: runResult.submitReceipt.order.brokerOrderId,
+      requestId: runResult.submitReceipt.evidence.requestId,
+      responseStatus: runResult.submitReceipt.evidence.status,
+      responseContentHash: runResult.submitReceipt.evidence.contentHash,
+      ...(runResult.submitReceipt.evidence.routing === undefined
+        ? {}
+        : { routing: runResult.submitReceipt.evidence.routing }),
+      occurredAt: runResult.submitReceipt.evidence.observedAt,
+    }),
+  )
+  const strategyDecisionHash = decisionDocument.bindings.strategyDecisionHash
+  const mutations = [
+    { authorityGenerationHash, strategyDecisionHash, event: startedEvent },
+    { authorityGenerationHash, strategyDecisionHash, event: acceptedEvent },
+  ]
+  return {
+    checkpoint: runResult.checkpoint,
+    authorityGeneration,
+    batch: { plan: batchPlan, result: batchResult },
+    inferenceCalls,
+    decisionDocument,
+    mutations,
+    decisionAdmissions: [decisionAdmission],
+    submitIntent,
+    brokerConfig,
+  }
+}
+
+test('standalone broker fills without native Jev decision authority fail closed, even with unrelated batches', async () => {
   const { interval } = controlBindingFixture().plan.controlTemplate.backtest
   const openMs = Date.parse(interval.startAt)
   const at = (offsetMs: number) => new Date(openMs + offsetMs).toISOString()
@@ -589,6 +1191,24 @@ test('size-only qualification enforces equity execution tape fill provenance and
     })),
     { kind: 'quote', symbol: 'AAPL', at: at(50), bid: 99.99, ask: 100, bidSize: 100, askSize: 10 },
     { kind: 'quote', symbol: 'AAPL', at: at(300), bid: 100.2, ask: 100.25, bidSize: 100, askSize: 10 },
+    {
+      kind: 'quote',
+      symbol: 'AAPL',
+      at: '2026-09-04T14:30:02.200Z',
+      bid: 101.95,
+      ask: 101.98,
+      bidSize: 1000,
+      askSize: 1000,
+    },
+    {
+      kind: 'quote',
+      symbol: 'AAPL',
+      at: '2026-09-04T14:30:02.600Z',
+      bid: 115,
+      ask: 115.05,
+      bidSize: 1000,
+      askSize: 1000,
+    },
   ])
   const tape = await Effect.runPromise(
     readEquityExecutionTape(Stream.make(executionTape.bytes), executionTape.reference, {
@@ -597,10 +1217,10 @@ test('size-only qualification enforces equity execution tape fill provenance and
       symbols,
     }),
   )
-  const { payload, artifacts, report, reportConfig, retainReport } = fixture({ ...executionTape, tape })
+  const setup = fixture({ ...executionTape, tape }, undefined, '5000000000')
+  const { payload, artifacts, report, reportConfig, retainReport } = setup
   const { prepared, brokerConfig } = reportConfig(SizeOnly)
-
-  const makeIntent = (overrides: Partial<Intent>): Intent => ({
+  const makeStandaloneIntent = (overrides: Partial<Intent>): Intent => ({
     schemaVersion: 'bayn.execution-intent.v5',
     intentId: hash({ intent: overrides.clientOrderId }),
     riskDecisionId: hash({ risk: overrides.clientOrderId }),
@@ -622,56 +1242,205 @@ test('size-only qualification enforces equity execution tape fill provenance and
     createdAt: at(0),
     ...overrides,
   })
-  const runTapeRoundTrip = () =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(openMs)
-        const broker = yield* makeReplayBroker({
-          ...brokerConfig,
-          quoteAt: () => Effect.fail(new ReplayBrokerFailure({ message: 'Unexpected non-tape quote read' })),
+  const standaloneCheckpoint = await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(openMs)
+      const broker = yield* makeReplayBroker({
+        ...brokerConfig,
+        quoteAt: () => Effect.fail(new ReplayBrokerFailure({ message: 'Unexpected non-tape quote read' })),
+      })
+      const submit = (order: Intent) =>
+        Effect.gen(function* () {
+          const pending = yield* broker.mutation.submit(order).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* TestClock.adjust(brokerConfig.assumptions.latencyMs)
+          return yield* Fiber.join(pending)
         })
-        const submit = (order: Intent) =>
-          Effect.gen(function* () {
-            const pending = yield* broker.mutation.submit(order).pipe(Effect.forkChild({ startImmediately: true }))
-            yield* TestClock.adjust(brokerConfig.assumptions.latencyMs)
-            return yield* Fiber.join(pending)
-          })
-        yield* submit(makeIntent({ clientOrderId: 'sizing-buy-1' }))
-        yield* TestClock.setTime(openMs + 300)
-        yield* submit(
-          makeIntent({
-            clientOrderId: 'sizing-sell-1',
-            side: OrderSide.Sell,
-            limitPriceMicros: '100000000',
-            notionalLimitMicros: '500000000',
-            createdAt: at(300),
-          }),
-        )
-        for (const window of prepared.reportingWindows) {
-          yield* TestClock.setTime(Date.parse(window.closeAt))
-          yield* broker.valuationAt(window.closeAt)
-        }
-        return yield* broker.checkpoint
-      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
-    )
+      yield* submit(makeStandaloneIntent({ clientOrderId: 'sizing-buy-1' }))
+      yield* TestClock.setTime(openMs + 300)
+      yield* submit(
+        makeStandaloneIntent({
+          clientOrderId: 'sizing-sell-1',
+          side: OrderSide.Sell,
+          limitPriceMicros: '100000000',
+          notionalLimitMicros: '500000000',
+          createdAt: at(300),
+        }),
+      )
+      for (const window of prepared.reportingWindows) {
+        yield* TestClock.setTime(Date.parse(window.closeAt))
+        yield* broker.valuationAt(window.closeAt)
+      }
+      return yield* broker.checkpoint
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  )
+  expect(standaloneCheckpoint.state.ledger.fills).toHaveLength(2)
 
-  const legitimateCheckpoint = await runTapeRoundTrip()
-  expect(legitimateCheckpoint.state.ledger.fills).toHaveLength(2)
-  expect(legitimateCheckpoint.state.ledger.positions).toEqual([])
+  const registrationHash = hash(payload.registration)
+  const assessAsync = (...args: Parameters<typeof assess>) => Effect.runPromise(Effect.result(assess(...args)))
+
+  // Counterexample 1: exact prior exploit (standalone submit fills with empty batches and decisions).
+  const emptyBatchExploit = {
+    ...payload,
+    evidence: {
+      ...payload.evidence,
+      [SizeOnly]: {
+        ...payload.evidence[SizeOnly],
+        reportFileHash: retainReport(report(SizeOnly, standaloneCheckpoint)),
+      },
+    },
+  }
+  expect(await assessAsync(emptyBatchExploit, registrationHash, artifacts)).toMatchObject({
+    failure: {
+      message: expect.stringContaining('broker order lacks a verified native Jev decision or protection intent'),
+    },
+  })
+
+  // Counterexample 2: adding an unrelated valid non-empty Jev batch (report.batches.length > 0) still fails closed.
+  const native = await buildNativeJevBracketExecution(setup, SizeOnly, tape, symbols.length + 3)
+  const unrelatedBatchExploit = {
+    ...payload,
+    evidence: {
+      ...payload.evidence,
+      [SizeOnly]: {
+        reportFileHash: retainReport(
+          report(SizeOnly, standaloneCheckpoint, {
+            batches: [native.batch],
+            inferenceCalls: native.inferenceCalls,
+          }),
+        ),
+        costs: { ...payload.evidence[SizeOnly].costs, inferenceCalls: native.inferenceCalls },
+      },
+    },
+  }
+  expect(await assessAsync(unrelatedBatchExploit, registrationHash, artifacts)).toMatchObject({
+    failure: {
+      message: expect.stringContaining('broker order lacks a verified native Jev decision or protection intent'),
+    },
+  })
+
+  // Compiled Node CLI also fails closed on the standalone exploit and never emits a report or confidence.
+  const directory = await mkdtemp(join(tmpdir(), 'bayn-sizing-exploit-'))
+  try {
+    await symlink(join(import.meta.dir, '../../node_modules'), join(directory, 'node_modules'), 'dir')
+    const built = await Bun.build({
+      entrypoints: [join(import.meta.dir, '../system-assessment-command.ts')],
+      target: 'node',
+      outdir: directory,
+      naming: 'assessment.mjs',
+      external: ['tigerbeetle-node', '@platformatic/kafka'],
+    })
+    if (!built.success) throw new AggregateError(built.logs, 'Native assessment CLI build failed')
+    for (const [digest, bytes] of artifacts)
+      await writeFile(join(directory, digest), bytes, { flag: 'wx', mode: 0o600 })
+    const packetPath = join(directory, 'exploit.json')
+    const packet = JSON.stringify({
+      payload: emptyBatchExploit,
+      artifacts: [...artifacts.keys()].map((sha256) => ({ sha256, path: sha256 })),
+    })
+    await writeFile(packetPath, packet, { flag: 'wx', mode: 0o600 })
+    const cli = Bun.spawnSync(
+      [
+        'node',
+        join(directory, 'assessment.mjs'),
+        '--system-assess-sizing',
+        packetPath,
+        '--registration-sha256',
+        registrationHash,
+        '--packet-sha256',
+        sha256(packet),
+      ],
+      { env: { PATH: process.env['PATH'], HOME: directory } },
+    )
+    expect(cli.exitCode).not.toBe(0)
+    expect(cli.stdout.toString()).not.toContain('bayn.jev-sizing-research-report.v1')
+    expect(cli.stderr.toString()).toContain('broker order lacks a verified native Jev decision or protection intent')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 20000)
+
+test('size-only qualification enforces native Jev order authority, equity tape provenance and adversarial rejection through the CLI', async () => {
+  const { interval } = controlBindingFixture().plan.controlTemplate.backtest
+  const openMs = Date.parse(interval.startAt)
+  const at = (offsetMs: number) => new Date(openMs + offsetMs).toISOString()
+  const { universeId, universeSymbolHash, universe: symbols } = currentEquityMarketProfile
+  const supersededAt = '2026-09-04T14:30:02.100Z'
+  const entryArrivalAt = '2026-09-04T14:30:02.200Z'
+  const profitExitAt = '2026-09-04T14:30:02.600Z'
+  const executionTape = equityExecutionTapeFixture(interval, [
+    ...symbols.map((symbol) => ({
+      kind: 'quote' as const,
+      symbol,
+      at: at(0),
+      bid: symbol === 'AAPL' ? 99 : 100,
+      ask: symbol === 'AAPL' ? 99.05 : 100.01,
+      bidSize: 1000,
+      askSize: 1000,
+    })),
+    { kind: 'quote', symbol: 'AAPL', at: supersededAt, bid: 99, ask: 99.05, bidSize: 1000, askSize: 1000 },
+    { kind: 'quote', symbol: 'AAPL', at: entryArrivalAt, bid: 101.95, ask: 101.98, bidSize: 1000, askSize: 1000 },
+    { kind: 'quote', symbol: 'AAPL', at: profitExitAt, bid: 115, ask: 115.05, bidSize: 1000, askSize: 1000 },
+  ])
+  const tape = await Effect.runPromise(
+    readEquityExecutionTape(Stream.make(executionTape.bytes), executionTape.reference, {
+      universeId,
+      universeSymbolHash,
+      symbols,
+    }),
+  )
+  const setup = fixture({ ...executionTape, tape }, undefined, '5000000000')
+  const { payload, artifacts, report, retainReport } = setup
+  const profitTapeIndex = symbols.length + 2
+
+  // Genuine producer-derived native Jev executions for both SIZE_ONLY_JEV (0.15/0.15) and INCUMBENT_JEV (0.20/0.20).
+  const sizeOnlyNative = await buildNativeJevBracketExecution(setup, SizeOnly, tape, profitTapeIndex)
+  const incumbentNative = await buildNativeJevBracketExecution(setup, Incumbent, tape, profitTapeIndex, {
+    useUnmodifiedConstructor: true,
+  })
+  expect(sizeOnlyNative.checkpoint.state.orders).toHaveLength(3)
+  expect(sizeOnlyNative.checkpoint.state.ledger.fills).toHaveLength(2)
+  expect(sizeOnlyNative.checkpoint.state.ledger.positions).toEqual([])
+  expect(BigInt(sizeOnlyNative.submitIntent.quantityAtoms)).toBeLessThan(
+    BigInt(incumbentNative.submitIntent.quantityAtoms),
+  )
+  const legitimateCheckpoint = sizeOnlyNative.checkpoint
+  const brokerConfig = sizeOnlyNative.brokerConfig
   const executionPnlMicros = (
     BigInt(legitimateCheckpoint.state.ledger.cashMicros) - BigInt(brokerConfig.openingCashMicros)
   ).toString()
 
-  const withCheckpoint = (checkpoint: ReplayBrokerCheckpoint) => {
-    const reportFileHash = retainReport(report(SizeOnly, checkpoint))
+  const buildArmEvidence = (
+    policy: SizingPolicy,
+    native: Awaited<ReturnType<typeof buildNativeJevBracketExecution>>,
+    checkpoint = native.checkpoint,
+    overrides: Parameters<typeof report>[2] = {},
+  ) => {
+    const calls = overrides?.inferenceCalls ?? native.inferenceCalls
+    const reportBody = report(policy, checkpoint, {
+      batches: [native.batch],
+      inferenceCalls: calls,
+      authorityGenerations: [native.authorityGeneration],
+      decisions: [native.decisionDocument],
+      closingDecisions: [],
+      protectionIntents: [],
+      mutations: native.mutations,
+      decisionAdmissions: native.decisionAdmissions,
+      ...overrides,
+    })
     return {
-      ...payload,
-      evidence: {
-        ...payload.evidence,
-        [SizeOnly]: { ...payload.evidence[SizeOnly], reportFileHash },
-      },
+      reportFileHash: retainReport(reportBody),
+      costs: { ...payload.evidence[policy].costs, inferenceCalls: calls },
     }
   }
+  const withSizeOnly = (checkpoint = legitimateCheckpoint, overrides: Parameters<typeof report>[2] = {}) => ({
+    ...payload,
+    evidence: {
+      ...payload.evidence,
+      [Incumbent]: buildArmEvidence(Incumbent, incumbentNative),
+      [SizeOnly]: buildArmEvidence(SizeOnly, sizeOnlyNative, checkpoint, overrides),
+    },
+  })
+
   const resignConsistent = (
     checkpoint: ReplayBrokerCheckpoint,
     edit: (state: ReplayBrokerCheckpoint['state']) => ReplayBrokerCheckpoint['state'],
@@ -748,8 +1517,8 @@ test('size-only qualification enforces equity execution tape fill provenance and
   const registrationHash = hash(payload.registration)
   const assessAsync = (...args: Parameters<typeof assess>) => Effect.runPromise(Effect.result(assess(...args)))
 
-  // Positive control: genuine tape-backed fills pass qualification with intact report shape and economics.
-  const positivePayload = withCheckpoint(legitimateCheckpoint)
+  // Positive control: genuine producer-derived native Jev bracket fills pass with reproduced economics and authority counts.
+  const positivePayload = withSizeOnly(legitimateCheckpoint)
   const positiveResult = Result.getOrThrow(await assessAsync(positivePayload, registrationHash, artifacts))
   expect(positiveResult).toMatchObject({
     schemaVersion: 'bayn.jev-sizing-research-report.v1',
@@ -758,11 +1527,198 @@ test('size-only qualification enforces equity execution tape fill provenance and
     registrationHash,
   })
   const sizeOnlyRow = positiveResult.policies.find((row) => row.policy === SizeOnly)
-  expect(sizeOnlyRow?.complete).toBe(true)
+  expect(sizeOnlyRow).toMatchObject({
+    complete: true,
+    orderAuthority: {
+      authorityGenerationCount: 1,
+      decisionCount: 1,
+      closingDecisionCount: 0,
+      protectionIntentCount: 0,
+      verifiedOrderCount: 3,
+      verifiedFillCount: 2,
+    },
+    executionAttestation: { status: 'UNATTESTED_OFFLINE_REPORT', receiptHash: null },
+  })
   expect(sizeOnlyRow?.sessions[0]?.executionPnlMicros).toBe(executionPnlMicros)
   expect(positiveResult.confidence).not.toBeNull()
 
-  // Negative 1: fabricated quote source not on the equity execution tape (ledger-consistent & rehashed).
+  // Adversarial 1: tampered authority generation fails closed.
+  const { generationHash: _oldGenerationHash, ...genMaterial } = sizeOnlyNative.authorityGeneration
+  const wrongGen = Result.getOrThrow(
+    makeResearchCapitalGrantGenerationResult({
+      ...genMaterial,
+      previousGenerationHash: hash('forged-observe-generation'),
+    }),
+  )
+  expect(
+    await assessAsync(
+      withSizeOnly(legitimateCheckpoint, { authorityGenerations: [wrongGen] }),
+      registrationHash,
+      artifacts,
+    ),
+  ).toMatchObject({
+    failure: {
+      message: expect.stringContaining('authority generations do not descend from the registered arm and run'),
+    },
+  })
+
+  // Adversarial 2: cross-arm INCUMBENT_JEV (0.20) decision pasted into SIZE_ONLY_JEV (0.15) arm fails closed.
+  expect(
+    await assessAsync(
+      withSizeOnly(legitimateCheckpoint, {
+        batches: [incumbentNative.batch],
+        inferenceCalls: incumbentNative.inferenceCalls,
+        decisions: [incumbentNative.decisionDocument],
+        mutations: incumbentNative.mutations,
+        decisionAdmissions: incumbentNative.decisionAdmissions,
+      }),
+      registrationHash,
+      artifacts,
+    ),
+  ).toMatchObject({
+    failure: { message: expect.stringContaining('batch differs from the registered Jev protocol') },
+  })
+
+  // Adversarial 3: missing PostgreSQL decision admission receipt fails closed even with intact mutations and decisions.
+  expect(
+    await assessAsync(withSizeOnly(legitimateCheckpoint, { decisionAdmissions: [] }), registrationHash, artifacts),
+  ).toMatchObject({
+    failure: { message: expect.stringContaining('committed PostgreSQL decision admission receipt') },
+  })
+
+  // Adversarial 4: submission clock mismatch between broker order and routed mutation fails closed.
+  const wrongRoutingEvent = Result.getOrThrow(
+    makeEventResult('record-submit', {
+      mutationId: sizeOnlyNative.mutations[1]!.event.mutationId,
+      intentId: sizeOnlyNative.mutations[1]!.event.intentId,
+      sequence: sizeOnlyNative.mutations[1]!.event.sequence,
+      operation: MutationOperation.Submit,
+      eventType: MutationEventType.SubmitAccepted,
+      requestHash: sizeOnlyNative.mutations[1]!.event.requestHash,
+      consistencyDelayMs: sizeOnlyNative.mutations[1]!.event.consistencyDelayMs,
+      brokerOrderId: sizeOnlyNative.mutations[1]!.event.brokerOrderId!,
+      requestId: sizeOnlyNative.mutations[1]!.event.requestId!,
+      responseStatus: sizeOnlyNative.mutations[1]!.event.responseStatus!,
+      responseContentHash: sizeOnlyNative.mutations[1]!.event.responseContentHash!,
+      routing: {
+        ...sizeOnlyNative.mutations[1]!.event.routing!,
+        requestDispatchedAt: new Date(
+          Date.parse(sizeOnlyNative.mutations[1]!.event.routing!.requestDispatchedAt!) + 1,
+        ).toISOString(),
+      },
+      occurredAt: sizeOnlyNative.mutations[1]!.event.occurredAt,
+    }),
+  )
+  expect(
+    await assessAsync(
+      withSizeOnly(legitimateCheckpoint, {
+        mutations: [sizeOnlyNative.mutations[0]!, { ...sizeOnlyNative.mutations[1]!, event: wrongRoutingEvent }],
+      }),
+      registrationHash,
+      artifacts,
+    ),
+  ).toMatchObject({
+    failure: { message: expect.stringContaining('routed submission provenance') },
+  })
+
+  // Adversarial 5: missing protective sibling leg (-stop dropped from broker state) fails closed.
+  const missingStopLeg = resignConsistent(legitimateCheckpoint, (state) => ({
+    ...state,
+    orders: state.orders.filter((entry) => !entry.order.clientOrderId.endsWith('-stop')),
+  }))
+  expect(await assessAsync(withSizeOnly(missingStopLeg), registrationHash, artifacts)).toMatchObject({
+    failure: { message: expect.stringContaining('Broker checkpoint validation failed') },
+  })
+
+  // Adversarial 6: tampering parent+child stop terms AND rehashing requestHash consistently in the broker checkpoint
+  // passes broker checkpoint validation but is STILL caught against the sealed native Jev decision.
+  const originalProtection = sizeOnlyNative.submitIntent.protection
+  if (originalProtection === undefined || !('stopLimitPriceMicros' in originalProtection))
+    throw new Error('Expected bracket protection in native fixture')
+  const tamperedProtection = {
+    ...originalProtection,
+    stopPriceMicros: (BigInt(originalProtection.stopPriceMicros) - 1_000_000n).toString(),
+    stopLimitPriceMicros: (BigInt(originalProtection.stopLimitPriceMicros) - 1_000_000n).toString(),
+  }
+  const tamperedRequestHash = hash(
+    Result.getOrThrow(orderRequestBody({ ...sizeOnlyNative.submitIntent, protection: tamperedProtection })),
+  )
+  const tamperedStopLeg = resignConsistent(legitimateCheckpoint, (state) => ({
+    ...state,
+    orders: state.orders.map((entry) => {
+      if (entry.order.parentBrokerOrderId === undefined) {
+        return {
+          ...entry,
+          requestHash: tamperedRequestHash,
+          order: { ...entry.order, nativeProtection: tamperedProtection },
+        }
+      }
+      if (entry.order.clientOrderId.endsWith('-stop')) {
+        return {
+          ...entry,
+          requestHash: tamperedRequestHash,
+          order: {
+            ...entry.order,
+            stopPriceMicros: tamperedProtection.stopPriceMicros,
+            limitPriceMicros: tamperedProtection.stopLimitPriceMicros,
+          },
+        }
+      }
+      return { ...entry, requestHash: tamperedRequestHash }
+    }),
+  }))
+  expect(await assessAsync(withSizeOnly(tamperedStopLeg), registrationHash, artifacts)).toMatchObject({
+    failure: { message: expect.stringContaining('broker order differs from its sealed native Jev request') },
+  })
+
+  // Adversarial 7: a real unfilled/expired orphan broker order alongside legitimate native orders passes broker checkpoint
+  // validation but fails closed in verifyReplayOrderAuthority.
+  const { prepared: sizeOnlyPrepared } = setup.reportConfig(SizeOnly)
+  const { protection: _omitOrphanProtection, ...orphanBaseIntent } = sizeOnlyNative.submitIntent
+  const withOrphanOrder = await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(openMs)
+      const broker = yield* makeReplayBroker({
+        ...brokerConfig,
+        quoteAt: () => Effect.fail(new ReplayBrokerFailure({ message: 'Unexpected non-tape quote read' })),
+      })
+      const submitAtMs = Date.parse(sizeOnlyNative.decisionDocument.createdAt) + 50
+      yield* TestClock.setTime(submitAtMs)
+      const pendingNative = yield* broker.mutation
+        .submit(sizeOnlyNative.submitIntent)
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust(brokerConfig.assumptions.latencyMs)
+      yield* Fiber.join(pendingNative)
+      const profitEntry = tape.entry(profitTapeIndex)
+      if (profitEntry === undefined) throw new Error('Missing profit tape entry')
+      yield* TestClock.setTime(profitEntry.atMs)
+      yield* broker.observeEquityExecution(profitTapeIndex)
+      const pendingOrphan = yield* broker.mutation
+        .submit({
+          ...orphanBaseIntent,
+          clientOrderId: 'orphan-unfilled-order',
+          quantityAtoms: '1000000000',
+          limitPriceMicros: '50000000',
+          notionalLimitMicros: '50000000',
+        })
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust(brokerConfig.assumptions.latencyMs)
+      yield* Fiber.join(pendingOrphan)
+      for (const window of sizeOnlyPrepared.reportingWindows) {
+        yield* TestClock.setTime(Date.parse(window.closeAt))
+        yield* broker.valuationAt(window.closeAt)
+      }
+      return yield* broker.checkpoint
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  )
+  expect(withOrphanOrder.state.orders).toHaveLength(4)
+  expect(await assessAsync(withSizeOnly(withOrphanOrder), registrationHash, artifacts)).toMatchObject({
+    failure: {
+      message: expect.stringContaining('broker order lacks a verified native Jev decision or protection intent'),
+    },
+  })
+
+  // Tape provenance Negative 1: fabricated quote source not on the equity execution tape (ledger-consistent & rehashed).
   const forgedSource = resignConsistent(legitimateCheckpoint, (state) => ({
     ...state,
     ledger: {
@@ -772,7 +1728,7 @@ test('size-only qualification enforces equity execution tape fill provenance and
           ? {
               ...fill,
               priceMicros: '98000000',
-              notionalMicros: '490000000',
+              notionalMicros: ((BigInt(fill.quantityAtoms) * 98_000_000n) / 1_000_000_000n).toString(),
               quoteSource: { ...fill.quoteSource, offset: '999999' },
             }
           : fill,
@@ -790,14 +1746,21 @@ test('size-only qualification enforces equity execution tape fill provenance and
                   : { ...execution.quote, sourceOffset: '999999', bidPrice: 97.95, askPrice: 98 },
               outcome:
                 execution.outcome.status === 'filled'
-                  ? { ...execution.outcome, fillPriceMicros: '98000000', fillNotionalMicros: '490000000' }
+                  ? {
+                      ...execution.outcome,
+                      fillPriceMicros: '98000000',
+                      fillNotionalMicros: (
+                        (BigInt(entry.order.quantityAtoms) * 98_000_000n) /
+                        1_000_000_000n
+                      ).toString(),
+                    }
                   : execution.outcome,
             })),
           }
         : entry,
     ),
   }))
-  const forgedPayload = withCheckpoint(forgedSource)
+  const forgedPayload = withSizeOnly(forgedSource)
   expect(await assessAsync(forgedPayload, registrationHash, artifacts)).toMatchObject({
     failure: {
       message: expect.stringContaining('Broker checkpoint validation failed'),
@@ -805,8 +1768,8 @@ test('size-only qualification enforces equity execution tape fill provenance and
     },
   })
 
-  // Negative 2: point-in-time causality violation citing a superseded earlier tape quote at initial arrival.
-  const supersededQuote = tape.quoteAt('AAPL', openMs, null)
+  // Tape provenance Negative 2: point-in-time causality violation citing a superseded earlier tape quote at initial arrival.
+  const supersededQuote = tape.quoteAt('AAPL', Date.parse(supersededAt), null)
   if (supersededQuote === undefined) throw new Error('Missing superseded AAPL tape quote')
   const supersededFill = resignConsistent(legitimateCheckpoint, (state) => ({
     ...state,
@@ -817,7 +1780,7 @@ test('size-only qualification enforces equity execution tape fill provenance and
           ? {
               ...fill,
               priceMicros: '99060000',
-              notionalMicros: '495300000',
+              notionalMicros: ((BigInt(fill.quantityAtoms) * 99_060_000n) / 1_000_000_000n).toString(),
               quoteSource: {
                 topic: supersededQuote.value.sourceTopic,
                 partition: supersededQuote.value.sourcePartition,
@@ -837,27 +1800,40 @@ test('size-only qualification enforces equity execution tape fill provenance and
               quote: replayArrivalQuote(supersededQuote, execution.arrivedAt),
               outcome:
                 execution.outcome.status === 'filled'
-                  ? { ...execution.outcome, fillPriceMicros: '99060000', fillNotionalMicros: '495300000' }
+                  ? {
+                      ...execution.outcome,
+                      fillPriceMicros: '99060000',
+                      fillNotionalMicros: (
+                        (BigInt(entry.order.quantityAtoms) * 99_060_000n) /
+                        1_000_000_000n
+                      ).toString(),
+                    }
                   : execution.outcome,
             })),
           }
         : entry,
     ),
   }))
-  expect(await assessAsync(withCheckpoint(supersededFill), registrationHash, artifacts)).toMatchObject({
+  expect(await assessAsync(withSizeOnly(supersededFill), registrationHash, artifacts)).toMatchObject({
     failure: {
       message: expect.stringContaining('Broker checkpoint validation failed'),
       cause: { cause: { message: expect.stringContaining('point-in-time execution tape quote') } },
     },
   })
 
-  // Negative 3: replay fill-rule violation (price improvement ignoring slippage on the real point-in-time quote).
+  // Tape provenance Negative 3: replay fill-rule violation (price improvement ignoring slippage on the real point-in-time quote).
   const slippageBypass = resignConsistent(legitimateCheckpoint, (state) => ({
     ...state,
     ledger: {
       ...state.ledger,
       fills: state.ledger.fills.map((fill, index) =>
-        index === 0 ? { ...fill, priceMicros: '100000000', notionalMicros: '500000000' } : fill,
+        index === 0
+          ? {
+              ...fill,
+              priceMicros: '101980000',
+              notionalMicros: ((BigInt(fill.quantityAtoms) * 101_980_000n) / 1_000_000_000n).toString(),
+            }
+          : fill,
       ),
     },
     orders: state.orders.map((entry, index) =>
@@ -868,21 +1844,28 @@ test('size-only qualification enforces equity execution tape fill provenance and
               ...execution,
               outcome:
                 execution.outcome.status === 'filled'
-                  ? { ...execution.outcome, fillPriceMicros: '100000000', fillNotionalMicros: '500000000' }
+                  ? {
+                      ...execution.outcome,
+                      fillPriceMicros: '101980000',
+                      fillNotionalMicros: (
+                        (BigInt(entry.order.quantityAtoms) * 101_980_000n) /
+                        1_000_000_000n
+                      ).toString(),
+                    }
                   : execution.outcome,
             })),
           }
         : entry,
     ),
   }))
-  expect(await assessAsync(withCheckpoint(slippageBypass), registrationHash, artifacts)).toMatchObject({
+  expect(await assessAsync(withSizeOnly(slippageBypass), registrationHash, artifacts)).toMatchObject({
     failure: {
       message: expect.stringContaining('Broker checkpoint validation failed'),
       cause: { cause: { message: expect.stringContaining('replay quote execution rules') } },
     },
   })
 
-  // Negative 4: missing equity execution tape fails qualification whenever fills are present.
+  // Tape provenance Negative 4: missing equity execution tape fails qualification whenever fills are present.
   const withoutTape = fixture()
   const untaped = withoutTape.reportConfig(SizeOnly)
   const originalIex = streamingFixture().snapshot.quotes.find((quote) => quote.symbol === 'AAPL')
@@ -906,24 +1889,33 @@ test('size-only qualification enforces equity execution tape fill provenance and
           return Effect.succeed({ value, availableAtMs: nowMs, sequence: nowMs, recordHash: hash(value) })
         },
       })
-      const submit = (order: Intent) =>
+      const { protection: _omitProtection, ...simpleSubmitIntent } = sizeOnlyNative.submitIntent
+      const submitUntaped = (order: Intent) =>
         Effect.gen(function* () {
           const pending = yield* broker.mutation.submit(order).pipe(Effect.forkChild({ startImmediately: true }))
           yield* TestClock.adjust(untaped.brokerConfig.assumptions.latencyMs)
           return yield* Fiber.join(pending)
         })
-      yield* submit(makeIntent({ accountId: `replay-${untaped.prepared.runId}`, clientOrderId: 'untaped-buy-1' }))
+      yield* submitUntaped({
+        ...simpleSubmitIntent,
+        accountId: `replay-${untaped.prepared.runId}`,
+        clientOrderId: 'untaped-buy-1',
+        quantityAtoms: '5000000000',
+        limitPriceMicros: '101000000',
+        notionalLimitMicros: '505000000',
+        createdAt: at(0),
+      })
       yield* TestClock.setTime(openMs + 300)
-      yield* submit(
-        makeIntent({
-          accountId: `replay-${untaped.prepared.runId}`,
-          clientOrderId: 'untaped-sell-1',
-          side: OrderSide.Sell,
-          limitPriceMicros: '100000000',
-          notionalLimitMicros: '500000000',
-          createdAt: at(300),
-        }),
-      )
+      yield* submitUntaped({
+        ...simpleSubmitIntent,
+        accountId: `replay-${untaped.prepared.runId}`,
+        clientOrderId: 'untaped-sell-1',
+        side: OrderSide.Sell,
+        quantityAtoms: '5000000000',
+        limitPriceMicros: '100000000',
+        notionalLimitMicros: '500000000',
+        createdAt: at(300),
+      })
       for (const window of untaped.prepared.reportingWindows) {
         yield* TestClock.setTime(Date.parse(window.closeAt))
         yield* broker.valuationAt(window.closeAt)
@@ -945,7 +1937,9 @@ test('size-only qualification enforces equity execution tape fill provenance and
     failure: { message: expect.stringContaining('require a verified equity execution tape for quote provenance') },
   })
 
-  // End-to-end compiled Node CLI proof: positive control succeeds and forged-source fill is rejected.
+  // End-to-end compiled CLI proof: positive native Jev control succeeds and forged-source fill is rejected.
+  // Chart PNG IDAT bytes depend on runtime zlib (Bun vs Node 1.3.1); production runs both producer and verifier
+  // on Node, so verify the Bun-generated native chart fixture through the compiled CLI on the same runtime.
   const directory = await mkdtemp(join(tmpdir(), 'bayn-sizing-provenance-'))
   try {
     await symlink(join(import.meta.dir, '../../node_modules'), join(directory, 'node_modules'), 'dir')
@@ -959,7 +1953,7 @@ test('size-only qualification enforces equity execution tape fill provenance and
     if (!built.success) throw new AggregateError(built.logs, 'Native assessment CLI build failed')
     for (const [digest, bytes] of artifacts)
       await writeFile(join(directory, digest), bytes, { flag: 'wx', mode: 0o600 })
-    const runCli = async (name: string, candidatePayload: typeof payload) => {
+    const runCli = async (name: string, candidatePayload: typeof payload, runtime: 'bun' | 'node' = 'bun') => {
       const packetPath = join(directory, `${name}.json`)
       const packet = JSON.stringify({
         payload: candidatePayload,
@@ -968,7 +1962,7 @@ test('size-only qualification enforces equity execution tape fill provenance and
       await writeFile(packetPath, packet, { flag: 'wx', mode: 0o600 })
       return Bun.spawnSync(
         [
-          'node',
+          runtime,
           join(directory, 'assessment.mjs'),
           '--system-assess-sizing',
           packetPath,
@@ -980,11 +1974,11 @@ test('size-only qualification enforces equity execution tape fill provenance and
         { env: { PATH: process.env['PATH'], HOME: directory } },
       )
     }
-    const cliPositive = await runCli('positive', positivePayload)
+    const cliPositive = await runCli('positive', positivePayload, 'bun')
     if (cliPositive.exitCode !== 0) throw new Error(cliPositive.stderr.toString())
     expect(JSON.parse(cliPositive.stdout.toString())).toEqual(positiveResult)
 
-    const cliForged = await runCli('forged', forgedPayload)
+    const cliForged = await runCli('forged', forgedPayload, 'bun')
     expect(cliForged.exitCode).not.toBe(0)
     expect(cliForged.stdout.toString()).not.toContain('bayn.jev-sizing-research-report.v1')
     expect(cliForged.stderr.toString()).toContain('Broker checkpoint validation failed')
@@ -994,4 +1988,129 @@ test('size-only qualification enforces equity execution tape fill provenance and
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
-}, 20000)
+}, 25000)
+
+test('trusted container execution attestation verifies embedded arm receipts and rejects tampering or caller-injected proofs', () => {
+  const setup = fixture()
+  const { payload, artifacts, report, retainReport } = setup
+  const registrationHash = hash(payload.registration)
+  const attested = new Map<SizingPolicy, typeof ReplayExecutionReceiptSchema.Type>()
+  const updatedEvidence = { ...payload.evidence }
+
+  for (const policy of policies) {
+    const arm = payload.registration.policies[policy]
+    const executableSha256 = hash({ executable: policy })
+    const passLogSha256 = hash({ passes: policy })
+    const reportBody = report(policy, undefined, {
+      executableSha256,
+      passLog: {
+        file: 'passes.ndjson.gz',
+        encoding: 'gzip-members-json-lines-order-execution-deltas-v1',
+        sha256: passLogSha256,
+        records: 4,
+      },
+      sourceAndStrategyVerification: 'embedded',
+    })
+    const reportHash = hash(reportBody)
+    const reportFileHash = retainReport(reportBody)
+    updatedEvidence[policy] = { ...payload.evidence[policy], reportFileHash }
+    const policyDefinitionHash = hash(sizingReplayImagePolicy(policy, arm))
+    attested.set(
+      policy,
+      Schema.decodeUnknownSync(
+        ReplayExecutionReceiptSchema,
+        strictParseOptions,
+      )({
+        schemaVersion: 'bayn.replay-execution-receipt.v1',
+        registrationHash,
+        sourceCutHash: payload.sourceReceiptHash,
+        policyDefinitionHash,
+        containerId: hash({ container: policy }),
+        daemonIdentityHash: hash('daemon'),
+        inspectionHash: hash({ inspect: policy }),
+        capturedAt: payload.asOf,
+        startedAt: '2026-09-08T20:05:00.000000000Z',
+        finishedAt: '2026-09-08T20:06:00.000000000Z',
+        runId: reportBody.runId,
+        inputFileHash: hash({ input: policy }),
+        captureFileHash: payload.sourceReceiptHash,
+        arrivalsFileHash: reportBody.comparisonInput.source.dataSha256,
+        reportFileHash,
+        reportHash,
+        passLogFileHash: passLogSha256,
+        image: {
+          schemaVersion: 'bayn.replay-image-membership.v1',
+          repository: arm.build.imageRepository,
+          imageDigest: arm.build.imageDigest,
+          platform: ReplayImagePlatform.Amd64,
+          manifestDigest: `sha256:${hash({ manifest: policy })}`,
+          configDigest: `sha256:${hash({ config: policy })}`,
+          sourceRevision: arm.build.sourceRevision,
+          executableSha256,
+          dependencyReceiptSha256: hash({ deps: policy }),
+          policyDefinitionHash,
+          assurance: 'REGISTERED_IMAGE_MEMBERSHIP',
+          runnerAuthentication: 'NOT_ESTABLISHED_BY_IMAGE_MEMBERSHIP',
+        },
+        assurance: 'TRUSTED_CONTAINER_DAEMON_OBSERVATION',
+        assumptions: [...replayExecutionAssumptions],
+      }),
+    )
+  }
+
+  const attestedPayload = { ...payload, evidence: updatedEvidence }
+  const verified = Result.getOrThrow(assessSizingResearch(attestedPayload, registrationHash, artifacts, attested))
+  expect(
+    verified.policies.every((row) => row.executionAttestation.status === 'TRUSTED_CONTAINER_DAEMON_OBSERVATION'),
+  ).toBe(true)
+
+  // Tampering with passLogFileHash fails closed.
+  const tampered = new Map(attested)
+  tampered.set(SizeOnly, { ...attested.get(SizeOnly)!, passLogFileHash: hash('other-pass-log') })
+  expect(assessSizingResearch(attestedPayload, registrationHash, artifacts, tampered)).toMatchObject({
+    failure: { message: expect.stringContaining('execution attestation differs from the registered arm') },
+  })
+
+  // Non-embedded build report cannot claim container attestation.
+  const nonEmbeddedReport = report(SizeOnly, undefined, {
+    executableSha256: hash({ executable: SizeOnly }),
+    passLog: {
+      file: 'passes.ndjson.gz',
+      encoding: 'gzip-members-json-lines-order-execution-deltas-v1',
+      sha256: hash({ passes: SizeOnly }),
+      records: 4,
+    },
+    sourceAndStrategyVerification: 'configured',
+  })
+  const nonEmbeddedHash = retainReport(nonEmbeddedReport)
+  const nonEmbeddedAttested = new Map(attested)
+  nonEmbeddedAttested.set(SizeOnly, {
+    ...attested.get(SizeOnly)!,
+    reportFileHash: nonEmbeddedHash,
+    reportHash: hash(nonEmbeddedReport),
+  })
+  expect(
+    assessSizingResearch(
+      {
+        ...attestedPayload,
+        evidence: { ...updatedEvidence, [SizeOnly]: { ...updatedEvidence[SizeOnly], reportFileHash: nonEmbeddedHash } },
+      },
+      registrationHash,
+      artifacts,
+      nonEmbeddedAttested,
+    ),
+  ).toMatchObject({
+    failure: { message: expect.stringContaining('execution attestation differs from the registered arm') },
+  })
+
+  // Caller-injected attestation fields in the evidence packet fail strict decoding.
+  expect(
+    Result.isFailure(
+      assessSizingResearch(
+        { ...attestedPayload, attestedExecutions: [...attested.values()] },
+        registrationHash,
+        artifacts,
+      ),
+    ),
+  ).toBe(true)
+})

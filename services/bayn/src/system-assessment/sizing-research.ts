@@ -1,8 +1,16 @@
 import { Effect, Result, Schema, Stream } from 'effect'
 
-import { MarketCalendarObservationSchema } from '../broker/alpaca/model'
+import { MarketCalendarObservationSchema, OrderSide as AlpacaOrderSide } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
+import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment } from '../broker/identity'
+import { orderObservation } from '../broker/observations'
+import { decodeRegisteredJevExecutionCycleClosureResult } from '../db/execution-cycle-closure'
+import { OrderSide, ResearchCapitalGrantGenerationSchema } from '../execution/contracts'
+import { clientOrderIdForIntentId } from '../execution/intents/domain'
+import { makeEventResult, mutationIdResult } from '../execution/mutations/decisions'
+import { MutationEventType } from '../execution/mutations/model'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { InferenceRateCardSchema } from '../inference-costs'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -14,7 +22,8 @@ import {
   equityStopEvidenceIssues,
   reproduceRegisteredJevBacktest,
 } from '../intraday-replay/backtest'
-import { restoreReplayBrokerCheckpoint } from '../intraday-replay/broker-checkpoint'
+import { simulatedReplayBrokerOrderId, type ReplayBrokerOrder } from '../intraday-replay/broker'
+import { restoreReplayBrokerCheckpoint, type ReplayBrokerCheckpoint } from '../intraday-replay/broker-checkpoint'
 import { type EquityExecutionTape, readEquityExecutionTape } from '../intraday-replay/equity-execution-tape'
 import {
   ControlStudyOpeningSchema,
@@ -24,12 +33,18 @@ import {
 import { registeredStrategyReplayInferenceTariff } from '../intraday-replay/inference-costs'
 import { ReplayInferenceCallSchema } from '../intraday-replay/inference-timing'
 import { validateReplayBatchInferenceCalls, validateRetainedReplayCalls } from '../intraday-replay/recorded-inference'
+import { makeReplayResearchMandate, verifyReplayAuthorityGenerations } from '../intraday-replay/runtime'
 import { validateBacktestSourceReceipt } from '../intraday-replay/source'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { decodeJevBatchPlan, decodeJevBatchResult, JevBatchPlanVersion } from '../jev/batch'
 import type { JevProtocol } from '../jev/protocol'
 import { validateOperatingCostWindow } from '../operating-cost-window'
 import { IsoDateSchema, NonNegativeIntegerSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import {
+  decodeRegisteredJevExecutionDecisionDocument,
+  isSnapshotExecutionMarketDataBinding,
+  type ExecutionDecisionDocument,
+} from '../shadow-decision-contract'
 import { qualificationCalendar } from './calendar'
 import {
   ConditionalStatisticalPlanSchema,
@@ -39,13 +54,24 @@ import {
 } from './conditional-confidence'
 import { CostAllocationPlanSchema, validateCostAllocationPlans } from './cost-allocation'
 import { costAttributionRule } from './cost-attribution'
+import { decisionAdmissionWitnesses, indexDecisionAdmissionMutations } from './decision-admissions'
 import { SystemAssessmentError } from './economics'
+import { resolveExecutionOrderTerms } from './execution-order-terms'
+import {
+  executionOrderPlans,
+  executionPositionDirections,
+  ProtectionIntentEvidenceSchema,
+  type ExecutionOrderPlan,
+} from './execution-plans'
 import { ReplaySessionCostEvidenceSchema, reproduceScopedReplayEconomics } from './latency-economics'
 import { PreparedAlphaSystemRegistrationSchema } from './policy'
+import { ReplayExecutionReceiptSchema, sizingReplayImagePolicy } from './replay-execution'
+import { RetainedSystemSourceCutSchema } from './source-cut'
 import {
   ResearchStrategyBindingSchema,
   ResearchStrategyEngine,
   validateResearchStrategyBinding,
+  type ResearchStrategyBinding,
 } from './strategy-binding'
 
 const { Candidate, Incumbent } = JevResearchPolicy
@@ -110,6 +136,12 @@ const ComparisonInputSchema = Schema.Struct({
   regularSessionReporting: Schema.Literal(true),
 })
 // Check the hash of the entire native report before projecting the fields used here.
+const ReportPassLogSchema = Schema.Struct({
+  file: Schema.Literal('passes.ndjson.gz'),
+  encoding: Schema.Literal('gzip-members-json-lines-order-execution-deltas-v1'),
+  sha256: Sha256Schema,
+  records: NonNegativeIntegerSchema,
+})
 const ReportSchema = Schema.Struct({
   ...Completion.fields,
   schemaVersion: Schema.Literal('bayn.backtest-report.v11'),
@@ -124,6 +156,14 @@ const ReportSchema = Schema.Struct({
   brokerCheckpoint: Schema.Unknown,
   jevInstructions: Schema.Struct({ document: Schema.Unknown, contentHash: Sha256Schema }),
   batches: Schema.Array(Schema.Struct({ plan: Schema.Unknown, result: Schema.Unknown })),
+  authorityGenerations: Schema.Array(ResearchCapitalGrantGenerationSchema).check(Schema.isMinLength(1)),
+  decisions: Schema.Array(Schema.Unknown),
+  closingDecisions: Schema.Array(Schema.Unknown),
+  protectionIntents: Schema.Array(ProtectionIntentEvidenceSchema),
+  mutations: RetainedSystemSourceCutSchema.fields.mutations,
+  decisionAdmissions: RetainedSystemSourceCutSchema.fields.decisionAdmissions,
+  executableSha256: Schema.optionalKey(Sha256Schema),
+  passLog: Schema.optionalKey(ReportPassLogSchema),
   inference: Schema.Struct({
     definition: replay.inference,
     calls: Schema.Array(ReplayInferenceCallSchema),
@@ -134,6 +174,12 @@ const ReportSchema = Schema.Struct({
     Schema.isMinLength(1),
   ),
 })
+
+export type SizingPolicy = (typeof policies)[number]
+type SizingReport = typeof ReportSchema.Type
+type SizingComparisonInput = typeof ComparisonInputSchema.Type
+type SizingArm = typeof ArmSchema.Type
+type ReproducedSizingBacktest = Result.Result.Success<ReturnType<typeof reproduceRegisteredJevBacktest>>
 
 const fail = (message: string) => Result.fail(new SystemAssessmentError({ message }))
 const withoutSizing = (parameters: JevProtocol) => {
@@ -171,11 +217,633 @@ const bindOpeningRisk = (
     }
   })
 
+const expectedPlanRequestHash = (plan: ExecutionOrderPlan, clientOrderId: string) =>
+  Result.gen(function* () {
+    const notionalLimitMicros =
+      plan.protectionIntent !== null
+        ? plan.protectionIntent.plan.notionalLimitMicros
+        : plan.document.deltaRisk[plan.document.orderedIntentIds.indexOf(plan.intentId)]?.notionalLimitMicros
+    if (notionalLimitMicros === undefined) return yield* fail('Native execution plan lacks sealed notional limit terms')
+    const request = yield* Result.mapError(
+      orderRequestBody({
+        clientOrderId,
+        symbol: plan.target.symbol,
+        side: plan.target.side,
+        orderType: plan.target.orderType,
+        timeInForce: plan.target.timeInForce,
+        quantityAtoms: plan.target.quantityAtoms,
+        limitPriceMicros: plan.risk.limitPriceMicros,
+        notionalLimitMicros,
+        ...(plan.risk.protection === undefined ? {} : { protection: plan.risk.protection }),
+      }),
+      (cause) => new SystemAssessmentError({ message: 'Native execution plan violates order request contract', cause }),
+    )
+    return yield* Result.mapError(
+      canonicalHashV1Result(request),
+      (cause) => new SystemAssessmentError({ message: 'Native execution order request could not be hashed', cause }),
+    )
+  })
+
+const replayOrderReceipt = (entry: ReplayBrokerOrder, plan: ExecutionOrderPlan) =>
+  Result.gen(function* () {
+    const contentHash = yield* Result.mapError(
+      canonicalHashV1Result(entry.order),
+      (cause) => new SystemAssessmentError({ message: 'Replay broker order could not be hashed', cause }),
+    )
+    const event = yield* Result.mapError(
+      orderObservation(
+        entry.order,
+        { requestId: 'replay', status: 200, contentHash, observedAt: entry.order.observedAt },
+        plan.intentId,
+      ),
+      (cause) => new SystemAssessmentError({ message: 'Replay broker order failed domain normalization', cause }),
+    )
+    if (event._tag !== 'Order') return yield* fail('Replay broker order normalization returned an unexpected event')
+    return {
+      intentId: plan.intentId,
+      decisionId: plan.decisionId,
+      authorityGenerationHash: plan.document.bindings.authorityGenerationHash,
+      order: event.order,
+    }
+  })
+
+const verifyReplayOrderAuthority = (input: {
+  readonly policy: SizingPolicy
+  readonly arm: SizingArm
+  readonly binding: ResearchStrategyBinding
+  readonly report: SizingReport
+  readonly prepared: ReproducedSizingBacktest
+  readonly source: SizingComparisonInput['source']
+  readonly checkpoint: ReplayBrokerCheckpoint
+  readonly admissionObservedAsOf: string
+}) =>
+  Result.gen(function* () {
+    const { policy, arm, binding, report, prepared, source, checkpoint, admissionObservedAsOf } = input
+    if (prepared.openingRisk === undefined)
+      return yield* fail(`${policy} replay lacks retained opening risk policy identity`)
+    const sourceManifestHash = yield* Result.mapError(
+      canonicalHashV1Result(source),
+      (cause) => new SystemAssessmentError({ message: `${policy} source manifest could not be hashed`, cause }),
+    )
+    const mandate = yield* Result.mapError(
+      makeReplayResearchMandate({
+        runId: prepared.runId,
+        activation: arm.build,
+        strategy: {
+          ...prepared.policyIdentity.strategy,
+          protocolHash: binding.protocolHash,
+        },
+        broker: {
+          accountId: prepared.identity.accountId,
+          identityHash: prepared.identity.identityHash,
+        },
+        riskPolicyHash: prepared.openingRisk.riskPolicyHash,
+      }),
+      (cause) => new SystemAssessmentError({ message: `${policy} replay mandate could not be reproduced`, cause }),
+    )
+    const { generations, authorizedGenerationHashes } = yield* Result.mapError(
+      verifyReplayAuthorityGenerations(mandate, report.authorityGenerations),
+      (cause) =>
+        new SystemAssessmentError({
+          message: `${policy} replay authority generations do not descend from the registered arm and run`,
+          cause,
+        }),
+    )
+
+    const batchProtocolHash = yield* Result.mapError(
+      canonicalHashV1Result(prepared.protocol),
+      (cause) => new SystemAssessmentError({ message: `${policy} protocol hash failed`, cause }),
+    )
+    const batchesById = new Map<
+      string,
+      {
+        readonly plan: Result.Result.Success<ReturnType<typeof decodeJevBatchPlan>>
+        readonly result: Result.Result.Success<ReturnType<typeof decodeJevBatchResult>> | null
+      }
+    >()
+    const batchResults: (Result.Result.Success<ReturnType<typeof decodeJevBatchResult>> | null)[] = []
+    for (const { plan: rawPlan, result: rawResult } of report.batches) {
+      const plan = yield* Result.mapError(
+        decodeJevBatchPlan(rawPlan),
+        (cause) => new SystemAssessmentError({ message: `${policy} batch plan failed contract decoding`, cause }),
+      )
+      if (
+        batchesById.has(plan.batchId) ||
+        plan.schemaVersion !== JevBatchPlanVersion.V8 ||
+        plan.protocolHash !== batchProtocolHash ||
+        !authorizedGenerationHashes.has(plan.authorityGenerationHash) ||
+        plan.observedAt < checkpoint.state.createdAt ||
+        plan.observedAt > checkpoint.observedAt
+      )
+        return yield* fail(`${policy} batch differs from the registered Jev protocol, authority generation or window`)
+      const result =
+        rawResult === null
+          ? null
+          : yield* Result.mapError(
+              decodeJevBatchResult(plan, rawResult),
+              (cause) =>
+                new SystemAssessmentError({ message: `${policy} batch result failed contract decoding`, cause }),
+            )
+      if (result !== null && (result.completedAt < plan.observedAt || result.completedAt > checkpoint.observedAt))
+        return yield* fail(`${policy} batch completion falls outside the replay window`)
+      batchesById.set(plan.batchId, { plan, result })
+      batchResults.push(result)
+    }
+    yield* Result.mapError(
+      validateReplayBatchInferenceCalls(batchResults, report.inference.calls),
+      (cause) =>
+        new SystemAssessmentError({ message: `${policy} batch inference calls differ from recorded calls`, cause }),
+    )
+
+    const decisions = yield* Result.all(
+      report.decisions.map((raw) =>
+        Result.mapError(
+          decodeRegisteredJevExecutionDecisionDocument(raw, prepared.protocol),
+          (cause) =>
+            new SystemAssessmentError({
+              message: `${policy} decision failed registered Jev contract verification`,
+              cause,
+            }),
+        ),
+      ),
+    )
+    const closingDecisions = yield* Result.all(
+      report.closingDecisions.map((raw) =>
+        Result.mapError(
+          decodeRegisteredJevExecutionCycleClosureResult(raw, prepared.protocol),
+          (cause) =>
+            new SystemAssessmentError({
+              message: `${policy} closing decision failed registered Jev contract verification`,
+              cause,
+            }),
+        ),
+      ),
+    )
+
+    const seenDecisionIds = new Set<string>()
+    const validateDecisionBindings = (document: ExecutionDecisionDocument) =>
+      Result.gen(function* () {
+        if (seenDecisionIds.has(document.contentHash))
+          return yield* fail(`${policy} contains duplicate native decision content hashes`)
+        seenDecisionIds.add(document.contentHash)
+        if (
+          document.bindings.accountId !== prepared.identity.accountId ||
+          !authorizedGenerationHashes.has(document.bindings.authorityGenerationHash) ||
+          document.bindings.strategyName !== 'jev' ||
+          document.bindings.strategyProtocolHash !== binding.protocolHash ||
+          document.bindings.policyHash !== prepared.openingRisk?.riskPolicyHash ||
+          document.createdAt < checkpoint.state.createdAt ||
+          document.createdAt > checkpoint.observedAt ||
+          (document.bindings.riskContext !== undefined &&
+            BigInt(document.bindings.riskContext.peakEquityMicros) <
+              BigInt(prepared.openingRisk?.peakEquityMicros ?? '0'))
+        )
+          return yield* fail(`${policy} decision differs from its registered arm, run, authority or opening risk`)
+        for (const marketBinding of [document.bindings.decisionMarketData, document.bindings.executionMarketData]) {
+          if (marketBinding === undefined || !isSnapshotExecutionMarketDataBinding(marketBinding)) continue
+          if (
+            marketBinding.schemaVersion !== 'bayn.execution-market-data-binding.v4' ||
+            marketBinding.streaming.runId !== prepared.runId ||
+            marketBinding.streaming.sourceManifestHash !== sourceManifestHash ||
+            !canonicalJsonEqualV1(marketBinding.streaming.deliveryModel, source.deliveryModel) ||
+            !canonicalJsonEqualV1(marketBinding.streaming.marketSources, source.marketSources)
+          )
+            return yield* fail(`${policy} decision market data does not bind this replay run and source capture`)
+        }
+      })
+
+    const entryDecisionsById = new Map<string, ExecutionDecisionDocument>()
+    const pendingExitDocuments: ExecutionDecisionDocument[] = []
+    for (const document of decisions) {
+      yield* validateDecisionBindings(document)
+      const strategy = document.strategyDecision
+      if (strategy === undefined) {
+        if (document.orderedIntentIds.length > 0)
+          return yield* fail(`${policy} executable decision lacks a native Jev strategy decision`)
+        continue
+      }
+      if (strategy.schemaVersion === 'bayn.jev-entry-target.v7') {
+        const batch = batchesById.get(strategy.evidence.batchPlan.batchId)
+        if (
+          batch === undefined ||
+          batch.result === null ||
+          !canonicalJsonEqualV1(strategy.evidence.batchPlan, batch.plan) ||
+          !canonicalJsonEqualV1(strategy.evidence.batchResult, batch.result) ||
+          strategy.evidence.observation.authorityGenerationHash !== document.bindings.authorityGenerationHash ||
+          strategy.evidence.observation.portfolio.brokerState.account.accountId !== prepared.identity.accountId ||
+          strategy.evidence.decidedAt < batch.result.completedAt ||
+          strategy.evidence.decidedAt > document.createdAt
+        )
+          return yield* fail(`${policy} Jev entry decision differs from its recorded native batch or clocks`)
+        entryDecisionsById.set(document.contentHash, document)
+      } else if (strategy.schemaVersion === 'bayn.jev-exit-target.v5') {
+        pendingExitDocuments.push(document)
+      } else if (strategy.schemaVersion === 'bayn.execution-flat-target.v1') {
+        if (strategy.strategyName !== 'jev' || document.orderedIntentIds.length > 0)
+          return yield* fail(`${policy} flat close execution must be bound through a native cycle closure`)
+      } else {
+        return yield* fail(`${policy} decision carries a non-Jev strategy target`)
+      }
+    }
+    for (const document of pendingExitDocuments) {
+      const strategy = document.strategyDecision
+      if (strategy?.schemaVersion !== 'bayn.jev-exit-target.v5') continue
+      const entry = entryDecisionsById.get(strategy.entryDecisionHash)
+      if (
+        entry === undefined ||
+        entry.bindings.cycleId !== document.bindings.cycleId ||
+        document.createdAt < entry.createdAt
+      )
+        return yield* fail(`${policy} Jev exit decision lacks its verified owning entry decision`)
+    }
+
+    const closureEntryByDecisionId = new Map<string, string>()
+    for (const closure of closingDecisions) {
+      yield* validateDecisionBindings(closure.document)
+      const entry = entryDecisionsById.get(closure.entryDecisionHash)
+      const strategy = closure.document.strategyDecision
+      const validCloseStrategy =
+        strategy?.schemaVersion === 'bayn.jev-exit-target.v5' ||
+        (strategy?.schemaVersion === 'bayn.execution-flat-target.v1' && strategy.strategyName === 'jev')
+      if (
+        !closure.document.dispatchable ||
+        !validCloseStrategy ||
+        entry === undefined ||
+        entry.bindings.cycleId !== closure.cycleId ||
+        closure.createdAt < entry.createdAt ||
+        closure.createdAt > checkpoint.observedAt
+      )
+        return yield* fail(`${policy} closing decision lacks its verified owning Jev entry decision`)
+      closureEntryByDecisionId.set(closure.document.contentHash, closure.entryDecisionHash)
+    }
+
+    for (const protection of report.protectionIntents) {
+      if (
+        !authorizedGenerationHashes.has(protection.authorityGenerationHash) ||
+        protection.plan.accountId !== prepared.identity.accountId ||
+        protection.plan.policyHash !== prepared.openingRisk.riskPolicyHash ||
+        protection.plan.strategyName !== 'jev' ||
+        protection.plan.createdAt < checkpoint.state.createdAt ||
+        protection.plan.createdAt > checkpoint.observedAt ||
+        protection.riskDecision.decidedAt > checkpoint.observedAt ||
+        protection.reconciliation.reconciledAt > checkpoint.observedAt
+      )
+        return yield* fail(`${policy} protection intent differs from its registered arm, authority or replay window`)
+    }
+
+    const allDecisions = [...decisions, ...closingDecisions.map((closure) => closure.document)]
+    const plans = yield* executionOrderPlans(
+      allDecisions.map((document) => ({ document })),
+      report.protectionIntents,
+    )
+    const plansByClientOrderId = new Map<
+      string,
+      {
+        readonly plan: ExecutionOrderPlan
+        readonly expectedRequestHash: string
+        readonly expectedBrokerOrderId: string
+      }
+    >()
+    const requestHashByIntentId = new Map<string, string>()
+    const brokerOrderIdByIntentId = new Map<string, string>()
+    for (const plan of plans.values()) {
+      const clientOrderId = clientOrderIdForIntentId(plan.intentId)
+      if (plansByClientOrderId.has(clientOrderId))
+        return yield* fail(`${policy} execution plans collide on client order identity`)
+      if (!plan.document.dispatchable) continue
+      const expectedRequestHash = yield* expectedPlanRequestHash(plan, clientOrderId)
+      const expectedBrokerOrderId = yield* Result.mapError(
+        simulatedReplayBrokerOrderId(prepared.runId, clientOrderId),
+        (cause) => new SystemAssessmentError({ message: `${policy} replay broker order identity failed`, cause }),
+      )
+      plansByClientOrderId.set(clientOrderId, { plan, expectedRequestHash, expectedBrokerOrderId })
+      requestHashByIntentId.set(plan.intentId, expectedRequestHash)
+      brokerOrderIdByIntentId.set(plan.intentId, expectedBrokerOrderId)
+    }
+
+    const seenMutationEvents = new Set<string>()
+    for (const row of report.mutations) {
+      const { event } = row
+      const plan = plans.get(event.intentId)
+      if (
+        seenMutationEvents.has(event.eventId) ||
+        !authorizedGenerationHashes.has(row.authorityGenerationHash) ||
+        plan === undefined ||
+        !plan.document.dispatchable ||
+        row.authorityGenerationHash !== plan.document.bindings.authorityGenerationHash ||
+        row.strategyDecisionHash !== plan.document.bindings.strategyDecisionHash ||
+        event.occurredAt < checkpoint.state.createdAt ||
+        event.occurredAt > checkpoint.observedAt
+      )
+        return yield* fail(`${policy} mutation evidence differs from its verified native Jev plan or authority`)
+      seenMutationEvents.add(event.eventId)
+      const expectedMutationId = yield* Result.mapError(
+        mutationIdResult(event.intentId, event.operation),
+        (cause) => new SystemAssessmentError({ message: `${policy} mutation identity failed`, cause }),
+      )
+      const { eventId: actualEventId, schemaVersion: _schemaVersion, ...eventBody } = event
+      const reconstructed = yield* Result.mapError(
+        makeEventResult('read', eventBody),
+        (cause) => new SystemAssessmentError({ message: `${policy} mutation event identity failed`, cause }),
+      )
+      if (event.mutationId !== expectedMutationId || actualEventId !== reconstructed.eventId)
+        return yield* fail(`${policy} mutation event identity differs from its canonical material`)
+      if (event.operation === MutationOperation.Submit) {
+        const expectedRequestHash = requestHashByIntentId.get(event.intentId)
+        const expectedBrokerOrderId = brokerOrderIdByIntentId.get(event.intentId)
+        if (
+          expectedRequestHash === undefined ||
+          expectedBrokerOrderId === undefined ||
+          event.requestHash !== expectedRequestHash ||
+          (event.brokerOrderId !== undefined && event.brokerOrderId !== expectedBrokerOrderId) ||
+          (event.eventType === MutationEventType.SubmitStarted &&
+            (event.sequence !== 1 || event.occurredAt < plan.createdAt || event.occurredAt > plan.submissionDeadlineAt))
+        )
+          return yield* fail(`${policy} submit mutation differs from its sealed request, broker order or deadline`)
+      }
+      if (event.routing !== undefined) {
+        const { startedAt, requestDispatchedAt, completedAt } = event.routing
+        if (
+          startedAt < checkpoint.state.createdAt ||
+          startedAt > completedAt ||
+          completedAt > checkpoint.observedAt ||
+          (requestDispatchedAt !== null && (requestDispatchedAt < startedAt || requestDispatchedAt > completedAt))
+        )
+          return yield* fail(`${policy} mutation routing clock violates replay monotonicity`)
+      }
+    }
+
+    const indexedMutations = indexDecisionAdmissionMutations(report.mutations)
+    const admissionsByGeneration = new Map<string, (typeof report.decisionAdmissions)[number][]>()
+    for (const receipt of report.decisionAdmissions) {
+      const admitted = indexedMutations.events.get(receipt.eventId)
+      if (admitted === undefined || !authorizedGenerationHashes.has(admitted.authorityGenerationHash))
+        return yield* fail(`${policy} decision admission lacks a verified authorized mutation event`)
+      const group = admissionsByGeneration.get(admitted.authorityGenerationHash)
+      if (group === undefined) admissionsByGeneration.set(admitted.authorityGenerationHash, [receipt])
+      else group.push(receipt)
+    }
+    const fallbackSessionDate = report.sessions[0]?.sessionDate
+    if (fallbackSessionDate === undefined) return yield* fail(`${policy} replay report lacks a registered session date`)
+    for (const generation of generations) {
+      const generationHash = generation.generationHash
+      yield* decisionAdmissionWitnesses(
+        {
+          decisions: allDecisions
+            .filter((document) => document.bindings.authorityGenerationHash === generationHash)
+            .map((document) => ({
+              sessionDate: document.executionSession?.executionSession.date ?? fallbackSessionDate,
+              document,
+            })),
+          protectionIntents: report.protectionIntents.filter((item) => item.authorityGenerationHash === generationHash),
+          decisionAdmissions: admissionsByGeneration.get(generationHash) ?? [],
+          asOf: checkpoint.observedAt,
+        },
+        generationHash,
+        indexedMutations,
+        admissionObservedAsOf,
+      )
+    }
+    const admissionsByEventId = new Map(report.decisionAdmissions.map((receipt) => [receipt.eventId, receipt]))
+
+    const roots: ReplayBrokerOrder[] = []
+    const rootByBrokerOrderId = new Map<string, ReplayBrokerOrder>()
+    const childrenByParentId = new Map<string, ReplayBrokerOrder[]>()
+    const seenBrokerOrderIds = new Set<string>()
+    const seenClientOrderIds = new Set<string>()
+    for (const entry of checkpoint.state.orders) {
+      if (
+        seenBrokerOrderIds.has(entry.order.brokerOrderId) ||
+        seenClientOrderIds.has(entry.order.clientOrderId) ||
+        entry.order.accountId !== prepared.identity.accountId
+      )
+        return yield* fail(`${policy} replay broker order duplicates identity or escapes account scope`)
+      seenBrokerOrderIds.add(entry.order.brokerOrderId)
+      seenClientOrderIds.add(entry.order.clientOrderId)
+      const parentId = entry.order.parentBrokerOrderId
+      if (parentId === undefined) {
+        roots.push(entry)
+        rootByBrokerOrderId.set(entry.order.brokerOrderId, entry)
+      } else {
+        const group = childrenByParentId.get(parentId)
+        if (group === undefined) childrenByParentId.set(parentId, [entry])
+        else group.push(entry)
+      }
+    }
+    for (const parentId of childrenByParentId.keys()) {
+      if (!rootByBrokerOrderId.has(parentId))
+        return yield* fail(`${policy} protective child order lacks a verified parent broker order`)
+    }
+
+    const verifiedOrdersById = new Map<
+      string,
+      {
+        readonly entry: ReplayBrokerOrder
+        readonly side: OrderSide
+        readonly plan: ExecutionOrderPlan
+        readonly ownerDecisionId: string
+      }
+    >()
+    for (const rootEntry of roots) {
+      const bound = plansByClientOrderId.get(rootEntry.order.clientOrderId)
+      if (bound === undefined)
+        return yield* fail(`${policy} broker order lacks a verified native Jev decision or protection intent`)
+      const { plan, expectedRequestHash, expectedBrokerOrderId } = bound
+      if (
+        rootEntry.order.brokerOrderId !== expectedBrokerOrderId ||
+        rootEntry.requestHash !== expectedRequestHash ||
+        rootEntry.order.createdAt !== rootEntry.order.submittedAt ||
+        rootEntry.order.submittedAt < plan.createdAt ||
+        rootEntry.order.submittedAt >= plan.submissionDeadlineAt ||
+        rootEntry.order.submittedAt > checkpoint.observedAt
+      )
+        return yield* fail(`${policy} broker order differs from its sealed native Jev request or submission clock`)
+      const startedMatches = report.mutations.filter(
+        (row) =>
+          row.event.intentId === plan.intentId &&
+          row.event.operation === MutationOperation.Submit &&
+          row.event.eventType === MutationEventType.SubmitStarted,
+      )
+      const started = startedMatches[0]
+      if (
+        startedMatches.length !== 1 ||
+        started === undefined ||
+        started.event.occurredAt > rootEntry.order.submittedAt
+      )
+        return yield* fail(`${policy} broker order lacks its committed pre-submit mutation`)
+      const admission = admissionsByEventId.get(started.event.eventId)
+      if (admission === undefined || admission.decisionId !== plan.document.contentHash)
+        return yield* fail(`${policy} broker order lacks its committed PostgreSQL decision admission receipt`)
+      const routed = report.mutations
+        .filter(
+          (row) =>
+            row.event.mutationId === started.event.mutationId &&
+            row.event.sequence > started.event.sequence &&
+            row.event.routing !== undefined &&
+            row.event.routing.requestDispatchedAt !== null,
+        )
+        .toSorted((left, right) => left.event.sequence - right.event.sequence)[0]
+      if (
+        routed === undefined ||
+        routed.event.routing === undefined ||
+        routed.event.requestHash !== rootEntry.requestHash ||
+        routed.event.eventType === MutationEventType.SubmitRejected ||
+        routed.event.eventType === MutationEventType.SubmitDenied ||
+        routed.event.routing.startedAt < started.event.occurredAt ||
+        routed.event.routing.requestDispatchedAt !== rootEntry.order.submittedAt ||
+        routed.event.routing.completedAt > checkpoint.observedAt ||
+        ((routed.event.eventType === MutationEventType.SubmitAccepted || routed.event.brokerOrderId !== undefined) &&
+          routed.event.brokerOrderId !== rootEntry.order.brokerOrderId)
+      )
+        return yield* fail(`${policy} broker order lacks matching routed submission provenance`)
+
+      const childEntries = childrenByParentId.get(rootEntry.order.brokerOrderId) ?? []
+      const rootReceipt = yield* replayOrderReceipt(rootEntry, plan)
+      const childReceipts: Result.Result.Success<ReturnType<typeof replayOrderReceipt>>[] = []
+      for (const childEntry of childEntries) {
+        const expectedChildClientOrderIds = [
+          `${rootEntry.order.clientOrderId}-profit`,
+          `${rootEntry.order.clientOrderId}-stop`,
+        ]
+        if (
+          childEntry.requestHash !== rootEntry.requestHash ||
+          childEntry.order.createdAt !== rootEntry.order.createdAt ||
+          childEntry.order.submittedAt !== rootEntry.order.submittedAt ||
+          !expectedChildClientOrderIds.includes(childEntry.order.clientOrderId)
+        )
+          return yield* fail(`${policy} protective child order differs from its parent request, clock or naming`)
+        const expectedChildBrokerOrderId = yield* Result.mapError(
+          simulatedReplayBrokerOrderId(prepared.runId, childEntry.order.clientOrderId),
+          (cause) => new SystemAssessmentError({ message: `${policy} protective child order identity failed`, cause }),
+        )
+        if (childEntry.order.brokerOrderId !== expectedChildBrokerOrderId)
+          return yield* fail(`${policy} protective child broker order identity does not reproduce`)
+        childReceipts.push(yield* replayOrderReceipt(childEntry, plan))
+      }
+      const ownerDecisionId = closureEntryByDecisionId.get(plan.document.contentHash) ?? plan.positionOwnerDecisionId
+      for (const [entry, receipt] of [
+        [rootEntry, rootReceipt] as const,
+        ...childEntries.map((entry, index) => [entry, childReceipts[index]!] as const),
+      ]) {
+        const terms = yield* resolveExecutionOrderTerms(entry.order.brokerOrderId, rootReceipt, childReceipts, plan)
+        if (terms._tag !== 'Bound')
+          return yield* fail(`${policy} broker order group is missing required native protection legs: ${terms.reason}`)
+        verifiedOrdersById.set(entry.order.brokerOrderId, {
+          entry,
+          side: receipt.order.side,
+          plan,
+          ownerDecisionId,
+        })
+      }
+    }
+    if (verifiedOrdersById.size !== checkpoint.state.orders.length)
+      return yield* fail(`${policy} broker state contains unverified orders`)
+
+    const directions = executionPositionDirections(plans)
+    const ownedInventory = new Map<string, bigint>()
+    const orderedFills = checkpoint.state.ledger.fills.toSorted(
+      (left, right) =>
+        left.observedAt.localeCompare(right.observedAt) ||
+        left.executionIndex - right.executionIndex ||
+        left.brokerOrderId.localeCompare(right.brokerOrderId),
+    )
+    for (const fill of orderedFills) {
+      const verified = verifiedOrdersById.get(fill.brokerOrderId)
+      const fillSide = fill.side === AlpacaOrderSide.Buy ? OrderSide.Buy : OrderSide.Sell
+      if (
+        verified === undefined ||
+        fill.clientOrderId !== verified.entry.order.clientOrderId ||
+        fill.symbol !== verified.plan.target.symbol ||
+        fillSide !== verified.side ||
+        fill.observedAt < verified.entry.order.submittedAt ||
+        fill.observedAt > checkpoint.observedAt
+      )
+        return yield* fail(`${policy} replay fill lacks a verified native Jev broker order or valid chronology`)
+      const direction = directions.get(verified.ownerDecisionId) ?? 1n
+      const delta = direction * (fillSide === OrderSide.Buy ? 1n : -1n) * BigInt(fill.quantityAtoms)
+      const balance = (ownedInventory.get(verified.ownerDecisionId) ?? 0n) + delta
+      if (balance < 0n)
+        return yield* fail(`${policy} replay fills exceed the chronological inventory owned by its native Jev decision`)
+      ownedInventory.set(verified.ownerDecisionId, balance)
+    }
+
+    return {
+      authorityGenerationCount: generations.length,
+      decisionCount: decisions.length,
+      closingDecisionCount: closingDecisions.length,
+      protectionIntentCount: report.protectionIntents.length,
+      verifiedOrderCount: verifiedOrdersById.size,
+      verifiedFillCount: orderedFills.length,
+    }
+  })
+
+const verifyAttestedExecution = (input: {
+  readonly policy: SizingPolicy
+  readonly arm: SizingArm
+  readonly binding: ResearchStrategyBinding
+  readonly registrationHash: string
+  readonly sourceReceiptHash: string
+  readonly reportFileHash: string
+  readonly reportHash: string
+  readonly report: SizingReport
+  readonly cut: Omit<SizingComparisonInput, 'build' | 'policy' | 'strategyBinding' | 'inference'>
+  readonly rawReceipt: typeof ReplayExecutionReceiptSchema.Type
+}) =>
+  Result.gen(function* () {
+    const {
+      policy,
+      arm,
+      binding,
+      registrationHash,
+      sourceReceiptHash,
+      reportFileHash,
+      reportHash,
+      report,
+      cut,
+      rawReceipt,
+    } = input
+    const receipt = yield* Result.mapError(
+      Schema.decodeUnknownResult(ReplayExecutionReceiptSchema, strictParseOptions)(rawReceipt),
+      (cause) => new SystemAssessmentError({ message: `${policy} execution attestation receipt is malformed`, cause }),
+    )
+    const expectedPolicyDefinitionHash = yield* Result.mapError(
+      canonicalHashV1Result(sizingReplayImagePolicy(policy, { strategyBinding: binding, build: arm.build })),
+      (cause) => new SystemAssessmentError({ message: `${policy} image policy definition could not be hashed`, cause }),
+    )
+    if (
+      receipt.registrationHash !== registrationHash ||
+      receipt.sourceCutHash !== sourceReceiptHash ||
+      receipt.policyDefinitionHash !== expectedPolicyDefinitionHash ||
+      receipt.runId !== report.runId ||
+      receipt.captureFileHash !== sourceReceiptHash ||
+      receipt.arrivalsFileHash !== cut.source.dataSha256 ||
+      receipt.equityExecutionTapeFileHash !== cut.equityExecutionTape?.sha256 ||
+      receipt.reportFileHash !== reportFileHash ||
+      receipt.reportHash !== reportHash ||
+      report.build.sourceAndStrategyVerification !== 'embedded' ||
+      report.executableSha256 === undefined ||
+      receipt.image.executableSha256 !== report.executableSha256 ||
+      report.passLog === undefined ||
+      receipt.passLogFileHash !== report.passLog.sha256 ||
+      receipt.image.repository !== arm.build.imageRepository ||
+      receipt.image.imageDigest !== arm.build.imageDigest ||
+      receipt.image.sourceRevision !== arm.build.sourceRevision ||
+      receipt.image.policyDefinitionHash !== expectedPolicyDefinitionHash
+    )
+      return yield* fail(`${policy} execution attestation differs from the registered arm, image or native report`)
+    const receiptHash = yield* Result.mapError(
+      canonicalHashV1Result(receipt),
+      (cause) => new SystemAssessmentError({ message: `${policy} execution receipt could not be hashed`, cause }),
+    )
+    return { status: 'TRUSTED_CONTAINER_DAEMON_OBSERVATION' as const, receiptHash }
+  })
+
 /** Assess independently authenticated native replay artifacts without admitting a PAPER registration. */
 export const assessSizingResearch = (
   input: unknown,
   expectedRegistrationHash: string,
   artifacts: ReadonlyMap<string, Uint8Array>,
+  attestedExecutions?: ReadonlyMap<SizingPolicy, typeof ReplayExecutionReceiptSchema.Type>,
 ) =>
   Effect.gen(function* () {
     const data = yield* Schema.decodeUnknownEffect(EvidenceSchema, strictParseOptions)(input)
@@ -292,7 +960,8 @@ export const assessSizingResearch = (
         Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
       )(yield* readText(reportFileHash))
       const { reportHash, ...reportBody } = raw
-      if (reportHash !== (yield* Effect.fromResult(canonicalHashV1Result(reportBody))))
+      const expectedReportHash = yield* Effect.fromResult(canonicalHashV1Result(reportBody))
+      if (typeof reportHash !== 'string' || reportHash !== expectedReportHash)
         return yield* new SystemAssessmentError({ message: `${policy} report hash differs from its native contents` })
       const report = yield* Schema.decodeUnknownEffect(ReportSchema)(reportBody)
       const comparisonInput = yield* Schema.decodeUnknownEffect(
@@ -419,20 +1088,44 @@ export const assessSizingResearch = (
         })
       if (retainedResponses)
         yield* Effect.fromResult(validateRetainedReplayCalls(inference.recording, report.inference.calls))
-      const batchProtocolHash = yield* Effect.fromResult(canonicalHashV1Result(prepared.protocol))
-      const batchResults = yield* Effect.fromResult(
-        Result.all(
-          report.batches.map(({ plan: rawPlan, result }) =>
-            Result.gen(function* () {
-              const plan = yield* decodeJevBatchPlan(rawPlan)
-              if (plan.schemaVersion !== JevBatchPlanVersion.V8 || plan.protocolHash !== batchProtocolHash)
-                return yield* fail(`${policy} batch differs from the registered Jev protocol`)
-              return result === null ? null : yield* decodeJevBatchResult(plan, result)
-            }),
-          ),
-        ),
+      const orderAuthority = yield* Effect.fromResult(
+        verifyReplayOrderAuthority({
+          policy,
+          arm,
+          binding,
+          report,
+          prepared,
+          source: cut.source,
+          checkpoint,
+          admissionObservedAsOf: data.asOf,
+        }),
       )
-      yield* Effect.fromResult(validateReplayBatchInferenceCalls(batchResults, report.inference.calls))
+      const executionAttestation =
+        attestedExecutions === undefined
+          ? { status: 'UNATTESTED_OFFLINE_REPORT' as const, receiptHash: null }
+          : yield* Effect.suspend(() => {
+              const rawReceipt = attestedExecutions.get(policy)
+              if (rawReceipt === undefined || attestedExecutions.size !== policies.length)
+                return Effect.fail(
+                  new SystemAssessmentError({
+                    message: `${policy} execution attestation is missing from the trusted container observer set`,
+                  }),
+                )
+              return Effect.fromResult(
+                verifyAttestedExecution({
+                  policy,
+                  arm,
+                  binding,
+                  registrationHash,
+                  sourceReceiptHash: data.sourceReceiptHash,
+                  reportFileHash,
+                  reportHash,
+                  report,
+                  cut,
+                  rawReceipt,
+                }),
+              )
+            })
       const economics = yield* Effect.fromResult(
         reproduceScopedReplayEconomics(
           {
@@ -457,7 +1150,15 @@ export const assessSizingResearch = (
         [report, ...report.sessions].every((row) => row.completion === 'COMPLETE' && row.issues.length === 0) &&
         equityStopEvidenceIssues(checkpoint.state.orders, equityExecutionTape !== undefined).length === 0 &&
         economics.every((session) => session.complete)
-      rows.push({ policy, protocolHash: binding.protocolHash, reportFileHash, complete, sessions: economics })
+      rows.push({
+        policy,
+        protocolHash: binding.protocolHash,
+        reportFileHash,
+        complete,
+        orderAuthority,
+        executionAttestation,
+        sessions: economics,
+      })
     }
     const series = rows.map((row) => {
       const netProfitMicros = row.sessions.map((session) => session.netEconomicPnlMicros)

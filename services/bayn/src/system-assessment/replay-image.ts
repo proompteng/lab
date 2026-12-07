@@ -16,6 +16,7 @@ import {
   ResearchStrategyEngine,
   researchStrategyEngineMatchesRole,
   validateResearchStrategyBinding,
+  type ResearchStrategyBinding,
 } from './strategy-binding'
 
 import { ReplayImagePlatform } from './replay-image-platform'
@@ -87,9 +88,24 @@ export const ReplayImageReceiptSchema = Schema.Struct({
 })
 
 const failure = (message: string, cause?: unknown) => new SystemAssessmentError({ message, cause })
-type Policy = SystemRegistration['policies'][number]
+export type ReplayImagePolicy =
+  | SystemRegistration['policies'][number]
+  | {
+      readonly policy: JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent
+      readonly sourceRevision: string
+      readonly imageDigest: string
+      readonly strategyHash: string
+      readonly parametersHash: string
+      readonly protocolHash: string
+      readonly strategyBinding: ResearchStrategyBinding
+    }
+type Policy = ReplayImagePolicy
 
-export const bindFrozenReplayImagePolicy = (raw: unknown, policy: Policy, executableSha256: string) =>
+export const bindFrozenReplayImagePolicy = (
+  raw: unknown,
+  policy: SystemRegistration['policies'][number],
+  executableSha256: string,
+) =>
   Result.gen(function* () {
     const compiler = yield* Schema.decodeUnknownResult(FrozenCompiler)(raw)
     if (

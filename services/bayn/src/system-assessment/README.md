@@ -262,11 +262,28 @@ Get the packet's byte SHA-256 from the independent evidence readback, not from a
 The assessment reconstructs each native v13 run identity from the v11 report and restores its broker
 checkpoint using the registered execution settings and verified execution tape. Any recorded replay fill
 requires that verified equity execution tape and must reproduce its point-in-time quote, causality,
-shared quote liquidity budget, and replay fill rules. It checks the registered
-equity cuts, reconciled cash, inherited drawdown peak and inference receipts. It requires the native flat,
-settled opening with no prior daily turnover. The operator still
-needs to verify the capture, compiled replay producers, and the timing of
-the preregistration independently. Hashes alone establish none of those facts.
+shared quote liquidity budget, and replay fill rules. It also enforces native Jev order authority fail-closed
+across every recorded broker order and fill using the v11 producer's retained `authorityGenerations`, `batches`,
+`inference.calls`, `decisions`, `closingDecisions`, `protectionIntents`, `mutations`, and `decisionAdmissions`:
+
+- `authorityGenerations` must descend deterministically from the arm's exact `(runId, build, strategyBinding, account, riskPolicyHash)` research mandate.
+- Every `decisions`, `closingDecisions`, and `protectionIntents` record must decode under that arm's exact registered Jev protocol, bind this replay's `v4` simulated market-data cut, and match the recorded Jev batches and inference calls.
+- Every root and protective child broker order must match a sealed dispatchable `orderedIntentIds` entry or deterministic replacement protection intent, its canonical `orderRequestBody` hash, its deterministic simulated broker order ID, a committed `SUBMIT_STARTED` mutation with a PostgreSQL `decisionAdmissions` receipt, a routed `SUBMIT` outcome matching `order.submittedAt` strictly before `submissionDeadlineAt`, and exact bracket/OCO sibling terms via `resolveExecutionOrderTerms`.
+- Every fill must belong to a verified native order and preserve non-negative chronological owned inventory per owning decision; standalone broker submissions, orphan orders, tampered child legs, or unrelated non-empty `report.batches` fail closed and cannot yield `complete: true` or confidence.
+
+It checks the registered equity cuts, reconciled cash, inherited drawdown peak and inference receipts, and requires
+the native flat, settled opening with no prior daily turnover. Offline `--system-assess-sizing` runs open no Docker,
+broker, inference provider, or database connection, never admit caller-supplied execution-attestation fields from the
+evidence packet, and report each arm's `executionAttestation` as `UNATTESTED_OFFLINE_REPORT`. When a trusted private
+observer captures stopped `retained-responses` replay containers via `observeSizingReplayExecution` (reusing
+`verifyReplayContainer` with `--equity-execution-tape` when required and `VerifiedReplayImage.inspect` with
+`latencyStress: null`), callers may pass the resulting `ReplayExecutionReceipt` map out-of-band to
+`assessSizingResearch` to bind `TRUSTED_CONTAINER_DAEMON_OBSERVATION` against `report.executableSha256`,
+`report.passLog.sha256`, `reportHash`, and `sourceAndStrategyVerification === 'embedded'`. Measured-provider replay
+containers require an egress proxy and API key outside `verifyReplayContainer`'s no-network allowlist and therefore
+remain outside container-daemon attestation until an isolated proxy attestation contract exists. The operator still
+needs to verify the capture, compiled replay producers, and the timing of the preregistration independently. Hashes
+alone establish none of those facts.
 
 The existing replay ledger carries each book's own closing cash into its next session. Its operating-cost proof
 reproduces each book's net P&L. Incomplete runs or costs withhold confidence for the whole family. The conditional

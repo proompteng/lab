@@ -207,6 +207,8 @@ const hash = (input: unknown) =>
   )
 const simulatedUuid = (digest: string) =>
   `${digest.slice(0, 8)}-${digest.slice(8, 12)}-5${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`
+export const simulatedReplayBrokerOrderId = (runId: string, clientOrderId: string) =>
+  hash({ runId, clientOrderId }).pipe(Result.map(simulatedUuid))
 const isOpen = (order: Order) => order.status === OrderStatus.New || order.status === OrderStatus.PartiallyFilled
 const isWorking = (order: Order) => isOpen(order) || order.status === OrderStatus.Held
 const publicOrder = (order: ReplayOrder, observedAt: string): Order => {
@@ -1249,8 +1251,8 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                 'Replay native short requires explicit account and captured borrow assumptions',
               )
             const limit = yield* Effect.fromResult(decimalToMicrosResult(request.limit_price, false, 'limit price'))
-            const brokerOrderId = simulatedUuid(
-              yield* Effect.fromResult(hash({ runId: config.runId, clientOrderId: intent.clientOrderId })),
+            const brokerOrderId = yield* Effect.fromResult(
+              simulatedReplayBrokerOrderId(config.runId, intent.clientOrderId),
             )
             const pending: ReplayOrder = {
               accountId,
@@ -1285,7 +1287,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
               const terms = intent.protection
               for (const kind of isBracketProtection(terms) ? ['profit', 'stop'] : ['stop']) {
                 const clientOrderId = `${intent.clientOrderId}-${kind}`
-                const childId = simulatedUuid(yield* Effect.fromResult(hash({ runId: config.runId, clientOrderId })))
+                const childId = yield* Effect.fromResult(simulatedReplayBrokerOrderId(config.runId, clientOrderId))
                 const { nativeProtection: _terms, ...base } = pending
                 children.push({
                   requestHash: prepared.requestHash,

@@ -99,6 +99,35 @@ test('a completed exact-image command uses result-directory scratch and isolated
   ).toBe(true)
 })
 
+test('sizing replay container attestation binds the exact equity execution tape flag when required', () => {
+  const f = fixture()
+  const withTape = {
+    ...f.container,
+    Config: {
+      ...f.container.Config,
+      Cmd: [...(f.container.Config.Cmd ?? []), '--equity-execution-tape', '/evidence/equity-execution-tape.ndjson.gz'],
+    },
+  }
+  expect(
+    Result.isSuccess(verifyReplayContainer(withTape, f.image, { ...f.expected, usesEquityExecutionTape: true })),
+  ).toBe(true)
+  expect(
+    Result.isFailure(verifyReplayContainer(f.container, f.image, { ...f.expected, usesEquityExecutionTape: true })),
+  ).toBe(true)
+  expect(
+    Result.isFailure(verifyReplayContainer(withTape, f.image, { ...f.expected, usesEquityExecutionTape: false })),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      verifyReplayContainer(withTape, f.image, {
+        ...f.expected,
+        policy: JevResearchPolicy.Deployed,
+        usesEquityExecutionTape: true,
+      }),
+    ),
+  ).toBe(true)
+})
+
 test('the frozen control executes only its dedicated immutable offline command', () => {
   const f = fixture()
   const expected = { ...f.expected, policy: JevResearchPolicy.Deployed }
