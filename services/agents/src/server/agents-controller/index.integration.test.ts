@@ -83,6 +83,7 @@ const defaultConcurrency = {
   perNamespace: 10,
   perAgent: 5,
   cluster: 100,
+  uncappedNamespaces: new Set<string>(),
   repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map<string, number>() },
 }
 
@@ -1300,6 +1301,32 @@ describe('agents controller reconcileAgentRun', () => {
         process.env.AGENTS_AGENTRUN_IMMUTABILITY_ENFORCED = previousEnforcement
       }
     }
+  })
+
+  it('starts a run in an uncapped namespace while all active-run limits are saturated', async () => {
+    const uncappedNamespaces = new Set(['private-workers'])
+    const runs = new AgentRunIndex(uncappedNamespaces)
+    const active = buildAgentRun({
+      status: { phase: 'Running', vcs: { repository: 'proompteng/lab' } },
+    })
+    runs.update('agents', 'shared-running', active)
+    runs.update('private-workers', 'private-running', active)
+    const run = buildAgentRun({
+      metadata: { name: 'run-1', namespace: 'private-workers', generation: 1, finalizers: [finalizer] },
+      spec: { ...defaultRunSpec(), parameters: { repository: 'proompteng/lab' } },
+    })
+    const { kube, jobStatuses } = buildWorkflowKube()
+
+    await __test.reconcileAgentRun(kube as never, run, 'private-workers', [], runs, {
+      perNamespace: 1,
+      perAgent: 1,
+      cluster: 1,
+      uncappedNamespaces,
+      repoConcurrency: { enabled: true, defaultLimit: 1, overrides: new Map() },
+    })
+
+    expect(jobStatuses.size).toBe(1)
+    expect(getLastStatus(kube).phase).toBe('Running')
   })
 
   it('blocks AgentRun when repository concurrency limit is reached', async () => {

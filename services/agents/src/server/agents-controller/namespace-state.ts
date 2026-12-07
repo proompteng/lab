@@ -65,7 +65,10 @@ export const createNamespaceState = (): NamespaceState => ({
   runChangesDuringRead: null,
 })
 
-export const createControllerState = (): ControllerState => ({ namespaces: new Map(), runs: new AgentRunIndex() })
+export const createControllerState = (uncappedNamespaces?: ReadonlySet<string>): ControllerState => ({
+  namespaces: new Map(),
+  runs: new AgentRunIndex(uncappedNamespaces),
+})
 
 export const ensureNamespaceState = (state: ControllerState, namespace: string) => {
   const existing = state.namespaces.get(namespace)

@@ -126,7 +126,8 @@ agentctl --kube --context galactic-tailscale -n agents-ultra run submit \
 
 The `agy-ultra-shared-session` claim holds the personal Antigravity OAuth sign-in. Jobs mount the claim read-only and copy
 the session into their own writable CLI home before launch. Each job can refresh its access token in that home.
-Parallel runs share the owner's subscription quota and obey the Agents controller's capacity limits.
+The controller exempts this namespace from active-run ceilings. Parallel runs share the owner's subscription quota
+and available Kubernetes capacity.
 If Google revokes the session, use `agy acp --login` in an owner-controlled terminal and install the resulting
 `~/.gemini/antigravity-cli/antigravity-oauth-token` as `antigravity-oauth-token` on the claim with mode `0600`.
 Pause new Ultra submissions while replacing the seed. Flush the file and verify authentication from a fresh pod

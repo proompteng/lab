@@ -1271,7 +1271,9 @@ const resyncAgentRunsForNamespace = async (
     })),
     now,
   )
-  recordAgentConcurrencyLimit(concurrency.perNamespace, { scope: 'namespace', namespace })
+  if (!concurrency.uncappedNamespaces.has(namespace)) {
+    recordAgentConcurrencyLimit(concurrency.perNamespace, { scope: 'namespace', namespace })
+  }
   recordAgentConcurrencyLimit(concurrency.cluster, { scope: 'cluster' })
   recordAgentQueueDepth(queuedRuns, { scope: 'namespace', namespace, source: 'snapshot' })
   recordAgentRunUntouchedBacklog(untouchedRunCount, { namespace })
@@ -1855,7 +1857,7 @@ const startAgentsControllerInternal = async () => {
     logAgentsControllerInfo('startup_namespace_scope', { namespaces })
     const kube = createKubernetesClient()
     const concurrency = parseConcurrency()
-    const state = createControllerState()
+    const state = createControllerState(concurrency.uncappedNamespaces)
     const namespaceSeedResults = new Map<string, { agentRunResourceVersion: string | null }>()
     for (const namespace of namespaces) {
       namespaceSeedResults.set(namespace, await seedNamespaceState(kube, namespace, state))

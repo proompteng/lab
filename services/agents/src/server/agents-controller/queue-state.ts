@@ -49,6 +49,8 @@ export class AgentRunIndex {
   private running = 0
   private queued = 0
 
+  constructor(private readonly uncappedNamespaces: ReadonlySet<string> = new Set()) {}
+
   get(namespace: string, name: string) {
     return this.namespaces.get(namespace)?.entries.get(name)?.resource
   }
@@ -69,7 +71,8 @@ export class AgentRunIndex {
       ns = createNamespaceRuns()
       this.namespaces.set(namespace, ns)
     }
-    if (previous) this.adjust(ns, previous, -1)
+    const capped = !this.uncappedNamespaces.has(namespace)
+    if (previous) this.adjust(ns, previous, -1, capped)
     ns.capacityWaiters.delete(name)
     if (!resource) {
       ns.entries.delete(name)
@@ -90,7 +93,7 @@ export class AgentRunIndex {
       branch: head ? branchKey(repository, head) : null,
     }
     ns.entries.set(name, entry)
-    this.adjust(ns, entry, 1)
+    this.adjust(ns, entry, 1, capped)
     if (
       entry.queued &&
       !readNested(resource, ['status', 'runtimeRef']) &&
@@ -143,12 +146,14 @@ export class AgentRunIndex {
     return (ns?.activeByBranch.get(key) ?? 0) > (ns?.entries.get(runName)?.branch === key ? 1 : 0)
   }
 
-  private adjust(ns: ReturnType<typeof createNamespaceRuns>, run: IndexedRun, change: 1 | -1) {
+  private adjust(ns: ReturnType<typeof createNamespaceRuns>, run: IndexedRun, change: 1 | -1, capped: boolean) {
     if (run.runningAgent !== null) {
-      this.running += change
       ns.running += change
       adjustCount(ns.runningByAgent, run.runningAgent, change)
-      if (run.repository) adjustCount(this.runningByRepo, run.repository, change)
+      if (capped) {
+        this.running += change
+        if (run.repository) adjustCount(this.runningByRepo, run.repository, change)
+      }
     }
     if (run.queued) {
       this.queued += change
