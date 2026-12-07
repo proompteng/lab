@@ -41,8 +41,8 @@
   value: {{ .Values.controller.concurrency.perAgent | default 5 | quote }}
 - name: AGENTS_CONTROLLER_CONCURRENCY_CLUSTER
   value: {{ .Values.controller.concurrency.cluster | default 100 | quote }}
-- name: AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_NAMESPACES
-  value: {{ join "," .Values.controller.concurrency.uncappedNamespaces | quote }}
+- name: AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_AGENTS
+  value: {{ join "," .Values.controller.concurrency.uncappedAgents | quote }}
 {{- if not (hasKey $envVars "AGENTS_CONTROLLER_REPO_CONCURRENCY_ENABLED") }}
 - name: AGENTS_CONTROLLER_REPO_CONCURRENCY_ENABLED
   value: {{ .Values.controller.repoConcurrency.enabled | default false | quote }}

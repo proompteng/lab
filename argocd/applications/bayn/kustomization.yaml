@@ -38,6 +38,7 @@ resources:
   - research-worker.yaml
   - daily-sleeves-worker.yaml
   - daily-sleeves-networkpolicy.yaml
+  - retained-daily-sleeve-receipts.yaml
   - opencode-retained-state.yaml
   - research-networkpolicy.yaml
   - auto-ontology-networkpolicy.yaml

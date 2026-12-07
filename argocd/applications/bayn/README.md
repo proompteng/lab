@@ -24,8 +24,11 @@ explicit target configuration; the research service's scoped database identity i
 `bayn-research` image alias selected by the Bayn Kargo Stage. It serves the `BaynDailySleeves` Restate Virtual Object:
 `daily` owns planning and scorecards, while `macro-canary` and `macro-core` independently own opening dispatch and
 execution observations. It durably stores receipts, submission journals and scorecard JSON in Restate state
-(without any CronJobs or RBD PVC), and self-schedules weekdays at 20:20
+and self-schedules weekdays at 20:20
 `America/New_York` (after the SIP embargo) via idempotent Restate delayed sends (`ensureScheduled` / `runScheduled`).
+
+The former CronJobs' two receipt claims remain in the Bayn application for historical evidence. Both claims retain
+`Prune=false,Delete=false` and their original storage specs. The Restate worker reads and writes its own durable state.
 
 Each daily run executes four durable steps in order:
 1. Standalone F4 (`macro-core`) in `--mode shadow` on Account #2 (`bayn-alpaca-macro-core-auth`) to capture a clean

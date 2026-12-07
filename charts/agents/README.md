@@ -29,8 +29,8 @@ Leave the setting unset until the writer login, function grant, and gateway-only
 
 ## AgentRun concurrency
 
-Set `controller.concurrency.uncappedNamespaces` to exempt dedicated namespaces from active AgentRun ceilings.
-Their active runs also sit outside the shared cluster and repository counts. Submission rate and queue limits still apply,
+Set `controller.concurrency.uncappedAgents` to exempt exact `namespace/agent-name` pairs from active AgentRun ceilings.
+Their active runs sit outside the shared namespace, cluster, and repository counts. Submission rate and queue limits still apply,
 and Kubernetes and model provider capacity determine how many jobs can run.
 
 ## Start Here

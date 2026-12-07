@@ -6,7 +6,8 @@ import { createMcpRunIdentityVerifier, resolveMcpRunnerBindings } from '../serve
 import { COLAB_AUDIENCE, resolveColabGatewayConfig } from './config'
 
 const gateway = resolveColabGatewayConfig({
-  AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS: '{"private":{"external":"private-runner"}}',
+  AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS:
+    '{"agents":{"personal":"personal-runner"},"private":{"external":"private-runner"}}',
 })
 const config = {
   runnerBindings: resolveMcpRunnerBindings(
@@ -16,6 +17,14 @@ const config = {
   ),
   audience: COLAB_AUDIENCE,
 }
+
+it('extends primary namespace bindings without allowing existing identities to be replaced', () => {
+  expect(config.runnerBindings.agents?.personal).toBe('personal-runner')
+  expect(config.runnerBindings.agents?.google).toBe('google-triage-runner')
+  expect(() =>
+    resolveMcpRunnerBindings('agents', { google: 'primary' }, '{"agents":{"google":"replacement"}}'),
+  ).toThrow('cannot replace a primary provider')
+})
 const fixture = (providerName: string, review: Partial<TokenReviewIdentity> = {}, namespace = 'agents') => {
   const serviceAccount = config.runnerBindings[namespace]![providerName]!
   const pod = {
