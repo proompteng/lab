@@ -179,6 +179,10 @@ export const bindExecutionEvidence = (
             ? 1
             : a.fillId.localeCompare(b.fillId)),
     )) {
+      if (actual.occurredAt > cut.asOf)
+        return yield* Result.fail(
+          new SystemAssessmentError({ message: 'Retained broker fill occurred after its source cut' }),
+        )
       const quantity = (cumulative.get(actual.brokerOrderId) ?? 0n) + BigInt(actual.quantityAtoms)
       cumulative.set(actual.brokerOrderId, quantity)
       const ownedPlan = plans.get(actual.intentId)

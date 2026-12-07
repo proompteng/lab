@@ -614,6 +614,27 @@ describe('durable execution realism bindings', () => {
     expect(Result.isFailure(bindExecutionEvidence(supplied, cut, testHash('wrong generation')))).toBe(true)
   })
 
+  test('a partially filled day order cannot prove a fill after the account cutoff', () => {
+    const { at, cut, supplied } = fixture()
+    const occurredAt = at(11)
+    const fillId = cut.fills.at(-1)?.fillId
+    if (fillId === undefined) throw new Error('Expected a retained fill')
+
+    const result = bindExecutionEvidence(
+      supplied.map((fill) => (fill.fillId === fillId ? { ...fill, filledAt: occurredAt } : fill)),
+      {
+        ...cut,
+        fills: cut.fills.map((fill) => (fill.fillId === fillId ? { ...fill, occurredAt } : fill)),
+      },
+      document.bindings.authorityGenerationHash,
+    )
+
+    expect(result).toMatchObject({
+      _tag: 'Failure',
+      failure: { message: 'Retained broker fill occurred after its source cut' },
+    })
+  })
+
   test('a routing outcome after the account cutoff cannot prove a captured fill', () => {
     const { cut, routing, supplied } = fixture()
     const completedAt = new Date(Date.parse(cut.asOf) + 1).toISOString()
