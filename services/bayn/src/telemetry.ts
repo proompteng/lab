@@ -20,6 +20,8 @@ export interface TelemetryRuntimeOptions {
   readonly metricsEndpoint?: string
   readonly environment?: string
   readonly namespace?: string
+  readonly podName?: string
+  readonly podUid?: string
   readonly instanceId?: string
 }
 
@@ -29,12 +31,16 @@ interface TelemetryEnvironment {
   readonly metricsEndpoint: string | undefined
   readonly environment: string | undefined
   readonly namespace: string | undefined
+  readonly podName: string | undefined
+  readonly podUid: string | undefined
   readonly instanceId: string | undefined
 }
 
 type SpanAttributes = Readonly<Record<string, string | number | boolean>>
 
-enum ObservedStageOutcome {
+export const observedStageOutcomeAttribute = 'bayn.stage.outcome'
+
+export enum ObservedStageOutcome {
   Succeeded = 'succeeded',
   Pending = 'pending',
   Failed = 'failed',
@@ -110,6 +116,12 @@ const resourceAttributes = (options: TelemetryRuntimeOptions): Record<string, st
   ...(options.instanceId === undefined ? {} : { 'service.instance.id': options.instanceId }),
 })
 
+export const traceResourceAttributes = (options: TelemetryRuntimeOptions): Record<string, string> => ({
+  ...resourceAttributes(options),
+  ...(options.podName === undefined ? {} : { 'k8s.pod.name': options.podName }),
+  ...(options.podUid === undefined ? {} : { 'k8s.pod.uid': options.podUid }),
+})
+
 const exporterHttpClient = (options: TelemetryRuntimeOptions, signal: 'traces' | 'metrics') => {
   let failedAttempts = 0
   let firstFailureAt: number | undefined
@@ -180,7 +192,7 @@ const traceLayer = (options: TelemetryRuntimeOptions, endpoint: string) =>
     resource: {
       serviceName: options.serviceName,
       ...(options.serviceVersion === undefined ? {} : { serviceVersion: options.serviceVersion }),
-      attributes: resourceAttributes(options),
+      attributes: traceResourceAttributes(options),
     },
     exportInterval: '1 second',
     maxBatchSize: 128,
@@ -250,6 +262,8 @@ const telemetryEnvironment = Config.all({
   metricsEndpoint: optionalText('OTEL_EXPORTER_OTLP_METRICS_ENDPOINT'),
   environment: optionalText('NODE_ENV'),
   namespace: optionalText('POD_NAMESPACE'),
+  podName: optionalText('POD_NAME'),
+  podUid: optionalText('POD_UID'),
   instanceId: optionalText('HOSTNAME'),
 })
 
@@ -263,6 +277,8 @@ export const telemetryRuntimeOptions = (
   ...(environment.metricsEndpoint === undefined ? {} : { metricsEndpoint: environment.metricsEndpoint }),
   ...(environment.environment === undefined ? {} : { environment: environment.environment }),
   ...(environment.namespace === undefined ? {} : { namespace: environment.namespace }),
+  ...(environment.podName === undefined ? {} : { podName: environment.podName }),
+  ...(environment.podUid === undefined ? {} : { podUid: environment.podUid }),
   ...(environment.instanceId === undefined ? {} : { instanceId: environment.instanceId }),
 })
 
@@ -367,7 +383,6 @@ export const withObservedStage =
           operationCurrentTimeMillis.pipe(
             Effect.flatMap((finishedAt) =>
               Effect.gen(function* () {
-                yield* Effect.annotateCurrentSpan('bayn.native_wall.finished_at', yield* currentUtcInstant)
                 const elapsedMs = Math.max(0, finishedAt - startedAt)
                 const outcome = Exit.isSuccess(exit)
                   ? ObservedStageOutcome.Succeeded
@@ -379,6 +394,11 @@ export const withObservedStage =
                         )
                       ? ObservedStageOutcome.Pending
                       : ObservedStageOutcome.Failed
+                // The Effect OTLP exporter uses Unset for successful and interrupted spans.
+                yield* Effect.annotateCurrentSpan({
+                  'bayn.native_wall.finished_at': yield* currentUtcInstant,
+                  [observedStageOutcomeAttribute]: outcome,
+                })
                 yield* Metric.update(
                   operationDuration.pipe(
                     Metric.withAttributes({

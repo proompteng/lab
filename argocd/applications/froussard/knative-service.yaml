@@ -25,7 +25,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: app
-          image: registry.ide-newton.ts.net/lab/froussard@sha256:6b6e3d9152780c12d9eaff6eb8ff2ffe005eb17209a1c5087432a35273f0460d
+          image: registry.ide-newton.ts.net/lab/froussard@sha256:26b03b78766a2b02e70448702d754491083cd3f37fd39dc51a19bcd56c65d5c2
           imagePullPolicy: Always
           ports:
             - containerPort: 8080
@@ -74,9 +74,9 @@ spec:
             - name: OTEL_SERVICE_NAMESPACE
               value: froussard
             - name: FROUSSARD_VERSION
-              value: kargo-sha-1814e87725b108fc424e0fe5a8b247e894a8ff78
+              value: kargo-sha-085f050ac35599e123c6d82a09b9839342064d49
             - name: FROUSSARD_COMMIT
-              value: 1814e87725b108fc424e0fe5a8b247e894a8ff78
+              value: 085f050ac35599e123c6d82a09b9839342064d49
             - name: OTEL_TRACES_EXPORTER
               value: otlp
             - name: OTEL_METRICS_EXPORTER
@@ -93,6 +93,18 @@ spec:
               value: http://observability-loki-loki-distributed-gateway.observability.svc.cluster.local/loki/api/v1/push
             - name: FROUSSARD_RESTATE_INGRESS
               value: http://restate.restate.svc.cluster.local:8080
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
           readinessProbe:
             httpGet:
               path: /health/readiness

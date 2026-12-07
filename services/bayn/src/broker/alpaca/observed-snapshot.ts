@@ -240,6 +240,7 @@ export const observationTimes = (value: ObservedBrokerState): readonly string[] 
   value.recentOrders.evidence.observedAt,
   value.recentFills.evidence.observedAt,
   ...value.snapshot.positions.value.map((row) => row.observedAt),
+  ...value.openOrders.value.map((row) => row.observedAt),
 ]
 
 const stateAccounts = (value: ObservedBrokerState): readonly string[] => [

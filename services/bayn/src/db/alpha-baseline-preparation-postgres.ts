@@ -65,8 +65,8 @@ export const recordNativeAlphaBaselinePreparation = (sql: PgClient.PgClient, pay
           AND cycle.qualification_run_id=COALESCE(generation.qualification_run_id,generation.research_plan_hash,generation.generation_hash)
           AND cycle.strategy_name='jev' AND cycle.strategy_protocol_hash=${identity.protocolHash}
           AND cycle.execution_session_date=${payload.sessionDate}::date
-          AND cycle.execution_open_at=${source.nativeSession.openAt}::timestamptz
-          AND cycle.execution_close_at=${source.nativeSession.closeAt}::timestamptz
+          AND cycle.execution_open_at=${source.providerSession.regularOpenAt}::timestamptz
+          AND cycle.execution_close_at=${source.providerSession.regularCloseAt}::timestamptz
           AND (generation.account_id IS NULL OR generation.account_id=cycle.account_id)
           AND (generation.strategy_parameter_hash IS NULL OR generation.strategy_parameter_hash=${parametersHash})
           AND (generation.strategy_protocol_hash IS NULL OR generation.strategy_protocol_hash=${identity.protocolHash})

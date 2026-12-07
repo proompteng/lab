@@ -81,6 +81,49 @@ test('an execution-session close cannot change that open or the buy already stag
   expect(priorClose[review + 1].tradedUsd).toBe(0)
 })
 
+test('the research overlay responds to recently completed volatility, not the execution close or later candles', () => {
+  const { frames, daily } = tape((symbol, i) => (symbol === 'SPY' && i >= 142 ? 120 : flat(symbol)), 'SPY')
+  const buy = 144
+  const run = (input: readonly DailyFrame[], volManaged: boolean) => {
+    const shares: (readonly (readonly bigint[])[])[] = []
+    const path = replayCashV3(input, daily, 5, {
+      volManaged,
+      onOpenShares: (_, row) => void shares.push(row),
+    })
+    return { path, shares }
+  }
+  const baseline = run(frames, false)
+  const overlay = run(frames, true)
+  expect(overlay.shares[buy][0][asset.SPY]).toBeLessThan(baseline.shares[buy][0][asset.SPY])
+  expect(baseline.shares[buy][0][asset.SPY]).toBeGreaterThan(0n)
+  expect(overlay.shares[buy][0][asset.SHY]).toBeGreaterThan(0n)
+
+  const sameClose = run(
+    markClose(frames, buy, (_, mark) => mark * 1.5),
+    true,
+  )
+  const future = run(
+    frames.map((frame, i) =>
+      i <= buy
+        ? frame
+        : {
+            ...frame,
+            bars: new Map(
+              [...frame.bars].map(([symbol, { open }]) => [
+                symbol,
+                { open: open * 3, high: open * 4, low: open, close: open * 2 },
+              ]),
+            ),
+          },
+    ),
+    true,
+  )
+  expect(sameClose.path[buy].f4).not.toBe(overlay.path[buy].f4)
+  for (const result of [sameClose, future]) {
+    expect(result.shares.slice(0, buy + 1)).toEqual(overlay.shares.slice(0, buy + 1))
+  }
+})
+
 test('rejects misaligned targets and cannot fund a purchase without a verified opening mark', () => {
   const { frames, daily } = tape()
   const buy = cashV3Rules.firstO1OpenIndex + 1

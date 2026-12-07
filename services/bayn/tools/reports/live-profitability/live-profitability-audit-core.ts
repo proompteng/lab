@@ -271,10 +271,10 @@ const auditSession = (session: Session) => {
     ({ openedAt }) => session.calendar !== null && atOrBefore(session.calendar.closeAt, openedAt),
   )
   const postCloseFills = fills.filter(({ at }) => session.calendar !== null && atOrBefore(session.calendar.closeAt, at))
-  const sleevesByFill = new Map<string, IntradayAlphaPhase>()
-  const openSleeves = new Map<string, IntradayAlphaPhase>()
-  const closeSleeves = new Map<string, IntradayAlphaPhase>()
-  type OwnedTrade = { entryId: string; symbol: string; sleeve: IntradayAlphaPhase }
+  const sleevesByFill = new Map<string, Entry['sleeve']>()
+  const openSleeves = new Map<string, Entry['sleeve']>()
+  const closeSleeves = new Map<string, Entry['sleeve']>()
+  type OwnedTrade = { entryId: string; symbol: string; sleeve: Entry['sleeve'] }
   const episodes: (OwnedTrade & { roundTripBps: number | null })[] = []
   const timedExitBreaches: (OwnedTrade & { dueAt: string; flatAt: string | null })[] = []
   for (const [symbol, rows] of symbolFills) {

@@ -40,7 +40,7 @@ const gatewayEnv = z.object({
   AUTO_ONTOLOGY_MCP_MAX_REQUEST_BYTES: integer(32 * 1024, 1024, 256 * 1024),
   AUTO_ONTOLOGY_MCP_MAX_RESPONSE_BYTES: integer(1024 * 1024, 1024, 4 * 1024 * 1024),
   AUTO_ONTOLOGY_MCP_UPSTREAM_TIMEOUT_MS: integer(10_000, 1000, 15_000),
-  AUTO_ONTOLOGY_MCP_CHAT_TIMEOUT_MS: integer(25_000, 1000, 30_000),
+  AUTO_ONTOLOGY_MCP_CHAT_TIMEOUT_MS: integer(45_000, 1000, 60_000),
 })
 
 export const resolveAutoOntologyGatewayConfig = (env: NodeJS.ProcessEnv = process.env) => {
@@ -48,6 +48,7 @@ export const resolveAutoOntologyGatewayConfig = (env: NodeJS.ProcessEnv = proces
   return {
     port: config.AUTO_ONTOLOGY_MCP_PORT,
     namespace: config.AUTO_ONTOLOGY_MCP_NAMESPACE,
+    additionalRunnerBindings: env.AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS,
     audience: config.AUTO_ONTOLOGY_MCP_TOKEN_AUDIENCE,
     expectedServiceAccount: config.AUTO_ONTOLOGY_MCP_RUNNER_SERVICE_ACCOUNT,
     maxRequestBytes: config.AUTO_ONTOLOGY_MCP_MAX_REQUEST_BYTES,
@@ -63,7 +64,7 @@ export const resolveAutoOntologyGatewayConfig = (env: NodeJS.ProcessEnv = proces
 
 const bridgeEnv = z.object({
   AUTO_ONTOLOGY_MCP_GATEWAY_URL: urlAt('/mcp').prefault(DEFAULT_GATEWAY_URL),
-  AUTO_ONTOLOGY_MCP_BRIDGE_TIMEOUT_MS: integer(35_000, 1000, 38_000),
+  AUTO_ONTOLOGY_MCP_BRIDGE_TIMEOUT_MS: integer(55_000, 1000, 65_000),
   AGENTS_MCP_IDENTITY_TOKEN_PATH: z
     .string()
     .trim()

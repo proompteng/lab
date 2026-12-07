@@ -473,6 +473,10 @@ class Store:
                 reason TEXT, rejected_at REAL
             );
         """)
+        # Build the index before starting the projection worker, which has a five-second budget.
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS ci_audit_attempt_jobs ON jobs(run_id, attempt, job_id)"
+        )
         with self.db:
             self.db.execute(
                 "INSERT OR IGNORE INTO metadata VALUES ('installed_at', ?)",
@@ -935,7 +939,6 @@ def ci_audit_batch(db, cutoff):
         CREATE INDEX IF NOT EXISTS ci_audit_checkpoints_expiry ON ci_audit_checkpoints(priority);
         CREATE INDEX IF NOT EXISTS ci_audit_completed_attempts ON attempts(priority DESC, run_id, attempt)
           WHERE state='complete';
-        CREATE INDEX IF NOT EXISTS ci_audit_attempt_jobs ON jobs(run_id, attempt, job_id);
     """)
     workflows, jobs, checkpoints = {}, [], []
     pending = db.execute(

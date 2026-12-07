@@ -72,8 +72,21 @@ cephClusterSpec:
       rgw_s3_auth_use_sts: "false"
       # Disable per-request OMAP usage logging; Prometheus/Mimir already tracks S3 telemetry.
       rgw_enable_usage_log: "false"
+      # Cache S3 bucket/object metadata in RGW RAM, suppress nonexistent-bucket log noise,
+      # and pre-shard new buckets across 32 index shards to avoid hot OMAP index bottlenecks.
+      rgw_cache_lru_size: "200000"
+      rgw_thread_pool_size: "256"
+      rgw_log_nonexistent_bucket: "false"
+      rgw_override_bucket_index_max_shards: "32"
     osd:
       bluestore_cache_autotune: "true"
+      # Enable async TRIM/discard so BlueFS trims freed WAL/SST extents on shared NVMe DBs
+      # without blocking foreground I/O; HDDs report discard unsupported and safely no-op.
+      bdev_enable_discard: "true"
+      bdev_async_discard_threads: "1"
+      # Cap concurrent RocksDB background flush/compaction jobs per OSD (4 -> 2) while 3 OSDs
+      # share consumer DRAM-less NVMe DBs; revisit after PLP U.2 DB migration.
+      bluestore_rocksdb_options_annex: "max_background_jobs=2"
       # Favor application latency while retaining the built-in background scrub share.
       osd_mclock_profile: "high_client_ops"
       # Fallback for future HDD OSDs. Current OSDs have per-daemon measured overrides below.
@@ -84,6 +97,14 @@ cephClusterSpec:
       # 48 GiB target keeps the full ~28 GiB RocksDB metadata DB resident in RAM plus ~20 GiB
       # BlueStore data cache per OSD while leaving headroom for future OSD expansion on both hosts.
       osd_memory_target: "51539607552"
+      # Give BlueStore RocksDB onode cache 10% (4.8 GiB) instead of 4% (1.9 GiB) so metadata scans stay hot.
+      bluestore_cache_kv_onode_ratio: "0.10"
+      # Shard HDD OSDs across 3x2 threads (down from 5x2 while sharing consumer DRAM-less NVMe DBs)
+      # so RAM cache hits stay parallel without piling KV queues past 5s during bursts; restore 5 after PLP U.2 DB migration.
+      osd_op_num_shards_hdd: "3"
+      osd_op_num_threads_per_shard_hdd: "2"
+      # Add Messenger v2 epoll threads to feed the 8192-slot 100GbE rings on 128-384 thread hosts.
+      ms_async_op_threads: "5"
       rocksdb_pin_l0_filter_and_index_blocks_in_cache: "true"
       rocksdb_cache_index_and_filter_blocks_with_high_priority: "true"
       # Automatically repair small scrub inconsistencies. Larger damage still requires operator review.
@@ -240,7 +261,7 @@ cephClusterSpec:
   csi:
     cephfs:
       # The CSI-operator path sources per-cluster mount defaults from the CephCluster.
-      kernelMountOptions: "ms_mode=crc"
+      kernelMountOptions: "ms_mode=crc,read_from_replica=balance"
     readAffinity:
       # Disable local-host pinning so rbd_default_map_options (read_from_replica=balance)
       # spreads reads across all six HDDs over the 100GbE fabric.
@@ -306,6 +327,8 @@ cephObjectStores:
         failureDomain: host
         replicated:
           size: 2
+        parameters:
+          pg_num_min: "16"
       dataPool:
         failureDomain: host
         replicated:
@@ -313,12 +336,18 @@ cephObjectStores:
         parameters:
           bulk: "true"
           pg_num_min: "128"
+          compression_mode: "aggressive"
+          compression_algorithm: "lz4"
       preservePoolsOnDelete: true
       gateway:
         port: 80
         instances: 2
         rgwConfig:
           rgw_enable_usage_log: "false"
+          rgw_cache_lru_size: "200000"
+          rgw_thread_pool_size: "256"
+          rgw_log_nonexistent_bucket: "false"
+          rgw_override_bucket_index_max_shards: "32"
         rgwCommandFlags:
           rgw_frontends: "beast port=8080 tcp_nodelay=1"
         priorityClassName: system-cluster-critical

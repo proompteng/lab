@@ -42,6 +42,8 @@ export function useDesktopPreview({
     let acknowledged = false
     let leaseId: string | null = null
     let issuedAt = 0
+    let expiresAtMs = 0
+    let renewAtMs = 0
     let reconnect = false
     const revoke = (value: TengriPreviewSession) =>
       runTengriAction(
@@ -77,7 +79,13 @@ export function useDesktopPreview({
       }
       setError(cause instanceof Error ? cause.message : 'Workspace connection failed')
     }
-    async function start(ensureRunning = false) {
+    async function start({
+      ensureRunning = false,
+      forceReconnect = false,
+    }: {
+      ensureRunning?: boolean
+      forceReconnect?: boolean
+    } = {}) {
       if (disposed || inFlight || pendingNonce) return
       window.clearTimeout(timer)
       setError('')
@@ -105,7 +113,7 @@ export function useDesktopPreview({
           current = { ...value, launchUrl, previewOrigin }
           setSession(current)
         } else {
-          reconnect = ensureRunning
+          reconnect = ensureRunning || forceReconnect
           pendingNonce = crypto.randomUUID()
           const url = new URL(launchUrl)
           url.searchParams.set('__tengri_renew', pendingNonce)
@@ -152,6 +160,10 @@ export function useDesktopPreview({
         return
       const remaining = message.expiresInMs - (performance.now() - issuedAt)
       if (remaining <= 0) return
+      const now = Date.now()
+      const renewalDelay = Math.max(1000, remaining / 2)
+      expiresAtMs = now + remaining
+      renewAtMs = now + renewalDelay
       if (acknowledged && (reconnect || leaseId !== message.leaseId)) setConnectionGeneration((value) => value + 1)
       leaseId = message.leaseId
       reconnect = false
@@ -161,23 +173,40 @@ export function useDesktopPreview({
       failures = 0
       setError('')
       setRenewal(null)
-      schedule(Math.max(1000, remaining / 2))
+      schedule(renewalDelay)
+    }
+    const catchUp = () => {
+      if (disposed || !acknowledged || inFlight || pendingNonce || expiresAtMs === 0) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const now = Date.now()
+      if (now >= expiresAtMs) {
+        failures = 0
+        void start({ forceReconnect: true })
+      } else if (now >= renewAtMs) {
+        void start()
+      }
     }
     retry.current = () => {
       failures = 0
-      void start(true)
+      void start({ ensureRunning: true, forceReconnect: true })
     }
     setSession(null)
     setRenewal(null)
     setConnectionGeneration(0)
     setError('')
     window.addEventListener('message', receive)
+    document.addEventListener('visibilitychange', catchUp)
+    window.addEventListener('pageshow', catchUp)
+    window.addEventListener('online', catchUp)
     void start()
     return () => {
       disposed = true
       controller.abort()
       window.clearTimeout(timer)
       window.removeEventListener('message', receive)
+      document.removeEventListener('visibilitychange', catchUp)
+      window.removeEventListener('pageshow', catchUp)
+      window.removeEventListener('online', catchUp)
       if (issued) void revoke(issued)
       if (confirmed && confirmed !== issued) void revoke(confirmed)
     }

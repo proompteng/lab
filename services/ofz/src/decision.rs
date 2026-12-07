@@ -683,7 +683,12 @@ pub async fn check(
     receipt.revision = revision.clone();
     receipt.recovery_generation = state.recovery_generation;
     let receipt = database
-        .observation_audit(&receipt, &request.target, &request.stream_receipt_id)
+        .observation_audit(
+            &receipt,
+            &request.target,
+            &request.stream_receipt_id,
+            !request.skip_session_renewal,
+        )
         .await?;
     let (audit_receipt_id, audited_revision) = (receipt.id, receipt.revision);
     let finalized = evaluate(

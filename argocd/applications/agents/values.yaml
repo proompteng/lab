@@ -38,8 +38,12 @@ runner:
     digest: sha256:7b8a41fa0b957323dff2f0df427a3535dac944c67caf0048861a435ecf1f52ab
 autoOntologyMcpGateway:
   enabled: true
+mcpAdditionalRunnerBindings:
+  agents-ultra:
+    agy-ultra: agy-ultra
 memoryMcpGateway:
   enabled: true
+  namespaces: [agents, synthesis, agents-ultra]
   egress:
     - to:
         - podSelector:
@@ -143,7 +147,9 @@ memoryMcpGateway:
 colabMcpGateway:
   enabled: true
   quotaProject: proompteng
-  maxConcurrentRuntimes: 5
+  maxConcurrentRuntimes: 10
+  createRuntimePerMinute: 2
+  executeCodePerMinute: 36
 linearMcpGateway:
   enabled: false
   replicaCount: 2
@@ -384,14 +390,16 @@ controller:
         ephemeral-storage: "8Gi"
       limits:
         memory: "32Gi"
-        ephemeral-storage: "16Gi"
+        ephemeral-storage: "48Gi"
   namespaces:
     - agents
     - synthesis
+    - agents-ultra
   concurrency:
     perNamespace: 112
     perAgent: 96
     cluster: 160
+    uncappedNamespaces: [agents-ultra]
   queue:
     perNamespace: 400
     perRepo: 400

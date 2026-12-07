@@ -1,9 +1,11 @@
 use super::*;
 use crate::guest::rpc::{RpcClient, proto};
 use crate::metrics::{Latency, Metrics};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+
+const SESSION_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 
 struct TerminalTimings<'a> {
     metrics: &'a Metrics,
@@ -81,9 +83,16 @@ pub(super) async fn bridge(
     rpc: RpcClient,
     attach: proto::TerminalAttach,
     activity: ActivityTracker,
-    agent_id: String,
+    claim: crate::slot::Claim,
+    access: crate::authz::WorkspaceAccess,
 ) {
+    type PendingSessionRenewal =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), tonic::Status>> + Send>>;
+
     let mut timings = TerminalTimings::new(crate::metrics::global(), Instant::now());
+    let mut last_vm_activity = None;
+    let mut last_session_renewal: Option<Instant> = None;
+    let mut pending_session_renewal: Option<PendingSessionRenewal> = None;
     let (sender, receiver) = mpsc::channel(1);
     if sender
         .send(proto::TerminalInput {
@@ -104,11 +113,49 @@ pub(super) async fn bridge(
     };
     loop {
         tokio::select! {
+            result = async {
+                pending_session_renewal
+                    .as_mut()
+                    .expect("guarded by pending_session_renewal.is_some()")
+                    .await
+            }, if pending_session_renewal.is_some() => {
+                pending_session_renewal = None;
+                match result {
+                    Ok(()) => last_session_renewal = Some(Instant::now()),
+                    Err(error)
+                        if matches!(
+                            error.code(),
+                            tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+                        ) =>
+                    {
+                        report_error(&mut browser, error.message()).await;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
             message = browser.recv() => {
                 let Some(Ok(message)) = message else { break };
                 if matches!(message, AxumMessage::Close(_)) { break; }
                 if let Some(input) = input(message) {
-                    if input_is_activity(&input) { activity.touch(&agent_id); }
+                    if input_is_human_session_activity(&input)
+                        && pending_session_renewal.is_none()
+                        && last_session_renewal
+                            .is_none_or(|at| at.elapsed() >= SESSION_RENEW_INTERVAL)
+                    {
+                        let renew_access = access.clone();
+                        pending_session_renewal =
+                            Some(Box::pin(async move { renew_access.renew_session().await }));
+                    }
+                    if input_is_activity(&input)
+                        && let Err(error) = activity
+                            .record_stream_activity(&claim, &mut last_vm_activity)
+                            .await
+                        && error.code() == tonic::Code::FailedPrecondition
+                    {
+                        report_error(&mut browser, error.message()).await;
+                        break;
+                    }
                     timings.input(&input, Instant::now());
                     if sender.send(input).await.is_err() { break; }
                 }
@@ -123,7 +170,15 @@ pub(super) async fn bridge(
                     }
                 };
                 timings.output(&message, Instant::now());
-                if output_is_activity(&message) { activity.touch(&agent_id); }
+                if output_is_activity(&message)
+                    && let Err(error) = activity
+                        .record_stream_activity(&claim, &mut last_vm_activity)
+                        .await
+                    && error.code() == tonic::Code::FailedPrecondition
+                {
+                    report_error(&mut browser, error.message()).await;
+                    break;
+                }
                 let Some(message) = output(message) else { break };
                 if browser.send(message).await.is_err() { break; }
             }
@@ -139,13 +194,18 @@ async fn report_error(browser: &mut axum::extract::ws::WebSocket, message: &str)
         .await;
 }
 
-fn input_is_activity(input: &proto::TerminalInput) -> bool {
+fn input_is_human_session_activity(input: &proto::TerminalInput) -> bool {
     use proto::terminal_input::Action;
     match &input.action {
         Some(Action::Input(bytes)) => !bytes.is_empty(),
-        Some(Action::Resize(_) | Action::Signal(_) | Action::Terminate(_)) => true,
+        Some(Action::Signal(_) | Action::Terminate(_)) => true,
         _ => false,
     }
+}
+
+fn input_is_activity(input: &proto::TerminalInput) -> bool {
+    use proto::terminal_input::Action;
+    input_is_human_session_activity(input) || matches!(&input.action, Some(Action::Resize(_)))
 }
 
 fn output_is_activity(output: &proto::TerminalOutput) -> bool {
@@ -221,13 +281,26 @@ mod tests {
     #[test]
     fn terminal_heartbeats_do_not_keep_an_idle_workspace_awake() {
         let ping = input(AxumMessage::Text(r#"{"type":"ping"}"#.into())).unwrap();
+        let empty = input(AxumMessage::Binary(vec![].into())).unwrap();
+        let resize = input(AxumMessage::Text(
+            r#"{"type":"resize","cols":120,"rows":40}"#.into(),
+        ))
+        .unwrap();
+        let typed = input(AxumMessage::Binary(b"ls\n".to_vec().into())).unwrap();
+        let sigint = input(AxumMessage::Text(
+            r#"{"type":"signal","signal":"SIGINT"}"#.into(),
+        ))
+        .unwrap();
         assert!(!input_is_activity(&ping));
-        assert!(!input_is_activity(
-            &input(AxumMessage::Binary(vec![].into())).unwrap()
-        ));
-        assert!(input_is_activity(
-            &input(AxumMessage::Binary(b"ls\n".to_vec().into())).unwrap()
-        ));
+        assert!(!input_is_human_session_activity(&ping));
+        assert!(!input_is_activity(&empty));
+        assert!(!input_is_human_session_activity(&empty));
+        assert!(input_is_activity(&resize));
+        assert!(!input_is_human_session_activity(&resize));
+        assert!(input_is_activity(&typed));
+        assert!(input_is_human_session_activity(&typed));
+        assert!(input_is_activity(&sigint));
+        assert!(input_is_human_session_activity(&sigint));
         assert!(!output_is_activity(&proto::TerminalOutput {
             event: Some(proto::terminal_output::Event::Pong(proto::Empty {}))
         }));

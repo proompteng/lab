@@ -36,7 +36,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.ide-newton.ts.net/lab/froussard@sha256:6b6e3d9152780c12d9eaff6eb8ff2ffe005eb17209a1c5087432a35273f0460d
+          image: registry.ide-newton.ts.net/lab/froussard@sha256:26b03b78766a2b02e70448702d754491083cd3f37fd39dc51a19bcd56c65d5c2
           command: [bun, dist/approval-server.mjs]
           ports:
             - name: restate
@@ -55,11 +55,23 @@ spec:
             - name: RESTATE_REQUEST_IDENTITY_KEYS
               value: publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL
             - name: FROUSSARD_COMMIT
-              value: 1814e87725b108fc424e0fe5a8b247e894a8ff78
+              value: 085f050ac35599e123c6d82a09b9839342064d49
             - name: FROUSSARD_VERSION
-              value: kargo-sha-1814e87725b108fc424e0fe5a8b247e894a8ff78
+              value: kargo-sha-085f050ac35599e123c6d82a09b9839342064d49
             - name: OTEL_SERVICE_NAMESPACE
               value: froussard
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
           readinessProbe:
             httpGet:
               path: /health/readiness

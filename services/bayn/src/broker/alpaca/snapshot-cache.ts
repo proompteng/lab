@@ -7,8 +7,10 @@ import { currentUtcInstant } from '../../time'
 import { pendingCashFees } from './activity-fees'
 import { BrokerPollFailureReason, BrokerReadError, configurationError } from './failures'
 import {
+  OrderClass,
   OrderCollection,
   OrderStatus,
+  OrderType,
   SortDirection,
   type BrokerHistory,
   type BrokerReadShape,
@@ -46,17 +48,25 @@ const orderContent = ({ observedAt: _readClock, legs: _nested, ...order }: Order
 const unavailableOpenOrders = (message: string) =>
   Result.fail(observationUnavailable(message, undefined, BrokerPollFailureReason.SnapshotRejected))
 
-/** The full history supplies nested lineage, never invented group metadata or an alternative open-order read. */
-const completeOpenOrders = (read: ReadResult<readonly Order[]>, history: BrokerHistory['orders']) =>
-  Result.gen(function* () {
+/** The full history supplies lineage. A held stop omitted by the open filter requires an individual readback. */
+const completeOpenOrders = (
+  read: ReadResult<readonly Order[]>,
+  history: BrokerHistory['orders'],
+  orderById: BrokerReadShape['orderById'],
+) =>
+  Effect.gen(function* () {
     // Alpaca counts parent and child rows toward its page limit. A saturated page cannot prove completeness.
     if (read.value.reduce((count, order) => count + 1 + (order.legs?.length ?? 0), 0) >= ordersPageSize)
-      return yield* unavailableOpenOrders('Open broker order page does not prove complete coverage')
+      return yield* Effect.fromResult(unavailableOpenOrders('Open broker order page does not prove complete coverage'))
+    const historyOrders = new Map<string, Order>()
     const historyChildren = new Map<string, Order>()
     for (const { value: parent } of history.rows) {
+      historyOrders.set(parent.brokerOrderId, parent)
       for (const child of parent.legs ?? []) {
         if (child.parentBrokerOrderId !== parent.brokerOrderId || historyChildren.has(child.brokerOrderId))
-          return yield* unavailableOpenOrders('Broker history contains conflicting protection child identities')
+          return yield* Effect.fromResult(
+            unavailableOpenOrders('Broker history contains conflicting protection child identities'),
+          )
         historyChildren.set(child.brokerOrderId, child)
       }
     }
@@ -96,16 +106,47 @@ const completeOpenOrders = (read: ReadResult<readonly Order[]>, history: BrokerH
         }
         return new Map([...indexed].filter(([, { order }]) => openOrder(order)).map(([id, { order }]) => [id, order]))
       })
-    const expected = yield* index(history.rows.map(({ value }) => value))
-    const observed = yield* index(read.value)
+    const expected = yield* Effect.fromResult(index(history.rows.map(({ value }) => value)))
+    const observed = yield* Effect.fromResult(index(read.value))
     if (
-      expected.size !== observed.size ||
       [...observed].some(([id, order]) => {
         const known = expected.get(id)
         return known === undefined || !isDeepStrictEqual(orderContent(known), orderContent(order))
       })
     )
-      return yield* unavailableOpenOrders('Open broker orders differ from the complete broker history')
+      return yield* Effect.fromResult(
+        unavailableOpenOrders('Open broker orders differ from the complete broker history'),
+      )
+    const missingStops: { readonly id: string; readonly order: Order; readonly parentId: string }[] = []
+    for (const [id, order] of expected) {
+      if (observed.has(id)) continue
+      const parent = order.parentBrokerOrderId === undefined ? undefined : historyOrders.get(order.parentBrokerOrderId)
+      if (
+        order.status !== OrderStatus.Held ||
+        order.orderType !== OrderType.StopLimit ||
+        parent?.status !== OrderStatus.Filled ||
+        parent.orderClass !== OrderClass.Bracket ||
+        parent.legs?.length !== 2 ||
+        !parent.legs.some((leg) => leg.orderType === OrderType.Limit && observed.has(leg.brokerOrderId))
+      )
+        return yield* Effect.fromResult(
+          unavailableOpenOrders('Open broker orders differ from the complete broker history'),
+        )
+      missingStops.push({ id, order, parentId: parent.brokerOrderId })
+    }
+    for (const { id, order, parentId } of missingStops) {
+      const confirmed = yield* orderById(id)
+      const value = { ...confirmed.value, parentBrokerOrderId: parentId }
+      if (
+        confirmed.value.legs !== undefined ||
+        (confirmed.value.parentBrokerOrderId !== undefined && confirmed.value.parentBrokerOrderId !== parentId) ||
+        !isDeepStrictEqual(orderContent(order), orderContent(value))
+      )
+        return yield* Effect.fromResult(
+          unavailableOpenOrders('Held broker stop differs from the complete broker history'),
+        )
+      observed.set(id, value)
+    }
     return { ...read, value: [...observed.values()] }
   })
 
@@ -190,13 +231,16 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
             },
             { concurrency: 2 },
           )
+          const openOrders = yield* completeOpenOrders(
+            value.openOrders,
+            value.capture.snapshot.history.orders,
+            fresh.orderById,
+          )
           const completedAt = yield* currentUtcInstant
           const candidate = {
             ...value.capture,
             configuration: value.configuration,
-            openOrders: yield* Effect.fromResult(
-              completeOpenOrders(value.openOrders, value.capture.snapshot.history.orders),
-            ),
+            openOrders,
             startedAt,
             completedAt,
             observedAt: startedAt,

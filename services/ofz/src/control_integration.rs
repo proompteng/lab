@@ -701,6 +701,7 @@ async fn read(
             resource: Some(policy::workspace(uid)),
             target: String::new(),
             stream_receipt_id: String::new(),
+            skip_session_renewal: false,
         },
     )
     .await
@@ -2303,6 +2304,7 @@ async fn verify_access_rosters(fixture: &ControlFixture, workspace: &WorkspaceFi
         action: Action::WorkspaceMetadataRead as i32,
         target: String::new(),
         stream_receipt_id: open.audit_receipt_id,
+        skip_session_renewal: false,
     };
     assert!(
         decision::check(database, native, BFF_ID, stream.clone())
@@ -3013,6 +3015,7 @@ async fn verify_delegation_and_journal_integrity(
         action: Action::WorkspaceMetadataRead as i32,
         target: String::new(),
         stream_receipt_id: String::new(),
+        skip_session_renewal: false,
     };
     let delegated_decision = decision::check(database, native, BFF_ID, delegated.clone())
         .await
@@ -3761,6 +3764,7 @@ async fn viewer_content_check(
             resource: Some(policy::workspace(uid)),
             target: target.into(),
             stream_receipt_id: receipt.into(),
+            skip_session_renewal: false,
         },
     )
     .await
@@ -4025,6 +4029,7 @@ async fn verify_viewer_scope(fixture: &ControlFixture, uid: &str, epoch: &str) {
                 action: Action::FilesObserve as i32,
                 target: "/workspace/src/main.rs".into(),
                 stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             },
         )
         .await
@@ -4260,7 +4265,14 @@ async fn verify_runtime_transfer(fixture: &ControlFixture, workspace: &Workspace
     verify_guest_maintenance(fixture, &uid, &runtime_epoch).await;
     let client = admin.pool.get().await.unwrap();
     let owner_session = Uuid::parse_str(&owner.1).unwrap();
-    let short_idle:i64 = client.query_one("UPDATE ofz.sessions SET idle_deadline_ms=ofz.now_ms()+60000 WHERE id=$1 RETURNING idle_deadline_ms", &[&owner_session]).await.unwrap().get(0);
+    let short_idle: i64 = client
+        .query_one(
+            "UPDATE ofz.sessions SET expires_at_ms=ofz.now_ms()+43200000, idle_deadline_ms=ofz.now_ms()+60000 WHERE id=$1 RETURNING idle_deadline_ms",
+            &[&owner_session],
+        )
+        .await
+        .unwrap()
+        .get(0);
     assert!(
         read(database, native, owner, &uid, Action::FilesObserve)
             .await
@@ -4292,8 +4304,8 @@ async fn verify_runtime_transfer(fixture: &ControlFixture, workspace: &Workspace
             .await
             .unwrap()
             .get::<_, i64>(0)
-            > short_idle + 1_000_000,
-        "qualifying control extends idle timeout"
+            > short_idle + 7_000_000,
+        "qualifying control extends idle timeout by two hours"
     );
     let mut held = admin.pool.get().await.unwrap();
     let lock = held.transaction().await.unwrap();
@@ -4324,7 +4336,14 @@ async fn verify_runtime_transfer(fixture: &ControlFixture, workspace: &Workspace
         "fresh activity must validate without waiting to rewrite the session: {recorded:?}"
     );
     drop(activity_client);
-    let short_idle:i64 = client.query_one("UPDATE ofz.sessions SET idle_deadline_ms=ofz.now_ms()+60000 WHERE id=$1 RETURNING idle_deadline_ms", &[&owner_session]).await.unwrap().get(0);
+    let short_idle: i64 = client
+        .query_one(
+            "UPDATE ofz.sessions SET expires_at_ms=ofz.now_ms()+43200000, idle_deadline_ms=ofz.now_ms()+60000 WHERE id=$1 RETURNING idle_deadline_ms",
+            &[&owner_session],
+        )
+        .await
+        .unwrap()
+        .get(0);
     let mut held = admin.pool.get().await.unwrap();
     let lock = held.transaction().await.unwrap();
     lock.query_one(
@@ -4382,11 +4401,12 @@ async fn verify_runtime_transfer(fixture: &ControlFixture, workspace: &Workspace
             native,
             BFF_ID,
             CheckRequest {
-                context: Some(context),
+                context: Some(context.clone()),
                 action: Action::FilesWrite as i32,
                 resource: Some(policy::workspace(&uid)),
                 target: String::new(),
                 stream_receipt_id: control.audit_receipt_id,
+                skip_session_renewal: false,
             }
         )
         .await
@@ -4404,6 +4424,35 @@ async fn verify_runtime_transfer(fixture: &ControlFixture, workspace: &Workspace
             .get::<_, i64>(0),
         short_idle,
         "stream rechecks never extend idle timeout"
+    );
+    let passive_control = decision::check(
+        database,
+        native,
+        BFF_ID,
+        CheckRequest {
+            context: Some(context),
+            action: Action::CodexControl as i32,
+            resource: Some(policy::workspace(&uid)),
+            target: String::new(),
+            stream_receipt_id: String::new(),
+            skip_session_renewal: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(passive_control.allowed);
+    assert!(!passive_control.audit_receipt_id.is_empty());
+    assert_eq!(
+        client
+            .query_one(
+                "SELECT idle_deadline_ms FROM ofz.sessions WHERE id=$1",
+                &[&owner_session]
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        short_idle,
+        "passive control checks audit without extending idle timeout"
     );
     drop(client);
     let mut transfer = request(
@@ -4879,7 +4928,8 @@ async fn verify_journal_loss(fixture: &ControlFixture, workspace: &WorkspaceFixt
                 resource: Some(policy::workspace(&uid)),
                 action: Action::WorkspaceMetadataRead as i32,
                 target: String::new(),
-                stream_receipt_id: String::new()
+                stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             }
         )
         .await

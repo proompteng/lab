@@ -1,5 +1,5 @@
 import { expect, type FrameLocator, type Locator, type Page, type Route, type WebSocketRoute } from '@playwright/test'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { z } from 'zod'
 import type { tengriActionSchema } from '@/lib/tengri/schemas'
 import type { TengriCodexRun } from '@/lib/tengri/codex-run'
@@ -28,6 +28,7 @@ export const readyAgent = {
   workspaceGib: 32,
   uid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
   runtimeEpoch: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+  policyVersion: '1',
   power: { idleTimeoutMinutes: 60 },
   nodeName: 'ryzen',
   message: '',
@@ -592,11 +593,24 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
         if (options.holdLifecycleAction === 'sleep-agent') {
           await heldLifecycleAction.hold()
         }
-        agent = agent ? { ...agent, phase: 'sleeping' } : agent
+        agent = agent
+          ? {
+              ...agent,
+              phase: 'sleeping',
+              policyVersion: String(BigInt(agent.policyVersion || '0') + BigInt(1)),
+            }
+          : agent
         result = agent
         break
       case 'resume-agent':
-        agent = agent ? { ...agent, phase: 'ready' } : agent
+        agent = agent
+          ? {
+              ...agent,
+              phase: 'ready',
+              runtimeEpoch: randomUUID(),
+              policyVersion: String(BigInt(agent.policyVersion || '0') + BigInt(1)),
+            }
+          : agent
         result = agent
         break
       case 'update-power-settings': {

@@ -18,7 +18,7 @@ import re
 import time
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from http.client import IncompleteRead
@@ -416,25 +416,30 @@ def prepare_sec_inputs(roster: Mapping[str, Sequence[str]], out: Path, *, throug
     _prepare_sec_inputs(roster, out, through)
 
 
+def resolve_ciks(client: SecClient, symbols: Sequence[str]) -> dict[str, tuple[str, ...]]:
+    mapping = client.json("https://www.sec.gov/files/company_tickers.json")
+    by_symbol = {entry["ticker"]: str(entry["cik_str"]).zfill(10) for entry in mapping.values()}
+    resolved = {}
+    for symbol in symbols:
+        lookup = "MRSH" if symbol == "MMC" else symbol
+        ciks = tuple(dict.fromkeys(cik for cik in (by_symbol.get(lookup), CIK_OVERRIDES.get(symbol)) if cik))
+        if not ciks or not all(_CIK.fullmatch(cik) for cik in ciks):
+            raise ValueError(f"No verified CIK for {symbol}")
+        resolved[symbol] = ciks
+    return resolved
+
+
 def _prepare_sec_inputs(roster: Mapping[str, Sequence[str]], out: Path, through: str) -> None:
     context = multiprocessing.get_context("spawn")
     request_clock = context.Value("d", 0.0)
     client = SecClient(request_clock)
-    mapping = client.json("https://www.sec.gov/files/company_tickers.json")
-    by_symbol = {entry["ticker"]: str(entry["cik_str"]).zfill(10) for entry in mapping.values()}
     symbols = sorted(symbol for group in roster.values() for symbol in group)
     if not symbols or len(set(symbols)) != len(symbols) or any(not re.fullmatch(r"[A-Z.-]+", s) for s in symbols):
         raise ValueError("Invalid SEC roster")
     out.mkdir(parents=True, exist_ok=True)
     budget = 99_000_000
 
-    def ciks_for(symbol: str) -> tuple[str, ...]:
-        lookup = "MRSH" if symbol == "MMC" else symbol
-        ciks = tuple(dict.fromkeys(cik for cik in (by_symbol.get(lookup), CIK_OVERRIDES.get(symbol)) if cik))
-        if not ciks:
-            raise ValueError(f"No verified CIK for {symbol}")
-        return ciks
-
+    by_symbol = resolve_ciks(client, symbols)
     existing = {path.name.removesuffix(".json.gz"): path for path in out.glob("*.json.gz")}
     for symbol, path in existing.items():
         prior = _read_json_gz(path)
@@ -446,7 +451,7 @@ def _prepare_sec_inputs(roster: Mapping[str, Sequence[str]], out: Path, through:
         max_workers=12, mp_context=context, initializer=_init_sec_worker, initargs=(request_clock,)
     ) as pool:
         for future in as_completed(
-            pool.submit(_ingest_symbol, symbol, ciks_for(symbol), through) for symbol in pending
+            pool.submit(_ingest_symbol, symbol, by_symbol[symbol], through) for symbol in pending
         ):
             data = future.result()
             blob = gzip.compress(json.dumps(data, allow_nan=False, separators=(",", ":")).encode(), mtime=0)
@@ -539,6 +544,8 @@ def _quarter(values: Mapping[tuple[str, str], float], end: str) -> float:
 
 def _quality_snapshot(
     known: Mapping[str, Mapping[tuple[str | None, str], float]],
+    *,
+    seasonal_on_assets: bool = False,
 ) -> tuple[str, tuple[float, float, float, float]] | None:
     assets = {end: value for (_, end), value in known["assets"].items() if value > 0}
     if not assets:
@@ -561,23 +568,25 @@ def _quality_snapshot(
     income = {stop: _quarter(flows["income"], stop) for stop in ends}
     prior = max((stop for stop in ends if 60 <= _days(end, stop) <= 120), default=None)
     delta = q["income"] / a - income[prior] / assets[prior] if prior is not None else math.nan
+    level = {stop: val / assets[stop] for stop, val in income.items()} if seasonal_on_assets else income
     seasonal = {}
     for i, stop in enumerate(ends):
         comparisons = [p for p in ends[:i] if 330 <= _days(stop, p) <= 400]
         if comparisons:
             last_year = min(comparisons, key=lambda p: (abs(_days(stop, p) - 365), p))
-            seasonal[stop] = income[stop] - income[last_year]
+            seasonal[stop] = level[stop] - level[last_year]
     prior_surprises = [seasonal[s] for s in ends if s < end and math.isfinite(seasonal.get(s, math.nan))][-8:]
     scale = float(np.std(prior_surprises, ddof=1)) if len(prior_surprises) >= 4 else math.nan
     sue = seasonal.get(end, math.nan) / scale if scale > 0 else math.nan
     return end, (gross / a, accrual, delta, sue)
 
 
-def align_xbrl_quality(dates: Sequence[str], facts: Sequence[Fact]) -> np.ndarray:
+def align_xbrl_quality(dates: Sequence[str], facts: Sequence[Fact], *, seasonal_on_assets: bool = False) -> np.ndarray:
     """Return (T, 4) gross profitability, accruals, sequential ΔROA, and seasonal SUE.
 
     Filed is date-only: a fact is first usable on a trading session strictly after
     that date. A same-day conflict at the preferred concept priority stays missing.
+    Use seasonal_on_assets for surprises in quarterly ROA rather than net income.
     """
     dates = _calendar(dates)
     known: dict[str, dict[tuple[str | None, str], float]] = {key: {} for key in FACT_TAGS}
@@ -606,7 +615,7 @@ def align_xbrl_quality(dates: Sequence[str], facts: Sequence[Fact]) -> np.ndarra
             changed = True
             pending = next(events, None)
         if changed:
-            snapshot = _quality_snapshot(known)
+            snapshot = _quality_snapshot(known, seasonal_on_assets=seasonal_on_assets)
         if snapshot is not None and _days(date, snapshot[0]) <= 183:
             output[t] = snapshot[1]
     return output
@@ -733,12 +742,36 @@ class FilingText:
     comparisons: dict
 
 
+def _filing_similarity(
+    record: FilingText,
+    encoded: Mapping[tuple[str, str, str], Encoding] | None,
+    sections: Sequence[str],
+) -> tuple[float, float, float, float]:
+    modes = []
+    f = record.filing
+    for comparison in record.comparisons.values():
+        paired = []
+        for section, (tfidf, jaccard) in comparison["lexical"].items():
+            if section not in sections:
+                continue
+            cosine, sentiment = math.nan, math.nan
+            if encoded is not None:
+                current = encoded[f.symbol, f.accession, section]
+                past = encoded[f.symbol, comparison["prior"], section]
+                cosine, sentiment = float(current.vector @ past.vector), current.sentiment - past.sentiment
+            paired.append((tfidf, jaccard, cosine, sentiment))
+        # Per-comparison means weight QoQ and YoY equally when their section coverage differs.
+        if paired:
+            modes.append(np.mean(paired, axis=0))
+    return tuple(np.mean(modes, axis=0)) if modes else (math.nan,) * 4
+
+
 def _event_features(
     records: Sequence[FilingText],
     aligned: Mapping[str, int],
-    encoded: Mapping[tuple[str, str, str], Encoding],
+    encoded: Mapping[tuple[str, str, str], Encoding] | None,
+    dense_diffs: Mapping[str, tuple[float, float]] | None = None,
 ) -> list[tuple[int, tuple[float, float, float, float]]]:
-    # Per-comparison averages prevent a filing with MD&A and risk from outweighing a body-only pair.
     filings = {r.filing.accession: r.filing for r in records}
     events = []
     for record in sorted(records, key=lambda r: r.filing.acceptance_key()):
@@ -746,19 +779,13 @@ def _event_features(
         t = aligned.get(f.accession, -1)
         if t < 0:
             continue
-        modes = []
         for comparison in record.comparisons.values():
             older = comparison["prior"]
             if older not in aligned or aligned[older] > t or filings[older].acceptance_key() >= f.acceptance_key():
                 raise ValueError(f"Comparison precedes availability of {older} for {f.accession}")
-            pair = []
-            for section, (tfidf, jaccard) in comparison["lexical"].items():
-                current = encoded[f.symbol, f.accession, section]
-                past = encoded[f.symbol, older, section]
-                pair.append((tfidf, jaccard, float(current.vector @ past.vector), current.sentiment - past.sentiment))
-            if pair:
-                modes.append(np.mean(pair, axis=0))
-        value = tuple(np.mean(modes, axis=0)) if modes else (math.nan,) * 4
+        value = _filing_similarity(record, encoded, ("mda", "risk") if encoded is None else DIFF_SECTIONS)
+        if dense_diffs is not None and f.accession in dense_diffs:
+            value = (*value[:2], *dense_diffs[f.accession])
         events.append((t, value))
     return sorted(events, key=lambda event: event[0])
 
@@ -778,6 +805,37 @@ def hold_filing_signals(
     return out
 
 
+def _description_states(
+    dates: Sequence[str],
+    symbols: Sequence[str],
+    filings: Sequence[Filing],
+    aligned: Mapping[str, int],
+    available: Collection[tuple[str, str]],
+) -> tuple[np.ndarray, list[tuple[str, str]]]:
+    dates = _calendar(dates)
+    by_symbol: dict[str, list[Filing]] = {s: [] for s in symbols}
+    for f in filings:
+        if f.form == "10-K" and f.accession in aligned:
+            by_symbol[f.symbol].append(f)
+    keys = []
+    states = np.zeros((len(dates), len(symbols)), dtype=np.int32)
+    for i, symbol in enumerate(symbols):
+        events = sorted(by_symbol[symbol], key=lambda f: (aligned[f.accession], f.acceptance_key()))
+        for j, filing in enumerate(events):
+            key = (symbol, filing.accession)
+            if key not in available:
+                continue
+            start = max(0, aligned[filing.accession])
+            next_event = max(0, aligned[events[j + 1].accession]) if j + 1 < len(events) else len(dates)
+            accepted, _ = parse_edgar_acceptance_et(filing.accepted, filing.filed)
+            expires = (dt.date.fromisoformat(accepted) + dt.timedelta(days=550)).isoformat()
+            stop = min(next_event, bisect_left(dates, expires))
+            if start < stop:
+                keys.append(key)
+                states[start:stop, i] = len(keys)
+    return states, keys
+
+
 def description_history(
     dates: Sequence[str],
     symbols: Sequence[str],
@@ -786,31 +844,15 @@ def description_history(
     vectors: Mapping[tuple[str, str], np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
     """Index the most recent aligned 10-K description at each close. Zero means unavailable."""
-    dates = _calendar(dates)
-    by_symbol: dict[str, list[Filing]] = {s: [] for s in symbols}
-    for f in filings:
-        if f.form == "10-K" and f.accession in aligned:
-            by_symbol[f.symbol].append(f)
+    states, keys = _description_states(dates, symbols, filings, aligned, vectors)
     dimension = next(iter(vectors.values())).size if vectors else 1
     embeddings = [np.zeros(dimension, dtype=np.float32)]
-    states = np.zeros((len(dates), len(symbols)), dtype=np.int32)
-    for i, symbol in enumerate(symbols):
-        events = sorted(by_symbol[symbol], key=lambda f: (aligned[f.accession], f.acceptance_key()))
-        for j, filing in enumerate(events):
-            vector = vectors.get((symbol, filing.accession))
-            if vector is None:
-                continue
-            norm = np.linalg.norm(vector)
-            if vector.shape != (dimension,) or not math.isfinite(norm) or norm <= 0:
-                raise ValueError(f"Invalid document embedding: {filing.accession}")
-            start = max(0, aligned[filing.accession])
-            next_event = max(0, aligned[events[j + 1].accession]) if j + 1 < len(events) else len(dates)
-            accepted, _ = parse_edgar_acceptance_et(filing.accepted, filing.filed)
-            expires = (dt.date.fromisoformat(accepted) + dt.timedelta(days=550)).isoformat()
-            stop = min(next_event, bisect_left(dates, expires))
-            if start < stop:
-                states[start:stop, i] = len(embeddings)
-                embeddings.append(np.asarray(vector / norm, dtype=np.float32))
+    for key in keys:
+        vector = vectors[key]
+        norm = np.linalg.norm(vector)
+        if vector.shape != (dimension,) or not math.isfinite(norm) or norm <= 0:
+            raise ValueError(f"Invalid document embedding: {key[1]}")
+        embeddings.append(np.asarray(vector / norm, dtype=np.float32))
     return states, np.stack(embeddings)
 
 
@@ -842,6 +884,63 @@ def trailing_returns(closes: np.ndarray, horizon: int) -> np.ndarray:
     return out
 
 
+def _graph_changes(states: np.ndarray) -> np.ndarray:
+    return np.r_[0, np.flatnonzero(np.any(states[1:] != states[:-1], axis=1)) + 1, len(states)]
+
+
+def _peer_returns(graph: np.ndarray, returns: np.ndarray) -> np.ndarray:
+    valid = np.isfinite(returns)
+    denominator = np.einsum("tj,ij->ti", valid.astype(np.float64), graph, optimize=False)
+    weighted = np.einsum("tj,ij->ti", np.where(valid, returns, 0.0), graph, optimize=False)
+    peer = np.divide(weighted, denominator, out=np.full_like(returns, np.nan), where=denominator > 0)
+    return peer - returns
+
+
+def lexical_tnic_momentum(
+    states: np.ndarray, texts: Sequence[str], sectors: Sequence[str], closes: np.ndarray, *, k: int = 8
+) -> tuple[dict[int, np.ndarray], tuple[str, ...], dict]:
+    """Sparse TF-IDF cosine on the current filing cross section, not on the full history."""
+    from scipy.sparse import csr_matrix
+
+    counts = [Counter(_WORDS.findall(text.lower())) for text in texts]
+    # A sorted column index stores counts only. IDF and normalization use no inactive documents.
+    vocabulary = {word: i for i, word in enumerate(sorted(set().union(*counts)))}
+    indices, tf, pointers = [], [], [0, 0]  # row zero is the missing-description sentinel
+    for doc in counts:
+        indices.extend(vocabulary[word] for word in sorted(doc))
+        tf.extend(1.0 + math.log(doc[word]) for word in sorted(doc))
+        pointers.append(len(indices))
+    bank = csr_matrix((tf, indices, pointers), shape=(1 + len(texts), len(vocabulary)))
+    trailing = {h: trailing_returns(closes, h) for h in (21, 63)}
+    scores = {h: np.full_like(closes, np.nan) for h in trailing}
+    hashes = []
+    changes = _graph_changes(states)
+    covered_days = np.zeros(len(sectors), dtype=int)
+    for start, stop in pairwise(changes):
+        active = bank[states[start]]
+        sizes = np.diff(active.indptr)
+        df = np.bincount(active.indices, minlength=bank.shape[1])
+        active.data *= 1.0 + np.log((1 + np.count_nonzero(sizes)) / (1 + df[active.indices]))
+        norm = np.sqrt(np.asarray(active.power(2).sum(axis=1)).ravel())
+        active.data /= np.repeat(norm, sizes)
+        graph = mutual_top_k((active @ active.T).toarray(), sectors, k)
+        covered_days += (stop - start) * np.any(graph > 0, axis=1)
+        hashes.extend([hashlib.sha256(graph.tobytes()).hexdigest()] * (stop - start))
+        for h, returns in trailing.items():
+            scores[h][start:stop] = _peer_returns(graph, returns[start:stop])
+    return (
+        scores,
+        tuple(hashes),
+        {
+            "snapshots": len(changes) - 1,
+            "assets": len(sectors),
+            "active_descriptions": len(texts),
+            "stock_days_with_peers": int(covered_days.sum()),
+            "stocks_with_peers": int(np.count_nonzero(covered_days)),
+        },
+    )
+
+
 def tnic_momentum(
     states: np.ndarray,
     vectors: np.ndarray,
@@ -861,7 +960,7 @@ def tnic_momentum(
     returns = {h: trailing_returns(closes, h) for h in lookbacks}
     out = {h: np.full(closes.shape, np.nan) for h in lookbacks}
     graph_digests: list[str] = []
-    changes = np.r_[0, np.flatnonzero(np.any(states[1:] != states[:-1], axis=1)) + 1, len(states)]
+    changes = _graph_changes(states)
     gpu_sec = cpu_sec = max_error = 0.0
     if device == "cuda":
         import torch
@@ -892,12 +991,7 @@ def tnic_momentum(
             stop = int(changes[offset + i + 1])
             graph_digests.extend([hashlib.sha256(graph.tobytes()).hexdigest()] * (stop - t))
             for h, trailing in returns.items():
-                r = trailing[t:stop]
-                valid = np.isfinite(r)
-                denominator = np.einsum("tj,ij->ti", valid.astype(np.float64), graph, optimize=False)
-                weighted = np.einsum("tj,ij->ti", np.where(valid, r, 0.0), graph, optimize=False)
-                peer = np.divide(weighted, denominator, out=np.full_like(r, np.nan), where=denominator > 0)
-                out[h][t:stop] = peer - r
+                out[h][t:stop] = _peer_returns(graph, trailing[t:stop])
     if benchmark and max_error > 2e-5:
         raise ValueError(f"TNIC GPU/CPU cosine parity failed: {max_error}")
     return (
@@ -1177,11 +1271,12 @@ class Features:
 def build_features(
     market: Market,
     sec: SecInputs,
-    encodings: Mapping[tuple[str, str, str], Encoding],
+    encodings: Mapping[tuple[str, str, str], Encoding] | None,
     *,
     device: str = "cpu",
     excluded: Sequence[str] = (),
     benchmark: bool = False,
+    dense_diffs: Mapping[str, tuple[float, float]] | None = None,
 ) -> Features:
     from bayn_research.kernels.gpu_ops import garman_klass_vol
     from bayn_research.models.edgar_pead import rolling_pca_residuals_fast
@@ -1210,11 +1305,28 @@ def build_features(
     )
     all_filings = [r.filing for symbol in symbols if symbol in active for r in sec.records[symbol]]
     aligned = align_filing_sessions(dates, all_filings, market.early_closes)
-    events = tuple(_event_features(sec.records[s], aligned, encodings) if s in active else [] for s in symbols)
+    events = tuple(
+        _event_features(sec.records[s], aligned, encodings, dense_diffs) if s in active else [] for s in symbols
+    )
     quality = np.stack([align_xbrl_quality(dates, sec.facts[s] if s in active else ()) for s in symbols], axis=1)
-    vectors = {(sym, accession): emb.vector for (sym, accession, key), emb in encodings.items() if key == "business"}
-    states, bank = description_history(dates, symbols, all_filings, aligned, vectors)
-    tnic, hashes, telemetry = tnic_momentum(states, bank, market.sectors, close, device=device, benchmark=benchmark)
+    if encodings is None:
+        descriptions = {
+            (s, r.filing.accession): r.text["business"]
+            for s in symbols
+            if s in active
+            for r in sec.records[s]
+            if "business" in r.text
+        }
+        states, keys = _description_states(dates, symbols, all_filings, aligned, descriptions)
+        tnic, hashes, telemetry = lexical_tnic_momentum(
+            states, [descriptions[key] for key in keys], market.sectors, close
+        )
+    else:
+        vectors = {
+            (sym, accession): emb.vector for (sym, accession, key), emb in encodings.items() if key == "business"
+        }
+        states, bank = description_history(dates, symbols, all_filings, aligned, vectors)
+        tnic, hashes, telemetry = tnic_momentum(states, bank, market.sectors, close, device=device, benchmark=benchmark)
     return Features(events, quality, tnic, hashes, gk20, loadings, returns, close, allowed, aligned, telemetry)
 
 
@@ -1263,11 +1375,9 @@ def _candidate_scores(features: Features, config: Candidate) -> tuple[np.ndarray
     return np.mean([rows[pillar] for pillar in config.pillars], axis=0), vintage
 
 
-def _run_candidate(
+def _candidate_targets(
     market: Market, features: Features, config: Candidate
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    from bayn_research.validation.cpcv import simulate_cost_surface
-
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     scores, vintage = _candidate_scores(features, config)
     phases = (0, config.cadence // 3, 2 * config.cadence // 3)
     paths = [
@@ -1283,9 +1393,18 @@ def _run_candidate(
         )
         for phase in phases
     ]
+    return np.stack([w for w, _ in paths]), np.stack([r for _, r in paths]), np.isfinite(scores)
+
+
+def _run_candidate(
+    market: Market, features: Features, config: Candidate
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    from bayn_research.validation.cpcv import simulate_cost_surface
+
+    targets, reviews, _ = _candidate_targets(market, features, config)
     simulation = simulate_cost_surface(
-        np.stack([w for w, _ in paths]),
-        np.stack([r for _, r in paths]),
+        targets,
+        reviews,
         features.returns,
         cost_bps=COSTS,
         short_borrow_annual_rate=BORROW,
@@ -1373,9 +1492,11 @@ def _fold_benchmark(net: np.ndarray, masks: np.ndarray, device: str) -> tuple[np
 
 
 def _metrics(
-    net: np.ndarray, turnover: np.ndarray, short: np.ndarray, market: Market, selection: slice = slice(None)
+    net: np.ndarray, turnover: np.ndarray, short: np.ndarray, market: Market, selection: slice | None = None
 ) -> dict:
     from bayn_research.validation.cpcv import annualized_sharpe, compute_series_metrics
+
+    selection = slice(None) if selection is None else selection
 
     out = {}
     for i, bp in enumerate(COSTS):
@@ -1557,27 +1678,20 @@ def _require_cuda(*, l4_only: bool = False):
     return torch
 
 
-def develop(market_path: Path, sec_dir: Path, *, expected_inputs_sha256: str) -> dict:
-    """Run the registered full-roster dev protocol on an NVIDIA L4; no holdout reader."""
+def _score_candidates(
+    market: Market,
+    candidates: Sequence[Candidate],
+    payoffs: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    *,
+    device: str,
+    complete_inputs: bool,
+) -> tuple[list[dict], dict, dict]:
     from bayn_research.validation.cpcv import annualized_sharpe, compute_pbo, deflated_sharpe_ratio
 
-    market = load_market(market_path)
-    sec = load_sec_inputs(sec_dir, market.symbols)
-    digest = _data_digest(market_path, sec_dir, market.symbols)
-    if digest != expected_inputs_sha256:
-        raise ValueError("Dev market/SEC packet does not match Galactic's digest")
-    torch = _require_cuda(l4_only=True)
-    device = "cuda"
-    torch.cuda.reset_peak_memory_stats()
-    start = time.perf_counter()
-    encodings, telemetry = _encode_sec(sec, device)
-    features = build_features(market, sec, encodings, device=device, benchmark=True)
-    audit = _audit_prefix(market, sec, encodings, features, device)
-    simulations = [_run_candidate(market, features, candidate) for candidate in CANDIDATES]
-    net = np.stack([s[0] for s in simulations])
+    net = np.stack([s[0] for s in payoffs])
     folds, cpcv_telemetry = _fold_benchmark(net, _split_masks(len(market.dates)), device)
     train, test = np.split(folds, 2, axis=1)
-    ids = [c.id for c in CANDIDATES]
+    ids = [c.id for c in candidates]
     pbo = {}
     for bp in DEV_MIN:
         estimate = compute_pbo(train[COSTS.index(bp)], test[COSTS.index(bp)], ids)
@@ -1588,15 +1702,11 @@ def develop(market_path: Path, sec_dir: Path, *, expected_inputs_sha256: str) ->
     for bp in DEV_MIN:
         daily = net[:, COSTS.index(bp)]
         trials = [annualized_sharpe(row) for row in daily]
-        dispersion = float(np.std([sr / math.sqrt(252) for sr in trials if sr is not None], ddof=1))
-        dsr[bp] = [deflated_sharpe_ratio(row, len(CANDIDATES), dispersion)[0] for row in daily]
-    complete = (
-        not sec.coverage["errors"]
-        and sec.coverage["symbols_with_filings"] == len(market.symbols)
-        and sec.coverage["symbols_with_facts"] == len(market.symbols)
-    )
+        daily_sharpes = [sr / math.sqrt(252) for sr in trials if sr is not None]
+        dispersion = float(np.std(daily_sharpes, ddof=1)) if len(daily_sharpes) >= 2 else 0.0
+        dsr[bp] = [deflated_sharpe_ratio(row, len(candidates), dispersion)[0] for row in daily]
     rows = []
-    for i, ((path, turnover, short, _), candidate) in enumerate(zip(simulations, CANDIDATES, strict=True)):
+    for i, ((path, turnover, short), candidate) in enumerate(zip(payoffs, candidates, strict=True)):
         cost_surface = _metrics(path, turnover, short, market)
         shards = {}
         for b, bp in enumerate(COSTS):
@@ -1616,16 +1726,48 @@ def develop(market_path: Path, sec_dir: Path, *, expected_inputs_sha256: str) ->
             "positive_splits": shards,
             "dsr": {str(bp): dsr[bp][i] for bp in DEV_MIN},
         }
-        row["gates"] = dev_gates(row, pbo, complete_inputs=complete and audit["bitwise_pass"])
+        row["gates"] = dev_gates(row, pbo, complete_inputs=complete_inputs)
         rows.append(row)
+    return rows, pbo, cpcv_telemetry
 
-    def order(i: int) -> tuple[float, float, str]:
-        surface = rows[i]["cost_surface"]
-        a, b = surface["10"]["sharpe"], surface["5"]["sharpe"]
-        return (-a if a is not None else math.inf, -b if b is not None else math.inf, ids[i])
+
+def _sharpe_order(row: Mapping) -> tuple[float, float, str]:
+    surface = row["cost_surface"]
+    a, b = surface["10"]["sharpe"], surface["5"]["sharpe"]
+    return (-a if a is not None else math.inf, -b if b is not None else math.inf, row["id"])
+
+
+def develop(market_path: Path, sec_dir: Path, *, expected_inputs_sha256: str) -> dict:
+    """Run the registered full-roster dev protocol on an NVIDIA L4; no holdout reader."""
+
+    market = load_market(market_path)
+    sec = load_sec_inputs(sec_dir, market.symbols)
+    digest = _data_digest(market_path, sec_dir, market.symbols)
+    if digest != expected_inputs_sha256:
+        raise ValueError("Dev market/SEC packet does not match Galactic's digest")
+    torch = _require_cuda(l4_only=True)
+    device = "cuda"
+    torch.cuda.reset_peak_memory_stats()
+    start = time.perf_counter()
+    encodings, telemetry = _encode_sec(sec, device)
+    features = build_features(market, sec, encodings, device=device, benchmark=True)
+    audit = _audit_prefix(market, sec, encodings, features, device)
+    simulations = [_run_candidate(market, features, candidate) for candidate in CANDIDATES]
+    complete = (
+        not sec.coverage["errors"]
+        and sec.coverage["symbols_with_filings"] == len(market.symbols)
+        and sec.coverage["symbols_with_facts"] == len(market.symbols)
+    )
+    rows, pbo, cpcv_telemetry = _score_candidates(
+        market,
+        CANDIDATES,
+        [s[:3] for s in simulations],
+        device=device,
+        complete_inputs=complete and audit["bitwise_pass"],
+    )
 
     qualifying = [i for i, row in enumerate(rows) if all(row["gates"].values())]
-    finalist = min(qualifying or range(len(rows)), key=order)
+    finalist = min(qualifying or range(len(rows)), key=lambda i: _sharpe_order(rows[i]))
     by_risk = np.argsort(-simulations[finalist][3], kind="stable")
     top = [market.symbols[i] for i in by_risk[:3]]
     stress = {}
@@ -1660,7 +1802,7 @@ def develop(market_path: Path, sec_dir: Path, *, expected_inputs_sha256: str) ->
         "causality_audit": audit,
         "candidates": rows,
         "pbo": pbo,
-        "finalist_id": ids[finalist],
+        "finalist_id": rows[finalist]["id"],
         "stress": stress,
         "ex_top_1_survived": survives,
         "freeze": {**frozen, "config_sha256": _sha(frozen)} if finalist in qualifying and survives else None,

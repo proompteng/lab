@@ -65,6 +65,7 @@ let
       ../../services/headlamp/patches/0002-multiplexer-auth-cookie-scope.patch
       ../../services/headlamp/patches/0003-oidc-refresh-reauth.patch
       ../../services/headlamp/patches/0004-static-copy-writable.patch
+      ../../services/headlamp/patches/0005-oidc-new-tab-signin.patch
     ];
     dontConfigure = true;
     dontBuild = true;

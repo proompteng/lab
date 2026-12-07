@@ -993,7 +993,7 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   const lock = Bun.JSONC.parse(readFileSync('bun.lock', 'utf8')) as { workspaces: Record<string, object> }
   const onlyPaths: unknown = Bun.YAML.parse(text(property(inputs, 'only-paths')))
   if (!Array.isArray(onlyPaths)) throw new Error('Missing Bayn fast path allowlist')
-  const outputNames = ['fast', 'full', 'pr_checks', 'postgres', 'archive', 'formal', 'gepa']
+  const outputNames = ['fast', 'full', 'ledger', 'pr_checks', 'postgres', 'archive', 'formal', 'gepa']
   const selected = (paths: string[], event = 'pull_request', head = lock) => {
     const outputs =
       event === 'pull_request'
@@ -1011,7 +1011,7 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
       })
     })
   }
-  const full = ['full', 'pr_checks', 'postgres', 'archive']
+  const full = ['full', 'ledger', 'pr_checks', 'postgres', 'archive']
   const complete = [...full, 'formal', 'gepa']
   const docs = 'docs/bayn/test-suite-audit-2026-11-27.md'
   const tool = 'services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts'
@@ -1023,6 +1023,14 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   ])
     expect(selected(paths)).toEqual(['fast'])
   for (const event of ['merge_group', 'workflow_dispatch', 'push']) expect(selected([tool], event)).toEqual(complete)
+
+  const nonBayn = ['services/agents/src/runner/steering.ts', 'packages/otel/src/otlp-transport.ts']
+  const sharedPackager = 'nix/images/bun-workspace-service.nix'
+  const ledgerDriver = 'services/bayn/tools/ci/test-ledger.ts'
+  expect(selected(nonBayn)).toEqual([])
+  expect(selected([...nonBayn, sharedPackager])).toEqual(full.filter((key) => key !== 'ledger'))
+  expect(selected([sharedPackager, ledgerDriver])).toEqual(full)
+  expect(selected([sharedPackager, 'services/bayn/src/execution/controller.ts'])).toEqual([...full, 'formal'])
 
   for (const path of [
     'services/bayn/src/risk.test.ts',
@@ -1121,6 +1129,50 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   expect(selected(['bun.lock'], 'pull_request', changeWorkspace('services/bayn'))).toEqual([...full, 'formal'])
 })
 
+test('the Bayn release gate permits a skipped ledger only when the PR selector does not require it', () => {
+  const workflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/bayn-ci.yml', 'utf8'))
+  const jobs = property(workflow, 'jobs')
+  const steps = property(property(jobs, 'required'), 'steps')
+  if (!Array.isArray(steps)) throw new Error('Missing Bayn release gate')
+  const check = text(property(steps[0], 'run'))
+  const env = {
+    CHANGES_RESULT: 'success',
+    FULL_RELEVANT: 'true',
+    FAST_RELEVANT: 'false',
+    FAST_RESULT: 'skipped',
+    PR_CHECKS_RELEVANT: 'true',
+    PR_CHECKS_RESULT: 'success',
+    POSTGRES_RELEVANT: 'true',
+    POSTGRES_RESULT: 'success',
+    ARCHIVE_RELEVANT: 'true',
+    ARCHIVE_RESULT: 'success',
+    FORMAL_RELEVANT: 'true',
+    FORMAL_RESULT: 'success',
+    GEPA_RELEVANT: 'true',
+    GEPA_RESULT: 'success',
+    RESEARCH_RELEVANT: 'true',
+    RESEARCH_RESULT: 'success',
+    UNIT_RESULT: 'success',
+    MARKET_DATA_REPLAY_RESULT: 'success',
+    STREAMING_INTEGRATION_RESULT: 'success',
+    REPLAY_EXECUTION_RESULT: 'success',
+  }
+  for (const [exact, selected, actual, expected] of [
+    ['false', 'false', 'skipped', 0],
+    ['false', 'true', 'skipped', 1],
+    ['true', 'false', 'skipped', 1],
+    ['true', 'true', 'failure', 1],
+    ['true', 'true', 'success', 0],
+  ] as const) {
+    const run = Bun.spawnSync(['bash', '-c', check], {
+      env: { ...env, EXACT_REVISION: exact, LEDGER_RELEVANT: selected, LEDGER_RESULT: actual },
+    })
+    expect(run.exitCode, `exact=${exact} selected=${selected} actual=${actual}: ${run.stderr.toString()}`).toBe(
+      expected,
+    )
+  }
+})
+
 test('the root PR workflow still routes Bayn manifests to Argo and schema validation', () => {
   const map = loadImpactMap('.github/ci/impact-map.yml')
   expect(selectImpactPlan(['argocd/applications/bayn/execution-controller.yaml'], map).validationTargets).toEqual(
@@ -1137,6 +1189,8 @@ test('Bayn publication still watches runtime rather than test or offline inputs'
     'services/bayn/formal/Bayn/Reliability.lean',
     'services/bayn/formal/tla/Controller.tla',
     'services/bayn/formal/conformance/economics.test.ts',
+    'services/bayn/research/experiments/ledger.jsonl',
+    'services/bayn/research/experiments/studies/alpha77/evidence-index.json',
     'services/bayn/README.md',
     'services/bayn/tools/macro-canary-runner/README.md',
     'services/bayn/tools/benchmarks/benchmark-forward-performance.md',

@@ -326,6 +326,7 @@ export const runAgyCliAdapter = async (
       effort: adapter.effort,
       now,
       podName: baseEnv.AGENT_RUN_POD_NAME,
+      run: baseEnv.AGENT_RUN_NAME ? { name: baseEnv.AGENT_RUN_NAME, provider: spec.provider } : undefined,
       signal: options.abortSignal,
       readDiff: (signal) => readDiff?.(signal) ?? Promise.resolve(null),
       publish: async (snapshot, signal) => {
@@ -347,8 +348,7 @@ export const runAgyCliAdapter = async (
     const transport = options.steeringTransport ?? createSteeringTransport(baseEnv)
     if (transport)
       steering = createRunnerSteering({
-        transport,
-        telemetry,
+        ...telemetry.forSteering(transport),
         signal: options.abortSignal,
         pollIntervalMs: options.steeringPollIntervalMs,
       })
