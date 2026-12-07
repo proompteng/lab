@@ -17,44 +17,20 @@ spec:
     requests:
       storage: 1Gi
 ---
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: agy-ultra-session
-  annotations:
-    argocd.argoproj.io/sync-options: Prune=false,Delete=false
-    argocd.argoproj.io/sync-wave: '-2'
-spec:
-  accessModes: [ReadWriteMany]
-  storageClassName: rook-cephfs
-  resources:
-    requests:
-      storage: 1Gi
----
 apiVersion: agents.proompteng.ai/v1alpha1
 kind: AgentProvider
 metadata:
   name: agy-ultra
 spec:
-  binary: /bin/bash
-  argsTemplate:
-    - -ec
-    - |
-      seed=/var/run/agy-ultra-session/antigravity-oauth-token
-      test -s "$seed" || { echo 'Antigravity session seed is missing' >&2; exit 1; }
-      cli_home="$HOME/.gemini/antigravity-cli"
-      mkdir -p "$cli_home"
-      install -m 0600 "$seed" "$cli_home/antigravity-oauth-token"
-      exec /usr/local/bin/agent-runner
+  binary: /usr/local/bin/agent-runner
   workload:
     serviceAccountName: agy-ultra
     automountServiceAccountToken: false
     volumes:
-      - name: agy-session
+      - name: agy-home
         type: pvc
-        claimName: agy-ultra-session
-        mountPath: /var/run/agy-ultra-session
-        readOnly: true
+        claimName: agy-ultra-home
+        mountPath: /root/.gemini
   adapter:
     type: agy-cli
     agy:
