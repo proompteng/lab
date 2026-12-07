@@ -66,9 +66,20 @@ const evidence = () => {
 }
 
 describe('assessment native commit timing', () => {
+  test('native timing uses its independently captured execution scope', () => {
+    const { bytes, cut, sources, artifacts } = evidence()
+    const incumbent = { ...cut, sourceRevision: bytes.sourceRevision }
+    const candidate = { ...cut, decisions: [], sourceRevision: 'b'.repeat(40) }
+    const timings = Result.getOrThrow(bindEntryTimings(sources, [candidate, incumbent], artifacts))
+    expect(timings[0]?.timing.decisionHash).toBe(fixture.decision.contentHash)
+    expect(Result.isFailure(bindEntryTimings(sources, [incumbent, incumbent], artifacts))).toBe(true)
+  })
+
   test('reproduces the actual decision and COMMIT ACK upper bound from the original trace bytes', () => {
     const { bytes, cut, sources, artifacts } = evidence()
-    const timings = Result.getOrThrow(bindEntryTimings(sources, cut, bytes.sourceRevision, artifacts))
+    const timings = Result.getOrThrow(
+      bindEntryTimings(sources, [{ ...cut, sourceRevision: bytes.sourceRevision }], artifacts),
+    )
     expect(timings).toHaveLength(1)
     expect(timings[0]?.timing.decisionHash).toBe(fixture.decision.contentHash)
     expect(timings[0]?.timing.decisionCommittedAt).toBe(
@@ -80,18 +91,30 @@ describe('assessment native commit timing', () => {
     const altered = new Map(artifacts)
     altered.set(bytes.bindingTraceSha256, new TextEncoder().encode('{}'))
     for (const candidate of [new Map<string, Uint8Array>(), altered])
-      expect(Result.isFailure(bindEntryTimings(sources, cut, bytes.sourceRevision, candidate))).toBe(true)
-    expect(Result.isFailure(bindEntryTimings(sources, cut, 'b'.repeat(40), artifacts))).toBe(true)
-    expect(Result.isFailure(bindEntryTimings([...sources, ...sources], cut, bytes.sourceRevision, artifacts))).toBe(
+      expect(
+        Result.isFailure(bindEntryTimings(sources, [{ ...cut, sourceRevision: bytes.sourceRevision }], candidate)),
+      ).toBe(true)
+    expect(Result.isFailure(bindEntryTimings(sources, [{ ...cut, sourceRevision: 'b'.repeat(40) }], artifacts))).toBe(
       true,
     )
     expect(
       Result.isFailure(
-        bindEntryTimings(sources, { ...cut, asOf: fixture.decision.createdAt }, bytes.sourceRevision, artifacts),
+        bindEntryTimings([...sources, ...sources], [{ ...cut, sourceRevision: bytes.sourceRevision }], artifacts),
       ),
     ).toBe(true)
     expect(
-      Result.isFailure(bindEntryTimings(sources, { ...cut, decisions: [] }, bytes.sourceRevision, artifacts)),
+      Result.isFailure(
+        bindEntryTimings(
+          sources,
+          [{ ...cut, asOf: fixture.decision.createdAt, sourceRevision: bytes.sourceRevision }],
+          artifacts,
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        bindEntryTimings(sources, [{ ...cut, decisions: [], sourceRevision: bytes.sourceRevision }], artifacts),
+      ),
     ).toBe(true)
   })
 })

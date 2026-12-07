@@ -25,6 +25,9 @@ import { SystemSourceCutSchema } from './source-cut'
 import { cashInventoryTradingPnl, markedRisk } from './economics'
 import { equityFeeCashFixture } from './equity-fee-cash.test-support'
 import { JevResearchPolicy } from '../jev/acceptance'
+import { preparedAlphaRegistrationFixture } from './prepared-alpha-registration.test-support'
+import { ExecutionEvidenceKind } from './realism'
+import { ResearchStrategyEngine } from './strategy-binding'
 
 const event = (sequence: number, eventType: string, occurredAt: string) =>
   Schema.decodeUnknownSync(MutationEventSchema)({
@@ -41,6 +44,99 @@ const event = (sequence: number, eventType: string, occurredAt: string) =>
   })
 
 describe('immutable source binding', () => {
+  test('current paired qualification source-binds the incumbent and preserves a missing capture as incomplete', () => {
+    const registration = preparedAlphaRegistrationFixture(
+      nativeRegistrationFixture(registrationFixture(undefined, 1)),
+      {
+        candidate: ResearchStrategyEngine.Jev,
+        incumbent: ResearchStrategyEngine.Jev,
+      },
+    )
+    const { input, cut, verifiedSources } = fixture(supportedAssessmentFixture(1, registration))
+    const incumbent = registration.policies.find((policy) => policy.policy === JevResearchPolicy.Incumbent)
+    const session = registration.calendar.sessions[0]
+    const provider = registration.calendar.marketCalendar.providerSessions[0]
+    if (incumbent === undefined || session === undefined || provider === undefined)
+      throw new Error('Missing paired account fixture')
+    const state = equityFeeCashFixture(
+      { ...session, recoveryCloseAt: provider.sessionCloseAt },
+      incumbent.riskPolicy.accountId,
+    )
+    const peer = {
+      policy: incumbent.policy,
+      capturedAt: cut.asOf,
+      identity: state.identity,
+      forward: state.forward,
+      decisions: [],
+      protectionIntents: [],
+      fills: [],
+      execution: { orders: [], mutations: [], decisionAdmissions: [] },
+    }
+    const bind = (account: unknown, realism = input.realism) => {
+      const sourceMaterial = { accounts: [account] }
+      const source = {
+        ...cut,
+        schemaVersion: 'bayn.system-source-cut.v6' as const,
+        alphaObservations: [],
+        alphaBaselinePreparations: [],
+        sourceMaterial,
+        sourceMaterialHash: testHash(sourceMaterial),
+      }
+      return bindSystemSourceCut(
+        { ...input, realism, sourceCutHash: testHash(source), incumbentExecutionSourceHash: testHash('unbound input') },
+        source,
+        verifiedSources,
+      )
+    }
+    const { execution: _omitted, ...oldAccount } = peer
+    const missing = Result.getOrThrow(bind(oldAccount))
+    expect(missing.input.realism.unsupportedAssumptions).toContain('MISSING_NATIVE_INCUMBENT_EXECUTION')
+    expect(missing.input.incumbentExecutionSourceHash).toBeUndefined()
+
+    const withoutSuppliedExecution = {
+      ...input.realism,
+      decisions: [],
+      fills: [],
+      expectedDecisionIds: [],
+      expectedFillIds: [],
+    }
+    const retained = Result.getOrThrow(bind(peer, withoutSuppliedExecution))
+    const hash = retained.input.incumbentExecutionSourceHash
+    expect(hash).toBeDefined()
+    expect(retained.verifiedSources.has(hash ?? '')).toBe(true)
+    expect(retained.input.realism.unsupportedAssumptions).not.toContain('MISSING_NATIVE_INCUMBENT_EXECUTION')
+    expect(bind(peer)).toMatchObject({
+      _tag: 'Failure',
+      failure: { message: 'Incumbent realism differs from the independently captured decisions or fills' },
+    })
+
+    const supplied = input.realism.fills.find(
+      (fill) => fill.positionOwnerGenerationHash === incumbent.authorityGenerationHash,
+    )
+    if (supplied === undefined) throw new Error('Missing incumbent fill fixture')
+    const actual = {
+      fillId: supplied.fillId,
+      sourceSequence: '1',
+      brokerOrderId: supplied.orderId,
+      intentId: supplied.intentId,
+      decisionId: supplied.decisionId,
+      sourceHash: testHash('retained incumbent broker receipt'),
+      side: supplied.side,
+      quantityAtoms: supplied.fillQuantityAtoms,
+      priceAtoms: supplied.fillPriceAtoms,
+      occurredAt: supplied.filledAt,
+    }
+    const sameFillModeled = { ...supplied, kind: ExecutionEvidenceKind.Model, sourceHash: actual.sourceHash }
+    const modeled = bind(
+      { ...peer, fills: [actual] },
+      { ...withoutSuppliedExecution, expectedFillIds: [actual.fillId], fills: [sameFillModeled] },
+    )
+    expect(modeled).toMatchObject({
+      _tag: 'Failure',
+      failure: { message: 'Fill differs from its actual broker receipt' },
+    })
+  })
+
   test('native assessment derives fees and marked cash from retained witnesses', () => {
     const registration = nativeRegistrationFixture(registrationFixture(undefined, 1))
     const { input, cut, verifiedSources } = capturedAccountsFixture(supportedAssessmentFixture(1, registration))

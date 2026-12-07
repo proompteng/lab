@@ -15,8 +15,7 @@ export const EntryTimingSourcesSchema = Schema.Array(
 
 export const bindEntryTimings = (
   descriptors: typeof EntryTimingSourcesSchema.Type,
-  cut: SystemSourceCut,
-  sourceRevision: string,
+  cuts: readonly (Pick<SystemSourceCut, 'decisions' | 'asOf'> & { readonly sourceRevision: string })[],
   artifacts: ReadonlyMap<string, Uint8Array>,
 ) =>
   Result.gen(function* () {
@@ -27,11 +26,14 @@ export const bindEntryTimings = (
       const planningTraceBytes = artifacts.get(source.planningTraceHash)
       const bindingTraceBytes = artifacts.get(source.bindingTraceHash)
       const decisionBytes = artifacts.get(source.decisionFileHash)
+      const owners = cuts.filter((cut) => cut.decisions.some((d) => d.document.contentHash === source.decisionHash))
+      const [cut] = owners
       if (
         planningTraceBytes === undefined ||
         bindingTraceBytes === undefined ||
         decisionBytes === undefined ||
-        !cut.decisions.some((d) => d.document.contentHash === source.decisionHash)
+        cut === undefined ||
+        owners.length !== 1
       )
         return yield* Result.fail(
           new SystemAssessmentError({
@@ -45,7 +47,7 @@ export const bindEntryTimings = (
         bindingTraceSha256: source.bindingTraceHash,
         decisionBytes,
         decisionSha256: source.decisionFileHash,
-        sourceRevision,
+        sourceRevision: cut.sourceRevision,
       })
       if (verified.timing.decisionHash !== source.decisionHash || verified.timing.decisionCommittedAt > cut.asOf)
         return yield* Result.fail(

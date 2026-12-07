@@ -28,6 +28,7 @@ import { PairedIncumbentWitnessSchema, readPairedWitness, requirePairedIncumbent
 import { readSystemSourceCut, type SystemSourceCut } from './source-cut'
 import { readOperationalAssessmentSourceCut } from './operational-source-cut'
 import { bindSystemSourceCut } from './bind-source'
+import { readRetainedIncumbentExecution } from './execution-evidence'
 import { SystemAssessmentInputSchema } from './assessment'
 import { registeredSchedule } from './schedule'
 import { ObligationClass } from './reliability'
@@ -369,9 +370,20 @@ export const assessAndPersistSystem = (
     yield* verifyNativeCashLedgerSources(decoded.registration, cut, peer)
     const candidate = decoded.registration.policies.find((p) => p.policy === JevResearchPolicy.Candidate)
     if (candidate === undefined) return yield* new SystemAssessmentError({ message: 'Missing candidate registration' })
-    const timings = yield* Effect.fromResult(
-      bindEntryTimings(decoded.entryTimingSources, cut, candidate.sourceRevision, artifacts),
-    )
+    const incumbent = decoded.registration.policies.find((p) => p.policy === JevResearchPolicy.Incumbent)
+    const peerExecution =
+      decoded.registration.schemaVersion === 'bayn.system-registration.v7' &&
+      incumbent !== undefined &&
+      decoded.entryTimingSources.length > 0
+        ? yield* Effect.fromResult(readRetainedIncumbentExecution(cut.sourceMaterial))
+        : null
+    const timingCuts = [
+      { asOf: cut.asOf, decisions: cut.decisions, sourceRevision: candidate.sourceRevision },
+      ...(peerExecution === null || incumbent === undefined
+        ? []
+        : [{ asOf: peerExecution.asOf, decisions: peerExecution.decisions, sourceRevision: incumbent.sourceRevision }]),
+    ]
+    const timings = yield* Effect.fromResult(bindEntryTimings(decoded.entryTimingSources, timingCuts, artifacts))
     const executions = new Map<string, typeof ReplayExecutionReceiptSchema.Type>()
     for (const source of decoded.latencyStressSources)
       if (source.executionReceiptHash !== null)

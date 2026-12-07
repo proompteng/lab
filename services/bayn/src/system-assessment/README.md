@@ -124,6 +124,11 @@ terms, fill quantity and precision, limit prices, and execution deadlines. Conse
 verified liquidity capacity and cannot assume favorable price improvement. Repeated fills consume shared capacity.
 Actual broker receipts retain their explicit evidence kind.
 
+Current paired capture retains the incumbent's orders, mutations and decision admissions in its own snapshot.
+Assessment verifies both accounts' decisions and fills in their respective source cuts. A historical cut without
+the incumbent's execution records is incomplete for a new paired assessment. Stored assessment receipts keep
+their original proof and risk scope.
+
 The function reports `VIOLATED` for contradictions and `INCOMPLETE` for absent evidence or unsupported assumptions.
 The caller supplies the expected decisions and fills and a set of verified source hashes; source-cut admission must
 bind those identities to the registered policy, account, generation, and window. `SUPPORTED` here does not establish
@@ -137,7 +142,8 @@ Stored prior versions retain their original registration, policy hashes, and ass
 and `INCUMBENT_JEV` are comparison roles; either may explicitly bind Jev v44 or intraday alpha v2. Their role names
 and the shared internal strategy name `jev` never select an implementation. The incumbent must match its separately
 witnessed serving generation, including its complete strategy material. Native admission binds a candidate and an `INCUMBENT_JEV`
-control to separate account and authority identities under the same execution risk policy. The incumbent's
+control to separate account and authority identities under the same execution risk policy. Current qualification
+checks maximum loss and drawdown on both accounts. Each account keeps its own equity peak. The incumbent's
 PostgreSQL store locks its active PAPER authority through candidate admission and writes its own witness.
 The candidate store seals the pair after the peer witness commits. Both commit deadlines precede the first
 open. An interrupted attempt without a peer witness remains incomplete and retains its attempt index.

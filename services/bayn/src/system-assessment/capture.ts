@@ -193,6 +193,26 @@ export const captureSystemSourceCut = (config: ForwardPerformanceConfig, registr
               definition.authorityGenerationHash,
             ),
           )
+          const incumbentExecution =
+            registration.schemaVersion === 'bayn.system-registration.v7' &&
+            definition.policy === JevResearchPolicy.Incumbent
+              ? {
+                  orders: yield* Effect.fromResult(
+                    captureExecutionOrders(
+                      plans,
+                      yield* readSystemExecutionOrders(scope),
+                      accountIdentity.accountId,
+                      definition.authorityGenerationHash,
+                    ),
+                  ),
+                  mutations: yield* readSystemMutationEvidence(
+                    accountIdentity.accountId,
+                    definition.authorityGenerationHash,
+                    first.openAt,
+                  ),
+                  decisionAdmissions: yield* readSystemDecisionAdmissions({ ...scope, openAt: first.openAt }),
+                }
+              : undefined
           const cashObservations = yield* readSystemCashObservations(accountIdentity.accountId, {
             accountBindingHash: definition.accountBindingHash,
             openAt: first.openAt,
@@ -312,6 +332,7 @@ export const captureSystemSourceCut = (config: ForwardPerformanceConfig, registr
             decisions,
             protectionIntents,
             fills,
+            ...(incumbentExecution === undefined ? {} : { execution: incumbentExecution }),
             accountMarks,
             cashObservations,
             ...(settlementAnchors === undefined ? {} : { settlementAnchors }),
