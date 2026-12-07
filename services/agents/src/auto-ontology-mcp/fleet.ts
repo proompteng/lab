@@ -101,14 +101,26 @@ const ingressBackend = (backend: unknown) => ({
   resource: fields(readNested(backend, ['resource']), ['apiGroup', 'kind', 'name']),
 })
 
-const serviceEndpoint = (endpoint: unknown) => {
-  const url = URL.parse(asString(endpoint) ?? '')
-  if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) return undefined
-  const [name, namespace, ...domain] = url.hostname.split('.')
+const serviceAddress = (url: URL) => {
+  const [name, namespace, ...domain] = url.hostname.toLowerCase().replace(/\.$/, '').split('.')
   const suffix = domain.join('.')
   if (!namespaceName.safeParse(name).success || !namespaceName.safeParse(namespace).success) return undefined
   if (suffix !== 'svc' && suffix !== 'svc.cluster.local') return undefined
-  return { name, namespace, port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) }
+  return { name, namespace }
+}
+
+const serviceURLPort = (url: URL) => {
+  if (url.port) return Number(url.port)
+  if (url.protocol === 'https:') return 443
+  if (url.protocol === 'http:') return 80
+}
+
+const serviceEndpoint = (endpoint: unknown) => {
+  const url = URL.parse(asString(endpoint) ?? '')
+  if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) return undefined
+  const address = serviceAddress(url)
+  const port = serviceURLPort(url)
+  if (address && port !== undefined) return { ...address, port }
 }
 
 const releaseImage = (image: unknown) => ({
@@ -120,13 +132,13 @@ const releaseImage = (image: unknown) => ({
   ]),
 })
 
-const requestedImages = (resource: Record<string, unknown>) => {
-  const podSpec =
-    readNested(resource, ['spec', 'template', 'spec']) ??
-    readNested(resource, ['spec', 'jobTemplate', 'spec', 'template', 'spec']) ??
-    resource.spec
-  return list(readNested(podSpec, ['containers'])).map((container) => fields(container, ['name', 'image']))
-}
+const workloadPodSpec = (resource: Record<string, unknown>) =>
+  readNested(resource, ['spec', 'template', 'spec']) ??
+  readNested(resource, ['spec', 'jobTemplate', 'spec', 'template', 'spec']) ??
+  resource.spec
+
+const requestedImages = (resource: Record<string, unknown>) =>
+  list(readNested(workloadPodSpec(resource), ['containers'])).map((container) => fields(container, ['name', 'image']))
 
 const resourcePath = (resource: Resource, namespace?: string) => {
   const config = sources[resource]
@@ -722,6 +734,73 @@ const readClaimBindings = async (namespace: string, names: string[], read: Read,
   return { claims: results, truncated: claims.length > results.length }
 }
 
+const readDeclaredServices = async (workload: Record<string, unknown>, read: Read, signal: AbortSignal) => {
+  const podSpec = workloadPodSpec(workload)
+  const containers = [...list(readNested(podSpec, ['initContainers'])), ...list(readNested(podSpec, ['containers']))]
+  const targets = new Map<
+    string,
+    {
+      namespace: string
+      name: string
+      references: { container: string; environment: string; port?: number }[]
+    }
+  >()
+  let truncated = false
+  for (const container of containers) {
+    const name = namespaceName.safeParse(readNested(container, ['name']))
+    if (!name.success) continue
+    for (const item of list(readNested(container, ['env']))) {
+      const environment = asString(readNested(item, ['name']))
+      const value = asString(readNested(item, ['value']))
+      if (
+        !environment ||
+        !/^[a-zA-Z_][a-zA-Z0-9_.-]{0,127}$/.test(environment) ||
+        !value ||
+        !/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ||
+        readNested(item, ['valueFrom'])
+      )
+        continue
+      const url = URL.parse(value)
+      const address = url && serviceAddress(url)
+      if (!url || !address) continue
+      const key = `${address.namespace}/${address.name}`
+      const target = targets.get(key) ?? { ...address, references: [] }
+      if ((!targets.has(key) && targets.size >= 12) || target.references.length >= 12) {
+        truncated = true
+        continue
+      }
+      target.references.push({ container: name.data, environment, port: serviceURLPort(url) })
+      targets.set(key, target)
+    }
+  }
+  if (!targets.size) return undefined
+
+  const matches = await Promise.all(
+    Array.from(targets.values(), async (target) => {
+      try {
+        const service = await readObject('services', target.namespace, target.name, read, signal)
+        const uid = asString(readNested(service, ['metadata', 'uid']))
+        if (!uid || readNested(service, ['metadata', 'deletionTimestamp']))
+          return { ...target, issue: 'service_identity_unavailable' }
+        return {
+          ...target,
+          service: {
+            uid,
+            ...fields(readNested(service, ['spec']), ['type']),
+            ports: list(readNested(service, ['spec', 'ports'])).map((port) =>
+              fields(port, ['name', 'port', 'protocol']),
+            ),
+          },
+        }
+      } catch (error) {
+        if (!(error instanceof FleetReadError)) throw error
+        return { ...target, issue: error.code }
+      }
+    }),
+  )
+  return { matches, truncated }
+}
+
 const readServiceEndpoints = async (
   scope: { resource: 'pods' | 'services'; namespace: string; name: string; uid: string },
   read: Read,
@@ -832,7 +911,7 @@ const resolveDelivery = async (
 }
 
 const workloadTool = defineTool(
-  'Inspect a workload and its controller UIDs, Argo/Kargo delivery and dependencies. Pass uid to require the same Kubernetes object you observed earlier. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes.',
+  'Inspect a workload and its controller UIDs, Argo/Kargo delivery and dependencies. Pass uid to require the same Kubernetes object you observed earlier. Resolve Services declared in container environment URLs. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes.',
   z.strictObject({
     resource: z.enum(namespacedWorkloadTypes),
     namespace: namespaceName,
@@ -842,6 +921,7 @@ const workloadTool = defineTool(
   async ({ resource, namespace, name, uid: expectedUid }, read, caller) => {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(20000)])
     let object = await readObject(resource, namespace, name, read, signal)
+    const workloadObject = object
     const workload = summarize(resource, object)
     if (expectedUid && workload.identity.uid !== expectedUid)
       throw new FleetReadError('fleet_uid_mismatch', 'The workload UID no longer matches the observed object.')
@@ -909,11 +989,12 @@ const workloadTool = defineTool(
       chain.push({ resource: type, ...summarize(type, object) })
     }
     const uid = workload.identity.uid
-    const [endpointSlices, storage] = await Promise.all([
+    const [endpointSlices, storage, declaredServices] = await Promise.all([
       (resource === 'pods' || resource === 'services') && typeof uid === 'string'
         ? readServiceEndpoints({ resource, namespace, name, uid }, read, signal)
         : undefined,
       'claims' in workload ? readClaimBindings(namespace, workload.claims, read, signal) : undefined,
+      readDeclaredServices(workloadObject, read, signal),
     ])
     return {
       source: 'kubernetes',
@@ -921,7 +1002,7 @@ const workloadTool = defineTool(
       chain,
       owner_issue: ownerIssue,
       delivery,
-      dependencies: { endpoints: endpointSlices, storage },
+      dependencies: { endpoints: endpointSlices, storage, declared_services: declaredServices },
     }
   },
 )

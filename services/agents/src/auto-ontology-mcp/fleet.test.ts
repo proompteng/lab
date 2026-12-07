@@ -4,6 +4,7 @@ import {
   createFleetReader,
   createFlinkReaders,
   createTemporalReader,
+  FleetReadError,
   inspectWorkload,
   readFleetEvidence,
   readFlinkEvidence,
@@ -315,6 +316,83 @@ it('rejects a replaced Pod before following any owners or dependencies', async (
     ),
   ).rejects.toMatchObject({ code: 'fleet_uid_mismatch' })
   expect(read).toHaveBeenCalledTimes(1)
+})
+
+it('resolves declared Service URLs without returning credentials or reading referenced secrets', async () => {
+  const path = '/apis/apps/v1/namespaces/example/deployments/controller'
+  const servicePath = '/api/v1/namespaces/telemetry/services/collector'
+  const deletedPath = '/api/v1/namespaces/messaging/services/broker'
+  const read = vi.fn(async (url: string) => {
+    if (url === path) {
+      return {
+        metadata: { name: 'controller', namespace: 'example' },
+        spec: {
+          template: {
+            spec: {
+              initContainers: [
+                { name: 'init', env: [{ name: 'BOOTSTRAP', value: 'grpc://collector.telemetry.svc.:4317' }] },
+              ],
+              containers: [
+                {
+                  name: 'app',
+                  env: [
+                    {
+                      name: 'OTLP',
+                      value:
+                        'https://user:private-password@collector.telemetry.svc.cluster.local/private-path?token=private-token',
+                    },
+                    { name: 'NATS_URL', value: 'nats://broker.messaging.svc.cluster.local:4222' },
+                    { name: 'REMOTE', value: 'https://outside.example/collector.telemetry.svc' },
+                    { name: 'AMBIGUOUS', value: 'collector.telemetry' },
+                    { name: 'SECRET', valueFrom: { secretKeyRef: { name: 'private-secret', key: 'url' } } },
+                    { name: 'CONFIG', valueFrom: { configMapKeyRef: { name: 'private-config', key: 'endpoint' } } },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      }
+    }
+    if (url === servicePath)
+      return {
+        metadata: { name: 'collector', namespace: 'telemetry', uid: 'service-uid' },
+        spec: { type: 'ClusterIP', ports: [{ name: 'otlp', port: 4317, protocol: 'TCP' }] },
+      }
+    if (url === deletedPath) throw new FleetReadError('fleet_not_found', 'The Service does not exist.')
+    throw new Error(`Unexpected request ${url}`)
+  })
+  const result = await inspectWorkload(
+    { resource: 'deployments', namespace: 'example', name: 'controller' },
+    read,
+    new AbortController().signal,
+  )
+  expect(result).toMatchObject({
+    dependencies: {
+      declared_services: {
+        truncated: false,
+        matches: [
+          {
+            namespace: 'telemetry',
+            name: 'collector',
+            references: [
+              { container: 'init', environment: 'BOOTSTRAP', port: 4317 },
+              { container: 'app', environment: 'OTLP', port: 443 },
+            ],
+            service: { uid: 'service-uid', type: 'ClusterIP', ports: [{ name: 'otlp', port: 4317, protocol: 'TCP' }] },
+          },
+          {
+            namespace: 'messaging',
+            name: 'broker',
+            references: [{ container: 'app', environment: 'NATS_URL', port: 4222 }],
+            issue: 'fleet_not_found',
+          },
+        ],
+      },
+    },
+  })
+  expect(read.mock.calls.map(([url]) => url)).toEqual([path, servicePath, deletedPath])
+  expect(JSON.stringify(result)).not.toContain('private-')
 })
 
 it('joins the Pod owner UID and Argo member to current Kargo Freight by requested image digest', async () => {

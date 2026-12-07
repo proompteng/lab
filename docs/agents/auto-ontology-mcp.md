@@ -94,7 +94,11 @@ which can collapse distinct topic names. Offsets are returned as decimal strings
 returned no matching metric, and `-1` represents an unset offset. Checkpoint receipts, offsets and sink record
 counts describe Flink progress. Verify persisted records against the destination when investigating delivery.
 For a Service, inspect its EndpointSlice targets and readiness conditions. For a Pod, see the Services that list its UID
-as a backend. The storage lookup follows named claims and validates that each bound volume's claim reference matches
+as a backend. `dependencies.declared_services` follows explicit `service.namespace.svc` or
+`service.namespace.svc.cluster.local` URLs in literal container environments to the Service UID and declared ports.
+It returns the names of the referencing containers and environment variables and any configured port. Use traces
+to establish which services received traffic. Inspect each Service by UID to check its live backends.
+The storage lookup follows named claims and validates that each bound volume's claim reference matches
 the live PVC UID. For Rook RBD it follows the bound volume's pool reference and reports the live CephBlockPool.
 Use `storageclasses` to check desired provisioning separately. An issue or truncation flag marks incomplete
 dependency evidence.
