@@ -23,6 +23,7 @@ const sources = {
   configmaps: { api: '/api/v1' },
   services: { api: '/api/v1' },
   endpointslices: { api: '/apis/discovery.k8s.io/v1' },
+  leases: { api: '/apis/coordination.k8s.io/v1' },
   persistentvolumeclaims: { api: '/api/v1' },
   persistentvolumes: { api: '/api/v1', cluster: true },
   storageclasses: { api: '/apis/storage.k8s.io/v1', cluster: true },
@@ -680,6 +681,67 @@ const readObject = async (
   return value
 }
 
+const isTengriSlot = (object: unknown) =>
+  readNested(object, ['metadata', 'labels', 'app.kubernetes.io/name']) === 'tengri-slot' &&
+  readNested(object, ['metadata', 'labels', 'app.kubernetes.io/part-of']) === 'tengri'
+
+const tengriAllocation = z.strictObject({ microvmId: namespaceName, microvmUid: z.uuid(), epoch: z.int().positive() })
+
+const readTengriSlot = async (
+  pod: Record<string, unknown>,
+  identity: z.infer<typeof workloadPodIdentity>,
+  read: Read,
+  signal: AbortSignal,
+) => {
+  const { namespace, name, uid } = identity
+  let lease
+  try {
+    lease = await readObject('leases', namespace, name, read, signal)
+  } catch (error) {
+    if (!(error instanceof FleetReadError)) throw error
+    return { issue: error.code }
+  }
+  const leaseUid = z.uuid().safeParse(readNested(lease, ['metadata', 'uid']))
+  if (
+    !isTengriSlot(lease) ||
+    !leaseUid.success ||
+    readNested(lease, ['metadata', 'deletionTimestamp']) ||
+    readNested(lease, ['metadata', 'annotations', 'runtime.proompteng.ai/pod-uid']) !== uid
+  ) {
+    return { issue: 'slot_lease_identity_mismatch' }
+  }
+
+  const receipt = { lease: { namespace, name, uid: leaseUid.data } }
+  const owner = list(readNested(pod, ['metadata', 'ownerReferences']))
+    .map(asRecord)
+    .find((ref) => ref?.controller === true)
+  const holder = asString(readNested(lease, ['spec', 'holderIdentity']))
+  if (!holder && !owner) return { ...receipt, state: 'unassigned' }
+
+  let allocation
+  try {
+    allocation = tengriAllocation.safeParse(holder && JSON.parse(holder))
+  } catch {
+    return { ...receipt, issue: 'slot_allocation_invalid' }
+  }
+  if (
+    !allocation.success ||
+    allocation.data.epoch !== readNested(lease, ['spec', 'leaseTransitions']) ||
+    owner?.apiVersion !== 'runtime.proompteng.ai/v1alpha1' ||
+    owner.kind !== 'MicroVM' ||
+    owner.name !== allocation.data.microvmId ||
+    owner.uid !== allocation.data.microvmUid
+  ) {
+    return { ...receipt, issue: 'slot_allocation_mismatch' }
+  }
+  return {
+    ...receipt,
+    state: 'assigned',
+    microvm: { namespace, name: allocation.data.microvmId, uid: allocation.data.microvmUid },
+    epoch: allocation.data.epoch,
+  }
+}
+
 const rbdPoolReference = z.object({
   driver: z.string().endsWith('.rbd.csi.ceph.com'),
   volumeAttributes: z.object({ clusterID: namespaceName, pool: resourceName }),
@@ -988,7 +1050,7 @@ const resolveDelivery = async (
 }
 
 const workloadTool = defineTool(
-  'Inspect a workload and its controller UIDs, Argo/Kargo delivery and dependencies. Pass uid to require the same Kubernetes object you observed earlier. Resolve Services declared in container environment URLs. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes.',
+  'Inspect a workload and its controller UIDs, Argo/Kargo delivery and dependencies. Pass uid to require the same Kubernetes object you observed earlier. Resolve Services declared in container environment URLs. For Pods and Services, find live EndpointSlice targets. For Pods, resolve referenced claims and their bound persistent volumes, and verify Tengri slot allocation through its Lease when applicable.',
   z.strictObject({
     resource: z.enum(namespacedWorkloadTypes),
     namespace: namespaceName,
@@ -1066,18 +1128,24 @@ const workloadTool = defineTool(
       chain.push({ resource: type, ...summarize(type, object) })
     }
     const uid = workload.identity.uid
-    const [endpointSlices, storage, declaredServices] = await Promise.all([
+    const slotIdentity =
+      resource === 'pods' && isTengriSlot(workloadObject) && workloadPodIdentity.safeParse(workload.identity)
+    const [endpointSlices, storage, declaredServices, tengriSlot] = await Promise.all([
       (resource === 'pods' || resource === 'services') && typeof uid === 'string'
         ? readServiceEndpoints({ resource, namespace, name, uid }, read, signal)
         : undefined,
       'claims' in workload ? readClaimBindings(namespace, workload.claims, read, signal) : undefined,
       readDeclaredServices(workloadObject, namespace, read, signal),
+      slotIdentity && slotIdentity.success
+        ? readTengriSlot(workloadObject, slotIdentity.data, read, signal)
+        : undefined,
     ])
     return {
       source: 'kubernetes',
       observed_at: new Date().toISOString(),
       chain,
       owner_issue: ownerIssue,
+      tengri_slot: tengriSlot,
       delivery,
       dependencies: { endpoints: endpointSlices, storage, declared_services: declaredServices },
     }
