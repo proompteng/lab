@@ -90,6 +90,13 @@ const evaluateAlerts = (groups: ReturnType<typeof mimirRuleGroup>[], fixture: st
   }
 }
 
+test('Bayn upstream egress failure detection is independent of replica readiness', () => {
+  const group = mimirRuleGroup('bayn-cycle-operations.rules')
+  const rule = group.rules.find((entry) => entry.alert === 'BaynBrokerEgressTunnelFailures')
+  if (!rule) throw new Error('Missing Bayn broker egress alert')
+  evaluateAlerts([{ ...group, rules: [rule] }], readFixture('bayn-egress-tunnel-alerts.yaml'))
+})
+
 test('trajectory dashboard queries distinguish healthy, failed, and absent observations', () => {
   const config = YAML.parse(
     readFileSync(new URL('agents-trajectories-dashboard-configmap.yaml', observabilityDirectory), 'utf8'),
