@@ -74,7 +74,7 @@ spec:
             - name: TEMPORAL_TASK_QUEUE
               value: bumba
             - name: TEMPORAL_WORKER_BUILD_ID
-              value: bumba@1ef5029e97d06c5c4c07675b804fa34f9255bcf4
+              value: bumba@65ba4325fd531b7d818bcb03ab0a95de59d1aebc
             - name: TEMPORAL_WORKFLOW_CONCURRENCY
               value: "12"
             - name: TEMPORAL_ACTIVITY_CONCURRENCY
@@ -147,7 +147,7 @@ spec:
             - name: BUMBA_ATLAS_DEFAULT_REF
               value: main
             - name: BUMBA_ATLAS_PREPARE_CONCURRENCY
-              value: "2"
+              value: "1"
             - name: ATLAS_MAX_FILE_BYTES
               value: "2000000"
             - name: REPOSITORY
