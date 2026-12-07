@@ -80,20 +80,31 @@ data:
       }
     }
 
+    discovery.relabel "argocd_pod_logs" {
+      targets = discovery.kubernetes.argocd_pods.targets
+
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        target_label  = "container"
+      }
+    }
+
     loki.source.kubernetes "argocd_pod_logs" {
-      targets            = discovery.kubernetes.argocd_pods.targets
+      targets            = discovery.relabel.argocd_pod_logs.output
       forward_to         = [loki.process.argocd_pod_logs.receiver]
     }
 
     loki.process "argocd_pod_logs" {
-      stage.labels {
-        values = {
-          namespace = "{{ .Labels.namespace }}",
-          pod       = "{{ .Labels.pod }}",
-          container = "{{ .Labels.container }}",
-        }
-      }
-
       stage.static_labels {
         values = {
           job = "argocd",

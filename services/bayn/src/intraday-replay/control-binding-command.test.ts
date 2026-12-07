@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { sha256 } from '../hash'
 import { controlBindingFixture } from './control-binding.test-support'
 
-const command = `${import.meta.dir}/../../tools/bind-control-input.ts`
+const command = `${import.meta.dir}/../../tools/control/bind-control-input.ts`
 const invoke = async (args: readonly string[]) => {
   const child = Bun.spawn([process.execPath, command, ...args], { stdout: 'pipe', stderr: 'pipe' })
   const [stdout, stderr, exitCode] = await Promise.all([

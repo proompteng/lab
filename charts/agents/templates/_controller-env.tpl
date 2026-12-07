@@ -29,12 +29,20 @@
 {{- if .Values.controller.enabled -}}
 - name: AGENTS_CONTROLLER_NAMESPACES
   value: {{ include "agents.controllerNamespaces" . | quote }}
+{{- if .Values.memoryMcpGateway.enabled }}
+- name: AGENTS_MEMORY_MCP_URL
+  value: {{ printf "http://%s.%s.svc.cluster.local:8080/mcp" (include "agents.memoryMcpName" .) (.Values.namespaceOverride | default .Release.Namespace) | quote }}
+- name: AGENTS_MEMORY_MCP_NAMESPACES
+  value: {{ include "agents.memoryMcpNamespaces" . | quote }}
+{{- end }}
 - name: AGENTS_CONTROLLER_CONCURRENCY_NAMESPACE
   value: {{ .Values.controller.concurrency.perNamespace | default 10 | quote }}
 - name: AGENTS_CONTROLLER_CONCURRENCY_AGENT
   value: {{ .Values.controller.concurrency.perAgent | default 5 | quote }}
 - name: AGENTS_CONTROLLER_CONCURRENCY_CLUSTER
   value: {{ .Values.controller.concurrency.cluster | default 100 | quote }}
+- name: AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_NAMESPACES
+  value: {{ join "," .Values.controller.concurrency.uncappedNamespaces | quote }}
 {{- if not (hasKey $envVars "AGENTS_CONTROLLER_REPO_CONCURRENCY_ENABLED") }}
 - name: AGENTS_CONTROLLER_REPO_CONCURRENCY_ENABLED
   value: {{ .Values.controller.repoConcurrency.enabled | default false | quote }}
@@ -126,6 +134,27 @@
 - name: AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH
   value: {{ .Values.controller.authSecret.mountPath | default "/root/.codex" | quote }}
 {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "agents.swarmEnv" -}}
+{{- if not (hasKey .envVars "AGENTS_SWARM_PRIMITIVE_ENABLED") }}
+- name: AGENTS_SWARM_PRIMITIVE_ENABLED
+  value: {{ .root.Values.swarm.enabled | quote }}
+{{- end }}
+{{- with .root -}}
+{{- if .Values.swarm.coordination.enabled }}
+- name: AGENTS_SWARM_RUNNER_URL
+  value: {{ printf "http://%s.%s.svc:8092" (include "agents.swarmName" .) (.Values.namespaceOverride | default .Release.Namespace) | quote }}
+- name: AGENTS_SWARM_MONITOR_ENABLED
+  value: {{ .Values.swarm.coordination.monitor.enabled | quote }}
+- name: AGENTS_SWARM_MONITOR_STALE_SECONDS
+  value: {{ .Values.swarm.coordination.monitor.staleAfterSeconds | quote }}
+- name: AGENTS_SWARM_MONITOR_INTERVAL_SECONDS
+  value: {{ .Values.swarm.coordination.monitor.checkIntervalSeconds | quote }}
+- name: AGENTS_SWARM_MONITOR_STEER
+  value: {{ .Values.swarm.coordination.monitor.steer | quote }}
 {{- end }}
 {{- end }}
 {{- end }}

@@ -37,7 +37,7 @@ import { canonicalHashV1Result } from '../hash'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { type ReconciliationPassError, type ReconciliationPassResult } from '../reconciler'
 import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
-import type { RuntimeState } from '../runtime-state'
+import { projectCapitalReadback, type RuntimeState } from '../runtime-state'
 
 export type ReadOnlyExecutionPolicy = Extract<ExecutionPolicy, { readonly brokerAccess: BrokerAccess.ReadOnly }>
 
@@ -630,35 +630,27 @@ export const pendingCapitalActivation = (
   request: ResearchCapitalActivationRequest | null,
   reason: Extract<NonNullable<RuntimeState['capitalActivation']>, { readonly _tag: 'Pending' }>['reason'],
 ): Effect.Effect<void> =>
-  Ref.update(state, (current) => ({
-    ...current,
-    capitalActivation: { _tag: 'Pending' as const, requestHash: request?.requestHash ?? null, reason },
-    broker:
-      current.broker === null
-        ? null
-        : {
-            ...current.broker,
-            executionEligible: false,
-            executionDisabledReason: 'CAPITAL_ACTIVATION_NOT_PREPARED',
-          },
-    error: null,
-  }))
+  Ref.update(state, (current) =>
+    projectCapitalReadback(current, {
+      type: 'UNAVAILABLE',
+      observation: { _tag: 'Pending', requestHash: request?.requestHash ?? null, reason },
+    }),
+  )
 
 export const realizedCapitalActivation = (
   state: Ref.Ref<RuntimeState>,
   request: ResearchCapitalActivationRequest,
   generationHash: string,
 ): Effect.Effect<void> =>
-  Ref.update(state, (current) => ({
-    ...current,
-    capitalActivation: {
-      _tag: 'Realized' as const,
-      requestHash: request.requestHash,
-      generationHash,
-      grant: 'Research' as const,
-      scope: 'Standing' as const,
-    },
-    broker:
-      current.broker === null ? null : { ...current.broker, executionEligible: true, executionDisabledReason: null },
-    error: null,
-  }))
+  Ref.update(state, (current) =>
+    projectCapitalReadback(current, {
+      type: 'VERIFIED',
+      observation: {
+        _tag: 'Realized',
+        requestHash: request.requestHash,
+        generationHash,
+        grant: 'Research',
+        scope: 'Standing',
+      },
+    }),
+  )

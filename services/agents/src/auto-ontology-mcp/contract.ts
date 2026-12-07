@@ -1,25 +1,28 @@
 import { type Tool, ToolSchema } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 
-import type { AutoOntologyUpstream } from './upstream'
+import { AutoOntologyUpstreamError, type AutoOntologyUpstream } from './upstream'
 
-const defineTool = <S extends z.ZodObject>(
-  description: string,
-  input: S,
-  call: (args: z.output<S>, upstream: AutoOntologyUpstream, signal: AbortSignal) => Promise<Record<string, unknown>>,
-) => ({
-  description,
-  inputSchema: ToolSchema.shape.inputSchema.parse(z.toJSONSchema(input, { io: 'input', target: 'draft-07' })),
-  parse: (value: unknown) => input.safeParse(value),
-  call: (value: unknown, upstream: AutoOntologyUpstream, signal: AbortSignal) =>
-    call(input.parse(value), upstream, signal),
-})
+export const defineToolFor =
+  <Upstream>() =>
+  <S extends z.ZodObject>(
+    description: string,
+    input: S,
+    call: (args: z.output<S>, upstream: Upstream, signal: AbortSignal) => Promise<Record<string, unknown>>,
+  ) => ({
+    description,
+    inputSchema: ToolSchema.shape.inputSchema.parse(z.toJSONSchema(input, { io: 'input', target: 'draft-07' })),
+    call: (value: unknown, upstream: Upstream, signal: AbortSignal) => call(input.parse(value), upstream, signal),
+  })
+
+const defineTool = defineToolFor<AutoOntologyUpstream>()
 
 const id = z
   .string()
   .regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/)
   .describe('ID returned by the Auto Ontology catalog')
 const question = z.string().trim().min(1).max(4000)
+const questionOrTerm = { question: question.optional(), term_id: id.optional() }
 const page = {
   skip: z.int().min(0).max(100_000).optional(),
   limit: z.int().min(1).max(100).default(25),
@@ -77,23 +80,41 @@ const tools = {
     (args, upstream, signal) => upstream.get('/api/custom-analyses', signal, args),
   ),
   check_answerable: defineTool(
-    'Check whether the semantic layer covers the entities in a question without running SQL.',
-    z.strictObject({ question, max_distance: z.number().positive().optional() }),
-    (args, upstream, signal) => upstream.checkAnswerable(args, signal),
+    'Check semantic coverage of a question without running SQL, or supply only term_id to check for an exact catalog definition without a model call.',
+    z
+      .strictObject({ ...questionOrTerm, max_distance: z.number().positive().optional() })
+      .refine(({ question, term_id, max_distance }) => (question ? !term_id : !!term_id && max_distance === undefined)),
+    async ({ question, term_id, max_distance }, upstream, signal) => {
+      if (question) return upstream.checkAnswerable({ question, max_distance }, signal)
+      const term = await upstream.getTermDefinition(term_id!, signal)
+      return { answerable: Boolean(term.description), source: 'catalog', term }
+    },
   ),
   ask_question: defineTool(
-    'Ask a data question via read-only text-to-SQL. Expensive; use check_answerable first when unsure. Does not save a conversation.',
-    z.strictObject({ question, evidence: z.string().trim().min(1).max(4000).optional() }),
-    (args, upstream, signal) => upstream.askQuestion(args, signal),
+    'Ask a data question via read-only text-to-SQL, or supply only term_id for an exact glossary definition without a model call. Does not save a conversation.',
+    z
+      .strictObject({ ...questionOrTerm, evidence: z.string().trim().min(1).max(4000).optional() })
+      .refine(({ question, term_id, evidence }) => (question ? !term_id : !!term_id && !evidence)),
+    async ({ question, term_id, evidence }, upstream, signal) => {
+      if (question) return upstream.askQuestion({ question, evidence }, signal)
+      const term = await upstream.getTermDefinition(term_id!, signal)
+      if (!term.description) {
+        throw new AutoOntologyUpstreamError('catalog_definition_unavailable', 'The catalog term has no definition')
+      }
+      return { answer: term.description, sql: '', rows: [], row_count: 0, truncated: false, source: 'catalog', term }
+    },
   ),
 }
 
-export const AUTO_ONTOLOGY_TOOLS: Tool[] = Object.entries(tools).map(([name, { description, inputSchema }]) => ({
-  name,
-  description,
-  inputSchema,
-  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-}))
+export const describeTools = (definitions: Record<string, Pick<Tool, 'description' | 'inputSchema'>>): Tool[] =>
+  Object.entries(definitions).map(([name, { description, inputSchema }]) => ({
+    name,
+    description,
+    inputSchema,
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  }))
+
+export const AUTO_ONTOLOGY_TOOLS = describeTools(tools)
 
 export const getAutoOntologyTool = (name: string) =>
   Object.hasOwn(tools, name) ? tools[name as keyof typeof tools] : undefined

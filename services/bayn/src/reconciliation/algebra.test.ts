@@ -35,7 +35,7 @@ import {
   reconciliationAlgebraFailureDetails,
   riskContextFromRow,
   validateReconciliationReadback,
-  verifyAccountingReceipts,
+  makeAccountingReceiptVerifier,
   makeAccountingHistoryVerifier,
   type ReconciliationAlgebraFailure,
   type RiskContextRow,
@@ -197,7 +197,7 @@ const intentRow = {
 
 const comparisonInput = (status: AccountStatus = AccountStatus.Active): Parameters<typeof compareOpeningCash>[0] => {
   const intentProjection = successOf(projectIntentExpectations([intentRow]))
-  const accounting = successOf(verifyAccountingReceipts([prepared], [receipt], { tigerBeetle }))
+  const accounting = successOf(makeAccountingReceiptVerifier({ tigerBeetle })([prepared], [receipt]))
   const durableFills = [
     {
       fillId: fill.fillId,
@@ -527,7 +527,8 @@ describe('PostgreSQL reconciliation algebra', () => {
   })
 
   test('verifies ledger plans, receipt material, and exact accounting bindings', () => {
-    const verification = successOf(verifyAccountingReceipts([prepared], [receipt], { tigerBeetle }))
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
+    const verification = successOf(verify([prepared], [receipt]))
 
     expect(verification.plans).toEqual([prepared.ledger])
     expect(verification.exactReceipts.get(prepared.transaction.brokerEventId)).toBe(true)
@@ -536,22 +537,37 @@ describe('PostgreSQL reconciliation algebra', () => {
       receipt.contentHash,
     )
 
-    const inexact = successOf(
-      verifyAccountingReceipts([prepared], [{ ...receipt, contentHash: hash('wrong-receipt-content') }], {
-        tigerBeetle,
-      }),
-    )
+    const inexact = successOf(verify([prepared], [{ ...receipt, contentHash: hash('wrong-receipt-content') }]))
     expect(inexact.exactReceipts.get(prepared.transaction.brokerEventId)).toBe(false)
   })
 
+  test('rejects a changed receipt whose previous hash was verified', () => {
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
+    const accounting = {
+      ...prepared,
+      ledger: { ...prepared.ledger, accounts: prepared.ledger.accounts.map((account) => ({ ...account })) },
+    }
+    const changed = { ...receipt, accountIds: [...receipt.accountIds] }
+    const brokerEventId = accounting.transaction.brokerEventId
+    const firstAccount = accounting.ledger.accounts[0]
+    if (firstAccount === undefined) throw new Error('The fixture must include a ledger account')
+    expect(successOf(verify([accounting], [changed])).exactReceipts.get(brokerEventId)).toBe(true)
+
+    firstAccount.id += 1n
+    changed.accountIds[0] = firstAccount.id.toString()
+    expect(successOf(verify([accounting], [changed])).exactReceipts.get(brokerEventId)).toBe(false)
+    expect(successOf(verify([accounting], [])).exactReceipts.get(brokerEventId)).toBe(false)
+  })
+
   test('rejects duplicate receipt broker events before ledger planning', () => {
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
     const conflictingReceipt: AccountingReceipt = {
       ...receipt,
       receiptId: hash('duplicate-receipt'),
       contentHash: hash('conflicting-receipt-content'),
     }
     const duplicateReceipts = [conflictingReceipt, receipt]
-    const failure = failureOf(verifyAccountingReceipts([prepared], duplicateReceipts, { tigerBeetle }))
+    const failure = failureOf(verify([prepared], duplicateReceipts))
 
     expect(failure).toEqual({
       _tag: 'DuplicateReceiptBrokerEvent',
@@ -559,10 +575,9 @@ describe('PostgreSQL reconciliation algebra', () => {
     })
     expect(
       failureOf(
-        verifyAccountingReceipts(
+        verify(
           [{ ...prepared, transaction: { ...prepared.transaction, contentHash: hash('invalid-transaction-content') } }],
           duplicateReceipts,
-          { tigerBeetle },
         ),
       ),
     ).toEqual(failure)

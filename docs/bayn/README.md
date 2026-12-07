@@ -21,16 +21,19 @@ account, and reconciliation state before operating. Runbooks and research eviden
 
 ## Active Architecture Docs
 
+- [State machines](state-machines.md) — cycle, execution, recovery, protection, readiness, and authority charts.
 - [Durable broker events](durable-broker-event-architecture.md) — trade-update projection and the durable activity cursor.
 - [Streaming market data and Flink features](streaming-market-data-design.md) — source and replay contracts;
   see [streaming operations](../../services/bayn/src/market-data/streaming/README.md) for the configured runtime.
 - [Market-data archive](market-data-archive.md) — research storage and the separation from trading.
 - [Macro ETF core](macro-etf-core-architecture.md) — pure planning module, not a registered strategy.
 - [Coordinated macro portfolio v2](macro-portfolio-v2.md) — opt-in F4/O1 sizing, risk controls, and replay protocol.
+- [Compounding shadow advisor](compounding-shadow-advisor.md) — replay B0, Macro V3, and paper sleeves without trading authority.
 - [Test-suite audit](test-suite-audit-2026-11-27.md) — skip inventory and the fast and full CI tiers.
 
 ## Research Evidence
 
+- [Archived result files](evidence/archived-results.md) — private object locations and SHA-256 digests.
 - [Retained evidence bundles](evidence/) — study reports, frozen receipts, and active replay inputs. Large trial
   outputs and one-off runners pruned from rejected studies remain available at the historical revisions linked in the reports.
 - [Prospective registrations](prospective/) and [read-only SQL](sql/) — declared controls and audit queries.

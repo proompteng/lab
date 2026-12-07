@@ -10,6 +10,7 @@ export type OtlpTransportConfig = {
   url: string
   headers?: Record<string, string>
   timeoutMillis?: number
+  logErrors?: boolean
 }
 
 const createTimeoutSignal = (timeoutMillis?: number): FetchTimeout => {
@@ -89,7 +90,7 @@ export const sendOtlpHttp = async (
       throw new Error(`OTLP ${label} export failed: ${response.status} ${response.statusText} ${text}`.trim())
     }
   } catch (error) {
-    diag.error(`otlp ${label} export failed`, error)
+    if (config.logErrors !== false) diag.error(`otlp ${label} export failed`, error)
     throw error
   } finally {
     cancel()
@@ -129,10 +130,12 @@ export const sendOtlpGrpc = async (
         !retryableGrpcStatuses.has(error.grpcStatus) ||
         performance.now() + delayMillis >= deadline
       ) {
-        diag.error(`otlp ${label} export failed`, error)
+        if (config.logErrors !== false) diag.error(`otlp ${label} export failed`, error)
         throw error
       }
-      diag.warn(`otlp ${label} export retrying`, { grpcStatus: error.grpcStatus, attempt, delayMillis })
+      if (config.logErrors !== false) {
+        diag.warn(`otlp ${label} export retrying`, { grpcStatus: error.grpcStatus, attempt, delayMillis })
+      }
       await new Promise<void>((resolve) => setTimeout(resolve, delayMillis))
       backoffMillis = Math.min(backoffMillis * 2, 5_000)
       attempt += 1

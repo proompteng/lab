@@ -37,6 +37,10 @@
       "name": "Kargo"
     },
     {
+      "description": "Galactic observability: Loki stores logs, Grafana serves dashboards, Tempo stores traces, Mimir stores metrics and evaluates rules, and Alertmanager tracks alert routing and silences. Use the fleet-observability-evidence AgentRun or the read-only LGTM tools in the Auto Ontology AgentRun interface for live signals.",
+      "name": "LGTM"
+    },
+    {
       "description": "Model Context Protocol, the tool discovery and invocation protocol used by the read-only Auto Ontology agent interface.",
       "name": "MCP"
     },

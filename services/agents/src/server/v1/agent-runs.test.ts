@@ -5,10 +5,6 @@ import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import type { AgentRunsApiStore } from './agent-run-store'
 import { postAgentRunsHandler } from './agent-runs'
 
-type MockResolvedValueOnce = {
-  mockResolvedValueOnce: (value: unknown) => MockResolvedValueOnce
-}
-
 const createStoreMock = (): AgentRunsApiStore =>
   ({
     ready: Promise.resolve(),
@@ -79,7 +75,7 @@ const buildRequest = (payload: Record<string, unknown>, url = 'http://agents.loc
       'content-type': 'application/json',
       'idempotency-key': 'agent-run-request-1',
     },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ agentRef: { name: 'demo-agent' }, namespace: 'agents', ...payload }),
   })
 
 describe('AgentRun v1 API', () => {
@@ -90,8 +86,6 @@ describe('AgentRun v1 API', () => {
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementation: { text: 'Implement the requested change.' },
         goal: { objective: 'ship the agent harness extraction', tokenBudget: 2048 },
         runtime: { type: 'job', config: { image: 'registry.example.test/lab/agents-codex-runner:test' } },
@@ -144,15 +138,11 @@ describe('AgentRun v1 API', () => {
     const store = createStoreMock()
     const kube = createKubeMock()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    ;(store.createAuditEvent as unknown as { mockRejectedValue: (error: unknown) => void }).mockRejectedValue(
-      new Error('Query read timeout'),
-    )
+    vi.mocked(store.createAuditEvent).mockRejectedValue(new Error('Query read timeout'))
 
     try {
       const response = await postAgentRunsHandler(
         buildRequest({
-          agentRef: { name: 'demo-agent' },
-          namespace: 'agents',
           implementation: { text: 'Implement the requested change.' },
           runtime: { type: 'job', config: {} },
           parameters: { repository: 'proompteng/lab' },
@@ -179,8 +169,6 @@ describe('AgentRun v1 API', () => {
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementation: { text: 'Implement the requested change.' },
         runtime: { type: 'job', config: {} },
       }),
@@ -212,8 +200,6 @@ describe('AgentRun v1 API', () => {
     const response = await postAgentRunsHandler(
       buildRequest(
         {
-          agentRef: { name: 'demo-agent' },
-          namespace: 'agents',
           implementation: { text: 'Implement the requested change.' },
           runtime: { type: 'job', config: {} },
           parameters: { repository: 'proompteng/lab' },
@@ -252,7 +238,7 @@ describe('AgentRun v1 API', () => {
   it('resolves provider workload image in AgentRun dry-run previews', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
-    ;(kube.get as unknown as MockResolvedValueOnce)
+    vi.mocked(kube.get)
       .mockResolvedValueOnce({
         metadata: { name: 'anypi-agent' },
         spec: { providerRef: { name: 'anypi' } },
@@ -272,7 +258,6 @@ describe('AgentRun v1 API', () => {
       buildRequest(
         {
           agentRef: { name: 'anypi-agent' },
-          namespace: 'agents',
           implementation: { text: 'Implement the requested change.' },
           runtime: { type: 'job', config: {} },
           parameters: { repository: 'proompteng/lab' },
@@ -304,7 +289,7 @@ describe('AgentRun v1 API', () => {
   it('admits a provider service account and source that are allowlisted by the Agent', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
-    ;(kube.get as unknown as MockResolvedValueOnce)
+    vi.mocked(kube.get)
       .mockResolvedValueOnce({
         metadata: { name: 'codex-linear-agent' },
         spec: {
@@ -323,7 +308,6 @@ describe('AgentRun v1 API', () => {
     const response = await postAgentRunsHandler(
       buildRequest({
         agentRef: { name: 'codex-linear-agent' },
-        namespace: 'agents',
         implementation: {
           text: 'Implement the issue.',
           source: { provider: 'linear', externalId: 'PROOMPT-123' },
@@ -344,7 +328,7 @@ describe('AgentRun v1 API', () => {
   it('rejects a source provider outside the Agent allowlist before creating an AgentRun', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
-    ;(kube.get as unknown as MockResolvedValueOnce).mockResolvedValueOnce({
+    vi.mocked(kube.get).mockResolvedValueOnce({
       metadata: { name: 'codex-linear-agent' },
       spec: {
         security: { allowedImplementationSourceProviders: ['linear'] },
@@ -354,7 +338,6 @@ describe('AgentRun v1 API', () => {
     const response = await postAgentRunsHandler(
       buildRequest({
         agentRef: { name: 'codex-linear-agent' },
-        namespace: 'agents',
         implementation: {
           text: 'Implement the issue.',
           source: { provider: 'github', externalId: '123' },
@@ -379,7 +362,7 @@ describe('AgentRun v1 API', () => {
   it('rejects a workflow step source outside the Agent allowlist', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
-    ;(kube.get as unknown as MockResolvedValueOnce).mockResolvedValueOnce({
+    vi.mocked(kube.get).mockResolvedValueOnce({
       metadata: { name: 'codex-linear-agent' },
       spec: { security: { allowedImplementationSourceProviders: ['linear'] } },
     })
@@ -387,7 +370,6 @@ describe('AgentRun v1 API', () => {
     const response = await postAgentRunsHandler(
       buildRequest({
         agentRef: { name: 'codex-linear-agent' },
-        namespace: 'agents',
         implementation: {
           text: 'Implement the Linear issue.',
           source: { provider: 'linear', externalId: 'PROOMPT-123' },
@@ -426,8 +408,6 @@ describe('AgentRun v1 API', () => {
     const response = await postAgentRunsHandler(
       buildRequest(
         {
-          agentRef: { name: 'demo-agent' },
-          namespace: 'agents',
           implementation: { text: 'Implement the requested change.' },
           runtime: { type: 'job', config: {} },
         },
@@ -448,10 +428,44 @@ describe('AgentRun v1 API', () => {
     expect(store.createAuditEvent).not.toHaveBeenCalled()
   })
 
+  it.each([
+    { namespace: 'private-workers', sharedRunning: true, expectedStatus: 201 },
+    { namespace: 'agents', sharedRunning: false, expectedStatus: 201 },
+    { namespace: 'agents', sharedRunning: true, expectedStatus: 429 },
+  ])(
+    'enforces active admission limits only for capped namespaces ($namespace, $sharedRunning)',
+    async ({ namespace, sharedRunning, expectedStatus }) => {
+      const kube = createKubeMock()
+      vi.mocked(kube.get).mockResolvedValue({ spec: {} })
+      vi.mocked(kube.list).mockImplementation(async (_resource, listedNamespace) => ({
+        items: listedNamespace === 'private-workers' || sharedRunning ? [{ status: { phase: 'Running' } }] : [],
+      }))
+
+      const response = await postAgentRunsHandler(
+        buildRequest({ namespace, implementation: { text: 'Run the requested task.' }, runtime: { type: 'job' } }),
+        {
+          storeFactory: createStoreMock,
+          kubeClient: kube,
+          validatePolicies: vi.fn(async () => {}),
+          runtimeConfig: {
+            env: {
+              AGENTS_CONTROLLER_NAMESPACES: 'agents,private-workers',
+              AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_NAMESPACES: 'private-workers',
+              AGENTS_CONTROLLER_CONCURRENCY_NAMESPACE: '1',
+              AGENTS_CONTROLLER_CONCURRENCY_CLUSTER: '1',
+            },
+          },
+        },
+      )
+
+      expect(response.status).toBe(expectedStatus)
+    },
+  )
+
   it('injects runtime config into admission queue limits instead of reading global process env', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
-    ;(kube.list as unknown as { mockResolvedValue: (value: unknown) => void }).mockResolvedValue({
+    vi.mocked(kube.list).mockResolvedValue({
       items: [
         {
           metadata: { name: 'queued-agent-run', namespace: 'agents' },
@@ -463,8 +477,6 @@ describe('AgentRun v1 API', () => {
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementation: { text: 'Implement the requested change.' },
         runtime: { type: 'job', config: {} },
         parameters: { repository: 'proompteng/lab' },
@@ -496,7 +508,7 @@ describe('AgentRun v1 API', () => {
   it('reclaims stale idempotency reservations using injected runtime config and clock', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
-    ;(store.reserveAgentRunIdempotencyKey as unknown as MockResolvedValueOnce)
+    vi.mocked(store.reserveAgentRunIdempotencyKey)
       .mockResolvedValueOnce({
         record: {
           namespace: 'agents',
@@ -522,8 +534,6 @@ describe('AgentRun v1 API', () => {
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementation: { text: 'Implement the requested change.' },
         runtime: { type: 'job', config: {} },
       }),
@@ -560,8 +570,6 @@ describe('AgentRun v1 API', () => {
         kube = createKubeMock()
       const response = await postAgentRunsHandler(
         buildRequest({
-          agentRef: { name: 'demo-agent' },
-          namespace: 'agents',
           metadata,
           implementation: { text: 'Task' },
           runtime: { type: 'job', config: {} },
@@ -593,8 +601,6 @@ describe('AgentRun v1 API', () => {
     })
     const submit = (key: string, text: string) => {
       const request = buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         metadata: { name: 'relay-original' },
         implementation: { text },
         runtime: { type: 'job', config: {} },
@@ -623,8 +629,6 @@ describe('AgentRun v1 API', () => {
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         metadata: {
           generateName: 'domain-owned-run-',
           labels: {
@@ -669,8 +673,6 @@ describe('AgentRun v1 API', () => {
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementationSpecRef: { name: 'demo-impl' },
         runtime: { type: 'workflow', config: {} },
         workflow: {
@@ -791,8 +793,6 @@ describe('AgentRun v1 API', () => {
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementation: { text: 'Use the implementation text.' },
         runtime: { type: 'job', config: {} },
         parameters: { prompt: 'override implementation text' },
@@ -814,14 +814,10 @@ describe('AgentRun v1 API', () => {
   it('categorizes Kubernetes create failures and closes the store', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
-    ;(kube.createManifest as unknown as { mockRejectedValueOnce: (error: unknown) => void }).mockRejectedValueOnce(
-      new Error('api server refused AgentRun apply'),
-    )
+    vi.mocked(kube.createManifest).mockRejectedValueOnce(new Error('api server refused AgentRun apply'))
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementation: { text: 'Implement the requested change.' },
         runtime: { type: 'job', config: { image: 'registry.example.test/lab/agents-codex-runner:test' } },
       }),
@@ -848,8 +844,6 @@ describe('AgentRun v1 API', () => {
   it('categorizes store open failures as storage failures', async () => {
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementation: { text: 'Implement the requested change.' },
         runtime: { type: 'job', config: {} },
       }),
@@ -871,14 +865,10 @@ describe('AgentRun v1 API', () => {
   it('keeps policy denials as forbidden when denied-audit persistence fails', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
-    ;(store.createAuditEvent as unknown as { mockRejectedValueOnce: (error: unknown) => void }).mockRejectedValueOnce(
-      new Error('audit store timeout'),
-    )
+    vi.mocked(store.createAuditEvent).mockRejectedValueOnce(new Error('audit store timeout'))
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementation: { text: 'Implement the requested change.' },
         runtime: { type: 'job', config: {} },
       }),
@@ -901,17 +891,11 @@ describe('AgentRun v1 API', () => {
   it('preserves the original Kubernetes create failure when idempotency cleanup fails', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
-    ;(kube.createManifest as unknown as { mockRejectedValueOnce: (error: unknown) => void }).mockRejectedValueOnce(
-      new Error('api server refused AgentRun apply'),
-    )
-    ;(
-      store.deleteAgentRunIdempotencyKey as unknown as { mockRejectedValueOnce: (error: unknown) => void }
-    ).mockRejectedValueOnce(new Error('cleanup failed'))
+    vi.mocked(kube.createManifest).mockRejectedValueOnce(new Error('api server refused AgentRun apply'))
+    vi.mocked(store.deleteAgentRunIdempotencyKey).mockRejectedValueOnce(new Error('cleanup failed'))
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementation: { text: 'Implement the requested change.' },
         runtime: { type: 'job', config: {} },
       }),
@@ -932,9 +916,7 @@ describe('AgentRun v1 API', () => {
   it('returns existing delivery-id submissions as idempotent successes', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
-    ;(
-      store.getAgentRunByDeliveryId as unknown as { mockResolvedValueOnce: (value: unknown) => void }
-    ).mockResolvedValueOnce({
+    vi.mocked(store.getAgentRunByDeliveryId).mockResolvedValueOnce({
       id: 'existing-record-1',
       agentName: 'demo-agent',
       deliveryId: 'agent-run-request-1',
@@ -943,7 +925,7 @@ describe('AgentRun v1 API', () => {
       externalRunId: 'existing-agent-run',
       payload: { request: { namespace: 'agents' } },
     })
-    ;(kube.get as unknown as { mockResolvedValueOnce: (value: unknown) => void }).mockResolvedValueOnce({
+    vi.mocked(kube.get).mockResolvedValueOnce({
       kind: 'AgentRun',
       metadata: { name: 'existing-agent-run', namespace: 'agents' },
       status: { phase: 'Running' },
@@ -951,8 +933,6 @@ describe('AgentRun v1 API', () => {
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementation: { text: 'Implement the requested change.' },
         runtime: { type: 'job', config: {} },
       }),
@@ -973,9 +953,7 @@ describe('AgentRun v1 API', () => {
   it('rejects in-progress idempotency reservations with conflict details', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
-    ;(
-      store.reserveAgentRunIdempotencyKey as unknown as { mockResolvedValueOnce: (value: unknown) => void }
-    ).mockResolvedValueOnce({
+    vi.mocked(store.reserveAgentRunIdempotencyKey).mockResolvedValueOnce({
       record: {
         namespace: 'agents',
         agentName: 'demo-agent',
@@ -989,8 +967,6 @@ describe('AgentRun v1 API', () => {
 
     const response = await postAgentRunsHandler(
       buildRequest({
-        agentRef: { name: 'demo-agent' },
-        namespace: 'agents',
         implementation: { text: 'Implement the requested change.' },
         runtime: { type: 'job', config: {} },
       }),
@@ -1041,7 +1017,6 @@ describe('AgentRun v1 API', () => {
     const blocked = await postAgentRunsHandler(
       buildRequest({
         agentRef: { name: 'google-agent' },
-        namespace: 'agents',
         secrets: [],
         implementation: { text: 'Test literal prompt' },
         runtime: { type: 'job', config: {} },
@@ -1063,7 +1038,6 @@ describe('AgentRun v1 API', () => {
     const allowed = await postAgentRunsHandler(
       buildRequest({
         agentRef: { name: 'google-agent' },
-        namespace: 'agents',
         secrets: [],
         policy: { secretBindingRef: 'google-secrets' },
         implementation: { text: 'Test literal prompt' },

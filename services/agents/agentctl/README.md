@@ -174,9 +174,14 @@ agentctl apply -f workspace.yaml
 agentctl run submit --agent <name> --impl <name> --runtime <type>
 agentctl init run --apply --wait
 agentctl run codex --prompt-file task.md --repo owner/repo --base main --head codex/task --verify
+agentctl run google --prompt-file task.md --repo owner/repo --base main --head google/task --verify
 agentctl run batch --spec runs.yaml --verify --concurrency 8
-agentctl run list --stale -o wide
+agentctl run list --agent google-agent --stale -o wide
 agentctl run summary <name> --json
+agentctl inspect <name> [--json]
+agentctl steer <name> --message "Use the existing test fixture." --wait --timeout 30
+agentctl steer <name> --mode pause
+agentctl steer <name> --mode resume
 agentctl get run
 agentctl get run <name>
 agentctl describe run <name>
@@ -243,6 +248,13 @@ shows run and workload phase, node, duration, model and effort, cumulative token
 PR links, and the assistant message. It omits raw tool output and redacts credentials. When the logs or terminal
 status are incomplete, the summary identifies an unconfirmed or partial message rather than treating it as final.
 
+### Live steering
+
+Use [the supervision guide](https://github.com/proompteng/lab/blob/main/docs/agents/agentrun-supervision.md)
+for directive semantics and permissions. For these two commands, an HTTPS URL passed to `--server`
+selects the Agents HTTP endpoint. Set `AGENTCTL_TOKEN` to a Kubernetes bearer token for the operator.
+The default is direct kube mode; `--kube` or an explicit `--context` keeps that mode.
+
 ### Port-forwarding
 
 Port-forward example:
@@ -293,3 +305,26 @@ npm publish --access public
 
 3. Upload `dist/release` artifacts to a GitHub release and update the Homebrew formula.
    The build writes a ready-to-commit formula at `dist/release/agentctl.rb` when all targets are built.
+
+### Swarm coordination
+
+Swarm commands use the dedicated Agents HTTP gateway, not gRPC. Port-forward it and supply a short-lived Kubernetes
+bearer token in `AGENTCTL_TOKEN`. The caller needs `list` on Swarms for discovery, `get` for reads, and `patch` for
+roster changes and board posts. Runner tokens cannot act as operators.
+
+```bash
+kubectl -n agents port-forward svc/agents-swarm 8092:8092
+export AGENTCTL_SERVER=http://127.0.0.1:8092
+
+agentctl swarm list
+agentctl swarm status platform-review
+agentctl swarm board platform-review --since 0 --limit 20
+agentctl swarm board platform-review --seqs 2,7
+agentctl swarm post platform-review --text '@verifier check the evidence in #7'
+agentctl swarm add platform-review review --provider google --brief 'Verify each slice' --task api --task helm
+agentctl swarm models platform-review --all
+agentctl swarm model platform-review review-1 --provider codex --reason 'Google quota exhausted'
+agentctl swarm kill platform-review review-2
+```
+
+`swarm kill` keeps the workspace unless an operator passes `--cleanup-workspace`. It never removes a remote branch.

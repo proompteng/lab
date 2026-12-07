@@ -56,13 +56,15 @@ and reusable callers from workflow YAML and fails if a new image workflow is mis
 `bun run packages/scripts/src/ci/generate-observability-workflows.ts` when adding a workflow. Diagnostic image builds
 can be included; ordinary semantic checks are excluded.
 
-## Optional SQL projection
+## SQL projection to Auto Ontology
 
 The [CI release ontology](../../../../docs/ci/ontology/README.md) reads a subset of the SQLite facts from
-`agents-db-next`. The default deployment does not configure `CI_AUDIT_DATABASE_URL` and does not load a
-Postgres driver or start a projection process. To enable it in a reviewed deployment, package Psycopg 3 in the
-collector image and inject the dedicated `ci_audit_writer` URL for the `agents` database via the approved
-credential path. Use the primary Service and verified TLS settings; never reuse the reader or database owner.
+`agents-db-next`. Reconcile and verify the Agents writer grants and the public CA reflected into `arc` before
+rolling out the collector change. The init container installs the hash-pinned Psycopg wheels for the collector's
+pinned Python image. Collector connections verify the primary Service hostname against the mounted CA and
+authenticate as `ci_audit_writer` with its sealed password. The collector reads the CA on each new connection.
+On first startup with retained data, the collector uses its writable `/tmp` for the job lookup index sort before
+starting the bounded projection worker. Collection readiness waits for the index. Subsequent starts reuse it.
 
 Projection runs only after the Loki drain and metric refresh, if the cycle still has time. A separate process
 gets at most five seconds (including connect and commit); the collector kills a timed-out worker and continues
@@ -77,6 +79,16 @@ clusters, and prunes up to 100 rows per fact table for runs last updated more th
 the projection eventually consistent; sustained collector load or a database outage can make it stale.
 If Postgres is restored to a point older than the SQLite checkpoint, clear only `ci_audit_checkpoints` through
 the approved recovery path to replay retained attempts. Keep the original job facts and Loki outbox intact.
+
+After backfill covers a closed UTC day, compare exact completed enrolled main push runs, their conclusions and
+GitHub update timestamps against the projection. The receipt reports the latest source and projection timestamps.
+
+```sh
+kubectl --context galactic-tailscale -n arc exec deployment/ci-observability -- python3 /app/verify.py --audit-day YYYY-MM-DD
+```
+
+If PostgreSQL or the driver blocks a rollout, revert the collector change through GitOps. Keep the retained claim
+and check that GitHub collection and Loki delivery have resumed. Fix the connection or driver before re-enabling it.
 
 ## Interpreting the dashboard
 
@@ -110,11 +122,16 @@ The existing Alloy collector probes Attic's internal cache metadata endpoint eve
 availability, latency, and HTTP status to Mimir. It ships the Attic application container's logs to Loki with namespace,
 pod, container, and service labels. Routine informational SQL statements are dropped; warnings and errors remain visible.
 
-Rolling p50/p95 and sample counts use actual completion times. `1h` covers the latest hour; `7d_baseline` covers the
-preceding seven days, excluding that hour. These gauges provide an immediate baseline during backfill. They are the single timing export. Detailed phase,
-BuildKit and workflow histograms are not exported because their label combinations exhausted the shared Mimir
-series allowance without serving dashboard timing queries. SQLite and Loki retain the underlying records; the
-collection-delay histogram remains cumulative. Dashboard filters use `ci_jobs_completed`.
+Rolling percentiles, phase totals and sample counts use actual completion times. `1h` covers the latest hour;
+`7d_baseline` covers the preceding seven days, excluding that hour. The collector exports recent p50/p95 for
+successful execution and queue timings and for BuildKit cache import, cache export and image export. The baseline
+exports only the successful execution median. Phase totals cover recent steps and exclude whole-job and BuildKit
+timings, which would double-count time in the phase breakdown. Sample counts still cover all cohorts because the
+dashboard's cache-state filter reads their labels. SQLite and Loki retain the underlying records.
+
+Collection delay is a cumulative count and sum without buckets. Mimir still drops buckets from older collector
+versions during rollback. The collection freshness alerts use the last successful poll and oldest live pending
+attempt gauges instead.
 
 Click a build record's runner name to open its resource history during the job. GitHub links select the exact run
 attempt and job. Source revisions and cache evidence support investigation; a timing difference alone does not
@@ -194,5 +211,5 @@ kubectl --context galactic-tailscale -n arc exec deployment/ci-observability -- 
 
 It checks the exact job set and independently recomputes queue/execution durations from GitHub, verifies sanitized
 records reached Loki, and confirms Mimir sees fresh polling. Follow with the Grafana dashboard and live rule-health
-readback. Collection-delay histograms exclude initial backfill and retain the initial installation timestamp across
+readback. Collection-delay totals exclude initial backfill and retain the initial installation timestamp across
 restarts. Warning alerts opt into the existing email route with `notify: email`.

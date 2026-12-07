@@ -415,6 +415,7 @@ export const makeOperationalSafetyScan = (
                   maximum: state.success.maximum,
                   effective: state.success.effective,
                   killState: state.success.kill_state,
+                  ...(state.success.reason === null ? {} : { reason: state.success.reason }),
                   generationHash: state.success.generation_hash,
                   generationMaximum: Authority.Execution,
                   generationAccountId: accountId,

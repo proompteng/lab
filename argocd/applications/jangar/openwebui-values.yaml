@@ -17,7 +17,7 @@ websocket:
     enabled: false
 
 image:
-  tag: v0.13.4
+  tag: v0.13.5
 
 openaiApiKey: ""
 
@@ -72,8 +72,8 @@ volumeMounts:
 
 resources:
   requests:
-    cpu: "4"
-    memory: 8Gi
+    cpu: "2"
+    memory: 4Gi
   limits:
     cpu: "4"
     memory: 8Gi

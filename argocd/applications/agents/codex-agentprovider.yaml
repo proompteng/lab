@@ -6,10 +6,18 @@ spec:
   binary: /usr/local/bin/agent-runner
   workload:
     serviceAccountName: codex-auto-ontology-runner
+    automountServiceAccountToken: true
     serviceAccountToken:
       audience: agents.proompteng.ai/auto-ontology-mcp
       expirationSeconds: 600
       mountPath: /var/run/secrets/agents-auto-ontology-mcp
+    additionalServiceAccountTokens:
+      - audience: agents.proompteng.ai/colab-mcp
+        expirationSeconds: 600
+        mountPath: /var/run/secrets/agents-colab-mcp
+      - audience: agents.proompteng.ai/memory-mcp
+        expirationSeconds: 600
+        mountPath: /var/run/secrets/agents-memory-mcp
   adapter:
     type: codex-app-server
     codex:
@@ -21,14 +29,27 @@ spec:
       bootstrapTimeoutMs: 60000
       threadConfig:
         mcp_servers:
+          agents_memory:
+            command: /usr/local/bin/agents-memory-mcp-bridge
+            required: false
+            startup_timeout_sec: 15
+            tool_timeout_sec: 155
+            env_vars: [AGENTS_MEMORY_MCP_URL, AGENTS_MEMORY_MCP_TOKEN_PATH]
           auto_ontology:
             command: /usr/local/bin/auto-ontology-mcp-bridge
             required: false
             startup_timeout_sec: 15
-            tool_timeout_sec: 100
+            tool_timeout_sec: 65
             env_vars: [AGENTS_MCP_IDENTITY_TOKEN_PATH]
             env:
               AUTO_ONTOLOGY_MCP_GATEWAY_URL: http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/mcp
+          colab:
+            command: /usr/local/bin/colab-mcp-bridge
+            required: false
+            startup_timeout_sec: 30
+            tool_timeout_sec: 660
+            env:
+              COLAB_MCP_GATEWAY_URL: http://agents-colab-mcp-gateway.agents.svc.cluster.local:8080/mcp
         web_search: live
   argsTemplate: []
   envTemplate:

@@ -4,7 +4,7 @@
 
 `bayn.intraday-alpha-policy.v2` / `bayn.intraday-alpha.behavior.v3` combines three engines on disjoint equity and ETF sleeves. Revision `781245143760bf6bc78dbd8c4afe0770f254d0f4` introduced this policy, concurrent execution, and sandbox risk policy `bayn.execution-risk-policy.v6` with a $180,000 account gross cap. These are configured constraints; the offline scenario does not prove the final account-risk path.
 
-The [historical v1 guide](intraday-alpha-v1-historical-evidence.md) and its original [evidence](evidence/2026-11-26-alpha-replay/results.json) remain tied to the two-phase policy and its exact source hash. Those results do not validate v2. The v2 bar scenario below is **UNQUALIFIED** research evidence and is not realized trading P&L.
+The [historical v1 guide](intraday-alpha-v1-historical-evidence.md) and its original [evidence](evidence/archived-results.md#2026-11-26-alpha-replay) remain tied to the two-phase policy and its exact source hash. Those results do not validate v2. The v2 bar scenario below is **UNQUALIFIED** research evidence and is not realized trading P&L.
 
 | Engine               | Implemented behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -20,7 +20,7 @@ Research motivates these hypotheses. The opening-range and noise-area references
 
 The verifier calls production baseline, signal, funded-plan and target-planner functions. It uses fixed $100,000 equity and a **hypothetical 4× buying-power account**, less occupied entry notional, with whole shares and a hypothetical 0.21 bp sell-side charge. This is not a broker margin, collateral or fee reconciliation.
 
-The two separately hashed exports contain the original 420,137 symbol-minute rows and an additional 55,999 warmup rows for August 4–24. Their provider calendars contain 81 dates; the explicit evaluation window contains all 66 August 25–November 25 sessions. The [combined calendar](evidence/2026-11-26-alpha-v2-replay/calendar.json), [warmup receipt](evidence/2026-11-26-alpha-v2-replay/warmup-receipt.json), [original input receipt](evidence/2026-11-26-alpha-replay/source-receipt.json) and [results](evidence/2026-11-26-alpha-v2-replay/results.json) retain provenance.
+The two separately hashed exports contain the original 420,137 symbol-minute rows and an additional 55,999 warmup rows for August 4–24. Their provider calendars contain 81 dates; the explicit evaluation window contains all 66 August 25–November 25 sessions. The [combined calendar](evidence/2026-11-26-alpha-v2-replay/calendar.json), [warmup receipt](evidence/2026-11-26-alpha-v2-replay/warmup-receipt.json), [original input receipt](evidence/2026-11-26-alpha-replay/source-receipt.json) and [results](evidence/archived-results.md#2026-11-26-alpha-v2-replay) retain provenance.
 
 Warmup coverage is incomplete: ten symbols have fifteen supplied sessions; QQQ, SMH, SPY, AAPL, AMZN and IWM appear only on August 24 afternoon, with 118–143 minutes each. Consequently, QQQ/SMH lack usable supplied baselines for the first five evaluation dates, and 63 of 66 evaluation dates lack a baseline for at least one candidate. Every evaluation date has a valid baseline for some symbols. The scenario follows the production selector's eligibility rules with these partial supplied baselines; it is not a reproduction of the live adjusted-daily supplement. Missing symbols are listed per date.
 
@@ -67,7 +67,7 @@ The price model assumes synthetic quotes, universal short eligibility, full leg 
 Reproduce with the source-verified eight-column TSV exports:
 
 ```sh
-bun services/bayn/tools/verify-intraday-alpha-replay.ts \
+bun services/bayn/tools/research/intraday/verify-intraday-alpha-replay.ts \
   --calendar docs/bayn/evidence/2026-11-26-alpha-v2-replay/calendar.json \
   --evaluation-start 2026-08-25 \
   /path/to/warmup.tsv /path/to/bars.tsv > /path/to/v2-scenario.json
@@ -109,7 +109,7 @@ For the November 27 early close (13:00 ET / 10:00 PT), use:
 
 ```sh
 # Use the existing BAYN_POSTGRES_URL credential for the approved read-only Bayn target.
-bun services/bayn/tools/audit-intraday-alpha-session.ts \
+bun services/bayn/tools/reports/intraday-alpha/audit-intraday-alpha-session.ts \
   --session 2026-11-27 --account <account-id> --regular-close 13:00
 ```
 

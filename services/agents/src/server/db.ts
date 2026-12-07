@@ -260,6 +260,23 @@ export type RelayRunSubmission = {
 }
 
 export type AgentsDatabase = {
+  agent_swarm_boards: {
+    uid: string
+    namespace: string
+    name: string
+    title: string
+    head: Generated<string>
+    roster: JsonValue
+  }
+  agent_swarm_posts: {
+    swarm_uid: string
+    seq: string
+    sender: string
+    mentions: string[]
+    text: string
+    kind: string
+    created_at: Generated<Timestamp>
+  }
   agent_run_relay_submissions: RelayRunSubmission
   agent_runs: AgentRuns
   agent_run_idempotency_keys: AgentRunIdempotencyKeys
@@ -283,19 +300,24 @@ const DEFAULT_QUERY_TIMEOUT_MS = 20_000
 
 const normalizeDbUrl = (value: string | undefined | null) => value?.trim() ?? ''
 
-const createDbClient = (rawUrl: string): Db => {
+export const agentsPostgresConnection = (rawUrl: string) => {
   const url = rawUrl.trim()
   const sslmode = resolveEffectiveSslMode(url)
   const databaseConfig = resolveAgentsDatabaseConfig()
   const ssl = resolveSslConfig(sslmode, databaseConfig.caCertPath ?? undefined)
-
-  const pool = new Pool({
+  return {
     connectionString: url,
     ssl,
     keepAlive: true,
-    max: databaseConfig.poolMax,
     connectionTimeoutMillis: databaseConfig.connectTimeoutMs || DEFAULT_CONNECT_TIMEOUT_MS,
     query_timeout: databaseConfig.queryTimeoutMs || DEFAULT_QUERY_TIMEOUT_MS,
+  }
+}
+
+const createDbClient = (rawUrl: string): Db => {
+  const pool = new Pool({
+    ...agentsPostgresConnection(rawUrl),
+    max: resolveAgentsDatabaseConfig().poolMax,
   })
 
   pool.on('error', (error) => {

@@ -3,12 +3,23 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 
+import { McpRunIdentityError, type McpRunIdentity } from '../server/mcp-run-identity'
 import { BodyTooLargeError, readBoundedText } from './body'
 import { AUTO_ONTOLOGY_TOOLS, getAutoOntologyTool } from './contract'
-import { AutoOntologyIdentityError } from './identity'
+import {
+  OBSERVABILITY_TOOLS,
+  ObservabilityQueryError,
+  getObservabilityTool,
+  type ObservabilityClient,
+} from './observability'
 import { AutoOntologyUpstreamError, type AutoOntologyUpstream } from './upstream'
 
 export const GATEWAY_NAME = 'agents-auto-ontology-mcp-gateway'
+type QuestionCall = {
+  tool: 'check_answerable' | 'ask_question'
+  outcome: 'success' | 'error' | 'timeout'
+  durationMs: number
+}
 
 const json = (status: number, value: Record<string, unknown>, headers: Record<string, string> = {}) =>
   Response.json(value, { status, headers: { 'cache-control': 'no-store', ...headers } })
@@ -20,7 +31,14 @@ const toolError = (code: string, message: string): CallToolResult => ({
 })
 
 export const createAutoOntologyGatewayHandler =
-  (options: { verify: (token: string) => Promise<void>; upstream: AutoOntologyUpstream; maxRequestBytes: number }) =>
+  (options: {
+    verify: (token: string) => Promise<McpRunIdentity>
+    upstream: AutoOntologyUpstream
+    observability: ObservabilityClient
+    canReadObservability: (identity: McpRunIdentity) => boolean
+    maxRequestBytes: number
+    observeQuestionCall?: (call: QuestionCall) => void
+  }) =>
   async (request: Request) => {
     const path = new URL(request.url).pathname
     if (request.method === 'GET' && path === '/healthz') return json(200, { status: 'ok' })
@@ -44,10 +62,11 @@ export const createAutoOntologyGatewayHandler =
     const authenticate = { 'www-authenticate': `Bearer realm="${GATEWAY_NAME}"` }
     const token = request.headers.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1]
     if (!token) return json(401, { error: 'invalid_token' }, authenticate)
+    let identity: McpRunIdentity
     try {
-      await options.verify(token)
+      identity = await options.verify(token)
     } catch (error) {
-      if (error instanceof AutoOntologyIdentityError) {
+      if (error instanceof McpRunIdentityError) {
         return json(error.status, { error: error.code }, error.status === 401 ? authenticate : {})
       }
       return json(503, { error: 'identity_unavailable' })
@@ -65,21 +84,36 @@ export const createAutoOntologyGatewayHandler =
       return json(400, { error: 'invalid_json' })
     }
 
+    const mayQueryTelemetry = options.canReadObservability(identity)
     const server = new Server({ name: GATEWAY_NAME, version: '1.0.0' }, { capabilities: { tools: {} } })
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: AUTO_ONTOLOGY_TOOLS }))
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: mayQueryTelemetry ? [...AUTO_ONTOLOGY_TOOLS, ...OBSERVABILITY_TOOLS] : AUTO_ONTOLOGY_TOOLS,
+    }))
     server.setRequestHandler(CallToolRequestSchema, async (message, { signal }) => {
-      const tool = getAutoOntologyTool(message.params.name)
-      if (!tool) return toolError('tool_not_exposed', 'Requested tool is not exposed')
+      const name = message.params.name
+      const tool = getAutoOntologyTool(name)
+      const telemetry = mayQueryTelemetry ? getObservabilityTool(name) : undefined
+      if (!tool && !telemetry) return toolError('tool_not_exposed', 'Requested tool is not exposed')
+      const started = performance.now()
+      const observe = (outcome: QuestionCall['outcome']) => {
+        if (name === 'check_answerable' || name === 'ask_question') {
+          options.observeQuestionCall?.({ tool: name, outcome, durationMs: Math.round(performance.now() - started) })
+        }
+      }
       try {
-        const result = await tool.call(
-          message.params.arguments ?? {},
-          options.upstream,
-          AbortSignal.any([request.signal, signal]),
-        )
+        const args = message.params.arguments ?? {}
+        const requestSignal = AbortSignal.any([request.signal, signal])
+        const result = telemetry
+          ? await telemetry.call(args, options.observability, requestSignal)
+          : await tool!.call(args, options.upstream, requestSignal)
+        observe('success')
         return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }
       } catch (error) {
         if (error instanceof z.ZodError) return toolError('argument_denied', 'Tool arguments are not allowed')
-        if (error instanceof AutoOntologyUpstreamError) return toolError(error.code, error.message)
+        observe(error instanceof AutoOntologyUpstreamError && error.code === 'upstream_timeout' ? 'timeout' : 'error')
+        if (error instanceof AutoOntologyUpstreamError || error instanceof ObservabilityQueryError) {
+          return toolError(error.code, error.message)
+        }
         return toolError('request_failed', 'Auto Ontology MCP request failed')
       }
     })

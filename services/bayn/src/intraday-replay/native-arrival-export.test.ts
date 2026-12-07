@@ -8,7 +8,12 @@ import { makeNativeArrivalChunk } from '../market-data/streaming/native-arrival'
 import { nativeArrivalExportFixture as fixture } from './native-arrival-export.test-support'
 import { parseNativeArrivalExportArgs } from '../native-arrival-export-command'
 import { exportNativeArrivalPrefix } from './native-arrival-export'
-import { ReplaySourceFailure } from './source'
+import {
+  openBacktestSource,
+  ReplaySourceFailure,
+  validateBacktestSourceManifest,
+  validateBacktestSourceReceipt,
+} from './source'
 
 test('exports exact gzip members and validates the complete original prefix through the controls reader', async () => {
   const data = fixture()
@@ -44,6 +49,68 @@ test('exports exact gzip members and validates the complete original prefix thro
       expect(report.sourceReceiptSha256).toBe(
         sha256(yield* fs.readFileString(path.join(outputPath, 'source-receipt.json'))),
       )
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+})
+
+test('native observation stops at its projection sequence within a millisecond and verifies its partition positions', async () => {
+  const data = fixture()
+  const [first, next] = data.records
+  if (first === undefined || next === undefined) throw new Error('Fixture requires an intra-millisecond cut')
+  expect(first.availableAtMs).toBe(next.availableAtMs)
+  expect(first.receipt.projectionSequence).toBeLessThan(next.receipt.projectionSequence)
+  const cut = {
+    bootstrap: data.epoch.bootstrap,
+    sequence: first.receipt.projectionSequence,
+    positions: data.epoch.bootstrap.partitions.map(({ topic, partition, startOffset }) => ({
+      topic,
+      partition,
+      offset:
+        topic === first.record.topic && partition === first.record.partition
+          ? String(BigInt(first.record.offset) + 1n)
+          : startOffset,
+    })),
+  }
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const root = yield* fs.makeTempDirectoryScoped()
+      const outputPath = path.join(root, 'export')
+      const evidence = yield* exportNativeArrivalPrefix({
+        epoch: data.epoch,
+        throughOrdinal: 1,
+        outputPath,
+        chunks: Stream.fromIterable(data.chunks),
+      })
+      const manifest = yield* Effect.fromResult(
+        validateBacktestSourceManifest(JSON.parse(yield* fs.readFileString(path.join(outputPath, 'source.json')))),
+      )
+      const receipt = yield* Effect.fromResult(
+        validateBacktestSourceReceipt(
+          yield* fs.readFileString(path.join(outputPath, 'source-receipt.json')),
+          evidence.sourceReceiptSha256,
+        ),
+      )
+      const open = () =>
+        openBacktestSource(path.join(outputPath, 'arrivals.ndjson.gz'), manifest, evidence.exportManifestHash, receipt)
+      const source = yield* open()
+      yield* source.advanceToNativeCut(first.availableAtMs, cut)
+      expect((yield* source.cursor).processedRecords).toBe(first.receipt.consumerSequence)
+      expect(yield* source.nextAvailableAtMs).toBe(first.availableAtMs)
+      yield* source.advanceTo(first.availableAtMs, (work) => work)
+      expect((yield* source.cursor).processedRecords).toBeGreaterThan(first.receipt.consumerSequence)
+      expect((yield* Effect.result(source.advanceToNativeCut(first.availableAtMs, cut)))._tag).toBe('Failure')
+
+      for (const invalid of [
+        { ...cut, bootstrap: { ...cut.bootstrap, epoch: 'different-native-worker' } },
+        { ...cut, sequence: data.records.length + 1 },
+        { ...cut, positions: cut.positions.slice(1) },
+        { ...cut, positions: cut.positions.map((p) => ({ ...p, offset: String(BigInt(p.offset) + 1n) })) },
+      ]) {
+        const other = yield* open()
+        expect((yield* Effect.result(other.advanceToNativeCut(first.availableAtMs, invalid)))._tag).toBe('Failure')
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 })

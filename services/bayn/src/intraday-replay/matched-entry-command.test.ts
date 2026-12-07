@@ -4,7 +4,7 @@ import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { gzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
-import { Deferred, Effect, Exit, Fiber, FileSystem, Result } from 'effect'
+import { Deferred, Effect, Exit, Fiber, FileSystem, Result, Schema, Stream } from 'effect'
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 import { TestClock } from 'effect/testing'
 import { sha256, canonicalHashV1Result } from '../hash'
@@ -16,12 +16,26 @@ import { makeJevObservation } from '../jev/observation'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { historicalRawArrivals } from '../testing/historical-streaming-fixture'
 import { retainedReplayCaptureFixture } from '../testing/retained-replay-fixture'
-import { compareArrivalPositions, arrivalPosition } from '../market-data/streaming/historical'
-import { runMatchedCommand } from '../../tools/matched-entry-study'
+import {
+  compareArrivalPositions,
+  arrivalPosition,
+  HistoricalMarketArrivalSchema,
+} from '../market-data/streaming/historical'
+import { emptyStreamingProjection, incorporateMarketRecord } from '../market-data/streaming/projection'
+import { kafkaCaptureDisposition } from '../market-data/streaming/kafka'
+import { makeNativeArrivalChunk, nativeArrival, nativeArrivalCaptureId } from '../market-data/streaming/native-arrival'
+import { nativeArrivalEpochFixture } from '../market-data/streaming/native-arrival.test-support'
+import { exportNativeArrivalPrefix } from './native-arrival-export'
+import { runMatchedCommand } from '@/tools/research/execution/matched-entry-study'
 import { matchedEntryDefinition, MatchedDataRole, runMatchedEntryStudy } from './matched-entry-study'
 import { ControlExit } from './control-portfolio'
 import { OrderSide } from '../execution/contracts'
-import { backtestSourcePartitions, type BacktestSourceManifest } from './source'
+import {
+  backtestSourcePartitions,
+  validateBacktestSourceManifest,
+  validateBacktestSourceReceipt,
+  type BacktestSourceManifest,
+} from './source'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { matchedCommittedDecisionFixture } from './matched-entry.test-support'
 import { SignalStudyFailure } from './signal-study'
@@ -260,6 +274,137 @@ const fixture = (transientStopAfterMs?: number, partialExitAfterMs?: number, max
   }
   return { body, input, registration, receipt: retainedReplayCaptureFixture(completeSource), native, evidence }
 }
+
+test('matched replay reproduces and records the original observation before later deliveries in its millisecond', async () => {
+  const data = fixture()
+  const at = Date.parse(data.native.snapshot.manifest.observedAt)
+  const events = Schema.decodeUnknownSync(Schema.Array(HistoricalMarketArrivalSchema))(
+    data.body
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line)),
+  )
+  const boundary = events.findIndex((event) => event.availableAtMs > at)
+  expect(boundary).toBeGreaterThan(0)
+  const market = data.input.study.source.marketSources[0]!
+  const bootstrap = {
+    ...nativeArrivalEpochFixture.bootstrap,
+    observedAtMs: at - 1000,
+    partitions: data.input.study.source.positions.map(({ topic, partition, startOffset }) => ({
+      topic,
+      partition,
+      startOffset,
+      logStartOffset: startOffset,
+      endOffset: startOffset,
+    })),
+  }
+  const epoch = {
+    ...nativeArrivalEpochFixture,
+    bootstrap,
+    sources: [market] as const,
+    captureId: Result.getOrThrow(nativeArrivalCaptureId(nativeArrivalEpochFixture.build, bootstrap, [market])),
+  }
+  let projection = emptyStreamingProjection(bootstrap.epoch)
+  const nativeRecords = (input: typeof events, start: number) =>
+    input.map((event, index) => {
+      const sequence = start + index + 1
+      const availableAtMs = start > 0 && index === 0 ? at : event.availableAtMs
+      const before = projection
+      const rawValue = Buffer.from(event.record.value)
+      const payload: { ingestTs?: string; computedAtMs?: number } = JSON.parse(event.record.value)
+      const record = {
+        ...event.record,
+        timestampMs: payload.computedAtMs ?? Date.parse(payload.ingestTs ?? ''),
+        leaderEpoch: 0,
+        rawValue,
+        rawValueSha256: sha256(rawValue),
+        rawByteLength: rawValue.length,
+      }
+      projection = incorporateMarketRecord(projection, record, market, availableAtMs)
+      return nativeArrival(epoch, {
+        record,
+        availableAtMs,
+        consumerSequence: sequence,
+        projectionSequence: projection.sequence,
+        disposition: kafkaCaptureDisposition(before, projection),
+        assignmentInvalidated: false,
+      })
+    })
+  const prefix = nativeRecords(events.slice(0, boundary), 0)
+  const positions = bootstrap.partitions.map(({ topic, partition, startOffset }) => {
+    const last = projection.offsets.get(`${topic}:${partition}`)
+    return { topic, partition, offset: last === undefined ? startOffset : String(BigInt(last) + 1n) }
+  })
+  const snapshot = Result.getOrThrow(
+    constructStreamingSnapshot(
+      { projection, positions, bootstrap },
+      { ...data.native.query, calendar: data.native.snapshot.manifest.calendar },
+    ),
+  )
+  const observation = Result.getOrThrow(
+    makeJevObservation({
+      cycleId: data.native.observation.payload.cycleId,
+      authorityGenerationHash: data.native.observation.payload.authorityGenerationHash,
+      protocol: data.native.protocol,
+      portfolio: data.native.portfolio,
+      snapshot,
+    }),
+  ).payload
+  const batchPlan = Result.getOrThrow(
+    makeJevTradingSignalBatch({
+      observation,
+      expiresAt: data.evidence.batchPlan.expiresAt,
+      planVersion: JevBatchPlanVersion.V8,
+    }),
+  )
+  const batchResult = nativeJevBatchResult(batchPlan, data.evidence.decidedAt, (symbol) => symbol === 'AAPL')
+  const records = [...prefix, ...nativeRecords(events.slice(boundary), boundary)]
+  const chunk = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, records))
+  const report = await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const dir = `${yield* fs.makeTempDirectoryScoped()}/capture`
+      const exported = yield* exportNativeArrivalPrefix({
+        epoch,
+        throughOrdinal: 0,
+        outputPath: dir,
+        chunks: Stream.make(chunk),
+      })
+      const source = yield* Effect.fromResult(
+        validateBacktestSourceManifest(JSON.parse(yield* fs.readFileString(`${dir}/source.json`))),
+      )
+      const receipt = yield* Effect.fromResult(
+        validateBacktestSourceReceipt(
+          yield* fs.readFileString(`${dir}/source-receipt.json`),
+          exported.sourceReceiptSha256,
+        ),
+      )
+      return yield* runMatchedEntryStudy(
+        {
+          ...data.input,
+          timings: [{ batchId: batchPlan.batchId, witness: null }],
+          costs: [{ batchId: batchPlan.batchId, inference: null, sharedOperating: null }],
+          inventory: data.input.inventory.map((row) => ({
+            ...row,
+            entryBatchIds: row.entryBatchIds.map(() => batchPlan.batchId),
+          })),
+          study: { ...data.input.study, source, batches: [{ observation, batchPlan, batchResult }] },
+        },
+        data.registration,
+        `${dir}/arrivals.ndjson.gz`,
+        receipt,
+      )
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+  expect(report.originalCuts).toEqual([
+    {
+      batchId: batchPlan.batchId,
+      consumerSequence: boundary,
+      projectionSequence: snapshot.manifest.streaming.sequence,
+    },
+  ])
+  expect(report.pairs[0]?.jev?.status).toBe('RESOLVED')
+})
 
 const witnessedFixture = () =>
   Effect.gen(function* () {
@@ -811,7 +956,11 @@ test('offline command reproduces native observations, prices shared lifecycle on
       yield* fs.rename(`${checkout}/git-metadata`, `${checkout}/.git`)
       const report = yield* run(args)
       if (report === undefined) return yield* Effect.die('Expected a completed study report')
-      expect(report.schemaVersion).toBe('bayn.matched-entry-study.v9')
+      expect(report.schemaVersion).toBe('bayn.matched-entry-study.v10')
+      expect(report.originalCuts).toEqual([])
+      expect(report.summary.completenessProblems).toContain(
+        `original-native-cut-not-observed:${report.pairs[0]?.batchId}`,
+      )
       expect(report.pairs).toHaveLength(1)
       expect(report.pairs[0]?.jev?.fills[0]?.symbol).toBe(report.pairs[0]?.delayedMomentum?.fills[0]?.symbol)
       expect(report.pairs[0]?.jev?.fills[0]?.observedAt).toBe(report.pairs[0]?.delayedMomentum?.fills[0]?.observedAt)

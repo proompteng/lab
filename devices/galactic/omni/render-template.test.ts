@@ -114,4 +114,76 @@ describe('Omni cluster template secret rendering', () => {
     expect(documents[0]).toContain('node-cidr-mask-size-ipv4: "23"')
     expect(clusterTemplate).not.toMatch(/node-cidr-mask-size:/)
   })
+
+  test('tunes 100G Ethernet rings/channels, network/VM sysctls, and Ceph HDD/KRBD udev rules on Altra and Turin', () => {
+    const clusterTemplate = readFileSync(new URL('./cluster-template.yaml', import.meta.url), 'utf8')
+    const udevRules = readFileSync(new URL('./ceph-hdd-write-deadline.yaml', import.meta.url), 'utf8')
+    const documents = clusterTemplate.split('\n---\n')
+
+    for (const [machine, iface] of [
+      ['12345678-9abc-deff-1234-56789abcdeff', 'enp1s0f1np1'],
+      ['8bf7ec00-171c-11f1-8000-7cc255f16774', 'ens1f1np1'],
+    ] as const) {
+      const doc = documents.find((entry) => entry.startsWith(`kind: Machine\nname: ${machine}`))
+      expect(doc).toContain(`kind: EthernetConfig\n      name: ${iface}`)
+      expect(doc).toContain('rx: 8192')
+      expect(doc).toContain('tx: 8192')
+      expect(doc).toContain('combined: 16')
+      expect(doc).toContain('net.core.rmem_max: "67108864"')
+      expect(doc).toContain('net.core.netdev_max_backlog: "65536"')
+      expect(doc).toContain('net.core.default_qdisc: "fq"')
+      expect(doc).toContain('net.ipv4.tcp_congestion_control: "bbr"')
+      expect(doc).toContain('vm.dirty_background_bytes: "67108864"')
+      expect(doc).toContain('vm.dirty_bytes: "536870912"')
+    }
+
+    const ryzenDoc = documents.find((entry) =>
+      entry.startsWith('kind: Machine\nname: ff115a00-c307-11f0-a28f-648eab3e4100'),
+    )
+    expect(ryzenDoc).not.toContain('kind: EthernetConfig')
+    expect(ryzenDoc).toContain('vm.dirty_background_bytes: "67108864"')
+    expect(ryzenDoc).toContain('vm.dirty_bytes: "268435456"')
+    expect(ryzenDoc).toContain('vm.swappiness: "1"')
+    expect(ryzenDoc).toContain('- file: cpu-performance-governor.yaml')
+    expect(ryzenDoc).toContain('imageMaximumGCAge: 168h')
+
+    const altraDoc = documents.find((entry) =>
+      entry.startsWith('kind: Machine\nname: 12345678-9abc-deff-1234-56789abcdeff'),
+    )
+    expect(altraDoc).toContain('- file: cpu-performance-governor.yaml')
+    expect(altraDoc).toContain('imageMaximumGCAge: 168h')
+
+    const turinDoc = documents.find((entry) =>
+      entry.startsWith('kind: Machine\nname: 8bf7ec00-171c-11f1-8000-7cc255f16774'),
+    )
+    expect(turinDoc).toContain('imageGCHighThresholdPercent: 60')
+    expect(turinDoc).toContain('imageGCLowThresholdPercent: 45')
+    expect(turinDoc).toContain('imageMaximumGCAge: 168h')
+
+    const govRules = readFileSync(new URL('./cpu-performance-governor.yaml', import.meta.url), 'utf8')
+    expect(govRules).toContain('ATTR{cpufreq/scaling_governor}="performance"')
+
+    expect(udevRules.match(/ATTR\{queue\/read_ahead_kb\}="256"/g)).toHaveLength(7)
+    expect(udevRules.match(/ATTR\{queue\/nr_requests\}="256"/g)).toHaveLength(6)
+    expect(udevRules).toContain('KERNEL=="rbd[0-9]*", ATTR{queue/read_ahead_kb}="256"')
+  })
+
+  test('configures Keycloak OIDC kube-apiserver flags on every control-plane machine', () => {
+    const clusterTemplate = readFileSync(new URL('./cluster-template.yaml', import.meta.url), 'utf8')
+    const documents = clusterTemplate.split('\n---\n')
+
+    for (const machine of [
+      '12345678-9abc-deff-1234-56789abcdeff',
+      '8bf7ec00-171c-11f1-8000-7cc255f16774',
+      'ff115a00-c307-11f0-a28f-648eab3e4100',
+    ]) {
+      const doc = documents.find((entry) => entry.startsWith(`kind: Machine\nname: ${machine}\n`))
+      expect(doc).toContain('oidc-client-id: kubernetes')
+      expect(doc).toContain('oidc-groups-claim: groups')
+      expect(doc).toContain("oidc-groups-prefix: 'oidc:'")
+      expect(doc).toContain('oidc-issuer-url: https://auth.proompteng.ai/realms/master')
+      expect(doc).toContain('oidc-username-claim: preferred_username')
+      expect(doc).toContain("oidc-username-prefix: 'oidc:'")
+    }
+  })
 })

@@ -1,5 +1,5 @@
 import { OTLPTraceExporter } from '@proompteng/otel/exporter-trace-otlp-http'
-import { Resource } from '@proompteng/otel/resources'
+import { kubernetesPodAttributes, Resource } from '@proompteng/otel/resources'
 import { createSimpleSpanProcessor, SpanStatusCode, TracerProvider } from '@proompteng/otel/sdk-trace'
 
 type AgentRunLifecycle = {
@@ -33,6 +33,11 @@ export const createAgentRunLifecycleRecorder = (env: NodeJS.ProcessEnv) => {
   const provider = new TracerProvider({
     resource: new Resource({
       'service.name': env.OTEL_SERVICE_NAME?.trim() || env.AGENTS_SERVER_PROFILE?.trim() || 'agents',
+      ...kubernetesPodAttributes({
+        namespace: env.AGENTS_POD_NAMESPACE,
+        name: env.AGENTS_POD_NAME,
+        uid: env.AGENTS_POD_UID,
+      }),
     }),
   })
   provider.addSpanProcessor(createSimpleSpanProcessor(exporter))
@@ -43,7 +48,7 @@ export const createAgentRunLifecycleRecorder = (env: NodeJS.ProcessEnv) => {
       startTime: run.startTime,
       attributes: {
         'agentrun.name': run.name,
-        'k8s.namespace.name': run.namespace,
+        'agentrun.namespace': run.namespace,
         'agentrun.runtime': run.runtime,
         'agentrun.outcome': run.outcome,
         ...(run.model ? { 'gen_ai.request.model': run.model } : {}),

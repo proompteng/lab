@@ -38,6 +38,118 @@ runner:
     digest: sha256:7b8a41fa0b957323dff2f0df427a3535dac944c67caf0048861a435ecf1f52ab
 autoOntologyMcpGateway:
   enabled: true
+mcpAdditionalRunnerBindings:
+  agents-ultra:
+    agy-ultra: agy-ultra
+memoryMcpGateway:
+  enabled: true
+  namespaces: [agents, synthesis, agents-ultra]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: agents-db-next
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: saigak
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: saigak
+      ports:
+        - port: 11434
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - &runner-kubernetes-service
+      to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - port: 443
+          protocol: TCP
+    # kube-router can also see the translated target of the Kubernetes Service.
+    - &runner-kubernetes-servers
+      to:
+        - ipBlock:
+            cidr: 100.100.244.141/32
+        - ipBlock:
+            cidr: 100.100.244.142/32
+        - ipBlock:
+            cidr: 100.100.244.190/32
+      ports:
+        - port: 6443
+          protocol: TCP
+  runnerEgress:
+    # Retain model, artifact and other workload connectivity. Do not open the Agents API,
+    # its ingress proxies, direct observability writers, or the Auto Ontology backend.
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: NotIn
+                values: [agents, auto-ontology, observability, tailscale, traefik]
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - agents-auto-ontology-mcp-gateway
+                  - agents-colab-mcp-gateway
+                  - agents-linear-mcp-gateway
+                  - agents-observability-query
+      ports:
+        - port: 8080
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-swarm
+      ports:
+        - port: 8092
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-controllers
+      ports:
+        - port: 8091
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+    - *runner-kubernetes-service
+    - *runner-kubernetes-servers
+colabMcpGateway:
+  enabled: true
+  quotaProject: proompteng
+  maxConcurrentRuntimes: 10
+  createRuntimePerMinute: 2
+  executeCodePerMinute: 36
 linearMcpGateway:
   enabled: false
   replicaCount: 2
@@ -224,10 +336,20 @@ controllers:
       memory: "4Gi"
   env:
     vars:
+      AGENTS_STEERING_RUNNER_PORT: "8091"
+      AGENTS_STEERING_RUNNER_URL: http://agents-runner-steering.agents.svc.cluster.local:8091
       AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH: /var/lib/agents-workspace-cache
       AGENTS_DB_POOL_MAX: "24"
 swarm:
   enabled: true
+  coordination:
+    enabled: true
+    replicaCount: 1
+    runnerEgress: false
+    monitor:
+      enabled: true
+      staleAfterSeconds: 300
+      checkIntervalSeconds: 30
 resources:
   requests:
     cpu: 200m
@@ -235,6 +357,9 @@ resources:
 readinessProbe:
   timeoutSeconds: 5
 controller:
+  admissionPolicy:
+    secrets:
+      blocked: [agents-db-app, auto-ontology-mcp-token]
   defaultWorkload:
     nodeSelector: {}
     tolerations:
@@ -265,14 +390,16 @@ controller:
         ephemeral-storage: "8Gi"
       limits:
         memory: "32Gi"
-        ephemeral-storage: "16Gi"
+        ephemeral-storage: "48Gi"
   namespaces:
     - agents
     - synthesis
+    - agents-ultra
   concurrency:
     perNamespace: 112
     perAgent: 96
     cluster: 160
+    uncappedNamespaces: [agents-ultra]
   queue:
     perNamespace: 400
     perRepo: 400
@@ -306,6 +433,13 @@ supportingController:
 rbac:
   clusterScoped: true
   extraRules:
+    # The steering endpoint authenticates projected Pod tokens and checks operator RBAC.
+    - apiGroups: [authentication.k8s.io]
+      resources: [tokenreviews]
+      verbs: [create]
+    - apiGroups: [authorization.k8s.io]
+      resources: [subjectaccessreviews]
+      verbs: [create]
     - apiGroups:
         - apiextensions.k8s.io
       resources:
@@ -389,3 +523,4 @@ extraVolumeMounts:
 
 telemetry:
   otlpEndpoint: http://observability-tempo-distributor.observability.svc.cluster.local:4318
+  runnerTracingEnabled: true

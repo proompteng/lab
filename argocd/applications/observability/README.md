@@ -1,6 +1,8 @@
 # Observability object storage (Ceph RGW)
 
 For image-build timing, cache evidence, dashboards and alerts, see [CI performance observability](ci/README.md).
+For investigations that combine native signals with deployment and prior incident evidence, see
+[Galactic observability in Auto Ontology](../../../docs/agents/auto-ontology-mcp.md#galactic-observability).
 
 Observability uses Ceph RGW object storage, not MinIO.
 Loki, Mimir, and Tempo read S3 access credentials from secret `rook-ceph-rgw-loki` in the `observability`
@@ -198,14 +200,8 @@ hold boundaries, recovery, missing telemetry, excluded clusters and stable alert
 `BaynExecutionControllerErrorBurst` fires when any tracked stage estimates at least four errors or interruptions
 in three minutes for one minute. Broker-snapshot and liquidation reads are tracked separately because the enclosing
 cycle pass can report success after handling a failed read. The dashboard shows the same counts as errors per minute.
-`BaynDailyCronJobFailed` checks terminal failures of Jobs owned by `bayn-macro-daily-sleeves` and
-`bayn-daily-scorecard`; a newer CronJob success clears retained failures. `BaynDailyCronJobStale` uses Kubernetes
-schedule timestamps and a two-hour budget, not a fixed weekday cadence. It warns after five minutes when a scheduled
-run has not succeeded or an expected run was never scheduled. Suspend and terminal-failure observations suppress
-the staleness alert. Before the CronJobs exist, there is no schedule to alert on.
-
-The Jobs collector uses the chart's read-only Job list/watch grant; Alloy forwards only the Job families for those
-two name prefixes and the rules verify owner references. `AutoOntologyDeploymentUnavailable` warns after five
+Daily macro sleeves and scorecard execution now run on Restate (`bayn-daily-sleeves` `RestateDeployment`), so the
+legacy CronJob failure and staleness alerts have been removed. `AutoOntologyDeploymentUnavailable` warns after five
 minutes below the desired replica count. It is advisory (no email route) and is not a trading-readiness check.
 
 The Agents catalog sync has separate platform warnings for zero available MCP gateway replicas for five minutes,
@@ -320,6 +316,30 @@ curl -fsS -G -H 'X-Scope-OrgID: anonymous' \
   --data-urlencode 'query=topk(10, ceph_storage:rbd_pod_write_bytes_per_second:rate5m)' \
   http://127.0.0.1:19090/prometheus/api/v1/query
 ```
+
+## Agents and Auto Ontology HTTP probes
+
+Cluster-metrics Alloy checks these internal Services every 30 seconds without credentials. The probe requires a
+direct HTTP 2xx response; it does not follow redirects.
+
+| Service | Health URL |
+| --- | --- |
+| Agents Auto Ontology MCP gateway | `http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/healthz` |
+| Agents Shell | `http://agents-shell.agents.svc.cluster.local:80/healthz` |
+| Auto Ontology frontend | `http://frontend.auto-ontology.svc.cluster.local:3000/api/health` |
+| Auto Ontology backend | `http://auto-ontology.auto-ontology.svc.cluster.local:3001/api/health` |
+
+`AgentsServiceHealthProbeFailed` sends a platform warning for a Service after five minutes of probe failures.
+In Mimir, query `probe_http_status_code{job=~"integrations/blackbox/agents-health/.+"}` to distinguish a non-2xx
+response from no HTTP response (status 0). If there is no ready endpoint, inspect pod readiness and events:
+
+```sh
+kubectl -n <namespace> get endpointslice -l kubernetes.io/service-name=<service>
+```
+
+The gateway can lose all endpoints when its pod `/readyz` stalls, even though `/healthz` still answers on the pod.
+If endpoints are ready but the Service is unreachable, check DNS and the scoped `agents-health-probes` ingress
+allowance for cluster-metrics Alloy. Missing probe samples are a telemetry issue, not a confirmed Service failure.
 
 ## Bayn research model
 

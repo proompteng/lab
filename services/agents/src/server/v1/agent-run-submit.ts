@@ -129,6 +129,7 @@ export type AgentRunSubmissionConfig = {
   readonly concurrency: {
     readonly perNamespace: number
     readonly cluster: number
+    readonly uncappedNamespaces: ReadonlySet<string>
   }
   readonly queue: {
     readonly perNamespace: number
@@ -264,7 +265,7 @@ const parseTimestampMs = (value: unknown): number | null => {
   return null
 }
 
-export const makeAgentRunRuntimeConfigService = (
+const makeAgentRunRuntimeConfigService = (
   options: AgentRunRuntimeConfigOptions = {},
 ): AgentRunRuntimeConfigServiceDefinition => {
   const env = options.env ?? process.env
@@ -672,6 +673,7 @@ const evaluateAdmissionLimits = async (
   let queuedRepo = 0
 
   for (const result of results) {
+    const countsTowardConcurrency = !config.concurrency.uncappedNamespaces.has(result.namespace)
     const items = Array.isArray(result.list.items) ? (result.list.items as Record<string, unknown>[]) : []
     for (const run of items) {
       const phaseRaw = asString(readNested(run, ['status', 'phase'])) ?? 'Pending'
@@ -679,7 +681,7 @@ const evaluateAdmissionLimits = async (
       const isRunning = phase === RUNNING_PHASE
       const isQueued = QUEUED_PHASES.has(phase)
 
-      if (isRunning) runningCluster += 1
+      if (isRunning && countsTowardConcurrency) runningCluster += 1
       if (isQueued) queuedCluster += 1
 
       if (result.namespace === namespace) {
@@ -704,7 +706,8 @@ const evaluateAdmissionLimits = async (
     recordQueueDepth(queuedRepo, { scope: 'repo', repository: normalizedRepo, namespace })
   }
 
-  if (config.concurrency.perNamespace > 0 && runningNamespace >= config.concurrency.perNamespace) {
+  const checkConcurrency = !config.concurrency.uncappedNamespaces.has(namespace)
+  if (checkConcurrency && config.concurrency.perNamespace > 0 && runningNamespace >= config.concurrency.perNamespace) {
     return {
       ok: false,
       status: 429,
@@ -713,7 +716,12 @@ const evaluateAdmissionLimits = async (
     }
   }
 
-  if (includeCluster && config.concurrency.cluster > 0 && runningCluster >= config.concurrency.cluster) {
+  if (
+    checkConcurrency &&
+    includeCluster &&
+    config.concurrency.cluster > 0 &&
+    runningCluster >= config.concurrency.cluster
+  ) {
     return {
       ok: false,
       status: 429,
@@ -763,7 +771,7 @@ const kubeEffect = <A>(
     catch: (cause) => new AgentRunKubeError({ operation, resource, namespace, cause }),
   })
 
-export const makeAgentRunSubmitLayer = (deps: AgentRunsApiDependencies) =>
+const makeAgentRunSubmitLayer = (deps: AgentRunsApiDependencies) =>
   Layer.mergeAll(
     Layer.succeed(AgentRunStoreService, makeAgentRunStoreService(deps.storeFactory)),
     Layer.succeed(AgentRunKubernetesService, {
@@ -846,7 +854,7 @@ const parseDryRunQuery = (request: Request) => {
   throw new Error('dryRun must be true, false, or All')
 }
 
-export const createAgentRunResource = (
+const createAgentRunResource = (
   parsed: AgentRunPayload,
   deliveryId: string,
   runIdempotencyKey: string,
@@ -896,15 +904,6 @@ export const createAgentRunResource = (
   },
 })
 
-export const submitAgentRun = async (
-  request: Request,
-  deps: AgentRunsApiDependencies,
-): Promise<AgentRunSubmitSuccess> => {
-  const result = await Effect.runPromise(submitAgentRunEffect(request, deps).pipe(Effect.result))
-  if (result._tag === 'Failure') throw result.failure
-  return result.success
-}
-
 type AgentRunSubmitServices =
   | AgentRunStoreService
   | AgentRunKubernetesService
@@ -921,7 +920,7 @@ export const submitAgentRunEffect = (
 ): Effect.Effect<AgentRunSubmitSuccess, AgentRunSubmitError> =>
   submitAgentRunWithServicesEffect(request).pipe(Effect.provide(makeAgentRunSubmitLayer(deps)))
 
-export const submitAgentRunWithServicesEffect = (
+const submitAgentRunWithServicesEffect = (
   request: Request,
 ): Effect.Effect<AgentRunSubmitSuccess, AgentRunSubmitError, AgentRunSubmitServices> =>
   Effect.gen(function* () {

@@ -14,7 +14,7 @@ The separate data origin is fixed to `https://data.alpaca.markets`. Put output i
 durable storage. From the repository root:
 
 ```sh
-bun services/bayn/tools/run-macro-canary-etf-rebalance.ts \
+bun services/bayn/tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts \
   --output /private/receipts/next-open-shadow.json \
   --exclude-symbols QQQ,SMH --capital-budget-usd 50000
 ```

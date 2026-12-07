@@ -11,13 +11,13 @@ import {
   ExecutionControllerStatusStore,
   ExecutionControllerStatusStoreError,
   executionControllerStatusHasCompletion,
+  decideControllerStatusProjection,
   type ExecutionControllerStatus,
   type ExecutionControllerStatusWithCompletion,
   type ExecutionControllerStatusProjection,
   type ExecutionControllerStatusStoreShape,
 } from '../execution/controller-status'
 import { ExecutionControllerKeySchema } from '../execution/controller-key'
-import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { utcInstantFromEpochMillis } from '../time'
 
@@ -149,37 +149,6 @@ const read = (
     Effect.mapError((cause) => classifyCause('read', cause)),
   )
 
-const samePass = (
-  left: ExecutionControllerStatusWithCompletion['lastPass'] | undefined,
-  right: ExecutionControllerStatusWithCompletion['lastPass'] | undefined,
-): boolean => {
-  if (left === undefined || right === undefined) return left === right
-  const hashes = [canonicalHashV1Result(left), canonicalHashV1Result(right)] as const
-  return Result.isSuccess(hashes[0]) && Result.isSuccess(hashes[1]) && hashes[0].success === hashes[1].success
-}
-
-const sameStatus = (left: ExecutionControllerStatus, right: ExecutionControllerStatus): boolean =>
-  left.controllerKey === right.controllerKey &&
-  left.planHash === right.planHash &&
-  left.active === right.active &&
-  left.epoch === right.epoch &&
-  left.nextSequence === right.nextSequence &&
-  (executionControllerStatusHasCompletion(left)
-    ? executionControllerStatusHasCompletion(right) &&
-      left.lastSequence === right.lastSequence &&
-      left.lastOutcome === right.lastOutcome &&
-      left.lastReceiptHash === right.lastReceiptHash &&
-      left.completedAt === right.completedAt &&
-      left.nextDueAt === right.nextDueAt &&
-      samePass(left.lastPass, right.lastPass)
-    : !executionControllerStatusHasCompletion(right))
-
-const statusIsNewer = (left: ExecutionControllerStatus, right: ExecutionControllerStatus): boolean =>
-  left.epoch > right.epoch ||
-  (left.epoch === right.epoch &&
-    (left.nextSequence > right.nextSequence ||
-      (left.nextSequence === right.nextSequence && left.active && !right.active)))
-
 const sessionFromPass = (pass: ExecutionControllerStatusWithCompletion['lastPass']) => {
   const evidence = pass?.result === 'SUCCESS' ? pass.closedEntryWindow : undefined
   if (evidence === undefined) return undefined
@@ -274,30 +243,21 @@ const project = (
               Schema.NullOr(ExpectedExecutionSessionSchema),
               strictParseOptions,
             )(row['expected_session']).pipe(
-              Effect.map(
-                (expectedSession): ExecutionControllerStatusProjection => ({
-                  _tag: 'Applied',
-                  status: expectedSession === null ? status : { ...status, expectedSession },
-                }),
+              Effect.flatMap((expectedSession) =>
+                Effect.fromResult(
+                  decideControllerStatusProjection({
+                    type: 'COMMITTED',
+                    status: expectedSession === null ? status : { ...status, expectedSession },
+                  }),
+                ),
               ),
               Effect.mapError((cause) => classifyCause('project', cause)),
             )
           }
           return read(sql, status.controllerKey).pipe(
-            Effect.flatMap((stored) => {
-              if (stored === null) {
-                return Effect.fail(storeError('project', 'invariant', 'controller status disappeared after projection'))
-              }
-              if (sameStatus(stored, status)) {
-                return Effect.succeed<ExecutionControllerStatusProjection>({ _tag: 'Replayed', status: stored })
-              }
-              if (statusIsNewer(stored, status)) {
-                return Effect.succeed<ExecutionControllerStatusProjection>({ _tag: 'Stale', status: stored })
-              }
-              return Effect.fail(
-                storeError('project', 'conflict', 'controller epoch and sequence were reused with different evidence'),
-              )
-            }),
+            Effect.flatMap((stored) =>
+              Effect.fromResult(decideControllerStatusProjection({ type: 'READ_BACK', stored, candidate: status })),
+            ),
           )
         }),
       )

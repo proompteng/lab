@@ -5,6 +5,7 @@ import { extractAllowedImplementationSourceProviders, extractImplementationSourc
 import { type createKubernetesClient, RESOURCE_MAP } from '../kube-types'
 
 import { type Condition, upsertCondition } from './conditions'
+import { referencedImplementation } from './implementation-contract'
 import { parseStringList } from './env-config'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
 import type { verifyJobConfigMaps } from './job-runtime'
@@ -18,12 +19,13 @@ import {
   validateProviderSecretEnvPolicy,
 } from './policy'
 import { extractProviderAwareJobFailure, isNonRetryableProviderFailure } from './provider-capacity'
+import type { RateLimitDecision } from './rate-limits'
 import { resolveImplementation, resolveParameters } from './run-utils'
 import { buildRuntimeRef, parseRuntimeRef, type RuntimeRef } from './runtime-resources'
 import { resolveSystemPrompt } from './system-prompt'
 import { collectBlockedSecrets, resolveAuthSecretConfig, resolveVcsContext } from './vcs-context'
 import {
-  extractRunnerStatusFromJobPods,
+  observeJobRunner,
   mergeAgentRunArtifacts,
   runnerStatusOutputArtifacts,
   type RunnerTerminalStatus,
@@ -313,7 +315,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
       const implRefName = asString(readNested(spec, ['implementationSpecRef', 'name']))
       if (implRefName) {
         const impl = await kube.get(RESOURCE_MAP.ImplementationSpec, implRefName, namespace)
-        implResource = asRecord(impl?.spec) ?? null
+        implResource = referencedImplementation(impl)
       }
     }
     if (!implResource) {
@@ -435,14 +437,16 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     step: WorkflowStepSpec,
     fallback: Record<string, unknown>,
   ) => {
-    if (step.implementationInline) return step.implementationInline
-    if (step.implementationSpecRefName) {
-      const impl = await kube.get(RESOURCE_MAP.ImplementationSpec, step.implementationSpecRefName, namespace)
-      return asRecord(impl?.spec) ?? null
-    }
-    const inline = resolveImplementation(agentRun)
-    if (inline) return inline
-    return fallback
+    const implementation =
+      step.implementationInline ??
+      (step.implementationSpecRefName
+        ? referencedImplementation(
+            await kube.get(RESOURCE_MAP.ImplementationSpec, step.implementationSpecRefName, namespace),
+          )
+        : (resolveImplementation(agentRun) ?? fallback))
+    return implementation && fallback.memoryReadOnly === true
+      ? { ...implementation, memoryReadOnly: true }
+      : implementation
   }
 
   const reconcileWorkflowRun = async (
@@ -450,7 +454,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     agentRun: Record<string, unknown>,
     namespace: string,
     memories: Record<string, unknown>[],
-    options: { initialSubmit?: boolean } = {},
+    options: { initialSubmit?: boolean; reserveStart?: () => Promise<RateLimitDecision> } = {},
   ) => {
     const reconcileStartedAt = Date.now()
     const metadata = asRecord(agentRun.metadata) ?? {}
@@ -742,28 +746,36 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
           'agents.proompteng.ai/step-index': String(index + 1),
           ...(loopStatus ? { 'agents.proompteng.ai/step-iteration': String(iterationIndex) } : {}),
         }
-        const stepRuntimeRef = await deps.submitJobRun(
-          kube,
-          agentRun,
-          dependencies.agent,
-          dependencies.provider,
-          implementation,
-          dependencies.memory,
-          namespace,
-          workloadImage,
-          'workflow',
-          {
-            nameSuffix: jobSuffix,
-            labels: stepLabels,
-            workload: stepWorkload,
-            parameters: stepParameters,
-            runtimeConfig,
-            vcs: stepVcs,
-            systemPrompt: systemPromptResolution.systemPrompt,
-            systemPromptHash: systemPromptResolution.systemPromptHash,
-            systemPromptRef: systemPromptResolution.systemPromptRef,
-          },
-        )
+        const reservation = await options.reserveStart?.()
+        if (reservation && !reservation.ok) return reservation.retryAt
+        let stepRuntimeRef: RuntimeRef
+        try {
+          stepRuntimeRef = await deps.submitJobRun(
+            kube,
+            agentRun,
+            dependencies.agent,
+            dependencies.provider,
+            implementation,
+            dependencies.memory,
+            namespace,
+            workloadImage,
+            'workflow',
+            {
+              nameSuffix: jobSuffix,
+              labels: stepLabels,
+              workload: stepWorkload,
+              parameters: stepParameters,
+              runtimeConfig,
+              vcs: stepVcs,
+              systemPrompt: systemPromptResolution.systemPrompt,
+              systemPromptHash: systemPromptResolution.systemPromptHash,
+              systemPromptRef: systemPromptResolution.systemPromptRef,
+            },
+          )
+        } catch (error) {
+          reservation?.release()
+          throw error
+        }
 
         const startedAt = deps.nowIso()
         stepStatus.attempt = attempt
@@ -1201,7 +1213,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     for (const entry of completedJobs) {
       const jobName = asString(readNested(entry.job, ['metadata', 'name']))
       if (!jobName) continue
-      const runner = await extractRunnerStatusFromJobPods(kube, entry.namespace, jobName, [
+      const { status: runner } = await observeJobRunner(kube, entry.namespace, jobName, [
         'succeeded',
         'failed',
         'cancelled',

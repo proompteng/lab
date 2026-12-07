@@ -3,7 +3,6 @@ import { Effect, Option, Result } from 'effect'
 import type { SqlError } from 'effect/sql/SqlError'
 
 import { MutationOperation } from '../../../broker/alpaca-mutations/model'
-import { IntentState } from '../../contracts'
 import {
   decideMutationAuthority,
   decideMutationContainment,
@@ -19,6 +18,7 @@ import {
 import type {
   ExpiredEntryCancellationAdmission,
   MutationStartInput,
+  MutationIntentWrite,
   MutationStoreError,
   ProtectionCloseCommit,
   StartReceipt,
@@ -98,6 +98,7 @@ export const makeMutationStartPostgres = (
       generation_account_id: string | null
       generation_maximum: string | null
       kill_state: string
+      reason: string | null
       maximum: string
       unresolved: boolean
     }>`
@@ -105,6 +106,7 @@ export const makeMutationStartPostgres = (
         authority.maximum,
         authority.effective,
         authority.kill_state,
+        authority.reason,
         authority.generation_hash,
         generation.maximum AS generation_maximum,
         generation.account_id AS generation_account_id,
@@ -172,11 +174,11 @@ export const makeMutationStartPostgres = (
       FOR UPDATE OF intent
     `.pipe(Effect.flatMap((rows) => fromDecision(() => decodeIntentSnapshot(operation, rows))))
 
-  const transitionSubmitStart = (input: MutationStartInput) =>
+  const transitionSubmitStart = (input: MutationStartInput, write: MutationIntentWrite) =>
     sql<{ intent_id: string }>`
       UPDATE intents
-      SET state = ${IntentState.IoStarted}, state_version = state_version + 1, updated_at = ${input.occurredAt}
-      WHERE intent_id = ${input.intentId} AND state = ${IntentState.Approved}
+      SET state = ${write.to}, state_version = state_version + 1, updated_at = ${input.occurredAt}
+      WHERE intent_id = ${input.intentId} AND state = ${write.from}
       RETURNING intent_id
     `.pipe(
       Effect.flatMap((rows) =>
@@ -293,7 +295,7 @@ export const makeMutationStartPostgres = (
         decision.event,
         operation === MutationOperation.Submit,
       )
-      if (decision.intentTransition === 'ApprovedToIoStarted') yield* transitionSubmitStart(input)
+      if (decision.intentTransition !== undefined) yield* transitionSubmitStart(input, decision.intentTransition)
       return { event: decision.event, started: true } satisfies StartReceipt
     })
 

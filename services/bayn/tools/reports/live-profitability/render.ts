@@ -1,0 +1,75 @@
+import type { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+
+type Report = ReturnType<typeof analyzeProfitability>
+export const renderAuditJson = (report: Report) => JSON.stringify(report, null, 2)
+const money = (micros: string | null) => (micros === null ? '—' : (Number(micros) / 1_000_000).toFixed(2))
+const bps = (value: number | null) => (value === null ? '—' : value.toFixed(2))
+const pct = (value: number | null) => (value === null ? '—' : `${(value * 100).toFixed(1)}%`)
+
+export const renderAuditMarkdown = ({ sessions }: Report) =>
+  [
+    '# Bayn live profitability audit',
+    ...sessions.flatMap((session) => {
+      const { slippageGate: gate, evidence } = session
+      const rows = [
+        { name: 'Session', ...session.metrics },
+        ...session.bySleeve.map((row) => ({ name: row.sleeve, ...row })),
+        ...session.bySymbol.map((row) => ({ name: row.symbol, ...row })),
+      ]
+      return [
+        '',
+        `## ${session.date} — ${session.verdict}`,
+        `Cut: ${session.asOf}; regular close: ${session.calendar?.closeAt ?? 'unknown'}.`,
+        '',
+        '| Scope | Gross $ | Net $ | EOD unreal. $ | Fees $ | Traded $ | Ann. turnover | Entry filled / collar missed | Entry bp signal / ref / limit (median) | Stop filled / observed triggers | Gaps |',
+        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |',
+        ...rows.map(
+          (row) =>
+            `| ${row.name} | ${money(row.realizedMicros)} | ${money(row.netRealizedMicros)} | ${money(row.eodUnrealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.annualizedTurnoverContribution)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${pct(row.stopLimitFillRate)} / ${row.observedStopCrosses} | ${row.gapThroughIncidents} |`,
+        ),
+        '',
+        `- **${gate.cohort}** RT mean / median: ${bps(gate.meanBps)} / ${bps(gate.medianBps)} bp (${gate.samples} measured, ${gate.unmeasuredRoundTrips} unmeasured, ${gate.unmatchedFilledEntries} unmatched filled entries); < ${gate.promotionBps} bp: **${gate.promotion}**; ${gate.fullPeriodBreakevenBps} bp full-period breakeven: **${gate.fullPeriodBreakeven}**; ${gate.recentBreakevenBps} bp recent: **${gate.recentBreakeven}**.`,
+        `- Controller: ${session.controller.passes} passes; NO_ADMISSIBLE_CUT: ${session.controller.noAdmissibleCut}; CLOSE_MARKET_DATA_UNAVAILABLE: ${session.controller.closeMarketDataUnavailable}; CLOSE_WINDOW_EXPIRED: ${session.controller.closeWindowExpired}.`,
+        `- Alerts: ${session.alerts.join(', ') || 'none observed'}.`,
+        `- Reconciliation: ${evidence.reconciliationExact === null ? 'unavailable' : evidence.reconciliationExact ? 'exact' : 'discrepancy'} at ${evidence.reconciliationAt ?? 'unknown'}; broker positions: ${evidence.brokerPositionCount ?? 'unknown'} at ${evidence.positionsAt ?? 'unknown'}; fresh EOD position evidence: ${evidence.eodEvidence ? 'yes' : 'no'}; pending fees: ${evidence.pendingFees}; working orders: ${evidence.unresolvedOrders}; unverified decisions / missing fill events / unresolved fills: ${evidence.unverifiedDecisions} / ${evidence.missingFillEvents} / ${evidence.unresolvedFills}.`,
+        ...session.positions
+          .filter(
+            (row) =>
+              row.openingQuantity !== '0' ||
+              row.lastLedgerQuantity !== '0' ||
+              (row.regularCloseQuantity !== null && row.regularCloseQuantity !== '0') ||
+              (row.lastBrokerQuantity !== null && row.lastBrokerQuantity !== '0'),
+          )
+          .map(
+            (row) =>
+              `- **${row.symbol} inventory:** opening ${row.openingQuantity}; regular close ${row.regularCloseQuantity ?? 'unknown'}; last ledger / broker ${row.lastLedgerQuantity} / ${row.lastBrokerQuantity ?? 'unknown'}.`,
+          ),
+        ...session.timedExitBreaches.map(
+          (row) => `- **${row.symbol} timed exit:** due ${row.dueAt}; flat ${row.flatAt ?? 'not observed'}.`,
+        ),
+        ...session.protectiveStops.flatMap((row) => {
+          const gap = row.gapThrough
+          if (gap === null) return []
+          const price =
+            gap.source === 'QUOTE'
+              ? `${gap.feed.toUpperCase()} opposite quote $${money(gap.oppositePriceMicros)}`
+              : `non-executable broker position mark $${money(gap.markPriceMicros)}`
+          return [
+            `- **${row.symbol} stop-limit gap-through:** stop $${money(row.stopMicros)} / limit $${money(row.limitMicros)}; ${price} at ${gap.at} with unfilled quantity.`,
+          ]
+        }),
+        `- IEX − SIP matched minute close drift: ${
+          session.marketDrift.some(({ samples }) => samples > 0)
+            ? session.marketDrift
+                .filter(({ samples }) => samples > 0)
+                .map(
+                  (row) =>
+                    `${row.symbol} ${bps(row.medianBps)} bp signed / ${bps(row.absolute.medianBps)} bp absolute median (n=${row.samples})`,
+                )
+                .join('; ')
+            : 'unavailable (no same-symbol, same-minute pairs)'
+        }.`,
+      ]
+    }),
+    ...(sessions.length === 0 ? ['', 'No sessions in the selected evidence.'] : []),
+  ].join('\n')

@@ -31,9 +31,9 @@ The opening-range signal is an adaptation motivated by [Zarattini, Barbon and Az
 
 ## 2. Retrospective 66-Session Bar Scenario (`2026-08-25` – `2026-11-25`)
 
-The tool (`services/bayn/tools/verify-intraday-alpha-replay.ts`) exercises the production signal, funded-plan and target-planner functions on a fixed $100,000 allocation with `1×` buying power, whole shares and a hypothetical 0.21 bp sell-side fee. It reports `UNQUALIFIED` research results. It does not exercise source ingestion, actual quote arrival, authority, final risk, submission or recovery. Short eligibility and quotes are synthetic. Price proxies assume full leg quantity and omit capacity, queue priority, impact, borrow and operating costs.
+The tool (`services/bayn/tools/research/intraday/verify-intraday-alpha-replay.ts`) exercises the production signal, funded-plan and target-planner functions on a fixed $100,000 allocation with `1×` buying power, whole shares and a hypothetical 0.21 bp sell-side fee. It reports `UNQUALIFIED` research results. It does not exercise source ingestion, actual quote arrival, authority, final risk, submission or recovery. Short eligibility and quotes are synthetic. Price proxies assume full leg quantity and omit capacity, queue priority, impact, borrow and operating costs.
 
-The November 26 rerun used an explicitly filtered Alpaca IEX final-bar export. Its 420,137 symbol-minute rows include CRDO; the current policy accepts 399,233 rows for its 20 candidates plus SPY before the regular-hours filter. The export resolves 1,062 conflicting symbol-instants using the receipt's deterministic latest-ingest ordering. Consequently, this is an event-time study with revised archival bars, not proof of what an original consumer knew at a decision. The input SHA256 is `6c2753fc2dddae60554a501ef508ffa1568fb51af859b687b29b2dbb7efe4180`. See the [source receipt](evidence/2026-11-26-alpha-replay/source-receipt.json), [calendar](evidence/2026-11-26-alpha-replay/calendar.json) and [results](evidence/2026-11-26-alpha-replay/results.json).
+The November 26 rerun used an explicitly filtered Alpaca IEX final-bar export. Its 420,137 symbol-minute rows include CRDO; the current policy accepts 399,233 rows for its 20 candidates plus SPY before the regular-hours filter. The export resolves 1,062 conflicting symbol-instants using the receipt's deterministic latest-ingest ordering. Consequently, this is an event-time study with revised archival bars, not proof of what an original consumer knew at a decision. The input SHA256 is `6c2753fc2dddae60554a501ef508ffa1568fb51af859b687b29b2dbb7efe4180`. See the [source receipt](evidence/2026-11-26-alpha-replay/source-receipt.json), [calendar](evidence/2026-11-26-alpha-replay/calendar.json) and [results](evidence/archived-results.md#2026-11-26-alpha-replay).
 
 The original tool at `d6316076f3668423dab04d6b65f3e95fd4da60fb` reproduces the previously reported $12,010 / $9,293 / $6,667 modeled results on this exact export. The corrected tool counts unfilled committed morning attempts against the production quota, starts duration at the modeled first fill, caps midday by the actual regular close, and uses a post-deadline price for timed exits. Missing exit prices retain unresolved positions and withhold whole-sample P&L, drawdown and Sharpe.
 
@@ -60,7 +60,7 @@ One-sided baskets are a subset of partial baskets, not an additional contributio
 Reproduce with a provider-calendar envelope containing `query: { start, end }` and the native calendar `response` array, plus the eight TSV columns `symbol,eventAt,open,high,low,close,volume,vwap`:
 
 ```sh
-bun services/bayn/tools/verify-intraday-alpha-replay.ts \
+bun services/bayn/tools/research/intraday/verify-intraday-alpha-replay.ts \
   --calendar docs/bayn/evidence/2026-11-26-alpha-replay/calendar.json \
   /path/to/bars.tsv > /path/to/scenario.json
 ```

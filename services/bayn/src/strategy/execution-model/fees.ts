@@ -37,17 +37,28 @@ const feeDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' 
 const isIsoDate = Schema.is(IsoDateSchema)
 const isUtcInstant = Schema.is(UtcInstantSchema)
 
-export const equityTafRate = (model: Pick<ExecutionModel, 'fees'>, at: string): ExecutionResult<bigint> => {
-  if (model.fees.scheduleVersion === 'alpaca-brokerage-2026-07-01')
-    return ensureUnsigned(model.fees.tafSellPerShareMicros, 'retained TAF share rate')
+export const equityFeeScheduleAt = (
+  model: Pick<ExecutionModel, 'fees'>,
+  at: string,
+): ExecutionResult<ExecutionModel['fees']> => {
+  if (model.fees.scheduleVersion === 'alpaca-brokerage-2026-07-01') return Result.succeed(model.fees)
   const parsed = Date.parse(at)
   if (!isIsoDate(at) && !isUtcInstant(at)) return fail({ _tag: 'UnsupportedEquityFeeDate', at })
   const date = /^\d{4}-\d{2}-\d{2}$/.test(at) ? at : feeDate.format(parsed)
+  // SEC 34-94644, SEC 34-96724 and FINRA SR-FINRA-2020-032. Industry-member CAT billing began in 2024.
+  if (date >= '2023-01-01' && date < '2024-01-01')
+    return Result.succeed({
+      ...model.fees,
+      secSellBps: date < '2023-02-27' ? 0.229 : 0.08,
+      tafSellPerShareMicros: '145',
+      tafMaximumPerOrderMicros: '7270000',
+      catPerShareMicros: '0',
+    })
   // Alpaca's October 12 disclosure and SEC release 34-106409. Later schedules require new evidence.
   if (date < '2026-07-01' || date >= '2029-01-01') return fail({ _tag: 'UnsupportedEquityFeeDate', at })
   return date >= '2026-10-01' && date < '2027-01-01'
-    ? Result.succeed(0n)
-    : ensureUnsigned(model.fees.tafSellPerShareMicros, 'TAF share rate')
+    ? Result.succeed({ ...model.fees, tafSellPerShareMicros: '0' })
+    : Result.succeed(model.fees)
 }
 
 export const cryptoTakerFeeSchedule = Object.freeze({
@@ -111,14 +122,18 @@ export const calculateSessionFees = (
   }
 
   return pipe(
-    Result.all({
-      rounding: ensureUnsigned(model.fees.roundingIncrementMicros, 'fee rounding increment', 1n),
-      commissionRate: scaledNumber(model.fees.commissionBps, 'commission basis points'),
-      secRate: scaledNumber(model.fees.secSellBps, 'SEC basis points'),
-      tafRate: equityFills.length === 0 ? Result.succeed(0n) : equityTafRate(model, at),
-      tafCap: ensureUnsigned(model.fees.tafMaximumPerOrderMicros, 'TAF order cap'),
-      catRate: ensureUnsigned(model.fees.catPerShareMicros, 'CAT share rate'),
-    }),
+    equityFills.length === 0 ? Result.succeed(model.fees) : equityFeeScheduleAt(model, at),
+    Result.flatMap((fees) =>
+      Result.all({
+        rounding: ensureUnsigned(fees.roundingIncrementMicros, 'fee rounding increment', 1n),
+        commissionRate: scaledNumber(fees.commissionBps, 'commission basis points'),
+        secRate: scaledNumber(fees.secSellBps, 'SEC basis points'),
+        tafRate:
+          equityFills.length === 0 ? Result.succeed(0n) : ensureUnsigned(fees.tafSellPerShareMicros, 'TAF share rate'),
+        tafCap: ensureUnsigned(fees.tafMaximumPerOrderMicros, 'TAF order cap'),
+        catRate: ensureUnsigned(fees.catPerShareMicros, 'CAT share rate'),
+      }),
+    ),
     Result.flatMap(({ rounding, commissionRate, secRate, tafRate, tafCap, catRate }) => {
       const tafNumerator = equityFills.reduce(
         (sum, fill) =>

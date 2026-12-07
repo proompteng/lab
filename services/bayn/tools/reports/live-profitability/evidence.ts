@@ -1,0 +1,209 @@
+import { Schema } from 'effect'
+
+import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { compareIntradayInstants } from '@/src/market-data/intraday/time'
+import {
+  IsoDateSchema,
+  PositiveMicrosSchema,
+  SignedMicrosSchema,
+  StrictNonEmptyStringSchema,
+  SymbolSchema,
+  UtcInstantSchema,
+  UtcSourceTimestampSchema,
+  strictParseOptions,
+} from '@/src/schemas'
+import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
+
+export const before = (left: string, right: string) => compareIntradayInstants(left, right) < 0
+export const atOrBefore = (left: string, right: string) => compareIntradayInstants(left, right) <= 0
+
+const Id = StrictNonEmptyStringSchema
+const At = UtcInstantSchema
+const Signed = SignedMicrosSchema.check(Schema.isMaxLength(40))
+const Positive = PositiveMicrosSchema.check(Schema.isMaxLength(39))
+const Price = Schema.NullOr(Positive)
+const NonNegative = Schema.String.check(Schema.isPattern(/^\d{1,39}$/))
+const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+const Side = Schema.Enum(OrderSide)
+const Feed = Schema.Literals(['iex', 'sip'])
+
+const Calendar = Schema.Struct({ openAt: At, closeAt: At })
+export const jevV44Sleeve = 'JEV_V44' as const
+const Entry = Schema.Struct({
+  id: Id,
+  sleeve: Schema.Union([
+    Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
+    Schema.Literal(jevV44Sleeve),
+  ]),
+  symbol: SymbolSchema,
+  side: Side,
+  quantityAtoms: Positive,
+  signalMicros: Price,
+  referenceMicros: Price,
+  holdMinutes: Schema.NullOr(Count.check(Schema.isBetween({ minimum: 1, maximum: 390 }))),
+})
+const Order = Schema.Struct({
+  id: Id,
+  entryId: Schema.NullOr(Id),
+  parentId: Schema.NullOr(Id),
+  symbol: SymbolSchema,
+  side: Side,
+  type: Schema.Enum(OrderType),
+  status: Schema.Enum(OrderStatus),
+  quantityAtoms: Schema.NullOr(Positive),
+  limitMicros: Price,
+  stopMicros: Price,
+  exitReferenceMicros: Price,
+  openedAt: UtcSourceTimestampSchema,
+  terminalAt: Schema.NullOr(UtcSourceTimestampSchema),
+  protective: Schema.Boolean,
+}).check(
+  Schema.makeFilter(
+    (row) => {
+      const working =
+        row.status === OrderStatus.New ||
+        row.status === OrderStatus.Pending ||
+        row.status === OrderStatus.PartiallyFilled
+      if (working !== (row.terminalAt === null) || row.id === row.parentId) return false
+      if (row.type === OrderType.Market) return row.limitMicros === null && row.stopMicros === null
+      if (row.quantityAtoms === null || row.limitMicros === null) return false
+      if (row.type === OrderType.Limit) return row.stopMicros === null
+      return (
+        row.stopMicros !== null &&
+        (row.side === OrderSide.Buy
+          ? BigInt(row.limitMicros) >= BigInt(row.stopMicros)
+          : BigInt(row.limitMicros) <= BigInt(row.stopMicros))
+      )
+    },
+    { expected: 'coherent broker order terms and terminal status' },
+  ),
+)
+const Fill = Schema.Struct({
+  id: Id,
+  orderId: Id,
+  symbol: SymbolSchema,
+  side: Side,
+  at: UtcSourceTimestampSchema,
+  quantityAtoms: Positive,
+  priceAtoms: Positive,
+  feeMicros: NonNegative,
+  realizedMicros: Schema.NullOr(Signed),
+})
+const Position = Schema.Struct({ symbol: SymbolSchema, quantityAtoms: Signed, unrealizedMicros: Signed })
+const Reconciliation = Schema.Struct({
+  at: At,
+  positionsAt: Schema.NullOr(At),
+  exact: Schema.Boolean,
+  coversActivity: Schema.Boolean,
+  positionCount: Schema.NullOr(Count),
+  positions: Schema.Array(Position),
+}).check(
+  Schema.makeFilter(
+    (row) =>
+      row.positionsAt === null
+        ? row.positionCount === null && row.positions.length === 0
+        : row.positionsAt <= row.at &&
+          row.positions.length === row.positionCount &&
+          new Set(row.positions.map((position) => position.symbol)).size === row.positionCount,
+    { expected: 'complete, unique positions from the bound snapshot' },
+  ),
+)
+
+export const MarketEvidence = Schema.Struct({
+  quotes: Schema.Array(
+    Schema.Struct({
+      symbol: SymbolSchema,
+      at: UtcSourceTimestampSchema,
+      feed: Feed,
+      bidMicros: Price,
+      askMicros: Price,
+    }).check(
+      Schema.makeFilter(
+        (row) => row.bidMicros === null || row.askMicros === null || BigInt(row.bidMicros) <= BigInt(row.askMicros),
+        { expected: 'uncrossed quote' },
+      ),
+    ),
+  ),
+  bars: Schema.Array(
+    Schema.Struct({
+      symbol: SymbolSchema,
+      at: At.check(
+        Schema.makeFilter((at) => Date.parse(at) % 60_000 === 0, {
+          expected: 'completed minute bar start',
+        }),
+      ),
+      feed: Feed,
+      closeMicros: Positive,
+    }),
+  ),
+})
+const Controller = Schema.Struct({
+  id: Id,
+  at: At,
+  noAdmissibleCut: Schema.Boolean,
+  closeMarketDataUnavailable: Schema.Boolean,
+  closeWindowExpired: Schema.Boolean,
+})
+const Session = Schema.Struct({
+  date: IsoDateSchema,
+  dayStartAt: At,
+  asOf: At,
+  calendar: Schema.NullOr(Calendar),
+  openingEquityMicros: Price,
+  positionMarks: Schema.Array(
+    Schema.Struct({
+      symbol: SymbolSchema,
+      at: UtcSourceTimestampSchema,
+      quantityAtoms: Signed,
+      priceMicros: Positive,
+    }),
+  ),
+  openingPositions: Schema.Array(Schema.Struct({ symbol: SymbolSchema, quantityAtoms: Signed })),
+  reconciliation: Schema.NullOr(Reconciliation),
+  entries: Schema.Array(Entry),
+  orders: Schema.Array(Order),
+  fills: Schema.Array(Fill),
+  controller: Schema.Array(Controller),
+  market: MarketEvidence,
+  postedFeeDebitMicros: Signed,
+  pendingFees: Count,
+  missingFillEvents: Count,
+  unverifiedDecisions: Count,
+}).check(
+  Schema.makeFilter(
+    (row) =>
+      row.dayStartAt.startsWith(row.date) &&
+      row.dayStartAt <= row.asOf &&
+      (row.calendar === null ||
+        (row.calendar.openAt < row.calendar.closeAt &&
+          row.calendar.openAt.startsWith(row.date) &&
+          row.calendar.closeAt.startsWith(row.date))) &&
+      (row.reconciliation === null || row.reconciliation.at <= row.asOf) &&
+      row.fills.every((fill) => atOrBefore(row.dayStartAt, fill.at) && atOrBefore(fill.at, row.asOf)) &&
+      row.controller.every((pass) => pass.at <= row.asOf) &&
+      row.orders.every(
+        (order) =>
+          atOrBefore(order.openedAt, row.asOf) &&
+          (order.terminalAt === null ||
+            (atOrBefore(order.openedAt, order.terminalAt) && atOrBefore(order.terminalAt, row.asOf))),
+      ) &&
+      unique(row.entries.map(({ id }) => id)) &&
+      unique(row.orders.map(({ id }) => id)) &&
+      unique(row.fills.map(({ id }) => id)) &&
+      unique(row.controller.map(({ id }) => id)) &&
+      unique(row.openingPositions.map(({ symbol }) => symbol)),
+    { expected: 'one consistent time cut with unique durable row identities' },
+  ),
+)
+const unique = (keys: readonly string[]) => new Set(keys).size === keys.length
+
+export const AuditInput = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.live-profitability-evidence.v1'),
+  sessions: Schema.Array(Session),
+}).check(Schema.makeFilter((row) => unique(row.sessions.map(({ date }) => date)), { expected: 'unique session dates' }))
+export const decodeAuditInput = Schema.decodeUnknownResult(AuditInput, strictParseOptions)
+export type AuditInput = typeof AuditInput.Type
+export type AuditSession = typeof Session.Type
+export type AuditFill = typeof Fill.Type
+export type AuditOrder = typeof Order.Type
+export type AuditEntry = typeof Entry.Type

@@ -1,3 +1,4 @@
+import type { ColabErrorCode, ColabToolCallStatus } from '../colab-mcp/errors'
 import type { RunnerTelemetry } from '../runner-telemetry'
 
 type MetricsAttributes = Record<string, string>
@@ -53,6 +54,10 @@ const gauges = new Map<string, MetricRecord & { observedAt?: number; expiresAt?:
 const histograms = new Map<string, HistogramRecord>()
 
 const METRICS = {
+  swarmMonitorDiagnostics: {
+    name: 'agents_swarm_monitor_diagnostics_total',
+    help: 'Count of targeted stall diagnostics posted to swarm boards.',
+  },
   agentConcurrency: {
     name: 'agents_active_concurrency',
     help: 'Observed active AgentRun concurrency.',
@@ -72,6 +77,23 @@ const METRICS = {
   agentRunOutcomes: {
     name: 'agents_agent_run_outcomes_total',
     help: 'Count of AgentRun terminal outcomes by phase.',
+  },
+  agentRunActive: {
+    name: 'agents_agentrun_active',
+    help: 'Snapshot of nonterminal AgentRuns by provider and phase.',
+  },
+  agentRunDuration: {
+    name: 'agents_agentrun_duration_seconds',
+    help: 'Elapsed duration from scheduling to terminal AgentRun status.',
+    buckets: [10, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400, 28800, 86400],
+  },
+  agentRunActiveAgeBucket: {
+    name: 'agents_agentrun_active_age_distribution',
+    help: 'Cumulative count of running AgentRuns by age bucket in seconds at the latest controller snapshot.',
+  },
+  agentRunPodFailures: {
+    name: 'agents_agentrun_pod_failures_total',
+    help: 'Evictions and OOM kills observed on the terminal AgentRun Job pod.',
   },
   agentRunRetentionDeletes: {
     name: 'agents_agentrun_retention_deletes_total',
@@ -142,6 +164,14 @@ const METRICS = {
   runnerTelemetryPublishErrors: {
     name: 'agents_runner_telemetry_publish_errors_total',
     help: 'Telemetry publish errors reported by completed runners.',
+  },
+  runnerToolCalls: {
+    name: 'agents_runner_tool_calls_total',
+    help: 'Command completions and MCP calls reported by terminal runners, partitioned by failure.',
+  },
+  colabMcpToolCalls: {
+    name: 'agents_colab_mcp_tool_calls_total',
+    help: 'Colab MCP tools/call requests by tool, outcome and sanitized error code.',
   },
   sseConnections: {
     name: 'agents_sse_connections_total',
@@ -281,6 +311,61 @@ export const recordAgentRunOutcome = (outcome: string, attributes?: MetricsAttri
   externalMetricsSink.recordAgentRunOutcome?.(outcome, attributes)
 }
 
+export const recordAgentRunPhaseSnapshot = (
+  namespace: string,
+  runs: { provider: string | null | undefined; phase: 'Pending' | 'Queued' | 'Running'; startedAtMs?: number }[],
+  nowMs = Date.now(),
+) => {
+  for (const [key, entry] of gauges) {
+    if (entry.labels.namespace !== namespace) continue
+    if (key.startsWith(`${METRICS.agentRunActive.name}:`)) entry.value = 0
+    if (key.startsWith(`${METRICS.agentRunActiveAgeBucket.name}:`)) gauges.delete(key)
+  }
+  const bounds = [...METRICS.agentRunDuration.buckets, Infinity]
+  const activeAgeBuckets = new Map<string, number[]>()
+  for (const run of runs) {
+    const labels = { namespace, provider: providerLabel(run.provider), phase: run.phase }
+    const key = metricKey(METRICS.agentRunActive, labels)
+    recordGauge(METRICS.agentRunActive, (gauges.get(key)?.value ?? 0) + 1, labels)
+    if (run.phase !== 'Running' || run.startedAtMs === undefined) continue
+    const age = (nowMs - run.startedAtMs) / 1000
+    if (!Number.isFinite(age) || age < 0) continue
+    const buckets = activeAgeBuckets.get(labels.provider) ?? bounds.map(() => 0)
+    for (const [index, bound] of bounds.entries()) {
+      if (age <= bound) buckets[index]!++
+    }
+    activeAgeBuckets.set(labels.provider, buckets)
+  }
+  for (const [provider, buckets] of activeAgeBuckets) {
+    for (const [index, bound] of bounds.entries()) {
+      recordGauge(METRICS.agentRunActiveAgeBucket, buckets[index]!, {
+        namespace,
+        provider,
+        upper_bound: formatPrometheusNumber(bound),
+      })
+    }
+  }
+}
+
+export const recordAgentRunTerminalMetrics = (input: {
+  namespace: string
+  provider?: string | null
+  runtime: string
+  outcome: 'Succeeded' | 'Failed' | 'Cancelled'
+  durationSeconds?: number
+  reason?: unknown
+}) => {
+  const { namespace, runtime, outcome, durationSeconds, reason } = input
+  const provider = providerLabel(input.provider)
+  recordAgentRunOutcome(outcome, { namespace, provider, runtime })
+  if (durationSeconds !== undefined && Number.isFinite(durationSeconds) && durationSeconds >= 0) {
+    recordHistogram(METRICS.agentRunDuration, durationSeconds, { namespace, provider, outcome })
+  }
+  if (reason === 'Evicted' || reason === 'OOMKilled') {
+    recordCounter(METRICS.agentRunPodFailures, 1, { namespace, provider, reason })
+  }
+}
+
 export const recordAgentRunRetentionDeletes = (count: number, attributes?: MetricsAttributes) => {
   if (count <= 0) return
   recordCounter(METRICS.agentRunRetentionDeletes, count, attributes)
@@ -357,6 +442,9 @@ const boundedLabel = (value: string | null | undefined, seen: Set<string>, limit
   return value
 }
 
+const runnerProviders = new Set<string>()
+const providerLabel = (provider: string | null | undefined) => boundedLabel(provider, runnerProviders, 32)
+
 const recordRunnerWeeklyQuota = (telemetry: RunnerTelemetry, nowMs: number) => {
   const { quota } = telemetry
   if (!quota) return
@@ -381,6 +469,7 @@ export const recordRunnerCompletion = (
   input: {
     outcome: 'Succeeded' | 'Failed' | 'Cancelled'
     agent?: string | null
+    provider?: string | null
     durationSeconds?: number
     model?: string | null
     effort?: string | null
@@ -391,12 +480,22 @@ export const recordRunnerCompletion = (
   const { telemetry, durationSeconds } = input
   const model = boundedLabel(telemetry?.model ?? input.model, runnerModels, 16)
   const effort = (telemetry?.effort ?? input.effort)?.trim().toLowerCase()
+  const provider = providerLabel(input.provider)
   const labels = { model, effort: !effort ? 'unknown' : runnerEfforts.has(effort) ? effort : 'other' }
 
   if (durationSeconds !== undefined && Number.isFinite(durationSeconds) && durationSeconds >= 0) {
     recordHistogram(METRICS.runnerRunDurationSeconds, durationSeconds, { ...labels, outcome: input.outcome })
   }
   if (!telemetry) return
+  if (telemetry.trajectory) {
+    const { commandTotal, commandFailed, mcpCallErrors } = telemetry.trajectory
+    const recordToolCalls = (kind: string, calls: number, failed: number) => {
+      recordCounter(METRICS.runnerToolCalls, Math.max(0, calls - failed), { provider, kind, result: 'ok' })
+      recordCounter(METRICS.runnerToolCalls, failed, { provider, kind, result: 'failed' })
+    }
+    recordToolCalls('commandExecution', commandTotal, commandFailed)
+    recordToolCalls('mcpToolCall', telemetry.mcpTools?.reduce((sum, mcp) => sum + mcp.calls, 0) ?? 0, mcpCallErrors)
+  }
   if (telemetry.usage) {
     const { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens } = telemetry.usage
     for (const [direction, tokens] of Object.entries({
@@ -405,7 +504,7 @@ export const recordRunnerCompletion = (
       output: outputTokens,
       reasoning: reasoningOutputTokens,
     })) {
-      recordCounter(METRICS.runnerTokens, tokens, { ...labels, direction })
+      recordCounter(METRICS.runnerTokens, tokens, { ...labels, provider, direction })
     }
   }
   recordCounter(METRICS.runnerTelemetryPublishErrors, telemetry.publishErrors, {
@@ -419,10 +518,20 @@ export const recordSseConnection = (stream: string, state: string, attributes?: 
   externalMetricsSink.recordSseConnection?.(stream, state, attributes)
 }
 
+export const recordColabMcpToolCall = (
+  tool: string,
+  status: ColabToolCallStatus,
+  errorCode: ColabErrorCode | 'NONE',
+  count = 1,
+) => recordCounter(METRICS.colabMcpToolCalls, count, { tool, status, error_code: errorCode })
+
 export const recordSseError = (stream: string, phase: string, attributes?: MetricsAttributes) => {
   recordCounter(METRICS.sseErrors, 1, { stream, phase, ...attributes })
   externalMetricsSink.recordSseError?.(stream, phase, attributes)
 }
+
+export const recordSwarmMonitorDiagnostic = (reason: 'parked' | 'inactive') =>
+  recordCounter(METRICS.swarmMonitorDiagnostics, 1, { reason })
 
 export const recordLinearMcpPolicyDenial = (code: string, tool: string, attributes?: MetricsAttributes) => {
   recordCounter(METRICS.linearMcpPolicyDenials, 1, { code, tool, ...attributes })
@@ -511,6 +620,7 @@ const resetMetricsForTest = () => {
   histograms.clear()
   runnerModels.clear()
   runnerAgents.clear()
+  runnerProviders.clear()
   runnerLimitIds.clear()
   for (const key of Object.keys(externalMetricsSink) as Array<keyof AgentsMetricsSink>) {
     delete externalMetricsSink[key]

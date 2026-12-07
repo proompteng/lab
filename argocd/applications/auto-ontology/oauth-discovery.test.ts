@@ -28,7 +28,7 @@ type Workload = Resource & {
           args?: string[]
           env?: { name: string; value?: string }[]
           readinessProbe?: { httpGet?: { path: string; port: string } }
-          volumeMounts?: { name: string; mountPath: string; readOnly?: boolean }[]
+          volumeMounts?: { name: string; mountPath: string; subPath?: string; readOnly?: boolean }[]
         }[]
         volumes?: { name: string; configMap?: { name: string } }[]
       }
@@ -37,6 +37,9 @@ type Workload = Resource & {
 }
 type Service = Resource & {
   spec: { ports: { port: number; targetPort: string }[]; selector: Record<string, string> }
+}
+type WithInitContainers = {
+  spec: { template: { spec: { initContainers: { name: string; image: string; args?: string[] }[] } } }
 }
 
 let manifests: Resource[]
@@ -129,4 +132,98 @@ test('catalog Postgres uses asynchronous commits without replacing its entrypoin
   expect(postgres?.env?.map(({ name }) => name)).not.toContain('PGDATA')
   expect(postgres?.volumeMounts).toEqual([{ name: 'data', mountPath: '/var/lib/postgresql' }])
   expect(spec.volumes).toContainEqual({ name: 'data', persistentVolumeClaim: { claimName: 'postgres-data' } })
+})
+
+test('SQL routing and non-reasoning thinking are patched on the backend image from a versioned ConfigMap', () => {
+  const { spec } = resource<Workload & WithInitContainers>('Deployment', 'auto-ontology').spec.template
+  const backend = spec.containers.find(({ name }) => name === 'backend')
+  expect(spec.initContainers.slice(0, 2).map(({ name }) => name)).toEqual(['copy-sql-runtime', 'apply-sql-routing'])
+  expect(spec.initContainers[0].image).toBe(backend?.image)
+  expect(spec.initContainers[0].args?.join('\n')).toContain('cp -R /app/auto_ontology/utils/. /work/original-utils/')
+  expect(spec.initContainers[0].args?.join('\n')).toContain(
+    'cp -R /app/auto_ontology/retrieval/entity_coverage/. /work/original-entity-coverage/',
+  )
+  expect(spec.initContainers[1].args?.join('\n')).toContain('patch -p1 -i /config/non-reasoning-thinking.patch')
+  expect(spec.initContainers[1].args?.join('\n')).toContain('patch -p1 -i /config/entity-coverage-non-reasoning.patch')
+  expect(backend?.volumeMounts).toContainEqual({
+    name: 'sql-runtime',
+    mountPath: '/app/auto_ontology/retrieval/text_to_sql',
+    subPath: 'patched',
+    readOnly: true,
+  })
+  expect(backend?.volumeMounts).toContainEqual({
+    name: 'sql-runtime',
+    mountPath: '/app/auto_ontology/utils',
+    subPath: 'patched-utils',
+    readOnly: true,
+  })
+  expect(backend?.volumeMounts).toContainEqual({
+    name: 'sql-runtime',
+    mountPath: '/app/auto_ontology/retrieval/entity_coverage',
+    subPath: 'patched-entity-coverage',
+    readOnly: true,
+  })
+  const name = spec.volumes?.find((v) => v.name === 'sql-routing')?.configMap?.name
+  expect(name).toMatch(/^auto-ontology-sql-routing-[a-z0-9]+$/)
+  const configMap = resource<Resource & { data: Record<string, string> }>('ConfigMap', name!)
+  expect(configMap.data['sql-routing.patch']).toContain('def resolve_connector_for_sql(')
+  expect(configMap.data['non-reasoning-thinking.patch']).toContain('def _with_thinking_disabled(')
+  expect(configMap.data['non-reasoning-thinking.patch']).toContain('AUTO_ONTOLOGY_NON_REASONING_DISABLE_THINKING')
+  expect(configMap.data['entity-coverage-non-reasoning.patch']).toContain('get_non_reasoning_llm_client()')
+})
+
+test('ingestion loads the corrected client from its own pinned image', () => {
+  const { spec } = resource<Workload & WithInitContainers>('Deployment', 'ingestion').spec.template
+  const worker = spec.containers.find(({ name }) => name === 'ingestion')
+  const init = spec.initContainers.find(({ name }) => name === 'configure-nvidia-timeout')
+  expect(init?.image).toMatch(/@sha256:[0-9a-f]{64}$/)
+  expect(init?.image).toBe(worker?.image)
+  expect(worker?.env).toContainEqual({ name: 'LLM_INVOKE_TIMEOUT_S', value: '180' })
+  expect(worker?.volumeMounts).toContainEqual({
+    name: 'ingestion-client',
+    mountPath: '/app/auto_ontology/utils/llm_invoke.py',
+    subPath: 'llm_invoke.py',
+    readOnly: true,
+  })
+})
+
+test.each([
+  ['auto-ontology', 'backend', 'copy-sql-runtime', 'sql-runtime'],
+  ['ingestion', 'ingestion', 'configure-nvidia-timeout', 'ingestion-client'],
+])('%s uses the patched connector, standby CAs and sealed audit credentials', (deployment, container, init, volume) => {
+  const { spec } = resource<Workload & WithInitContainers>('Deployment', deployment).spec.template
+  expect(spec.initContainers.find(({ name }) => name === init)?.args?.join('\n')).toContain(
+    '/config/connection-factory.py',
+  )
+  const mount = spec.containers.find(({ name }) => name === container)?.volumeMounts
+  expect(mount).toContainEqual({
+    name: volume,
+    mountPath: '/app/auto_ontology/connectors/connection_string_factory.py',
+    subPath: 'connection_string_factory.py',
+    readOnly: true,
+  })
+  expect(mount).toContainEqual({ name: 'glitchtip-ca', mountPath: '/etc/glitchtip-ca', readOnly: true })
+  expect(spec.volumes).toContainEqual({
+    name: 'glitchtip-ca',
+    secret: { secretName: 'glitchtip-ontology-ca', optional: true },
+  })
+  const ca = spec.volumes?.find((entry) => entry.name === 'jangar-ca')?.configMap?.name
+  expect(ca).toMatch(/^jangar-ontology-ca-[a-z0-9]+$/)
+  expect(mount).toContainEqual({ name: 'jangar-ca', mountPath: '/etc/jangar-ca', readOnly: true })
+  const config = resource<Resource & { data: Record<string, string> }>('ConfigMap', ca!)
+  expect(config.data['ca.crt']).toMatch(/^-----BEGIN CERTIFICATE-----/)
+  expect(mount).toContainEqual({
+    name: 'audit-reader-passwords',
+    mountPath: '/etc/audit-reader-passwords',
+    readOnly: true,
+  })
+  expect(spec.volumes).toContainEqual({
+    name: 'audit-reader-passwords',
+    secret: { secretName: 'audit-reader-passwords' },
+  })
+  const sealed = resource<Resource & { spec: { encryptedData: Record<string, string> } }>(
+    'SealedSecret',
+    'audit-reader-passwords',
+  )
+  expect(Object.keys(sealed.spec.encryptedData).sort()).toEqual(['jangar', 'torghut'])
 })

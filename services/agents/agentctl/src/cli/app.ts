@@ -16,6 +16,8 @@ import {
 import { makeCreateCommand } from './commands/create'
 import { makeInitCommand } from './commands/init'
 import { makeRunCommand } from './commands/run'
+import { makeInspectCommand, makeSteerCommand } from './commands/steering'
+import { makeSwarmCommand } from './commands/swarm'
 import {
   makeApplyCommand,
   makeDeleteCommand,
@@ -78,6 +80,9 @@ export const makeApp = () => {
       create,
       init,
       run,
+      makeInspectCommand(),
+      makeSteerCommand(),
+      makeSwarmCommand(),
     ]),
   )
 

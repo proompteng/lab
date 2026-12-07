@@ -16,5 +16,5 @@ patches:
 images:
   - name: registry.ide-newton.ts.net/lab/symphony
     newName: registry.ide-newton.ts.net/lab/symphony
-    newTag: kargo-sha-121134afcb048a49b4da8ccb7bcec2fda2231e53
-    digest: sha256:520ebf0ab359474e6cd7b45dce7b9452bb21eb5067941659840f9ea49b2a4b7b
+    newTag: kargo-sha-085f050ac35599e123c6d82a09b9839342064d49
+    digest: sha256:5f218e2e8fedef47fda455932dcc5648021883006db0aebf53d58388fc6f9ed0

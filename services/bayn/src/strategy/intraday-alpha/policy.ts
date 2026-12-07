@@ -6,8 +6,12 @@ import { MarketKind } from '../../instruments'
 import { JevContractError, jevModel } from '../../jev/contract'
 import { retainedEquityMarketProfile } from '../../jev/markets'
 import { JevProtocolSchema, type JevProtocolMaterial } from '../../jev/protocol'
-import { IntradayBenchmarkEvidencePolicy } from '../../market-data/intraday/model'
-import { noiseAreaCheckpointMinutes, pureEtfCheckpointMinutes } from '../../market-data/intraday/trailing-baseline'
+import { IntradayBenchmarkEvidencePolicy, type IntradaySnapshotQuery } from '../../market-data/intraday/model'
+import {
+  noiseAreaCheckpointMinutes,
+  pureEtfCheckpointMinutes,
+  type TrailingBaselineQuery,
+} from '../../market-data/intraday/trailing-baseline'
 import { strictParseOptions } from '../../schemas'
 import { currentEquityUniverse } from '../intraday-market'
 import {
@@ -306,6 +310,24 @@ export const makePureEtfPolicy = <P extends JevProtocolMaterial>(
 
 export const isPureEtfPolicy = (policy: { readonly schemaVersion: string }): policy is PureEtfPolicyMaterial =>
   policy.schemaVersion === 'bayn.intraday-alpha-policy.v3'
+
+export const makeIntradayAlphaTrailingBaselineQuery = (
+  policy: IntradayAlphaPolicy,
+  sessionDate: TrailingBaselineQuery['sessionDate'],
+  market: Pick<IntradaySnapshotQuery, 'feed' | 'sourceTopics' | 'universeId'> = intradayAlphaEquityMarketProfile,
+): TrailingBaselineQuery => ({
+  sessionDate,
+  symbols: policy.candidateSymbols,
+  noiseAreaSymbols: policy.noiseAreaSymbols,
+  ...policy.trailingBaseline,
+  ...(isPureEtfPolicy(policy) ? { checkpointMinutesFromOpen: policy.noiseArea.checkpointMinutesFromOpen } : {}),
+  sourceContract: {
+    provider: 'alpaca',
+    feed: market.feed,
+    sourceTopic: market.sourceTopics.bars,
+    universeId: market.universeId,
+  },
+})
 
 export const alphaObservationVersion = (policy: IntradayAlphaPolicyMaterial) =>
   isPureEtfPolicy(policy) ? 'bayn.intraday-alpha-observation.v3' : 'bayn.intraday-alpha-observation.v2'

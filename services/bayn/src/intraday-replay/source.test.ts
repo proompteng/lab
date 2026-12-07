@@ -738,6 +738,51 @@ test('capture receipt replacement fails against the separately pinned hash', () 
   if (Result.isFailure(result)) expect(String(result.failure)).toContain('independently pinned capture hash')
 })
 
+test('historical REST receipts bind lot sizes only for acquired symbols and legacy dates', () => {
+  const { manifest } = fixture()
+  const symbols = manifest.marketSources.flatMap((source) => source.symbols)
+  const acquiredSymbols = symbols.slice(0, 1)
+  const [symbol] = acquiredSymbols
+  if (symbol === undefined) throw new Error('Missing acquired symbol')
+  const receipt = {
+    schemaVersion: 'bayn.alpaca-rest-replay-receipt.v4',
+    normalization: 'bayn.alpaca-rest-arrivals.v3',
+    recordedAt: '2026-09-12T00:00:00.000Z',
+    origin: manifest.origin,
+    datasetId: '1'.repeat(64),
+    rawChunkHashes: ['2'.repeat(64)],
+    featureReceiptHash: '3'.repeat(64),
+    sourceDataSha256: manifest.dataSha256,
+    acquiredSymbols,
+    unacquiredSymbols: symbols.slice(1),
+    coordinates: 'virtual-topic-partition-zero-offset-order',
+    originalStreamAvailability: 'NOT_OBSERVED',
+    coverageStartMs: Date.parse('2023-12-01T14:30:00Z'),
+    coverageEndMs: Date.parse('2023-12-01T21:00:00Z'),
+    marketSources: manifest.marketSources,
+    positions: manifest.positions,
+  }
+  const read = (value: unknown, pinnedHash?: string) => {
+    const text = JSON.stringify(value)
+    return validateBacktestSourceReceipt(text, pinnedHash ?? sha256(text))
+  }
+  const withLots = { ...receipt, legacyQuoteLotSizes: { [symbol]: 100 } }
+  const verified = Result.getOrThrow(read(withLots))
+  expect(Result.isFailure(read(receipt))).toBe(true)
+  expect(Result.isFailure(read({ ...withLots, legacyQuoteLotSizes: { [symbol]: 100, ZZZZ: 10 } }))).toBe(true)
+  expect(Result.isFailure(read({ ...withLots, legacyQuoteLotSizes: { [symbol]: 101 } }))).toBe(true)
+  expect(Result.isFailure(read({ ...withLots, legacyQuoteLotSizes: { [symbol]: 10 } }, verified.contentHash))).toBe(
+    true,
+  )
+  expect(Result.isFailure(read({ ...receipt, schemaVersion: 'bayn.alpaca-rest-replay-receipt.v3' }))).toBe(true)
+  const newDates = {
+    coverageStartMs: Date.parse('2025-11-03T14:30:00Z'),
+    coverageEndMs: Date.parse('2025-11-03T21:00:00Z'),
+  }
+  expect(Result.isSuccess(read({ ...receipt, ...newDates }))).toBe(true)
+  expect(Result.isFailure(read({ ...withLots, ...newDates }))).toBe(true)
+})
+
 test('native crypto source shares three raw channels with one three-partition topic and separate features', () => {
   const data = fixture()
   const native = {

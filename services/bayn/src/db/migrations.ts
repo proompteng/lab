@@ -1,3 +1,9 @@
+import intradayAlphaV3PaperSettlement from '../../migrations/0236_intraday_alpha_v3_paper_settlement'
+import alphaBaselineRegularSession from '../../migrations/0235_alpha_baseline_regular_session'
+import researchWriterRole from '../../migrations/0234_research_writer_role'
+import researchExperiments from '../../migrations/0233_research_experiments'
+import executionDecisionReferenceTargets from '../../migrations/0232_execution_decision_reference_targets'
+import executionQualityBenchmarkNotional from '../../migrations/0231_execution_quality_benchmark_notional'
 import executionQualityAuditViews from '../../migrations/0230_execution_quality_audit_views'
 import intradayAlphaV2PaperSettlement from '../../migrations/0229_intraday_alpha_v2_paper_settlement'
 import intradayAlphaV3Admission from '../../migrations/0228_intraday_alpha_v3_admission'
@@ -231,6 +237,12 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
+  '235_alpha_baseline_regular_session': alphaBaselineRegularSession,
+  '236_intraday_alpha_v3_paper_settlement': intradayAlphaV3PaperSettlement,
+  '234_research_writer_role': researchWriterRole,
+  '233_research_experiments': researchExperiments,
+  '232_execution_decision_reference_targets': executionDecisionReferenceTargets,
+  '231_execution_quality_benchmark_notional': executionQualityBenchmarkNotional,
   '230_execution_quality_audit_views': executionQualityAuditViews,
   '229_intraday_alpha_v2_paper_settlement': intradayAlphaV2PaperSettlement,
   '228_intraday_alpha_v3_admission': intradayAlphaV3Admission,

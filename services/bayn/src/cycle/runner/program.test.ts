@@ -14,7 +14,10 @@ import { makeInitialCycle } from '../store/decisions'
 import { unusedEntryExpiresAt } from '../entry-admission'
 import { continuousMarketHours } from '../../market-hours'
 import { makeIntradayCycleDraft, selectIntradayExecutionSession } from './calendar-decisions'
-import { CycleDecisionBuildError, type CycleRunContext } from './model'
+import { CycleDecisionBuildError, type CycleRunContext, type EntryWindowReadiness } from './model'
+import { loadPureEtfPolicy } from '../../strategy'
+import { CandidateObservationStore } from '../../observe-composition/candidate-observation'
+import { nextEntryWindowReadiness } from '../../observe-composition/entry-window'
 import { discoverAutonomousCyclePass } from './program'
 import { currentUtcInstant } from '../../time'
 import { retainAutonomousCyclePassObservation } from './pass-decisions'
@@ -22,6 +25,11 @@ import { RetainedAutonomousCyclePassObservationSchema } from './pass-observation
 import { DecisionReadinessReason } from './readiness'
 
 const forbidden = () => Effect.die(new Error('unexpected discovery side effect'))
+const consumedWindow = (availableAt: string): EntryWindowReadiness => ({
+  reason: DecisionReadinessReason.SignalWindowObserved,
+  message: 'The current entry window is already consumed',
+  availableAt,
+})
 const policy = Result.getOrThrow(
   makeCycleExecutionPolicy({
     schemaVersion: 'bayn.autonomous-cycle-execution-policy.v3',
@@ -48,7 +56,7 @@ const context: CycleRunContext = {
   accountId: 'sandbox-recovery-account',
   authorityGenerationHash: '4'.repeat(64),
   executionPolicy: policy,
-  nextEntryWindowDueAt: () => Effect.succeed(Option.none()),
+  nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
   buildDecision: forbidden,
   buildDecisionEvidence: forbidden,
 }
@@ -144,6 +152,53 @@ const fixture = (
 }
 
 describe('unbound pre-submission cycle recovery', () => {
+  test('keeps an expired Pure ETF lease terminal through 28 early wakes and admits at the checkpoint', async () => {
+    const prior = blockedCycle(7, {
+      createdAt: '2026-09-18T14:00:03.000Z',
+      updatedAt: '2026-09-18T14:01:03.000Z',
+      terminalAt: '2026-09-18T14:01:03.000Z',
+      terminalReason: CycleTerminalReason.UnusedEntryExpired,
+    })
+    const alpha = Result.getOrThrow(loadPureEtfPolicy())
+    const candidate: CycleRunContext = {
+      ...context,
+      nextEntryWindowReadiness: (cycleId, window) =>
+        nextEntryWindowReadiness(cycleId, alpha.sharedProtocol, window, alpha).pipe(
+          Effect.provideService(CandidateObservationStore, {
+            record: forbidden,
+            latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          }),
+          Effect.mapError(
+            (cause) => new CycleDecisionBuildError({ failure: 'contract', message: cause.message, cause }),
+          ),
+        ),
+    }
+    const f = fixture(prior)
+    for (let minute = 2; minute < 30; minute += 1) {
+      const deferred = await f.run(candidate, `2026-09-18T14:${String(minute).padStart(2, '0')}:03.000Z`)
+      expect(deferred).toMatchObject({
+        outcome: 'ALREADY_TERMINAL',
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate, availableAt: '2026-09-18T14:30:02.000Z' },
+      })
+      const retained = retainAutonomousCyclePassObservation({
+        outcome: 'SUCCEEDED',
+        result: deferred,
+        observedAt: deferred.observedAt,
+      })
+      expect(Schema.decodeUnknownSync(RetainedAutonomousCyclePassObservationSchema)(retained)).toMatchObject({
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+      })
+    }
+    expect(f.acquisitions()).toBe(0)
+    expect(f.cycles.get(prior.identity.cycleId)).toEqual(prior)
+    expect(unusedEntryExpiresAt(prior)).toBe(Date.parse('2026-09-18T14:01:03.000Z'))
+    const acquired = await f.run(candidate, '2026-09-18T14:30:02.000Z')
+    expect(acquired.outcome).toBe('ACQUIRED')
+    if (acquired.outcome !== 'ACQUIRED') throw new Error('checkpoint did not admit its successor')
+    expect(f.acquisitions()).toBe(1)
+    expect(unusedEntryExpiresAt(acquired.receipt.cycle)).toBe(Date.parse('2026-09-18T14:31:02.000Z'))
+  })
+
   test('defers an expired successor until its next unconsumed source window without spending the new lease', async () => {
     const prior = blockedCycle(7, {
       createdAt: '2026-09-18T14:43:11.612Z',
@@ -155,10 +210,10 @@ describe('unbound pre-submission cycle recovery', () => {
     const reads: string[] = []
     const candidate = {
       ...context,
-      nextEntryWindowDueAt: (cycleId: string) =>
+      nextEntryWindowReadiness: (cycleId: string) =>
         Effect.sync(() => {
           reads.push(cycleId)
-          return Option.some(dueAt)
+          return Option.some(consumedWindow(dueAt))
         }),
     }
     const f = fixture(prior)
@@ -188,10 +243,10 @@ describe('unbound pre-submission cycle recovery', () => {
       const f = fixture()
       const result = await f.run({
         ...context,
-        nextEntryWindowDueAt: () =>
+        nextEntryWindowReadiness: () =>
           Effect.sync(() => {
             reads += 1
-            return Option.fromUndefinedOr(dueAt)
+            return Option.map(Option.fromUndefinedOr(dueAt), consumedWindow)
           }),
       })
       expect(result.outcome).toBe('ACQUIRED')
@@ -203,7 +258,7 @@ describe('unbound pre-submission cycle recovery', () => {
   test('does not defer or reset an already acquired lease', async () => {
     const prior = makeInitialCycle(Result.getOrThrow(makeIntradayCycleDraft(context, calendar, session)), rearmAt)
     const f = fixture(prior)
-    expect(await f.run({ ...context, nextEntryWindowDueAt: forbidden })).toMatchObject({
+    expect(await f.run({ ...context, nextEntryWindowReadiness: forbidden })).toMatchObject({
       outcome: 'ALREADY_ACQUIRED',
       cycle: prior,
     })
@@ -219,7 +274,7 @@ describe('unbound pre-submission cycle recovery', () => {
   ] as const)('does not inherit consumed windows from a completed cycle with changed %s', async (_name, candidate) => {
     const { terminalReason: _, ...prior } = blockedCycle()
     const f = fixture({ ...prior, state: CycleState.Completed })
-    expect((await f.run({ ...candidate, nextEntryWindowDueAt: forbidden })).outcome).toBe('ACQUIRED')
+    expect((await f.run({ ...candidate, nextEntryWindowReadiness: forbidden })).outcome).toBe('ACQUIRED')
     expect(f.acquisitions()).toBe(1)
   })
 
@@ -229,7 +284,7 @@ describe('unbound pre-submission cycle recovery', () => {
       { ...prior, state: CycleState.Completed },
       withProviderSessions({ ...calendar, sessions: [{ ...session, closeAt: '2026-09-18T19:00:00.000Z' }] }),
     )
-    expect((await f.run({ ...context, nextEntryWindowDueAt: forbidden })).outcome).toBe('ACQUIRED')
+    expect((await f.run({ ...context, nextEntryWindowReadiness: forbidden })).outcome).toBe('ACQUIRED')
     expect(f.acquisitions()).toBe(1)
   })
 
@@ -243,7 +298,10 @@ describe('unbound pre-submission cycle recovery', () => {
         terminalReason: CycleTerminalReason.UnusedEntryExpired,
       })
       const f = fixture(prior)
-      const candidate = { ...context, nextEntryWindowDueAt: () => Effect.succeed(Option.some(dueAt)) }
+      const candidate = {
+        ...context,
+        nextEntryWindowReadiness: () => Effect.succeed(Option.some(consumedWindow(dueAt))),
+      }
       expect(await f.run(candidate, '2026-09-18T19:54:13.236Z')).toMatchObject({
         outcome: 'ALREADY_TERMINAL',
         readiness: { availableAt: dueAt },
@@ -259,7 +317,7 @@ describe('unbound pre-submission cycle recovery', () => {
     const failure = await f
       .run({
         ...context,
-        nextEntryWindowDueAt: () =>
+        nextEntryWindowReadiness: () =>
           Effect.fail(new CycleDecisionBuildError({ failure: 'store', message: 'entry consumption read failed' })),
       })
       .catch((cause: unknown) => cause)

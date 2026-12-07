@@ -1,6 +1,7 @@
 import { beginRecordedJevBatch } from '../jev/batch-admission.test-support'
 import { defaultJevProtocolDocument } from '../jev/protocol'
-import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeExecutionRiskPolicy, resolveExecutionRiskPolicy } from '../execution/risk-policy'
+import { BrokerEnvironment } from '../broker/identity'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
 import { registeredReplayInferenceTariff } from './inference-costs'
 import { jevInstructions } from '../jev/instructions'
@@ -8,7 +9,7 @@ import { replayTestInstruments } from '../testing/replay-instruments'
 import { cryptoMarketProfile, currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { ReconciliationStatus } from '../execution/contracts'
 import { expect, test } from 'bun:test'
-import { Effect, FileSystem, Layer, Result, Schema } from 'effect'
+import { Effect, FileSystem, Layer, Result, Schema, Stream } from 'effect'
 import { NodeServices } from '@effect/platform-node'
 import { TestClock } from 'effect/testing'
 import { JevProtocolSchema } from '../jev/protocol'
@@ -48,6 +49,9 @@ import { nativeReplayPolicyIdentity } from './native-policy'
 import { loadSharedJevProtocol, isIntradayAlphaRuntime } from '../strategy'
 import { alphaReplayBaselineFixture } from './alpha-replay.test-support'
 import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.test-support'
+import { readEquityExecutionTape } from './equity-execution-tape'
+import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
+import { alpacaRestArrivalNormalization, alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
 const fixture = () => {
   const source = currentJevReplayFixture()
   const { verification: _verification, ...build } = config.build
@@ -114,6 +118,84 @@ const fixture = () => {
     },
   }
 }
+
+test('original arrival replay binds the historical policy and carries its inherited equity peak', () => {
+  const input = fixture()
+  const protocol = Result.getOrThrow(loadSharedJevProtocol())
+  const accountId = 'historical-paper-account'
+  const policy = {
+    ...Result.getOrThrow(makeExecutionRiskPolicy(accountId, protocol.universe, BrokerEnvironment.Sandbox)),
+    schemaVersion: 'bayn.execution-risk-policy.v5' as const,
+    maxDailyTradedNotionalMicros: null,
+    maxGrossExposureMicros: '100000000000',
+  }
+  const retainedOpeningRisk = {
+    accountId,
+    policyHash: testHash(policy),
+    evidenceSha256: 'e'.repeat(64),
+    observedAt: '2026-09-04T13:29:59.999Z',
+    dayStartEquityMicros: input.openingCashMicros,
+    peakEquityMicros: '107000000000',
+    dailyTradedNotionalMicros: '0',
+  }
+  const source = {
+    ...input.source,
+    transport: 'original-capture',
+    nativeVisiblePartitions: input.source.positions.map(({ topic, partition }) => ({ topic, partition })),
+    deliveryModel: {
+      schemaVersion: 'bayn.original-capture-arrivals.v1',
+      description: 'Frozen fixture',
+      tieBreak: 'availability-receipt-sequence',
+      captureId: '1'.repeat(64),
+      consumerEpoch: 'fixture-epoch',
+      exportManifestHash: '2'.repeat(64),
+      intervalReceiptHash: '3'.repeat(64),
+      finalConsumerSequence: input.source.recordCount,
+    },
+  }
+  const receiptText = JSON.stringify({
+    schemaVersion: 'bayn.original-capture-replay-receipt.v2',
+    recordedAt: new Date(source.coverageEndMs).toISOString(),
+    origin: source.origin,
+    coverageStartMs: source.coverageStartMs,
+    coverageEndMs: source.coverageEndMs,
+    marketSources: source.marketSources,
+    positions: source.positions,
+    nativeVisiblePartitions: source.nativeVisiblePartitions,
+    deliveryModel: source.deliveryModel,
+    sourceDataSha256: source.dataSha256,
+  })
+  const receipt = Result.getOrThrow(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
+  const bound = Result.getOrThrow(prepareWithCapture({ ...input, source, retainedOpeningRisk }, receipt))
+  expect(bound.openingRisk).toEqual({
+    riskPolicyHash: testHash({ ...policy, accountId: bound.identity.accountId }),
+    peakEquityMicros: retainedOpeningRisk.peakEquityMicros,
+  })
+  const rebound = Result.getOrThrow(
+    resolveExecutionRiskPolicy(
+      bound.identity.accountId,
+      protocol.universe,
+      BrokerEnvironment.Sandbox,
+      bound.openingRisk?.riskPolicyHash,
+    ),
+  )
+  expect(rebound).toEqual({ ...policy, accountId: bound.identity.accountId })
+
+  for (const change of [
+    { observedAt: '2026-09-04T13:30:00.001Z' },
+    { dayStartEquityMicros: '1' },
+    { peakEquityMicros: '1' },
+    { dailyTradedNotionalMicros: '1' },
+    { policyHash: 'f'.repeat(64) },
+  ]) {
+    expect(
+      Result.isFailure(
+        prepareWithCapture({ ...input, source, retainedOpeningRisk: { ...retainedOpeningRisk, ...change } }, receipt),
+      ),
+    ).toBe(true)
+  }
+  expect(Result.isFailure(prepareBacktest({ ...input, retainedOpeningRisk }))).toBe(true)
+})
 test.each([JevResearchPolicy.Candidate, JevResearchPolicy.Incumbent])(
   'explicit %s alpha preparation selects the real engine and no provider capability',
   (policy) => {
@@ -930,6 +1012,80 @@ test('normalized asset attributes determine identity independent of response rep
 })
 
 const prepareBacktest = (input: unknown) => prepareWithCapture(input, retainedReplayCaptureFixture(fixture().source))
+
+test('REST replay binds the SIP execution tape to acquired equities without changing the strategy universe', async () => {
+  const base = fixture()
+  const acquiredSymbols = ['AAPL', 'AMZN']
+  const source = {
+    ...base.source,
+    transport: 'alpaca-rest' as const,
+    positions: base.source.positions.filter(({ partition }) => partition === 0),
+  }
+  const receiptText = JSON.stringify({
+    schemaVersion: alpacaRestReplayReceiptVersion,
+    recordedAt: new Date(source.coverageEndMs + 1).toISOString(),
+    origin: source.origin,
+    datasetId: testHash('a'),
+    acquiredSymbols,
+    unacquiredSymbols: source.marketSources.flatMap(({ symbols }) =>
+      symbols.filter((symbol) => !acquiredSymbols.includes(symbol)),
+    ),
+    rawChunkHashes: [testHash('b')],
+    featureReceiptHash: testHash('c'),
+    sourceDataSha256: source.dataSha256,
+    normalization: alpacaRestArrivalNormalization,
+    coordinates: 'virtual-topic-partition-zero-offset-order',
+    originalStreamAvailability: 'NOT_OBSERVED',
+    coverageStartMs: source.coverageStartMs,
+    coverageEndMs: source.coverageEndMs,
+    marketSources: source.marketSources,
+    positions: source.positions,
+  })
+  const receipt = Result.getOrThrow(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
+  const tape = (symbols: readonly string[]) =>
+    equityExecutionTapeFixture(
+      base.interval,
+      symbols.map((symbol) => ({
+        kind: 'quote',
+        at: base.interval.startAt,
+        symbol,
+        bid: 100,
+        ask: 100.01,
+        bidSize: 100,
+        askSize: 100,
+      })),
+    )
+  const sample = tape(acquiredSymbols)
+  const prepared = Result.getOrThrow(
+    prepareWithCapture({ ...base, source, equityExecutionTape: sample.reference }, receipt),
+  )
+  const scope = prepared.equityExecutionTapeScope
+  expect(scope.universeSymbolHash).toBe(equityMarketProfile.universeSymbolHash)
+  const decoded = await Effect.runPromise(readEquityExecutionTape(Stream.make(sample.bytes), sample.reference, scope))
+  expect(decoded.symbols).toEqual(acquiredSymbols)
+  expect(decoded.quoteAt('NVDA', prepared.openMs, null)).toBeUndefined()
+
+  for (const symbols of [['AAPL'], ['AAPL', 'AMZN', 'NVDA']]) {
+    const changed = tape(symbols)
+    expect(
+      Result.isFailure(
+        await Effect.runPromise(
+          Effect.result(readEquityExecutionTape(Stream.make(changed.bytes), changed.reference, scope)),
+        ),
+      ),
+    ).toBe(true)
+  }
+  const captured = Result.getOrThrow(prepareBacktest(base))
+  expect(
+    Result.isFailure(
+      await Effect.runPromise(
+        Effect.result(
+          readEquityExecutionTape(Stream.make(sample.bytes), sample.reference, captured.equityExecutionTapeScope),
+        ),
+      ),
+    ),
+  ).toBe(true)
+})
 
 test('one backtest advances continuously across weekends and normalizes its broker calendar', () => {
   const base = fixture()

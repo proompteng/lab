@@ -315,36 +315,26 @@ export const canonicalAccountingReceiptMaterial = (receipt: AccountingReceipt) =
 })
 
 const receiptMatches = (
-  transaction: AccountingTransaction,
-  receipt: AccountingReceipt | undefined,
-  plan: LedgerPlan,
+  { transaction, ledger: plan }: PreparedAccounting,
+  receipt: AccountingReceipt,
+  contentHash: string,
   config: AccountingLedgerIdentity,
-): Result.Result<boolean, ReconciliationAlgebraFailure> => {
-  if (receipt === undefined) return Result.succeed(false)
+): boolean => {
   const accountIds = plan.accounts.map((account) => account.id.toString())
   const transferIds = plan.transfers.map((transfer) => transfer.id.toString())
   const posted = plan.transfers.reduce((sum, transfer) => sum + transfer.amount, 0n).toString()
-  return Result.map(
-    Result.mapError(
-      canonicalHashV1Result(canonicalAccountingReceiptMaterial(receipt)),
-      (cause): ReconciliationAlgebraFailure => ({
-        _tag: 'ReceiptVerificationFailed',
-        brokerEventId: transaction.brokerEventId,
-        cause,
-      }),
-    ),
-    (contentHash) =>
-      receipt.brokerEventId === transaction.brokerEventId &&
-      receipt.intentId === transaction.intentId &&
-      receipt.tigerBeetleClusterId === config.tigerBeetle.clusterId.toString() &&
-      receipt.tigerBeetleLedger === config.tigerBeetle.ledger &&
-      receipt.debitMicros === posted &&
-      receipt.creditMicros === posted &&
-      receipt.accountIds.length === accountIds.length &&
-      receipt.accountIds.every((value, index) => value === accountIds[index]) &&
-      receipt.transferIds.length === transferIds.length &&
-      receipt.transferIds.every((value, index) => value === transferIds[index]) &&
-      contentHash === receipt.contentHash,
+  return (
+    receipt.brokerEventId === transaction.brokerEventId &&
+    receipt.intentId === transaction.intentId &&
+    receipt.tigerBeetleClusterId === config.tigerBeetle.clusterId.toString() &&
+    receipt.tigerBeetleLedger === config.tigerBeetle.ledger &&
+    receipt.debitMicros === posted &&
+    receipt.creditMicros === posted &&
+    receipt.accountIds.length === accountIds.length &&
+    receipt.accountIds.every((value, index) => value === accountIds[index]) &&
+    receipt.transferIds.length === transferIds.length &&
+    receipt.transferIds.every((value, index) => value === transferIds[index]) &&
+    contentHash === receipt.contentHash
   )
 }
 
@@ -441,29 +431,48 @@ export const makeAccountingHistoryVerifier = (ledger: number) => {
 
 export type AccountingHistoryVerifier = ReturnType<typeof makeAccountingHistoryVerifier>
 
-export const verifyAccountingReceipts = (
-  prepared: readonly PreparedAccounting[],
-  receipts: readonly AccountingReceipt[],
-  config: AccountingLedgerIdentity,
-): Result.Result<AccountingVerification, ReconciliationAlgebraFailure> =>
-  Result.gen(function* () {
-    const receiptBrokerEvents = new Set<string>()
-    for (const receipt of receipts) {
-      if (receiptBrokerEvents.has(receipt.brokerEventId)) {
-        return yield* fail({ _tag: 'DuplicateReceiptBrokerEvent', brokerEventId: receipt.brokerEventId })
+export const makeAccountingReceiptVerifier = (config: AccountingLedgerIdentity) => {
+  const hashes = new WeakMap<PreparedAccounting, { receipt: AccountingReceipt; contentHash: string }>()
+  return (
+    prepared: readonly PreparedAccounting[],
+    receipts: readonly AccountingReceipt[],
+  ): Result.Result<AccountingVerification, ReconciliationAlgebraFailure> =>
+    Result.gen(function* () {
+      const receiptsByEvent = new Map<string, AccountingReceipt>()
+      for (const receipt of receipts) {
+        if (receiptsByEvent.has(receipt.brokerEventId)) {
+          return yield* fail({ _tag: 'DuplicateReceiptBrokerEvent', brokerEventId: receipt.brokerEventId })
+        }
+        receiptsByEvent.set(receipt.brokerEventId, receipt)
       }
-      receiptBrokerEvents.add(receipt.brokerEventId)
-    }
-    const receiptsByEvent = new Map(receipts.map((receipt) => [receipt.brokerEventId, receipt]))
-    const exactReceipts = new Map<string, boolean>()
-    for (const { transaction, ledger: plan } of prepared) {
-      exactReceipts.set(
-        transaction.brokerEventId,
-        yield* receiptMatches(transaction, receiptsByEvent.get(transaction.brokerEventId), plan, config),
-      )
-    }
-    return { exactReceipts, plans: prepared.map(({ ledger }) => ledger) }
-  })
+      const exactReceipts = new Map<string, boolean>()
+      for (const accounting of prepared) {
+        const { brokerEventId } = accounting.transaction
+        const receipt = receiptsByEvent.get(brokerEventId)
+        if (receipt === undefined) {
+          exactReceipts.set(brokerEventId, false)
+          continue
+        }
+        const cached = hashes.get(accounting)
+        let contentHash: string
+        // Rehash changed receipt content and verify the ledger binding on every cut.
+        if (cached !== undefined && isDeepStrictEqual(receipt, cached.receipt)) {
+          contentHash = cached.contentHash
+        } else {
+          contentHash = yield* Result.mapError(
+            canonicalHashV1Result(canonicalAccountingReceiptMaterial(receipt)),
+            (cause): ReconciliationAlgebraFailure => ({ _tag: 'ReceiptVerificationFailed', brokerEventId, cause }),
+          )
+          hashes.set(accounting, {
+            receipt: { ...receipt, accountIds: [...receipt.accountIds], transferIds: [...receipt.transferIds] },
+            contentHash,
+          })
+        }
+        exactReceipts.set(brokerEventId, receiptMatches(accounting, receipt, contentHash, config))
+      }
+      return { exactReceipts, plans: prepared.map(({ ledger }) => ledger) }
+    })
+}
 
 export const compareOpeningCash = (input: {
   readonly accountId: string
