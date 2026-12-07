@@ -98,14 +98,15 @@ import { costAttributionRule } from './cost-attribution'
 import { validateProspectiveSystemRegistration } from './policy'
 import { replayExecutionAssumptions, ReplayExecutionReceiptSchema, sizingReplayImagePolicy } from './replay-execution'
 import { ReplayImagePlatform } from './replay-image-platform'
-import { assessSizingResearch as assess, type SizingPolicy } from './sizing-research'
+import { assessSizingResearch as assess, type SizingPolicy, type SizingReplayObserver } from './sizing-research'
 import { makeResearchStrategyBinding, ResearchStrategyEngine } from './strategy-binding'
 
 const { Candidate, Incumbent } = JevResearchPolicy
 const SizeOnly = 'SIZE_ONLY_JEV'
 const policies = [Candidate, Incumbent, SizeOnly] as const
 const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
-const assessSizingResearch = (...args: Parameters<typeof assess>) => Effect.runSync(Effect.result(assess(...args)))
+const assessSizingResearch = (...args: Parameters<typeof assess<never>>) =>
+  Effect.runSync(Effect.result(assess(...args)))
 
 const fixture = (
   executionTape?: ReturnType<typeof equityExecutionTapeFixture> & { tape: EquityExecutionTape },
@@ -1217,7 +1218,7 @@ test('standalone broker fills without native Jev decision authority fail closed,
   expect(standaloneCheckpoint.state.ledger.fills).toHaveLength(2)
 
   const registrationHash = hash(payload.registration)
-  const assessAsync = (...args: Parameters<typeof assess>) => Effect.runPromise(Effect.result(assess(...args)))
+  const assessAsync = (...args: Parameters<typeof assess<never>>) => Effect.runPromise(Effect.result(assess(...args)))
 
   // Counterexample 1: exact prior exploit (standalone submit fills with empty batches and decisions).
   const emptyBatchExploit = {
@@ -1453,7 +1454,7 @@ test('size-only qualification enforces native Jev order authority, equity tape p
   }
 
   const registrationHash = hash(payload.registration)
-  const assessAsync = (...args: Parameters<typeof assess>) => Effect.runPromise(Effect.result(assess(...args)))
+  const assessAsync = (...args: Parameters<typeof assess<never>>) => Effect.runPromise(Effect.result(assess(...args)))
 
   // Positive control: genuine producer-derived native Jev bracket fills pass with reproduced economics and authority counts.
   const positivePayload = withSizeOnly(legitimateCheckpoint)
@@ -2012,8 +2013,24 @@ test('trusted container execution attestation verifies embedded arm receipts and
     )
   }
 
+  const observe =
+    (receipts: typeof attested): SizingReplayObserver =>
+    (target) =>
+      Effect.sync(() => {
+        expect(target.registrationHash).toBe(registrationHash)
+        expect(target.sourceReceiptHash).toBe(payload.sourceReceiptHash)
+        expect(target.build).toEqual(payload.registration.policies[target.policy].build)
+        expect(target.entrySizingControl).toEqual(
+          target.policy === SizeOnly ? payload.registration.sizeOnlyEntrySizingControl : undefined,
+        )
+        const receipt = receipts.get(target.policy)
+        if (receipt === undefined) throw new Error('Test execution receipt is missing')
+        return receipt
+      })
   const attestedPayload = { ...payload, evidence: updatedEvidence }
-  const verified = Result.getOrThrow(assessSizingResearch(attestedPayload, registrationHash, artifacts, attested))
+  const verified = Result.getOrThrow(
+    assessSizingResearch(attestedPayload, registrationHash, artifacts, observe(attested)),
+  )
   expect(
     verified.policies.every((row) => row.executionAttestation.status === 'TRUSTED_CONTAINER_DAEMON_OBSERVATION'),
   ).toBe(true)
@@ -2021,8 +2038,14 @@ test('trusted container execution attestation verifies embedded arm receipts and
   // Tampering with passLogFileHash fails closed.
   const tampered = new Map(attested)
   tampered.set(SizeOnly, { ...attested.get(SizeOnly)!, passLogFileHash: hash('other-pass-log') })
-  expect(assessSizingResearch(attestedPayload, registrationHash, artifacts, tampered)).toMatchObject({
+  expect(assessSizingResearch(attestedPayload, registrationHash, artifacts, observe(tampered))).toMatchObject({
     failure: { message: expect.stringContaining('execution attestation differs from the registered arm') },
+  })
+
+  const secondDaemon = new Map(attested)
+  secondDaemon.set(SizeOnly, { ...attested.get(SizeOnly)!, daemonIdentityHash: hash('other-daemon') })
+  expect(assessSizingResearch(attestedPayload, registrationHash, artifacts, observe(secondDaemon))).toMatchObject({
+    failure: { message: expect.stringContaining('distinct containers from one trusted daemon') },
   })
 
   // Non-embedded build report cannot claim container attestation.
@@ -2051,7 +2074,7 @@ test('trusted container execution attestation verifies embedded arm receipts and
       },
       registrationHash,
       artifacts,
-      nonEmbeddedAttested,
+      observe(nonEmbeddedAttested),
     ),
   ).toMatchObject({
     failure: { message: expect.stringContaining('execution attestation differs from the registered arm') },
