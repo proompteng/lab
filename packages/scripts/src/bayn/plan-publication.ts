@@ -1,14 +1,140 @@
 import { appendFileSync } from 'node:fs'
-import { parseTargets, selectAffectedRange } from '../ci/affected-inputs'
+import { matchesPaths, parseTargets, selectAffectedRange } from '../ci/affected-inputs'
 
 const workflow = '.github/workflows/bayn-build-push.yml'
+const productApplicationSet = 'argocd/applicationsets/product.yaml'
 const pageSize = 100
+const generatorModifierKeys = new Set(['selector', 'template'])
+const listAllowedKeys = new Set(['elements', 'template'])
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
+const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0
 const isPositiveInteger = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 const isCommit = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-f0-9]{40}$/.test(value) && !/^0+$/.test(value)
+
+const canonical = (value: unknown): string =>
+  JSON.stringify(value, (_key, item: unknown) => {
+    if (typeof item === 'number' && !Number.isFinite(item)) {
+      throw new Error('Non-finite number in ApplicationSet snapshot')
+    }
+    return isRecord(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : item
+  })
+
+const normalizeRepoPath = (value: string): string =>
+  value
+    .trim()
+    .replace(/^\.\/+/, '')
+    .replace(/\/+$/, '')
+
+const isBaynApplicationElement = (element: Record<string, unknown>): boolean => {
+  if (element.name === 'bayn') return true
+  if (typeof element.path === 'string') {
+    const path = normalizeRepoPath(element.path)
+    if (path === 'argocd/applications/bayn' || path.startsWith('argocd/applications/bayn/')) return true
+  }
+  if (element.targetRevision === 'kargo/bayn') return true
+  if (isRecord(element.annotations)) {
+    const stage = element.annotations['kargo.akuity.io/authorized-stage']
+    if (typeof stage === 'string' && (stage === 'bayn-release:bayn' || stage.startsWith('bayn-release:'))) return true
+  }
+  return false
+}
+
+// Keep all shared ApplicationSet configuration and only Bayn's declaration; fail closed on any ambiguous shape.
+export const baynProductApplicationSetSnapshot = (raw: string): string | undefined => {
+  let parsed: unknown
+  try {
+    parsed = Bun.YAML.parse(raw)
+  } catch {
+    return undefined
+  }
+  if (!isRecord(parsed) || parsed.kind !== 'ApplicationSet' || !isNonEmptyString(parsed.apiVersion)) return undefined
+  if (!isRecord(parsed.spec) || !Array.isArray(parsed.spec.generators) || parsed.spec.generators.length !== 1)
+    return undefined
+
+  let appElementLists = 0
+
+  const projectGenerator = (generator: unknown): Record<string, unknown> | undefined => {
+    if (!isRecord(generator)) return undefined
+    const activeTypes = Object.keys(generator).filter((key) => !generatorModifierKeys.has(key))
+    if (activeTypes.length !== 1) return undefined
+    const [kind] = activeTypes
+
+    if (kind === 'matrix') {
+      const matrix = generator.matrix
+      if (!isRecord(matrix) || !Array.isArray(matrix.generators) || matrix.generators.length === 0) return undefined
+      const projected: Record<string, unknown>[] = []
+      for (const child of matrix.generators) {
+        const next = projectGenerator(child)
+        if (!next) return undefined
+        projected.push(next)
+      }
+      return { ...generator, matrix: { ...matrix, generators: projected } }
+    }
+
+    if (kind === 'list') {
+      const list = generator.list
+      if (
+        !isRecord(list) ||
+        Object.keys(list).some((key) => !listAllowedKeys.has(key)) ||
+        !Array.isArray(list.elements) ||
+        !list.elements.every(isRecord)
+      )
+        return undefined
+      const looksLikeApplications = list.elements.some(
+        (element) =>
+          typeof element.name === 'string' || typeof element.path === 'string' || isBaynApplicationElement(element),
+      )
+      if (!looksLikeApplications) return generator
+
+      if (!list.elements.every((element) => isNonEmptyString(element.name) && isNonEmptyString(element.path)))
+        return undefined
+      const baynElements = list.elements.filter(isBaynApplicationElement)
+      if (baynElements.length !== 1) return undefined
+      appElementLists += 1
+      return { ...generator, list: { ...list, elements: baynElements } }
+    }
+
+    return undefined
+  }
+
+  const generators: Record<string, unknown>[] = []
+  for (const generator of parsed.spec.generators) {
+    const projected = projectGenerator(generator)
+    if (!projected) return undefined
+    generators.push(projected)
+  }
+  if (appElementLists !== 1) return undefined
+
+  try {
+    return canonical({ ...parsed, spec: { ...parsed.spec, generators } })
+  } catch {
+    return undefined
+  }
+}
+
+export type ProductApplicationSetDecision = 'unchanged' | 'changed' | 'indeterminate'
+
+export const evaluateProductApplicationSetChange = (
+  baseRaw: string | undefined,
+  headRaw: string | undefined,
+): ProductApplicationSetDecision => {
+  if (baseRaw === undefined || headRaw === undefined) return 'indeterminate'
+  const baseSnapshot = baynProductApplicationSetSnapshot(baseRaw)
+  const headSnapshot = baynProductApplicationSetSnapshot(headRaw)
+  if (baseSnapshot === undefined || headSnapshot === undefined) return 'indeterminate'
+  return baseSnapshot === headSnapshot ? 'unchanged' : 'changed'
+}
+
+const readGitFile = (revision: string, path: string): string | undefined => {
+  const result = Bun.spawnSync(['git', 'show', `${revision}:${path}`])
+  if (result.exitCode !== 0) return undefined
+  return result.stdout.toString()
+}
 
 const apiRows = (endpoint: string, query: string): Record<string, unknown>[] => {
   const result = Bun.spawnSync(['gh', 'api', endpoint, '--jq', query])
@@ -68,7 +194,35 @@ const planPublication = (env: NodeJS.ProcessEnv): boolean => {
       console.log(`Verified Bayn publication base: ${source} (run ${id}, attempt ${attempt})`)
       if (ancestor === head) return false // Already published or superseded by a published descendant.
       const targets = parseTargets("image: ['', 'services/bayn']", '', workflow, 'push')
-      return selectAffectedRange('push', source, head, targets, true).affected.image === true
+      const imageTarget = targets.image
+      if (!imageTarget) throw new Error('Missing Bayn publication target')
+      const watchesProductApplicationSet = matchesPaths(productApplicationSet, imageTarget.paths)
+      const nonApplicationSetTargets = watchesProductApplicationSet
+        ? {
+            image: {
+              ...imageTarget,
+              paths: [...imageTarget.paths, `!${productApplicationSet}`],
+            },
+          }
+        : targets
+      const { files, affected } = selectAffectedRange('push', source, head, nonApplicationSetTargets, true)
+      if (affected.image === true) return true
+      if (!watchesProductApplicationSet || !files.includes(productApplicationSet)) return false
+
+      const decision = evaluateProductApplicationSetChange(
+        readGitFile(source, productApplicationSet),
+        readGitFile(head, productApplicationSet),
+      )
+      if (decision === 'unchanged') {
+        console.log(`${productApplicationSet} changed outside Bayn scope; skipping cohort publication.`)
+        return false
+      }
+      if (decision === 'indeterminate') {
+        console.warn(
+          `::warning::Could not semantically compare ${productApplicationSet} for Bayn between ${source} and ${head}; building the full cohort.`,
+        )
+      }
+      return true
     }
     if (runs.length < pageSize) break
   }
@@ -78,8 +232,10 @@ const planPublication = (env: NodeJS.ProcessEnv): boolean => {
   return true
 }
 
-const output = process.env.GITHUB_OUTPUT
-if (!output) throw new Error('Bayn publication planning requires GITHUB_OUTPUT')
-const image = planPublication(process.env)
-console.log(`Bayn cohort affected: ${image}`)
-appendFileSync(output, `image=${image}\n`)
+if (import.meta.main) {
+  const output = process.env.GITHUB_OUTPUT
+  if (!output) throw new Error('Bayn publication planning requires GITHUB_OUTPUT')
+  const image = planPublication(process.env)
+  console.log(`Bayn cohort affected: ${image}`)
+  appendFileSync(output, `image=${image}\n`)
+}

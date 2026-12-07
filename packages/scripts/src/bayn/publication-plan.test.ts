@@ -5,12 +5,41 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
+import { matchesPaths } from '../ci/affected-inputs'
+import { baynProductApplicationSetSnapshot, evaluateProductApplicationSetChange } from './plan-publication'
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url))
 const workflowFile = '.github/workflows/bayn-build-push.yml'
 const workflowText = readFileSync(join(root, workflowFile), 'utf8')
 const workflow = Bun.YAML.parse(workflowText)
+const productApplicationSetFile = 'argocd/applicationsets/product.yaml'
+const currentProductApplicationSet = readFileSync(join(root, productApplicationSetFile), 'utf8')
 const api = 'repos/proompteng/lab/actions'
+
+// Exact element removed from argocd/applicationsets/product.yaml in PR #16944 (3ae9b88717).
+const historicalAgentsUltraElement = `              - name: agents-ultra
+                path: argocd/applications/agents-ultra
+                namespace: agents-ultra
+                annotations:
+                  argocd.argoproj.io/sync-wave: "6"
+                renderWithLovely: false
+                managedNamespaceMetadata:
+                  labels:
+                    # The standard lab runner mounts the node-local workspace cache.
+                    pod-security.kubernetes.io/enforce: privileged
+                    pod-security.kubernetes.io/audit: baseline
+                    pod-security.kubernetes.io/warn: baseline
+                automation: auto
+                enabled: "true"
+`
+
+const productApplicationSetWithAgentsUltra = (() => {
+  const anchor = '              - name: agents-ci\n'
+  if (!currentProductApplicationSet.includes(anchor)) {
+    throw new Error('Expected agents-ci anchor in argocd/applicationsets/product.yaml')
+  }
+  return currentProductApplicationSet.replace(anchor, `${historicalAgentsUltraElement}${anchor}`)
+})()
 
 const lockfile = (unrelatedVersion: string, baynIntegrity = 'bayn-client-integrity') =>
   JSON.stringify({
@@ -80,9 +109,13 @@ const fixtureAt = (directory: string) => {
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, text)
   }
-  const commit = (files: Record<string, string>) => {
-    for (const [path, content] of Object.entries(files)) write(join(checkout, path), content)
-    git('add', '.')
+  const commit = (files: Record<string, string | null>) => {
+    for (const [path, content] of Object.entries(files)) {
+      const target = join(checkout, path)
+      if (content === null) rmSync(target, { force: true })
+      else write(target, content)
+    }
+    git('add', '-A')
     git(
       '-c',
       'user.name=Test',
@@ -209,4 +242,308 @@ test('missing history builds conservatively, but a failed history request is not
     history([])
     expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
   })
+})
+
+test('product.yaml retains the push wake-up trigger while skipping historical agents-ultra-only removal', () => {
+  expect(workflow.on.push.paths).toContain(productApplicationSetFile)
+  withRepository(({ commit, history, publisher, plan, git }) => {
+    const published = commit({
+      [productApplicationSetFile]: productApplicationSetWithAgentsUltra,
+      'argocd/applications/agents-ultra/kustomization.yaml': 'apiVersion: kustomize.config.k8s.io/v1beta1\n',
+    })
+    history([runHistory(10, published)])
+    publisher(10, published, 'success')
+
+    const retired = commit({
+      [productApplicationSetFile]: currentProductApplicationSet,
+      'argocd/applications/agents-ultra/kustomization.yaml': null,
+      'packages/scripts/src/shared/__tests__/enabled-apps.test.ts': 'updated test',
+    })
+    expect(git('diff', '--name-only', published, retired).split('\n')).toContain(productApplicationSetFile)
+    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+    // Explicit recovery still publishes even when only an unrelated ApplicationSet element changed.
+    expect(plan('workflow_dispatch')).toMatchObject({ status: 0, output: 'image=true\n' })
+  })
+})
+
+const mutateUnique = (source: string, target: string, replacement: string) => {
+  if (source.split(target).length !== 2) throw new Error(`Expected exactly one mutation target: ${target}`)
+  return source.replace(target, replacement)
+}
+
+test('product.yaml publishes on Bayn declaration, shared generator/template, or missing/ambiguous snapshot changes', () => {
+  const baynRelevantCases: Array<[string, string | null]> = [
+    [
+      'Bayn annotation mutation',
+      mutateUnique(
+        currentProductApplicationSet,
+        '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "7"\n',
+        '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "8"\n',
+      ),
+    ],
+    [
+      'Bayn managedNamespaceMetadata mutation',
+      mutateUnique(
+        currentProductApplicationSet,
+        '                    pod-security.kubernetes.io/warn: restricted\n                automation: auto\n                enabled: "true"\n              - name: torghut-options',
+        '                    pod-security.kubernetes.io/warn: baseline\n                automation: auto\n                enabled: "true"\n              - name: torghut-options',
+      ),
+    ],
+    [
+      'Bayn targetRevision mutation',
+      mutateUnique(currentProductApplicationSet, 'targetRevision: kargo/bayn', 'targetRevision: main'),
+    ],
+    [
+      'Bayn disabled mutation',
+      mutateUnique(
+        currentProductApplicationSet,
+        '                automation: auto\n                enabled: "true"\n              - name: torghut-options',
+        '                automation: auto\n                enabled: "false"\n              - name: torghut-options',
+      ),
+    ],
+    [
+      'shared cluster generator mutation',
+      mutateUnique(
+        currentProductApplicationSet,
+        'destinationServer: https://kubernetes.default.svc',
+        'destinationServer: https://kubernetes.default.svc.cluster.local',
+      ),
+    ],
+    [
+      'shared selector mutation',
+      mutateUnique(currentProductApplicationSet, 'values: ["false", "False", "0"]', 'values: ["false", "0"]'),
+    ],
+    [
+      'shared template mutation',
+      mutateUnique(currentProductApplicationSet, '- RespectIgnoreDifferences=true', '- RespectIgnoreDifferences=false'),
+    ],
+    ['shared templatePatch mutation', mutateUnique(currentProductApplicationSet, 'maxDuration: 3m', 'maxDuration: 5m')],
+    [
+      'shared preservedFields mutation',
+      mutateUnique(
+        currentProductApplicationSet,
+        '- storage.proompteng.ai/ceph-remount-owner',
+        '- storage.proompteng.ai/ceph-remount-owner\n      - example.proompteng.ai/extra',
+      ),
+    ],
+    ['deleted product.yaml snapshot', null],
+    ['malformed YAML snapshot', 'kind: [unclosed'],
+    ['multi-document ambiguous snapshot', `${currentProductApplicationSet}\n---\napiVersion: v1\nkind: ConfigMap\n`],
+  ]
+
+  for (const [label, mutated] of baynRelevantCases) {
+    withRepository(({ commit, history, publisher, plan }) => {
+      const published = commit({ [productApplicationSetFile]: currentProductApplicationSet })
+      history([runHistory(10, published)])
+      publisher(10, published, 'success')
+      commit({ [productApplicationSetFile]: mutated })
+      expect(plan(), label).toMatchObject({ status: 0, output: 'image=true\n' })
+    })
+  }
+
+  // Missing base snapshot (product.yaml added after last verified cohort) also builds conservatively.
+  withRepository(({ initial, commit, history, publisher, plan }) => {
+    history([runHistory(1, initial)])
+    publisher(1, initial, 'success')
+    commit({ [productApplicationSetFile]: currentProductApplicationSet })
+    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+  })
+})
+
+test('unrelated product.yaml change coalesced with a true Bayn input still publishes from the last verified cohort', () => {
+  withRepository(({ commit, history, publisher, plan, git }) => {
+    const published = commit({ [productApplicationSetFile]: productApplicationSetWithAgentsUltra })
+    const runtimeChange = commit({ 'services/bayn/src/runtime.ts': 'new runtime' })
+    const skippedUnrelated = commit({ 'bun.lock': lockfile('2.0.0') })
+    const appsetOnly = commit({ [productApplicationSetFile]: currentProductApplicationSet })
+    expect(git('diff', '--name-only', skippedUnrelated, appsetOnly)).toBe(productApplicationSetFile)
+
+    history([runHistory(3, skippedUnrelated), runHistory(2, runtimeChange, 'cancelled'), runHistory(1, published)])
+    publisher(3, skippedUnrelated, 'skipped')
+    publisher(1, published, 'success')
+    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+
+    // Once that coalesced revision publishes, a subsequent unrelated edit skips and a stale head stays skipped.
+    history([runHistory(4, appsetOnly), runHistory(3, skippedUnrelated), runHistory(1, published)])
+    publisher(4, appsetOnly, 'success')
+    const anotherUnrelated = commit({
+      [productApplicationSetFile]: currentProductApplicationSet.replace(
+        '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n                automation: auto\n                enabled: "true"\n',
+        '',
+      ),
+    })
+    expect(git('diff', '--name-only', appsetOnly, anotherUnrelated)).toBe(productApplicationSetFile)
+    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+    git('checkout', '--detach', runtimeChange)
+    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+  })
+})
+
+test('coalesced Bayn manifest, Bayn dependency, or earlier Bayn product.yaml mutations still publish alongside unrelated product.yaml edits', () => {
+  // Same-commit non-ApplicationSet Bayn manifest + unrelated product.yaml edit.
+  withRepository(({ commit, history, publisher, plan }) => {
+    const published = commit({ [productApplicationSetFile]: productApplicationSetWithAgentsUltra })
+    history([runHistory(1, published)])
+    publisher(1, published, 'success')
+    commit({
+      [productApplicationSetFile]: currentProductApplicationSet,
+      'argocd/applications/bayn/configmap.yaml': 'apiVersion: v1\nkind: ConfigMap\n',
+    })
+    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+  })
+
+  // Same-commit Bayn lockfile dependency change + unrelated product.yaml edit.
+  withRepository(({ commit, history, publisher, plan }) => {
+    const published = commit({ [productApplicationSetFile]: productApplicationSetWithAgentsUltra })
+    history([runHistory(1, published)])
+    publisher(1, published, 'success')
+    commit({
+      [productApplicationSetFile]: currentProductApplicationSet,
+      'bun.lock': lockfile('1.0.0', 'changed-bayn-client-integrity'),
+    })
+    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+  })
+
+  // Unreleased Bayn mutation in product.yaml followed by an unrelated product.yaml edit.
+  withRepository(({ commit, history, publisher, plan }) => {
+    const published = commit({ [productApplicationSetFile]: productApplicationSetWithAgentsUltra })
+    const baynEdit = commit({
+      [productApplicationSetFile]: mutateUnique(
+        productApplicationSetWithAgentsUltra,
+        '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "7"\n',
+        '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "8"\n',
+      ),
+    })
+    const laterUnrelated = commit({
+      [productApplicationSetFile]: mutateUnique(
+        currentProductApplicationSet,
+        '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "7"\n',
+        '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "8"\n',
+      ),
+    })
+    expect(baynEdit).not.toBe(laterUnrelated)
+    history([runHistory(2, baynEdit, 'cancelled'), runHistory(1, published)])
+    publisher(1, published, 'success')
+    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+  })
+})
+
+test('Bayn product.yaml semantic projection skips unrelated app edits and fails closed on ambiguous snapshots', () => {
+  expect(baynProductApplicationSetSnapshot(currentProductApplicationSet)).toBeDefined()
+  expect(evaluateProductApplicationSetChange(productApplicationSetWithAgentsUltra, currentProductApplicationSet)).toBe(
+    'unchanged',
+  )
+
+  // Editing another app (including independent bayn-valkey) or comments only does not change Bayn's projection.
+  const unrelatedEdit = currentProductApplicationSet
+    .replace(
+      '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
+      '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "5"\n',
+    )
+    .replace('apiVersion: argoproj.io/v1alpha1', '# comment only\napiVersion: argoproj.io/v1alpha1')
+  expect(evaluateProductApplicationSetChange(currentProductApplicationSet, unrelatedEdit)).toBe('unchanged')
+
+  // Renaming Bayn while retaining its path still counts as a Bayn change.
+  const renamedBayn = currentProductApplicationSet.replace(
+    '              - name: bayn\n                path: argocd/applications/bayn\n',
+    '              - name: bayn-v2\n                path: argocd/applications/bayn\n',
+  )
+  expect(evaluateProductApplicationSetChange(currentProductApplicationSet, renamedBayn)).toBe('changed')
+
+  // YAML anchor changes outside Bayn that Bayn references through aliases are detected.
+  const anchoredBase = `apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: product
+spec:
+  generators:
+    - matrix:
+        generators:
+          - list:
+              elements:
+                - cluster: in-cluster
+                  suffix: ""
+          - list:
+              elements:
+                - name: other
+                  path: argocd/applications/other
+                  annotations: &shared_ann
+                    argocd.argoproj.io/sync-wave: "7"
+                - name: bayn
+                  path: argocd/applications/bayn
+                  annotations:
+                    <<: *shared_ann
+`
+  const anchoredChanged = anchoredBase.replace('sync-wave: "7"', 'sync-wave: "8"')
+  expect(evaluateProductApplicationSetChange(anchoredBase, anchoredChanged)).toBe('changed')
+
+  // Missing, malformed, multi-document, duplicate-Bayn, or unsupported generator snapshots fail closed.
+  const duplicateBaynByPath = currentProductApplicationSet.replace(
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n',
+    '              - name: bayn-shadow\n                path: ./argocd/applications/bayn/\n',
+  )
+  const duplicateBaynByStage = currentProductApplicationSet.replace(
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n',
+  )
+  const missingBayn = currentProductApplicationSet.replace(
+    /              - name: bayn\n[\s\S]*?(?=              - name: torghut-options\n)/,
+    '',
+  )
+  const malformedAppElement = currentProductApplicationSet.replace(
+    '              - name: agents-ci\n                path: argocd/applications/agents-ci\n',
+    '              - name: agents-ci\n',
+  )
+  const unsupportedGenerator = `apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: product
+spec:
+  generators:
+    - merge:
+        mergeKeys: [name]
+        generators:
+          - list:
+              elements:
+                - name: bayn
+                  path: argocd/applications/bayn
+`
+  const elementsYamlGenerator = `apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: product
+spec:
+  generators:
+    - list:
+        elementsYaml: |
+          - name: bayn
+            path: argocd/applications/bayn
+`
+  const twoTopLevelGenerators = `${anchoredBase}    - list:
+        elements:
+          - cluster: extra
+`
+
+  expect(evaluateProductApplicationSetChange(undefined, currentProductApplicationSet)).toBe('indeterminate')
+  expect(evaluateProductApplicationSetChange(currentProductApplicationSet, undefined)).toBe('indeterminate')
+  for (const snapshot of [
+    '',
+    'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: product\n',
+    `${currentProductApplicationSet}\n---\nkind: ConfigMap\n`,
+    duplicateBaynByPath,
+    duplicateBaynByStage,
+    missingBayn,
+    malformedAppElement,
+    unsupportedGenerator,
+    elementsYamlGenerator,
+    twoTopLevelGenerators,
+  ]) {
+    expect(baynProductApplicationSetSnapshot(snapshot)).toBeUndefined()
+    expect(evaluateProductApplicationSetChange(currentProductApplicationSet, snapshot)).toBe('indeterminate')
+  }
+})
+
+test('Bayn publication planner files do not trigger bayn-build-push on merge', () => {
+  expect(matchesPaths('packages/scripts/src/bayn/plan-publication.ts', workflow.on.push.paths)).toBe(false)
+  expect(matchesPaths('packages/scripts/src/bayn/publication-plan.test.ts', workflow.on.push.paths)).toBe(false)
 })
