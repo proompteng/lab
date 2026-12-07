@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Deferred, Effect, Fiber, Layer, Logger, ManagedRuntime, Redacted, References, Result, Schema } from 'effect'
-import type { Statement } from 'effect/sql/Statement'
+import { CurrentTransformer, type Statement } from 'effect/sql/Statement'
 import * as Reactivity from 'effect/reactivity/Reactivity'
 import {
   makeCycleDraft,
@@ -771,6 +771,12 @@ describePostgres('PostgreSQL intraday observability projection', () => {
         yield* seedSafetyState
         yield* seedPositionSnapshots([
           {
+            snapshotId: 'a'.repeat(64),
+            observedAt: '2026-08-28T14:31:59.000Z',
+            positionCount: 0,
+            trusted: false,
+          },
+          {
             snapshotId: 'c'.repeat(64),
             observedAt: '2026-08-28T14:32:01.000Z',
             positionCount: 1,
@@ -791,6 +797,10 @@ describePostgres('PostgreSQL intraday observability projection', () => {
       grossExposureMicros: null,
       netExposureMicros: null,
       unrealizedPnlMicros: null,
+    })
+    expect(projection.authority).toMatchObject({
+      maximum: Authority.Observe,
+      effective: Authority.Observe,
     })
   })
 
@@ -901,20 +911,14 @@ describePostgres('PostgreSQL intraday observability projection', () => {
         }
         expect(yield* sql`SELECT count(*)::integer AS count FROM position_snapshots`).toEqual([{ count: 60002 }])
         yield* sql`ANALYZE position_snapshots`
-        const lookups: Statement<Record<string, unknown>>[] = []
-        const monitored = new Proxy(sql, {
-          apply(target, receiver, argumentsList) {
-            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
-            if (typeof statement.compile === 'function' && statement.compile()[0].includes('WITH scoped_cycles AS'))
+        const lookups: Statement<unknown>[] = []
+        const projection = yield* (yield* CycleObservability).read(qualificationRunId, accountId).pipe(
+          Effect.provideService(CurrentTransformer, (statement) =>
+            Effect.sync(() => {
               lookups.push(statement)
-            return statement
-          },
-        })
-        const projection = yield* Effect.gen(function* () {
-          return yield* (yield* CycleObservability).read(qualificationRunId, accountId)
-        }).pipe(
-          Effect.provide(Layer.fresh(CycleObservabilityLive)),
-          Effect.provideService(PgClient.PgClient, monitored),
+              return statement
+            }),
+          ),
         )
         expect(projection.execution).toMatchObject({
           positionSnapshotObservedAt: '2026-08-27T16:40:00.000Z',
@@ -964,12 +968,14 @@ describePostgres('PostgreSQL intraday observability projection', () => {
         if (clockScan === undefined) throw new Error('PostgreSQL did not return the trusted clock regression scan')
         expect(Number(clockScan['Actual Loops'])).toBeGreaterThan(0)
         const clockVisitedRows = visitedRows(clockScan)
+        const clockBlocks = Number(clockScan['Shared Hit Blocks']) + Number(clockScan['Shared Read Blocks'])
         const totalVisitedRows = snapshotScans.reduce((sum, node) => sum + visitedRows(node), 0)
         yield* Effect.logInfo('Query-only snapshot fixture plan').pipe(
-          Effect.annotateLogs({ fixtureRows: 60002, clockVisitedRows, totalVisitedRows }),
+          Effect.annotateLogs({ fixtureRows: 60002, clockVisitedRows, clockBlocks, totalVisitedRows }),
         )
-        // The legacy maximum remains unbounded. Only the trusted clock-regression scan is optimized here.
+        // Count buffer work too: a bitmap can scan index pages without reporting heap rows.
         expect(clockVisitedRows).toBeLessThan(128)
+        expect(clockBlocks).toBeLessThan(128)
       }),
     )
   }, 30000)

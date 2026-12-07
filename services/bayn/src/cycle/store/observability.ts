@@ -644,6 +644,7 @@ const makeCycleObservability = Effect.gen(function* () {
               AND NOT snapshot.ingestion_order_trusted
           ),
           trusted_position_snapshot_clock_regressed AS (
+            -- Scalar bounds from the same snapshot let PostgreSQL use the account/time index.
             SELECT EXISTS (
               SELECT 1
               FROM position_snapshots AS previous
