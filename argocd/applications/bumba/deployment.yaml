@@ -74,7 +74,7 @@ spec:
             - name: TEMPORAL_TASK_QUEUE
               value: bumba
             - name: TEMPORAL_WORKER_BUILD_ID
-              value: bumba@65ba4325fd531b7d818bcb03ab0a95de59d1aebc
+              value: bumba@7dcd06d3e4035389574a4e36b7d1798f1a6d4cf3
             - name: TEMPORAL_WORKFLOW_CONCURRENCY
               value: "12"
             - name: TEMPORAL_ACTIVITY_CONCURRENCY
@@ -147,7 +147,7 @@ spec:
             - name: BUMBA_ATLAS_DEFAULT_REF
               value: main
             - name: BUMBA_ATLAS_PREPARE_CONCURRENCY
-              value: "1"
+              value: "2"
             - name: ATLAS_MAX_FILE_BYTES
               value: "2000000"
             - name: REPOSITORY
@@ -199,7 +199,7 @@ spec:
             - name: OPENAI_EMBEDDING_API_BASE_URL
               value: http://saigak.saigak.svc.cluster.local:11434/v1
             - name: OPENAI_EMBEDDING_BATCH_SIZE
-              value: "1"
+              value: "32"
             - name: OPENAI_EMBEDDING_KEEP_ALIVE
               value: 30m
             - name: OPENAI_EMBEDDING_TRUNCATE
