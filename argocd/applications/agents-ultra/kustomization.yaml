@@ -4,3 +4,4 @@ namespace: agents-ultra
 resources:
   - admission.yaml
   - agent.yaml
+  - migrate-session.yaml
