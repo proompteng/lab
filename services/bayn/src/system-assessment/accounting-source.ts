@@ -6,7 +6,7 @@ import type { AccountingTransaction } from '../accounting/schema'
 import { planAccountingReceipt } from '../db/execution-store/decisions'
 import type { AccountingReceipt } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
-import { verifyAccountingReceipts } from '../reconciliation/algebra'
+import { makeAccountingReceiptVerifier } from '../reconciliation/algebra'
 import { SystemAssessmentError } from './economics'
 
 export type RetainedAccountLedgerPrefix = {
@@ -80,12 +80,13 @@ export const verifyRetainedAccountLedgerPrefix = (input: RetainedAccountLedgerPr
       )
       if (Result.isFailure(plannedReceipt) || plannedReceipt.success.receiptId !== receipt.receiptId)
         return yield* mismatch(Result.isFailure(plannedReceipt) ? plannedReceipt.failure : undefined)
-      const verified = verifyAccountingReceipts([{ transaction: retained, ledger: ledger.success }], [receipt], {
+      const verify = makeAccountingReceiptVerifier({
         tigerBeetle: {
           clusterId: BigInt(receipt.tigerBeetleClusterId),
           ledger: receipt.tigerBeetleLedger,
         },
       })
+      const verified = verify([{ transaction: retained, ledger: ledger.success }], [receipt])
       if (Result.isFailure(verified) || verified.success.exactReceipts.get(retained.brokerEventId) !== true)
         return yield* mismatch(Result.isFailure(verified) ? verified.failure : undefined)
     }

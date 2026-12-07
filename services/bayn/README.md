@@ -2366,10 +2366,12 @@ no production registration, qualification or capital authority.
 The sole development contract is `bayn.control-study-input.v10`, with explicit `entry`, `management`,
 `turnoverPolicy`, `costObjective`, `riskEnvironment` and `openingPeakEquityMicros`. The optional `riskPolicy` pins
 approved native policy material; opening capture resolves the request's hash and binding carries that policy into replay.
-Preparation validates the native policy before rebinding only its account ID to the simulation account, so historical v4
-mandates retain their limits. Without an explicit policy, the risk environment selects the current native live or sandbox
-profile instead of silently defaulting to live limits for a PAPER comparison. It retains the deterministic
-controls, optional frozen residual-shock candidate and Ridge pair.
+Preparation validates the native policy before rebinding its account ID to the simulation account. With
+`backtest.retainedOpeningRisk`, the study uses that historical Paper policy and requires the opening peak and any
+explicit policy to match. When neither policy is pinned, `riskEnvironment` selects the current native profile.
+The study retains the deterministic controls, optional frozen residual-shock candidate and Ridge pair.
+The mechanical controls and Ridge training price executions from their bound market source and reject
+`backtest.equityExecutionTape`.
 Older development input versions are rejected. See [control portfolios](../../docs/bayn/control-portfolios.md).
 
 `entry: "JEV"` adds a native Jev entry portfolio beside deterministic controls and requires mechanical exits and
@@ -2451,6 +2453,13 @@ broker, account, portfolio, PostgreSQL database, and TigerBeetle ledger span the
 risk history, and unresolved orders carry across UTC reporting boundaries. The broker calendar still controls equity
 sessions and expiry. It does not close the crypto market. Separate experiments use separate run identities and fresh databases.
 
+For a historical Paper comparison, use the same `retainedOpeningRisk` in both replay inputs. Supply the historical
+`accountId`, `policyHash`, opening evidence SHA-256 as `evidenceSha256`, `observedAt`, `dayStartEquityMicros`,
+`peakEquityMicros`, and `dailyTradedNotionalMicros`. This input requires original arrivals, an exact regular-session
+open, day-start equity equal to opening cash, and zero prior daily turnover. The replay resolves the retained policy
+for its synthetic account and carries the historical peak through reconciliation and order risk. The evidence hash
+identifies the independently verified opening record. Keep that record with the source receipt outside Git.
+
 ```sh
 bun run --filter @proompteng/bayn build:research
 BAYN_BACKTEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_replay \
@@ -2512,6 +2521,8 @@ All fills, stop elections, and other outcomes retain their individual receipts. 
 availability at millisecond resolution. The CLI streams and verifies the complete tape before replay. It retains
 compact event and quote indexes in memory for execution and checkpoint verification. Broker liquidity and
 partial-fill assumptions remain part of the experiment. Registered latency assessments use their sealed source.
+If an equity stop becomes active without a verified SIP tape, the replay retains its modeled fills for diagnosis
+and marks its economics incomplete.
 
 The provider uses an independent live clock. Replay retains original provider requests, responses and timestamps
 in `inference-calls.ndjson` before advancing market and database time. Each call identifies its provider stage

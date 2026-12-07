@@ -14,6 +14,8 @@ spec:
       app.kubernetes.io/name: argocd-alloy
   template:
     metadata:
+      annotations:
+        observability.proompteng.ai/alloy-config-sha256: dac6163330f473d061c185790fd319703a271fcf86548d9c5a88c859dbde9142
       labels:
         app.kubernetes.io/name: argocd-alloy
         app.kubernetes.io/component: observability

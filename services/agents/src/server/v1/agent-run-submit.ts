@@ -129,6 +129,7 @@ export type AgentRunSubmissionConfig = {
   readonly concurrency: {
     readonly perNamespace: number
     readonly cluster: number
+    readonly uncappedNamespaces: ReadonlySet<string>
   }
   readonly queue: {
     readonly perNamespace: number
@@ -672,6 +673,7 @@ const evaluateAdmissionLimits = async (
   let queuedRepo = 0
 
   for (const result of results) {
+    const countsTowardConcurrency = !config.concurrency.uncappedNamespaces.has(result.namespace)
     const items = Array.isArray(result.list.items) ? (result.list.items as Record<string, unknown>[]) : []
     for (const run of items) {
       const phaseRaw = asString(readNested(run, ['status', 'phase'])) ?? 'Pending'
@@ -679,7 +681,7 @@ const evaluateAdmissionLimits = async (
       const isRunning = phase === RUNNING_PHASE
       const isQueued = QUEUED_PHASES.has(phase)
 
-      if (isRunning) runningCluster += 1
+      if (isRunning && countsTowardConcurrency) runningCluster += 1
       if (isQueued) queuedCluster += 1
 
       if (result.namespace === namespace) {
@@ -704,7 +706,8 @@ const evaluateAdmissionLimits = async (
     recordQueueDepth(queuedRepo, { scope: 'repo', repository: normalizedRepo, namespace })
   }
 
-  if (config.concurrency.perNamespace > 0 && runningNamespace >= config.concurrency.perNamespace) {
+  const checkConcurrency = !config.concurrency.uncappedNamespaces.has(namespace)
+  if (checkConcurrency && config.concurrency.perNamespace > 0 && runningNamespace >= config.concurrency.perNamespace) {
     return {
       ok: false,
       status: 429,
@@ -713,7 +716,12 @@ const evaluateAdmissionLimits = async (
     }
   }
 
-  if (includeCluster && config.concurrency.cluster > 0 && runningCluster >= config.concurrency.cluster) {
+  if (
+    checkConcurrency &&
+    includeCluster &&
+    config.concurrency.cluster > 0 &&
+    runningCluster >= config.concurrency.cluster
+  ) {
     return {
       ok: false,
       status: 429,

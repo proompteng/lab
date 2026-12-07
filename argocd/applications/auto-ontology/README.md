@@ -35,12 +35,23 @@ Flamingo serves `qwen38-flash-next-flamingo` with vLLM `--reasoning-parser qwen3
 
 The backend startup init containers also apply `non-reasoning-thinking.patch` onto `/app/auto_ontology/utils/llm_invoke.py` and mount the patched directory read-only at `/app/auto_ontology/utils`. It injects `"chat_template_kwargs": {"enable_thinking": false}` into `/chat/completions` POST payloads only for `get_non_reasoning_llm_client()` while leaving `get_llm_client()` untouched. Set `AUTO_ONTOLOGY_NON_REASONING_DISABLE_THINKING=false` to bypass this without removing the patch, or remove the patch once a dedicated non-reasoning model or upstream support is configured.
 
-## GlitchTip standby TLS
+## PostgreSQL standby TLS
 
-The backend and ingestion init containers patch the pinned PostgreSQL connection factory for the
-`glitchtip-pg-ro.glitchtip.svc.cluster.local` endpoint. The factory sets `verify-full` and uses the GlitchTip public CA
-at `/etc/glitchtip-ca/ca.crt`. A missing CA prevents that connection from opening. Remove the patch when the
-upstream connection configuration can set the SSL mode and root CA. See the [GlitchTip onboarding procedure](../../../docs/glitchtip/ontology/README.md).
+The backend and ingestion init containers patch the pinned PostgreSQL connection factory to use `verify-full`
+for `glitchtip-pg-ro.glitchtip.svc.cluster.local` and `jangar-db-ro.jangar.svc.cluster.local`, each with its own
+public CA. When CNPG rotates the Jangar CA, replace `jangar-db-ca.crt` with the public `ca.crt` from `jangar-db-ca`
+in the `jangar` namespace. Kustomize rolls both workloads when that ConfigMap changes. Remove the patch when the
+upstream connection configuration supports SSL mode and root CA. See the
+[GlitchTip onboarding procedure](../../../docs/glitchtip/ontology/README.md) and
+[Jangar onboarding procedure](../../../docs/jangar/ontology/README.md).
+
+## Jangar and Torghut reader credentials
+
+The catalog connection for each reader uses `mounted-audit-reader` in its password field. The connector resolves that
+marker only for the two exact database endpoints and reads the corresponding key from the mounted
+`audit-reader-passwords` Secret. Auto Ontology's catalog stores the marker. The backend and ingestion workers mount
+the passwords read-only, while database workloads get their own Secret. Torghut's ClickHouse Secret carries only the
+SHA-256 digest. Reseal the matching server and client keys together when rotating a reader.
 
 ## PostgreSQL commit durability
 
