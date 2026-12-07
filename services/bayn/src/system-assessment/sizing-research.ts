@@ -749,13 +749,9 @@ const verifyReplayOrderAuthority = (input: {
 
     const directions = executionPositionDirections(plans)
     const ownedInventory = new Map<string, bigint>()
-    const orderedFills = checkpoint.state.ledger.fills.toSorted(
-      (left, right) =>
-        left.observedAt.localeCompare(right.observedAt) ||
-        left.executionIndex - right.executionIndex ||
-        left.brokerOrderId.localeCompare(right.brokerOrderId),
-    )
-    for (const fill of orderedFills) {
+    const fills = checkpoint.state.ledger.fills
+    // The validated ledger preserves execution order within a shared timestamp.
+    for (const fill of fills) {
       const verified = verifiedOrdersById.get(fill.brokerOrderId)
       const fillSide = fill.side === AlpacaOrderSide.Buy ? OrderSide.Buy : OrderSide.Sell
       if (
@@ -781,7 +777,7 @@ const verifyReplayOrderAuthority = (input: {
       closingDecisionCount: closingDecisions.length,
       protectionIntentCount: report.protectionIntents.length,
       verifiedOrderCount: verifiedOrdersById.size,
-      verifiedFillCount: orderedFills.length,
+      verifiedFillCount: fills.length,
     }
   })
 

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { Effect, Fiber, Result, Schema, Stream } from 'effect'
 import { TestClock } from 'effect/testing'
 
-import { OrderStatus, TradeActivityType } from '../broker/alpaca/model'
+import { OrderSide as AlpacaOrderSide, OrderStatus, TradeActivityType } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
@@ -808,6 +808,7 @@ const buildNativeJevBracketExecution = async (
   profitTapeIndex: number,
   options: {
     readonly omitEntrySizingControl?: boolean
+    readonly entryContinuationTapeIndices?: readonly number[]
   } = {},
 ) => {
   const { selected, backtest, prepared, authorityGeneration, brokerConfig } = setup.reportConfig(policy)
@@ -1151,10 +1152,12 @@ const buildNativeJevBracketExecution = async (
       const pending = yield* broker.mutation.submit(submitIntent).pipe(Effect.forkChild({ startImmediately: true }))
       yield* TestClock.adjust(brokerConfig.assumptions.latencyMs)
       const submitReceipt = yield* Fiber.join(pending)
-      const profitEntry = tape.entry(profitTapeIndex)
-      if (profitEntry === undefined) throw new Error('Missing profit tape entry')
-      yield* TestClock.setTime(profitEntry.atMs)
-      yield* broker.observeEquityExecution(profitTapeIndex)
+      for (const index of [...(options.entryContinuationTapeIndices ?? []), profitTapeIndex]) {
+        const entry = tape.entry(index)
+        if (entry === undefined) throw new Error('Missing bracket execution tape entry')
+        yield* TestClock.setTime(entry.atMs)
+        yield* broker.observeEquityExecution(index)
+      }
       for (const window of prepared.reportingWindows) {
         yield* TestClock.setTime(Date.parse(window.closeAt))
         yield* broker.valuationAt(window.closeAt)
@@ -1382,6 +1385,85 @@ test('standalone broker fills without native Jev decision authority fail closed,
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
+}, 20000)
+
+test('size-only qualification preserves ledger order for a same-millisecond final partial and protective exit', async () => {
+  const { interval } = controlBindingFixture().plan.controlTemplate.backtest
+  const { universeId, universeSymbolHash, universe: symbols } = currentEquityMarketProfile
+  const sharedFillAt = '2026-09-04T14:30:02.600Z'
+  const executionTape = equityExecutionTapeFixture(interval, [
+    ...symbols.map((symbol) => ({
+      kind: 'quote' as const,
+      symbol,
+      at: interval.startAt,
+      bid: symbol === 'AAPL' ? 99 : 100,
+      ask: symbol === 'AAPL' ? 99.05 : 100.01,
+      bidSize: 1000,
+      askSize: 1000,
+    })),
+    {
+      kind: 'quote',
+      symbol: 'AAPL',
+      at: '2026-09-04T14:30:02.200Z',
+      bid: 101.95,
+      ask: 101.98,
+      bidSize: 1000,
+      askSize: 40,
+    },
+    {
+      kind: 'quote',
+      symbol: 'AAPL',
+      at: '2026-09-04T14:30:02.400Z',
+      bid: 101.95,
+      ask: 101.98,
+      bidSize: 1000,
+      askSize: 40,
+    },
+    { kind: 'quote', symbol: 'AAPL', at: sharedFillAt, bid: 101.95, ask: 101.98, bidSize: 1000, askSize: 1000 },
+    { kind: 'quote', symbol: 'AAPL', at: sharedFillAt, bid: 115, ask: 115.05, bidSize: 1000, askSize: 1000 },
+  ])
+  const tape = await Effect.runPromise(
+    readEquityExecutionTape(Stream.make(executionTape.bytes), executionTape.reference, {
+      universeId,
+      universeSymbolHash,
+      symbols,
+    }),
+  )
+  const setup = fixture({ ...executionTape, tape }, '5000000000', '09:30:01.000')
+  const { payload, artifacts, report, retainReport } = setup
+  const nativeEntryOptions = { entryContinuationTapeIndices: [symbols.length + 1, symbols.length + 2] }
+  const profitTapeIndex = symbols.length + 3
+  const buildArm = async (policy: SizingPolicy) => {
+    const native = await buildNativeJevBracketExecution(setup, policy, tape, profitTapeIndex, nativeEntryOptions)
+    const fills = native.checkpoint.state.ledger.fills
+    const lastEntry = fills.at(-2)
+    const exit = fills.at(-1)
+    expect(fills).toHaveLength(4)
+    expect(lastEntry?.observedAt).toBe(sharedFillAt)
+    expect(exit?.observedAt).toBe(sharedFillAt)
+    expect(lastEntry?.side).toBe(AlpacaOrderSide.Buy)
+    expect(exit?.side).toBe(AlpacaOrderSide.Sell)
+    expect(lastEntry?.executionIndex ?? 0).toBeGreaterThan(exit?.executionIndex ?? 0)
+    return {
+      reportFileHash: retainReport(
+        report(policy, native.checkpoint, {
+          batches: [native.batch],
+          inferenceCalls: native.inferenceCalls,
+          authorityGenerations: [native.authorityGeneration],
+          decisions: [native.decisionDocument],
+          mutations: native.mutations,
+          decisionAdmissions: native.decisionAdmissions,
+        }),
+      ),
+      costs: { ...payload.evidence[policy].costs, inferenceCalls: native.inferenceCalls },
+    }
+  }
+  const evidence = { ...payload.evidence, [Incumbent]: await buildArm(Incumbent), [SizeOnly]: await buildArm(SizeOnly) }
+  const result = Result.getOrThrow(
+    await Effect.runPromise(Effect.result(assess({ ...payload, evidence }, hash(payload.registration), artifacts))),
+  )
+  expect(result.policies.find((arm) => arm.policy === Incumbent)?.orderAuthority.verifiedFillCount).toBe(4)
+  expect(result.policies.find((arm) => arm.policy === SizeOnly)?.orderAuthority.verifiedFillCount).toBe(4)
 }, 20000)
 
 test('size-only qualification enforces native Jev order authority, equity tape provenance and adversarial rejection through the CLI', async () => {
