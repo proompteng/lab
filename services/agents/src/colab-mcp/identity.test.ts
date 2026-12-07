@@ -2,11 +2,18 @@ import { expect, it, vi } from 'vitest'
 
 import type { TokenReviewIdentity } from '../linear-mcp/identity'
 import { RESOURCE_MAP } from '../server/kube-types'
-import { createMcpRunIdentityVerifier } from '../server/mcp-run-identity'
+import { createMcpRunIdentityVerifier, resolveMcpRunnerBindings } from '../server/mcp-run-identity'
 import { COLAB_AUDIENCE, resolveColabGatewayConfig } from './config'
 
+const gateway = resolveColabGatewayConfig({
+  AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS: '{"private":{"external":"private-runner"}}',
+})
 const config = {
-  ...resolveColabGatewayConfig({ AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS: '{"private":{"external":"private-runner"}}' }),
+  runnerBindings: resolveMcpRunnerBindings(
+    gateway.namespace,
+    gateway.serviceAccountsByProvider,
+    gateway.additionalRunnerBindings,
+  ),
   audience: COLAB_AUDIENCE,
 }
 const fixture = (providerName: string, review: Partial<TokenReviewIdentity> = {}, namespace = 'agents') => {
