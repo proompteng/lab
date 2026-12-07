@@ -23,6 +23,7 @@ import {
 } from './failures'
 import { brokerReadBackoffUntil } from './poll-budget'
 import {
+  AssetReadPurpose,
   ResponseHeadersSchema,
   decodeAccount,
   decodeAccountConfiguration,
@@ -185,20 +186,22 @@ export const make = (connection: BrokerConnection) =>
       operation: BrokerReadOperation,
       url: URL,
       decoder: (input: unknown) => Result.Result<A, E>,
-      timeoutMs = connection.operationTimeoutMs,
+      {
+        timeoutMs = connection.operationTimeoutMs,
+        respectAssetQuota = false,
+      }: { readonly timeoutMs?: number; readonly respectAssetQuota?: boolean } = {},
     ): Effect.Effect<ReadResult<A> & { readonly diagnostic?: ReadDiagnostic }, BrokerReadError> => {
       // A shorter whole-read deadline owns cancellation; an equal attempt timer can race it into another retry.
       const bounded =
         timeoutMs > readAttemptTimeoutMs ? baseClient.pipe(HttpClient.timeout(readAttemptTimeoutMs)) : baseClient
-      const assetLookup = operation === 'asset-by-symbol'
       const client = bounded.pipe(
         HttpClient.retryTransient({
           times: connection.retryAttempts,
-          ...(assetLookup ? { schedule: assetReadRetrySchedule } : {}),
+          ...(respectAssetQuota ? { schedule: assetReadRetrySchedule } : {}),
         }),
       )
       return Effect.gen(function* () {
-        if (assetLookup) {
+        if (respectAssetQuota) {
           const notBefore = yield* Ref.get(assetReadNotBefore)
           if ((yield* Clock.currentTimeMillis) < notBefore)
             return yield* new BrokerReadError({
@@ -220,7 +223,7 @@ export const make = (connection: BrokerConnection) =>
           withObservedStage('bayn.alpaca.read.headers', { dependency: 'alpaca', operation, diagnosticOnly: true }),
           Effect.mapError((cause) => transportError(operation, cause, sensitiveValues)),
         )
-        if (assetLookup && response.status === 429) {
+        if (respectAssetQuota && response.status === 429) {
           const until = brokerReadBackoffUntil(response, yield* Clock.currentTimeMillis)
           yield* Ref.update(assetReadNotBefore, (current) => Math.max(current, until))
         }
@@ -404,12 +407,12 @@ export const make = (connection: BrokerConnection) =>
       ),
     )
 
-    const assetBySymbol = (symbol: string) =>
+    const assetBySymbol = (symbol: string, purpose: AssetReadPurpose) =>
       decodeInput('asset-by-symbol', decodeAssetSymbol, symbol, 'invalid Alpaca asset symbol').pipe(
         Effect.flatMap((decoded) =>
-          readResponse('asset-by-symbol', assetBySymbolUrl(connection, decoded), decodeAsset).pipe(
-            Effect.map((result) => ({ decoded, result })),
-          ),
+          readResponse('asset-by-symbol', assetBySymbolUrl(connection, decoded), decodeAsset, {
+            respectAssetQuota: purpose === AssetReadPurpose.EntryEligibility,
+          }).pipe(Effect.map((result) => ({ decoded, result }))),
         ),
         Effect.flatMap(({ decoded, result }) =>
           normalizeRead(
@@ -423,12 +426,9 @@ export const make = (connection: BrokerConnection) =>
     const marketCalendar = (query: MarketCalendarQuery) =>
       decodeInput('market-calendar', decodeMarketCalendarQuery, query, 'invalid Alpaca market calendar query').pipe(
         Effect.flatMap((decoded) =>
-          readResponse(
-            'market-calendar',
-            marketCalendarUrl(connection, decoded),
-            decodeMarketCalendar,
-            Math.min(connection.operationTimeoutMs, marketCalendarTimeoutMs),
-          ).pipe(Effect.map((result) => ({ decoded, result }))),
+          readResponse('market-calendar', marketCalendarUrl(connection, decoded), decodeMarketCalendar, {
+            timeoutMs: Math.min(connection.operationTimeoutMs, marketCalendarTimeoutMs),
+          }).pipe(Effect.map((result) => ({ decoded, result }))),
         ),
         Effect.flatMap(({ decoded, result }) =>
           normalizeRead('market-calendar', result.evidence, normalizeMarketCalendarResult(result.value, decoded)),

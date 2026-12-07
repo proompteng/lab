@@ -162,8 +162,8 @@ test('new native source obtains fresh eligibility before sampling its observatio
         accountConfiguration: Effect.sync(() => calls.push('configuration')).pipe(
           Effect.andThen(reads.accountConfiguration),
         ),
-        assetBySymbol: (symbol) =>
-          Effect.sync(() => calls.push(symbol)).pipe(Effect.andThen(reads.assetBySymbol(symbol))),
+        assetBySymbol: (symbol, purpose) =>
+          Effect.sync(() => calls.push(symbol)).pipe(Effect.andThen(reads.assetBySymbol(symbol, purpose))),
       }),
       Effect.provideService(JevBatchStore, {
         ...batches,

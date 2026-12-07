@@ -1,6 +1,12 @@
 import { Effect, Schema } from 'effect'
 
-import { BrokerRead, AccountStatus as BrokerAccountStatus, AssetClass, AssetStatus } from '../broker/alpaca/model'
+import {
+  BrokerRead,
+  AccountStatus as BrokerAccountStatus,
+  AssetClass,
+  AssetReadPurpose,
+  AssetStatus,
+} from '../broker/alpaca/model'
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
 
@@ -59,7 +65,13 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
       { account: fresh.account, configuration: fresh.accountConfiguration },
       { concurrency: 2 },
     )
-    const assets = yield* Effect.forEach(symbols, (symbol) => fresh.assetBySymbol(symbol), { concurrency: 4 })
+    const assets = yield* Effect.forEach(
+      symbols,
+      (symbol) => fresh.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility),
+      {
+        concurrency: 4,
+      },
+    )
     const accountHash = yield* Effect.fromResult(canonicalHashV1Result(common.account.value))
     return Object.fromEntries(
       yield* Effect.forEach(assets, (asset) =>

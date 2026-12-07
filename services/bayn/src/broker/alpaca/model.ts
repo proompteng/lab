@@ -380,6 +380,11 @@ export interface MarketCalendarQuery {
   readonly end: string
 }
 
+export enum AssetReadPurpose {
+  EntryEligibility = 'entry-eligibility',
+  ExecutionAuthorization = 'execution-authorization',
+}
+
 export interface AssetObservation {
   readonly schemaVersion: typeof assetObservationSchemaVersion
   readonly source: typeof assetObservationSource
@@ -503,7 +508,10 @@ export interface BrokerReadShape {
   readonly projection?: BrokerReadProjection
   readonly account: Effect.Effect<ReadResult<Account>, BrokerReadError>
   readonly accountConfiguration: Effect.Effect<ReadResult<AccountConfigurationObservation>, BrokerReadError>
-  readonly assetBySymbol: (symbol: string) => Effect.Effect<ReadResult<AssetObservation>, BrokerReadError>
+  readonly assetBySymbol: (
+    symbol: string,
+    purpose: AssetReadPurpose,
+  ) => Effect.Effect<ReadResult<AssetObservation>, BrokerReadError>
   readonly positions: Effect.Effect<ReadResult<readonly Position[]>, BrokerReadError>
   readonly orders: (query?: OrdersQuery) => Effect.Effect<ReadResult<readonly Order[]>, BrokerReadError>
   readonly orderById: (orderId: string) => Effect.Effect<ReadResult<Order>, BrokerReadError>

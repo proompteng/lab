@@ -11,6 +11,7 @@ import {
   AccountStatus,
   AssetClass,
   AssetExchange,
+  AssetReadPurpose,
   AssetStatus,
   BrokerRead,
   NonTradeActivityStatementSchema,
@@ -521,7 +522,9 @@ describe('Alpaca paper reads', () => {
       client,
       (read) =>
         Effect.gen(function* () {
-          const fiber = yield* read.assetBySymbol(requestedSymbol).pipe(Effect.forkChild)
+          const fiber = yield* read
+            .assetBySymbol(requestedSymbol, AssetReadPurpose.EntryEligibility)
+            .pipe(Effect.forkChild)
           yield* Effect.yieldNow
           yield* TestClock.adjust(2_000)
           releaseBody?.()
@@ -584,11 +587,15 @@ describe('Alpaca paper reads', () => {
     const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
 
     const first = await Effect.runPromise(
-      withClient(client, (read) => read.assetBySymbol('AAPL')).pipe(Effect.provide(TestClock.layer())),
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)).pipe(
+        Effect.provide(TestClock.layer()),
+      ),
     )
     response = { ...assetResponse, attributes: ['has_options', 'ipo'] }
     const second = await Effect.runPromise(
-      withClient(client, (read) => read.assetBySymbol('AAPL')).pipe(Effect.provide(TestClock.layer())),
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)).pipe(
+        Effect.provide(TestClock.layer()),
+      ),
     )
 
     expect(first.value.attributes).toEqual(['has_options', 'ipo'])
@@ -602,9 +609,13 @@ describe('Alpaca paper reads', () => {
     let response: unknown = withoutAttributes
     const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
 
-    const absent = await Effect.runPromise(withClient(client, (read) => read.assetBySymbol('AAPL')))
+    const absent = await Effect.runPromise(
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)),
+    )
     response = { ...assetResponse, attributes: null }
-    const nullAttributes = await Effect.runPromise(withClient(client, (read) => read.assetBySymbol('AAPL')))
+    const nullAttributes = await Effect.runPromise(
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)),
+    )
 
     expect(absent.value.attributes).toEqual([])
     expect(nullAttributes.value.attributes).toEqual([])
@@ -621,7 +632,9 @@ describe('Alpaca paper reads', () => {
     const response = { ...assetResponse, marginable: true, shortable: true, ...borrow }
     const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
 
-    const asset = await Effect.runPromise(withClient(client, (read) => read.assetBySymbol('AAPL')))
+    const asset = await Effect.runPromise(
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)),
+    )
 
     expect(asset.value.tradable).toBe(true)
     expect(asset.value.equityShort).toEqual(
@@ -637,7 +650,9 @@ describe('Alpaca paper reads', () => {
       return Effect.succeed(jsonResponse(request, response))
     })
     const readFailure = (symbol: string) =>
-      Effect.flip(withClient(client, (read) => read.assetBySymbol(symbol))).pipe(Effect.provide(TestClock.layer()))
+      Effect.flip(withClient(client, (read) => read.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility))).pipe(
+        Effect.provide(TestClock.layer()),
+      )
 
     const malformed = await Effect.runPromise(readFailure('AAPL'))
     expect(malformed).toMatchObject({
@@ -699,7 +714,10 @@ describe('Alpaca paper reads', () => {
     })
 
     const result = await Effect.runPromise(
-      withClient(client, (read) => read.assetBySymbol('AAPL'), { ...options, retryAttempts: 1 }),
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility), {
+        ...options,
+        retryAttempts: 1,
+      }),
     )
 
     expect(result.value.symbol).toBe('AAPL')
@@ -711,47 +729,53 @@ describe('Alpaca paper reads', () => {
     { limitHeaders: { 'x-ratelimit-reset': '3' }, resumeAt: 3_000 },
     { limitHeaders: { 'retry-after': '4', 'x-ratelimit-reset': '3' }, resumeAt: 4_000 },
     { limitHeaders: {}, resumeAt: 60_000 },
-  ])('honors the asset quota reset across lookups while allowing account reads', async ({ limitHeaders, resumeAt }) => {
-    let assetRequests = 0
-    const client = HttpClient.make((request, url) => {
-      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      assetRequests++
-      return Effect.succeed(
-        assetRequests === 1
-          ? jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
-              'content-type': 'application/json',
-              'x-request-id': 'req-123',
-              ...limitHeaders,
+  ])(
+    'defers eligibility reads until the asset quota resets while allowing execution reads',
+    async ({ limitHeaders, resumeAt }) => {
+      let assetRequests = 0
+      const client = HttpClient.make((request, url) => {
+        if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
+        assetRequests++
+        return Effect.succeed(
+          assetRequests === 1
+            ? jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+                'content-type': 'application/json',
+                'x-request-id': 'req-123',
+                ...limitHeaders,
+              })
+            : jsonResponse(request, { ...assetResponse, symbol: url.pathname.endsWith('MSFT') ? 'MSFT' : 'AAPL' }),
+        )
+      })
+
+      await Effect.runPromise(
+        withClient(client, (read) =>
+          Effect.gen(function* () {
+            const throttled = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+            expect(throttled).toMatchObject({ failure: { kind: BrokerReadErrorKind.RateLimited, status: 429 } })
+            expect(assetRequests).toBe(1)
+
+            expect((yield* read.account).value.id).toBe(accountId)
+            yield* TestClock.setTime(resumeAt - 1)
+            const executionAsset = yield* read.assetBySymbol('MSFT', AssetReadPurpose.ExecutionAuthorization)
+            expect(executionAsset.value.symbol).toBe('MSFT')
+            expect(assetRequests).toBe(2)
+            const deferred = yield* Effect.result(read.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility))
+            expect(deferred).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                message: 'Alpaca asset lookup deferred until the broker quota resets',
+              },
             })
-          : jsonResponse(request, { ...assetResponse, symbol: url.pathname.endsWith('MSFT') ? 'MSFT' : 'AAPL' }),
+            expect(assetRequests).toBe(2)
+
+            yield* TestClock.setTime(resumeAt)
+            expect((yield* read.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility)).value.symbol).toBe('MSFT')
+            expect(assetRequests).toBe(3)
+          }),
+        ).pipe(Effect.provide(TestClock.layer())),
       )
-    })
-
-    await Effect.runPromise(
-      withClient(client, (read) =>
-        Effect.gen(function* () {
-          const throttled = yield* Effect.result(read.assetBySymbol('AAPL'))
-          expect(throttled).toMatchObject({ failure: { kind: BrokerReadErrorKind.RateLimited, status: 429 } })
-          expect(assetRequests).toBe(1)
-
-          expect((yield* read.account).value.id).toBe(accountId)
-          yield* TestClock.setTime(resumeAt - 1)
-          const deferred = yield* Effect.result(read.assetBySymbol('MSFT'))
-          expect(deferred).toMatchObject({
-            failure: {
-              kind: BrokerReadErrorKind.RateLimited,
-              message: 'Alpaca asset lookup deferred until the broker quota resets',
-            },
-          })
-          expect(assetRequests).toBe(1)
-
-          yield* TestClock.setTime(resumeAt)
-          expect((yield* read.assetBySymbol('MSFT')).value.symbol).toBe('MSFT')
-          expect(assetRequests).toBe(2)
-        }),
-      ).pipe(Effect.provide(TestClock.layer())),
-    )
-  })
+    },
+  )
 
   test('reads one bounded market calendar range and returns deterministic UTC observation evidence', async () => {
     let method = ''
