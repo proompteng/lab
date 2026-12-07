@@ -2,12 +2,22 @@ import { expect, it, vi } from 'vitest'
 
 import type { TokenReviewIdentity } from '../linear-mcp/identity'
 import { RESOURCE_MAP } from '../server/kube-types'
-import { createMcpRunIdentityVerifier } from '../server/mcp-run-identity'
+import { createMcpRunIdentityVerifier, resolveMcpRunnerBindings } from '../server/mcp-run-identity'
 import { COLAB_AUDIENCE, resolveColabGatewayConfig } from './config'
 
-const config = { ...resolveColabGatewayConfig({}), audience: COLAB_AUDIENCE }
-const fixture = (providerName: 'codex' | 'google', review: Partial<TokenReviewIdentity> = {}) => {
-  const serviceAccount = config.serviceAccountsByProvider[providerName]
+const gateway = resolveColabGatewayConfig({
+  AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS: '{"private":{"external":"private-runner"}}',
+})
+const config = {
+  runnerBindings: resolveMcpRunnerBindings(
+    gateway.namespace,
+    gateway.serviceAccountsByProvider,
+    gateway.additionalRunnerBindings,
+  ),
+  audience: COLAB_AUDIENCE,
+}
+const fixture = (providerName: string, review: Partial<TokenReviewIdentity> = {}, namespace = 'agents') => {
+  const serviceAccount = config.runnerBindings[namespace]![providerName]!
   const pod = {
     metadata: {
       uid: 'pod-uid',
@@ -43,16 +53,16 @@ const fixture = (providerName: 'codex' | 'google', review: Partial<TokenReviewId
     [`${RESOURCE_MAP.Agent}/agent`]: { spec: { providerRef: { name: providerName } } },
     [`${RESOURCE_MAP.AgentProvider}/${providerName}`]: provider,
   }
-  const get = vi.fn(async (resource: string, name: string, namespace: string) => {
-    expect(namespace).toBe('agents')
+  const get = vi.fn(async (resource: string, name: string, requestNamespace: string) => {
+    expect(requestNamespace).toBe(namespace)
     return resources[`${resource}/${name}`] ?? null
   })
   const reviewToken = vi.fn(
     async (): Promise<TokenReviewIdentity> => ({
       authenticated: true,
       audiences: [COLAB_AUDIENCE],
-      username: `system:serviceaccount:agents:${serviceAccount}`,
-      groups: ['system:serviceaccounts:agents'],
+      username: `system:serviceaccount:${namespace}:${serviceAccount}`,
+      groups: [`system:serviceaccounts:${namespace}`],
       error: null,
       extra: {
         'authentication.kubernetes.io/pod-name': ['run-pod'],
@@ -78,12 +88,23 @@ it.each(['codex', 'google'] as const)('validates the projected token and active 
     agentRun: 'run',
     agentRunUid: 'run-uid',
     namespace: 'agents',
-    serviceAccount: config.serviceAccountsByProvider[provider],
+    serviceAccount: config.runnerBindings.agents![provider],
   })
   expect(reviewToken).toHaveBeenCalledWith('projected-token', COLAB_AUDIENCE)
   run.status.phase = 'Succeeded'
   await expect(verify('projected-token')).rejects.toMatchObject({ code: 'agent_run_inactive' })
   expect(reviewToken).toHaveBeenCalledTimes(2)
+})
+
+it('accepts an explicit second namespace and rejects cross-namespace account combinations', async () => {
+  const privateRun = fixture('external', {}, 'private')
+  await expect(privateRun.verify('projected-token')).resolves.toMatchObject({
+    namespace: 'private',
+    serviceAccount: 'private-runner',
+  })
+  const mixed = fixture('external', { username: 'system:serviceaccount:private:google-triage-runner' }, 'private')
+  await expect(mixed.verify('projected-token')).rejects.toMatchObject({ status: 403 })
+  expect(mixed.get).not.toHaveBeenCalled()
 })
 
 it.each([

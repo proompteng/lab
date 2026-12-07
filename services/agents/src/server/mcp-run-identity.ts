@@ -1,3 +1,5 @@
+import { z } from 'zod'
+
 import { createKubernetesTokenReviewer, isActiveAgentRunPhase, type TokenReviewer } from '../linear-mcp/identity'
 import { MEMORY_ACCESS_ANNOTATION, MEMORY_MCP_AUDIENCE, MEMORY_MCP_MOUNT_PATH } from '../memory-mcp/config'
 import { createKubernetesClient, RESOURCE_MAP, type KubernetesClient } from './kube-types'
@@ -28,8 +30,25 @@ const owner = (resource: Record<string, unknown>, apiVersion: string, kind: stri
   throw denied()
 }
 
-type ProviderBinding = { namespace: string; audience: string; serviceAccountsByProvider: Record<string, string> }
+type RunnerBindings = Record<string, Record<string, string>>
+type ProviderBinding = { audience: string; runnerBindings: RunnerBindings }
 type IdentityConfig = ProviderBinding | { namespaces: readonly string[]; audience: typeof MEMORY_MCP_AUDIENCE }
+
+const kubernetesLabel = z
+  .string()
+  .max(63)
+  .regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/)
+const runnerBindingsSchema = z.record(kubernetesLabel, z.record(kubernetesLabel, kubernetesLabel))
+
+export const resolveMcpRunnerBindings = (
+  namespace: string,
+  primary: Record<string, string>,
+  additional = '{}',
+): RunnerBindings => {
+  const bindings = runnerBindingsSchema.parse(JSON.parse(additional))
+  if (Object.hasOwn(bindings, namespace)) throw new Error('MCP additional runner bindings must use another namespace')
+  return { ...bindings, [namespace]: primary }
+}
 
 export type McpRunIdentity = {
   agentRun: string
@@ -96,10 +115,16 @@ const createIdentityVerifier = (
   reviewToken: TokenReviewer,
 ) => {
   const { audience } = config
-  const providerBinding = 'serviceAccountsByProvider' in config ? config : null
-  const namespaces = new Set('namespaces' in config ? config.namespaces : [config.namespace])
-  const accounts = providerBinding ? new Map(Object.entries(providerBinding.serviceAccountsByProvider)) : null
-  const allowedAccounts = accounts && new Set(accounts.values())
+  const bindings =
+    'runnerBindings' in config
+      ? new Map(
+          Object.entries(config.runnerBindings).map(([namespace, accounts]) => [
+            namespace,
+            new Map(Object.entries(accounts)),
+          ]),
+        )
+      : null
+  const namespaces = new Set('namespaces' in config ? config.namespaces : bindings?.keys())
 
   return async (token: string): Promise<MemoryMcpRunIdentity> => {
     if (!token || token.length > 16_384) throw invalidToken()
@@ -108,11 +133,12 @@ const createIdentityVerifier = (
     const subject = /^system:serviceaccount:([^:]+):([^:]+)$/.exec(review.username ?? '')
     const namespace = subject?.[1]
     const serviceAccount = subject?.[2]
+    const accounts = namespace ? bindings?.get(namespace) : undefined
     if (
       !namespace ||
       !serviceAccount ||
       !namespaces.has(namespace) ||
-      (allowedAccounts && !allowedAccounts.has(serviceAccount)) ||
+      (accounts && !Array.from(accounts.values()).includes(serviceAccount)) ||
       !review.groups.includes(`system:serviceaccounts:${namespace}`)
     )
       throw denied()
@@ -152,7 +178,7 @@ const createIdentityVerifier = (
     const agent = await lookup(RESOURCE_MAP.Agent, agentName)
     if (readNested(agent, ['spec', 'providerRef', 'name']) !== providerName) throw denied()
 
-    if (providerBinding) {
+    if (accounts) {
       const provider = await lookup(RESOURCE_MAP.AgentProvider, providerName)
       const workload = asRecord(readNested(provider, ['spec', 'workload']))
       const additionalTokens = workload?.additionalServiceAccountTokens

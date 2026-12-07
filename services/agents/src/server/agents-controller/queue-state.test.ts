@@ -50,6 +50,28 @@ describe('AgentRun admission index', () => {
     expect(index.admission('b', 'absent', 'codex', 'org/third').queuedRepo).toBe(1)
   })
 
+  it('excludes uncapped runs from shared active counts and still tracks their queued work', () => {
+    const index = new AgentRunIndex(new Set(['private-workers']))
+    index.update('agents', 'shared', run('Running', 'org/repo'))
+    index.update('private-workers', 'private', run('Running', 'org/repo'))
+    index.update('private-workers', 'queued', run('Queued', 'org/repo'))
+
+    expect(index.admission('private-workers', 'new', 'codex', 'org/repo')).toEqual({
+      runningNamespace: 1,
+      runningAgent: 1,
+      runningCluster: 1,
+      runningRepo: 1,
+      queuedNamespace: 1,
+      queuedCluster: 1,
+      queuedRepo: 1,
+    })
+    index.update('private-workers', 'private', null)
+    expect(index.admission('agents', 'new', 'codex', 'org/repo')).toMatchObject({
+      runningCluster: 1,
+      runningRepo: 1,
+    })
+  })
+
   it('detects branch conflicts only for other active runs in the same namespace, repo, and branch', () => {
     const index = new AgentRunIndex()
     index.update('a', 'self', run('Running', 'Org/Repo', 'feature/a'))

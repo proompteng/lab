@@ -146,6 +146,19 @@ test.each(['unresolved', 'excluded'] as const)(
   60_000,
 )
 
+test('ridge training rejects an execution tape absent from its labeler', () => {
+  const { input, receipt } = ridgeTrainingFixture()
+  const withTape = {
+    ...input,
+    backtest: {
+      ...input.backtest,
+      equityExecutionTape: { sha256: 'a'.repeat(64), ...input.backtest.interval },
+    },
+  }
+
+  expect(Result.isFailure(prepareRidgeTraining(withTape, receipt))).toBe(true)
+})
+
 test('pinned calendar rejects an omitted middle training day and source reaching beyond the fit boundary', () => {
   const fixture = ridgeTrainingFixture()
   expect(Result.isSuccess(prepareRidgeTraining(fixture.input, fixture.receipt))).toBeTrue()
