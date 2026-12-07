@@ -72,6 +72,10 @@ Pass a row's `inspect_workload` arguments to that tool to join its exact Pod ins
 Argo and Kargo receipts, Service endpoints and bound volumes. The inspection rejects a reused Pod name.
 Controller revision labels identify Kubernetes controller revisions when present. Use the running image ID
 and applied Argo receipt to verify release provenance.
+Use `workload_identity` for the ServiceAccount named by the Pod, its explicit automount setting, and the
+containers configured to mount projected ServiceAccount tokens or a SPIFFE Workload API socket. A null token
+audience uses the Kubernetes default. `inspect_workload` also resolves the current ServiceAccount UID and
+automount setting, or returns its read error. To establish credential use, check runtime authentication evidence.
 For Tengri slot Pods, `tengri_slot` verifies the matching allocation Lease by Pod UID. It distinguishes
 unassigned pool slots from an assigned MicroVM when the Lease epoch, MicroVM name and UID match the
 Pod's controller reference. It returns the Lease UID so the allocation evidence can be checked independently.
