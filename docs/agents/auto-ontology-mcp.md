@@ -76,6 +76,8 @@ For Tengri slot Pods, `tengri_slot` verifies the matching allocation Lease by Po
 unassigned pool slots from an assigned MicroVM when the Lease epoch, MicroVM name and UID match the
 Pod's controller reference. It returns the Lease UID so the allocation evidence can be checked independently.
 State samples and Tempo spans match the Pod UID.
+Instrumented workloads attach Kubernetes Pod identity at export time using Downward API fields. Exact trace attribution
+uses the UID recorded in Tempo so spans from a replaced Pod stay with their original workload instance.
 Scrape samples and Loki lines match namespace and Pod name. Check `pod_existed_for_window` before attributing
 name-scoped signals to a recently recreated Pod. A zero means the source returned no matching samples in the
 window. A null means the source read failed, with the error in `sources`. Tempo reports separate resource-tagged
