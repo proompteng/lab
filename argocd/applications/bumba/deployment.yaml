@@ -199,7 +199,7 @@ spec:
             - name: OPENAI_EMBEDDING_API_BASE_URL
               value: http://saigak.saigak.svc.cluster.local:11434/v1
             - name: OPENAI_EMBEDDING_BATCH_SIZE
-              value: "32"
+              value: "1"
             - name: OPENAI_EMBEDDING_KEEP_ALIVE
               value: 30m
             - name: OPENAI_EMBEDDING_TRUNCATE
