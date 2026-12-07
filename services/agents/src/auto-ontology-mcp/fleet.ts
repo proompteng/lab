@@ -565,6 +565,45 @@ const resourcePage = z.object({
 const readResourcePage = async (path: string, query: URLSearchParams, read: Read, signal: AbortSignal) =>
   resourcePage.parse(await read(`${path}?${query}`, signal))
 
+const restatePodTraceIdentity = (object: unknown, identity: z.infer<typeof workloadPodIdentity>) => {
+  if (identity.namespace !== 'restate' || !/^restate-\d+$/.test(identity.name)) return undefined
+  const owner = list(readNested(object, ['metadata', 'ownerReferences']))
+    .map(asRecord)
+    .find((ref) => ref?.controller === true)
+  const validFrom = z.iso.datetime().safeParse(readNested(object, ['metadata', 'creationTimestamp']))
+  if (
+    owner?.apiVersion !== 'apps/v1' ||
+    owner.kind !== 'StatefulSet' ||
+    owner.name !== 'restate' ||
+    !z.uuid().safeParse(owner.uid).success ||
+    !validFrom.success ||
+    readNested(object, ['status', 'phase']) !== 'Running' ||
+    readNested(object, ['metadata', 'deletionTimestamp'])
+  ) {
+    return undefined
+  }
+  const container = list(readNested(object, ['spec', 'containers'])).find(
+    (candidate) => readNested(candidate, ['name']) === 'restate',
+  )
+  const env = list(readNested(container, ['env']))
+  const entry = (name: string) => {
+    const matches = env.filter((candidate) => readNested(candidate, ['name']) === name)
+    return matches.length === 1 ? matches[0] : undefined
+  }
+  const podName = entry('POD_NAME')
+  const nodeName = entry('RESTATE_NODE_NAME')
+  const clusterName = namespaceName.safeParse(readNested(entry('RESTATE_CLUSTER_NAME'), ['value']))
+  if (
+    readNested(podName, ['valueFrom', 'fieldRef', 'fieldPath']) !== 'metadata.name' ||
+    readNested(nodeName, ['value']) !== '$(POD_NAME)' ||
+    env.indexOf(podName) >= env.indexOf(nodeName) ||
+    !clusterName.success
+  ) {
+    return undefined
+  }
+  return { service_instance_id: `${clusterName.data}/${identity.name}`, valid_from: validFrom.data }
+}
+
 export const readRunningPodPage = async (
   scope: { namespace?: string; limit: number; cursor?: string },
   read: Read,
@@ -580,6 +619,7 @@ export const readRunningPodPage = async (
     if (!identity.success || (namespace && identity.data.namespace !== namespace))
       throw new FleetReadError('fleet_identity_mismatch', 'The Kubernetes response did not match the requested Pods.')
     if (pod.status.phase !== 'Running' || pod.identity.deletionTimestamp || !('containers' in pod)) return []
+    const restateTraceIdentity = restatePodTraceIdentity(item, identity.data)
     return [
       {
         identity: pod.identity,
@@ -588,6 +628,7 @@ export const readRunningPodPage = async (
         containers: pod.containers,
         claims: pod.claims,
         inspect_workload: { resource: 'pods' as const, ...identity.data },
+        ...(restateTraceIdentity && { restate_trace_identity: restateTraceIdentity }),
       },
     ]
   })
@@ -1263,16 +1304,17 @@ const workloadTool = defineTool(
       chain.push({ resource: type, ...summarize(type, object) })
     }
     const uid = workload.identity.uid
-    const slotIdentity =
-      resource === 'pods' && isTengriSlot(workloadObject) && workloadPodIdentity.safeParse(workload.identity)
+    const podIdentity = resource === 'pods' && workloadPodIdentity.safeParse(workload.identity)
+    const restateTraceIdentity =
+      podIdentity && podIdentity.success && restatePodTraceIdentity(workloadObject, podIdentity.data)
     const [endpointSlices, storage, declaredServices, tengriSlot] = await Promise.all([
       (resource === 'pods' || resource === 'services') && typeof uid === 'string'
         ? readServiceEndpoints({ resource, namespace, name, uid }, read, signal)
         : undefined,
       'claims' in workload ? readClaimBindings(namespace, workload.claims, read, signal) : undefined,
       readDeclaredServices(workloadObject, namespace, read, signal),
-      slotIdentity && slotIdentity.success
-        ? readTengriSlot(workloadObject, slotIdentity.data, read, signal)
+      podIdentity && podIdentity.success && isTengriSlot(workloadObject)
+        ? readTengriSlot(workloadObject, podIdentity.data, read, signal)
         : undefined,
     ])
     return {
@@ -1281,6 +1323,7 @@ const workloadTool = defineTool(
       chain,
       owner_issue: ownerIssue,
       tengri_slot: tengriSlot,
+      ...(restateTraceIdentity && { restate_trace_identity: restateTraceIdentity }),
       delivery,
       dependencies: { endpoints: endpointSlices, storage, declared_services: declaredServices },
     }

@@ -117,3 +117,84 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
     pods: [{ identity: { uid }, signals: { resource_tagged_spans: null, span_tagged_spans: 0 } }],
   })
 })
+
+it('counts Restate node spans within the live Pod lifetime', async () => {
+  const start = '2026-01-01T00:00:00Z'
+  const end = '2026-01-01T00:15:00Z'
+  const old = '2025-12-31T23:00:00Z'
+  const pod = (name: string, uid: string, creationTimestamp: string, nodeName: string) => ({
+    metadata: {
+      namespace: 'restate',
+      name,
+      uid,
+      creationTimestamp,
+      ownerReferences: [
+        {
+          controller: true,
+          apiVersion: 'apps/v1',
+          kind: 'StatefulSet',
+          name: 'restate',
+          uid: 'f4de2453-24d6-4225-93a7-1b908e7f87a3',
+        },
+      ],
+    },
+    spec: {
+      containers: [
+        {
+          name: 'restate',
+          env: [
+            { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+            { name: 'RESTATE_NODE_NAME', value: nodeName },
+            { name: 'RESTATE_CLUSTER_NAME', value: 'galactic-restate' },
+          ],
+        },
+      ],
+    },
+    status: { phase: 'Running' },
+  })
+  const kube = vi.fn(async () => ({
+    metadata: { resourceVersion: '8293' },
+    items: [
+      pod('restate-0', 'c6869cb6-4267-4fbf-adf7-836a1a52253e', old, '$(POD_NAME)'),
+      pod('restate-1', 'bc01d335-4829-4566-b3ed-f498921dcc6b', '2026-01-01T00:01:00Z', '$(POD_NAME)'),
+      pod('restate-2', '47e15385-5de9-44f9-84b6-4777e63b6fd1', old, 'some-other-node'),
+    ],
+  }))
+  const fetchQuery = vi.fn(async (url: URL) => {
+    const query = url.searchParams.get('q') ?? ''
+    if (query.includes('by(resource.service.instance.id)')) {
+      return Response.json({
+        metrics: {},
+        series: [7, 12, 20].map((value, index) => ({
+          labels: [
+            { key: 'resource.service.instance.id', value: { stringValue: `galactic-restate/restate-${index}` } },
+          ],
+          value,
+        })),
+      })
+    }
+    if (url.pathname === '/api/metrics/query') return Response.json({ metrics: {} })
+    return Response.json({ status: 'success', data: { resultType: 'vector', result: [] } })
+  })
+  const result = await readPodSignalInventory(
+    { namespace: 'restate', start, end },
+    { kube, telemetry: createObservabilityClient(fetchQuery) },
+    new AbortController().signal,
+  )
+  expect(result.pods).toMatchObject([
+    {
+      restate_trace_identity: { service_instance_id: 'galactic-restate/restate-0', valid_from: old },
+      signals: { resource_tagged_spans: 0, restate_instance_spans: 7 },
+    },
+    { signals: { resource_tagged_spans: 0, restate_instance_spans: null } },
+    { signals: { resource_tagged_spans: 0 } },
+  ])
+  expect(result).not.toHaveProperty('pods.2.restate_trace_identity')
+  expect(result).not.toHaveProperty('pods.2.signals.restate_instance_spans')
+  expect(result.sources).toMatchObject({ restate_instance_spans: { source: 'tempo' } })
+  const traceQuery = fetchQuery.mock.calls
+    .map(([url]) => url.searchParams.get('q'))
+    .find((query) => query?.includes('by(resource.service.instance.id)'))
+  expect(traceQuery).toContain('resource.service.name = "Restate" && resource.service.namespace = "Restate"')
+  expect(traceQuery).toContain('resource.k8s.pod.uid = nil && span.k8s.pod.uid = nil')
+})

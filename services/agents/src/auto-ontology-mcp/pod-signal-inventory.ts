@@ -5,6 +5,8 @@ import { type Read, readRunningPodPage } from './fleet'
 import { type ObservabilityClient, ObservabilityQueryError } from './observability'
 
 const grafana = 'https://grafana.ide-newton.ts.net/explore'
+const restateInstanceFilter =
+  '{ resource.service.name = "Restate" && resource.service.namespace = "Restate" && resource.k8s.pod.uid = nil && span.k8s.pod.uid = nil }'
 const vector = z.object({
   status: z.literal('success'),
   warnings: z.array(z.string()).max(0).optional(),
@@ -109,7 +111,22 @@ const podSignalInventory = defineToolFor<{ kube: Read; telemetry: ObservabilityC
         traceCounts(result, label),
       )
     }
-    const [state, scrape, logs, resource, span] = await Promise.all([
+    const coversWindow = (identity: { valid_from: string }) => Date.parse(identity.valid_from) <= Date.parse(start)
+    const restateInstances = pods.some(
+      ({ restate_trace_identity }) => restate_trace_identity && coversWindow(restate_trace_identity),
+    )
+      ? readCounts(
+          telemetry(
+            'tempo',
+            '/api/metrics/query',
+            { q: `${restateInstanceFilter} | count_over_time() by(resource.service.instance.id)`, start, end },
+            grafana,
+            signal,
+          ),
+          (result) => traceCounts(result, 'resource.service.instance.id'),
+        )
+      : undefined
+    const [state, scrape, logs, resource, span, restate] = await Promise.all([
       metric(`sum by(uid) (count_over_time(kube_pod_info${selector}[${duration}]))`, 'uid'),
       metric(`sum by(namespace,pod) (count_over_time(up${selector}[${duration}]))`, 'name'),
       readCounts(
@@ -124,6 +141,7 @@ const podSignalInventory = defineToolFor<{ kube: Read; telemetry: ObservabilityC
       ),
       traces('resource'),
       traces('span'),
+      restateInstances,
     ])
     const observations = {
       pod_state_samples: state,
@@ -131,6 +149,7 @@ const podSignalInventory = defineToolFor<{ kube: Read; telemetry: ObservabilityC
       log_lines_by_name: logs,
       resource_tagged_spans: resource,
       span_tagged_spans: span,
+      ...(restate && { restate_instance_spans: restate }),
     }
     const sources = Object.fromEntries(
       Object.entries(observations).map(([key, { counts: _counts, ...source }]) => [key, source]),
@@ -143,6 +162,7 @@ const podSignalInventory = defineToolFor<{ kube: Read; telemetry: ObservabilityC
       pods: pods.map((pod) => {
         const name = podKey(String(pod.identity.namespace), String(pod.identity.name))
         const uid = String(pod.identity.uid)
+        const native = pod.restate_trace_identity
         return {
           ...pod,
           pod_existed_for_window: Date.parse(String(pod.identity.creationTimestamp)) <= Date.parse(start),
@@ -152,6 +172,10 @@ const podSignalInventory = defineToolFor<{ kube: Read; telemetry: ObservabilityC
             log_lines_by_name: count(logs, name),
             resource_tagged_spans: count(resource, uid),
             span_tagged_spans: count(span, uid),
+            ...(native && {
+              restate_instance_spans:
+                restate && coversWindow(native) ? count(restate, native.service_instance_id) : null,
+            }),
           },
         }
       }),
