@@ -2,6 +2,7 @@ import { Result, Schema } from 'effect'
 
 import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { freezeEvidence } from '../immutable-evidence'
 import { canonicalHashV1Result, canonicalJsonWithHashV1Result } from '../hash'
 import { SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { ChartSourceSchema, decodeChartSource } from './chart-evidence'
@@ -159,6 +160,17 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
     return { body, requestHash }
   })
 
+const PreparedEntryInferenceInputTypeId: unique symbol = Symbol('PreparedEntryInferenceInput')
+
+export interface PreparedEntryInferenceInput {
+  readonly [PreparedEntryInferenceInputTypeId]: true
+  readonly input: EntryInferenceInput
+  readonly body: string
+  readonly requestHash: string
+}
+
+export type PreparedEntryInferenceSource = Omit<PreparedEntryInferenceInput, 'body'>
+
 export const prepareEntryInferenceInput = (input: unknown) =>
   Result.gen(function* () {
     const value = yield* Schema.decodeUnknownResult(EntryInferenceInputSchema, strictParseOptions)(input)
@@ -166,7 +178,11 @@ export const prepareEntryInferenceInput = (input: unknown) =>
       return yield* Result.fail(new JevContractError({ message: 'Equity funding cannot carry a crypto fee tier' }))
     const prepared = yield* verifyEntryInferenceSource(value)
     const detached = yield* Schema.decodeUnknownResult(Schema.fromJsonString(EntryInferenceInputSchema))(prepared.body)
-    return { input: detached, ...prepared }
+    return freezeEvidence({
+      [PreparedEntryInferenceInputTypeId]: true,
+      input: detached,
+      ...prepared,
+    } satisfies PreparedEntryInferenceInput)
   }).pipe(
     Result.mapError(
       (cause) => new JevContractError({ message: 'Entry inference input violates its source-bound contract', cause }),

@@ -28,6 +28,7 @@ import {
 import { deriveEntryDispositionForChart, hasFeasibleEntrySource, type EntryHandoffMaterial } from './entry-inference'
 import {
   prepareEntryInferenceInput,
+  type PreparedEntryInferenceSource,
   type EntryInferenceInput,
   type EntryInferenceMaterial,
 } from './entry-inference-input'
@@ -427,19 +428,34 @@ export const decodeEntryHandoffForChart = <H extends EntryHandoffMaterial>({
     Result.mapError((cause) => new JevContractError({ message: 'Entry handoff evidence does not reproduce', cause })),
   )
 
-export const decodeEntryInferenceCompletion = (source: EntrySource, input: unknown) =>
+const decodeEntryCompletion = (source: EntrySource, input: unknown, prepared?: PreparedEntryInferenceSource) =>
   Result.gen(function* () {
     const { handoff: rawHandoff, ...completion } = yield* Schema.decodeUnknownResult(
       EntryInferenceCompletionSchema,
       strictParseOptions,
     )(input)
-    const handoff = yield* decodeEntryHandoff(source, rawHandoff)
+    const request = prepared ?? (yield* prepareEntryInferenceInput(source.input))
+    const handoff = yield* decodeBoxEntryHandoff(
+      { ...source, input: request.input },
+      rawHandoff,
+      request.requestHash,
+      makeEntryJudgmentRequest,
+    )
     return yield* verifyEntryCompletion(source, completion, handoff)
   }).pipe(
     Result.mapError(
       (cause) => new JevContractError({ message: 'Entry inference completion does not reproduce', cause }),
     ),
   )
+
+export const decodeEntryInferenceCompletion = (source: EntrySource, input: unknown) =>
+  decodeEntryCompletion(source, input)
+
+export const decodePreparedEntryInferenceCompletion = (
+  source: Omit<EntrySource, 'input'>,
+  request: PreparedEntryInferenceSource,
+  input: unknown,
+) => decodeEntryCompletion({ ...source, input: request.input }, input, request)
 
 export const verifyEntryCompletion = <H extends EntryHandoffMaterial>(
   source: Pick<EntrySource, 'expiresAt'> & {
