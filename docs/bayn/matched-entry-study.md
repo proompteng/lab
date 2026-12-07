@@ -254,6 +254,42 @@ An export establishes only observed entry timing. It remains `UNQUALIFIED` and d
 session or controller coverage, latency/capacity calibration, cost allocations or profitability evidence. Every
 existing matched-study inventory, registration, source, cost and completeness requirement remains in force.
 
+## Offline causal entry feature projection for v44
+
+`services/bayn/tools/research/execution/causal-entry-projection.ts` extends the offline original-arrival replay path to
+project per-symbol IEX best quotes/sizes, causally derived trade flow, New York session buckets, and SPY benchmark
+evidence aligned to the exact same visible worker-arrival frontier for every pinned v44 entry cut.
+
+```sh
+bun run --filter @proompteng/bayn build:research
+node services/bayn/dist/research/causal-entry-projection.js \
+  --input /private/causal-projection-input.json --input-sha256 <input-hash> \
+  --arrivals /private/capture/arrivals.ndjson.gz \
+  --source-receipt /private/capture/source-receipt.json --source-receipt-sha256 <receipt-hash> \
+  --output /private/causal-projection.json
+```
+
+The `bayn.jev-causal-entry-projection-input.v1` file uses the same verified capture manifest (`source.json`) and
+cutoff-ordered byte-pinned `decisions` list as `bayn.jev-entry-benchmark-input.v1`, plus an optional strictly ascending
+`tradeFlowWindowsMs` array (defaulting to `[10000, 60000, 300000]`).
+
+The `bayn.jev-causal-entry-projection.v1` output stays `UNQUALIFIED` and explicitly separates three evidence boundaries:
+
+- **Original worker-arrival chronology (`deliveryChronology`)**: requires `original-capture` transport with a verified
+  `bayn.original-capture-replay-receipt.v2` receipt. Non-original sources (`alpaca-rest`, `archive-reconstruction`,
+  `captured-kafka`) fail closed with `MISSING_DELIVERY_CHRONOLOGY`. Every cut excludes late arrivals after `observedAt`
+  or after the native `projectionSequence` cut even when exchange `eventAt` precedes the cut, while separately verifying
+  worker frontiers that advanced before `batchResult.completedAt`.
+- **Raw trade direction vs. causal trade signatures (`tradeDirection`)**: raw Alpaca IEX equity trades carry no
+  feed-supplied aggressor side (`rawTradeDirection: "UNAVAILABLE_IN_IEX_FEED"`). Trade signs are derived strictly
+  causally at each trade's worker arrival from the latest prior valid two-sided IEX quote (`quote.sequence < trade.sequence`,
+  `quote.availableAtMs <= trade.availableAtMs`, `quote.eventAt <= trade.eventAt`, within `maximumQuoteAgeMs`) using
+  exact integer midpoint comparison, with a causal tick-rule fallback and explicit `UNCLASSIFIED_*` counts.
+- **Explicit missing benchmark (`benchmark.status`)**: aligns `SPY` to the exact same visible cursor and clock. Cuts
+  where SPY lacks a fresh quote, ending minute bar, trade, or rolling feature at the visible frontier emit
+  `benchmark.status: "MISSING_BENCHMARK"` with explicit `missingReasons` and `null` residual metrics rather than
+  dropping the cut, fabricating values, or admitting a late SPY delivery.
+
 ## Run
 
 The command remains available for validated retained inputs and development fixtures. A new prospective matched-entry
