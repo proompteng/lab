@@ -17,7 +17,7 @@ tests:
         exp_alerts: []
       - eval_time: 4m
         alertname: BaynBrokerEgressTunnelFailures
-        exp_alerts:
+        exp_alerts: &firing
           - exp_labels:
               namespace: bayn
               service: bayn-egress-proxy
@@ -31,12 +31,48 @@ tests:
       - eval_time: 15m
         alertname: BaynBrokerEgressTunnelFailures
         exp_alerts: []
+  - name: a burst before the first scrape counts across error classes and TCP-ready pods
+    interval: 30s
+    input_series:
+      # Alloy emits the zero at counter creation, not on an earlier scrape.
+      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-a",instance="collector-a",failure_class="ERR_DNS_FAIL"}
+        values: '_ 0 2+0x16'
+      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-a",instance="collector-a",failure_class="ERR_CONNECT_FAIL"}
+        values: '_ 0 1+0x16'
+      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-b",instance="collector-a",failure_class="other"}
+        values: '_ 0 2+0x16'
+      - series: kube_deployment_status_replicas_available{namespace="bayn",deployment="bayn-egress-proxy"}
+        values: '2+0x18'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BaynBrokerEgressTunnelFailures
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: BaynBrokerEgressTunnelFailures
+        exp_alerts: *firing
+      - eval_time: 6m
+        alertname: BaynBrokerEgressTunnelFailures
+        exp_alerts: []
+  - name: the first burst after idle expiry is counted even when the renewed total is lower
+    interval: 30s
+    input_series:
+      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-a",instance="collector-a",failure_class="ERR_CONNECT_FAIL"}
+        values: '50 stale _ 0 5+0x12'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: BaynBrokerEgressTunnelFailures
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: BaynBrokerEgressTunnelFailures
+        exp_alerts: *firing
   - name: isolated failures and duplicate collector samples do not trigger
     interval: 30s
     input_series:
-      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-a",instance="collector-a"}
+      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-a",instance="collector-a",failure_class="ERR_DNS_FAIL"}
         values: '0+0x3 3+0x26'
-      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-a",instance="collector-b"}
+      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-a",instance="collector-b",failure_class="ERR_DNS_FAIL"}
+        values: '0+0x3 3+0x26'
+      - series: bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid",pod="proxy-a",instance="collector-c",failure_class="ERR_CONNECT_FAIL"}
         values: '0+0x3 3+0x26'
       - series: bayn_egress_proxy_connect_failures_total{namespace="unrelated",service="bayn-egress-proxy",container="squid",pod="proxy-c"}
         values: '0+100x30'

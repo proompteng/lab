@@ -3695,7 +3695,9 @@ data:
             expr: |
               sum by (namespace, service) (
                 max by (namespace, service, pod) (
-                  increase(bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid"}[5m])
+                  sum without (failure_class) (
+                    increase(bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid"}[5m])
+                  )
                 )
               ) >= 5
             for: 1m
