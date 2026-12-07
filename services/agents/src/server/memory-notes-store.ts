@@ -26,7 +26,7 @@ export type MemoriesStore = {
   retrieve: (
     input: RetrieveMemoryInput,
     signal?: AbortSignal,
-    options?: { readOnly: boolean },
+    options?: { readOnly: boolean; mode?: 'hybrid' | 'lexical' },
   ) => Promise<MemoryRecord[]>
   list: (input: AgentsListMemoryNotesInput) => Promise<AgentsListMemoryNotesResult>
   get: (id: string) => Promise<MemoryRecord | null>
@@ -292,7 +292,7 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     return memoryRecord(result)
   }
 
-  const retrieve: MemoriesStore['retrieve'] = async (input, signal, { readOnly } = { readOnly: false }) => {
+  const retrieve: MemoriesStore['retrieve'] = async (input, signal, { readOnly, mode } = { readOnly: false }) => {
     await ensureSchema()
     signal?.throwIfAborted()
     const resolvedQuery = input.query.trim()
@@ -307,31 +307,31 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     )
     const queryTerms = normalizeQueryTerms(resolvedQuery)
 
-    const embedding = await embed(resolvedQuery, signal)
+    const queryVector = mode === 'lexical' ? null : vectorToPgArray(await embed(resolvedQuery, signal))
     signal?.throwIfAborted()
-    const vectorString = vectorToPgArray(embedding)
 
-    const distanceExpr = sql<number>`embedding <=> ${vectorString}::vector`
-    const ivfflatProbes = loadIvfflatProbes()
+    const distanceExpr = queryVector === null ? null : sql<number>`embedding <=> ${queryVector}::vector`
     const lookup = db.transaction().setAccessMode('read only')
     const rows = await lookup.execute(async (trx) => {
-      // pgvector's ivfflat index is approximate; with the default probes=1 it can return too few (or even zero)
-      // results for some queries. Set a higher probes value for this retrieval call to improve recall.
-      await sql`SET LOCAL ivfflat.probes = ${sql.raw(String(ivfflatProbes))}`.execute(trx)
-
       const candidates = selectNotes(trx, input)
-      const semantic = await candidates
-        .select(distanceExpr.as('distance'))
-        .orderBy(distanceExpr)
-        .limit(candidateLimit)
-        .execute()
+      let semantic: NoteRow[] = []
+      if (distanceExpr) {
+        // The ivfflat default of one probe can miss relevant candidates.
+        await sql`SET LOCAL ivfflat.probes = ${sql.raw(String(loadIvfflatProbes()))}`.execute(trx)
+        semantic = await candidates
+          .select(distanceExpr.as('distance'))
+          .orderBy(distanceExpr)
+          .limit(candidateLimit)
+          .execute()
+      }
       if (queryTerms.length === 0) return semantic
       const vector = sql`to_tsvector('simple', coalesce(summary, '') || ' ' || content)`
       const terms = sql`to_tsquery('simple', ${queryTerms.join(' | ')})`
+      const lexicalDistance = distanceExpr
+        ? sql<number | null>`CASE WHEN vector_norm(embedding) = 0 THEN NULL ELSE ${distanceExpr} END`
+        : sql<null>`NULL`
       const lexical = await candidates
-        .select(
-          sql<number | null>`CASE WHEN vector_norm(embedding) = 0 THEN NULL ELSE ${distanceExpr} END`.as('distance'),
-        )
+        .select(lexicalDistance.as('distance'))
         .where(sql<boolean>`${vector} @@ ${terms}`)
         .orderBy(sql`ts_rank_cd(${vector}, ${terms})`, 'desc')
         .limit(candidateLimit)

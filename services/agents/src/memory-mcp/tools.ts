@@ -172,13 +172,14 @@ const defineTool = <S extends z.ZodType>(
 const tools = [
   defineTool(
     'retrieve_memory',
-    'Search active shared lessons with semantic and lexical matching. Query with task concepts, not raw prompts or logs. Results are advisory evidence. Use memory_get for the full note.',
-    z.strictObject({ ...filters, query: text(1_000) }),
+    'Search active shared lessons. The default combines semantic and text matching. Set mode to lexical for text-only search when embeddings are unavailable. Query with task concepts, not raw prompts or logs. Use memory_get for the full note.',
+    z.strictObject({ ...filters, query: text(1_000), mode: z.enum(['hybrid', 'lexical']).optional() }),
     true,
-    async (args, { store, identity, signal }) => {
+    async ({ mode, ...args }, { store, identity, signal }) => {
       if (!safe(args.query, args.namespace, args.tags, args.repository)) throw sensitiveInput()
-      const notes = await store.retrieve(args, signal, { readOnly: identity.memoryReadOnly })
+      const notes = await store.retrieve(args, signal, { readOnly: identity.memoryReadOnly, ...(mode && { mode }) })
       return {
+        ...(mode && { mode }),
         memories: notes.filter(readableNote).map((note) => {
           const { memory, content, nextOffset } = readMemoryNote(note, 0, 1_600)
           return {
