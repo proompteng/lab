@@ -281,16 +281,18 @@ across every recorded broker order and fill using the v11 producer's retained `a
 It checks the registered equity cuts, reconciled cash, inherited drawdown peak and inference receipts, and requires
 the native flat, settled opening with no prior daily turnover. Offline `--system-assess-sizing` runs open no Docker,
 broker, inference provider, or database connection, never admit caller-supplied execution-attestation fields from the
-evidence packet, and report each arm's `executionAttestation` as `UNATTESTED_OFFLINE_REPORT`. When a trusted private
-observer captures stopped `retained-responses` replay containers via `observeSizingReplayExecution` (reusing
-`verifyReplayContainer` with `--equity-execution-tape` when required and `VerifiedReplayImage.inspect` with
-`latencyStress: null`), callers may pass the resulting `ReplayExecutionReceipt` map out-of-band to
-`assessSizingResearch` to bind `TRUSTED_CONTAINER_DAEMON_OBSERVATION` against `report.executableSha256`,
-`report.passLog.sha256`, `reportHash`, and `sourceAndStrategyVerification === 'embedded'`. Measured-provider replay
-containers require an egress proxy and API key outside `verifyReplayContainer`'s no-network allowlist and therefore
-remain outside container-daemon attestation until an isolated proxy attestation contract exists. The operator still
-needs to verify the capture, compiled replay producers, and the timing of the preregistration independently. Hashes
-alone establish none of those facts.
+evidence packet, and report each arm's `executionAttestation` as `UNATTESTED_OFFLINE_REPORT`. An operator can capture local stopped containers by adding
+`--observe-replay /private/observations.json --observation-sha256 "$VERIFIED_OBSERVATION_SHA256"`. The observation
+file uses `schemaVersion: "bayn.sizing-replay-observation.v1"` and a `containers` object keyed by `JEV`,
+`INCUMBENT_JEV`, and `SIZE_ONLY_JEV`. Each entry supplies its distinct full `containerId` and `imagePlatform`.
+Use an independently retained file digest. The command defaults to the local `/var/run/docker.sock` Unix socket.
+Use `--docker-socket` with an absolute local socket path when the daemon has a different local address.
+
+The operator path observes stopped `retained-responses` replay containers after the assessor validates each arm.
+The observer verifies image membership, replay input, retained pass log and report hashes. The assessor matches each
+receipt to its exact registered arm and requires distinct containers from one daemon before returning
+`TRUSTED_CONTAINER_DAEMON_OBSERVATION`. Measured-provider runs remain offline research evidence. Independently
+verify the source capture and pre-open registration timing.
 
 The existing replay ledger carries each book's own closing cash into its next session. Its operating-cost proof
 reproduces each book's net P&L. Incomplete runs or costs withhold confidence for the whole family. The conditional

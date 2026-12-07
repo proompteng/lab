@@ -509,6 +509,59 @@ test('the compiled native CLI assesses three registered Jev identities with full
     expect(report.policies.map((p: { protocolHash: string }) => p.protocolHash)).toEqual(
       policies.map((policy) => payload.registration.policies[policy].strategyBinding.protocolHash),
     )
+    expect(
+      report.policies.every(
+        (p: { executionAttestation: { status: string } }) =>
+          p.executionAttestation.status === 'UNATTESTED_OFFLINE_REPORT',
+      ),
+    ).toBe(true)
+    const observationPath = join(directory, 'observations.json')
+    const container = (id: string) => ({ containerId: hash(id), imagePlatform: ReplayImagePlatform.Amd64 })
+    const observation = JSON.stringify({
+      schemaVersion: 'bayn.sizing-replay-observation.v1',
+      containers: {
+        [Candidate]: container('candidate'),
+        [Incumbent]: container('incumbent'),
+        [SizeOnly]: container('incumbent'),
+      },
+    })
+    await writeFile(observationPath, observation)
+    const observe = (observationHash: string) =>
+      Bun.spawnSync(
+        [
+          ...command,
+          '--observe-replay',
+          observationPath,
+          '--observation-sha256',
+          observationHash,
+          '--docker-socket',
+          join(directory, 'missing.sock'),
+        ],
+        { env: { PATH: process.env['PATH'], HOME: directory } },
+      )
+    const corruptObservation = observe(hash('other observation bytes'))
+    expect(corruptObservation.exitCode).not.toBe(0)
+    expect(corruptObservation.stderr.toString()).toContain(
+      'Sizing replay observation input differs from its pinned digest',
+    )
+    const duplicatedContainer = observe(sha256(observation))
+    expect(duplicatedContainer.exitCode).not.toBe(0)
+    expect(duplicatedContainer.stderr.toString()).toContain(
+      'requires a distinct stopped container for each registered arm',
+    )
+    const distinct = JSON.stringify({
+      schemaVersion: 'bayn.sizing-replay-observation.v1',
+      containers: {
+        [Candidate]: container('candidate'),
+        [Incumbent]: container('incumbent'),
+        [SizeOnly]: container('timed'),
+      },
+    })
+    await writeFile(observationPath, distinct)
+    const unavailableObserver = observe(sha256(distinct))
+    expect(unavailableObserver.exitCode).not.toBe(0)
+    expect(unavailableObserver.stderr.toString()).toContain('Trusted sizing replay socket is unavailable')
+    expect(unavailableObserver.stdout.toString()).not.toContain('bayn.jev-sizing-research-report.v1')
     await writeFile(packetPath, packet + '\n')
     const rejected = invoke()
     expect(rejected.exitCode).not.toBe(0)
