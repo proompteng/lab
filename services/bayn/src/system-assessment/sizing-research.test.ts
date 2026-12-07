@@ -27,11 +27,10 @@ import {
 } from '../execution/contracts'
 import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
 import { makeExecutionIntentFromDecodedPlan } from '../execution/intents/domain'
-import { legacyAuthorityGenerationV3SchemaVersion, legacyExecutionAuthorityToken } from '../execution/legacy-wire'
+import { legacyAuthorityGenerationV3SchemaVersion } from '../execution/legacy-wire'
 import { makeEventResult, mutationIdResult } from '../execution/mutations/decisions'
 import { MutationEventType } from '../execution/mutations/model'
 import { cashSpotLimitTimeInForce } from '../execution/order-terms'
-import { entryBracketProtection } from '../execution/position-protection'
 import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { bindCycleExecutionSession } from '../execution-session'
 import { canonicalHashV1Result, sha256 } from '../hash'
@@ -81,10 +80,9 @@ import { IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../market-d
 import { createHistoricalMarketCursor } from '../market-data/streaming/historical'
 import { constructSimulatedSnapshot } from '../market-data/streaming/snapshot'
 import { OperatingCostCategory, OperatingCostCoverage } from '../operating-costs'
-import { BrokerMode, StateSchema, evaluate } from '../risk'
+import { BrokerMode, StateSchema } from '../risk'
 import { strictParseOptions } from '../schemas'
 import { constructExecutionDecision } from '../shadow-decision'
-import { decodeRegisteredJevExecutionDecisionDocument } from '../shadow-decision-contract'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import {
@@ -111,12 +109,8 @@ const assessSizingResearch = (...args: Parameters<typeof assess>) => Effect.runS
 
 const fixture = (
   executionTape?: ReturnType<typeof equityExecutionTapeFixture> & { tape: EquityExecutionTape },
-  sizeOnlyParameters: JevProtocol = {
-    ...defaultJevProtocolDocument,
-    maximumGrossWeight: 0.15,
-    maximumSymbolWeight: 0.15,
-  },
   supportBoundMicros = '5000000',
+  effectiveFromLocalTime = '12:00:00.000',
 ) => {
   const original = controlBindingFixture()
   const template = original.plan.controlTemplate.backtest
@@ -156,10 +150,11 @@ const fixture = (
       inferenceRateCard,
     }
   }
+  const incumbent = arm(defaultJevProtocolDocument)
   const arms = {
     [Candidate]: arm({ ...defaultJevProtocolDocument, horizonMinutes: 14, maximumHoldingMinutes: 14 }),
-    [Incumbent]: arm(defaultJevProtocolDocument),
-    [SizeOnly]: arm(sizeOnlyParameters),
+    [Incumbent]: incumbent,
+    [SizeOnly]: { ...incumbent, accountBindingHash: hash({ expenseScope: SizeOnly }) },
   }
   const physical = { ...original.opening, build: arms[Incumbent].build }
   const openingFileHash = retain(JSON.stringify(physical))
@@ -168,6 +163,15 @@ const fixture = (
     normalizeMarketCalendarResult(rawCalendar.slice(0, 2), { start: '2026-09-04', end: '2026-09-08' }),
   )
   const { sessions } = Result.getOrThrow(qualificationCalendar(calendar))
+  const sizeOnlyEntrySizingControl = {
+    schemaVersion: 'bayn.replay-entry-sizing-control.v1' as const,
+    timeZone: 'America/New_York',
+    sessions: sessions.map(({ sessionDate }) => ({
+      sessionDate,
+      effectiveFromLocalTime,
+      scalePpm: 845_829,
+    })),
+  }
   const asOf = '2026-09-09T00:01:00.000Z'
   const weights = policies
     .flatMap((policy, i) =>
@@ -222,7 +226,8 @@ const fixture = (
       schemaVersion: 'bayn.backtest.v13',
       alphaBaselinePreparations: [],
       regularSessionReporting: true,
-      policy: policy === Incumbent ? Incumbent : Candidate,
+      policy: policy === Candidate ? Candidate : Incumbent,
+      ...(policy === SizeOnly ? { entrySizingControl: sizeOnlyEntrySizingControl } : {}),
       build: selected.build,
       strategyBinding: selected.strategyBinding,
       inference: { ...template.inference, costs: inferenceRateCard },
@@ -390,6 +395,7 @@ const fixture = (
       registeredAt: '2026-09-03T20:00:00.000Z',
       attemptIndex: 1,
       calendar,
+      sizeOnlyEntrySizingControl,
       scenario: {
         marketSources: original.source.marketSources,
         usesEquityExecutionTape: executionTape !== undefined,
@@ -521,9 +527,9 @@ test('the compiled native CLI assesses three registered Jev identities with full
   }
 }, 15000)
 
-test('size-only is not an entry ablation, a changed decision rule or a reused Jev identity', () => {
+test('timed size-only preserves the incumbent build and protocol and retains a separate cost identity', () => {
   const { payload, artifacts, arm } = fixture()
-  const reject = (replacement: ReturnType<typeof arm>, message: string) => {
+  const replaceSizeOnly = (replacement: ReturnType<typeof arm>, message: string) => {
     const registration = {
       ...payload.registration,
       policies: { ...payload.registration.policies, [SizeOnly]: replacement },
@@ -533,7 +539,13 @@ test('size-only is not an entry ablation, a changed decision rule or a reused Je
     })
   }
   const size = payload.registration.policies[SizeOnly]
-  reject(
+  const incumbent = payload.registration.policies[Incumbent]
+  const changedCaps = arm({ ...defaultJevProtocolDocument, maximumSymbolWeight: 0.15 })
+  const changedRule = arm({ ...defaultJevProtocolDocument, horizonMinutes: 12, maximumHoldingMinutes: 12 })
+  for (const substitution of [
+    { ...size, strategyBinding: changedCaps.strategyBinding },
+    { ...size, strategyBinding: changedRule.strategyBinding },
+    { ...size, build: { ...size.build, imageDigest: 'sha256:' + hash('different size-only build') } },
     {
       ...size,
       strategyBinding: Result.getOrThrow(
@@ -543,47 +555,57 @@ test('size-only is not an entry ablation, a changed decision rule or a reused Je
         }),
       ),
     },
-    'change only sizing weights',
-  )
-  reject(
-    arm({ ...defaultJevProtocolDocument, horizonMinutes: 12, maximumHoldingMinutes: 12 }),
-    'change only sizing weights',
-  )
-  const incumbent = payload.registration.policies[Incumbent]
-  reject(
-    {
-      ...incumbent,
-      build: { ...incumbent.build, imageDigest: size.build.imageDigest },
-      accountBindingHash: size.accountBindingHash,
-    },
-    'distinct policy, build and cost identities',
-  )
-  reject(
-    { ...size, build: { ...size.build, imageDigest: incumbent.build.imageDigest } },
-    'distinct policy, build and cost identities',
-  )
+  ]) {
+    replaceSizeOnly(substitution, 'exact incumbent Jev build, protocol and tariff')
+  }
+  replaceSizeOnly({ ...size, accountBindingHash: incumbent.accountBindingHash }, 'distinct cost scopes')
   expect(Result.isFailure(validateProspectiveSystemRegistration(payload.registration))).toBe(true)
 })
 
-test('size-only rejects an equal effective Math.min target cap while preserving distinct static controls', () => {
-  const noOp = fixture(undefined, {
-    ...defaultJevProtocolDocument,
-    maximumGrossWeight: 0.21,
-    maximumSymbolWeight: defaultJevProtocolDocument.maximumSymbolWeight,
-  })
-  expect(assessSizingResearch(noOp.payload, hash(noOp.payload.registration), noOp.artifacts)).toMatchObject({
-    failure: { message: expect.stringContaining('effective Jev target weight') },
-  })
-
-  const symbolCapped = fixture(undefined, {
-    ...defaultJevProtocolDocument,
-    maximumSymbolWeight: 0.15,
-  })
-  const assessed = Result.getOrThrow(
-    assessSizingResearch(symbolCapped.payload, hash(symbolCapped.payload.registration), symbolCapped.artifacts),
+test('only the size-only run can use its exact frozen in-session schedule', () => {
+  const { payload, artifacts, report, retainReport } = fixture()
+  const registration = payload.registration
+  const frozen = registration.sizeOnlyEntrySizingControl
+  const accepted = Result.getOrThrow(assessSizingResearch(payload, hash(registration), artifacts))
+  const rows = accepted.policies
+  expect(rows.find((row) => row.policy === Incumbent)?.protocolHash).toEqual(
+    rows.find((row) => row.policy === SizeOnly)?.protocolHash,
   )
-  expect(assessed.policies.find((row) => row.policy === SizeOnly)?.complete).toBe(true)
-  expect(assessed.confidence).not.toBeNull()
+  expect(report(Incumbent).runId).not.toEqual(report(SizeOnly).runId)
+
+  for (const changedSchedule of [
+    { ...frozen, timeZone: 'UTC' },
+    { ...frozen, sessions: frozen.sessions.slice(1) },
+    { ...frozen, sessions: frozen.sessions.map((rule) => ({ ...rule, effectiveFromLocalTime: '02:00:00.000' })) },
+  ]) {
+    const changedRegistration = { ...registration, sizeOnlyEntrySizingControl: changedSchedule }
+    expect(
+      assessSizingResearch({ ...payload, registration: changedRegistration }, hash(changedRegistration), artifacts),
+    ).toMatchObject({ failure: { message: expect.stringContaining('interior cutoff') } })
+  }
+
+  for (const [policy, schedule] of [
+    [SizeOnly, undefined],
+    [SizeOnly, { ...frozen, sessions: frozen.sessions.map((rule) => ({ ...rule, scalePpm: 810_000 })) }],
+    [Incumbent, frozen],
+    [Candidate, frozen],
+  ] as const) {
+    const nativeReport = report(policy)
+    const { entrySizingControl: _prior, ...input } = nativeReport.comparisonInput
+    const comparisonInput = { ...input, ...(schedule === undefined ? {} : { entrySizingControl: schedule }) }
+    const reportFileHash = retainReport({
+      ...nativeReport,
+      comparisonInput,
+      comparisonInputHash: hash(comparisonInput),
+    })
+    expect(
+      assessSizingResearch(
+        { ...payload, evidence: { ...payload.evidence, [policy]: { ...payload.evidence[policy], reportFileHash } } },
+        hash(registration),
+        artifacts,
+      ),
+    ).toMatchObject({ failure: { message: expect.stringContaining('exact preregistered timed sizing schedule') } })
+  }
 })
 
 test('resealing evidence cannot substitute a preregistered policy, run, source cut or physical risk', () => {
@@ -700,7 +722,9 @@ const buildNativeJevBracketExecution = async (
   policy: SizingPolicy,
   tape: EquityExecutionTape,
   profitTapeIndex: number,
-  options: { readonly useUnmodifiedConstructor?: boolean } = {},
+  options: {
+    readonly omitEntrySizingControl?: boolean
+  } = {},
 ) => {
   const { selected, backtest, prepared, authorityGeneration, brokerConfig } = setup.reportConfig(policy)
   if (selected.strategyBinding.engine !== ResearchStrategyEngine.Jev || prepared.openingRisk === undefined)
@@ -872,7 +896,9 @@ const buildNativeJevBracketExecution = async (
     bidPriceMicros: compiled.bidPriceMicros,
     askPriceMicros: compiled.askPriceMicros,
   }
+  const plannerControl = options.omitEntrySizingControl ? undefined : backtest.entrySizingControl
   const plannerInput: QuoteBoundTargetPlannerInput = {
+    ...(plannerControl === undefined ? {} : { entrySizingControl: plannerControl }),
     schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
     strategyName: 'jev',
     cycleId: cycle.identity.cycleId,
@@ -962,114 +988,29 @@ const buildNativeJevBracketExecution = async (
     }
   })
 
-  let decisionDocument
-  if (options.useUnmodifiedConstructor) {
-    decisionDocument = await Effect.runPromise(
-      constructExecutionDecision({
-        cycle,
-        snapshot: {
-          snapshotId: decisionSnapshot.manifest.snapshotId,
-          contentHash: decisionSnapshot.manifest.contentHash,
-          finalizedAt: decisionSnapshot.manifest.observedAt,
-        },
-        compiledDecision: decisionTarget,
-        ...(compiled.decisionMarketData === undefined ? {} : { decisionMarketData: compiled.decisionMarketData }),
-        ...(compiled.executionMarketDataRows === undefined
-          ? {}
-          : { executionMarketDataRows: compiled.executionMarketDataRows }),
-        executionMarketData: market,
-        plannerInput,
-        targetPlan,
-        policy: riskPolicy,
-        riskInputs,
-        authorityGenerationHash,
-        executionSession,
-        riskContext,
-      }),
-    )
-  } else {
-    const deltaRisk = targetPlan.intentTargets.map((targetIntent, index) => {
-      const provided = riskInputs[index]
-      if (provided === undefined) throw new Error('Missing risk input')
-      const protection = entryBracketProtection(
-        targetIntent.symbol,
-        targetIntent.quantityAtoms,
-        targetIntent.createdAt,
-        decisionTarget.exitPolicy.plans[targetIntent.symbol],
-      )
-      const intent = Result.getOrThrow(
-        makeExecutionIntentFromDecodedPlan(
-          {
-            schemaVersion: intentPlanSchemaVersion,
-            ...targetIntent,
-            notionalLimitMicros: provided.notionalLimitMicros,
-            limitPriceMicros: provided.limitPriceMicros,
-            ...(protection === undefined ? {} : { protection }),
-          },
-          authorityGenerationHash,
-        ),
-      )
-      const evaluation = Result.getOrThrow(
-        evaluate({
-          intent,
-          state: provided.state,
-          policy: riskPolicy,
-          proposedPositions: [],
-        }),
-      )
-      return {
-        notionalLimitMicros: provided.notionalLimitMicros,
-        limitPriceMicros: provided.limitPriceMicros,
-        ...(protection === undefined ? {} : { protection }),
-        facts: { state: provided.state, proposedPositions: [] },
-        evaluation,
-      }
-    })
-    const { brokerState: _brokerState, ...plannerFacts } = plannerInput
-    const documentMaterial = {
-      schemaVersion: 'bayn.paper-cycle-decision.v2' as const,
-      mode: legacyExecutionAuthorityToken,
-      dispatchable: true,
-      bindings: {
-        strategyName: 'jev',
-        cycleId: cycle.identity.cycleId,
-        qualificationRunId: cycle.identity.qualificationRunId,
-        strategyProtocolHash: selected.strategyBinding.protocolHash,
+  const decisionDocument = await Effect.runPromise(
+    constructExecutionDecision({
+      cycle,
+      snapshot: {
         snapshotId: decisionSnapshot.manifest.snapshotId,
-        snapshotContentHash: decisionSnapshot.manifest.contentHash,
-        snapshotFinalizedAt: decisionSnapshot.manifest.observedAt,
-        strategyDecisionHash: hash(decisionTarget),
-        policyHash: hash(riskPolicy),
-        accountId,
-        planningBrokerStateHash: stateHash,
-        reconciliationId: brokerState.reconciliation.reconciliationId,
-        reconciliationHash: brokerState.reconciliation.contentHash,
-        authorityGenerationHash,
-        riskContext,
-        ...(compiled.decisionMarketData === undefined ? {} : { decisionMarketData: compiled.decisionMarketData }),
-        executionMarketData: market,
+        contentHash: decisionSnapshot.manifest.contentHash,
+        finalizedAt: decisionSnapshot.manifest.observedAt,
       },
-      executionSession,
-      strategyDecision: decisionTarget,
+      compiledDecision: decisionTarget,
+      ...(compiled.decisionMarketData === undefined ? {} : { decisionMarketData: compiled.decisionMarketData }),
       ...(compiled.executionMarketDataRows === undefined
         ? {}
         : { executionMarketDataRows: compiled.executionMarketDataRows }),
-      plannerInput: plannerFacts,
-      riskPolicy,
+      executionMarketData: market,
+      plannerInput,
       targetPlan,
-      deltaRisk,
-      orderedIntentIds: deltaRisk.map((risk) => risk.evaluation.input.intentId),
-      submissionCutoffAt: cycle.window.submissionCutoffAt,
-      expiresAt: cycle.window.submissionCutoffAt,
-      createdAt: decidedAt,
-    }
-    decisionDocument = Result.getOrThrow(
-      decodeRegisteredJevExecutionDecisionDocument(
-        { ...documentMaterial, contentHash: hash(documentMaterial) },
-        protocol,
-      ),
-    )
-  }
+      policy: riskPolicy,
+      riskInputs,
+      authorityGenerationHash,
+      executionSession,
+      riskContext,
+    }),
+  )
 
   const targetIntent = decisionDocument.targetPlan.intentTargets[0]
   const deltaRisk = decisionDocument.deltaRisk[0]
@@ -1217,7 +1158,7 @@ test('standalone broker fills without native Jev decision authority fail closed,
       symbols,
     }),
   )
-  const setup = fixture({ ...executionTape, tape }, undefined, '5000000000')
+  const setup = fixture({ ...executionTape, tape }, '5000000000', '09:30:01.000')
   const { payload, artifacts, report, reportConfig, retainReport } = setup
   const { prepared, brokerConfig } = reportConfig(SizeOnly)
   const makeStandaloneIntent = (overrides: Partial<Intent>): Intent => ({
@@ -1388,21 +1329,18 @@ test('size-only qualification enforces native Jev order authority, equity tape p
       symbols,
     }),
   )
-  const setup = fixture({ ...executionTape, tape }, undefined, '5000000000')
+  const setup = fixture({ ...executionTape, tape }, '5000000000', '09:30:01.000')
   const { payload, artifacts, report, retainReport } = setup
   const profitTapeIndex = symbols.length + 2
 
-  // Genuine producer-derived native Jev executions for both SIZE_ONLY_JEV (0.15/0.15) and INCUMBENT_JEV (0.20/0.20).
+  // A timed sizing intervention and its unchanged Jev control produce actual simulated fills.
   const sizeOnlyNative = await buildNativeJevBracketExecution(setup, SizeOnly, tape, profitTapeIndex)
-  const incumbentNative = await buildNativeJevBracketExecution(setup, Incumbent, tape, profitTapeIndex, {
-    useUnmodifiedConstructor: true,
-  })
+  const incumbentNative = await buildNativeJevBracketExecution(setup, Incumbent, tape, profitTapeIndex)
   expect(sizeOnlyNative.checkpoint.state.orders).toHaveLength(3)
   expect(sizeOnlyNative.checkpoint.state.ledger.fills).toHaveLength(2)
   expect(sizeOnlyNative.checkpoint.state.ledger.positions).toEqual([])
-  expect(BigInt(sizeOnlyNative.submitIntent.quantityAtoms)).toBeLessThan(
-    BigInt(incumbentNative.submitIntent.quantityAtoms),
-  )
+  expect(incumbentNative.submitIntent.quantityAtoms).toBe((195n * 1_000_000_000n).toString())
+  expect(sizeOnlyNative.submitIntent.quantityAtoms).toBe((164n * 1_000_000_000n).toString())
   const legitimateCheckpoint = sizeOnlyNative.checkpoint
   const brokerConfig = sizeOnlyNative.brokerConfig
   const executionPnlMicros = (
@@ -1562,7 +1500,7 @@ test('size-only qualification enforces native Jev order authority, equity tape p
     },
   })
 
-  // Adversarial 2: cross-arm INCUMBENT_JEV (0.20) decision pasted into SIZE_ONLY_JEV (0.15) arm fails closed.
+  // The unchanged arm cannot supply the timed arm’s native authority and inference receipts.
   expect(
     await assessAsync(
       withSizeOnly(legitimateCheckpoint, {
@@ -1576,7 +1514,23 @@ test('size-only qualification enforces native Jev order authority, equity tape p
       artifacts,
     ),
   ).toMatchObject({
-    failure: { message: expect.stringContaining('batch differs from the registered Jev protocol') },
+    failure: {
+      message: expect.stringContaining(
+        'batch differs from the registered Jev protocol, authority generation or window',
+      ),
+    },
+  })
+
+  const withoutTimedTreatment = await buildNativeJevBracketExecution(setup, SizeOnly, tape, profitTapeIndex, {
+    omitEntrySizingControl: true,
+  })
+  expect(withoutTimedTreatment.submitIntent.quantityAtoms).toBe(incumbentNative.submitIntent.quantityAtoms)
+  const missingTreatment = {
+    ...positivePayload,
+    evidence: { ...positivePayload.evidence, [SizeOnly]: buildArmEvidence(SizeOnly, withoutTimedTreatment) },
+  }
+  expect(await assessAsync(missingTreatment, registrationHash, artifacts)).toMatchObject({
+    failure: { message: expect.stringContaining('decision does not bind its registered timing control') },
   })
 
   // Adversarial 3: missing PostgreSQL decision admission receipt fails closed even with intact mutations and decisions.

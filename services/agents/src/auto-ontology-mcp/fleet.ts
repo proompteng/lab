@@ -207,6 +207,28 @@ const podWorkloadIdentity = (spec: Record<string, unknown>) => {
   }
 }
 
+const staticPodConfigHash = (metadata: Record<string, unknown> | null, spec: Record<string, unknown>) => {
+  const hash = asString(readNested(metadata, ['annotations', 'kubernetes.io/config.mirror']))
+  if (
+    !hash ||
+    !/^[a-f0-9]{32}$/.test(hash) ||
+    hash !== readNested(metadata, ['annotations', 'kubernetes.io/config.hash']) ||
+    !asString(spec.nodeName)
+  )
+    return undefined
+  const ownsMirror = list(metadata?.ownerReferences)
+    .map(asRecord)
+    .some(
+      (owner) =>
+        owner?.apiVersion === 'v1' &&
+        owner.kind === 'Node' &&
+        owner.controller === true &&
+        owner.name === spec.nodeName &&
+        z.uuid().safeParse(owner.uid).success,
+    )
+  return ownsMirror ? hash : undefined
+}
+
 const summarize = (source: Resource, value: unknown) => {
   const resource = z.record(z.string(), z.unknown()).parse(value)
   const meta = asRecord(resource.metadata)
@@ -264,6 +286,7 @@ const summarize = (source: Resource, value: unknown) => {
         images: requestedImages(resource),
         placement: fields(spec, ['nodeName']),
         workload_identity: podWorkloadIdentity(spec),
+        static_pod_config_hash: staticPodConfigHash(meta, spec),
         claims: list(spec.volumes).flatMap((volume) => {
           const name = asString(readNested(volume, ['persistentVolumeClaim', 'claimName']))
           return name ? [name] : []
@@ -666,6 +689,7 @@ export const readRunningPodPage = async (
         containers: pod.containers,
         claims: pod.claims,
         workload_identity: pod.workload_identity,
+        ...(pod.static_pod_config_hash && { static_pod_config_hash: pod.static_pod_config_hash }),
         inspect_workload: { resource: 'pods' as const, ...identity.data },
         ...(restateTraceIdentity && { restate_trace_identity: restateTraceIdentity }),
       },
@@ -1407,6 +1431,13 @@ const containerStatuses = (pod: unknown) => {
   ]
 }
 
+export const isRecentPodLogWindow = ({ start, end }: { start: string; end: string }) => {
+  const from = Date.parse(start)
+  const to = Date.parse(end)
+  const now = Date.now()
+  return from >= now - 3600000 && from < to && to <= now
+}
+
 const podLogCoverage = defineTool(
   'Measure a bounded Kubernetes log sample for one exact Pod UID and container from the last hour. Returns observed timestamps and line counts. Use Loki separately for retained coverage.',
   z
@@ -1418,12 +1449,7 @@ const podLogCoverage = defineTool(
       start: z.iso.datetime(),
       end: z.iso.datetime(),
     })
-    .refine(({ start, end }) => {
-      const from = Date.parse(start)
-      const to = Date.parse(end)
-      const now = Date.now()
-      return from >= now - 3600000 && from < to && to <= now
-    }),
+    .refine(isRecentPodLogWindow),
   async ({ namespace, pod, pod_uid, container, start, end }, read, caller) => {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(20000)])
     const containerId = async () => {
@@ -1457,8 +1483,9 @@ const podLogCoverage = defineTool(
       const separator = line.indexOf(' ')
       if (separator < 0) return []
       const timestamp = Date.parse(line.slice(0, separator))
-      return timestamp >= from && timestamp <= to ? [timestamp] : []
+      return Number.isFinite(timestamp) ? [timestamp] : []
     })
+    const inWindow = timestamps.filter((timestamp) => timestamp >= from && timestamp <= to)
     return {
       source: 'kubernetes_pod_log',
       namespace,
@@ -1470,9 +1497,10 @@ const podLogCoverage = defineTool(
       sample: {
         tail_lines: tailLines,
         limit_bytes: limitBytes,
-        observed_lines: timestamps.length,
-        first_observed_at: timestamps.length ? new Date(Math.min(...timestamps)).toISOString() : null,
-        last_observed_at: timestamps.length ? new Date(Math.max(...timestamps)).toISOString() : null,
+        observed_lines: inWindow.length,
+        after_window_lines: timestamps.filter((timestamp) => timestamp > to).length,
+        first_observed_at: inWindow.length ? new Date(Math.min(...inWindow)).toISOString() : null,
+        last_observed_at: inWindow.length ? new Date(Math.max(...inWindow)).toISOString() : null,
       },
     }
   },

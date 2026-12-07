@@ -72,6 +72,16 @@ export const createObservabilityClient =
 
 export type ObservabilityClient = ReturnType<typeof createObservabilityClient>
 
+const cgroupPodUid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+const staticPodHash = '[0-9a-f]{32}'
+export const cadvisorPodCgroup = (uid = `(${cgroupPodUid}|${staticPodHash})`) => `/kubepods/(?:[^/]+/)*pod${uid}`
+export const cadvisorPodSelector = (podLabels: string, cgroup: string) =>
+  `{${podLabels},job="kubelet-cadvisor",id=~"${cgroup}"}`
+export const cadvisorPodMetrics = {
+  cpu: 'container_cpu_usage_seconds_total',
+  memory: 'container_memory_working_set_bytes',
+} as const
+
 const defineTool = defineToolFor<ObservabilityClient>()
 const expression = z.string().trim().min(1).max(3500)
 const value = z.string().trim().min(1).max(200)
@@ -82,6 +92,27 @@ const isoTime = z.iso
 const bounds = { start: isoTime, end: isoTime }
 const namespacesResponse = z.object({ data: z.array(z.string()) })
 const traceTagsResponse = z.object({ tagValues: z.array(z.object({ value: z.string() })).optional() })
+const tempoSpanCounts = z.object({
+  status: z.union([z.literal('COMPLETE'), z.literal('PARTIAL'), z.literal(0), z.literal(1)]).optional(),
+  metrics: z.record(z.string(), z.unknown()),
+  series: z
+    .array(
+      z.object({
+        labels: z.array(z.object({ key: z.string(), value: z.object({ stringValue: z.string().optional() }) })),
+        value: z.number().nonnegative(),
+      }),
+    )
+    .optional(),
+})
+
+export const parseTempoSpanCounts = (result: unknown) => {
+  const parsed = tempoSpanCounts.safeParse(result)
+  if (!parsed.success) return null
+  if (parsed.data.status === 'PARTIAL' || parsed.data.status === 1)
+    throw new ObservabilityQueryError('telemetry_partial_response', 'Tempo returned incomplete span counts.')
+  return parsed.data.series ?? []
+}
+
 const maxWindow = (start: string, end: string, days: number) => {
   const duration = Date.parse(end) - Date.parse(start)
   return duration > 0 && duration <= day * days
@@ -115,6 +146,7 @@ const namespaceName = z
   .regex(/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/)
 const vectorSamples = z.object({
   status: z.literal('success'),
+  warnings: z.array(z.string()).max(0).optional(),
   data: z.object({
     resultType: z.literal('vector'),
     result: z.array(z.object({ value: z.tuple([z.number(), z.string().regex(/^\d+$/)]) })),
@@ -217,14 +249,67 @@ const explore = (
   return url.href
 }
 
+const readServiceTraceIdentity = async (
+  { start, end }: { start: string; end: string },
+  read: ObservabilityClient,
+  signal: AbortSignal,
+) => {
+  const groups = {
+    with_pod_uid: '(resource.k8s.pod.uid != nil || span.k8s.pod.uid != nil)',
+    without_pod_uid: 'resource.k8s.pod.uid = nil && span.k8s.pod.uid = nil',
+  }
+  const dimensions = ['resource.service.name', 'resource.service.namespace', 'resource.service.version'] as const
+  const results = await Promise.all(
+    Object.entries(groups).map(async ([group, selector]) => {
+      const q = `{ resource.service.name != nil && ${selector} } | count_over_time() by(${dimensions.join(',')})`
+      try {
+        const { source, result, observed_at, grafana_url } = await read(
+          'tempo',
+          '/api/metrics/query',
+          { q, start, end },
+          explore('tempo', 'tempo', { query: q, queryType: 'traceql' }, start, end),
+          signal,
+        )
+        const series = parseTempoSpanCounts(result)
+        if (!series) return [group, { source, error: 'telemetry_invalid_response' }] as const
+        const services = series
+          .map(({ labels, value }) => {
+            const attributes = new Map(labels.map(({ key, value }) => [key, value.stringValue]))
+            const service = attributes.get(dimensions[0])
+            if (!service)
+              throw new ObservabilityQueryError(
+                'telemetry_invalid_response',
+                'Tempo omitted a service name from span counts.',
+              )
+            return {
+              service,
+              service_namespace: attributes.get(dimensions[1]) ?? null,
+              service_version: attributes.get(dimensions[2]) ?? null,
+              spans: value,
+            }
+          })
+          .sort((a, b) => b.spans - a.spans || a.service.localeCompare(b.service))
+        return [group, { source, observed_at, grafana_url, services }] as const
+      } catch (error) {
+        return [
+          group,
+          { source: 'tempo', error: error instanceof ObservabilityQueryError ? error.code : 'telemetry_unavailable' },
+        ] as const
+      }
+    }),
+  )
+  return Object.fromEntries(results)
+}
+
 const tools = {
   fleet_signal_coverage: defineTool(
-    'Find which namespaces have observed pod metrics, scrape targets, logs, or Kubernetes namespace tags in Tempo resources and spans over a closed UTC window of up to 24 hours. Returns the actual Tempo service names as well.',
+    'Find namespaces with observed pod metrics, scrape targets, logs, and Tempo namespace tags over a closed UTC window of up to 24 hours. For windows up to one hour also report each Tempo service’s span counts with and without Pod UID tags.',
     z.strictObject(bounds).refine(({ start, end }) => maxWindow(start, end, 1)),
     async ({ start, end }, read, signal) => {
       const exploreUrl = `${grafana}/explore`
       const range = { start, end }
       const traceRange = { start: startSeconds(start), end: endSeconds(end), limit: 120 }
+      const traceIdentity = maxWindow(start, end, 1 / 24) ? readServiceTraceIdentity(range, read, signal) : undefined
       const responses = await Promise.allSettled([
         read(
           'mimir',
@@ -270,22 +355,40 @@ const tools = {
             }
           : { source, error: 'telemetry_invalid_response' }
       })
-      return { ...range, observations: Object.fromEntries(labels.map((label, index) => [label, parsed[index]])) }
+      return {
+        ...range,
+        observations: Object.fromEntries(labels.map((label, index) => [label, parsed[index]])),
+        ...(traceIdentity && { trace_identity: await traceIdentity }),
+      }
     },
   ),
   pod_signal_coverage: defineTool(
-    'Check metric samples, scrape target samples, log counts and tagged traces for a Kubernetes namespace and Pod name over a closed UTC window of up to 24 hours. Supply the Kubernetes pod_uid to scope traces to that exact Pod instance.',
+    'Check Pod state, Pod CPU and memory samples, scrape samples, logs and tagged traces for a Kubernetes namespace and Pod name in a closed UTC window up to 24 hours. Supply pod_uid for exact traces and cAdvisor samples, and pass static_pod_config_hash from workload inspection for a static Pod.',
     z
-      .strictObject({ ...bounds, namespace: namespaceName, pod: podName, pod_uid: z.uuid().toLowerCase().optional() })
-      .refine(({ start, end }) => maxWindow(start, end, 1)),
-    async ({ start, end, namespace, pod, pod_uid }, read, signal) => {
+      .strictObject({
+        ...bounds,
+        namespace: namespaceName,
+        pod: podName,
+        pod_uid: z.uuid().toLowerCase().optional(),
+        static_pod_config_hash: z
+          .string()
+          .regex(new RegExp(`^${staticPodHash}$`))
+          .optional(),
+      })
+      .refine(
+        ({ start, end, pod_uid, static_pod_config_hash }) =>
+          maxWindow(start, end, 1) && (!static_pod_config_hash || Boolean(pod_uid)),
+      ),
+    async ({ start, end, namespace, pod, pod_uid, static_pod_config_hash }, read, signal) => {
       const duration = `${Date.parse(end) - Date.parse(start)}ms`
-      const selector = `{namespace="${namespace}",pod="${pod}"}`
+      const podLabels = `namespace="${namespace}",pod="${pod}"`
+      const selector = `{${podLabels}}`
+      const usageSelector = cadvisorPodSelector(podLabels, cadvisorPodCgroup(static_pod_config_hash ?? pod_uid))
       const matchedPod = (scope: 'resource' | 'span') =>
         `(${scope}.k8s.namespace.name = "${namespace}" && ${scope}.k8s.pod.name = "${pod}"${pod_uid ? ` && ${scope}.k8s.pod.uid = "${pod_uid}"` : ''})`
       const traces = `{ ${matchedPod('resource')} || ${matchedPod('span')} }`
-      const metrics = (metric: string) => {
-        const query = `sum(count_over_time(${metric}${selector}[${duration}]))`
+      const metrics = (series: string) => {
+        const query = `sum(count_over_time(${series}[${duration}]))`
         return read(
           'mimir',
           '/prometheus/api/v1/query',
@@ -296,8 +399,8 @@ const tools = {
       }
       const query = `sum(count_over_time(${selector}[${duration}]))`
       const responses = await Promise.allSettled([
-        metrics('kube_pod_info'),
-        metrics('up'),
+        metrics(`kube_pod_info${selector}`),
+        metrics(`up${selector}`),
         read(
           'loki',
           '/loki/api/v1/query',
@@ -312,8 +415,10 @@ const tools = {
           explore('tempo', 'tempo', { query: traces, queryType: 'traceql' }, start, end),
           signal,
         ),
+        metrics(`${cadvisorPodMetrics.cpu}${usageSelector}`),
+        metrics(`${cadvisorPodMetrics.memory}${usageSelector}`),
       ])
-      const observations = responses.map((response, index) => {
+      const observations = responses.map((response) => {
         if (response.status === 'rejected') {
           return {
             state: 'unavailable',
@@ -322,7 +427,7 @@ const tools = {
         }
         const { source, result, grafana_url, observed_at } = response.value
         const receipt = { source, grafana_url, observed_at }
-        if (index === 3) {
+        if (source === 'tempo') {
           const parsed = traceMatches.safeParse(result)
           if (!parsed.success) return { ...receipt, state: 'unavailable', error: 'telemetry_invalid_response' }
           const trace_ids = (parsed.data.traces ?? []).map(({ traceID }) => traceID)
@@ -339,11 +444,16 @@ const tools = {
         namespace,
         pod,
         ...(pod_uid ? { pod_uid } : {}),
+        ...(static_pod_config_hash ? { static_pod_config_hash } : {}),
         observations: Object.fromEntries(
-          ['pod_state_samples', 'scrape_target_samples', 'log_lines', 'pod_tagged_traces'].map((label, index) => [
-            label,
-            observations[index],
-          ]),
+          [
+            'pod_state_samples',
+            'scrape_target_samples',
+            'log_lines',
+            'pod_tagged_traces',
+            'pod_cpu_samples',
+            'pod_memory_samples',
+          ].map((label, index) => [label, observations[index]]),
         ),
       }
     },

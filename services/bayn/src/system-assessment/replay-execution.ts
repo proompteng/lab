@@ -4,7 +4,7 @@ import { PgClient } from '@effect/sql-pg'
 import { DateTime, Effect, FileSystem, Redacted, Result, Schema, SchemaIssue, Stream } from 'effect'
 
 import { validateReplayDatabaseTargets } from '../intraday-replay/database-targets'
-import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, sha256 } from '../hash'
 import {
   BacktestInputSchema,
   BacktestInputV13Schema,
@@ -12,6 +12,7 @@ import {
   reproduceRegisteredJevBacktest,
 } from '../intraday-replay/backtest'
 import { validateBacktestSourceReceipt } from '../intraday-replay/source'
+import type { ReplayEntrySizingControl } from '../target-planner/entry-sizing-control'
 import {
   ImageDigestSchema,
   Sha256Schema,
@@ -254,11 +255,7 @@ export const verifyReplayContainer = (
     }
   })
 
-export type SizingReplayRole = JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent
-
-export interface SizingReplayObservationTarget {
-  readonly policy: SizingReplayRole | 'SIZE_ONLY_JEV'
-  readonly replayRole?: SizingReplayRole
+export type SizingReplayObservationTarget = {
   readonly registrationHash: string
   readonly sourceReceiptHash: string
   readonly usesEquityExecutionTape: boolean
@@ -268,30 +265,16 @@ export interface SizingReplayObservationTarget {
     readonly imageRepository: string
     readonly imageDigest: string
   }
-}
-
-export const sizingReplayRole = (
-  policy: SizingReplayObservationTarget['policy'],
-  replayRole?: SizingReplayRole,
-): Result.Result<SizingReplayRole, SystemAssessmentError> => {
-  if (policy === JevResearchPolicy.Candidate || policy === JevResearchPolicy.Incumbent) {
-    return replayRole === undefined || replayRole === policy
-      ? Result.succeed(policy)
-      : fail(`${policy} sizing replay capture cannot substitute replay role ${replayRole}`)
-  }
-  return Result.succeed(replayRole ?? JevResearchPolicy.Candidate)
-}
+} & (
+  | { readonly policy: 'SIZE_ONLY_JEV'; readonly entrySizingControl: ReplayEntrySizingControl }
+  | { readonly policy: JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent; readonly entrySizingControl?: never }
+)
 
 export const sizingReplayImagePolicy = (
   policy: SizingReplayObservationTarget['policy'],
-  arm: Pick<SizingReplayObservationTarget, 'strategyBinding' | 'build' | 'replayRole'>,
+  arm: Pick<SizingReplayObservationTarget, 'strategyBinding' | 'build'>,
 ): ReplayImagePolicy => ({
-  policy:
-    policy === 'SIZE_ONLY_JEV'
-      ? (arm.replayRole ?? JevResearchPolicy.Candidate)
-      : policy === JevResearchPolicy.Incumbent
-        ? JevResearchPolicy.Incumbent
-        : JevResearchPolicy.Candidate,
+  policy: policy === JevResearchPolicy.Candidate ? JevResearchPolicy.Candidate : JevResearchPolicy.Incumbent,
   sourceRevision: arm.build.sourceRevision,
   imageDigest: arm.build.imageDigest.replace(/^sha256:/, ''),
   strategyHash: arm.strategyBinding.strategy.behaviorHash,
@@ -423,10 +406,12 @@ const observeReplayExecutionTarget = (
     } else {
       const wire = yield* decode(BacktestInputV13Schema, inputBytes)
       const binding = yield* Effect.fromResult(validateResearchStrategyBinding(target.sizing.strategyBinding))
-      const expectedRole = yield* Effect.fromResult(sizingReplayRole(target.sizing.policy, target.sizing.replayRole))
+      const expectedRole =
+        target.sizing.policy === JevResearchPolicy.Candidate ? JevResearchPolicy.Candidate : JevResearchPolicy.Incumbent
       if (
         binding.engine !== ResearchStrategyEngine.Jev ||
         wire.policy !== expectedRole ||
+        !canonicalJsonEqualV1(wire.strategyBinding, binding) ||
         wire.latencyStress !== null ||
         wire.regularSessionReporting !== true ||
         wire.inference.mode !== 'retained-responses' ||
@@ -439,11 +424,20 @@ const observeReplayExecutionTarget = (
         return yield* new SystemAssessmentError({
           message: 'Captured sizing replay did not execute the exact pinned arm, source witness or tape contract',
         })
+      const expectedControl = target.sizing.entrySizingControl
+      if (
+        expectedControl === undefined
+          ? wire.entrySizingControl !== undefined
+          : wire.entrySizingControl === undefined || !canonicalJsonEqualV1(wire.entrySizingControl, expectedControl)
+      )
+        return yield* new SystemAssessmentError({
+          message: 'Captured sizing replay changed its registered timing control',
+        })
       const capture = yield* Effect.fromResult(
         validateBacktestSourceReceipt(new TextDecoder().decode(captureBytes), target.sizing.sourceReceiptHash),
       )
       const prepared = yield* Effect.fromResult(reproduceRegisteredJevBacktest(wire, capture, binding.parameters))
-      policy = sizingReplayImagePolicy(target.sizing.policy, { ...target.sizing, replayRole: expectedRole })
+      policy = sizingReplayImagePolicy(target.sizing.policy, target.sizing)
       containerPolicy = expectedRole
       expectedReportVersion = 'bayn.backtest-report.v11'
       expectedPassFile = 'passes.ndjson.gz'

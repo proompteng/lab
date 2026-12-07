@@ -232,15 +232,14 @@ reset the attempt history. These functions require verified audit and allocation
 ### Offline Jev sizing research
 
 `bayn-system-assessment --system-assess-sizing` compares three native Jev replay books: `JEV`,
-`INCUMBENT_JEV`, and `SIZE_ONLY_JEV`. The sizing control keeps the incumbent's engine and every protocol
-parameter except `maximumGrossWeight` and `maximumSymbolWeight`, and must change the effective target weight
-`Math.min(maximumGrossWeight, maximumSymbolWeight)`.
-Each book needs its own complete strategy binding, immutable build and cost scope. The sizing control's
-native replay still uses the `JEV` role. The native runner has one compiled Jev configuration per build, so
-use separately pinned replay builds. This assay does not relabel entry ablation or change replay execution.
+`INCUMBENT_JEV`, and `SIZE_ONLY_JEV`. The timed sizing control uses the incumbent role, build, complete Jev
+protocol and tariff. Its distinct cost scope is bound to the registered `sizeOnlyEntrySizingControl` schedule.
+The schedule supplies one interior cutoff per regular session and affects only the size-only arm. Each run
+retains the common opening risk and causal market cut. The candidate uses its own registered build, protocol
+and cost scope.
 
 Seal a `bayn.jev-sizing-research-registration.v1` before the first native open. It binds the calendar, opening
-account/request/generation/risk policy and build, replay scenario, three policy definitions, tariffs, allocation
+account/request/generation/risk policy and build, replay scenario, exact sizing schedule, policy definitions, tariffs, allocation
 plans, attempt index and statistical supports. Use the registration's Bayn canonical JSON SHA-256 from the
 independent pre-open record. After the full window, make an evidence packet with a
 `bayn.jev-sizing-research-evidence.v1` payload. Include the exact registration, one `asOf`, the original

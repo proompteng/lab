@@ -2,12 +2,7 @@ import { JevResearchPolicy } from '../jev/acceptance'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
-import {
-  ReplayContainerInspectionSchema,
-  sizingReplayImagePolicy,
-  sizingReplayRole,
-  verifyReplayContainer,
-} from './replay-execution'
+import { ReplayContainerInspectionSchema, sizingReplayImagePolicy, verifyReplayContainer } from './replay-execution'
 import { testHash, supportedAssessmentFixture } from './fixtures.test-support'
 import { evaluateSystemAssessment, QualificationVerdict } from './assessment'
 import { makeResearchStrategyBinding, ResearchStrategyEngine } from './strategy-binding'
@@ -133,14 +128,6 @@ test('sizing replay container attestation binds the exact equity execution tape 
       }),
     ),
   ).toBe(true)
-  expect(Result.getOrThrow(sizingReplayRole(JevResearchPolicy.Candidate))).toBe(JevResearchPolicy.Candidate)
-  expect(Result.getOrThrow(sizingReplayRole(JevResearchPolicy.Incumbent))).toBe(JevResearchPolicy.Incumbent)
-  expect(Result.getOrThrow(sizingReplayRole('SIZE_ONLY_JEV'))).toBe(JevResearchPolicy.Candidate)
-  expect(Result.getOrThrow(sizingReplayRole('SIZE_ONLY_JEV', JevResearchPolicy.Incumbent))).toBe(
-    JevResearchPolicy.Incumbent,
-  )
-  expect(Result.isFailure(sizingReplayRole(JevResearchPolicy.Candidate, JevResearchPolicy.Incumbent))).toBe(true)
-  expect(Result.isFailure(sizingReplayRole(JevResearchPolicy.Incumbent, JevResearchPolicy.Candidate))).toBe(true)
   const sampleBinding = Result.getOrThrow(
     makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: defaultJevProtocolDocument }),
   )
@@ -151,7 +138,6 @@ test('sizing replay container attestation binds the exact equity execution tape 
       imageRepository: f.expected.repository,
       imageDigest: f.expected.imageDigest,
     },
-    replayRole: JevResearchPolicy.Incumbent,
   })
   expect(temporalPolicy.policy).toBe(JevResearchPolicy.Incumbent)
 })
