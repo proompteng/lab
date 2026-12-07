@@ -246,6 +246,55 @@ export interface CausalQuoteSample {
   readonly twoSided: boolean
 }
 
+export interface RawIexTradeIdentity {
+  readonly providerTradeId: string | null
+  readonly exchange: string | null
+}
+
+class RawJsonNumberToken {
+  constructor(readonly source: string) {}
+}
+
+/**
+ * Losslessly extracts provider trade ID (`payload.i`, preserving 64-bit integers beyond
+ * `Number.MAX_SAFE_INTEGER`) and exchange code (`payload.x`) from a raw Alpaca IEX trade envelope.
+ */
+export const extractRawIexTradeIdentity = (rawJson: string): RawIexTradeIdentity => {
+  try {
+    const parsed: unknown = JSON.parse(
+      rawJson,
+      (_key: string, value: unknown, context?: { readonly source?: string }) =>
+        typeof value === 'number' ? new RawJsonNumberToken(context?.source ?? String(value)) : value,
+    )
+    if (typeof parsed !== 'object' || parsed === null || !('payload' in parsed)) {
+      return { providerTradeId: null, exchange: null }
+    }
+    const payload = (parsed as { readonly payload?: unknown }).payload
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+      return { providerTradeId: null, exchange: null }
+    }
+    const record = payload as Readonly<Record<string, unknown>>
+    const rawId = record['i']
+    let providerTradeId: string | null = null
+    if (rawId instanceof RawJsonNumberToken) {
+      if (/^\d+$/.test(rawId.source)) providerTradeId = BigInt(rawId.source).toString()
+    } else if (typeof rawId === 'string') {
+      const trimmed = rawId.trim()
+      if (trimmed.length > 0) providerTradeId = trimmed
+    }
+    const rawExchange = record['x']
+    const exchange = typeof rawExchange === 'string' && rawExchange.trim().length > 0 ? rawExchange.trim() : null
+    return { providerTradeId, exchange }
+  } catch {
+    return { providerTradeId: null, exchange: null }
+  }
+}
+
+const providerTradeKey = (eventAt: string, identity: RawIexTradeIdentity): string | null =>
+  identity.providerTradeId === null
+    ? null
+    : `${identity.exchange ?? ''}\0${eventAt.slice(0, 10)}\0${identity.providerTradeId}`
+
 export interface CausalSignedTrade {
   readonly symbol: string
   readonly price: number
@@ -261,6 +310,8 @@ export interface CausalSignedTrade {
   readonly sourcePartition: number
   readonly sourceOffset: string
   readonly recordHash: string
+  readonly providerTradeId: string | null
+  readonly exchange: string | null
   readonly rawTradeDirection: RawTradeDirectionStatus.UnavailableInIexFeed
   readonly causalSign: -1 | 0 | 1
   readonly causalMethod: CausalTradeSignMethod
@@ -386,6 +437,9 @@ interface SymbolFlowState {
   anchorQuote: CausalQuoteSample | null
   trades: CausalSignedTrade[]
   tradeHead: number
+  duplicateTradeAvailableAtMs: number[]
+  duplicateHead: number
+  seenProviderTradeKeys: Set<string>
   anchorLatestTrade: CausalSignedTrade | null
   lastTrade: CausalSignedTrade | null
   lastTradePriceMicros: bigint | null
@@ -398,6 +452,9 @@ const emptySymbolFlowState = (): SymbolFlowState => ({
   anchorQuote: null,
   trades: [],
   tradeHead: 0,
+  duplicateTradeAvailableAtMs: [],
+  duplicateHead: 0,
+  seenProviderTradeKeys: new Set<string>(),
   anchorLatestTrade: null,
   lastTrade: null,
   lastTradePriceMicros: null,
@@ -508,12 +565,44 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
     return { priceMicros: null, nonZeroTickSign: 0 }
   }
 
-  const recordTrade = (entry: ObservedMarketValue<IntradayTrade>, updatesLatestPriceState: boolean) => {
+  const pruneDuplicates = (state: SymbolFlowState, nowMs: number) => {
+    const cutoffMs = nowMs - maxWindowMs
+    while (state.duplicateHead < state.duplicateTradeAvailableAtMs.length) {
+      const entry = state.duplicateTradeAvailableAtMs[state.duplicateHead]
+      if (entry === undefined || entry > cutoffMs) break
+      state.duplicateHead++
+    }
+    if (state.duplicateHead > 1024 && state.duplicateHead * 2 >= state.duplicateTradeAvailableAtMs.length) {
+      state.duplicateTradeAvailableAtMs = state.duplicateTradeAvailableAtMs.slice(state.duplicateHead)
+      state.duplicateHead = 0
+    }
+  }
+
+  const recordDuplicateTrade = (symbol: string, availableAtMs: number) => {
+    const state = getState(symbol)
+    state.duplicateTradeAvailableAtMs.push(availableAtMs)
+    pruneDuplicates(state, availableAtMs)
+  }
+
+  const recordTrade = (
+    entry: ObservedMarketValue<IntradayTrade>,
+    updatesLatestPriceState: boolean,
+    identity: RawIexTradeIdentity,
+  ): boolean => {
     const priceResult = numberToMicros(entry.value.price, 'trade price')
-    if (Result.isFailure(priceResult)) return
+    if (Result.isFailure(priceResult)) return false
     const priceMicros = priceResult.success
     const eventAtNanos = intradayInstantNanos(entry.value.eventAt)
     const state = getState(entry.value.symbol)
+    const providerKey = providerTradeKey(entry.value.eventAt, identity)
+    if (providerKey !== null) {
+      if (state.seenProviderTradeKeys.has(providerKey)) {
+        state.duplicateTradeAvailableAtMs.push(entry.availableAtMs)
+        pruneDuplicates(state, entry.availableAtMs)
+        return false
+      }
+      state.seenProviderTradeKeys.add(providerKey)
+    }
     const priorTrade = priorExchangeTradeFor(state, eventAtNanos, updatesLatestPriceState)
     const classified = classifyCausalIexTrade({
       priceMicros,
@@ -542,6 +631,8 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
       sourcePartition: entry.value.sourcePartition,
       sourceOffset: entry.value.sourceOffset,
       recordHash: entry.recordHash,
+      providerTradeId: identity.providerTradeId,
+      exchange: identity.exchange,
       rawTradeDirection: classified.rawTradeDirection,
       causalSign: classified.causalSign,
       causalMethod: classified.causalMethod,
@@ -557,6 +648,7 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
     }
     state.trades.push(signedTrade)
     pruneTrades(state, entry.availableAtMs)
+    return true
   }
 
   const latestFreshTwoSidedQuoteAt = (
@@ -606,6 +698,7 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
         let acceptedQuoteCount = 0
         let tradeCount = 0
         let outOfOrderTradeCount = 0
+        let duplicateTradeCount = 0
         let totalVolume = 0
         let buyVolume = 0
         let sellVolume = 0
@@ -681,6 +774,12 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
                 break
             }
           }
+          for (let index = state.duplicateHead; index < state.duplicateTradeAvailableAtMs.length; index++) {
+            const duplicateAtMs = state.duplicateTradeAvailableAtMs[index]
+            if (duplicateAtMs !== undefined && duplicateAtMs > startMs && duplicateAtMs <= observedAtMs) {
+              duplicateTradeCount++
+            }
+          }
         }
         const startQuote = state === undefined ? null : latestFreshTwoSidedQuoteAt(state, startMs, quoteMaxAgeMs)
         const quoteMidChangeBps =
@@ -703,6 +802,7 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
           quoteMidChangeBps,
           tradeCount,
           outOfOrderTradeCount,
+          duplicateTradeCount,
           totalVolume: normalizeZero(totalVolume),
           buyVolume: normalizeZero(buyVolume),
           sellVolume: normalizeZero(sellVolume),
@@ -730,7 +830,7 @@ const createCausalMarketFlowTracker = (maxWindowMs: number, maximumQuoteAgeMs: n
       return { lastTrade: last, windows }
     })
 
-  return { recordQuote, recordTrade, summarize }
+  return { recordQuote, recordTrade, recordDuplicateTrade, summarize }
 }
 
 const serializeCausalTrade = (trade: CausalSignedTrade) => ({
@@ -746,6 +846,8 @@ const serializeCausalTrade = (trade: CausalSignedTrade) => ({
   sourcePartition: trade.sourcePartition,
   sourceOffset: trade.sourceOffset,
   recordHash: trade.recordHash,
+  providerTradeId: trade.providerTradeId,
+  exchange: trade.exchange,
   rawTradeDirection: trade.rawTradeDirection,
   causalSign: trade.causalSign,
   causalMethod: trade.causalMethod,
@@ -760,6 +862,7 @@ export interface ProjectedTradeFlowWindow {
   readonly quoteMidChangeBps: number | null
   readonly tradeCount: number
   readonly outOfOrderTradeCount: number
+  readonly duplicateTradeCount: number
   readonly totalVolume: number
   readonly buyVolume: number
   readonly sellVolume: number
@@ -1029,16 +1132,30 @@ export const runCausalEntryProjection = (raw: unknown, arrivalsPath: string, cap
     const tracker = createCausalMarketFlowTracker(maxWindowMs, marketQuoteMaximumAgeMs)
     let lastObservedProjectionSequence = 0
     const seenTradeOffsets = new Map<number, bigint>()
+    const lastValidTradeByPartition = new Map<number, { readonly offset: bigint; readonly symbol: string }>()
     const onVisibleArrival = (arrival: HistoricalMarketArrival, current: HistoricalMarketCursor) => {
-      if (current.projection.sequence <= lastObservedProjectionSequence) return
-      lastObservedProjectionSequence = current.projection.sequence
       if (
         !('receipt' in arrival) ||
         arrival.receipt.tombstone ||
         arrival.receipt.reason === 'assignment-invalidated' ||
         arrival.receipt.disposition === CaptureDisposition.Rejected
-      )
+      ) {
+        if (current.projection.sequence > lastObservedProjectionSequence) {
+          lastObservedProjectionSequence = current.projection.sequence
+        }
         return
+      }
+      if (current.projection.sequence <= lastObservedProjectionSequence) {
+        if (arrival.record.topic === equityTopics.trades) {
+          const offset = BigInt(arrival.record.offset)
+          const lastValid = lastValidTradeByPartition.get(arrival.record.partition)
+          if (lastValid !== undefined && offset === lastValid.offset) {
+            tracker.recordDuplicateTrade(lastValid.symbol, arrival.availableAtMs)
+          }
+        }
+        return
+      }
+      lastObservedProjectionSequence = current.projection.sequence
       if (arrival.record.topic === equityTopics.quotes) {
         if (arrival.receipt.disposition !== CaptureDisposition.Accepted) return
         for (const entry of current.projection.quotes.values()) {
@@ -1050,18 +1167,29 @@ export const runCausalEntryProjection = (raw: unknown, arrivalsPath: string, cap
       } else if (arrival.record.topic === equityTopics.trades) {
         const offset = BigInt(arrival.record.offset)
         const priorOffset = seenTradeOffsets.get(arrival.record.partition)
-        if (priorOffset !== undefined && offset <= priorOffset) return
+        if (priorOffset !== undefined && offset <= priorOffset) {
+          const lastValid = lastValidTradeByPartition.get(arrival.record.partition)
+          if (lastValid !== undefined && offset === lastValid.offset) {
+            tracker.recordDuplicateTrade(lastValid.symbol, arrival.availableAtMs)
+          }
+          return
+        }
         seenTradeOffsets.set(arrival.record.partition, offset)
+        const identity = extractRawIexTradeIdentity(arrival.record.value)
         if (arrival.receipt.disposition === CaptureDisposition.Accepted) {
           for (const entry of current.projection.trades.values()) {
             if (entry.sequence === current.projection.sequence) {
-              tracker.recordTrade(entry, true)
+              lastValidTradeByPartition.set(arrival.record.partition, { offset, symbol: entry.value.symbol })
+              tracker.recordTrade(entry, true, identity)
               break
             }
           }
         } else {
           const outOfOrderTrade = decodeOutOfOrderVisibleTrade(arrival, current)
-          if (outOfOrderTrade !== null) tracker.recordTrade(outOfOrderTrade, false)
+          if (outOfOrderTrade !== null) {
+            lastValidTradeByPartition.set(arrival.record.partition, { offset, symbol: outOfOrderTrade.value.symbol })
+            tracker.recordTrade(outOfOrderTrade, false, identity)
+          }
         }
       }
     }
