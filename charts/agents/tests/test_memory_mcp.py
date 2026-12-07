@@ -74,6 +74,18 @@ class MemoryMcpRenderTest(unittest.TestCase):
         self.assertNotIn(("IngressRoute", "agents", GATEWAY), docs)
         self.assertNotIn(("NetworkPolicy", "agents", "agentrun-triage-egress"), docs)
 
+        shared_values = yaml.safe_load((ROOT / "argocd/applications/agents/values.yaml").read_text())
+        smoke = shared_values["argocdHooks"]["smoke"]["agentRun"]
+        self.assertEqual(smoke["spec"]["runtime"]["config"]["serviceAccountName"], "argo-workflows-workflow")
+        self.assertEqual(
+            {
+                name for (kind, namespace, name), job in docs.items()
+                if kind == "Job" and namespace == "agents"
+                and job["spec"]["template"]["spec"].get("serviceAccountName") == "agents-sa"
+            },
+            {"agents-smoke-run", "agents-smoke-cleanup"},
+        )
+
         for gateway in ("agents-colab-mcp-gateway", "agents-auto-ontology-mcp-gateway"):
             container = docs["Deployment", "agents", gateway]["spec"]["template"][
                 "spec"
@@ -84,7 +96,16 @@ class MemoryMcpRenderTest(unittest.TestCase):
                 if item["name"] == "AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS"
             )
             self.assertEqual(
-                json.loads(binding_env), {"agents-ultra": {"agy-ultra": "agy-ultra"}}
+                json.loads(binding_env),
+                {namespace: {"agy-ultra": "agy-ultra"} for namespace in ("agents", "agents-ultra")},
+            )
+            self.assertIn(
+                "agy-ultra",
+                next(
+                    rule["resourceNames"]
+                    for rule in docs["Role", "agents", gateway]["rules"]
+                    if rule["resources"] == ["agentproviders"]
+                ),
             )
             rules = docs["Role", "agents-ultra", gateway]["rules"]
             self.assertTrue(all(rule["verbs"] == ["get"] for rule in rules))

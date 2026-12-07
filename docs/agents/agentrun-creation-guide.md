@@ -115,19 +115,19 @@ Notes:
 
 ## Run Antigravity With Personal Google AI
 
-Use Kubernetes mode for the owner-only `agy-ultra` Agent in the `agents-ultra` namespace. The shared `run google`
-command selects Google Cloud ADC. Submit directly to the personal Agent to use the Antigravity sign-in.
+Use Kubernetes mode for the owner-only `agy-ultra` Agent in `agents` after the session cutover described below. The
+shared `run google` command selects Google Cloud ADC. Submit directly to the personal Agent to use Antigravity sign-in.
 
 ```bash
-agentctl --kube --context galactic-tailscale -n agents-ultra run submit \
+agentctl --kube --context galactic-tailscale -n agents run submit \
   --agent agy-ultra --runtime job --vcs-mode none \
   --inline-prompt 'Reply with exactly AGY_READY. Do not use tools.' --wait
 ```
 
 The `agy-ultra-shared-session` claim holds the personal Antigravity OAuth sign-in. Jobs mount the claim read-only and copy
 the session into their own writable CLI home before launch. Each job can refresh its access token in that home.
-The controller exempts this namespace from active-run ceilings. Parallel runs share the owner's subscription quota
-and available Kubernetes capacity.
+The controller exempts the exact `agents/agy-ultra` Agent from active-run ceilings. Parallel runs share the owner's
+subscription quota and available Kubernetes capacity.
 If Google revokes the session, use `agy acp --login` in an owner-controlled terminal and install the resulting
 `~/.gemini/antigravity-cli/antigravity-oauth-token` as `antigravity-oauth-token` on the claim with mode `0600`.
 Pause new Ultra submissions while replacing the seed. Flush the file and verify authentication from a fresh pod
@@ -136,6 +136,18 @@ before resuming runs. Keep the token out of logs, run specifications, and Git.
 For rollout acceptance, verify a new Job uses the `agy-ultra` workload service account, mounts the claim, and answers a
 prompt without Cloud ADC or a Gemini API key. Run two fresh Jobs concurrently and verify that each answers and can
 refresh an expired access token using its own home.
+
+### Move the personal session into `agents`
+
+Deploy the destination through the Agents release Stage and sync its committed revision. Check that the Ultra admission
+policies are active and have no expression warnings before installing a session there. Use server dry runs as the
+Agents service account to confirm it cannot submit an Ultra run or start a workload with the credential claim outside
+the approved controller Job path. Verify that ordinary AgentRuns are still accepted.
+
+Install the owner's existing `antigravity-oauth-token` into the destination `agy-ultra-shared-session` claim through
+the owner-controlled seed procedure above. Run the concurrent subscription canaries in `agents`, verify Colab and Auto
+Ontology identity, and close them. Then submit new work in `agents`. Existing `agents-ultra` runs finish where they started.
+Keep the source claim available until their artifacts are retained and the destination has passed the rollout checks.
 
 ## Create An AgentRun With A Codex Goal
 
