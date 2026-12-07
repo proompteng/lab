@@ -90,6 +90,9 @@ The Restate StatefulSet uses a cluster and node name in its trace resource. For 
 `restate_trace_identity` reports the instance ID derived from the Pod's Downward API configuration and its
 earliest attribution time. `restate_instance_spans` reports name-scoped spans that lack a Pod UID and returns
 null when the requested window predates the Pod or Tempo cannot provide evidence.
+For windows up to one hour, `fleet_signal_coverage.trace_identity` reports Tempo span counts with and without
+Pod UID tags for each service name, service namespace, and version. Use Pod coverage to match a specific UID
+and use verified native identifiers such as Restate node IDs where available.
 Scrape samples and Loki lines match namespace and Pod name. Check `pod_existed_for_window` before attributing
 name-scoped signals to a recently recreated Pod. For these Pod-scoped counts, zero means the source returned no matching
 samples in the window. Null means the source read failed, with the error in `sources`. Tempo reports separate

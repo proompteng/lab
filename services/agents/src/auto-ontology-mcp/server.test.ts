@@ -330,6 +330,67 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
         'kube_pod_info',
         'up',
       ])
+      expect(result.structuredContent).not.toHaveProperty('trace_identity')
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('counts service versions with and without Pod UID tags and surfaces incomplete Tempo responses', async () => {
+    const { client, transport, query } = fixture({}, 'codex-triage')
+    const args = { start: '2026-12-03T00:00:00Z', end: '2026-12-03T00:15:00Z' }
+    const row = (name: string, version: string, spans: number, namespace?: string) => ({
+      labels: Object.entries({
+        'resource.service.name': name,
+        'resource.service.version': version,
+        ...(namespace && { 'resource.service.namespace': namespace }),
+        'span.private_payload': 'private value',
+      }).map(([key, stringValue]) => ({ key, value: { stringValue } })),
+      value: spans,
+    })
+    let status: 'COMPLETE' | 'PARTIAL' = 'COMPLETE'
+    query.mockImplementation(async (url) => {
+      if (url.pathname !== '/api/metrics/query') return Response.json({ data: [] })
+      const traceql = url.searchParams.get('q') ?? ''
+      if (traceql.includes('resource.k8s.pod.uid != nil || span.k8s.pod.uid != nil'))
+        return Response.json({ status, metrics: {}, series: [row('tengri-bff', 'new', 11, 'tengri')] })
+      return Response.json({
+        metrics: {},
+        series: [row('tengri-bff', 'old', 19, 'tengri'), row('codex-app-server', 'desktop', 30)],
+      })
+    })
+    await client.connect(transport)
+    try {
+      const call = () => client.callTool({ name: 'fleet_signal_coverage', arguments: args }, CallToolResultSchema)
+      const result = await call()
+      expect(result.structuredContent).toMatchObject({
+        trace_identity: {
+          with_pod_uid: {
+            services: [{ service: 'tengri-bff', service_namespace: 'tengri', service_version: 'new', spans: 11 }],
+          },
+          without_pod_uid: {
+            services: [
+              { service: 'codex-app-server', service_namespace: null, service_version: 'desktop', spans: 30 },
+              { service: 'tengri-bff', service_namespace: 'tengri', service_version: 'old', spans: 19 },
+            ],
+          },
+        },
+      })
+      expect(JSON.stringify(result)).not.toContain('private value')
+      const traceQueries = query.mock.calls.map(([url]) => url).filter((url) => url.pathname === '/api/metrics/query')
+      expect(traceQueries).toHaveLength(2)
+      expect(traceQueries[1]?.searchParams.get('q')).toContain('resource.k8s.pod.uid = nil && span.k8s.pod.uid = nil')
+      for (const url of traceQueries) {
+        expect(url.searchParams.get('q')).toContain(
+          'by(resource.service.name,resource.service.namespace,resource.service.version)',
+        )
+        expect(url.searchParams.get('start')).toBe(args.start)
+        expect(url.searchParams.get('end')).toBe(args.end)
+      }
+      status = 'PARTIAL'
+      expect((await call()).structuredContent).toMatchObject({
+        trace_identity: { with_pod_uid: { error: 'telemetry_partial_response' }, without_pod_uid: { source: 'tempo' } },
+      })
     } finally {
       await client.close()
     }
