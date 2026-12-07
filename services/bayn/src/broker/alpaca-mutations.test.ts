@@ -1,7 +1,9 @@
 import { prepareSubmit } from './alpaca-mutations/decisions'
+import { NodeHttpClient } from '@effect/platform-node'
+import type * as Undici from '@effect/platform-node/Undici'
 import { describe, expect, test } from 'bun:test'
 
-import { Cause, Deferred, Effect, Exit, Fiber, Redacted, Ref, Result } from 'effect'
+import { Cause, Deferred, Effect, Exit, Fiber, Redacted, Ref, Result, Tracer } from 'effect'
 import { TestClock } from 'effect/testing'
 import { HttpClient, HttpClientError, HttpClientResponse } from 'effect/http'
 
@@ -34,6 +36,7 @@ import { makeMutation } from './alpaca-mutations/interpreter'
 import { AccountStatus, OrderStatus, type BrokerReadShape, type ReadPreflight } from './alpaca/model'
 import { BrokerProvider, alpacaLiveBaseUrl, alpacaSandboxBaseUrl, decodeBrokerConnection } from './connection'
 import { type BrokerSessionShape } from './alpaca/session'
+import { brokerTransportInterceptor, withBrokerTransportCoverage } from './alpaca/transport-diagnostics'
 import { unusedAssetBySymbol, unusedMarketCalendar } from './alpaca-test-support'
 import { decodeOrder } from './alpaca/model'
 import { normalizeOrderResult } from './alpaca/normalizers'
@@ -253,6 +256,46 @@ const assertFailure = <A, E>(result: Result.Result<A, E>): E => {
   if (Result.isSuccess(result)) throw new Error('expected request encoding failure')
   return result.failure
 }
+
+const captureSpans = (spans: Tracer.Span[]) =>
+  Tracer.make({
+    span(options) {
+      const span = Tracer.nativeTracer.span(options)
+      spans.push(span)
+      return span
+    },
+  })
+
+const dispatchController: Undici.Dispatcher.DispatchController = {
+  aborted: false,
+  paused: false,
+  reason: null,
+  abort: () => {},
+  pause: () => {},
+  resume: () => {},
+}
+
+const instrumentedClient = (
+  execute: (
+    request: Parameters<HttpClient.HttpClient['execute']>[0],
+    handler: Undici.Dispatcher.DispatchHandler,
+  ) => Effect.Effect<HttpClientResponse.HttpClientResponse>,
+) =>
+  HttpClient.transformResponse(
+    HttpClient.make((request) =>
+      Effect.gen(function* () {
+        const options = yield* NodeHttpClient.UndiciOptions
+        let handler: Undici.Dispatcher.DispatchHandler = {}
+        const dispatch = brokerTransportInterceptor((_options, observed) => {
+          handler = observed
+          return true
+        })
+        dispatch({ ...options, origin: alpacaSandboxBaseUrl, path: '/v2/orders', method: request.method }, {})
+        return yield* execute(request, handler)
+      }),
+    ),
+    withBrokerTransportCoverage(true),
+  )
 
 describe('Alpaca broker mutations', () => {
   test.each([
@@ -836,30 +879,60 @@ describe('Alpaca broker mutations', () => {
     expect(receipt.order.observedAt).toBe('1970-01-01T00:00:02.000Z')
   })
 
-  test('routing includes guard and finalizer time while dispatch identifies entry to the HTTP client', async () => {
-    const session = projectedSession((phase) => Effect.sleep(phase === 'begin' ? '10 millis' : '2 millis'))
-    const client = HttpClient.make((request) => Effect.succeed(response(request, orderResponse)))
-    const receipt = await Effect.runPromise(
-      makeMutation(session, submitAuthority, client).pipe(
-        Effect.flatMap((mutation) =>
-          Effect.gen(function* () {
-            const fiber = yield* mutation.submit(intent).pipe(Effect.forkChild)
-            yield* Effect.yieldNow
-            yield* TestClock.adjust(10)
-            yield* TestClock.adjust(2)
-            return yield* Fiber.join(fiber)
-          }),
+  test.each([MutationOperation.Submit, MutationOperation.Cancel])(
+    'traces dispatch, response and cleanup separately from the retained %s receipt',
+    async (operation) => {
+      const spans: Tracer.Span[] = []
+      const status = operation === MutationOperation.Submit ? 200 : 204
+      const session = projectedSession((phase) => Effect.sleep(phase === 'begin' ? '10 millis' : '2 millis'))
+      const client = instrumentedClient((request, handler) =>
+        Effect.gen(function* () {
+          yield* Effect.sleep('4 millis')
+          handler.onRequestStart?.(dispatchController, undefined)
+          yield* Effect.sleep('6 millis')
+          handler.onResponseStart?.(dispatchController, status, responseHeaders)
+          return response(request, orderResponse, status)
+        }),
+      )
+      const receipt = await Effect.runPromise(
+        makeMutation(session, submitAuthority, client).pipe(
+          Effect.flatMap((mutation) =>
+            Effect.gen(function* () {
+              const request =
+                operation === MutationOperation.Submit ? mutation.submit(intent) : mutation.cancel(orderId)
+              const fiber = yield* request.pipe(Effect.forkChild)
+              yield* Effect.yieldNow
+              yield* TestClock.adjust(22)
+              return yield* Fiber.join(fiber)
+            }),
+          ),
+          (self) => provideTestLayer(self, TestClock.layer()),
+          Effect.provideService(Tracer.Tracer, captureSpans(spans)),
         ),
-        (self) => provideTestLayer(self, TestClock.layer()),
-      ),
-    )
-    expect(receipt.evidence.routing).toEqual({
-      startedAt: '1970-01-01T00:00:00.000Z',
-      requestDispatchedAt: '1970-01-01T00:00:00.010Z',
-      completedAt: '1970-01-01T00:00:00.012Z',
-    })
-    expect(receipt.evidence.observedAt).toBe('1970-01-01T00:00:00.012Z')
-  })
+      )
+      const headers = spans.find((span) => span.name === 'bayn.alpaca.mutation.headers')
+      expect(Object.fromEntries(headers?.attributes ?? [])).toMatchObject({
+        'broker.transport.interceptor_installed': true,
+        'broker.transport.phase': 'headers_received',
+        'broker.transport.last_pre_dispatch_ms': 4,
+        'broker.transport.last_response_wait_ms': 6,
+      })
+      expect(spans.some((span) => span.name === 'bayn.alpaca.mutation.body')).toBe(true)
+      const mutation = spans.find((span) => span.name === 'bayn.alpaca.mutation')
+      expect(Object.fromEntries(mutation?.attributes ?? [])).toMatchObject({
+        'broker.mutation.request_hash': receipt.requestHash,
+        'broker.mutation.response_observed_at': '1970-01-01T00:00:00.020Z',
+        'broker.mutation.after_response_ms': 2,
+      })
+      expect(receipt.evidence.routing).toEqual({
+        startedAt: '1970-01-01T00:00:00.000Z',
+        requestDispatchedAt: '1970-01-01T00:00:00.010Z',
+        completedAt: '1970-01-01T00:00:00.022Z',
+      })
+      if ('order' in receipt) expect(receipt.order.observedAt).toBe('1970-01-01T00:00:00.020Z')
+      expect(receipt.evidence.observedAt).toBe('1970-01-01T00:00:00.022Z')
+    },
+  )
 
   test('preserves the broker order ID when Alpaca accepts a mismatched order', async () => {
     const mismatched = { ...orderResponse, symbol: 'NVDA' }
@@ -972,55 +1045,70 @@ describe('Alpaca broker mutations', () => {
     expect(calls).toBe(1)
   })
 
-  test('interrupts a timed-out submit and reports UNKNOWN without retry', async () => {
-    let calls = 0
-    let interrupted = false
-    let invalidations = 0
-    const session = projectedSession(
-      () =>
-        Effect.sync(() => {
-          invalidations += 1
-        }),
-      10,
-    )
-    const client = HttpClient.make(() => {
-      calls += 1
-      return Effect.never.pipe(
-        Effect.onInterrupt(() =>
+  test.each([false, true])(
+    'interrupts a timed-out submit and reports UNKNOWN with dispatch started=%s',
+    async (started) => {
+      const spans: Tracer.Span[] = []
+      let calls = 0
+      let interrupted = false
+      let invalidations = 0
+      const session = projectedSession(
+        () =>
           Effect.sync(() => {
-            interrupted = true
+            invalidations += 1
+          }),
+        10,
+      )
+      const client = instrumentedClient((_request, handler) => {
+        calls += 1
+        if (started) handler.onRequestStart?.(dispatchController, undefined)
+        return Effect.never.pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted = true
+            }),
+          ),
+        )
+      })
+
+      const program = makeMutation(session, submitAuthority, client).pipe(
+        Effect.flatMap((mutation) =>
+          Effect.gen(function* () {
+            const fiber = yield* Effect.flip(mutation.submit(intent)).pipe(Effect.forkChild)
+            yield* Effect.yieldNow
+            yield* TestClock.adjust(10)
+            return yield* Fiber.join(fiber)
           }),
         ),
+        (self) => provideTestLayer(self, TestClock.layer()),
+        Effect.provideService(Tracer.Tracer, captureSpans(spans)),
       )
-    })
 
-    const program = makeMutation(session, submitAuthority, client).pipe(
-      Effect.flatMap((mutation) =>
-        Effect.gen(function* () {
-          const fiber = yield* Effect.flip(mutation.submit(intent)).pipe(Effect.forkChild)
-          yield* Effect.yieldNow
-          yield* TestClock.adjust(10)
-          return yield* Fiber.join(fiber)
-        }),
-      ),
-      (self) => provideTestLayer(self, TestClock.layer()),
-    )
-
-    const failure = await Effect.runPromise(program)
-    expect(failure).toMatchObject({
-      operation: MutationOperation.Submit,
-      failure: MutationFailure.Unknown,
-      outcome: MutationOutcome.Unknown,
-    })
-    expect(calls).toBe(1)
-    expect(interrupted).toBe(true)
-    expect(failure.evidence?.routing).toEqual({
-      startedAt: '1970-01-01T00:00:00.000Z',
-      requestDispatchedAt: '1970-01-01T00:00:00.000Z',
-      completedAt: '1970-01-01T00:00:00.010Z',
-    })
-    expect(invalidations).toBe(2)
-  })
+      const failure = await Effect.runPromise(program)
+      expect(failure).toMatchObject({
+        operation: MutationOperation.Submit,
+        failure: MutationFailure.Unknown,
+        outcome: MutationOutcome.Unknown,
+      })
+      expect(calls).toBe(1)
+      expect(interrupted).toBe(true)
+      expect(failure.evidence?.routing).toEqual({
+        startedAt: '1970-01-01T00:00:00.000Z',
+        requestDispatchedAt: '1970-01-01T00:00:00.000Z',
+        completedAt: '1970-01-01T00:00:00.010Z',
+      })
+      expect(invalidations).toBe(2)
+      const headers = spans.find((span) => span.name === 'bayn.alpaca.mutation.headers')
+      expect(Object.fromEntries(headers?.attributes ?? [])).toMatchObject({
+        'broker.transport.interceptor_installed': true,
+        'broker.transport.phase': started ? 'waiting_response' : 'before_dispatch',
+        'broker.transport.started': started ? 1 : 0,
+      })
+      const mutation = spans.find((span) => span.name === 'bayn.alpaca.mutation')
+      expect(mutation?.attributes.get('broker.mutation.request_hash')).toBe(failure.requestHash)
+      expect(mutation?.attributes.has('broker.mutation.response_observed_at')).toBe(false)
+    },
+  )
 
   test('redacts credentials from an ambiguous submit transport failure', async () => {
     let calls = 0

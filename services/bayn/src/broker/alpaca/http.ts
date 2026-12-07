@@ -86,9 +86,9 @@ import {
 import { makeReadDiagnostics, projectReadDiagnostic, type ReadDiagnostic } from './read-diagnostics'
 import { positionDecodeDiagnostic } from './response-decode-diagnostics'
 import {
-  readTransportInterceptor,
-  withReadTransportCoverage,
-  withReadTransportDiagnostics,
+  brokerTransportInterceptor,
+  withBrokerTransportCoverage,
+  withBrokerTransportDiagnostics,
 } from './transport-diagnostics'
 
 const decodeResponseHeaders = HttpClientResponse.schemaHeaders(ResponseHeadersSchema, responseParseOptions)
@@ -155,10 +155,10 @@ export const alpacaHttpLayer = (
       const rawDispatcher = yield* NodeHttpClient.Dispatcher
       // Bun's compatibility dispatcher lacks interceptors; preserve that fallback and report its coverage.
       const interceptorAvailable = typeof rawDispatcher.compose === 'function'
-      const dispatcher = interceptorAvailable ? rawDispatcher.compose(readTransportInterceptor) : rawDispatcher
+      const dispatcher = interceptorAvailable ? rawDispatcher.compose(brokerTransportInterceptor) : rawDispatcher
       const client = yield* NodeHttpClient.makeUndici.pipe(Effect.provideService(NodeHttpClient.Dispatcher, dispatcher))
       // A composed dispatcher reaching this point installed the interceptor successfully, not necessarily invoked it.
-      return HttpClient.transformResponse(client, withReadTransportCoverage(interceptorAvailable))
+      return HttpClient.transformResponse(client, withBrokerTransportCoverage(interceptorAvailable))
     }),
   ).pipe(
     Layer.provide(
@@ -193,7 +193,7 @@ export const make = (connection: BrokerConnection) =>
           },
         })
         const response = yield* client.execute(request).pipe(
-          withReadTransportDiagnostics(operation),
+          withBrokerTransportDiagnostics(operation),
           withObservedStage('bayn.alpaca.read.headers', { dependency: 'alpaca', operation, diagnosticOnly: true }),
           Effect.mapError((cause) => transportError(operation, cause, sensitiveValues)),
         )

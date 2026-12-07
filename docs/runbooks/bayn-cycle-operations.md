@@ -190,10 +190,15 @@ no-trade records remain readable for investigation; reading one grants no permis
 2. Inspect `bayn.execution.submit` with `bayn.operation=entry` or `close`. Slow and failed submission logs include
    `intentId` and `closeOnly`. Use the durable intent/mutation history to bind its request and order afterward.
    Keep the identifiers in log payloads and persisted evidence, not Prometheus or Loki labels.
-3. Compare intent commit, final authorization and persistence with `bayn.alpaca.mutation`, whose
-   `bayn.operation` is `SUBMIT` or `CANCEL`. The broker stage includes response-body completion and classification.
-   Its duration is not time from signal to order acknowledgement. An interrupted or unknown response still needs
-   durable recovery; do not transmit a replacement order from a timing diagnosis.
+3. Compare intent commit, final authorization and persistence with `bayn.alpaca.mutation`. Its `bayn.operation`
+   is `SUBMIT` or `CANCEL`. In the trace, match `broker.mutation.request_hash` to the durable mutation request and
+   resolve repeated hashes with the operation start and trace context. The `bayn.alpaca.mutation.headers` span
+   separates observed pre-dispatch work (pool wait and connection setup) from the response-header wait.
+   `broker.transport.phase` shows the last observed transport boundary. Treat an unobserved phase as unknown
+   dispatch. The `bayn.alpaca.mutation.body` span covers the response body read. `broker.mutation.response_observed_at`
+   records the completed body read, and `broker.mutation.after_response_ms` covers classification and post-response
+   projection invalidation through the mutation's return. The durable routing interval still covers the full
+   attempt. Reconcile an interrupted or unknown response through durable recovery before considering another order.
 4. Distinguish connection acquisition, writer-lease acquisition/check, `BEGIN`, `COMMIT` and `ROLLBACK` spans.
    Broker persistence reuses its owned writer transaction; healthy native snapshot passes need no nested savepoints.
    Standalone store mutations acquire their own fence. A held-lock check remains a real database round trip.
