@@ -118,6 +118,9 @@ linearMcpGateway:
     enabled: true
 
 # Enable only after the controller and runner images and API token Secret are available.
+# Additional projected-token callers for the Colab and Auto Ontology gateways, by namespace and provider.
+mcpAdditionalRunnerBindings: {}
+
 autoOntologyMcpGateway:
   enabled: false
   replicaCount: 2
