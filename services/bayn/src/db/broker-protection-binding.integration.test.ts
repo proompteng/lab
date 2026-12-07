@@ -1,14 +1,20 @@
 import { expect, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Effect } from 'effect'
+import type { ObjectContext, RunOptions } from '@restatedev/restate-sdk'
+import { Effect, Layer, Redacted, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
+import type { ApplicationPlan } from '../app'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
-import { BrokerEnvironment } from '../broker/identity'
+import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import type { BrokerNotification } from '../broker/notifications'
+import { BrokerStreamReconciliationReason } from '../broker/trade-update-projection'
+import { acquireBrokerObservationRuntime } from '../composition/broker-observation-runtime'
 import { sha256 } from '../hash'
+import { makeBaynBrokerSourceProjector } from '../restate/restate-broker-observations'
 import { valkeyFixture } from '../testing/valkey-fixture'
 import { utcInstantFromEpochMillis } from '../time'
+import { ValkeyCache } from '../valkey-cache'
 import { BrokerObservationClaimStatus, makeBrokerObservationStore } from './broker-observations'
 import {
   atObservation,
@@ -18,9 +24,21 @@ import {
 } from './jev-native-postgres.test-support'
 
 const revision = 'a'.repeat(40)
-const parentId = 'protected-parent'
-const childId = 'protected-stop-child'
-const childClientId = 'broker-generated-child'
+const parentId = '11111111-1111-4111-8111-111111111111'
+const childId = '22222222-2222-4222-8222-222222222222'
+const takeProfitChildId = '33333333-3333-4333-8333-333333333333'
+const bracketGroupId = '44444444-4444-4444-8444-444444444444'
+const entryExecutionId = '55555555-5555-4555-8555-555555555555'
+const assetId = '88888888-8888-4888-8888-888888888888'
+const childClientId = 'broker-generated-stop-child'
+const takeProfitClientId = 'broker-generated-tp-child'
+
+const formatScaledDecimal = (raw: string, scale: number): string => {
+  const digits = raw.padStart(scale + 1, '0')
+  const whole = digits.slice(0, -scale)
+  const fraction = digits.slice(-scale).replace(/0+$/, '')
+  return fraction === '' ? whole : `${whole}.${fraction}`
+}
 type ProtectionIdentityConflict =
   | 'parent intent'
   | 'parent client'
@@ -107,6 +125,23 @@ const retainProtectionIdentity = (
             ? (BigInt(intent.protection.stopPriceMicros) + 1n).toString()
             : intent.protection.stopPriceMicros,
       },
+      ...(conflict === undefined
+        ? [
+            {
+              id: takeProfitChildId,
+              client: takeProfitClientId,
+              intent: intentId,
+              parent: parentId,
+              symbol: 'AAPL',
+              side: 'SELL',
+              type: 'LIMIT',
+              duration: 'DAY',
+              quantity: intent.quantity_atoms,
+              limit: intent.protection.profitLimitPriceMicros,
+              stop: null,
+            },
+          ]
+        : []),
     ]
     const [sequenceStart] = yield* sql<{ nextSequence: string }>`
       SELECT (COALESCE(MAX(source_sequence), -1) + 1)::text AS "nextSequence"
@@ -116,7 +151,7 @@ const retainProtectionIdentity = (
     yield* sql.withTransaction(
       Effect.gen(function* () {
         for (const [sequence, row] of rows.entries()) {
-          const eventId = sha256(row.id)
+          const eventId = sha256(`${row.id}:${observedAt}`)
           yield* sql`INSERT INTO broker_events (
         event_id,schema_version,content_hash,event_kind,broker,account_id,source_event_id,source_sequence,occurred_at,observed_at
       ) VALUES (
@@ -241,5 +276,672 @@ describeNativeJevPostgres((postgres) => {
         }),
       ),
     ),
+  )
+
+  test('early zero-fill held protection child does not starve parent fills and canonical child proof enables subsequent child projection', async () =>
+    postgres.runtime.runPromise(
+      atObservation(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            const seeded = yield* seedProtectionIntent
+            const cache = valkeyFixture().cache
+            const store = makeBrokerObservationStore(sql, replayAccountId, revision, 60_000, cache)
+            yield* store.activate(0)
+
+            const identity = Result.getOrThrow(
+              makeBrokerIdentity({
+                schemaVersion: 'bayn.broker-identity.v2',
+                provider: BrokerProvider.Alpaca,
+                environment: BrokerEnvironment.Sandbox,
+                accountId: replayAccountId,
+              }),
+            )
+            const sessionId = 'held-before-parent-session'
+            const baseMs = Date.parse('2026-12-07T14:50:08.000Z')
+            yield* TestClock.setTime(baseMs)
+            const atMs = (offsetMs: number) => utcInstantFromEpochMillis(baseMs + offsetMs)
+            const session = {
+              identityHash: identity.identityHash,
+              accountId: replayAccountId,
+              environment: BrokerEnvironment.Sandbox as const,
+              credentialHash: '2'.repeat(64),
+              sessionId,
+              sourceRevision: revision,
+              verifiedAt: atMs(0),
+              authenticatedAt: atMs(1),
+              subscribedAt: atMs(2),
+            }
+            const boundary: BrokerNotification = {
+              _tag: 'SessionReady',
+              schemaVersion: 'bayn.broker-notification.v1',
+              eventId: sha256(`${identity.identityHash}\n${sessionId}\nready`),
+              receivedAt: atMs(5),
+              session,
+            }
+            yield* store.recordNotification(boundary)
+            const initialClaim = yield* store.begin('initial-session-boundary', 0)
+            if (initialClaim.status !== BrokerObservationClaimStatus.Reserved)
+              throw new Error('Expected initial capture claim')
+            const initialObservedMs = Date.parse(initialClaim.ticket.startedAt) + 10
+            yield* TestClock.setTime(initialObservedMs)
+            expect(
+              yield* store.publish(
+                initialClaim.ticket,
+                observedBrokerSnapshotFixture(replayAccountId, initialClaim.ticket.startedAt),
+                0,
+              ),
+            ).toBe(true)
+            yield* (yield* store.readForReconciliation).complete
+            expect(yield* store.isSessionBoundaryCovered(sessionId)).toBe(true)
+
+            const { runtime } = yield* acquireBrokerObservationRuntime({
+              config: {
+                operationTimeoutMs: 250,
+                alpaca: {
+                  expectedAccountId: replayAccountId,
+                  environment: BrokerEnvironment.Sandbox,
+                  baseUrl: 'https://paper-api.alpaca.markets',
+                  key: Redacted.make('test-key'),
+                  secret: Redacted.make('test-secret'),
+                  identity,
+                  retryAttempts: 0,
+                  timeoutMs: 250,
+                },
+                postgres: { url: Redacted.make(postgres.url), tls: false, caPath: '/unused' },
+                build: { sourceRevision: revision },
+              },
+            } as unknown as ApplicationPlan).pipe(Effect.provide(Layer.succeed(ValkeyCache, cache)))
+
+            const projector = makeBaynBrokerSourceProjector(
+              {
+                controllerKey: identity.identityHash,
+                sourceRevision: revision,
+                maxAgeMs: 60_000,
+                freshnessLeadMs: 30_000,
+                operationTimeoutMs: 250,
+              },
+              runtime,
+            )
+            const projectHandler = (
+              projector as unknown as {
+                object: { project: (ctx: ObjectContext, input: unknown) => Promise<unknown> }
+              }
+            ).object.project
+
+            const qty = formatScaledDecimal(seeded.intent.quantity_atoms, 9)
+            const entryLimit = formatScaledDecimal(seeded.intent.limit_price_micros, 6)
+            const profitLimit = formatScaledDecimal(seeded.intent.protection.profitLimitPriceMicros, 6)
+            const stopPrice = formatScaledDecimal(seeded.intent.protection.stopPriceMicros, 6)
+            const stopLimit = formatScaledDecimal(seeded.intent.protection.stopLimitPriceMicros, 6)
+            expect(bracketGroupId).not.toBe(parentId)
+
+            const baseOrder = {
+              created_at: atMs(360),
+              submitted_at: atMs(362),
+              filled_at: null,
+              expired_at: null,
+              canceled_at: null,
+              failed_at: null,
+              replaced_at: null,
+              replaced_by: null,
+              replaces: null,
+              asset_id: assetId,
+              symbol: 'AAPL',
+              asset_class: 'us_equity',
+              notional: null,
+              qty,
+              filled_qty: '0',
+              filled_avg_price: null,
+              order_class: 'bracket',
+              time_in_force: 'day',
+              extended_hours: false,
+              legs: null,
+              trail_percent: null,
+              trail_price: null,
+              hwm: null,
+              group_id: bracketGroupId,
+            }
+            const makeTradeNotification = (
+              receivedOffsetMs: number,
+              data: Record<string, unknown>,
+            ): BrokerNotification => {
+              const frameJson = JSON.stringify({ stream: 'trade_updates', data })
+              return {
+                _tag: 'TradeUpdate',
+                schemaVersion: 'bayn.broker-notification.v1',
+                eventId: sha256(`${identity.identityHash}\n${frameJson}`),
+                session,
+                receivedAt: atMs(receivedOffsetMs),
+                frameJson,
+              }
+            }
+
+            const testClock = yield* TestClock.testClockWith(Effect.succeed)
+            const runWithContext = Effect.runPromiseWith(yield* Effect.context<never>())
+            const runProject = (event: BrokerNotification) =>
+              Effect.gen(function* () {
+                const sleeps: number[] = []
+                const deliveries: { service: string; method: string; parameter: unknown }[] = []
+                let restateNow = Date.parse(event.receivedAt)
+                yield* testClock.setTime(restateNow)
+                const controller = new AbortController()
+                const ctx = {
+                  key: identity.identityHash,
+                  request: () => ({
+                    id: `req-${event.eventId.slice(0, 8)}`,
+                    attemptCompletedSignal: controller.signal,
+                  }),
+                  date: { now: async () => restateNow },
+                  sleep: async (duration: { milliseconds: number }) => {
+                    sleeps.push(duration.milliseconds)
+                    restateNow += duration.milliseconds
+                    await runWithContext(testClock.setTime(restateNow))
+                  },
+                  run: async <A>(_name: string, fn: () => Promise<A>, _options?: RunOptions<A>) => fn(),
+                  genericSend: (send: { service: string; method: string; parameter: unknown }) => {
+                    deliveries.push({ service: send.service, method: send.method, parameter: send.parameter })
+                  },
+                } as unknown as ObjectContext
+                const receipt = yield* Effect.promise(() => projectHandler(ctx, { eventId: event.eventId }))
+                return { receipt, sleeps, deliveries }
+              })
+
+            // 1. Take-profit child held (zero-fill) arrives BEFORE parent pending_new
+            const tpHeld = makeTradeNotification(367, {
+              event: 'held',
+              timestamp: atMs(367),
+              order: {
+                ...baseOrder,
+                id: takeProfitChildId,
+                client_order_id: takeProfitClientId,
+                updated_at: '2026-12-07T14:50:08.367000111Z',
+                side: 'sell',
+                type: 'limit',
+                order_type: 'limit',
+                limit_price: profitLimit,
+                stop_price: null,
+                status: 'held',
+                group_role: 'take_profit',
+              },
+            })
+            // 2. Stop-loss child held (zero-fill)
+            const stopHeld = makeTradeNotification(466, {
+              event: 'held',
+              timestamp: atMs(466),
+              order: {
+                ...baseOrder,
+                id: childId,
+                client_order_id: childClientId,
+                updated_at: '2026-12-07T14:50:08.466000222Z',
+                side: 'sell',
+                type: 'stop_limit',
+                order_type: 'stop_limit',
+                limit_price: stopLimit,
+                stop_price: stopPrice,
+                status: 'held',
+                group_role: 'stop_loss',
+              },
+            })
+            // 3. Parent pending_new
+            const parentPending = makeTradeNotification(552, {
+              event: 'pending_new',
+              timestamp: atMs(552),
+              order: {
+                ...baseOrder,
+                id: parentId,
+                client_order_id: seeded.intent.client_order_id,
+                updated_at: '2026-12-07T14:50:08.552000333Z',
+                side: 'buy',
+                type: 'limit',
+                order_type: 'limit',
+                limit_price: entryLimit,
+                stop_price: null,
+                status: 'pending_new',
+                group_role: 'entry',
+              },
+            })
+            // 4. Parent new
+            const parentNew = makeTradeNotification(652, {
+              event: 'new',
+              timestamp: atMs(652),
+              order: {
+                ...baseOrder,
+                id: parentId,
+                client_order_id: seeded.intent.client_order_id,
+                updated_at: '2026-12-07T14:50:08.652000444Z',
+                side: 'buy',
+                type: 'limit',
+                order_type: 'limit',
+                limit_price: entryLimit,
+                stop_price: null,
+                status: 'new',
+                group_role: 'entry',
+              },
+            })
+            // 5. Parent entry fill
+            const parentFill = makeTradeNotification(2_971, {
+              event: 'fill',
+              timestamp: atMs(2_810),
+              execution_id: entryExecutionId,
+              price: entryLimit,
+              qty,
+              order: {
+                ...baseOrder,
+                id: parentId,
+                client_order_id: seeded.intent.client_order_id,
+                updated_at: '2026-12-07T14:50:10.810476555Z',
+                filled_at: '2026-12-07T14:50:10.810476555Z',
+                filled_qty: qty,
+                filled_avg_price: entryLimit,
+                side: 'buy',
+                type: 'limit',
+                order_type: 'limit',
+                limit_price: entryLimit,
+                stop_price: null,
+                status: 'filled',
+                group_role: 'entry',
+              },
+            })
+            // 6a. Take-profit child accepted (zero-fill, still no canonical child order)
+            const tpAccepted = makeTradeNotification(2_975, {
+              event: 'accepted',
+              timestamp: atMs(2_975),
+              order: {
+                ...baseOrder,
+                id: takeProfitChildId,
+                client_order_id: takeProfitClientId,
+                updated_at: '2026-12-07T14:50:10.975000666Z',
+                side: 'sell',
+                type: 'limit',
+                order_type: 'limit',
+                limit_price: profitLimit,
+                stop_price: null,
+                status: 'accepted',
+                group_role: 'take_profit',
+              },
+            })
+
+            for (const event of [tpHeld, stopHeld, parentPending, parentNew, parentFill, tpAccepted])
+              yield* store.recordNotification(event)
+
+            const tpHeldResult = yield* runProject(tpHeld)
+            expect(tpHeldResult.sleeps).toEqual([])
+            expect(tpHeldResult.receipt).toEqual({
+              _tag: 'ReconcileRequired',
+              eventId: tpHeld.eventId,
+              observedAt: tpHeld.receivedAt,
+              reason: BrokerStreamReconciliationReason.ProtectionBindingPending,
+            })
+            expect(tpHeldResult.deliveries.map((d) => d.method)).toEqual(['reconcile'])
+            expect(yield* store.hasSessionProjectionGap(sessionId)).toBe(false)
+
+            const stopHeldResult = yield* runProject(stopHeld)
+            expect(stopHeldResult.sleeps).toEqual([])
+            expect(stopHeldResult.receipt).toMatchObject({
+              _tag: 'ReconcileRequired',
+              reason: BrokerStreamReconciliationReason.ProtectionBindingPending,
+            })
+            expect(yield* store.hasSessionProjectionGap(sessionId)).toBe(false)
+
+            const parentPendingResult = yield* runProject(parentPending)
+            expect(parentPendingResult.receipt).toMatchObject({ _tag: 'Projected', eventId: parentPending.eventId })
+            const parentNewResult = yield* runProject(parentNew)
+            expect(parentNewResult.receipt).toMatchObject({ _tag: 'Projected', eventId: parentNew.eventId })
+            const parentFillResult = yield* runProject(parentFill)
+            expect(parentFillResult.receipt).toMatchObject({
+              _tag: 'Projected',
+              eventId: parentFill.eventId,
+              fillEventId: expect.any(String),
+            })
+
+            // Verify projected entry fill is bound to the exact intent and no child order was invented
+            const projectedFills = yield* sql<{
+              broker_order_id: string
+              intent_id: string
+              quantity_atoms: string
+            }>`SELECT broker_order_id, intent_id, quantity_atoms::text FROM fills WHERE account_id = ${replayAccountId}`
+            expect(projectedFills).toContainEqual({
+              broker_order_id: parentId,
+              intent_id: seeded.intentId,
+              quantity_atoms: seeded.intent.quantity_atoms,
+            })
+            const childRowsBeforeCanonical = yield* sql`SELECT broker_order_id FROM orders
+              WHERE account_id = ${replayAccountId} AND broker_order_id IN (${takeProfitChildId}, ${childId})`
+            expect(childRowsBeforeCanonical).toEqual([])
+
+            const tpAcceptedResult = yield* runProject(tpAccepted)
+            expect(tpAcceptedResult.sleeps).toEqual([])
+            expect(tpAcceptedResult.receipt).toMatchObject({
+              _tag: 'ReconcileRequired',
+              reason: BrokerStreamReconciliationReason.ProtectionBindingPending,
+            })
+            expect(yield* store.hasSessionProjectionGap(sessionId)).toBe(false)
+
+            // Once canonical reconciliation establishes the parent + linked child orders,
+            // subsequent child lifecycle updates in the same session reuse that exact canonical binding.
+            yield* retainProtectionIdentity(seeded, '2026-12-07T14:50:11.000000000Z')
+            const tpNewAfterCanonical = makeTradeNotification(3_100, {
+              event: 'new',
+              timestamp: atMs(3_100),
+              order: {
+                ...baseOrder,
+                id: takeProfitChildId,
+                client_order_id: takeProfitClientId,
+                updated_at: '2026-12-07T14:50:11.100000777Z',
+                side: 'sell',
+                type: 'limit',
+                order_type: 'limit',
+                limit_price: profitLimit,
+                stop_price: null,
+                status: 'new',
+                group_role: 'take_profit',
+              },
+            })
+            yield* store.recordNotification(tpNewAfterCanonical)
+            const tpNewResult = yield* runProject(tpNewAfterCanonical)
+            expect(tpNewResult.receipt).toMatchObject({ _tag: 'Projected', eventId: tpNewAfterCanonical.eventId })
+            const canonicalChildRows = yield* sql<{
+              broker_order_id: string
+              parent_broker_order_id: string | null
+              intent_id: string | null
+              status: string
+            }>`SELECT broker_order_id, parent_broker_order_id, intent_id, status FROM orders
+              WHERE account_id = ${replayAccountId} AND broker_order_id = ${takeProfitChildId}
+              ORDER BY broker_updated_at COLLATE "C" DESC LIMIT 1`
+            expect(canonicalChildRows).toEqual([
+              {
+                broker_order_id: takeProfitChildId,
+                parent_broker_order_id: parentId,
+                intent_id: seeded.intentId,
+                status: 'NEW',
+              },
+            ])
+
+            // Replays retain exact first immutable receipts
+            expect((yield* runProject(tpHeld)).receipt).toEqual(tpHeldResult.receipt)
+            expect((yield* runProject(tpAccepted)).receipt).toEqual(tpAcceptedResult.receipt)
+          }),
+        ),
+      ),
+    ))
+
+  test.each([
+    {
+      name: 'fill-bearing held child',
+      event: 'held',
+      expectedReason: BrokerStreamReconciliationReason.InvalidOrder,
+      orderOverrides: (qty: string, profitLimit: string): Record<string, unknown> => ({
+        filled_qty: qty,
+        filled_avg_price: profitLimit,
+        filled_at: '2026-12-07T14:50:08.500Z',
+      }),
+      dataOverrides: (): Record<string, unknown> => ({}),
+    },
+    {
+      name: 'unsupported event',
+      event: 'future_event',
+      expectedReason: BrokerStreamReconciliationReason.UnsupportedEvent,
+      orderOverrides: (): Record<string, unknown> => ({}),
+      dataOverrides: (): Record<string, unknown> => ({}),
+    },
+    {
+      name: 'foreign held child with mismatched price',
+      event: 'held',
+      expectedReason: BrokerStreamReconciliationReason.MissingIntent,
+      orderOverrides: (): Record<string, unknown> => ({
+        id: '99999999-9999-4999-8999-999999999999',
+        client_order_id: 'foreign-child',
+        limit_price: '1',
+      }),
+      dataOverrides: (): Record<string, unknown> => ({}),
+    },
+    {
+      name: 'unbound live child new before canonical parent proof',
+      event: 'new',
+      expectedReason: BrokerStreamReconciliationReason.MissingIntent,
+      orderOverrides: (): Record<string, unknown> => ({ status: 'new' }),
+      dataOverrides: (): Record<string, unknown> => ({}),
+    },
+    {
+      name: 'unbound nonzero child fill before canonical parent proof',
+      event: 'fill',
+      expectedReason: BrokerStreamReconciliationReason.MissingIntent,
+      orderOverrides: (qty: string, profitLimit: string): Record<string, unknown> => ({
+        status: 'filled',
+        filled_qty: qty,
+        filled_avg_price: profitLimit,
+        filled_at: '2026-12-07T14:50:09.000Z',
+      }),
+      dataOverrides: (qty: string, profitLimit: string): Record<string, unknown> => ({
+        execution_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        price: profitLimit,
+        qty,
+      }),
+    },
+  ])(
+    'keeps session permanently fenced for $name even after canonical coverage',
+    async ({ event, expectedReason, orderOverrides, dataOverrides }) =>
+      postgres.runtime.runPromise(
+        atObservation(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const sql = yield* PgClient.PgClient
+              const seeded = yield* seedProtectionIntent
+              const cache = valkeyFixture().cache
+              const store = makeBrokerObservationStore(sql, replayAccountId, revision, 60_000, cache)
+              yield* store.activate(0)
+
+              const identity = Result.getOrThrow(
+                makeBrokerIdentity({
+                  schemaVersion: 'bayn.broker-identity.v2',
+                  provider: BrokerProvider.Alpaca,
+                  environment: BrokerEnvironment.Sandbox,
+                  accountId: replayAccountId,
+                }),
+              )
+              const sessionId = `adversarial-${event}-${expectedReason.toLowerCase()}`
+              const baseMs = Date.parse('2026-12-07T14:50:08.000Z')
+              yield* TestClock.setTime(baseMs)
+              const atMs = (offsetMs: number) => utcInstantFromEpochMillis(baseMs + offsetMs)
+              const session = {
+                identityHash: identity.identityHash,
+                accountId: replayAccountId,
+                environment: BrokerEnvironment.Sandbox as const,
+                credentialHash: '2'.repeat(64),
+                sessionId,
+                sourceRevision: revision,
+                verifiedAt: atMs(0),
+                authenticatedAt: atMs(1),
+                subscribedAt: atMs(2),
+              }
+              yield* store.recordNotification({
+                _tag: 'SessionReady',
+                schemaVersion: 'bayn.broker-notification.v1',
+                eventId: sha256(`${identity.identityHash}\n${sessionId}\nready`),
+                receivedAt: atMs(5),
+                session,
+              })
+              const initialClaim = yield* store.begin(`initial-${sessionId}`, 0)
+              if (initialClaim.status !== BrokerObservationClaimStatus.Reserved) throw new Error('Expected claim')
+              yield* TestClock.setTime(Date.parse(initialClaim.ticket.startedAt) + 10)
+              expect(
+                yield* store.publish(
+                  initialClaim.ticket,
+                  observedBrokerSnapshotFixture(replayAccountId, initialClaim.ticket.startedAt),
+                  0,
+                ),
+              ).toBe(true)
+              yield* (yield* store.readForReconciliation).complete
+
+              const { runtime } = yield* acquireBrokerObservationRuntime({
+                config: {
+                  operationTimeoutMs: 250,
+                  alpaca: {
+                    expectedAccountId: replayAccountId,
+                    environment: BrokerEnvironment.Sandbox,
+                    baseUrl: 'https://paper-api.alpaca.markets',
+                    key: Redacted.make('test-key'),
+                    secret: Redacted.make('test-secret'),
+                    identity,
+                    retryAttempts: 0,
+                    timeoutMs: 250,
+                  },
+                  postgres: { url: Redacted.make(postgres.url), tls: false, caPath: '/unused' },
+                  build: { sourceRevision: revision },
+                },
+              } as unknown as ApplicationPlan).pipe(Effect.provide(Layer.succeed(ValkeyCache, cache)))
+
+              const qty = formatScaledDecimal(seeded.intent.quantity_atoms, 9)
+              const profitLimit = formatScaledDecimal(seeded.intent.protection.profitLimitPriceMicros, 6)
+              const frameJson = JSON.stringify({
+                stream: 'trade_updates',
+                data: {
+                  event,
+                  timestamp: atMs(400),
+                  ...dataOverrides(qty, profitLimit),
+                  order: {
+                    id: takeProfitChildId,
+                    client_order_id: takeProfitClientId,
+                    created_at: atMs(360),
+                    updated_at: '2026-12-07T14:50:08.400000000Z',
+                    submitted_at: atMs(362),
+                    filled_at: null,
+                    expired_at: null,
+                    canceled_at: null,
+                    failed_at: null,
+                    replaced_at: null,
+                    replaced_by: null,
+                    replaces: null,
+                    asset_id: assetId,
+                    symbol: 'AAPL',
+                    asset_class: 'us_equity',
+                    notional: null,
+                    qty,
+                    filled_qty: '0',
+                    filled_avg_price: null,
+                    order_class: 'bracket',
+                    order_type: 'limit',
+                    type: 'limit',
+                    side: 'sell',
+                    time_in_force: 'day',
+                    limit_price: profitLimit,
+                    stop_price: null,
+                    status: 'held',
+                    extended_hours: false,
+                    legs: null,
+                    trail_percent: null,
+                    trail_price: null,
+                    hwm: null,
+                    group_id: bracketGroupId,
+                    group_role: 'take_profit',
+                    ...orderOverrides(qty, profitLimit),
+                  },
+                },
+              })
+              const adversarial: BrokerNotification = {
+                _tag: 'TradeUpdate',
+                schemaVersion: 'bayn.broker-notification.v1',
+                eventId: sha256(`${identity.identityHash}\n${frameJson}`),
+                session,
+                receivedAt: atMs(400),
+                frameJson,
+              }
+              yield* store.recordNotification(adversarial)
+              const controller = new AbortController()
+              const receipt = yield* Effect.promise(() => runtime.project(controller.signal, adversarial.eventId))
+              expect(receipt).toEqual({
+                _tag: 'ReconcileRequired',
+                eventId: adversarial.eventId,
+                observedAt: adversarial.receivedAt,
+                reason: expectedReason,
+              })
+              expect(yield* store.hasSessionProjectionGap(sessionId)).toBe(true)
+              expect(
+                yield* sql`SELECT event_id FROM fills WHERE account_id = ${replayAccountId} AND broker_order_id = ${takeProfitChildId}`,
+              ).toEqual([])
+
+              // Subsequent valid parent update in the same session receives UNRESOLVED_GAP
+              const followupFrame = JSON.stringify({
+                stream: 'trade_updates',
+                data: {
+                  event: 'new',
+                  timestamp: atMs(500),
+                  order: {
+                    id: parentId,
+                    client_order_id: seeded.intent.client_order_id,
+                    created_at: atMs(360),
+                    updated_at: '2026-12-07T14:50:08.500000000Z',
+                    submitted_at: atMs(362),
+                    filled_at: null,
+                    expired_at: null,
+                    canceled_at: null,
+                    failed_at: null,
+                    replaced_at: null,
+                    replaced_by: null,
+                    replaces: null,
+                    asset_id: assetId,
+                    symbol: 'AAPL',
+                    asset_class: 'us_equity',
+                    notional: null,
+                    qty,
+                    filled_qty: '0',
+                    filled_avg_price: null,
+                    order_class: 'bracket',
+                    order_type: 'limit',
+                    type: 'limit',
+                    side: 'buy',
+                    time_in_force: 'day',
+                    limit_price: formatScaledDecimal(seeded.intent.limit_price_micros, 6),
+                    stop_price: null,
+                    status: 'new',
+                    extended_hours: false,
+                    legs: null,
+                    trail_percent: null,
+                    trail_price: null,
+                    hwm: null,
+                    group_id: bracketGroupId,
+                    group_role: 'entry',
+                  },
+                },
+              })
+              const followup: BrokerNotification = {
+                _tag: 'TradeUpdate',
+                schemaVersion: 'bayn.broker-notification.v1',
+                eventId: sha256(`${identity.identityHash}\n${followupFrame}`),
+                session,
+                receivedAt: atMs(500),
+                frameJson: followupFrame,
+              }
+              yield* store.recordNotification(followup)
+              expect(yield* Effect.promise(() => runtime.project(controller.signal, followup.eventId))).toEqual({
+                _tag: 'ReconcileRequired',
+                eventId: followup.eventId,
+                observedAt: followup.receivedAt,
+                reason: BrokerStreamReconciliationReason.UnresolvedGap,
+              })
+
+              // Even after canonical snapshot publication, canonical child/parent orders, and financial
+              // reconciliation completion, the poisoned session remains permanently fenced; only a fresh
+              // broker session or source revision opens a clean boundary.
+              const recoveryClaim = yield* store.begin(`recover-${sessionId}`, 0)
+              if (recoveryClaim.status !== BrokerObservationClaimStatus.Reserved) throw new Error('Expected recovery')
+              yield* TestClock.setTime(Date.parse(recoveryClaim.ticket.startedAt) + 10)
+              expect(
+                yield* store.publish(
+                  recoveryClaim.ticket,
+                  observedBrokerSnapshotFixture(replayAccountId, recoveryClaim.ticket.startedAt),
+                  0,
+                ),
+              ).toBe(true)
+              const reconciliation = yield* store.readForReconciliation
+              yield* retainProtectionIdentity(seeded, '2026-12-07T14:55:57.048000000Z')
+              yield* reconciliation.complete
+              expect(yield* store.hasSessionProjectionGap(sessionId)).toBe(true)
+              expect(yield* store.hasSessionProjectionGap('replacement-session')).toBe(false)
+            }),
+          ),
+        ),
+      ),
   )
 })

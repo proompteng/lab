@@ -1042,6 +1042,7 @@ export const makeBrokerObservationStore = (
         WHERE projection.account_id = ${accountId} AND event.source_revision = ${sourceRevision}
           AND event.session_id = ${sessionId} AND projection.outcome = 'RECONCILE_REQUIRED'
           AND NOT (projection.reason = 'SESSION_BOUNDARY' AND event.event_kind = 'SessionReady')
+          AND NOT (projection.reason = 'PROTECTION_BINDING_PENDING' AND event.event_kind = 'TradeUpdate')
       ) AS unresolved`.pipe(
         Effect.flatMap(
           Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ unresolved: Schema.Boolean })]), strictParseOptions),
