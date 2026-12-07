@@ -49,15 +49,29 @@ kind: AgentProvider
 metadata:
   name: agy-ultra
 spec:
-  binary: /usr/local/bin/agent-runner
+  binary: /bin/bash
+  argsTemplate:
+    - -ec
+    - |
+      seed=/var/run/agy-ultra-session/antigravity-oauth-token
+      if ! jq -e '.token.refresh_token | type == "string" and length > 0' "$seed" >/dev/null 2>&1; then
+        echo 'Antigravity session seed is missing or invalid' >&2
+        exit 1
+      fi
+      export HOME=/root
+      cli_home="$HOME/.gemini/antigravity-cli"
+      install -d -m 0700 "$cli_home"
+      install -m 0600 "$seed" "$cli_home/antigravity-oauth-token"
+      exec /usr/local/bin/agent-runner
   workload:
     serviceAccountName: agy-ultra
     automountServiceAccountToken: false
     volumes:
-      - name: agy-home
+      - name: agy-session
         type: pvc
-        claimName: agy-ultra-home
-        mountPath: /root/.gemini
+        claimName: agy-ultra-shared-session
+        mountPath: /var/run/agy-ultra-session
+        readOnly: true
   adapter:
     type: agy-cli
     agy:

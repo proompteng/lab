@@ -1144,7 +1144,7 @@ describe('agents controller job-runtime module', () => {
     ])
   })
 
-  it('mounts the private agy session claim for an AgentRun without workload volumes', async () => {
+  it('mounts the shared agy session read-only with an isolated Gemini home', async () => {
     const { kube, applied } = captureJobManifests()
     const manifests = readFileSync(
       new URL('../../../../../argocd/applications/agents-ultra/agent.yaml', import.meta.url),
@@ -1166,14 +1166,20 @@ describe('agents controller job-runtime module', () => {
       'job',
     )
     const pod = readJobPodSpec(applied.find(({ kind }) => kind === 'Job'))
-    const [runner] = pod.containers as { volumeMounts: { mountPath: string }[] }[]
+    const [runner] = pod.containers as { volumeMounts: { name: string; mountPath: string }[] }[]
     const mounts = runner?.volumeMounts ?? []
     expect(pod.volumes).toContainEqual({
-      name: 'agy-home',
-      persistentVolumeClaim: { claimName: 'agy-ultra-home', readOnly: false },
+      name: 'agy-session',
+      persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true },
     })
-    expect(mounts).toContainEqual({ name: 'agy-home', mountPath: '/root/.gemini', readOnly: false })
-    expect(mounts.filter(({ mountPath }) => mountPath === '/root/.gemini')).toHaveLength(1)
+    expect(mounts).toContainEqual({
+      name: 'agy-session',
+      mountPath: '/var/run/agy-ultra-session',
+      readOnly: true,
+    })
+    const homeMounts = mounts.filter(({ mountPath }) => mountPath === '/root/.gemini')
+    expect(homeMounts).toHaveLength(1)
+    expect(pod.volumes).toContainEqual({ name: homeMounts[0]?.name, emptyDir: {} })
   })
 
   it('mounts the real Google provider MCP config and both audience-bound tokens without Colab ADC', async () => {

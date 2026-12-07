@@ -4,6 +4,7 @@ import {
   createFleetReader,
   createFlinkReaders,
   createTemporalReader,
+  FleetReadError,
   inspectWorkload,
   readFleetEvidence,
   readFlinkEvidence,
@@ -315,6 +316,169 @@ it('rejects a replaced Pod before following any owners or dependencies', async (
     ),
   ).rejects.toMatchObject({ code: 'fleet_uid_mismatch' })
   expect(read).toHaveBeenCalledTimes(1)
+})
+
+it('resolves declared Service URLs without returning credentials or reading referenced secrets', async () => {
+  const path = '/apis/apps/v1/namespaces/example/deployments/controller'
+  const servicePath = '/api/v1/namespaces/telemetry/services/collector'
+  const deletedPath = '/api/v1/namespaces/messaging/services/broker'
+  const read = vi.fn(async (url: string) => {
+    if (url === path) {
+      return {
+        metadata: { name: 'controller', namespace: 'example' },
+        spec: {
+          template: {
+            spec: {
+              initContainers: [
+                { name: 'init', env: [{ name: 'BOOTSTRAP', value: 'grpc://collector.telemetry.svc.:4317' }] },
+              ],
+              containers: [
+                {
+                  name: 'app',
+                  env: [
+                    {
+                      name: 'OTLP',
+                      value:
+                        'https://user:private-password@collector.telemetry.svc.cluster.local/private-path?token=private-token',
+                    },
+                    { name: 'NATS_URL', value: 'nats://broker.messaging.svc.cluster.local:4222' },
+                    { name: 'REMOTE', value: 'https://outside.example/collector.telemetry.svc' },
+                    { name: 'AMBIGUOUS', value: 'collector.telemetry' },
+                    { name: 'SECRET', valueFrom: { secretKeyRef: { name: 'private-secret', key: 'url' } } },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      }
+    }
+    if (url === servicePath)
+      return {
+        metadata: { name: 'collector', namespace: 'telemetry', uid: 'service-uid' },
+        spec: { type: 'ClusterIP', ports: [{ name: 'otlp', port: 4317, protocol: 'TCP' }] },
+      }
+    if (url === deletedPath) throw new FleetReadError('fleet_not_found', 'The Service does not exist.')
+    throw new Error(`Unexpected request ${url}`)
+  })
+  const result = await inspectWorkload(
+    { resource: 'deployments', namespace: 'example', name: 'controller' },
+    read,
+    new AbortController().signal,
+  )
+  expect(result).toMatchObject({
+    dependencies: {
+      declared_services: {
+        truncated: false,
+        matches: [
+          {
+            namespace: 'telemetry',
+            name: 'collector',
+            references: [
+              { container: 'init', environment: 'BOOTSTRAP', port: 4317 },
+              { container: 'app', environment: 'OTLP', port: 443 },
+            ],
+            service: { uid: 'service-uid', type: 'ClusterIP', ports: [{ name: 'otlp', port: 4317, protocol: 'TCP' }] },
+          },
+          {
+            namespace: 'messaging',
+            name: 'broker',
+            references: [{ container: 'app', environment: 'NATS_URL', port: 4222 }],
+            issue: 'fleet_not_found',
+          },
+        ],
+      },
+    },
+  })
+  expect(read.mock.calls.map(([url]) => url)).toEqual([path, servicePath, deletedPath])
+  expect(JSON.stringify(result)).not.toContain('private-')
+})
+
+it('resolves ConfigMap-backed endpoints with Kubernetes environment precedence', async () => {
+  const path = '/apis/apps/v1/namespaces/example/deployments/archive'
+  const read = vi.fn(async (url: string) => {
+    if (url === path)
+      return {
+        metadata: { name: 'archive', namespace: 'example' },
+        spec: {
+          template: {
+            spec: {
+              containers: [
+                {
+                  name: 'app',
+                  envFrom: [
+                    { configMapRef: { name: 'defaults' } },
+                    { secretRef: { name: 'unread-secret' } },
+                    { configMapRef: { name: 'archive' }, prefix: 'APP_' },
+                    { configMapRef: { name: 'optional', optional: true } },
+                  ],
+                  env: [
+                    { name: 'APP_DEBUG_URL', value: 'off' },
+                    {
+                      name: 'APP_CLICKHOUSE',
+                      valueFrom: { configMapKeyRef: { name: 'archive', key: 'missing', optional: true } },
+                    },
+                    { name: 'NATS_URL', valueFrom: { configMapKeyRef: { name: 'archive', key: 'NATS' } } },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      }
+    const name = url.split('/').at(-1)
+    if (url === '/api/v1/namespaces/example/configmaps/defaults') {
+      return { metadata: { name, namespace: 'example' }, data: { OLD: 'https://old.example.svc' } }
+    }
+    if (url === '/api/v1/namespaces/example/configmaps/archive')
+      return {
+        metadata: { name, namespace: 'example' },
+        data: {
+          CLICKHOUSE: 'jdbc:clickhouse://clickhouse.data.svc.cluster.local:8123/private-query',
+          DEBUG_URL: 'https://debug.example.svc',
+          NATS: 'nats://nats.messaging.svc:4222',
+        },
+      }
+    if (url === '/api/v1/namespaces/example/configmaps/optional')
+      throw new FleetReadError('fleet_not_found', 'Optional map absent.')
+    if (url === '/api/v1/namespaces/data/services/clickhouse')
+      return { metadata: { name, namespace: 'data', uid: 'clickhouse-uid' } }
+    if (url === '/api/v1/namespaces/messaging/services/nats')
+      return { metadata: { name, namespace: 'messaging', uid: 'nats-uid' } }
+    throw new Error(`Unexpected request ${url}`)
+  })
+  const result = await inspectWorkload(
+    { resource: 'deployments', namespace: 'example', name: 'archive' },
+    read,
+    new AbortController().signal,
+  )
+  expect(result).toMatchObject({
+    dependencies: {
+      declared_services: {
+        truncated: false,
+        environment_incomplete: true,
+        matches: [
+          {
+            name: 'clickhouse',
+            namespace: 'data',
+            references: [
+              { environment: 'APP_CLICKHOUSE', port: 8123, config_map: { name: 'archive', key: 'CLICKHOUSE' } },
+            ],
+          },
+          {
+            name: 'nats',
+            namespace: 'messaging',
+            references: [
+              { environment: 'APP_NATS', port: 4222, config_map: { name: 'archive', key: 'NATS' } },
+              { environment: 'NATS_URL', port: 4222, config_map: { name: 'archive', key: 'NATS' } },
+            ],
+          },
+        ],
+      },
+    },
+  })
+  expect(read).toHaveBeenCalledTimes(6)
+  expect(JSON.stringify(result)).not.toContain('private-query')
 })
 
 it('joins the Pod owner UID and Argo member to current Kargo Freight by requested image digest', async () => {
