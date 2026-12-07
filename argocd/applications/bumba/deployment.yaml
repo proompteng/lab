@@ -147,7 +147,7 @@ spec:
             - name: BUMBA_ATLAS_DEFAULT_REF
               value: main
             - name: BUMBA_ATLAS_PREPARE_CONCURRENCY
-              value: "2"
+              value: "1"
             - name: ATLAS_MAX_FILE_BYTES
               value: "2000000"
             - name: REPOSITORY
