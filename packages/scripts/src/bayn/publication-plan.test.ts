@@ -524,6 +524,52 @@ spec:
           - cluster: extra
 `
 
+  // YAML 1.1 dialect-ambiguous scalars (such as unquoted `on`, octal `010`, timestamps, or explicit tags)
+  // render differently under Kubernetes sigs.k8s.io/yaml than Bun.YAML.parse and must fail closed instead of skipping.
+  const baynAuthorizedStageLine = '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n'
+  const baynQuotedDiagnosticOn = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: "on"\n`,
+  )
+  const baynQuotedDiagnosticOnWithAgentsUltra = mutateUnique(
+    productApplicationSetWithAgentsUltra,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: "on"\n`,
+  )
+  const baynUnquotedDiagnosticOn = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: on\n`,
+  )
+  const baynFlowUnquotedDiagnosticOn = mutateUnique(
+    currentProductApplicationSet,
+    '                annotations:\n                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "7"\n                  argocd.argoproj.io/compare-options: ServerSideDiff=true,IncludeMutationWebhook=true\n',
+    '                annotations: { kargo.akuity.io/authorized-stage: bayn-release:bayn, diagnostic.proompteng.ai/enabled: on }\n',
+  )
+  const baynUnquotedOctal = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/code: 010\n`,
+  )
+  const baynUnquotedTimestamp = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/date: 2026-12-07\n`,
+  )
+  const baynExplicitBoolTag = mutateUnique(
+    currentProductApplicationSet,
+    baynAuthorizedStageLine,
+    `${baynAuthorizedStageLine}                  diagnostic.proompteng.ai/enabled: !!bool "true"\n`,
+  )
+
+  expect(baynProductApplicationSetSnapshot(baynQuotedDiagnosticOn)).toBeDefined()
+  expect(evaluateProductApplicationSetChange(baynQuotedDiagnosticOnWithAgentsUltra, baynQuotedDiagnosticOn)).toBe(
+    'unchanged',
+  )
+  expect(evaluateProductApplicationSetChange(baynQuotedDiagnosticOn, baynUnquotedDiagnosticOn)).toBe('indeterminate')
+  expect(evaluateProductApplicationSetChange(baynUnquotedDiagnosticOn, baynQuotedDiagnosticOn)).toBe('indeterminate')
+
   expect(evaluateProductApplicationSetChange(undefined, currentProductApplicationSet)).toBe('indeterminate')
   expect(evaluateProductApplicationSetChange(currentProductApplicationSet, undefined)).toBe('indeterminate')
   for (const snapshot of [
@@ -537,6 +583,11 @@ spec:
     unsupportedGenerator,
     elementsYamlGenerator,
     twoTopLevelGenerators,
+    baynUnquotedDiagnosticOn,
+    baynFlowUnquotedDiagnosticOn,
+    baynUnquotedOctal,
+    baynUnquotedTimestamp,
+    baynExplicitBoolTag,
   ]) {
     expect(baynProductApplicationSetSnapshot(snapshot)).toBeUndefined()
     expect(evaluateProductApplicationSetChange(currentProductApplicationSet, snapshot)).toBe('indeterminate')

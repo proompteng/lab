@@ -16,13 +16,264 @@ const isCommit = (value: unknown): value is string =>
 
 const canonical = (value: unknown): string =>
   JSON.stringify(value, (_key, item: unknown) => {
-    if (typeof item === 'number' && !Number.isFinite(item)) {
-      throw new Error('Non-finite number in ApplicationSet snapshot')
+    if (
+      typeof item === 'number' &&
+      (!Number.isFinite(item) || Object.is(item, -0) || Math.abs(item) > Number.MAX_SAFE_INTEGER)
+    ) {
+      throw new Error('Unsupported number in ApplicationSet snapshot')
     }
     return isRecord(item)
       ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
       : item
   })
+
+// Plain scalars that Kubernetes sigs.k8s.io/yaml (YAML 1.1 / go-yaml v2) can resolve differently from Bun.YAML.parse (YAML 1.2).
+const yaml11BooleanPattern = /^(?:y|yes|n|no|on|off)$/i
+const yaml11BaseOrLeadingZeroNumberPattern = /^[+-]?0(?:[0-9_]+|[bBoOxX][0-9a-fA-F_]+)$/
+const yaml11UnderscoreNumberPattern = /^[+-]?(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?$/
+const yaml11ExponentFloatPattern = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$/
+const yaml11SexagesimalPattern = /^[+-]?\d[\d_]*(?::[0-5]?\d)+(?:\.[\d_]*)?$/
+const yaml11TimestampPattern = /^\d{4}-\d{1,2}-\d{1,2}(?:$|[Tt\s]\s*\d{1,2}:\d{1,2})/
+const yamlSpecialFloatPattern = /^[+-]?\.(?:inf|nan)$/i
+const yamlBlockScalarHeaderPattern = /^[|>](?:[+-]([1-9])?|([1-9])[+-]?)?(?:[ \t]+(?:#.*)?)?[ \t]*$/
+
+const isYaml11AmbiguousPlainScalar = (scalar: string): boolean =>
+  yaml11BooleanPattern.test(scalar) ||
+  yaml11BaseOrLeadingZeroNumberPattern.test(scalar) ||
+  (scalar.includes('_') && yaml11UnderscoreNumberPattern.test(scalar)) ||
+  yaml11ExponentFloatPattern.test(scalar) ||
+  yaml11SexagesimalPattern.test(scalar) ||
+  yaml11TimestampPattern.test(scalar) ||
+  yamlSpecialFloatPattern.test(scalar)
+
+const isYamlWsOrEol = (text: string, index: number): boolean =>
+  index >= text.length || text[index] === ' ' || text[index] === '\t' || text[index] === '\n'
+
+const isYamlFlowDelimiter = (ch: string | undefined): boolean =>
+  ch === ',' || ch === '[' || ch === ']' || ch === '{' || ch === '}'
+
+const skipQuotedYamlScalar = (
+  text: string,
+  start: number,
+  currentLineStart: number,
+): { next: number; lineStart: number } | undefined => {
+  const quote = text[start]
+  let i = start + 1
+  let lineStart = currentLineStart
+  while (i < text.length) {
+    if (text[i] === '\n') {
+      i += 1
+      lineStart = i
+      continue
+    }
+    if (quote === "'" && text[i] === "'") {
+      if (text[i + 1] === "'") {
+        i += 2
+        continue
+      }
+      return { next: i + 1, lineStart }
+    }
+    if (quote === '"' && text[i] === '\\') {
+      if (text[i + 1] === '\n') lineStart = i + 2
+      i += 2
+      continue
+    }
+    if (quote === '"' && text[i] === '"') return { next: i + 1, lineStart }
+    i += 1
+  }
+  return undefined
+}
+
+const skipBlockYamlScalar = (text: string, start: number, blockKeyIndent: number): number | undefined => {
+  const lineEnd = text.indexOf('\n', start)
+  const headerMatch = yamlBlockScalarHeaderPattern.exec(text.slice(start, lineEnd === -1 ? text.length : lineEnd))
+  if (!headerMatch) return undefined
+  const explicitIndent = headerMatch[1] ?? headerMatch[2]
+  let contentIndent = explicitIndent === undefined ? undefined : Math.max(0, blockKeyIndent) + Number(explicitIndent)
+  let i = lineEnd === -1 ? text.length : lineEnd + 1
+  while (i < text.length) {
+    const nextLineEnd = text.indexOf('\n', i)
+    const end = nextLineEnd === -1 ? text.length : nextLineEnd
+    let spaces = 0
+    while (i + spaces < end && text[i + spaces] === ' ') spaces += 1
+    if (i + spaces === end) {
+      i = nextLineEnd === -1 ? text.length : nextLineEnd + 1
+      continue
+    }
+    if (spaces === 0 && (text.startsWith('---', i) || text.startsWith('...', i)) && isYamlWsOrEol(text, i + 3)) break
+    if (contentIndent === undefined) {
+      if (spaces > blockKeyIndent) {
+        contentIndent = spaces
+        i = nextLineEnd === -1 ? text.length : nextLineEnd + 1
+        continue
+      }
+      break
+    }
+    if (spaces >= contentIndent) {
+      i = nextLineEnd === -1 ? text.length : nextLineEnd + 1
+      continue
+    }
+    break
+  }
+  return i
+}
+
+// Fail closed when raw YAML uses directives, explicit tags, YAML 1.1 line breaks, or dialect-ambiguous plain scalars.
+const hasYamlDialectAmbiguity = (raw: string): boolean => {
+  if (/[\u0085\u2028\u2029]/.test(raw)) return true
+  const text = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+
+  let i = 0
+  let flowDepth = 0
+  let atLineStart = true
+  let currentLineStart = 0
+  let blockKeyIndent = -1
+  let lastNodeStartCol = -1
+  let expectNode = true
+
+  while (i < text.length) {
+    if (atLineStart) {
+      currentLineStart = i
+      let spaces = 0
+      while (i < text.length && text[i] === ' ') {
+        i += 1
+        spaces += 1
+      }
+      while (i < text.length && text[i] === '\t') i += 1
+      if (i >= text.length) break
+      if (text[i] === '\n') {
+        i += 1
+        continue
+      }
+      if (text[i] === '#') {
+        const lineEnd = text.indexOf('\n', i)
+        if (lineEnd === -1) break
+        i = lineEnd + 1
+        continue
+      }
+      if (flowDepth === 0 && spaces === 0 && text[i] === '%') return true
+      if (
+        flowDepth === 0 &&
+        spaces === 0 &&
+        (text.startsWith('---', i) || text.startsWith('...', i)) &&
+        isYamlWsOrEol(text, i + 3)
+      ) {
+        i += 3
+        atLineStart = false
+        blockKeyIndent = -1
+        lastNodeStartCol = -1
+        expectNode = true
+        continue
+      }
+      atLineStart = false
+      if (flowDepth === 0) {
+        blockKeyIndent = spaces
+        lastNodeStartCol = -1
+      }
+      expectNode = true
+    }
+
+    const ch = text[i]
+    if (ch === ' ' || ch === '\t') {
+      i += 1
+      continue
+    }
+    if (ch === '\n') {
+      i += 1
+      atLineStart = true
+      expectNode = true
+      continue
+    }
+    if (ch === '#' && (i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t' || text[i - 1] === '\n')) {
+      const lineEnd = text.indexOf('\n', i)
+      if (lineEnd === -1) break
+      i = lineEnd + 1
+      atLineStart = true
+      expectNode = true
+      continue
+    }
+    if (ch === '[' || ch === '{') {
+      flowDepth += 1
+      i += 1
+      expectNode = true
+      continue
+    }
+    if (ch === ']' || ch === '}') {
+      flowDepth = Math.max(0, flowDepth - 1)
+      i += 1
+      expectNode = false
+      continue
+    }
+    if (flowDepth > 0 && ch === ',') {
+      i += 1
+      expectNode = true
+      continue
+    }
+    if (flowDepth === 0 && expectNode && (ch === '-' || ch === '?') && isYamlWsOrEol(text, i + 1)) {
+      blockKeyIndent = i - currentLineStart
+      lastNodeStartCol = -1
+      i += 1
+      expectNode = true
+      continue
+    }
+    if (
+      ch === ':' &&
+      (isYamlWsOrEol(text, i + 1) || (flowDepth > 0 && (isYamlFlowDelimiter(text[i + 1]) || !expectNode)))
+    ) {
+      if (flowDepth === 0) {
+        blockKeyIndent = lastNodeStartCol >= 0 ? lastNodeStartCol : i - currentLineStart
+      }
+      lastNodeStartCol = -1
+      i += 1
+      expectNode = true
+      continue
+    }
+
+    if (expectNode && ch === '!') return true
+    if (expectNode && (ch === '&' || ch === '*')) {
+      const isAnchor = ch === '&'
+      i += 1
+      while (i < text.length && !isYamlWsOrEol(text, i) && !isYamlFlowDelimiter(text[i])) i += 1
+      expectNode = isAnchor
+      continue
+    }
+
+    if (expectNode && (ch === "'" || ch === '"')) {
+      if (flowDepth === 0) lastNodeStartCol = i - currentLineStart
+      const skipped = skipQuotedYamlScalar(text, i, currentLineStart)
+      if (!skipped) return true
+      i = skipped.next
+      currentLineStart = skipped.lineStart
+      expectNode = false
+      continue
+    }
+
+    if (flowDepth === 0 && expectNode && (ch === '|' || ch === '>')) {
+      const next = skipBlockYamlScalar(text, i, blockKeyIndent)
+      if (next === undefined) return true
+      i = next
+      atLineStart = true
+      expectNode = true
+      continue
+    }
+
+    if (flowDepth === 0) lastNodeStartCol = i - currentLineStart
+    const start = i
+    while (i < text.length) {
+      const cur = text[i]
+      if (cur === '\n') break
+      if (flowDepth > 0 && isYamlFlowDelimiter(cur)) break
+      if (cur === '#' && i > start && (text[i - 1] === ' ' || text[i - 1] === '\t')) break
+      if (cur === ':' && (isYamlWsOrEol(text, i + 1) || (flowDepth > 0 && isYamlFlowDelimiter(text[i + 1])))) break
+      i += 1
+    }
+    if (i === start) return true
+    if (isYaml11AmbiguousPlainScalar(text.slice(start, i).trim())) return true
+    expectNode = false
+  }
+
+  return false
+}
 
 const normalizeRepoPath = (value: string): string =>
   value
@@ -46,6 +297,7 @@ const isBaynApplicationElement = (element: Record<string, unknown>): boolean => 
 
 // Keep all shared ApplicationSet configuration and only Bayn's declaration; fail closed on any ambiguous shape.
 export const baynProductApplicationSetSnapshot = (raw: string): string | undefined => {
+  if (hasYamlDialectAmbiguity(raw)) return undefined
   let parsed: unknown
   try {
     parsed = Bun.YAML.parse(raw)
