@@ -6,6 +6,11 @@ The standard `codex` and `google` AgentProviders start `colab-mcp-bridge` as a s
 AgentRun, Agent, and AgentProvider before forwarding requests to the
 [hosted Colab MCP server](https://developers.google.com/colab/api/reference/mcp).
 
+`mcpAdditionalRunnerBindings` maps an additional namespace's provider names to their service account names.
+Colab and Auto Ontology use this same list for gateway ingress, read-only owner lookups, and token checks.
+The private `agy-ultra` Agent uses an audience-bound token for each tool. Colab credentials stay with its gateway.
+The runner uses its personal Ultra sign-in for model calls.
+
 ## Activation
 
 1. Enable the Colab API and hosted MCP access for the quota project (`proompteng`). Use a Google user

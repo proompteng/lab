@@ -72,11 +72,12 @@ Seed acronym names and `Bayn:` analysis names are reserved keys for this sync. U
 
 ### SQL parameters and limits
 
-All analyses bind `$1` as the verified account ID (`text`), `$2` as the inclusive start, and `$3` as the exclusive
-end (both `timestamptz`). Use driver bind parameters, never interpolation. Use an increasing bounded window and
-America/New_York midnights for a full execution date. Cash fee settlement uses the corresponding half-open range
-of New York economic dates, with `$3` also the posting cutoff. Pass account identity only at query time; never store
-it or the result rows in the catalog. The selected SQL is PostgreSQL, not ClickHouse or broker API data.
+Each analysis documents its bind parameters in its description. Account-scoped analyses bind `$1` to the verified
+account ID. The research experiment ledger binds `$1` to a verdict filter and uses UTC `recorded_at` bounds.
+Bind `$2` and `$3` to the inclusive start and exclusive end as `timestamptz`. Use driver bind parameters and an
+increasing bounded window. Use America/New_York midnights for a full execution date. Cash fee settlement uses the
+same half-open range for economic dates, with `$3` also the posting cutoff. Supply account identity only at query
+time. Keep account identities and result rows out of the catalog. The analyses query PostgreSQL.
 
 These are read-only exemplars, not dashboards that execute automatically. Use explicit columns, `public.*` relation
 names, and the reviewed read-only SQL subset; no wildcard projections, comments, locking clauses, or side-effecting

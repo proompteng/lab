@@ -42,7 +42,7 @@ or decision rule. The tool checks the amended protocol's SHA-256 before opening 
 
 CAGR uses elapsed calendar time; volatility, Sharpe, Sortino and turnover use 252 sessions. Win rate and profit
 factor use net, closed trades grouped by exit date. One-way turnover is half of all executed buy and sell
-notional relative to pretrade NAV, annualized. [Results](results.json) retains unrounded metrics for every tier.
+notional relative to pretrade NAV, annualized. [Results](../archived-results.md#2026-11-27-10yr-etf-mean-reversion) retains unrounded metrics for every tier.
 
 | Window  | Rule    |  CAGR |   Vol | Sharpe | Sortino | Calmar | Max DD | Trades | Win rate | Profit factor | Turnover/yr |
 | ------- | ------- | ----: | ----: | -----: | ------: | -----: | -----: | -----: | -------: | ------------: | ----------: |
@@ -87,7 +87,7 @@ when repricing the entire path, not the cost where alpha or the promotion gate d
 | RSI2-15 |        12.75 bp |           19.29 bp |
 | RSI2-20 |        14.26 bp |           18.37 bp |
 
-Compounded annual net returns at 5 bp one-way (all costs in [results.json](results.json)):
+Compounded annual net returns at 5 bp one-way (all costs in [results.json](../archived-results.md#2026-11-27-10yr-etf-mean-reversion)):
 
 | Calendar year  | Sessions | RSI2-10 | RSI2-15 | RSI2-20 |
 | -------------- | -------: | ------: | ------: | ------: |
@@ -144,15 +144,14 @@ Daily Pearson matrix at 5 bp one-way, **Holdout**:
 From the repository root in the [archived checkout][study-revision], with read access to the existing Bayn S3 research archives:
 
 ```sh
-evidence=docs/bayn/evidence/2026-11-27-10yr-etf-mean-reversion
 work=$(mktemp -d)
 trap 'test ! -f "$work/results.json" || unlink "$work/results.json"; rmdir "$work"' EXIT
 bun services/bayn/tools/research-10yr-etf-mean-reversion.ts --output "$work/results.json"
 bunx oxfmt "$work/results.json"
-cmp "$evidence/results.json" "$work/results.json"
+printf '%s  %s\n' 'faeadfa71c86b5719838b22e05bacdc84085cc4ce8a16ee7c05f8428c3dd51c0' "$work/results.json" | shasum -a 256 -c -
 ```
 
-The [machine-readable results](results.json) bind the published protocol, archive receipts, and daily ledger
+The [machine-readable results](../archived-results.md#2026-11-27-10yr-etf-mean-reversion) bind the published protocol, archive receipts, and daily ledger
 digests without committing source prices or credentials.
 
 [study-revision]: https://github.com/proompteng/lab/tree/4b25eaee338c3c4766360108733da2f266dff493

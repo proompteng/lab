@@ -71,6 +71,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ $name }}
     namespace: {{ $namespace }}
+{{- include "agents.additionalMcpGatewayRoles" (dict "bindings" .Values.mcpAdditionalRunnerBindings "gateway" $name "gatewayNamespace" $namespace) }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -123,6 +124,8 @@ spec:
                   fieldPath: metadata.namespace
             - name: COLAB_MCP_CODEX_SERVICE_ACCOUNT
               value: {{ .Values.autoOntologyMcpGateway.runnerServiceAccountName | quote }}
+            - name: AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS
+              value: {{ .Values.mcpAdditionalRunnerBindings | toJson | quote }}
             - name: COLAB_QUOTA_PROJECT
               value: {{ $config.quotaProject | quote }}
             - name: COLAB_MAX_CONCURRENT_RUNTIMES
@@ -202,6 +205,9 @@ spec:
               - key: agents.proompteng.ai/provider
                 operator: In
                 values: [codex, google]
+        {{- with .Values.mcpAdditionalRunnerBindings }}
+        {{- include "agents.additionalMcpGatewayIngress" . | nindent 8 }}
+        {{- end }}
       ports:
         - port: 8080
           protocol: TCP

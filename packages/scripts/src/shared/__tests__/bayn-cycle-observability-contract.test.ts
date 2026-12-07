@@ -45,7 +45,7 @@ describe('Bayn cycle operations alert contract', () => {
     }
   })
 
-  test('alerts only on scrape health, bounded runtime readiness, and canonical cycle conditions', () => {
+  test('alerts only on scrape health, broker connectivity, bounded runtime readiness, and canonical cycle conditions', () => {
     const rules = baynRules()
     expect(rules.map(({ alert }) => alert)).toEqual([
       'BaynBrokerFeedUnavailable',
@@ -55,6 +55,7 @@ describe('Bayn cycle operations alert contract', () => {
       'BaynMetricsUnavailable',
       'BaynStatusReplicaTargetMissed',
       'BaynEgressProxyReplicaTargetMissed',
+      'BaynBrokerEgressTunnelFailures',
       'BaynExecutionWorkerObservationUnavailable',
       'BaynExecutionWorkerUnavailable',
       'BaynExecutionWorkerReplicaTargetMissed',
@@ -91,6 +92,10 @@ describe('Bayn cycle operations alert contract', () => {
     )
     expect(expressions.BaynStatusReplicaTargetMissed).toContain('kube_deployment_spec_replicas{')
     expect(expressions.BaynEgressProxyReplicaTargetMissed).toContain('deployment="bayn-egress-proxy"')
+    expect(expressions.BaynBrokerEgressTunnelFailures).toContain(
+      'increase(bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid"}[5m])',
+    )
+    expect(expressions.BaynBrokerEgressTunnelFailures).not.toContain('kube_deployment_status_replicas_available')
     expect(expressions.BaynBrokerFeedUnavailable).toContain('dorvud_broker_feed_ready{')
     expect(expressions.BaynBrokerSourceProjectionFallbackHigh).toContain('bayn_broker_source_projection_total{')
     expect(expressions.BaynBrokerSourceProjectionLatencyHigh).toContain(

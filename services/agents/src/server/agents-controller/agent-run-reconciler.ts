@@ -65,6 +65,7 @@ type ConcurrencyConfig = {
   perNamespace: number
   perAgent: number
   cluster: number
+  uncappedNamespaces: ReadonlySet<string>
   repoConcurrency: RepoConcurrencyConfig
 }
 
@@ -530,7 +531,8 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
 
     const normalizedRepo = normalizeRepository(repository)
     const admission = runs.admission(namespace, name, agentName, normalizedRepo)
-    if (shouldSubmit && agentName && admission.runningAgent >= concurrency.perAgent) {
+    const checkConcurrency = shouldSubmit && !concurrency.uncappedNamespaces.has(namespace)
+    if (checkConcurrency && agentName && admission.runningAgent >= concurrency.perAgent) {
       const message = `Agent ${agentName} reached concurrency limit`
       const updated = upsertCondition(conditions, {
         type: 'Blocked',
@@ -544,7 +546,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     }
 
     const repoLimit = resolveRepoConcurrencyLimit(repository, concurrency.repoConcurrency)
-    if (shouldSubmit && repoLimit !== null) {
+    if (checkConcurrency && repoLimit !== null) {
       if (admission.runningRepo >= repoLimit) {
         const message = `Repository ${repository} reached concurrency limit`
         const updated = upsertCondition(conditions, {
@@ -559,7 +561,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       }
     }
 
-    if (shouldSubmit && admission.runningNamespace >= concurrency.perNamespace) {
+    if (checkConcurrency && admission.runningNamespace >= concurrency.perNamespace) {
       const message = `Namespace ${namespace} reached concurrency limit`
       const updated = upsertCondition(conditions, {
         type: 'Blocked',
@@ -572,7 +574,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       return
     }
 
-    if (shouldSubmit && admission.runningCluster >= concurrency.cluster) {
+    if (checkConcurrency && admission.runningCluster >= concurrency.cluster) {
       const message = 'Cluster concurrency limit reached'
       const updated = upsertCondition(conditions, {
         type: 'Blocked',
