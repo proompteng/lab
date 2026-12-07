@@ -104,6 +104,7 @@ const retainedIncumbentExecution = Schema.Struct({
   execution: Schema.optionalKey(
     Schema.Struct({
       decisionAdmissions: RetainedSystemSourceCutSchema.fields.decisionAdmissions,
+      decisionVisibilityObserved: Schema.optionalKey(Schema.Literal(true)),
       mutations: RetainedSystemSourceCutSchema.fields.mutations,
       orders: RetainedSystemSourceCutSchema.fields.orders,
     }),

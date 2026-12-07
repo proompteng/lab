@@ -460,11 +460,25 @@ export const bindSystemSourceCut = (
           indexDecisionAdmissionMutations(peer.mutations),
         )
         for (const source of peerAdmissions.sources) sources.add(source)
+        const peerWitnesses = [...peerAdmissions.witnesses]
+        if (peer.decisionVisibilityObserved === true) {
+          for (const { document } of peer.decisions) {
+            if ((document.dispatchable && document.orderedIntentIds.length > 0) || document.createdAt > peer.asOf)
+              continue
+            peerWitnesses.push({
+              kind: 'DECISION',
+              sourceHash: document.contentHash,
+              sourceAt: document.createdAt,
+              witnessedAt: peer.asOf,
+              correct: true,
+            })
+          }
+        }
         realism = yield* bindPolicyExecutionRealism(
           realism,
           peer,
           incumbent,
-          earliestDurableWitnesses({ asOf: peer.asOf, durableObservations: peerAdmissions.witnesses }),
+          earliestDurableWitnesses({ asOf: peer.asOf, durableObservations: peerWitnesses }),
           timings,
           sources,
           unsupportedAssumptions,

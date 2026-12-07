@@ -128,6 +128,8 @@ Current paired capture retains the incumbent's orders, mutations and decision ad
 Assessment verifies both accounts' decisions and fills in their respective source cuts. Native entry timing and routed
 mutation evidence use each account's snapshot cutoff. A historical cut without incumbent execution records is
 incomplete for a new paired assessment. Stored assessment receipts keep their original proof and risk scope.
+For incumbent decisions with no executable route, the independent repeatable-read snapshot supplies an upper bound on
+durable visibility. Routed decisions still require earlier commit or mutation-admission evidence.
 
 The function reports `VIOLATED` for contradictions and `INCOMPLETE` for absent evidence or unsupported assumptions.
 The caller supplies the expected decisions and fills and a set of verified source hashes; source-cut admission must
