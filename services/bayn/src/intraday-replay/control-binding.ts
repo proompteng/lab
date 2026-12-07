@@ -57,6 +57,75 @@ export const ControlStudyOpeningSchema = Schema.Struct({
   dailyTradedNotionalMicros: UnsignedMicrosSchema,
 })
 
+const fail = (message: string) => Result.fail(new ControlStudyFailure({ message }))
+
+export const verifyControlStudyOpening = (
+  opening: typeof ControlStudyOpeningSchema.Type,
+  candidate: typeof ControlStudyPlanSchema.Type.candidate,
+  openAt: string,
+) =>
+  Result.gen(function* () {
+    const { inputs } = opening
+    const { brokerState } = inputs.portfolio
+    const policyHash = yield* canonicalHashV1Result(candidate.riskPolicy)
+    const nativePolicy = yield* resolveExecutionRiskPolicy(
+      candidate.broker.accountId,
+      defaultJevProtocolDocument.universe,
+      candidate.broker.environment,
+      policyHash,
+    )
+    if (
+      candidate.broker.identityHash !== opening.broker.identityHash ||
+      candidate.requestHash !== opening.requestHash ||
+      candidate.authorityGenerationHash !== inputs.authority.generationHash ||
+      inputs.policy.accountId !== candidate.broker.accountId ||
+      brokerState.account.accountId !== candidate.broker.accountId ||
+      policyHash !== (yield* canonicalHashV1Result(inputs.policy)) ||
+      policyHash !== (yield* canonicalHashV1Result(nativePolicy))
+    )
+      return yield* fail('Opening account, request, authority or native risk policy differs from the frozen plan')
+    if (
+      !inputs.accountingExact ||
+      brokerState.account.status !== AccountStatus.Active ||
+      inputs.unknownMutationCount !== 0 ||
+      inputs.authority.maximum !== Authority.Execution ||
+      inputs.authority.effective !== Authority.Execution ||
+      inputs.authority.kill !== KillState.Clear ||
+      inputs.reconciliation.discrepancies.length !== 0 ||
+      inputs.reconciliation.expectedHash !== inputs.reconciliation.observedHash ||
+      (yield* canonicalHashV1Result(inputs.reconciliation)) !==
+        (yield* canonicalHashV1Result(brokerState.reconciliation))
+    )
+      return yield* fail('Opening requires exact native accounting, settled state and unchanged PAPER authority')
+    const openMs = Date.parse(openAt)
+    const observedMs = Date.parse(inputs.observedAt)
+    const observations = [
+      inputs.observedAt,
+      inputs.authorityObservedAt,
+      brokerState.account.observedAt,
+      brokerState.positionsObservedAt,
+      brokerState.ordersObservedAt,
+      inputs.reconciliation.reconciledAt,
+    ].map(Date.parse)
+    if (
+      inputs.tradingDate !== accountTradingDate(openAt) ||
+      observations.some((at) => at > observedMs || at > openMs || openMs - at >= inputs.policy.maxBrokerStateAgeMs) ||
+      Date.parse(inputs.authority.updatedAt) > Date.parse(inputs.authorityObservedAt)
+    )
+      return yield* fail('Opening observations must be fresh at the first session boundary and available before open')
+    if (BigInt(brokerState.account.buyingPowerMicros) < BigInt(brokerState.account.cashMicros))
+      return yield* fail('Opening cash must be fully available in native buying power')
+    if (
+      BigInt(opening.dailyTradedNotionalMicros) !== 0n ||
+      (inputs.schemaVersion === 'bayn.account-protection-inputs.v2' &&
+        BigInt(inputs.dailyTradedNotionalMicros) !== BigInt(opening.dailyTradedNotionalMicros)) ||
+      inputs.dayStartEquityMicros !== brokerState.account.equityMicros ||
+      brokerState.account.cashMicros !== brokerState.account.equityMicros
+    )
+      return yield* fail('Opening cannot reset used daily turnover, used daily loss or noncash equity')
+    return { nativePolicy, policyHash }
+  })
+
 /** Derive capital from retained native preflight inputs, never a researcher-supplied starting balance. */
 export const bindControlStudyInput = (
   rawPlan: unknown,
@@ -70,7 +139,6 @@ export const bindControlStudyInput = (
     const opening = yield* Schema.decodeUnknownResult(ControlStudyOpeningSchema, strictParseOptions)(rawOpening)
     const exported = yield* Schema.decodeUnknownResult(NativeArrivalExportManifestSchema, strictParseOptions)(rawExport)
     const source = yield* validateBacktestSourceManifest(rawSource)
-    const fail = (message: string) => Result.fail(new ControlStudyFailure({ message }))
     const { candidate, controlTemplate } = plan
     const { inputs } = opening
     const { brokerState } = inputs.portfolio
@@ -93,39 +161,17 @@ export const bindControlStudyInput = (
         exported.epoch.captureId
     )
       return yield* fail('Source must bind the unchanged original native export')
-    const policyHash = yield* canonicalHashV1Result(candidate.riskPolicy)
-    const nativePolicy = yield* resolveExecutionRiskPolicy(
-      candidate.broker.accountId,
-      defaultJevProtocolDocument.universe,
-      candidate.broker.environment,
-      policyHash,
+    const { nativePolicy, policyHash } = yield* verifyControlStudyOpening(
+      opening,
+      candidate,
+      controlTemplate.backtest.interval.startAt,
     )
     if (
-      candidate.broker.identityHash !== opening.broker.identityHash ||
       candidate.broker.environment !== controlTemplate.riskEnvironment ||
-      candidate.requestHash !== opening.requestHash ||
-      candidate.authorityGenerationHash !== inputs.authority.generationHash ||
-      inputs.policy.accountId !== candidate.broker.accountId ||
-      brokerState.account.accountId !== candidate.broker.accountId ||
-      policyHash !== (yield* canonicalHashV1Result(inputs.policy)) ||
       (controlTemplate.riskPolicy !== undefined &&
-        (yield* canonicalHashV1Result(controlTemplate.riskPolicy)) !== policyHash) ||
-      policyHash !== (yield* canonicalHashV1Result(nativePolicy))
+        (yield* canonicalHashV1Result(controlTemplate.riskPolicy)) !== policyHash)
     )
       return yield* fail('Opening account, request, authority or native risk policy differs from the frozen plan')
-    if (
-      !inputs.accountingExact ||
-      brokerState.account.status !== AccountStatus.Active ||
-      inputs.unknownMutationCount !== 0 ||
-      inputs.authority.maximum !== Authority.Execution ||
-      inputs.authority.effective !== Authority.Execution ||
-      inputs.authority.kill !== KillState.Clear ||
-      inputs.reconciliation.discrepancies.length !== 0 ||
-      inputs.reconciliation.expectedHash !== inputs.reconciliation.observedHash ||
-      (yield* canonicalHashV1Result(inputs.reconciliation)) !==
-        (yield* canonicalHashV1Result(brokerState.reconciliation))
-    )
-      return yield* fail('Opening requires exact native accounting, settled state and unchanged PAPER authority')
     const input = {
       ...controlTemplate,
       riskPolicy: nativePolicy,
@@ -142,32 +188,6 @@ export const bindControlStudyInput = (
       Date.parse(last.closeAt) !== Date.parse(controlTemplate.backtest.interval.endAt)
     )
       return yield* fail('Comparison interval must span exact regular-session boundaries')
-    const openMs = Date.parse(first.openAt)
-    const observedMs = Date.parse(inputs.observedAt)
-    const observations = [
-      inputs.observedAt,
-      inputs.authorityObservedAt,
-      brokerState.account.observedAt,
-      brokerState.positionsObservedAt,
-      brokerState.ordersObservedAt,
-      inputs.reconciliation.reconciledAt,
-    ].map(Date.parse)
-    if (
-      inputs.tradingDate !== accountTradingDate(controlTemplate.backtest.interval.startAt) ||
-      observations.some((at) => at > observedMs || at > openMs || openMs - at >= inputs.policy.maxBrokerStateAgeMs) ||
-      Date.parse(inputs.authority.updatedAt) > Date.parse(inputs.authorityObservedAt)
-    )
-      return yield* fail('Opening observations must be fresh at the first session boundary and available before open')
-    if (BigInt(brokerState.account.buyingPowerMicros) < BigInt(brokerState.account.cashMicros))
-      return yield* fail('Opening cash must be fully available in native buying power')
-    if (
-      BigInt(opening.dailyTradedNotionalMicros) !== 0n ||
-      (inputs.schemaVersion === 'bayn.account-protection-inputs.v2' &&
-        BigInt(inputs.dailyTradedNotionalMicros) !== BigInt(opening.dailyTradedNotionalMicros)) ||
-      inputs.dayStartEquityMicros !== brokerState.account.equityMicros ||
-      brokerState.account.cashMicros !== brokerState.account.equityMicros
-    )
-      return yield* fail('Opening cannot reset used daily turnover, used daily loss or noncash equity')
     return study.input
   }).pipe(
     Result.mapError((cause) => new ControlStudyFailure({ message: 'Cannot bind prospective control inputs', cause })),

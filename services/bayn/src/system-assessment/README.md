@@ -229,6 +229,44 @@ program row, and requires the next attempt index and predecessor hash. Both inse
 completion must precede the first open. Retries return the same registration; failures and candidate changes cannot
 reset the attempt history. These functions require verified audit and allocation-source hashes from their caller.
 
+### Offline Jev sizing research
+
+`bayn-system-assessment --system-assess-sizing` compares three native Jev replay books: `JEV`,
+`INCUMBENT_JEV`, and `SIZE_ONLY_JEV`. The sizing control keeps the incumbent's engine and every protocol
+parameter except `maximumGrossWeight` and `maximumSymbolWeight`. At least one of those weights must change.
+Each book needs its own complete strategy binding, immutable build and cost scope. The sizing control's
+native replay still uses the `JEV` role. The native runner has one compiled Jev configuration per build, so
+use separately pinned replay builds. This assay does not relabel entry ablation or change replay execution.
+
+Seal a `bayn.jev-sizing-research-registration.v1` before the first native open. It binds the calendar, opening
+account/request/generation/risk policy and build, replay scenario, three policy definitions, tariffs, allocation
+plans, attempt index and statistical supports. Use the registration's Bayn canonical JSON SHA-256 from the
+independent pre-open record. After the full window, make an evidence packet with a
+`bayn.jev-sizing-research-evidence.v1` payload. Include the exact registration, one `asOf`, the original
+source receipt and physical opening artifact hashes, and one report hash and cost record per role. Each cost
+record has the fields of `ReplaySessionCostsSchema` except `policy`; the evidence map already names the role.
+List the referenced report, opening, receipt, support and expense files in the packet's `artifacts` array.
+
+```sh
+node services/bayn/dist/system-assessment-command.js \
+  --system-assess-sizing /private/evidence.json \
+  --registration-sha256 "$PREOPEN_REGISTRATION_SHA256" \
+  --packet-sha256 "$VERIFIED_EVIDENCE_PACKET_SHA256" > /private/sizing-assessment.json
+```
+
+Get the packet's byte SHA-256 from the independent evidence readback, not from an edited copy of the packet.
+The assessment checks the exact native v13 inputs committed in the v11 reports, the common arrival and
+execution-tape references, the complete registered equity cuts, and the same reconciled cash and inherited
+drawdown peak. It requires the native flat, settled opening with no prior daily turnover. The operator still
+needs to verify the capture, compiled replay producers, and the timing of
+the preregistration independently. Hashes alone establish none of those facts.
+
+The existing replay ledger carries each book's own closing cash into its next session. Its operating-cost proof
+reproduces each book's net P&L. Incomplete runs or costs withhold confidence for the whole family. The conditional
+confidence calculation uses the existing attempt budget and registered bounds across the candidate and both controls. The result is
+`RESEARCH_ONLY` and cannot be admitted as a PAPER qualification registration. This command opens no broker,
+inference provider or database connection.
+
 ### Native engine replay and timing
 
 New economic registrations bind `bayn.qualification-runtime.v3`, the explicit candidate strategy, and latency stress

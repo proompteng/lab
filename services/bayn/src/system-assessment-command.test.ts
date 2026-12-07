@@ -39,3 +39,21 @@ test('qualification rejects malformed hashes, missing packets and financial-repo
   ])
     expect(Result.isFailure(parseSystemAssessmentCommandArgs(args))).toBe(true)
 })
+
+test('the offline sizing command requires independently pinned registration and evidence hashes', () => {
+  const registrationHash = 'a'.repeat(64)
+  const packetHash = 'b'.repeat(64)
+  const args = [
+    '--system-assess-sizing',
+    '/private/evidence.json',
+    '--registration-sha256',
+    registrationHash,
+    '--packet-sha256',
+    packetHash,
+  ]
+  const parsed = parseSystemAssessmentCommandArgs(args)
+  expect(Result.isSuccess(parsed)).toBe(true)
+  for (const invalid of [args.slice(0, -2), [...args.slice(0, -1), 'latest']])
+    expect(Result.isFailure(parseSystemAssessmentCommandArgs(invalid))).toBe(true)
+  expect(Result.isFailure(parseForwardPerformanceCommandArgs(args))).toBe(true)
+})
