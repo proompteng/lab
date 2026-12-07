@@ -17,6 +17,33 @@ spec:
     requests:
       storage: 1Gi
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agy-ultra-session
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: rook-cephfs
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agy-ultra-shared-session
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: rook-cephfs-fuse
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: agents.proompteng.ai/v1alpha1
 kind: AgentProvider
 metadata:
@@ -35,7 +62,7 @@ spec:
     type: agy-cli
     agy:
       model: gemini-4-neon
-      effort: high
+      effort: xhigh
       cwd: /workspace/lab
       adcAuth: false
   envTemplate:

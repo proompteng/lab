@@ -82,6 +82,11 @@ export type ControlStudyManagement =
       readonly providerClock: Clock.Clock
     }
 
+export const mechanicalReplaySourceCheck = Schema.makeFilter(
+  (input: Pick<typeof BacktestInputSchema.Type, 'equityExecutionTape'>) => input.equityExecutionTape === undefined,
+  { expected: 'a mechanical replay without a separate equity execution tape' },
+)
+
 export const ControlStudyInputSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.control-study-input.v10'),
   riskEnvironment: Schema.Enum(BrokerEnvironment),
@@ -90,7 +95,7 @@ export const ControlStudyInputSchema = Schema.Struct({
   costObjective: Schema.Literals(['ALL_COSTS', 'KNOWN_COST_DIAGNOSTIC']),
   entry: Schema.Enum(ControlEntryMode),
   management: Schema.Enum(ControlManagementMode),
-  backtest: BacktestInputSchema,
+  backtest: BacktestInputSchema.check(mechanicalReplaySourceCheck),
   decisionLatencyMs: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(60_000)),
   repeatedTargetWeightPpm: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(200_000)),
   turnoverPolicy: Schema.Enum(EntryTurnoverPolicy),

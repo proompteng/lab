@@ -13,8 +13,10 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
       namespace: 'example',
       uid,
       creationTimestamp: '2026-01-01T00:01:00Z',
+      labels: { 'pod-template-hash': '6f57372', 'app.kubernetes.io/version': 'mutable-application-label' },
       ownerReferences: [{ kind: 'ReplicaSet', name: 'frontend-replicas', uid: 'replica-uid' }],
     },
+    spec: { volumes: [{ persistentVolumeClaim: { claimName: 'frontend-state' } }] },
     status: { phase: 'Running', containerStatuses: [{ name: 'web', imageID: 'registry.test/web@sha256:image' }] },
   }
   const kube = vi.fn(async () => ({
@@ -71,7 +73,10 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
       {
         identity: { name: 'frontend', uid },
         owners: [{ uid: 'replica-uid' }],
+        revision_labels: { 'pod-template-hash': '6f57372' },
         containers: [{ imageID: 'registry.test/web@sha256:image' }],
+        claims: ['frontend-state'],
+        inspect_workload: { resource: 'pods', namespace: 'example', name: 'frontend', uid },
         pod_existed_for_window: false,
         signals: {
           pod_state_samples: 19,
@@ -85,7 +90,10 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
   })
   kube.mockResolvedValueOnce({
     metadata: { resourceVersion: '10000', continue: '' },
-    items: [pod, { ...pod, metadata: { ...pod.metadata, namespace: 'other', uid: 'other-uid' } }],
+    items: [
+      pod,
+      { ...pod, metadata: { ...pod.metadata, namespace: 'other', uid: '3515fdef-ca90-47dc-8b92-9122891ed4e0' } },
+    ],
   })
   await expect(
     readPodSignalInventory({ start, end }, { kube, telemetry: createObservabilityClient(fetchQuery) }, signal),
