@@ -2,7 +2,12 @@ import { JevResearchPolicy } from '../jev/acceptance'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
-import { ReplayContainerInspectionSchema, sizingReplayImagePolicy, verifyReplayContainer } from './replay-execution'
+import {
+  ReplayContainerInspectionSchema,
+  sizingReplayImagePolicy,
+  validateTrustedDockerSocketPath,
+  verifyReplayContainer,
+} from './replay-execution'
 import { testHash, supportedAssessmentFixture } from './fixtures.test-support'
 import { evaluateSystemAssessment, QualificationVerdict } from './assessment'
 import { makeResearchStrategyBinding, ResearchStrategyEngine } from './strategy-binding'
@@ -220,4 +225,29 @@ test('qualification requires independently retained execution receipts and expos
   const result = Result.getOrThrow(evaluateSystemAssessment(input, missing))
   expect(result.verdict).not.toBe(QualificationVerdict.Qualified)
   expect(result.missing.some((reason) => reason.includes('UNVERIFIED_SOURCE'))).toBe(true)
+})
+
+test('trusted Docker socket validation rejects remote URIs, traversal and non-normalized paths', () => {
+  expect(Result.getOrThrow(validateTrustedDockerSocketPath('/var/run/docker.sock'))).toBe('/var/run/docker.sock')
+  expect(Result.getOrThrow(validateTrustedDockerSocketPath('/run/user/1000/docker.sock'))).toBe(
+    '/run/user/1000/docker.sock',
+  )
+  for (const invalid of [
+    '',
+    '/',
+    'docker.sock',
+    './docker.sock',
+    'tcp://127.0.0.1:2375',
+    'http://127.0.0.1:2375',
+    'https://docker.internal:2376',
+    'ssh://host/var/run/docker.sock',
+    'unix:///var/run/docker.sock',
+    '/var/run/../tmp/docker.sock',
+    '/var/run//docker.sock',
+    '/var/run/docker.sock/',
+    '/var/run/docker.sock ',
+    '/var/run/docker\n.sock',
+    '/var/run/docker\0.sock',
+  ])
+    expect(Result.isFailure(validateTrustedDockerSocketPath(invalid))).toBe(true)
 })

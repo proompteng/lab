@@ -273,16 +273,32 @@ across every recorded broker order and fill using the v11 producer's retained `a
 It checks the registered equity cuts, reconciled cash, inherited drawdown peak and inference receipts, and requires
 the native flat, settled opening with no prior daily turnover. Offline `--system-assess-sizing` runs open no Docker,
 broker, inference provider, or database connection, never admit caller-supplied execution-attestation fields from the
-evidence packet, and report each arm's `executionAttestation` as `UNATTESTED_OFFLINE_REPORT`. When a trusted private
-observer captures stopped `retained-responses` replay containers via `observeSizingReplayExecution` (reusing
-`verifyReplayContainer` with `--equity-execution-tape` when required and `VerifiedReplayImage.inspect` with
-`latencyStress: null`), callers may pass the resulting `ReplayExecutionReceipt` map out-of-band to
-`assessSizingResearch` to bind `TRUSTED_CONTAINER_DAEMON_OBSERVATION` against `report.executableSha256`,
-`report.passLog.sha256`, `reportHash`, and `sourceAndStrategyVerification === 'embedded'`. Measured-provider replay
-containers require an egress proxy and API key outside `verifyReplayContainer`'s no-network allowlist and therefore
-remain outside container-daemon attestation until an isolated proxy attestation contract exists. The operator still
-needs to verify the capture, compiled replay producers, and the timing of the preregistration independently. Hashes
-alone establish none of those facts.
+evidence packet, and report each arm's `executionAttestation` as `UNATTESTED_OFFLINE_REPORT`. To run the trusted
+container observer from the normal CLI without accepting caller-supplied receipts, pass a separate hash-pinned
+`bayn.sizing-replay-observation.v1` container list (`--observe-replay <observation.json> --observation-sha256 <sha256>`
+with optional `--docker-socket <local-unix-socket>`, defaulting to `/var/run/docker.sock`):
+
+```sh
+node services/bayn/dist/system-assessment-command.js \
+  --system-assess-sizing /private/evidence.json \
+  --registration-sha256 "$PREOPEN_REGISTRATION_SHA256" \
+  --packet-sha256 "$VERIFIED_EVIDENCE_PACKET_SHA256" \
+  --observe-replay /private/observations.json \
+  --observation-sha256 "$VERIFIED_OBSERVATION_SHA256" > /private/sizing-assessment.json
+```
+
+`assessSizingResearch` validates the pinned registration, opening, cut, and mandatory `sizeOnlyEntrySizingControl`
+schedule, then invokes its observer callback with each verified `SizingReplayObservationTarget` (`SIZE_ONLY_JEV` bound
+to `INCUMBENT_JEV` and the exact schedule). The CLI enforces a normalized local Unix domain socket with no conflicting
+`DOCKER_HOST` or `DOCKER_CONTEXT`, observes each stopped `retained-responses` replay container live via
+`observeSizingReplayExecution` (reusing `verifyReplayContainer` with `--equity-execution-tape` when required and
+`VerifiedReplayImage.inspect` with `latencyStress: null`), and returns the fresh receipt to `assessSizingResearch`,
+which verifies distinct containers from one trusted daemon and binds `TRUSTED_CONTAINER_DAEMON_OBSERVATION` against
+`report.executableSha256`, `report.passLog.sha256`, `reportHash`, and `sourceAndStrategyVerification === 'embedded'`.
+Output remains `RESEARCH_ONLY` and `NOT_ASSESSED`. Measured-provider replay containers require an egress proxy and API
+key outside `verifyReplayContainer`'s no-network allowlist and therefore remain outside container-daemon attestation
+until an isolated proxy attestation contract exists. The operator still needs to verify the capture, compiled replay
+producers, and the timing of the preregistration independently. Hashes alone establish none of those facts.
 
 The existing replay ledger carries each book's own closing cash into its next session. Its operating-cost proof
 reproduces each book's net P&L. Incomplete runs or costs withhold confidence for the whole family. The conditional

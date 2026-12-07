@@ -219,10 +219,24 @@ export const verifiedManifestBytes = (bytes: Uint8Array, digest: string, size?: 
     : Result.succeed(matched)
 }
 
-export const runReplayEvidenceCommand = (executable: string, args: readonly string[], limit = 4 * 1024 * 1024) =>
+export const runReplayEvidenceCommand = (
+  executable: string,
+  args: readonly string[],
+  limit = 4 * 1024 * 1024,
+  options?: {
+    readonly env?: Record<string, string | undefined>
+    readonly extendEnv?: boolean
+  },
+) =>
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
-    const child = yield* spawner.spawn(ChildProcess.make(executable, args, { stdin: 'ignore' }))
+    const child = yield* spawner.spawn(
+      ChildProcess.make(executable, args, {
+        stdin: 'ignore',
+        ...(options?.env === undefined ? {} : { env: options.env }),
+        ...(options?.extendEnv === undefined ? {} : { extendEnv: options.extendEnv }),
+      }),
+    )
     let size = 0
     const output = child.stdout.pipe(
       Stream.runFoldEffect(

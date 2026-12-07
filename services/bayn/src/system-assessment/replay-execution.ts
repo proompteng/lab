@@ -1,7 +1,8 @@
 import { ReplayImagePlatform } from './replay-image-platform'
 import { createHash } from 'node:crypto'
+import { posix } from 'node:path'
 import { PgClient } from '@effect/sql-pg'
-import { DateTime, Effect, FileSystem, Redacted, Result, Schema, SchemaIssue, Stream } from 'effect'
+import { Config, DateTime, Effect, FileSystem, Redacted, Result, Schema, SchemaIssue, Stream } from 'effect'
 
 import { validateReplayDatabaseTargets } from '../intraday-replay/database-targets'
 import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, sha256 } from '../hash'
@@ -255,6 +256,66 @@ export const verifyReplayContainer = (
     }
   })
 
+export const DEFAULT_TRUSTED_DOCKER_SOCKET = '/var/run/docker.sock'
+
+const hasControlOrWhitespace = (value: string) =>
+  /\s/.test(value) ||
+  Array.from(value, (character) => character.charCodeAt(0)).some((code) => code <= 0x1f || code === 0x7f)
+
+export const validateTrustedDockerSocketPath = (socketPath: string): Result.Result<string, SystemAssessmentError> => {
+  if (
+    socketPath.length === 0 ||
+    socketPath === '/' ||
+    !socketPath.startsWith('/') ||
+    socketPath.endsWith('/') ||
+    socketPath.includes('://') ||
+    hasControlOrWhitespace(socketPath) ||
+    posix.normalize(socketPath) !== socketPath
+  )
+    return fail('Trusted Docker observer requires a normalized absolute local Unix socket path')
+  return Result.succeed(socketPath)
+}
+
+const verifyTrustedDockerSocket = (socketPath: string) =>
+  Effect.gen(function* () {
+    const validated = yield* Effect.fromResult(validateTrustedDockerSocketPath(socketPath))
+    const dockerHost = yield* Config.option(Config.String('DOCKER_HOST'))
+    const dockerContext = yield* Config.option(Config.String('DOCKER_CONTEXT'))
+    const dockerTlsVerify = yield* Config.option(Config.String('DOCKER_TLS_VERIFY'))
+    const dockerCertPath = yield* Config.option(Config.String('DOCKER_CERT_PATH'))
+    if (dockerHost._tag === 'Some' && dockerHost.value.trim() !== '' && dockerHost.value !== `unix://${validated}`)
+      return yield* new SystemAssessmentError({
+        message: 'Refusing non-local or conflicting DOCKER_HOST for trusted replay observation',
+      })
+    if (dockerContext._tag === 'Some' && dockerContext.value.trim() !== '' && dockerContext.value !== 'default')
+      return yield* new SystemAssessmentError({
+        message: 'Refusing non-default DOCKER_CONTEXT for trusted replay observation',
+      })
+    if (dockerTlsVerify._tag === 'Some' && dockerTlsVerify.value.trim() !== '' && dockerTlsVerify.value !== '0')
+      return yield* new SystemAssessmentError({
+        message: 'Refusing remote TLS Docker configuration for local socket observation',
+      })
+    if (dockerCertPath._tag === 'Some' && dockerCertPath.value.trim() !== '')
+      return yield* new SystemAssessmentError({
+        message: 'Refusing remote TLS Docker certificate path for local socket observation',
+      })
+    const fs = yield* FileSystem.FileSystem
+    const info = yield* fs.stat(validated).pipe(
+      Effect.mapError(
+        (cause) =>
+          new SystemAssessmentError({
+            message: 'Trusted Docker observer socket is unavailable at the local path',
+            cause,
+          }),
+      ),
+    )
+    if (info.type !== 'Socket')
+      return yield* new SystemAssessmentError({
+        message: 'Trusted Docker observer path is not a local Unix domain socket',
+      })
+    return validated
+  })
+
 export type SizingReplayObservationTarget = {
   readonly registrationHash: string
   readonly sourceReceiptHash: string
@@ -285,7 +346,11 @@ export const sizingReplayImagePolicy = (
 
 type ReplayObservationTarget =
   | { readonly _tag: 'Latency'; readonly registration: SystemRegistration; readonly cut: SystemSourceCut }
-  | { readonly _tag: 'Sizing'; readonly sizing: SizingReplayObservationTarget }
+  | {
+      readonly _tag: 'Sizing'
+      readonly sizing: SizingReplayObservationTarget
+      readonly dockerSocket?: string
+    }
 
 /** A trusted private observer reads the stopped container, rather than importing a caller's execution assertion. */
 const observeReplayExecutionTarget = (
@@ -310,8 +375,27 @@ const observeReplayExecutionTarget = (
         message: 'Sizing replay execution capture differs from its pinned registration or source witness',
       })
     }
-    const decode = <S extends Schema.Top>(schema: S, bytes: Uint8Array) =>
-      Schema.decodeUnknownEffect(Schema.fromJsonString(schema))(new TextDecoder().decode(bytes)).pipe(
+    const validatedSocket =
+      target._tag === 'Sizing' && target.dockerSocket !== undefined
+        ? yield* verifyTrustedDockerSocket(target.dockerSocket)
+        : undefined
+    const runDocker = (args: readonly string[]) =>
+      validatedSocket === undefined
+        ? runReplayEvidenceCommand('docker', args)
+        : runReplayEvidenceCommand('docker', ['--host', `unix://${validatedSocket}`, ...args], 4 * 1024 * 1024, {
+            extendEnv: true,
+            env: {
+              DOCKER_HOST: `unix://${validatedSocket}`,
+              DOCKER_CONTEXT: undefined,
+              DOCKER_TLS_VERIFY: undefined,
+              DOCKER_CERT_PATH: undefined,
+            },
+          })
+    const decode = <S extends Schema.Top>(schema: S, bytes: Uint8Array, strict = false) =>
+      Schema.decodeUnknownEffect(
+        Schema.fromJsonString(schema),
+        strict ? strictParseOptions : undefined,
+      )(new TextDecoder().decode(bytes)).pipe(
         Effect.mapError(
           (cause) =>
             new SystemAssessmentError({
@@ -327,7 +411,7 @@ const observeReplayExecutionTarget = (
       Effect.gen(function* () {
         const rows = yield* decode(
           Schema.Array(ReplayContainerInspectionSchema),
-          yield* runReplayEvidenceCommand('docker', ['container', 'inspect', request.containerId]),
+          yield* runDocker(['container', 'inspect', request.containerId]),
         )
         if (rows.length !== 1 || rows[0] === undefined)
           return yield* new SystemAssessmentError({ message: 'Replay container inspection is ambiguous' })
@@ -341,7 +425,7 @@ const observeReplayExecutionTarget = (
     const copy = (source: string, name: string) =>
       Effect.gen(function* () {
         const destination = `${directory}/${name}`
-        yield* runReplayEvidenceCommand('docker', ['cp', `${request.containerId}:${source}`, destination])
+        yield* runDocker(['cp', `${request.containerId}:${source}`, destination])
         return destination
       })
     const inputBytes = yield* fs.readFile(yield* copy('/evidence/input.json', 'input.json'))
@@ -404,7 +488,7 @@ const observeReplayExecutionTarget = (
       expectedArrivalsHash = input.source.dataSha256
       expectedTapeHash = 'equityExecutionTape' in input ? input.equityExecutionTape?.sha256 : undefined
     } else {
-      const wire = yield* decode(BacktestInputV13Schema, inputBytes)
+      const wire = yield* decode(BacktestInputV13Schema, inputBytes, true)
       const binding = yield* Effect.fromResult(validateResearchStrategyBinding(target.sizing.strategyBinding))
       const expectedRole =
         target.sizing.policy === JevResearchPolicy.Candidate ? JevResearchPolicy.Candidate : JevResearchPolicy.Incumbent
@@ -419,7 +503,9 @@ const observeReplayExecutionTarget = (
         sha256(captureBytes) !== target.sizing.sourceReceiptHash ||
         wire.build.sourceRevision !== target.sizing.build.sourceRevision ||
         wire.build.imageRepository !== target.sizing.build.imageRepository ||
-        wire.build.imageDigest !== target.sizing.build.imageDigest
+        wire.build.imageDigest !== target.sizing.build.imageDigest ||
+        wire.build.strategyBehaviorHash !== binding.strategy.behaviorHash ||
+        wire.build.strategyParameterHash !== binding.strategy.parameterHash
       )
         return yield* new SystemAssessmentError({
           message: 'Captured sizing replay did not execute the exact pinned arm, source witness or tape contract',
@@ -470,6 +556,18 @@ const observeReplayExecutionTarget = (
       report.passLog.file !== expectedPassFile
     )
       return yield* new SystemAssessmentError({ message: 'Captured report hash or run differs from its input' })
+    if (target._tag === 'Sizing') {
+      const embeddedBuild = yield* decode(
+        Schema.Struct({
+          build: Schema.Struct({ sourceAndStrategyVerification: Schema.Literals(['embedded', 'configured']) }),
+        }),
+        reportBytes,
+      )
+      if (embeddedBuild.build.sourceAndStrategyVerification !== 'embedded')
+        return yield* new SystemAssessmentError({
+          message: 'Captured sizing report must originate from an embedded production build',
+        })
+    }
     const image = yield* VerifiedReplayImage.inspect(
       policy,
       imageRepository,
@@ -478,13 +576,7 @@ const observeReplayExecutionTarget = (
     )
     const images = yield* decode(
       Schema.Array(ImageInspectionSchema),
-      yield* runReplayEvidenceCommand('docker', [
-        'image',
-        'inspect',
-        '--platform',
-        request.imagePlatform,
-        before.Image,
-      ]),
+      yield* runDocker(['image', 'inspect', '--platform', request.imagePlatform, before.Image]),
     )
     if (images.length !== 1 || images[0] === undefined)
       return yield* new SystemAssessmentError({ message: 'Replay image inspection is ambiguous' })
@@ -541,7 +633,7 @@ const observeReplayExecutionTarget = (
     })
     const daemon = yield* decode(
       Schema.Struct({ ID: Schema.String.check(Schema.isMinLength(1)) }),
-      yield* runReplayEvidenceCommand('docker', ['info', '--format', '{{json .}}']),
+      yield* runDocker(['info', '--format', '{{json .}}']),
     )
     const receipt = yield* Schema.decodeUnknownEffect(
       ReplayExecutionReceiptSchema,
@@ -573,7 +665,11 @@ const observeReplayExecutionTarget = (
   }).pipe(
     Effect.scoped,
     Effect.timeout('10 minutes'),
-    Effect.mapError((cause) => new SystemAssessmentError({ message: 'Replay execution capture failed', cause })),
+    Effect.mapError((cause) =>
+      cause instanceof SystemAssessmentError
+        ? cause
+        : new SystemAssessmentError({ message: 'Replay execution capture failed', cause }),
+    ),
   )
 
 export const observeReplayExecution = (
@@ -585,7 +681,13 @@ export const observeReplayExecution = (
 export const observeSizingReplayExecution = (
   request: typeof CaptureReplayExecutionSchema.Type,
   sizing: SizingReplayObservationTarget,
-) => observeReplayExecutionTarget(request, { _tag: 'Sizing', sizing })
+  options?: { readonly dockerSocket?: string },
+) =>
+  observeReplayExecutionTarget(request, {
+    _tag: 'Sizing',
+    sizing,
+    ...(options?.dockerSocket === undefined ? {} : { dockerSocket: options.dockerSocket }),
+  })
 
 export const captureReplayExecution = (
   request: typeof CaptureReplayExecutionSchema.Type,
