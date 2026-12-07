@@ -12,7 +12,7 @@ import type { JevContractError } from '../jev/contract'
 import { JevDecisionEvidenceSchema, prepareJevDecisionEvidence } from '../jev/decision'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { JevAwaitingEvidence, evaluateJevObservationFromSnapshot } from '../jev/runtime'
-import type { IntradaySnapshotQuery } from '../market-data/intraday/model'
+import type { IntradayMarketDataService, IntradaySnapshotQuery } from '../market-data/intraday/model'
 import type { IntradayAlphaTrailingBaseline } from '../market-data/intraday/trailing-baseline'
 import type { StrategyMarketSnapshot, VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isIntradayAlphaRuntime, isRepeatedMomentumRuntime, type StrategyRuntime } from '../strategy'
@@ -36,6 +36,7 @@ export interface EntryObservationContext {
   readonly sessionDate: AutonomousCycle['identity']['executionSessionDate']
   readonly observedAt: string
   readonly admissionExpiresAt: number
+  readonly hasEntryFeature?: NonNullable<IntradayMarketDataService['hasEntryFeature']>
   readonly loadSnapshot: (
     query: IntradaySnapshotQuery,
   ) => Effect.Effect<
@@ -84,8 +85,8 @@ export const observeChartEntry = (
   version: JevBatchPlanVersion.V8 | JevBatchPlanVersion.Ablation,
   loadEligibility?: Effect.Effect<
     EntryObservationContext['observation']['equityShortEligibility'],
-    OperationalError | JevAwaitingEvidence,
-    BrokerRead
+    OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
+    BrokerRead | CandidateObservationStore
   >,
 ) =>
   Effect.gen(function* () {
@@ -171,6 +172,22 @@ export const observeNativeAlphaEntry = (
   )
 }
 
+const chartEntryEligibility = (context: EntryObservationContext) =>
+  Effect.gen(function* () {
+    const candidateSymbols = context.query.candidateSymbols ?? []
+    if (context.hasEntryFeature !== undefined && candidateSymbols.length > 0) {
+      const observedAt = yield* currentUtcInstant
+      const available = yield* context.hasEntryFeature({
+        candidateSymbols,
+        windowEndMs: Date.parse(context.query.rangeEndAt),
+        observedAtMs: Date.parse(observedAt),
+      })
+      // A second cut is needed only if a feature arrived after this negative check.
+      if (!available) yield* context.loadSnapshot({ ...context.query, observedAt: yield* currentUtcInstant })
+    }
+    return yield* observeEntryEligibility(candidateSymbols)
+  })
+
 export const observeNativeEntry: EntryObservation = (context) => {
   if (isIntradayAlphaRuntime(context.strategy)) {
     const policy = context.strategy.definition.parameters
@@ -238,7 +255,7 @@ export const observeNativeEntry: EntryObservation = (context) => {
         },
         JevBatchPlanVersion.V8,
         context.query.feed === 'iex' && equityClockSession(context.observedAt) === 'regular'
-          ? observeEntryEligibility(context.query.candidateSymbols ?? [])
+          ? chartEntryEligibility(context)
           : undefined,
       )
     : Effect.fail(

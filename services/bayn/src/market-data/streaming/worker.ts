@@ -12,7 +12,7 @@ import {
   type KafkaProjectionRead,
   type KafkaMarketProjection,
 } from './kafka'
-import { IntradaySnapshotFailure, type IntradaySnapshotQuery } from '../intraday/model'
+import { IntradaySnapshotFailure, type IntradayFeatureWindow, type IntradaySnapshotQuery } from '../intraday/model'
 
 export type ProjectionStatus = Effect.Success<KafkaMarketProjection['Service']['status']>
 
@@ -25,6 +25,7 @@ export interface ProjectionWorkerOptions {
 type ProjectionWorkerOperation =
   | { readonly operation: 'check' | 'status' | 'stop' }
   | { readonly operation: 'cancel' }
+  | { readonly operation: 'entry-feature'; readonly window: IntradayFeatureWindow }
   | { readonly operation: 'read'; readonly query: IntradaySnapshotQuery }
 export type ProjectionWorkerRequest =
   | (ProjectionWorkerOperation & { readonly id: number })
@@ -42,6 +43,7 @@ export type ProjectionWorkerResponse =
       readonly status: ProjectionStatus
     }
   | { readonly _tag: 'Checked'; readonly id: number; readonly status: ProjectionStatus }
+  | { readonly _tag: 'EntryFeature'; readonly id: number; readonly available: boolean }
   | { readonly _tag: 'Status'; readonly id: number; readonly value: ProjectionStatus }
   | { readonly _tag: 'Stopped'; readonly id: number }
   | {
@@ -356,6 +358,14 @@ export const makeThreadedKafkaProjection = (
             : Effect.fail(unavailable('Kafka projection returned the wrong readiness response')),
         ),
       ),
+      hasEntryFeature: (window: IntradayFeatureWindow) =>
+        request({ operation: 'entry-feature', window }).pipe(
+          Effect.flatMap((reply) =>
+            reply._tag === 'EntryFeature'
+              ? Effect.succeed(reply.available)
+              : Effect.fail(unavailable('Kafka projection returned the wrong entry feature response')),
+          ),
+        ),
       read,
       status: request({ operation: 'status' }).pipe(
         Effect.flatMap((reply) =>

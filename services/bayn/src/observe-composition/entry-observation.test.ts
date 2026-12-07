@@ -38,6 +38,7 @@ import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-suppor
 import { prepareJevTradingSignalBatch } from '../jev/trading-signals'
 import { preparedAlphaBaselineFixture } from './alpha-baseline-preparation.test-support'
 import { CandidateObservationStore } from './candidate-observation'
+import { ObserveDecisionAwaitingSignal } from './decision-builder'
 import { observeNativeAlphaEntry, observeNativeEntry, type EntryObservationContext } from './entry-observation'
 import { executionAdvanceDeadline, ExecutionDeadlineReason, unusedEntryHandoffDelayMs } from './recovery-driver'
 
@@ -124,7 +125,9 @@ const newObservationServices = Layer.mergeAll(
 )
 
 test('native completion preserves admitted evidence without discarded broker eligibility reads', async () => {
-  const resumed = Result.getOrThrow(await runObservation(observeNativeEntry(context)))
+  const resumed = Result.getOrThrow(
+    await runObservation(observeNativeEntry({ ...context, hasEntryFeature: () => unused })),
+  )
   expect(resumed.snapshot).toBe(restored.snapshot)
   expect<unknown>(resumed.decision.evidence.observation).toEqual(restored.observation)
   if (resumed.decision.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected Jev entry target')
@@ -155,79 +158,116 @@ test('native completion reuses the admitted source and preserves the exact decis
   expect(warm.decision.evidence.observation.rows).toBe(source.verified.rows)
 })
 
-test('new native source obtains fresh eligibility before sampling its observation clock and admitting the batch', async () => {
-  const now = Date.parse(context.observedAt)
-  const eligibilityAt = new Date(now + 500).toISOString()
-  const fresh = nativeJevFixture(JevPurpose.Entry, eligibilityAt)
-  const reads = shortEntryBrokerReads(fresh.portfolio.brokerState.account, eligibilityAt)
-  const calls: string[] = []
-  const admitted: { readonly plan: JevBatchPlan; readonly observation: JevObservation }[] = []
+test.each([true, false])(
+  'new native source binds the post-eligibility cut (feature present at probe: %s)',
+  async (present) => {
+    const now = Date.parse(context.observedAt)
+    const eligibilityAt = new Date(now + 500).toISOString()
+    const fresh = nativeJevFixture(JevPurpose.Entry, eligibilityAt)
+    const reads = shortEntryBrokerReads(fresh.portfolio.brokerState.account, eligibilityAt)
+    const calls: string[] = []
+    const admitted: { readonly plan: JevBatchPlan; readonly observation: JevObservation }[] = []
+    const outcome = await runObservation(
+      observeNativeEntry({
+        ...context,
+        hasEntryFeature: (window) =>
+          Effect.sync(() => {
+            expect(window.observedAtMs).toBe(now)
+            expect(window.windowEndMs).toBe(Date.parse(context.query.rangeEndAt))
+            calls.push('feature')
+            return present
+          }),
+        loadSnapshot: (query) =>
+          Effect.sync(() => {
+            if (!present && query.observedAt === context.observedAt) {
+              expect(calls).toEqual(['feature'])
+              calls.push('preflight')
+              return fixture.snapshot
+            }
+            expect(query.observedAt).toBe(eligibilityAt)
+            expect(calls).toHaveLength((present ? 3 : 4) + (context.query.candidateSymbols?.length ?? 0))
+            calls.push('snapshot')
+            return fresh.snapshot
+          }),
+      }).pipe(
+        Effect.provideService(BrokerRead, {
+          ...brokerReads,
+          account: TestClock.setTime(now + 500).pipe(
+            Effect.andThen(Effect.sync(() => calls.push('account'))),
+            Effect.andThen(reads.account),
+          ),
+          accountConfiguration: Effect.sync(() => calls.push('configuration')).pipe(
+            Effect.andThen(reads.accountConfiguration),
+          ),
+          assetBySymbol: (symbol, purpose) =>
+            Effect.sync(() => calls.push(symbol)).pipe(Effect.andThen(reads.assetBySymbol(symbol, purpose))),
+        }),
+        Effect.provideService(JevBatchStore, {
+          ...batches,
+          pending: () => Effect.succeed([]),
+          begin: ({ plan, source: { payload: observation } }) =>
+            Effect.sync(() => {
+              admitted.push({ plan, observation })
+              return { plan, result: null, dispatches: null }
+            }),
+        }),
+        Effect.provide(newObservationServices),
+      ),
+      now,
+    )
+    expect(Result.isFailure(outcome)).toBe(true)
+    if (Result.isFailure(outcome) && outcome.failure._tag === 'JevAwaitingEvidence')
+      expect(outcome.failure).toMatchObject({
+        readiness: DecisionReadinessReason.DecisionPending,
+        availableAt: new Date(Date.parse(eligibilityAt) + fresh.protocol.inferenceValidityMs).toISOString(),
+      })
+    else throw new Error('Expected a durably admitted batch awaiting inference')
+    expect(admitted).toHaveLength(1)
+    const admission = admitted[0]!
+    expect(calls.filter((call) => call === 'account')).toHaveLength(1)
+    expect(calls.filter((call) => call === 'configuration')).toHaveLength(1)
+    expect(calls.filter((call) => context.query.candidateSymbols?.includes(call)).sort()).toEqual(
+      [...(context.query.candidateSymbols ?? [])].sort(),
+    )
+    expect(calls.at(-1)).toBe('snapshot')
+    expect(admission.observation.observedAt).toBe(eligibilityAt)
+    expect(admission.observation.manifest).toEqual(fresh.snapshot.manifest)
+    expect(admission.observation.portfolio).toEqual(context.observation.portfolio)
+    expect(Object.keys(admission.observation.equityShortEligibility ?? {}).sort()).toEqual(
+      [...(context.query.candidateSymbols ?? [])].sort(),
+    )
+    for (const eligibility of Object.values(admission.observation.equityShortEligibility ?? {})) {
+      expect(eligibility.accountObservedAt).toBe(eligibilityAt)
+      expect(eligibility.configurationObservedAt).toBe(eligibilityAt)
+      expect(eligibility.assetObservedAt).toBe(eligibilityAt)
+      expect(eligibility.shortingEnabled).toBe(true)
+      expect(eligibility.shortable).toBe(true)
+    }
+    expect(admission.plan.observationHash).toBe(Result.getOrThrow(canonicalHashV1Result(admission.observation)))
+    expect(Date.parse(admission.plan.expiresAt)).toBe(now + 500 + context.observation.protocol.inferenceValidityMs)
+    expect(calls.filter((call) => call === 'snapshot')).toHaveLength(1)
+  },
+)
+
+test('a missing entry feature returns the native snapshot wait without contacting the broker', async () => {
+  const wait = new ObserveDecisionAwaitingSignal({
+    message: 'No candidate has a matching rolling feature',
+    readiness: {
+      reason: DecisionReadinessReason.SnapshotUnavailable,
+      message: 'No candidate has a matching rolling feature',
+    },
+    observedAt: context.observedAt,
+    submissionCutoffAt: new Date(context.admissionExpiresAt).toISOString(),
+  })
   const outcome = await runObservation(
     observeNativeEntry({
       ...context,
-      loadSnapshot: (query) =>
-        Effect.sync(() => {
-          expect(query.observedAt).toBe(eligibilityAt)
-          expect(calls).toHaveLength(2 + (context.query.candidateSymbols?.length ?? 0))
-          calls.push('snapshot')
-          return fresh.snapshot
-        }),
-    }).pipe(
-      Effect.provideService(BrokerRead, {
-        ...brokerReads,
-        account: TestClock.setTime(now + 500).pipe(
-          Effect.andThen(Effect.sync(() => calls.push('account'))),
-          Effect.andThen(reads.account),
-        ),
-        accountConfiguration: Effect.sync(() => calls.push('configuration')).pipe(
-          Effect.andThen(reads.accountConfiguration),
-        ),
-        assetBySymbol: (symbol, purpose) =>
-          Effect.sync(() => calls.push(symbol)).pipe(Effect.andThen(reads.assetBySymbol(symbol, purpose))),
-      }),
-      Effect.provideService(JevBatchStore, {
-        ...batches,
-        pending: () => Effect.succeed([]),
-        begin: ({ plan, source: { payload: observation } }) =>
-          Effect.sync(() => {
-            admitted.push({ plan, observation })
-            return { plan, result: null, dispatches: null }
-          }),
-      }),
-      Effect.provide(newObservationServices),
-    ),
-    now,
+      hasEntryFeature: () => Effect.succeed(false),
+      loadSnapshot: () => Effect.fail(wait),
+    }).pipe(Effect.provide(newObservationServices)),
+    Date.parse(context.observedAt),
   )
-  expect(Result.isFailure(outcome)).toBe(true)
-  if (Result.isFailure(outcome) && outcome.failure._tag === 'JevAwaitingEvidence')
-    expect(outcome.failure).toMatchObject({
-      readiness: DecisionReadinessReason.DecisionPending,
-      availableAt: new Date(Date.parse(eligibilityAt) + fresh.protocol.inferenceValidityMs).toISOString(),
-    })
-  else throw new Error('Expected a durably admitted batch awaiting inference')
-  expect(admitted).toHaveLength(1)
-  const admission = admitted[0]!
-  expect(calls.filter((call) => call === 'account')).toHaveLength(1)
-  expect(calls.filter((call) => call === 'configuration')).toHaveLength(1)
-  expect(calls.filter((call) => context.query.candidateSymbols?.includes(call)).sort()).toEqual(
-    [...(context.query.candidateSymbols ?? [])].sort(),
-  )
-  expect(calls.at(-1)).toBe('snapshot')
-  expect(admission.observation.observedAt).toBe(eligibilityAt)
-  expect(admission.observation.manifest).toEqual(fresh.snapshot.manifest)
-  expect(admission.observation.portfolio).toEqual(context.observation.portfolio)
-  expect(Object.keys(admission.observation.equityShortEligibility ?? {}).sort()).toEqual(
-    [...(context.query.candidateSymbols ?? [])].sort(),
-  )
-  for (const eligibility of Object.values(admission.observation.equityShortEligibility ?? {})) {
-    expect(eligibility.accountObservedAt).toBe(eligibilityAt)
-    expect(eligibility.configurationObservedAt).toBe(eligibilityAt)
-    expect(eligibility.assetObservedAt).toBe(eligibilityAt)
-    expect(eligibility.shortingEnabled).toBe(true)
-    expect(eligibility.shortable).toBe(true)
-  }
-  expect(admission.plan.observationHash).toBe(Result.getOrThrow(canonicalHashV1Result(admission.observation)))
-  expect(Date.parse(admission.plan.expiresAt)).toBe(now + 500 + context.observation.protocol.inferenceValidityMs)
+  expect(outcome).toEqual(Result.fail(wait))
 })
 
 test.each([

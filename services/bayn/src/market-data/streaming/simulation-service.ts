@@ -7,6 +7,7 @@ import { persistIntradayRecordRows } from '../intraday/verification'
 import type { IntradayMarketDataService } from '../intraday/model'
 import { strictParseOptions } from '../../schemas'
 import { SimulatedSnapshotSourceSchema } from './evidence-schema'
+import { hasObservedEntryFeature } from './inputs'
 import type { HistoricalMarketCursor } from './historical'
 import { reproduceSimulatedSnapshot } from './replay'
 import { constructSimulatedSnapshot, type SimulatedSnapshotManifest } from './snapshot'
@@ -45,6 +46,7 @@ export const makeSimulatedMarketData = (
     const observed = new Map<string, SimulatedSnapshotManifest>()
     return {
       check: Effect.void,
+      hasEntryFeature: (window) => Effect.map(cursor, ({ projection }) => hasObservedEntryFeature(projection, window)),
       loadSnapshot: (query) =>
         Effect.gen(function* () {
           const state = yield* cursor

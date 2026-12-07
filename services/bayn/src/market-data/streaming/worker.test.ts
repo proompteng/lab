@@ -187,6 +187,16 @@ test('a query-owned native cut reproduces the same snapshot and complete source 
     Effect.scoped(
       Effect.gen(function* () {
         const projection = yield* fixture.projection
+        const entryWindow = {
+          candidateSymbols: expected.query.candidateSymbols ?? [],
+          windowEndMs: Date.parse(expected.query.rangeEndAt),
+          observedAtMs: Date.parse(expected.query.observedAt),
+        }
+        expect(
+          yield* projection.hasEntryFeature({ ...entryWindow, windowEndMs: entryWindow.windowEndMs + 60_000 }),
+        ).toBe(false)
+        expect(yield* projection.hasEntryFeature(entryWindow)).toBe(true)
+        expect((yield* projection.status).sequence).toBe(0)
         const cut = yield* projection.read(expected.query)
         const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut, expected.query))
         expect(snapshot.manifest).toEqual(expected.snapshot.manifest)

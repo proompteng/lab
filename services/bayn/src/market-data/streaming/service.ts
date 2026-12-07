@@ -106,6 +106,12 @@ export const StreamingIntradayMarketDataLive = Layer.effect(
         ),
         Effect.mapError((cause) => marketDataOperationError('check', 'Kafka projection is rebuilding', cause)),
       ),
+      hasEntryFeature: (window) =>
+        kafka
+          .hasEntryFeature(window)
+          .pipe(
+            Effect.mapError((cause) => marketDataOperationError('load', 'Kafka market projection is not ready', cause)),
+          ),
       loadSnapshot,
       verifyReference,
     } satisfies IntradayMarketDataService

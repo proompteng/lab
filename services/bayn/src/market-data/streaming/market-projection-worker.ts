@@ -44,6 +44,12 @@ export const serveProjectionWorker = (
                         id: request.id,
                         status: yield* projection.status,
                       } satisfies ProjectionWorkerResponse
+                    case 'entry-feature':
+                      return {
+                        _tag: 'EntryFeature',
+                        id: request.id,
+                        available: yield* projection.hasEntryFeature(request.window),
+                      } satisfies ProjectionWorkerResponse
                     case 'read': {
                       const cut = yield* request.query.purpose === IntradaySnapshotPurpose.Liquidation
                         ? projection.readForLiquidation

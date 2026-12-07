@@ -12,6 +12,7 @@ import {
   type IntradayQuote,
   type IntradayTrade,
   type IntradayCandidateExclusion,
+  type IntradayFeatureWindow,
   type IntradaySnapshotQuery,
 } from '../intraday/model'
 import { intradayInstantNanos } from '../intraday/time'
@@ -55,6 +56,17 @@ export const missingMinuteBars = (bars: readonly IntradayBar[], startAt: string,
     if (!present.has(at)) missing.push(new Date(Number(at / 1_000_000n)).toISOString())
   return missing
 }
+
+/** A negative result only proves absence. Snapshot verification owns admission. */
+export const hasObservedEntryFeature = (state: StreamingProjection, window: IntradayFeatureWindow): boolean =>
+  window.candidateSymbols.some((symbol) =>
+    state.features
+      .get(symbol)
+      ?.some(
+        (entry) =>
+          entry.availableAtMs <= window.observedAtMs && entry.value.material.windowEndMs === window.windowEndMs,
+      ),
+  )
 
 /** Shared input policy only. This does not issue live snapshot or broker authority. */
 export const selectStreamingInputs = (state: StreamingProjection, query: IntradaySnapshotQuery) =>

@@ -60,7 +60,8 @@ import {
   type KafkaMarketRecord,
   type MarketSources,
 } from './raw-events'
-import type { IntradaySnapshotFailure, IntradaySnapshotQuery } from '../intraday/model'
+import type { IntradayFeatureWindow, IntradaySnapshotFailure, IntradaySnapshotQuery } from '../intraday/model'
+import { hasObservedEntryFeature } from './inputs'
 
 export interface KafkaMarketConfig {
   readonly webullBarsTopic?: string | undefined
@@ -353,6 +354,7 @@ export class KafkaMarketProjection extends Context.Service<
   KafkaMarketProjection,
   {
     readonly check: Effect.Effect<void, KafkaMarketFailure>
+    readonly hasEntryFeature: (window: IntradayFeatureWindow) => Effect.Effect<boolean, KafkaMarketFailure>
     readonly read: (
       query: IntradaySnapshotQuery,
     ) => Effect.Effect<KafkaProjectionRead, KafkaMarketFailure | IntradaySnapshotFailure>
@@ -902,6 +904,8 @@ export const makeKafkaMarketProjection = (
       ): Effect.Effect<void, KafkaMarketFailure, Scope.Scope> =>
         Effect.fail(failure('read', 'Market wakeups require the durable projection worker')),
       check: readCut(true).pipe(Effect.asVoid),
+      hasEntryFeature: (window: IntradayFeatureWindow) =>
+        Effect.sync(() => ready && lastFailure === undefined && hasObservedEntryFeature(projection, window)),
       read: readCut(true),
       readForLiquidation: readCut(false),
       status: Effect.sync(() => ({

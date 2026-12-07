@@ -14,6 +14,7 @@ import { makeNativeArrivalJournal } from './native-arrival-journal'
 import { nativeArrivalCaptureId } from './native-arrival'
 import { nativeArrivalEpochFixture } from './native-arrival.test-support'
 import { serveProjectionWorker } from './market-projection-worker'
+import { hasObservedEntryFeature } from './inputs'
 import { sha256 } from '../../hash'
 import { MarketChangeReason, marketChangedEventId } from '../../execution/events'
 import { CaptureDisposition } from './transport-evidence'
@@ -80,6 +81,7 @@ const program = Effect.gen(function* () {
       {
         startWakeups: () => Effect.void,
         check: Effect.void,
+        hasEntryFeature: (window) => Effect.succeed(hasObservedEntryFeature(cut.projection, window)),
         read: Effect.sync(() => {
           read = true
           return cut
