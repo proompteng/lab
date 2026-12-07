@@ -466,7 +466,7 @@ const witnessedFixture = () =>
   })
 
 test.each(
-  (['latency', 'capacity', 'inventory', 'inference', 'operating'] as const).flatMap((gate) =>
+  (['latency', 'capacity', 'inventory'] as const).flatMap((gate) =>
     (['verified', 'missing', 'changed'] as const).map((state) => [gate, state] as const),
   ),
 )('matched study verifies %s witness bytes when %s', async (gate, state) => {
@@ -490,18 +490,12 @@ test.each(
         latencyEvidenceHash: gate === 'latency' ? evidenceHash : null,
         capacityEvidenceHash: gate === 'capacity' ? evidenceHash : null,
       }
-      const cost = { costMicros: '17', evidenceHash, unresolvedCount: 0 }
       const input = {
         ...data.input,
         witnesses: [{ path, sha256: evidenceHash }],
         inventory: data.input.inventory.map((entry, index) => ({
           ...entry,
           evidenceHash: gate === 'inventory' && index === 0 ? evidenceHash : null,
-        })),
-        costs: data.input.costs.map((entry) => ({
-          ...entry,
-          inference: gate === 'inference' ? cost : null,
-          sharedOperating: gate === 'operating' ? cost : null,
         })),
       }
       const result = yield* runMatchedEntryStudy(input, registration, arrivals, data.receipt).pipe(Effect.result)
@@ -520,6 +514,98 @@ test.each(
           })
         }
       }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+})
+
+const costBindingFailure = 'Cost witness does not bind the entry batch, session, category, amount and coverage'
+const missingCostWitness = 'Referenced private witness is missing from input'
+const changedCostWitness = 'Referenced private witness bytes differ'
+const costCases = [
+  ['verified', null],
+  ['certified-zero', null],
+  ['unknown', null],
+  ['partial', null],
+  ['partial-zero', null],
+  ['estimate', 'Cost witness is not a matched allocation receipt'],
+  ['wrong-amount', costBindingFailure],
+  ['wrong-batch', costBindingFailure],
+  ['wrong-category', costBindingFailure],
+  ['wrong-date', costBindingFailure],
+  ['wrong-coverage', costBindingFailure],
+  ['unlisted-source', missingCostWitness],
+  ['forged-source-digest', missingCostWitness],
+  ['missing-source-file', 'Referenced private witness cannot be read'],
+  ['mismatched-source-digest', changedCostWitness],
+  ['mismatched-receipt-digest', changedCostWitness],
+] as const
+
+test.each(
+  (['INFERENCE', 'SHARED_OPERATING'] as const).flatMap((kind) =>
+    costCases.map(([state, message]) => [kind, state, message] as const),
+  ),
+)('matched study validates %s allocation evidence when %s', async (kind, state, message) => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const data = fixture()
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const arrivals = `${directory}/arrivals.gz`
+      yield* fs.writeFile(arrivals, gzipSync(data.body))
+      const basisPath = `${directory}/basis.json`
+      const basisText = JSON.stringify({ fixture: 'independently reviewed allocation source' })
+      const basisHash = sha256(basisText)
+      const batchId = data.evidence.batchPlan.batchId
+      const costMicros = state === 'certified-zero' || state === 'partial-zero' ? '0' : '17'
+      const unresolvedCount = state === 'partial' || state === 'partial-zero' ? 1 : 0
+      const allocation = {
+        schemaVersion: 'bayn.matched-entry-cost-witness.v1',
+        batchId: state === 'wrong-batch' ? 'f'.repeat(64) : batchId,
+        sessionDate:
+          state === 'wrong-date' ? data.registration.sessionDates[1] : data.native.snapshot.manifest.sessionDate,
+        kind: state === 'wrong-category' ? (kind === 'INFERENCE' ? 'SHARED_OPERATING' : 'INFERENCE') : kind,
+        costMicros: state === 'wrong-amount' ? '117' : costMicros,
+        unresolvedCount: state === 'wrong-coverage' ? 1 : unresolvedCount,
+        sourceEvidenceHash: state === 'forged-source-digest' ? 'e'.repeat(64) : basisHash,
+      }
+      const receiptText = JSON.stringify(
+        state === 'estimate' ? { coverage: 'METERED_ESTIMATE', estimatedTotalCostMicros: costMicros } : allocation,
+      )
+      const evidenceHash = sha256(receiptText)
+      const receiptPath = `${directory}/cost.json`
+      const witnesses = []
+      if (state !== 'unknown') {
+        yield* fs.writeFileString(receiptPath, state === 'mismatched-receipt-digest' ? `${receiptText}\n` : receiptText)
+        witnesses.push({ path: receiptPath, sha256: evidenceHash })
+        if (state !== 'unlisted-source') witnesses.push({ path: basisPath, sha256: basisHash })
+        if (state !== 'missing-source-file')
+          yield* fs.writeFileString(basisPath, state === 'mismatched-source-digest' ? `${basisText}\n` : basisText)
+      }
+      const claim = state === 'unknown' ? null : { costMicros, evidenceHash, unresolvedCount }
+      const input = {
+        ...data.input,
+        witnesses,
+        costs: [
+          {
+            batchId,
+            inference: kind === 'INFERENCE' ? claim : null,
+            sharedOperating: kind === 'SHARED_OPERATING' ? claim : null,
+          },
+        ],
+      }
+      const result = yield* runMatchedEntryStudy(input, data.registration, arrivals, data.receipt).pipe(Effect.result)
+      if (message !== null) {
+        expect(Result.isFailure(result) && result.failure instanceof SignalStudyFailure && result.failure.message).toBe(
+          message,
+        )
+        return
+      }
+      const report = Result.getOrThrow(result)
+      expect<unknown>(report.costReceipts).toEqual(claim === null ? [] : [{ ...allocation, evidenceHash }])
+      const pair = report.pairs[0]
+      expect(kind === 'INFERENCE' ? pair?.inferenceCostMicros : pair?.sharedOperatingCostMicros).toBe(
+        claim !== null && claim.unresolvedCount === 0 ? claim.costMicros : null,
+      )
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 })
@@ -956,7 +1042,7 @@ test('offline command reproduces native observations, prices shared lifecycle on
       yield* fs.rename(`${checkout}/git-metadata`, `${checkout}/.git`)
       const report = yield* run(args)
       if (report === undefined) return yield* Effect.die('Expected a completed study report')
-      expect(report.schemaVersion).toBe('bayn.matched-entry-study.v10')
+      expect(report.schemaVersion).toBe('bayn.matched-entry-study.v11')
       expect(report.originalCuts).toEqual([])
       expect(report.summary.completenessProblems).toContain(
         `original-native-cut-not-observed:${report.pairs[0]?.batchId}`,
@@ -987,9 +1073,9 @@ test('offline command reproduces native observations, prices shared lifecycle on
       const oldDefinitionHash = Result.getOrThrow(
         canonicalHashV1Result({
           ...matchedEntryDefinition,
-          schemaVersion: 'bayn.matched-entry-definition.v5',
-          lifecycle:
-            'One IOC entry and persistent reducing IOC exits; same instrument-quantized budget, quotes, routing, fees, 50 bp stop, 15 minute maximum hold, five-minute equity close window; continuous markets retain elapsed holding deadlines across UTC dates. No model management.',
+          schemaVersion: 'bayn.matched-entry-definition.v10',
+          costs:
+            'Every batch pays its witnessed entry-inference cost on JEV including abstentions. Shared allocated operating cost is charged equally per opportunity. Stress adds ten bps per filled leg.',
         }),
       )
       const oldRegistration = { ...data.registration, definitionHash: oldDefinitionHash }
@@ -998,7 +1084,7 @@ test('offline command reproduces native observations, prices shared lifecycle on
       )
       expect(Result.isFailure(oldResult)).toBeTrue()
       if (Result.isFailure(oldResult))
-        expect(String(oldResult.failure)).toContain('Frozen definition or routing assumptions differ')
+        expect(oldResult.failure).toMatchObject({ message: 'Frozen definition or routing assumptions differ' })
       expect(
         Result.isFailure(yield* runMatchedEntryStudy(data.input, late, arrivals, data.receipt).pipe(Effect.result)),
       ).toBeTrue()

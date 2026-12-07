@@ -93,16 +93,24 @@ Independent review must still establish that the witness is the complete native 
 does not prove that provenance. Missing historical witnesses remain `null` and incomplete. Do not manufacture them
 from a selected subset, reuse another session's witness or relabel an old report.
 
-Use the native inference-cost report with request/receipt/resolution coverage and effective-dated tariffs.
-Allocate every entry call, including abstentions, failures and unselected symbols. Missing/unpriced calls remain
-unknown: an unpriced known subtotal of zero is not zero expense. Carry missing coverage in `unresolvedCount`.
-Shared infrastructure, data and subscription allocations need explicit witnessed scope; otherwise use `null`.
-These are witnessed allocation scenarios, not invoice reconciliation. Hashes establish identity; review the
-allocation's source joins and accounting scope independently.
+Use reviewed inference cost evidence with request, receipt and resolution coverage. Allocate every entry call,
+including abstentions, failures and unselected symbols. Request usage and tariff estimates can help review coverage
+but do not establish posted costs. Shared infrastructure, data and subscription allocations need explicit witnessed
+scope. Keep unsupported expenses `null`. For a supported subtotal with unresolved coverage, record the subtotal
+and `unresolvedCount`; even a subtotal of zero remains unknown for net returns until coverage is complete.
 
-Every referenced witness is read and hashed as raw bytes, including latency, capacity, zero-batch inventories and
-both cost allocations. Missing, unreadable or changed files fail the command before evaluation. Timing and native
-decision decoders consume those same verified bytes without rereading a mutable path.
+For each non-null cost, retain a `bayn.matched-entry-cost-witness.v1` JSON receipt with `schemaVersion`, `batchId`,
+`sessionDate`, `kind` (`INFERENCE` or `SHARED_OPERATING`), `costMicros`, `unresolvedCount` and
+`sourceEvidenceHash`. The inline claim's `evidenceHash` pins the receipt. List both the receipt and its reviewed
+source by byte hash and path in `witnesses`. One source can support several receipts, but each receipt must match
+its retained entry batch and session, cost category, amount and unresolved count. A certified zero needs the same
+evidence as a positive amount. The report retains verified receipts and both digests in `costReceipts`, including
+partial coverage, without copying source paths or contents.
+
+Independently review the source, its joins and accounting scope, then pin the input byte SHA-256. The CLI verifies
+identity and matching claims; matching hashes do not establish provenance, tariff accuracy or invoice reconciliation.
+Do not relabel estimates as posted expense. Missing, unreadable or changed evidence files fail before evaluation.
+Timing and native decision decoders consume the same verified bytes without rereading a mutable path.
 
 Every original native observation remains independently validated. Its selected bars, quotes, trades, feature
 payloads (including optional technical indicators), model-relevant session/window context and exact source
@@ -122,10 +130,11 @@ Candidate exclusions remain in the report; omitted entire batches fail the indep
 
 ### Timing and report versions
 
-Definition and report are `bayn.matched-entry-definition.v10` and `bayn.matched-entry-study.v10`. Input and
+Definition and report are `bayn.matched-entry-definition.v11` and `bayn.matched-entry-study.v11`. Input and
 registration are v2. Freeze the new definition hash and reviewed source revision before evaluating a new study.
 Historical reports retain their original identities and must not be relabeled as prospective evidence.
-Version 10 requires reproducible native observation cuts and records their original consumer sequences.
+Version 11 binds each non-null cost to its allocation receipt and source bytes. It preserves version 10's
+reproducible native observation cuts and original consumer sequences, and does not change qualification policy.
 
 The in-process recorder and its interval replay API have been removed. Producing new timing witnesses through that
 path is unavailable. The [market-data archive boundary](market-data-archive.md) keeps its replacement outside trading;
