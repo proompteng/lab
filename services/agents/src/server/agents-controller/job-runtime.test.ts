@@ -1152,16 +1152,16 @@ describe('agents controller job-runtime module', () => {
 
   it('renders the private Ultra session and scoped MCP tokens without Kubernetes or Google credentials', async () => {
     vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
-    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', 'agents-ultra')
+    const namespace = 'agents'
+    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', namespace)
     const { kube, applied } = captureJobManifests()
     const manifests = readFileSync(
-      new URL('../../../../../argocd/applications/agents-ultra/agent.yaml', import.meta.url),
+      new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url),
       'utf8',
     )
     const provider = parseAllDocuments(manifests)
       .map((document) => document.toJS())
       .find(({ kind }) => kind === 'AgentProvider')
-    const namespace = 'agents-ultra'
     await submitJobRun(
       kube as never,
       { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },

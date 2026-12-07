@@ -17,6 +17,9 @@ spec:
         resources: [agents, agentproviders, agentruns, implementationspecs]
   validations:
     - expression: >-
+        request.operation != 'CREATE' || request.resource.resource != 'agentruns'
+      message: Submit new Ultra runs to the agy-ultra Agent in the agents namespace.
+    - expression: >-
         request.userInfo.username in ['admin', 'oidc:greg', 'system:serviceaccount:argocd:argocd-application-controller'] ||
         (request.userInfo.username == 'system:serviceaccount:agents:agents-sa' &&
           request.operation == 'UPDATE' && object.spec == oldObject.spec)
