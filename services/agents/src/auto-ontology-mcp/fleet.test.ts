@@ -318,6 +318,91 @@ it('rejects a replaced Pod before following any owners or dependencies', async (
   expect(read).toHaveBeenCalledTimes(1)
 })
 
+const slotPodUid = '9759984f-d006-4bda-962a-91ad83d3ba89'
+const slotLeaseUid = 'ee2e5b3e-5e0f-46a3-ab52-9783593fc8bb'
+const slotOwner = {
+  apiVersion: 'runtime.proompteng.ai/v1alpha1',
+  kind: 'MicroVM',
+  name: 'agent-1',
+  uid: 'c450ad5b-c5b5-43a6-9f3e-842a16b2dcbb',
+  controller: true,
+}
+const slotAllocation = { microvmId: slotOwner.name, microvmUid: slotOwner.uid, epoch: 8 }
+
+it.each([
+  { owner: null, holder: '', podUid: slotPodUid, evidence: { state: 'unassigned' } },
+  {
+    owner: slotOwner,
+    holder: JSON.stringify(slotAllocation),
+    podUid: slotPodUid,
+    evidence: {
+      state: 'assigned',
+      microvm: { namespace: 'tengri', name: slotOwner.name, uid: slotOwner.uid },
+      epoch: 8,
+    },
+  },
+  {
+    owner: slotOwner,
+    holder: JSON.stringify(slotAllocation),
+    podUid: slotLeaseUid,
+    evidence: { issue: 'slot_lease_identity_mismatch' },
+  },
+  {
+    owner: slotOwner,
+    holder: JSON.stringify({ ...slotAllocation, epoch: 7 }),
+    podUid: slotPodUid,
+    evidence: { issue: 'slot_allocation_mismatch' },
+  },
+  {
+    owner: null,
+    holder: JSON.stringify(slotAllocation),
+    podUid: slotPodUid,
+    evidence: { issue: 'slot_allocation_mismatch' },
+  },
+  {
+    owner: slotOwner,
+    holder: 'private-invalid-holder',
+    podUid: slotPodUid,
+    evidence: { issue: 'slot_allocation_invalid' },
+  },
+])('corroborates a Tengri slot using the matching Pod UID and allocation epoch ($evidence)', async (fixture) => {
+  const name = 'tengri-slot-1'
+  const namespace = 'tengri'
+  const metadata = {
+    namespace,
+    name,
+    labels: { 'app.kubernetes.io/name': 'tengri-slot', 'app.kubernetes.io/part-of': 'tengri' },
+  }
+  const leasePath = '/apis/coordination.k8s.io/v1/namespaces/tengri/leases/tengri-slot-1'
+  const read = vi.fn(async (path: string) => {
+    if (path === '/api/v1/namespaces/tengri/pods/tengri-slot-1') {
+      return { metadata: { ...metadata, uid: slotPodUid, ownerReferences: fixture.owner ? [fixture.owner] : [] } }
+    }
+    if (path === leasePath) {
+      return {
+        metadata: {
+          ...metadata,
+          uid: slotLeaseUid,
+          annotations: { 'runtime.proompteng.ai/pod-uid': fixture.podUid },
+        },
+        spec: { holderIdentity: fixture.holder, leaseTransitions: 8 },
+      }
+    }
+    if (path.startsWith('/apis/discovery.k8s.io/v1/namespaces/tengri/endpointslices?')) {
+      return { metadata: {}, items: [] }
+    }
+    throw new Error('Unexpected Kubernetes read ' + path)
+  })
+  const result = await inspectWorkload(
+    { resource: 'pods', namespace, name, uid: slotPodUid },
+    read,
+    new AbortController().signal,
+  )
+  expect(result.tengri_slot).toMatchObject(fixture.evidence)
+  expect(read).toHaveBeenCalledWith(leasePath, expect.any(AbortSignal))
+  expect(JSON.stringify(result.tengri_slot)).not.toMatch(/holderIdentity|private-invalid-holder/)
+})
+
 it('resolves declared Service URLs without returning credentials or reading referenced secrets', async () => {
   const path = '/apis/apps/v1/namespaces/example/deployments/controller'
   const servicePath = '/api/v1/namespaces/telemetry/services/collector'

@@ -72,6 +72,9 @@ Pass a row's `inspect_workload` arguments to that tool to join its exact Pod ins
 Argo and Kargo receipts, Service endpoints and bound volumes. The inspection rejects a reused Pod name.
 Controller revision labels identify Kubernetes controller revisions when present. Use the running image ID
 and applied Argo receipt to verify release provenance.
+For Tengri slot Pods, `tengri_slot` verifies the matching allocation Lease by Pod UID. It distinguishes
+unassigned pool slots from an assigned MicroVM when the Lease epoch, MicroVM name and UID match the
+Pod's controller reference. It returns the Lease UID so the allocation evidence can be checked independently.
 State samples and Tempo spans match the Pod UID.
 Scrape samples and Loki lines match namespace and Pod name. Check `pod_existed_for_window` before attributing
 name-scoped signals to a recently recreated Pod. A zero means the source returned no matching samples in the
