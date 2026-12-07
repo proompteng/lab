@@ -137,6 +137,10 @@ references are separate from verified controller links.
 Use `pod_log_coverage` to distinguish recent container activity from missing Loki evidence. It samples up to 50 lines
 and 16 KiB from the current container log with the existing triage identity. It returns timestamps and counts. Sample
 limits, log rotation, and container restarts can affect the coverage. Use Loki for retained logs.
+For a window within the last hour, set `sample_recent_logs` on `list_pod_signal_coverage` to sample up to 20 containers
+per page for Pods without attributable Loki lines. Check `recent_logs` on each Pod for counts, read errors, and unsampled
+containers. Use a smaller page or `pod_log_coverage` for containers outside the sample. `after_window_lines` counts
+recent lines beyond the requested end that can occupy the limited sample.
 The fleet investigation ImplementationSpec marks its Job for read-only memory. The memory gateway uses that
 verified Job annotation for discovery and tool calls.
 

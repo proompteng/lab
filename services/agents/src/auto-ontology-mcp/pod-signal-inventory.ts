@@ -1,7 +1,7 @@
 import { z } from 'zod'
 
 import { defineToolFor, describeTools } from './contract'
-import { type Read, readRunningPodPage } from './fleet'
+import { FleetReadError, isRecentPodLogWindow, type Read, readPodLogCoverage, readRunningPodPage } from './fleet'
 import {
   cadvisorPodCgroup,
   cadvisorPodMetrics,
@@ -11,6 +11,7 @@ import {
 } from './observability'
 
 const grafana = 'https://grafana.ide-newton.ts.net/explore'
+const maxRecentLogSamples = 20
 const restateInstanceFilter =
   '{ resource.service.name = "Restate" && resource.service.namespace = "Restate" && resource.k8s.pod.uid = nil && span.k8s.pod.uid = nil }'
 const vector = z.object({
@@ -77,7 +78,7 @@ const readCounts = async (
 }
 
 const podSignalInventory = defineToolFor<{ kube: Read; telemetry: ObservabilityClient }>()(
-  'List running Galactic Pods with owner, image and identity evidence, and observed LGTM signal counts including Pod CPU and memory samples. Optionally scope to a namespace. Uses a closed UTC window of up to one hour. Follow snapshot.next_cursor for remaining Pods.',
+  'List running Galactic Pods with owner, image and identity evidence and observed LGTM signal counts. Enable sample_recent_logs to sample up to 20 current containers per page when Loki has no matching lines attributable to the current Pod. Uses a closed UTC window of up to one hour. Follow snapshot.next_cursor for remaining Pods.',
   z
     .strictObject({
       namespace: z
@@ -89,12 +90,13 @@ const podSignalInventory = defineToolFor<{ kube: Read; telemetry: ObservabilityC
       end: z.iso.datetime(),
       limit: z.int().min(1).max(50).default(25),
       cursor: z.string().min(1).max(4096).optional(),
+      sample_recent_logs: z.boolean().default(false),
     })
     .refine(({ start, end }) => {
       const duration = Date.parse(end) - Date.parse(start)
       return duration > 0 && duration <= 3_600_000 && Date.parse(end) <= Date.now()
     }),
-  async ({ start, end, ...scope }, { kube, telemetry }, signal) => {
+  async ({ start, end, sample_recent_logs, ...scope }, { kube, telemetry }, signal) => {
     const { pods, ...snapshot } = await readRunningPodPage(scope, kube, signal)
     const receipt = { start, end, namespace: scope.namespace, snapshot }
     if (pods.length === 0) return { ...receipt, pods, sources: {} }
@@ -172,7 +174,7 @@ const podSignalInventory = defineToolFor<{ kube: Read; telemetry: ObservabilityC
     )
     const count = (source: Awaited<ReturnType<typeof readCounts>>, key: string) =>
       source.counts ? (source.counts.get(key) ?? 0) : null
-    return {
+    const result = {
       ...receipt,
       sources,
       pods: pods.map((pod) => {
@@ -199,6 +201,44 @@ const podSignalInventory = defineToolFor<{ kube: Read; telemetry: ObservabilityC
         }
       }),
     }
+    if (!sample_recent_logs) return result
+
+    const source = { source: 'kubernetes_pod_log', max_samples: maxRecentLogSamples }
+    if (!isRecentPodLogWindow({ start, end })) {
+      return { ...result, sources: { ...sources, recent_logs: { ...source, issue: 'outside_recent_window' } } }
+    }
+
+    let remaining = maxRecentLogSamples
+    const withRecentLogs = await Promise.all(
+      result.pods.map(async (pod) => {
+        if (pod.pod_existed_for_window && (pod.signals.log_lines_by_name ?? 0) > 0) return pod
+        const { namespace, name, uid } = pod.inspect_workload
+        const containers = pod.containers.flatMap(({ name }) => (typeof name === 'string' ? [name] : []))
+        const selected = containers.slice(0, remaining)
+        // Reserve the page budget before starting any asynchronous reads.
+        remaining -= selected.length
+        const samples = await Promise.all(
+          selected.map(async (container) => {
+            try {
+              const { sample } = await readPodLogCoverage(
+                { namespace, pod: name, pod_uid: uid, container, start, end },
+                kube,
+                signal,
+              )
+              return { container, sample }
+            } catch (error) {
+              if (error instanceof FleetReadError) return { container, issue: error.code }
+              if (error instanceof z.ZodError && !isRecentPodLogWindow({ start, end })) {
+                return { container, issue: 'outside_recent_window' }
+              }
+              throw error
+            }
+          }),
+        )
+        return { ...pod, recent_logs: { samples, unsampled_containers: containers.slice(selected.length) } }
+      }),
+    )
+    return { ...result, sources: { ...sources, recent_logs: source }, pods: withRecentLogs }
   },
 )
 
