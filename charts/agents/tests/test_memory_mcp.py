@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[3]
 GATEWAY = "agents-memory-mcp-gateway"
 RUN_LABEL = "agents.proompteng.ai/run-uid"
 RESEARCH_WRITER_URL = "BAYN_RESEARCH_WRITER_DATABASE_URL"
-MEMORY_NAMESPACES = ["agents", "synthesis", "agents-ultra"]
+MEMORY_NAMESPACES = ["agents", "synthesis"]
 
 
 class MemoryMcpRenderTest(unittest.TestCase):
@@ -66,7 +66,8 @@ class MemoryMcpRenderTest(unittest.TestCase):
         (controller_container,) = controller["spec"]["template"]["spec"]["containers"]
         controller_env = {item["name"]: item for item in controller_container["env"]}
         namespaces = controller_env["AGENTS_CONTROLLER_NAMESPACES"]["value"].split(",")
-        self.assertIn("agents-ultra", namespaces)
+        self.assertEqual(namespaces, MEMORY_NAMESPACES)
+        self.assertFalse(any(namespace == "agents-ultra" for _, namespace, _ in docs))
         self.assertEqual(
             controller_env["AGENTS_MEMORY_MCP_NAMESPACES"]["value"].split(","),
             MEMORY_NAMESPACES,
@@ -97,7 +98,7 @@ class MemoryMcpRenderTest(unittest.TestCase):
             )
             self.assertEqual(
                 json.loads(binding_env),
-                {namespace: {"agy-ultra": "agy-ultra"} for namespace in ("agents", "agents-ultra")},
+                {"agents": {"agy-ultra": "agy-ultra"}},
             )
             self.assertIn(
                 "agy-ultra",
@@ -107,39 +108,6 @@ class MemoryMcpRenderTest(unittest.TestCase):
                     if rule["resources"] == ["agentproviders"]
                 ),
             )
-            rules = docs["Role", "agents-ultra", gateway]["rules"]
-            self.assertTrue(all(rule["verbs"] == ["get"] for rule in rules))
-            self.assertEqual(
-                next(
-                    rule["resourceNames"]
-                    for rule in rules
-                    if rule["resources"] == ["agentproviders"]
-                ),
-                ["agy-ultra"],
-            )
-            self.assertEqual(
-                docs["RoleBinding", "agents-ultra", gateway]["subjects"],
-                [{"kind": "ServiceAccount", "name": gateway, "namespace": "agents"}],
-            )
-            ingress = docs["NetworkPolicy", "agents", gateway]["spec"]["ingress"]
-            self.assertIn(
-                {
-                    "namespaceSelector": {
-                        "matchLabels": {"kubernetes.io/metadata.name": "agents-ultra"}
-                    },
-                    "podSelector": {
-                        "matchExpressions": [
-                            {
-                                "key": "agents.proompteng.ai/provider",
-                                "operator": "In",
-                                "values": ["agy-ultra"],
-                            }
-                        ]
-                    },
-                },
-                ingress[0]["from"],
-            )
-
         for namespace in MEMORY_NAMESPACES:
             rules = docs["Role", namespace, GATEWAY]["rules"]
             self.assertEqual(

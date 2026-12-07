@@ -1,8 +1,8 @@
 replicaCount: 1
 image:
   repository: registry.ide-newton.ts.net/lab/agents-controller
-  tag: kargo-sha-8272c87edcaa94d086d7dc0fbfea1f7fb17bfcf2-run-47781763500
-  digest: sha256:c656856e2b881fc040c09ca27e611c4250d5d1ec54caa3616ddd05b8c5541e71
+  tag: kargo-sha-d5f732cc5aa4fc55b1cbf7dfead85ed50424f148-run-47785781018
+  digest: sha256:24c13f3be421164191e3292751930622f5e746f30b17f13d86204c35c549bdfa
   pullPolicy: IfNotPresent
 imagePolicy:
   requireDigest: true
@@ -14,8 +14,8 @@ tolerations:
 controlPlane:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-control-plane
-    tag: kargo-sha-8272c87edcaa94d086d7dc0fbfea1f7fb17bfcf2-run-47781763500
-    digest: sha256:d24eaf3a63d2bbb5ae437f064ee25e3aa8a443f6c76ee6f2fd5b474ec18e328a
+    tag: kargo-sha-d5f732cc5aa4fc55b1cbf7dfead85ed50424f148-run-47785781018
+    digest: sha256:79210a980e9f293a2b37e64152d80e8063af677368cdd5ac9ace8c66f847e07d
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
@@ -24,28 +24,26 @@ controlPlane:
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
       AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
       AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
-      AGENTS_SOURCE_HEAD_SHA: 8272c87edcaa94d086d7dc0fbfea1f7fb17bfcf2
-      AGENTS_GITOPS_REVISION: 8272c87edcaa94d086d7dc0fbfea1f7fb17bfcf2
-      AGENTS_SOURCE_CI_RUN_ID: "47781763500"
+      AGENTS_SOURCE_HEAD_SHA: d5f732cc5aa4fc55b1cbf7dfead85ed50424f148
+      AGENTS_GITOPS_REVISION: d5f732cc5aa4fc55b1cbf7dfead85ed50424f148
+      AGENTS_SOURCE_CI_RUN_ID: "47785781018"
       AGENTS_SOURCE_CI_CONCLUSION: success
-      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:d24eaf3a63d2bbb5ae437f064ee25e3aa8a443f6c76ee6f2fd5b474ec18e328a
-      AGENTS_SERVING_BUILD_COMMIT: 8272c87edcaa94d086d7dc0fbfea1f7fb17bfcf2
-      AGENTS_SERVING_IMAGE_DIGEST: sha256:d24eaf3a63d2bbb5ae437f064ee25e3aa8a443f6c76ee6f2fd5b474ec18e328a
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:79210a980e9f293a2b37e64152d80e8063af677368cdd5ac9ace8c66f847e07d
+      AGENTS_SERVING_BUILD_COMMIT: d5f732cc5aa4fc55b1cbf7dfead85ed50424f148
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:79210a980e9f293a2b37e64152d80e8063af677368cdd5ac9ace8c66f847e07d
 runner:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
-    tag: kargo-sha-8272c87edcaa94d086d7dc0fbfea1f7fb17bfcf2-run-47781763500
-    digest: sha256:84cc0c3f01fadcccbaa31f766017259ba0fdd8ca10d582445294613ace6c6139
+    tag: kargo-sha-d5f732cc5aa4fc55b1cbf7dfead85ed50424f148-run-47785781018
+    digest: sha256:0c305fe0b5f37e4ac79e1f071db69abf59a0581ef8e5fea1958a8461365d5748
 autoOntologyMcpGateway:
   enabled: true
 mcpAdditionalRunnerBindings:
   agents:
     agy-ultra: agy-ultra
-  agents-ultra:
-    agy-ultra: agy-ultra
 memoryMcpGateway:
   enabled: true
-  namespaces: [agents, synthesis, agents-ultra]
+  namespaces: [agents, synthesis]
   egress:
     - to:
         - podSelector:
@@ -174,8 +172,8 @@ agentsShell:
   enabled: true
   image:
     repository: registry.ide-newton.ts.net/lab/agents-shell
-    tag: kargo-sha-8272c87edcaa94d086d7dc0fbfea1f7fb17bfcf2-run-47781763500
-    digest: sha256:edeadd5cb8af4d0e69581653b1fe3848580b09d5d811ed8ee0d7c773ac7813fd
+    tag: kargo-sha-d5f732cc5aa4fc55b1cbf7dfead85ed50424f148-run-47785781018
+    digest: sha256:92e06a05392374075db0015029518cccffb65e6b5a8ed6a8eb7fe16279bf67c3
     pullPolicy: IfNotPresent
   env:
     vars:
@@ -326,8 +324,8 @@ controllers:
   replicaCount: 2
   image:
     repository: registry.ide-newton.ts.net/lab/agents-controller
-    tag: kargo-sha-8272c87edcaa94d086d7dc0fbfea1f7fb17bfcf2-run-47781763500
-    digest: sha256:c656856e2b881fc040c09ca27e611c4250d5d1ec54caa3616ddd05b8c5541e71
+    tag: kargo-sha-d5f732cc5aa4fc55b1cbf7dfead85ed50424f148-run-47785781018
+    digest: sha256:24c13f3be421164191e3292751930622f5e746f30b17f13d86204c35c549bdfa
   autoscaling:
     enabled: false
   resources:
@@ -396,12 +394,11 @@ controller:
   namespaces:
     - agents
     - synthesis
-    - agents-ultra
   concurrency:
     perNamespace: 112
     perAgent: 96
     cluster: 160
-    uncappedAgents: [agents/agy-ultra, agents-ultra/agy-ultra]
+    uncappedAgents: [agents/agy-ultra]
   queue:
     perNamespace: 400
     perRepo: 400
