@@ -1,10 +1,16 @@
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
-import { ConfigProvider, Effect, FileSystem, Layer, Result, Schema } from 'effect'
+import { Clock, ConfigProvider, Deferred, Effect, Exit, Fiber, FileSystem, Layer, Result, Schema } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
+import { TestClock } from 'effect/testing'
 import { backfillAlpacaHistory } from '@/tools/market-data/backfill'
 import { canonicalHashV1Result } from '../../hash'
 import { readHistoricalChunk, readHistoricalDataset } from './dataset'
+import {
+  historyFixtureCredentials,
+  historyFixtureRequest,
+  paginatedHistoryFixtureHttp,
+} from './history-fixture.test-support'
 
 test('history acquisition retains sparse coverage and resumes from immutable pages without requesting again', async () => {
   let requests = 0
@@ -128,7 +134,7 @@ test('history acquisition bounds event queries without dropping or repeating bou
       const result = yield* backfillAlpacaHistory(request, directory)
       expect(result.records).toBe(5)
       const dataset = yield* readHistoricalDataset(directory, result.datasetId)
-      expect(dataset.manifest.chunks).toHaveLength(5)
+      expect(dataset.manifest.chunks.map(({ kind }) => kind)).toEqual(['bars', 'quotes', 'quotes', 'trades', 'trades'])
       expect(dataset.coverage).toMatchObject([
         { kind: 'bars', records: 1 },
         { kind: 'quotes', records: 2 },
@@ -165,3 +171,108 @@ test('history acquisition bounds event queries without dropping or repeating bou
     ),
   )
 })
+
+test.each(['failure', 'interruption'] as const)(
+  'history acquisition after %s resumes committed pages and publishes the same complete dataset',
+  async (stop) => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const clock = yield* TestClock.make()
+        yield* clock.setTime(Date.parse('2026-09-11T13:30:00Z'))
+        const interrupted = yield* fs.makeTempDirectoryScoped()
+        const clean = yield* fs.makeTempDirectoryScoped()
+        const chunkCommitted = yield* Deferred.make<void>()
+        const tradeStarted = yield* Deferred.make<void>()
+        const quoteCursor = yield* Deferred.make<string | null>()
+        let tradeCanceled = false
+        const isFirstSession = (url: URL) => url.searchParams.get('asof') === historyFixtureRequest.startDate
+        const isAapl = (url: URL, kind: 'quotes' | 'trades') =>
+          isFirstSession(url) && url.pathname.endsWith(`/${kind}`) && url.searchParams.get('symbols') === 'AAPL'
+        const retained = (url: URL) =>
+          url.pathname.endsWith('/calendar') ||
+          (isFirstSession(url) && url.pathname.endsWith('/bars')) ||
+          (isAapl(url, 'quotes') && !url.searchParams.has('page_token'))
+        const initialHttp = HttpClient.make((request, url) => {
+          if (retained(url)) return paginatedHistoryFixtureHttp.execute(request)
+          if (isAapl(url, 'quotes')) {
+            return Effect.gen(function* () {
+              yield* Deferred.await(chunkCommitted)
+              yield* Deferred.await(tradeStarted)
+              yield* Deferred.succeed(quoteCursor, url.searchParams.get('page_token'))
+              if (stop === 'failure') {
+                return HttpClientResponse.fromWeb(request, new Response('{}', { status: 400 }))
+              }
+              return yield* Effect.never
+            })
+          }
+          if (isAapl(url, 'trades')) {
+            return Deferred.succeed(tradeStarted, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() =>
+                Effect.sync(() => {
+                  tradeCanceled = true
+                }),
+              ),
+            )
+          }
+          return Effect.never
+        })
+        const capture = (directory: string, http: HttpClient.HttpClient) =>
+          backfillAlpacaHistory(historyFixtureRequest, directory).pipe(
+            Effect.provideService(Clock.Clock, clock),
+            Effect.provideService(HttpClient.HttpClient, http),
+          )
+        const running = yield* capture(interrupted, initialHttp).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            link: (from, to) =>
+              fs
+                .link(from, to)
+                .pipe(
+                  Effect.tap(() =>
+                    to.startsWith(`${interrupted}/chunks/`) ? Deferred.succeed(chunkCommitted, undefined) : Effect.void,
+                  ),
+                ),
+          }),
+          Effect.forkScoped,
+        )
+        expect(yield* Deferred.await(quoteCursor).pipe(Effect.timeout('2 seconds'))).toBe('12')
+        if (stop === 'interruption') yield* Fiber.interrupt(running)
+        const exit = yield* Fiber.await(running)
+        if (stop === 'failure') expect(String(exit)).toContain('HTTP 400')
+        else expect(Exit.hasInterrupts(exit)).toBeTrue()
+        expect(tradeCanceled).toBeTrue()
+        expect(yield* fs.exists(`${interrupted}/dataset.json`)).toBeFalse()
+        expect(yield* fs.exists(`${interrupted}/coverage.json`)).toBeFalse()
+        expect(yield* fs.readDirectory(`${interrupted}/chunks`)).toHaveLength(1)
+
+        const trackRequests = (requests: URL[]) =>
+          HttpClient.make((request, url) => {
+            requests.push(url)
+            return paginatedHistoryFixtureHttp.execute(request)
+          })
+        const resumeRequests: URL[] = []
+        const resumed = yield* capture(interrupted, trackRequests(resumeRequests))
+        const cleanRequests: URL[] = []
+        const complete = yield* capture(clean, trackRequests(cleanRequests))
+        expect(resumed).toEqual(complete)
+        expect(cleanRequests).toHaveLength(27)
+        expect(resumeRequests.map((url) => url.href).toSorted()).toEqual(
+          cleanRequests
+            .filter((url) => !retained(url))
+            .map((url) => url.href)
+            .toSorted(),
+        )
+        const resumedDataset = yield* readHistoricalDataset(interrupted, resumed.datasetId)
+        const cleanDataset = yield* readHistoricalDataset(clean, complete.datasetId)
+        expect(resumedDataset.manifestText).toBe(cleanDataset.manifestText)
+        for (const chunk of resumedDataset.manifest.chunks) yield* readHistoricalChunk(resumedDataset, chunk)
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(ConfigProvider.ConfigProvider, historyFixtureCredentials),
+        Effect.provide(NodeServices.layer),
+      ),
+    )
+  },
+)
