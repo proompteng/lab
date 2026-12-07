@@ -8,6 +8,7 @@ import { AccountStatus, OrderStatus, ReconciliationStatus } from '../execution/c
 import { desiredQuantityAtoms } from '../strategy/execution-model/fixed-point'
 import { canonicalHashV1Result } from '../hash'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { activeReplayEntrySizingScalePpm, scaleReplayEntryQuantityAtoms } from './entry-sizing-control'
 import {
   TargetPlanReason,
   canonicalizePlannerInputFailure,
@@ -349,7 +350,7 @@ export const derivePlannedTargetFacts = (
                 }),
               )
             }
-            const targetQuantity = buyLiquidityBlocked
+            const incumbentTargetQuantity = buyLiquidityBlocked
               ? currentQuantity
               : desiredDelta > 0n && maximumBuyQuantity !== undefined && desiredDelta > maximumBuyQuantity
                 ? currentQuantity + maximumBuyQuantity
@@ -359,6 +360,24 @@ export const derivePlannedTargetFacts = (
                     -desiredDelta > (facts.maximumSellQuantities.get(symbol) ?? 0n)
                   ? currentQuantity - (facts.maximumSellQuantities.get(symbol) ?? 0n)
                   : selected.quantity
+            const incumbentDelta = incumbentTargetQuantity - currentQuantity
+            const sellLiquidityExceeded =
+              incumbentDelta < 0n && -incumbentDelta > (facts.maximumSellQuantities.get(symbol) ?? 0n)
+            const activeScalePpm =
+              facts.input.entrySizingControl !== undefined &&
+              !buyLiquidityBlocked &&
+              !sellLiquidityExceeded &&
+              facts.input.executionTerms.executionPurpose === undefined &&
+              currentQuantity === 0n &&
+              incumbentDelta !== 0n
+                ? activeReplayEntrySizingScalePpm(facts.input.entrySizingControl, facts.input.observedAt)
+                : undefined
+            const lotIncrement =
+              instrumentMarket(symbol) === MarketKind.Equity ? quantityScale : facts.quantityIncrement
+            const targetQuantity =
+              activeScalePpm === undefined
+                ? incumbentTargetQuantity
+                : currentQuantity + scaleReplayEntryQuantityAtoms(incumbentDelta, lotIncrement, activeScalePpm)
             return Result.succeed([
               ...targetFacts,
               {

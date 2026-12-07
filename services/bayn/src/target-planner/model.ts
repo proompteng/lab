@@ -13,6 +13,7 @@ import { legacyReconciliationSchemaVersion, legacyReferenceTargetPlanSchemaVersi
 import { IntentPlanSchema, type IntentPlan } from '../execution/intents/domain'
 import { EquityShortEligibilitySchema } from '../execution/equity-short'
 import { ProtectionCloseBasisSchema } from '../execution/protection-close-basis'
+import { ReplayEntrySizingControlSchema } from './entry-sizing-control'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema,
@@ -196,6 +197,7 @@ const QuoteBoundTargetPlannerInputBase = Schema.Struct({
   allocationCapitalMicros: UnsignedMicrosSchema,
   executionTerms: QuoteBoundExecutionTermsSchema,
   protectionClose: Schema.optionalKey(ProtectionCloseBasisSchema),
+  entrySizingControl: Schema.optionalKey(ReplayEntrySizingControlSchema),
 })
 
 const quoteBoundInputIssues = (input: typeof QuoteBoundTargetPlannerInputBase.Type): readonly Schema.FilterIssue[] => {
@@ -278,6 +280,18 @@ const quoteBoundInputIssues = (input: typeof QuoteBoundTargetPlannerInputBase.Ty
     issues.push({
       path: ['executionTerms'],
       issue: 'buy and sell limits must use the declared quantity precision',
+    })
+  }
+  if (
+    input.entrySizingControl !== undefined &&
+    (input.executionTerms.executionPurpose !== undefined ||
+      input.strategyName !== 'jev' ||
+      !input.accountId.startsWith('replay-') ||
+      input.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n))
+  ) {
+    issues.push({
+      path: ['entrySizingControl'],
+      issue: 'replay entry sizing control applies only to flat synthetic-replay Jev entries',
     })
   }
   return issues
