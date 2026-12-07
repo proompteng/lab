@@ -364,7 +364,11 @@ const observeReplayExecutionTarget = (
     const docker = (args: readonly string[]) =>
       socket === undefined
         ? runReplayEvidenceCommand('docker', args)
-        : runReplayEvidenceCommand('docker', ['--host', `unix://${socket}`, ...args]).pipe(
+        : runReplayEvidenceCommand('docker', ['--host', `unix://${socket}`, ...args], {
+            DOCKER_TLS: undefined,
+            DOCKER_TLS_VERIFY: undefined,
+            DOCKER_CERT_PATH: undefined,
+          }).pipe(
             Effect.mapError(
               (cause) =>
                 new SystemAssessmentError({ message: `Trusted sizing replay Docker ${args[0]} failed`, cause }),
