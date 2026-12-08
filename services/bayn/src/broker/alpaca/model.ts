@@ -13,7 +13,8 @@ import type { BrokerProvider } from '../connection'
 import type { EquityProviderSession } from '../../equity-hours'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../../hash'
 import { BrokerReadError } from './failures'
-import type { ObservedBrokerState } from './observed-snapshot'
+import type { BrokerObservationCut, ObservedBrokerState } from './observed-snapshot'
+import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 
 import type { CashReportingQuantum } from './cash-reporting'
 import { CryptoFeeTierSchema, type CryptoFeeTier } from '../crypto-fees'
@@ -490,9 +491,14 @@ export interface BrokerReadProjection {
     {
       readonly snapshot: StableBrokerSnapshot
       readonly complete: Effect.Effect<void, BrokerReadError>
+      readonly cut?: BrokerObservationCut
     },
     BrokerReadError
   >
+  readonly isReconciliationCurrent?: (
+    cut: BrokerObservationCut,
+    version: BrokerStateVersion,
+  ) => Effect.Effect<boolean, BrokerReadError>
   readonly submissionSnapshot: (intentId: string) => Effect.Effect<BrokerSubmissionSnapshot, BrokerReadError>
   readonly fresh: BrokerReadShape
   readonly invalidate: Effect.Effect<void>

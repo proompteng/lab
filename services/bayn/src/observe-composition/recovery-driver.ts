@@ -29,12 +29,13 @@ import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import type { CycleDecisionBindingEvidence } from '../cycle/store/model'
 import { OperationalError, operationalError } from '../errors'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
-import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
+import { BrokerRead, mutationConsistencyDelayMs } from '../broker/alpaca/model'
 import { type IntradayMarketDataService } from '../market-data/intraday/model'
 import { type ReconciliationPassResult } from '../reconciler'
 import { type Policy } from '../risk'
 import { AuthorityGenerationStore } from '../db/execution-store/contract'
 import { Authority, OrderStatus, ReconciliationStatus, type AuthorityState } from '../execution/contracts'
+import type { BrokerStateVersion } from '../execution/broker-state-cache'
 import { currentUtcInstant } from '../time'
 import type { AutonomousCyclePassObservation } from '../runtime-state'
 import {
@@ -95,11 +96,12 @@ type RecoveryFirstDecisionBuilder = (
 
 const reconciliationReusableUntil = (
   cached: ReconciliationPassResult,
-  authority: AuthorityState,
   now: number,
   maximumAgeMs: number,
+  authority = cached.riskContext.authority,
 ): number | undefined => {
   if (
+    authority === null ||
     cached.riskContext.authority?.generationHash !== authority.generationHash ||
     cached.riskContext.authority.version !== authority.version ||
     cached.report.reconciliation.status !== ReconciliationStatus.Exact ||
@@ -120,22 +122,31 @@ const reconciliationReusableUntil = (
   return Math.min(...observations.map((at) => Date.parse(at ?? ''))) + maximumAgeMs
 }
 
-export const canReuseSourceWaitReconciliation = (
+export const sourceWaitReconciliationVersion = (
   previous: ReconciliationPassResult,
-  authority: AuthorityState,
   now: number,
   maximumAgeMs: number,
-): boolean => {
-  const freshUntil = reconciliationReusableUntil(previous, authority, now, maximumAgeMs)
-  return (
-    freshUntil !== undefined &&
-    now < freshUntil &&
-    previous.brokerState.positions.length === 0 &&
-    previous.brokerState.unknownOrderCount === 0 &&
-    !previous.brokerState.orders.some((order) =>
+): BrokerStateVersion | undefined => {
+  const authority = previous.riskContext.authority
+  const freshUntil = reconciliationReusableUntil(previous, now, maximumAgeMs)
+  if (
+    authority === null ||
+    freshUntil === undefined ||
+    now >= freshUntil ||
+    previous.brokerState.positions.length !== 0 ||
+    previous.brokerState.unknownOrderCount !== 0 ||
+    previous.brokerState.orders.some((order) =>
       [OrderStatus.New, OrderStatus.Pending, OrderStatus.PartiallyFilled].includes(order.status),
     )
   )
+    return undefined
+  const { reconciliationId, reconciledAt } = previous.report.reconciliation
+  return {
+    reconciliationId,
+    reconciledAt,
+    authorityGenerationHash: authority.generationHash,
+    authorityVersion: authority.version,
+  }
 }
 
 /** Owned by one serialized pass, discarded before its post-mutation continuation. */
@@ -166,7 +177,7 @@ export const reconciliationForPreparation = <R>(
           cached.riskContext.authority.version === authority.version
         )
           return cached
-        if (cached !== undefined && now < (reconciliationReusableUntil(cached, authority, now, maximumAgeMs) ?? now))
+        if (cached !== undefined && now < (reconciliationReusableUntil(cached, now, maximumAgeMs, authority) ?? now))
           return cached
         return yield* refreshAndRemember
       }),
@@ -178,7 +189,7 @@ export const reconciliationForPreparation = <R>(
           const authority = yield* readAuthority
           const now = yield* Clock.currentTimeMillis
           const freshUntil =
-            cached === undefined ? undefined : reconciliationReusableUntil(cached, authority, now, maximumAgeMs)
+            cached === undefined ? undefined : reconciliationReusableUntil(cached, now, maximumAgeMs, authority)
           if (cached !== undefined && freshUntil !== undefined && now + minimumRemainingMs < freshUntil)
             return { reconciliation: cached, freshUntil }
           const reconciliation = yield* refreshAndRemember
@@ -186,9 +197,9 @@ export const reconciliationForPreparation = <R>(
           const refreshedAt = yield* Clock.currentTimeMillis
           const refreshedUntil = reconciliationReusableUntil(
             reconciliation,
-            refreshedAuthority,
             refreshedAt,
             maximumAgeMs,
+            refreshedAuthority,
           )
           return {
             reconciliation,
@@ -409,17 +420,22 @@ const reconcileMutationBeforeExternallyDrivenAdvance = (
     else if (state.lastFailure !== undefined) return yield* state.lastFailure
     const previous = state.lastResult
     if (previous === undefined) return undefined
-    const store = yield* AuthorityGenerationStore
-    const authority = yield* store.readAuthorityState.pipe(Effect.mapError(reconciliationRunnerError))
-    const now = yield* Clock.currentTimeMillis
-    return canReuseSourceWaitReconciliation(
-      previous,
-      authority,
-      now,
-      Math.min(maximumAgeMs, input.reconciliationIntervalMs),
-    )
-      ? previous
-      : undefined
+    const { projection } = yield* BrokerRead
+    if (previous.observationCut !== undefined && projection?.isReconciliationCurrent !== undefined) {
+      const now = yield* Clock.currentTimeMillis
+      const version = sourceWaitReconciliationVersion(
+        previous,
+        now,
+        Math.min(maximumAgeMs, input.reconciliationIntervalMs),
+      )
+      if (version !== undefined) {
+        const current = yield* projection
+          .isReconciliationCurrent(previous.observationCut, version)
+          .pipe(Effect.mapError(reconciliationRunnerError))
+        if (current) return previous
+      }
+    }
+    return yield* attemptMutationIdleReconciliation(cadence, reconcile)
   })
 
 const observeMutationCycleResult = (

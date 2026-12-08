@@ -2,6 +2,7 @@ import { Cause, Data, Result, pipe } from 'effect'
 
 import type { BrokerReadError } from '../broker/alpaca/failures'
 import type { Observed, Order as BrokerOrder, OrderStatus } from '../broker/alpaca/model'
+import type { BrokerObservationCut } from '../broker/alpaca/observed-snapshot'
 import type { NativeProtection } from '../execution/contracts'
 import {
   renderBrokerObservationError,
@@ -59,6 +60,7 @@ export interface ReconciliationPassResult {
   readonly report: ReconciliationReport
   readonly brokerState: ReconciledBrokerState
   readonly riskContext: ReconciliationRiskContext
+  readonly observationCut?: BrokerObservationCut
   /** Absent in retained/synthetic passes: active orders remain unavailable for another submission. */
   readonly protectionGroups?: readonly ReconciledProtectionGroup[]
 }

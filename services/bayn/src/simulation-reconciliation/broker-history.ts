@@ -3,6 +3,7 @@ import { Chunk, Effect, HashSet, Result, Schedule, pipe } from 'effect'
 import {
   OrderCollection,
   SortDirection,
+  type BrokerReadProjection,
   type BrokerReadShape,
   type FillActivity,
   type FeeActivity,
@@ -475,10 +476,7 @@ export const readReconciliationSnapshot = (
   now: Effect.Effect<string, ReconciliationError>,
   waitForRetry: (milliseconds: number) => Effect.Effect<void, BrokerReadError | ReconciliationError> = Effect.sleep,
 ): Effect.Effect<
-  {
-    readonly snapshot: StableBrokerSnapshot
-    readonly complete: Effect.Effect<void, BrokerReadError>
-  },
+  Effect.Success<BrokerReadProjection['reconciliationSnapshot']>,
   BrokerReadError | ReconciliationError
 > =>
   read.projection?.reconciliationSnapshot ??

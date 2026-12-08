@@ -11,6 +11,7 @@ import {
   observationUnavailable,
   requireSettledCashFees,
   validateObservedBrokerSnapshot,
+  type BrokerObservationCut,
   type BrokerObservationTicket,
   type ObservedBrokerSnapshot,
 } from '../broker/alpaca/observed-snapshot'
@@ -26,7 +27,9 @@ import { withObservedStage } from '../telemetry'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { BrokerNotificationSchema, type BrokerNotification } from '../broker/notifications'
 import { acquireExecutionWriterFence } from '../execution/writer-fence'
+import type { BrokerStateVersion } from '../execution/broker-state-cache'
 import { brokerActivitySourceContentIsConsistent } from './broker-activity-conflicts'
+import { brokerReconciliationVersionMatches } from './reconciliation'
 import {
   BrokerSourceProjectionReceiptSchema,
   type BrokerSourceProjectionReceipt,
@@ -1280,14 +1283,9 @@ export const makeBrokerObservationStore = (
         Effect.asVoid,
       ),
     )
-  const readProjection = (intentId: string | null) =>
-    run(
-      Effect.gen(function* () {
-        const rows = yield* sql`
-      SELECT generation, snapshot_hash, state_hash,
-        to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
-      FROM broker_observations
-      WHERE account_id = ${accountId} AND source_revision = ${sourceRevision} AND available
+  const availableProjection = (
+    intentId: string | null,
+  ) => sql`account_id = ${accountId} AND source_revision = ${sourceRevision} AND available
         AND NOT EXISTS (
           SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
           WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at
@@ -1315,7 +1313,16 @@ export const makeBrokerObservationStore = (
           WHERE reserved.intent_id = ${intentId} AND reserved.account_id = ${accountId} AND reserved.state = 'IO_STARTED'
             AND EXISTS (SELECT 1 FROM mutation_events WHERE intent_id = reserved.intent_id
               AND event_type = 'SUBMIT_STARTED')
-        ))
+        ))`
+
+  const readProjection = (intentId: string | null) =>
+    run(
+      Effect.gen(function* () {
+        const rows = yield* sql`
+      SELECT generation, snapshot_hash, state_hash,
+        to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
+      FROM broker_observations
+      WHERE ${availableProjection(intentId)}
     `.pipe(Effect.flatMap(decodeProjectionRows))
         const row = rows[0]
         if (row === undefined) {
@@ -1393,6 +1400,23 @@ export const makeBrokerObservationStore = (
         return { ...row, pending: false }
       }).pipe(withObservedStage('bayn.broker.observation.fence', { dependency: 'postgresql' })),
     )
+  const isReconciliationCurrent = (cut: BrokerObservationCut, version: BrokerStateVersion) =>
+    run(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT EXISTS (SELECT 1 FROM broker_observations
+            WHERE ${availableProjection(null)}
+              AND generation = ${cut.generation} AND snapshot_hash = ${cut.snapshotHash}
+              AND observed_at <= ${now}::timestamptz
+              AND observed_at > ${now}::timestamptz - ${maximumAgeMs}::bigint * interval '1 millisecond'
+              AND financial_reconciliation_fence_at IS NOT DISTINCT FROM notification_fence_at
+              AND ${brokerReconciliationVersionMatches(sql, accountId, version, null)}
+          ) AS reusable
+        `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ reusable: Schema.Boolean })]))))
+        return row.reusable
+      }),
+    )
   const requireSettled = (pending: boolean) =>
     pending
       ? Effect.fail(
@@ -1418,6 +1442,7 @@ export const makeBrokerObservationStore = (
   const readForReconciliation = readObservation.pipe(
     Effect.map(({ row, observation }) => ({
       observation,
+      cut: { generation: row.generation, snapshotHash: row.snapshot_hash },
       // The generation and materialization identity bind completion to the exact cut that reconciliation read.
       // A concurrent source event rotates the generation in its insertion transaction, so this update then becomes
       // a conservative no-op and the replacement capture must reconcile before its session can use the fast lane.
@@ -1473,6 +1498,7 @@ export const makeBrokerObservationStore = (
     hasSessionProjectionGap,
     read,
     readForReconciliation,
+    isReconciliationCurrent,
     readState: readState(null),
     readForSubmit: readState,
   }

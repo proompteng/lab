@@ -31,7 +31,7 @@ const run = (
       isPendingError: (error) =>
         error instanceof BrokerReadError && error.kind === BrokerReadErrorKind.ObservationPending,
     }),
-    Effect.flatMap(({ snapshot, complete }) =>
+    Effect.flatMap(({ snapshot, complete, cut }) =>
       persistStableSnapshot(dependencies.store, snapshot, dependencies.now).pipe(
         withObservedStage('bayn.reconciliation.persist'),
         Effect.tap((result) =>
@@ -39,6 +39,7 @@ const run = (
             ? complete
             : Effect.void,
         ),
+        Effect.map((result) => (cut === undefined ? result : { ...result, observationCut: cut })),
       ),
     ),
     Effect.withLogSpan('reconciliation'),
