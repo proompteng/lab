@@ -112,7 +112,7 @@ import { makeStrategyProtocolHash } from './contracts.test-support'
 import { CycleStore, CycleStoreError, type CycleStoreShape } from './cycle/store/model'
 import { attachCycleDecisionStoreEvidence } from './cycle/store/decision-contract'
 import { decideCompletion, validateCompletionDocument } from './cycle/store/decisions'
-import type { ReconciliationWriteResult } from './db/reconciliation'
+import { ReconciliationStoreError, type ReconciliationWriteResult } from './db/reconciliation'
 import {
   BrokerEventStore,
   AuthorityGenerationStore,
@@ -130,6 +130,8 @@ import {
 } from './db/execution-store/contract'
 import { operationalError, retryableOperationalError } from './errors'
 import { BrokerAccess, makeExecutionAuthority, grantedCapitalAuthority } from './execution/authority'
+import { executionControllerSuccessorSchedule } from './execution/controller'
+import { ExecutionControllerOutcome } from './execution/controller-status'
 import {
   IntentStore,
   planExecutionIntent,
@@ -145,7 +147,7 @@ import {
   type MutationStoreShape,
 } from './execution/mutations/model'
 import type { ExecutionProgram } from './execution/runtime-program'
-import { WriterFence, type WriterFenceService } from './execution/writer-fence'
+import { WriterFence, WriterFenceError, type WriterFenceService } from './execution/writer-fence'
 import { canonicalHashV1Result } from './hash'
 import {
   IntradaySnapshotPurpose,
@@ -7558,6 +7560,99 @@ test.each([
     pass.mockRestore()
   }
 })
+
+test.each(['preflight', 'build-decision'] as const)(
+  'a preparation lease held during %s gates market wakes and retries on an admitted wake',
+  async (phase) => {
+    const fixture = await executionLifecycleFixture()
+    const services = makeExactReconciliationServices(Authority.Execution)
+    const contention = new ExecutionStoreError({
+      operation: 'reconciliation',
+      failure: 'query',
+      message: 'reconciliation store operation failed',
+      cause: new ReconciliationStoreError({
+        operation: 'reconcile',
+        failure: 'preparation-contention',
+        message: 'preparation lease is held',
+        cause: new WriterFenceError({ operation: 'transaction', failure: 'busy', message: 'writer lease held' }),
+      }),
+    })
+    let held = true
+    let reconciliationAttempts = 0
+    let decisionAttempts = 0
+    const executionStore = {
+      ...services.executionStore,
+      reconcile: (id, snapshot) =>
+        Effect.gen(function* () {
+          reconciliationAttempts += 1
+          if (held && (phase === 'preflight' || decisionAttempts > 0)) return yield* contention
+          return yield* services.executionStore.reconcile(id, snapshot)
+        }),
+    } satisfies ExecutionStores
+    const store = cycleStoreFixture({ readOldestUnfinished: () => Effect.succeed(Option.some(cycle)) })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(evaluatedAt))
+        const driver = yield* fixtureRecoveryDriver(fixture, (_cycle, reconcile, readForPricing) =>
+          Effect.gen(function* () {
+            decisionAttempts += 1
+            const read =
+              phase === 'build-decision' && readForPricing !== undefined
+                ? readForPricing(fixture.policy.maxBrokerStateAgeMs).pipe(Effect.asVoid)
+                : reconcile.pipe(Effect.asVoid)
+            yield* read.pipe(
+              Effect.mapError((cause) =>
+                decisionBuildError(
+                  retryableOperationalError({
+                    component: 'database',
+                    operation: 'reconciliation',
+                    message: 'same-pass reconciliation store operation failed',
+                    cause,
+                  }),
+                ),
+              ),
+            )
+            return yield* new CycleDecisionBuildError({ failure: 'not-ready', message: 'entry evidence pending' })
+          }),
+        )
+        const first = yield* driver.advance
+        expect(first.observation).toMatchObject({ result: 'FAILURE', failure: 'database' })
+        const deadline = utcInstantFromEpochMillis(Date.parse(evaluatedAt) + 30_000)
+        expect(first.nextWakeAt).toBe(deadline)
+        expect(
+          Result.getOrThrow(
+            executionControllerSuccessorSchedule(
+              {},
+              {
+                completedAt: first.observation.observedAt,
+                observation: first.observation,
+                outcome: { _tag: ExecutionControllerOutcome.Blocked, nextWakeAt: deadline },
+              },
+            ),
+          ),
+        ).toEqual({ nextDueAt: deadline, marketEligibleAt: deadline })
+        expect(reconciliationAttempts).toBe(phase === 'preflight' ? 1 : 2)
+        expect(decisionAttempts).toBe(phase === 'preflight' ? 0 : 1)
+        held = false
+        yield* TestClock.adjust(500)
+        const afterWake = yield* driver.advance
+        expect(afterWake.observation).toMatchObject({ result: 'SUCCESS', recoveryAction: 'WAITING' })
+        expect(reconciliationAttempts).toBe(phase === 'preflight' ? 2 : 3)
+        expect(decisionAttempts).toBe(phase === 'preflight' ? 1 : 2)
+      }).pipe(
+        Effect.provideService(BrokerRead, services.brokerRead),
+        Effect.provideService(CycleStore, store),
+        withExecutionStores(executionStore),
+        withFixtureIntentStore(noProtection),
+        withFixtureMutationStore(),
+        Effect.provideService(WriterFence, services.writerFence),
+        withEmptyCandidateObservations,
+        provideJevTestServices,
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+  },
+)
 
 test('a pending broker cut waits without cycle or order I/O and rechecks expiry on the next pass', async () => {
   const fixture = await executionLifecycleFixture()
