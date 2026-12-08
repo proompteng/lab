@@ -18,7 +18,7 @@ import { OrderSide } from '../execution/contracts'
 import { EntryTurnoverPolicy } from '../execution/turnover-reserve'
 import { numberToMicros } from '../strategy/execution-model/fixed-point'
 import { canonicalHashV1Result } from '../hash'
-import { defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
+import type { JevProtocol } from '../jev/protocol'
 import type { IntradaySnapshotQuery } from '../market-data/intraday/model'
 import { observedQuoteAt } from '../market-data/streaming/projection'
 import {
@@ -82,6 +82,11 @@ export type ControlStudyManagement =
       readonly providerClock: Clock.Clock
     }
 
+export const mechanicalReplaySourceCheck = Schema.makeFilter(
+  (input: Pick<typeof BacktestInputSchema.Type, 'equityExecutionTape'>) => input.equityExecutionTape === undefined,
+  { expected: 'a mechanical replay without a separate equity execution tape' },
+)
+
 export const ControlStudyInputSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.control-study-input.v10'),
   riskEnvironment: Schema.Enum(BrokerEnvironment),
@@ -90,7 +95,7 @@ export const ControlStudyInputSchema = Schema.Struct({
   costObjective: Schema.Literals(['ALL_COSTS', 'KNOWN_COST_DIAGNOSTIC']),
   entry: Schema.Enum(ControlEntryMode),
   management: Schema.Enum(ControlManagementMode),
-  backtest: BacktestInputSchema,
+  backtest: BacktestInputSchema.check(mechanicalReplaySourceCheck),
   decisionLatencyMs: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(60_000)),
   repeatedTargetWeightPpm: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(200_000)),
   turnoverPolicy: Schema.Enum(EntryTurnoverPolicy),
@@ -919,13 +924,16 @@ export const prepareControlStudy = (raw: unknown, receipt: BacktestSourceReceipt
         new ControlStudyFailure({ message: 'This research command requires the candidate source protocol' }),
       )
     const prepared = yield* prepareBacktest(input.backtest, receipt)
-    const sourceRisk = yield* input.riskPolicy === undefined
-      ? makeExecutionRiskPolicy(prepared.identity.accountId, equityMarketProfile.universe, input.riskEnvironment)
+    const { identity, openingRisk } = prepared
+    const policyHash =
+      input.riskPolicy === undefined ? openingRisk?.riskPolicyHash : yield* canonicalHashV1Result(input.riskPolicy)
+    const sourceRisk = yield* policyHash === undefined
+      ? makeExecutionRiskPolicy(identity.accountId, equityMarketProfile.universe, input.riskEnvironment)
       : resolveExecutionRiskPolicy(
-          input.riskPolicy.accountId,
-          defaultJevProtocolDocument.universe,
+          input.riskPolicy?.accountId ?? identity.accountId,
+          prepared.protocol.universe,
           input.riskEnvironment,
-          yield* canonicalHashV1Result(input.riskPolicy),
+          policyHash,
         )
     // Replay has its own synthetic account. Preserve every approved native limit and only rebind that identity.
     const risk = yield* Schema.decodeUnknownResult(
@@ -933,8 +941,19 @@ export const prepareControlStudy = (raw: unknown, receipt: BacktestSourceReceipt
       strictParseOptions,
     )({
       ...sourceRisk,
-      accountId: prepared.identity.accountId,
+      accountId: identity.accountId,
     })
+    if (
+      openingRisk !== undefined &&
+      (input.riskEnvironment !== identity.environment ||
+        input.openingPeakEquityMicros !== openingRisk.peakEquityMicros ||
+        (yield* canonicalHashV1Result(risk)) !== openingRisk.riskPolicyHash)
+    )
+      return yield* Result.fail(
+        new ControlStudyFailure({
+          message: 'Control risk environment, policy or peak differs from retained opening risk',
+        }),
+      )
     if (BigInt(input.openingPeakEquityMicros) < BigInt(prepared.input.openingCashMicros))
       return yield* Result.fail(
         new ControlStudyFailure({ message: 'Opening broker peak cannot be below flat opening equity' }),

@@ -9,6 +9,7 @@ import {
   assessBacktestSession,
   backtestBrokerEvidenceConfig,
   backtestComparisonInput,
+  equityStopEvidenceIssues,
   prepareBacktest,
 } from '../intraday-replay/backtest'
 import { ReplayBrokerCheckpointSchema } from '../intraday-replay/broker-checkpoint'
@@ -351,6 +352,8 @@ export const bindLatencyStressSources = (
         return yield* fail('Latency report differs from its registered replay, retained costs or calibration')
 
       const windows = registration.calendar.sessions
+      const orders = report.brokerCheckpoint.state.orders
+      const hasEquityExecutionTape = input.equityExecutionTape !== undefined
       if (
         report.sessions.length !== windows.length ||
         report.brokerCheckpoint.state.sessionCloses.length !== windows.length ||
@@ -360,6 +363,11 @@ export const bindLatencyStressSources = (
         ))
       )
         return yield* fail('Latency report omits or substitutes registered sessions')
+      if (
+        equityStopEvidenceIssues(orders, hasEquityExecutionTape).length > 0 !==
+        report.issues.includes(BacktestIssue.MissingEquityStopEvidence)
+      )
+        return yield* fail('Latency report contradicts its retained equity stop evidence')
       let allSessionsComplete = true
       for (const [index, window] of windows.entries()) {
         const session = report.sessions[index]
@@ -405,6 +413,7 @@ export const bindLatencyStressSources = (
         })
         const issues = [
           ...assessed.issues,
+          ...equityStopEvidenceIssues(orders, hasEquityExecutionTape, window.closeAt),
           ...(modelCosts.unresolvedCallCount === 0 ? [] : [BacktestIssue.UnresolvedModelCost]),
           ...(session.allocatedDataCostMicros === null ? [BacktestIssue.UnresolvedDataCost] : []),
         ]

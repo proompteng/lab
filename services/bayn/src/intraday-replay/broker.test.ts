@@ -4,7 +4,7 @@ import { chartProviderFixture } from '../jev/entry-inference.test-support'
 import { equityMarketProfile } from '../jev/markets'
 
 import { expect, test } from 'bun:test'
-import { Chunk, Clock, Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect'
+import { Chunk, Clock, Deferred, Effect, Exit, Fiber, Result, Scope, Stream } from 'effect'
 import { TestClock } from 'effect/testing'
 import {
   AssetClass,
@@ -21,7 +21,7 @@ import { normalizeAssetResult } from '../broker/alpaca/normalizers'
 import { prepareAccounting } from '../accounting/domain'
 import { IntentState, OrderSide, OrderType, TimeInForce, type Intent } from '../execution/contracts'
 import { streamingFixture } from '../testing/streaming-market-fixture'
-import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../hash'
+import { canonicalHashV1Result, canonicalJsonV1Result } from '../hash'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import {
   makeReplayBroker,
@@ -33,7 +33,8 @@ import {
 import { fillObservation, orderObservation, positionSnapshot } from '../broker/observations'
 import { restoreReplayBrokerCheckpoint, type ReplayBrokerCheckpoint } from './broker-checkpoint'
 import { ReplayQuoteRejection } from './broker-execution-evidence'
-import { decodeEquityExecutionTape } from './equity-execution-tape'
+import { readEquityExecutionTape } from './equity-execution-tape'
+import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 import { makeReplayInferenceTiming } from './inference-timing'
 import {
   emptyStreamingProjection,
@@ -2272,6 +2273,59 @@ const bracketTerms = {
   profitLimitPriceMicros: '103000000',
 } as const
 
+test('consolidated replay bounds resting limit misses and restores the exact later fill', async () => {
+  const at = (ms: number) => new Date(startMs + ms).toISOString()
+  const miss = { kind: 'quote', symbol: 'AAPL', bid: 100.95, ask: 101, bidSize: 100, askSize: 100 } as const
+  const retainedMissCount = 1_000
+  const lastMissMs = 100 + retainedMissCount
+  const fillMs = lastMissMs + 1
+  const { bytes, reference } = equityExecutionTapeFixture({ startAt: at(0), endAt: at(2_000) }, [
+    { ...miss, at: at(0) },
+    ...Array.from({ length: retainedMissCount }, (_, index) => ({ ...miss, at: at(101 + index) })),
+    { ...miss, at: at(fillMs), bid: 98.95, ask: 99 },
+  ])
+  const equityExecutionTape = await Effect.runPromise(
+    readEquityExecutionTape(Stream.make(bytes), reference, {
+      universeId: quote.universeId,
+      universeSymbolHash: quote.universeSymbolHash,
+      symbols: ['AAPL'],
+    }),
+  )
+  const tapeConfig = { ...config, equityExecutionTape }
+  await run(
+    Effect.gen(function* () {
+      const broker = yield* setup(tapeConfig)
+      yield* broker.observeEquityExecution(0)
+      const submission = yield* submit(
+        broker,
+        intent({ limitPriceMicros: '100000000', notionalLimitMicros: '500000000' }),
+      )
+      for (let index = 1; index <= retainedMissCount; index++) yield* broker.observeEquityExecution(index)
+      yield* TestClock.setTime(startMs + lastMissMs)
+      const resting = yield* broker.checkpoint
+      expect(resting.state.orders[0]?.executions.map(({ arrivedAt }) => arrivedAt)).toEqual([at(100), at(101)])
+      expect(resting.state.orders[0]?.order.updatedAt).toBe(at(lastMissMs))
+      expect(resting.state.ledger.fills).toEqual([])
+
+      const restored = yield* restore(resting, tapeConfig)
+      yield* TestClock.setTime(startMs + fillMs)
+      for (const instance of [broker, restored]) yield* instance.observeEquityExecution(retainedMissCount + 1)
+      const filled = yield* broker.checkpoint
+      expect((yield* restored.checkpoint).checkpointHash).toBe(filled.checkpointHash)
+      expect(filled.state.ledger.fills).toEqual([
+        expect.objectContaining({
+          brokerOrderId: submission.order.brokerOrderId,
+          executionIndex: 3,
+          priceMicros: '99000000',
+          quantityAtoms: '5000000000',
+          observedAt: at(fillMs),
+        }),
+      ])
+      expect((yield* (yield* restore(filled, tapeConfig)).checkpoint).checkpointHash).toBe(filled.checkpointHash)
+    }),
+  )
+})
+
 test('consolidated replay binds stop election to a causal print inside its own quote', async () => {
   const at = (ms: number) => new Date(startMs + ms).toISOString()
   const scope = {
@@ -2279,22 +2333,14 @@ test('consolidated replay binds stop election to a causal print inside its own q
     universeSymbolHash: quote.universeSymbolHash,
     symbols: ['AAPL'],
   }
-  const tapeDocument = {
-    schemaVersion: 'bayn.historical-sip-execution-tape.v1',
-    startAt: at(0),
-    endAt: at(1000),
-    events: [
-      { kind: 'quote', symbol: 'AAPL', at: at(0), bid: 99.95, ask: 100, bidSize: 100, askSize: 100 },
-      { kind: 'quote', symbol: 'AAPL', at: at(300), bid: 98.95, ask: 99.1, bidSize: 100, askSize: 100 },
-      { kind: 'trade', symbol: 'AAPL', at: at(350), price: 98.9 },
-      { kind: 'trade', symbol: 'AAPL', at: at(400), price: 99.02 },
-      { kind: 'trade', symbol: 'AAPL', at: at(450), price: 98.99 },
-    ],
-  }
-  const text = JSON.stringify(tapeDocument)
-  const reference = { sha256: sha256(text), startAt: tapeDocument.startAt, endAt: tapeDocument.endAt }
-  expect(Result.isFailure(decodeEquityExecutionTape(`${text}\n`, reference, scope))).toBe(true)
-  const equityExecutionTape = Result.getOrThrow(decodeEquityExecutionTape(text, reference, scope))
+  const { bytes, reference } = equityExecutionTapeFixture({ startAt: at(0), endAt: at(1000) }, [
+    { kind: 'quote', symbol: 'AAPL', at: at(0), bid: 99.95, ask: 100, bidSize: 100, askSize: 100 },
+    { kind: 'quote', symbol: 'AAPL', at: at(300), bid: 98.95, ask: 99.1, bidSize: 100, askSize: 100 },
+    { kind: 'trade', symbol: 'AAPL', at: at(350), price: 98.9 },
+    { kind: 'trade', symbol: 'AAPL', at: at(400), price: 99.02 },
+    { kind: 'trade', symbol: 'AAPL', at: at(450), price: 98.99 },
+  ])
+  const equityExecutionTape = await Effect.runPromise(readEquityExecutionTape(Stream.make(bytes), reference, scope))
   const tapeConfig = { ...config, equityExecutionTape }
   await run(
     Effect.gen(function* () {
@@ -2375,7 +2421,7 @@ test.each(['target', 'stop'] as const)(
                   fractionable: true,
                   marginable: true,
                   shortable: true,
-                  easy_to_borrow: true,
+                  borrow_status: 'easy_to_borrow',
                 },
                 'AAPL',
                 observedAt,

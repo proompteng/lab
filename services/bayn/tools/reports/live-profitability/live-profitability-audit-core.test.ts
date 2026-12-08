@@ -580,9 +580,12 @@ test('JSON is invariant to row ordering and rejects duplicate and malformed boun
 })
 
 test('parses inclusive selections strictly and rejects ambiguous, missing and out-of-range arguments', () => {
-  expect(parseAuditArguments(['--to', monday, '--from', blackFriday, '--format', 'json'])).toMatchObject({
-    _tag: 'Success',
-    success: { dates: [blackFriday, '2026-11-28', '2026-11-29', monday], format: 'json' },
+  const database = ['--broker-environment', 'sandbox']
+  expect(
+    Result.getOrThrow(parseAuditArguments([...database, '--to', monday, '--from', blackFriday, '--format', 'json'])),
+  ).toMatchObject({
+    dates: [blackFriday, '2026-11-28', '2026-11-29', monday],
+    format: 'json',
   })
   for (const args of [
     [],
@@ -595,7 +598,7 @@ test('parses inclusive selections strictly and rejects ambiguous, missing and ou
     ['--from', blackFriday],
     ['--session', blackFriday, '--fixture'],
   ])
-    expect(Result.isFailure(parseAuditArguments(args))).toBe(true)
+    expect(Result.isFailure(parseAuditArguments([...database, ...args]))).toBe(true)
 })
 
 test('fixture CLI selects only requested dates and runs without account or database configuration', async () => {

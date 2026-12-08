@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { parse } from 'yaml'
+import { parse, parseAllDocuments } from 'yaml'
 
 import {
   AGENT_RUN_SPEC_HASH_ANNOTATION,
@@ -40,6 +40,7 @@ describe('agents controller job-runtime module', () => {
   beforeEach(() => {
     vi.stubEnv('AGENTS_STEERING_RUNNER_URL', undefined)
     vi.stubEnv('AGENTS_MEMORY_MCP_URL', undefined)
+    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', 'agents')
     vi.stubEnv('AGENTS_SWARM_RUNNER_URL', undefined)
   })
 
@@ -171,6 +172,37 @@ describe('agents controller job-runtime module', () => {
     const envNames = env.map((entry) => entry.name)
     expect(new Set(envNames).size).toBe(envNames.length)
     expect(resources.map(({ kind }) => kind)).not.toContain('RoleBinding')
+  })
+
+  it('stamps read-only memory on the investigation Job and its runner prompt', async () => {
+    vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
+    const resources: Record<string, unknown>[] = []
+    const kube = {
+      get: vi.fn(async () => null),
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        resources.push(resource)
+        return { ...resource, metadata: { ...(resource.metadata as object), uid: 'job-uid' } }
+      }),
+    }
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'investigation', uid: 'run-uid', namespace: 'agents' }, spec: {} },
+      { metadata: { name: 'agent' }, spec: {} },
+      { metadata: { name: 'codex' }, spec: { adapter: { type: 'codex-app-server' } } },
+      { text: 'Inspect the rollout', memoryReadOnly: true },
+      null,
+      'agents',
+      'runner:test',
+      'job',
+    )
+    expect(resources.find(({ kind }) => kind === 'Job')).toMatchObject({
+      metadata: { annotations: { 'agents.proompteng.ai/memory-access': 'read-only' } },
+    })
+    const data = resources.find(({ data }) => Boolean((data as Record<string, string>)?.['agent-runner.json']))
+      ?.data as Record<string, string>
+    const prompt = JSON.parse(data['agent-runner.json']!).adapter.codex.prompt
+    expect(prompt).toContain('Memory access is read-only for this run.')
+    expect(prompt).not.toContain('persist_memory')
   })
 
   it.each(['codex-app-server', 'agy-cli', 'exec'] as const)(
@@ -567,7 +599,10 @@ describe('agents controller job-runtime module', () => {
         },
       },
       { metadata: { name: 'codex-agent' } },
-      { metadata: { name: 'codex' }, spec: { adapter: { type: 'codex-app-server' } } },
+      {
+        metadata: { name: 'codex' },
+        spec: { adapter: { type: 'codex-app-server' }, env: [{ name: 'AGENTS_POD_UID', value: 'provider-value' }] },
+      },
       { summary: 'Run summary' },
       null,
       'agents',
@@ -601,6 +636,17 @@ describe('agents controller job-runtime module', () => {
     const env = Object.fromEntries(container.env.map(({ name, value }) => [name, value]))
     expect(env.AGENT_RUN_NAME).toBe('lab-run')
     expect(env.OTEL_EXPORTER_OTLP_ENDPOINT).toBe(endpoint)
+    expect(container.env.filter(({ name }) => name.startsWith('AGENTS_POD_'))).toEqual([
+      { name: 'AGENTS_POD_NAMESPACE', valueFrom: { fieldRef: { fieldPath: 'metadata.namespace' } } },
+      { name: 'AGENTS_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+      { name: 'AGENTS_POD_UID', valueFrom: { fieldRef: { fieldPath: 'metadata.uid' } } },
+    ])
+    expect(container.env.findIndex(({ name }) => name === 'OTEL_RESOURCE_ATTRIBUTES')).toBeGreaterThan(
+      container.env.findIndex(({ name }) => name === 'AGENTS_POD_UID'),
+    )
+    expect(env.OTEL_RESOURCE_ATTRIBUTES).toBe(
+      'k8s.namespace.name=$(AGENTS_POD_NAMESPACE),k8s.pod.name=$(AGENTS_POD_NAME),k8s.pod.uid=$(AGENTS_POD_UID)',
+    )
     expect(env.AGENTS_RUNNER_DISK_SCRATCH).toBe(testCase.disk ? '/workspace,/opt/bun/install/cache' : undefined)
     if (testCase.disk) {
       expect(env.AGENTS_RUNNER_DISK_LIMIT_BYTES).toBe(String((testCase.storageLimit ? 16 : 48) * 1024 ** 3))
@@ -1104,7 +1150,71 @@ describe('agents controller job-runtime module', () => {
     ])
   })
 
+  it('renders the private Ultra session and scoped MCP tokens without Kubernetes or Google credentials', async () => {
+    vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
+    const namespace = 'agents'
+    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', namespace)
+    const { kube, applied } = captureJobManifests()
+    const manifests = readFileSync(
+      new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url),
+      'utf8',
+    )
+    const provider = parseAllDocuments(manifests)
+      .map((document) => document.toJS())
+      .find(({ kind }) => kind === 'AgentProvider')
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },
+      { metadata: { name: 'agy-ultra' }, spec: {} },
+      provider,
+      { text: 'Reply OK' },
+      null,
+      namespace,
+      'registry.example/agents-codex-runner:standard',
+      'job',
+    )
+    const pod = readJobPodSpec(applied.find(({ kind }) => kind === 'Job'))
+    const [runner] = pod.containers as {
+      volumeMounts: { name: string; mountPath: string }[]
+      env: { name: string }[]
+    }[]
+    const mounts = runner?.volumeMounts ?? []
+    expect(pod.serviceAccountName).toBe('agy-ultra')
+    expect(pod.automountServiceAccountToken).toBe(false)
+    expect(pod.volumes).toContainEqual({
+      name: 'agy-session',
+      persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true },
+    })
+    expect(mounts).toContainEqual({
+      name: 'agy-session',
+      mountPath: '/var/run/agy-ultra-session',
+      readOnly: true,
+    })
+    const homeMounts = mounts.filter(({ mountPath }) => mountPath === '/root/.gemini')
+    expect(homeMounts).toHaveLength(1)
+    expect(pod.volumes).toContainEqual({ name: homeMounts[0]?.name, emptyDir: {} })
+    const volumes = pod.volumes as { projected?: { sources: { serviceAccountToken?: { audience?: string } }[] } }[]
+    expect(
+      volumes
+        .flatMap(({ projected }) => projected?.sources ?? [])
+        .map(({ serviceAccountToken }) => serviceAccountToken?.audience)
+        .sort(),
+    ).toEqual([
+      'agents.proompteng.ai/auto-ontology-mcp',
+      'agents.proompteng.ai/colab-mcp',
+      'agents.proompteng.ai/memory-mcp',
+    ])
+    expect(runner?.env.map(({ name }) => name)).not.toContain('GOOGLE_APPLICATION_CREDENTIALS_JSON')
+    const inputs = applied.find(
+      ({ kind, metadata }) => kind === 'ConfigMap' && (metadata as { name?: string }).name === 'personal-agy-inputs',
+    )
+    const config = JSON.parse((inputs?.data as Record<string, string> | undefined)?.['input-0'] ?? '{}')
+    expect(Object.keys(config.mcpServers).sort()).toEqual(['agents_memory', 'auto_ontology', 'colab'])
+  })
+
   it('mounts the real Google provider MCP config and both audience-bound tokens without Colab ADC', async () => {
+    vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
+    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', 'synthesis')
     vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', 'codex-auth')
     vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_KEY', 'auth.json')
     vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', '/root/.codex')

@@ -749,7 +749,9 @@ Fresh account, configuration and candidate-asset reads for short eligibility run
 its observation clock is sampled after those reads. Completion retains the original eligibility evidence and avoids
 fresh reads that cannot replace the committed source. Final short submission reads the selected symbol's asset,
 account and configuration in parallel. The fresh account must match the reconciled identity and cash before
-the mutation authority uses it to check short eligibility and buying power.
+the mutation authority uses it to check short eligibility and buying power. Only Alpaca's current
+`borrow_status=easy_to_borrow` establishes live easy-to-borrow evidence. Replays normalize retained
+asset responses using the borrow field recorded with the original input.
 
 Only domain deadlines schedule a timer: source eligibility, original admission or inference expiry, position protection,
 maximum hold, session close, broker consistency, quota, financial freshness and explicit recovery. An actual state-machine
@@ -2364,10 +2366,12 @@ no production registration, qualification or capital authority.
 The sole development contract is `bayn.control-study-input.v10`, with explicit `entry`, `management`,
 `turnoverPolicy`, `costObjective`, `riskEnvironment` and `openingPeakEquityMicros`. The optional `riskPolicy` pins
 approved native policy material; opening capture resolves the request's hash and binding carries that policy into replay.
-Preparation validates the native policy before rebinding only its account ID to the simulation account, so historical v4
-mandates retain their limits. Without an explicit policy, the risk environment selects the current native live or sandbox
-profile instead of silently defaulting to live limits for a PAPER comparison. It retains the deterministic
-controls, optional frozen residual-shock candidate and Ridge pair.
+Preparation validates the native policy before rebinding its account ID to the simulation account. With
+`backtest.retainedOpeningRisk`, the study uses that historical Paper policy and requires the opening peak and any
+explicit policy to match. When neither policy is pinned, `riskEnvironment` selects the current native profile.
+The study retains the deterministic controls, optional frozen residual-shock candidate and Ridge pair.
+The mechanical controls and Ridge training price executions from their bound market source and reject
+`backtest.equityExecutionTape`.
 Older development input versions are rejected. See [control portfolios](../../docs/bayn/control-portfolios.md).
 
 `entry: "JEV"` adds a native Jev entry portfolio beside deterministic controls and requires mechanical exits and
@@ -2427,7 +2431,7 @@ quotes in availability order, including brief crossings between controller polls
 after trading ends cannot mutate the broker. Crypto LIMIT/IOC orders evaluate their arrival once and cancel any
 remainder through the same quote economics and accounting. Displayed liquidity is shared across orders and retries.
 
-Replay checkpoint v10 and broker state v6 retain every quote execution and uniquely identify partial-fill and fee
+Replay checkpoint v10 and broker state v6 retain quote execution evidence and uniquely identify partial-fill and fee
 activities and the first broker arrival. Routing quotes cannot execute queued orders or children before activation. Native bracket children remain held until a complete parent fill. OCO groups reduce stop quantity after
 a partial target, cancel remaining siblings, and retain stop-limit trigger state through restart. Crypto GTC stops
 persist across UTC dates. This sequential quote model cannot qualify venue cancellation races. Restoration reconstructs cumulative order quantities, average prices, cash, inventory, fees and native
@@ -2448,6 +2452,13 @@ and available cash. These account conditions are simulation assumptions, not his
 broker, account, portfolio, PostgreSQL database, and TigerBeetle ledger span the entire run. Cash, positions, fees,
 risk history, and unresolved orders carry across UTC reporting boundaries. The broker calendar still controls equity
 sessions and expiry. It does not close the crypto market. Separate experiments use separate run identities and fresh databases.
+
+For a historical Paper comparison, use the same `retainedOpeningRisk` in both replay inputs. Supply the historical
+`accountId`, `policyHash`, opening evidence SHA-256 as `evidenceSha256`, `observedAt`, `dayStartEquityMicros`,
+`peakEquityMicros`, and `dailyTradedNotionalMicros`. This input requires original arrivals, an exact regular-session
+open, day-start equity equal to opening cash, and zero prior daily turnover. The replay resolves the retained policy
+for its synthetic account and carries the historical peak through reconciliation and order risk. The evidence hash
+identifies the independently verified opening record. Keep that record with the source receipt outside Git.
 
 ```sh
 bun run --filter @proompteng/bayn build:research
@@ -2491,17 +2502,27 @@ both clocks and exact source hashes in the report. An unwitnessed first baseline
 remains an explicit gap and prevents complete economics. Historical observation timestamps and refreshed snapshots
 cannot be substituted for independent availability.
 
-An unregistered equity backtest can pass `--equity-execution-tape execution.json` and include
+An unregistered equity backtest can pass `--equity-execution-tape execution.ndjson.gz` and include
 `equityExecutionTape` with the file's `sha256`, `startAt`, and `endAt` in its input. The tape uses
-`bayn.historical-sip-execution-tape.v1` and supplies a time-ordered `events` array covering the replay interval.
+gzip-compressed NDJSON. The first line supplies `schemaVersion: "bayn.historical-sip-execution-tape.v2"`,
+`startAt`, and `endAt`. The remaining lines supply time-ordered events covering the replay interval. Each
+line is at most 4,096 bytes. The declared hash covers the compressed bytes.
 Each event has a `symbol`, a UTC source timestamp `at`, and a `kind`. Quotes supply `bid`, `ask`,
-`bidSize`, and `askSize`. Trades supply `price`. Include quotes for every symbol in the configured equity universe.
+`bidSize`, and `askSize`. Trades supply `price`. A verified Alpaca REST source receipt requires tape quotes for
+exactly its acquired equity symbols. Other source types require quotes for every symbol in the configured equity
+universe. The tape retains the full strategy universe identity, and unacquired symbols remain excluded from the
+decision source.
 
 The controller reads its original recorded arrivals for decisions. The simulated equity broker prices fills on
 the separate SIP tape and elects stops from trades that reach the stop inside a fresh preceding NBBO. The
-checkpoint binds the tape digest and the electing trade and quote. Historical event timestamps model broker
-availability at millisecond resolution. The CLI loads the complete tape into memory. Broker liquidity and
+checkpoint binds the tape digest and the electing trade and quote. The equity broker evaluates every quote and
+keeps the initial arrival and the first resting quote in each consecutive run of limit-price misses.
+All fills, stop elections, and other outcomes retain their individual receipts. Historical event timestamps model broker
+availability at millisecond resolution. The CLI streams and verifies the complete tape before replay. It retains
+compact event and quote indexes in memory for execution and checkpoint verification. Broker liquidity and
 partial-fill assumptions remain part of the experiment. Registered latency assessments use their sealed source.
+If an equity stop becomes active without a verified SIP tape, the replay retains its modeled fills for diagnosis
+and marks its economics incomplete.
 
 The provider uses an independent live clock. Replay retains original provider requests, responses and timestamps
 in `inference-calls.ndjson` before advancing market and database time. Each call identifies its provider stage

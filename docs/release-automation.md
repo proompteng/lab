@@ -5,7 +5,7 @@ source, workload configuration, and Kargo resources are reviewed in Git. Kargo o
 has been published; it directly manages a deployment branch and does not open a second pull request to rewrite a SHA or
 digest in the source repository.
 
-The cluster installation is pinned to Kargo v1.12.7. Keep Warehouse, Freight, Stage, and
+The cluster installation is pinned to Kargo v1.12.8. Keep Warehouse, Freight, Stage, and
 promotion-step fields aligned with that pinned version when enrolling an application. The Warehouse webhook rejects
 unknown subscription fields. Use `constraint` for image subscriptions and `semverConstraint` for chart and Git subscriptions.
 
@@ -147,8 +147,8 @@ overwrite that branch or its managed deployment metadata. If an Application is r
 Freight so Kargo reconstructs the branch and Argo follows it; do not recreate a digest bump pull request. An explicitly
 authorized break-glass direct deployment is an incident action, not a normal release path.
 
-Bayn tests, operating guides, standalone `tools/research-*.ts` studies, and experiment records under
-`services/bayn/research/experiments/` use pull-request validation. Publication uses shipped code and configuration
+Bayn tests, operating guides, standalone `tools/research-*.ts` studies, and the
+research archive pointer use pull-request validation. Publication uses shipped code and configuration
 paths, including packaged research commands, to avoid unnecessary execution-controller reactivation.
 
 Bayn keeps one pending release run while the active run finishes. A surviving push compares its exact source revision

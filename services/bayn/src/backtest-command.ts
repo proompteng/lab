@@ -39,11 +39,10 @@ import { momentumReplayProviders, type ReplayInferenceProviders } from './intrad
 import { JevHttpClientLive } from './jev/http'
 import { jevInstructions } from './jev/instructions'
 import { ReplayBrokerFailure } from './intraday-replay/broker'
-import { decodeEquityExecutionTape } from './intraday-replay/equity-execution-tape'
-import { currentEquityMarketProfile as equityMarketProfile } from './jev/markets'
+import { readEquityExecutionTape } from './intraday-replay/equity-execution-tape'
 
 const usage =
-  'Usage: bayn-backtest --input <backtest.json> --arrivals <source.ndjson.gz> --source-receipt <receipt.json> --source-receipt-sha256 <trusted-hash> --output <new-directory> [--equity-execution-tape <tape.json>] | --instructions | --help'
+  'Usage: bayn-backtest --input <backtest.json> --arrivals <source.ndjson.gz> --source-receipt <receipt.json> --source-receipt-sha256 <trusted-hash> --output <new-directory> [--equity-execution-tape <tape.ndjson.gz>] | --instructions | --help'
 
 export const measuredReplayProviderLayer = (policy: NativeReplayPolicy, timeoutMs: number) =>
   Layer.unwrap(
@@ -224,12 +223,10 @@ const main = Effect.scoped(
     const tape =
       tapeReference === undefined || args.equityExecutionTapePath === undefined
         ? undefined
-        : yield* Effect.fromResult(
-            decodeEquityExecutionTape(yield* fs.readFileString(args.equityExecutionTapePath), tapeReference, {
-              universeId: equityMarketProfile.universeId,
-              universeSymbolHash: equityMarketProfile.universeSymbolHash,
-              symbols: equityMarketProfile.universe,
-            }),
+        : yield* readEquityExecutionTape(
+            fs.stream(args.equityExecutionTapePath),
+            tapeReference,
+            prepared.equityExecutionTapeScope,
           )
     const databaseInput = yield* Config.all({
       postgresUrl: Config.Redacted('BAYN_BACKTEST_POSTGRES_URL'),

@@ -77,7 +77,7 @@ const fixture = (overrides: Partial<TokenReviewIdentity> = {}, name = 'run') => 
   }
   const reviewToken = vi.fn(async () => identity)
   const verify = createMcpRunIdentityVerifier(
-    { ...config, serviceAccountsByProvider: { codex: config.expectedServiceAccount } },
+    { ...config, runnerBindings: { [config.namespace]: { codex: config.expectedServiceAccount } } },
     { get },
     reviewToken,
   )
@@ -188,7 +188,7 @@ describe('Auto Ontology MCP projected identity', () => {
       return resources.get(`${kind}/${name}`) ?? null
     })
     const verify = createMcpRunIdentityVerifier(
-      { ...config, serviceAccountsByProvider: { codex: config.expectedServiceAccount } },
+      { ...config, runnerBindings: { [config.namespace]: { codex: config.expectedServiceAccount } } },
       { get },
       reviewToken,
     )

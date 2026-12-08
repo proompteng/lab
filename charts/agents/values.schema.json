@@ -397,6 +397,16 @@
       },
       "additionalProperties": false
     },
+    "mcpAdditionalRunnerBindings": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" },
+      "additionalProperties": {
+        "type": "object",
+        "minProperties": 1,
+        "propertyNames": { "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" },
+        "additionalProperties": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
+      }
+    },
     "autoOntologyMcpGateway": {
       "type": "object",
       "properties": {
@@ -434,6 +444,20 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 1 },
+        "namespaces": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63 },
+          "uniqueItems": true
+        },
+        "researchWriterSecretRef": {
+          "type": ["object", "null"],
+          "properties": {
+            "name": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" },
+            "key": { "type": "string", "pattern": "^[-._a-zA-Z0-9]+$" }
+          },
+          "required": ["name", "key"],
+          "additionalProperties": false
+        },
         "egress": { "type": "array", "items": { "type": "object" } },
         "runnerEgress": { "type": "array", "items": { "type": "object" } },
         "resources": { "type": "object" }
@@ -1127,7 +1151,12 @@
           "properties": {
             "perNamespace": { "type": "integer", "minimum": 1 },
             "perAgent": { "type": "integer", "minimum": 1 },
-            "cluster": { "type": "integer", "minimum": 1 }
+            "cluster": { "type": "integer", "minimum": 1 },
+            "uncappedAgents": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
+            }
           },
           "additionalProperties": false
         },

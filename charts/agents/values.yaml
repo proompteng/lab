@@ -118,6 +118,9 @@ linearMcpGateway:
     enabled: true
 
 # Enable only after the controller and runner images and API token Secret are available.
+# Additional projected-token callers for the Colab and Auto Ontology gateways, by namespace and provider.
+mcpAdditionalRunnerBindings: {}
+
 autoOntologyMcpGateway:
   enabled: false
   replicaCount: 2
@@ -145,6 +148,10 @@ autoOntologyMcpGateway:
 memoryMcpGateway:
   enabled: false
   replicaCount: 2
+  # Empty scopes memory to the controller's namespaces.
+  namespaces: []
+  # Optional Secret name and key for the dedicated research writer connection.
+  researchWriterSecretRef: null
   # Restrict gateway egress to the database, embeddings, DNS and Kubernetes API.
   egress: []
   # The chart allows the gateway and DNS. Add only the runner traffic your deployment needs.
@@ -516,6 +523,7 @@ controller:
     perNamespace: 10
     perAgent: 5
     cluster: 100
+    uncappedAgents: []
   repoConcurrency:
     enabled: false
     default: 0

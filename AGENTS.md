@@ -12,6 +12,8 @@ Complete the requested change, prove it at the requested boundary, and stop.
 - Prefer deletion and direct code. Future flexibility and hypothetical scale do not justify more complexity.
 - Optimize the core workflow for its users and maintainers. Extra options must improve that workflow.
 - Preserve correctness, security, accessibility, and data. Remove your temporary resources when finished.
+- Keep all run output outside the checkout, including JSON/JSONL dumps, datasets, logs, and reports. Store retained
+  output in the owning private artifact bucket. Verify SHA-256 on readback. Commit only the artifact URI and digest.
 
 ## Scope and authority
 
@@ -127,8 +129,8 @@ requested scope.
 
 ## Deliver through the existing gates
 
-- Use Conventional Commits and matching PR titles, `<type>(<scope>): <summary>`. Stage explicit owned paths; never use
-  `git add -A` in a dirty shared checkout.
+- Use Conventional Commits and matching PR titles, `<type>(<scope>): <summary>`. Stage explicit owned paths. Check the
+  staged diff for run output before committing. Never use `git add -A` in a dirty shared checkout.
 - Build PR descriptions from [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Describe final
   behavior and actual validation, fill retained sections, and remove placeholders.
 - Validate locally before pushing. Inspect required gates for the current PR commit at the delivery decision and fix

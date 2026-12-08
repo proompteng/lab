@@ -735,6 +735,20 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                 })
               }
             }
+            // The bound SIP tape retains intervening quotes. Keep the first arrival and
+            // one receipt for each run of limit-price misses in the append-only journal.
+            const repeatedRestingMiss =
+              usesEquityTape(previous.symbol) &&
+              day &&
+              record.executions.length > 1 &&
+              latest !== undefined &&
+              latest.stopTradeIndex === undefined &&
+              latest.outcome.status === 'unfilled' &&
+              latest.outcome.reason === 'adverse-price-exceeds-limit' &&
+              execution.stopTradeIndex === undefined &&
+              execution.outcome.status === 'unfilled' &&
+              execution.outcome.reason === latest.outcome.reason
+            const executions = repeatedRestingMiss ? record.executions : Chunk.append(record.executions, execution)
             return {
               ...current,
               ledger: nextLedger,
@@ -742,9 +756,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
               fills,
               orders: reconcileProtectionGroups(
                 current.orders.map((entry) =>
-                  entry.order.brokerOrderId === brokerOrderId
-                    ? { ...entry, order, executions: Chunk.append(entry.executions, execution) }
-                    : entry,
+                  entry.order.brokerOrderId === brokerOrderId ? { ...entry, order, executions } : entry,
                 ),
                 arrivedAt,
               ),
@@ -784,6 +796,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
             !isOpen(order) ||
             order.symbol !== quote.value.symbol ||
             (previous !== undefined && Date.parse(previous.arrivedAt) > atMs) ||
+            (usesEquityTape(order.symbol) && Date.parse(order.updatedAt) > atMs) ||
             (previous?.quote?.sourceTopic === quote.value.sourceTopic &&
               previous.quote.sourcePartition === quote.value.sourcePartition &&
               previous.quote.sourceOffset === quote.value.sourceOffset &&

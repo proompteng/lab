@@ -428,6 +428,45 @@ describe('AgentRun v1 API', () => {
     expect(store.createAuditEvent).not.toHaveBeenCalled()
   })
 
+  it.each([
+    { agent: 'exempt-agent', sharedRunning: true, expectedStatus: 201 },
+    { agent: 'demo-agent', sharedRunning: false, expectedStatus: 201 },
+    { agent: 'demo-agent', sharedRunning: true, expectedStatus: 429 },
+  ])(
+    'enforces active admission limits only for capped agents ($agent, $sharedRunning)',
+    async ({ agent, sharedRunning, expectedStatus }) => {
+      const kube = createKubeMock()
+      vi.mocked(kube.get).mockResolvedValue({ spec: {} })
+      const running = (name: string) => ({ spec: { agentRef: { name } }, status: { phase: 'Running' } })
+      vi.mocked(kube.list).mockResolvedValue({
+        items: [running('exempt-agent'), ...(sharedRunning ? [running('demo-agent')] : [])],
+      })
+
+      const response = await postAgentRunsHandler(
+        buildRequest({
+          agentRef: { name: agent },
+          implementation: { text: 'Run the requested task.' },
+          runtime: { type: 'job' },
+        }),
+        {
+          storeFactory: createStoreMock,
+          kubeClient: kube,
+          validatePolicies: vi.fn(async () => {}),
+          runtimeConfig: {
+            env: {
+              AGENTS_CONTROLLER_NAMESPACES: 'agents',
+              AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_AGENTS: 'agents/exempt-agent',
+              AGENTS_CONTROLLER_CONCURRENCY_NAMESPACE: '1',
+              AGENTS_CONTROLLER_CONCURRENCY_CLUSTER: '1',
+            },
+          },
+        },
+      )
+
+      expect(response.status).toBe(expectedStatus)
+    },
+  )
+
   it('injects runtime config into admission queue limits instead of reading global process env', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
