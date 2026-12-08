@@ -751,7 +751,13 @@ describe('Alpaca paper reads', () => {
         withClient(client, (read) =>
           Effect.gen(function* () {
             const throttled = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
-            expect(throttled).toMatchObject({ failure: { kind: BrokerReadErrorKind.RateLimited, status: 429 } })
+            expect(throttled).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                status: 429,
+                retryNotBefore: new Date(resumeAt).toISOString(),
+              },
+            })
             expect(assetRequests).toBe(1)
 
             expect((yield* read.account).value.id).toBe(accountId)
@@ -764,6 +770,7 @@ describe('Alpaca paper reads', () => {
               failure: {
                 kind: BrokerReadErrorKind.RateLimited,
                 message: 'Alpaca asset lookup deferred until the broker quota resets',
+                retryNotBefore: new Date(resumeAt).toISOString(),
               },
             })
             expect(assetRequests).toBe(2)

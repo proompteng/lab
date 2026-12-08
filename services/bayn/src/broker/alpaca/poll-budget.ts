@@ -41,14 +41,14 @@ const resetTime = (value: string | undefined): number => {
   if (value === undefined) return 0
   const seconds = integer(value)
   const millis = seconds === undefined ? Date.parse(value) : seconds * 1_000
-  return Number.isSafeInteger(millis) ? millis : 0
+  return Number.isFinite(new Date(millis).getTime()) ? millis : 0
 }
 
 export const brokerReadBackoffUntil = (response: HttpClientResponse.HttpClientResponse, now: number) => {
   const retry = response.headers['retry-after']
   const seconds = integer(retry)
   const retryTime = seconds === undefined ? resetTime(retry) : now + seconds * 1_000
-  const retryAt = Number.isSafeInteger(retryTime) ? retryTime : 0
+  const retryAt = Number.isFinite(new Date(retryTime).getTime()) ? retryTime : 0
   const resetAt = resetTime(response.headers['x-ratelimit-reset'])
   if (response.status === 429) return Math.max(retryAt, resetAt > now ? resetAt : now + brokerObservationQuotaWindowMs)
   return retryAt > now ? retryAt : 0

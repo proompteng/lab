@@ -4,7 +4,7 @@ import { Cause, Clock, Context, Effect, Layer, Redacted, Ref, Result, Schedule, 
 import { Headers, HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
 import { canonicalHashV1Result, renderCanonicalJsonFailure } from '../../hash'
-import { currentUtcInstant } from '../../time'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { withObservedStage } from '../../telemetry'
 import { type BrokerConnection } from '../connection'
 import { BrokerEnvironment } from '../identity'
@@ -209,6 +209,7 @@ export const make = (connection: BrokerConnection) =>
               kind: BrokerReadErrorKind.RateLimited,
               message: 'Alpaca asset lookup deferred until the broker quota resets',
               retryable: true,
+              retryNotBefore: utcInstantFromEpochMillis(notBefore),
             })
         }
         const request = HttpClientRequest.get(url, {
@@ -223,10 +224,17 @@ export const make = (connection: BrokerConnection) =>
           withObservedStage('bayn.alpaca.read.headers', { dependency: 'alpaca', operation, diagnosticOnly: true }),
           Effect.mapError((cause) => transportError(operation, cause, sensitiveValues)),
         )
-        if (respectAssetQuota && response.status === 429) {
-          const until = brokerReadBackoffUntil(response, yield* Clock.currentTimeMillis)
-          yield* Ref.update(assetReadNotBefore, (current) => Math.max(current, until))
-        }
+        const retryNotBefore =
+          respectAssetQuota && response.status === 429
+            ? yield* Clock.currentTimeMillis.pipe(
+                Effect.flatMap((now) =>
+                  Ref.updateAndGet(assetReadNotBefore, (current) =>
+                    Math.max(current, brokerReadBackoffUntil(response, now)),
+                  ),
+                ),
+                Effect.map(utcInstantFromEpochMillis),
+              )
+            : undefined
         const headers = yield* decodeResponseHeaders(response).pipe(
           Effect.mapError((cause) =>
             invalidResponse({
@@ -294,6 +302,7 @@ export const make = (connection: BrokerConnection) =>
             evidence.observedAt,
             failure.code,
             failure.message,
+            retryNotBefore,
           )
         }
 

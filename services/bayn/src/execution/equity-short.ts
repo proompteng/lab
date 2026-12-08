@@ -61,16 +61,17 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
   Effect.gen(function* () {
     const read = yield* BrokerRead
     const fresh = read.projection?.fresh ?? read
-    const common = yield* Effect.all(
-      { account: fresh.account, configuration: fresh.accountConfiguration },
-      { concurrency: 2 },
-    )
+    // An asset cooldown should stop entry eligibility before it spends the shared account quota.
     const assets = yield* Effect.forEach(
       symbols,
       (symbol) => fresh.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility),
       {
         concurrency: 4,
       },
+    )
+    const common = yield* Effect.all(
+      { account: fresh.account, configuration: fresh.accountConfiguration },
+      { concurrency: 2 },
     )
     const accountHash = yield* Effect.fromResult(canonicalHashV1Result(common.account.value))
     return Object.fromEntries(

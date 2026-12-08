@@ -293,3 +293,31 @@ test('new native eligibility failure remains typed and does not load or admit a 
     expect(outcome.failure.cause).toBe(failure)
   } else throw new Error('Expected the original typed eligibility failure')
 })
+
+test('a deferred asset eligibility read preserves its quota deadline without reading account or configuration', async () => {
+  const now = Date.parse(context.observedAt)
+  const retryNotBefore = new Date(now + 15_000).toISOString()
+  const failure = new BrokerReadError({
+    operation: 'asset-by-symbol',
+    kind: BrokerReadErrorKind.RateLimited,
+    message: 'asset eligibility quota exhausted',
+    retryable: true,
+    retryNotBefore,
+  })
+  const outcome = await runObservation(
+    observeNativeEntry({ ...context, loadSnapshot: () => Effect.die('unexpected snapshot read') }).pipe(
+      Effect.provideService(BrokerRead, {
+        ...brokerReads,
+        account: Effect.die('unexpected account read during eligibility cooldown'),
+        accountConfiguration: Effect.die('unexpected account configuration read during eligibility cooldown'),
+        assetBySymbol: () => Effect.fail(failure),
+      }),
+      Effect.provide(newObservationServices),
+    ),
+    now,
+  )
+  expect(outcome).toMatchObject({
+    _tag: 'Failure',
+    failure: { _tag: 'JevAwaitingEvidence', availableAt: retryNotBefore },
+  })
+})
