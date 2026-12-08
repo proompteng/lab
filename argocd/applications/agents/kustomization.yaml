@@ -30,6 +30,8 @@ resources:
   - codex-smoke-implspec.yaml
   - anypi-agentprovider.yaml
   - anypi-agent.yaml
+  - agy-ultra-admission.yaml
+  - agy-ultra-agent.yaml
   - google-secretbinding.yaml
   - google-agentprovider.yaml
   - google-agent.yaml
