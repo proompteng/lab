@@ -11,18 +11,19 @@ export type ContainmentDecision =
   | { readonly _tag: 'PreserveAuthority' }
   | { readonly _tag: 'RestrictAuthority'; readonly reason: typeof incompletePassReason }
 
+export const isReconciliationPreparationContention = (failure: unknown): boolean =>
+  failure instanceof ExecutionStoreError &&
+  failure.operation === 'reconciliation' &&
+  failure.cause instanceof ReconciliationStoreError &&
+  failure.cause.failure === 'preparation-contention'
+
 const isRetryableReconciliationFailure = (cause: Cause.Cause<ReconciliationPassError>): boolean =>
   cause.reasons.length > 0 &&
   cause.reasons.every((reason) => {
     if (!Cause.isFailReason(reason)) return false
     const failure = reason.error
     if (failure instanceof BrokerReadError) return failure.retryable
-    return (
-      failure instanceof ExecutionStoreError &&
-      failure.operation === 'reconciliation' &&
-      failure.cause instanceof ReconciliationStoreError &&
-      failure.cause.failure === 'preparation-contention'
-    )
+    return isReconciliationPreparationContention(failure)
   })
 
 export const brokerContainmentMachine = setup({
