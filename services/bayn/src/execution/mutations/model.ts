@@ -8,6 +8,7 @@ import {
   type PartialMutationEvidence,
 } from '../../broker/alpaca-mutations/model'
 import type { CanonicalHashFailure } from '../../hash'
+import type { Order } from '../../broker/alpaca/model'
 import { Authority, IntentState, KillState, OrderSide, TerminalOutcome } from '../contracts'
 import { legacyMutationEventSchemaVersion } from '../legacy-wire'
 import {
@@ -169,7 +170,7 @@ export interface MutationStoreShape {
   readonly submitAccepted: (
     intentId: string,
     requestHash: string,
-    brokerOrderId: string,
+    order: Order,
     evidence: MutationEvidence,
     terminalOutcome?: TerminalOutcome,
   ) => Effect.Effect<MutationEvent, MutationStoreError | WriterFenceError>
@@ -219,6 +220,7 @@ export interface MutationStoreShape {
     brokerOrderId: string,
     evidence: MutationEvidence,
     terminalOutcome?: TerminalOutcome,
+    order?: Order,
   ) => Effect.Effect<MutationEvent, MutationStoreError | WriterFenceError>
   readonly recoveryNotFound: (
     intentId: string,

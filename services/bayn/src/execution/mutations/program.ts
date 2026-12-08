@@ -60,7 +60,7 @@ export const makePostgresMutationStore = Effect.gen(function* () {
           protectionClose,
         ),
       ),
-    submitAccepted: (intentId, requestHash, brokerOrderId, evidence, terminalOutcome) =>
+    submitAccepted: (intentId, requestHash, order, evidence, terminalOutcome) =>
       run(
         'record-submit',
         appendOutcome(
@@ -72,7 +72,9 @@ export const makePostgresMutationStore = Effect.gen(function* () {
           requestHash,
           evidence.observedAt,
           evidence,
-          brokerOrderId,
+          order.brokerOrderId,
+          undefined,
+          order,
         ),
       ),
     submitRejected: (intentId, requestHash, evidence) =>
@@ -121,7 +123,7 @@ export const makePostgresMutationStore = Effect.gen(function* () {
         'record-cancel',
         appendOutcome({ _tag: 'CancelUnknown' }, intentId, requestHash, occurredAt, evidence, brokerOrderId),
       ),
-    recoveryFound: (intentId, operation, requestHash, brokerOrderId, evidence, terminalOutcome) =>
+    recoveryFound: (intentId, operation, requestHash, brokerOrderId, evidence, terminalOutcome, order) =>
       run(
         'record-recovery',
         appendOutcome(
@@ -135,6 +137,8 @@ export const makePostgresMutationStore = Effect.gen(function* () {
           evidence.observedAt,
           evidence,
           brokerOrderId,
+          undefined,
+          order,
         ),
       ),
     recoveryNotFound: (intentId, operation, requestHash, evidence) =>
