@@ -32,6 +32,7 @@ import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
 import { type IntradayMarketDataService } from '../market-data/intraday/model'
 import { type ReconciliationPassResult } from '../reconciler'
+import { isReconciliationPreparationContention } from '../simulation-reconciliation/broker-containment'
 import { type Policy } from '../risk'
 import { AuthorityGenerationStore } from '../db/execution-store/contract'
 import { Authority, OrderStatus, ReconciliationStatus, type AuthorityState } from '../execution/contracts'
@@ -388,6 +389,17 @@ const isMissingBrokerObservation = (error: CycleRunnerError): boolean =>
   error.cause.cause.retryable &&
   error.cause.cause.observationFailure === 'NO_ADMISSIBLE_CUT'
 
+const routeDecisionReconciliationFailure = (error: CycleRunnerError): CycleRunnerError => {
+  if (error.operation !== 'build-decision' || !(error.cause instanceof CycleDecisionBuildError)) return error
+  const cause = error.cause.cause
+  return cause instanceof OperationalError &&
+    cause.operation === 'reconciliation' &&
+    cause.retryable &&
+    isReconciliationPreparationContention(cause.cause)
+    ? new CycleRunnerError({ operation: 'reconcile', failure: error.failure, message: error.message, cause })
+    : error
+}
+
 const reconcileMutationBeforeExternallyDrivenAdvance = (
   input: ObserveAutonomousCycleInput,
   maximumAgeMs: number,
@@ -400,10 +412,13 @@ const reconcileMutationBeforeExternallyDrivenAdvance = (
     const decision = decideIdleReconciliationCadence(state, nowNanos, input.reconciliationIntervalMs)
     if (
       decision._tag === 'RECONCILE' ||
-      // A publication can repair local projection absence before the timer. Revalidate its durable
-      // fences on the admitted event; provider failures retain their existing recovery backoff.
+      // An admitted wake can find a fresh projection or a released preparation lease before the timer.
+      // Revalidate the durable fences; provider failures retain their existing recovery backoff.
       (state.lastFailure !== undefined &&
-        (pendingBrokerReconciliation(state.lastFailure) !== undefined || isMissingBrokerObservation(state.lastFailure)))
+        (pendingBrokerReconciliation(state.lastFailure) !== undefined ||
+          isMissingBrokerObservation(state.lastFailure) ||
+          (state.lastFailure.cause instanceof OperationalError &&
+            isReconciliationPreparationContention(state.lastFailure.cause.cause))))
     )
       return yield* attemptMutationIdleReconciliation(cadence, reconcile)
     else if (state.lastFailure !== undefined) return yield* state.lastFailure
@@ -782,16 +797,18 @@ const makeRecoveryFirstCycleDriverEffect = (
         }
       })
     }
-    const observeCycleFailure = (error: CycleRunnerError) =>
-      (capability._tag !== 'RecoveryOnly' && shouldRestrictMutationLoopFailure(error)
-        ? restrictMutationLoopFailure(error).pipe(
-            withObservedStage('bayn.execution.restriction-persistence', {
-              dependency: 'postgresql',
-              slowAfterMs: 1_000,
-              recordCompletion: true,
-            }),
-          )
-        : Effect.void
+    const observeCycleFailure = (failure: CycleRunnerError) => {
+      const error = routeDecisionReconciliationFailure(failure)
+      return (
+        capability._tag !== 'RecoveryOnly' && shouldRestrictMutationLoopFailure(error)
+          ? restrictMutationLoopFailure(error).pipe(
+              withObservedStage('bayn.execution.restriction-persistence', {
+                dependency: 'postgresql',
+                slowAfterMs: 1_000,
+                recordCompletion: true,
+              }),
+            )
+          : Effect.void
       ).pipe(
         Effect.catch((restrictionError: CycleRunnerError) =>
           currentUtcInstant.pipe(
@@ -803,6 +820,7 @@ const makeRecoveryFirstCycleDriverEffect = (
         ),
         Effect.andThen(observeReconciliationFailure(error)),
       )
+    }
     const observeTimeout = (error: CycleRunnerError) =>
       Ref.get(preflightOnly).pipe(
         Effect.flatMap((preflight) =>

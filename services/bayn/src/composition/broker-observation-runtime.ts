@@ -54,7 +54,6 @@ import {
   type BrokerSourceProjectionReceipt,
 } from '../broker/trade-update-projection'
 import { withObservedStage } from '../telemetry'
-import { utcInstantFromEpochMillis } from '../time'
 import { ValkeyCache, ValkeyCacheError, ValkeyCacheInputError, ValkeyFailureCategory } from '../valkey-cache'
 import { currentOpenTelemetryParentSpan } from '../restate/restate-telemetry'
 import { OrderStatus } from '../broker/alpaca/model'
@@ -371,7 +370,7 @@ export const acquireBrokerObservationRuntime = (
             Effect.flatMap(store, (value) => value.isNotificationCovered(eventId)),
             { signal },
           ),
-        project: (signal, eventId, allowProtectionWait = true) =>
+        project: (signal, eventId, _allowProtectionWait = true) =>
           projection.runPromise(
             Effect.gen(function* () {
               const source = yield* store
@@ -389,40 +388,31 @@ export const acquireBrokerObservationRuntime = (
                 .transaction(
                   Effect.gen(function* () {
                     if (yield* source.isNotificationCovered(notification.eventId))
-                      return {
-                        _tag: 'Receipt' as const,
-                        receipt: yield* retain({
-                          _tag: 'CanonicallyCovered',
-                          eventId: notification.eventId,
-                          observedAt: notification.receivedAt,
-                        }),
-                      }
+                      return yield* retain({
+                        _tag: 'CanonicallyCovered',
+                        eventId: notification.eventId,
+                        observedAt: notification.receivedAt,
+                      })
                     if (
                       notification._tag === 'TradeUpdate' &&
                       !(yield* source.isSessionBoundaryCovered(notification.session.sessionId))
                     )
-                      return {
-                        _tag: 'Receipt' as const,
-                        receipt: yield* retain({
-                          _tag: 'ReconcileRequired',
-                          eventId: notification.eventId,
-                          observedAt: notification.receivedAt,
-                          reason: BrokerStreamReconciliationReason.SessionBoundary,
-                        }),
-                      }
+                      return yield* retain({
+                        _tag: 'ReconcileRequired',
+                        eventId: notification.eventId,
+                        observedAt: notification.receivedAt,
+                        reason: BrokerStreamReconciliationReason.SessionBoundary,
+                      })
                     if (
                       notification._tag === 'TradeUpdate' &&
                       (yield* source.hasSessionProjectionGap(notification.session.sessionId))
                     )
-                      return {
-                        _tag: 'Receipt' as const,
-                        receipt: yield* retain({
-                          _tag: 'ReconcileRequired',
-                          eventId: notification.eventId,
-                          observedAt: notification.receivedAt,
-                          reason: BrokerStreamReconciliationReason.UnresolvedGap,
-                        }),
-                      }
+                      return yield* retain({
+                        _tag: 'ReconcileRequired',
+                        eventId: notification.eventId,
+                        observedAt: notification.receivedAt,
+                        reason: BrokerStreamReconciliationReason.UnresolvedGap,
+                      })
                     const bindings = yield* (yield* IntentBindingStore).bindings(plan.config.alpaca.expectedAccountId)
                     let decision = projectBrokerTradeUpdate(notification, bindings)
                     if (decision._tag === 'ProtectionBindingRequired') {
@@ -433,43 +423,26 @@ export const acquireBrokerObservationRuntime = (
                       if (protectionOrder !== undefined)
                         decision = projectBrokerTradeUpdate(notification, bindings, protectionOrder)
                     }
-                    if (decision._tag === 'ProtectionBindingRequired') {
-                      const deadlineMs = Date.parse(notification.receivedAt) + plan.config.operationTimeoutMs
-                      if (decision.canWait && allowProtectionWait && (yield* Clock.currentTimeMillis) < deadlineMs)
-                        return {
-                          _tag: 'Pending' as const,
-                          pending: {
-                            _tag: 'AwaitingProtection' as const,
-                            eventId: notification.eventId,
-                            observedAt: notification.receivedAt,
-                            deadlineAt: utcInstantFromEpochMillis(deadlineMs),
-                          },
-                        }
-                      return {
-                        _tag: 'Receipt' as const,
-                        receipt: yield* retain({
-                          _tag: 'ReconcileRequired',
-                          eventId: notification.eventId,
-                          observedAt: notification.receivedAt,
-                          reason: BrokerStreamReconciliationReason.MissingIntent,
-                        }),
-                      }
-                    }
-                    if (decision._tag === 'ReconcileRequired')
-                      return { _tag: 'Receipt' as const, receipt: yield* retain(decision) }
+                    if (decision._tag === 'ProtectionBindingRequired')
+                      return yield* retain({
+                        _tag: 'ReconcileRequired',
+                        eventId: notification.eventId,
+                        observedAt: notification.receivedAt,
+                        reason: decision.canWait
+                          ? BrokerStreamReconciliationReason.ProtectionBindingPending
+                          : BrokerStreamReconciliationReason.MissingIntent,
+                      })
+                    if (decision._tag === 'ReconcileRequired') return yield* retain(decision)
                     const events = yield* BrokerEventStore
                     const orderEventId = (yield* events.ingest(decision.order)).eventId
                     const fill = decision.fill
-                    return {
-                      _tag: 'Receipt' as const,
-                      receipt: yield* retain({
-                        _tag: 'Projected',
-                        eventId: decision.eventId,
-                        observedAt: decision.observedAt,
-                        orderEventId,
-                        ...(fill === undefined ? {} : { fillEventId: (yield* events.ingest(fill)).eventId }),
-                      }),
-                    }
+                    return yield* retain({
+                      _tag: 'Projected',
+                      eventId: decision.eventId,
+                      observedAt: decision.observedAt,
+                      orderEventId,
+                      ...(fill === undefined ? {} : { fillEventId: (yield* events.ingest(fill)).eventId }),
+                    })
                   }),
                 )
                 .pipe(Effect.result)
@@ -489,9 +462,8 @@ export const acquireBrokerObservationRuntime = (
                 }
                 return yield* failure
               }
-              if (prepared.success._tag === 'Pending') return prepared.success.pending
-              yield* observeBrokerSourceProjection(prepared.success.receipt, false)
-              return prepared.success.receipt
+              yield* observeBrokerSourceProjection(prepared.success, false)
+              return prepared.success
             }).pipe(
               withObservedStage('bayn.broker.source-event.project', {
                 dependency: 'postgresql',
