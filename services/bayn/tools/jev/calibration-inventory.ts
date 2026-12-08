@@ -95,6 +95,9 @@ export enum CalibrationV44FailureReason {
   RiskPolicyLineageMismatch = 'RISK_POLICY_LINEAGE_MISMATCH',
   GenerationWindowMismatch = 'GENERATION_WINDOW_MISMATCH',
   AmbiguousOrMissingParentOrder = 'AMBIGUOUS_OR_MISSING_PARENT_ORDER',
+  ParentOrderFillMismatch = 'PARENT_ORDER_FILL_MISMATCH',
+  ParentMutationUnaccepted = 'PARENT_MUTATION_UNACCEPTED',
+  ConflictingBracketChildIntent = 'CONFLICTING_BRACKET_CHILD_INTENT',
   UnaccountedParentFill = 'UNACCOUNTED_PARENT_FILL',
   ParentFillOutsideSessionWindow = 'PARENT_FILL_OUTSIDE_SESSION_WINDOW',
   OpeningTimeAfterFill = 'OPENING_TIME_AFTER_FILL',
@@ -373,6 +376,7 @@ export const CalibrationEntryLineageRowSchema = Schema.Struct({
   generation_behavior_hash: Schema.NullOr(Sha256Schema),
   generation_parameter_schema_version: Schema.NullOr(StrictNonEmptyStringSchema),
   generation_activated_at: Schema.NullOr(Schema.Date),
+  generation_retired_at: Schema.NullOr(Schema.Date),
 })
 export type CalibrationEntryLineageRow = typeof CalibrationEntryLineageRowSchema.Type
 
@@ -723,6 +727,14 @@ export const verifyCalibrationInventoryDecisions = (input: {
     let modeledLossMicros: string | null = null
 
     const lineage = lineageByIntent.get(entry.entryIntentId)
+    const genActivatedIso = lineage?.generation_activated_at?.toISOString() ?? null
+    const genRetiredIso = lineage?.generation_retired_at?.toISOString() ?? null
+    const inGenerationWindow = (tsIso: string): boolean =>
+      genActivatedIso !== null &&
+      isUtcBefore(genActivatedIso, calibrationInventoryDevelopmentCutoffUtc) &&
+      isUtcAtOrBefore(genActivatedIso, tsIso) &&
+      (genRetiredIso === null || isUtcBefore(tsIso, genRetiredIso))
+
     const shouldVerifyDecision =
       !reasons.has(CalibrationV44FailureReason.NonV44AuthorityGeneration) && entry.entryDecisionHash !== null
 
@@ -741,6 +753,15 @@ export const verifyCalibrationInventoryDecisions = (input: {
         const bindings = document.bindings
         const strategyDecision = document.strategyDecision
 
+        if (
+          lineage.cycle_strategy_protocol_hash !== expectedProtocolHash ||
+          lineage.generation_protocol_hash !== expectedProtocolHash ||
+          lineage.generation_parameter_hash !== expectedParameterHash ||
+          lineage.generation_behavior_hash !== jevBehaviorHash ||
+          lineage.generation_parameter_schema_version !== defaultJevProtocolDocument.schemaVersion
+        ) {
+          reasons.add(CalibrationV44FailureReason.NonV44AuthorityGeneration)
+        }
         if (
           document.contentHash !== entry.entryDecisionHash ||
           compareUtcTimestamps(document.createdAt, createdAtIso) !== 0 ||
@@ -777,9 +798,9 @@ export const verifyCalibrationInventoryDecisions = (input: {
         }
         if (
           lineage.generation_maximum !== Authority.Execution ||
-          lineage.generation_activated_at === null ||
-          !isUtcBefore(lineage.generation_activated_at.toISOString(), calibrationInventoryDevelopmentCutoffUtc) ||
-          lineage.intent_created_at < lineage.generation_activated_at
+          !inGenerationWindow(lineage.intent_created_at.toISOString()) ||
+          !inGenerationWindow(document.createdAt) ||
+          !inGenerationWindow(entry.firstParentFillAt)
         ) {
           reasons.add(CalibrationV44FailureReason.GenerationWindowMismatch)
         }
@@ -822,6 +843,17 @@ export const verifyCalibrationInventoryDecisions = (input: {
     }
 
     // Re-verify any application closure/replan exits through decodeExecutionCycleClosureResult.
+    let openingPrecedesFills = entry.openingPrecedesFills
+    if (
+      reasons.has(CalibrationV44FailureReason.DecisionClockAfterFill) ||
+      reasons.has(CalibrationV44FailureReason.OpeningTimeAfterFill) ||
+      reasons.has(CalibrationV44FailureReason.MissingShadowDecision) ||
+      reasons.has(CalibrationV44FailureReason.ShadowDecisionEnvelopeMismatch) ||
+      reasons.has(CalibrationV44FailureReason.CanonicalDecisionVerificationFailed)
+    ) {
+      openingPrecedesFills = false
+    }
+
     let nativeOutcome = entry.nativeOutcome
     let nativeOutcomeDetail = entry.nativeOutcomeDetail
     let closingFillCount = entry.closingFillCount
@@ -829,6 +861,7 @@ export const verifyCalibrationInventoryDecisions = (input: {
     let closingFilledAtoms = entry.closingFilledAtoms
     let closingAccountedWithReceipt = entry.closingAccountedWithReceipt
     let directFillFeesVerified = entry.directFillFeesVerified
+    let directParentFeeMicros = entry.directParentFeeMicros
     let directClosingFeeMicros = entry.directClosingFeeMicros
     let realizedPnlMicros = entry.realizedPnlMicros
     let firstClosingFillAt = entry.firstClosingFillAt
@@ -851,14 +884,19 @@ export const verifyCalibrationInventoryDecisions = (input: {
         const verifiedClosures = verifiedClosuresByCycle.get(entry.cycleId) ?? []
         const allApplicationIntentsVerified =
           !missingExpectedApplicationIntent &&
+          lineage !== undefined &&
           appExitIntents.every((exitIntent) =>
             verifiedClosures.some(
               (closure) =>
                 closure.entryDecisionHash === entry.entryDecisionHash &&
+                closure.document.bindings.accountId === scope.accountId &&
+                closure.document.bindings.strategyName === 'jev' &&
+                closure.document.bindings.strategyProtocolHash === expectedProtocolHash &&
                 closure.document.bindings.authorityGenerationHash === entry.authorityGenerationHash &&
-                (lineage === undefined ||
-                  (closure.document.bindings.qualificationRunId === lineage.cycle_qualification_run_id &&
-                    closure.document.bindings.policyHash === lineage.generation_risk_policy_hash)) &&
+                closure.document.bindings.qualificationRunId === lineage.cycle_qualification_run_id &&
+                closure.document.bindings.policyHash === lineage.generation_risk_policy_hash &&
+                inGenerationWindow(closure.createdAt) &&
+                isUtcAtOrBefore(entry.firstParentFillAt, closure.createdAt) &&
                 closure.document.orderedIntentIds.includes(exitIntent.intent_id),
             ),
           )
@@ -878,6 +916,35 @@ export const verifyCalibrationInventoryDecisions = (input: {
     }
 
     const exactV44Proof = entry.sqlWitnessPassed && canonicalDecisionVerified && reasons.size === 0
+
+    // Withhold all unverified classifications and attributed economics whenever canonical proof fails.
+    if (!exactV44Proof) {
+      nativeOutcome = CalibrationNativeOutcome.Unknown
+      nativeOutcomeDetail = CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent
+      if (closingFillCount > 0) {
+        rejectedClosingFillCount += closingFillCount
+        closingFillCount = 0
+        closingFilledAtoms = '0'
+        closingAccountedWithReceipt = false
+      } else if (rejectedClosingFillCount > 0) {
+        closingAccountedWithReceipt = false
+      }
+      directFillFeesVerified = false
+      directParentFeeMicros = null
+      directClosingFeeMicros = null
+      realizedPnlMicros = null
+      firstClosingFillAt = null
+    } else if (
+      closingFillCount === 0 ||
+      rejectedClosingFillCount > 0 ||
+      closingFilledAtoms !== entry.parentFilledAtoms
+    ) {
+      // Keep incomplete closing economics explicitly unknown.
+      directFillFeesVerified = false
+      directClosingFeeMicros = null
+      realizedPnlMicros = null
+    }
+
     return {
       ...entry,
       setup: exactV44Proof ? setup : null,
@@ -888,6 +955,7 @@ export const verifyCalibrationInventoryDecisions = (input: {
       selectedStructuralSupport: exactV44Proof ? selectedStructuralSupport : null,
       modeledGainMicros: exactV44Proof ? modeledGainMicros : null,
       modeledLossMicros: exactV44Proof ? modeledLossMicros : null,
+      openingPrecedesFills,
       nativeOutcome,
       nativeOutcomeDetail,
       closingFillCount,
@@ -895,11 +963,18 @@ export const verifyCalibrationInventoryDecisions = (input: {
       closingFilledAtoms,
       closingAccountedWithReceipt,
       directFillFeesVerified,
+      directParentFeeMicros,
       directClosingFeeMicros,
       realizedPnlMicros,
       firstClosingFillAt,
     }
   })
+
+  const hasGenerationLineageFailure = (entry: JevCalibrationInventoryEntry): boolean =>
+    entry.v44ProofFailureReasons.includes(CalibrationV44FailureReason.NonV44AuthorityGeneration) ||
+    entry.v44ProofFailureReasons.includes(CalibrationV44FailureReason.QualificationLineageMismatch) ||
+    entry.v44ProofFailureReasons.includes(CalibrationV44FailureReason.RiskPolicyLineageMismatch) ||
+    entry.v44ProofFailureReasons.includes(CalibrationV44FailureReason.GenerationWindowMismatch)
 
   const exactV44Entries = verifiedEntries.filter((entry) => entry.exactV44Proof)
   const cohortByGeneration = new Map(
@@ -914,6 +989,7 @@ export const verifyCalibrationInventoryDecisions = (input: {
       const exactMembers = members.filter((entry) => entry.exactV44Proof)
       return {
         ...cohort,
+        generationIsExactV44: members.length > 0 && members.every((entry) => !hasGenerationLineageFailure(entry)),
         observedParentFillEntries: members.length,
         sqlWitnessV44CandidateEntries: members.filter((entry) => entry.sqlWitnessPassed).length,
         exactV44ProofEntries: exactMembers.length,
@@ -932,6 +1008,14 @@ export const verifyCalibrationInventoryDecisions = (input: {
 
   const stageCounts = {
     ...sqlInventory.stageCounts,
+    accountedParentFillEntries: verifiedEntries.filter((entry) => entry.parentAccountedWithReceipt).length,
+    openingBeforeFillEntries: verifiedEntries.filter(
+      (entry) => entry.openingPrecedesFills && entry.parentPrecedesClosingFills !== false,
+    ).length,
+    openingAfterFillViolationEntries: verifiedEntries.filter(
+      (entry) => !entry.openingPrecedesFills || entry.parentPrecedesClosingFills === false,
+    ).length,
+    exactV44GenerationEntries: verifiedEntries.filter((entry) => !hasGenerationLineageFailure(entry)).length,
     canonicalVerifiedV44Entries: verifiedEntries.filter((entry) => entry.canonicalDecisionVerified).length,
     exactV44ProofEntries: exactV44Entries.length,
     nonV44OrUnprovenEntries: verifiedEntries.length - exactV44Entries.length,
@@ -1077,7 +1161,13 @@ export const readJevCalibrationInventory = (
                     g.strategy_parameter_hash AS generation_parameter_hash,
                     g.strategy_behavior_hash AS generation_behavior_hash,
                     g.strategy_parameter_schema_version AS generation_parameter_schema_version,
-                    g.activated_at AS generation_activated_at
+                    g.activated_at AS generation_activated_at,
+                    (
+                      SELECT min(next_g.activated_at)
+                      FROM public.authority_generations AS next_g
+                      WHERE next_g.previous_generation_hash = g.generation_hash
+                        AND next_g.activated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                    ) AS generation_retired_at
                   FROM public.intents AS i
                   JOIN public.autonomous_cycles AS c
                     ON c.cycle_id = i.cycle_id
@@ -1157,28 +1247,36 @@ export const readJevCalibrationInventory = (
               ? []
               : yield* sql`
                   SELECT cycle_id, created_at, expires_at, document
-                  FROM public.autonomous_cycle_paper_closures
-                  WHERE cycle_id = ANY(${applicationExitCycleIds}::text[])
-                    AND created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND expires_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                  UNION ALL
-                  SELECT cycle_id, created_at, expires_at, document
-                  FROM public.autonomous_cycle_paper_close_replans
-                  WHERE cycle_id = ANY(${applicationExitCycleIds}::text[])
-                    AND created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND expires_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                  ORDER BY cycle_id COLLATE "C", created_at
+                  FROM (
+                    SELECT cycle_id, created_at, expires_at, document
+                    FROM public.autonomous_cycle_paper_closures
+                    WHERE cycle_id = ANY(${applicationExitCycleIds}::text[])
+                      AND created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND expires_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                    UNION ALL
+                    SELECT cycle_id, created_at, expires_at, document
+                    FROM public.autonomous_cycle_paper_close_replans
+                    WHERE cycle_id = ANY(${applicationExitCycleIds}::text[])
+                      AND created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND expires_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                  ) AS closures
+                  ORDER BY cycle_id COLLATE "C", created_at, expires_at
                 `.pipe(
                   Effect.flatMap(
                     Schema.decodeUnknownEffect(Schema.Array(CalibrationClosureDocumentRowSchema), strictParseOptions),
                   ),
                 )
 
+          const sessionStartSourceTs = (sqlInventory.sessionStartAtUtc ?? '1970-01-01T00:00:00.000Z').slice(0, 19)
+          const sessionEndSourceTs = (
+            sqlInventory.sessionEndAtExclusiveUtc ?? calibrationInventoryDevelopmentCutoffUtc
+          ).slice(0, 19)
+
           const applicationExitIntentRows =
             applicationExitCycleIds.length === 0
               ? []
               : yield* sql`
-                  SELECT DISTINCT
+                  SELECT
                     i.cycle_id,
                     i.symbol,
                     i.side,
@@ -1209,7 +1307,11 @@ export const readJevCalibrationInventory = (
                         FROM public.orders AS o
                         JOIN public.fills AS f
                           ON f.account_id = o.account_id
+                         AND f.symbol = o.symbol
+                         AND f.intent_id IS NULL
                          AND f.broker_order_id = o.broker_order_id
+                         AND f.source_timestamp COLLATE "C" >= ${sessionStartSourceTs} COLLATE "C"
+                         AND f.source_timestamp COLLATE "C" < ${sessionEndSourceTs} COLLATE "C"
                          AND f.source_timestamp COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
                         JOIN public.broker_events AS e
                           ON e.event_id = f.event_id
@@ -1219,6 +1321,7 @@ export const readJevCalibrationInventory = (
                          AND e.observed_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
                         WHERE o.account_id = i.account_id
                           AND o.intent_id = i.intent_id
+                          AND o.filled_quantity_atoms > 0
                           AND o.broker_updated_at COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
                       )
                     )

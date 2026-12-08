@@ -245,6 +245,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
     generation_behavior_hash: jevBehaviorHash,
     generation_parameter_schema_version: defaultJevProtocolDocument.schemaVersion,
     generation_activated_at: new Date('2026-09-04T13:30:00.000Z'),
+    generation_retired_at: null,
   }
 
   const sqlWitness = makeSqlWitnessInventoryFixture({
@@ -365,13 +366,29 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
     closureRows: [],
     applicationExitIntentRows: [],
   })
-  expect(rejectedTampered.entries[0]?.canonicalDecisionVerified).toBe(false)
-  expect(rejectedTampered.entries[0]?.exactV44Proof).toBe(false)
+  expect(rejectedTampered.entries[0]).toMatchObject({
+    canonicalDecisionVerified: false,
+    exactV44Proof: false,
+    openingPrecedesFills: false,
+    nativeOutcome: CalibrationNativeOutcome.Unknown,
+    nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+    closingFillCount: 0,
+    rejectedClosingFillCount: 1,
+    closingFilledAtoms: '0',
+    closingAccountedWithReceipt: false,
+    directFillFeesVerified: false,
+    directParentFeeMicros: null,
+    directClosingFeeMicros: null,
+    realizedPnlMicros: null,
+    firstClosingFillAt: null,
+  })
   expect(rejectedTampered.entries[0]?.v44ProofFailureReasons).toContain(
     CalibrationV44FailureReason.CanonicalDecisionVerificationFailed,
   )
+  expect(rejectedTampered.stageCounts.openingBeforeFillEntries).toBe(0)
+  expect(rejectedTampered.stageCounts.openingAfterFillViolationEntries).toBe(1)
 
-  // Mismatched risk policy and qualification lineage fail closed.
+  // Mismatched risk policy and qualification lineage fail closed and withhold outcome/economics.
   const rejectedLineage = verifyCalibrationInventoryDecisions({
     sqlInventory: sqlWitness,
     scope: { accountId, sessionDate },
@@ -393,17 +410,137 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
     closureRows: [],
     applicationExitIntentRows: [],
   })
-  expect(rejectedLineage.entries[0]?.exactV44Proof).toBe(false)
+  expect(rejectedLineage.entries[0]).toMatchObject({
+    exactV44Proof: false,
+    nativeOutcome: CalibrationNativeOutcome.Unknown,
+    nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+    realizedPnlMicros: null,
+    directFillFeesVerified: false,
+    directParentFeeMicros: null,
+    directClosingFeeMicros: null,
+    firstClosingFillAt: null,
+  })
   expect(rejectedLineage.entries[0]?.v44ProofFailureReasons).toContain(
     CalibrationV44FailureReason.RiskPolicyLineageMismatch,
   )
   expect(rejectedLineage.entries[0]?.v44ProofFailureReasons).toContain(
     CalibrationV44FailureReason.QualificationLineageMismatch,
   )
+  expect(rejectedLineage.stageCounts.exactV44GenerationEntries).toBe(0)
 
-  // Unverified application closure demotes exit and clears closing atoms/PnL/fees/timestamps.
+  // Retired authority generation (even via OBSERVE -> PAPER transition) fails closed and withholds economics.
+  const rejectedRetiredGen = verifyCalibrationInventoryDecisions({
+    sqlInventory: sqlWitness,
+    scope: { accountId, sessionDate },
+    lineageRows: [
+      {
+        ...lineageRow,
+        generation_retired_at: new Date('2026-09-04T14:00:00.000Z'),
+      },
+    ],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(doc),
+        created_at: new Date(doc.createdAt),
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(rejectedRetiredGen.entries[0]).toMatchObject({
+    exactV44Proof: false,
+    nativeOutcome: CalibrationNativeOutcome.Unknown,
+    nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+    realizedPnlMicros: null,
+    directFillFeesVerified: false,
+    directParentFeeMicros: null,
+    directClosingFeeMicros: null,
+    firstClosingFillAt: null,
+  })
+  expect(rejectedRetiredGen.entries[0]?.v44ProofFailureReasons).toContain(
+    CalibrationV44FailureReason.GenerationWindowMismatch,
+  )
+  expect(rejectedRetiredGen.stageCounts.exactV44GenerationEntries).toBe(0)
+
+  // Positive control: generation retired AFTER entry, decision, and parent fill remains valid.
+  const validBeforeRetirement = verifyCalibrationInventoryDecisions({
+    sqlInventory: sqlWitness,
+    scope: { accountId, sessionDate },
+    lineageRows: [
+      {
+        ...lineageRow,
+        generation_retired_at: new Date('2026-09-04T20:00:00.000Z'),
+      },
+    ],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(doc),
+        created_at: new Date(doc.createdAt),
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(validBeforeRetirement.entries[0]?.exactV44Proof).toBe(true)
+  expect(validBeforeRetirement.entries[0]?.nativeOutcome).toBe(CalibrationNativeOutcome.NativeTarget)
+
+  // Canonical nanosecond decision clock after fill flips openingPrecedesFills, recomputes stageCounts,
+  // and withholds unverified NATIVE_TARGET + realizedPnlMicros + direct fees.
   const firstEntry = sqlWitness.entries[0]
   if (firstEntry === undefined) throw new Error('Expected one SQL witness entry')
+  const earlierFillNs = new Date(Date.parse(doc.createdAt) - 1).toISOString().replace('Z', '999999Z')
+  const clockAfterFillWitness = makeSqlWitnessInventoryFixture({
+    ...sqlWitness,
+    entries: [
+      {
+        ...firstEntry,
+        firstParentFillAt: earlierFillNs,
+        directFillFeesVerified: true,
+        directParentFeeMicros: '1000',
+        directClosingFeeMicros: '15000',
+      },
+    ],
+  })
+  const rejectedClockAfterFill = verifyCalibrationInventoryDecisions({
+    sqlInventory: clockAfterFillWitness,
+    scope: { accountId, sessionDate },
+    lineageRows: [lineageRow],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(doc),
+        created_at: new Date(doc.createdAt),
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(rejectedClockAfterFill.entries[0]).toMatchObject({
+    exactV44Proof: false,
+    openingPrecedesFills: false,
+    nativeOutcome: CalibrationNativeOutcome.Unknown,
+    nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+    closingFillCount: 0,
+    rejectedClosingFillCount: 1,
+    closingFilledAtoms: '0',
+    directFillFeesVerified: false,
+    directParentFeeMicros: null,
+    directClosingFeeMicros: null,
+    realizedPnlMicros: null,
+    firstClosingFillAt: null,
+  })
+  expect(rejectedClockAfterFill.entries[0]?.v44ProofFailureReasons).toContain(
+    CalibrationV44FailureReason.DecisionClockAfterFill,
+  )
+  expect(rejectedClockAfterFill.stageCounts.openingBeforeFillEntries).toBe(0)
+  expect(rejectedClockAfterFill.stageCounts.openingAfterFillViolationEntries).toBe(1)
+
+  // Unverified application closure demotes exit and clears closing atoms/PnL/fees/timestamps.
   const appExitWitness = makeSqlWitnessInventoryFixture({
     ...sqlWitness,
     entries: [
