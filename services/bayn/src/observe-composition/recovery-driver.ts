@@ -32,6 +32,7 @@ import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { BrokerRead, mutationConsistencyDelayMs } from '../broker/alpaca/model'
 import { type IntradayMarketDataService } from '../market-data/intraday/model'
 import { type ReconciliationPassResult } from '../reconciler'
+import { reconciliationObservationCut } from '../simulation-reconciliation/broker-reconciler-program'
 import { type Policy } from '../risk'
 import { AuthorityGenerationStore } from '../db/execution-store/contract'
 import { Authority, OrderStatus, ReconciliationStatus, type AuthorityState } from '../execution/contracts'
@@ -421,7 +422,8 @@ const reconcileMutationBeforeExternallyDrivenAdvance = (
     const previous = state.lastResult
     if (previous === undefined) return undefined
     const { projection } = yield* BrokerRead
-    if (previous.observationCut !== undefined && projection?.isReconciliationCurrent !== undefined) {
+    const cut = reconciliationObservationCut(previous)
+    if (cut !== undefined && projection?.isReconciliationCurrent !== undefined) {
       const now = yield* Clock.currentTimeMillis
       const version = sourceWaitReconciliationVersion(
         previous,
@@ -430,7 +432,7 @@ const reconcileMutationBeforeExternallyDrivenAdvance = (
       )
       if (version !== undefined) {
         const current = yield* projection
-          .isReconciliationCurrent(previous.observationCut, version)
+          .isReconciliationCurrent(cut, version)
           .pipe(Effect.mapError(reconciliationRunnerError))
         if (current) return previous
       }
