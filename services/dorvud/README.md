@@ -123,6 +123,7 @@ does not pin the caller's dispatcher or mark an unacknowledged bar as recovered.
 
 On startup and when symbols are added, recovery seeds its latest bar revisions from a bounded read of the retained
 Kafka topic without committing consumer offsets. It skips matching provider bars and publishes gaps and corrections.
+If a newer bar revision arrives during a recovery scan, a later scan rechecks that minute.
 If the Kafka history read fails, recovery continues with the provider scan and retries the seed on a later pass.
 A failed provider request, malformed page or failed acknowledgement leaves the scan incomplete for retry. Recovery
 uses completed minutes supplied by the provider. Recovered envelopes carry `source=rest` and their actual recovery

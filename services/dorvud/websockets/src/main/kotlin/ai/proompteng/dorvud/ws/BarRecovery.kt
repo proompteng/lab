@@ -154,7 +154,9 @@ internal class BarRecovery(
               .map { (identity, bar) ->
                 async(start = CoroutineStart.UNDISPATCHED) {
                   val payload = BarMarketPayload.from(bar)
-                  if (delivered[identity]?.payload == payload) {
+                  val current = delivered[identity]
+                  // A scan in progress can carry a snapshot older than a newly observed WebSocket bar.
+                  if (current != null && (current.payload == payload || current.revision.ingestTs >= now)) {
                     0
                   } else {
                     publish(bar)?.let { revision -> recordDelivered(DeliveredBar(identity, payload, revision)) }

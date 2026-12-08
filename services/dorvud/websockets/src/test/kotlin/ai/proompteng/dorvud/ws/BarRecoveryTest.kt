@@ -270,6 +270,34 @@ class BarRecoveryTest {
     }
 
   @Test
+  fun `a provider scan preserves a live correction received while it was fetching`() =
+    runBlocking {
+      val recovery = BarRecovery(Duration.ofHours(12))
+      val live = closing.copy(close = 100.8, volume = 15.0)
+      val corrected = closing.copy(close = 100.9, volume = 18.0)
+      val first =
+        recovery.reconcile(
+          now = now,
+          symbols = setOf("SPY"),
+          fetch = {
+            recovery.recordDelivered(delivered(live, BarRevision(now.plusSeconds(1), 0, 7L)))
+            listOf(closing)
+          },
+          publish = { error("the in-flight provider response overwrote a live revision: $it") },
+        )
+      assertEquals(1, first.observed)
+      assertEquals(0, first.published)
+
+      val nextScan = now.plusSeconds(60)
+      val second =
+        recovery.reconcile(nextScan, setOf("SPY"), { listOf(corrected) }) { bar ->
+          assertEquals(corrected, bar)
+          BarRevision(nextScan, 0, 8L)
+        }
+      assertEquals(1, second.published)
+    }
+
+  @Test
   fun `seed failure still fills gaps and retries the seed`() =
     runBlocking {
       val recovery = BarRecovery(Duration.ofHours(12))
