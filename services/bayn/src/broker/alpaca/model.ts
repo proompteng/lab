@@ -485,18 +485,21 @@ export interface BrokerSubmissionSnapshot {
   readonly openOrders: ReadResult<readonly Order[]>
 }
 
+/** Replay brokers retain their observation cut in process. */
+export type BrokerReconciliationCut = BrokerObservationCut | symbol
+
 export interface BrokerReadProjection {
   readonly healthSnapshot?: Effect.Effect<ObservedBrokerState, BrokerReadError>
   readonly reconciliationSnapshot: Effect.Effect<
     {
       readonly snapshot: StableBrokerSnapshot
       readonly complete: Effect.Effect<void, BrokerReadError>
-      readonly cut?: BrokerObservationCut
+      readonly cut?: BrokerReconciliationCut
     },
     BrokerReadError
   >
   readonly isReconciliationCurrent?: (
-    cut: BrokerObservationCut,
+    cut: BrokerReconciliationCut,
     version: BrokerStateVersion,
   ) => Effect.Effect<boolean, BrokerReadError>
   readonly submissionSnapshot: (intentId: string) => Effect.Effect<BrokerSubmissionSnapshot, BrokerReadError>

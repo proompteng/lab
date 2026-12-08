@@ -526,6 +526,21 @@ export const brokerReconciliationVersionMatches = (
         AND status = 'POISONED')
     )`
 
+export const brokerReconciliationVersionIsCurrent = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  version: BrokerStateVersion,
+) =>
+  runStore(
+    'risk-context',
+    sql`SELECT ${brokerReconciliationVersionMatches(sql, accountId, version, null)} IS TRUE AS valid`.pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ valid: Schema.Boolean })]), strictParseOptions),
+      ),
+      Effect.map(([row]) => row.valid),
+    ),
+  )
+
 /** Called under the account writer fence; the current durable start reserves this cache version. */
 export const verifyBrokerStateVersion = (
   sql: PgClient.PgClient,

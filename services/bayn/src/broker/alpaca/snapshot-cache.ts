@@ -310,9 +310,10 @@ export const makeProjectedBrokerRead = (
         reconciliationSnapshot: observations.readForReconciliation.pipe(
           Effect.map(({ observation, ...cut }) => ({ snapshot: observation.snapshot, ...cut })),
         ),
-        ...(observations.isReconciliationCurrent === undefined
-          ? {}
-          : { isReconciliationCurrent: observations.isReconciliationCurrent }),
+        isReconciliationCurrent: (cut, version) =>
+          typeof cut === 'symbol'
+            ? Effect.succeed(false)
+            : (observations.isReconciliationCurrent?.(cut, version) ?? Effect.succeed(false)),
         submissionSnapshot: (intentId) =>
           observations.readForSubmit(intentId).pipe(
             Effect.map((value) => ({

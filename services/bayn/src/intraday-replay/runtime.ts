@@ -20,7 +20,8 @@ import { PgClient } from '@effect/sql-pg'
 import { Context, Effect } from 'effect'
 import { operationTimeoutOrElse } from '../operation-timeout'
 
-import { BrokerRead } from '../broker/alpaca/model'
+import { BrokerRead, type BrokerReadProjection } from '../broker/alpaca/model'
+import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { BrokerEnvironment } from '../broker/identity'
 import type { RecordAutonomousCyclePass } from '../app'
 import type { SimulatedExecutionClock } from './clock'
@@ -36,7 +37,11 @@ import {
 } from '../db/execution-store/contract'
 import { ExecutionCycleClosureStore } from '../db/execution-cycle-closure'
 import { PersistedCapitalGrantStore } from '../db/persisted-capital-grant'
-import { readFinalExecutionRiskContext, verifyBrokerStateVersion } from '../db/reconciliation'
+import {
+  brokerReconciliationVersionIsCurrent,
+  readFinalExecutionRiskContext,
+  verifyBrokerStateVersion,
+} from '../db/reconciliation'
 import { readCurrentProtectionClose, readProtectionSubmit } from '../db/protection-release'
 import { CycleStore } from '../cycle/store/model'
 import { makeCycleStore, withWriterFenceCycleStore } from '../cycle/store/postgres'
@@ -247,7 +252,28 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
             researchCapitalGrantProof(request),
             initialAuthority.generationHash,
           )
-    const resources = Context.make(BrokerRead, input.broker.read).pipe(
+    const isReconciliationCurrent: NonNullable<BrokerReadProjection['isReconciliationCurrent']> = (cut, version) =>
+      Effect.gen(function* () {
+        if (!(yield* input.broker.isReconciliationCutCurrent(cut))) return false
+        const valid = yield* brokerReconciliationVersionIsCurrent(sql, identity.accountId, version).pipe(
+          Effect.mapError(
+            (cause) =>
+              new BrokerReadError({
+                operation: 'preflight',
+                kind: BrokerReadErrorKind.InvalidResponse,
+                message: 'Replay reconciliation version could not be verified',
+                retryable: false,
+                cause,
+              }),
+          ),
+        )
+        return valid && (yield* input.broker.isReconciliationCutCurrent(cut))
+      })
+    const brokerRead = {
+      ...input.broker.read,
+      projection: { ...input.broker.read.projection, isReconciliationCurrent },
+    }
+    const resources = Context.make(BrokerRead, brokerRead).pipe(
       Context.add(DecisionConstruction, { observe: buildObserveShadowDecision, execution: buildExecutionDecision }),
       Context.add(ReconciliationClock, reconciliationTime),
       Context.add(CandidateObservationStore, latency.wrapObservations(candidateObservationStore)),
@@ -341,7 +367,7 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
             currentUtcInstant: input.currentUtcInstant,
             verifyBrokerStateVersion: (version, intentId, requireCryptoEntryFeeBound) =>
               verifyBrokerStateVersion(sql, identity.accountId, version, intentId, requireCryptoEntryFeeBound),
-            brokerRead: input.broker.read,
+            brokerRead,
             brokerMutation: input.broker.mutation,
             intentStore,
             mutationStore,
