@@ -8,15 +8,16 @@
 --
 -- Contract and safety limits:
 -- - Read-only REPEATABLE READ transaction with 8s statement_timeout and 2s lock_timeout.
--- - Uses only existing public.* relations granted SELECT to bayn_audit_ro (migrations 0226 and 0227).
+-- - Uses only existing public.* relations granted SELECT to bayn_audit_ro (migration 0226).
 -- - Strictly excludes all Dec 7-8 (and later) dates and timestamps (< 2026-12-07T00:00:00Z).
 -- - Anchors on autonomous_cycles -> intents -> fills/orders/broker_events/accounting for one
 --   New York session, materializes bounded filled entry roots (cap: 5000 cycles, 500 filled roots),
---   and primary-key joins autonomous_cycle_shadow_decisions ONLY for exact-v44 generation roots.
+--   and joins autonomous_cycle_shadow_decisions ONLY for exact-v44 generation roots on
+--   (cycle_id, decision_hash), detoasting d.document once per matched root via jsonb_to_record.
 -- - Ties native broker target/stop outcomes to the exact parent broker order and authority
 --   generation (never symbol or calendar day alone). Missing, unverified, application, mixed,
 --   ambiguous, cross-generation, or clock-violating outcomes remain UNKNOWN.
--- - Account-level non-crypto cash fees (broker_fee_accounting_evidence) are reported separately at
+-- - Account-level non-crypto cash fees (broker_fee_accounting) are reported separately at
 --   session grain and never allocated per trade; missing fee rows remain UNKNOWN (null, never 0).
 -- - Verify runtime.inRecovery = true, runtime.currentUser = 'bayn_audit_ro', and
 --   runtime.transactionReadOnly = 'on' when executing on bayn-db-ro.
@@ -167,7 +168,6 @@ session_intents AS MATERIALIZED (
     g.strategy_parameter_hash AS generation_parameter_hash,
     g.strategy_protocol_hash AS generation_protocol_hash,
     g.broker_environment AS generation_broker_environment,
-    submit.first_submit_started_at,
     (
       i.strategy_name = s.expected_strategy_name
       AND c.strategy_name = s.expected_strategy_name
@@ -188,13 +188,6 @@ session_intents AS MATERIALIZED (
   LEFT JOIN public.authority_generations AS g
     ON g.generation_hash = i.authority_generation_hash
    AND g.account_id = i.account_id
-  LEFT JOIN LATERAL (
-    SELECT min(m.occurred_at) AS first_submit_started_at
-    FROM public.mutation_events AS m
-    WHERE m.intent_id = i.intent_id
-      AND m.event_type = 'SUBMIT_STARTED'
-      AND m.occurred_at < s.dev_cutoff_at
-  ) AS submit ON true
 ),
 session_symbols AS MATERIALIZED (
   SELECT DISTINCT account_id, symbol
@@ -471,16 +464,18 @@ parent_fill_matches AS MATERIALIZED (
         NOT EXISTS (
           SELECT 1
           FROM public.autonomous_cycle_paper_closures AS cl
+          CROSS JOIN LATERAL jsonb_to_record(cl.document) AS cd("document" jsonb)
           WHERE cl.cycle_id = si.cycle_id
-            AND jsonb_typeof(cl.document #> '{document,orderedIntentIds}') = 'array'
-            AND (cl.document #> '{document,orderedIntentIds}') ? si.intent_id
+            AND jsonb_typeof(cd."document" -> 'orderedIntentIds') = 'array'
+            AND (cd."document" -> 'orderedIntentIds') ? si.intent_id
         )
         AND NOT EXISTS (
           SELECT 1
           FROM public.autonomous_cycle_paper_close_replans AS cr
+          CROSS JOIN LATERAL jsonb_to_record(cr.document) AS cd("document" jsonb)
           WHERE cr.cycle_id = si.cycle_id
-            AND jsonb_typeof(cr.document #> '{document,orderedIntentIds}') = 'array'
-            AND (cr.document #> '{document,orderedIntentIds}') ? si.intent_id
+            AND jsonb_typeof(cd."document" -> 'orderedIntentIds') = 'array'
+            AND (cd."document" -> 'orderedIntentIds') ? si.intent_id
         )
       )
     )
@@ -518,7 +513,6 @@ parent_roots_limited AS MATERIALIZED (
     generation_parameter_hash,
     generation_protocol_hash,
     generation_broker_environment,
-    first_submit_started_at,
     generation_is_exact_v44,
     bool_and(parent_order_observed) AS parent_order_observed,
     bool_and(parent_order_role_unambiguous) AS parent_order_role_unambiguous,
@@ -564,7 +558,6 @@ parent_roots_limited AS MATERIALIZED (
     generation_parameter_hash,
     generation_protocol_hash,
     generation_broker_environment,
-    first_submit_started_at,
     generation_is_exact_v44
   ORDER BY
     min(fill_source_timestamp COLLATE "C"),
@@ -582,6 +575,7 @@ root_bounds AS MATERIALIZED (
 parent_roots AS MATERIALIZED (
   SELECT
     r.*,
+    submit.occurred_at AS first_submit_started_at,
     (count(*) OVER (PARTITION BY r.account_id, r.entry_intent_id))::integer AS parent_orders_for_intent,
     (
       r.first_parent_fill_occurred_at >= s.session_start_at
@@ -592,14 +586,21 @@ parent_roots AS MATERIALIZED (
       AND r.submission_open_at <= r.first_parent_fill_occurred_at
       AND r.cycle_created_at <= r.first_parent_fill_occurred_at
       AND r.intent_created_at <= r.first_parent_fill_occurred_at
-      AND (r.first_submit_started_at IS NULL OR r.first_submit_started_at <= r.first_parent_fill_occurred_at)
+      AND (submit.occurred_at IS NULL OR submit.occurred_at <= r.first_parent_fill_occurred_at)
     ) AS base_opening_precedes_fills
   FROM parent_roots_limited AS r
   CROSS JOIN scope AS s
   CROSS JOIN root_bounds AS rb
+  LEFT JOIN public.mutation_events AS submit
+    ON submit.intent_id = r.entry_intent_id
+   AND submit.operation = 'SUBMIT'
+   AND submit.sequence = 1
+   AND submit.event_type = 'SUBMIT_STARTED'
+   AND submit.occurred_at < s.dev_cutoff_at
   WHERE NOT rb.truncated
 ),
--- Primary-key join autonomous_cycle_shadow_decisions ONLY for exact-v44 generation filled entry roots.
+-- Join autonomous_cycle_shadow_decisions ONLY for exact-v44 generation filled entry roots,
+-- detoasting each shadow document once per matched root via LATERAL jsonb_to_record.
 v44_shadow_extract AS MATERIALIZED (
   SELECT
     r.entry_intent_id,
@@ -609,42 +610,42 @@ v44_shadow_extract AS MATERIALIZED (
     d.created_at AS shadow_decision_created_at,
     (
       d.cycle_id IS NOT NULL
-      AND d.document ->> 'schemaVersion' = 'bayn.paper-cycle-decision.v2'
-      AND d.document ->> 'mode' = 'PAPER'
-      AND d.document -> 'dispatchable' = 'true'::jsonb
-      AND d.document ->> 'contentHash' = d.decision_hash
+      AND top."schemaVersion" = 'bayn.paper-cycle-decision.v2'
+      AND top."mode" = 'PAPER'
+      AND top."dispatchable" = 'true'::jsonb
+      AND top."contentHash" = d.decision_hash
     ) AS shadow_envelope_ok,
     (
       d.cycle_id IS NOT NULL
-      AND d.document #>> '{bindings,accountId}' = r.account_id
-      AND d.document #>> '{bindings,cycleId}' = r.cycle_id
-      AND d.document #>> '{bindings,strategyName}' = s.expected_strategy_name
-      AND d.document #>> '{bindings,strategyProtocolHash}' = s.expected_protocol_hash
-      AND d.document #>> '{bindings,strategyDecisionHash}' = r.intent_decision_hash
-      AND d.document #>> '{bindings,policyHash}' = r.intent_policy_hash
-      AND d.document #>> '{bindings,authorityGenerationHash}' = r.authority_generation_hash
+      AND b."accountId" = r.account_id
+      AND b."cycleId" = r.cycle_id
+      AND b."strategyName" = s.expected_strategy_name
+      AND b."strategyProtocolHash" = s.expected_protocol_hash
+      AND b."strategyDecisionHash" = r.intent_decision_hash
+      AND b."policyHash" = r.intent_policy_hash
+      AND b."authorityGenerationHash" = r.authority_generation_hash
     ) AS shadow_bindings_ok,
     COALESCE(target_binding.matched_intent_ordinals = 1, false) AS shadow_intent_bound_ok,
     (
       d.cycle_id IS NOT NULL
-      AND d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.jev-entry-target.v7'
-      AND d.document #>> '{strategyDecision,strategy}' = s.expected_strategy_name
-      AND d.document #>> '{strategyDecision,sessionDate}' = r.execution_session_date::text
-      AND d.document #>> '{strategyDecision,evidence,observation,schemaVersion}' = 'bayn.jev-observation.v1'
-      AND d.document #>> '{strategyDecision,evidence,observation,cycleId}' = r.cycle_id
-      AND d.document #>> '{strategyDecision,evidence,observation,authorityGenerationHash}' = r.authority_generation_hash
-      AND d.document #>> '{strategyDecision,evidence,observation,portfolio,purpose}' = 'ENTRY'
-      AND d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,accountId}' = r.account_id
-      AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' = s.expected_protocol_schema_version
-      AND d.document #>> '{strategyDecision,evidence,batchPlan,schemaVersion}' = 'bayn.jev-batch-plan.v8'
-      AND d.document #>> '{strategyDecision,evidence,batchPlan,cycleId}' = r.cycle_id
-      AND d.document #>> '{strategyDecision,evidence,batchPlan,authorityGenerationHash}' = r.authority_generation_hash
-      AND d.document #>> '{strategyDecision,evidence,batchPlan,protocolHash}' = s.expected_parameter_hash
-      AND d.document #>> '{strategyDecision,evidence,batchResult,schemaVersion}' = 'bayn.jev-batch-result.v1'
-      AND d.document #>> '{strategyDecision,evidence,batchResult,batchId}' = d.document #>> '{strategyDecision,evidence,batchPlan,batchId}'
-      AND jsonb_typeof(d.document #> '{strategyDecision,selectedSymbols}') = 'array'
-      AND jsonb_array_length(d.document #> '{strategyDecision,selectedSymbols}') = 1
-      AND (d.document #> '{strategyDecision,selectedSymbols}') ? r.symbol
+      AND sd."schemaVersion" = 'bayn.jev-entry-target.v7'
+      AND sd."strategy" = s.expected_strategy_name
+      AND sd."sessionDate" = r.execution_session_date::text
+      AND obs."schemaVersion" = 'bayn.jev-observation.v1'
+      AND obs."cycleId" = r.cycle_id
+      AND obs."authorityGenerationHash" = r.authority_generation_hash
+      AND obs."portfolio" ->> 'purpose' = 'ENTRY'
+      AND obs."portfolio" #>> '{brokerState,account,accountId}' = r.account_id
+      AND obs."protocol" ->> 'schemaVersion' = s.expected_protocol_schema_version
+      AND bp."schemaVersion" = 'bayn.jev-batch-plan.v8'
+      AND bp."cycleId" = r.cycle_id
+      AND bp."authorityGenerationHash" = r.authority_generation_hash
+      AND bp."protocolHash" = s.expected_parameter_hash
+      AND br."schemaVersion" = 'bayn.jev-batch-result.v1'
+      AND br."batchId" = bp."batchId"
+      AND jsonb_typeof(sd."selectedSymbols") = 'array'
+      AND jsonb_array_length(sd."selectedSymbols") = 1
+      AND sd."selectedSymbols" ? r.symbol
     ) AS shadow_v44_strategy_ok,
     clock_extract.observed_at AS decision_observed_at,
     clock_extract.decided_at AS decision_decided_at,
@@ -674,19 +675,85 @@ v44_shadow_extract AS MATERIALIZED (
   LEFT JOIN public.autonomous_cycle_shadow_decisions AS d
     ON d.cycle_id = r.cycle_id
    AND d.decision_hash = r.cycle_decision_hash
+  LEFT JOIN LATERAL jsonb_to_record(d.document) AS top(
+    "schemaVersion" text,
+    "mode" text,
+    "dispatchable" jsonb,
+    "contentHash" text,
+    "bindings" jsonb,
+    "orderedIntentIds" jsonb,
+    "targetPlan" jsonb,
+    "strategyDecision" jsonb
+  ) ON d.cycle_id IS NOT NULL
+  LEFT JOIN LATERAL jsonb_to_record(
+    CASE WHEN jsonb_typeof(top."bindings") = 'object' THEN top."bindings" END
+  ) AS b(
+    "accountId" text,
+    "cycleId" text,
+    "strategyName" text,
+    "strategyProtocolHash" text,
+    "strategyDecisionHash" text,
+    "policyHash" text,
+    "authorityGenerationHash" text
+  ) ON d.cycle_id IS NOT NULL
+  LEFT JOIN LATERAL jsonb_to_record(
+    CASE WHEN jsonb_typeof(top."strategyDecision") = 'object' THEN top."strategyDecision" END
+  ) AS sd(
+    "schemaVersion" text,
+    "strategy" text,
+    "sessionDate" text,
+    "observedAt" text,
+    "decidedAt" text,
+    "selectedSymbols" jsonb,
+    "exitPolicy" jsonb,
+    "evidence" jsonb
+  ) ON d.cycle_id IS NOT NULL
+  LEFT JOIN LATERAL jsonb_to_record(
+    CASE WHEN jsonb_typeof(sd."evidence") = 'object' THEN sd."evidence" END
+  ) AS ev(
+    "observation" jsonb,
+    "batchPlan" jsonb,
+    "batchResult" jsonb
+  ) ON d.cycle_id IS NOT NULL
+  LEFT JOIN LATERAL jsonb_to_record(
+    CASE WHEN jsonb_typeof(ev."observation") = 'object' THEN ev."observation" END
+  ) AS obs(
+    "schemaVersion" text,
+    "cycleId" text,
+    "authorityGenerationHash" text,
+    "portfolio" jsonb,
+    "protocol" jsonb
+  ) ON d.cycle_id IS NOT NULL
+  LEFT JOIN LATERAL jsonb_to_record(
+    CASE WHEN jsonb_typeof(ev."batchPlan") = 'object' THEN ev."batchPlan" END
+  ) AS bp(
+    "schemaVersion" text,
+    "cycleId" text,
+    "authorityGenerationHash" text,
+    "protocolHash" text,
+    "batchId" text,
+    "candidates" jsonb
+  ) ON d.cycle_id IS NOT NULL
+  LEFT JOIN LATERAL jsonb_to_record(
+    CASE WHEN jsonb_typeof(ev."batchResult") = 'object' THEN ev."batchResult" END
+  ) AS br(
+    "schemaVersion" text,
+    "batchId" text,
+    "candidates" jsonb
+  ) ON d.cycle_id IS NOT NULL
   LEFT JOIN LATERAL (
     SELECT count(*)::integer AS matched_intent_ordinals
     FROM jsonb_array_elements_text(
       CASE
-        WHEN jsonb_typeof(d.document -> 'orderedIntentIds') = 'array'
-          THEN d.document -> 'orderedIntentIds'
+        WHEN jsonb_typeof(top."orderedIntentIds") = 'array'
+          THEN top."orderedIntentIds"
         ELSE '[]'::jsonb
       END
     ) WITH ORDINALITY AS ord(intent_id, pos)
     JOIN jsonb_array_elements(
       CASE
-        WHEN jsonb_typeof(d.document #> '{targetPlan,intentTargets}') = 'array'
-          THEN d.document #> '{targetPlan,intentTargets}'
+        WHEN jsonb_typeof(top."targetPlan" -> 'intentTargets') = 'array'
+          THEN top."targetPlan" -> 'intentTargets'
         ELSE '[]'::jsonb
       END
     ) WITH ORDINALITY AS tgt(target, pos)
@@ -703,12 +770,12 @@ v44_shadow_extract AS MATERIALIZED (
   LEFT JOIN LATERAL (
     SELECT
       CASE
-        WHEN d.document #>> '{strategyDecision,observedAt}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-          THEN (d.document #>> '{strategyDecision,observedAt}')::timestamptz
+        WHEN sd."observedAt" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+          THEN (sd."observedAt")::timestamptz
       END AS observed_at,
       CASE
-        WHEN d.document #>> '{strategyDecision,decidedAt}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-          THEN (d.document #>> '{strategyDecision,decidedAt}')::timestamptz
+        WHEN sd."decidedAt" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+          THEN (sd."decidedAt")::timestamptz
       END AS decided_at
   ) AS clock_extract ON d.cycle_id IS NOT NULL
   LEFT JOIN LATERAL (
@@ -777,7 +844,7 @@ v44_shadow_extract AS MATERIALIZED (
         )
       ) AS exit_plan_and_protection_ok
     FROM (
-      SELECT d.document #> ARRAY['strategyDecision', 'exitPolicy', 'plans', r.symbol] AS plan
+      SELECT sd."exitPolicy" #> ARRAY['plans', r.symbol] AS plan
     ) AS p
   ) AS plan_extract ON d.cycle_id IS NOT NULL
   LEFT JOIN LATERAL (
@@ -816,8 +883,7 @@ v44_shadow_extract AS MATERIALIZED (
             SELECT count(*)
             FROM jsonb_array_elements(
               CASE
-                WHEN jsonb_typeof(d.document #> '{strategyDecision,evidence,batchPlan,candidates}') = 'array'
-                  THEN d.document #> '{strategyDecision,evidence,batchPlan,candidates}'
+                WHEN jsonb_typeof(bp."candidates") = 'array' THEN bp."candidates"
                 ELSE '[]'::jsonb
               END
             ) AS pc(plan_cand)
@@ -859,8 +925,7 @@ v44_shadow_extract AS MATERIALIZED (
         END AS obstruction_noul
       FROM jsonb_array_elements(
         CASE
-          WHEN jsonb_typeof(d.document #> '{strategyDecision,evidence,batchResult,candidates}') = 'array'
-            THEN d.document #> '{strategyDecision,evidence,batchResult,candidates}'
+          WHEN jsonb_typeof(br."candidates") = 'array' THEN br."candidates"
           ELSE '[]'::jsonb
         END
       ) AS bc(cand)
@@ -946,18 +1011,20 @@ closing_fills_attributed AS MATERIALIZED (
                 EXISTS (
                   SELECT 1
                   FROM public.autonomous_cycle_paper_closures AS cl
+                  CROSS JOIN LATERAL jsonb_to_record(cl.document) AS cd("entryDecisionHash" text, "document" jsonb)
                   WHERE cl.cycle_id = r.cycle_id
-                    AND cl.document ->> 'entryDecisionHash' = r.cycle_decision_hash
-                    AND jsonb_typeof(cl.document #> '{document,orderedIntentIds}') = 'array'
-                    AND (cl.document #> '{document,orderedIntentIds}') ? ci.intent_id
+                    AND cd."entryDecisionHash" = r.cycle_decision_hash
+                    AND jsonb_typeof(cd."document" -> 'orderedIntentIds') = 'array'
+                    AND (cd."document" -> 'orderedIntentIds') ? ci.intent_id
                 )
                 OR EXISTS (
                   SELECT 1
                   FROM public.autonomous_cycle_paper_close_replans AS cr
+                  CROSS JOIN LATERAL jsonb_to_record(cr.document) AS cd("entryDecisionHash" text, "document" jsonb)
                   WHERE cr.cycle_id = r.cycle_id
-                    AND cr.document ->> 'entryDecisionHash' = r.cycle_decision_hash
-                    AND jsonb_typeof(cr.document #> '{document,orderedIntentIds}') = 'array'
-                    AND (cr.document #> '{document,orderedIntentIds}') ? ci.intent_id
+                    AND cd."entryDecisionHash" = r.cycle_decision_hash
+                    AND jsonb_typeof(cd."document" -> 'orderedIntentIds') = 'array'
+                    AND (cd."document" -> 'orderedIntentIds') ? ci.intent_id
                 )
               ) THEN 'APPLICATION_EXIT'
               ELSE 'UNBOUND_PROTECTION_EXIT'
@@ -1082,7 +1149,7 @@ session_cash_fees AS MATERIALIZED (
     sum(f.net_amount_micros) FILTER (WHERE f.posted_at IS NOT NULL AND f.posted_at < s.dev_cutoff_at) AS posted_cash_fee_signed_micros
   FROM params AS p
   LEFT JOIN scope AS s ON true
-  LEFT JOIN public.broker_fee_accounting_evidence AS f
+  LEFT JOIN public.broker_fee_accounting AS f
     ON s.account_id IS NOT NULL
    AND f.account_id = :'account_id'::text
    AND f.fee_date = :'session_date'::date

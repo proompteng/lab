@@ -59,6 +59,8 @@ test('extracts one parameterized read-only SQL query from calibration-inventory.
   expect(parameterized).toContain("TIMESTAMPTZ '2026-12-07T00:00:00Z'")
   expect(parameterized).not.toMatch(/:'[A-Za-z0-9_]+'/)
   expect(parameterized).not.toMatch(/\b(INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE)\b/i)
+  // Guard against repeated TOAST decompression of multi-MB autonomous_cycle_shadow_decisions.document blobs.
+  expect(parameterized.match(/\bd\.document\b/g)).toHaveLength(1)
 
   expect(Result.isFailure(extractParameterizedCalibrationInventorySql('SELECT 1'))).toBe(true)
   expect(

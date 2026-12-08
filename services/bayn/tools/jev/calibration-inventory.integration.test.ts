@@ -690,7 +690,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 expect(referenced.map((row) => row.relation).filter((rel) => !allowlist.has(rel))).toEqual([])
                 expect(referenced.map((row) => row.relation)).toContain('public.autonomous_cycles')
                 expect(referenced.map((row) => row.relation)).toContain('public.autonomous_cycle_shadow_decisions')
-                expect(referenced.map((row) => row.relation)).toContain('public.broker_fee_accounting_evidence')
+                expect(referenced.map((row) => row.relation)).toContain('public.broker_fee_accounting')
 
                 const emptyRows = yield* sql.unsafe<Readonly<{ inventory: unknown }>>(query, [
                   'fixture-empty-account',
@@ -1535,9 +1535,11 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 }
                 const cycleScan = nodes.find((node) => node['Relation Name'] === 'autonomous_cycles')
                 const shadowScan = nodes.find((node) => node['Relation Name'] === 'autonomous_cycle_shadow_decisions')
+                const mutationScan = nodes.find((node) => node['Relation Name'] === 'mutation_events')
                 const shadowIndex = shadowScan?.['Index Name']
                 const shadowCond = shadowScan?.['Index Cond']
                 expect(cycleScan?.['Index Name']).toBe('autonomous_cycles_inference_expense_scope')
+                expect(mutationScan?.['Index Name']).toBe('mutation_events_one_start')
                 expect(typeof shadowIndex).toBe('string')
                 expect([
                   'autonomous_cycle_shadow_decisions_pkey',
