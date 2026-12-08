@@ -34,6 +34,8 @@ class BarRecoveryTest {
     revision: BarRevision = acknowledged,
   ) = DeliveredBar(BarIdentity(bar.symbol, Instant.parse(bar.timestamp)), BarMarketPayload.from(bar), revision)
 
+  private fun BarRecovery.acknowledge(bar: AlpacaBar) = recordDelivered(delivered(bar))
+
   @Test
   fun `skips acknowledged websocket bars and never fills absent or unfinished minutes`() =
     runBlocking {
@@ -56,12 +58,12 @@ class BarRecoveryTest {
       val recovery = BarRecovery(Duration.ofHours(120))
       recovery.reconcile(now, setOf("SPY"), { emptyList() }) { error("invented bar") }
       val later = now.plusSeconds(3600)
-      val hourly = recovery.reconcile(later, setOf("SPY"), { listOf(closing) }) { acknowledged }
+      val hourly = recovery.reconcile(later, setOf("SPY"), { listOf(closing) }) { recovery.acknowledge(it) }
       assertEquals(Instant.parse("2026-09-13T21:01:00Z"), hourly.window.start)
       assertEquals(1, hourly.published)
       val newSymbol =
         recovery.reconcile(later.plusSeconds(60), setOf("SPY", "AMZN"), { listOf(closing, closing.copy(symbol = "AMZN")) }) {
-          acknowledged
+          recovery.acknowledge(it)
         }
       assertEquals(Instant.parse("2026-09-13T21:02:00Z"), newSymbol.window.start)
       assertEquals(1, newSymbol.published)
@@ -76,8 +78,8 @@ class BarRecoveryTest {
       assertFailsWith<IllegalStateException> {
         recovery.reconcile(now, setOf("SPY", "AMZN"), { listOf(closing, failedBar) }) { bar ->
           if (bar.symbol == "SPY") {
+            recovery.acknowledge(bar)
             first.complete(Unit)
-            acknowledged
           } else {
             first.await()
             error("broker acknowledgement failed")
@@ -88,7 +90,7 @@ class BarRecoveryTest {
       val retry =
         recovery.reconcile(now.plusSeconds(60), setOf("SPY", "AMZN"), { listOf(closing, failedBar) }) {
           sent += it.symbol
-          acknowledged
+          recovery.acknowledge(it)
         }
       assertEquals(listOf("AMZN"), sent)
       assertEquals(1, retry.published)
@@ -99,14 +101,14 @@ class BarRecoveryTest {
   fun `does not advance the completed scan when fetch or cancellation fails`() =
     runBlocking {
       val recovery = BarRecovery(Duration.ofHours(12))
-      recovery.reconcile(now, setOf("SPY"), { emptyList() }) { null }
+      recovery.reconcile(now, setOf("SPY"), { emptyList() }) { error("invented bar") }
       assertFailsWith<IllegalStateException> {
-        recovery.reconcile(now.plusSeconds(600), setOf("SPY"), { error("provider failed") }) { null }
+        recovery.reconcile(now.plusSeconds(600), setOf("SPY"), { error("provider failed") }) { error("invented bar") }
       }
       assertFailsWith<CancellationException> {
         recovery.reconcile(now.plusSeconds(660), setOf("SPY"), { listOf(closing) }) { throw CancellationException("stopped") }
       }
-      val retry = recovery.reconcile(now.plusSeconds(720), setOf("SPY"), { listOf(closing) }) { acknowledged }
+      val retry = recovery.reconcile(now.plusSeconds(720), setOf("SPY"), { listOf(closing) }) { recovery.acknowledge(it) }
       assertEquals(Instant.parse("2026-09-18T19:56:00Z"), retry.window.start)
       assertEquals(1, retry.published)
     }
@@ -116,7 +118,7 @@ class BarRecoveryTest {
     runBlocking {
       val recovery = BarRecovery(Duration.ofHours(12))
       val publishing = CompletableDeferred<Unit>()
-      val delivery = CompletableDeferred<BarRevision>()
+      val delivery = CompletableDeferred<Unit>()
       val first =
         async {
           recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) {
@@ -127,7 +129,8 @@ class BarRecoveryTest {
       publishing.await()
       assertFalse(first.isCompleted)
       val second = async { recovery.reconcile(now.plusSeconds(60), setOf("SPY"), { listOf(closing) }) { error("duplicate") } }
-      delivery.complete(acknowledged)
+      recovery.acknowledge(closing)
+      delivery.complete(Unit)
       assertEquals(1, first.await().published)
       assertEquals(0, second.await().published)
     }
@@ -140,7 +143,7 @@ class BarRecoveryTest {
         assertFailsWith<IllegalArgumentException> {
           recovery.reconcile(now, setOf("SPY"), { bars }) { error("invalid bar reached Kafka") }
         }
-        assertEquals(1, recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) { acknowledged }.published)
+        assertEquals(1, recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) { recovery.acknowledge(it) }.published)
       }
     }
 
@@ -153,7 +156,7 @@ class BarRecoveryTest {
         val result =
           recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) {
             sent += it
-            acknowledged
+            recovery.acknowledge(it)
           }
         assertEquals(1, result.published)
       }
@@ -184,7 +187,7 @@ class BarRecoveryTest {
           fetch = { listOf(hole, unchanged, correctedAfter) },
           publish = {
             sent += it
-            acknowledged
+            recovery.acknowledge(it)
           },
         )
       assertEquals(1, seedCalls)
@@ -231,7 +234,7 @@ class BarRecoveryTest {
             fetch = { listOf(variant) },
             publish = {
               published += it
-              acknowledged
+              recovery.acknowledge(it)
             },
           )
         assertEquals(1, result.published)
@@ -292,7 +295,7 @@ class BarRecoveryTest {
       val second =
         recovery.reconcile(nextScan, setOf("SPY"), { listOf(corrected) }) { bar ->
           assertEquals(corrected, bar)
-          BarRevision(nextScan, 0, 8L)
+          recovery.recordDelivered(delivered(bar, BarRevision(nextScan, 0, 8L)))
         }
       assertEquals(1, second.published)
     }
@@ -314,7 +317,7 @@ class BarRecoveryTest {
           fetch = { listOf(closing) },
           publish = {
             sent += it
-            acknowledged
+            recovery.acknowledge(it)
           },
         )
       assertEquals(1, first.published)

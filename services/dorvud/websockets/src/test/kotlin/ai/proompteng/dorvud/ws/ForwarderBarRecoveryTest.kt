@@ -242,6 +242,40 @@ class ForwarderBarRecoveryTest {
     }
 
   @Test
+  fun `a late Kafka acknowledgement survives cancellation of the recovery scan`() =
+    runBlocking {
+      val pending = CompletableDeferred<Callback>()
+      val slowProducer = mockk<KafkaProducer<String, String>>(relaxed = true)
+      every { slowProducer.send(any<ProducerRecord<String, String>>(), any<Callback>()) } answers {
+        pending.complete(secondArg())
+        CompletableFuture<RecordMetadata>()
+      }
+      val client = HttpClient(MockEngine { respond(response(listOf("19:59"))) })
+      val app =
+        ForwarderApp(
+          config,
+          nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() },
+          httpClient = client,
+          barRecoveryConsumerFactory = { emptyBarsConsumer("bars") },
+        )
+      val sequence = SeqTracker()
+      val recovery = launch { app.reconcileBars(slowProducer, sequence, listOf("SPY")) }
+      try {
+        val callback = withTimeout(5_000) { pending.await() }
+        withTimeout(5_000) { recovery.cancelAndJoin() }
+        callback.onCompletion(RecordMetadata(TopicPartition("bars", 0), 1L, 0, 0L, 0, 0), null)
+
+        val repeated = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
+        app.reconcileBars(producer(repeated), sequence, listOf("SPY"))
+        assertTrue(repeated.isEmpty(), "Kafka already acknowledged this bar after the canceled scan")
+      } finally {
+        recovery.cancelAndJoin()
+        app.stop()
+        client.close()
+      }
+    }
+
+  @Test
   fun `canceling bar recovery interrupts blocked Kafka publication and leaves the bar retryable`() =
     runBlocking {
       val entered = CompletableDeferred<Unit>()

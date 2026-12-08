@@ -120,6 +120,7 @@ Every request page uses the same completed-minute cutoff. Each pass has a 60-sec
 Recovery runs on the blocking-I/O dispatcher and interrupts a blocked Kafka enqueue when canceled. Undispatched
 batches retain enqueue order, and a bar is acknowledged only after Kafka confirms publication. A timeout or shutdown
 does not pin the caller's dispatcher or mark an unacknowledged bar as recovered.
+The Kafka callback records confirmations that arrive after a recovery pass is canceled.
 
 On startup and when symbols are added, recovery seeds its latest bar revisions from a bounded read of the retained
 Kafka topic without committing consumer offsets. It skips matching provider bars and publishes gaps and corrections.

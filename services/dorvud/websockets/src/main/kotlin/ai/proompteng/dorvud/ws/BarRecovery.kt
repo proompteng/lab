@@ -126,7 +126,7 @@ internal class BarRecovery(
     symbols: Set<String>,
     fetch: suspend (AlpacaBarsBackfillWindow) -> List<AlpacaBar>,
     seed: suspend (AlpacaBarsBackfillWindow, Set<String>) -> Collection<DeliveredBar> = { _, _ -> emptyList() },
-    publish: suspend (AlpacaBar) -> BarRevision?,
+    publish: suspend (AlpacaBar) -> Unit,
   ): BarRecoveryResult =
     lock.withLock {
       require(symbols.isNotEmpty())
@@ -159,7 +159,7 @@ internal class BarRecovery(
                   if (current != null && (current.payload == payload || current.revision.ingestTs >= now)) {
                     0
                   } else {
-                    publish(bar)?.let { revision -> recordDelivered(DeliveredBar(identity, payload, revision)) }
+                    publish(bar)
                     1
                   }
                 }

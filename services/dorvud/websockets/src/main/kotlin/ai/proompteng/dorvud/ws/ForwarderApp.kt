@@ -1308,7 +1308,7 @@ class ForwarderApp(
       recordLag(envelope, coreMarketDataFeed)
       val delivered = CompletableDeferred<Unit>()
       runInterruptible(Dispatchers.IO) {
-        sendKafka(producer, topic, envelope, onCompletion = { _, error ->
+        sendKafka(producer, topic, envelope, onCompletion = { error ->
           if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
         })
       }
@@ -1365,8 +1365,7 @@ class ForwarderApp(
                 version = 2,
               )
             recordLag(env, coreMarketDataFeed)
-            val ingestedAt = env.ingestTs
-            val delivered = CompletableDeferred<BarRevision?>()
+            val delivered = CompletableDeferred<Unit>()
             // Stay on the recovery dispatcher so undispatched batches preserve send order.
             runInterruptible {
               sendKafka(
@@ -1375,8 +1374,9 @@ class ForwarderApp(
                 env = env,
                 marketDataChannel = "bars",
                 feed = coreMarketDataFeed,
-                onCompletion = { metadata, error ->
-                  if (error == null) delivered.complete(metadata?.barRevision(ingestedAt)) else delivered.completeExceptionally(error)
+                deliveredBarPayload = BarMarketPayload.from(bar),
+                onCompletion = { error ->
+                  if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
                 },
               )
             }
@@ -1729,7 +1729,7 @@ class ForwarderApp(
     feed: MarketDataFeedRuntimeState? = null,
     serializedSequence: Long? = null,
     deliveredBarPayload: BarMarketPayload? = null,
-    onCompletion: ((RecordMetadata?, Exception?) -> Unit)? = null,
+    onCompletion: ((Exception?) -> Unit)? = null,
   ) {
     val delivery = kafkaDeliveryObservation(env, marketDataChannel)
     // Kafka retains callbacks until delivery completes. Capture only the acknowledgement
@@ -1766,14 +1766,14 @@ class ForwarderApp(
           )
           recordKafkaSuccess(feed)
         }
-        onCompletion?.invoke(metadata, exception)
+        onCompletion?.invoke(exception)
       }
     } catch (e: Exception) {
       val elapsed = Duration.ofNanos(System.nanoTime() - start)
       metrics.recordKafkaLatency(elapsed)
       metrics.kafkaSendErrors.increment()
       recordKafkaFailure(e, topic, feed)
-      onCompletion?.invoke(null, e)
+      onCompletion?.invoke(e)
     }
   }
 
