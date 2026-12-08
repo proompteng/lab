@@ -34,7 +34,7 @@ import { ExecutionStoreLive } from '../db/execution-store'
 import { PersistedCapitalGrantStoreLive } from '../db/persisted-capital-grant'
 import { BlockedCycleIntentStoreLive } from '../execution/intents/blocked-cycle-postgres'
 import { IntentStoreLive } from '../execution/intents/postgres'
-import { MutationStoreLive } from '../execution/mutations/program'
+import { NativeMutationStoreLive } from '../execution/mutations/program'
 import { WriterFenceLive } from '../execution/writer-fence'
 import { JournalLive } from '../ledger'
 import { IntradayMarketData } from '../market-data/intraday/model'
@@ -191,13 +191,18 @@ export const AutonomousRuntimeResourcesLive = (
   plan: ApplicationPlan,
   inferenceContext: Context.Context<JevRuntimeServices>,
 ) => {
+  const executionBuild = {
+    sourceRevision: plan.config.build.sourceRevision,
+    imageRepository: plan.config.build.imageRepository,
+    imageDigest: plan.config.build.imageDigest,
+  }
   const executionPersistence = Layer.mergeAll(
     CandidateObservationStoreLive,
     JevPositionStoreLive,
     ExecutionStoreLive(plan.config),
     BlockedCycleIntentStoreLive,
     IntentStoreLive,
-    MutationStoreLive,
+    NativeMutationStoreLive(executionBuild),
     PersistedCapitalGrantStoreLive,
     ExecutionCycleClosureStorePostgresLive,
     ExecutionControllerStatusStoreLive,
@@ -219,11 +224,7 @@ export const AutonomousRuntimeResourcesLive = (
     BrokerSessionResourceLive(plan.config),
     executionPersistence,
     trailingBaseline,
-    NativeAlphaBaselinePreparationLive({
-      sourceRevision: plan.config.build.sourceRevision,
-      imageRepository: plan.config.build.imageRepository,
-      imageDigest: plan.config.build.imageDigest,
-    }).pipe(Layer.provide(trailingBaseline)),
+    NativeAlphaBaselinePreparationLive(executionBuild).pipe(Layer.provide(trailingBaseline)),
     WriterFencedCycleStoreLive.pipe(Layer.provide(executionPersistence)),
   ).pipe(
     Layer.provideMerge(ValkeyCacheLive),

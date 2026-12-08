@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect'
 
+import { ExecutionBuildSchema } from '../../build'
 import { MutationOperation, MutationRoutingSchema } from '../../broker/alpaca-mutations/model'
 import { Authority, IntentState, KillState, OrderSide, TerminalOutcome } from '../contracts'
 import { legacyMutationEventSchemaVersion } from '../legacy-wire'
@@ -43,6 +44,7 @@ const StoredEventRows = Schema.Array(
     response_content_hash: Schema.NullOr(Sha256),
     routing: Schema.NullOr(MutationRoutingSchema),
     denial_reason: Schema.optionalKey(Schema.NullOr(SubmissionDenialReasonSchema)),
+    execution_build: Schema.optionalKey(Schema.NullOr(ExecutionBuildSchema)),
     occurred_at: UtcInstant,
   }),
 )
@@ -130,6 +132,7 @@ const toEvent = (row: (typeof StoredEventRows.Type)[number]): MutationEvent => (
   ...(row.response_content_hash === null ? {} : { responseContentHash: row.response_content_hash }),
   ...(row.routing === null ? {} : { routing: row.routing }),
   ...(row.denial_reason == null ? {} : { denialReason: row.denial_reason }),
+  ...(row.execution_build == null ? {} : { executionBuild: row.execution_build }),
   occurredAt: row.occurred_at,
 })
 

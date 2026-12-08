@@ -4,6 +4,7 @@ import type { SqlError } from 'effect/sql/SqlError'
 
 import { MutationOperation, type PartialMutationEvidence } from '../../../broker/alpaca-mutations/model'
 import type { Order } from '../../../broker/alpaca/model'
+import type { ExecutionBuild } from '../../../build'
 import {
   decideCancelFirst,
   decideMutationOutcome,
@@ -45,6 +46,7 @@ export const makeMutationOutcomePostgres = (
   sql: PgClient.PgClient,
   fence: WriterFenceService,
   events: MutationEventPostgres,
+  executionBuild?: ExecutionBuild,
 ): MutationOutcomePostgres => {
   const readOutcomeIntentSnapshot = (operation: OutcomeStoreOperation, intentId: string) =>
     sql<{ state: string; terminal_outcome: string | null }>`
@@ -123,6 +125,7 @@ export const makeMutationOutcomePostgres = (
           ...(evidence === undefined ? {} : { evidence }),
           ...(brokerOrderId === undefined ? {} : { brokerOrderId }),
           ...(denialReason === undefined ? {} : { denialReason }),
+          ...(executionBuild === undefined ? {} : { executionBuild }),
         }),
         (input) => ({ definition, input }),
       ),

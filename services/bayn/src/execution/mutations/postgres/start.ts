@@ -3,6 +3,7 @@ import { Effect, Option, Result } from 'effect'
 import type { SqlError } from 'effect/sql/SqlError'
 
 import { MutationOperation } from '../../../broker/alpaca-mutations/model'
+import type { ExecutionBuild } from '../../../build'
 import {
   decideMutationAuthority,
   decideMutationContainment,
@@ -58,6 +59,7 @@ export const makeMutationStartPostgres = (
   sql: PgClient.PgClient,
   fence: WriterFenceService,
   events: MutationEventPostgres,
+  executionBuild?: ExecutionBuild,
 ): MutationStartPostgres => {
   // All events for a mutation belong to one intent. Discard terminal intents before ranking
   // their history, but apply the outcome predicate only to the newest event of each mutation.
@@ -320,6 +322,7 @@ export const makeMutationStartPostgres = (
         ...(closeOnly === true ? { closeOnly: true as const } : {}),
         ...(expiredEntryCancellation === undefined ? {} : { expiredEntryCancellation }),
         ...(protectionClose === undefined ? {} : { protectionProofId: protectionClose.proofId }),
+        ...(executionBuild === undefined ? {} : { executionBuild }),
       }),
     ).pipe(
       Effect.flatMap((input) =>

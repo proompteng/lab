@@ -89,7 +89,7 @@ postgresTest(
             schema_version text, event_id text, mutation_id text, intent_id text, sequence bigint, operation text,
             event_type text, request_hash text, consistency_delay_ms integer, broker_order_id text,
             request_id text, response_status integer, response_content_hash text, routing jsonb, denial_reason text,
-            occurred_at timestamptz
+            execution_build jsonb, occurred_at timestamptz
           )`
           yield* sql`CREATE TABLE accounting_transactions (
             schema_version text, transaction_id text, broker_event_id text, intent_id text, account_id text,

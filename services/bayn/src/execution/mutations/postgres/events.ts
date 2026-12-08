@@ -42,6 +42,7 @@ const selectLatest = (sql: PgClient.PgClient, intentId: string, operation: Mutat
     response_content_hash,
     routing,
     denial_reason,
+    execution_build,
     to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS occurred_at
   FROM mutation_events
   WHERE intent_id = ${intentId} AND operation = ${operation}
@@ -141,6 +142,7 @@ export const makeMutationEventPostgres = (sql: PgClient.PgClient): MutationEvent
         response_content_hash,
         routing,
         denial_reason,
+        execution_build,
         occurred_at
       )
       SELECT
@@ -160,6 +162,7 @@ export const makeMutationEventPostgres = (sql: PgClient.PgClient): MutationEvent
         ${event.responseContentHash ?? null},
         ${event.routing === undefined ? null : sql.json(event.routing)},
         ${event.denialReason ?? null},
+        ${event.executionBuild === undefined ? null : sql.json(event.executionBuild)},
         ${event.occurredAt}
       WHERE ${!requireCurrentRisk}
         OR EXISTS (

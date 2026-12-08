@@ -6,6 +6,7 @@ import {
   type MutationEvidence,
   type PartialMutationEvidence,
 } from '../../broker/alpaca-mutations/model'
+import type { ExecutionBuild } from '../../build'
 import { canonicalHashV1Result } from '../../hash'
 import { Authority, IntentState, KillState, OrderSide, TerminalOutcome } from '../contracts'
 import { nextIntentState, type IntentEvent } from '../intents/lifecycle'
@@ -74,6 +75,7 @@ const eventIdentity = (event: Omit<MutationEvent, 'eventId'>) => ({
   ...(event.responseContentHash === undefined ? {} : { responseContentHash: event.responseContentHash }),
   ...(event.routing === undefined ? {} : { routing: event.routing }),
   ...(event.denialReason === undefined ? {} : { denialReason: event.denialReason }),
+  ...(event.executionBuild === undefined ? {} : { executionBuild: event.executionBuild }),
   occurredAt: event.occurredAt,
 })
 
@@ -525,6 +527,7 @@ export const decideMutationStart = (
       requestHash: input.requestHash,
       consistencyDelayMs: input.consistencyDelayMs,
       ...(input.brokerOrderId === undefined ? {} : { brokerOrderId: input.brokerOrderId }),
+      ...(input.executionBuild === undefined ? {} : { executionBuild: input.executionBuild }),
       occurredAt: input.occurredAt,
     }),
     (event): MutationStartDecision => ({
@@ -806,6 +809,7 @@ export const decideMutationOutcome = (
     ...(input.evidence?.contentHash === undefined ? {} : { responseContentHash: input.evidence.contentHash }),
     ...(input.routing === undefined ? {} : { routing: input.routing }),
     ...(input.denialReason === undefined ? {} : { denialReason: input.denialReason }),
+    ...(input.executionBuild === undefined ? {} : { executionBuild: input.executionBuild }),
     occurredAt: input.occurredAt,
   })
   if (Result.isFailure(eventResult)) return Result.fail(eventResult.failure)
@@ -931,6 +935,7 @@ export const decodeOutcomeInput = (
     readonly brokerOrderId?: string
     readonly evidence?: PartialMutationEvidence
     readonly denialReason?: SubmissionDenialReason
+    readonly executionBuild?: ExecutionBuild
   },
 ): Result.Result<MutationOutcomeInput, MutationStoreError> => {
   const evidence = decideMutationEvidence(input.evidence)
@@ -943,6 +948,7 @@ export const decodeOutcomeInput = (
       ...(evidence._tag === 'RetainCompleteEvidence' ? { evidence: evidence.evidence } : {}),
       ...(input.evidence?.routing === undefined ? {} : { routing: input.evidence.routing }),
       ...(input.denialReason === undefined ? {} : { denialReason: input.denialReason }),
+      ...(input.executionBuild === undefined ? {} : { executionBuild: input.executionBuild }),
     }),
     (cause) => storeError({ operation: storeOperation, failure: 'decode', message: 'invalid mutation outcome', cause }),
   )

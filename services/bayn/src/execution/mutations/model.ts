@@ -7,6 +7,7 @@ import {
   type MutationEvidence,
   type PartialMutationEvidence,
 } from '../../broker/alpaca-mutations/model'
+import { ExecutionBuildSchema } from '../../build'
 import type { CanonicalHashFailure } from '../../hash'
 import type { Order } from '../../broker/alpaca/model'
 import { Authority, IntentState, KillState, OrderSide, TerminalOutcome } from '../contracts'
@@ -55,6 +56,7 @@ export const MutationEventSchema = Schema.Struct({
   responseContentHash: Schema.optionalKey(Sha256),
   routing: Schema.optionalKey(MutationRoutingSchema),
   denialReason: Schema.optionalKey(SubmissionDenialReasonSchema),
+  executionBuild: Schema.optionalKey(ExecutionBuildSchema),
   occurredAt: UtcInstant,
 })
 export type MutationEvent = typeof MutationEventSchema.Type
@@ -98,6 +100,7 @@ export const StartInputSchema = Schema.Struct({
   closeOnly: Schema.optionalKey(Schema.Literal(true)),
   protectionProofId: Schema.optionalKey(Sha256),
   expiredEntryCancellation: Schema.optionalKey(ExpiredEntryCancellationAdmissionSchema),
+  executionBuild: Schema.optionalKey(ExecutionBuildSchema),
 })
 export const OutcomeInputSchema = Schema.Struct({
   intentId: Sha256,
@@ -107,6 +110,7 @@ export const OutcomeInputSchema = Schema.Struct({
   evidence: Schema.optionalKey(MutationEvidenceSchema),
   routing: Schema.optionalKey(MutationRoutingSchema),
   denialReason: Schema.optionalKey(SubmissionDenialReasonSchema),
+  executionBuild: Schema.optionalKey(ExecutionBuildSchema),
 })
 
 export type MutationCanonicalizationFact =

@@ -26,6 +26,7 @@ const files = [
   'src/db/jev-trade-plan-migration.integration.test.ts',
   'src/db/jev-entry-limits-migration.integration.test.ts',
   'src/execution/writer-fence.integration.test.ts',
+  'src/execution/mutations/execution-build.integration.test.ts',
   'src/execution/mutations/expired-entry-cancellation.integration.test.ts',
   'src/db/postgres-backend-tracing.integration.test.ts',
   'src/db/snapshot-rows.integration.test.ts',
