@@ -374,6 +374,13 @@ describeNativeJevPostgres((postgres) => {
           const sql = yield* PgClient.PgClient
           const mutations = yield* MutationStore
           const originalClock = '2026-12-07T14:50:09.362Z'
+          // Recovery marks an interrupted submit unknown before looking up its broker outcome.
+          const interrupted = yield* mutations.submitUnknown(
+            seeded.intentId,
+            seeded.requestHash,
+            '2026-12-07T14:50:09.361Z',
+          )
+          expect(interrupted.eventType).toBe(MutationEventType.SubmitUnknown)
           const order = acceptedOrder(seeded, originalClock)
           const evidence = acceptedEvidence('2026-12-07T14:50:09.363Z')
           const before = yield* sql`SELECT
