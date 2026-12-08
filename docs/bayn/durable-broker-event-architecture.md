@@ -149,6 +149,19 @@ before the session proof, or any later invalid, unsupported, unbound or conflict
 session's fast lane; all subsequent updates in that session take canonical reconciliation. A new gap-free
 `SessionReady` session can re-enter the fast path only after its own boundary is financially reconciled.
 
+An accepted submit response retains its versioned root order and verified nested protection children in the same
+writer-fenced transaction as `SUBMIT_ACCEPTED`. Exact lookup-only recovery retains the same evidence with
+`RECOVERY_FOUND`. The response group must match the retained immutable intent, and parent-first ingestion reuses
+the existing provider-version, conflict and idempotency checks. The order events preserve the response observation
+clock; mutation evidence preserves the later completion clock. A response missing any actual provider `updated_at`
+keeps its acknowledgement durable and leaves the group to canonical reconciliation. A zero-fill cancellation of a
+mismatched recovered order still records its terminal mutation without binding that order to the intended trade.
+Neither path invents fills, posts money, nor advances the financial-reconciliation boundary.
+
+Retained operational incident evidence:
+`s3://bayn-research-captures-b7849792-71db-4b29-99b6-6b8c76dda60a/captures/v1/operational-audit/2026-12-07/profitability/5e480f37e6e6232c2f12427157cd3a2fdc9578ea09b20782187cb726f7217a44.json`
+(SHA-256 `5e480f37e6e6232c2f12427157cd3a2fdc9578ea09b20782187cb726f7217a44`).
+
 Alpaca can emit zero-fill `held` or `accepted` observations for a protective child before the submit response or
 canonical capture establishes its parent. When canonical `orders` already prove the exact account, broker order,
 client order, inherited intent, root parent and immutable protection terms, the stream reuses that canonical

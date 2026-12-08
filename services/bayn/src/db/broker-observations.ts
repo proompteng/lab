@@ -918,8 +918,8 @@ export const makeBrokerObservationStore = (
     )
   const readProtectionOrder = (brokerOrderId: string, clientOrderId: string) =>
     run(
-      // Canonical nested protection normalization is the only first writer of this association. Stream updates
-      // can reuse that exact identity, never create one. This proves identity, while the independent session
+      // Verified nested submit/lookup responses and canonical reconciliation establish this association. Stream
+      // updates can reuse that exact identity, never create one. This proves identity, while the independent session
       // financial fence and complete-history reconciliation continue to govern readiness and money.
       sql`SELECT jsonb_strip_nulls(jsonb_build_object(
         'schemaVersion', child.schema_version, 'accountId', child.account_id,

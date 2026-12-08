@@ -1,21 +1,32 @@
 import { expect, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
 import type { ObjectContext, RunOptions } from '@restatedev/restate-sdk'
-import { Effect, Layer, Redacted, Result } from 'effect'
+import { Effect, Layer, Option, Redacted, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import type { ApplicationPlan } from '../app'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
+import { OrderResponseSchema, type Order as BrokerOrder } from '../broker/alpaca/model'
+import { normalizeOrderResult } from '../broker/alpaca/normalizers'
+import { MutationOperation, type MutationEvidence } from '../broker/alpaca-mutations/model'
+import { orderObservation } from '../broker/observations'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import type { BrokerNotification } from '../broker/notifications'
 import { BrokerStreamReconciliationReason } from '../broker/trade-update-projection'
 import { acquireBrokerObservationRuntime } from '../composition/broker-observation-runtime'
+import { encodeOrder } from '../execution/coordinator-decisions'
+import { IntentStore } from '../execution/intents/domain'
+import { makeEventResult, mutationIdResult } from '../execution/mutations/decisions'
+import { MutationEventType, MutationStore } from '../execution/mutations/model'
+import { makeMutationEventPostgres } from '../execution/mutations/postgres/events'
+import { WriterFence } from '../execution/writer-fence'
 import { sha256 } from '../hash'
 import { makeBaynBrokerSourceProjector } from '../restate/restate-broker-observations'
 import { valkeyFixture } from '../testing/valkey-fixture'
 import { utcInstantFromEpochMillis } from '../time'
 import { ValkeyCache } from '../valkey-cache'
 import { BrokerObservationClaimStatus, makeBrokerObservationStore } from './broker-observations'
+import { makeBrokerEventInterpreter } from './execution-store/broker-events'
 import {
   atObservation,
   describeNativeJevPostgres,
@@ -71,6 +82,128 @@ const seedProtectionIntent = Effect.gen(function* () {
       FROM intents WHERE intent_id = ${intentId} AND account_id = ${replayAccountId}`
   if (intent === undefined) throw new Error('Expected retained immutable protection terms')
   return { intentId, intent }
+})
+
+const seedStartedProtectionIntent = Effect.gen(function* () {
+  const seeded = yield* seedProtectionIntent
+  const sql = yield* PgClient.PgClient
+  const planned = yield* (yield* IntentStore).read(seeded.intentId)
+  if (Option.isNone(planned)) throw new Error('Expected the retained protected intent')
+  const { intent } = planned.value
+  const { requestHash } = Result.getOrThrow(encodeOrder(MutationOperation.Submit, intent))
+  const startedAt = '2026-12-07T14:50:08.098Z'
+  const riskId = sha256('accepted-order-identity-risk')
+  // Model an already admitted submission with the actual migrated state/risk constraints intact.
+  // The test begins after admission and exercises only response persistence and stream projection.
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${startedAt} WHERE account_id = ${replayAccountId}`
+      yield* sql`INSERT INTO risk_decisions (
+        decision_id,schema_version,input_hash,intent_id,policy_hash,outcome,reason_codes,decided_at,expires_at
+      ) VALUES (${riskId},'bayn.paper-risk-decision.v1',${sha256('accepted-order-risk-input')},${seeded.intentId},
+        ${intent.policyHash},'APPROVED','{}','2026-12-07T14:50:08.000Z','2026-12-07T14:51:08.000Z')`
+      yield* sql`UPDATE intents SET state='APPROVED',risk_decision_id=${riskId},state_version=state_version+1,
+        updated_at='2026-12-07T14:50:08.001Z' WHERE intent_id=${seeded.intentId}`
+      yield* sql`UPDATE intents SET state='IO_STARTED',state_version=state_version+1,updated_at=${startedAt}
+        WHERE intent_id=${seeded.intentId}`
+      yield* makeMutationEventPostgres(sql).appendEvent(
+        'begin-submit',
+        Result.getOrThrow(
+          makeEventResult('begin-submit', {
+            mutationId: Result.getOrThrow(mutationIdResult(seeded.intentId, MutationOperation.Submit)),
+            intentId: seeded.intentId,
+            sequence: 1,
+            operation: MutationOperation.Submit,
+            eventType: MutationEventType.SubmitStarted,
+            requestHash,
+            consistencyDelayMs: 1_000,
+            occurredAt: startedAt,
+          }),
+        ),
+      )
+    }),
+  )
+  return { ...seeded, requestHash }
+})
+
+const acceptedOrder = (
+  seeded: Effect.Success<typeof seedProtectionIntent>,
+  observedAt = '2026-12-07T14:50:08.362Z',
+): BrokerOrder => {
+  const base = {
+    created_at: '2026-12-07T14:50:08.328013431Z',
+    updated_at: '2026-12-07T14:50:08.328667362Z',
+    submitted_at: '2026-12-07T14:50:08.328013431Z',
+    filled_at: null,
+    expired_at: null,
+    canceled_at: null,
+    failed_at: null,
+    replaced_at: null,
+    replaced_by: null,
+    replaces: null,
+    asset_id: assetId,
+    symbol: 'AAPL',
+    asset_class: 'us_equity',
+    notional: null,
+    qty: formatScaledDecimal(seeded.intent.quantity_atoms, 9),
+    filled_qty: '0',
+    filled_avg_price: null,
+    order_class: 'bracket',
+    time_in_force: 'day',
+    extended_hours: false,
+    legs: null,
+    trail_percent: null,
+    trail_price: null,
+    hwm: null,
+  }
+  return Result.getOrThrow(
+    normalizeOrderResult(
+      Schema.decodeUnknownSync(OrderResponseSchema)({
+        ...base,
+        id: parentId,
+        client_order_id: seeded.intent.client_order_id,
+        side: 'buy',
+        type: 'limit',
+        order_type: 'limit',
+        limit_price: formatScaledDecimal(seeded.intent.limit_price_micros, 6),
+        stop_price: null,
+        status: 'accepted',
+        legs: [
+          {
+            ...base,
+            id: takeProfitChildId,
+            client_order_id: takeProfitClientId,
+            side: 'sell',
+            type: 'limit',
+            order_type: 'limit',
+            limit_price: formatScaledDecimal(seeded.intent.protection.profitLimitPriceMicros, 6),
+            stop_price: null,
+            status: 'held',
+          },
+          {
+            ...base,
+            id: childId,
+            client_order_id: childClientId,
+            side: 'sell',
+            type: 'stop_limit',
+            order_type: 'stop_limit',
+            limit_price: formatScaledDecimal(seeded.intent.protection.stopLimitPriceMicros, 6),
+            stop_price: formatScaledDecimal(seeded.intent.protection.stopPriceMicros, 6),
+            status: 'held',
+          },
+        ],
+      }),
+      replayAccountId,
+      observedAt,
+    ),
+  )
+}
+
+const acceptedEvidence = (observedAt = '2026-12-07T14:50:08.362Z'): MutationEvidence => ({
+  requestId: 'accepted-protected-parent',
+  status: 200,
+  contentHash: sha256('accepted-protected-parent-response'),
+  observedAt,
 })
 
 const retainProtectionIdentity = (
@@ -176,6 +309,148 @@ const seedProtectionIdentity = (observedAt: string, conflict?: ProtectionIdentit
   Effect.flatMap(seedProtectionIntent, (binding) => retainProtectionIdentity(binding, observedAt, conflict))
 
 describeNativeJevPostgres((postgres) => {
+  test.each(['mismatched-child', 'conflicting-child-version'] as const)(
+    'rolls back accepted state and every newly retained order when %s prevents exact identity retention',
+    async (failure) =>
+      postgres.runtime.runPromise(
+        atObservation(
+          Effect.gen(function* () {
+            const seeded = yield* seedStartedProtectionIntent
+            const sql = yield* PgClient.PgClient
+            const mutations = yield* MutationStore
+            const accepted = acceptedOrder(seeded)
+            const stop = accepted.legs?.[1]
+            if (stop === undefined) throw new Error('Expected the accepted stop child')
+            if (failure === 'conflicting-child-version') {
+              const conflicting = { ...stop, limitPriceMicros: (BigInt(stop.limitPriceMicros ?? '0') + 1n).toString() }
+              const events = makeBrokerEventInterpreter(sql, yield* WriterFence)
+              yield* events.ingest(
+                Result.getOrThrow(orderObservation(conflicting, acceptedEvidence(), seeded.intentId)),
+              )
+            }
+            const before = yield* sql`SELECT
+              (SELECT count(*)::int FROM orders WHERE account_id=${replayAccountId}) AS orders,
+              (SELECT count(*)::int FROM fills WHERE account_id=${replayAccountId}) AS fills,
+              (SELECT count(*)::int FROM accounting_transactions WHERE account_id=${replayAccountId}) AS transactions`
+            const candidate =
+              failure === 'mismatched-child'
+                ? {
+                    ...accepted,
+                    legs: (accepted.legs ?? []).map((leg) => ({ ...leg, parentBrokerOrderId: 'foreign-parent' })),
+                  }
+                : accepted
+            expect(
+              yield* mutations
+                .submitAccepted(seeded.intentId, seeded.requestHash, candidate, acceptedEvidence())
+                .pipe(Effect.result),
+            ).toMatchObject({ _tag: 'Failure' })
+            expect((yield* mutations.latest(seeded.intentId, MutationOperation.Submit))?.eventType).toBe(
+              MutationEventType.SubmitStarted,
+            )
+            expect(yield* sql`SELECT state FROM intents WHERE intent_id=${seeded.intentId}`).toEqual([
+              { state: 'IO_STARTED' },
+            ])
+            expect(
+              yield* sql`SELECT
+                (SELECT count(*)::int FROM orders WHERE account_id=${replayAccountId}) AS orders,
+                (SELECT count(*)::int FROM fills WHERE account_id=${replayAccountId}) AS fills,
+                (SELECT count(*)::int FROM accounting_transactions WHERE account_id=${replayAccountId}) AS transactions`,
+            ).toEqual(before)
+            expect(
+              yield* sql`SELECT broker_order_id FROM orders WHERE account_id=${replayAccountId}
+              AND broker_order_id IN (${parentId},${takeProfitChildId})`,
+            ).toEqual([])
+          }),
+        ),
+      ),
+  )
+
+  test('lookup recovery after a runtime restart retains the exact accepted group once without manufacturing fills', async () => {
+    const seeded = await postgres.runtime.runPromise(atObservation(seedStartedProtectionIntent))
+    await postgres.restartRuntime()
+    await postgres.runtime.runPromise(
+      atObservation(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const mutations = yield* MutationStore
+          const originalClock = '2026-12-07T14:50:09.362Z'
+          const order = acceptedOrder(seeded, originalClock)
+          const evidence = acceptedEvidence('2026-12-07T14:50:09.363Z')
+          const before = yield* sql`SELECT
+            (SELECT count(*)::int FROM fills WHERE account_id=${replayAccountId}) AS fills,
+            (SELECT count(*)::int FROM accounting_transactions WHERE account_id=${replayAccountId}) AS transactions`
+          const found = yield* mutations.recoveryFound(
+            seeded.intentId,
+            MutationOperation.Submit,
+            seeded.requestHash,
+            parentId,
+            evidence,
+            undefined,
+            order,
+          )
+          expect(found.eventType).toBe(MutationEventType.RecoveryFound)
+          expect(
+            yield* mutations.recoveryFound(
+              seeded.intentId,
+              MutationOperation.Submit,
+              seeded.requestHash,
+              parentId,
+              evidence,
+              undefined,
+              order,
+            ),
+          ).toEqual(found)
+          expect(
+            yield* sql`SELECT broker_order_id FROM orders WHERE account_id=${replayAccountId} ORDER BY broker_order_id`,
+          ).toEqual([
+            { broker_order_id: parentId },
+            { broker_order_id: childId },
+            { broker_order_id: takeProfitChildId },
+          ])
+          expect(yield* sql`SELECT state FROM intents WHERE intent_id=${seeded.intentId}`).toEqual([
+            { state: 'ACKNOWLEDGED' },
+          ])
+          expect(
+            yield* sql`SELECT
+              (SELECT count(*)::int FROM fills WHERE account_id=${replayAccountId}) AS fills,
+              (SELECT count(*)::int FROM accounting_transactions WHERE account_id=${replayAccountId}) AS transactions`,
+          ).toEqual(before)
+        }),
+      ),
+    )
+  })
+
+  test.each(['parent', 'child'] as const)(
+    'keeps the acknowledgement durable when the %s has no provider version',
+    async (missing) =>
+      postgres.runtime.runPromise(
+        atObservation(
+          Effect.gen(function* () {
+            const seeded = yield* seedStartedProtectionIntent
+            const sql = yield* PgClient.PgClient
+            const mutations = yield* MutationStore
+            const complete = acceptedOrder(seeded)
+            const withoutVersion = ({ updatedAt: _updatedAt, ...order }: BrokerOrder): BrokerOrder => order
+            const order =
+              missing === 'parent'
+                ? withoutVersion(complete)
+                : { ...complete, legs: (complete.legs ?? []).map(withoutVersion) }
+            const accepted = yield* mutations.submitAccepted(
+              seeded.intentId,
+              seeded.requestHash,
+              order,
+              acceptedEvidence(),
+            )
+            expect(accepted.eventType).toBe(MutationEventType.SubmitAccepted)
+            expect(yield* sql`SELECT state FROM intents WHERE intent_id=${seeded.intentId}`).toEqual([
+              { state: 'ACKNOWLEDGED' },
+            ])
+            expect(yield* sql`SELECT broker_order_id FROM orders WHERE account_id=${replayAccountId}`).toEqual([])
+          }),
+        ),
+      ),
+  )
+
   test('a child discovered after the latest capture claim proves identity without advancing the financial boundary', async () =>
     postgres.runtime.runPromise(
       atObservation(
@@ -278,13 +553,13 @@ describeNativeJevPostgres((postgres) => {
     ),
   )
 
-  test('early zero-fill held protection child does not starve parent fills and canonical child proof enables subsequent child projection', async () =>
+  test.each(['ack-first', 'held-first'] as const)('projects protected fills (%s)', async (ackTiming) =>
     postgres.runtime.runPromise(
       atObservation(
         Effect.scoped(
           Effect.gen(function* () {
             const sql = yield* PgClient.PgClient
-            const seeded = yield* seedProtectionIntent
+            const seeded = yield* seedStartedProtectionIntent
             const cache = valkeyFixture().cache
             const store = makeBrokerObservationStore(sql, replayAccountId, revision, 60_000, cache)
             yield* store.activate(0)
@@ -565,22 +840,38 @@ describeNativeJevPostgres((postgres) => {
             for (const event of [tpHeld, stopHeld, parentPending, parentNew, parentFill, tpAccepted])
               yield* store.recordNotification(event)
 
+            const mutations = yield* MutationStore
+            const order = acceptedOrder(seeded)
+            const evidence = acceptedEvidence('2026-12-07T14:50:08.363Z')
+            const accountCounts = yield* sql`SELECT
+              (SELECT count(*)::int FROM fills WHERE account_id=${replayAccountId}) AS fills,
+              (SELECT count(*)::int FROM accounting_transactions WHERE account_id=${replayAccountId}) AS transactions`
+            if (ackTiming === 'ack-first')
+              yield* mutations.submitAccepted(seeded.intentId, seeded.requestHash, order, evidence)
             const tpHeldResult = yield* runProject(tpHeld)
             expect(tpHeldResult.sleeps).toEqual([])
-            expect(tpHeldResult.receipt).toEqual({
-              _tag: 'ReconcileRequired',
-              eventId: tpHeld.eventId,
-              observedAt: tpHeld.receivedAt,
-              reason: BrokerStreamReconciliationReason.ProtectionBindingPending,
-            })
-            expect(tpHeldResult.deliveries.map((d) => d.method)).toEqual(['reconcile'])
+            if (ackTiming === 'held-first') {
+              expect(tpHeldResult.receipt).toEqual({
+                _tag: 'ReconcileRequired',
+                eventId: tpHeld.eventId,
+                observedAt: tpHeld.receivedAt,
+                reason: BrokerStreamReconciliationReason.ProtectionBindingPending,
+              })
+              expect(tpHeldResult.deliveries.map((d) => d.method)).toEqual(['reconcile'])
+              yield* mutations.submitAccepted(seeded.intentId, seeded.requestHash, order, evidence)
+            } else expect(tpHeldResult.receipt).toMatchObject({ _tag: 'Projected', eventId: tpHeld.eventId })
+            expect(
+              yield* sql`SELECT
+                (SELECT count(*)::int FROM fills WHERE account_id=${replayAccountId}) AS fills,
+                (SELECT count(*)::int FROM accounting_transactions WHERE account_id=${replayAccountId}) AS transactions`,
+            ).toEqual(accountCounts)
             expect(yield* store.hasSessionProjectionGap(sessionId)).toBe(false)
 
             const stopHeldResult = yield* runProject(stopHeld)
             expect(stopHeldResult.sleeps).toEqual([])
             expect(stopHeldResult.receipt).toMatchObject({
-              _tag: 'ReconcileRequired',
-              reason: BrokerStreamReconciliationReason.ProtectionBindingPending,
+              _tag: 'Projected',
+              eventId: stopHeld.eventId,
             })
             expect(yield* store.hasSessionProjectionGap(sessionId)).toBe(false)
 
@@ -595,7 +886,7 @@ describeNativeJevPostgres((postgres) => {
               fillEventId: expect.any(String),
             })
 
-            // Verify projected entry fill is bound to the exact intent and no child order was invented
+            // The stream fill owns fill evidence; the accepted response only supplied exact nested order identity.
             const projectedFills = yield* sql<{
               broker_order_id: string
               intent_id: string
@@ -606,21 +897,21 @@ describeNativeJevPostgres((postgres) => {
               intent_id: seeded.intentId,
               quantity_atoms: seeded.intent.quantity_atoms,
             })
-            const childRowsBeforeCanonical = yield* sql`SELECT broker_order_id FROM orders
-              WHERE account_id = ${replayAccountId} AND broker_order_id IN (${takeProfitChildId}, ${childId})`
-            expect(childRowsBeforeCanonical).toEqual([])
+            expect(yield* store.readProtectionOrder(takeProfitChildId, takeProfitClientId)).toMatchObject({
+              intentId: seeded.intentId,
+              parentBrokerOrderId: parentId,
+            })
 
             const tpAcceptedResult = yield* runProject(tpAccepted)
             expect(tpAcceptedResult.sleeps).toEqual([])
             expect(tpAcceptedResult.receipt).toMatchObject({
-              _tag: 'ReconcileRequired',
-              reason: BrokerStreamReconciliationReason.ProtectionBindingPending,
+              _tag: 'Projected',
+              eventId: tpAccepted.eventId,
             })
             expect(yield* store.hasSessionProjectionGap(sessionId)).toBe(false)
 
-            // Once canonical reconciliation establishes the parent + linked child orders,
-            // subsequent child lifecycle updates in the same session reuse that exact canonical binding.
-            yield* retainProtectionIdentity(seeded, '2026-12-07T14:50:11.000000000Z')
+            // The incident's active child arrived three seconds after submit, but its first full canonical
+            // reconciliation arrived at 14:55:57.048. No synthetic capture or child identity is installed here.
             const tpNewAfterCanonical = makeTradeNotification(3_100, {
               event: 'new',
               timestamp: atMs(3_100),
@@ -641,6 +932,11 @@ describeNativeJevPostgres((postgres) => {
             yield* store.recordNotification(tpNewAfterCanonical)
             const tpNewResult = yield* runProject(tpNewAfterCanonical)
             expect(tpNewResult.receipt).toMatchObject({ _tag: 'Projected', eventId: tpNewAfterCanonical.eventId })
+            expect(yield* store.isNotificationCovered(tpNewAfterCanonical.eventId)).toBe(false)
+            expect(yield* store.hasSessionProjectionGap(sessionId)).toBe(false)
+            yield* TestClock.setTime(baseMs + 348_048)
+            expect(yield* store.isNotificationCovered(tpNewAfterCanonical.eventId)).toBe(false)
+            expect(yield* store.hasSessionProjectionGap(sessionId)).toBe(false)
             const canonicalChildRows = yield* sql<{
               broker_order_id: string
               parent_broker_order_id: string | null
@@ -664,7 +960,8 @@ describeNativeJevPostgres((postgres) => {
           }),
         ),
       ),
-    ))
+    ),
+  )
 
   test.each([
     {

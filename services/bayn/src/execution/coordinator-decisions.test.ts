@@ -206,7 +206,7 @@ describe('execution coordinator decisions', () => {
 
     expect(exact).toEqual({
       _tag: 'SubmitAccepted',
-      brokerOrderId,
+      order: order({ status: OrderStatus.Filled, filledQuantityAtoms: intent.quantityAtoms }),
       evidence,
       terminalOutcome: TerminalOutcome.Filled,
     })
@@ -215,6 +215,76 @@ describe('execution coordinator decisions', () => {
       brokerOrderId,
       evidence,
     })
+  })
+
+  test('carries exact bracket parent and children to submit and lookup persistence', () => {
+    const protectedIntent: Intent = {
+      ...intent,
+      quantityAtoms: '2000000000',
+      notionalLimitMicros: '320000000',
+      protection: {
+        _tag: 'Bracket',
+        stopPriceMicros: '159000000',
+        stopLimitPriceMicros: '158980000',
+        profitLimitPriceMicros: '161000000',
+      },
+    }
+    const child = (overrides: Partial<Order>): Order =>
+      order({
+        quantityAtoms: protectedIntent.quantityAtoms,
+        parentBrokerOrderId: brokerOrderId,
+        orderClass: OrderClass.Bracket,
+        side: BrokerSide.Sell,
+        status: OrderStatus.Held,
+        extendedHours: false,
+        ...overrides,
+      })
+    const parent = order({
+      quantityAtoms: protectedIntent.quantityAtoms,
+      orderClass: OrderClass.Bracket,
+      extendedHours: false,
+      legs: [
+        child({
+          brokerOrderId: '11111111-1111-4111-8111-111111111111',
+          clientOrderId: 'take-profit',
+          limitPriceMicros: '161000000',
+        }),
+        child({
+          brokerOrderId: '22222222-2222-4222-8222-222222222222',
+          clientOrderId: 'stop-loss',
+          orderType: BrokerOrderType.StopLimit,
+          limitPriceMicros: '158980000',
+          stopPriceMicros: '159000000',
+        }),
+      ],
+    })
+    const encoded = Result.getOrThrow(encodeOrder(MutationOperation.Submit, protectedIntent))
+    const accepted = decideSubmitSuccess(protectedIntent, encoded, {
+      requestHash: encoded.requestHash,
+      order: parent,
+      evidence,
+    })
+    expect(accepted).toEqual({ _tag: 'SubmitAccepted', order: parent, evidence })
+    const unknownIntent = { ...protectedIntent, state: IntentState.Unknown }
+    expect(
+      decideRecoverySuccess(
+        unknownIntent,
+        MutationOperation.Submit,
+        mutation(MutationOperation.Submit, MutationEventType.SubmitUnknown, unknownIntent),
+        { value: parent, evidence },
+        undefined,
+      ),
+    ).toEqual({ _tag: 'RecoveryFound', brokerOrderId, order: parent, evidence })
+    expect(
+      decideSubmitSuccess(protectedIntent, encoded, {
+        requestHash: encoded.requestHash,
+        order: {
+          ...parent,
+          legs: (parent.legs ?? []).map((leg) => ({ ...leg, parentBrokerOrderId: 'foreign-parent' })),
+        },
+        evidence,
+      }),
+    ).toEqual({ _tag: 'SubmitUnknown', brokerOrderId, evidence })
   })
 
   test('keeps recovery selection, cancellation ordering, and delay boundaries pure', () => {
@@ -307,6 +377,7 @@ describe('execution coordinator decisions', () => {
       _tag: 'RecoveryFound',
       brokerOrderId,
       evidence,
+      order: acceptedCover,
     })
   })
 
