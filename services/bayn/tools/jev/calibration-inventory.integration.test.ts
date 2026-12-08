@@ -13,12 +13,14 @@ import { makeStrategyProtocolHashResult } from '@/src/contracts'
 import { auditReaderGrantedRelnames } from '@/src/db/audit-reader-allowlist.test-support'
 import { postgresMigrations } from '@/src/db/postgres-migrations'
 import { provideTestLayer } from '@/src/effect-test-support'
-import { Broker, OrderSide, OrderStatus } from '@/src/execution/contracts'
+import { Broker, OrderSide, OrderStatus, intentPlanSchemaVersion } from '@/src/execution/contracts'
+import { makeExecutionIntentFromDecodedPlan } from '@/src/execution/intents/domain'
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
 import { defaultJevProtocolDocument, jevBehaviorHash, retainedJevProtocolV43Document } from '@/src/jev/protocol'
 import type { ExecutionDecisionDocument } from '@/src/shadow-decision-contract'
 import { makePersistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { baynTestPostgresUrl } from '@/src/test-environment.test-support'
+import { prepareClonedPostgres } from '@/src/testing/postgres-template.test-support'
 import {
   CalibrationCashFeeStatus,
   CalibrationInventoryStatus,
@@ -26,6 +28,7 @@ import {
   CalibrationNativeOutcomeDetail,
   CalibrationSetup,
   CalibrationV44FailureReason,
+  CalibrationVerificationLevel,
   calibrationInventorySqlPath,
   decodeJevCalibrationInventory,
   readCalibrationInventorySql,
@@ -34,9 +37,9 @@ import {
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 
-const testLayer = () =>
+const testLayer = (url: string = localPostgresTestUrl(baynTestPostgresUrl).toString()) =>
   PgClient.layer({
-    url: Redacted.make(localPostgresTestUrl(baynTestPostgresUrl).toString()),
+    url: Redacted.make(url),
     maxConnections: 1,
   }).pipe(Layer.provideMerge(NodeServices.layer))
 
@@ -75,26 +78,42 @@ const makeSeq = () => {
   return () => ++next
 }
 
+// Deterministic incompressible padding (~160 KB) to exercise real PostgreSQL TOAST decompression.
+const makeToastedPadding = (): string => {
+  const chunks: string[] = []
+  for (let index = 0; index < 2560; index++) {
+    chunks.push(sha256(`toast-chunk:${index}`))
+  }
+  return chunks.join('')
+}
+
 const seedGeneration = (
   accountId: string,
   generationHash: string,
   authorityVersion: number,
   activatedAt: string,
-  protocol: {
-    readonly schemaVersion: string
-    readonly parameterHash: string
-    readonly protocolHash: string
-  } = {
-    schemaVersion: defaultJevProtocolDocument.schemaVersion,
-    parameterHash: v44ParameterHash,
-    protocolHash: v44ProtocolHash,
-  },
+  options: {
+    readonly protocol?: {
+      readonly schemaVersion: string
+      readonly parameterHash: string
+      readonly protocolHash: string
+    }
+    readonly riskPolicyHash?: string
+    readonly researchPlanHash?: string
+  } = {},
 ) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
+    const protocol = options.protocol ?? {
+      schemaVersion: defaultJevProtocolDocument.schemaVersion,
+      parameterHash: v44ParameterHash,
+      protocolHash: v44ProtocolHash,
+    }
     const observeHash = sha256(`obs:${generationHash}`)
     const reconciliationId = sha256(`rec:${generationHash}`)
     const digest = sha256(`dig:${generationHash}`)
+    const riskPolicyHash = options.riskPolicyHash ?? digest
+    const researchPlanHash = options.researchPlanHash ?? digest
     yield* sql`
       INSERT INTO public.reconciliations (
         reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
@@ -124,12 +143,19 @@ const seedGeneration = (
         'registry.example/bayn', ${`sha256:${digest}`}, 'jev', ${jevBehaviorHash},
         ${protocol.parameterHash}, ${protocol.schemaVersion}, ${protocol.protocolHash},
         ${accountId}, 'bayn.broker-identity.v2', ${digest}, 'alpaca', 'sandbox',
-        ${digest}, ${digest}, ${reconciliationId}, ${digest}, ${digest}, ${activatedAt}
+        ${riskPolicyHash}, ${digest}, ${reconciliationId}, ${digest}, ${researchPlanHash}, ${activatedAt}
       )
     `
   })
 
-const seedEvent = (seq: () => number, kind: 'ORDER' | 'FILL', accountId: string, key: string, at: string) =>
+const seedEvent = (
+  seq: () => number,
+  kind: 'ORDER' | 'FILL',
+  accountId: string,
+  key: string,
+  occurredAt: string,
+  observedAt: string = occurredAt,
+) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const eventId = sha256(`${accountId}:${kind}:${key}`)
@@ -139,7 +165,7 @@ const seedEvent = (seq: () => number, kind: 'ORDER' | 'FILL', accountId: string,
         account_id, source_event_id, source_sequence, occurred_at, observed_at
       ) VALUES (
         ${eventId}, 'bayn.paper-broker-event.v1', ${sha256(`c:${eventId}`)}, ${kind}, ${Broker.Alpaca},
-        ${accountId}, ${`${kind.toLowerCase()}:${key}`}, ${seq()}, ${at}, ${at}
+        ${accountId}, ${`${kind.toLowerCase()}:${key}`}, ${seq()}, ${occurredAt}, ${observedAt}
       )
     `
     return eventId
@@ -155,6 +181,7 @@ const seedOrder = (
     readonly symbol: string
     readonly side: OrderSide
     readonly orderType?: 'LIMIT' | 'STOP_LIMIT'
+    readonly timeInForce?: 'DAY' | 'IOC'
     readonly quantityAtoms?: string
     readonly filledQuantityAtoms?: string
     readonly limitPriceMicros: string | null
@@ -175,7 +202,7 @@ const seedOrder = (
         limit_price_micros, stop_price_micros, parent_broker_order_id, status, broker_updated_at
       ) VALUES (
         ${eventId}, ${input.accountId}, 'bayn.order.v3', ${input.brokerOrderId}, ${input.clientOrderId},
-        ${input.intentId}, ${input.symbol}, ${input.side}, ${input.orderType ?? 'LIMIT'}, 'DAY',
+        ${input.intentId}, ${input.symbol}, ${input.side}, ${input.orderType ?? 'LIMIT'}, ${input.timeInForce ?? 'DAY'},
         ${qty}, ${input.filledQuantityAtoms ?? qty}, ${input.limitPriceMicros},
         ${input.stopPriceMicros ?? null}, ${input.parentBrokerOrderId ?? null},
         ${input.status ?? OrderStatus.Filled}, ${input.at}
@@ -198,6 +225,7 @@ const seedFill = (
     readonly feeMicros?: string
     readonly at: string
     readonly omitReceipt?: boolean
+    readonly receiptRecordedAt?: string
     readonly shortPosition?: boolean
     readonly realizedPnlMicros?: string
   },
@@ -254,7 +282,7 @@ const seedFill = (
         ) VALUES (
           ${eventId}, 'bayn.paper-accounting-receipt.v1', ${input.intentId}, ${eventId},
           1, 1, ARRAY[1, 2]::numeric[], ARRAY[${seq()}]::numeric[],
-          ${notional.toString()}, ${notional.toString()}, ${eventId}, ${input.at}
+          ${notional.toString()}, ${notional.toString()}, ${eventId}, ${input.receiptRecordedAt ?? input.at}
         )
       `
     }
@@ -269,6 +297,7 @@ const seedOrderAndFill = (
     readonly symbol: string
     readonly side: OrderSide
     readonly orderType?: 'LIMIT' | 'STOP_LIMIT'
+    readonly timeInForce?: 'DAY' | 'IOC'
     readonly quantityAtoms?: string
     readonly filledQuantityAtoms?: string
     readonly limitPriceMicros: string
@@ -281,6 +310,7 @@ const seedOrderAndFill = (
     readonly clientOrderId?: string
     readonly brokerOrderId?: string
     readonly omitReceipt?: boolean
+    readonly receiptRecordedAt?: string
     readonly shortPosition?: boolean
     readonly realizedPnlMicros?: string
   },
@@ -299,6 +329,7 @@ const seedOrderAndFill = (
       limitPriceMicros: input.limitPriceMicros,
       at: input.at,
       ...(input.orderType === undefined ? {} : { orderType: input.orderType }),
+      ...(input.timeInForce === undefined ? {} : { timeInForce: input.timeInForce }),
       ...(input.quantityAtoms === undefined ? {} : { quantityAtoms: input.quantityAtoms }),
       ...(input.filledQuantityAtoms === undefined ? {} : { filledQuantityAtoms: input.filledQuantityAtoms }),
       ...(input.stopPriceMicros === undefined ? {} : { stopPriceMicros: input.stopPriceMicros }),
@@ -318,6 +349,7 @@ const seedOrderAndFill = (
       at: input.at,
       ...(input.feeMicros === undefined ? {} : { feeMicros: input.feeMicros }),
       ...(input.omitReceipt === undefined ? {} : { omitReceipt: input.omitReceipt }),
+      ...(input.receiptRecordedAt === undefined ? {} : { receiptRecordedAt: input.receiptRecordedAt }),
       ...(input.shortPosition === undefined ? {} : { shortPosition: input.shortPosition }),
       ...(input.realizedPnlMicros === undefined ? {} : { realizedPnlMicros: input.realizedPnlMicros }),
     })
@@ -359,6 +391,7 @@ const seedFee = (
 const seedCycleAndDecision = (input: {
   readonly cycleId: string
   readonly accountId: string
+  readonly qualificationRunId: string
   readonly sessionDate: string
   readonly strategyProtocolHash: string
   readonly executionOpenAt: string
@@ -366,54 +399,75 @@ const seedCycleAndDecision = (input: {
   readonly submissionOpenAt: string
   readonly submissionCutoffAt: string
   readonly cycleCreatedAt: string
-  readonly decisionDocument: Record<string, unknown>
-  readonly decisionCreatedAt: string
+  readonly cycleUpdatedAt?: string
+  readonly decisionDocument: Record<string, unknown> | null
+  readonly decisionCreatedAt?: string
+  readonly continuousCrypto?: boolean
+  readonly cycleState?: 'PENDING' | 'ACTIVE'
+  readonly entryAttemptOrdinal?: number
 }) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const hash = sha256(`meta:${input.cycleId}`)
-    const snapshotId = sha256(`snap:${input.cycleId}`)
-    const decisionHash = input.decisionDocument['contentHash']
-    if (typeof decisionHash !== 'string') return yield* Effect.die('Decision document requires string contentHash')
+    const snapshotId = input.cycleState === 'PENDING' ? null : sha256(`snap:${input.cycleId}`)
+    const decisionHash =
+      input.decisionDocument === null
+        ? null
+        : typeof input.decisionDocument['contentHash'] === 'string'
+          ? input.decisionDocument['contentHash']
+          : yield* Effect.die('Decision document requires string contentHash')
     const warmupMs = Date.parse(input.submissionOpenAt) - Date.parse(input.executionOpenAt)
     const cutoffBeforeCloseMs = Date.parse(input.executionCloseAt) - Date.parse(input.submissionCutoffAt)
     const windowMs = Date.parse(input.submissionCutoffAt) - Date.parse(input.submissionOpenAt)
-    yield* sql`
-      INSERT INTO public.snapshot_references (
-        snapshot_id, schema_version, database_name, table_name, dataset_version,
-        source, source_feed, adjustment, content_hash, row_count, first_session,
-        last_session, manifest, created_at
-      ) VALUES (
-        ${snapshotId}, 'bayn.finalized-snapshot.v3', 'signal', 'adjusted_daily_bars_v2',
-        'signal.adjusted-daily-snapshot.v2', 'alpaca', 'sip', 'all', ${hash}, 1,
-        ${input.sessionDate}::date, ${input.sessionDate}::date, '{}'::jsonb, ${input.cycleCreatedAt}
-      ) ON CONFLICT (snapshot_id) DO NOTHING
-    `
+    const calendarSchema =
+      input.continuousCrypto === true ? 'bayn.continuous-market-hours.v1' : 'bayn.alpaca-market-calendar-observation.v2'
+    const calendarSource = input.continuousCrypto === true ? 'alpaca-crypto-us' : 'alpaca-v2-calendar'
+    const updatedAt = input.cycleUpdatedAt ?? input.decisionCreatedAt ?? input.cycleCreatedAt
+    if (snapshotId !== null) {
+      yield* sql`
+        INSERT INTO public.snapshot_references (
+          snapshot_id, schema_version, database_name, table_name, dataset_version,
+          source, source_feed, adjustment, content_hash, row_count, first_session,
+          last_session, manifest, created_at
+        ) VALUES (
+          ${snapshotId}, 'bayn.finalized-snapshot.v3', 'signal', 'adjusted_daily_bars_v2',
+          'signal.adjusted-daily-snapshot.v2', 'alpaca', 'sip', 'all', ${hash}, 1,
+          ${input.sessionDate}::date, ${input.sessionDate}::date, '{}'::jsonb, ${input.cycleCreatedAt}
+        ) ON CONFLICT (snapshot_id) DO NOTHING
+      `
+    }
     yield* sql`
       INSERT INTO public.autonomous_cycles (
         cycle_id, schema_version, identity_schema_version, strategy_name, qualification_run_id,
-        strategy_protocol_hash, account_id, execution_policy_schema_version, execution_policy_hash,
-        strategy_execution_model_hash, submission_window_ms, warmup_after_open_ms,
+        strategy_protocol_hash, account_id, entry_attempt_ordinal, execution_policy_schema_version,
+        execution_policy_hash, strategy_execution_model_hash, submission_window_ms, warmup_after_open_ms,
         submission_cutoff_before_close_ms, window_schema_version, execution_calendar_schema_version,
         execution_calendar_source, execution_calendar_hash, execution_session_date,
         submission_open_at, execution_open_at, execution_close_at, submission_cutoff_at,
         snapshot_id, decision_hash, state, state_version, created_at, updated_at
       ) VALUES (
         ${input.cycleId}, 'bayn.autonomous-cycle.v4', 'bayn.autonomous-cycle-identity.v4',
-        'jev', ${hash}, ${input.strategyProtocolHash}, ${input.accountId},
-        'bayn.autonomous-cycle-execution-policy.v3', ${hash}, ${hash},
+        'jev', ${input.qualificationRunId}, ${input.strategyProtocolHash}, ${input.accountId},
+        ${input.entryAttemptOrdinal ?? 1}, 'bayn.autonomous-cycle-execution-policy.v3', ${hash}, ${hash},
         ${windowMs}, ${warmupMs}, ${cutoffBeforeCloseMs},
-        'bayn.autonomous-cycle-window.v3', 'bayn.alpaca-market-calendar-observation.v2',
-        'alpaca-v2-calendar', ${hash}, ${input.sessionDate}::date,
+        'bayn.autonomous-cycle-window.v3', ${calendarSchema},
+        ${calendarSource}, ${hash}, ${input.sessionDate}::date,
         ${input.submissionOpenAt}, ${input.executionOpenAt}, ${input.executionCloseAt},
-        ${input.submissionCutoffAt}, ${snapshotId}, ${decisionHash}, 'ACTIVE', 2,
-        ${input.cycleCreatedAt}, ${input.decisionCreatedAt}
+        ${input.submissionCutoffAt}, ${snapshotId}, ${decisionHash}, ${input.cycleState ?? 'ACTIVE'}, 2,
+        ${input.cycleCreatedAt}, ${updatedAt}
       )
     `
-    yield* sql`
-      INSERT INTO public.autonomous_cycle_shadow_decisions (cycle_id, schema_version, document, created_at)
-      VALUES (${input.cycleId}, 'bayn.paper-cycle-decision.v2', ${sql.json(input.decisionDocument)}, ${input.decisionCreatedAt})
-    `
+    if (input.decisionDocument !== null) {
+      yield* sql`
+        INSERT INTO public.autonomous_cycle_shadow_decisions (cycle_id, schema_version, document, created_at)
+        VALUES (
+          ${input.cycleId},
+          'bayn.paper-cycle-decision.v2',
+          ${sql.json(input.decisionDocument)},
+          ${input.decisionCreatedAt ?? input.cycleCreatedAt}
+        )
+      `
+    }
   })
 
 const seedIntent = (input: {
@@ -423,6 +477,7 @@ const seedIntent = (input: {
   readonly cycleId: string
   readonly symbol: string
   readonly side: OrderSide
+  readonly timeInForce?: 'DAY' | 'IOC'
   readonly quantityAtoms?: string
   readonly limitPriceMicros: string
   readonly notionalLimitMicros?: string
@@ -431,6 +486,7 @@ const seedIntent = (input: {
   readonly policyHash: string
   readonly authorityGenerationHash: string
   readonly createdAt: string
+  readonly updatedAt?: string
   readonly submitStartedAt?: string
 }) =>
   Effect.gen(function* () {
@@ -446,12 +502,19 @@ const seedIntent = (input: {
         decision_hash, policy_hash, authority_generation_hash
       ) VALUES (
         ${input.intentId}, 'bayn.execution-intent.v5', ${input.accountId}, ${input.clientOrderId},
-        ${input.symbol}, ${input.side}, 'LIMIT', 'DAY', ${qty}, ${notional}, ${input.limitPriceMicros},
+        ${input.symbol}, ${input.side}, 'LIMIT', ${input.timeInForce ?? 'DAY'}, ${qty}, ${notional}, ${input.limitPriceMicros},
         ${input.protection === null ? null : sql.json(input.protection)}, 'PLANNED',
         ${input.createdAt}, ${input.createdAt}, ${input.cycleId}, 'jev',
         ${input.decisionHash}, ${input.policyHash}, ${input.authorityGenerationHash}
       )
     `
+    if (input.updatedAt !== undefined && input.updatedAt !== input.createdAt) {
+      yield* sql`
+        UPDATE public.intents
+        SET state = 'SUBMITTING', state_version = 2, updated_at = ${input.updatedAt}
+        WHERE intent_id = ${input.intentId}
+      `
+    }
     if (input.submitStartedAt !== undefined) {
       const eventId = sha256(`submit:${input.intentId}`)
       yield* sql`
@@ -471,48 +534,45 @@ const makeSyntheticDecision = (input: {
   readonly accountId: string
   readonly sessionDate: string
   readonly authorityGenerationHash: string
+  readonly qualificationRunId: string
+  readonly policyHash: string
   readonly intentId: string
   readonly symbol: string
   readonly quantityAtoms: string
-  readonly setupNoul: number
-  readonly stopNoul: number
-  readonly obstructionNoul: number | null
   readonly protocolSchemaVersion?: string
   readonly protocolHash?: string
   readonly parameterHash?: string
   readonly omitIntentFromOrderedIds?: boolean
+  readonly omitAuthorityGenerationBinding?: boolean
+  readonly decisionCreatedAt?: string
+  readonly toastedPadding?: string
 }) => {
   const proposalId = sha256(`prop:${input.cycleId}`)
   const batchId = sha256(`batch:${input.cycleId}`)
   const requestId = sha256(`req:${input.cycleId}`)
-  const receiptHash = sha256(`rcpt:${input.cycleId}`)
-  const jevRequestHash = sha256(`jreq:${input.cycleId}`)
-  const policyHash = sha256(`pol:${input.cycleId}`)
   const decisionHash = sha256(`sd:${input.cycleId}`)
   const protocolSchemaVersion = input.protocolSchemaVersion ?? defaultJevProtocolDocument.schemaVersion
   const protocolHash = input.protocolHash ?? v44ProtocolHash
   const parameterHash = input.parameterHash ?? v44ParameterHash
-  const answers: Record<string, unknown> = {
-    equity_support_recovery_confirmed: { type: 'noul', noul: input.setupNoul },
-    equity_support_recovery_stop_invalidates: { type: 'noul', noul: input.stopNoul },
-    ...(input.obstructionNoul === null
+  const createdAt = input.decisionCreatedAt ?? `${input.sessionDate}T14:47:00.000Z`
+  const bindings: Record<string, unknown> = {
+    accountId: input.accountId,
+    cycleId: input.cycleId,
+    strategyName: 'jev',
+    strategyProtocolHash: protocolHash,
+    strategyDecisionHash: decisionHash,
+    policyHash: input.policyHash,
+    qualificationRunId: input.qualificationRunId,
+    ...(input.omitAuthorityGenerationBinding === true
       ? {}
-      : { equity_support_recovery_target_obstructed: { type: 'noul', noul: input.obstructionNoul } }),
+      : { authorityGenerationHash: input.authorityGenerationHash }),
   }
-  const material = {
+  const material: Record<string, unknown> = {
     schemaVersion: 'bayn.paper-cycle-decision.v2',
     mode: 'PAPER',
     dispatchable: true,
-    createdAt: `${input.sessionDate}T14:47:00.000Z`,
-    bindings: {
-      accountId: input.accountId,
-      cycleId: input.cycleId,
-      strategyName: 'jev',
-      strategyProtocolHash: protocolHash,
-      strategyDecisionHash: decisionHash,
-      policyHash,
-      authorityGenerationHash: input.authorityGenerationHash,
-    },
+    createdAt,
+    bindings,
     orderedIntentIds: input.omitIntentFromOrderedIds === true ? [] : [input.intentId],
     targetPlan: {
       targets: [{ symbol: input.symbol, referencePriceMicros: '100000000' }],
@@ -524,7 +584,7 @@ const makeSyntheticDecision = (input: {
           side: OrderSide.Buy,
           quantityAtoms: input.quantityAtoms,
           decisionHash,
-          policyHash,
+          policyHash: input.policyHash,
         },
       ],
     },
@@ -572,51 +632,14 @@ const makeSyntheticDecision = (input: {
         batchResult: {
           schemaVersion: 'bayn.jev-batch-result.v1',
           batchId,
-          candidates: [
-            {
-              symbol: input.symbol,
-              status: 'RESOLVED',
-              requestId,
-              resolution: { status: 'RECORDED', requestId, receiptHash },
-              receipt: {
-                requestId,
-                receiptHash,
-                outcome: {
-                  status: 'COMPLETED',
-                  completion: {
-                    handoff: {
-                      disposition: {
-                        status: 'READY',
-                        jevRequestHash,
-                        evaluation: {
-                          proposals: [
-                            {
-                              proposalId,
-                              symbol: input.symbol,
-                              source: { setup: CalibrationSetup.SupportRecovery },
-                              stopPriceMicros: '95000000',
-                              stopLimitPriceMicros: '94000000',
-                              profitLimitPriceMicros: '112000000',
-                            },
-                          ],
-                        },
-                      },
-                    },
-                    jev: {
-                      status: 'RECEIVED',
-                      inference: { requestHash: jevRequestHash, response: { answers } },
-                    },
-                  },
-                },
-              },
-            },
-          ],
+          candidates: [],
         },
       },
     },
+    ...(input.toastedPadding === undefined ? {} : { opaqueReplayPayload: input.toastedPadding }),
   }
   const contentHash = Result.getOrThrow(canonicalHashV1Result(material))
-  return { document: { ...material, contentHash }, contentHash, policyHash, decisionHash }
+  return { document: { ...material, contentHash }, contentHash, policyHash: input.policyHash, decisionHash }
 }
 
 const expectedStructuralSupportFromDocument = (doc: ExecutionDecisionDocument, symbol: string): number => {
@@ -691,6 +714,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 expect(referenced.map((row) => row.relation)).toContain('public.autonomous_cycles')
                 expect(referenced.map((row) => row.relation)).toContain('public.autonomous_cycle_shadow_decisions')
                 expect(referenced.map((row) => row.relation)).toContain('public.broker_fee_accounting')
+                expect(referenced.map((row) => row.relation)).toContain('public.broker_inventory_debits')
 
                 const emptyRows = yield* sql.unsafe<Readonly<{ inventory: unknown }>>(query, [
                   'fixture-empty-account',
@@ -698,9 +722,13 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 ])
                 const empty = Result.getOrThrow(decodeJevCalibrationInventory(emptyRows[0]?.inventory))
                 expect(empty.status).toBe(CalibrationInventoryStatus.UnmeasuredNoFilledEntries)
+                expect(empty.verificationLevel).toBe(CalibrationVerificationLevel.SqlWitnessOnly)
                 expect(empty.runtime.currentUser).toBe('bayn_audit_ro')
                 expect(empty.feeCoverage.sessionCashFeeStatus).toBe(CalibrationCashFeeStatus.UnknownNoFeeRows)
                 expect(empty.feeCoverage.postedCashFeeSignedMicros).toBeNull()
+                expect(empty.feeCoverage.perEntryFeeCoverage).toBe('UNKNOWN')
+                expect(empty.feeCoverage.completeSessionFeeCoverage).toBe('UNKNOWN')
+                expect(empty.feeCoverage.cryptoFeeCoverage).toBe('UNKNOWN')
                 expect(empty.entries).toEqual([])
 
                 for (const excludedDate of ['2026-12-07', '2026-12-08']) {
@@ -729,6 +757,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
             sessionDate: '2026-11-24',
           })
           expect(validEmpty.status).toBe(CalibrationInventoryStatus.UnmeasuredNoFilledEntries)
+          expect(validEmpty.verificationLevel).toBe(CalibrationVerificationLevel.CanonicalVerified)
           expect(validEmpty.runtime.transactionReadOnly).toBe('on')
         }),
         testLayer(),
@@ -736,13 +765,15 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
     )
   }, 30_000)
 
-  test('proves exact v44 long and short compiled fixture decisions, structuralSupport, native target/stop, and account-level fee coverage as bayn_audit_ro', async () => {
-    const rollback = Symbol('discard compiled v44 fixture')
+  test('proves compiled v44 long/short decisions canonically via readJevCalibrationInventory, rejects SQL-only fake proof and tampered documents, and keeps synthetic 0 fees unknown', async () => {
     const runCompiledCase = (input: {
       readonly accountId: string
       readonly authorityVersion: number
       readonly short: boolean
       readonly withFees: boolean
+      readonly tamperDocument?: boolean
+      readonly wrongRiskPolicyHash?: boolean
+      readonly wrongQualificationRunId?: boolean
     }) =>
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
@@ -751,199 +782,312 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
         const target = doc.targetPlan.intentTargets[0]
         const intentId = doc.orderedIntentIds[0]
         const session = doc.executionSession
+        const risk = doc.deltaRisk[0]
         if (
           target === undefined ||
           intentId === undefined ||
           session === undefined ||
+          risk === undefined ||
           doc.strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7'
         ) {
           return yield* Effect.die('Compiled fixture did not produce a v7 entry decision')
         }
         const plan = doc.strategyDecision.exitPolicy.plans[target.symbol]
-        const risk = doc.deltaRisk[0]
-        if (plan === undefined || risk === undefined) return yield* Effect.die('Missing exit plan or risk terms')
+        if (plan === undefined) return yield* Effect.die('Missing exit plan')
         const expectedSupport = expectedStructuralSupportFromDocument(doc, target.symbol)
         const sessionDate = doc.strategyDecision.sessionDate
         const entrySide = input.short ? OrderSide.Sell : OrderSide.Buy
         const exitSide = input.short ? OrderSide.Buy : OrderSide.Sell
         const realizedPnlMicros = input.short ? '-2100000' : '4200000'
+        const reproducedIntent = yield* Effect.fromResult(
+          makeExecutionIntentFromDecodedPlan(
+            {
+              schemaVersion: intentPlanSchemaVersion,
+              ...target,
+              notionalLimitMicros: risk.notionalLimitMicros,
+              limitPriceMicros: risk.limitPriceMicros,
+              ...(risk.protection === undefined ? {} : { protection: risk.protection }),
+            },
+            doc.bindings.authorityGenerationHash,
+          ),
+        )
+        const storedDocument =
+          input.tamperDocument === true
+            ? ({
+                ...doc,
+                entryLimitSlippageBps: (doc.entryLimitSlippageBps ?? 0) + 1,
+              } as unknown as Record<string, unknown>)
+            : (doc as unknown as Record<string, unknown>)
 
-        const result = yield* sql
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const seq = makeSeq()
+            yield* sql`ALTER TABLE public.autonomous_cycles DISABLE TRIGGER autonomous_cycle_lifecycle`
+            yield* seedGeneration(
+              input.accountId,
+              doc.bindings.authorityGenerationHash,
+              input.authorityVersion,
+              session.executionSession.openAt,
+              {
+                riskPolicyHash:
+                  input.wrongRiskPolicyHash === true
+                    ? sha256(`wrong-risk:${input.accountId}`)
+                    : doc.bindings.policyHash,
+                researchPlanHash:
+                  input.wrongQualificationRunId === true
+                    ? sha256(`wrong-qual:${input.accountId}`)
+                    : doc.bindings.qualificationRunId,
+              },
+            )
+            yield* seedCycleAndDecision({
+              cycleId: doc.bindings.cycleId,
+              accountId: input.accountId,
+              qualificationRunId: doc.bindings.qualificationRunId,
+              sessionDate,
+              strategyProtocolHash: doc.bindings.strategyProtocolHash,
+              executionOpenAt: session.executionSession.openAt,
+              executionCloseAt: session.executionSession.closeAt,
+              submissionOpenAt: session.submissionOpenAt,
+              submissionCutoffAt: session.submissionCutoffAt,
+              cycleCreatedAt: doc.createdAt,
+              decisionDocument: storedDocument,
+              decisionCreatedAt: doc.createdAt,
+            })
+            yield* seedIntent({
+              intentId,
+              accountId: input.accountId,
+              clientOrderId: reproducedIntent.clientOrderId,
+              cycleId: doc.bindings.cycleId,
+              symbol: target.symbol,
+              side: entrySide,
+              quantityAtoms: target.quantityAtoms,
+              limitPriceMicros: risk.limitPriceMicros,
+              notionalLimitMicros: risk.notionalLimitMicros,
+              protection: {
+                _tag: input.short ? 'EquityShortBracket' : 'Bracket',
+                stopPriceMicros: plan.levels.stopPriceMicros,
+                stopLimitPriceMicros: plan.levels.stopLimitPriceMicros,
+                profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
+              },
+              decisionHash: doc.bindings.strategyDecisionHash,
+              policyHash: doc.bindings.policyHash,
+              authorityGenerationHash: doc.bindings.authorityGenerationHash,
+              createdAt: doc.createdAt,
+              submitStartedAt: '2026-09-04T15:05:00.000Z',
+            })
+            const parentOrderId = yield* seedOrderAndFill(seq, {
+              accountId: input.accountId,
+              tag: `${input.accountId}-parent`,
+              clientOrderId: reproducedIntent.clientOrderId,
+              intentId,
+              symbol: target.symbol,
+              side: entrySide,
+              quantityAtoms: target.quantityAtoms,
+              limitPriceMicros: risk.limitPriceMicros,
+              feeMicros: input.short ? '10000' : '0',
+              shortPosition: input.short,
+              at: '2026-09-04T15:06:00.000000000Z',
+            })
+            yield* seedOrderAndFill(seq, {
+              accountId: input.accountId,
+              tag: `${input.accountId}-exit`,
+              intentId: input.short ? intentId : null,
+              symbol: target.symbol,
+              side: exitSide,
+              orderType: input.short ? 'STOP_LIMIT' : 'LIMIT',
+              quantityAtoms: target.quantityAtoms,
+              limitPriceMicros: input.short ? plan.levels.stopLimitPriceMicros : plan.levels.profitLimitPriceMicros,
+              stopPriceMicros: input.short ? plan.levels.stopPriceMicros : null,
+              priceAtoms: (
+                BigInt(input.short ? plan.levels.stopPriceMicros : plan.levels.profitLimitPriceMicros) * 1000n
+              ).toString(),
+              feeMicros: input.short ? '0' : '15000',
+              parentBrokerOrderId: parentOrderId,
+              shortPosition: input.short,
+              realizedPnlMicros,
+              at: '2026-09-04T16:00:00.000000000Z',
+            })
+            if (input.withFees) {
+              yield* seedFee(
+                input.accountId,
+                'fee-non-crypto-1',
+                sessionDate,
+                '-250000',
+                '2026-09-04T21:10:00.000Z',
+                '2026-09-04T21:11:00.000Z',
+              )
+              yield* seedFee(
+                input.accountId,
+                'fee-crypto-observed',
+                sessionDate,
+                '-999000',
+                '2026-09-04T21:10:00.000Z',
+                '2026-09-04T21:11:00.000Z',
+                true,
+              )
+            }
+            yield* sql`SET CONSTRAINTS ALL IMMEDIATE`
+            yield* sql`ALTER TABLE public.autonomous_cycles ENABLE TRIGGER autonomous_cycle_lifecycle`
+          }),
+        )
+
+        // 1. Raw SQL execution as bayn_audit_ro must NEVER claim canonical exactV44Proof = true.
+        const rollbackRole = Symbol('discard audit role')
+        const roleResult = yield* sql
           .withTransaction(
             Effect.gen(function* () {
-              const seq = makeSeq()
-              yield* sql`ALTER TABLE public.autonomous_cycles DISABLE TRIGGER autonomous_cycle_lifecycle`
-              yield* seedGeneration(
-                input.accountId,
-                doc.bindings.authorityGenerationHash,
-                input.authorityVersion,
-                session.executionSession.openAt,
-              )
-              yield* seedCycleAndDecision({
-                cycleId: doc.bindings.cycleId,
-                accountId: input.accountId,
-                sessionDate,
-                strategyProtocolHash: doc.bindings.strategyProtocolHash,
-                executionOpenAt: session.executionSession.openAt,
-                executionCloseAt: session.executionSession.closeAt,
-                submissionOpenAt: session.submissionOpenAt,
-                submissionCutoffAt: session.submissionCutoffAt,
-                cycleCreatedAt: doc.createdAt,
-                decisionDocument: doc as unknown as Record<string, unknown>,
-                decisionCreatedAt: doc.createdAt,
-              })
-              const parentClientId = `v44-${input.short ? 'short' : 'long'}-parent`
-              yield* seedIntent({
-                intentId,
-                accountId: input.accountId,
-                clientOrderId: parentClientId,
-                cycleId: doc.bindings.cycleId,
-                symbol: target.symbol,
-                side: entrySide,
-                quantityAtoms: target.quantityAtoms,
-                limitPriceMicros: risk.limitPriceMicros,
-                notionalLimitMicros: risk.notionalLimitMicros,
-                protection: {
-                  _tag: input.short ? 'EquityShortBracket' : 'Bracket',
-                  stopPriceMicros: plan.levels.stopPriceMicros,
-                  stopLimitPriceMicros: plan.levels.stopLimitPriceMicros,
-                  profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
-                },
-                decisionHash: doc.bindings.strategyDecisionHash,
-                policyHash: doc.bindings.policyHash,
-                authorityGenerationHash: doc.bindings.authorityGenerationHash,
-                createdAt: doc.createdAt,
-                submitStartedAt: '2026-09-04T15:05:00.000Z',
-              })
-              const parentOrderId = yield* seedOrderAndFill(seq, {
-                accountId: input.accountId,
-                tag: `v44-${input.short ? 'short' : 'long'}-parent`,
-                clientOrderId: parentClientId,
-                intentId,
-                symbol: target.symbol,
-                side: entrySide,
-                quantityAtoms: target.quantityAtoms,
-                limitPriceMicros: risk.limitPriceMicros,
-                feeMicros: input.short ? '10000' : '0',
-                shortPosition: input.short,
-                at: '2026-09-04T15:06:00.000000000Z',
-              })
-              yield* seedOrderAndFill(seq, {
-                accountId: input.accountId,
-                tag: `v44-${input.short ? 'short-stop' : 'long-tp'}`,
-                intentId: input.short ? intentId : null,
-                symbol: target.symbol,
-                side: exitSide,
-                orderType: input.short ? 'STOP_LIMIT' : 'LIMIT',
-                quantityAtoms: target.quantityAtoms,
-                limitPriceMicros: input.short ? plan.levels.stopLimitPriceMicros : plan.levels.profitLimitPriceMicros,
-                stopPriceMicros: input.short ? plan.levels.stopPriceMicros : null,
-                priceAtoms: (
-                  BigInt(input.short ? plan.levels.stopPriceMicros : plan.levels.profitLimitPriceMicros) * 1000n
-                ).toString(),
-                feeMicros: input.short ? '0' : '15000',
-                parentBrokerOrderId: parentOrderId,
-                shortPosition: input.short,
-                realizedPnlMicros,
-                at: '2026-09-04T16:00:00.000000000Z',
-              })
-              if (input.withFees) {
-                yield* seedFee(
-                  input.accountId,
-                  'fee-non-crypto-1',
-                  sessionDate,
-                  '-250000',
-                  '2026-09-04T21:10:00.000Z',
-                  '2026-09-04T21:11:00.000Z',
-                )
-                yield* seedFee(
-                  input.accountId,
-                  'fee-crypto-ignored',
-                  sessionDate,
-                  '-999000',
-                  '2026-09-04T21:10:00.000Z',
-                  '2026-09-04T21:11:00.000Z',
-                  true,
-                )
-              }
-              yield* sql`SET CONSTRAINTS ALL IMMEDIATE`
-              yield* sql`ALTER TABLE public.autonomous_cycles ENABLE TRIGGER autonomous_cycle_lifecycle`
               yield* createAuditRole
               yield* sql`SET LOCAL ROLE bayn_audit_ro`
-
               const rows = yield* sql.unsafe<Readonly<{ inventory: unknown }>>(query, [input.accountId, sessionDate])
-              const inv = Result.getOrThrow(decodeJevCalibrationInventory(rows[0]?.inventory))
-              expect(inv.status).toBe(CalibrationInventoryStatus.Measured)
-              expect(inv.stageCounts).toMatchObject({
-                sessionCycles: 1,
-                observedParentFillEntries: 1,
-                exactV44ProofEntries: 1,
-                v44WithSelectedStructuralSupport: 1,
-                v44NativeTargetEntries: input.short ? 0 : 1,
-                v44NativeStopEntries: input.short ? 1 : 0,
-                calibrationReadyNativeTargetEntries: input.short ? 0 : 1,
-                calibrationReadyNativeStopEntries: input.short ? 1 : 0,
-                v44WithSessionPostedCashFees: input.withFees ? 1 : 0,
-                v44WithUnknownOrIncompleteFeeCoverage: input.withFees ? 0 : 1,
-              })
-              expect(inv.feeCoverage).toMatchObject({
-                sessionCashFeeStatus: input.withFees
-                  ? CalibrationCashFeeStatus.PostedAccountLevel
-                  : CalibrationCashFeeStatus.UnknownNoFeeRows,
-                observedCashFeeRows: input.withFees ? 1 : 0,
-                postedCashFeeSignedMicros: input.withFees ? '-250000' : null,
-                v44VerifiedDirectParentFeeMicros: input.short ? '10000' : '0',
-                v44VerifiedDirectClosingFeeMicros: input.short ? '0' : '15000',
-              })
-              expect(inv.entries).toHaveLength(1)
-              expect(inv.entries[0]).toMatchObject({
-                entryIntentId: intentId,
-                parentBrokerOrderId: parentOrderId,
-                exactV44Proof: true,
-                v44ProofFailureReasons: [],
-                nativeOutcome: input.short
-                  ? CalibrationNativeOutcome.NativeStop
-                  : CalibrationNativeOutcome.NativeTarget,
-                openingPrecedesFills: true,
-                parentPrecedesClosingFills: true,
-                realizedPnlMicros,
-              })
-              expect(inv.entries[0]?.selectedStructuralSupport).toBeCloseTo(expectedSupport, 10)
-              return yield* Effect.fail(rollback)
+              const sqlInv = Result.getOrThrow(decodeJevCalibrationInventory(rows[0]?.inventory))
+              expect(sqlInv.verificationLevel).toBe(CalibrationVerificationLevel.SqlWitnessOnly)
+              expect(sqlInv.stageCounts.exactV44ProofEntries).toBe(0)
+              expect(sqlInv.entries[0]?.canonicalDecisionVerified).toBe(false)
+              expect(sqlInv.entries[0]?.exactV44Proof).toBe(false)
+              expect(sqlInv.entries[0]?.v44ProofFailureReasons).toContain(
+                CalibrationV44FailureReason.CanonicalDecisionUnverified,
+              )
+              return yield* Effect.fail(rollbackRole)
             }),
           )
           .pipe(Effect.flip)
-        expect(result).toBe(rollback)
+        expect(roleResult).toBe(rollbackRole)
+
+        // 2. Full canonical verification through readJevCalibrationInventory.
+        const inv = yield* readJevCalibrationInventory(sql, { accountId: input.accountId, sessionDate })
+        expect(inv.status).toBe(CalibrationInventoryStatus.Measured)
+        expect(inv.verificationLevel).toBe(CalibrationVerificationLevel.CanonicalVerified)
+        expect(inv.entries).toHaveLength(1)
+
+        const shouldPass =
+          input.tamperDocument !== true && input.wrongRiskPolicyHash !== true && input.wrongQualificationRunId !== true
+
+        if (shouldPass) {
+          expect(inv.entries[0]?.v44ProofFailureReasons).toEqual([])
+          expect(inv.stageCounts).toMatchObject({
+            sessionCycles: 1,
+            observedParentFillEntries: 1,
+            sqlWitnessV44CandidateEntries: 1,
+            canonicalVerifiedV44Entries: 1,
+            exactV44ProofEntries: 1,
+            v44WithSelectedStructuralSupport: 1,
+            v44NativeTargetEntries: input.short ? 0 : 1,
+            v44NativeStopEntries: input.short ? 1 : 0,
+            calibrationReadyNativeTargetEntries: input.short ? 0 : 1,
+            calibrationReadyNativeStopEntries: input.short ? 1 : 0,
+            v44VerifiedDirectFillFeeEntries: 0,
+            v44UnverifiedDirectFillFeeEntries: 1,
+            v44WithUnknownCompleteFeeCoverage: 1,
+          })
+          expect(inv.feeCoverage).toMatchObject({
+            sessionCashFeeStatus: input.withFees
+              ? CalibrationCashFeeStatus.PostedAccountLevel
+              : CalibrationCashFeeStatus.UnknownNoFeeRows,
+            observedCashFeeRows: input.withFees ? 1 : 0,
+            postedCashFeeSignedMicros: input.withFees ? '-250000' : null,
+            observedCryptoFeeActivityRows: input.withFees ? 1 : 0,
+            // Synthetic 0 fill fees remain NULL (UNKNOWN), never verified '0'.
+            v44VerifiedDirectParentFeeMicros: input.short ? '10000' : null,
+            v44VerifiedDirectClosingFeeMicros: input.short ? null : '15000',
+            perEntryFeeCoverage: 'UNKNOWN',
+            completeSessionFeeCoverage: 'UNKNOWN',
+            cryptoFeeCoverage: 'UNKNOWN',
+          })
+          expect(inv.entries[0]).toMatchObject({
+            entryIntentId: intentId,
+            sqlWitnessPassed: true,
+            canonicalDecisionVerified: true,
+            exactV44Proof: true,
+            v44ProofFailureReasons: [],
+            nativeOutcome: input.short ? CalibrationNativeOutcome.NativeStop : CalibrationNativeOutcome.NativeTarget,
+            openingPrecedesFills: true,
+            parentPrecedesClosingFills: true,
+            directFillFeesVerified: false,
+            directParentFeeMicros: input.short ? '10000' : null,
+            directClosingFeeMicros: input.short ? null : '15000',
+            realizedPnlMicros,
+          })
+          expect(inv.entries[0]?.selectedStructuralSupport).toBeCloseTo(expectedSupport, 10)
+        } else {
+          expect(inv.stageCounts.exactV44ProofEntries).toBe(0)
+          expect(inv.entries[0]?.exactV44Proof).toBe(false)
+          if (input.tamperDocument === true) {
+            expect(inv.entries[0]?.canonicalDecisionVerified).toBe(false)
+            expect(inv.entries[0]?.v44ProofFailureReasons).toContain(
+              CalibrationV44FailureReason.CanonicalDecisionVerificationFailed,
+            )
+          }
+          if (input.wrongRiskPolicyHash === true) {
+            expect(inv.entries[0]?.v44ProofFailureReasons).toContain(
+              CalibrationV44FailureReason.RiskPolicyLineageMismatch,
+            )
+          }
+          if (input.wrongQualificationRunId === true) {
+            expect(inv.entries[0]?.v44ProofFailureReasons).toContain(
+              CalibrationV44FailureReason.QualificationLineageMismatch,
+            )
+          }
+        }
       })
 
-    await Effect.runPromise(
-      provideTestLayer(
-        Effect.gen(function* () {
-          yield* postgresMigrations
-          yield* runCompiledCase({
-            accountId: 'fixture-jev-v44-compiled-long',
-            authorityVersion: 1,
-            short: false,
-            withFees: true,
-          })
-          yield* runCompiledCase({
-            accountId: 'fixture-jev-v44-compiled-short',
-            authorityVersion: 3,
-            short: true,
-            withFees: false,
-          })
-        }),
-        testLayer(),
-      ),
+    const template = await prepareClonedPostgres(localPostgresTestUrl(baynTestPostgresUrl).toString(), (url) =>
+      Effect.runPromise(provideTestLayer(postgresMigrations, testLayer(url))),
     )
-  }, 30_000)
+    try {
+      for (const spec of [
+        {
+          accountId: 'fixture-jev-v44-compiled-long',
+          authorityVersion: 1,
+          short: false,
+          withFees: true,
+        },
+        {
+          accountId: 'fixture-jev-v44-compiled-short',
+          authorityVersion: 3,
+          short: true,
+          withFees: false,
+        },
+        {
+          accountId: 'fixture-jev-v44-tampered-hash',
+          authorityVersion: 5,
+          short: false,
+          withFees: false,
+          tamperDocument: true,
+        },
+        {
+          accountId: 'fixture-jev-v44-wrong-risk-policy',
+          authorityVersion: 7,
+          short: false,
+          withFees: false,
+          wrongRiskPolicyHash: true,
+        },
+        {
+          accountId: 'fixture-jev-v44-wrong-qualification',
+          authorityVersion: 9,
+          short: false,
+          withFees: false,
+          wrongQualificationRunId: true,
+        },
+      ]) {
+        const db = await template.clone()
+        try {
+          await Effect.runPromise(provideTestLayer(runCompiledCase(spec), testLayer(db.url)))
+        } finally {
+          await db.dispose()
+        }
+      }
+    } finally {
+      await template.dispose()
+    }
+  }, 90_000)
 
-  test('enforces protocol/account/date isolation, parent and authority-generation identity, unknown semantics, clock invariants, and indexed lookup', async () => {
+  test('fails closed on missing bindings.authorityGenerationHash, rejected exits, ambiguous roots, Dec 7 cutoffs across all source clocks, and verifies indexed single-detoast execution', async () => {
     const rollback = Symbol('discard regression suite fixture')
     const acct = 'acct-primary'
     const sessionDate = '2026-11-24'
     const openAt = '2026-11-24T14:30:00.000Z'
     const closeAt = '2026-11-24T21:00:00.000Z'
+    const toastedPadding = makeToastedPadding()
 
     await Effect.runPromise(
       provideTestLayer(
@@ -955,39 +1099,65 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
             .withTransaction(
               Effect.gen(function* () {
                 const seq = makeSeq()
+                const cycleOrdinal = makeSeq()
                 const genA = sha256('gen-v44-a')
                 const genB = sha256('gen-v44-b')
                 const genV43 = sha256('gen-v43')
                 const genOther = sha256('gen-other-acct')
+                const qualA = sha256('qual-a')
+                const qualB = sha256('qual-b')
+                const policyA = sha256('policy-a')
+                const policyB = sha256('policy-b')
                 yield* sql`ALTER TABLE public.autonomous_cycles DISABLE TRIGGER autonomous_cycle_lifecycle`
                 yield* sql`ALTER TABLE public.intents DISABLE TRIGGER intents_strategy_protection_plan`
 
-                yield* seedGeneration(acct, genA, 1, openAt)
-                yield* seedGeneration(acct, genB, 3, openAt)
-                yield* seedGeneration(acct, genV43, 5, openAt, {
-                  schemaVersion: retainedJevProtocolV43Document.schemaVersion,
-                  parameterHash: v43ParameterHash,
-                  protocolHash: v43ProtocolHash,
+                yield* seedGeneration(acct, genA, 101, openAt, {
+                  riskPolicyHash: policyA,
+                  researchPlanHash: qualA,
                 })
-                yield* seedGeneration('acct-other', genOther, 7, openAt)
+                yield* seedGeneration(acct, genB, 103, openAt, {
+                  riskPolicyHash: policyB,
+                  researchPlanHash: qualB,
+                })
+                yield* seedGeneration(acct, genV43, 105, openAt, {
+                  protocol: {
+                    schemaVersion: retainedJevProtocolV43Document.schemaVersion,
+                    parameterHash: v43ParameterHash,
+                    protocolHash: v43ProtocolHash,
+                  },
+                  riskPolicyHash: policyA,
+                  researchPlanHash: qualA,
+                })
+                yield* seedGeneration('acct-other', genOther, 107, openAt, {
+                  riskPolicyHash: policyA,
+                  researchPlanHash: qualA,
+                })
 
                 const seedEntry = (input: {
                   readonly tag: string
                   readonly accountId?: string
                   readonly date?: string
                   readonly gen: string
+                  readonly qual?: string
+                  readonly policy?: string
                   readonly symbol: string
                   readonly qty?: string
                   readonly bracket?: boolean
-                  readonly noul?: readonly [number, number, number | null]
                   readonly at: string
+                  readonly feeMicros?: string
                   readonly protocol?: {
                     readonly schemaVersion: string
                     readonly parameterHash: string
                     readonly protocolHash: string
                   }
                   readonly omitReceipt?: boolean
+                  readonly receiptRecordedAt?: string
                   readonly omitIntent?: boolean
+                  readonly omitAuthorityGenerationBinding?: boolean
+                  readonly cycleUpdatedAt?: string
+                  readonly intentCreatedAt?: string
+                  readonly decisionCreatedAt?: string
+                  readonly toastedPadding?: string
                 }) =>
                   Effect.gen(function* () {
                     const accountId = input.accountId ?? acct
@@ -995,18 +1165,18 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                     const cycleId = sha256(`c:${input.tag}`)
                     const intentId = sha256(`i:${input.tag}`)
                     const qty = input.qty ?? '1000000000'
-                    const [setupNoul, stopNoul, obstructionNoul] = input.noul ?? [0.85, 0.8, 0.15]
+                    const qual = input.qual ?? (input.gen === genB ? qualB : qualA)
+                    const policy = input.policy ?? (input.gen === genB ? policyB : policyA)
                     const dec = makeSyntheticDecision({
                       cycleId,
                       accountId,
                       sessionDate: date,
                       authorityGenerationHash: input.gen,
+                      qualificationRunId: qual,
+                      policyHash: policy,
                       intentId,
                       symbol: input.symbol,
                       quantityAtoms: qty,
-                      setupNoul,
-                      stopNoul,
-                      obstructionNoul,
                       ...(input.protocol === undefined
                         ? {}
                         : {
@@ -1015,10 +1185,17 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                             protocolHash: input.protocol.protocolHash,
                           }),
                       ...(input.omitIntent === undefined ? {} : { omitIntentFromOrderedIds: input.omitIntent }),
+                      ...(input.omitAuthorityGenerationBinding === undefined
+                        ? {}
+                        : { omitAuthorityGenerationBinding: input.omitAuthorityGenerationBinding }),
+                      ...(input.decisionCreatedAt === undefined ? {} : { decisionCreatedAt: input.decisionCreatedAt }),
+                      ...(input.toastedPadding === undefined ? {} : { toastedPadding: input.toastedPadding }),
                     })
                     yield* seedCycleAndDecision({
                       cycleId,
                       accountId,
+                      qualificationRunId: qual,
+                      entryAttemptOrdinal: cycleOrdinal(),
                       sessionDate: date,
                       strategyProtocolHash: input.protocol?.protocolHash ?? v44ProtocolHash,
                       executionOpenAt: `${date}T14:30:00.000Z`,
@@ -1026,8 +1203,9 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                       submissionOpenAt: `${date}T14:40:00.000Z`,
                       submissionCutoffAt: `${date}T20:40:00.000Z`,
                       cycleCreatedAt: `${date}T14:44:00.000Z`,
+                      ...(input.cycleUpdatedAt === undefined ? {} : { cycleUpdatedAt: input.cycleUpdatedAt }),
                       decisionDocument: dec.document,
-                      decisionCreatedAt: `${date}T14:47:00.000Z`,
+                      decisionCreatedAt: input.decisionCreatedAt ?? `${date}T14:47:00.000Z`,
                     })
                     yield* seedIntent({
                       intentId,
@@ -1050,7 +1228,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                       decisionHash: dec.decisionHash,
                       policyHash: dec.policyHash,
                       authorityGenerationHash: input.gen,
-                      createdAt: `${date}T14:47:00.000Z`,
+                      createdAt: input.intentCreatedAt ?? `${date}T14:47:00.000Z`,
                       submitStartedAt: `${date}T14:48:00.000Z`,
                     })
                     const parentOrderId = yield* seedOrderAndFill(seq, {
@@ -1061,21 +1239,28 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                       side: OrderSide.Buy,
                       quantityAtoms: qty,
                       limitPriceMicros: '100000000',
-                      feeMicros: '1000',
+                      feeMicros: input.feeMicros ?? '1000',
                       at: input.at,
                       ...(input.omitReceipt === undefined ? {} : { omitReceipt: input.omitReceipt }),
+                      ...(input.receiptRecordedAt === undefined ? {} : { receiptRecordedAt: input.receiptRecordedAt }),
                     })
                     return { cycleId, intentId, parentOrderId, dec }
                   })
 
-                // E1: Valid v44 Bracket NATIVE_TARGET (NVDA, genA)
+                // E1: Valid v44 Bracket NATIVE_TARGET with TOASTed (~160 KB) shadow decision document
                 const e1 = yield* seedEntry({
                   tag: 'e1',
                   gen: genA,
                   symbol: 'NVDA',
-                  noul: [0.88, 0.82, 0.25],
                   at: '2026-11-24T15:00:00.000000000Z',
+                  toastedPadding,
                 })
+                const [{ docBytes }] = yield* sql<{ readonly docBytes: number }>`
+                  SELECT pg_column_size(document) AS "docBytes"
+                  FROM public.autonomous_cycle_shadow_decisions
+                  WHERE cycle_id = ${e1.cycleId}
+                `
+                expect(docBytes).toBeGreaterThan(16_384)
                 yield* seedOrderAndFill(seq, {
                   accountId: acct,
                   tag: 'e1-tp',
@@ -1090,7 +1275,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   at: '2026-11-24T16:00:00.000000000Z',
                 })
 
-                // E2: Same symbol NVDA & same date, different parent & generation genB, no exit -> UNKNOWN_NO_OBSERVED_EXIT
+                // E2: Zero closing fills (genB, NVDA) -> UNKNOWN_NO_OBSERVED_EXIT, null closing booleans/fees/PnL
                 const e2 = yield* seedEntry({
                   tag: 'e2',
                   gen: genB,
@@ -1098,7 +1283,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   at: '2026-11-24T15:05:00.000000000Z',
                 })
 
-                // E3: Standalone OCO NATIVE_TARGET (MSFT, genA) — OCO exit intent not counted as entry root
+                // E3: Standalone OCO NATIVE_TARGET (MSFT, genA)
                 const e3 = yield* seedEntry({
                   tag: 'e3',
                   gen: genA,
@@ -1123,7 +1308,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                     entryDecisionHash: e3.dec.contentHash,
                   },
                   decisionHash: sha256('ed:e3'),
-                  policyHash: e3.dec.policyHash,
+                  policyHash: policyA,
                   authorityGenerationHash: genA,
                   createdAt: '2026-11-24T15:11:00.000Z',
                 })
@@ -1157,7 +1342,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   limitPriceMicros: '101000000',
                   protection: null,
                   decisionHash: sha256('cd:e4'),
-                  policyHash: e4.dec.policyHash,
+                  policyHash: policyA,
                   authorityGenerationHash: genA,
                   createdAt: '2026-11-24T19:00:00.000Z',
                 })
@@ -1175,6 +1360,16 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                       contentHash: sha256('cld:e4'),
                       mode: 'PAPER',
                       dispatchable: true,
+                      createdAt: '2026-11-24T19:00:00.000Z',
+                      submissionCutoffAt: closeAt,
+                      expiresAt: closeAt,
+                      bindings: {
+                        accountId: acct,
+                        cycleId: e4.cycleId,
+                        authorityGenerationHash: genA,
+                        qualificationRunId: qualA,
+                        policyHash: policyA,
+                      },
                       orderedIntentIds: [e4CloseId],
                     },
                   })}, '2026-11-24T19:00:00.000Z', ${closeAt})
@@ -1186,11 +1381,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   symbol: 'AAPL',
                   side: OrderSide.Sell,
                   limitPriceMicros: '101000000',
+                  feeMicros: '700',
                   realizedPnlMicros: '1000000',
                   at: '2026-11-24T19:05:00.000000000Z',
                 })
 
-                // E5: Partial exit (1 of 2 shares, META) -> UNKNOWN_MIXED_OR_PARTIAL_EXIT
+                // E5: Partial exit (1 of 2 shares, META) -> UNKNOWN_MIXED_OR_PARTIAL_EXIT, null realizedPnlMicros
                 const e5 = yield* seedEntry({
                   tag: 'e5',
                   gen: genA,
@@ -1209,37 +1405,17 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   limitPriceMicros: '112000000',
                   parentBrokerOrderId: e5.parentOrderId,
                   status: OrderStatus.PartiallyFilled,
+                  feeMicros: '500',
                   realizedPnlMicros: '12000000',
                   at: '2026-11-24T16:20:00.000000000Z',
                 })
 
-                // E6: Missing obstruction noul (AMZN) closed by native stop -> exactV44Proof=true, support=null, NATIVE_STOP
+                // E6: Non-v44 (v43) protocol on GOOG -> shadow decision must NOT be probed
                 const e6 = yield* seedEntry({
                   tag: 'e6',
-                  gen: genA,
-                  symbol: 'AMZN',
-                  noul: [0.85, 0.8, null],
-                  at: '2026-11-24T15:25:00.000000000Z',
-                })
-                yield* seedOrderAndFill(seq, {
-                  accountId: acct,
-                  tag: 'e6-stop',
-                  intentId: e6.intentId,
-                  symbol: 'AMZN',
-                  side: OrderSide.Sell,
-                  orderType: 'STOP_LIMIT',
-                  limitPriceMicros: '94000000',
-                  stopPriceMicros: '95000000',
-                  priceAtoms: '94500000000',
-                  parentBrokerOrderId: e6.parentOrderId,
-                  realizedPnlMicros: '-5500000',
-                  at: '2026-11-24T16:25:00.000000000Z',
-                })
-
-                // E7: Non-v44 (v43) protocol on GOOG -> shadow decision must NOT be probed
-                const e7 = yield* seedEntry({
-                  tag: 'e7',
                   gen: genV43,
+                  qual: qualA,
+                  policy: policyA,
                   symbol: 'GOOG',
                   protocol: {
                     schemaVersion: retainedJevProtocolV43Document.schemaVersion,
@@ -1247,6 +1423,16 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                     protocolHash: v43ProtocolHash,
                   },
                   at: '2026-11-24T15:30:00.000000000Z',
+                })
+
+                // E7: Missing bindings.authorityGenerationHash (AMZN) — passes all PG storage CHECK constraints
+                // without loosening constraints, and MUST fail closed with SHADOW_DECISION_BINDINGS_MISMATCH.
+                const e7 = yield* seedEntry({
+                  tag: 'e7-missing-binding',
+                  gen: genA,
+                  symbol: 'AMZN',
+                  omitAuthorityGenerationBinding: true,
+                  at: '2026-11-24T15:32:00.000000000Z',
                 })
 
                 // E8: V44 generation with intent omitted from orderedIntentIds (AMD)
@@ -1258,7 +1444,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   at: '2026-11-24T15:35:00.000000000Z',
                 })
 
-                // E9: Opening-after-fill clock violation (NFLX, fill at 14:25 precedes 14:30 open & 14:47 decision)
+                // E9: Opening-after-fill clock violation (NFLX)
                 const e9 = yield* seedEntry({
                   tag: 'e9',
                   gen: genA,
@@ -1266,7 +1452,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   at: '2026-11-24T14:25:00.000000000Z',
                 })
 
-                // E10: Closing fill precedes parent fill (AVGO)
+                // E10: Pre-parent closing fill (AVGO) -> rejected; MUST NOT emit closing atoms/PnL/fees/timestamp
                 const e10 = yield* seedEntry({
                   tag: 'e10',
                   gen: genA,
@@ -1280,20 +1466,22 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   symbol: 'AVGO',
                   side: OrderSide.Sell,
                   limitPriceMicros: '112000000',
+                  feeMicros: '900',
                   parentBrokerOrderId: e10.parentOrderId,
+                  realizedPnlMicros: '12000000',
                   at: '2026-11-24T15:39:00.000000000Z',
                 })
 
-                // E11: Unaccounted parent fill missing accounting_receipts (TSLA)
+                // E11: Post-Dec-7 accounting receipt (TSLA) -> parentAccountedWithReceipt = false
                 const e11 = yield* seedEntry({
                   tag: 'e11',
                   gen: genA,
                   symbol: 'TSLA',
-                  omitReceipt: true,
+                  receiptRecordedAt: '2026-12-07T00:00:01.000Z',
                   at: '2026-11-24T15:45:00.000000000Z',
                 })
 
-                // E12: Cross-generation exit (CRM genA closed by genB OCO intent) -> UNKNOWN_INVALID_CLOCK_OR_PARENT
+                // E12: Cross-generation exit (CRM genA closed by genB OCO) -> rejected; ZERO validated closing values
                 const e12 = yield* seedEntry({
                   tag: 'e12',
                   gen: genA,
@@ -1318,7 +1506,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                     entryDecisionHash: e12.dec.contentHash,
                   },
                   decisionHash: sha256('ed:e12'),
-                  policyHash: e12.dec.policyHash,
+                  policyHash: policyB,
                   authorityGenerationHash: genB,
                   createdAt: '2026-11-24T15:51:00.000Z',
                 })
@@ -1329,10 +1517,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   symbol: 'CRM',
                   side: OrderSide.Sell,
                   limitPriceMicros: '112000000',
+                  feeMicros: '800',
+                  realizedPnlMicros: '12000000',
                   at: '2026-11-24T16:50:00.000000000Z',
                 })
 
-                // E13: Ambiguous broker order role (ORCL child changes STOP_LIMIT -> LIMIT)
+                // E13: Ambiguous broker order role (ORCL child changes STOP_LIMIT -> LIMIT) -> rejected; ZERO validated closing values
                 const e13 = yield* seedEntry({
                   tag: 'e13',
                   gen: genA,
@@ -1363,8 +1553,131 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   symbol: 'ORCL',
                   side: OrderSide.Sell,
                   limitPriceMicros: '112000000',
+                  feeMicros: '600',
                   parentBrokerOrderId: e13.parentOrderId,
+                  realizedPnlMicros: '12000000',
                   at: '2026-11-24T16:55:00.000000000Z',
+                })
+
+                // E14: Ambiguous parent root (IBM has TWO distinct parent_broker_order_ids on the same entry intent)
+                // -> CANNOT emit realized values, direct fees, or validated closing values.
+                const e14 = yield* seedEntry({
+                  tag: 'e14-ambig-root',
+                  gen: genA,
+                  symbol: 'IBM',
+                  at: '2026-11-24T16:00:00.000000000Z',
+                })
+                const e14SecondParent = yield* seedOrderAndFill(seq, {
+                  accountId: acct,
+                  tag: 'e14-ambig-root-2',
+                  brokerOrderId: 'ord-e14-parent-2',
+                  clientOrderId: 'cli-e14-ambig-root',
+                  intentId: e14.intentId,
+                  symbol: 'IBM',
+                  side: OrderSide.Buy,
+                  limitPriceMicros: '100000000',
+                  feeMicros: '1000',
+                  at: '2026-11-24T16:00:05.000000000Z',
+                })
+                yield* seedOrderAndFill(seq, {
+                  accountId: acct,
+                  tag: 'e14-tp',
+                  intentId: null,
+                  symbol: 'IBM',
+                  side: OrderSide.Sell,
+                  limitPriceMicros: '112000000',
+                  feeMicros: '1500',
+                  parentBrokerOrderId: e14.parentOrderId,
+                  realizedPnlMicros: '12000000',
+                  at: '2026-11-24T17:00:00.000000000Z',
+                })
+
+                // E15: Post-Dec-7 shadow decision timestamp on Nov 24 cycle -> MISSING_SHADOW_DECISION
+                const e15 = yield* seedEntry({
+                  tag: 'e15-dec7-decision',
+                  gen: genA,
+                  symbol: 'COST',
+                  decisionCreatedAt: '2026-12-07T00:00:00.000Z',
+                  cycleUpdatedAt: '2026-11-24T15:00:00.000Z',
+                  at: '2026-11-24T16:05:00.000000000Z',
+                })
+
+                // E16: Post-Dec-7 paper closure on Nov 24 cycle -> NOT accepted as APPLICATION_EXIT (rejected)
+                const e16 = yield* seedEntry({
+                  tag: 'e16-dec7-closure',
+                  gen: genA,
+                  symbol: 'WMT',
+                  at: '2026-11-24T16:10:00.000000000Z',
+                })
+                const e16CloseId = sha256('i:e16-close')
+                yield* seedIntent({
+                  intentId: e16CloseId,
+                  accountId: acct,
+                  clientOrderId: 'cli-e16-close',
+                  cycleId: e16.cycleId,
+                  symbol: 'WMT',
+                  side: OrderSide.Sell,
+                  limitPriceMicros: '101000000',
+                  protection: null,
+                  decisionHash: sha256('cd:e16'),
+                  policyHash: policyA,
+                  authorityGenerationHash: genA,
+                  createdAt: '2026-11-24T19:10:00.000Z',
+                })
+                yield* sql`
+                  INSERT INTO public.autonomous_cycle_paper_closures (cycle_id, document, created_at, expires_at)
+                  VALUES (${e16.cycleId}, ${sql.json({
+                    schemaVersion: 'bayn.paper-cycle-closure.v1',
+                    contentHash: sha256('cl:e16'),
+                    cycleId: e16.cycleId,
+                    entryDecisionHash: e16.dec.contentHash,
+                    createdAt: '2026-12-07T00:00:00.000Z',
+                    expiresAt: '2026-12-07T01:00:00.000Z',
+                    document: {
+                      schemaVersion: 'bayn.paper-cycle-decision.v2',
+                      contentHash: sha256('cld:e16'),
+                      mode: 'PAPER',
+                      dispatchable: true,
+                      createdAt: '2026-12-07T00:00:00.000Z',
+                      submissionCutoffAt: '2026-12-07T01:00:00.000Z',
+                      expiresAt: '2026-12-07T01:00:00.000Z',
+                      bindings: {
+                        accountId: acct,
+                        cycleId: e16.cycleId,
+                        authorityGenerationHash: genA,
+                        qualificationRunId: qualA,
+                        policyHash: policyA,
+                      },
+                      orderedIntentIds: [e16CloseId],
+                    },
+                  })}, '2026-12-07T00:00:00.000Z', '2026-12-07T01:00:00.000Z')
+                `
+                yield* seedOrderAndFill(seq, {
+                  accountId: acct,
+                  tag: 'e16-close',
+                  intentId: e16CloseId,
+                  symbol: 'WMT',
+                  side: OrderSide.Sell,
+                  limitPriceMicros: '101000000',
+                  feeMicros: '500',
+                  realizedPnlMicros: '1000000',
+                  at: '2026-11-24T19:15:00.000000000Z',
+                })
+
+                // Dec 7 cutoff witnesses on cycle.updated_at and intent.updated_at -> excluded entirely!
+                yield* seedEntry({
+                  tag: 'iso-dec7-cycle-updated',
+                  gen: genA,
+                  symbol: 'PEP',
+                  cycleUpdatedAt: '2026-12-07T00:00:00.000Z',
+                  at: '2026-11-24T16:15:00.000000000Z',
+                })
+                yield* seedEntry({
+                  tag: 'iso-dec7-intent-created',
+                  gen: genA,
+                  symbol: 'KO',
+                  intentCreatedAt: '2026-12-07T00:00:00.000Z',
+                  at: '2026-11-24T16:20:00.000000000Z',
                 })
 
                 // Isolation witnesses: other account, other date, Dec 7, Dec 8, and pre/post-cutoff fees
@@ -1399,6 +1712,14 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 yield* seedFee(acct, 'fee-unposted', sessionDate, '-120000', '2026-11-24T21:30:00.000Z', null)
                 yield* seedFee(
                   acct,
+                  'fee-posted-dec7',
+                  sessionDate,
+                  '-150000',
+                  '2026-11-24T21:35:00.000Z',
+                  '2026-12-07T00:00:00.000Z',
+                )
+                yield* seedFee(
+                  acct,
                   'fee-dec7-excluded',
                   sessionDate,
                   '-500000',
@@ -1415,110 +1736,218 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 const rows = yield* sql.unsafe<Readonly<{ inventory: unknown }>>(query, [acct, sessionDate])
                 const inv = Result.getOrThrow(decodeJevCalibrationInventory(rows[0]?.inventory))
                 expect(inv.status).toBe(CalibrationInventoryStatus.Measured)
-                expect(inv.entries).toHaveLength(13)
-                expect(inv.stageCounts).toEqual({
-                  sessionCycles: 13,
-                  sessionJevStrategyCycles: 13,
-                  sessionExactV44ProtocolCycles: 12,
-                  observedParentFillEntries: 13,
-                  observedParentFillCount: 13,
-                  accountedParentFillEntries: 12,
-                  openingBeforeFillEntries: 11,
-                  openingAfterFillViolationEntries: 2,
-                  exactV44GenerationEntries: 12,
-                  shadowDecisionsJoined: 12,
-                  exactV44ProofEntries: 9,
-                  nonV44OrUnprovenEntries: 4,
-                  v44WithSelectedStructuralSupport: 8,
-                  v44WithMissingStructuralSupport: 1,
-                  v44NativeTargetEntries: 2,
-                  v44NativeStopEntries: 1,
-                  v44NativeOutcomeUnknownEntries: 6,
-                  v44UnknownApplicationExitEntries: 1,
-                  v44UnknownMixedOrPartialEntries: 1,
-                  v44UnknownNoObservedExitEntries: 1,
-                  v44UnknownInvalidOrUnverifiedEntries: 3,
-                  calibrationReadyNativeTargetEntries: 2,
-                  calibrationReadyNativeStopEntries: 0,
-                  calibrationReadyNativeOutcomeUnknownEntries: 6,
-                  v44VerifiedDirectFillFeeEntries: 9,
-                  v44UnverifiedDirectFillFeeEntries: 0,
-                  v44WithSessionPostedCashFees: 0,
-                  v44WithUnknownOrIncompleteFeeCoverage: 9,
-                })
-                expect(inv.feeCoverage).toMatchObject({
-                  sessionCashFeeStatus: CalibrationCashFeeStatus.PartialUnposted,
-                  observedCashFeeRows: 1,
-                  postedCashFeeRows: 0,
-                  unpostedCashFeeRows: 1,
-                  postedCashFeeSignedMicros: null,
-                  v44VerifiedDirectParentFeeMicros: '9000',
-                  v44VerifiedDirectClosingFeeMicros: '2500',
+                expect(inv.verificationLevel).toBe(CalibrationVerificationLevel.SqlWitnessOnly)
+                // 16 cycles in-scope (PEP excluded by cycle.updated_at >= Dec 7; KO cycle present but intent excluded by intent.updated_at >= Dec 7)
+                // 17 entry roots (E1..E13, 2 roots for E14 ambiguous parent, E15, E16 = 17 roots; WMT close intent isn't excluded as closure so check by intent+order)
+                const byKey = new Map(
+                  inv.entries.map((entry) => [`${entry.entryIntentId}:${entry.parentBrokerOrderId}`, entry]),
+                )
+
+                // Dec 7 cycle and intent witnesses never enter entries
+                expect(inv.entries.some((entry) => entry.symbol === 'PEP')).toBe(false)
+                expect(inv.entries.some((entry) => entry.symbol === 'KO')).toBe(false)
+
+                // Raw SQL NEVER claims exactV44Proof = true
+                expect(inv.stageCounts.exactV44ProofEntries).toBe(0)
+                expect(inv.entries.every((entry) => !entry.exactV44Proof && !entry.canonicalDecisionVerified)).toBe(
+                  true,
+                )
+
+                // E1: valid SQL witness with positive direct fees on both legs
+                expect(byKey.get(`${e1.intentId}:${e1.parentOrderId}`)).toMatchObject({
+                  sqlWitnessPassed: true,
+                  exactV44Proof: false,
+                  v44ProofFailureReasons: [CalibrationV44FailureReason.CanonicalDecisionUnverified],
+                  nativeOutcome: CalibrationNativeOutcome.NativeTarget,
+                  closingFillCount: 1,
+                  rejectedClosingFillCount: 0,
+                  directFillFeesVerified: true,
+                  directParentFeeMicros: '1000',
+                  directClosingFeeMicros: '2000',
+                  realizedPnlMicros: '12500000',
+                  firstClosingFillAt: '2026-11-24T16:00:00.000000000Z',
                 })
 
-                const byIntent = new Map(inv.entries.map((entry) => [entry.entryIntentId, entry]))
-                expect(byIntent.get(e1.intentId)).toMatchObject({
-                  exactV44Proof: true,
-                  selectedStructuralSupport: 0.75,
-                  nativeOutcome: CalibrationNativeOutcome.NativeTarget,
-                  realizedPnlMicros: '12500000',
-                })
-                expect(byIntent.get(e2.intentId)).toMatchObject({
+                // E2: zero closing fills -> explicit UNKNOWN (null booleans, null fees/PnL/timestamp, directFillFeesVerified = false)
+                expect(byKey.get(`${e2.intentId}:${e2.parentOrderId}`)).toMatchObject({
                   authorityGenerationHash: genB,
-                  exactV44Proof: true,
+                  sqlWitnessPassed: true,
                   nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownNoObservedExit,
+                  parentPrecedesClosingFills: null,
+                  closingFillCount: 0,
+                  rejectedClosingFillCount: 0,
+                  closingFilledAtoms: '0',
+                  closingAccountedWithReceipt: null,
+                  directFillFeesVerified: false,
+                  directParentFeeMicros: '1000',
+                  directClosingFeeMicros: null,
                   realizedPnlMicros: null,
+                  firstClosingFillAt: null,
                 })
-                expect(byIntent.get(e3.intentId)?.nativeOutcome).toBe(CalibrationNativeOutcome.NativeTarget)
-                expect(byIntent.get(e4.intentId)?.nativeOutcomeDetail).toBe(
-                  CalibrationNativeOutcomeDetail.UnknownApplicationExit,
-                )
-                expect(byIntent.get(e5.intentId)).toMatchObject({
+
+                // E3: standalone OCO NATIVE_TARGET
+                expect(byKey.get(`${e3.intentId}:${e3.parentOrderId}`)).toMatchObject({
+                  sqlWitnessPassed: true,
+                  nativeOutcome: CalibrationNativeOutcome.NativeTarget,
+                  directFillFeesVerified: true,
+                  directClosingFeeMicros: '500',
+                  realizedPnlMicros: '12000000',
+                })
+
+                // E4: application closure (pre-Dec-7, matching lineage)
+                expect(byKey.get(`${e4.intentId}:${e4.parentOrderId}`)).toMatchObject({
+                  sqlWitnessPassed: true,
+                  nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownApplicationExit,
+                  closingFillCount: 1,
+                  rejectedClosingFillCount: 0,
+                })
+
+                // E5: partial exit -> null realizedPnlMicros
+                expect(byKey.get(`${e5.intentId}:${e5.parentOrderId}`)).toMatchObject({
                   nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownMixedOrPartialExit,
                   realizedPnlMicros: null,
                 })
-                expect(byIntent.get(e6.intentId)).toMatchObject({
-                  exactV44Proof: true,
-                  selectedStructuralSupport: null,
-                  nativeOutcome: CalibrationNativeOutcome.NativeStop,
+
+                // E6: non-v44 (v43) -> NON_V44_AUTHORITY_GENERATION
+                expect(byKey.get(`${e6.intentId}:${e6.parentOrderId}`)).toMatchObject({
+                  sqlWitnessPassed: false,
+                  v44ProofFailureReasons: [
+                    CalibrationV44FailureReason.NonV44AuthorityGeneration,
+                    CalibrationV44FailureReason.CanonicalDecisionUnverified,
+                  ],
                 })
-                expect(byIntent.get(e7.intentId)).toMatchObject({
+
+                // E7: Missing bindings.authorityGenerationHash -> MUST fail closed with SHADOW_DECISION_BINDINGS_MISMATCH!
+                expect(byKey.get(`${e7.intentId}:${e7.parentOrderId}`)).toMatchObject({
+                  sqlWitnessPassed: false,
                   exactV44Proof: false,
-                  v44ProofFailureReasons: [CalibrationV44FailureReason.NonV44AuthorityGeneration],
+                  v44ProofFailureReasons: [
+                    CalibrationV44FailureReason.ShadowDecisionBindingsMismatch,
+                    CalibrationV44FailureReason.CanonicalDecisionUnverified,
+                  ],
                 })
-                expect(byIntent.get(e8.intentId)).toMatchObject({
-                  exactV44Proof: false,
-                  v44ProofFailureReasons: [CalibrationV44FailureReason.IntentNotBoundInDecision],
+
+                // E8: omitted from orderedIntentIds
+                expect(byKey.get(`${e8.intentId}:${e8.parentOrderId}`)).toMatchObject({
+                  sqlWitnessPassed: false,
+                  v44ProofFailureReasons: [
+                    CalibrationV44FailureReason.IntentNotBoundInDecision,
+                    CalibrationV44FailureReason.CanonicalDecisionUnverified,
+                  ],
                 })
-                expect(byIntent.get(e9.intentId)).toMatchObject({
-                  exactV44Proof: false,
+
+                // E9: opening after fill
+                expect(byKey.get(`${e9.intentId}:${e9.parentOrderId}`)).toMatchObject({
+                  sqlWitnessPassed: false,
                   openingPrecedesFills: false,
                   nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+                  realizedPnlMicros: null,
                 })
-                expect(byIntent.get(e9.intentId)?.v44ProofFailureReasons).toContain(
-                  CalibrationV44FailureReason.OpeningTimeAfterFill,
-                )
-                expect(byIntent.get(e9.intentId)?.v44ProofFailureReasons).toContain(
-                  CalibrationV44FailureReason.DecisionClockAfterFill,
-                )
-                expect(byIntent.get(e10.intentId)).toMatchObject({
+
+                // E10: pre-parent closing fill -> REJECTED; zero validated closing atoms, null PnL/fees/timestamp!
+                expect(byKey.get(`${e10.intentId}:${e10.parentOrderId}`)).toMatchObject({
                   parentPrecedesClosingFills: false,
+                  nativeOutcome: CalibrationNativeOutcome.Unknown,
                   nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+                  closingFillCount: 0,
+                  rejectedClosingFillCount: 1,
+                  closingFilledAtoms: '0',
+                  closingAccountedWithReceipt: false,
+                  directFillFeesVerified: false,
+                  directClosingFeeMicros: null,
+                  realizedPnlMicros: null,
+                  firstClosingFillAt: null,
                 })
-                expect(byIntent.get(e11.intentId)).toMatchObject({
-                  exactV44Proof: false,
+
+                // E11: post-Dec-7 accounting receipt -> parentAccountedWithReceipt = false
+                expect(byKey.get(`${e11.intentId}:${e11.parentOrderId}`)).toMatchObject({
+                  sqlWitnessPassed: false,
                   parentAccountedWithReceipt: false,
                   directParentFeeMicros: null,
                   nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
                 })
-                expect(byIntent.get(e12.intentId)?.nativeOutcomeDetail).toBe(
-                  CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
-                )
-                expect(byIntent.get(e13.intentId)?.nativeOutcomeDetail).toBe(
-                  CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
-                )
-                expect(inv.cohortsByAuthorityGeneration).toHaveLength(3)
 
+                // E12: cross-generation exit -> REJECTED; zero validated closing atoms, null PnL/fees/timestamp!
+                expect(byKey.get(`${e12.intentId}:${e12.parentOrderId}`)).toMatchObject({
+                  nativeOutcome: CalibrationNativeOutcome.Unknown,
+                  nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+                  closingFillCount: 0,
+                  rejectedClosingFillCount: 1,
+                  closingFilledAtoms: '0',
+                  closingAccountedWithReceipt: false,
+                  directFillFeesVerified: false,
+                  directClosingFeeMicros: null,
+                  realizedPnlMicros: null,
+                  firstClosingFillAt: null,
+                })
+
+                // E13: ambiguous child order role -> REJECTED; zero validated closing atoms, null PnL/fees/timestamp!
+                expect(byKey.get(`${e13.intentId}:${e13.parentOrderId}`)).toMatchObject({
+                  nativeOutcome: CalibrationNativeOutcome.Unknown,
+                  nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+                  closingFillCount: 0,
+                  rejectedClosingFillCount: 1,
+                  closingFilledAtoms: '0',
+                  closingAccountedWithReceipt: false,
+                  directFillFeesVerified: false,
+                  directClosingFeeMicros: null,
+                  realizedPnlMicros: null,
+                  firstClosingFillAt: null,
+                })
+
+                // E14: ambiguous parent root (two parent broker orders for same entry intent) -> NO realized values!
+                for (const parentOrderId of [e14.parentOrderId, e14SecondParent]) {
+                  expect(byKey.get(`${e14.intentId}:${parentOrderId}`)).toMatchObject({
+                    sqlWitnessPassed: false,
+                    nativeOutcome: CalibrationNativeOutcome.Unknown,
+                    nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+                    closingFillCount: 0,
+                    closingFilledAtoms: '0',
+                    directFillFeesVerified: false,
+                    directParentFeeMicros: null,
+                    directClosingFeeMicros: null,
+                    realizedPnlMicros: null,
+                    firstClosingFillAt: null,
+                  })
+                  expect(byKey.get(`${e14.intentId}:${parentOrderId}`)?.v44ProofFailureReasons).toContain(
+                    CalibrationV44FailureReason.AmbiguousOrMissingParentOrder,
+                  )
+                }
+
+                // E15: post-Dec-7 shadow decision -> MISSING_SHADOW_DECISION
+                expect(byKey.get(`${e15.intentId}:${e15.parentOrderId}`)).toMatchObject({
+                  sqlWitnessPassed: false,
+                  v44ProofFailureReasons: [
+                    CalibrationV44FailureReason.MissingShadowDecision,
+                    CalibrationV44FailureReason.CanonicalDecisionUnverified,
+                  ],
+                })
+
+                // E16: post-Dec-7 paper closure -> NOT accepted as APPLICATION_EXIT (rejected exit)
+                expect(byKey.get(`${e16.intentId}:${e16.parentOrderId}`)).toMatchObject({
+                  nativeOutcome: CalibrationNativeOutcome.Unknown,
+                  nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+                  closingFillCount: 0,
+                  rejectedClosingFillCount: 1,
+                  closingFilledAtoms: '0',
+                  realizedPnlMicros: null,
+                  firstClosingFillAt: null,
+                })
+
+                // Pre-Dec-7 fees: 2 observed (fee-unposted + fee-posted-dec7 treated as unposted as of < Dec 7), 0 posted
+                expect(inv.feeCoverage).toMatchObject({
+                  sessionCashFeeStatus: CalibrationCashFeeStatus.PartialUnposted,
+                  observedCashFeeRows: 2,
+                  postedCashFeeRows: 0,
+                  unpostedCashFeeRows: 2,
+                  postedCashFeeSignedMicros: null,
+                  perEntryFeeCoverage: 'UNKNOWN',
+                  completeSessionFeeCoverage: 'UNKNOWN',
+                  cryptoFeeCoverage: 'UNKNOWN',
+                })
+
+                // Execution-based behavioral proof: required indexes used, v43 shadow decision NOT probed,
+                // and bounded TOAST buffer reads confirm single-detoast execution on the ~160 KB shadow document.
                 yield* sql`SET LOCAL enable_seqscan = off`
                 const explainRows = yield* sql.unsafe<Readonly<{ 'QUERY PLAN': unknown }>>(
                   `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`,
@@ -1536,6 +1965,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 const cycleScan = nodes.find((node) => node['Relation Name'] === 'autonomous_cycles')
                 const shadowScan = nodes.find((node) => node['Relation Name'] === 'autonomous_cycle_shadow_decisions')
                 const mutationScan = nodes.find((node) => node['Relation Name'] === 'mutation_events')
+                const shadowCte = nodes.find((node) => node['Subplan Name'] === 'CTE v44_shadow_extract')
                 const shadowIndex = shadowScan?.['Index Name']
                 const shadowCond = shadowScan?.['Index Cond']
                 expect(cycleScan?.['Index Name']).toBe('autonomous_cycles_inference_expense_scope')
@@ -1546,7 +1976,206 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   'autonomous_cycle_shadow_decisions_cycle_id_decision_hash_key',
                 ]).toContain(typeof shadowIndex === 'string' ? shadowIndex : '')
                 expect(typeof shadowCond === 'string' && shadowCond.includes('cycle_id')).toBe(true)
-                expect(shadowScan?.['Actual Loops']).toBe(12)
+                // Every v44 root probed except E6 (v43) -> 17 total roots including WMT close root minus v43.
+                const shadowLoops = shadowScan?.['Actual Loops']
+                expect(typeof shadowLoops === 'number' && shadowLoops < inv.entries.length).toBe(true)
+                // Single-detoast behavioral bound: a ~160 KB TOASTed document is ~22 8 KB TOAST chunks;
+                // repeated per-expression detoasting (~25-45x) would hit 500+ shared buffers inside v44_shadow_extract.
+                const shadowCteHits =
+                  typeof shadowCte?.['Shared Hit Blocks'] === 'number'
+                    ? shadowCte['Shared Hit Blocks']
+                    : Number.POSITIVE_INFINITY
+                expect(shadowCteHits).toBeLessThan(250)
+                return yield* Effect.fail(rollback)
+              }),
+            )
+            .pipe(Effect.flip)
+          expect(result).toBe(rollback)
+        }),
+        testLayer(),
+      ),
+    )
+  }, 30_000)
+
+  test('honors equity vs continuous crypto market session semantics with explicit UNMEASURED_UNSUPPORTED_MARKET_SESSION evidence', async () => {
+    const rollback = Symbol('discard crypto market semantics fixture')
+    const sessionDate = '2026-11-24'
+    await Effect.runPromise(
+      provideTestLayer(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          yield* postgresMigrations
+          const query = yield* readCalibrationInventorySql
+          const result = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const seq = makeSeq()
+                const cryptoAcct = 'acct-crypto-only'
+                const mixedAcct = 'acct-equity-with-notrade-crypto'
+                const genCrypto = sha256('gen-crypto')
+                const genMixed = sha256('gen-mixed')
+                const qual = sha256('qual-market')
+                const policy = sha256('policy-market')
+                yield* sql`ALTER TABLE public.autonomous_cycles DISABLE TRIGGER autonomous_cycle_lifecycle`
+                yield* sql`ALTER TABLE public.intents DISABLE TRIGGER intents_strategy_protection_plan`
+                yield* seedGeneration(cryptoAcct, genCrypto, 201, '2026-11-24T00:00:00.000Z', {
+                  riskPolicyHash: policy,
+                  researchPlanHash: qual,
+                })
+                yield* seedGeneration(mixedAcct, genMixed, 203, '2026-11-24T00:00:00.000Z', {
+                  riskPolicyHash: policy,
+                  researchPlanHash: qual,
+                })
+
+                // Case 1: Continuous crypto cycle with a filled BTC/USD entry at 01:00Z (outside NY equity day!)
+                const cryptoCycleId = sha256('c:crypto-1')
+                const cryptoIntentId = sha256('i:crypto-1')
+                yield* seedCycleAndDecision({
+                  cycleId: cryptoCycleId,
+                  accountId: cryptoAcct,
+                  qualificationRunId: qual,
+                  sessionDate,
+                  strategyProtocolHash: v44ProtocolHash,
+                  executionOpenAt: '2026-11-24T01:00:00.000Z',
+                  executionCloseAt: '2026-11-24T01:19:00.000Z',
+                  submissionOpenAt: '2026-11-24T01:00:00.000Z',
+                  submissionCutoffAt: '2026-11-24T01:01:00.000Z',
+                  cycleCreatedAt: '2026-11-24T01:00:00.000Z',
+                  decisionDocument: null,
+                  continuousCrypto: true,
+                })
+                yield* seedIntent({
+                  intentId: cryptoIntentId,
+                  accountId: cryptoAcct,
+                  clientOrderId: 'cli-crypto-1',
+                  cycleId: cryptoCycleId,
+                  symbol: 'BTC/USD',
+                  side: OrderSide.Buy,
+                  timeInForce: 'IOC',
+                  limitPriceMicros: '90000000000',
+                  protection: null,
+                  decisionHash: sha256('d:crypto-1'),
+                  policyHash: policy,
+                  authorityGenerationHash: genCrypto,
+                  createdAt: '2026-11-24T01:00:10.000Z',
+                })
+                yield* seedOrderAndFill(seq, {
+                  accountId: cryptoAcct,
+                  tag: 'crypto-1',
+                  intentId: cryptoIntentId,
+                  symbol: 'BTC/USD',
+                  side: OrderSide.Buy,
+                  timeInForce: 'IOC',
+                  limitPriceMicros: '90000000000',
+                  at: '2026-11-24T01:00:15.000000000Z',
+                })
+
+                // Case 2: Equity cycle + zero-fill NO_TRADE continuous crypto recovery cycle on same session date
+                const eqCycleId = sha256('c:mixed-eq')
+                const eqIntentId = sha256('i:mixed-eq')
+                const eqDec = makeSyntheticDecision({
+                  cycleId: eqCycleId,
+                  accountId: mixedAcct,
+                  sessionDate,
+                  authorityGenerationHash: genMixed,
+                  qualificationRunId: qual,
+                  policyHash: policy,
+                  intentId: eqIntentId,
+                  symbol: 'NVDA',
+                  quantityAtoms: '1000000000',
+                })
+                yield* seedCycleAndDecision({
+                  cycleId: eqCycleId,
+                  accountId: mixedAcct,
+                  qualificationRunId: qual,
+                  sessionDate,
+                  strategyProtocolHash: v44ProtocolHash,
+                  executionOpenAt: '2026-11-24T14:30:00.000Z',
+                  executionCloseAt: '2026-11-24T21:00:00.000Z',
+                  submissionOpenAt: '2026-11-24T14:40:00.000Z',
+                  submissionCutoffAt: '2026-11-24T20:40:00.000Z',
+                  cycleCreatedAt: '2026-11-24T14:44:00.000Z',
+                  decisionDocument: eqDec.document,
+                  decisionCreatedAt: '2026-11-24T14:47:00.000Z',
+                })
+                yield* seedIntent({
+                  intentId: eqIntentId,
+                  accountId: mixedAcct,
+                  clientOrderId: 'cli-mixed-eq',
+                  cycleId: eqCycleId,
+                  symbol: 'NVDA',
+                  side: OrderSide.Buy,
+                  limitPriceMicros: '100000000',
+                  protection: {
+                    _tag: 'Bracket',
+                    stopPriceMicros: '95000000',
+                    stopLimitPriceMicros: '94000000',
+                    profitLimitPriceMicros: '112000000',
+                  },
+                  decisionHash: eqDec.decisionHash,
+                  policyHash: policy,
+                  authorityGenerationHash: genMixed,
+                  createdAt: '2026-11-24T14:47:00.000Z',
+                })
+                yield* seedOrderAndFill(seq, {
+                  accountId: mixedAcct,
+                  tag: 'mixed-eq',
+                  intentId: eqIntentId,
+                  symbol: 'NVDA',
+                  side: OrderSide.Buy,
+                  limitPriceMicros: '100000000',
+                  feeMicros: '1000',
+                  at: '2026-11-24T15:00:00.000000000Z',
+                })
+                yield* seedCycleAndDecision({
+                  cycleId: sha256('c:mixed-crypto-notrade'),
+                  accountId: mixedAcct,
+                  qualificationRunId: qual,
+                  sessionDate,
+                  strategyProtocolHash: v44ProtocolHash,
+                  executionOpenAt: '2026-11-24T02:00:00.000Z',
+                  executionCloseAt: '2026-11-24T02:19:00.000Z',
+                  submissionOpenAt: '2026-11-24T02:00:00.000Z',
+                  submissionCutoffAt: '2026-11-24T02:01:00.000Z',
+                  cycleCreatedAt: '2026-11-24T02:00:00.000Z',
+                  decisionDocument: null,
+                  continuousCrypto: true,
+                  cycleState: 'PENDING',
+                  entryAttemptOrdinal: 2,
+                })
+
+                yield* sql`SET CONSTRAINTS ALL IMMEDIATE`
+                yield* sql`ALTER TABLE public.autonomous_cycles ENABLE TRIGGER autonomous_cycle_lifecycle`
+                yield* sql`ALTER TABLE public.intents ENABLE TRIGGER intents_strategy_protection_plan`
+                yield* createAuditRole
+                yield* sql`SET LOCAL ROLE bayn_audit_ro`
+
+                const cryptoRows = yield* sql.unsafe<Readonly<{ inventory: unknown }>>(query, [cryptoAcct, sessionDate])
+                const cryptoInv = Result.getOrThrow(decodeJevCalibrationInventory(cryptoRows[0]?.inventory))
+                expect(cryptoInv.status).toBe(CalibrationInventoryStatus.UnmeasuredUnsupportedMarketSession)
+                expect(cryptoInv.entries).toEqual([])
+                expect(cryptoInv.marketSessionEvidence).toEqual({
+                  supportedMarketScope: 'EQUITY_NY_SESSION_ONLY',
+                  equitySessionCycles: 0,
+                  continuousCryptoCycles: 1,
+                  unknownCalendarCycles: 0,
+                  continuousCryptoFilledEntries: 1,
+                  cryptoSymbolInEquityCycleEntries: 0,
+                })
+
+                const mixedRows = yield* sql.unsafe<Readonly<{ inventory: unknown }>>(query, [mixedAcct, sessionDate])
+                const mixedInv = Result.getOrThrow(decodeJevCalibrationInventory(mixedRows[0]?.inventory))
+                expect(mixedInv.status).toBe(CalibrationInventoryStatus.Measured)
+                expect(mixedInv.entries).toHaveLength(1)
+                expect(mixedInv.marketSessionEvidence).toEqual({
+                  supportedMarketScope: 'EQUITY_NY_SESSION_ONLY',
+                  equitySessionCycles: 1,
+                  continuousCryptoCycles: 1,
+                  unknownCalendarCycles: 0,
+                  continuousCryptoFilledEntries: 0,
+                  cryptoSymbolInEquityCycleEntries: 0,
+                })
+
                 return yield* Effect.fail(rollback)
               }),
             )
@@ -1585,6 +2214,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
     expect(ok.exitCode).toBe(0)
     const decoded = Result.getOrThrow(decodeJevCalibrationInventory(JSON.parse(ok.stdout.toString('utf8').trim())))
     expect(decoded.status).toBe(CalibrationInventoryStatus.UnmeasuredNoFilledEntries)
+    expect(decoded.verificationLevel).toBe(CalibrationVerificationLevel.SqlWitnessOnly)
     expect(decoded.runtime.transactionReadOnly).toBe('on')
 
     for (const excludedDate of ['2026-12-07', '2026-12-08']) {

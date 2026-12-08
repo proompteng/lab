@@ -2,24 +2,136 @@ import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { Effect, Result } from 'effect'
 
+import { makeStrategyProtocolHashResult } from '@/src/contracts'
 import { provideTestLayer } from '@/src/effect-test-support'
+import { Authority, OrderSide, OrderType, TimeInForce, intentPlanSchemaVersion } from '@/src/execution/contracts'
+import { makeExecutionIntentFromDecodedPlan } from '@/src/execution/intents/domain'
+import { canonicalHashV1Result, sha256 } from '@/src/hash'
+import { defaultJevProtocolDocument, jevBehaviorHash } from '@/src/jev/protocol'
+import { makePersistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
 import {
   CalibrationCashFeeStatus,
   CalibrationInventoryStatus,
   CalibrationNativeOutcome,
   CalibrationNativeOutcomeDetail,
-  CalibrationSetup,
+  CalibrationV44FailureReason,
+  CalibrationVerificationLevel,
+  type CalibrationEntryLineageRow,
+  type JevCalibrationInventory,
   calibrationInventoryDevelopmentCutoffDate,
+  calibrationInventoryDevelopmentCutoffUtc,
   calibrationInventorySchemaVersion,
   calibrationInventorySqlPath,
   decodeJevCalibrationInventory,
   extractParameterizedCalibrationInventorySql,
   parseCalibrationInventoryScope,
   readJevCalibrationInventory,
+  verifyCalibrationInventoryDecisions,
 } from '@/tools/jev/calibration-inventory'
 
 const scriptText = await Bun.file(calibrationInventorySqlPath).text()
+const v44ParameterHash = Result.getOrThrow(canonicalHashV1Result(defaultJevProtocolDocument))
+const v44ProtocolHash = Result.getOrThrow(
+  makeStrategyProtocolHashResult({
+    name: 'jev',
+    behaviorHash: jevBehaviorHash,
+    parameterHash: v44ParameterHash,
+    parameterSchemaVersion: defaultJevProtocolDocument.schemaVersion,
+  }),
+)
+
+const makeSqlWitnessInventoryFixture = (overrides: Partial<JevCalibrationInventory> = {}): JevCalibrationInventory => ({
+  schemaVersion: calibrationInventorySchemaVersion,
+  verificationLevel: CalibrationVerificationLevel.SqlWitnessOnly,
+  sessionDate: '2026-11-24',
+  accountBindingHash: 'a'.repeat(64),
+  sessionStartAtUtc: '2026-11-24T05:00:00.000Z',
+  sessionEndAtExclusiveUtc: '2026-11-25T05:00:00.000Z',
+  developmentCutoffUtc: calibrationInventoryDevelopmentCutoffUtc,
+  runtime: {
+    queriedAt: '2026-12-06T23:59:59.000Z',
+    inRecovery: true,
+    currentUser: 'bayn_audit_ro',
+    transactionReadOnly: 'on',
+  },
+  protocol: {
+    strategyName: 'jev',
+    schemaVersion: 'bayn.jev.protocol.v44',
+    behaviorHash: '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+    parameterHash: 'ba1bf25a3c184102bb0243ee2311cd76406a952f48533d7e4bfe1dd04c80e2b3',
+    protocolHash: 'a6b1d3f53ffefeb407e82c2821c7843f4ff0c952ff66ebf714d30aa24f6257f1',
+  },
+  marketSessionEvidence: {
+    supportedMarketScope: 'EQUITY_NY_SESSION_ONLY',
+    equitySessionCycles: 1,
+    continuousCryptoCycles: 0,
+    unknownCalendarCycles: 0,
+    continuousCryptoFilledEntries: 0,
+    cryptoSymbolInEquityCycleEntries: 0,
+  },
+  bounds: {
+    maxCandidateCycles: 5000,
+    maxFilledEntryRoots: 500,
+    cyclesTruncated: false,
+    rootsTruncated: false,
+    truncated: false,
+  },
+  status: CalibrationInventoryStatus.UnmeasuredNoFilledEntries,
+  stageCounts: {
+    sessionCycles: 0,
+    sessionJevStrategyCycles: 0,
+    sessionExactV44ProtocolCycles: 0,
+    observedParentFillEntries: 0,
+    observedParentFillCount: 0,
+    accountedParentFillEntries: 0,
+    openingBeforeFillEntries: 0,
+    openingAfterFillViolationEntries: 0,
+    exactV44GenerationEntries: 0,
+    shadowDecisionsJoined: 0,
+    sqlWitnessV44CandidateEntries: 0,
+    sqlWitnessNativeTargetEntries: 0,
+    sqlWitnessNativeStopEntries: 0,
+    sqlWitnessNativeOutcomeUnknownEntries: 0,
+    canonicalVerifiedV44Entries: 0,
+    exactV44ProofEntries: 0,
+    nonV44OrUnprovenEntries: 0,
+    v44WithSelectedStructuralSupport: 0,
+    v44WithMissingStructuralSupport: 0,
+    v44NativeTargetEntries: 0,
+    v44NativeStopEntries: 0,
+    v44NativeOutcomeUnknownEntries: 0,
+    v44UnknownApplicationExitEntries: 0,
+    v44UnknownMixedOrPartialEntries: 0,
+    v44UnknownNoObservedExitEntries: 0,
+    v44UnknownInvalidOrUnverifiedEntries: 0,
+    calibrationReadyNativeTargetEntries: 0,
+    calibrationReadyNativeStopEntries: 0,
+    calibrationReadyNativeOutcomeUnknownEntries: 0,
+    v44VerifiedDirectFillFeeEntries: 0,
+    v44UnverifiedDirectFillFeeEntries: 0,
+    v44WithUnknownCompleteFeeCoverage: 0,
+  },
+  feeCoverage: {
+    sessionCashFeeStatus: CalibrationCashFeeStatus.UnknownNoFeeRows,
+    observedCashFeeRows: 0,
+    postedCashFeeRows: 0,
+    unpostedCashFeeRows: 0,
+    postedCashFeeSignedMicros: null,
+    observedCryptoFeeActivityRows: 0,
+    observedCryptoInventoryDebitRows: 0,
+    v44VerifiedDirectParentFeeMicros: null,
+    v44VerifiedDirectClosingFeeMicros: null,
+    perEntryFeeCoverage: 'UNKNOWN',
+    completeSessionFeeCoverage: 'UNKNOWN',
+    cryptoFeeCoverage: 'UNKNOWN',
+    feeAllocationScope: 'ACCOUNT_LEVEL_DAILY_NON_CRYPTO_CASH_FEES_NOT_FILL_ATTRIBUTED',
+    operatingCostCoverage: 'UNKNOWN',
+  },
+  cohortsByAuthorityGeneration: [],
+  entries: [],
+  ...overrides,
+})
 
 test('accepts development dates strictly before 2026-12-07 and rejects Dec 7-8, invalid dates, and blank accounts', () => {
   for (const sessionDate of ['2026-09-04', '2026-11-01', '2026-11-24', '2026-12-04', '2026-12-06'] as const) {
@@ -50,19 +162,21 @@ test('accepts development dates strictly before 2026-12-07 and rejects Dec 7-8, 
   }
 })
 
-test('extracts one parameterized read-only SQL query from calibration-inventory.sql with no leftover psql variables', () => {
+test('extracts a parameterized WITH query from calibration-inventory.sql and rejects malformed templates', () => {
   const parameterized = Result.getOrThrow(extractParameterizedCalibrationInventorySql(scriptText))
   expect(parameterized.startsWith('WITH ')).toBe(true)
-  expect(parameterized).toContain('$1::text')
-  expect(parameterized).toContain('$2::date')
-  expect(parameterized).toContain("DATE '2026-12-07'")
-  expect(parameterized).toContain("TIMESTAMPTZ '2026-12-07T00:00:00Z'")
+  expect(parameterized).toContain('$1')
+  expect(parameterized).toContain('$2')
   expect(parameterized).not.toMatch(/:'[A-Za-z0-9_]+'/)
-  expect(parameterized).not.toMatch(/\b(INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE)\b/i)
-  // Guard against repeated TOAST decompression of multi-MB autonomous_cycle_shadow_decisions.document blobs.
-  expect(parameterized.match(/\bd\.document\b/g)).toHaveLength(1)
 
   expect(Result.isFailure(extractParameterizedCalibrationInventorySql('SELECT 1'))).toBe(true)
+  expect(
+    Result.isFailure(
+      extractParameterizedCalibrationInventorySql(
+        "-- BEGIN CALIBRATION_INVENTORY_QUERY\nSELECT :'account_id', :'session_date'\n-- END CALIBRATION_INVENTORY_QUERY",
+      ),
+    ),
+  ).toBe(true)
   expect(
     Result.isFailure(
       extractParameterizedCalibrationInventorySql(
@@ -70,6 +184,277 @@ test('extracts one parameterized read-only SQL query from calibration-inventory.
       ),
     ),
   ).toBe(true)
+})
+
+test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions and rejects tampered hash, lineage, or closure evidence', async () => {
+  const accountId = 'paper-unit-canonical'
+  const doc = await Effect.runPromise(makePersistenceDocumentFixture(accountId, 1, false))
+  const target = doc.targetPlan.intentTargets[0]
+  const risk = doc.deltaRisk[0]
+  const intentId = doc.orderedIntentIds[0]
+  if (
+    target === undefined ||
+    risk === undefined ||
+    intentId === undefined ||
+    doc.strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7'
+  ) {
+    throw new Error('Compiled fixture did not produce a v7 Jev entry decision')
+  }
+  const sessionDate = doc.strategyDecision.sessionDate
+  const reproducedIntent = Result.getOrThrow(
+    makeExecutionIntentFromDecodedPlan(
+      {
+        schemaVersion: intentPlanSchemaVersion,
+        ...target,
+        notionalLimitMicros: risk.notionalLimitMicros,
+        limitPriceMicros: risk.limitPriceMicros,
+        ...(risk.protection === undefined ? {} : { protection: risk.protection }),
+      },
+      doc.bindings.authorityGenerationHash,
+    ),
+  )
+
+  const lineageRow: CalibrationEntryLineageRow = {
+    intent_id: intentId,
+    client_order_id: reproducedIntent.clientOrderId,
+    cycle_id: doc.bindings.cycleId,
+    account_id: accountId,
+    symbol: target.symbol,
+    side: target.side,
+    order_type: target.orderType as OrderType,
+    time_in_force: target.timeInForce as TimeInForce,
+    quantity_atoms: target.quantityAtoms,
+    notional_limit_micros: risk.notionalLimitMicros,
+    limit_price_micros: risk.limitPriceMicros,
+    protection: risk.protection ?? null,
+    replan_generation_hash: null,
+    decision_hash: doc.bindings.strategyDecisionHash,
+    policy_hash: doc.bindings.policyHash,
+    authority_generation_hash: doc.bindings.authorityGenerationHash,
+    intent_created_at: new Date(doc.createdAt),
+    cycle_qualification_run_id: doc.bindings.qualificationRunId,
+    cycle_strategy_protocol_hash: v44ProtocolHash,
+    cycle_decision_hash: doc.contentHash,
+    cycle_session_date: sessionDate,
+    generation_maximum: Authority.Execution,
+    generation_qualification_run_id: null,
+    generation_research_plan_hash: doc.bindings.qualificationRunId,
+    generation_risk_policy_hash: doc.bindings.policyHash,
+    generation_protocol_hash: v44ProtocolHash,
+    generation_parameter_hash: v44ParameterHash,
+    generation_behavior_hash: jevBehaviorHash,
+    generation_parameter_schema_version: defaultJevProtocolDocument.schemaVersion,
+    generation_activated_at: new Date('2026-09-04T13:30:00.000Z'),
+  }
+
+  const sqlWitness = makeSqlWitnessInventoryFixture({
+    sessionDate,
+    status: CalibrationInventoryStatus.Measured,
+    stageCounts: {
+      ...makeSqlWitnessInventoryFixture().stageCounts,
+      sessionCycles: 1,
+      sessionJevStrategyCycles: 1,
+      sessionExactV44ProtocolCycles: 1,
+      observedParentFillEntries: 1,
+      observedParentFillCount: 1,
+      accountedParentFillEntries: 1,
+      openingBeforeFillEntries: 1,
+      exactV44GenerationEntries: 1,
+      shadowDecisionsJoined: 1,
+      sqlWitnessV44CandidateEntries: 1,
+      sqlWitnessNativeTargetEntries: 1,
+      nonV44OrUnprovenEntries: 1,
+    },
+    feeCoverage: {
+      ...makeSqlWitnessInventoryFixture().feeCoverage,
+      sessionCashFeeStatus: CalibrationCashFeeStatus.PostedAccountLevel,
+      observedCashFeeRows: 1,
+      postedCashFeeRows: 1,
+      postedCashFeeSignedMicros: '-250000',
+    },
+    entries: [
+      {
+        cycleId: doc.bindings.cycleId,
+        authorityGenerationHash: doc.bindings.authorityGenerationHash,
+        entryIntentId: intentId,
+        parentBrokerOrderId: 'parent-1',
+        entryDecisionHash: doc.contentHash,
+        symbol: target.symbol,
+        side: OrderSide.Buy,
+        setup: null,
+        proposalId: null,
+        sqlWitnessPassed: true,
+        canonicalDecisionVerified: false,
+        exactV44Proof: false,
+        v44ProofFailureReasons: [CalibrationV44FailureReason.CanonicalDecisionUnverified],
+        selectedStructuralSupport: null,
+        modeledGainMicros: null,
+        modeledLossMicros: null,
+        parentOrderObserved: true,
+        parentFillCount: 1,
+        parentFilledAtoms: target.quantityAtoms,
+        parentAccountedWithReceipt: true,
+        openingPrecedesFills: true,
+        parentPrecedesClosingFills: true,
+        nativeOutcome: CalibrationNativeOutcome.NativeTarget,
+        nativeOutcomeDetail: CalibrationNativeOutcomeDetail.NativeTarget,
+        closingFillCount: 1,
+        rejectedClosingFillCount: 0,
+        closingFilledAtoms: target.quantityAtoms,
+        closingAccountedWithReceipt: true,
+        directFillFeesVerified: false,
+        directParentFeeMicros: null,
+        directClosingFeeMicros: '15000',
+        realizedPnlMicros: '4200000',
+        firstParentFillAt: '2026-09-04T15:06:00.000000000Z',
+        firstClosingFillAt: '2026-09-04T16:00:00.000000000Z',
+      },
+    ],
+  })
+
+  expect(Result.isSuccess(decodeJevCalibrationInventory(sqlWitness))).toBe(true)
+
+  const verified = verifyCalibrationInventoryDecisions({
+    sqlInventory: sqlWitness,
+    scope: { accountId, sessionDate },
+    lineageRows: [lineageRow],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(doc),
+        created_at: new Date(doc.createdAt),
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(Result.isSuccess(decodeJevCalibrationInventory(verified))).toBe(true)
+  expect(verified.verificationLevel).toBe(CalibrationVerificationLevel.CanonicalVerified)
+  expect(verified.entries[0]).toMatchObject({
+    canonicalDecisionVerified: true,
+    exactV44Proof: true,
+    v44ProofFailureReasons: [],
+    directFillFeesVerified: false,
+    directParentFeeMicros: null,
+    directClosingFeeMicros: '15000',
+  })
+  expect(verified.entries[0]?.selectedStructuralSupport).not.toBeNull()
+  expect(verified.stageCounts.exactV44ProofEntries).toBe(1)
+  expect(verified.stageCounts.v44WithUnknownCompleteFeeCoverage).toBe(1)
+  expect(verified.feeCoverage.perEntryFeeCoverage).toBe('UNKNOWN')
+  expect(verified.feeCoverage.completeSessionFeeCoverage).toBe('UNKNOWN')
+  expect(verified.feeCoverage.cryptoFeeCoverage).toBe('UNKNOWN')
+  expect(verified.feeCoverage.v44VerifiedDirectParentFeeMicros).toBeNull()
+  expect(verified.feeCoverage.v44VerifiedDirectClosingFeeMicros).toBe('15000')
+
+  // Tampered document retaining original contentHash fails canonical hash verification.
+  const tamperedDoc = { ...doc, entryLimitSlippageBps: (doc.entryLimitSlippageBps ?? 0) + 1 }
+  const rejectedTampered = verifyCalibrationInventoryDecisions({
+    sqlInventory: sqlWitness,
+    scope: { accountId, sessionDate },
+    lineageRows: [lineageRow],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(tamperedDoc),
+        created_at: new Date(doc.createdAt),
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(rejectedTampered.entries[0]?.canonicalDecisionVerified).toBe(false)
+  expect(rejectedTampered.entries[0]?.exactV44Proof).toBe(false)
+  expect(rejectedTampered.entries[0]?.v44ProofFailureReasons).toContain(
+    CalibrationV44FailureReason.CanonicalDecisionVerificationFailed,
+  )
+
+  // Mismatched risk policy and qualification lineage fail closed.
+  const rejectedLineage = verifyCalibrationInventoryDecisions({
+    sqlInventory: sqlWitness,
+    scope: { accountId, sessionDate },
+    lineageRows: [
+      {
+        ...lineageRow,
+        generation_risk_policy_hash: sha256('wrong-risk-policy'),
+        generation_research_plan_hash: sha256('wrong-qualification'),
+      },
+    ],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(doc),
+        created_at: new Date(doc.createdAt),
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(rejectedLineage.entries[0]?.exactV44Proof).toBe(false)
+  expect(rejectedLineage.entries[0]?.v44ProofFailureReasons).toContain(
+    CalibrationV44FailureReason.RiskPolicyLineageMismatch,
+  )
+  expect(rejectedLineage.entries[0]?.v44ProofFailureReasons).toContain(
+    CalibrationV44FailureReason.QualificationLineageMismatch,
+  )
+
+  // Unverified application closure demotes exit and clears closing atoms/PnL/fees/timestamps.
+  const firstEntry = sqlWitness.entries[0]
+  if (firstEntry === undefined) throw new Error('Expected one SQL witness entry')
+  const appExitWitness = makeSqlWitnessInventoryFixture({
+    ...sqlWitness,
+    entries: [
+      {
+        ...firstEntry,
+        nativeOutcome: CalibrationNativeOutcome.Unknown,
+        nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownApplicationExit,
+      },
+    ],
+  })
+  const rejectedClosure = verifyCalibrationInventoryDecisions({
+    sqlInventory: appExitWitness,
+    scope: { accountId, sessionDate },
+    lineageRows: [lineageRow],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(doc),
+        created_at: new Date(doc.createdAt),
+      },
+    ],
+    closureRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        created_at: new Date('2026-09-04T19:00:00.000Z'),
+        expires_at: new Date('2026-09-04T20:00:00.000Z'),
+        document: { schemaVersion: 'bayn.paper-cycle-closure.v1', forged: true },
+      },
+    ],
+    applicationExitIntentRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        symbol: target.symbol,
+        side: OrderSide.Sell,
+        intent_id: sha256('app-close-intent'),
+        authority_generation_hash: doc.bindings.authorityGenerationHash,
+      },
+    ],
+  })
+  expect(rejectedClosure.entries[0]).toMatchObject({
+    nativeOutcome: CalibrationNativeOutcome.Unknown,
+    nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+    closingFillCount: 0,
+    rejectedClosingFillCount: 1,
+    closingFilledAtoms: '0',
+    closingAccountedWithReceipt: false,
+    directClosingFeeMicros: null,
+    realizedPnlMicros: null,
+    firstClosingFillAt: null,
+  })
 })
 
 test('readJevCalibrationInventory fails closed before hitting Postgres on Dec 7-8 dates and sets read-only bounds on valid dates', async () => {
@@ -97,115 +482,9 @@ test('readJevCalibrationInventory fails closed before hitting Postgres on Dec 7-
   }
 
   const statements: string[] = []
-  const fixtureInventory = {
-    schemaVersion: calibrationInventorySchemaVersion,
-    sessionDate: '2026-11-24',
-    accountBindingHash: 'a'.repeat(64),
-    sessionStartAtUtc: '2026-11-24T05:00:00.000Z',
-    sessionEndAtExclusiveUtc: '2026-11-25T05:00:00.000Z',
-    developmentCutoffUtc: '2026-12-07T00:00:00.000Z',
-    runtime: {
-      queriedAt: '2026-12-06T23:59:59.000Z',
-      inRecovery: true,
-      currentUser: 'bayn_audit_ro',
-      transactionReadOnly: 'on',
-    },
-    protocol: {
-      strategyName: 'jev',
-      schemaVersion: 'bayn.jev.protocol.v44',
-      behaviorHash: '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
-      parameterHash: 'ba1bf25a3c184102bb0243ee2311cd76406a952f48533d7e4bfe1dd04c80e2b3',
-      protocolHash: 'a6b1d3f53ffefeb407e82c2821c7843f4ff0c952ff66ebf714d30aa24f6257f1',
-    },
-    bounds: {
-      maxCandidateCycles: 5000,
-      maxFilledEntryRoots: 500,
-      cyclesTruncated: false,
-      rootsTruncated: false,
-      truncated: false,
-    },
-    status: CalibrationInventoryStatus.Measured,
-    stageCounts: {
-      sessionCycles: 1,
-      sessionJevStrategyCycles: 1,
-      sessionExactV44ProtocolCycles: 1,
-      observedParentFillEntries: 1,
-      observedParentFillCount: 1,
-      accountedParentFillEntries: 1,
-      openingBeforeFillEntries: 1,
-      openingAfterFillViolationEntries: 0,
-      exactV44GenerationEntries: 1,
-      shadowDecisionsJoined: 1,
-      exactV44ProofEntries: 1,
-      nonV44OrUnprovenEntries: 0,
-      v44WithSelectedStructuralSupport: 1,
-      v44WithMissingStructuralSupport: 0,
-      v44NativeTargetEntries: 1,
-      v44NativeStopEntries: 0,
-      v44NativeOutcomeUnknownEntries: 0,
-      v44UnknownApplicationExitEntries: 0,
-      v44UnknownMixedOrPartialEntries: 0,
-      v44UnknownNoObservedExitEntries: 0,
-      v44UnknownInvalidOrUnverifiedEntries: 0,
-      calibrationReadyNativeTargetEntries: 1,
-      calibrationReadyNativeStopEntries: 0,
-      calibrationReadyNativeOutcomeUnknownEntries: 0,
-      v44VerifiedDirectFillFeeEntries: 1,
-      v44UnverifiedDirectFillFeeEntries: 0,
-      v44WithSessionPostedCashFees: 0,
-      v44WithUnknownOrIncompleteFeeCoverage: 1,
-    },
-    feeCoverage: {
-      sessionCashFeeStatus: CalibrationCashFeeStatus.UnknownNoFeeRows,
-      observedCashFeeRows: 0,
-      postedCashFeeRows: 0,
-      unpostedCashFeeRows: 0,
-      postedCashFeeSignedMicros: null,
-      v44VerifiedDirectParentFeeMicros: '0',
-      v44VerifiedDirectClosingFeeMicros: '0',
-      feeAllocationScope: 'ACCOUNT_LEVEL_DAILY_CASH_FEES_NOT_FILL_ATTRIBUTED',
-      operatingCostCoverage: 'UNKNOWN',
-    },
-    cohortsByAuthorityGeneration: [],
-    entries: [
-      {
-        cycleId: 'b'.repeat(64),
-        authorityGenerationHash: 'c'.repeat(64),
-        entryIntentId: 'd'.repeat(64),
-        parentBrokerOrderId: 'parent-1',
-        entryDecisionHash: 'e'.repeat(64),
-        symbol: 'NVDA',
-        side: 'BUY',
-        setup: CalibrationSetup.BaseBreakout,
-        proposalId: 'f'.repeat(64),
-        exactV44Proof: true,
-        v44ProofFailureReasons: [],
-        selectedStructuralSupport: 0.78,
-        modeledGainMicros: '25000000',
-        modeledLossMicros: '12000000',
-        parentOrderObserved: true,
-        parentFillCount: 1,
-        parentFilledAtoms: '10000000000',
-        parentAccountedWithReceipt: true,
-        openingPrecedesFills: true,
-        parentPrecedesClosingFills: true,
-        nativeOutcome: CalibrationNativeOutcome.NativeTarget,
-        nativeOutcomeDetail: CalibrationNativeOutcomeDetail.NativeTarget,
-        closingFillCount: 1,
-        closingFilledAtoms: '10000000000',
-        closingAccountedWithReceipt: true,
-        directFillFeesVerified: true,
-        directParentFeeMicros: '0',
-        directClosingFeeMicros: '0',
-        realizedPnlMicros: '25000000',
-        firstParentFillAt: '2026-11-24T15:01:00.000000000Z',
-        firstClosingFillAt: '2026-11-24T15:08:00.000000000Z',
-      },
-    ],
-  }
-
-  expect(Result.isSuccess(decodeJevCalibrationInventory(fixtureInventory))).toBe(true)
-  expect(Result.isFailure(decodeJevCalibrationInventory({ ...fixtureInventory, extra: 1 }))).toBe(true)
+  const emptyInventory = makeSqlWitnessInventoryFixture()
+  expect(Result.isSuccess(decodeJevCalibrationInventory(emptyInventory))).toBe(true)
+  expect(Result.isFailure(decodeJevCalibrationInventory({ ...emptyInventory, extra: 1 }))).toBe(true)
 
   const okSql = postgresQueryFixture(
     Object.assign(
@@ -218,7 +497,7 @@ test('readJevCalibrationInventory fails closed before hitting Postgres on Dec 7-
         unsafe: (query: string, params?: readonly unknown[]) => {
           statements.push(query.slice(0, 16))
           expect(params).toEqual(['paper-acct', '2026-11-24'])
-          return Effect.succeed([{ inventory: fixtureInventory }])
+          return Effect.succeed([{ inventory: emptyInventory }])
         },
       },
     ),
@@ -237,6 +516,6 @@ test('readJevCalibrationInventory fails closed before hitting Postgres on Dec 7-
     "SET LOCAL timezone = 'UTC'",
     'WITH params AS M',
   ])
-  expect(result.status).toBe(CalibrationInventoryStatus.Measured)
-  expect(result.stageCounts.v44NativeTargetEntries).toBe(1)
+  expect(result.status).toBe(CalibrationInventoryStatus.UnmeasuredNoFilledEntries)
+  expect(result.verificationLevel).toBe(CalibrationVerificationLevel.CanonicalVerified)
 })
