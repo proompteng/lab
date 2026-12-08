@@ -120,15 +120,12 @@ Every request page uses the same completed-minute cutoff. Each pass has a 60-sec
 Recovery runs on the blocking-I/O dispatcher and interrupts a blocked Kafka enqueue when canceled. Undispatched
 batches retain enqueue order, and a bar is acknowledged only after Kafka confirms publication. A timeout or shutdown
 does not pin the caller's dispatcher or mark an unacknowledged bar as recovered.
-The Kafka callback records confirmations that arrive after a recovery pass is canceled.
 
-On startup and when symbols are added, recovery seeds its latest bar revisions from a bounded read of the retained
-Kafka topic without committing consumer offsets. It skips matching provider bars and publishes gaps and corrections.
-If a newer bar revision arrives during a recovery scan, a later scan rechecks that minute.
-If the Kafka history read fails, recovery continues with the provider scan and retries the seed on a later pass.
-A failed provider request, malformed page or failed acknowledgement leaves the scan incomplete for retry. Recovery
-uses completed minutes supplied by the provider. Recovered envelopes carry `source=rest` and their actual recovery
-time. Live availability and WebSocket freshness continue to use the WebSocket feed.
+Recovery publishes only provider-supplied completed bars that this process has not acknowledged in Kafka. A failed
+request, malformed page or failed acknowledgement leaves the scan incomplete for retry. It does not invent bars for
+intervals the provider omits. Recovered envelopes keep `source=rest` and their actual recovery time, so they cannot
+establish earlier live availability. Restarts repeat the bounded scan and may republish equivalent bars; consumers
+retain their existing revision and duplicate handling. Recovery does not satisfy live WebSocket freshness gates.
 
 During the regular IEX session, the core forwarder reconnects if no provider market-data event arrives within
 `ALPACA_MARKET_DATA_READ_IDLE_TIMEOUT_MS` of the subscription or the last event. This check also runs when the WebSocket

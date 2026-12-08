@@ -28,7 +28,6 @@ import org.apache.kafka.clients.producer.Callback
 import org.apache.kafka.clients.producer.KafkaProducer
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.clients.producer.RecordMetadata
-import org.apache.kafka.common.TopicPartition
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -89,13 +88,7 @@ class ConsolidatedSipForwarderTest {
             ),
         )
       val now = Instant.parse("2026-11-12T14:32:00Z").toEpochMilli()
-      val app =
-        ForwarderApp(
-          config,
-          { producer(records) },
-          nowMs = { now },
-          barRecoveryConsumerFactory = { emptyBarsConsumer("bayn.market-data.sip.bars.1m.v1") },
-        )
+      val app = ForwarderApp(config, { producer(records) }, nowMs = { now })
       val job = app.start()
       try {
         val read = withTimeout(10000) { List(5) { records.receive() } }
@@ -190,11 +183,9 @@ class ConsolidatedSipForwarderTest {
 
   private fun producer(records: Channel<ProducerRecord<String, String>>): KafkaProducer<String, String> {
     val producer = mockk<KafkaProducer<String, String>>(relaxed = true)
-    val offsets = AtomicInteger()
+    val metadata = mockk<RecordMetadata>()
     every { producer.send(any<ProducerRecord<String, String>>(), any<Callback>()) } answers {
-      val record = firstArg<ProducerRecord<String, String>>()
-      check(records.trySend(record).isSuccess)
-      val metadata = RecordMetadata(TopicPartition(record.topic(), 0), offsets.incrementAndGet().toLong(), 0, 0L, 0, 0)
+      check(records.trySend(firstArg<ProducerRecord<String, String>>()).isSuccess)
       secondArg<Callback>().onCompletion(metadata, null)
       CompletableFuture.completedFuture(metadata)
     }
