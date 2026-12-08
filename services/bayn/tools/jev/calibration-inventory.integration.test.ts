@@ -206,6 +206,32 @@ const seedObserveRetirement = (input: {
     `
   })
 
+const seedReconciliation = (input: {
+  readonly accountId: string
+  readonly tag: string
+  readonly reconciledAt: string
+  readonly status?: ReconciliationStatus
+}) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const status = input.status ?? ReconciliationStatus.Exact
+    const reconciliationId = sha256(`rec:${input.accountId}:${input.tag}:${input.reconciledAt}`)
+    const expectedHash = sha256(`rec-exp:${reconciliationId}`)
+    const observedHash = status === ReconciliationStatus.Exact ? expectedHash : sha256(`rec-obs:${reconciliationId}`)
+    const contentHash = sha256(`rec-content:${reconciliationId}`)
+    const discrepancies = status === ReconciliationStatus.Exact ? [] : [{ field: 'cash', diff: '1' }]
+    yield* sql`
+      INSERT INTO public.reconciliations (
+        reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+        content_hash, status, discrepancies, reconciled_at
+      ) VALUES (
+        ${reconciliationId}, 'bayn.paper-reconciliation.v1', ${input.accountId},
+        ${expectedHash}, ${observedHash}, ${contentHash}, ${status},
+        ${sql.json(discrepancies)}, ${input.reconciledAt}
+      )
+    `
+  })
+
 const seedEvent = (
   seq: () => number,
   kind: 'ORDER' | 'FILL',
@@ -592,7 +618,7 @@ const seedIntent = (input: {
     if (input.updatedAt !== undefined && input.updatedAt !== input.createdAt) {
       yield* sql`
         UPDATE public.intents
-        SET state = 'SUBMITTING', state_version = 2, updated_at = ${input.updatedAt}
+        SET updated_at = ${input.updatedAt}
         WHERE intent_id = ${input.intentId}
       `
     }
@@ -1380,6 +1406,11 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 true,
               )
             }
+            yield* seedReconciliation({
+              accountId: input.accountId,
+              tag: 'post-close-exact',
+              reconciledAt: '2026-09-04T21:05:00.000Z',
+            })
             yield* sql`SET CONSTRAINTS ALL IMMEDIATE`
             yield* sql`ALTER TABLE public.autonomous_cycles ENABLE TRIGGER autonomous_cycle_lifecycle`
           }),
@@ -2217,6 +2248,11 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   '2026-12-07T01:00:00.000Z',
                   '2026-12-07T01:05:00.000Z',
                 )
+                yield* seedReconciliation({
+                  accountId: acct,
+                  tag: 'post-session-exact',
+                  reconciledAt: '2026-11-24T21:05:00.000Z',
+                })
 
                 yield* sql`SET CONSTRAINTS ALL IMMEDIATE`
                 yield* sql`ALTER TABLE public.autonomous_cycles ENABLE TRIGGER autonomous_cycle_lifecycle`
@@ -2671,6 +2707,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   entryAttemptOrdinal: 2,
                 })
 
+                yield* seedReconciliation({
+                  accountId: mixedAcct,
+                  tag: 'mixed-post-session-exact',
+                  reconciledAt: '2026-11-24T21:05:00.000Z',
+                })
+
                 yield* sql`SET CONSTRAINTS ALL IMMEDIATE`
                 yield* sql`ALTER TABLE public.autonomous_cycles ENABLE TRIGGER autonomous_cycle_lifecycle`
                 yield* sql`ALTER TABLE public.intents ENABLE TRIGGER intents_strategy_protection_plan`
@@ -2806,6 +2848,11 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
       | '6a-conflicting-bracket-child-foreign-date'
       | '6b-unrelated-same-symbol-order'
       | '6c-coalesce-intent-conflict'
+      | '7a-reconciliation-unproven'
+      | '7b-reconciliation-discrepancy'
+      | '7c-closing-fill-unreconciled'
+      | '7d-wrong-opening-accounting-direction'
+      | '7e-wrong-closing-accounting-direction'
 
     const runScenario = (scenario: RemediationScenario, authorityVersion: number) =>
       Effect.gen(function* () {
@@ -3059,6 +3106,8 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   scenario === '3b-parent-order-nonterminal-partial' ? OrderStatus.PartiallyFilled : OrderStatus.Filled,
                 limitPriceMicros: risk.limitPriceMicros,
                 feeMicros: '1000',
+                shortPosition: scenario === '7d-wrong-opening-accounting-direction',
+                realizedPnlMicros: scenario === '7d-wrong-opening-accounting-direction' ? '500' : '0',
                 at:
                   scenario === '5a-decision-clock-after-fill-nanos' ? afterDocNanos : '2026-09-04T15:06:00.000000000Z',
                 ...(scenario === '5a-decision-clock-after-fill-nanos'
@@ -3270,8 +3319,52 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 priceAtoms: (BigInt(plan.levels.profitLimitPriceMicros) * 1000n).toString(),
                 feeMicros: '2000',
                 parentBrokerOrderId,
-                realizedPnlMicros: '4200000',
+                shortPosition: scenario === '7e-wrong-closing-accounting-direction',
+                realizedPnlMicros: scenario === '7e-wrong-closing-accounting-direction' ? '0' : '4200000',
                 at: '2026-09-04T16:00:00.000000000Z',
+              })
+            }
+
+            if (scenario === '7b-reconciliation-discrepancy') {
+              yield* seedReconciliation({
+                accountId,
+                tag: `${scenario}-exact-first`,
+                reconciledAt: '2026-09-04T20:00:00.000Z',
+                status: ReconciliationStatus.Exact,
+              })
+              yield* seedReconciliation({
+                accountId,
+                tag: `${scenario}-discrepancy-latest`,
+                reconciledAt: '2026-09-04T21:05:00.000Z',
+                status: ReconciliationStatus.Discrepancy,
+              })
+            } else if (scenario === '7c-closing-fill-unreconciled') {
+              yield* seedReconciliation({
+                accountId,
+                tag: `${scenario}-parent-only-exact`,
+                reconciledAt: '2026-09-04T15:10:00.000Z',
+                status: ReconciliationStatus.Exact,
+              })
+            } else if (scenario === '2b-closing-fill-after-retirement') {
+              yield* seedReconciliation({
+                accountId,
+                tag: `${scenario}-pre-retire-exact`,
+                reconciledAt: '2026-09-04T15:25:00.000Z',
+                status: ReconciliationStatus.Exact,
+              })
+            } else if (scenario === '2c-active-before-retirement') {
+              yield* seedReconciliation({
+                accountId,
+                tag: `${scenario}-pre-retire-exact`,
+                reconciledAt: '2026-09-04T16:55:00.000Z',
+                status: ReconciliationStatus.Exact,
+              })
+            } else if (scenario !== '7a-reconciliation-unproven') {
+              yield* seedReconciliation({
+                accountId,
+                tag: `${scenario}-post-close-exact`,
+                reconciledAt: '2026-09-04T21:05:00.000Z',
+                status: ReconciliationStatus.Exact,
               })
             }
 
@@ -3452,6 +3545,54 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
               firstClosingFillAt: null,
             })
             break
+          case '7a-reconciliation-unproven':
+          case '7b-reconciliation-discrepancy':
+            expect(entry.v44ProofFailureReasons).toContain(CalibrationV44FailureReason.ReconciliationUnproven)
+            expect(entry).toMatchObject({
+              exactV44Proof: false,
+              nativeOutcome: CalibrationNativeOutcome.Unknown,
+              nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+              closingFillCount: 0,
+              rejectedClosingFillCount: 1,
+              directFillFeesVerified: false,
+              directParentFeeMicros: null,
+              directClosingFeeMicros: null,
+              realizedPnlMicros: null,
+              firstClosingFillAt: null,
+            })
+            break
+          case '7c-closing-fill-unreconciled':
+          case '7e-wrong-closing-accounting-direction':
+            expect(entry).toMatchObject({
+              exactV44Proof: true,
+              v44ProofFailureReasons: [],
+              nativeOutcome: CalibrationNativeOutcome.Unknown,
+              nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+              closingFillCount: 0,
+              rejectedClosingFillCount: 1,
+              closingFilledAtoms: '0',
+              directFillFeesVerified: false,
+              directClosingFeeMicros: null,
+              realizedPnlMicros: null,
+              firstClosingFillAt: null,
+            })
+            break
+          case '7d-wrong-opening-accounting-direction':
+            expect(entry.v44ProofFailureReasons).toContain(CalibrationV44FailureReason.UnaccountedParentFill)
+            expect(entry).toMatchObject({
+              exactV44Proof: false,
+              parentAccountedWithReceipt: false,
+              nativeOutcome: CalibrationNativeOutcome.Unknown,
+              nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+              closingFillCount: 0,
+              rejectedClosingFillCount: 1,
+              directFillFeesVerified: false,
+              directParentFeeMicros: null,
+              directClosingFeeMicros: null,
+              realizedPnlMicros: null,
+              firstClosingFillAt: null,
+            })
+            break
         }
       })
 
@@ -3473,6 +3614,11 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
       '6a-conflicting-bracket-child-foreign-date',
       '6b-unrelated-same-symbol-order',
       '6c-coalesce-intent-conflict',
+      '7a-reconciliation-unproven',
+      '7b-reconciliation-discrepancy',
+      '7c-closing-fill-unreconciled',
+      '7d-wrong-opening-accounting-direction',
+      '7e-wrong-closing-accounting-direction',
     ]
 
     const template = await prepareClonedPostgres(localPostgresTestUrl(baynTestPostgresUrl).toString(), (url) =>
@@ -3515,6 +3661,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 Effect.gen(function* () {
                   yield* sql`ALTER TABLE public.autonomous_cycles DISABLE TRIGGER autonomous_cycle_lifecycle`
                   yield* sql`ALTER TABLE public.intents DISABLE TRIGGER intents_strategy_protection_plan`
+                  yield* sql`ALTER TABLE public.intents DISABLE TRIGGER intents_transition_only`
                   yield* seedGeneration(accountId, gen, 301, '2026-11-24T00:00:00.000Z', {
                     riskPolicyHash: policy,
                     researchPlanHash: qual,
@@ -3605,6 +3752,78 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                     feeMicros: '500',
                     realizedPnlMicros: '12000000',
                     at: '2026-11-24T16:00:00.000000000Z',
+                  })
+
+                  // 1b. Negative control: entry intent updated at Dec 7 cutoff + Nov 24 opposite-side close intent
+                  // -> close intent must NOT leak as a phantom entry root even though entry intent was excluded by updated_at.
+                  const phantomCycleId = sha256('c:phantom-close-dec7-entry')
+                  const phantomEntryId = sha256('i:phantom-entry-dec7-updated')
+                  const phantomCloseId = sha256('i:phantom-close-nov24')
+                  yield* seedCycleAndDecision({
+                    cycleId: phantomCycleId,
+                    accountId,
+                    qualificationRunId: qual,
+                    sessionDate,
+                    strategyProtocolHash: v44ProtocolHash,
+                    executionOpenAt: '2026-11-24T14:30:00.000Z',
+                    executionCloseAt: '2026-11-24T21:00:00.000Z',
+                    submissionOpenAt: '2026-11-24T14:40:00.000Z',
+                    submissionCutoffAt: '2026-11-24T20:40:00.000Z',
+                    cycleCreatedAt: '2026-11-24T14:44:00.000Z',
+                    decisionDocument: null,
+                    entryAttemptOrdinal: 2,
+                  })
+                  yield* seedIntent({
+                    intentId: phantomEntryId,
+                    accountId,
+                    clientOrderId: 'cli-phantom-entry',
+                    cycleId: phantomCycleId,
+                    symbol: 'MSFT',
+                    side: OrderSide.Buy,
+                    limitPriceMicros: '100000000',
+                    protection: null,
+                    decisionHash: sha256('d:phantom-entry'),
+                    policyHash: policy,
+                    authorityGenerationHash: gen,
+                    createdAt: '2026-11-24T14:47:00.000Z',
+                    updatedAt: '2026-12-07T00:00:00.000Z',
+                  })
+                  yield* seedIntent({
+                    intentId: phantomCloseId,
+                    accountId,
+                    clientOrderId: 'cli-phantom-close',
+                    cycleId: phantomCycleId,
+                    symbol: 'MSFT',
+                    side: OrderSide.Sell,
+                    limitPriceMicros: '101000000',
+                    protection: null,
+                    decisionHash: sha256('d:phantom-close'),
+                    policyHash: policy,
+                    authorityGenerationHash: gen,
+                    createdAt: '2026-11-24T19:00:00.000Z',
+                    submitStartedAt: '2026-11-24T19:00:05.000Z',
+                    submitOutcome: {
+                      kind: 'accepted',
+                      brokerOrderId: 'ord-phantom-close',
+                      occurredAt: '2026-11-24T19:00:06.000Z',
+                    },
+                  })
+                  yield* seedOrderAndFill(seq, {
+                    accountId,
+                    tag: 'phantom-close',
+                    brokerOrderId: 'ord-phantom-close',
+                    intentId: phantomCloseId,
+                    symbol: 'MSFT',
+                    side: OrderSide.Sell,
+                    limitPriceMicros: '101000000',
+                    feeMicros: '500',
+                    realizedPnlMicros: '1000000',
+                    at: '2026-11-24T19:05:00.000000000Z',
+                  })
+                  yield* seedReconciliation({
+                    accountId,
+                    tag: 'plan-test-exact',
+                    reconciledAt: '2026-11-24T21:05:00.000Z',
                   })
 
                   // 2. Seed 100 unfilled continuous crypto IOC orders + 1,500 historical fills in public.fills
@@ -3710,14 +3929,16 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   yield* sql`SET CONSTRAINTS ALL IMMEDIATE`
                   yield* sql`ALTER TABLE public.autonomous_cycles ENABLE TRIGGER autonomous_cycle_lifecycle`
                   yield* sql`ALTER TABLE public.intents ENABLE TRIGGER intents_strategy_protection_plan`
+                  yield* sql`ALTER TABLE public.intents ENABLE TRIGGER intents_transition_only`
                 }),
               )
 
               yield* sql`ANALYZE public.autonomous_cycles, public.intents, public.orders, public.fills, public.broker_events`
 
-              // Verify NULL=NULL OCO never falsely classifies as NATIVE_TARGET.
+              // Verify NULL=NULL OCO never falsely classifies as NATIVE_TARGET and phantom close intent never leaks as an entry root.
               const inv = yield* readJevCalibrationInventory(sql, { accountId, sessionDate })
               expect(inv.entries).toHaveLength(1)
+              expect(inv.entries.some((entry) => entry.entryIntentId === sha256('i:phantom-close-nov24'))).toBe(false)
               expect(inv.entries[0]).toMatchObject({
                 entryIntentId: sha256('i:null-decision-entry'),
                 exactV44Proof: false,
@@ -3747,6 +3968,31 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 (node) => node['Relation Name'] === 'fills' && node['Node Type'] === 'Seq Scan',
               )
               expect(fillsSeqScans).toEqual([])
+
+              // 3. Stale mutable orders.filled_quantity_atoms = 0 must NOT drop fill truth in market_session_evidence:
+              // attach an unattributed (intent_id IS NULL) fill to ord-crypto-unfilled-0 whose order row has filled_quantity_atoms = 0.
+              yield* sql.withTransaction(
+                Effect.gen(function* () {
+                  yield* seedFill(seq, {
+                    accountId,
+                    fillId: 'fill-stale-order-crypto',
+                    brokerOrderId: 'ord-crypto-unfilled-0',
+                    clientOrderId: 'cli-crypto-unfilled-0',
+                    intentId: null,
+                    symbol: 'BTC/USD',
+                    side: OrderSide.Buy,
+                    quantityAtoms: '1000000000',
+                    priceAtoms: '90000000000000',
+                    feeMicros: '0',
+                    at: '2026-11-24T00:00:03.000000000Z',
+                  })
+                  yield* sql`SET CONSTRAINTS ALL IMMEDIATE`
+                }),
+              )
+              const withStaleOrderFill = yield* readJevCalibrationInventory(sql, { accountId, sessionDate })
+              expect(withStaleOrderFill.marketSessionEvidence.continuousCryptoFilledEntries).toBe(1)
+              expect(withStaleOrderFill.status).toBe(CalibrationInventoryStatus.UnmeasuredUnsupportedMarketSession)
+              expect(withStaleOrderFill.entries).toEqual([])
             }),
             testLayer(db.url),
           ),

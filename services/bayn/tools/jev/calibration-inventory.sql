@@ -195,6 +195,47 @@ all_session_cycles AS MATERIALIZED (
   CROSS JOIN cycle_bounds AS cb
   WHERE NOT cb.cycles_truncated
 ),
+crypto_session_intents AS MATERIALIZED (
+  SELECT
+    cc.account_id,
+    cc.cycle_id,
+    i.intent_id,
+    i.symbol
+  FROM all_session_cycles AS cc
+  JOIN scope AS s ON s.account_id = cc.account_id
+  JOIN public.intents AS i
+    ON i.account_id = cc.account_id
+   AND i.cycle_id = cc.cycle_id
+   AND i.created_at < s.dev_cutoff_at
+   AND i.updated_at < s.dev_cutoff_at
+  WHERE cc.market_schedule_kind = 'CRYPTO_CONTINUOUS'
+),
+crypto_session_symbols AS MATERIALIZED (
+  SELECT DISTINCT account_id, symbol
+  FROM crypto_session_intents
+),
+-- Set-based bounded index scan on fills_account_source_order_idx (once per distinct crypto symbol)
+-- so unfilled crypto IOC orders never trigger per-order scans of fills and fill truth is never
+-- dropped based on a stale orders.filled_quantity_atoms aggregate.
+crypto_session_unattributed_fill_orders AS MATERIALIZED (
+  SELECT DISTINCT
+    f.account_id,
+    f.broker_order_id
+  FROM crypto_session_symbols AS sym
+  JOIN scope AS s ON s.account_id = sym.account_id
+  JOIN public.fills AS f
+    ON f.account_id = sym.account_id
+   AND f.symbol = sym.symbol
+   AND f.intent_id IS NULL
+   AND f.source_timestamp COLLATE "C" >= s.crypto_session_start_source_ts COLLATE "C"
+   AND f.source_timestamp COLLATE "C" < s.dev_cutoff_source_ts COLLATE "C"
+  JOIN public.broker_events AS e
+    ON e.event_id = f.event_id
+   AND e.account_id = f.account_id
+   AND e.event_kind = 'FILL'
+   AND e.occurred_at < s.dev_cutoff_at
+   AND e.observed_at < s.dev_cutoff_at
+),
 market_session_evidence AS MATERIALIZED (
   SELECT
     count(*) FILTER (WHERE c.market_schedule_kind = 'EQUITY')::integer AS equity_session_cycles,
@@ -202,50 +243,35 @@ market_session_evidence AS MATERIALIZED (
     count(*) FILTER (WHERE c.market_schedule_kind = 'UNKNOWN')::integer AS unknown_calendar_cycles,
     (
       SELECT count(DISTINCT i.intent_id)::integer
-      FROM all_session_cycles AS cc
-      JOIN scope AS s ON s.account_id = cc.account_id
-      JOIN public.intents AS i
-        ON i.account_id = cc.account_id
-       AND i.cycle_id = cc.cycle_id
-       AND i.created_at < s.dev_cutoff_at
-       AND i.updated_at < s.dev_cutoff_at
-      WHERE cc.market_schedule_kind = 'CRYPTO_CONTINUOUS'
-        AND (
-          EXISTS (
-            SELECT 1
-            FROM public.fills AS f
-            JOIN public.broker_events AS e
-              ON e.event_id = f.event_id
-             AND e.account_id = f.account_id
-             AND e.event_kind = 'FILL'
-             AND e.occurred_at < s.dev_cutoff_at
-             AND e.observed_at < s.dev_cutoff_at
-            WHERE f.account_id = i.account_id
-              AND f.intent_id = i.intent_id
-              AND f.source_timestamp COLLATE "C" < s.dev_cutoff_source_ts COLLATE "C"
-          )
-          OR EXISTS (
-            SELECT 1
-            FROM public.orders AS o
-            JOIN public.fills AS f
-              ON f.account_id = o.account_id
-             AND f.symbol = o.symbol
-             AND f.intent_id IS NULL
-             AND f.broker_order_id = o.broker_order_id
-             AND f.source_timestamp COLLATE "C" >= s.crypto_session_start_source_ts COLLATE "C"
-             AND f.source_timestamp COLLATE "C" < s.crypto_session_end_source_ts COLLATE "C"
-             AND f.source_timestamp COLLATE "C" < s.dev_cutoff_source_ts COLLATE "C"
-            JOIN public.broker_events AS e
-              ON e.event_id = f.event_id
-             AND e.account_id = f.account_id
-             AND e.event_kind = 'FILL'
-             AND e.occurred_at < s.dev_cutoff_at
-             AND e.observed_at < s.dev_cutoff_at
-            WHERE o.account_id = i.account_id
-              AND o.intent_id = i.intent_id
-              AND o.filled_quantity_atoms > 0
-              AND o.broker_updated_at COLLATE "C" < s.dev_cutoff_source_ts COLLATE "C"
-          )
+      FROM crypto_session_intents AS i
+      JOIN scope AS s ON s.account_id = i.account_id
+      WHERE EXISTS (
+          SELECT 1
+          FROM public.fills AS f
+          JOIN public.broker_events AS e
+            ON e.event_id = f.event_id
+           AND e.account_id = f.account_id
+           AND e.event_kind = 'FILL'
+           AND e.occurred_at < s.dev_cutoff_at
+           AND e.observed_at < s.dev_cutoff_at
+          WHERE f.account_id = i.account_id
+            AND f.intent_id = i.intent_id
+            AND f.source_timestamp COLLATE "C" < s.dev_cutoff_source_ts COLLATE "C"
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM crypto_session_unattributed_fill_orders AS fo
+          JOIN public.orders AS o
+            ON o.account_id = fo.account_id
+           AND o.broker_order_id = fo.broker_order_id
+           AND o.intent_id = i.intent_id
+           AND o.broker_updated_at COLLATE "C" < s.dev_cutoff_source_ts COLLATE "C"
+          JOIN public.broker_events AS oe
+            ON oe.event_id = o.event_id
+           AND oe.account_id = o.account_id
+           AND oe.event_kind = 'ORDER'
+           AND oe.occurred_at < s.dev_cutoff_at
+           AND oe.observed_at < s.dev_cutoff_at
         )
     ) AS continuous_crypto_filled_entries,
     (
@@ -280,20 +306,58 @@ session_cycles AS MATERIALIZED (
   WHERE c.market_schedule_kind = 'EQUITY'
     AND NOT ms.unsupported_market_session
 ),
--- Compute exact historical active boundaries [activated_at, retired_at) for each authority
--- generation using ALL successor rows (including intervening OBSERVE transitions without
--- filtering by successor maximum or account_id).
+-- Compute exact historical active boundaries [activated_at, retired_at) and exact reconciliation
+-- watermarks for each authority generation using ALL successor rows (including intervening OBSERVE
+-- transitions without filtering by successor maximum or account_id).
 authority_generation_windows AS MATERIALIZED (
   SELECT
     g.*,
-    (
-      SELECT min(next_g.activated_at)
-      FROM public.authority_generations AS next_g
-      WHERE next_g.previous_generation_hash = g.generation_hash
-        AND next_g.activated_at < s.dev_cutoff_at
-    ) AS retired_at
+    ret.retired_at,
+    COALESCE(
+      act_rec.reconciliation_id IS NOT NULL
+      AND act_rec.account_id = g.account_id
+      AND act_rec.status = 'EXACT'
+      AND act_rec.expected_hash = act_rec.observed_hash
+      AND jsonb_array_length(act_rec.discrepancies) = 0
+      AND act_rec.content_hash = g.reconciliation_content_hash
+      AND act_rec.reconciled_at <= g.activated_at
+      AND act_rec.reconciled_at < s.dev_cutoff_at,
+      false
+    ) AS generation_activation_reconciliation_ok,
+    COALESCE(
+      latest_rec.reconciliation_id IS NOT NULL
+      AND latest_rec.status = 'EXACT'
+      AND latest_rec.expected_hash = latest_rec.observed_hash
+      AND jsonb_array_length(latest_rec.discrepancies) = 0,
+      false
+    ) AS generation_latest_reconciliation_exact,
+    latest_rec.reconciled_at AS generation_latest_reconciled_at
   FROM public.authority_generations AS g
   JOIN scope AS s ON true
+  CROSS JOIN LATERAL (
+    SELECT min(next_g.activated_at) AS retired_at
+    FROM public.authority_generations AS next_g
+    WHERE next_g.previous_generation_hash = g.generation_hash
+      AND next_g.activated_at < s.dev_cutoff_at
+  ) AS ret
+  LEFT JOIN public.reconciliations AS act_rec
+    ON act_rec.reconciliation_id = g.reconciliation_id
+  LEFT JOIN LATERAL (
+    SELECT
+      rec.reconciliation_id,
+      rec.status,
+      rec.expected_hash,
+      rec.observed_hash,
+      rec.discrepancies,
+      rec.reconciled_at
+    FROM public.reconciliations AS rec
+    WHERE rec.account_id = g.account_id
+      AND rec.reconciled_at >= g.activated_at
+      AND rec.reconciled_at < s.dev_cutoff_at
+      AND (ret.retired_at IS NULL OR rec.reconciled_at <= ret.retired_at)
+    ORDER BY rec.reconciled_at DESC, rec.reconciliation_id COLLATE "C" DESC
+    LIMIT 1
+  ) AS latest_rec ON g.maximum = 'PAPER' AND g.account_id = s.account_id
   WHERE g.account_id = s.account_id
     AND g.activated_at < s.dev_cutoff_at
 ),
@@ -336,6 +400,9 @@ session_intents AS MATERIALIZED (
     g.risk_policy_hash AS generation_risk_policy_hash,
     g.activated_at AS generation_activated_at,
     g.retired_at AS generation_retired_at,
+    COALESCE(g.generation_activation_reconciliation_ok, false) AS generation_activation_reconciliation_ok,
+    COALESCE(g.generation_latest_reconciliation_exact, false) AS generation_latest_reconciliation_exact,
+    g.generation_latest_reconciled_at,
     CASE
       WHEN g.activated_at IS NOT NULL
         THEN to_char(g.activated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"000Z"')
@@ -484,6 +551,8 @@ session_fills AS MATERIALIZED (
     f.*,
     t.transaction_id,
     t.schema_version AS accounting_schema_version,
+    t.notional_micros AS accounting_notional_micros,
+    t.cost_basis_micros AS accounting_cost_basis_micros,
     t.realized_pnl_micros,
     rec.receipt_id,
     rec.recorded_at AS receipt_recorded_at,
@@ -498,9 +567,18 @@ session_fills AS MATERIALIZED (
       AND t.price_atoms = f.price_atoms
       AND t.notional_micros = trunc((f.quantity_atoms * f.price_atoms + 500000000000::numeric) / 1000000000000::numeric)
       AND t.fee_micros = f.fee_micros
+      AND t.quantity_delta_atoms = CASE WHEN f.side = 'BUY' THEN f.quantity_atoms ELSE -f.quantity_atoms END
+      AND t.cost_basis_micros > 0
+      AND t.cost_basis_delta_micros = CASE WHEN f.side = 'BUY' THEN t.cost_basis_micros ELSE -t.cost_basis_micros END
+      AND t.cash_delta_micros = CASE
+        WHEN f.side = 'BUY' THEN -(t.notional_micros + f.fee_micros)
+        ELSE t.notional_micros - f.fee_micros
+      END
       AND t.occurred_at = f.occurred_at
       AND t.occurred_at < s.dev_cutoff_at
       AND f.observed_at >= f.occurred_at
+      AND rec.debit_micros > 0
+      AND rec.debit_micros = rec.credit_micros
       AND rec.recorded_at >= f.occurred_at
       AND rec.recorded_at < s.dev_cutoff_at
       AND rec.intent_id IS NOT DISTINCT FROM t.intent_id
@@ -683,12 +761,16 @@ parent_fill_matches AS MATERIALIZED (
     f.fee_micros AS fill_fee_micros,
     f.source_timestamp AS fill_source_timestamp,
     f.occurred_at AS fill_occurred_at,
+    f.observed_at AS fill_observed_at,
+    f.receipt_recorded_at AS fill_receipt_recorded_at,
     COALESCE(
       f.accounting_verified IS TRUE
       AND f.accounting_schema_version = CASE
         WHEN si.side = 'BUY' THEN 'bayn.accounting-transaction.v2'
         ELSE 'bayn.equity-short-accounting-transaction.v1'
-      END,
+      END
+      AND f.accounting_cost_basis_micros = f.accounting_notional_micros
+      AND f.realized_pnl_micros = 0,
       false
     ) AS fill_accounting_verified,
     f.realized_pnl_micros AS fill_realized_pnl_micros,
@@ -725,16 +807,17 @@ parent_fill_matches AS MATERIALIZED (
       OR (
         NOT EXISTS (
           SELECT 1
-          FROM session_intents_classified AS earlier
+          FROM public.intents AS earlier
           WHERE earlier.account_id = si.account_id
             AND earlier.cycle_id = si.cycle_id
             AND earlier.symbol = si.symbol
             AND earlier.side <> si.side
+            AND earlier.created_at < s.dev_cutoff_at
             AND earlier.replan_generation_hash IS NULL
             AND COALESCE(earlier.protection ->> '_tag', '') NOT IN ('Oco', 'EquityShortOco', 'StopLimit', 'EquityShortStopLimit')
             AND (
-              earlier.intent_created_at < si.intent_created_at
-              OR (earlier.intent_created_at = si.intent_created_at AND earlier.protection IS NOT NULL)
+              earlier.created_at < si.intent_created_at
+              OR (earlier.created_at = si.intent_created_at AND earlier.protection IS NOT NULL)
             )
         )
         AND NOT EXISTS (
@@ -798,6 +881,9 @@ parent_roots_limited AS MATERIALIZED (
     generation_risk_policy_hash,
     generation_activated_at,
     generation_retired_at,
+    generation_activation_reconciliation_ok,
+    generation_latest_reconciliation_exact,
+    generation_latest_reconciled_at,
     generation_activated_at_source_ts,
     generation_retired_at_source_ts,
     generation_qualification_run_id,
@@ -818,7 +904,9 @@ parent_roots_limited AS MATERIALIZED (
     min(fill_source_timestamp COLLATE "C") AS first_parent_fill_source_ts,
     max(fill_source_timestamp COLLATE "C") AS last_parent_fill_source_ts,
     min(fill_occurred_at) AS first_parent_fill_occurred_at,
-    max(fill_occurred_at) AS last_parent_fill_occurred_at
+    max(fill_occurred_at) AS last_parent_fill_occurred_at,
+    max(fill_observed_at) AS last_parent_fill_observed_at,
+    max(fill_receipt_recorded_at) AS last_parent_receipt_recorded_at
   FROM parent_fill_matches
   GROUP BY
     account_id,
@@ -857,6 +945,9 @@ parent_roots_limited AS MATERIALIZED (
     generation_risk_policy_hash,
     generation_activated_at,
     generation_retired_at,
+    generation_activation_reconciliation_ok,
+    generation_latest_reconciliation_exact,
+    generation_latest_reconciled_at,
     generation_activated_at_source_ts,
     generation_retired_at_source_ts,
     generation_qualification_run_id,
@@ -1037,7 +1128,19 @@ parent_roots AS MATERIALIZED (
       AND to_char(r.intent_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"000Z"') COLLATE "C" <= r.first_parent_fill_source_ts COLLATE "C"
       AND to_char(sm.first_submit_started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"000Z"') COLLATE "C" <= r.first_parent_fill_source_ts COLLATE "C",
       false
-    ) AS base_opening_precedes_fills
+    ) AS base_opening_precedes_fills,
+    COALESCE(
+      r.generation_activation_reconciliation_ok IS TRUE
+      AND r.generation_latest_reconciliation_exact IS TRUE
+      AND r.generation_latest_reconciled_at IS NOT NULL
+      AND r.last_parent_fill_observed_at IS NOT NULL
+      AND r.last_parent_receipt_recorded_at IS NOT NULL
+      AND po.latest_order_observed_at IS NOT NULL
+      AND r.generation_latest_reconciled_at >= r.last_parent_fill_observed_at
+      AND r.generation_latest_reconciled_at >= po.latest_order_observed_at
+      AND r.generation_latest_reconciled_at >= r.last_parent_receipt_recorded_at,
+      false
+    ) AS parent_reconciliation_ok
   FROM parent_roots_limited AS r
   CROSS JOIN scope AS s
   CROSS JOIN root_bounds AS rb
@@ -1605,7 +1708,18 @@ closing_fills_attributed AS MATERIALIZED (
         AND cf.accounting_schema_version = CASE
           WHEN r.entry_side = 'BUY' THEN 'bayn.accounting-transaction.v2'
           ELSE 'bayn.equity-short-accounting-transaction.v1'
-        END,
+        END
+        AND cf.realized_pnl_micros = CASE
+          WHEN r.entry_side = 'BUY' THEN cf.accounting_notional_micros - cf.accounting_cost_basis_micros
+          ELSE cf.accounting_cost_basis_micros - cf.accounting_notional_micros
+        END
+        AND r.generation_latest_reconciliation_exact IS TRUE
+        AND r.generation_latest_reconciled_at IS NOT NULL
+        AND co.latest_order_observed_at IS NOT NULL
+        AND cf.receipt_recorded_at IS NOT NULL
+        AND r.generation_latest_reconciled_at >= cf.observed_at
+        AND r.generation_latest_reconciled_at >= co.latest_order_observed_at
+        AND r.generation_latest_reconciled_at >= cf.receipt_recorded_at,
         false
       ) AS closing_accounting_ok,
       COALESCE(
@@ -1886,6 +2000,7 @@ evaluated_entries AS MATERIALIZED (
         CASE WHEN r.parent_submit_accepted_ok IS NOT TRUE THEN 'PARENT_MUTATION_UNACCEPTED' END,
         CASE WHEN COALESCE(cs.conflicting_bracket_child_count, 0) > 0 THEN 'CONFLICTING_BRACKET_CHILD_INTENT' END,
         CASE WHEN r.parent_fills_all_accounted IS NOT TRUE THEN 'UNACCOUNTED_PARENT_FILL' END,
+        CASE WHEN r.parent_reconciliation_ok IS NOT TRUE THEN 'RECONCILIATION_UNPROVEN' END,
         CASE WHEN r.parent_fills_in_session_window IS NOT TRUE THEN 'PARENT_FILL_OUTSIDE_SESSION_WINDOW' END,
         CASE WHEN r.base_opening_precedes_fills IS NOT TRUE THEN 'OPENING_TIME_AFTER_FILL' END,
         CASE WHEN r.generation_protocol_ok IS TRUE AND COALESCE(vs.shadow_decision_found, false) IS NOT TRUE THEN 'MISSING_SHADOW_DECISION' END,

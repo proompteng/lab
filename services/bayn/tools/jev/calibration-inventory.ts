@@ -99,6 +99,7 @@ export enum CalibrationV44FailureReason {
   ParentMutationUnaccepted = 'PARENT_MUTATION_UNACCEPTED',
   ConflictingBracketChildIntent = 'CONFLICTING_BRACKET_CHILD_INTENT',
   UnaccountedParentFill = 'UNACCOUNTED_PARENT_FILL',
+  ReconciliationUnproven = 'RECONCILIATION_UNPROVEN',
   ParentFillOutsideSessionWindow = 'PARENT_FILL_OUTSIDE_SESSION_WINDOW',
   OpeningTimeAfterFill = 'OPENING_TIME_AFTER_FILL',
   MissingShadowDecision = 'MISSING_SHADOW_DECISION',
@@ -1268,62 +1269,82 @@ export const readJevCalibrationInventory = (
                 )
 
           const sessionStartSourceTs = (sqlInventory.sessionStartAtUtc ?? '1970-01-01T00:00:00.000Z').slice(0, 19)
-          const sessionEndSourceTs = (
-            sqlInventory.sessionEndAtExclusiveUtc ?? calibrationInventoryDevelopmentCutoffUtc
-          ).slice(0, 19)
 
           const applicationExitIntentRows =
             applicationExitCycleIds.length === 0
               ? []
               : yield* sql`
+                  WITH candidate_intents AS MATERIALIZED (
+                    SELECT
+                      i.account_id,
+                      i.cycle_id,
+                      i.symbol,
+                      i.side,
+                      i.intent_id,
+                      i.authority_generation_hash
+                    FROM public.intents AS i
+                    WHERE i.account_id = ${scope.accountId}
+                      AND i.cycle_id = ANY(${applicationExitCycleIds}::text[])
+                      AND i.protection IS NULL
+                      AND i.created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND i.updated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                  ),
+                  candidate_symbols AS MATERIALIZED (
+                    SELECT DISTINCT account_id, symbol
+                    FROM candidate_intents
+                  ),
+                  unattributed_fill_orders AS MATERIALIZED (
+                    SELECT DISTINCT
+                      f.account_id,
+                      f.broker_order_id
+                    FROM candidate_symbols AS sym
+                    JOIN public.fills AS f
+                      ON f.account_id = sym.account_id
+                     AND f.symbol = sym.symbol
+                     AND f.intent_id IS NULL
+                     AND f.source_timestamp COLLATE "C" >= ${sessionStartSourceTs} COLLATE "C"
+                     AND f.source_timestamp COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
+                    JOIN public.broker_events AS e
+                      ON e.event_id = f.event_id
+                     AND e.account_id = f.account_id
+                     AND e.event_kind = 'FILL'
+                     AND e.occurred_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                     AND e.observed_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                  )
                   SELECT
                     i.cycle_id,
                     i.symbol,
                     i.side,
                     i.intent_id,
                     i.authority_generation_hash
-                  FROM public.intents AS i
-                  WHERE i.account_id = ${scope.accountId}
-                    AND i.cycle_id = ANY(${applicationExitCycleIds}::text[])
-                    AND i.protection IS NULL
-                    AND i.created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND i.updated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND (
-                      EXISTS (
-                        SELECT 1
-                        FROM public.fills AS f
-                        JOIN public.broker_events AS e
-                          ON e.event_id = f.event_id
-                         AND e.account_id = f.account_id
-                         AND e.event_kind = 'FILL'
-                         AND e.occurred_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                         AND e.observed_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                        WHERE f.account_id = i.account_id
-                          AND f.intent_id = i.intent_id
-                          AND f.source_timestamp COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
-                      )
-                      OR EXISTS (
-                        SELECT 1
-                        FROM public.orders AS o
-                        JOIN public.fills AS f
-                          ON f.account_id = o.account_id
-                         AND f.symbol = o.symbol
-                         AND f.intent_id IS NULL
-                         AND f.broker_order_id = o.broker_order_id
-                         AND f.source_timestamp COLLATE "C" >= ${sessionStartSourceTs} COLLATE "C"
-                         AND f.source_timestamp COLLATE "C" < ${sessionEndSourceTs} COLLATE "C"
-                         AND f.source_timestamp COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
-                        JOIN public.broker_events AS e
-                          ON e.event_id = f.event_id
-                         AND e.account_id = f.account_id
-                         AND e.event_kind = 'FILL'
-                         AND e.occurred_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                         AND e.observed_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                        WHERE o.account_id = i.account_id
-                          AND o.intent_id = i.intent_id
-                          AND o.filled_quantity_atoms > 0
-                          AND o.broker_updated_at COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
-                      )
+                  FROM candidate_intents AS i
+                  WHERE EXISTS (
+                      SELECT 1
+                      FROM public.fills AS f
+                      JOIN public.broker_events AS e
+                        ON e.event_id = f.event_id
+                       AND e.account_id = f.account_id
+                       AND e.event_kind = 'FILL'
+                       AND e.occurred_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                       AND e.observed_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      WHERE f.account_id = i.account_id
+                        AND f.intent_id = i.intent_id
+                        AND f.source_timestamp COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
+                    )
+                    OR EXISTS (
+                      SELECT 1
+                      FROM unattributed_fill_orders AS fo
+                      JOIN public.orders AS o
+                        ON o.account_id = fo.account_id
+                       AND o.broker_order_id = fo.broker_order_id
+                       AND o.intent_id = i.intent_id
+                       AND o.broker_updated_at COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
+                      JOIN public.broker_events AS oe
+                        ON oe.event_id = o.event_id
+                       AND oe.account_id = o.account_id
+                       AND oe.event_kind = 'ORDER'
+                       AND oe.occurred_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                       AND oe.observed_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
                     )
                   ORDER BY i.cycle_id COLLATE "C", i.intent_id COLLATE "C"
                 `.pipe(
