@@ -7,8 +7,13 @@ import { Effect, Result, Schema } from 'effect'
 import type { SqlError } from 'effect/sql/SqlError'
 
 import { MutationOperation } from '../../../broker/alpaca-mutations/model'
-import { decideMutationAppend, storeError } from '../decisions'
-import { MutationStoreError, type MutationEvent, type MutationStoreShape } from '../model'
+import { decideMutationAppend, storeError, verifyMutationExecutionBuildAttribution } from '../decisions'
+import {
+  MutationStoreError,
+  type MutationEvent,
+  type MutationExecutionBuildAttribution,
+  type MutationStoreShape,
+} from '../model'
 import { decodeEventIds, decodeIntentId, decodeStoredEvents } from '../rows'
 import { fromDecision } from './shared'
 
@@ -22,6 +27,7 @@ export interface MutationEventPostgres {
     operation: MutationStoreError['operation'],
     event: MutationEvent,
     requireCurrentRisk?: boolean,
+    executionBuildAttribution?: MutationExecutionBuildAttribution,
   ) => Effect.Effect<MutationEvent, MutationStoreError | SqlError>
 }
 
@@ -42,7 +48,6 @@ const selectLatest = (sql: PgClient.PgClient, intentId: string, operation: Mutat
     response_content_hash,
     routing,
     denial_reason,
-    execution_build,
     to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS occurred_at
   FROM mutation_events
   WHERE intent_id = ${intentId} AND operation = ${operation}
@@ -66,8 +71,23 @@ export const makeMutationEventPostgres = (sql: PgClient.PgClient): MutationEvent
       ),
     )
 
-  const appendEvent = (operation: MutationStoreError['operation'], event: MutationEvent, requireCurrentRisk = false) =>
+  const appendEvent = (
+    operation: MutationStoreError['operation'],
+    event: MutationEvent,
+    requireCurrentRisk = false,
+    executionBuildAttribution?: MutationExecutionBuildAttribution,
+  ) =>
     Effect.gen(function* () {
+      const verifiedAttribution =
+        executionBuildAttribution === undefined
+          ? undefined
+          : yield* fromDecision(() => verifyMutationExecutionBuildAttribution(operation, executionBuildAttribution))
+      if (verifiedAttribution !== undefined && verifiedAttribution.eventId !== event.eventId)
+        return yield* storeError({
+          operation,
+          failure: 'invariant',
+          message: 'mutation execution build attribution does not match event identity',
+        })
       let requestBody: unknown = null
       if (event.eventType === 'SUBMIT_STARTED') {
         const rows = yield* sql<
@@ -143,6 +163,7 @@ export const makeMutationEventPostgres = (sql: PgClient.PgClient): MutationEvent
         routing,
         denial_reason,
         execution_build,
+        execution_build_digest,
         occurred_at
       )
       SELECT
@@ -162,7 +183,8 @@ export const makeMutationEventPostgres = (sql: PgClient.PgClient): MutationEvent
         ${event.responseContentHash ?? null},
         ${event.routing === undefined ? null : sql.json(event.routing)},
         ${event.denialReason ?? null},
-        ${event.executionBuild === undefined ? null : sql.json(event.executionBuild)},
+        ${verifiedAttribution === undefined ? null : sql.json(verifiedAttribution.executionBuild)},
+        ${verifiedAttribution?.digest ?? null},
         ${event.occurredAt}
       WHERE ${!requireCurrentRisk}
         OR EXISTS (

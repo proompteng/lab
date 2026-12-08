@@ -302,7 +302,7 @@ export const writeJevStudyOpportunities = <E>(
         SELECT event.schema_version, event.event_id, event.mutation_id, event.intent_id,
           event.sequence::integer AS sequence, event.operation, event.event_type, event.request_hash,
           event.consistency_delay_ms, event.broker_order_id, event.request_id, event.response_status,
-          event.response_content_hash, event.routing, event.denial_reason, event.execution_build,
+          event.response_content_hash, event.routing, event.denial_reason,
           to_char(event.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS occurred_at
         FROM mutation_events AS event JOIN intents AS intent ON intent.intent_id = event.intent_id
         WHERE intent.cycle_id = ${cycle.cycleId}

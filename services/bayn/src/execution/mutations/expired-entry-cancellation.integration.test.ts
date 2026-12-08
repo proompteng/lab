@@ -78,7 +78,7 @@ const seed = (boundAccountId = accountId) =>
     event_id text PRIMARY KEY, schema_version text, mutation_id text, intent_id text, sequence integer,
     operation text, event_type text, request_hash text, request_body jsonb, consistency_delay_ms integer,
     broker_order_id text, request_id text, response_status integer, response_content_hash text,
-    occurred_at timestamptz, denial_reason text, routing jsonb, execution_build jsonb, UNIQUE(mutation_id, sequence)
+    occurred_at timestamptz, denial_reason text, routing jsonb, execution_build jsonb, execution_build_digest text, UNIQUE(mutation_id, sequence)
   )`
     for (const hash of [generationHash, otherGenerationHash])
       yield* sql`INSERT INTO authority_generations VALUES (${hash}, ${boundAccountId}, 'PAPER', ${policyHash}, 'jev')`

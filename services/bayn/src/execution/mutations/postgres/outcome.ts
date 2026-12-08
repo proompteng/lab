@@ -99,7 +99,7 @@ export const makeMutationOutcomePostgres = (
         const cancellation = yield* events.readLatest(input.intentId, MutationOperation.Cancel)
         yield* fromDecision(() => decideCancelFirst(decision.cancelFirst, cancellation))
       }
-      yield* events.appendEvent(operation, decision.event)
+      yield* events.appendEvent(operation, decision.event, false, decision.executionBuildAttribution)
       for (const write of decision.intentWrites) yield* writeIntentState(operation, input, write)
       return decision.event
     })

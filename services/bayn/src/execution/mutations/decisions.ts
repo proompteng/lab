@@ -15,6 +15,8 @@ import { legacyMutationEventSchemaVersion, legacyMutationIdentitySchemaVersion }
 import { strictParseOptions } from '../../schemas'
 import {
   MutationEventType,
+  MutationExecutionBuildAttributionSchema,
+  mutationExecutionBuildSchemaVersion,
   OutcomeInputSchema,
   StartInputSchema,
   type MutationAuthorityBinding,
@@ -23,6 +25,8 @@ import {
   type MutationCanonicalizationFact,
   type MutationCanonicalizationFailure,
   type MutationEvent,
+  type MutationExecutionBuildAttribution,
+  type MutationExecutionBuildWitness,
   type MutationIntentSnapshot,
   type MutationIntentWrite,
   type MutationOutcomeDecision,
@@ -45,6 +49,10 @@ import type { ExpiredEntryCancellationAdmission, ExpiredEntryCancellationFacts }
 
 const decodeStartInputResult = Schema.decodeUnknownResult(StartInputSchema, strictParseOptions)
 const decodeOutcomeInputResult = Schema.decodeUnknownResult(OutcomeInputSchema, strictParseOptions)
+const decodeMutationExecutionBuildAttributionResult = Schema.decodeUnknownResult(
+  MutationExecutionBuildAttributionSchema,
+  strictParseOptions,
+)
 const hasCompleteEvidence = (evidence: PartialMutationEvidence): evidence is MutationEvidence =>
   evidence.requestId !== undefined &&
   evidence.status !== undefined &&
@@ -75,7 +83,6 @@ const eventIdentity = (event: Omit<MutationEvent, 'eventId'>) => ({
   ...(event.responseContentHash === undefined ? {} : { responseContentHash: event.responseContentHash }),
   ...(event.routing === undefined ? {} : { routing: event.routing }),
   ...(event.denialReason === undefined ? {} : { denialReason: event.denialReason }),
-  ...(event.executionBuild === undefined ? {} : { executionBuild: event.executionBuild }),
   occurredAt: event.occurredAt,
 })
 
@@ -99,6 +106,19 @@ export const mutationIdResult = (
   canonicalHashResult(
     { _tag: 'MutationIdentity', intentId, operation },
     { schemaVersion: legacyMutationIdentitySchemaVersion, intentId, operation },
+  )
+
+export const mutationExecutionBuildDigestResult = (
+  eventId: string,
+  executionBuild: ExecutionBuild,
+): Result.Result<string, MutationCanonicalizationFailure> =>
+  canonicalHashResult(
+    { _tag: 'MutationExecutionBuildAttribution', eventId },
+    {
+      schemaVersion: mutationExecutionBuildSchemaVersion,
+      eventId,
+      executionBuild,
+    },
   )
 
 const mutationEventResult = (
@@ -173,10 +193,130 @@ export const canonicalizationStoreError = (
     message:
       failure.fact._tag === 'MutationIdentity'
         ? 'mutation identity canonicalization failed'
-        : 'mutation event canonicalization failed',
+        : failure.fact._tag === 'MutationExecutionBuildAttribution'
+          ? 'mutation execution build attribution canonicalization failed'
+          : 'mutation event canonicalization failed',
     cause: failure.cause,
     canonicalizationFailure: failure,
   })
+
+export const makeMutationExecutionBuildAttributionResult = (
+  storeOperation: MutationStoreError['operation'],
+  eventId: string,
+  executionBuild: ExecutionBuild,
+): Result.Result<MutationExecutionBuildAttribution, MutationStoreError> =>
+  Result.map(
+    Result.mapError(mutationExecutionBuildDigestResult(eventId, executionBuild), (failure) =>
+      canonicalizationStoreError(storeOperation, failure),
+    ),
+    (digest): MutationExecutionBuildAttribution => ({
+      schemaVersion: mutationExecutionBuildSchemaVersion,
+      eventId,
+      executionBuild,
+      digest,
+    }),
+  )
+
+export const verifyMutationExecutionBuildAttribution = (
+  storeOperation: MutationStoreError['operation'],
+  input: unknown,
+): Result.Result<MutationExecutionBuildAttribution, MutationStoreError> =>
+  Result.flatMap(
+    Result.mapError(decodeMutationExecutionBuildAttributionResult(input), (cause) =>
+      storeError({
+        operation: storeOperation,
+        failure: 'decode',
+        message: 'invalid mutation execution build attribution',
+        cause,
+      }),
+    ),
+    (attribution) =>
+      Result.flatMap(
+        Result.mapError(
+          mutationExecutionBuildDigestResult(attribution.eventId, attribution.executionBuild),
+          (failure) => canonicalizationStoreError(storeOperation, failure),
+        ),
+        (expectedDigest) =>
+          attribution.digest === expectedDigest
+            ? Result.succeed(attribution)
+            : Result.fail(
+                storeError({
+                  operation: storeOperation,
+                  failure: 'invariant',
+                  message: 'mutation execution build digest does not match event identity and build',
+                }),
+              ),
+      ),
+  )
+
+export const verifyMutationEventWithExecutionBuild = (
+  event: MutationEvent,
+  executionBuild: ExecutionBuild | null,
+  executionBuildDigest: string | null,
+): Result.Result<MutationExecutionBuildWitness, MutationStoreError> => {
+  const { eventId, ...content } = event
+  const expectedEventId = Result.mapError(
+    canonicalHashResult(
+      {
+        _tag: 'MutationEventIdentity',
+        intentId: event.intentId,
+        operation: event.operation,
+        sequence: event.sequence,
+        eventType: event.eventType,
+      },
+      eventIdentity(content),
+    ),
+    (failure) => canonicalizationStoreError('read', failure),
+  )
+  if (Result.isFailure(expectedEventId)) return Result.fail(expectedEventId.failure)
+  if (expectedEventId.success !== eventId)
+    return Result.fail(
+      storeError({
+        operation: 'read',
+        failure: 'invariant',
+        message: 'stored mutation event identity does not match its content',
+      }),
+    )
+  if (executionBuild === null && executionBuildDigest === null) return Result.succeed({ event, attribution: null })
+  if (executionBuild === null || executionBuildDigest === null)
+    return Result.fail(
+      storeError({
+        operation: 'read',
+        failure: 'invariant',
+        message: 'stored mutation execution build attribution is incomplete',
+      }),
+    )
+  return Result.map(
+    verifyMutationExecutionBuildAttribution('read', {
+      schemaVersion: mutationExecutionBuildSchemaVersion,
+      eventId,
+      executionBuild,
+      digest: executionBuildDigest,
+    }),
+    (attribution): MutationExecutionBuildWitness => ({ event, attribution }),
+  )
+}
+
+export const matchedMutationExecutionBuild = (
+  start: MutationExecutionBuildWitness,
+  outcome: MutationExecutionBuildWitness,
+): ExecutionBuild | null => {
+  if (
+    start.event.mutationId !== outcome.event.mutationId ||
+    start.event.intentId !== outcome.event.intentId ||
+    start.event.operation !== outcome.event.operation ||
+    start.attribution === null ||
+    outcome.attribution === null
+  )
+    return null
+  const left = start.attribution.executionBuild
+  const right = outcome.attribution.executionBuild
+  return left.sourceRevision === right.sourceRevision &&
+    left.imageRepository === right.imageRepository &&
+    left.imageDigest === right.imageDigest
+    ? left
+    : null
+}
 
 export const canonicalMutationId = (
   storeOperation: MutationStoreError['operation'],
@@ -517,7 +657,7 @@ export const decideMutationStart = (
         message: 'mutation could not enter its reserved state',
       }),
     )
-  return Result.map(
+  return Result.flatMap(
     makeEventResult(storeOperation, {
       mutationId: expectedMutationId.success,
       intentId: input.intentId,
@@ -527,13 +667,25 @@ export const decideMutationStart = (
       requestHash: input.requestHash,
       consistencyDelayMs: input.consistencyDelayMs,
       ...(input.brokerOrderId === undefined ? {} : { brokerOrderId: input.brokerOrderId }),
-      ...(input.executionBuild === undefined ? {} : { executionBuild: input.executionBuild }),
       occurredAt: input.occurredAt,
     }),
-    (event): MutationStartDecision => ({
-      event,
-      ...(next === intent.state ? {} : { intentTransition: { from: intent.state, to: next, terminalOutcome: null } }),
-    }),
+    (event): Result.Result<MutationStartDecision, MutationStoreError> => {
+      const intentTransition =
+        next === intent.state ? undefined : { from: intent.state, to: next, terminalOutcome: null }
+      if (input.executionBuild === undefined)
+        return Result.succeed({
+          event,
+          ...(intentTransition === undefined ? {} : { intentTransition }),
+        })
+      return Result.map(
+        makeMutationExecutionBuildAttributionResult(storeOperation, event.eventId, input.executionBuild),
+        (executionBuildAttribution): MutationStartDecision => ({
+          event,
+          executionBuildAttribution,
+          ...(intentTransition === undefined ? {} : { intentTransition }),
+        }),
+      )
+    },
   )
 }
 
@@ -809,7 +961,6 @@ export const decideMutationOutcome = (
     ...(input.evidence?.contentHash === undefined ? {} : { responseContentHash: input.evidence.contentHash }),
     ...(input.routing === undefined ? {} : { routing: input.routing }),
     ...(input.denialReason === undefined ? {} : { denialReason: input.denialReason }),
-    ...(input.executionBuild === undefined ? {} : { executionBuild: input.executionBuild }),
     occurredAt: input.occurredAt,
   })
   if (Result.isFailure(eventResult)) return Result.fail(eventResult.failure)
@@ -846,12 +997,28 @@ export const decideMutationOutcome = (
   }
   const eventContract = decideMutationEventContract(storeOperation, event)
   if (Result.isFailure(eventContract)) return Result.fail(eventContract.failure)
-  return Result.map(planIntentWrites(storeOperation, facts, currentIntent), (intentWrites) => ({
-    _tag: 'AppendMutation',
-    event,
-    intentWrites,
-    cancelFirst: facts.cancelFirst,
-  }))
+  return Result.flatMap(
+    planIntentWrites(storeOperation, facts, currentIntent),
+    (intentWrites): Result.Result<MutationOutcomeDecision, MutationStoreError> => {
+      if (input.executionBuild === undefined)
+        return Result.succeed({
+          _tag: 'AppendMutation',
+          event,
+          intentWrites,
+          cancelFirst: facts.cancelFirst,
+        })
+      return Result.map(
+        makeMutationExecutionBuildAttributionResult(storeOperation, event.eventId, input.executionBuild),
+        (executionBuildAttribution): MutationOutcomeDecision => ({
+          _tag: 'AppendMutation',
+          event,
+          executionBuildAttribution,
+          intentWrites,
+          cancelFirst: facts.cancelFirst,
+        }),
+      )
+    },
+  )
 }
 
 export const decideCancelFirst = (

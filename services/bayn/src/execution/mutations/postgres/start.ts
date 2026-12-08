@@ -296,6 +296,7 @@ export const makeMutationStartPostgres = (
         startStoreOperationFor(operation),
         decision.event,
         operation === MutationOperation.Submit,
+        decision.executionBuildAttribution,
       )
       if (decision.intentTransition !== undefined) yield* transitionSubmitStart(input, decision.intentTransition)
       return { event: decision.event, started: true } satisfies StartReceipt

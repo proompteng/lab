@@ -267,8 +267,7 @@ export const readSystemMutationEvidence = (accountId: string, generationHash: st
           'brokerOrderId', event.broker_order_id, 'requestId', event.request_id, 'responseStatus', event.response_status,
           'responseContentHash', event.response_content_hash, 'denialReason', event.denial_reason,
           'occurredAt', to_char(event.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
-          || CASE WHEN event.routing IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('routing', event.routing) END
-          || CASE WHEN event.execution_build IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('executionBuild', event.execution_build) END AS event
+          || CASE WHEN event.routing IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('routing', event.routing) END AS event
         FROM mutation_events AS event JOIN intents AS intent USING (intent_id) JOIN latest USING (mutation_id)
         WHERE intent.account_id = ${accountId} AND intent.authority_generation_hash = ${generationHash}
           AND (latest.occurred_at >= ${from}::timestamptz OR latest.event_type IN (
