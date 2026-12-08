@@ -65,7 +65,7 @@ export const makeExecutionPersistence = (
               cause instanceof ReconciliationStoreError
                 ? executionStoreError({
                     operation: 'reconciliation',
-                    failure: cause.failure,
+                    failure: cause.failure === 'preparation-contention' ? 'query' : cause.failure,
                     message: 'execution reconciliation operation failed',
                     cause,
                   })
