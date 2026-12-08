@@ -3,6 +3,8 @@ import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effec
 
 import { readBrokerSnapshotOnce, readFeePages } from '../../simulation-reconciliation/broker-history'
 import { ordersPageSize } from '../../simulation-reconciliation/broker-reconciler-model'
+import { intradayInstantNanos } from '../../market-data/intraday/time'
+import { UtcSourceTimestampSchema } from '../../schemas'
 import { currentUtcInstant } from '../../time'
 import { pendingCashFees } from './activity-fees'
 import { BrokerPollFailureReason, BrokerReadError, configurationError } from './failures'
@@ -45,6 +47,59 @@ export const brokerSnapshotCacheConfig: Effect.Effect<BrokerSnapshotCacheConfig,
 const openOrder = (order: Order) =>
   ![OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(order.status)
 const orderContent = ({ observedAt: _readClock, legs: _nested, ...order }: Order) => order
+const isValidUtcSourceTimestamp = Schema.is(UtcSourceTimestampSchema)
+const nanosPerMicrosecond = 1_000n
+const halfMicrosecondNanos = 500n
+
+const fractionalDigits = (timestamp: string): number => {
+  const separator = timestamp.lastIndexOf('.')
+  return separator === -1 ? 0 : timestamp.length - separator - 2
+}
+
+const roundHalfUpToMicrosecondNanos = (nanos: bigint): bigint =>
+  ((nanos + halfMicrosecondNanos) / nanosPerMicrosecond) * nanosPerMicrosecond
+
+/** Nested Alpaca order history rounds legs to microseconds while direct GET /v2/orders/{id} retains nanoseconds. */
+const sameHeldStopTimestamp = (history: string | undefined, direct: string | undefined): boolean => {
+  if (history === undefined || direct === undefined) return history === direct
+  if (!isValidUtcSourceTimestamp(history) || !isValidUtcSourceTimestamp(direct)) return false
+  const historyNanos = intradayInstantNanos(history)
+  const directNanos = intradayInstantNanos(direct)
+  if (historyNanos === directNanos) return true
+  return (
+    historyNanos >= 0n &&
+    directNanos >= 0n &&
+    fractionalDigits(history) <= 6 &&
+    fractionalDigits(direct) > 6 &&
+    roundHalfUpToMicrosecondNanos(directNanos) === historyNanos
+  )
+}
+
+const heldStopMaterial = ({
+  observedAt: _readClock,
+  legs: _nested,
+  createdAt: _createdAt,
+  updatedAt: _updatedAt,
+  submittedAt: _submittedAt,
+  filledAt: _filledAt,
+  expiredAt: _expiredAt,
+  canceledAt: _canceledAt,
+  failedAt: _failedAt,
+  replacedAt: _replacedAt,
+  ...material
+}: Order) => material
+
+const sameHeldStop = (history: Order, direct: Order): boolean =>
+  isDeepStrictEqual(heldStopMaterial(history), heldStopMaterial(direct)) &&
+  sameHeldStopTimestamp(history.createdAt, direct.createdAt) &&
+  sameHeldStopTimestamp(history.updatedAt, direct.updatedAt) &&
+  sameHeldStopTimestamp(history.submittedAt, direct.submittedAt) &&
+  sameHeldStopTimestamp(history.filledAt, direct.filledAt) &&
+  sameHeldStopTimestamp(history.expiredAt, direct.expiredAt) &&
+  sameHeldStopTimestamp(history.canceledAt, direct.canceledAt) &&
+  sameHeldStopTimestamp(history.failedAt, direct.failedAt) &&
+  sameHeldStopTimestamp(history.replacedAt, direct.replacedAt)
+
 const unavailableOpenOrders = (message: string) =>
   Result.fail(observationUnavailable(message, undefined, BrokerPollFailureReason.SnapshotRejected))
 
@@ -124,6 +179,7 @@ const completeOpenOrders = (
       if (
         order.status !== OrderStatus.Held ||
         order.orderType !== OrderType.StopLimit ||
+        order.updatedAt === undefined ||
         parent?.status !== OrderStatus.Filled ||
         parent.orderClass !== OrderClass.Bracket ||
         parent.legs?.length !== 2 ||
@@ -140,7 +196,7 @@ const completeOpenOrders = (
       if (
         confirmed.value.legs !== undefined ||
         (confirmed.value.parentBrokerOrderId !== undefined && confirmed.value.parentBrokerOrderId !== parentId) ||
-        !isDeepStrictEqual(orderContent(order), orderContent(value))
+        !sameHeldStop(order, value)
       )
         return yield* Effect.fromResult(
           unavailableOpenOrders('Held broker stop differs from the complete broker history'),

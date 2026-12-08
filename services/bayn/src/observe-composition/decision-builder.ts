@@ -77,6 +77,7 @@ import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
 import { isQuoteBoundExecutionModel, type CycleExecutionModel } from '../execution-model-contract'
 import { legacyRiskStateSchemaVersion } from '../execution/legacy-wire'
 import { runOnce, type ReconciliationPassResult } from '../reconciler'
+import { isReconciliationPreparationContention } from '../simulation-reconciliation/broker-containment'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { accountEntryProtectionReasons, BrokerMode, type Policy, type State, type EntryQuoteFreshness } from '../risk'
 import { type ExecutionDecisionInput, type ShadowDecisionError, type ShadowDeltaRiskInput } from '../shadow-decision'
@@ -351,7 +352,7 @@ const reconciliationOperationalError = (cause: ReconciliationPassError): Operati
         cause,
       })
     case 'ExecutionStoreError':
-      return operationalError({
+      return (isReconciliationPreparationContention(cause) ? retryableOperationalError : operationalError)({
         component: 'database',
         operation: 'reconciliation',
         message: 'same-pass reconciliation store operation failed',
