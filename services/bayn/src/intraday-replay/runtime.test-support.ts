@@ -2179,8 +2179,9 @@ export const testReplayRuntime = registerRuntimeScenarios(
           expect(
             yield* sql`SELECT (SELECT count(*)::int FROM intents) AS intents,
               (SELECT count(*)::int FROM jev_evaluation_requests) AS requests,
-              (SELECT count(*)::int FROM jev_batch_results) AS batches`,
-          ).toEqual([{ intents: 0, requests: eligibleEntrySymbols.length, batches: 1 }])
+              (SELECT count(*)::int FROM jev_batch_results) AS batches,
+              (SELECT count(*)::int FROM reconciliations WHERE account_id = ${broker.accountId}) AS reconciliations`,
+          ).toEqual([{ intents: 0, requests: eligibleEntrySymbols.length, batches: 1, reconciliations: 4 }])
           return { _tag: 'Expired' as const }
         }
         if (

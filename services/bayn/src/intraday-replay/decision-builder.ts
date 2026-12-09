@@ -19,6 +19,7 @@ import { JevAwaitingEvidence } from '../jev/runtime'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { canonicalHashV1Result } from '../hash'
 import { utcInstantFromEpochMillis } from '../time'
+import type { ReplayEntrySizingControl } from '../target-planner/entry-sizing-control'
 import type { AlphaBaselineSource } from '../system-assessment/alpha-observation-witness'
 import type { PreparedAlphaBaselineSource } from '../system-assessment/alpha-baseline-witness'
 import type { ModeledReplayAlphaBaseline } from './alpha-modeled-baseline'
@@ -165,9 +166,11 @@ export const buildResearchMutationCycleDecision = <R>(
   input: ObserveDecisionInput<R>,
   loadAlphaBaseline?: ResearchAlphaBaselineLoader,
   recordAlphaBaselineUse?: ResearchAlphaBaselineUseRecorder,
+  entrySizingControl?: ReplayEntrySizingControl,
 ) =>
   buildStrategyCycleDecision(input, {
     authorityRequirement: Authority.Execution,
     documentMode: Authority.Execution,
     observeEntry: observeResearchEntry(loadAlphaBaseline, recordAlphaBaselineUse),
+    ...(entrySizingControl === undefined ? {} : { entrySizingControl }),
   })

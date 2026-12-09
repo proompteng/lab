@@ -101,6 +101,8 @@ export const bindLatencyReplayInput = (
 ) =>
   Result.gen(function* () {
     const fail = (message: string) => Result.fail(new SystemAssessmentError({ message }))
+    if (input.entrySizingControl !== undefined)
+      return yield* fail('Registered latency replay cannot bind an unregistered replay entry sizing control')
     if (isStrategyBoundSystemRegistration(registration))
       return yield* bindStrategyLatencyReplayInput(input, registration, brokerIdentity)
     if (input.schemaVersion !== 'bayn.backtest.v11')

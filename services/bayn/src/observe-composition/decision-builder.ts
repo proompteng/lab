@@ -17,6 +17,7 @@ import { cashSpotLimitTimeInForce } from '../execution/order-terms'
 import { accountTradingDate } from '../time'
 import { MarketKind, instrumentMarket } from '../instruments'
 import type { ProtectionCloseBasis } from '../execution/protection-close-basis'
+import type { ReplayEntrySizingControl } from '../target-planner/entry-sizing-control'
 import { continuousMarketHours, executionCloseRecoveryExpiry, type MarketHours } from '../market-hours'
 import type { ReconciliationRuntime } from './model'
 import { CandidateObservationStore } from './candidate-observation'
@@ -329,6 +330,7 @@ type ObservePlannerOverrides = {
   readonly allocationCapitalMicros?: string
   readonly targetWeights?: RuntimeStrategyDecision['targetWeights']
   readonly submissionCutoffAt?: string
+  readonly entrySizingControl?: ReplayEntrySizingControl
 }
 
 const compositionFailure = (
@@ -1156,6 +1158,7 @@ export const prepareObservePlanner = <R>(
               minimumBuyNotionalMicros: input.executionModel.precision.minimumBuyNotionalMicros,
             },
             allocationCapitalMicros: overrides.allocationCapitalMicros,
+            ...(overrides.entrySizingControl === undefined ? {} : { entrySizingControl: overrides.entrySizingControl }),
             executionTerms: {
               ...(hasCoHeldPositions ? { executionPurpose: 'disjoint-entry' as const } : {}),
               orderType: OrderType.Limit,
@@ -1356,7 +1359,11 @@ export const buildObserveCycleDecision = <R>(
 
 type CycleDecisionRequirements = { readonly observeEntry: EntryObservation } & (
   | { readonly authorityRequirement: Authority.Observe; readonly documentMode: Authority.Observe }
-  | { readonly authorityRequirement: Authority.Execution; readonly documentMode: Authority.Execution }
+  | {
+      readonly authorityRequirement: Authority.Execution
+      readonly documentMode: Authority.Execution
+      readonly entrySizingControl?: ReplayEntrySizingControl
+    }
 )
 
 export function buildStrategyCycleDecision<R>(
@@ -1377,6 +1384,7 @@ export function buildStrategyCycleDecision<R>(
     readonly observeEntry: EntryObservation
     readonly authorityRequirement: Authority.Execution
     readonly documentMode: Authority.Execution
+    readonly entrySizingControl?: ReplayEntrySizingControl
   },
 ): Effect.Effect<
   ExecutionDecisionDocument,
@@ -1483,6 +1491,9 @@ export function buildStrategyCycleDecision<R>(
         ...(allocationCapitalMicros === undefined
           ? {}
           : { allocationCapitalMicros: allocationCapitalMicros.toString() }),
+        ...(requirements.authorityRequirement === Authority.Execution && requirements.entrySizingControl !== undefined
+          ? { entrySizingControl: requirements.entrySizingControl }
+          : {}),
       }),
     )
     const targetPlan = yield* Effect.fromResult(planTargets(plannerPreparation.plannerInput))
