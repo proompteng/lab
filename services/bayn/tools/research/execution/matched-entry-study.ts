@@ -65,6 +65,15 @@ export const runMatchedCommand = (args: readonly string[]) =>
     )(registeredText)
     yield* verifyRegisteredCheckout(registration.sourceRevision)
     for (const witness of input.witnesses) {
+      if (
+        witness.sha256 === inputHash ||
+        witness.sha256 === registeredHash ||
+        witness.sha256 === receiptHash ||
+        witness.sha256 === input.study.source.dataSha256
+      )
+        return yield* new SignalStudyFailure({
+          message: 'Private witness cannot alias the study input, registration, source receipt or arrivals archive',
+        })
       if (sha256(yield* fs.readFile(witness.path)) !== witness.sha256)
         return yield* new SignalStudyFailure({ message: 'Private witness hash differs' })
     }

@@ -42,6 +42,20 @@ import { SignalStudyFailure } from './signal-study'
 import { CycleState } from '../cycle/model'
 import { JevPurpose } from '../jev/portfolio'
 import { defaultJevProtocolDocument, jevBehaviorHash } from '../jev/protocol'
+import { IsoDateSchema } from '../schemas'
+import { makeInferenceExpenseSessionReport } from '../inference-cost-command'
+import { makeInferenceExpenseQuote } from '../inference-expense'
+import {
+  costReportFromEvidence,
+  expenseCoverageFromEvidence,
+  expenseSourceFixture,
+} from '../inference-expense.test-support'
+import {
+  makeOperatingCostReport,
+  OperatingCostCategory,
+  OperatingCostCoverage,
+  type OperatingCostEvidence,
+} from '../operating-costs'
 
 const inventoryFor = (data: ReturnType<typeof fixture>, sessionDate = data.input.inventory[0]?.sessionDate ?? '') => {
   const batch = data.input.study.batches[0]
@@ -1352,3 +1366,1049 @@ test('matched studies reject a registered protocol with a different capital-risk
   if (Result.isFailure(result))
     expect(result.failure).toMatchObject({ message: 'Matched lifecycle requires the frozen protective protocol' })
 })
+
+const makeBaynCostSourceFixtures = (sessionDateInput: string) => {
+  const sessionDate = Schema.decodeUnknownSync(IsoDateSchema)(sessionDateInput)
+  const nextSessionDate = Schema.decodeUnknownSync(IsoDateSchema)(
+    new Date(Date.parse(sessionDate) + 86_400_000).toISOString().slice(0, 10),
+  )
+  const observedAt = `${sessionDate}T14:00:00.000Z`
+  const accountId = 'matched-cost-fixture-account'
+  const accountBindingHash = Result.getOrThrow(
+    canonicalHashV1Result({ schemaVersion: 'bayn.inference-cost-account.v1', accountId }),
+  )
+  const rateCard = {
+    schemaVersion: 'bayn.inference-rate-card.v1',
+    rates: [
+      {
+        provider: 'typesafe',
+        model: 'jev-1.13.0',
+        currency: 'USD',
+        source: 'synthetic rate card fixture',
+        effectiveFrom: `${sessionDate}T00:00:00.000Z`,
+        effectiveUntil: '2026-12-31T23:59:59.999Z',
+        inputMicrosPerMillionTokens: '42000',
+        outputMicrosPerMillionTokens: '0',
+      },
+    ],
+  } as const
+  const buildInferenceReport = (options: { missing?: boolean; notDispatched?: boolean } = {}) => {
+    const row = expenseSourceFixture({
+      accountId,
+      observedAt,
+      inputTokens: 100_000,
+      missing: options.missing,
+      notDispatched: options.notDispatched,
+    })
+    const { accountId: _account, sessionDate: _sessionDate, asOf, ...request } = row
+    const evidence = {
+      schemaVersion: 'bayn.inference-cost-evidence.v2' as const,
+      accountBindingHash,
+      sessionDate,
+      asOf,
+      requests: [request],
+    }
+    const report = Result.getOrThrow(costReportFromEvidence(evidence, rateCard))
+    return { row: { ...row, sessionDate }, evidence, report }
+  }
+  const metered = buildInferenceReport()
+  const undispatched = buildInferenceReport({ notDispatched: true })
+  const missingUsage = buildInferenceReport({ missing: true })
+
+  const buildLedgerReportV3 = (missing: boolean) => {
+    const target = missing ? missingUsage : metered
+    const quote = Result.getOrThrow(makeInferenceExpenseQuote(target.row, rateCard))
+    const coverage = Result.getOrThrow(
+      expenseCoverageFromEvidence(target.evidence, accountId, [{ quote, verifiedAt: target.row.asOf }]),
+    )
+    const ledgerV2 = {
+      schemaVersion: 'bayn.inference-expense-ledger-report.v2' as const,
+      accountBindingHash,
+      sessionDate,
+      sourceAsOf: target.row.asOf,
+      ledgerTimestampMax: '1',
+      verifiedSessionTransferCount: missing ? 0 : 1,
+      ledger: 7002,
+      unit: 'USD_PICO' as const,
+      invoiceReconciled: false as const,
+      exactLedgerPrefix: true as const,
+      quotedRequestCount: 1,
+      claimedRequestCount: 1,
+      pricedRequestCount: missing ? 0 : 1,
+      gapRequestCount: missing ? 1 : 0,
+      transferCount: missing ? 0 : 1,
+      knownEstimatedCostPicoUsd: missing ? '0' : '4200000000',
+    }
+    return {
+      ledgerV2,
+      ledgerV3: makeInferenceExpenseSessionReport(ledgerV2, coverage, target.row.asOf),
+    }
+  }
+
+  const invoiceSourceHash = '1'.repeat(64)
+  const verifiedSources = new Set([invoiceSourceHash])
+  const buildOperatingEvidence = (complete: boolean, partialResearch = false): OperatingCostEvidence => ({
+    schemaVersion: 'bayn.operating-cost-evidence.v1',
+    accountBindingHash,
+    sessionDate,
+    asOf: `${sessionDate}T23:00:00.000Z`,
+    currency: 'USD',
+    trading: null,
+    coverage: Object.values(OperatingCostCategory).map((category) => ({
+      category,
+      status:
+        partialResearch && category === OperatingCostCategory.Research
+          ? OperatingCostCoverage.Partial
+          : complete
+            ? OperatingCostCoverage.Complete
+            : OperatingCostCoverage.Unknown,
+      sourceHash:
+        complete || (partialResearch && category === OperatingCostCategory.Research) ? invoiceSourceHash : null,
+    })),
+    consumption: [],
+    prepaidFunding: [],
+  })
+
+  const completeZeroOperatingEvidence = buildOperatingEvidence(true)
+  const completeZeroOperatingReport = Result.getOrThrow(
+    makeOperatingCostReport(undispatched.report, completeZeroOperatingEvidence, verifiedSources),
+  )
+  const completePositiveOperatingEvidence: OperatingCostEvidence = {
+    ...completeZeroOperatingEvidence,
+    consumption: [
+      {
+        provider: 'reviewed-provider',
+        documentId: '2'.repeat(64),
+        lineId: 'line-1',
+        sourceHash: invoiceSourceHash,
+        category: OperatingCostCategory.Inference,
+        serviceStartDate: sessionDate,
+        serviceEndDateExclusive: nextSessionDate,
+        grossAmountMicros: '5000',
+        credits: [],
+        allocations: [{ accountBindingHash, sessionDate, amountMicros: '5000', sourceHash: invoiceSourceHash }],
+        unallocatedMicros: '0',
+      },
+    ],
+  }
+  const completePositiveOperatingReport = Result.getOrThrow(
+    makeOperatingCostReport(metered.report, completePositiveOperatingEvidence, verifiedSources),
+  )
+  const incompleteOperatingEvidence = buildOperatingEvidence(false)
+  const incompleteOperatingReport = Result.getOrThrow(
+    makeOperatingCostReport(metered.report, incompleteOperatingEvidence, verifiedSources),
+  )
+  const partialCategoryOperatingReport = Result.getOrThrow(
+    makeOperatingCostReport(metered.report, buildOperatingEvidence(true, true), verifiedSources),
+  )
+  const missingMeteredOperatingReport = Result.getOrThrow(
+    makeOperatingCostReport(missingUsage.report, completeZeroOperatingEvidence, verifiedSources),
+  )
+  const completeEconomicReport = {
+    schemaVersion: 'bayn.inference-economic-report.v1' as const,
+    inference: metered.report,
+    economic: completePositiveOperatingReport,
+  }
+  const incompleteEconomicReport = {
+    schemaVersion: 'bayn.inference-economic-report.v1' as const,
+    inference: metered.report,
+    economic: incompleteOperatingReport,
+  }
+
+  return {
+    inferenceReportV3: metered.report,
+    ...buildLedgerReportV3(true),
+    meteredLedgerV3: buildLedgerReportV3(false).ledgerV3,
+    completeZeroOperatingEvidence,
+    completeZeroOperatingReport,
+    completePositiveOperatingReport,
+    incompleteOperatingEvidence,
+    incompleteOperatingReport,
+    partialCategoryOperatingReport,
+    missingMeteredOperatingReport,
+    completeEconomicReport,
+    incompleteEconomicReport,
+  }
+}
+
+test('matched study enforces disjoint roles for calibration, cost claims, source receipt and arrivals archive', async () => {
+  const data = fixture()
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const arrivals = `${directory}/arrivals.gz`
+      const arrivalsBytes = gzipSync(data.body)
+      yield* fs.writeFile(arrivals, arrivalsBytes)
+      const sourceReceiptText = JSON.stringify(data.receipt.value)
+      const sourceReceiptPath = `${directory}/source-receipt.json`
+      yield* fs.writeFileString(sourceReceiptPath, sourceReceiptText)
+      const spacedSourceReceiptText = `${sourceReceiptText} \n`
+      const spacedSourceReceiptPath = `${directory}/source-receipt-copy.json`
+      const spacedSourceReceiptHash = sha256(spacedSourceReceiptText)
+      yield* fs.writeFileString(spacedSourceReceiptPath, spacedSourceReceiptText)
+      const registrationText = JSON.stringify(data.registration)
+      const registrationCopyPath = `${directory}/registration-copy.json`
+      const registrationCopyHash = sha256(registrationText)
+      yield* fs.writeFileString(registrationCopyPath, registrationText)
+      const inventoryText = JSON.stringify(inventoryFor(data))
+      const inventoryHash = sha256(inventoryText)
+      const inventoryPath = `${directory}/inventory.json`
+      yield* fs.writeFileString(inventoryPath, inventoryText)
+      const latencyBytes = new TextEncoder().encode('latency-calibration-v1\n')
+      const latencyHash = sha256(latencyBytes)
+      const latencyPath = `${directory}/latency.txt`
+      yield* fs.writeFile(latencyPath, latencyBytes)
+      const capacityBytes = new TextEncoder().encode('capacity-calibration-v1\n')
+      const capacityHash = sha256(capacityBytes)
+      const capacityPath = `${directory}/capacity.txt`
+      yield* fs.writeFile(capacityPath, capacityBytes)
+      const basisBytes = new TextEncoder().encode('reviewed-cost-source-packet\n')
+      const basisHash = sha256(basisBytes)
+      const basisPath = `${directory}/basis.txt`
+      yield* fs.writeFile(basisPath, basisBytes)
+      const batchId = data.evidence.batchPlan.batchId
+      const sessionDate = data.native.snapshot.manifest.sessionDate
+
+      const makeReceipt = (
+        kind: 'INFERENCE' | 'SHARED_OPERATING',
+        sourceEvidenceHash: string,
+        costMicros = '0',
+        unresolvedCount = 0,
+      ) => {
+        const receipt = {
+          schemaVersion: 'bayn.matched-entry-cost-witness.v1' as const,
+          batchId,
+          sessionDate,
+          kind,
+          costMicros,
+          unresolvedCount,
+          sourceEvidenceHash,
+        }
+        const text = JSON.stringify(receipt)
+        return { receipt, text, hash: sha256(text) }
+      }
+
+      const validInf = makeReceipt('INFERENCE', basisHash, '17', 0)
+      const validInfPath = `${directory}/valid-inf.json`
+      yield* fs.writeFileString(validInfPath, validInf.text)
+      const validShared = makeReceipt('SHARED_OPERATING', basisHash, '0', 0)
+      const validSharedPath = `${directory}/valid-shared.json`
+      yield* fs.writeFileString(validSharedPath, validShared.text)
+
+      // Positive control: all roles strictly disjoint, shared reviewed cost source allowed.
+      const validReport = yield* runMatchedEntryStudy(
+        {
+          ...data.input,
+          inventory: data.input.inventory.map((entry, index) =>
+            index === 0 ? { ...entry, evidenceHash: inventoryHash } : entry,
+          ),
+          witnesses: [
+            { path: latencyPath, sha256: latencyHash },
+            { path: capacityPath, sha256: capacityHash },
+            { path: inventoryPath, sha256: inventoryHash },
+            { path: basisPath, sha256: basisHash },
+            { path: validInfPath, sha256: validInf.hash },
+            { path: validSharedPath, sha256: validShared.hash },
+          ],
+          costs: [
+            {
+              batchId,
+              inference: { costMicros: '17', evidenceHash: validInf.hash, unresolvedCount: 0 },
+              sharedOperating: { costMicros: '0', evidenceHash: validShared.hash, unresolvedCount: 0 },
+            },
+          ],
+        },
+        { ...data.registration, latencyEvidenceHash: latencyHash, capacityEvidenceHash: capacityHash },
+        arrivals,
+        data.receipt,
+      )
+      expect(validReport.summary.completenessProblems).not.toContain('missing-latency-calibration')
+      expect(validReport.summary.completenessProblems).not.toContain('missing-capacity-calibration')
+      expect(validReport.pairs[0]?.inferenceCostMicros).toBe('17')
+      expect(validReport.pairs[0]?.sharedOperatingCostMicros).toBe('0')
+
+      const arrivalsReceipt = makeReceipt('INFERENCE', data.input.study.source.dataSha256)
+      const arrivalsReceiptPath = `${directory}/arrivals-receipt.json`
+      yield* fs.writeFileString(arrivalsReceiptPath, arrivalsReceipt.text)
+
+      const sourceReceiptAlias = makeReceipt('INFERENCE', data.receipt.contentHash)
+      const sourceReceiptAliasPath = `${directory}/source-receipt-alias.json`
+      yield* fs.writeFileString(sourceReceiptAliasPath, sourceReceiptAlias.text)
+
+      const spacedSourceReceiptAlias = makeReceipt('INFERENCE', spacedSourceReceiptHash)
+      const spacedSourceReceiptAliasPath = `${directory}/spaced-source-receipt-alias.json`
+      yield* fs.writeFileString(spacedSourceReceiptAliasPath, spacedSourceReceiptAlias.text)
+
+      const registrationCopyAlias = makeReceipt('SHARED_OPERATING', registrationCopyHash)
+      const registrationCopyAliasPath = `${directory}/registration-copy-alias.json`
+      yield* fs.writeFileString(registrationCopyAliasPath, registrationCopyAlias.text)
+
+      const cases = [
+        {
+          name: 'claim aliases latency calibration',
+          registration: { ...data.registration, latencyEvidenceHash: validInf.hash },
+          input: {
+            ...data.input,
+            witnesses: [
+              { path: validInfPath, sha256: validInf.hash },
+              { path: basisPath, sha256: basisHash },
+            ],
+            costs: [
+              {
+                batchId,
+                inference: { costMicros: '17', evidenceHash: validInf.hash, unresolvedCount: 0 },
+                sharedOperating: null,
+              },
+            ],
+          },
+          expectedMessage: 'Private witness hashes must stay disjoint across study roles',
+        },
+        {
+          name: 'claim aliases capacity calibration',
+          registration: { ...data.registration, capacityEvidenceHash: validShared.hash },
+          input: {
+            ...data.input,
+            witnesses: [
+              { path: validSharedPath, sha256: validShared.hash },
+              { path: basisPath, sha256: basisHash },
+            ],
+            costs: [
+              {
+                batchId,
+                inference: null,
+                sharedOperating: { costMicros: '0', evidenceHash: validShared.hash, unresolvedCount: 0 },
+              },
+            ],
+          },
+          expectedMessage: 'Private witness hashes must stay disjoint across study roles',
+        },
+        {
+          name: 'latency aliases capacity calibration',
+          registration: { ...data.registration, latencyEvidenceHash: latencyHash, capacityEvidenceHash: latencyHash },
+          input: { ...data.input, witnesses: [{ path: latencyPath, sha256: latencyHash }] },
+          expectedMessage: 'Private witness hashes must stay disjoint across study roles',
+        },
+        {
+          name: 'calibration aliases inventory',
+          registration: { ...data.registration, latencyEvidenceHash: inventoryHash },
+          input: {
+            ...data.input,
+            inventory: data.input.inventory.map((entry, index) =>
+              index === 0 ? { ...entry, evidenceHash: inventoryHash } : entry,
+            ),
+            witnesses: [{ path: inventoryPath, sha256: inventoryHash }],
+          },
+          expectedMessage: 'Private witness hashes must stay disjoint across study roles',
+        },
+        {
+          name: 'calibration aliases source receipt',
+          registration: { ...data.registration, capacityEvidenceHash: data.receipt.contentHash },
+          input: { ...data.input, witnesses: [{ path: sourceReceiptPath, sha256: data.receipt.contentHash }] },
+          expectedMessage: 'Private witness hashes must stay disjoint across study roles',
+        },
+        {
+          name: 'calibration aliases arrivals archive',
+          registration: { ...data.registration, latencyEvidenceHash: data.input.study.source.dataSha256 },
+          input: {
+            ...data.input,
+            witnesses: [{ path: arrivals, sha256: data.input.study.source.dataSha256 }],
+          },
+          expectedMessage: 'Private witness hashes must stay disjoint across study roles',
+        },
+        {
+          name: 'cost source aliases arrivals archive',
+          registration: data.registration,
+          input: {
+            ...data.input,
+            witnesses: [
+              { path: arrivalsReceiptPath, sha256: arrivalsReceipt.hash },
+              { path: arrivals, sha256: data.input.study.source.dataSha256 },
+            ],
+            costs: [
+              {
+                batchId,
+                inference: { costMicros: '0', evidenceHash: arrivalsReceipt.hash, unresolvedCount: 0 },
+                sharedOperating: null,
+              },
+            ],
+          },
+          expectedMessage: aliasedCostSourceFailure,
+        },
+        {
+          name: 'cost source aliases source receipt raw bytes',
+          registration: data.registration,
+          input: {
+            ...data.input,
+            witnesses: [
+              { path: sourceReceiptAliasPath, sha256: sourceReceiptAlias.hash },
+              { path: sourceReceiptPath, sha256: data.receipt.contentHash },
+            ],
+            costs: [
+              {
+                batchId,
+                inference: { costMicros: '0', evidenceHash: sourceReceiptAlias.hash, unresolvedCount: 0 },
+                sharedOperating: null,
+              },
+            ],
+          },
+          expectedMessage: aliasedCostSourceFailure,
+        },
+        {
+          name: 'cost source copies source receipt with extra whitespace',
+          registration: data.registration,
+          input: {
+            ...data.input,
+            witnesses: [
+              { path: spacedSourceReceiptAliasPath, sha256: spacedSourceReceiptAlias.hash },
+              { path: spacedSourceReceiptPath, sha256: spacedSourceReceiptHash },
+            ],
+            costs: [
+              {
+                batchId,
+                inference: { costMicros: '0', evidenceHash: spacedSourceReceiptAlias.hash, unresolvedCount: 0 },
+                sharedOperating: null,
+              },
+            ],
+          },
+          expectedMessage: aliasedCostSourceFailure,
+        },
+        {
+          name: 'cost source copies registration document',
+          registration: data.registration,
+          input: {
+            ...data.input,
+            witnesses: [
+              { path: registrationCopyAliasPath, sha256: registrationCopyAlias.hash },
+              { path: registrationCopyPath, sha256: registrationCopyHash },
+            ],
+            costs: [
+              {
+                batchId,
+                inference: null,
+                sharedOperating: { costMicros: '0', evidenceHash: registrationCopyAlias.hash, unresolvedCount: 0 },
+              },
+            ],
+          },
+          expectedMessage: aliasedCostSourceFailure,
+        },
+      ] as const
+
+      for (const testCase of cases) {
+        const result = yield* runMatchedEntryStudy(testCase.input, testCase.registration, arrivals, data.receipt).pipe(
+          Effect.result,
+        )
+        expect(Result.isFailure(result), testCase.name).toBeTrue()
+        if (Result.isFailure(result)) {
+          expect(result.failure, testCase.name).toBeInstanceOf(SignalStudyFailure)
+          if (result.failure instanceof SignalStudyFailure)
+            expect(result.failure.message, testCase.name).toBe(testCase.expectedMessage)
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 30_000)
+
+test('matched study rejects empty source bytes and undeclared or nested allocation receipts', async () => {
+  const data = fixture()
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const arrivals = `${directory}/arrivals.gz`
+      yield* fs.writeFile(arrivals, gzipSync(data.body))
+      const batchId = data.evidence.batchPlan.batchId
+      const sessionDate = data.native.snapshot.manifest.sessionDate
+
+      const undeclaredReceipt = {
+        schemaVersion: 'bayn.matched-entry-cost-witness.v1' as const,
+        batchId,
+        sessionDate,
+        kind: 'INFERENCE' as const,
+        costMicros: '0',
+        unresolvedCount: 0,
+        sourceEvidenceHash: '9'.repeat(64),
+      }
+      const nestedWrapper = {
+        reviewedBy: 'synthetic-wrapper',
+        packets: [{ child: undeclaredReceipt }],
+      }
+
+      const emptyFilePath = `${directory}/empty-cal.bin`
+      const emptyBytes = new Uint8Array(0)
+      const emptyHash = sha256(emptyBytes)
+      yield* fs.writeFile(emptyFilePath, emptyBytes)
+
+      const emptyCalResult = yield* runMatchedEntryStudy(
+        { ...data.input, witnesses: [{ path: emptyFilePath, sha256: emptyHash }] },
+        { ...data.registration, latencyEvidenceHash: emptyHash },
+        arrivals,
+        data.receipt,
+      ).pipe(Effect.result)
+      expect(Result.isFailure(emptyCalResult)).toBeTrue()
+      if (Result.isFailure(emptyCalResult))
+        expect(emptyCalResult.failure).toMatchObject({ message: 'Referenced private witness cannot be empty' })
+
+      const undeclaredCalText = JSON.stringify(undeclaredReceipt)
+      const undeclaredCalHash = sha256(undeclaredCalText)
+      const undeclaredCalPath = `${directory}/undeclared-cal.json`
+      yield* fs.writeFileString(undeclaredCalPath, undeclaredCalText)
+      const undeclaredCalResult = yield* runMatchedEntryStudy(
+        { ...data.input, witnesses: [{ path: undeclaredCalPath, sha256: undeclaredCalHash }] },
+        { ...data.registration, latencyEvidenceHash: undeclaredCalHash },
+        arrivals,
+        data.receipt,
+      ).pipe(Effect.result)
+      expect(Result.isFailure(undeclaredCalResult)).toBeTrue()
+
+      const malformedSources = [
+        {
+          name: 'zero-byte source',
+          bytes: new Uint8Array(0),
+          unresolvedCount: 0,
+          expectedMessage: 'Cost source witness cannot be empty',
+        },
+        {
+          name: 'whitespace-only source',
+          bytes: new TextEncoder().encode(' \t\r\n '),
+          unresolvedCount: 0,
+          expectedMessage: 'Cost source witness cannot be empty',
+        },
+        {
+          name: 'empty JSON object source',
+          bytes: new TextEncoder().encode('{}'),
+          unresolvedCount: 0,
+          expectedMessage: 'Cost source witness cannot be empty',
+        },
+        {
+          name: 'empty JSON array source',
+          bytes: new TextEncoder().encode('[]'),
+          unresolvedCount: 0,
+          expectedMessage: 'Cost source witness cannot be empty',
+        },
+        {
+          name: 'JSON null source',
+          bytes: new TextEncoder().encode('null'),
+          unresolvedCount: 0,
+          expectedMessage: 'Cost source witness cannot be empty',
+        },
+        {
+          name: 'undeclared allocation receipt (complete)',
+          bytes: new TextEncoder().encode(JSON.stringify(undeclaredReceipt)),
+          unresolvedCount: 0,
+          expectedMessage: 'Cost source witness cannot be or contain a matched allocation receipt',
+        },
+        {
+          name: 'undeclared allocation receipt (partial)',
+          bytes: new TextEncoder().encode(JSON.stringify(undeclaredReceipt)),
+          unresolvedCount: 1,
+          expectedMessage: 'Cost source witness cannot be or contain a matched allocation receipt',
+        },
+        {
+          name: 'nested allocation receipt wrapper (complete)',
+          bytes: new TextEncoder().encode(JSON.stringify(nestedWrapper)),
+          unresolvedCount: 0,
+          expectedMessage: 'Cost source witness cannot be or contain a matched allocation receipt',
+        },
+        {
+          name: 'nested allocation receipt wrapper (partial)',
+          bytes: new TextEncoder().encode(JSON.stringify(nestedWrapper)),
+          unresolvedCount: 1,
+          expectedMessage: 'Cost source witness cannot be or contain a matched allocation receipt',
+        },
+      ] as const
+
+      for (const [index, entry] of malformedSources.entries()) {
+        const sourceHash = sha256(entry.bytes)
+        const sourcePath = `${directory}/source-${index}.bin`
+        yield* fs.writeFile(sourcePath, entry.bytes)
+        const receipt = {
+          schemaVersion: 'bayn.matched-entry-cost-witness.v1' as const,
+          batchId,
+          sessionDate,
+          kind: 'INFERENCE' as const,
+          costMicros: '0',
+          unresolvedCount: entry.unresolvedCount,
+          sourceEvidenceHash: sourceHash,
+        }
+        const receiptText = JSON.stringify(receipt)
+        const receiptHash = sha256(receiptText)
+        const receiptPath = `${directory}/receipt-${index}.json`
+        yield* fs.writeFileString(receiptPath, receiptText)
+        const result = yield* runMatchedEntryStudy(
+          {
+            ...data.input,
+            witnesses: [
+              { path: receiptPath, sha256: receiptHash },
+              { path: sourcePath, sha256: sourceHash },
+            ],
+            costs: [
+              {
+                batchId,
+                inference: { costMicros: '0', evidenceHash: receiptHash, unresolvedCount: entry.unresolvedCount },
+                sharedOperating: null,
+              },
+            ],
+          },
+          data.registration,
+          arrivals,
+          data.receipt,
+        ).pipe(Effect.result)
+        expect(Result.isFailure(result), entry.name).toBeTrue()
+        if (Result.isFailure(result)) {
+          expect(result.failure, entry.name).toBeInstanceOf(SignalStudyFailure)
+          if (result.failure instanceof SignalStudyFailure)
+            expect(result.failure.message, entry.name).toBe(entry.expectedMessage)
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 30_000)
+
+const runCostSourceCase = (
+  data: ReturnType<typeof fixture>,
+  arrivals: string,
+  directory: string,
+  id: number,
+  kind: 'INFERENCE' | 'SHARED_OPERATING',
+  sourcePayload: unknown,
+  costMicros: string,
+  unresolvedCount: number,
+) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const batchId = data.evidence.batchPlan.batchId
+    const sessionDate = data.native.snapshot.manifest.sessionDate
+    const sourceText = typeof sourcePayload === 'string' ? sourcePayload : JSON.stringify(sourcePayload)
+    const sourceHash = sha256(sourceText)
+    const sourcePath = `${directory}/bayn-source-${id}.json`
+    yield* fs.writeFileString(sourcePath, sourceText)
+    const receipt = {
+      schemaVersion: 'bayn.matched-entry-cost-witness.v1' as const,
+      batchId,
+      sessionDate,
+      kind,
+      costMicros,
+      unresolvedCount,
+      sourceEvidenceHash: sourceHash,
+    }
+    const receiptText = JSON.stringify(receipt)
+    const receiptHash = sha256(receiptText)
+    const receiptPath = `${directory}/bayn-receipt-${id}.json`
+    yield* fs.writeFileString(receiptPath, receiptText)
+    const claim = { costMicros, evidenceHash: receiptHash, unresolvedCount }
+    return {
+      receipt: { ...receipt, evidenceHash: receiptHash },
+      result: yield* runMatchedEntryStudy(
+        {
+          ...data.input,
+          witnesses: [
+            { path: receiptPath, sha256: receiptHash },
+            { path: sourcePath, sha256: sourceHash },
+          ],
+          costs: [
+            {
+              batchId,
+              inference: kind === 'INFERENCE' ? claim : null,
+              sharedOperating: kind === 'SHARED_OPERATING' ? claim : null,
+            },
+          ],
+        },
+        data.registration,
+        arrivals,
+        data.receipt,
+      ).pipe(Effect.result),
+    }
+  })
+
+test('matched study rejects incomplete or mismatched recognized Bayn inference and operating cost sources', async () => {
+  const data = fixture()
+  const sessionDate = data.native.snapshot.manifest.sessionDate
+  const baynSources = makeBaynCostSourceFixtures(sessionDate)
+  const otherSessionSources = makeBaynCostSourceFixtures(data.registration.sessionDates[1] ?? '2026-09-08')
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const arrivals = `${directory}/arrivals.gz`
+      yield* fs.writeFile(arrivals, gzipSync(data.body))
+
+      const tamperedOperatingReport = {
+        ...baynSources.completePositiveOperatingReport,
+        totalOperatingCostMicros: '0',
+      }
+
+      const rejectedCases = [
+        {
+          name: 'wrapped incomplete ledger v3 as complete positive inference',
+          kind: 'INFERENCE' as const,
+          source: { wrapper: 'audit-envelope', report: baynSources.ledgerV3 },
+          costMicros: '17',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'wrapped incomplete ledger v3 as certified zero inference',
+          kind: 'INFERENCE' as const,
+          source: { wrapper: 'audit-envelope', report: baynSources.ledgerV3 },
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'metered-complete but invoice-unreconciled ledger v3 as complete inference',
+          kind: 'INFERENCE' as const,
+          source: baynSources.meteredLedgerV3,
+          costMicros: '17',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'ledger v2 unreconciled as certified zero inference',
+          kind: 'INFERENCE' as const,
+          source: baynSources.ledgerV2,
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'standalone inference cost report v3 as complete inference',
+          kind: 'INFERENCE' as const,
+          source: baynSources.inferenceReportV3,
+          costMicros: '17',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'wrapped incomplete operating report v2 as certified zero shared operating',
+          kind: 'SHARED_OPERATING' as const,
+          source: { reviewedPacket: baynSources.incompleteOperatingReport },
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'wrapped incomplete operating report v2 as certified zero inference',
+          kind: 'INFERENCE' as const,
+          source: { reviewedPacket: baynSources.incompleteOperatingReport },
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'operating report v2 with partial RESEARCH category as complete shared operating',
+          kind: 'SHARED_OPERATING' as const,
+          source: baynSources.partialCategoryOperatingReport,
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'operating report v2 with missing metered inference usage as complete inference',
+          kind: 'INFERENCE' as const,
+          source: baynSources.missingMeteredOperatingReport,
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'operating report v2 with tampered reportHash',
+          kind: 'SHARED_OPERATING' as const,
+          source: tamperedOperatingReport,
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'operating evidence v1 packet with UNKNOWN categories as certified zero',
+          kind: 'SHARED_OPERATING' as const,
+          source: { evidence: baynSources.incompleteOperatingEvidence, artifacts: [] },
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'inference-economic report v1 with incomplete economic as complete inference',
+          kind: 'INFERENCE' as const,
+          source: baynSources.incompleteEconomicReport,
+          costMicros: '17',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'inference-only ledger v3 used for shared operating even as partial',
+          kind: 'SHARED_OPERATING' as const,
+          source: baynSources.ledgerV3,
+          costMicros: '17',
+          unresolvedCount: 1,
+        },
+        {
+          name: 'complete operating report v2 from another session date',
+          kind: 'SHARED_OPERATING' as const,
+          source: otherSessionSources.completeZeroOperatingReport,
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'opaque JSON explicitly declaring invoiceReconciled=false as certified zero',
+          kind: 'INFERENCE' as const,
+          source: { invoiceId: 'inv-1', invoiceReconciled: false, totalMicros: '0' },
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'opaque JSON bare METERED_ESTIMATE as complete cost',
+          kind: 'INFERENCE' as const,
+          source: { coverage: 'METERED_ESTIMATE', estimatedTotalCostMicros: '17' },
+          costMicros: '17',
+          unresolvedCount: 0,
+        },
+        {
+          name: 'opaque JSON declaring UNKNOWN category coverage as certified zero',
+          kind: 'SHARED_OPERATING' as const,
+          source: { categories: [{ category: 'DATA', coverage: 'UNKNOWN' }] },
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+      ] as const
+
+      for (const [index, entry] of rejectedCases.entries()) {
+        const { result } = yield* runCostSourceCase(
+          data,
+          arrivals,
+          directory,
+          index + 1,
+          entry.kind,
+          entry.source,
+          entry.costMicros,
+          entry.unresolvedCount,
+        )
+        expect(Result.isFailure(result), entry.name).toBeTrue()
+        if (Result.isFailure(result)) expect(result.failure, entry.name).toBeInstanceOf(SignalStudyFailure)
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 30_000)
+
+test('matched study accepts certified valid and zero costs backed by complete Bayn reports and opaque packets', async () => {
+  const data = fixture()
+  const baynSources = makeBaynCostSourceFixtures(data.native.snapshot.manifest.sessionDate)
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const arrivals = `${directory}/arrivals.gz`
+      yield* fs.writeFile(arrivals, gzipSync(data.body))
+
+      const acceptedCompleteCases = [
+        {
+          name: 'complete zero operating report v2 for certified zero shared operating',
+          kind: 'SHARED_OPERATING' as const,
+          source: baynSources.completeZeroOperatingReport,
+          costMicros: '0',
+        },
+        {
+          name: 'complete positive operating report v2 for complete inference',
+          kind: 'INFERENCE' as const,
+          source: baynSources.completePositiveOperatingReport,
+          costMicros: '17',
+        },
+        {
+          name: 'complete inference-economic report v1 for complete inference',
+          kind: 'INFERENCE' as const,
+          source: baynSources.completeEconomicReport,
+          costMicros: '17',
+        },
+        {
+          name: 'complete inference-economic report v1 for certified zero shared operating',
+          kind: 'SHARED_OPERATING' as const,
+          source: baynSources.completeEconomicReport,
+          costMicros: '0',
+        },
+        {
+          name: 'complete operating evidence v1 packet for certified zero shared operating',
+          kind: 'SHARED_OPERATING' as const,
+          source: { evidence: baynSources.completeZeroOperatingEvidence, artifacts: [] },
+          costMicros: '0',
+        },
+        {
+          name: 'opaque reviewed invoice JSON for certified zero inference',
+          kind: 'INFERENCE' as const,
+          source: { invoiceId: 'inv-2026-09-04', provider: 'reviewed-vendor', totalMicros: '0' },
+          costMicros: '0',
+        },
+      ] as const
+
+      for (const [index, entry] of acceptedCompleteCases.entries()) {
+        const { receipt, result } = yield* runCostSourceCase(
+          data,
+          arrivals,
+          directory,
+          index + 1,
+          entry.kind,
+          entry.source,
+          entry.costMicros,
+          0,
+        )
+        expect(Result.isSuccess(result), entry.name).toBeTrue()
+        const report = Result.getOrThrow(result)
+        expect<unknown>(report.costReceipts, entry.name).toEqual([receipt])
+        expect(
+          entry.kind === 'INFERENCE'
+            ? report.pairs[0]?.inferenceCostMicros
+            : report.pairs[0]?.sharedOperatingCostMicros,
+          entry.name,
+        ).toBe(entry.costMicros)
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 30_000)
+
+test('matched study preserves supported partial subtotals from incomplete Bayn cost reports with unknown final cost', async () => {
+  const data = fixture()
+  const baynSources = makeBaynCostSourceFixtures(data.native.snapshot.manifest.sessionDate)
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const arrivals = `${directory}/arrivals.gz`
+      yield* fs.writeFile(arrivals, gzipSync(data.body))
+
+      const acceptedPartialCases = [
+        {
+          name: 'wrapped incomplete ledger v3 as partial positive inference subtotal',
+          kind: 'INFERENCE' as const,
+          source: { wrapper: 'audit-envelope', report: baynSources.ledgerV3 },
+          costMicros: '17',
+          unresolvedCount: 1,
+        },
+        {
+          name: 'wrapped incomplete ledger v3 as partial zero inference subtotal',
+          kind: 'INFERENCE' as const,
+          source: { wrapper: 'audit-envelope', report: baynSources.ledgerV3 },
+          costMicros: '0',
+          unresolvedCount: 1,
+        },
+        {
+          name: 'wrapped incomplete operating report v2 as partial positive shared operating subtotal',
+          kind: 'SHARED_OPERATING' as const,
+          source: { reviewedPacket: baynSources.incompleteOperatingReport },
+          costMicros: '17',
+          unresolvedCount: 1,
+        },
+        {
+          name: 'wrapped incomplete operating report v2 as partial zero shared operating subtotal',
+          kind: 'SHARED_OPERATING' as const,
+          source: { reviewedPacket: baynSources.incompleteOperatingReport },
+          costMicros: '0',
+          unresolvedCount: 1,
+        },
+      ] as const
+
+      for (const [index, entry] of acceptedPartialCases.entries()) {
+        const { receipt, result } = yield* runCostSourceCase(
+          data,
+          arrivals,
+          directory,
+          index + 1,
+          entry.kind,
+          entry.source,
+          entry.costMicros,
+          entry.unresolvedCount,
+        )
+        expect(Result.isSuccess(result), entry.name).toBeTrue()
+        const report = Result.getOrThrow(result)
+        expect<unknown>(report.costReceipts, entry.name).toEqual([receipt])
+        expect(
+          entry.kind === 'INFERENCE'
+            ? report.pairs[0]?.inferenceCostMicros
+            : report.pairs[0]?.sharedOperatingCostMicros,
+          entry.name,
+        ).toBeNull()
+        expect(report.summary.completion, entry.name).toBe('INCOMPLETE')
+        expect(report.summary.means.jevNetBudgetReturnBps, entry.name).toBeNull()
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 30_000)
+
+test('offline command rejects private witnesses aliasing registration, source receipt or arrivals archive without writing a report', async () => {
+  const data = fixture()
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const checkout = yield* fs.makeTempDirectoryScoped()
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+      const git = (args: readonly string[]) =>
+        ChildProcess.make('git', args, { cwd: checkout, stdin: 'ignore', stderr: 'ignore' })
+      expect(Number(yield* spawner.exitCode(git(['init', '--quiet'])))).toBe(0)
+      yield* fs.writeFileString(`${checkout}/source.ts`, 'export const value = 1\n')
+      expect(Number(yield* spawner.exitCode(git(['add', 'source.ts'])))).toBe(0)
+      expect(
+        Number(
+          yield* spawner.exitCode(
+            git([
+              '-c',
+              'user.name=Test',
+              '-c',
+              'user.email=test@example.invalid',
+              '-c',
+              'commit.gpgsign=false',
+              'commit',
+              '--quiet',
+              '-m',
+              'fixture',
+            ]),
+          ),
+        ),
+      ).toBe(0)
+      const sourceRevision = (yield* spawner.string(git(['rev-parse', 'HEAD']))).trim()
+      const arrivals = `${directory}/arrivals.gz`
+      yield* fs.writeFile(arrivals, gzipSync(data.body))
+      const registeredPath = `${directory}/registration.json`
+      const receiptPath = `${directory}/receipt.json`
+      const registeredText = JSON.stringify({ ...data.registration, sourceRevision })
+      const receiptText = JSON.stringify(data.receipt.value)
+      yield* fs.writeFileString(registeredPath, registeredText)
+      yield* fs.writeFileString(receiptPath, receiptText)
+      const registeredHash = sha256(registeredText)
+      const receiptHash = sha256(receiptText)
+
+      const run = (args: readonly string[]) =>
+        runMatchedCommand(args).pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make((command) => {
+              if (command._tag !== 'StandardCommand' || command.command !== 'git')
+                return Effect.die('Unexpected process in offline matched command')
+              return spawner.spawn(ChildProcess.make('git', command.args, { ...command.options, cwd: checkout }))
+            }),
+          ),
+        )
+
+      for (const [name, witness] of [
+        ['registration', { path: registeredPath, sha256: registeredHash }],
+        ['source-receipt', { path: receiptPath, sha256: receiptHash }],
+        ['arrivals', { path: arrivals, sha256: data.input.study.source.dataSha256 }],
+      ] as const) {
+        const inputPath = `${directory}/input-${name}.json`
+        const outputPath = `${directory}/report-${name}.json`
+        const inputText = JSON.stringify({ ...data.input, witnesses: [witness] })
+        yield* fs.writeFileString(inputPath, inputText)
+        const result = yield* run([
+          '--input',
+          inputPath,
+          '--input-sha256',
+          sha256(inputText),
+          '--registration',
+          registeredPath,
+          '--registration-sha256',
+          registeredHash,
+          '--arrivals',
+          arrivals,
+          '--source-receipt',
+          receiptPath,
+          '--source-receipt-sha256',
+          receiptHash,
+          '--output',
+          outputPath,
+        ]).pipe(Effect.result)
+        expect(Result.isFailure(result), name).toBeTrue()
+        if (Result.isFailure(result))
+          expect(result.failure, name).toMatchObject({
+            message: 'Private witness cannot alias the study input, registration, source receipt or arrivals archive',
+          })
+        expect(yield* fs.exists(outputPath), name).toBeFalse()
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 30_000)

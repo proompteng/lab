@@ -103,10 +103,18 @@ For each non-null cost, retain a `bayn.matched-entry-cost-witness.v1` JSON recei
 `sessionDate`, `kind` (`INFERENCE` or `SHARED_OPERATING`), `costMicros`, `unresolvedCount` and
 `sourceEvidenceHash`. The inline claim's `evidenceHash` pins the receipt. List both the receipt and its reviewed
 source by byte hash and path in `witnesses`. One source can support several receipts, but each receipt must match
-its retained entry batch and session, cost category, amount and unresolved count. `sourceEvidenceHash` must remain
-distinct from non-cost study witnesses and declared cost allocation receipts. A certified zero needs the same
-evidence as a positive amount. The report retains verified receipts and both digests in `costReceipts`, including
-partial coverage, without copying source paths or contents.
+its retained entry batch and session, cost category, amount and unresolved count. Incoming retained hashes must stay
+disjoint across study roles—registration latency and capacity calibrations, inventories, timing and decision witnesses,
+cost allocation receipts, cost sources, the study source receipt, arrivals archive, input and registration. Cost
+sources must be non-empty bytes (and non-empty JSON when JSON-encoded) and cannot be or contain an undeclared or
+nested allocation receipt or another study artifact. Complete or certified-zero claims (`unresolvedCount: 0`) are
+rejected when a recognized Bayn inference-expense or operating-cost source (or explicit source status) declares
+incomplete invoice reconciliation, metered coverage, allocation coverage or effective total, fails report-hash
+verification, or disagrees with the claimed session or category; reviewed opaque invoice or evidence packets remain
+compatible where role and status are bound, and supported partial subtotals (`unresolvedCount > 0`) remain preserved
+in `costReceipts` with unknown (`null`) final pair cost. A certified zero needs the same evidence as a positive
+amount. The report retains verified receipts and both digests in `costReceipts`, including partial coverage, without
+copying source paths or contents.
 
 Independently review the source, its joins and accounting scope, then pin the input byte SHA-256. The CLI verifies
 identity and matching claims; matching hashes do not establish provenance, tariff accuracy or invoice reconciliation.
