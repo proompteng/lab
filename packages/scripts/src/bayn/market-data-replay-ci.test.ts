@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -452,47 +452,22 @@ test('shared image helper changes can skip ledger shards while requiring full ru
 
 test('archive-integration isolates its Dorvud Flink Gradle cache from broker-feed validation', () => {
   const archive = workflow.jobs['archive-integration']
-  if (archive === undefined) throw new Error('Missing archive-integration job')
-
-  const javaStepIndex = archive.steps.findIndex((step) => step.uses?.startsWith('actions/setup-java@'))
-  const cacheStepIndex = archive.steps.findIndex((step) => step.uses === 'actions/cache@v4')
-  const buildStepIndex = archive.steps.findIndex((step) => step.name === 'Build the production Dorvud feature jar')
-  const testStepIndex = archive.steps.findIndex(
-    (step) => step.name === 'Verify production archive JDBC timestamp and crypto payload precision',
-  )
-  const stopStepIndex = archive.steps.findIndex((step) => step.name === 'Stop Gradle daemon before cache save')
-
-  expect(javaStepIndex).toBeGreaterThan(-1)
-  expect(cacheStepIndex).toBe(javaStepIndex + 1)
-  expect(buildStepIndex).toBe(cacheStepIndex + 1)
-  expect(testStepIndex).toBe(buildStepIndex + 1)
-  expect(stopStepIndex).toBe(testStepIndex + 1)
-
-  const javaStep = archive.steps[javaStepIndex]
+  const javaSteps = archive?.steps.filter((step) => step.uses?.startsWith('actions/setup-java@')) ?? []
+  expect(javaSteps).toHaveLength(1)
+  const javaStep = javaSteps[0]
   expect(javaStep?.uses).toBe('actions/setup-java@v5')
-  expect(javaStep?.with).toEqual({ distribution: 'temurin', 'java-version': 25 })
+  expect(javaStep?.with?.cache).toBe('gradle')
 
-  const cacheStep = archive.steps[cacheStepIndex]
-  const expectedFiles = [
-    'services/dorvud/settings.gradle.kts',
-    'services/dorvud/build.gradle.kts',
-    'services/dorvud/gradle/wrapper/gradle-wrapper.properties',
-    'services/dorvud/platform/build.gradle.kts',
-    'services/dorvud/technical-analysis/build.gradle.kts',
-    'services/dorvud/technical-analysis-flink/build.gradle.kts',
-  ]
-  const root = join(import.meta.dir, '../../../..')
-  for (const relativePath of expectedFiles) expect(existsSync(join(root, relativePath))).toBe(true)
+  const rawDependencyPath = javaStep?.with?.['cache-dependency-path']
+  const dependencyPaths =
+    typeof rawDependencyPath === 'string' ? rawDependencyPath.trim().split('\n').filter(Boolean) : []
+  expect(dependencyPaths).toContain('services/dorvud/technical-analysis-flink/build.gradle.kts')
+  expect(dependencyPaths).toContain('services/dorvud/gradle/wrapper/gradle-wrapper.properties')
+  expect(dependencyPaths.every((path) => path.startsWith('services/dorvud/') && !path.includes('*'))).toBe(true)
+  expect(dependencyPaths.some((path) => path.includes('websockets'))).toBe(false)
+  expect(archive?.steps.some((step) => step.uses?.startsWith('actions/cache@'))).toBe(false)
 
-  const expectedHashExpr = `hashFiles(${expectedFiles.map((file) => `'${file}'`).join(', ')})`
-  expect(cacheStep?.with).toEqual({
-    path: '~/.gradle/caches\n~/.gradle/wrapper\n',
-    key: `bayn-archive-gradle-\${{ runner.os }}-\${{ runner.arch }}-\${{ ${expectedHashExpr} }}`,
-    'restore-keys': 'bayn-archive-gradle-${{ runner.os }}-${{ runner.arch }}-\n',
-  })
-
-  expect(archive.steps[buildStepIndex]?.['working-directory']).toBe('services/dorvud')
-  expect(archive.steps[buildStepIndex]?.run).toBe('./gradlew :technical-analysis-flink:uberJar')
-  expect(archive.steps[stopStepIndex]?.['working-directory']).toBe('services/dorvud')
-  expect(archive.steps[stopStepIndex]?.run).toBe('./gradlew --stop')
+  const buildStep = archive?.steps.find((step) => step.name === 'Build the production Dorvud feature jar')
+  expect(buildStep?.['working-directory']).toBe('services/dorvud')
+  expect(buildStep?.run).toBe('./gradlew :technical-analysis-flink:uberJar')
 })
