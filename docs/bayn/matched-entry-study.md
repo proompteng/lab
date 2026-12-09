@@ -109,12 +109,23 @@ cost allocation receipts, cost sources, the study source receipt, arrivals archi
 sources must be non-empty bytes (and non-empty JSON when JSON-encoded) and cannot be or contain an undeclared or
 nested allocation receipt or another study artifact. Complete or certified-zero claims (`unresolvedCount: 0`) are
 rejected when a recognized Bayn inference-expense or operating-cost source (or explicit source status) declares
-incomplete invoice reconciliation, metered coverage, allocation coverage or effective total, fails report-hash
-verification, or disagrees with the claimed session or category; reviewed opaque invoice or evidence packets remain
-compatible where role and status are bound, and supported partial subtotals (`unresolvedCount > 0`) remain preserved
-in `costReceipts` with unknown (`null`) final pair cost. A certified zero needs the same evidence as a positive
-amount. The report retains verified receipts and both digests in `costReceipts`, including partial coverage, without
-copying source paths or contents.
+incomplete invoice reconciliation, metered coverage, allocation coverage or effective total, fails canonical schema,
+internal reconciliation or report-hash verification, or disagrees with the study account, claimed session or category.
+Recognized reconciled Bayn session sources (`bayn.operating-cost-report.v2`, `bayn.inference-economic-report.v1` and
+`bayn.operating-cost-evidence.v1`, plus multi-session `validateOperatingCostWindow` checks across operating-cost
+evidence) bind exact cost-kind totals (`INFERENCE` to the invoiced `INFERENCE` category and `SHARED_OPERATING` to
+`DATA + INFRASTRUCTURE + RESEARCH`): excess or double allocation above a reconciled source total is always rejected, and
+when all entry batches of a covered session cohort claim complete costs (`unresolvedCount: 0`) their summed allocations
+must conserve the reconciled total (preventing forged certified-zero or under-allocated claims from a positive
+reconciled source while preserving true source-certified zero when the reconciled total is `0`). Partial cohorts
+(omitted, unwitnessed, mismatched, early or nonterminal session inventory, or sessions with missing or partial batch costs) are
+bounded above by the reconciled total without falsely requiring the partial cohort to allocate the whole session, and
+remain `INCOMPLETE`. Reviewed opaque invoice or evidence packets remain accepted for diagnostic inspection where role
+and status are bound, but an opaque file hash is not numeric proof of a conserved total and keeps qualification
+incomplete (`unreconciled-cost-source:<sessionDate>:<kind>`). Supported partial subtotals (`unresolvedCount > 0`) remain
+preserved in `costReceipts` with unknown (`null`) final pair cost. A certified zero needs the same evidence as a
+positive amount. The report retains verified receipts and both digests in `costReceipts`, including partial coverage,
+without copying source paths or contents.
 
 Independently review the source, its joins and accounting scope, then pin the input byte SHA-256. The CLI verifies
 identity and matching claims; matching hashes do not establish provenance, tariff accuracy or invoice reconciliation.

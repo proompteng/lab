@@ -1367,13 +1367,12 @@ test('matched studies reject a registered protocol with a different capital-risk
     expect(result.failure).toMatchObject({ message: 'Matched lifecycle requires the frozen protective protocol' })
 })
 
-const makeBaynCostSourceFixtures = (sessionDateInput: string) => {
+const makeBaynCostSourceFixtures = (sessionDateInput: string, accountId = 'paper-test') => {
   const sessionDate = Schema.decodeUnknownSync(IsoDateSchema)(sessionDateInput)
   const nextSessionDate = Schema.decodeUnknownSync(IsoDateSchema)(
     new Date(Date.parse(sessionDate) + 86_400_000).toISOString().slice(0, 10),
   )
   const observedAt = `${sessionDate}T14:00:00.000Z`
-  const accountId = 'matched-cost-fixture-account'
   const accountBindingHash = Result.getOrThrow(
     canonicalHashV1Result({ schemaVersion: 'bayn.inference-cost-account.v1', accountId }),
   )
@@ -1399,6 +1398,7 @@ const makeBaynCostSourceFixtures = (sessionDateInput: string) => {
       inputTokens: 100_000,
       missing: options.missing,
       notDispatched: options.notDispatched,
+      state: { task: { decisionPurpose: 'ENTRY' } },
     })
     const { accountId: _account, sessionDate: _sessionDate, asOf, ...request } = row
     const evidence = {
@@ -1446,7 +1446,8 @@ const makeBaynCostSourceFixtures = (sessionDateInput: string) => {
   }
 
   const invoiceSourceHash = '1'.repeat(64)
-  const verifiedSources = new Set([invoiceSourceHash])
+  const sharedInvoiceSourceHash = '3'.repeat(64)
+  const verifiedSources = new Set([invoiceSourceHash, sharedInvoiceSourceHash])
   const buildOperatingEvidence = (complete: boolean, partialResearch = false): OperatingCostEvidence => ({
     schemaVersion: 'bayn.operating-cost-evidence.v1',
     accountBindingHash,
@@ -1494,6 +1495,54 @@ const makeBaynCostSourceFixtures = (sessionDateInput: string) => {
   const completePositiveOperatingReport = Result.getOrThrow(
     makeOperatingCostReport(metered.report, completePositiveOperatingEvidence, verifiedSources),
   )
+  const completePositiveSharedOperatingEvidence: OperatingCostEvidence = {
+    ...completePositiveOperatingEvidence,
+    consumption: [
+      ...completePositiveOperatingEvidence.consumption,
+      {
+        provider: 'shared-provider',
+        documentId: '4'.repeat(64),
+        lineId: 'data-1',
+        sourceHash: sharedInvoiceSourceHash,
+        category: OperatingCostCategory.Data,
+        serviceStartDate: sessionDate,
+        serviceEndDateExclusive: nextSessionDate,
+        grossAmountMicros: '2000',
+        credits: [],
+        allocations: [{ accountBindingHash, sessionDate, amountMicros: '2000', sourceHash: sharedInvoiceSourceHash }],
+        unallocatedMicros: '0',
+      },
+      {
+        provider: 'shared-provider',
+        documentId: '4'.repeat(64),
+        lineId: 'infra-1',
+        sourceHash: sharedInvoiceSourceHash,
+        category: OperatingCostCategory.Infrastructure,
+        serviceStartDate: sessionDate,
+        serviceEndDateExclusive: nextSessionDate,
+        grossAmountMicros: '3000',
+        credits: [],
+        allocations: [{ accountBindingHash, sessionDate, amountMicros: '3000', sourceHash: sharedInvoiceSourceHash }],
+        unallocatedMicros: '0',
+      },
+      {
+        provider: 'shared-provider',
+        documentId: '4'.repeat(64),
+        lineId: 'research-1',
+        sourceHash: sharedInvoiceSourceHash,
+        category: OperatingCostCategory.Research,
+        serviceStartDate: sessionDate,
+        serviceEndDateExclusive: nextSessionDate,
+        grossAmountMicros: '1000',
+        credits: [],
+        allocations: [{ accountBindingHash, sessionDate, amountMicros: '1000', sourceHash: sharedInvoiceSourceHash }],
+        unallocatedMicros: '0',
+      },
+    ],
+  }
+  const completePositiveSharedOperatingReport = Result.getOrThrow(
+    makeOperatingCostReport(metered.report, completePositiveSharedOperatingEvidence, verifiedSources),
+  )
   const incompleteOperatingEvidence = buildOperatingEvidence(false)
   const incompleteOperatingReport = Result.getOrThrow(
     makeOperatingCostReport(metered.report, incompleteOperatingEvidence, verifiedSources),
@@ -1509,6 +1558,11 @@ const makeBaynCostSourceFixtures = (sessionDateInput: string) => {
     inference: metered.report,
     economic: completePositiveOperatingReport,
   }
+  const completePositiveSharedEconomicReport = {
+    schemaVersion: 'bayn.inference-economic-report.v1' as const,
+    inference: metered.report,
+    economic: completePositiveSharedOperatingReport,
+  }
   const incompleteEconomicReport = {
     schemaVersion: 'bayn.inference-economic-report.v1' as const,
     inference: metered.report,
@@ -1516,12 +1570,17 @@ const makeBaynCostSourceFixtures = (sessionDateInput: string) => {
   }
 
   return {
+    accountBindingHash,
     inferenceReportV3: metered.report,
     ...buildLedgerReportV3(true),
     meteredLedgerV3: buildLedgerReportV3(false).ledgerV3,
     completeZeroOperatingEvidence,
     completeZeroOperatingReport,
+    completePositiveOperatingEvidence,
     completePositiveOperatingReport,
+    completePositiveSharedOperatingEvidence,
+    completePositiveSharedOperatingReport,
+    completePositiveSharedEconomicReport,
     incompleteOperatingEvidence,
     incompleteOperatingReport,
     partialCategoryOperatingReport,
@@ -2024,8 +2083,10 @@ const runCostSourceCase = (
 test('matched study rejects incomplete or mismatched recognized Bayn inference and operating cost sources', async () => {
   const data = fixture()
   const sessionDate = data.native.snapshot.manifest.sessionDate
-  const baynSources = makeBaynCostSourceFixtures(sessionDate)
-  const otherSessionSources = makeBaynCostSourceFixtures(data.registration.sessionDates[1] ?? '2026-09-08')
+  const accountId = data.native.portfolio.brokerState.account.accountId
+  const baynSources = makeBaynCostSourceFixtures(sessionDate, accountId)
+  const otherSessionSources = makeBaynCostSourceFixtures(data.registration.sessionDates[1] ?? '2026-09-08', accountId)
+  const foreignAccountSources = makeBaynCostSourceFixtures(sessionDate, 'other-idle-account')
   await Effect.runPromise(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
@@ -2138,6 +2199,13 @@ test('matched study rejects incomplete or mismatched recognized Bayn inference a
           unresolvedCount: 0,
         },
         {
+          name: 'complete zero operating report v2 from another account',
+          kind: 'INFERENCE' as const,
+          source: foreignAccountSources.completeZeroOperatingReport,
+          costMicros: '0',
+          unresolvedCount: 0,
+        },
+        {
           name: 'opaque JSON explicitly declaring invoiceReconciled=false as certified zero',
           kind: 'INFERENCE' as const,
           source: { invoiceId: 'inv-1', invoiceReconciled: false, totalMicros: '0' },
@@ -2180,7 +2248,8 @@ test('matched study rejects incomplete or mismatched recognized Bayn inference a
 
 test('matched study accepts certified valid and zero costs backed by complete Bayn reports and opaque packets', async () => {
   const data = fixture()
-  const baynSources = makeBaynCostSourceFixtures(data.native.snapshot.manifest.sessionDate)
+  const sessionDate = data.native.snapshot.manifest.sessionDate
+  const baynSources = makeBaynCostSourceFixtures(sessionDate, data.native.portfolio.brokerState.account.accountId)
   await Effect.runPromise(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
@@ -2194,36 +2263,42 @@ test('matched study accepts certified valid and zero costs backed by complete Ba
           kind: 'SHARED_OPERATING' as const,
           source: baynSources.completeZeroOperatingReport,
           costMicros: '0',
+          reconciledForQualification: true,
         },
         {
           name: 'complete positive operating report v2 for complete inference',
           kind: 'INFERENCE' as const,
           source: baynSources.completePositiveOperatingReport,
-          costMicros: '17',
+          costMicros: '5000',
+          reconciledForQualification: true,
         },
         {
           name: 'complete inference-economic report v1 for complete inference',
           kind: 'INFERENCE' as const,
           source: baynSources.completeEconomicReport,
-          costMicros: '17',
+          costMicros: '5000',
+          reconciledForQualification: true,
         },
         {
           name: 'complete inference-economic report v1 for certified zero shared operating',
           kind: 'SHARED_OPERATING' as const,
           source: baynSources.completeEconomicReport,
           costMicros: '0',
+          reconciledForQualification: true,
         },
         {
           name: 'complete operating evidence v1 packet for certified zero shared operating',
           kind: 'SHARED_OPERATING' as const,
           source: { evidence: baynSources.completeZeroOperatingEvidence, artifacts: [] },
           costMicros: '0',
+          reconciledForQualification: true,
         },
         {
           name: 'opaque reviewed invoice JSON for certified zero inference',
           kind: 'INFERENCE' as const,
           source: { invoiceId: 'inv-2026-09-04', provider: 'reviewed-vendor', totalMicros: '0' },
           costMicros: '0',
+          reconciledForQualification: false,
         },
       ] as const
 
@@ -2247,6 +2322,17 @@ test('matched study accepts certified valid and zero costs backed by complete Ba
             : report.pairs[0]?.sharedOperatingCostMicros,
           entry.name,
         ).toBe(entry.costMicros)
+        if (entry.reconciledForQualification) {
+          expect(report.summary.completenessProblems, entry.name).not.toContain(
+            `unreconciled-cost-source:${sessionDate}:${entry.kind}`,
+          )
+        } else {
+          expect(report.summary.completenessProblems, entry.name).toContain(
+            `unreconciled-cost-source:${sessionDate}:${entry.kind}`,
+          )
+          expect(report.summary.completion, entry.name).toBe('INCOMPLETE')
+          expect(report.summary.means.jevNetBudgetReturnBps, entry.name).toBeNull()
+        }
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
@@ -2254,7 +2340,10 @@ test('matched study accepts certified valid and zero costs backed by complete Ba
 
 test('matched study preserves supported partial subtotals from incomplete Bayn cost reports with unknown final cost', async () => {
   const data = fixture()
-  const baynSources = makeBaynCostSourceFixtures(data.native.snapshot.manifest.sessionDate)
+  const baynSources = makeBaynCostSourceFixtures(
+    data.native.snapshot.manifest.sessionDate,
+    data.native.portfolio.brokerState.account.accountId,
+  )
   await Effect.runPromise(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
@@ -2412,3 +2501,873 @@ test('offline command rejects private witnesses aliasing registration, source re
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 }, 30_000)
+
+const makeMultiBatchCohortFixture = (options: { includeSecondEntry?: boolean } = {}) => {
+  const data = fixture()
+  const firstBatch = data.input.study.batches[0]
+  if (firstBatch === undefined) throw new Error('Missing first batch')
+  const makeExtraEntry = (cycleId: string) => {
+    const observation = Result.getOrThrow(
+      makeJevObservation({
+        cycleId,
+        authorityGenerationHash: data.native.observation.payload.authorityGenerationHash,
+        protocol: data.native.protocol,
+        portfolio: data.native.portfolio,
+        snapshot: data.native.snapshot,
+      }),
+    )
+    const retained = nativeJevDecisionEvidence({ ...data.native, observation })
+    const batchPlan = Result.getOrThrow(
+      makeJevTradingSignalBatch({
+        observation: retained.observation,
+        expiresAt: retained.batchPlan.expiresAt,
+        planVersion: JevBatchPlanVersion.V8,
+      }),
+    )
+    const batchResult = nativeJevBatchResult(batchPlan, retained.decidedAt, (symbol) => symbol === 'AAPL')
+    return { observation: retained.observation, batchPlan, batchResult }
+  }
+
+  const entryBatches = options.includeSecondEntry ? [firstBatch, makeExtraEntry('1'.repeat(64))] : [firstBatch]
+  const allBatches = entryBatches
+  const accountId = data.native.portfolio.brokerState.account.accountId
+  const protocolHash = Result.getOrThrow(
+    makeStrategyProtocolHashResult({
+      name: 'jev',
+      behaviorHash: jevBehaviorHash,
+      parameterHash: data.registration.protocolHash,
+      parameterSchemaVersion: data.native.protocol.schemaVersion,
+    }),
+  )
+  const makeVerifiedInventory = (sessionDate: string, inventoryOptions: { earlyCut?: boolean } = {}) => {
+    const sessBatches = allBatches
+      .filter((batch) => batch.observation.manifest.sessionDate === sessionDate)
+      .map((batch) => ({
+        batchId: batch.batchPlan.batchId,
+        cycleId: batch.batchPlan.cycleId,
+        observationHash: batch.batchPlan.observationHash,
+        purpose: batch.observation.portfolio.purpose,
+        resultHash: batch.batchResult.resultHash,
+      }))
+      .sort((a, b) => a.batchId.localeCompare(b.batchId))
+    const cycles = [
+      ...sessBatches.map((batch) => ({
+        cycleId: batch.cycleId,
+        protocolHash,
+        state: CycleState.Completed,
+        decisionHash: null,
+      })),
+      { cycleId: '0'.repeat(64), protocolHash, state: CycleState.Blocked, decisionHash: null },
+    ].sort((a, b) => a.cycleId.localeCompare(b.cycleId))
+    const receipt = {
+      schemaVersion: 'bayn.jev-study-export.v1',
+      accountBindingHash: Result.getOrThrow(
+        canonicalHashV1Result({ schemaVersion: 'bayn.jev-study-account.v1', accountId }),
+      ),
+      sessionDate,
+      asOf: inventoryOptions.earlyCut ? '2026-09-04T15:00:00.000Z' : '2026-09-12T00:00:00.000Z',
+      cycleCount: cycles.length,
+      batchCount: sessBatches.length,
+      entryBatchCount: sessBatches.filter((batch) => batch.purpose === JevPurpose.Entry).length,
+      managementBatchCount: sessBatches.filter((batch) => batch.purpose === JevPurpose.Manage).length,
+      pendingResultCount: 0,
+      sourceCoverage: 'RECORDED_OBSERVATIONS_ONLY',
+      qualification: 'UNQUALIFIED',
+      controllerCoverage: 'UNKNOWN',
+      bytes: 1000,
+      dataSha256: 'f'.repeat(64),
+    }
+    return {
+      schemaVersion: 'bayn.jev-study-inventory.v1',
+      receipt: { ...receipt, receiptHash: Result.getOrThrow(canonicalHashV1Result(receipt)) },
+      cycles,
+      batches: sessBatches,
+    }
+  }
+  return { data, entryBatches, allBatches, accountId, makeVerifiedInventory }
+}
+
+const runCohortCostScenario = (
+  fx: ReturnType<typeof makeMultiBatchCohortFixture>,
+  arrivals: string,
+  directory: string,
+  id: string,
+  claims: readonly {
+    readonly batchIndex: number
+    readonly kind: 'INFERENCE' | 'SHARED_OPERATING'
+    readonly costMicros: string
+    readonly unresolvedCount: number
+    readonly source: unknown
+  }[],
+  options: {
+    readonly overrideInventoryEntryBatchIds?: readonly string[]
+    readonly verifiedInventory?: boolean
+    readonly earlyInventoryCut?: boolean
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const witnesses: { path: string; sha256: string }[] = []
+    const witnessSeen = new Set<string>()
+    const registerWitness = (name: string, text: string) =>
+      Effect.gen(function* () {
+        const hash = sha256(text)
+        if (!witnessSeen.has(hash)) {
+          const path = `${directory}/${id}-${name}.json`
+          yield* fs.writeFileString(path, text)
+          witnesses.push({ path, sha256: hash })
+          witnessSeen.add(hash)
+        }
+        return hash
+      })
+    const inventory = []
+    for (const [index, sessionDate] of fx.data.registration.sessionDates.entries()) {
+      const defaultEntryIds = fx.entryBatches
+        .filter((batch) => batch.observation.manifest.sessionDate === sessionDate)
+        .map((batch) => batch.batchPlan.batchId)
+      const entryBatchIds =
+        index === 0 && options.overrideInventoryEntryBatchIds !== undefined
+          ? [...options.overrideInventoryEntryBatchIds]
+          : defaultEntryIds
+      const evidenceHash =
+        options.verifiedInventory === false
+          ? null
+          : yield* registerWitness(
+              `inv-${sessionDate}`,
+              JSON.stringify(
+                fx.makeVerifiedInventory(sessionDate, { earlyCut: index === 0 && options.earlyInventoryCut === true }),
+              ),
+            )
+      inventory.push({ sessionDate, entryBatchIds, evidenceHash })
+    }
+    const costsByBatch = new Map<
+      string,
+      {
+        batchId: string
+        inference: { costMicros: string; evidenceHash: string; unresolvedCount: number } | null
+        sharedOperating: { costMicros: string; evidenceHash: string; unresolvedCount: number } | null
+      }
+    >(
+      fx.entryBatches.map((batch) => [
+        batch.batchPlan.batchId,
+        { batchId: batch.batchPlan.batchId, inference: null, sharedOperating: null },
+      ]),
+    )
+    for (const [index, entry] of claims.entries()) {
+      const batch = fx.entryBatches[entry.batchIndex]
+      if (batch === undefined) throw new Error(`Missing batch index ${entry.batchIndex}`)
+      const sourceText = typeof entry.source === 'string' ? entry.source : JSON.stringify(entry.source)
+      const sourceHash = yield* registerWitness(`src-${index}`, sourceText)
+      const receipt = {
+        schemaVersion: 'bayn.matched-entry-cost-witness.v1' as const,
+        batchId: batch.batchPlan.batchId,
+        sessionDate: batch.observation.manifest.sessionDate,
+        kind: entry.kind,
+        costMicros: entry.costMicros,
+        unresolvedCount: entry.unresolvedCount,
+        sourceEvidenceHash: sourceHash,
+      }
+      const receiptHash = yield* registerWitness(`rec-${index}`, JSON.stringify(receipt))
+      const row = costsByBatch.get(batch.batchPlan.batchId)
+      if (row === undefined) throw new Error('Missing cost row')
+      const inline = { costMicros: entry.costMicros, evidenceHash: receiptHash, unresolvedCount: entry.unresolvedCount }
+      if (entry.kind === 'INFERENCE') row.inference = inline
+      else row.sharedOperating = inline
+    }
+    return yield* runMatchedEntryStudy(
+      {
+        ...fx.data.input,
+        timings: fx.entryBatches.map((batch) => ({ batchId: batch.batchPlan.batchId, witness: null })),
+        witnesses,
+        study: { ...fx.data.input.study, batches: fx.allBatches },
+        inventory,
+        costs: [...costsByBatch.values()],
+      },
+      fx.data.registration,
+      arrivals,
+      fx.data.receipt,
+    ).pipe(Effect.result)
+  })
+
+test('matched study enforces cost-source conservation against forged zero, under-allocation, excess and double allocation', async () => {
+  const fx1 = makeMultiBatchCohortFixture()
+  const fx2 = makeMultiBatchCohortFixture({ includeSecondEntry: true })
+  const sessionDate = fx1.data.native.snapshot.manifest.sessionDate
+  const baynSources = makeBaynCostSourceFixtures(sessionDate, fx1.accountId)
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const arrivals1 = `${directory}/arrivals1.gz`
+      const arrivals2 = `${directory}/arrivals2.gz`
+      yield* fs.writeFile(arrivals1, gzipSync(fx1.data.body))
+      yield* fs.writeFile(arrivals2, gzipSync(fx2.data.body))
+
+      const brokenOperatingEvidence = {
+        ...baynSources.completePositiveSharedOperatingEvidence,
+        consumption: baynSources.completePositiveSharedOperatingEvidence.consumption.map((line, index) =>
+          index === 0 ? { ...line, allocations: [], unallocatedMicros: '0' } : line,
+        ),
+      }
+      const conflictingSecondEvidence: OperatingCostEvidence = {
+        ...baynSources.completePositiveSharedOperatingEvidence,
+        consumption: baynSources.completePositiveSharedOperatingEvidence.consumption.map((line, index) =>
+          index === 0
+            ? {
+                ...line,
+                grossAmountMicros: '4000',
+                allocations: line.allocations.map((allocation) => ({ ...allocation, amountMicros: '4000' })),
+              }
+            : line,
+        ),
+      }
+      const whitespaceDuplicatedReport = `${JSON.stringify(baynSources.completePositiveSharedOperatingReport)}\n`
+
+      const rejectedCases = [
+        {
+          name: 'forged certified-zero inference on reconciled operating report v2 (single batch)',
+          fx: fx1,
+          arrivals: arrivals1,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+          ],
+          expectedMessage: 'Complete cost allocations do not conserve the reconciled cost source total',
+        },
+        {
+          name: 'forged certified-zero shared operating on reconciled operating report v2 (single batch)',
+          fx: fx1,
+          arrivals: arrivals1,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'SHARED_OPERATING' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+          ],
+          expectedMessage: 'Complete cost allocations do not conserve the reconciled cost source total',
+        },
+        {
+          name: 'forged certified-zero inference on inference-economic report v1 (single batch)',
+          fx: fx1,
+          arrivals: arrivals1,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedEconomicReport,
+            },
+          ],
+          expectedMessage: 'Complete cost allocations do not conserve the reconciled cost source total',
+        },
+        {
+          name: 'forged certified-zero shared operating on operating-cost evidence v1 (single batch)',
+          fx: fx1,
+          arrivals: arrivals1,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'SHARED_OPERATING' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingEvidence,
+            },
+          ],
+          expectedMessage: 'Complete cost allocations do not conserve the reconciled cost source total',
+        },
+        {
+          name: 'under-allocated inference on exact single-batch cohort (17 vs 5000)',
+          fx: fx1,
+          arrivals: arrivals1,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '17',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+          ],
+          expectedMessage: 'Complete cost allocations do not conserve the reconciled cost source total',
+        },
+        {
+          name: 'excess single-batch inference allocation (5001 vs 5000)',
+          fx: fx1,
+          arrivals: arrivals1,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '5001',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+          ],
+          expectedMessage: 'Allocated costs exceed the reconciled cost source total',
+        },
+        {
+          name: 'positive shared operating allocated against zero shared-operating category of positive inference report',
+          fx: fx1,
+          arrivals: arrivals1,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'SHARED_OPERATING' as const,
+              costMicros: '5000',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveOperatingReport,
+            },
+          ],
+          expectedMessage: 'Allocated costs exceed the reconciled cost source total',
+        },
+        {
+          name: 'positive inference allocated against source-certified zero report',
+          fx: fx1,
+          arrivals: arrivals1,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '1',
+              unresolvedCount: 0,
+              source: baynSources.completeZeroOperatingReport,
+            },
+          ],
+          expectedMessage: 'Allocated costs exceed the reconciled cost source total',
+        },
+        {
+          name: 'unbalanced operating-cost evidence v1 consumption arithmetic',
+          fx: fx1,
+          arrivals: arrivals1,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: brokenOperatingEvidence,
+            },
+          ],
+          expectedMessage: 'Cost source witness operating evidence is invalid',
+        },
+        {
+          name: 'forged certified-zero across exact two-batch cohort',
+          fx: fx2,
+          arrivals: arrivals2,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+            {
+              batchIndex: 1,
+              kind: 'INFERENCE' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+          ],
+          expectedMessage: 'Complete cost allocations do not conserve the reconciled cost source total',
+        },
+        {
+          name: 'split-source forged zero evasion (reconciled report + opaque invoice)',
+          fx: fx2,
+          arrivals: arrivals2,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+            {
+              batchIndex: 1,
+              kind: 'INFERENCE' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: 'reviewed standalone invoice packet\n',
+            },
+          ],
+          expectedMessage: 'Complete cost allocations do not conserve the reconciled cost source total',
+        },
+        {
+          name: 'double allocation of inference across two batches (5000 + 5000 vs 5000)',
+          fx: fx2,
+          arrivals: arrivals2,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '5000',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+            {
+              batchIndex: 1,
+              kind: 'INFERENCE' as const,
+              costMicros: '5000',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+          ],
+          expectedMessage: 'Allocated costs exceed the reconciled cost source total',
+        },
+        {
+          name: 'double allocation of shared operating across two batches (4000 + 4000 vs 6000)',
+          fx: fx2,
+          arrivals: arrivals2,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'SHARED_OPERATING' as const,
+              costMicros: '4000',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+            {
+              batchIndex: 1,
+              kind: 'SHARED_OPERATING' as const,
+              costMicros: '4000',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+          ],
+          expectedMessage: 'Allocated costs exceed the reconciled cost source total',
+        },
+        {
+          name: 'whitespace-duplicated report cannot authorize double allocation across two batches',
+          fx: fx2,
+          arrivals: arrivals2,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '5000',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+            {
+              batchIndex: 1,
+              kind: 'INFERENCE' as const,
+              costMicros: '5000',
+              unresolvedCount: 0,
+              source: whitespaceDuplicatedReport,
+            },
+          ],
+          expectedMessage: 'Allocated costs exceed the reconciled cost source total',
+        },
+        {
+          name: 'complete plus partial subtotal still cannot exceed reconciled report total',
+          fx: fx2,
+          arrivals: arrivals2,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '3000',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+            {
+              batchIndex: 1,
+              kind: 'INFERENCE' as const,
+              costMicros: '3000',
+              unresolvedCount: 1,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+          ],
+          expectedMessage: 'Allocated costs exceed the reconciled cost source total',
+        },
+        {
+          name: 'reconciled session report on inference still enforces shared-operating conservation against opaque zero',
+          fx: fx1,
+          arrivals: arrivals1,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '5000',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+            {
+              batchIndex: 0,
+              kind: 'SHARED_OPERATING' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: 'reviewed standalone invoice packet\n',
+            },
+          ],
+          expectedMessage: 'Complete cost allocations do not conserve the reconciled cost source total',
+        },
+        {
+          name: 'conflicting reconciled reports across inference and shared operating for the same session are rejected',
+          fx: fx1,
+          arrivals: arrivals1,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '5000',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+            {
+              batchIndex: 0,
+              kind: 'SHARED_OPERATING' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveOperatingReport,
+            },
+          ],
+          expectedMessage: 'Reconciled cost sources disagree on the session total for the same cost category',
+        },
+        {
+          name: 'conflicting reconciled reports for the same session and kind are rejected',
+          fx: fx2,
+          arrivals: arrivals2,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+            {
+              batchIndex: 1,
+              kind: 'INFERENCE' as const,
+              costMicros: '0',
+              unresolvedCount: 0,
+              source: baynSources.completeZeroOperatingReport,
+            },
+          ],
+          expectedMessage: 'Reconciled cost sources disagree on the session total for the same cost category',
+        },
+        {
+          name: 'conflicting operating-cost evidence documents fail operating-cost window consistency',
+          fx: fx2,
+          arrivals: arrivals2,
+          claims: [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE' as const,
+              costMicros: '2500',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingEvidence,
+            },
+            {
+              batchIndex: 1,
+              kind: 'INFERENCE' as const,
+              costMicros: '2500',
+              unresolvedCount: 0,
+              source: conflictingSecondEvidence,
+            },
+          ],
+          expectedMessage:
+            'Operating-cost window has conflicting document identities, allocations or omitted allocated expenses',
+        },
+      ] as const
+
+      for (const [index, entry] of rejectedCases.entries()) {
+        const result = yield* runCohortCostScenario(entry.fx, entry.arrivals, directory, `rej-${index}`, entry.claims)
+        expect(Result.isFailure(result), entry.name).toBeTrue()
+        if (Result.isFailure(result)) {
+          expect(result.failure, entry.name).toBeInstanceOf(SignalStudyFailure)
+          if (result.failure instanceof SignalStudyFailure)
+            expect(result.failure.message, entry.name).toBe(entry.expectedMessage)
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 90_000)
+
+test('matched study preserves exact cohort conservation, true zero, partial cohorts and opaque qualification gating', async () => {
+  const fx1 = makeMultiBatchCohortFixture()
+  const fx2 = makeMultiBatchCohortFixture({ includeSecondEntry: true })
+  const sessionDate = fx1.data.native.snapshot.manifest.sessionDate
+  const baynSources = makeBaynCostSourceFixtures(sessionDate, fx1.accountId)
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const arrivals1 = `${directory}/arrivals1.gz`
+      const arrivals2 = `${directory}/arrivals2.gz`
+      yield* fs.writeFile(arrivals1, gzipSync(fx1.data.body))
+      yield* fs.writeFile(arrivals2, gzipSync(fx2.data.body))
+
+      // 1. Exact two-batch conservation across both INFERENCE (2000+3000=5000) and SHARED_OPERATING (3000+3000=6000)
+      const conservedTwoBatch = Result.getOrThrow(
+        yield* runCohortCostScenario(fx2, arrivals2, directory, 'exact-2batch', [
+          {
+            batchIndex: 0,
+            kind: 'INFERENCE',
+            costMicros: '2000',
+            unresolvedCount: 0,
+            source: baynSources.completePositiveSharedEconomicReport,
+          },
+          {
+            batchIndex: 1,
+            kind: 'INFERENCE',
+            costMicros: '3000',
+            unresolvedCount: 0,
+            source: baynSources.completePositiveSharedEconomicReport,
+          },
+          {
+            batchIndex: 0,
+            kind: 'SHARED_OPERATING',
+            costMicros: '3000',
+            unresolvedCount: 0,
+            source: baynSources.completePositiveSharedEconomicReport,
+          },
+          {
+            batchIndex: 1,
+            kind: 'SHARED_OPERATING',
+            costMicros: '3000',
+            unresolvedCount: 0,
+            source: baynSources.completePositiveSharedEconomicReport,
+          },
+        ]),
+      )
+      expect(conservedTwoBatch.pairs.map((pair) => pair.inferenceCostMicros)).toEqual(['2000', '3000'])
+      expect(conservedTwoBatch.pairs.map((pair) => pair.sharedOperatingCostMicros)).toEqual(['3000', '3000'])
+      expect(
+        conservedTwoBatch.summary.completenessProblems.some((problem) =>
+          problem.startsWith('unreconciled-cost-source:'),
+        ),
+      ).toBeFalse()
+
+      // 2. True source-certified zero on exact two-batch cohort
+      const certifiedZeroTwoBatch = Result.getOrThrow(
+        yield* runCohortCostScenario(fx2, arrivals2, directory, 'zero-2batch', [
+          {
+            batchIndex: 0,
+            kind: 'INFERENCE',
+            costMicros: '0',
+            unresolvedCount: 0,
+            source: baynSources.completeZeroOperatingReport,
+          },
+          {
+            batchIndex: 1,
+            kind: 'INFERENCE',
+            costMicros: '0',
+            unresolvedCount: 0,
+            source: baynSources.completeZeroOperatingReport,
+          },
+          {
+            batchIndex: 0,
+            kind: 'SHARED_OPERATING',
+            costMicros: '0',
+            unresolvedCount: 0,
+            source: baynSources.completeZeroOperatingReport,
+          },
+          {
+            batchIndex: 1,
+            kind: 'SHARED_OPERATING',
+            costMicros: '0',
+            unresolvedCount: 0,
+            source: baynSources.completeZeroOperatingReport,
+          },
+        ]),
+      )
+      expect(certifiedZeroTwoBatch.pairs.map((pair) => pair.inferenceCostMicros)).toEqual(['0', '0'])
+      expect(certifiedZeroTwoBatch.pairs.map((pair) => pair.sharedOperatingCostMicros)).toEqual(['0', '0'])
+      expect(
+        certifiedZeroTwoBatch.summary.completenessProblems.some((problem) =>
+          problem.startsWith('unreconciled-cost-source:'),
+        ),
+      ).toBeFalse()
+
+      // 3. Partial cohort (one batch costed, second batch partial/unresolved) is NOT forced to allocate the full session
+      const partialBatchCohort = Result.getOrThrow(
+        yield* runCohortCostScenario(fx2, arrivals2, directory, 'partial-2batch', [
+          {
+            batchIndex: 0,
+            kind: 'INFERENCE',
+            costMicros: '2500',
+            unresolvedCount: 0,
+            source: baynSources.completePositiveSharedOperatingReport,
+          },
+          {
+            batchIndex: 1,
+            kind: 'INFERENCE',
+            costMicros: '1000',
+            unresolvedCount: 1,
+            source: baynSources.completePositiveSharedOperatingReport,
+          },
+        ]),
+      )
+      expect(partialBatchCohort.pairs[0]?.inferenceCostMicros).toBe('2500')
+      expect(partialBatchCohort.pairs[1]?.inferenceCostMicros).toBeNull()
+      expect(partialBatchCohort.summary.completion).toBe('INCOMPLETE')
+
+      // 4. Partial study slice (inventory lists an omitted second batch) is NOT forced to allocate whole session,
+      //    but still rejects excess above the reconciled report total.
+      const omittedSecondIds = [fx1.entryBatches[0]!.batchPlan.batchId, '7'.repeat(64)]
+      const partialSliceOk = Result.getOrThrow(
+        yield* runCohortCostScenario(
+          fx1,
+          arrivals1,
+          directory,
+          'partial-slice-ok',
+          [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE',
+              costMicros: '17',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+          ],
+          { overrideInventoryEntryBatchIds: omittedSecondIds, verifiedInventory: false },
+        ),
+      )
+      expect(partialSliceOk.pairs[0]?.inferenceCostMicros).toBe('17')
+      expect(partialSliceOk.summary.completenessProblems).toContain(`entry-inventory-mismatch:${sessionDate}`)
+      expect(partialSliceOk.summary.completion).toBe('INCOMPLETE')
+
+      const partialSliceExcess = yield* runCohortCostScenario(
+        fx1,
+        arrivals1,
+        directory,
+        'partial-slice-excess',
+        [
+          {
+            batchIndex: 0,
+            kind: 'INFERENCE',
+            costMicros: '5001',
+            unresolvedCount: 0,
+            source: baynSources.completePositiveSharedOperatingReport,
+          },
+        ],
+        { overrideInventoryEntryBatchIds: omittedSecondIds, verifiedInventory: false },
+      )
+      expect(Result.isFailure(partialSliceExcess)).toBeTrue()
+
+      // 4b. Unwitnessed inventory (evidenceHash: null) does not prove full session coverage:
+      //     it does not falsely force a partial cohort to allocate the full session, yet stays INCOMPLETE
+      //     and still rejects excess above the reconciled total.
+      const unwitnessedPartial = Result.getOrThrow(
+        yield* runCohortCostScenario(
+          fx1,
+          arrivals1,
+          directory,
+          'unwitnessed-inventory-partial',
+          [
+            {
+              batchIndex: 0,
+              kind: 'INFERENCE',
+              costMicros: '17',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+          ],
+          { verifiedInventory: false },
+        ),
+      )
+      expect(unwitnessedPartial.pairs[0]?.inferenceCostMicros).toBe('17')
+      expect(unwitnessedPartial.summary.completenessProblems).toContain(`missing-inventory-witness:${sessionDate}`)
+      expect(unwitnessedPartial.summary.completion).toBe('INCOMPLETE')
+
+      const unwitnessedExcess = yield* runCohortCostScenario(
+        fx1,
+        arrivals1,
+        directory,
+        'unwitnessed-inventory-excess',
+        [
+          {
+            batchIndex: 0,
+            kind: 'INFERENCE',
+            costMicros: '5001',
+            unresolvedCount: 0,
+            source: baynSources.completePositiveSharedOperatingReport,
+          },
+        ],
+        { verifiedInventory: false },
+      )
+      expect(Result.isFailure(unwitnessedExcess)).toBeTrue()
+
+      // 5. Early pre-close inventory cut is a partial cohort (later batches may still arrive) and stays INCOMPLETE
+      const earlyCutCohort = Result.getOrThrow(
+        yield* runCohortCostScenario(
+          fx1,
+          arrivals1,
+          directory,
+          'early-cut-partial',
+          [
+            {
+              batchIndex: 0,
+              kind: 'SHARED_OPERATING',
+              costMicros: '1000',
+              unresolvedCount: 0,
+              source: baynSources.completePositiveSharedOperatingReport,
+            },
+          ],
+          { earlyInventoryCut: true },
+        ),
+      )
+      expect(earlyCutCohort.pairs[0]?.sharedOperatingCostMicros).toBe('1000')
+      expect(earlyCutCohort.summary.completenessProblems).toContain(`inventory-cut-before-session-close:${sessionDate}`)
+      expect(earlyCutCohort.summary.completion).toBe('INCOMPLETE')
+
+      // 6. Disclosed unresolved partial subtotal (including partial zero) against a complete positive report is preserved
+      const disclosedPartialZero = Result.getOrThrow(
+        yield* runCohortCostScenario(fx1, arrivals1, directory, 'partial-zero-complete-src', [
+          {
+            batchIndex: 0,
+            kind: 'INFERENCE',
+            costMicros: '0',
+            unresolvedCount: 1,
+            source: baynSources.completePositiveSharedOperatingReport,
+          },
+        ]),
+      )
+      expect(disclosedPartialZero.costReceipts).toHaveLength(1)
+      expect(disclosedPartialZero.pairs[0]?.inferenceCostMicros).toBeNull()
+      expect(disclosedPartialZero.summary.completion).toBe('INCOMPLETE')
+
+      // 7. Standalone opaque invoice packet is never treated as numeric proof for qualification
+      const opaqueStandalone = Result.getOrThrow(
+        yield* runCohortCostScenario(fx1, arrivals1, directory, 'opaque-standalone', [
+          {
+            batchIndex: 0,
+            kind: 'INFERENCE',
+            costMicros: '0',
+            unresolvedCount: 0,
+            source: 'reviewed standalone per-batch invoice\n',
+          },
+          {
+            batchIndex: 0,
+            kind: 'SHARED_OPERATING',
+            costMicros: '0',
+            unresolvedCount: 0,
+            source: { invoiceId: 'inv-standalone', totalMicros: '0' },
+          },
+        ]),
+      )
+      expect(opaqueStandalone.pairs[0]?.inferenceCostMicros).toBe('0')
+      expect(opaqueStandalone.pairs[0]?.sharedOperatingCostMicros).toBe('0')
+      expect(opaqueStandalone.summary.completenessProblems).toContain(
+        `unreconciled-cost-source:${sessionDate}:INFERENCE`,
+      )
+      expect(opaqueStandalone.summary.completenessProblems).toContain(
+        `unreconciled-cost-source:${sessionDate}:SHARED_OPERATING`,
+      )
+      expect(opaqueStandalone.summary.completion).toBe('INCOMPLETE')
+      expect(opaqueStandalone.summary.means.jevNetBudgetReturnBps).toBeNull()
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 90_000)
