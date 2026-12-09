@@ -42,7 +42,7 @@ import { jevBehaviorHash } from '../jev/protocol'
 import { quantityScale } from '../quantity'
 import { BrokerMode, PolicySchema, StateSchema } from '../risk'
 import { strictParseOptions } from '../schemas'
-import { constructExecutionDecision } from '../shadow-decision'
+import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { ExecutionDecisionDocumentSchema } from '../shadow-decision-contract'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
@@ -1134,4 +1134,305 @@ describe('replay entry sizing control', () => {
     },
     30_000,
   )
+
+  test('observe shadow decisions reject replay entrySizingControl and 1-share floored noon entries emit valid NO_TRADE execution documents', async () => {
+    const atNoon = '2026-12-07T17:00:00.000Z'
+    const noonBase = await Effect.runPromise(makeSimulatedNativeJevEntryBase({ observedAt: atNoon, side: 'long' }))
+    const { accountId, native, decisionSnapshot, observation, decision, compiled } = noonBase
+    const broker = observation.payload.portfolio.brokerState
+    const cycle = {
+      ...makeInitialCycle(native.draft, observation.payload.observedAt),
+      state: CycleState.Active,
+    }
+    const observePolicy = Schema.decodeUnknownSync(PolicySchema)({
+      schemaVersion: 'bayn.execution-risk-policy.v4',
+      accountId,
+      brokerMode: BrokerMode.Execution,
+      allowedSymbols: native.protocol.candidateSymbols,
+      allowedOrderTypes: [OrderType.Limit],
+      allowedTimeInForce: [TimeInForce.Day, TimeInForce.ImmediateOrCancel],
+      maxOrderNotionalMicros: '100000000000',
+      maxSymbolExposureMicros: '100000000000',
+      maxGrossExposureMicros: '100000000000',
+      maxNetExposureMicros: '100000000000',
+      maxDailyTradedNotionalMicros: '200000000000',
+      maxDailyLossMicros: '1000000000',
+      maxDrawdownMicros: '1000000000',
+      maxIntentAgeMs: 120_000,
+      maxBrokerStateAgeMs: 120_000,
+      maxMarketDataAgeMs: 120_000,
+      maxAdverseSlippageBps: 100,
+      maxOpenOrders: 5,
+      decisionTtlMs: 120_000,
+    })
+    const market = compiled.executionMarketData
+    const priceMaterial = {
+      schemaVersion: intradaySnapshotReferencePricesSchemaVersion,
+      signalDate: decisionSnapshot.manifest.sessionDate,
+      observedAt: market.observedAt,
+      snapshotId: market.snapshotId,
+      snapshotContentHash: market.contentHash,
+      priceReference: 'verified-adverse-quote-boundary' as const,
+      priceMicros: compiled.priceMicros,
+      bidPriceMicros: compiled.bidPriceMicros,
+      askPriceMicros: compiled.askPriceMicros,
+    }
+    const observePlannerInput: QuoteBoundTargetPlannerInput = {
+      schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
+      strategyName: 'jev',
+      cycleId: cycle.identity.cycleId,
+      decisionHash: Result.getOrThrow(canonicalHashV1Result(decision)),
+      policyHash: Result.getOrThrow(canonicalHashV1Result(observePolicy)),
+      accountId,
+      signalDate: decisionSnapshot.manifest.sessionDate,
+      targetWeights: compiled.planningTargetWeights,
+      referencePrices: { ...priceMaterial, contentHash: Result.getOrThrow(canonicalHashV1Result(priceMaterial)) },
+      brokerState: broker,
+      precision: { ...native.protocol.executionModel.precision, quantityIncrementAtoms: '1' },
+      allocationCapitalMicros: broker.account.equityMicros,
+      executionTerms: {
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        priceReference: 'verified-adverse-quote-boundary',
+        snapshotId: market.snapshotId,
+        snapshotContentHash: market.contentHash,
+        maximumBuyQuantityAtoms: compiled.maximumBuyQuantityAtoms,
+        maximumSellQuantityAtoms: compiled.maximumSellQuantityAtoms,
+      },
+      entrySizingControl: frozenTwoSessionPilotControl,
+      maximumInputAgeMs: 120_000,
+      submissionCutoffAt: cycle.window.submissionCutoffAt,
+      observedAt: atNoon,
+    }
+    const observePlan = Result.getOrThrow(planTargets(observePlannerInput))
+    const observeSession = Result.getOrThrow(
+      bindCycleExecutionSession({
+        cycle,
+        executionSessionDate: decisionSnapshot.manifest.sessionDate,
+        planningBrokerState: { observedAt: broker.account.observedAt, contentHash: broker.reconciliation.observedHash },
+        calendar: decisionSnapshot.manifest.calendar,
+        executionModel: native.protocol.executionModel,
+      }),
+    )
+    const observeRiskInputs = observePlan.intentTargets.map((target) => {
+      const planned = observePlan.targets.find((item) => item.symbol === target.symbol)!
+      const pricing = Result.getOrThrow(
+        deriveExecutionIntentPricing({
+          ...target,
+          quantityAtoms: BigInt(target.quantityAtoms),
+          referencePriceMicros: BigInt(planned.referencePriceMicros),
+          limitSlippageBps: 0n,
+        }),
+      )
+      return {
+        symbol: target.symbol,
+        notionalLimitMicros: pricing.notionalLimitMicros.toString(),
+        limitPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
+        state: Schema.decodeUnknownSync(StateSchema)({
+          schemaVersion: 'bayn.paper-risk-state.v2',
+          brokerMode: BrokerMode.Execution,
+          ...broker,
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1',
+            generationHash: observation.payload.authorityGenerationHash,
+            maximum: Authority.Observe,
+            effective: Authority.Observe,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: atNoon,
+          },
+          authorityObservedAt: atNoon,
+          unknownMutationCount: 0,
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: broker.account.equityMicros,
+          peakEquityMicros: broker.account.equityMicros,
+          marketDataSymbol: target.symbol,
+          marketDataHash: market.contentHash,
+          executionMarketDataHash: market.contentHash,
+          referencePriceMicros: planned.referencePriceMicros,
+          expectedExecutionPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
+          marketDataObservedAt: market.observedAt,
+          entryQuote: compiled.entryQuotes[target.symbol],
+          executionSession: observeSession,
+          reservedBuyingPowerMicros: '0',
+          evaluatedAt: atNoon,
+        }),
+      }
+    })
+    const { entrySizingControl: _omitControl, ...observeWithoutControlInput } = observePlannerInput
+    const observeWithoutControlPlan = Result.getOrThrow(planTargets(observeWithoutControlInput))
+    const observeWithoutControlRiskInputs = observeWithoutControlPlan.intentTargets.map((target) => {
+      const planned = observeWithoutControlPlan.targets.find((item) => item.symbol === target.symbol)!
+      const pricing = Result.getOrThrow(
+        deriveExecutionIntentPricing({
+          ...target,
+          quantityAtoms: BigInt(target.quantityAtoms),
+          referencePriceMicros: BigInt(planned.referencePriceMicros),
+          limitSlippageBps: 0n,
+        }),
+      )
+      return {
+        symbol: target.symbol,
+        notionalLimitMicros: pricing.notionalLimitMicros.toString(),
+        limitPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
+        state: Schema.decodeUnknownSync(StateSchema)({
+          schemaVersion: 'bayn.paper-risk-state.v2',
+          brokerMode: BrokerMode.Execution,
+          ...broker,
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1',
+            generationHash: observation.payload.authorityGenerationHash,
+            maximum: Authority.Observe,
+            effective: Authority.Observe,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: atNoon,
+          },
+          authorityObservedAt: atNoon,
+          unknownMutationCount: 0,
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: broker.account.equityMicros,
+          peakEquityMicros: broker.account.equityMicros,
+          marketDataSymbol: target.symbol,
+          marketDataHash: market.contentHash,
+          executionMarketDataHash: market.contentHash,
+          referencePriceMicros: planned.referencePriceMicros,
+          expectedExecutionPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
+          marketDataObservedAt: market.observedAt,
+          entryQuote: compiled.entryQuotes[target.symbol],
+          executionSession: observeSession,
+          reservedBuyingPowerMicros: '0',
+          evaluatedAt: atNoon,
+        }),
+      }
+    })
+    const observeWithoutControl = await Effect.runPromise(
+      constructObserveShadowDecision({
+        cycle,
+        snapshot: {
+          snapshotId: decisionSnapshot.manifest.snapshotId,
+          contentHash: decisionSnapshot.manifest.contentHash,
+          finalizedAt: decisionSnapshot.manifest.observedAt,
+        },
+        compiledDecision: decision,
+        ...(compiled.decisionMarketData === undefined ? {} : { decisionMarketData: compiled.decisionMarketData }),
+        executionMarketData: market,
+        plannerInput: observeWithoutControlInput,
+        targetPlan: observeWithoutControlPlan,
+        policy: observePolicy,
+        riskInputs: observeWithoutControlRiskInputs,
+      }).pipe(Effect.result),
+    )
+    expect(Result.isSuccess(observeWithoutControl)).toBe(true)
+
+    const observeAttempt = await Effect.runPromise(
+      constructObserveShadowDecision({
+        cycle,
+        snapshot: {
+          snapshotId: decisionSnapshot.manifest.snapshotId,
+          contentHash: decisionSnapshot.manifest.contentHash,
+          finalizedAt: decisionSnapshot.manifest.observedAt,
+        },
+        compiledDecision: decision,
+        ...(compiled.decisionMarketData === undefined ? {} : { decisionMarketData: compiled.decisionMarketData }),
+        executionMarketData: market,
+        plannerInput: observePlannerInput,
+        targetPlan: observePlan,
+        policy: observePolicy,
+        riskInputs: observeRiskInputs,
+      }).pipe(Effect.result),
+    )
+    expect(Result.isFailure(observeAttempt)).toBe(true)
+
+    // A 1-share incumbent entry floored to 0 shares at noon produces a valid NO_TRADE ExecutionDecisionDocument.
+    const priceMicros = BigInt(compiled.priceMicros['AAPL']!)
+    const oneShareAllocationMicros = (priceMicros * 5n).toString() // 0.2 weight * 5 * price = 1 share
+    const execPolicy = Schema.decodeUnknownSync(PolicySchema)({
+      schemaVersion: 'bayn.execution-risk-policy.v4',
+      accountId,
+      brokerMode: BrokerMode.Execution,
+      allowedSymbols: native.protocol.candidateSymbols,
+      allowedOrderTypes: [OrderType.Limit],
+      allowedTimeInForce: [TimeInForce.Day, TimeInForce.ImmediateOrCancel],
+      maxOrderNotionalMicros: '100000000000',
+      maxSymbolExposureMicros: '100000000000',
+      maxGrossExposureMicros: '100000000000',
+      maxNetExposureMicros: '100000000000',
+      maxDailyTradedNotionalMicros: '200000000000',
+      maxDailyLossMicros: '1000000000',
+      maxDrawdownMicros: '1000000000',
+      maxIntentAgeMs: 120_000,
+      maxBrokerStateAgeMs: 120_000,
+      maxMarketDataAgeMs: 120_000,
+      maxAdverseSlippageBps: 100,
+      maxOpenOrders: 5,
+      decisionTtlMs: 120_000,
+    })
+    const oneShareIncumbentInput: QuoteBoundTargetPlannerInput = {
+      ...observeWithoutControlInput,
+      policyHash: Result.getOrThrow(canonicalHashV1Result(execPolicy)),
+      allocationCapitalMicros: oneShareAllocationMicros,
+    }
+    const oneSharePlannerInput: QuoteBoundTargetPlannerInput = {
+      ...oneShareIncumbentInput,
+      entrySizingControl: frozenTwoSessionPilotControl,
+    }
+    const oneShareIncumbentPlan = Result.getOrThrow(planTargets(oneShareIncumbentInput))
+    expect(oneShareIncumbentPlan.status).toBe(TargetPlanStatus.Planned)
+    expect(oneShareIncumbentPlan.intentTargets[0]?.quantityAtoms).toBe(quantityScale.toString())
+
+    const oneShareNoTradePlan = Result.getOrThrow(planTargets(oneSharePlannerInput))
+    expect(oneShareNoTradePlan).toMatchObject({
+      status: TargetPlanStatus.NoTrade,
+      reason: TargetPlanReason.TargetsSatisfied,
+      intentTargets: [],
+    })
+    const noTradeDocument = await Effect.runPromise(
+      constructExecutionDecision({
+        cycle,
+        snapshot: {
+          snapshotId: decisionSnapshot.manifest.snapshotId,
+          contentHash: decisionSnapshot.manifest.contentHash,
+          finalizedAt: decisionSnapshot.manifest.observedAt,
+        },
+        compiledDecision: decision,
+        ...(compiled.decisionMarketData === undefined ? {} : { decisionMarketData: compiled.decisionMarketData }),
+        ...(compiled.executionMarketDataRows === undefined
+          ? {}
+          : { executionMarketDataRows: compiled.executionMarketDataRows }),
+        executionMarketData: market,
+        plannerInput: oneSharePlannerInput,
+        targetPlan: oneShareNoTradePlan,
+        policy: execPolicy,
+        riskInputs: [],
+        entryLimitSlippageBps: 5,
+        authorityGenerationHash: observation.payload.authorityGenerationHash,
+        executionSession: observeSession,
+        riskContext: {
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1',
+            generationHash: observation.payload.authorityGenerationHash,
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: atNoon,
+          },
+          authorityObservedAt: atNoon,
+          unknownMutationCount: 0,
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: broker.account.equityMicros,
+          peakEquityMicros: broker.account.equityMicros,
+        },
+      }),
+    )
+    expect(Result.isSuccess(Schema.decodeUnknownResult(ExecutionDecisionDocumentSchema)(noTradeDocument))).toBe(true)
+    expect(noTradeDocument).toMatchObject({
+      dispatchable: true,
+      orderedIntentIds: [],
+      deltaRisk: [],
+      targetPlan: { status: TargetPlanStatus.NoTrade, reason: TargetPlanReason.TargetsSatisfied, intentTargets: [] },
+      plannerInput: { entrySizingControl: frozenTwoSessionPilotControl },
+    })
+  }, 30_000)
 })
