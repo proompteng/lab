@@ -372,10 +372,20 @@ export const derivePlannedTargetFacts = (
               incumbentDelta !== 0n
                 ? activeReplayEntrySizingScalePpm(facts.input.entrySizingControl, facts.input.observedAt)
                 : undefined
+            const freshAnchorSkipped =
+              facts.input.freshAnchorControl !== undefined &&
+              facts.input.freshAnchorEvaluation?.outcome === 'STALE_ANCHOR_SKIPPED' &&
+              facts.input.freshAnchorEvaluation.definingBar.symbol === symbol &&
+              !buyLiquidityBlocked &&
+              !sellLiquidityExceeded &&
+              facts.input.executionTerms.executionPurpose === undefined &&
+              currentQuantity === 0n &&
+              incumbentDelta !== 0n
             const lotIncrement =
               instrumentMarket(symbol) === MarketKind.Equity ? quantityScale : facts.quantityIncrement
-            const targetQuantity =
-              activeScalePpm === undefined
+            const targetQuantity = freshAnchorSkipped
+              ? currentQuantity
+              : activeScalePpm === undefined
                 ? incumbentTargetQuantity
                 : currentQuantity + scaleReplayEntryQuantityAtoms(incumbentDelta, lotIncrement, activeScalePpm)
             return Result.succeed([

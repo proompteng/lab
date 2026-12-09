@@ -88,6 +88,8 @@ import { ReconciliationClock } from '../reconciler'
 import { CapitalActivationReconciliationNotExact, operationalError, OperationalError } from '../errors'
 import { currentUtcInstant } from '../time'
 import type { ReplayEntrySizingControl } from '../target-planner/entry-sizing-control'
+import type { ReplayFreshAnchorControl } from '../target-planner/fresh-anchor-control'
+import { evaluateReplayFreshAnchorFromPostgres } from './fresh-anchor-witness'
 import { makeReplayAdmissionClock } from './admission-clock'
 import { ReplayBrokerFailure, type makeReplayBroker } from './broker'
 import { makeReplayDecisionLatency } from './decision-latency'
@@ -234,6 +236,7 @@ export interface ReplayExecutionRuntimeInput {
   readonly decisionTrigger?: 'polling' | 'streaming'
   readonly openingRisk?: { readonly riskPolicyHash: string; readonly peakEquityMicros: string }
   readonly entrySizingControl?: ReplayEntrySizingControl
+  readonly freshAnchorControl?: ReplayFreshAnchorControl
   readonly decisionLatencyStress: Parameters<typeof makeReplayDecisionLatency>[1]
   readonly currentUtcInstant: ExecutionProgramDependencies['currentUtcInstant']
   readonly config: ExecutionStoreRuntimeConfig
@@ -262,6 +265,10 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       input.clock.sourceManifestHash !== input.source.sourceManifestHash
     )
       return yield* new ReplayBrokerFailure({ message: 'Replay runtime requires its synthetic sandbox account' })
+    if (input.entrySizingControl !== undefined && input.freshAnchorControl !== undefined)
+      return yield* new ReplayBrokerFailure({
+        message: 'Replay runtime cannot combine entrySizingControl and freshAnchorControl',
+      })
     const sql = yield* PgClient.PgClient
     const fence = yield* WriterFence
     const admissionClock = yield* makeReplayAdmissionClock(input.clock)
@@ -418,6 +425,17 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       writerFence: fence,
       reconcileAfterSettlement: reconcileForActivation,
     })
+    const freshAnchorCandidate =
+      input.freshAnchorControl === undefined
+        ? undefined
+        : (() => {
+            const control = input.freshAnchorControl
+            return {
+              control,
+              evaluate: (request: Parameters<typeof evaluateReplayFreshAnchorFromPostgres>[2]) =>
+                evaluateReplayFreshAnchorFromPostgres(sql, control, request),
+            }
+          })()
     const startGeneration = (generationHash: string) =>
       Effect.gen(function* () {
         const generation = yield* store.authorityGeneration.readResearchAuthorityGeneration(generationHash)
@@ -455,6 +473,7 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
                       Effect.flatMap((commandIssuedAt) => recordAlphaBaselineUse({ ...use, commandIssuedAt })),
                     ),
               input.entrySizingControl,
+              freshAnchorCandidate,
             ),
           authority,
           riskPolicyHash: generation.riskPolicyHash,

@@ -244,7 +244,10 @@ reset the attempt history. These functions require verified audit and allocation
 protocol and tariff. Its distinct cost scope is bound to the registered `sizeOnlyEntrySizingControl` schedule.
 The schedule supplies one interior cutoff per regular session and affects only the size-only arm. Each run
 retains the common opening risk and causal market cut. The candidate uses its own registered build, protocol
-and cost scope.
+and cost scope, or optionally binds a research-only `candidateFreshAnchorControl` (`bayn.replay-fresh-anchor-control.v1`,
+pinned to definition SHA-256 `45e08ae2b321db71cb33af510b19bc4036a43da1ec4d3e4bbe6ba4fa94be9446`) on the exact
+incumbent Jev build, protocol and tariff with its own distinct cost scope, broker chronology, and causal
+`freshAnchorEvidence` verification.
 
 Seal a `bayn.jev-sizing-research-registration.v1` before the first native open. It binds the calendar, opening
 account/request/generation/risk policy and build, replay scenario, exact sizing schedule, policy definitions, tariffs, allocation

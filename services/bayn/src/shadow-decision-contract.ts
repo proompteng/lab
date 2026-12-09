@@ -120,6 +120,7 @@ import {
   TargetPlannerInputSchema,
   TargetPlanResultSchema,
   TargetPlanStatus,
+  extractJevEntryDefiningBar,
   planTargets,
   quoteBoundTargetPlannerInputSchemaVersion,
   type PlannedTargetQuantity,
@@ -1898,6 +1899,50 @@ const executionMaterialIssues = (
       path: ['plannerInput', 'entrySizingControl'],
       issue: 'replay entry sizing control may bind only simulated replay Jev entry decisions',
     })
+  }
+  if (
+    document.plannerInput?.freshAnchorControl !== undefined ||
+    document.plannerInput?.freshAnchorEvaluation !== undefined
+  ) {
+    if (
+      document.plannerInput.freshAnchorControl === undefined ||
+      document.plannerInput.entrySizingControl !== undefined ||
+      isClosePlan ||
+      document.bindings.strategyName !== 'jev' ||
+      strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7' ||
+      decisionMarketData?.schemaVersion !== 'bayn.execution-market-data-binding.v4' ||
+      executionMarketData?.schemaVersion !== 'bayn.execution-market-data-binding.v4' ||
+      document.bindings.accountId !== `replay-${executionMarketData.streaming.runId}`
+    ) {
+      issues.push({
+        path: ['plannerInput', 'freshAnchorControl'],
+        issue:
+          'replay fresh-anchor control may bind only simulated replay Jev entry decisions without entrySizingControl',
+      })
+    } else if (strategyDecision.selectedSymbols.length === 0) {
+      if (document.plannerInput.freshAnchorEvaluation !== undefined) {
+        issues.push({
+          path: ['plannerInput', 'freshAnchorEvaluation'],
+          issue: 'fresh-anchor evaluation must be absent when no symbol is selected',
+        })
+      }
+    } else {
+      const evaluation = document.plannerInput.freshAnchorEvaluation
+      const definingBar = extractJevEntryDefiningBar(strategyDecision)
+      if (
+        evaluation === undefined ||
+        Result.isFailure(definingBar) ||
+        evaluation.selectionAt !== strategyDecision.decidedAt ||
+        !canonicalJsonEqualV1(definingBar.success, evaluation.definingBar) ||
+        (evaluation.stopWitness !== null && evaluation.stopWitness.accountId !== document.bindings.accountId)
+      ) {
+        issues.push({
+          path: ['plannerInput', 'freshAnchorEvaluation'],
+          issue:
+            'fresh-anchor evaluation must bind the exact Jev entry selection time, defining invalidation bar and account',
+        })
+      }
+    }
   }
   if (document.bindings.strategyName === 'jev' && !isClosePlan)
     issues.push(...jevEntryEvidenceIssues(document, expectedJevProtocol))

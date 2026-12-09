@@ -899,13 +899,16 @@ const reduceObserveShadowDecision = (
   Result.flatMap(decodeShadowDecisionContext(inputValue), (context) =>
     context.input.plannerInput.entrySizingControl !== undefined
       ? Result.fail(error('binding', 'observe shadow decisions cannot bind a replay entry sizing control'))
-      : Result.flatMap(validateShadowPlanningBindings(context), () =>
-          Result.flatMap(prepareShadowRisk(context), (prepared) =>
-            Result.flatMap(reduceShadowRisk(prepared, Authority.Observe), (reduction) =>
-              assembleShadowDecisionDocument(context, reduction),
+      : context.input.plannerInput.freshAnchorControl !== undefined ||
+          context.input.plannerInput.freshAnchorEvaluation !== undefined
+        ? Result.fail(error('binding', 'observe shadow decisions cannot bind a replay fresh-anchor control'))
+        : Result.flatMap(validateShadowPlanningBindings(context), () =>
+            Result.flatMap(prepareShadowRisk(context), (prepared) =>
+              Result.flatMap(reduceShadowRisk(prepared, Authority.Observe), (reduction) =>
+                assembleShadowDecisionDocument(context, reduction),
+              ),
             ),
           ),
-        ),
   )
 
 export const constructObserveShadowDecision = (
