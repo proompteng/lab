@@ -107,7 +107,6 @@ export const baynResearchWriterPoolConfig = (
   const caSource =
     queryValuesCaseInsensitive(url, 'sslrootcert')[0]?.trim() ||
     env.BAYN_RESEARCH_WRITER_SSLROOTCERT?.trim() ||
-    env.PGSSLROOTCERT?.trim() ||
     undefined
   const ca = caSource ? loadPemCertificate(caSource) : undefined
 

@@ -1,9 +1,15 @@
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { beforeAll, expect, test } from 'bun:test'
 
 const root = join(import.meta.dir, '../../../../..')
 const memoryGateway = 'agents-memory-mcp-gateway'
+const researchWriterSecret = 'bayn-research-writer-db'
+const researchWriterCaMount = '/var/run/secrets/bayn-research-writer'
+const researchWriterCaPath = `${researchWriterCaMount}/ca.crt`
+const stagedSealedSecretSha256 = '3086cb5611c2926b91c39fd950b23a845360f7e2009fe3bf488aa1a1a32b23ac'
 const runUidLabel = 'agents.proompteng.ai/run-uid'
 const providerLabel = 'agents.proompteng.ai/provider'
 const nsLabel = 'kubernetes.io/metadata.name'
@@ -28,9 +34,17 @@ type PodSpec = {
 }
 type Manifest = {
   kind: string
-  metadata: { name: string; namespace?: string }
+  metadata: { name: string; namespace?: string; annotations?: Record<string, string> }
+  rules?: { resources?: string[]; resourceNames?: string[]; verbs?: string[] }[]
   spec?: {
-    template?: { spec: PodSpec }
+    encryptedData?: Record<string, string>
+    template?: {
+      metadata?: { name?: string; namespace?: string }
+      type?: string
+      data?: Record<string, string>
+      stringData?: Record<string, string>
+      spec?: PodSpec
+    }
     jobTemplate?: { spec?: { template?: { spec: PodSpec } } }
     podSelector?: Selector
     policyTypes?: string[]
@@ -83,7 +97,27 @@ beforeAll(() => {
   kubeRouter = render('kube-router')
 }, 30_000)
 
-test('wires bayn-research-writer-db and public CA only to agents-memory-mcp-gateway and blocks AgentRun admission', () => {
+test('wires encrypted-only bayn-research-writer-db and ca.crt projection only to agents-memory-mcp-gateway and blocks AgentRun admission', () => {
+  const sealedBytes = readFileSync(join(root, 'argocd/applications/agents/bayn-research-writer-db-sealedsecret.yaml'))
+  expect(createHash('sha256').update(sealedBytes).digest('hex')).toBe(stagedSealedSecretSha256)
+
+  const sealed = agents.find((doc) => doc.kind === 'SealedSecret' && doc.metadata.name === researchWriterSecret)
+  expect(sealed?.metadata).toEqual({
+    name: researchWriterSecret,
+    namespace: 'agents',
+    annotations: {
+      'argocd.argoproj.io/sync-wave': '-6',
+      'argocd.proompteng.ai/wait-for-sealed-secret': 'true',
+    },
+  })
+  expect(sealed?.spec?.template).toEqual({
+    metadata: { name: researchWriterSecret, namespace: 'agents' },
+    type: 'Opaque',
+  })
+  expect(Object.keys(sealed?.spec?.encryptedData ?? {}).sort()).toEqual(['ca.crt', 'fqdn-uri'])
+  expect(sealed?.spec?.template?.data).toBeUndefined()
+  expect(sealed?.spec?.template?.stringData).toBeUndefined()
+
   const gateway = agents.find((doc) => doc.kind === 'Deployment' && doc.metadata.name === memoryGateway)
   const pod = gateway?.spec?.template?.spec
   expect(pod?.containers).toHaveLength(1)
@@ -92,20 +126,21 @@ test('wires bayn-research-writer-db and public CA only to agents-memory-mcp-gate
 
   expect(env.BAYN_RESEARCH_WRITER_DATABASE_URL).toEqual({
     name: 'BAYN_RESEARCH_WRITER_DATABASE_URL',
-    valueFrom: { secretKeyRef: { name: 'bayn-research-writer-db', key: 'fqdn-uri' } },
+    valueFrom: { secretKeyRef: { name: researchWriterSecret, key: 'fqdn-uri' } },
   })
   expect(env.BAYN_RESEARCH_WRITER_SSLROOTCERT).toEqual({
     name: 'BAYN_RESEARCH_WRITER_SSLROOTCERT',
-    value: '/etc/agents/research-writer-ca/ca.crt',
+    value: researchWriterCaPath,
   })
+  expect(env.PGSSLROOTCERT).toBeUndefined()
   expect(container?.volumeMounts).toEqual([
-    { name: 'research-writer-ca', mountPath: '/etc/agents/research-writer-ca', readOnly: true },
+    { name: 'bayn-research-writer-ca', mountPath: researchWriterCaMount, readOnly: true },
   ])
   expect(pod?.volumes).toEqual([
     {
-      name: 'research-writer-ca',
+      name: 'bayn-research-writer-ca',
       secret: {
-        secretName: 'bayn-research-writer-ca',
+        secretName: researchWriterSecret,
         defaultMode: 292,
         items: [{ key: 'ca.crt', path: 'ca.crt' }],
       },
@@ -118,7 +153,7 @@ test('wires bayn-research-writer-db and public CA only to agents-memory-mcp-gate
       const containers =
         doc.kind === 'CronJob'
           ? (doc.spec?.jobTemplate?.spec?.template?.spec.containers ?? [])
-          : (doc.spec?.template?.spec.containers ?? [])
+          : (doc.spec?.template?.spec?.containers ?? [])
       return containers
         .filter((item) =>
           (item.env ?? []).some((e) =>
@@ -129,11 +164,34 @@ test('wires bayn-research-writer-db and public CA only to agents-memory-mcp-gate
     })
   expect(writerConsumers).toEqual([`${memoryGateway}/gateway`])
 
+  const writerVolumeConsumers = agents
+    .filter((doc) => ['Deployment', 'StatefulSet', 'Job', 'CronJob'].includes(doc.kind))
+    .flatMap((doc) => {
+      const volumes =
+        doc.kind === 'CronJob'
+          ? (doc.spec?.jobTemplate?.spec?.template?.spec.volumes ?? [])
+          : (doc.spec?.template?.spec?.volumes ?? [])
+      return volumes.filter((volume) => volume.secret?.secretName === researchWriterSecret).map(() => doc.metadata.name)
+    })
+  expect(writerVolumeConsumers).toEqual([memoryGateway])
+
+  // No workload RBAC or ESO resource may read bayn-db-ca (which includes private ca.key).
+  for (const doc of [...agents, ...bayn]) {
+    expect(doc.metadata.name).not.toContain('bayn-research-writer-ca')
+    if (doc.kind === 'Role' || doc.kind === 'ClusterRole') {
+      for (const rule of doc.rules ?? []) {
+        if ((rule.resources ?? []).includes('secrets')) {
+          expect(rule.resourceNames ?? []).not.toContain('bayn-db-ca')
+        }
+      }
+    }
+  }
+
   const controllers = agents.find((doc) => doc.kind === 'Deployment' && doc.metadata.name === 'agents-controllers')
-  const blockedEnv = controllers?.spec?.template?.spec.containers[0]?.env?.find(
+  const blockedEnv = controllers?.spec?.template?.spec?.containers[0]?.env?.find(
     (entry) => entry.name === 'AGENTS_CONTROLLER_BLOCKED_SECRETS',
   )?.value
-  expect(JSON.parse(blockedEnv ?? '[]')).toContain('bayn-research-writer-db')
+  expect(JSON.parse(blockedEnv ?? '[]')).toContain(researchWriterSecret)
 })
 
 test('enforces primary-only TCP 5432 access to bayn-db exclusively for exact agents-memory-mcp-gateway labels', () => {
@@ -234,11 +292,40 @@ test('enforces primary-only TCP 5432 access to bayn-db exclusively for exact age
     expect(allowed(srcNs, srcLabels, 'bayn', baynReplica, 5432)).toBe(false)
   }
 
-  // Reader domains stay on read-only standby; AgentRuns preserve gateway access.
-  expect(allowed('auto-ontology', { 'app.kubernetes.io/name': 'auto-ontology' }, 'bayn', baynReplica, 5432)).toBe(true)
-  expect(allowed('auto-ontology', { 'app.kubernetes.io/name': 'auto-ontology' }, 'bayn', baynPrimary, 5432)).toBe(false)
-  expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-daily-sleeves' }, 'bayn', baynReplica, 5432)).toBe(true)
-  expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-daily-sleeves' }, 'bayn', baynPrimary, 5432)).toBe(false)
+  // Primary failover simulation: swapping CNPG primary/replica labels between bayn-db-1 and bayn-db-2
+  // follows the active primary for the gateway and keeps reader domains on standby.
+  for (const [primaryPod, replicaPod] of [
+    ['bayn-db-1', 'bayn-db-2'],
+    ['bayn-db-2', 'bayn-db-1'],
+  ] as const) {
+    const activePrimary = {
+      'cnpg.io/cluster': 'bayn-db',
+      'cnpg.io/instanceName': primaryPod,
+      'cnpg.io/instanceRole': 'primary',
+    }
+    const activeReplica = {
+      'cnpg.io/cluster': 'bayn-db',
+      'cnpg.io/instanceName': replicaPod,
+      'cnpg.io/instanceRole': 'replica',
+    }
+    expect(allowed('agents', gatewayLabels, 'bayn', activePrimary, 5432)).toBe(true)
+    expect(allowed('agents', gatewayLabels, 'bayn', activeReplica, 5432)).toBe(false)
+    expect(allowed('auto-ontology', { 'app.kubernetes.io/name': 'auto-ontology' }, 'bayn', activeReplica, 5432)).toBe(
+      true,
+    )
+    expect(allowed('auto-ontology', { 'app.kubernetes.io/name': 'auto-ontology' }, 'bayn', activePrimary, 5432)).toBe(
+      false,
+    )
+    expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-daily-sleeves' }, 'bayn', activeReplica, 5432)).toBe(true)
+    expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn-daily-sleeves' }, 'bayn', activePrimary, 5432)).toBe(false)
+    expect(
+      allowed('agents', { [runUidLabel]: 'run-4', [providerLabel]: 'agy-ultra' }, 'bayn', activePrimary, 5432),
+    ).toBe(false)
+    expect(
+      allowed('agents', { [runUidLabel]: 'run-4', [providerLabel]: 'agy-ultra' }, 'bayn', activeReplica, 5432),
+    ).toBe(false)
+  }
+
   expect(allowed('bayn', { 'app.kubernetes.io/name': 'bayn' }, 'bayn', baynPrimary, 5432)).toBe(true)
   expect(
     allowed('agents', { [runUidLabel]: 'run-4', [providerLabel]: 'agy-ultra' }, 'agents', gatewayLabels, 8080),

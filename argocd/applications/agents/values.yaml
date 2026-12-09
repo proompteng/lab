@@ -47,9 +47,6 @@ memoryMcpGateway:
   researchWriterSecretRef:
     name: bayn-research-writer-db
     key: fqdn-uri
-  researchWriterCaSecretRef:
-    name: bayn-research-writer-ca
-    key: ca.crt
   egress:
     - to:
         - podSelector:

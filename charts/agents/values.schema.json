@@ -458,15 +458,6 @@
           "required": ["name", "key"],
           "additionalProperties": false
         },
-        "researchWriterCaSecretRef": {
-          "type": ["object", "null"],
-          "properties": {
-            "name": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" },
-            "key": { "type": "string", "pattern": "^[-._a-zA-Z0-9]+$" }
-          },
-          "required": ["name", "key"],
-          "additionalProperties": false
-        },
         "egress": { "type": "array", "items": { "type": "object" } },
         "runnerEgress": { "type": "array", "items": { "type": "object" } },
         "resources": { "type": "object" }

@@ -16,6 +16,7 @@ import { Pool } from 'pg'
 import { expect, it, vi } from 'vitest'
 
 import { memoryIdentityFixture } from './__tests__/identity'
+import { resolveAgentsDatabaseConfig } from '../server/storage-config'
 import { baynResearchWriterDatabaseUrl, baynResearchWriterPoolConfig, MEMORY_ACCESS_ANNOTATION } from './config'
 import { createResearchExperimentUpsert, type ResearchExperimentUpsert } from './research-experiments'
 import { createMemoryMcpHandler, maxMemoryMcpRequestBytes } from './server'
@@ -126,6 +127,8 @@ it('accepts only the dedicated writer identity and verify-full TLS in the option
   expect(baynResearchWriterDatabaseUrl(url)?.href).toBe(url)
   const fqdnUri = 'postgresql://bayn_research_writer:secret@bayn-db-rw.bayn.svc.cluster.local:5432/bayn'
   expect(baynResearchWriterDatabaseUrl(fqdnUri)?.href).toBe(fqdnUri)
+  const stagedFqdnUri = `${fqdnUri}?sslmode=verify-full&sslrootcert=/var/run/secrets/bayn-research-writer/ca.crt`
+  expect(baynResearchWriterDatabaseUrl(stagedFqdnUri)?.href).toBe(stagedFqdnUri)
   for (const invalid of [
     url.replace('bayn_research_writer', 'bayn_app'),
     url.replace('bayn_research_writer', 'bayn_audit_ro'),
@@ -192,11 +195,25 @@ it('builds explicit verify-full TLS pool config without connectionString clobber
       ca: samplePem,
     })
 
-    // Query sslrootcert takes precedence over BAYN_RESEARCH_WRITER_SSLROOTCERT.
-    const urlCaConfig = baynResearchWriterPoolConfig(`${fqdnUrl}&sslrootcert=${encodeURIComponent(altCaPath)}`, {
-      BAYN_RESEARCH_WRITER_SSLROOTCERT: caPath,
-    })
-    expect(urlCaConfig?.ssl).toMatchObject({ rejectUnauthorized: true, minVersion: 'TLSv1.3', ca: altPem })
+    // Exact staged DSN forms: literal and percent-encoded sslrootcert query parameter (plus optional target_session_attrs).
+    for (const stagedDsn of [
+      `${fqdnUrl}&sslrootcert=${caPath}`,
+      `${fqdnUrl}&sslrootcert=${encodeURIComponent(caPath)}`,
+      `${fqdnUrl}&sslrootcert=${caPath}&target_session_attrs=read-write`,
+    ]) {
+      const stagedConfig = baynResearchWriterPoolConfig(stagedDsn, {
+        BAYN_RESEARCH_WRITER_SSLROOTCERT: altCaPath,
+        PGSSLROOTCERT: altCaPath,
+      })
+      expect(stagedConfig?.host).toBe('bayn-db-rw.bayn.svc.cluster.local')
+      expect(stagedConfig?.ssl).toEqual({ rejectUnauthorized: true, minVersion: 'TLSv1.3', ca: samplePem })
+    }
+
+    // Preserve strict per-pool trust: PGSSLROOTCERT belongs to agents-db-next and never leaks into the Bayn writer pool.
+    const isolatedEnv = { PGSSLROOTCERT: join(dir, 'agents-db-only-missing.crt') }
+    expect(resolveAgentsDatabaseConfig(isolatedEnv).caCertPath).toBe(isolatedEnv.PGSSLROOTCERT)
+    const isolatedWriter = baynResearchWriterPoolConfig(fqdnUrl, isolatedEnv)
+    expect(isolatedWriter?.ssl).toEqual({ rejectUnauthorized: true, minVersion: 'TLSv1.3' })
 
     // Omitting sslmode (standard CNPG fqdn-uri) still enforces verify-full with the mounted CA.
     const bareFqdn = 'postgresql://bayn_research_writer:pw@bayn-db-rw.bayn.svc.cluster.local:5432/bayn'
@@ -337,14 +354,24 @@ it('enforces real pg Pool TLS 1.3 verify-full certificate and hostname/IP verifi
     const goodCaPath = join(dir, 'good-ca.crt')
     const otherCaPath = join(dir, 'other-ca.crt')
 
-    // 1. Positive: valid CA + matching DNS SAN (localhost) AND matching IP SAN (127.0.0.1), with ?sslmode=verify-full.
+    // 1. Positive: valid CA + matching DNS SAN (localhost) AND matching IP SAN (127.0.0.1), via both DSN sslrootcert and env.
     const goodServer = await startPgTlsResponder({ key: goodKey, cert: goodCert })
     try {
-      for (const target of [
-        `postgresql://bayn_research_writer:pw@localhost:${goodServer.port}/bayn?sslmode=verify-full`,
-        `postgresql://bayn_research_writer:pw@127.0.0.1:${goodServer.port}/bayn`,
-      ]) {
-        const pool = new Pool(baynResearchWriterPoolConfig(target, { BAYN_RESEARCH_WRITER_SSLROOTCERT: goodCaPath }))
+      for (const [target, env] of [
+        [
+          `postgresql://bayn_research_writer:pw@localhost:${goodServer.port}/bayn?sslmode=verify-full&sslrootcert=${goodCaPath}`,
+          { PGSSLROOTCERT: otherCaPath },
+        ],
+        [
+          `postgresql://bayn_research_writer:pw@localhost:${goodServer.port}/bayn?sslmode=verify-full`,
+          { BAYN_RESEARCH_WRITER_SSLROOTCERT: goodCaPath, PGSSLROOTCERT: otherCaPath },
+        ],
+        [
+          `postgresql://bayn_research_writer:pw@127.0.0.1:${goodServer.port}/bayn`,
+          { BAYN_RESEARCH_WRITER_SSLROOTCERT: goodCaPath },
+        ],
+      ] as const) {
+        const pool = new Pool(baynResearchWriterPoolConfig(target, env))
         try {
           const client = await pool.connect()
           client.release()
@@ -352,7 +379,7 @@ it('enforces real pg Pool TLS 1.3 verify-full certificate and hostname/IP verifi
           await pool.end()
         }
       }
-      expect(goodServer.handshakes()).toBe(2)
+      expect(goodServer.handshakes()).toBe(3)
 
       // 2. Negative: untrusted CA rejected.
       const wrongCaPool = new Pool(

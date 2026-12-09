@@ -209,7 +209,7 @@ annotations:
           verify: {targetRef: {kind: AgentRun, name: codex-run-sample}}
   artifacthub.io/changes: |
     - kind: added
-      description: "Support mounting a dedicated public CA Secret on the memory MCP gateway for verified research writer TLS and automatically block the research writer Secret from AgentRun admission."
+      description: "Project only ca.crt from memoryMcpGateway.researchWriterSecretRef onto /var/run/secrets/bayn-research-writer/ca.crt for verified research writer TLS and automatically block the research writer Secret from AgentRun admission."
     - kind: added
       description: "Allow dedicated namespaces to opt out of active AgentRun concurrency ceilings."
     - kind: added

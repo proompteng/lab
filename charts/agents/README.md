@@ -24,10 +24,11 @@ egress to the memory gateway and DNS unless you add
 for AgentRun Pods, because NetworkPolicies are additive. See the [compounding memory runbook](../../docs/agents/compounding-memory.md).
 
 To enable experiment registration, set `memoryMcpGateway.researchWriterSecretRef.name` and `.key` to the approved
-writer URL Secret in the gateway namespace and `memoryMcpGateway.researchWriterCaSecretRef.name` and `.key` to its
-public PostgreSQL CA certificate Secret. The chart sends those Secret references only to the gateway container and adds
-the writer Secret to the controller's blocked-secret admission list. Leave the settings unset until the writer login,
-function grant, public CA publication, and gateway-only primary database egress are in place.
+writer Secret in the gateway namespace (`fqdn-uri` for the DSN plus public `ca.crt`). The chart sends the URL and
+projects only `ca.crt` read-only onto `/var/run/secrets/bayn-research-writer/ca.crt` (with
+`BAYN_RESEARCH_WRITER_SSLROOTCERT`) on the gateway container only, preserving separate per-pool TLS trust, and adds the
+writer Secret to the controller's blocked-secret admission list. Leave the setting unset until the writer login,
+function grant, sealed gateway Secret, and gateway-only primary database egress are in place.
 
 ## AgentRun concurrency
 

@@ -133,13 +133,8 @@ spec:
                 secretKeyRef:
                   name: {{ .name | quote }}
                   key: {{ .key | quote }}
-            {{- end }}
-            {{- with $config.researchWriterCaSecretRef }}
-            {{- if or (eq .key ".") (eq .key "..") }}
-            {{- fail "memoryMcpGateway.researchWriterCaSecretRef.key must be a valid file name" }}
-            {{- end }}
             - name: BAYN_RESEARCH_WRITER_SSLROOTCERT
-              value: {{ printf "/etc/agents/research-writer-ca/%s" .key | quote }}
+              value: "/var/run/secrets/bayn-research-writer/ca.crt"
             {{- end }}
             {{- $embeddingSecretNames := dict }}
             {{- range .Values.env.secrets }}
@@ -173,21 +168,21 @@ spec:
             httpGet:
               path: /healthz
               port: http
-          {{- with $config.researchWriterCaSecretRef }}
+          {{- with $config.researchWriterSecretRef }}
           volumeMounts:
-            - name: research-writer-ca
-              mountPath: /etc/agents/research-writer-ca
+            - name: bayn-research-writer-ca
+              mountPath: /var/run/secrets/bayn-research-writer
               readOnly: true
           {{- end }}
-      {{- with $config.researchWriterCaSecretRef }}
+      {{- with $config.researchWriterSecretRef }}
       volumes:
-        - name: research-writer-ca
+        - name: bayn-research-writer-ca
           secret:
             secretName: {{ .name | quote }}
             defaultMode: 292
             items:
-              - key: {{ .key | quote }}
-                path: {{ .key | quote }}
+              - key: ca.crt
+                path: ca.crt
       {{- end }}
 ---
 apiVersion: v1

@@ -11,7 +11,8 @@ RUN_LABEL = "agents.proompteng.ai/run-uid"
 RESEARCH_WRITER_URL = "BAYN_RESEARCH_WRITER_DATABASE_URL"
 RESEARCH_WRITER_CA = "BAYN_RESEARCH_WRITER_SSLROOTCERT"
 RESEARCH_WRITER_SECRET = "bayn-research-writer-db"
-RESEARCH_WRITER_CA_SECRET = "bayn-research-writer-ca"
+RESEARCH_WRITER_CA_MOUNT = "/var/run/secrets/bayn-research-writer"
+RESEARCH_WRITER_CA_PATH = f"{RESEARCH_WRITER_CA_MOUNT}/ca.crt"
 MEMORY_NAMESPACES = ["agents", "synthesis"]
 NS_LABEL = "kubernetes.io/metadata.name"
 
@@ -139,20 +140,37 @@ class MemoryMcpRenderTest(unittest.TestCase):
             container["command"], ["bun", "run", "src/memory-mcp/index.ts"]
         )
         env = {item["name"]: item for item in container["env"]}
+        sealed_writer = docs["SealedSecret", "agents", RESEARCH_WRITER_SECRET]
+        self.assertEqual(
+            sealed_writer["metadata"]["annotations"],
+            {
+                "argocd.argoproj.io/sync-wave": "-6",
+                "argocd.proompteng.ai/wait-for-sealed-secret": "true",
+            },
+        )
+        self.assertEqual(sealed_writer["spec"]["template"]["type"], "Opaque")
+        self.assertEqual(
+            sealed_writer["spec"]["template"]["metadata"],
+            {"name": RESEARCH_WRITER_SECRET, "namespace": "agents"},
+        )
+        self.assertEqual(
+            sorted(sealed_writer["spec"]["encryptedData"].keys()),
+            ["ca.crt", "fqdn-uri"],
+        )
+        self.assertNotIn("data", sealed_writer["spec"]["template"])
+        self.assertNotIn("stringData", sealed_writer["spec"]["template"])
         self.assertEqual(
             env[RESEARCH_WRITER_URL]["valueFrom"]["secretKeyRef"],
             {"name": RESEARCH_WRITER_SECRET, "key": "fqdn-uri"},
         )
-        self.assertEqual(
-            env[RESEARCH_WRITER_CA]["value"],
-            "/etc/agents/research-writer-ca/ca.crt",
-        )
+        self.assertEqual(env[RESEARCH_WRITER_CA]["value"], RESEARCH_WRITER_CA_PATH)
+        self.assertNotIn("PGSSLROOTCERT", env)
         self.assertEqual(
             container.get("volumeMounts"),
             [
                 {
-                    "name": "research-writer-ca",
-                    "mountPath": "/etc/agents/research-writer-ca",
+                    "name": "bayn-research-writer-ca",
+                    "mountPath": RESEARCH_WRITER_CA_MOUNT,
                     "readOnly": True,
                 }
             ],
@@ -161,9 +179,9 @@ class MemoryMcpRenderTest(unittest.TestCase):
             deploy.get("volumes"),
             [
                 {
-                    "name": "research-writer-ca",
+                    "name": "bayn-research-writer-ca",
                     "secret": {
-                        "secretName": RESEARCH_WRITER_CA_SECRET,
+                        "secretName": RESEARCH_WRITER_SECRET,
                         "defaultMode": 292,
                         "items": [{"key": "ca.crt", "path": "ca.crt"}],
                     },
@@ -185,6 +203,18 @@ class MemoryMcpRenderTest(unittest.TestCase):
             )
         ]
         self.assertEqual(writer_url_consumers, [(GATEWAY, "gateway")])
+        writer_secret_volume_consumers = [
+            doc["metadata"]["name"]
+            for doc in docs.values()
+            if doc["kind"] in ("Deployment", "StatefulSet", "Job", "CronJob")
+            for volume in (
+                doc["spec"]["jobTemplate"]["spec"]["template"]["spec"].get("volumes", [])
+                if doc["kind"] == "CronJob"
+                else doc["spec"]["template"]["spec"].get("volumes", [])
+            )
+            if volume.get("secret", {}).get("secretName") == RESEARCH_WRITER_SECRET
+        ]
+        self.assertEqual(writer_secret_volume_consumers, [GATEWAY])
         self.assertEqual(
             env["DATABASE_URL"]["valueFrom"]["secretKeyRef"],
             {"name": "agents-db-app", "key": "uri"},
@@ -423,10 +453,6 @@ class MemoryMcpRenderTest(unittest.TestCase):
                 "memoryMcpGateway.researchWriterSecretRef.name=research-writer",
                 "--set",
                 "memoryMcpGateway.researchWriterSecretRef.key=fqdn-uri",
-                "--set",
-                "memoryMcpGateway.researchWriterCaSecretRef.name=research-writer-ca",
-                "--set",
-                "memoryMcpGateway.researchWriterCaSecretRef.key=ca.crt",
             ],
             text=True,
         )
@@ -460,9 +486,37 @@ class MemoryMcpRenderTest(unittest.TestCase):
                     "gateway",
                     {
                         "name": RESEARCH_WRITER_CA,
-                        "value": "/etc/agents/research-writer-ca/ca.crt",
+                        "value": RESEARCH_WRITER_CA_PATH,
                     },
                 ),
+            ],
+        )
+        rendered_gateway = next(
+            doc
+            for doc in rendered_docs
+            if doc["kind"] == "Deployment" and doc["metadata"]["name"] == GATEWAY
+        )
+        self.assertEqual(
+            rendered_gateway["spec"]["template"]["spec"]["containers"][0].get("volumeMounts"),
+            [
+                {
+                    "name": "bayn-research-writer-ca",
+                    "mountPath": RESEARCH_WRITER_CA_MOUNT,
+                    "readOnly": True,
+                }
+            ],
+        )
+        self.assertEqual(
+            rendered_gateway["spec"]["template"]["spec"].get("volumes"),
+            [
+                {
+                    "name": "bayn-research-writer-ca",
+                    "secret": {
+                        "secretName": "research-writer",
+                        "defaultMode": 292,
+                        "items": [{"key": "ca.crt", "path": "ca.crt"}],
+                    },
+                }
             ],
         )
         for deploy_name in ("agents", "agents-controllers"):
@@ -481,30 +535,9 @@ class MemoryMcpRenderTest(unittest.TestCase):
                 "research-writer", json.loads(env["AGENTS_CONTROLLER_BLOCKED_SECRETS"])
             )
 
-        bad_key = subprocess.run(
-            [
-                "helm",
-                "template",
-                "agents",
-                str(ROOT / "charts/agents"),
-                "--namespace",
-                "agents",
-                "--set",
-                "memoryMcpGateway.enabled=true",
-                "--set",
-                "memoryMcpGateway.researchWriterCaSecretRef.name=research-writer-ca",
-                "--set",
-                "memoryMcpGateway.researchWriterCaSecretRef.key=..",
-            ],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        self.assertNotEqual(bad_key.returncode, 0)
-        self.assertIn("must be a valid file name", bad_key.stderr)
-
     def test_rendered_networkpolicies_isolate_bayn_primary_writer(self):
         policies = []
+        all_docs = []
         for app, extra in (
             ("argocd/applications/agents", ["--enable-helm"]),
             ("argocd/applications/bayn", []),
@@ -515,8 +548,18 @@ class MemoryMcpRenderTest(unittest.TestCase):
                 text=True,
             )
             for doc in yaml.safe_load_all(rendered):
-                if doc and doc.get("kind") == "NetworkPolicy":
-                    policies.append(doc)
+                if doc:
+                    all_docs.append(doc)
+                    if doc.get("kind") == "NetworkPolicy":
+                        policies.append(doc)
+
+        # Ensure no workload RBAC or ESO resource reads bayn-db-ca (which contains private ca.key).
+        for doc in all_docs:
+            self.assertNotIn("bayn-research-writer-ca", doc["metadata"].get("name", ""))
+            if doc.get("kind") in ("Role", "ClusterRole"):
+                for rule in doc.get("rules") or []:
+                    if "secrets" in (rule.get("resources") or []):
+                        self.assertNotIn("bayn-db-ca", rule.get("resourceNames") or [])
 
         bayn_primary = {"cnpg.io/cluster": "bayn-db", "cnpg.io/instanceRole": "primary"}
         bayn_replica = {"cnpg.io/cluster": "bayn-db", "cnpg.io/instanceRole": "replica"}
@@ -602,27 +645,69 @@ class MemoryMcpRenderTest(unittest.TestCase):
                 f"{src_ns}/{src_labels} must not reach bayn-db replica",
             )
 
-        # Reader domains stay on read-only standby; AgentRuns keep gateway access.
-        self.assertTrue(
-            _connection_allowed(
-                policies, "auto-ontology", {"app.kubernetes.io/name": "auto-ontology"}, "bayn", bayn_replica, 5432
+        # Primary failover simulation: swapping CNPG primary/replica labels between instances dynamically
+        # follows the new primary for the gateway and keeps reader domains on the standby instance.
+        for primary_pod, replica_pod in (
+            ("bayn-db-1", "bayn-db-2"),
+            ("bayn-db-2", "bayn-db-1"),
+        ):
+            active_primary = {
+                "cnpg.io/cluster": "bayn-db",
+                "cnpg.io/instanceName": primary_pod,
+                "cnpg.io/instanceRole": "primary",
+            }
+            active_replica = {
+                "cnpg.io/cluster": "bayn-db",
+                "cnpg.io/instanceName": replica_pod,
+                "cnpg.io/instanceRole": "replica",
+            }
+            self.assertTrue(
+                _connection_allowed(policies, "agents", gateway_labels, "bayn", active_primary, 5432)
             )
-        )
-        self.assertFalse(
-            _connection_allowed(
-                policies, "auto-ontology", {"app.kubernetes.io/name": "auto-ontology"}, "bayn", bayn_primary, 5432
+            self.assertFalse(
+                _connection_allowed(policies, "agents", gateway_labels, "bayn", active_replica, 5432)
             )
-        )
-        self.assertTrue(
-            _connection_allowed(
-                policies, "bayn", {"app.kubernetes.io/name": "bayn-daily-sleeves"}, "bayn", bayn_replica, 5432
+            self.assertTrue(
+                _connection_allowed(
+                    policies, "auto-ontology", {"app.kubernetes.io/name": "auto-ontology"}, "bayn", active_replica, 5432
+                )
             )
-        )
-        self.assertFalse(
-            _connection_allowed(
-                policies, "bayn", {"app.kubernetes.io/name": "bayn-daily-sleeves"}, "bayn", bayn_primary, 5432
+            self.assertFalse(
+                _connection_allowed(
+                    policies, "auto-ontology", {"app.kubernetes.io/name": "auto-ontology"}, "bayn", active_primary, 5432
+                )
             )
-        )
+            self.assertTrue(
+                _connection_allowed(
+                    policies, "bayn", {"app.kubernetes.io/name": "bayn-daily-sleeves"}, "bayn", active_replica, 5432
+                )
+            )
+            self.assertFalse(
+                _connection_allowed(
+                    policies, "bayn", {"app.kubernetes.io/name": "bayn-daily-sleeves"}, "bayn", active_primary, 5432
+                )
+            )
+            self.assertFalse(
+                _connection_allowed(
+                    policies,
+                    "agents",
+                    {RUN_LABEL: "uid-4", "agents.proompteng.ai/provider": "agy-ultra"},
+                    "bayn",
+                    active_primary,
+                    5432,
+                )
+            )
+            self.assertFalse(
+                _connection_allowed(
+                    policies,
+                    "agents",
+                    {RUN_LABEL: "uid-4", "agents.proompteng.ai/provider": "agy-ultra"},
+                    "bayn",
+                    active_replica,
+                    5432,
+                )
+            )
+
         self.assertTrue(
             _connection_allowed(
                 policies, "bayn", {"app.kubernetes.io/name": "bayn"}, "bayn", bayn_primary, 5432

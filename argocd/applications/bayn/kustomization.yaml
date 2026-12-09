@@ -43,7 +43,6 @@ resources:
   - research-networkpolicy.yaml
   - auto-ontology-networkpolicy.yaml
   - research-writer-networkpolicy.yaml
-  - research-writer-public-ca.yaml
 configMapGenerator:
   - name: bayn-telemetry
     files:
