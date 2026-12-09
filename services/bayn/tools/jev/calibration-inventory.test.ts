@@ -231,7 +231,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
     decision_hash: doc.bindings.strategyDecisionHash,
     policy_hash: doc.bindings.policyHash,
     authority_generation_hash: doc.bindings.authorityGenerationHash,
-    intent_created_at: new Date(doc.createdAt),
+    intent_created_at: doc.createdAt,
     cycle_qualification_run_id: doc.bindings.qualificationRunId,
     cycle_strategy_protocol_hash: v44ProtocolHash,
     cycle_decision_hash: doc.contentHash,
@@ -244,7 +244,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
     generation_parameter_hash: v44ParameterHash,
     generation_behavior_hash: jevBehaviorHash,
     generation_parameter_schema_version: defaultJevProtocolDocument.schemaVersion,
-    generation_activated_at: new Date('2026-09-04T13:30:00.000Z'),
+    generation_activated_at: '2026-09-04T13:30:00.000Z',
     generation_retired_at: null,
   }
 
@@ -324,7 +324,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
         cycle_id: doc.bindings.cycleId,
         decision_hash: doc.contentHash,
         document_json: JSON.stringify(doc),
-        created_at: new Date(doc.createdAt),
+        created_at: doc.createdAt,
       },
     ],
     closureRows: [],
@@ -360,7 +360,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
         cycle_id: doc.bindings.cycleId,
         decision_hash: doc.contentHash,
         document_json: JSON.stringify(tamperedDoc),
-        created_at: new Date(doc.createdAt),
+        created_at: doc.createdAt,
       },
     ],
     closureRows: [],
@@ -404,7 +404,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
         cycle_id: doc.bindings.cycleId,
         decision_hash: doc.contentHash,
         document_json: JSON.stringify(doc),
-        created_at: new Date(doc.createdAt),
+        created_at: doc.createdAt,
       },
     ],
     closureRows: [],
@@ -435,7 +435,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
     lineageRows: [
       {
         ...lineageRow,
-        generation_retired_at: new Date('2026-09-04T14:00:00.000Z'),
+        generation_retired_at: '2026-09-04T14:00:00.000Z',
       },
     ],
     decisionRows: [
@@ -443,7 +443,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
         cycle_id: doc.bindings.cycleId,
         decision_hash: doc.contentHash,
         document_json: JSON.stringify(doc),
-        created_at: new Date(doc.createdAt),
+        created_at: doc.createdAt,
       },
     ],
     closureRows: [],
@@ -471,7 +471,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
     lineageRows: [
       {
         ...lineageRow,
-        generation_retired_at: new Date('2026-09-04T20:00:00.000Z'),
+        generation_retired_at: '2026-09-04T20:00:00.000Z',
       },
     ],
     decisionRows: [
@@ -479,7 +479,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
         cycle_id: doc.bindings.cycleId,
         decision_hash: doc.contentHash,
         document_json: JSON.stringify(doc),
-        created_at: new Date(doc.createdAt),
+        created_at: doc.createdAt,
       },
     ],
     closureRows: [],
@@ -488,10 +488,100 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
   expect(validBeforeRetirement.entries[0]?.exactV44Proof).toBe(true)
   expect(validBeforeRetirement.entries[0]?.nativeOutcome).toBe(CalibrationNativeOutcome.NativeTarget)
 
-  // Canonical nanosecond decision clock after fill flips openingPrecedesFills, recomputes stageCounts,
-  // and withholds unverified NATIVE_TARGET + realizedPnlMicros + direct fees.
+  // Sub-millisecond retirement boundaries preserve PostgreSQL microsecond precision (2D positive & negative controls).
   const firstEntry = sqlWitness.entries[0]
   if (firstEntry === undefined) throw new Error('Expected one SQL witness entry')
+  const validSubMsBeforeRetirement = verifyCalibrationInventoryDecisions({
+    sqlInventory: makeSqlWitnessInventoryFixture({
+      ...sqlWitness,
+      entries: [{ ...firstEntry, firstParentFillAt: '2026-09-04T15:06:00.123100000Z' }],
+    }),
+    scope: { accountId, sessionDate },
+    lineageRows: [{ ...lineageRow, generation_retired_at: '2026-09-04T15:06:00.123456Z' }],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(doc),
+        created_at: doc.createdAt,
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(validSubMsBeforeRetirement.entries[0]).toMatchObject({
+    exactV44Proof: true,
+    v44ProofFailureReasons: [],
+    nativeOutcome: CalibrationNativeOutcome.NativeTarget,
+    realizedPnlMicros: '4200000',
+  })
+  expect(validSubMsBeforeRetirement.stageCounts.calibrationReadyNativeTargetEntries).toBe(1)
+
+  const rejectedSubMsAtRetirement = verifyCalibrationInventoryDecisions({
+    sqlInventory: makeSqlWitnessInventoryFixture({
+      ...sqlWitness,
+      entries: [{ ...firstEntry, firstParentFillAt: '2026-09-04T15:06:00.123456000Z' }],
+    }),
+    scope: { accountId, sessionDate },
+    lineageRows: [{ ...lineageRow, generation_retired_at: '2026-09-04T15:06:00.123456Z' }],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(doc),
+        created_at: doc.createdAt,
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(rejectedSubMsAtRetirement.entries[0]?.exactV44Proof).toBe(false)
+  expect(rejectedSubMsAtRetirement.entries[0]?.v44ProofFailureReasons).toContain(
+    CalibrationV44FailureReason.GenerationWindowMismatch,
+  )
+
+  const rejectedSubMsBeforeActivation = verifyCalibrationInventoryDecisions({
+    sqlInventory: sqlWitness,
+    scope: { accountId, sessionDate },
+    lineageRows: [{ ...lineageRow, generation_activated_at: `${doc.createdAt.slice(0, 23)}456Z` }],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(doc),
+        created_at: doc.createdAt,
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(rejectedSubMsBeforeActivation.entries[0]?.exactV44Proof).toBe(false)
+  expect(rejectedSubMsBeforeActivation.entries[0]?.v44ProofFailureReasons).toContain(
+    CalibrationV44FailureReason.GenerationWindowMismatch,
+  )
+
+  const rejectedSubMsDecisionClockSkew = verifyCalibrationInventoryDecisions({
+    sqlInventory: sqlWitness,
+    scope: { accountId, sessionDate },
+    lineageRows: [lineageRow],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(doc),
+        created_at: `${doc.createdAt.slice(0, 23)}456Z`,
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(rejectedSubMsDecisionClockSkew.entries[0]?.exactV44Proof).toBe(false)
+  expect(rejectedSubMsDecisionClockSkew.entries[0]?.v44ProofFailureReasons).toContain(
+    CalibrationV44FailureReason.ShadowDecisionEnvelopeMismatch,
+  )
+
+  // Canonical nanosecond decision clock after fill flips openingPrecedesFills, recomputes stageCounts,
+  // and withholds unverified NATIVE_TARGET + realizedPnlMicros + direct fees.
   const earlierFillNs = new Date(Date.parse(doc.createdAt) - 1).toISOString().replace('Z', '999999Z')
   const clockAfterFillWitness = makeSqlWitnessInventoryFixture({
     ...sqlWitness,
@@ -514,7 +604,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
         cycle_id: doc.bindings.cycleId,
         decision_hash: doc.contentHash,
         document_json: JSON.stringify(doc),
-        created_at: new Date(doc.createdAt),
+        created_at: doc.createdAt,
       },
     ],
     closureRows: [],
@@ -560,14 +650,14 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
         cycle_id: doc.bindings.cycleId,
         decision_hash: doc.contentHash,
         document_json: JSON.stringify(doc),
-        created_at: new Date(doc.createdAt),
+        created_at: doc.createdAt,
       },
     ],
     closureRows: [
       {
         cycle_id: doc.bindings.cycleId,
-        created_at: new Date('2026-09-04T19:00:00.000Z'),
-        expires_at: new Date('2026-09-04T20:00:00.000Z'),
+        created_at: '2026-09-04T19:00:00.000Z',
+        expires_at: '2026-09-04T20:00:00.000Z',
         document: { schemaVersion: 'bayn.paper-cycle-closure.v1', forged: true },
       },
     ],

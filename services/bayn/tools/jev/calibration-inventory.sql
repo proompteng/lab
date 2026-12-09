@@ -215,12 +215,14 @@ crypto_session_symbols AS MATERIALIZED (
   FROM crypto_session_intents
 ),
 -- Set-based bounded index scan on fills_account_source_order_idx (once per distinct crypto symbol)
--- so unfilled crypto IOC orders never trigger per-order scans of fills and fill truth is never
--- dropped based on a stale orders.filled_quantity_atoms aggregate.
-crypto_session_unattributed_fill_orders AS MATERIALIZED (
-  SELECT DISTINCT
+-- paired with orders_account_intent_idx (only when unattributed fills exist) via a single Hash Join
+-- so unfilled crypto IOC orders avoid O(K x N) order probes and per-order fills Seq Scans while
+-- preserving unattributed fill truth regardless of stale orders.filled_quantity_atoms values.
+crypto_session_unattributed_fills AS MATERIALIZED (
+  SELECT
     f.account_id,
-    f.broker_order_id
+    f.broker_order_id,
+    f.event_id
   FROM crypto_session_symbols AS sym
   JOIN scope AS s ON s.account_id = sym.account_id
   JOIN public.fills AS f
@@ -229,12 +231,25 @@ crypto_session_unattributed_fill_orders AS MATERIALIZED (
    AND f.intent_id IS NULL
    AND f.source_timestamp COLLATE "C" >= s.crypto_session_start_source_ts COLLATE "C"
    AND f.source_timestamp COLLATE "C" < s.dev_cutoff_source_ts COLLATE "C"
-  JOIN public.broker_events AS e
-    ON e.event_id = f.event_id
-   AND e.account_id = f.account_id
-   AND e.event_kind = 'FILL'
-   AND e.occurred_at < s.dev_cutoff_at
-   AND e.observed_at < s.dev_cutoff_at
+),
+crypto_session_intent_orders AS MATERIALIZED (
+  SELECT DISTINCT
+    i.account_id,
+    i.intent_id,
+    o.broker_order_id
+  FROM crypto_session_intents AS i
+  JOIN scope AS s ON s.account_id = i.account_id
+  JOIN public.orders AS o
+    ON o.account_id = i.account_id
+   AND o.intent_id = i.intent_id
+   AND o.broker_updated_at COLLATE "C" < s.dev_cutoff_source_ts COLLATE "C"
+  JOIN public.broker_events AS oe
+    ON oe.event_id = o.event_id
+   AND oe.account_id = o.account_id
+   AND oe.event_kind = 'ORDER'
+   AND oe.occurred_at < s.dev_cutoff_at
+   AND oe.observed_at < s.dev_cutoff_at
+  WHERE EXISTS (SELECT 1 FROM crypto_session_unattributed_fills)
 ),
 market_session_evidence AS MATERIALIZED (
   SELECT
@@ -242,10 +257,12 @@ market_session_evidence AS MATERIALIZED (
     count(*) FILTER (WHERE c.market_schedule_kind = 'CRYPTO_CONTINUOUS')::integer AS continuous_crypto_cycles,
     count(*) FILTER (WHERE c.market_schedule_kind = 'UNKNOWN')::integer AS unknown_calendar_cycles,
     (
-      SELECT count(DISTINCT i.intent_id)::integer
-      FROM crypto_session_intents AS i
-      JOIN scope AS s ON s.account_id = i.account_id
-      WHERE EXISTS (
+      SELECT count(DISTINCT filled.intent_id)::integer
+      FROM (
+        SELECT i.intent_id
+        FROM crypto_session_intents AS i
+        JOIN scope AS s ON s.account_id = i.account_id
+        WHERE EXISTS (
           SELECT 1
           FROM public.fills AS f
           JOIN public.broker_events AS e
@@ -258,21 +275,20 @@ market_session_evidence AS MATERIALIZED (
             AND f.intent_id = i.intent_id
             AND f.source_timestamp COLLATE "C" < s.dev_cutoff_source_ts COLLATE "C"
         )
-        OR EXISTS (
-          SELECT 1
-          FROM crypto_session_unattributed_fill_orders AS fo
-          JOIN public.orders AS o
-            ON o.account_id = fo.account_id
-           AND o.broker_order_id = fo.broker_order_id
-           AND o.intent_id = i.intent_id
-           AND o.broker_updated_at COLLATE "C" < s.dev_cutoff_source_ts COLLATE "C"
-          JOIN public.broker_events AS oe
-            ON oe.event_id = o.event_id
-           AND oe.account_id = o.account_id
-           AND oe.event_kind = 'ORDER'
-           AND oe.occurred_at < s.dev_cutoff_at
-           AND oe.observed_at < s.dev_cutoff_at
-        )
+        UNION ALL
+        SELECT cio.intent_id
+        FROM crypto_session_intent_orders AS cio
+        JOIN crypto_session_unattributed_fills AS f
+          ON f.account_id = cio.account_id
+         AND f.broker_order_id = cio.broker_order_id
+        JOIN scope AS s ON s.account_id = f.account_id
+        JOIN public.broker_events AS e
+          ON e.event_id = f.event_id
+         AND e.account_id = f.account_id
+         AND e.event_kind = 'FILL'
+         AND e.occurred_at < s.dev_cutoff_at
+         AND e.observed_at < s.dev_cutoff_at
+      ) AS filled
     ) AS continuous_crypto_filled_entries,
     (
       SELECT count(DISTINCT i.intent_id)::integer

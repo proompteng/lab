@@ -2837,6 +2837,11 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
       | '2a-retired-paper-observe-paper'
       | '2b-closing-fill-after-retirement'
       | '2c-active-before-retirement'
+      | '2d-subms-entry-before-retirement'
+      | '2e-subms-closure-before-retirement'
+      | '2f-subms-entry-at-retirement'
+      | '2g-subms-intent-before-activation'
+      | '2h-subms-closure-after-retirement'
       | '3a-parent-order-fill-mismatch'
       | '3b-parent-order-nonterminal-partial'
       | '3c-parent-order-split-fills'
@@ -2898,7 +2903,11 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
         const appClosureFixture =
           scenario === '1b-valid-application-exit' || scenario === '1c-forged-application-exit'
             ? yield* makeCompiledApplicationClosure(doc, '2026-09-04T19:00:00.000Z', '2026-09-04T19:30:00.000Z')
-            : undefined
+            : scenario === '2e-subms-closure-before-retirement'
+              ? yield* makeCompiledApplicationClosure(doc, '2026-09-04T19:00:00.123Z', '2026-09-04T19:30:00.000Z')
+              : scenario === '2h-subms-closure-after-retirement'
+                ? yield* makeCompiledApplicationClosure(doc, '2026-09-04T19:00:00.124Z', '2026-09-04T19:30:00.000Z')
+                : undefined
 
         yield* sql.withTransaction(
           Effect.gen(function* () {
@@ -2908,7 +2917,9 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
             const genActivatedAt =
               scenario === '2a-retired-paper-observe-paper'
                 ? '2026-09-04T13:30:00.000Z'
-                : session.executionSession.openAt
+                : scenario === '2g-subms-intent-before-activation'
+                  ? `${doc.createdAt.slice(0, 23)}456Z`
+                  : session.executionSession.openAt
             yield* seedGeneration(accountId, doc.bindings.authorityGenerationHash, authorityVersion, genActivatedAt, {
               riskPolicyHash: doc.bindings.policyHash,
               researchPlanHash: doc.bindings.qualificationRunId,
@@ -2964,6 +2975,25 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                   skipObserve: true,
                 },
               )
+            } else if (scenario === '2d-subms-entry-before-retirement' || scenario === '2f-subms-entry-at-retirement') {
+              yield* seedObserveRetirement({
+                previousGenerationHash: doc.bindings.authorityGenerationHash,
+                observeGenerationHash: sha256(`obs-retire:${scenario}`),
+                authorityVersion: authorityVersion + 2,
+                retiredAt: '2026-09-04T15:06:00.123456Z',
+                accountId: null,
+              })
+            } else if (
+              scenario === '2e-subms-closure-before-retirement' ||
+              scenario === '2h-subms-closure-after-retirement'
+            ) {
+              yield* seedObserveRetirement({
+                previousGenerationHash: doc.bindings.authorityGenerationHash,
+                observeGenerationHash: sha256(`obs-retire:${scenario}`),
+                authorityVersion: authorityVersion + 2,
+                retiredAt: '2026-09-04T19:00:00.123456Z',
+                accountId: null,
+              })
             }
 
             yield* seedCycleAndDecision({
@@ -3109,7 +3139,13 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 shortPosition: scenario === '7d-wrong-opening-accounting-direction',
                 realizedPnlMicros: scenario === '7d-wrong-opening-accounting-direction' ? '500' : '0',
                 at:
-                  scenario === '5a-decision-clock-after-fill-nanos' ? afterDocNanos : '2026-09-04T15:06:00.000000000Z',
+                  scenario === '5a-decision-clock-after-fill-nanos'
+                    ? afterDocNanos
+                    : scenario === '2d-subms-entry-before-retirement'
+                      ? '2026-09-04T15:06:00.123100000Z'
+                      : scenario === '2f-subms-entry-at-retirement'
+                        ? '2026-09-04T15:06:00.123456000Z'
+                        : '2026-09-04T15:06:00.000000000Z',
                 ...(scenario === '5a-decision-clock-after-fill-nanos'
                   ? { fillOccurredAt: afterDocNanos, fillSourceTimestamp: nanosBeforeDoc }
                   : {}),
@@ -3122,6 +3158,24 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 scenario === '1c-forged-application-exit'
                   ? { ...appClosureFixture.closure, contentHash: sha256(`forged:${scenario}`) }
                   : appClosureFixture.closure
+              const closeSubmitStartedAt =
+                scenario === '2e-subms-closure-before-retirement'
+                  ? '2026-09-04T19:00:00.123100Z'
+                  : scenario === '2h-subms-closure-after-retirement'
+                    ? '2026-09-04T19:00:00.124100Z'
+                    : '2026-09-04T19:00:05.000Z'
+              const closeSubmitAcceptedAt =
+                scenario === '2e-subms-closure-before-retirement'
+                  ? '2026-09-04T19:00:00.123200Z'
+                  : scenario === '2h-subms-closure-after-retirement'
+                    ? '2026-09-04T19:00:00.124200Z'
+                    : '2026-09-04T19:00:06.000Z'
+              const closeFillAt =
+                scenario === '2e-subms-closure-before-retirement'
+                  ? '2026-09-04T19:00:00.123300000Z'
+                  : scenario === '2h-subms-closure-after-retirement'
+                    ? '2026-09-04T19:00:00.124300000Z'
+                    : '2026-09-04T19:05:00.000000000Z'
               yield* seedIntent({
                 intentId: appClosureFixture.closeIntentId,
                 accountId,
@@ -3137,11 +3191,11 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 policyHash: doc.bindings.policyHash,
                 authorityGenerationHash: doc.bindings.authorityGenerationHash,
                 createdAt: appClosureFixture.closure.createdAt,
-                submitStartedAt: '2026-09-04T19:00:05.000Z',
+                submitStartedAt: closeSubmitStartedAt,
                 submitOutcome: {
                   kind: 'accepted',
                   brokerOrderId: closeOrderId,
-                  occurredAt: '2026-09-04T19:00:06.000Z',
+                  occurredAt: closeSubmitAcceptedAt,
                 },
               })
               yield* sql`
@@ -3165,7 +3219,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 limitPriceMicros: appClosureFixture.closeRisk.limitPriceMicros,
                 feeMicros: '2500',
                 realizedPnlMicros: '1500000',
-                at: '2026-09-04T19:05:00.000000000Z',
+                at: closeFillAt,
               })
             } else if (scenario === '1a-partial-native-closing') {
               yield* seedOrderAndFill(seq, {
@@ -3321,7 +3375,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 parentBrokerOrderId,
                 shortPosition: scenario === '7e-wrong-closing-accounting-direction',
                 realizedPnlMicros: scenario === '7e-wrong-closing-accounting-direction' ? '0' : '4200000',
-                at: '2026-09-04T16:00:00.000000000Z',
+                at:
+                  scenario === '2d-subms-entry-before-retirement'
+                    ? '2026-09-04T15:06:00.123200000Z'
+                    : scenario === '2f-subms-entry-at-retirement'
+                      ? '2026-09-04T15:06:00.123500000Z'
+                      : '2026-09-04T16:00:00.000000000Z',
               })
             }
 
@@ -3357,6 +3416,30 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 accountId,
                 tag: `${scenario}-pre-retire-exact`,
                 reconciledAt: '2026-09-04T16:55:00.000Z',
+                status: ReconciliationStatus.Exact,
+              })
+            } else if (scenario === '2d-subms-entry-before-retirement') {
+              yield* seedReconciliation({
+                accountId,
+                tag: `${scenario}-pre-retire-exact`,
+                reconciledAt: '2026-09-04T15:06:00.123300Z',
+                status: ReconciliationStatus.Exact,
+              })
+            } else if (scenario === '2f-subms-entry-at-retirement') {
+              yield* seedReconciliation({
+                accountId,
+                tag: `${scenario}-at-retire-exact`,
+                reconciledAt: '2026-09-04T15:06:00.123456Z',
+                status: ReconciliationStatus.Exact,
+              })
+            } else if (
+              scenario === '2e-subms-closure-before-retirement' ||
+              scenario === '2h-subms-closure-after-retirement'
+            ) {
+              yield* seedReconciliation({
+                accountId,
+                tag: `${scenario}-pre-retire-exact`,
+                reconciledAt: '2026-09-04T19:00:00.123400Z',
                 status: ReconciliationStatus.Exact,
               })
             } else if (scenario !== '7a-reconciliation-unproven') {
@@ -3395,7 +3478,9 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
             })
             break
           case '1b-valid-application-exit':
+          case '2e-subms-closure-before-retirement':
             expect(entry).toMatchObject({
+              sqlWitnessPassed: true,
               exactV44Proof: true,
               v44ProofFailureReasons: [],
               nativeOutcome: CalibrationNativeOutcome.Unknown,
@@ -3407,10 +3492,16 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
               directClosingFeeMicros: '2500',
               realizedPnlMicros: '1500000',
             })
+            if (scenario === '2e-subms-closure-before-retirement') {
+              expect(entry.firstClosingFillAt).toBe('2026-09-04T19:00:00.123300000Z')
+              expect(inv.stageCounts.v44UnknownApplicationExitEntries).toBe(1)
+            }
             break
           case '1c-forged-application-exit':
+          case '2h-subms-closure-after-retirement':
             expect(entry).toMatchObject({
               exactV44Proof: true,
+              v44ProofFailureReasons: [],
               nativeOutcome: CalibrationNativeOutcome.Unknown,
               nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
               closingFillCount: 0,
@@ -3423,6 +3514,8 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
             })
             break
           case '2a-retired-paper-observe-paper':
+          case '2f-subms-entry-at-retirement':
+          case '2g-subms-intent-before-activation':
             expect(entry.v44ProofFailureReasons).toContain(CalibrationV44FailureReason.GenerationWindowMismatch)
             expect(entry).toMatchObject({
               exactV44Proof: false,
@@ -3434,6 +3527,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
               realizedPnlMicros: null,
               firstClosingFillAt: null,
             })
+            expect(inv.stageCounts.calibrationReadyNativeTargetEntries).toBe(0)
             break
           case '2b-closing-fill-after-retirement':
             expect(entry).toMatchObject({
@@ -3451,12 +3545,15 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
             })
             break
           case '2c-active-before-retirement':
+          case '2d-subms-entry-before-retirement':
           case '4c-parent-submit-recovery-found':
           case '6b-unrelated-same-symbol-order':
             expect(entry).toMatchObject({
+              sqlWitnessPassed: true,
               exactV44Proof: true,
               v44ProofFailureReasons: [],
               nativeOutcome: CalibrationNativeOutcome.NativeTarget,
+              nativeOutcomeDetail: CalibrationNativeOutcomeDetail.NativeTarget,
               closingFillCount: 1,
               rejectedClosingFillCount: 0,
               directFillFeesVerified: true,
@@ -3464,6 +3561,10 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
               directClosingFeeMicros: '2000',
               realizedPnlMicros: '4200000',
             })
+            if (scenario === '2d-subms-entry-before-retirement') {
+              expect(entry.firstParentFillAt).toBe('2026-09-04T15:06:00.123100000Z')
+              expect(inv.stageCounts.calibrationReadyNativeTargetEntries).toBe(1)
+            }
             break
           case '3a-parent-order-fill-mismatch':
           case '3b-parent-order-nonterminal-partial':
@@ -3603,6 +3704,11 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
       '2a-retired-paper-observe-paper',
       '2b-closing-fill-after-retirement',
       '2c-active-before-retirement',
+      '2d-subms-entry-before-retirement',
+      '2e-subms-closure-before-retirement',
+      '2f-subms-entry-at-retirement',
+      '2g-subms-intent-before-activation',
+      '2h-subms-closure-after-retirement',
       '3a-parent-order-fill-mismatch',
       '3b-parent-order-nonterminal-partial',
       '3c-parent-order-split-fills',
@@ -3968,6 +4074,174 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                 (node) => node['Relation Name'] === 'fills' && node['Node Type'] === 'Seq Scan',
               )
               expect(fillsSeqScans).toEqual([])
+
+              // 2b. Seed 1,500 later unattributed (intent_id IS NULL) BTC/USD fills + orders before Dec 7
+              // (plus a Dec 7 observed_at leak on ord-crypto-unfilled-1) to prove O(K + N) bounded buffers
+              // with zero fills Seq Scan and strict pre-Dec-7 cutoff on matched unattributed fills.
+              yield* sql.withTransaction(
+                Effect.gen(function* () {
+                  yield* sql`
+                    WITH series AS (
+                      SELECT
+                        n,
+                        TIMESTAMPTZ '2026-11-26T00:00:00Z' + (n || ' milliseconds')::interval AS ts,
+                        to_char(
+                          (TIMESTAMPTZ '2026-11-26T00:00:00Z' + (n || ' milliseconds')::interval) AT TIME ZONE 'UTC',
+                          'YYYY-MM-DD"T"HH24:MI:SS.MS"000000Z"'
+                        ) AS ts_str
+                      FROM generate_series(1, 1500) AS n
+                    ),
+                    fill_events AS (
+                      INSERT INTO public.broker_events (
+                        event_id, schema_version, content_hash, event_kind, broker,
+                        account_id, source_event_id, source_sequence, occurred_at, observed_at
+                      )
+                      SELECT
+                        encode(sha256(('later-btc-fill:' || n)::bytea), 'hex'),
+                        'bayn.paper-broker-event.v1',
+                        encode(sha256(('later-btc-fill-c:' || n)::bytea), 'hex'),
+                        'FILL',
+                        ${Broker.Alpaca},
+                        ${accountId},
+                        'later-btc-fill:' || n,
+                        200000 + n,
+                        ts,
+                        ts
+                      FROM series
+                      RETURNING event_id, source_sequence
+                    )
+                    INSERT INTO public.fills (
+                      event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id,
+                      intent_id, symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp
+                    )
+                    SELECT
+                      event_id,
+                      ${accountId},
+                      'bayn.fill.v2',
+                      'later-btc-fill-' || source_sequence,
+                      'ord-later-btc-' || source_sequence,
+                      'cli-later-btc-' || source_sequence,
+                      NULL,
+                      'BTC/USD',
+                      'BUY',
+                      1000000000,
+                      91000000000000,
+                      0,
+                      to_char(
+                        (TIMESTAMPTZ '2026-11-26T00:00:00Z' + ((source_sequence - 200000) || ' milliseconds')::interval) AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD"T"HH24:MI:SS.MS"000000Z"'
+                      )
+                    FROM fill_events
+                  `
+                  yield* sql`
+                    WITH series AS (
+                      SELECT
+                        n,
+                        TIMESTAMPTZ '2026-11-26T00:00:00Z' + (n || ' milliseconds')::interval AS ts,
+                        to_char(
+                          (TIMESTAMPTZ '2026-11-26T00:00:00Z' + (n || ' milliseconds')::interval) AT TIME ZONE 'UTC',
+                          'YYYY-MM-DD"T"HH24:MI:SS.MS"000000Z"'
+                        ) AS ts_str
+                      FROM generate_series(1, 1500) AS n
+                    ),
+                    order_events AS (
+                      INSERT INTO public.broker_events (
+                        event_id, schema_version, content_hash, event_kind, broker,
+                        account_id, source_event_id, source_sequence, occurred_at, observed_at
+                      )
+                      SELECT
+                        encode(sha256(('later-btc-ord:' || n)::bytea), 'hex'),
+                        'bayn.paper-broker-event.v1',
+                        encode(sha256(('later-btc-ord-c:' || n)::bytea), 'hex'),
+                        'ORDER',
+                        ${Broker.Alpaca},
+                        ${accountId},
+                        'order:ord-later-btc-' || (200000 + n) || ':' || ts_str,
+                        300000 + n,
+                        ts,
+                        ts
+                      FROM series
+                      RETURNING event_id, source_sequence
+                    )
+                    INSERT INTO public.orders (
+                      event_id, account_id, schema_version, broker_order_id, client_order_id, intent_id,
+                      symbol, side, order_type, time_in_force, quantity_atoms, filled_quantity_atoms,
+                      limit_price_micros, stop_price_micros, parent_broker_order_id, status, broker_updated_at
+                    )
+                    SELECT
+                      event_id,
+                      ${accountId},
+                      'bayn.order.v3',
+                      'ord-later-btc-' || (source_sequence - 100000),
+                      'cli-later-btc-' || (source_sequence - 100000),
+                      NULL,
+                      'BTC/USD',
+                      'BUY',
+                      'LIMIT',
+                      'IOC',
+                      1000000000,
+                      1000000000,
+                      91000000000,
+                      NULL,
+                      NULL,
+                      'FILLED',
+                      to_char(
+                        (TIMESTAMPTZ '2026-11-26T00:00:00Z' + ((source_sequence - 300000) || ' milliseconds')::interval) AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD"T"HH24:MI:SS.MS"000000Z"'
+                      )
+                    FROM order_events
+                  `
+                  const leakedFillEventId = yield* seedEvent(
+                    seq,
+                    'FILL',
+                    accountId,
+                    'fill-dec7-leak-crypto',
+                    '2026-11-24T00:01:03.000000000Z',
+                    '2026-12-07T00:00:00.000Z',
+                  )
+                  yield* sql`
+                    INSERT INTO public.fills (
+                      event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id,
+                      intent_id, symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp
+                    ) VALUES (
+                      ${leakedFillEventId}, ${accountId}, 'bayn.fill.v2', 'fill-dec7-leak-crypto',
+                      'ord-crypto-unfilled-1', 'cli-crypto-unfilled-1', NULL, 'BTC/USD', 'BUY',
+                      1000000000, 90000000000000, 0, '2026-11-24T00:01:03.000000000Z'
+                    )
+                  `
+                  yield* sql`SET CONSTRAINTS ALL IMMEDIATE`
+                }),
+              )
+              yield* sql`ANALYZE public.orders, public.fills, public.broker_events`
+
+              const withLaterUnattributedBtc = yield* readJevCalibrationInventory(sql, { accountId, sessionDate })
+              expect(withLaterUnattributedBtc.marketSessionEvidence.continuousCryptoFilledEntries).toBe(0)
+
+              const laterExplainRows = yield* sql.unsafe<Readonly<{ 'QUERY PLAN': unknown }>>(
+                `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`,
+                [accountId, sessionDate],
+              )
+              const laterNodes: Array<Record<string, unknown>> = []
+              let laterTotalSharedHits = 0
+              const laterPlanPayload = laterExplainRows[0]?.['QUERY PLAN']
+              if (Array.isArray(laterPlanPayload)) {
+                for (const item of laterPlanPayload) {
+                  if (typeof item === 'object' && item !== null && 'Plan' in item) {
+                    const rootPlan = (item as Record<string, unknown>)['Plan']
+                    if (typeof rootPlan === 'object' && rootPlan !== null) {
+                      laterTotalSharedHits = Number((rootPlan as Record<string, unknown>)['Shared Hit Blocks'] ?? 0)
+                    }
+                    collectPlanNodes(rootPlan, laterNodes)
+                  }
+                }
+              }
+              const laterFillsSeqScans = laterNodes.filter(
+                (node) => node['Relation Name'] === 'fills' && node['Node Type'] === 'Seq Scan',
+              )
+              expect(laterFillsSeqScans).toEqual([])
+              // O(K + N) Hash Join stays around ~1,500 shared hits; O(K x N) order probes exceed 500,000+ hits.
+              expect(laterTotalSharedHits).toBeGreaterThan(0)
+              expect(laterTotalSharedHits).toBeLessThan(10_000)
 
               // 3. Stale mutable orders.filled_quantity_atoms = 0 must NOT drop fill truth in market_session_evidence:
               // attach an unattributed (intent_id IS NULL) fill to ord-crypto-unfilled-0 whose order row has filled_quantity_atoms = 0.

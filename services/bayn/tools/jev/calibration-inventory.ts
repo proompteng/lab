@@ -4,6 +4,7 @@ import { Data, Effect, FileSystem, Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { makeStrategyProtocolHashResult } from '@/src/contracts'
+import { databaseUtcInstant } from '@/src/db/clock'
 import { decodeExecutionCycleClosureResult } from '@/src/db/execution-cycle-closure'
 import {
   Authority,
@@ -30,6 +31,7 @@ import {
   StrictNonEmptyStringSchema,
   SymbolSchema,
   UnsignedMicrosSchema,
+  UtcDatabaseInstantSchema,
   UtcInstantSchema,
   UtcOrderTimestampSchema,
   strictParseOptions,
@@ -363,7 +365,7 @@ export const CalibrationEntryLineageRowSchema = Schema.Struct({
   decision_hash: Sha256Schema,
   policy_hash: Sha256Schema,
   authority_generation_hash: Sha256Schema,
-  intent_created_at: Schema.Date,
+  intent_created_at: UtcDatabaseInstantSchema,
   cycle_qualification_run_id: Sha256Schema,
   cycle_strategy_protocol_hash: Sha256Schema,
   cycle_decision_hash: Schema.NullOr(Sha256Schema),
@@ -376,15 +378,15 @@ export const CalibrationEntryLineageRowSchema = Schema.Struct({
   generation_parameter_hash: Schema.NullOr(Sha256Schema),
   generation_behavior_hash: Schema.NullOr(Sha256Schema),
   generation_parameter_schema_version: Schema.NullOr(StrictNonEmptyStringSchema),
-  generation_activated_at: Schema.NullOr(Schema.Date),
-  generation_retired_at: Schema.NullOr(Schema.Date),
+  generation_activated_at: Schema.NullOr(UtcDatabaseInstantSchema),
+  generation_retired_at: Schema.NullOr(UtcDatabaseInstantSchema),
 })
 export type CalibrationEntryLineageRow = typeof CalibrationEntryLineageRowSchema.Type
 
 export const CalibrationClosureDocumentRowSchema = Schema.Struct({
   cycle_id: Sha256Schema,
-  created_at: Schema.Date,
-  expires_at: Schema.Date,
+  created_at: UtcDatabaseInstantSchema,
+  expires_at: UtcDatabaseInstantSchema,
   document: Schema.Unknown,
 })
 export type CalibrationClosureDocumentRow = typeof CalibrationClosureDocumentRowSchema.Type
@@ -398,7 +400,11 @@ export const CalibrationApplicationExitIntentRowSchema = Schema.Struct({
 })
 export type CalibrationApplicationExitIntentRow = typeof CalibrationApplicationExitIntentRowSchema.Type
 
-export type CalibrationDecisionJsonRow = typeof CycleDecisionJsonRow.Type
+export const CalibrationDecisionJsonRowSchema = Schema.Struct({
+  ...CycleDecisionJsonRow.fields,
+  created_at: UtcDatabaseInstantSchema,
+})
+export type CalibrationDecisionJsonRow = typeof CalibrationDecisionJsonRowSchema.Type
 
 export const decodeJevCalibrationInventory = (
   input: unknown,
@@ -588,7 +594,7 @@ const verifyEntryIntentBinding = (
     target.quantityAtoms === lineage.quantity_atoms &&
     expectedPlan.notionalLimitMicros === lineage.notional_limit_micros &&
     expectedPlan.limitPriceMicros === lineage.limit_price_micros &&
-    compareUtcTimestamps(expectedPlan.createdAt, lineage.intent_created_at.toISOString()) === 0 &&
+    compareUtcTimestamps(expectedPlan.createdAt, lineage.intent_created_at) === 0 &&
     (expectedPlan.replanGenerationHash ?? null) === lineage.replan_generation_hash &&
     expectedProtectionHash.success === storedProtectionHash.success
   )
@@ -600,7 +606,10 @@ const normalizeUtcTimestampNs = (value: string): string | null => {
   const match = utcTimestampPattern.exec(value)
   if (match === null) return null
   const [, secondsPart, fracPart = ''] = match
-  if (secondsPart === undefined || Number.isNaN(Date.parse(value))) return null
+  if (secondsPart === undefined) return null
+  const msIso = `${secondsPart}.${fracPart.padEnd(3, '0').slice(0, 3)}Z`
+  const parsedMs = Date.parse(msIso)
+  if (Number.isNaN(parsedMs) || new Date(parsedMs).toISOString() !== msIso) return null
   return `${secondsPart}.${fracPart.padEnd(9, '0')}Z`
 }
 
@@ -664,7 +673,12 @@ export const verifyCalibrationInventoryDecisions = (input: {
     { readonly document: ExecutionDecisionDocument; readonly createdAtIso: string } | 'UNVERIFIED'
   >()
   for (const [key, row] of decisionRowByKey) {
-    const result = verifyPerformanceDecisionJson(row)
+    const result = verifyPerformanceDecisionJson({
+      cycle_id: row.cycle_id,
+      decision_hash: row.decision_hash,
+      document_json: row.document_json,
+      created_at: new Date(row.created_at),
+    })
     const verifiedRow = result.verifiedRows[0]
     if (
       result.unverifiedDecisionHashes.length > 0 ||
@@ -677,7 +691,7 @@ export const verifyCalibrationInventoryDecisions = (input: {
     }
     verifiedDecisionByKey.set(key, {
       document: verifiedRow.document,
-      createdAtIso: row.created_at.toISOString(),
+      createdAtIso: row.created_at,
     })
   }
 
@@ -687,11 +701,9 @@ export const verifyCalibrationInventoryDecisions = (input: {
     Array<ReturnType<typeof decodeExecutionCycleClosureResult> extends Result.Result<infer A, unknown> ? A : never>
   >()
   for (const row of closureRows) {
-    const rowCreatedAtIso = row.created_at.toISOString()
-    const rowExpiresAtIso = row.expires_at.toISOString()
     if (
-      !isUtcBefore(rowCreatedAtIso, calibrationInventoryDevelopmentCutoffUtc) ||
-      !isUtcBefore(rowExpiresAtIso, calibrationInventoryDevelopmentCutoffUtc)
+      !isUtcBefore(row.created_at, calibrationInventoryDevelopmentCutoffUtc) ||
+      !isUtcBefore(row.expires_at, calibrationInventoryDevelopmentCutoffUtc)
     ) {
       continue
     }
@@ -700,8 +712,8 @@ export const verifyCalibrationInventoryDecisions = (input: {
     const closure = decoded.success
     if (
       closure.cycleId !== row.cycle_id ||
-      compareUtcTimestamps(closure.createdAt, rowCreatedAtIso) !== 0 ||
-      compareUtcTimestamps(closure.expiresAt, rowExpiresAtIso) !== 0 ||
+      compareUtcTimestamps(closure.createdAt, row.created_at) !== 0 ||
+      compareUtcTimestamps(closure.expiresAt, row.expires_at) !== 0 ||
       !isUtcBefore(closure.createdAt, calibrationInventoryDevelopmentCutoffUtc) ||
       !isUtcBefore(closure.expiresAt, calibrationInventoryDevelopmentCutoffUtc) ||
       closure.document.bindings.accountId !== scope.accountId
@@ -728,8 +740,8 @@ export const verifyCalibrationInventoryDecisions = (input: {
     let modeledLossMicros: string | null = null
 
     const lineage = lineageByIntent.get(entry.entryIntentId)
-    const genActivatedIso = lineage?.generation_activated_at?.toISOString() ?? null
-    const genRetiredIso = lineage?.generation_retired_at?.toISOString() ?? null
+    const genActivatedIso = lineage?.generation_activated_at ?? null
+    const genRetiredIso = lineage?.generation_retired_at ?? null
     const inGenerationWindow = (tsIso: string): boolean =>
       genActivatedIso !== null &&
       isUtcBefore(genActivatedIso, calibrationInventoryDevelopmentCutoffUtc) &&
@@ -799,7 +811,7 @@ export const verifyCalibrationInventoryDecisions = (input: {
         }
         if (
           lineage.generation_maximum !== Authority.Execution ||
-          !inGenerationWindow(lineage.intent_created_at.toISOString()) ||
+          !inGenerationWindow(lineage.intent_created_at) ||
           !inGenerationWindow(document.createdAt) ||
           !inGenerationWindow(entry.firstParentFillAt)
         ) {
@@ -1149,7 +1161,7 @@ export const readJevCalibrationInventory = (
                     i.decision_hash,
                     i.policy_hash,
                     i.authority_generation_hash,
-                    i.created_at AS intent_created_at,
+                    ${databaseUtcInstant(sql, sql`i.created_at`)} AS intent_created_at,
                     c.qualification_run_id AS cycle_qualification_run_id,
                     c.strategy_protocol_hash AS cycle_strategy_protocol_hash,
                     c.decision_hash AS cycle_decision_hash,
@@ -1162,13 +1174,16 @@ export const readJevCalibrationInventory = (
                     g.strategy_parameter_hash AS generation_parameter_hash,
                     g.strategy_behavior_hash AS generation_behavior_hash,
                     g.strategy_parameter_schema_version AS generation_parameter_schema_version,
-                    g.activated_at AS generation_activated_at,
-                    (
-                      SELECT min(next_g.activated_at)
-                      FROM public.authority_generations AS next_g
-                      WHERE next_g.previous_generation_hash = g.generation_hash
-                        AND next_g.activated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    ) AS generation_retired_at
+                    ${databaseUtcInstant(sql, sql`g.activated_at`)} AS generation_activated_at,
+                    ${databaseUtcInstant(
+                      sql,
+                      sql`(
+                        SELECT min(next_g.activated_at)
+                        FROM public.authority_generations AS next_g
+                        WHERE next_g.previous_generation_hash = g.generation_hash
+                          AND next_g.activated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      )`,
+                    )} AS generation_retired_at
                   FROM public.intents AS i
                   JOIN public.autonomous_cycles AS c
                     ON c.cycle_id = i.cycle_id
@@ -1221,12 +1236,16 @@ export const readJevCalibrationInventory = (
                 cycle_id,
                 decision_hash,
                 document::text AS document_json,
-                created_at
+                ${databaseUtcInstant(sql, sql`created_at`)} AS created_at
               FROM public.autonomous_cycle_shadow_decisions
               WHERE cycle_id = ANY(${batchCycleIds}::text[])
                 AND created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
               ORDER BY cycle_id COLLATE "C", decision_hash COLLATE "C"
-            `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(CycleDecisionJsonRow), strictParseOptions)))
+            `.pipe(
+              Effect.flatMap(
+                Schema.decodeUnknownEffect(Schema.Array(CalibrationDecisionJsonRowSchema), strictParseOptions),
+              ),
+            )
             for (const item of fetched) {
               if (expectedKeys.has(`${item.cycle_id}:${item.decision_hash}`)) decisionRows.push(item)
             }
@@ -1247,7 +1266,11 @@ export const readJevCalibrationInventory = (
             applicationExitCycleIds.length === 0
               ? []
               : yield* sql`
-                  SELECT cycle_id, created_at, expires_at, document
+                  SELECT
+                    closures.cycle_id,
+                    ${databaseUtcInstant(sql, sql`closures.created_at`)} AS created_at,
+                    ${databaseUtcInstant(sql, sql`closures.expires_at`)} AS expires_at,
+                    closures.document
                   FROM (
                     SELECT cycle_id, created_at, expires_at, document
                     FROM public.autonomous_cycle_paper_closures
@@ -1261,7 +1284,7 @@ export const readJevCalibrationInventory = (
                       AND created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
                       AND expires_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
                   ) AS closures
-                  ORDER BY cycle_id COLLATE "C", created_at, expires_at
+                  ORDER BY closures.cycle_id COLLATE "C", closures.created_at, closures.expires_at
                 `.pipe(
                   Effect.flatMap(
                     Schema.decodeUnknownEffect(Schema.Array(CalibrationClosureDocumentRowSchema), strictParseOptions),
@@ -1293,10 +1316,11 @@ export const readJevCalibrationInventory = (
                     SELECT DISTINCT account_id, symbol
                     FROM candidate_intents
                   ),
-                  unattributed_fill_orders AS MATERIALIZED (
-                    SELECT DISTINCT
+                  unattributed_fills AS MATERIALIZED (
+                    SELECT
                       f.account_id,
-                      f.broker_order_id
+                      f.broker_order_id,
+                      f.event_id
                     FROM candidate_symbols AS sym
                     JOIN public.fills AS f
                       ON f.account_id = sym.account_id
@@ -1304,6 +1328,47 @@ export const readJevCalibrationInventory = (
                      AND f.intent_id IS NULL
                      AND f.source_timestamp COLLATE "C" >= ${sessionStartSourceTs} COLLATE "C"
                      AND f.source_timestamp COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
+                  ),
+                  candidate_intent_orders AS MATERIALIZED (
+                    SELECT DISTINCT
+                      i.account_id,
+                      i.intent_id,
+                      o.broker_order_id
+                    FROM candidate_intents AS i
+                    JOIN public.orders AS o
+                      ON o.account_id = i.account_id
+                     AND o.intent_id = i.intent_id
+                     AND o.broker_updated_at COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
+                    JOIN public.broker_events AS oe
+                      ON oe.event_id = o.event_id
+                     AND oe.account_id = o.account_id
+                     AND oe.event_kind = 'ORDER'
+                     AND oe.occurred_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                     AND oe.observed_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                    WHERE EXISTS (SELECT 1 FROM unattributed_fills)
+                  ),
+                  filled_intent_ids AS MATERIALIZED (
+                    SELECT i.intent_id
+                    FROM candidate_intents AS i
+                    WHERE EXISTS (
+                      SELECT 1
+                      FROM public.fills AS f
+                      JOIN public.broker_events AS e
+                        ON e.event_id = f.event_id
+                       AND e.account_id = f.account_id
+                       AND e.event_kind = 'FILL'
+                       AND e.occurred_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                       AND e.observed_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      WHERE f.account_id = i.account_id
+                        AND f.intent_id = i.intent_id
+                        AND f.source_timestamp COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
+                    )
+                    UNION
+                    SELECT cio.intent_id
+                    FROM candidate_intent_orders AS cio
+                    JOIN unattributed_fills AS f
+                      ON f.account_id = cio.account_id
+                     AND f.broker_order_id = cio.broker_order_id
                     JOIN public.broker_events AS e
                       ON e.event_id = f.event_id
                      AND e.account_id = f.account_id
@@ -1318,34 +1383,8 @@ export const readJevCalibrationInventory = (
                     i.intent_id,
                     i.authority_generation_hash
                   FROM candidate_intents AS i
-                  WHERE EXISTS (
-                      SELECT 1
-                      FROM public.fills AS f
-                      JOIN public.broker_events AS e
-                        ON e.event_id = f.event_id
-                       AND e.account_id = f.account_id
-                       AND e.event_kind = 'FILL'
-                       AND e.occurred_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                       AND e.observed_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                      WHERE f.account_id = i.account_id
-                        AND f.intent_id = i.intent_id
-                        AND f.source_timestamp COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
-                    )
-                    OR EXISTS (
-                      SELECT 1
-                      FROM unattributed_fill_orders AS fo
-                      JOIN public.orders AS o
-                        ON o.account_id = fo.account_id
-                       AND o.broker_order_id = fo.broker_order_id
-                       AND o.intent_id = i.intent_id
-                       AND o.broker_updated_at COLLATE "C" < '2026-12-07T00:00:00' COLLATE "C"
-                      JOIN public.broker_events AS oe
-                        ON oe.event_id = o.event_id
-                       AND oe.account_id = o.account_id
-                       AND oe.event_kind = 'ORDER'
-                       AND oe.occurred_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                       AND oe.observed_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    )
+                  JOIN filled_intent_ids AS fi
+                    ON fi.intent_id = i.intent_id
                   ORDER BY i.cycle_id COLLATE "C", i.intent_id COLLATE "C"
                 `.pipe(
                   Effect.flatMap(
